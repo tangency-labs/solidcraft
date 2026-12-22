@@ -52,7 +52,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Simulate Motion",
          drives?: [{joint: id|name, index?: 0, profile} or {study: id|name, duration?: s (default the simulated duration)}] (a joint value made to follow \
          a profile; the profile's numbers are degrees for angular values and mm for linear ones, rates per second; profile: {type: constant, value} \
          | {type: linear, value? (default the joint's value now; 0 for a motor), rate} | {type: ramp, from, to, start?, duration} (cycloidal) | {type: harmonic, offset?, amplitude, frequency (Hz), phase? (deg)} \
-         | {type: table, points: [[s, value], ...]}; start it at the joint's own value; a study's steps are spread over its duration, two keys at one step are refused; table and study drives change speed abruptly at their points, so the \
+         | {type: table, points: [[s, value], ...]}; start it at the joint's own value; a study's steps are spread over its duration, its easings are followed, two keys at one step, a formula segment and a step easing that changes the value are refused, and configuration and parameter keys are not applied (a warning says so); table and study drives change speed abruptly at their points, so the \
          efforts reported miss the impulses there; driving a motion link's follower warns); \
          study?: id|name (as drives: [{study}]); \
          forces?: [{type: motor, joint, index?, effort: profile (N·m on angles, N on lengths)} | {type: joint_spring, joint, index?, stiffness (N·m/rad or N/mm), \
@@ -273,7 +273,15 @@ pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
         let (Some(&a), Some(&b)) = (simulated.get(&l.a), simulated.get(&l.b)) else {
             // A link between joints that hold nothing moving moves nothing either.
             if simulated.contains_key(&l.a) || simulated.contains_key(&l.b) {
-                return Err(bad(CMD, format!("not supported yet: motion link {i} ties a simulated joint to one inside a rigid group")));
+                let other = if simulated.contains_key(&l.a) { l.b } else { l.a };
+                let other = doc.assembly.joints.iter().find(|j| j.id == other);
+                // Why the other joint is not simulated, as the joints above are chosen.
+                let held = match other {
+                    Some(j) if j.suppressed => format!("the suppressed joint `{}`", j.name),
+                    Some(j) if group_of.get(&j.a.occurrence) == group_of.get(&j.b.occurrence) => "one inside a rigid group".to_string(),
+                    _ => "one between fixed parts".to_string(),
+                };
+                return Err(bad(CMD, format!("not supported yet: motion link {i} ties a simulated joint to {held}")));
             }
             continue;
         };
@@ -355,7 +363,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if keep && !(samples * per_sample as f64 <= MAX_OUTPUT as f64) {
         return Err(bad(CMD, format!("the run would return more than {MAX_OUTPUT} numbers: take a longer output_interval")));
     }
-    let traj = dyn_::simulate(&model, &settings).map_err(|e| bad(CMD, e.to_string()))?;
+    let traj = dyn_::simulate(&model, &settings).map_err(|e| {
+        let unsolvable =
+            matches!(e, dyn_::DynamicsError::Diverged { .. } | dyn_::DynamicsError::StepTooSmall { .. } | dyn_::DynamicsError::Singular { .. });
+        bad(CMD, if unsolvable { format!("{e}{}", inputs::drive_hint(&map, &inputs)) } else { e.to_string() })
+    })?;
     let first = traj.samples.first().ok_or_else(|| bad(CMD, "the simulation returned no samples"))?;
     let mut ball_near = BTreeMap::new();
     let samples = if keep {
@@ -374,6 +386,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let mut warnings = map.warnings.clone();
     warnings.extend(inputs.warnings.iter().cloned());
     warnings.extend(inputs::limit_warnings(&map, &inputs, &traj.samples));
+    warnings.extend(inputs::torn_warning(&map, &inputs, &traj.samples));
     warnings.extend(stop_warnings(&map, &traj.samples));
     warnings.extend(stops.warnings.iter().cloned());
     let (impacts, impact_warnings) = limits::report(&stops, &model, &map, &traj.impacts, &traj.stop_energy, duration);

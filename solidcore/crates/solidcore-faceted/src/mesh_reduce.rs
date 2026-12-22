@@ -32,6 +32,10 @@ pub struct ReducedMesh {
     pub original_triangles: usize,
     /// Redundant indexed facets removed before simplification, excluding edge collapses.
     pub removed_duplicate_triangles: usize,
+    /// Facets certified to have exactly zero area before simplification. One
+    /// that sealed a split edge is taken out by cutting the facet across its
+    /// long edge at its middle vertex, so a closed mesh stays closed.
+    pub removed_degenerate_triangles: usize,
     /// Output triangle count, possibly greater than the target.
     pub reduced_triangles: usize,
     /// Nonempty topology whose edges all have two opposite uses; winding is preserved.
@@ -645,9 +649,11 @@ fn queue_vertex(
 /// input, when the conservative restrictions prevent further collapses.
 ///
 /// # Errors
-/// Returns an error for malformed indices, non-finite data, degenerate triangles,
-/// oppositely wound or attribute-conflicting duplicate faces, or edges shared by more
-/// than two distinct faces or with inconsistent winding. Exact redundant facets are removed.
+/// Returns an error for malformed indices, non-finite data, numerically uncertain triangles, an all-degenerate mesh,
+/// oppositely wound or attribute-conflicting duplicate faces, edges shared by more
+/// than two distinct faces or with inconsistent winding, or zero-area facets whose
+/// removal would open a sealed edge and that no facet with area can absorb.
+/// Exact redundant facets are removed.
 pub fn reduce_mesh(
     positions: &[[f64; 3]],
     indices: &[u32],
@@ -694,9 +700,16 @@ pub fn reduce_mesh_with_cancel(
         mut protected,
         mut crease,
         retained,
+        retiled,
         triangles,
+        removed_duplicate_triangles,
+        removed_degenerate_triangles,
         closed,
     } = topology::validate_with_cancel(indices, positions, corner_normals, &mut cancel)?;
+    let (indices, corner_normals) = match &retiled {
+        Some((work, normals)) => (work.as_slice(), normals.as_deref()),
+        None => (indices, corner_normals),
+    };
     check_cancel(&mut cancel)?;
     let origin = positions.first().copied().unwrap_or([0.; 3]);
     let mut quadrics = filled(positions.len(), Quadric::default())?;
@@ -719,9 +732,6 @@ pub fn reduce_mesh_with_cancel(
         let face = Face { vertices };
         let [p, q, r] =
             face_points(&face, positions).ok_or_else(|| invalid("invalid triangle indices"))?;
-        if !(0..3).any(|axis| orient(p, q, r, axis).is_some()) {
-            return Err(invalid("degenerate or numerically uncertain triangle"));
-        }
         let quadric = Quadric::from_triangle(local(p, origin), local(q, origin), local(r, origin))
             .ok_or_else(|| invalid("triangle is outside the finite quadric range"))?;
         for vertex in vertices {
@@ -1021,23 +1031,22 @@ pub fn reduce_mesh_with_cancel(
         indices: out_indices,
         corner_normals: out_normals,
         original_triangles,
-        removed_duplicate_triangles: original_triangles
-            .checked_sub(triangles)
-            .ok_or_else(|| invariant("normalized triangle count exceeds input"))?,
+        removed_duplicate_triangles,
+        removed_degenerate_triangles,
         reduced_triangles: remaining,
         closed,
     })
 }
 
 /// Reduce while restoring the global outward-winding convention after exact
-/// duplicate cleanup repairs a closed topology.
+/// facet cleanup repairs a closed topology.
 /// Ordinary reduction itself preserves the first retained winding. Inputs with no
-/// removed duplicates retain their previous path and are not subjected to a new
+/// removed facets retain their previous path and are not subjected to a new
 /// volume test. Open normalized meshes retain their winding too.
 ///
 /// # Errors
 /// The errors from reduction, cancellation, or an uncertified nonzero volume sign
-/// for a newly normalized closed duplicate mesh.
+/// for a newly normalized closed mesh.
 pub fn reduce_mesh_normalized_outward_with_cancel(
     positions: &[[f64; 3]],
     indices: &[u32],
@@ -1059,7 +1068,9 @@ fn finalize_repaired_closed_mesh(
     mut mesh: ReducedMesh,
     cancel: &mut impl FnMut() -> bool,
 ) -> Result<ReducedMesh> {
-    if mesh.removed_duplicate_triangles == 0 || !mesh.closed {
+    if (mesh.removed_duplicate_triangles == 0 && mesh.removed_degenerate_triangles == 0)
+        || !mesh.closed
+    {
         return Ok(mesh);
     }
     check_cancel(cancel)?;
@@ -1150,6 +1161,356 @@ mod tests {
                 cross * 0.5
             })
             .sum()
+    }
+
+    #[test]
+    fn zero_area_facets_do_not_block_reduction_of_a_valid_grid() {
+        let (mut positions, indices) = grid(4);
+        let clean = reduce_mesh(&positions, &indices, None, 9).unwrap();
+        let extra = positions.len() as u32;
+        positions.extend([[8., 0., 0.], [9., 0., 0.], [10., 0., 0.]]);
+        for facet in [[extra, extra + 1, extra + 2], [1, 0, 2]] {
+            let mut dirty = indices.clone();
+            dirty.extend(facet);
+            let result = reduce_mesh(&positions, &dirty, None, 9).unwrap();
+            assert_eq!(result.indices, clean.indices);
+            assert_eq!(result.positions, clean.positions);
+            assert_eq!(result.original_triangles, clean.original_triangles + 1);
+            assert_eq!(result.removed_duplicate_triangles, 0);
+            assert_eq!(result.removed_degenerate_triangles, 1);
+        }
+    }
+
+    #[test]
+    fn nonzero_thin_facets_are_not_discarded() {
+        let (mut positions, mut indices) = grid(4);
+        let extra = positions.len() as u32;
+        positions.extend([[8., 0., 0.], [9., 0., 0.], [10., 0.00001, 0.]]);
+        indices.extend([extra, extra + 1, extra + 2]);
+        let result = reduce_mesh(&positions, &indices, None, 9).unwrap();
+        assert!(result.positions.contains(&[10., 0.00001, 0.]));
+        assert_eq!(result.removed_degenerate_triangles, 0);
+    }
+
+    #[test]
+    fn mesh_without_any_surface_is_refused() {
+        let error = reduce_mesh(
+            &[[0., 0., 0.], [1., 0., 0.], [2., 0., 0.]],
+            &[0, 1, 2],
+            None,
+            1,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("no triangles with nonzero area"));
+    }
+
+    #[test]
+    fn uncertain_orientation_is_not_a_zero_area_certificate() {
+        let (mut positions, mut indices) = grid(4);
+        // An earlier zero-area facet is skipped. The next facet is not collinear,
+        // but its determinant underflows. The error must identify the input facet,
+        // not its position in the retained list.
+        let extra = positions.len() as u32;
+        positions.extend([[0., 0., 2.], [1., 0., 2.], [2., 0., 2.]]);
+        indices.extend([extra, extra + 1, extra + 2]);
+        let triangle = indices.len() / 3;
+        let extra = positions.len() as u32;
+        positions.extend([[0., 0., 1.], [1e-170, 0., 1.], [0., 1e-170, 1.]]);
+        let vertices = [extra, extra + 1, extra + 2];
+        indices.extend(vertices);
+        let error = reduce_mesh(&positions, &indices, None, 9).unwrap_err();
+        let expected = format!(
+            "numerically uncertain triangle at input index {triangle} (zero-based), vertices {vertices:?}"
+        );
+        assert!(
+            error.to_string().contains(&expected),
+            "expected original input location: {expected}; got {error}"
+        );
+    }
+
+    #[test]
+    fn closed_mesh_restores_outward_winding_after_zero_area_cleanup() {
+        let positions = [
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [0., 2., 0.],
+            [0., 0., 2.],
+            [4., 0., 0.],
+        ];
+        let inward_with_extra = [0, 1, 2, 0, 3, 1, 0, 2, 3, 1, 3, 2, 0, 1, 4];
+        let result = reduce_mesh_normalized_outward_with_cancel(
+            &positions,
+            &inward_with_extra,
+            None,
+            1,
+            || false,
+        )
+        .unwrap();
+        assert!(result.closed);
+        assert_eq!(result.removed_degenerate_triangles, 1);
+        assert_eq!(result.indices, [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]);
+    }
+
+    #[test]
+    fn zero_area_sliver_that_seals_a_closed_mesh_is_retiled_with_its_neighbour() {
+        let positions = [
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [0., 2., 0.],
+            [0., 0., 2.],
+            [1., 0., 0.],
+        ];
+        // The underside uses edge (0, 1), while the adjacent face splits it
+        // at 4. The final collinear triangle pairs all three unmatched edges.
+        let indices = [0, 2, 1, 0, 4, 3, 4, 1, 3, 0, 3, 2, 1, 2, 3, 0, 1, 4];
+        let open = topology::validate_with_cancel(&indices[..15], &positions, None, &mut || false)
+            .unwrap();
+        assert!(!open.closed);
+        // The underside (1, 0, 2) is cut at 4 into (0, 2, 4) and (2, 1, 4);
+        // the second piece takes the sliver's slot.
+        let sealed =
+            topology::validate_with_cancel(&indices, &positions, None, &mut || false).unwrap();
+        assert!(sealed.closed);
+        assert_eq!(sealed.triangles, 6);
+        assert_eq!(
+            sealed.retiled.unwrap().0,
+            [0, 2, 4, 0, 4, 3, 4, 1, 3, 0, 3, 2, 1, 2, 3, 2, 1, 4]
+        );
+        let result = reduce_mesh(&positions, &indices, None, 4).unwrap();
+        assert!(result.closed);
+        assert_eq!(result.removed_degenerate_triangles, 1);
+        assert_eq!(result.removed_duplicate_triangles, 0);
+        // The tetrahedron's volume, 2^3 / 6, is unchanged.
+        assert!((volume(&result.positions, &result.indices) - 8.0 / 6.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn stray_zero_area_facet_does_not_hide_a_crack_sealing_sliver() {
+        let positions = [
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [0., 2., 0.],
+            [0., 0., 2.],
+            [1., 0., 0.],
+            [8., 0., 0.],
+            [9., 0., 0.],
+            [10., 0., 0.],
+        ];
+        let indices = [
+            0, 2, 1, 0, 4, 3, 4, 1, 3, 0, 3, 2, 1, 2, 3, 0, 1, 4, // Seals the split edge.
+            5, 6, 7, // Unrelated and intentionally open.
+        ];
+        // The seal is retiled into its neighbour; the stray facet is dropped.
+        let result = reduce_mesh(&positions, &indices, None, 4).unwrap();
+        assert!(result.closed);
+        assert_eq!(result.removed_degenerate_triangles, 2);
+        assert!(!result.positions.contains(&[9., 0., 0.]));
+        assert!((volume(&result.positions, &result.indices) - 8.0 / 6.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn stray_zero_area_facet_does_not_hide_a_chained_seal() {
+        let positions = [
+            [0., 0., 0.],
+            [8., 0., 0.],
+            [0., 8., 0.],
+            [0., 0., 8.],
+            [2., 0., 0.],
+            [4., 0., 0.],
+            [16., 0., 0.],
+            [17., 0., 0.],
+            [18., 0., 0.],
+        ];
+        let indices = [
+            0, 2, 1, 0, 4, 3, 4, 5, 3, 5, 1, 3, 0, 3, 2, 1, 2, 3, 0, 1, 4, 4, 1,
+            5, // Together seal the split edge; neither seals it alone.
+            6, 7, 8, // A different edge-connected component.
+        ];
+        // (0, 1, 4) cuts the underside (1, 0, 2) at 4 into (0, 2, 4) and
+        // (2, 1, 4); that piece gives (4, 1, 5) a neighbour to cut at 5, into
+        // (4, 2, 5) and (2, 1, 5).
+        let sealed =
+            topology::validate_with_cancel(&indices, &positions, None, &mut || false).unwrap();
+        assert!(sealed.closed);
+        assert_eq!(
+            sealed.retiled.unwrap().0[..24],
+            [0, 2, 4, 0, 4, 3, 4, 5, 3, 5, 1, 3, 0, 3, 2, 1, 2, 3, 4, 2, 5, 2, 1, 5]
+        );
+        let result = reduce_mesh(&positions, &indices, None, 5).unwrap();
+        assert!(result.closed);
+        assert_eq!(result.removed_degenerate_triangles, 3);
+        assert!((volume(&result.positions, &result.indices) - 512.0 / 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn chained_seal_listed_before_the_seal_it_waits_for_is_still_retiled() {
+        let positions = [
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [0., 2., 0.],
+            [0., 0., 2.],
+            [1., 0., 0.],
+            [0.5, 0., 0.],
+        ];
+        // The side face splits edge 0-1 at 4 and 5. The seal (0, 4, 5) comes
+        // first, but its long edge 0-4 is paired only with the other seal
+        // (0, 1, 4), so it waits. Once (0, 1, 4) cuts the underside (1, 0, 2)
+        // at 4, the cut (0, 2, 4) holds 4-0 and must hand (0, 4, 5) its
+        // neighbour, which it then cuts at 5 into (0, 2, 5) and (2, 4, 5).
+        let indices = [
+            0, 2, 1, 0, 5, 3, 5, 4, 3, 4, 1, 3, 0, 3, 2, 1, 2, 3, 0, 4, 5, 0, 1, 4,
+        ];
+        let sealed =
+            topology::validate_with_cancel(&indices, &positions, None, &mut || false).unwrap();
+        assert!(sealed.closed);
+        assert_eq!(sealed.triangles, 8);
+        assert_eq!(
+            sealed.retiled.unwrap().0,
+            [0, 2, 5, 0, 5, 3, 5, 4, 3, 4, 1, 3, 0, 3, 2, 1, 2, 3, 2, 4, 5, 2, 1, 4]
+        );
+        let result = reduce_mesh(&positions, &indices, None, 8).unwrap();
+        assert!(result.closed);
+        assert_eq!(result.removed_degenerate_triangles, 2);
+        assert!((volume(&result.positions, &result.indices) - 8.0 / 6.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zero_area_triangles_dropped_from_an_open_mesh_are_not_retiled() {
+        let positions = [
+            [0., 0., 64.],
+            [24., 24., 64.],
+            [64., 64., 64.],
+            [48., 48., 64.],
+            [0., 64., 64.],
+        ];
+        // One triangle (0, 2, 4) with three zero-area ones along its edge 0-2.
+        // The first, (0, 1, 2), could cut it at 1, but its other edges are
+        // paired only with the other two slivers. Dropping all three leaves
+        // the open mesh whole, so they are dropped and nothing is cut.
+        let indices = [0, 1, 2, 0, 3, 1, 0, 2, 4, 1, 3, 2];
+        let result = reduce_mesh(&positions, &indices, None, 3).unwrap();
+        assert!(!result.closed);
+        assert_eq!(result.removed_degenerate_triangles, 3);
+        assert_eq!(result.reduced_triangles, 1);
+        assert_eq!(result.indices.len(), 3);
+        let [a, b, c] = [0, 1, 2].map(|k| result.positions[result.indices[k] as usize]);
+        let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        assert_eq!(cross.abs() / 2.0, 2048.0);
+    }
+
+    #[test]
+    fn retiled_corner_normal_stays_finite_between_extreme_opposite_normals() {
+        let positions = [
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [0., 2., 0.],
+            [0., 0., 2.],
+            [1., 0., 0.],
+        ];
+        let indices = [0, 2, 1, 0, 4, 3, 4, 1, 3, 0, 3, 2, 1, 2, 3, 0, 1, 4];
+        // The underside's corners at 0 and 1 carry finite normals whose
+        // difference overflows. The sliver's middle vertex 4 is halfway along
+        // 0-1, so its interpolated normal is their mean, [0, 0, 1].
+        let mut normals = vec![[0., 0., -1.]; indices.len()];
+        normals[0] = [f64::MAX, 0., 1.];
+        normals[2] = [-f64::MAX, 0., 1.];
+        let sealed = topology::validate_with_cancel(
+            &indices,
+            &positions,
+            Some(normals.as_slice()),
+            &mut || false,
+        )
+        .unwrap();
+        assert!(sealed.closed);
+        let retiled = sealed.retiled.unwrap().1.unwrap();
+        assert_eq!(
+            retiled[..3],
+            [[f64::MAX, 0., 1.], [0., 0., -1.], [0., 0., 1.]]
+        );
+        assert_eq!(
+            retiled[15..],
+            [[0., 0., -1.], [-f64::MAX, 0., 1.], [0., 0., 1.]]
+        );
+        let result = reduce_mesh(&positions, &indices, Some(normals.as_slice()), 6).unwrap();
+        assert!(result.closed);
+        let normals = result.corner_normals.unwrap();
+        assert!(normals.iter().flatten().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn chained_zero_area_flaps_on_an_open_grid_are_removed() {
+        let (mut positions, mut indices) = grid(4);
+        let clean = reduce_mesh(&positions, &indices, None, 9).unwrap();
+        let outside = positions.len() as u32;
+        positions.push([-1., 0., 0.]);
+        indices.extend([1, 0, 2, 2, 0, outside]);
+        let result = reduce_mesh(&positions, &indices, None, 9).unwrap();
+        assert_eq!(result.indices, clean.indices);
+        assert_eq!(result.positions, clean.positions);
+        assert_eq!(result.removed_degenerate_triangles, 2);
+    }
+
+    #[test]
+    fn chained_zero_area_seal_in_an_open_grid_is_retiled_without_a_crack() {
+        let positions = [
+            [0., 0., 0.],
+            [8., 0., 0.],
+            [0., 8., 0.],
+            [0., -8., 0.],
+            [2., 0., 0.],
+            [4., 0., 0.],
+            [8., 8., 0.],
+            [8., -8., 0.],
+        ];
+        // An open planar grid: one side uses a long edge (0, 1), while the
+        // other uses the three short edges through 4 and 5. The last two
+        // zero-area facets jointly seal that interior T-junction.
+        let indices = [
+            0, 2, 1, 2, 6, 1, 0, 4, 3, 4, 5, 3, 5, 1, 3, 3, 1, 7, 0, 1, 4, 4, 1, 5,
+        ];
+        let result = reduce_mesh(&positions, &indices, None, 4).unwrap();
+        assert!(!result.closed);
+        assert_eq!(result.removed_degenerate_triangles, 2);
+        // Every triangle keeps the input's clockwise winding, and together they
+        // still cover the two 8 x 8 squares on either side of 0-1: area 128.
+        let crosses = result.indices.chunks_exact(3).map(|t| {
+            let [a, b, c] = [0, 1, 2].map(|k| result.positions[t[k] as usize]);
+            (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        });
+        let mut total = 0.0;
+        for cross in crosses {
+            assert!(cross < 0.0);
+            total -= cross / 2.0;
+        }
+        assert!((total - 128.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zero_area_triangles_sealing_each_others_long_edge_are_still_refused() {
+        let positions = [
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [0., 2., 0.],
+            [0., 0., 2.],
+            [1., 0., 0.],
+            [0.5, 0., 0.],
+        ];
+        // Edge 0-1 is split at 4 on the side face and at 5 on the underside.
+        // The two slivers (0, 1, 4) and (1, 0, 5) pair each other along 0-1,
+        // so neither has a facet with area to be cut at its middle vertex.
+        let indices = [
+            0, 4, 3, 4, 1, 3, 1, 5, 2, 5, 0, 2, 0, 3, 2, 1, 2, 3, 0, 1, 4, 1, 0, 5,
+        ];
+        let error = reduce_mesh(&positions, &indices, None, 4).unwrap_err();
+        let diagnostic = error.to_string();
+        assert!(
+            diagnostic.contains("removing zero-area triangles would expose a boundary edge"),
+            "{error}"
+        );
+        assert!(
+            diagnostic.contains("input index 6 (zero-based), vertices [0, 1, 4]"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1349,7 +1710,7 @@ mod tests {
     }
 
     // A closed n-by-n-by-n cube whose six faces are welded square grids.
-    fn grid_cube(n: u32) -> (Vec<[f64; 3]>, Vec<u32>) {
+    pub(super) fn grid_cube(n: u32) -> (Vec<[f64; 3]>, Vec<u32>) {
         let mut positions = Vec::new();
         let mut index = std::collections::HashMap::new();
         let mut indices = Vec::new();
@@ -1453,6 +1814,32 @@ mod tests {
             }
         }
         assert!((volume(&reduced.positions, &reduced.indices) - before).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_zero_area_triangle_sealing_a_split_cube_edge_is_retiled_and_the_cube_stays_closed() {
+        // A closed 4 x 4 x 4 grid cube. One triangle (a, b, c) is split at the
+        // midpoint m of a-b into (a, m, c) and (m, b, c), and the crack this
+        // opens against the neighbour across a-b is sealed by the collinear
+        // triangle (a, b, m): still closed, 194 triangles.
+        let (mut positions, mut indices) = grid_cube(4);
+        let [a, b, c] = [indices[0], indices[1], indices[2]];
+        let [pa, pb] = [positions[a as usize], positions[b as usize]];
+        let m = positions.len() as u32;
+        positions.push([0, 1, 2].map(|k| (pa[k] + pb[k]) / 2.0));
+        indices.drain(0..3);
+        indices.extend([a, m, c, m, b, c, a, b, m]);
+        assert!(topology::validate_with_cancel(&indices, &positions, None, &mut || false).is_ok());
+        let reduced = reduce_mesh(&positions, &indices, None, 97).unwrap();
+        assert!(reduced.closed);
+        assert_eq!(reduced.original_triangles, 194);
+        assert_eq!(reduced.removed_degenerate_triangles, 1);
+        assert!(reduced.reduced_triangles < 194);
+        // The neighbour across a-b is cut at m, which lies on a-b: the surface,
+        // and so the enclosed volume 4^3, are unchanged.
+        assert!((volume(&reduced.positions, &reduced.indices) - 64.0).abs() < 1e-9);
+        let on_surface = |p: &[f64; 3]| p.iter().any(|&x| x == 0.0 || x == 4.0);
+        assert!(reduced.positions.iter().all(on_surface));
     }
 
     #[test]
@@ -1716,6 +2103,7 @@ mod tests {
             indices,
             original_triangles: 6001,
             removed_duplicate_triangles: 1,
+            removed_degenerate_triangles: 0,
             reduced_triangles: 6000,
             closed: true,
         };

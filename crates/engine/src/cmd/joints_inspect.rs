@@ -93,6 +93,8 @@ impl<'a> Lookup<'a> {
     fn origin_world(&self, o: &JointOrigin) -> solidcraft_doc::Result<Mat> {
         let on_part = self.origins.resolve(o)?;
         let worlds = self.worlds.get_or_init(|| {
+            #[cfg(test)]
+            super::solve_counts::worlds_computed();
             let mut at = HashMap::new();
             for (x, world) in self.doc.occurrences.iter().zip(joints::occurrence_worlds(self.doc)) {
                 at.entry(x.id).or_insert(world);
@@ -129,7 +131,7 @@ fn joint_json(s: &Session, found: &Lookup, sol: &joints::Solution, j: &Joint, q:
         offset: j.offset,
         offset_xy: j.offset_xy,
         offset_axis_world,
-        angle: j.angle.to_degrees(),
+        angle: solidcraft_doc::expr::round_reported(j.angle.to_degrees()),
         values: named_value_list(j, q),
         dofs: j.kind.dofs().iter().map(|d| (*d).to_string()).collect(),
         a,

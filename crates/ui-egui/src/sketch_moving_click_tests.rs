@@ -438,6 +438,32 @@ fn click_at(h: &mut Harness, at: [f64; 2]) {
     h.frames(2);
 }
 
+/// A line in a sketch on an offset construction plane starts wherever the first click lands, also
+/// well outside the square the plane is drawn as (#2145): the sketch plane runs on without end,
+/// only its drawing stops. A 25 mm box, the plane 10 mm above its top face.
+#[test]
+fn a_line_on_an_offset_plane_starts_outside_the_square_the_plane_is_drawn_as() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 25, "width": 25, "height": 25})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base": {"face": [5, 5, 25]}, "offset": "10 mm", "name": "Shelf"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "Shelf"})).unwrap();
+    h.app.cam.distance = 190.0;
+    h.settle();
+    h.step(&json!({"start": "sketch.line"})).unwrap();
+    let (start, end) = ([60.0, 20.0], [10.0, 5.0]);
+    h.step(&json!({"move": {"sketch": start}})).unwrap();
+    h.frames(2);
+    assert!(h.app.viewport.hover.is_none(), "nothing is under the first click, not the plane nor the box: {:?}", h.app.viewport.hover);
+    click_at(&mut h, start);
+    click_at(&mut h, end);
+    assert_eq!(curves(&h), 1, "{:?}", h.app.status);
+    let sk = sketch(&h);
+    let Some(solidcraft_engine::sketch::Shape::Line { a, b }) = sk.shape(0) else { panic!("a line: {:?}", sk.curves) };
+    assert!(a.dist(cad_values::Vec2::new(start[0], start[1])) < 1e-6, "the line starts at the first click: {a:?}");
+    assert!(b.dist(cad_values::Vec2::new(end[0], end[1])) < 1e-6, "{b:?}");
+}
+
 fn tool(h: &Harness) -> Option<&'static str> {
     h.app.tool.as_ref().map(|t| t.cmd)
 }
@@ -895,7 +921,7 @@ fn a_lost_pen_contact_in_a_hidden_tile_does_not_capture_the_next_mouse_click() {
         h.app.viewport.pen_line_stroke.as_mut().unwrap().0 = Some(if owner == Some(u64::MAX) { u64::MAX - 1 } else { u64::MAX });
         let events = vec![Event::WindowFocused(false), Event::PointerGone];
         if native {
-            h.app.raw_input_hook_with_pointers(
+            h.app.raw_input_hook_with_input(
                 &h.ctx,
                 &mut egui::RawInput::default(),
                 crate::input_sources::PointerFrame { lost: true, ..Default::default() },
@@ -981,7 +1007,7 @@ fn a_lost_pen_press_after_typing_never_replays_a_click() {
             }
             if native {
                 let mut raw = egui::RawInput { events, ..Default::default() };
-                h.app.raw_input_hook_with_pointers(&h.ctx, &mut raw, input);
+                h.app.raw_input_hook_with_input(&h.ctx, &mut raw, input);
             } else {
                 h.frame_with_input(events, input);
             }
@@ -989,7 +1015,7 @@ fn a_lost_pen_press_after_typing_never_replays_a_click() {
             let lost = PointerFrame { lost: true, ..Default::default() };
             if native {
                 let mut raw = egui::RawInput::default();
-                h.app.raw_input_hook_with_pointers(&h.ctx, &mut raw, lost);
+                h.app.raw_input_hook_with_input(&h.ctx, &mut raw, lost);
                 assert!(!raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })), "a lost deferred pen press never reaches egui");
                 h.frame_with(raw.events);
             } else {

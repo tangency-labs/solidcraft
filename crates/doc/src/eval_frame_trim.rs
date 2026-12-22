@@ -295,12 +295,13 @@ struct Found {
 
 /// What a trim cuts to: a side of a member, a plane, a point or a line (its point and unit
 /// direction), or a body a member's end is coped to.
+#[allow(clippy::large_enum_variant)] // Cope holds a whole body; a trim reads a few tools once per rebuild
 enum Tool {
     Member { at: Found, side: Option<Side> },
     Plane(Plane),
     Point(Vec3),
     Line(Vec3, Vec3),
-    Cope(Cope),
+    Cope(Box<Cope>),
 }
 
 /// A body an end is coped to: cut by the surface of its face `face` (extended), or, with no
@@ -333,6 +334,9 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     if !(0.0..=frame::MAX_TRIM_GAP).contains(&gap) {
         return Err(DocError::Invalid(format!("the gap must be 0…{} mm", frame::MAX_TRIM_GAP)));
     }
+    // Copes (to a body or a face's surface) move their target by the gap only when the trim
+    // offsets at all: the one test a saved trim's offset family is required by.
+    let offset_by = frame::trim_offsets(to, gap).then_some(gap);
     // Each member feature laid out once.
     let mut layouts: BTreeMap<u64, Layout> = BTreeMap::new();
     // Points and lines are found as a Frame Member's pairs find theirs: in this feature's frame.
@@ -368,14 +372,19 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let ctx = ctx.as_ref().ok_or_else(|| DocError::Invalid("trim reference state".into()))?;
                     let (b, face) = crate::construct::face_pick(ctx.st, &surface.0)
                         .map_err(|e| DocError::Invalid(format!("the face to trim to is gone ({e})")))?;
-                    Ok(Tool::Cope(Cope { body: b.body.clone(), face: Some(face), source: b.name.clone(), name: format!("the face of `{}`", b.name) }))
+                    Ok(Tool::Cope(Box::new(Cope {
+                        body: b.body.clone(),
+                        face: Some(face),
+                        source: b.name.clone(),
+                        name: format!("the face of `{}`", b.name),
+                    })))
                 }
                 TrimTarget::Body { body } => {
                     let b = st.body(&body.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", body.0)))?;
                     if b.body.is_mesh() {
                         return Err(DocError::Invalid(format!("not supported yet: trimming to the mesh body `{}`", b.name)));
                     }
-                    Ok(Tool::Cope(Cope { body: b.body.clone(), face: None, source: b.name.clone(), name: format!("`{}`", b.name) }))
+                    Ok(Tool::Cope(Box::new(Cope { body: b.body.clone(), face: None, source: b.name.clone(), name: format!("`{}`", b.name) })))
                 }
             })
             .collect::<Result<Vec<_>>>()?
@@ -466,7 +475,7 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 *e = Some(Plane::from_normal(cut.origin, cut.normal).ok_or_else(|| DocError::Invalid("the cut plane is degenerate".into()))?);
             }
         }
-        let copes: Vec<&Cope> = tools.iter().filter_map(|t| if let Tool::Cope(c) = t { Some(c) } else { None }).collect();
+        let copes: Vec<&Cope> = tools.iter().filter_map(|t| if let Tool::Cope(c) = t { Some(c.as_ref()) } else { None }).collect();
         // Each coped end is run on past its target, then cut there ([`cope`]). The record keeps the
         // ends as they were before: a coped end is no plane.
         let before = ends;
@@ -516,7 +525,7 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             body
         };
         for (c, run) in &runs {
-            body = cope(body, c, gap, run.cut.normal, run.keep, run.past, &m.name)?;
+            body = cope(body, c, offset_by, run.cut.normal, run.keep, run.past, &m.name)?;
         }
         let i = st.bodies.iter().position(|b| b.name == rec.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", rec.body)))?;
         let Some(mb) = st.bodies.get(i) else { return Err(DocError::Unknown(format!("body `{}`", rec.body))) };
@@ -542,12 +551,13 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
 /// `member` coped to `c`: cut by its face's surface (extended), or by the whole body (a solid cut
 /// out, a surface body cutting it), keeping the piece that holds `keep`. Refused when the target
 /// does not cut across the member (the piece kept still holds `past`, in the run-on material past
-/// the target) or leaves nothing at `keep`.
-fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, name: &str) -> Result<Traced> {
+/// the target) or leaves nothing at `keep`. `offset_by` is the weld gap when the trim offsets its
+/// targets ([`frame::trim_offsets`]), `None` otherwise.
+fn cope(member: Traced, c: &Cope, offset_by: Option<f64>, out: Vec3, keep: Vec3, past: Vec3, name: &str) -> Result<Traced> {
     let across = || DocError::Invalid(format!("{} doesn't cut across `{name}`: it must reach across the member's whole section", c.name));
     // With a gap, the target moved `gap` towards the member: a face's or a surface body's offset
     // sheet on the side of the piece kept, a solid grown all round.
-    let offset = || -> Result<(Body, Option<usize>)> {
+    let offset = |gap: f64| -> Result<(Body, Option<usize>)> {
         if c.face.is_none() && !c.body.is_surface() {
             return Ok((kernel::offset_tool(&c.body, None, gap, None)?, None));
         }
@@ -569,8 +579,8 @@ fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, n
     // More solids cut from the member with the target (a solid's fallback below).
     let mut also = Vec::new();
     let grown;
-    let (body, face) = if gap > 0.0 {
-        let offset = match offset() {
+    let (body, face) = if let Some(gap) = offset_by {
+        let offset = match offset(gap) {
             Ok(g) => Some(g),
             // A solid that can't be grown (a channel's root rounds) is cut again by copies of
             // itself moved out off its flat faces and the corners between them

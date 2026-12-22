@@ -103,7 +103,8 @@ pub mod prelude {
     pub use crate::route::Rigid3Ops as _;
 }
 
-use crate::route::{JointRefusal, PanelRefusal, Refusal, RuleRefusal};
+pub use crate::route::JointRefusal;
+use crate::route::{PanelRefusal, Refusal, RuleRefusal};
 
 /// Why a sheet is not laid out or folded, in SolidCraft's words (solidcore's [`Refusal`]).
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
@@ -112,8 +113,10 @@ pub enum DevelopError {
     NoPanel(usize),
     #[error("panel {0}: {1}")]
     Panel(usize, &'static str),
-    #[error("joint {0}: {1}")]
-    Joint(usize, &'static str),
+    /// A joint the layout refused, and why: the caller names the joint's edge in its own terms
+    /// (an index means nothing to a user, #33844).
+    #[error("joint {0}: {words}", words = joint_words(*.1))]
+    Joint(usize, JointRefusal),
     #[error("the sheet exceeds the development's work limit")]
     TooLarge,
     #[error("the sheet's rule: {0}")]
@@ -127,7 +130,7 @@ impl From<Refusal> for DevelopError {
         match r {
             Refusal::NoPanel(i) => DevelopError::NoPanel(i),
             Refusal::Panel { panel, why } => DevelopError::Panel(panel, panel_words(why)),
-            Refusal::Joint { joint, why } => DevelopError::Joint(joint, joint_words(why)),
+            Refusal::Joint { joint, why } => DevelopError::Joint(joint, why),
             Refusal::TooLarge => DevelopError::TooLarge,
             Refusal::Rule(RuleRefusal::Thickness) => DevelopError::Rule("the thickness must be more than 0"),
             Refusal::Rule(RuleRefusal::KFactor) => DevelopError::Rule("the K-factor must be between 0 and 1"),
@@ -148,12 +151,14 @@ fn panel_words(why: PanelRefusal) -> &'static str {
     }
 }
 
-fn joint_words(why: JointRefusal) -> &'static str {
+/// Why a joint is refused, in SolidCraft's words.
+pub fn joint_words(why: JointRefusal) -> &'static str {
     match why {
         JointRefusal::NoDirection => "an anchor has no direction",
         JointRefusal::NotUnit => "an anchor's direction is not a unit vector",
         JointRefusal::OnePanel => "both anchors are on one panel",
         JointRefusal::BendRange => "a bend turns more than 0 and at most a half turn, round a radius of 0 or more",
+        JointRefusal::BendNeutral => "a bend's own K-factor leaves its neutral arc a radius of more than 0",
         JointRefusal::HalfTurnSharp => "a half turn has no virtual sharp: anchor it at its tangent lines",
         JointRefusal::ZoneEnds => "the zone's ends are not numbers",
         JointRefusal::BendOnRoll => "not supported yet: a bend on the edge of a roll",
@@ -171,6 +176,7 @@ fn joint_words(why: JointRefusal) -> &'static str {
             "an edge beside the bend's end doesn't run on to the bend line (it turns back, or runs along the bend's edge), so the bend's end can't follow it"
         }
         JointRefusal::OutlineFit => "the bend's end can't follow the curve of an edge beside it through the bend closely enough",
+        JointRefusal::CutFit => "a hole or notch a panel has under the bend can't be carried into the bend closely enough",
         JointRefusal::NoFrame => "an anchor has no frame on its panel",
     }
 }

@@ -146,6 +146,14 @@ impl Bernstein2 {
         self.c.iter().copied().fold(f64::NEG_INFINITY, f64::max)
     }
 
+    /// Whether every coefficient is finite. An overflow leaves an infinite or NaN coefficient,
+    /// which the coefficients' extremes pass over (`f64::min` and `f64::max` drop a NaN), so a
+    /// form that is not finite bounds nothing.
+    #[must_use]
+    pub fn is_finite(&self) -> bool {
+        self.c.iter().all(|x| x.is_finite())
+    }
+
     /// The largest coefficient magnitude: a bound of `|f|` on the square.
     #[must_use]
     pub fn max_abs_coefficient(&self) -> f64 {
@@ -437,6 +445,41 @@ impl Bernstein2 {
         p
     }
 
+    /// The values at every `(us[i], vs[j])`, as `out[i][j]`, from the Bernstein basis tables
+    /// `bu` (`bu[k][i]`: basis function `k` of degree `du` at `us[i]`, [`basis_table`]) and
+    /// `bv` (the same for `dv` at `vs[j]`): one tensor product, where [`Self::eval`] runs de
+    /// Casteljau at each point. The same polynomial, its rounding differing by a few ULPs.
+    /// `None` where the tables are not of this polynomial's degrees.
+    #[must_use]
+    pub fn values_on<const N: usize>(
+        &self,
+        bu: &[[f64; N]],
+        bv: &[[f64; N]],
+    ) -> Option<[[f64; N]; N]> {
+        if bu.len() != self.du + 1 || bv.len() != self.dv + 1 {
+            return None;
+        }
+        // along v first: row k of the coefficients at every vs[j]
+        let mut along_v = [[0.0; N]; MAX_DEGREE + 1];
+        for (row, out) in self.rows().zip(along_v.iter_mut()) {
+            for (&cj, b) in row.iter().zip(bv) {
+                for (o, &bj) in out.iter_mut().zip(b) {
+                    *o += cj * bj;
+                }
+            }
+        }
+        let mut out = [[0.0; N]; N];
+        for (k, b) in bu.iter().enumerate() {
+            let col = along_v.get(k)?;
+            for (o_row, &bk) in out.iter_mut().zip(b) {
+                for (o, &x) in o_row.iter_mut().zip(col) {
+                    *o += bk * x;
+                }
+            }
+        }
+        Some(out)
+    }
+
     /// The value at `(u, v)` (de Casteljau).
     #[must_use]
     pub fn eval(&self, u: f64, v: f64) -> f64 {
@@ -647,7 +690,7 @@ pub fn product_rounding(du: usize, dv: usize) -> usize {
 /// absolute, at most half the least subnormal, in the operation counted as well as in the
 /// bound's own arithmetic; one `f64::MIN_POSITIVE` (2^-1022) covers far more of them than
 /// any form takes (2^51 times the least subnormal).
-fn rounded_up(x: f64) -> f64 {
+pub(crate) fn rounded_up(x: f64) -> f64 {
     x * (1.0 + gamma(16)) + f64::MIN_POSITIVE
 }
 
@@ -669,12 +712,10 @@ impl Bounded {
         Self { f, err: 0.0 }
     }
 
-    /// Whether every coefficient and the bound are finite. An overflow leaves an infinite
-    /// or NaN coefficient, which the coefficients' extremes pass over, so a form that is
-    /// not finite bounds nothing.
+    /// Whether every coefficient and the bound are finite ([`Bernstein2::is_finite`]).
     #[must_use]
     pub fn is_finite(&self) -> bool {
-        self.err.is_finite() && self.f.coefficients().iter().all(|x| x.is_finite())
+        self.err.is_finite() && self.f.is_finite()
     }
 
     /// The product: the operands' errors carried (`|a| e_b + e_a |b| + e_a e_b`) and the
@@ -766,6 +807,44 @@ impl Bounded {
         let f = self.f.restrict(u0, u1, v0, v1);
         let (du, dv) = f.degrees();
         let err = rounded_up(self.err + gamma(du + dv) * self.f.max_abs_coefficient());
+        Self { f, err }
+    }
+
+    /// The halves `[0, 1/2]` and `[1/2, 1]` of the first parameter (`along_u`) or of the
+    /// second ([`Bernstein2::split_u`], [`Bernstein2::split_v`]): one de Casteljau split, as
+    /// [`Self::quarter`] in one parameter, its levels each halving exactly and adding with one
+    /// rounding, convex combinations that carry the error unchanged.
+    #[must_use]
+    pub fn halves(&self, along_u: bool) -> (Self, Self) {
+        let (du, dv) = self.f.degrees();
+        let (low, high, levels) = if along_u {
+            let (l, h) = self.f.split_u(0.5);
+            (l, h, du)
+        } else {
+            let (l, h) = self.f.split_v(0.5);
+            (l, h, dv)
+        };
+        let err = rounded_up(self.err + gamma(levels) * self.f.max_abs_coefficient());
+        (Self { f: low, err }, Self { f: high, err })
+    }
+
+    /// One half of the square along `u`: `[0, 1/2]` or `[1/2, 1]` (`du` de Casteljau levels).
+    #[must_use]
+    pub fn half_u(&self, upper: bool) -> Self {
+        let (u0, u1) = if upper { (0.5, 1.0) } else { (0.0, 0.5) };
+        let f = self.f.restrict(u0, u1, 0.0, 1.0);
+        let (du, _) = f.degrees();
+        let err = rounded_up(self.err + gamma(du) * self.f.max_abs_coefficient());
+        Self { f, err }
+    }
+
+    /// One half of the square along `v`: `[0, 1/2]` or `[1/2, 1]` (`dv` de Casteljau levels).
+    #[must_use]
+    pub fn half_v(&self, upper: bool) -> Self {
+        let (v0, v1) = if upper { (0.5, 1.0) } else { (0.0, 0.5) };
+        let f = self.f.restrict(0.0, 1.0, v0, v1);
+        let (_, dv) = f.degrees();
+        let err = rounded_up(self.err + gamma(dv) * self.f.max_abs_coefficient());
         Self { f, err }
     }
 
@@ -920,8 +999,71 @@ pub fn unbounded3(a: Bounded3) -> Bernstein3 {
     [x.f, y.f, z.f]
 }
 
+/// The Bernstein basis of degree `n` at the parameters `ts`: `out[k][i]` is
+/// `C(n, k) ts[i]^k (1 - ts[i])^(n - k)`, for [`Bernstein2::values_on`]. `None` past
+/// [`MAX_DEGREE`].
+#[must_use]
+pub fn basis_table<const N: usize>(n: usize, ts: &[f64; N]) -> Option<Vec<[f64; N]>> {
+    if n > MAX_DEGREE {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut binom = 1.0_f64;
+    for k in 0..=n {
+        let mut row = [0.0; N];
+        for (slot, &t) in row.iter_mut().zip(ts) {
+            let (mut a, mut b) = (1.0_f64, 1.0_f64);
+            for _ in 0..k {
+                a *= t;
+            }
+            for _ in k..n {
+                b *= 1.0 - t;
+            }
+            *slot = binom * a * b;
+        }
+        out.push(row);
+        // C(n, k + 1) = C(n, k) (n - k) / (k + 1)
+        #[allow(clippy::cast_precision_loss)] // n <= MAX_DEGREE
+        {
+            binom = binom * (n - k) as f64 / (k + 1) as f64;
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
+    /// The tensor product of basis tables is the de Casteljau value at every grid point, to a
+    /// few ULPs of the coefficients' size, for each degree pair up to cubic by quartic.
+    #[test]
+    fn values_on_a_grid_are_de_casteljau_s() {
+        let ts: [f64; 7] = core::array::from_fn(|i| (i as f64 + 0.5) / 7.0);
+        for du in 0..=3 {
+            for dv in 0..=4 {
+                let c: Vec<f64> = (0..(du + 1) * (dv + 1))
+                    .map(|k| ((k * 7919) % 101) as f64 * 0.37 - 15.0)
+                    .collect();
+                let scale = c.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+                let p = Bernstein2::new(du, dv, c).unwrap();
+                let (bu, bv) = (basis_table(du, &ts).unwrap(), basis_table(dv, &ts).unwrap());
+                let grid = p.values_on(&bu, &bv).unwrap();
+                for (i, row) in grid.iter().enumerate() {
+                    for (j, &x) in row.iter().enumerate() {
+                        let want = p.eval(ts[i], ts[j]);
+                        assert!(
+                            (x - want).abs() <= 1e-14 * scale.max(1.0),
+                            "{du} {dv} {i} {j}: {x} {want}"
+                        );
+                    }
+                }
+                // tables of other degrees are refused
+                assert!(p
+                    .values_on(&basis_table(du + 1, &ts).unwrap(), &bv)
+                    .is_none());
+            }
+        }
+    }
+
     use super::*;
     use crate::geom::expansion;
     use crate::math::det;

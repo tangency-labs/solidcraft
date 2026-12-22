@@ -60,7 +60,10 @@
 //!   the ball's piece ([`BlendSpine::Point`]) where the geometry says the face is as wide as
 //!   the ball: the ball's centre is the same at every point of the round and the ball lies
 //!   on the face along its contact arc, within the solver's tolerance
-//!   (`ball_on_face_along_arc`, decided where it is built); otherwise it is traced.
+//!   (`ball_on_face_along_arc`, decided where it is built); otherwise it is traced. Where
+//!   the edge's points find the zone open, the face is read again where the ball touches it
+//!   (solidcraft #23594): its radius at the edge itself is not where the ball rolls, and the
+//!   round takes that strip away.
 //! - **Out-params.** `FromSurface`, `ClassifyExactBlend` and `CalcExactFilletGeom` return
 //!   their results (`rQuadric`, `rBlend`, `rbBuilt`); `Implicit` returns `(A, b, c)`.
 //! - **Rational classes.** The conic, conic-pair and nodal-quartic classes are built
@@ -148,8 +151,15 @@ fn bending_toward_ball(
     };
     let m = su.cross(sv);
     let dl = m.length();
-    // (a NaN length is a pole too)
-    if dl.is_nan() || dl <= EFF_ZERO * su.length() * sv.length() || dl <= 0.0 {
+    // (a NaN length is a pole too) (T-7758) so is a point where one partial vanishes against
+    // the other, as on a boundary that collapses to a point (the end of a chamfer that pinches
+    // out where its faces meet tangentially): there `|Su x Sv|` is about `|Su| |Sv|` however
+    // small `Sv` is, so the test against their product alone misses it, and the curvatures
+    // read from the rounding noise of `Sv` (about 1e14 here) name a face far narrower than the
+    // ball
+    let (lu, lv) = (su.length(), sv.length());
+    let scale = lu.max(lv);
+    if dl.is_nan() || dl <= EFF_ZERO * lu * lv || dl <= EFF_ZERO * scale * scale || dl <= 0.0 {
         return Ok(None);
     }
     let n = m * ((if off < 0.0 { -1.0 } else { 1.0 }) / dl);
@@ -248,9 +258,19 @@ fn focal_offset(
 /// Not the fork (solidcore #2652): how a face of no natural quadric matches a ball of
 /// radius `|off|` along an edge (`curve` over `ivl`, on the face): [`EdgeMatch::Full`] where
 /// its larger radius of curvature toward the ball is the ball's (within `tol`) at each of
-/// 17 stations, [`EdgeMatch::Partial`] with its least radius there where that holds at some
-/// stations only or the radius crosses the ball's between two, [`EdgeMatch::None`]
-/// otherwise (or where a station does not drop onto the face).
+/// [`EDGE_STATIONS`]` + 1` stations, [`EdgeMatch::Partial`] with its least radius there where
+/// that holds at some stations only or the radius crosses the ball's between two,
+/// [`EdgeMatch::None`] otherwise (or where a station does not drop onto the face).
+///
+/// Not the fork (solidcraft #23594): given `contacts` (the caller solves them where the
+/// edge's points find the zone open), a station is read where the ball touches the face, its
+/// section's contact on the face (the face's `face`-th, at the station's index), as Lukács's
+/// enclosure check reads it (`docs/generic-blend.md` §3.3). The face's radius on the edge
+/// itself is not where the ball rolls: a face that bends tighter than the ball just at the
+/// edge (a wave's crest), on the strip the round takes away, has no offset collapsing under
+/// the ball. A station without a section (a face as wide as the ball, whose offset
+/// collapses, has none: #16768's `BallCheck::Collapsed`), or whose bending does not read at
+/// the contact, is read at the edge's point, as before.
 ///
 /// # Errors
 ///
@@ -262,10 +282,12 @@ fn edge_match(
     ivl: crate::geom::extent1d::Extent1d,
     off: f64,
     tol: f64,
+    contacts: &[Option<[Point2; 2]>],
+    face: usize,
 ) -> Result<EdgeMatch> {
     use crate::surface::surface::p4::NoObject;
     use crate::surface::surface::p5::DropPointOptions;
-    const STATIONS: u32 = 16;
+    const STATIONS: u32 = EDGE_STATIONS;
     let radius = off.abs();
     let domain = surface.natural_uv_domain_with_nurb(k)?;
     let (mut all, mut some, mut crosses) = (true, false, false);
@@ -278,7 +300,17 @@ fn edge_match(
         if !dropped.success {
             return Ok(EdgeMatch::None);
         }
-        let rho = match bending_toward_ball(k, surface, dropped.result_uv, off)? {
+        // (solidcraft #23594) where the ball touches the face, else (no section there, or no
+        // bending read at the contact) the edge's point
+        let at_contact = match contact_uv(contacts, i as usize, face) {
+            Some(uv) => bending_toward_ball(k, surface, uv, off)?,
+            None => None,
+        };
+        let bending = match at_contact {
+            Some(b) => Some(b),
+            None => bending_toward_ball(k, surface, dropped.result_uv, off)?,
+        };
+        let rho = match bending {
             Some(b) if b.k_max > 0.0 => 1.0 / b.k_max,
             _ => BIG_DOUBLE,
         };
@@ -302,6 +334,37 @@ fn edge_match(
     } else {
         EdgeMatch::None
     })
+}
+
+/// The steps of the edge's parameter [`edge_match`] reads a face at (its stations: the ends
+/// and the 15 points between, equally spaced), for the ball's contacts the caller solves
+/// there.
+pub const EDGE_STATIONS: u32 = 16;
+
+/// The ball's contact on face `face` at station `station` of `contacts` (solidcraft #23594),
+/// `None` where none was solved there.
+fn contact_uv(contacts: &[Option<[Point2; 2]>], station: usize, face: usize) -> Option<Point2> {
+    contacts
+        .get(station)
+        .copied()
+        .flatten()
+        .and_then(|c| c.get(face).copied())
+}
+
+/// The face's collapsed offset at `uv` ([`focal_offset`]) with its bending toward the ball
+/// there, `None` where either reads nothing.
+///
+/// # Errors
+///
+/// Those of the evaluation.
+fn focal_at(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    off: f64,
+    tol: f64,
+) -> Result<Option<(BlendQuadric, Bending)>> {
+    Ok(focal_offset(k, surface, uv, off, tol)?.zip(bending_toward_ball(k, surface, uv, off)?))
 }
 
 /// [`edge_match`]'s answer.
@@ -555,6 +618,9 @@ pub enum CollapsedBallZone {
 /// As wide as the ball along part of the edge only, it is refused
 /// ([`CollapsedOffset::partial`]), naming the face's least radius of curvature toward the
 /// ball along the edge: open, as below it the ball no longer matches the face anywhere.
+/// (solidcraft #23594) Its geometry is read where the ball touches it: `contacts` holds the
+/// ball's section's contacts on the two faces at each of the edge's [`EDGE_STATIONS`]` + 1`
+/// stations (`None` where no section is found; empty where neither face needs them).
 ///
 /// # Errors
 ///
@@ -566,11 +632,14 @@ pub fn ball_zone_open_at_an_end(
     b: &Brep,
     radius: Option<f64>,
     joined: &[EdgeId],
+    contacts: &[Option<[Point2; 2]>],
 ) -> Result<Option<CollapsedOffset>> {
-    Ok(match ball_zone_state(ops, k, b, radius, joined)? {
-        CollapsedBallZone::Open(open) => Some(open),
-        CollapsedBallZone::Unclassified | CollapsedBallZone::ClosedPointBall => None,
-    })
+    Ok(
+        match ball_zone_state(ops, k, b, radius, joined, contacts)? {
+            CollapsedBallZone::Open(open) => Some(open),
+            CollapsedBallZone::Unclassified | CollapsedBallZone::ClosedPointBall => None,
+        },
+    )
 }
 
 /// Classifies a collapsed-offset edge into open zone, closed point-ball (`#2403`), or
@@ -585,6 +654,7 @@ pub fn ball_zone_state(
     b: &Brep,
     radius: Option<f64>,
     joined: &[EdgeId],
+    contacts: &[Option<[Point2; 2]>],
 ) -> Result<CollapsedBallZone> {
     use crate::surface::surface::p4::NoObject;
     use crate::surface::surface::p5::DropPointOptions;
@@ -652,7 +722,7 @@ pub fn ball_zone_state(
         }
         let offset = if face.kind == QuadricKind::None {
             let base = slot.surface.base_surface();
-            match edge_match(k, base, &curve, ivl, off, tol)? {
+            match edge_match(k, base, &curve, ivl, off, tol, contacts, i)? {
                 // as wide as the ball along part of the edge only: refused, naming the face's
                 // least radius there (hub #2243)
                 EdgeMatch::Partial(least) => {
@@ -663,15 +733,29 @@ pub fn ball_zone_state(
                 }
                 EdgeMatch::None => face.offset(off, tol),
                 EdgeMatch::Full => {
-                    let (Some(collapsed), Some(Bending { k_max, .. })) = (
-                        focal_offset(k, base, uv, off, tol)?,
-                        bending_toward_ball(k, base, uv, off)?,
-                    ) else {
+                    // (solidcraft #23594) read where the ball touches the face in the edge's
+                    // middle and at its ends, as `edge_match` read it, where it was solved
+                    let mid_station = (EDGE_STATIONS / 2) as usize;
+                    let ends = [
+                        contact_uv(contacts, 0, i),
+                        contact_uv(contacts, EDGE_STATIONS as usize, i),
+                    ];
+                    // a contact that reads nothing is read at the edge's point, as
+                    // `edge_match` reads it
+                    let at_contact = match contact_uv(contacts, mid_station, i) {
+                        Some(at) => focal_at(k, base, at, off, tol)?,
+                        None => None,
+                    };
+                    let read = match at_contact {
+                        Some(read) => Some(read),
+                        None => focal_at(k, base, uv, off, tol)?,
+                    };
+                    let Some((collapsed, Bending { k_max, .. })) = read else {
                         return Ok(CollapsedBallZone::Unclassified);
                     };
                     // the face's radius there, the one named
                     if let Some(slot) = focal.get_mut(i) {
-                        *slot = Some((off, 1.0 / k_max, base.clone()));
+                        *slot = Some((off, 1.0 / k_max, base.clone(), ends));
                     }
                     collapsed
                 }
@@ -711,11 +795,11 @@ pub fn ball_zone_state(
         } else {
             face.radius
         },
-        |(_, rho, _)| *rho,
+        |(_, rho, _, _)| *rho,
     );
 
     // each end of the edge: does the plane through it square to the edge hold the centre?
-    for t in [ivl.min(), ivl.max()] {
+    for (end, t) in [ivl.min(), ivl.max()].into_iter().enumerate() {
         let pv = curve.evaluate(k, t, 1, true, false)?;
         let (Some(&v), Some(&d)) = (pv.first(), pv.get(1)) else {
             return Ok(CollapsedBallZone::Unclassified);
@@ -727,15 +811,20 @@ pub fn ball_zone_state(
             continue;
         }
         // the collapsed offset as it is at this end: (solidcore #2652) a focal curve read again
-        // at the end's own foot
-        let here = if let Some((off, _, base)) = focal.as_ref() {
-            let domain = base.natural_uv_domain_with_nurb(k)?;
-            let dropped =
-                base.drop_point::<NoObject>(k, v, &domain, &DropPointOptions::default())?;
-            if !dropped.success {
-                return Ok(CollapsedBallZone::Unclassified);
-            }
-            let Some(at_end) = focal_offset(k, base, dropped.result_uv, *off, tol)? else {
+        // at the end's own foot, (solidcraft #23594) or where the ball touches the face there
+        let here = if let Some((off, _, base, ends)) = focal.as_ref() {
+            let at = if let Some(uv) = ends.get(end).copied().flatten() {
+                uv
+            } else {
+                let domain = base.natural_uv_domain_with_nurb(k)?;
+                let dropped =
+                    base.drop_point::<NoObject>(k, v, &domain, &DropPointOptions::default())?;
+                if !dropped.success {
+                    return Ok(CollapsedBallZone::Unclassified);
+                }
+                dropped.result_uv
+            };
+            let Some(at_end) = focal_offset(k, base, at, *off, tol)? else {
                 return Ok(CollapsedBallZone::Unclassified);
             };
             at_end
@@ -1641,6 +1730,14 @@ fn meridian_line(
     }
 }
 
+/// How far, in units of the unit roundoff times the largest coordinate of a coaxial
+/// round's edge, a face's radius may lie from the one it was made with
+/// ([`rail_below_resolution`]): a cylinder worked back out of a quarter circle's NURBS form
+/// 2.2e5 from the origin came back 1.5e-11 and 5.8e-11 (about `u` times the coordinates)
+/// off (#35336); 1024 leaves room for arcs a few times shorter and is still 5e-8 there, and
+/// 1.4e-11 60 from the origin: no modelling size.
+const PLACEMENT_ROUNDING_ULPS: f64 = 1024.0;
+
 /// The foot of `m` on a meridian line (its direction a unit vector).
 fn foot_on(line: ([f64; 2], [f64; 2]), m: [f64; 2]) -> [f64; 2] {
     let ([px, py], [dx, dy]) = line;
@@ -1656,14 +1753,22 @@ fn foot_on(line: ([f64; 2], [f64; 2]), m: [f64; 2]) -> [f64; 2] {
 /// edge's is `R_e`, so its ends are `C_e |r_i| / R_e` apart for the edge's chord `C_e`.
 /// The rail whose ends come within the resolution (two of the solver's approximation
 /// tolerances, `2 tol`: its two end vertices would be one) without closing to a point
-/// cannot be represented: it is reported with the size that builds. The spine point is
-/// where the faces' offsets by the ball meet in that half-plane, and the rail point its
-/// foot on the face, in closed form; each moves linearly with the ball's radius `t`, so
+/// cannot be represented: it is reported with the size that builds, unless the part's own
+/// tolerance makes its ends one vertex and the round puts it on the axis (below). The spine
+/// point is where the faces' offsets by the ball meet in that half-plane, and the rail
+/// point its foot on the face, in closed form; each moves linearly with the ball's
+/// radius `t`, so
 /// `r_i(t) = R_e + t (r_i - R_e) / d` for the solver's radius `d`, and the rail closes
 /// to a point at `t0 = -R_e / g` (`g` that slope) and leaves the resolution at
 /// `r_i(t) = 2 tol R_e / C_e`. A rail at a point to rounding (`|r_i| <= EFF_ZERO (1 +
-/// R_e)`: the ball's centre on the axis, a chamfer as wide as the round it runs round)
-/// is not refused: it builds as the cone's apex. A rail on the far side of the axis from
+/// R_e) + PLACEMENT_ROUNDING_ULPS u S`, `u` the unit roundoff and `S` the largest
+/// coordinate of the edge's ends, middle and the axis point: the ball's centre on the
+/// axis, a chamfer as wide as the round it runs round, an equal round meeting a cylinder
+/// whose radius carries the rounding of coordinates far from the origin) is not refused:
+/// it builds as the cone's apex. Nor is the rail of a round of circular
+/// section whose ends the part's own tolerance `t_p` makes one vertex (`C_e |r_i| / R_e <=
+/// 2 t_p`) and which the generator puts on the axis (`|r_i| < tol`): it builds as that point,
+/// the ball's pole (#31946). A rail on the far side of the axis from
 /// the edge (`r_i < 0`: the ball's section runs through the axis, a chamfer wider than the
 /// round it runs round) is no blend of the edge whatever its length: it is reported
 /// `past_axis`, with `t0` as its fit, the largest size that keeps the rail on the edge's
@@ -1708,7 +1813,12 @@ pub fn rail_below_resolution(
         .clone();
     let ivl = edge::interval(b, e)?;
     let tol = b.tolerance();
-    let resolution = 2.0 * ops.solver().approx_tol_3d;
+    let approx = ops.solver().approx_tol_3d;
+    let resolution = 2.0 * approx;
+    let circular = ops.solver().chamfer.is_none()
+        && ops.solver().fsg.as_ref().is_some_and(|fsg| {
+            fsg.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
+        });
     let start = curve.evaluate_point(k, ivl.min())?;
     let mid = curve.evaluate_point(k, ivl.evaluate(0.5))?;
     let end = curve.evaluate_point(k, ivl.max())?;
@@ -1782,13 +1892,26 @@ pub fn rail_below_resolution(
         return Ok(None);
     };
 
-    let point_zero = EFF_ZERO * (1.0 + edge_radius);
+    // `r` is a face's radius less the ball's, and a face's radius is known only to the
+    // rounding of the world coordinates it was placed or found in: a round's cylinder read
+    // back from its NURBS form 2.2e5 from the origin came back up to 5.8e-11 off the radius it
+    // was written with (two units in the last place of those coordinates), so an equal round's
+    // rail there was a 1e-11 arc or past the axis and refused (#35336). Below that rounding
+    // the sign and length of `r` are not resolved: the rail is a point.
+    let size = [start, mid, end, axis_point]
+        .iter()
+        .fold(0.0_f64, |m, p| m.max(p.max_dimension()));
+    let point_zero = EFF_ZERO * (1.0 + edge_radius) + PLACEMENT_ROUNDING_ULPS * f64::EPSILON * size;
     let mut worst: Option<RailBelowResolution> = None;
     for face in [face_a, face_b] {
         let r = foot_on(face, centre)[0];
         let chord = edge_chord * r.abs() / edge_radius;
         let past_axis = r < 0.0;
         if r.abs() <= point_zero || (!past_axis && chord > resolution) {
+            continue;
+        }
+        // (#31946) one vertex to the part, and put on the axis by the generator
+        if circular && !past_axis && chord <= 2.0 * tol && r < approx {
             continue;
         }
         let slope = (r - edge_radius) / d;
@@ -2110,8 +2233,8 @@ fn keep_circle_chord(
     };
     let s = ops.solver();
     let chamfer = match s.chamfer {
-        Some(c) if c.constant_setback().is_some() => {
-            // A station-wise equal-setback chamfer solves its rolling radius at the feet's
+        Some(c) if c.station_setbacks().is_some() => {
+            // A station-wise chamfer (equal setbacks or two) solves its offsets at the feet's
             // own tangent-plane wedge, which on curved supports differs from the edge's
             // reference wedge stored on `c`. Re-evaluate `c.size` at the circle's constant
             // feet wedge and verify the solved offsets match it within tolerance.
@@ -2216,11 +2339,17 @@ fn exact_fillet_geom_of_class(
     };
     let conic = generator_type(ops) == Some(FilletSurfaceGeneratorType::Conic);
     if conic {
-        // Setbacks along the faces and along their section rays coincide when
-        // both supports are straight in the section plane: two planes on a line, and on a circle
-        // a plane with a cylinder or a cone around the circle's axis (#15243).
+        // Setbacks along the faces and along their section rays coincide when both supports
+        // are straight in the section plane: two planes on a line, and on a circle a plane
+        // with a cylinder or a cone around the circle's axis (#15243). On a circle a sphere
+        // about a point of the axis bends in the section (its meridian), but its section is
+        // still exact all along the edge: where the preparation's offsets are those whose feet
+        // are the sizes asked along its curve (`chamfer_section`, `chamfer_on_curves`), the
+        // conic from rail to rail, tangent to each face at its foot, is the one asked there
+        // too. Offsets read on the straight section (a chain that keeps its straight sections)
+        // would make another conic: those keep the gate as it was.
         let supports = blend.faces.map(|face| face.kind);
-        let supported = matches!(
+        let straight = matches!(
             (blend.spine, supports),
             (BlendSpine::Line, [QuadricKind::Plane, QuadricKind::Plane])
                 | (
@@ -2234,6 +2363,20 @@ fn exact_fillet_geom_of_class(
                     ]
                 )
         );
+        let on_a_turn = |kind: QuadricKind| {
+            matches!(
+                kind,
+                QuadricKind::Plane
+                    | QuadricKind::Cylinder
+                    | QuadricKind::Cone
+                    | QuadricKind::Sphere
+            )
+        };
+        let on_curves = blend.spine == BlendSpine::Circle
+            && supports.contains(&QuadricKind::Sphere)
+            && supports.iter().all(|&kind| on_a_turn(kind))
+            && ops.solver().chamfer_on_curves;
+        let supported = straight || on_curves;
         if !supported {
             return Ok(false);
         }
@@ -3395,5 +3538,78 @@ mod tests {
             ..foot
         };
         assert!(fixed_centre(&touching, &ring, near, tol).is_none());
+    }
+
+    /// T-7758: a biquadratic patch whose boundary `u = 0` collapses to one point, as a chamfer
+    /// between two cylinders pinches out where they meet tangentially, its net there off that
+    /// point by rounding noise (1e-15). On that boundary `Sv` is that noise, `|Su x Sv|` is
+    /// about `|Su| |Sv|`, and the second derivatives against so small a first fundamental form
+    /// read curvatures of about 1e14: a face 1e-14 wide, which named a 1 mm round refused as
+    /// limited to 0 mm. The boundary is a pole: no bending is read there. Inside the patch
+    /// the bending reads as before, of the patch's own size (its net spans 10 with a bulge of
+    /// 2 to 4, so its curvatures are well under 1).
+    #[test]
+    fn a_collapsed_boundary_reads_no_bending() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let noise = 1e-15;
+        let row = |i: usize| -> Vec<CPoint> {
+            (0..3_i32)
+                .map(|j| {
+                    let jf = f64::from(j);
+                    match i {
+                        0 => CPoint::new(0.0, noise * jf, noise * jf * jf, NOW),
+                        1 => CPoint::new(5.0, -5.0 + 5.0 * jf, if j == 1 { 3.0 } else { 1.0 }, NOW),
+                        _ => CPoint::new(
+                            10.0,
+                            -10.0 + 10.0 * jf,
+                            if j == 1 { 4.0 } else { 0.0 },
+                            NOW,
+                        ),
+                    }
+                })
+                .collect()
+        };
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let s = Surface::from(BSplineSurface::from_nurb(
+            crate::nurbs::srf_basic::Surface::new(
+                vec![row(0), row(1), row(2)],
+                2,
+                2,
+                knots.clone(),
+                knots,
+            )
+            .unwrap(),
+            false,
+        ));
+        let at = Point2::new(0.0, 0.5);
+        // the old pole test alone (against |Su| |Sv|) does not see the pole here
+        let flags = EvaluateFlags {
+            u_side: Side::Left,
+            v_side: Side::Left,
+            only_upper_half: true,
+            non_zero_tangents: false,
+        };
+        let d = s.evaluate(&k, at, 1, 1, flags).unwrap();
+        let (su, sv) = (d[1][0], d[0][1]);
+        assert!(sv.length() < 1e-13 && su.length() > 1.0, "{su:?} {sv:?}");
+        assert!(su.cross(sv).length() > EFF_ZERO * su.length() * sv.length());
+        for off in [1.0, -1.0] {
+            assert!(
+                bending_toward_ball(&k, &s, at, off).unwrap().is_none(),
+                "{off}"
+            );
+            let inside = bending_toward_ball(&k, &s, Point2::new(0.5, 0.5), off)
+                .unwrap()
+                .expect("the bending reads inside the patch");
+            assert!(
+                inside.k_max.abs() < 1.0 && inside.k_min.abs() < 1.0,
+                "{} {}",
+                inside.k_max,
+                inside.k_min
+            );
+        }
     }
 }

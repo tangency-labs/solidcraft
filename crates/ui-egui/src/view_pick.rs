@@ -323,7 +323,11 @@ fn face_candidates(
         let ghosted = crate::viewport::body_out_of_scope(app, b, active_bodies);
         // Ghost Frame Members lets clicks through a member's faces, as the mouse picker does, and so
         // does an Isolate's wireframe: only its edges are drawn.
-        if (ghosted && !include_ghosted) || crate::viewport::frame_ghosted(app, b) || crate::viewport::wire_ghost(app, b) {
+        if (ghosted && !include_ghosted)
+            || crate::viewport::frame_ghosted(app, b)
+            || crate::viewport::wire_ghost(app, b)
+            || crate::viewport::bead_passes_click(app, b)
+        {
             continue;
         }
         if let Some((_, bb)) = bounds.get(i) {
@@ -510,7 +514,7 @@ pub(crate) fn body_cut_at(
         }
         // Ghost Frame Members lets picks through a member, its cut too, as `face_candidates` does;
         // an Isolate's wireframe has no faces to cut.
-        if crate::viewport::frame_ghosted(app, b) || crate::viewport::wire_ghost(app, b) {
+        if crate::viewport::frame_ghosted(app, b) || crate::viewport::wire_ghost(app, b) || crate::viewport::bead_passes_click(app, b) {
             continue;
         }
         // A sheet or an open shell has no inside to cut: a ray crossing it once is not within
@@ -581,7 +585,7 @@ fn near_edges(
         if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) {
             continue;
         }
-        if !include_ghosted && crate::viewport::body_out_of_scope(app, b, active_bodies) {
+        if (!include_ghosted && crate::viewport::body_out_of_scope(app, b, active_bodies)) || crate::viewport::bead_passes_click(app, b) {
             continue;
         }
         // A frame member Ghost Frame Members draws see-through: its vertices, not its edges.
@@ -598,6 +602,9 @@ fn near_edges(
         let moved = !is_identity(&place);
         let at = |p: Vec3| if moved { apply_point(&place, p) } else { p };
         let near = crate::pick_index::segments_near(app.viewport.pick_index.of(&m).as_deref(), &m, lo, ld, reach);
+        // The body's running-on table, asked for once per pick: a table the body does not keep
+        // (a held body's face sense unknown) is not worked out again for each end (#30729 review).
+        let running_on = std::cell::OnceCell::new();
         let mut last_edge = None;
         for (ei, si) in near {
             let Some(e) = m.edges.get(ei) else { continue };
@@ -616,7 +623,7 @@ fn near_edges(
                         if dd <= edge_px + 1.0
                             && visible(v, body_slack)
                             && best_v.as_ref().is_none_or(|x| dd < x.dist_px)
-                            && !b.running_on().at(ei, end)
+                            && !running_on.get_or_init(|| b.running_on()).at(ei, end)
                         {
                             best_v = Some(VertexHit { body: b.name.clone(), dist_px: dd, point: v });
                         }

@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use cad_values::Vec3;
 use egui::{Align2, FontId, Stroke, vec2};
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
@@ -34,7 +35,7 @@ const LABEL_UP: f32 = 24.0;
 /// One bend note as the view draws it.
 #[derive(Clone, Debug)]
 pub(crate) struct Shown {
-    pub(crate) id: u64,
+    pub(crate) id: ObjectId,
     /// The bend's note (`B1 UP 90° R1`), as last read when its bend is no longer found.
     pub(crate) text: Option<String>,
     /// Its bend is no longer found: drawn where it last was, marked ✕.
@@ -51,9 +52,9 @@ thread_local! {
     static WORKED: RefCell<Option<(usize, usize, Arc<Vec<Shown>>)>> = const { RefCell::new(None) };
     /// Where each note's bend last was and what it said, by its design (session uid; note ids
     /// are per design) and note id, so a note whose bend goes stays there, lost.
-    static LAST: RefCell<BTreeMap<(u64, u64), (Vec3, String)>> = const { RefCell::new(BTreeMap::new()) };
+    static LAST: RefCell<BTreeMap<(u64, ObjectId), (Vec3, String)>> = const { RefCell::new(BTreeMap::new()) };
     /// Where each label was drawn last (screen): its id and box, for tests and scripts.
-    static DRAWN: RefCell<Vec<(u64, egui::Rect)>> = const { RefCell::new(Vec::new()) };
+    static DRAWN: RefCell<Vec<(ObjectId, egui::Rect)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The design's bend notes, each with its bend's text and place as the model has them now.
@@ -99,6 +100,7 @@ pub(crate) fn shown(app: &SolveApp) -> bool {
 /// Where bend note `id`'s label was drawn last (screen).
 #[cfg(test)]
 pub(crate) fn drawn_rect(id: u64) -> Option<egui::Rect> {
+    let id = ObjectId::numbered(id);
     DRAWN.with(|d| d.borrow().iter().find(|(drawn, _)| *drawn == id).map(|(_, rect)| *rect))
 }
 

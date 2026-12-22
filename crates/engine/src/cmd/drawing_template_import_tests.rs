@@ -95,6 +95,13 @@ fn an_svg_sheet_format_becomes_a_template() {
         let why = s.execute(id, &p).unwrap_err().to_string();
         assert!(why.contains("part of its sheet's format"), "{id}: {why}");
     }
+    // A move on the sheet, as the window's drag runs, leaves it too, and says why (#34775).
+    let moved = run(&mut s, "drawing.object.move", json!({"objects": [job], "by_mm": [30, -20]}));
+    assert_eq!(moved["moved"], json!([]), "{moved}");
+    assert_eq!(moved["not_moved"][0]["object"], job, "{moved}");
+    assert!(moved["not_moved"][0]["why"].as_str().is_some_and(|why| why.contains("part of its sheet's format")), "{moved}");
+    let at = |d: &drawing::Drawing| d.notes.by_id(reads("properties.project")).map(|n| n.at);
+    assert_eq!(at(s.drawing("test").unwrap()), at(&d), "it stays where its template put it");
     // Its sheet exports with the format drawn.
     let svg = run(&mut s, "drawing.export", json!({"sheet": "Sheet 1"}));
     assert!(svg["svg"].as_str().is_some_and(|t| t.contains("<path")), "{svg}");
@@ -152,4 +159,34 @@ fn a_bad_import_is_refused() {
     std::fs::write(&broken, r#"<svg xmlns="http://www.w3.org/2000/svg" width="1e400mm" height="10mm"><line x1="0" y1="0" x2="1" y2="1"/></svg>"#)
         .unwrap();
     refused(&mut s, json!({"file": broken, "path": folder.path("t.json")}));
+}
+
+/// A blank field that fills in from the drawing is kept, a text over 4096 bytes is skipped whole and
+/// a text's characters after its first run are listed as skipped, never lost unsaid. Applying the
+/// template again brings back a property its notes read that the drawing lost.
+#[test]
+fn a_templates_blanks_long_texts_and_lost_properties() {
+    let folder = Folder::new("drawing-template-import-blanks");
+    let (file, path) = (folder.path("blanks.svg"), folder.path("blanks.scdwg"));
+    let extra = format!(
+        r#"<text x="20" y="196" font-size="5" data-field="project">J-17</text><text x="60" y="196" font-size="5" data-field="date"/><text x="20" y="150" font-size="5">{}</text><text x="20" y="120" font-size="5">ACME <tspan>LTD</tspan></text></svg>"#,
+        "W".repeat(5000)
+    );
+    std::fs::write(&file, A4_FORMAT.replace("</svg>", &extra)).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    let reply = run(&mut s, IMPORT, json!({"file": file, "path": path}));
+    let fields = reply["fields"].as_array().unwrap();
+    assert!(fields.contains(&json!({"name": "date", "text": "", "cell": "date_of_issue"})), "{reply}");
+    let skipped = reply["skipped"].as_array().unwrap();
+    for kind in ["text over 4096 bytes", "text after its first run"] {
+        assert!(skipped.contains(&json!({"kind": kind, "count": 1})), "{kind}: {reply}");
+    }
+    run(&mut s, "drawing.create", json!({"template": path}));
+    assert_eq!(s.drawing("test").unwrap().properties.text("project"), Some("J-17"));
+    run(&mut s, "drawing.properties.set", json!({"key": "project", "value": ""}));
+    assert_eq!(s.drawing("test").unwrap().properties.text("project"), None);
+    let applied = run(&mut s, "drawing.template.apply", json!({"template": path}));
+    assert_eq!(applied["changed"], json!([]), "{applied}");
+    assert_eq!(s.drawing("test").unwrap().properties.text("project"), Some("J-17"), "the lost property comes back");
 }

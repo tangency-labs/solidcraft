@@ -20,16 +20,18 @@
 
 use std::collections::BTreeSet;
 
+use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::{
     edgeuse_binormal_away_from, unit_direction, vertex_match_tolerance,
 };
 use solidcore::query::tangent_edge::{side_along, SideAlong};
+use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::{edge, face, EdgeId};
 use solidcore::{EntityRef, Point3, Vec3};
 use solidcore_record::brep::Brep as Record;
 
 use crate::body::Body;
-use crate::boolean::{boolean, imprint, intersect_copies, union_all, BooleanOp};
+use crate::boolean::{boolean, imprint, imprint_edges, intersect_copies, union_all, BooleanOp};
 use crate::measure::{box_max_distance_to_point, points_meet};
 use crate::order::{self, Order};
 use crate::pick::{self, Miss};
@@ -52,6 +54,10 @@ const SIDE_SAMPLES: [f64; 7] = [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875];
 /// How far a kept piece may run on along the walls' direction across a cut edge: the cosine of
 /// the binormal into it with that direction.
 const ON_PAST: f64 = 1e-6;
+
+/// [`ON_PAST`] the other way: a piece leads back toward the original surface across a cut edge
+/// where the binormal into it has a part toward the surface below this ([`facing_back`]).
+const BACK_PAST: f64 = -1e-6;
 
 /// What a face or edge stands for through the imprints: for a face, the record faces of the
 /// walls it is a piece of; for an edge, whether it is a body's own edge. An edge carrying none
@@ -231,6 +237,166 @@ pub fn stop_extension(
     taken(cur, &rorder, &kept).map(Some)
 }
 
+/// The most faces of a body [`faces_met_first`] reports.
+pub const MAX_MET_FACES: usize = 1_000;
+
+/// How many points along each edge met first [`faces_met_first`] gives.
+const MET_POINTS: usize = SIDE_SAMPLES.len();
+
+/// A face of a body that an extension meets first ([`faces_met_first`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetFirst {
+    /// The face, in the body's record order.
+    pub face: usize,
+    /// Points along the edges where the extension meets it first ([`MET_POINTS`] on each, inside
+    /// the edge): where a cut that stops the extension on this face must end.
+    pub points: Vec<[f64; 3]>,
+}
+
+/// The record faces of `body` (in its record order `body_order`) that the extension `long` (its
+/// record order `order`) of the surface `original` first meets: the body imprinted on the
+/// extension (the kernel's imprint, every edge it places counted, so a sheet that ends inside the
+/// extension and cuts it only along a slit is met too: [`imprint_edges`]), the pieces joined to
+/// `inside` kept, and of the edges the body placed that bound a kept piece, those the piece lies
+/// before somewhere: the kernel's binormal of an edge use on the piece, into it, leads back toward
+/// the original surface's point nearest the edge by more than [`ON_PAST`] at a sample
+/// ([`facing_back`]). Each such edge lies on a face of the body (the kernel's classification of
+/// its middle, [`Body::face_at`]): those faces, least first, each with points along its edges.
+///
+/// A side of the body the extension runs along (the binormal square to the way back) and its far
+/// side (the piece runs on past it) are not met first; a closed edge round a post is, by its near
+/// half. Where the body is smaller than the extension, so that [`stop_extension`] finds part of
+/// it that never meets the body, these are the faces whose surfaces, extended, may stop the rest;
+/// the caller cuts with them and checks that the cut ends on the points given.
+///
+/// Empty where the body places nothing on the extension, or nothing it meets from in front.
+///
+/// # Errors
+/// - [`Error::Argument`]: no point inside, more than [`MAX_STARTS`] of them, or a coordinate that
+///   is not finite;
+/// - [`Error::Unsupported`]: a body that cuts the original surface itself, a point inside equally
+///   near two pieces, or more than [`MAX_MET_FACES`] faces met first;
+/// - [`Error::Internal`]: a point inside that is on no piece;
+/// - the kernel's errors (those of [`imprint_edges`] too).
+pub fn faces_met_first(
+    long: &Body,
+    order: &Order,
+    original: &Body,
+    inside: &[[f64; 3]],
+    body: &Body,
+    body_order: &Order,
+) -> Result<Vec<MetFirst>> {
+    if inside.is_empty()
+        || inside.len() > MAX_STARTS
+        || !inside.iter().flatten().all(|x| x.is_finite())
+    {
+        return Err(Error::Argument);
+    }
+    let (before, border) = original.to_record()?;
+    let (lo, hi) = original.bounds()?;
+    let accept = vertex_match_tolerance(
+        largest_tolerance(&before),
+        box_max_distance_to_point(lo, hi, lo)?,
+    );
+    provenance::take::<Piece>()?;
+    let (cur, mapped) = long.copy_with_order(order)?;
+    let far = far_edges(&cur, original, &before, &border, accept)?;
+    tag(&cur, &mapped, &far)?;
+    let Some(cur) = imprinted_by(cur, &[body], imprint_edges)? else {
+        return Ok(Vec::new());
+    };
+    let (record, rorder) = cur.to_record()?;
+    let Edges { cut, .. } = Edges::of(&cur, &rorder);
+    let feet = cut_feet(&cur, &record, &rorder, &cut, original, &border, accept)?;
+    let kept = regions_at(&cur, &record, &rorder, &cut, inside, accept)?;
+    let front = facing_back(&cur, &rorder, &listed(&kept, true), &feet)?;
+    // An imprinted edge lies on the body's face within its own tolerance.
+    let (clo, chi) = cur.bounds()?;
+    let reach = vertex_match_tolerance(
+        largest_tolerance(&record),
+        box_max_distance_to_point(clo, chi, clo)?,
+    );
+    let mut met: Vec<MetFirst> = Vec::new();
+    for e in front {
+        let Some(i) = rorder.edges.iter().position(|x| *x == e) else {
+            continue;
+        };
+        let middle = cur.edge_middle(&rorder, i)?;
+        let Some(face) = body.face_at(body_order, middle, reach)? else {
+            continue;
+        };
+        let points = cur.edge_points(&rorder, i, MET_POINTS)?;
+        if let Some(m) = met.iter_mut().find(|m| m.face == face) {
+            m.points.extend(points);
+        } else if met.len() >= MAX_MET_FACES {
+            return Err(Error::Unsupported(
+                "the extension meets too many faces of the body first",
+            ));
+        } else {
+            met.push(MetFirst { face, points });
+        }
+    }
+    met.sort_by_key(|m| m.face);
+    Ok(met)
+}
+
+/// The edges the body cut (`feet`, each with the original surface's points nearest it) that
+/// bound a kept face (record faces `kept` of `cur`, order `order`) from in front somewhere: the
+/// kernel's binormal of an edge use on the face, pointing into it, leads back toward the original
+/// surface by more than [`ON_PAST`] at a sample ([`faces_met_first`]). Each use on the face is
+/// looked at (a slit has one on either side), the same-oriented ones where the face has any,
+/// else every one.
+///
+/// # Errors
+/// The kernel's, for a sample it cannot evaluate.
+fn facing_back(cur: &Body, order: &Order, kept: &[usize], feet: &[Feet]) -> Result<Vec<EdgeId>> {
+    let faces = kept
+        .iter()
+        .map(|&f| order::face(order, f))
+        .collect::<Result<Vec<_>>>()?;
+    with_body("faces_met_first", cur, |k, b| {
+        let mut out: Vec<EdgeId> = Vec::new();
+        for &f in &faces {
+            for e in face::edges(b, f, None, false, None)? {
+                if out.contains(&e) {
+                    continue;
+                }
+                let Some((_, at)) = feet.iter().find(|(c, _)| *c == e) else {
+                    continue;
+                };
+                let mut on_face = Vec::new();
+                for eu in edge::edgeuses(b, e, None, None)? {
+                    if eu1::face(b, eu)? == Some(f) {
+                        on_face.push((eu, eu1::orientation(b, eu)? == OrientType::Same));
+                    }
+                }
+                let any_same = on_face.iter().any(|(_, same)| *same);
+                let mut back = false;
+                for (eu, same) in on_face {
+                    if any_same && !same {
+                        continue;
+                    }
+                    for (s, foot) in SIDE_SAMPLES.into_iter().zip(at) {
+                        let Some([x, y, z]) = *foot else {
+                            continue;
+                        };
+                        let Some(part) =
+                            edgeuse_binormal_away_from(k, b, eu, s, Point3::new(x, y, z))?
+                        else {
+                            continue;
+                        };
+                        back |= part < BACK_PAST;
+                    }
+                }
+                if back {
+                    out.push(e);
+                }
+            }
+        }
+        Ok(Ok(out))
+    })?
+}
+
 /// The largest tolerance in `record`: its own or an edge's.
 fn largest_tolerance(record: &Record) -> f64 {
     record
@@ -335,7 +501,17 @@ fn tag(cur: &Body, mapped: &Order, far: &[EdgeId]) -> Result<()> {
 }
 
 /// `cur` with each of `bodies` imprinted on it in turn, or `None` when none cut it.
-fn imprinted(mut cur: Body, bodies: &[&Body]) -> Result<Option<Body>> {
+fn imprinted(cur: Body, bodies: &[&Body]) -> Result<Option<Body>> {
+    imprinted_by(cur, bodies, imprint)
+}
+
+/// [`imprinted`] by `how` (an imprint and whether it changed `cur`), or `None` when it changed
+/// nothing.
+fn imprinted_by(
+    mut cur: Body,
+    bodies: &[&Body],
+    how: fn(Body, Body) -> Result<(Body, bool)>,
+) -> Result<Option<Body>> {
     let mut met = false;
     for body in bodies {
         let tool = body.copy()?;
@@ -349,7 +525,7 @@ fn imprinted(mut cur: Body, bodies: &[&Body]) -> Result<Option<Body>> {
                 provenance::attach(&mut t, EntityRef::Edge(e), piece)?;
             }
         }
-        let (next, changed) = imprint(cur, tool)?;
+        let (next, changed) = how(cur, tool)?;
         cur = next;
         met |= changed;
     }
@@ -872,7 +1048,7 @@ pub fn extrude_to_next(
                 "extrude_to_next: a face comes from neither the prism nor a body".into(),
             ));
         };
-        match body.face_normal_angle_interval(&rorder, f, along)? {
+        match body.face_normal_angle_interval_on_arcs(&rorder, f, along)? {
             None => return Ok(ToNext::Unproved { body: b, face: bf }),
             Some([_, hi]) if hi > BLOCKING_ANGLE => {
                 return Ok(ToNext::RunsOnPast { body: b, face: bf });
@@ -1332,6 +1508,82 @@ mod tests {
         }
     }
 
+    /// The sheet 0..20 x 0..20 at z = 0 extended to x = 100 meets the box x 30..34, y 5..11,
+    /// z -2..2 (#31077) first on its face x = 30: that face alone, not its far face x = 34 (the
+    /// extension runs on past it) nor its sides y = 5 and y = 11 (the extension runs along
+    /// them), with points along x = 30 from y = 5 to 11. The extension meets only part of the
+    /// box, so [`stop_extension`] finds it missed; the face met first is the same for a box
+    /// across the whole edge. A box beside the extension is met nowhere.
+    #[test]
+    fn the_faces_an_extension_meets_first() {
+        all_fixes();
+        let across = [1.0, 0.0, 0.0];
+        let short = sheet([0.0; 3], [0.0, 20.0, 0.0], across, 20.0);
+        let long = sheet([0.0; 3], [0.0, 20.0, 0.0], across, 100.0);
+        let (_, order) = long.to_record().unwrap();
+        let inside = [[10.0, 10.0, 0.0]];
+        let faces = |m: &[MetFirst]| m.iter().map(|m| m.face).collect::<Vec<_>>();
+        let stop = make_box([30.0, 5.0, -2.0], [4.0, 6.0, 4.0]).unwrap();
+        let (_, stop_order) = stop.to_record().unwrap();
+        assert!(stop_extension(&long, &order, &short, &inside, &stop)
+            .unwrap()
+            .is_none());
+        let near = stop
+            .face_at(&stop_order, [30.0, 8.0, 0.0], 1e-6)
+            .unwrap()
+            .unwrap();
+        let met = faces_met_first(&long, &order, &short, &inside, &stop, &stop_order).unwrap();
+        assert_eq!(faces(&met), vec![near]);
+        let points = &met[0].points;
+        assert!(!points.is_empty());
+        for p in points {
+            assert!(
+                (p[0] - 30.0).abs() < 1e-9 && p[1] > 5.0 && p[1] < 11.0 && p[2].abs() < 1e-9,
+                "{p:?}"
+            );
+        }
+        let wide = make_box([30.0, -5.0, -2.0], [4.0, 30.0, 4.0]).unwrap();
+        let (_, wide_order) = wide.to_record().unwrap();
+        let near = wide
+            .face_at(&wide_order, [30.0, 8.0, 0.0], 1e-6)
+            .unwrap()
+            .unwrap();
+        let met = faces_met_first(&long, &order, &short, &inside, &wide, &wide_order).unwrap();
+        assert_eq!(faces(&met), vec![near]);
+        let aside = make_box([30.0, 40.0, -2.0], [4.0, 6.0, 4.0]).unwrap();
+        let (_, aside_order) = aside.to_record().unwrap();
+        let met = faces_met_first(&long, &order, &short, &inside, &aside, &aside_order).unwrap();
+        assert!(met.is_empty(), "{met:?}");
+        assert_eq!(
+            faces_met_first(&long, &order, &short, &[], &stop, &stop_order).unwrap_err(),
+            Error::Argument
+        );
+    }
+
+    /// A sheet that ends inside the extension cuts it only along a slit (the imprint places an
+    /// edge but cuts no face): the wall x = 30, y 5..11, z -2..2 in front of the same sheet is
+    /// still met first, on its one face, along x = 30. The side of the slit facing the sheet
+    /// counts; the other, facing away, does not keep it out.
+    #[test]
+    fn a_sheet_ending_inside_the_extension_is_met_first() {
+        all_fixes();
+        let across = [1.0, 0.0, 0.0];
+        let short = sheet([0.0; 3], [0.0, 20.0, 0.0], across, 20.0);
+        let long = sheet([0.0; 3], [0.0, 20.0, 0.0], across, 100.0);
+        let (_, order) = long.to_record().unwrap();
+        let inside = [[10.0, 10.0, 0.0]];
+        let wall = sheet([30.0, 5.0, -2.0], [30.0, 11.0, -2.0], [0.0, 0.0, 1.0], 4.0);
+        let (_, wall_order) = wall.to_record().unwrap();
+        let met = faces_met_first(&long, &order, &short, &inside, &wall, &wall_order).unwrap();
+        assert_eq!(met.iter().map(|m| m.face).collect::<Vec<_>>(), vec![0]);
+        for p in &met[0].points {
+            assert!(
+                (p[0] - 30.0).abs() < 1e-9 && p[1] > 5.0 && p[1] < 11.0,
+                "{p:?}"
+            );
+        }
+    }
+
     /// Hostile input is refused, not a crash.
     #[test]
     fn hostile_stops_are_refused() {
@@ -1473,5 +1725,81 @@ mod tests {
             extrude_to_next(&column, &order, &[(&block, &border)], [0.0; 3]).unwrap_err(),
             Error::Argument
         );
+    }
+
+    /// A prism run perpendicular to a ring torus's axis stops on its near side and even at an
+    /// exact 90-degree tangent crest on a circular fillet blend, while a prism that runs past the
+    /// crest over the body is refused.
+    #[test]
+    fn a_prism_to_next_stops_on_a_ring_torus_and_its_tangent_crest() {
+        all_fixes();
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-5 * b.abs().max(1.0);
+        let right = [1.0, 0.0, 0.0];
+        // Box x -30..0, y -4..4, z 0.5..5.5 run +X onto the -X side of a ring torus about +Z
+        // (major 20, minor 6): integral over [-4, 4] x [0.5, 5.5] of
+        // 30 - sqrt((20 + sqrt(36 - z^2))^2 - y^2) = 208.535821...
+        let torus = crate::make_torus([0.0; 3], 20.0, 6.0).unwrap();
+        let column = make_box([-30.0, -4.0, 0.5], [30.0, 8.0, 5.0]).unwrap();
+        let (v, hit, inside) = kept(next_of(&column, &[&torus], right));
+        assert!(
+            close(v, 208.535_821_195) && hit == [0] && !inside,
+            "{v} {hit:?}"
+        );
+
+        // Cylinder r = 20, z 0..20 with its top edge rounded at R = 6 (ring torus major 14,
+        // minor 6, centred at z = 14). A horizontal cylinder of radius 6 centred at (y = 0,
+        // z = 14) run +X from x = -30 grazes the torus crest at (-14, 0, 20) where the outward
+        // normal is +Z (exact 90 degrees to +X): integral over the disc y^2 + (z - 14)^2 <= 36 of
+        // 30 - sqrt(r(z)^2 - y^2) with r(z) = 20 (z <= 14) and 14 + sqrt(36 - (z - 14)^2)
+        // (z > 14) = 1208.407224...
+        let filleted = make_cylinder([0.0; 3], 20.0, 20.0).unwrap();
+        let (rec, order) = filleted.to_record().unwrap();
+        let top_edges: Vec<usize> = (0..rec.edges.len())
+            .filter(|&e| (filleted.edge_middle(&order, e).unwrap()[2] - 20.0).abs() < 1e-6)
+            .collect();
+        assert!(!top_edges.is_empty());
+        crate::blend::blend_ordered(
+            &filleted,
+            &order,
+            crate::blend::Blend::Round,
+            &top_edges,
+            &vec![6.0; top_edges.len()],
+            &[],
+            crate::blend::Corners::Filled,
+            crate::blend::BlendOptions::default(),
+        )
+        .unwrap();
+        let horiz_cyl = |zc: f64, len: f64| {
+            let c = make_cylinder([0.0; 3], 6.0, len).unwrap();
+            c.transform(&[
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [-30.0, 0.0, zc, 1.0],
+            ])
+            .unwrap();
+            c
+        };
+        let tangent_boss = horiz_cyl(14.0, 40.0);
+        let (v, hit, inside) = kept(next_of(&tangent_boss, &[&filleted], right));
+        assert!(
+            close(v, 1_208.407_224_228) && hit == [0] && !inside,
+            "{v} {hit:?}"
+        );
+
+        // Shifted up by 2 mm (top at z = 22 > 20), the boss runs over the torus crest: missed
+        // against the filleted cylinder alone, and runs-on-past when a backstop wall catches it
+        // behind the cylinder.
+        let high_boss = horiz_cyl(16.0, 40.0);
+        assert!(matches!(
+            next_of(&high_boss, &[&filleted], right),
+            ToNext::Missed { .. }
+        ));
+        let long_high_boss = horiz_cyl(16.0, 60.0);
+        let backstop = make_box([25.0, -15.0, 0.0], [5.0, 30.0, 30.0]).unwrap();
+        assert!(matches!(
+            next_of(&long_high_boss, &[&filleted, &backstop], right),
+            ToNext::RunsOnPast { body: 0, .. }
+        ));
     }
 }

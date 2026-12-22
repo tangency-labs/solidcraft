@@ -31,7 +31,8 @@
 //! deviations still carry their own allowances; the source's tolerance remains the record's.
 //!
 //! Pcurves are the closed forms the 3D edges have on our surfaces ([`pcurve::exact_pcurves`]); a
-//! use with none gets its pcurve from the kernel ([`read_solids_with`], SMLib's own trims), except
+//! use with none gets its pcurve from the kernel ([`read_solids_with`], SMLib's own trims; with no
+//! maker given, only for an intersection curve on a cylinder, cone, sphere or torus), except
 //! on a face that winds round its axis more than a turn, whose pcurves are its edges' own angle
 //! and height, followed round the axis (`crate::assembly`'s `wound`). The file's own PCURVE
 //! entities are not used.
@@ -50,9 +51,9 @@ use crate::assembly::{
     spline_surface, transposed, unsupported, v3,
 };
 use crate::kernel::{CurveEval, SurfaceEval};
-use solidcore_ops::pcurve::Trims;
+use solidcore_ops::pcurve::{KernelTrims, TrimFace, Trims};
 use solidcore_record::Vec3;
-use solidcore_record::brep::{self, Brep, Curve as BCurve, Frame, Natural, Surface as BSurface, Vertex};
+use solidcore_record::brep::{self, Brep, Curve as BCurve, Curve2, Frame, Natural, Surface as BSurface, Vertex};
 
 use crate::geom::{BSplineCurve, BSplineSurface, Curve, P3, Placement, Transform, cross, dot, norm, scale, sub};
 use crate::p21::{Entity, Exchange, Param};
@@ -253,9 +254,26 @@ impl Index {
 
 /// Read every solid of the file. A solid that cannot be read is listed in
 /// [`Solids::failures`] with its reason; the others are still read. A face's use with no
-/// closed-form pcurve refuses its solid: [`read_solids_with`] has a kernel make those.
+/// closed-form pcurve is made by [`KernelTrims`] where its edge is an intersection curve (a
+/// spline) on a cylinder, cone, sphere or torus; any other refuses its solid:
+/// [`read_solids_with`] has a kernel make those.
 pub fn read_solids(ex: &Exchange) -> Solids {
-    read_solids_in(ex, None)
+    read_solids_in(ex, Some(&IntersectionTrims))
+}
+
+/// The [`Trims`] of a read with none given: [`KernelTrims`], for the intersection curves a
+/// boolean leaves on analytic curved faces.
+struct IntersectionTrims;
+
+impl Trims for IntersectionTrims {
+    fn trims(&self, face: &TrimFace<'_>) -> Result<Vec<Vec<Curve2>>, String> {
+        KernelTrims.trims(face)
+    }
+
+    fn takes(&self, surface: &BSurface, curve: &BCurve) -> bool {
+        matches!(surface, BSurface::Cylinder { .. } | BSurface::Cone { .. } | BSurface::Sphere { .. } | BSurface::Torus { .. })
+            && matches!(curve, BCurve::Spline { .. } | BCurve::RationalSpline { .. } | BCurve::SurfaceIntersection { .. })
+    }
 }
 
 /// [`read_solids`], with `trims` making the pcurves of uses that have no closed form.
@@ -323,7 +341,7 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
 pub fn read_solid(ex: &Exchange, item: u64, context: units::Context) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, None, &HashSet::new(), false, &EdgePartners::new())
+    read_with(ex, &mut reader, item, context, &mut budget, Some(&IntersectionTrims), &HashSet::new(), false, &EdgePartners::new())
 }
 
 /// [`read_solid`], with `trims` making the pcurves of uses that have no closed form.
@@ -608,12 +626,41 @@ fn read_at<'a>(
     let (ids, kind) = item_shells(ex, item)?;
     let mut shells = Vec::with_capacity(ids.len());
     let mut skipped = false;
+    let mut expected = Vec::new();
     for s in ids {
         let (faces, any) = b.shell(s, left_out)?;
         skipped |= any;
         shells.push(faces);
+        if let Ok((listed, _)) = shell_faces(ex, s) {
+            expected.extend(listed.into_iter().map(|f| (f, b.face_entity(f, 0))));
+        }
     }
-    let solid = b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind });
+    // Check provenance after all cleanup, including faces deliberately left out by a
+    // recovery read. A successful build must never hide a missing source face.
+    let solid = b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind }).map(
+        |mut solid| {
+            let imported: HashSet<u64> = solid.face_origin.iter().copied().collect();
+            for (listed, resolved) in expected {
+                let (source, reason) = match resolved {
+                    Ok(source) if imported.contains(&source) => continue,
+                    Ok(source) => {
+                        let reason = if left_out.contains(&listed) || left_out.contains(&source) {
+                            "excluded while recovering the remaining faces"
+                        } else {
+                            "not retained by shell assembly"
+                        };
+                        (source, reason.to_string())
+                    }
+                    Err(error) => (listed, format!("could not resolve listed face: {error}")),
+                };
+                let prefix = format!("face #{source} not imported:");
+                if !solid.notes.iter().any(|note| note.starts_with(&prefix)) {
+                    solid.notes.push(format!("{prefix} {reason}"));
+                }
+            }
+            solid
+        },
+    );
     if solidcore_ops::cancel::is_cancelled() {
         return Err("STEP import cancelled".into());
     }
@@ -688,6 +735,11 @@ pub fn items(ex: &Exchange, item: u64) -> Vec<u64> {
     closed.into_iter().chain(if open.len() == 1 { vec![item] } else { open }).collect()
 }
 
+/// Whether SolidCraft wrote the file, by its FILE_NAME preprocessor version.
+fn own_file(ex: &Exchange) -> bool {
+    ex.preprocessor.trim() == crate::write::product::PREPROCESSOR
+}
+
 /// The shells of a solid item (the outer shell first, then its voids), and what kind it is.
 fn item_shells(ex: &Exchange, item: u64) -> R<(Vec<u64>, Kind)> {
     let e = entity(ex, item)?;
@@ -710,8 +762,14 @@ fn item_shells(ex: &Exchange, item: u64) -> R<(Vec<u64>, Kind)> {
                 return Err(format!("a surface model with {} shells", ids.len()));
             }
             // Its closed shells, where it has open ones too, are items of their own ([`items`]).
+            // A model of closed shells only, in a file SolidCraft wrote, is a closed surface so
+            // our own export round-trips; in another system's file it stays the solid it encloses.
             let (closed, open) = model_shells(ex, &ids);
-            Ok((if closed.is_empty() || open.is_empty() { ids } else { open }, Kind::Model))
+            match (closed.is_empty(), open.is_empty()) {
+                (false, true) if own_file(ex) => Ok((ids, Kind::Surface)),
+                (_, true) | (true, _) => Ok((ids, Kind::Model)),
+                (false, false) => Ok((open, Kind::Model)),
+            }
         }
         // A closed shell of a surface model that has open shells too ([`items`]), or a shell or
         // face no solid or model lists ([`roots`]): a model of that one shell, or of the one face.
@@ -942,7 +1000,8 @@ impl<'b, 'a> Builder<'b, 'a> {
                 return Err(format!("edge #{id}: an edge with no curve on face #{f}, which has no surface to find it from"));
             }
             let s = self.reader.surface(rid(e.params().get(2), "face geometry")?).map_err(|m| format!("edge #{id}: face #{f}: {m}"))?;
-            let (surface, _) = swept::map_surface(&s, &extent, self.asm.tol).map_err(|m| format!("edge #{id}: face #{f}: {m}"))?;
+            let (surface, _) =
+                swept::map_surface(&s, &extent, self.asm.tol, self.asm.cone_simplification).map_err(|m| format!("edge #{id}: face #{f}: {m}"))?;
             surfaces.push(surface);
         }
         let [sa, sb] = surfaces.as_slice() else {
@@ -1165,6 +1224,37 @@ impl<'b, 'a> Builder<'b, 'a> {
         self.vertex_members.get(&root).map_or(1, Vec::len)
     }
 
+    /// The two VERTEX_POINTs of the EDGE_CURVE that oriented edge `id` uses (through ORIENTED_EDGEs
+    /// nested to [`MAX_NESTING`]), where that edge lies on a LINE and its two vertices are
+    /// different records written at one point ([`Builder::at_one_point`]): an edge of no length.
+    /// `None` for any other edge.
+    fn line_of_no_length(&self, id: u64) -> Option<(u64, u64)> {
+        let mut e = entity(self.ex, id).ok()?;
+        for _ in 0..=MAX_NESTING {
+            if e.name() != "ORIENTED_EDGE" {
+                break;
+            }
+            e = entity(self.ex, rid(e.params().get(3), "oriented edge element").ok()?).ok()?;
+        }
+        if e.name() != "EDGE_CURVE" {
+            return None;
+        }
+        let p = e.params();
+        let (a, z) = (rid(p.get(1), "edge start").ok()?, rid(p.get(2), "edge end").ok()?);
+        let mut curve = entity(self.ex, rid(p.get(3), "edge curve").ok()?).ok()?;
+        // Wrapped as `edge_geometry` unwraps it: a surface curve by its 3D curve, a trimmed one by
+        // its basis.
+        for _ in 0..=MAX_NESTING {
+            if curve.is_complex()
+                || !matches!(curve.name(), "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "BOUNDED_SURFACE_CURVE" | "TRIMMED_CURVE")
+            {
+                break;
+            }
+            curve = entity(self.ex, rid(curve.params().get(1), "wrapped curve").ok()?).ok()?;
+        }
+        (a != z && !curve.is_complex() && curve.name() == "LINE" && self.at_one_point(a, z)).then_some((a, z))
+    }
+
     /// Whether VERTEX_POINTs `a` and `z` of the file are written at one point (their
     /// CARTESIAN_POINTs' coordinates equal). An EDGE_CURVE between two such vertices is a closed
     /// edge written with two vertices: [`Builder::edge`] reads it as the edge with one.
@@ -1350,7 +1440,19 @@ impl<'b, 'a> Builder<'b, 'a> {
                 }
                 let mut uses = Vec::with_capacity(ids.len());
                 for oe in ids {
+                    // An edge on a LINE between two vertices at one point has no length: the
+                    // loop runs on without it, its two vertices joined, and so does every other
+                    // loop that has it (#31758). Read as an edge it is refused ([`map_line`]).
+                    if let Some((a, z)) = self.line_of_no_length(oe) {
+                        let (va, vz) = (self.vertex(a)?, self.vertex(z)?);
+                        if self.meet(va, vz)? {
+                            continue;
+                        }
+                    }
                     uses.push(self.oriented_edge(oe, 0)?);
+                }
+                if uses.is_empty() {
+                    return Err(format!("edge loop #{lp_id} has only edges of no length"));
                 }
                 // Connected and closed, as the loop is written.
                 let mut last = None;
@@ -1498,7 +1600,8 @@ impl<'b, 'a> Builder<'b, 'a> {
             loops = self.whole_surface(&step_surface, &loops).map_err(|m| format!("face #{id}: {m}"))?;
         }
         let extent = self.asm.extent(&loops)?;
-        let (surface, reversed) = swept::map_surface(&step_surface, &extent, self.asm.tol).map_err(|m| format!("face #{id}: {m}"))?;
+        let (surface, reversed) =
+            swept::map_surface(&step_surface, &extent, self.asm.tol, self.asm.cone_simplification).map_err(|m| format!("face #{id}: {m}"))?;
         // Loops relative to the record's natural normal: the face's normal is STEP's surface
         // normal when same_sense, and the record's is STEP's unless `reversed`.
         let sense = same_sense != reversed;
@@ -1531,7 +1634,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             crate::geom::Surface::Sphere { position, radius } => {
                 self.asm.whole_sphere(position.origin, position.axis, position.ref_direction, *radius, &loops)
             }
-            crate::geom::Surface::BSpline(b) if !loops.is_empty() => self.asm.whole_spline(&map_bspline_surface(b)?, &loops),
+            crate::geom::Surface::BSpline(b) => self.asm.whole_spline(&map_bspline_surface(b)?, &loops),
             _ => Err(unsupported("a face without an edge loop")),
         }
     }

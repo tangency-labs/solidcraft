@@ -376,6 +376,7 @@ pub(crate) fn preview_scene(scene: &mut ProductScene, preview: Option<&Preview>)
     };
     let color = crate::dialogs_appearance::parse_color(&preview.look["color"]).ok_or("invalid preview look")?;
     let look = Look {
+        origin: None,
         name: preview.look["name"].as_str().unwrap_or("").into(),
         color,
         opacity: preview.look["opacity"].as_f64().unwrap_or(1.0),

@@ -277,7 +277,10 @@ pub fn same_sense(direction: [f64; 3], like: [f64; 3]) -> Option<[f64; 3]> {
 /// not finite.
 pub fn turn_between(from: [f64; 3], to: [f64; 3]) -> Option<([f64; 3], f64)> {
     match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.turn_between(from, to),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -411,6 +414,17 @@ pub fn region_extent_along(region: &Region2, d: Vec2, eps: f64) -> Option<(f64, 
     match which(OpKind::Affine) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.region_extent_along(region, d, eps),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// How far `region` reaches behind the point `p` against the unit `d` (`d · p` less its least
+/// coordinate along `d`, within `eps`): `None` for a malformed region, direction or point.
+pub fn region_reach_behind(region: &Region2, p: Vec2, d: Vec2, eps: f64) -> Option<f64> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.region_reach_behind(region, p, d, eps),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => None,
     }

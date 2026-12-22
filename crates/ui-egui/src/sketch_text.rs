@@ -16,7 +16,7 @@ use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind};
 use crate::selection::SelInput;
-use crate::tool_form::{Control, Field};
+use crate::tool_form::{Accessory, Control, Field};
 
 /// Field rows after the text: position, height (lengths), angle, letter spacing (a length) and
 /// line spacing (a factor).
@@ -47,6 +47,9 @@ pub struct Tx {
     /// The font as typed: an installed font's family name or a font file's path; empty is the built-in font.
     pub(crate) font: String,
     initial_font: String,
+    /// The text's custom RGB colour; None uses the theme colour.
+    pub(crate) color: Option<[u8; 3]>,
+    initial_color: Option<[u8; 3]>,
     values: [String; FIELDS],
     /// The fields as first shown; an untouched field keeps its exact saved value.
     initial: [String; FIELDS],
@@ -78,7 +81,7 @@ pub struct Tx {
 
 /// A text source as the dialog sees it: text (`=` and its expression when the words follow one),
 /// font (empty: built-in), its values, its style and the expressions behind its values.
-type Source = (String, String, [f64; FIELDS], TextStyle, [Option<String>; FIELDS]);
+type Source = (String, String, Option<[u8; 3]>, [f64; FIELDS], TextStyle, [Option<String>; FIELDS]);
 
 /// What the Text tool puts down, ready to be typed over.
 const PLACEHOLDER: &str = "Text";
@@ -125,6 +128,13 @@ pub(crate) fn one_letter() -> bool {
     ONE_LETTER.with(std::cell::Cell::get)
 }
 
+/// The profiles a pointer on profile `index` of `sketch` stands for as one text: [`text_profiles`],
+/// unless Shift is held (it picks one letter). A click picks them and the hover lights them, so
+/// the two cannot drift apart.
+pub(crate) fn whole_text(s: &solidcraft_engine::Session, sketch: u64, index: usize) -> Option<Vec<usize>> {
+    if one_letter() { None } else { text_profiles(s, sketch, index) }
+}
+
 /// A text is picked whole: the profiles of its letters when profile `index` of `sketch` is a
 /// letter of one text (none when it is bounded by other geometry alone, or by two texts). A
 /// letter that other geometry crosses (a face's projected edge the text runs over) is cut into
@@ -133,6 +143,31 @@ pub(crate) fn one_letter() -> bool {
 /// that counter alone (#4753); inside one, a letter is a letter again. The picked profile comes
 /// first.
 pub(crate) fn text_profiles(s: &solidcraft_engine::Session, sketch: u64, index: usize) -> Option<Vec<usize>> {
+    match classify(s, sketch, index, true)? {
+        Part::Letters(letters) => Some(letters),
+        Part::Counter | Part::Other => None,
+    }
+}
+
+/// Whether profile `index` of `sketch` is a counter of a text, or a piece of one: inside an even
+/// number of the text's outlines, but not none (the inside of an O, also where a line crosses it).
+/// A marquee leaves it out, as a click on a letter does (#32588).
+pub(crate) fn is_counter(s: &solidcraft_engine::Session, sketch: u64, index: usize) -> bool {
+    matches!(classify(s, sketch, index, false), Some(Part::Counter))
+}
+
+/// What a profile of a sketch is to the text that bounds it.
+enum Part {
+    /// A letter: the profiles of all the text's letters, the picked one first.
+    Letters(Vec<usize>),
+    /// A counter, or a piece of one.
+    Counter,
+    /// Outside every letter though the text bounds it (a region round the letters).
+    Other,
+}
+
+/// `list_letters` false leaves a letter's list empty, for a caller that only asks what it is.
+fn classify(s: &solidcraft_engine::Session, sketch: u64, index: usize, list_letters: bool) -> Option<Part> {
     let state = crate::open_meshing::session_world(s);
     let ss = state.sketch(sketch)?;
     // The one text bounding a profile, with or without other curves.
@@ -158,22 +193,26 @@ pub(crate) fn text_profiles(s: &solidcraft_engine::Session, sketch: u64, index: 
         }
     }
     let outlines = solidcraft_engine::sketch::find_profiles(&own);
-    let in_letter = |i: usize| {
-        ss.profiles.get(i).is_some_and(|p| {
+    let around = |i: usize| {
+        ss.profiles.get(i).map_or(0, |p| {
             let at = p.region.interior_point();
-            outlines.iter().filter(|o| o.region.outer.contains(at)).count() % 2 == 1
+            outlines.iter().filter(|o| o.region.outer.contains(at)).count()
         })
     };
+    let in_letter = |i: usize| around(i) % 2 == 1;
     // Only a piece inside a letter picks the text: the region round the letters (a face's,
     // bounded by its edges and the letters crossing them) does not, and neither does a counter
     // (the inside of an e or the circles of a %), which is picked alone (#4753, #12196).
     if !in_letter(index) {
-        return None;
+        return Some(if around(index) > 0 { Part::Counter } else { Part::Other });
+    }
+    if !list_letters {
+        return Some(Part::Letters(Vec::new()));
     }
     let mut letters: Vec<usize> =
         (0..ss.profiles.len()).filter(|&i| ss.profiles.get(i).and_then(text_of).is_some_and(|l| l == link) && in_letter(i)).collect();
     letters.sort_by_key(|&i| i != index);
-    (!letters.is_empty()).then_some(letters)
+    (!letters.is_empty()).then_some(Part::Letters(letters))
 }
 
 /// Only a complete selection belonging to one text source can seed the editor.
@@ -228,12 +267,12 @@ fn source(app: &SolveApp, sketch: u64, link: &str) -> Option<Source> {
     }
     let sk = app.session.doc.sketch(sketch).ok()?;
     let source = sk.link(link).filter(|source| source.kind == LinkKind::Text)?;
-    let LinkSource::Text { text, at, height, angle, font, style, exprs } = &source.source else { return None };
+    let LinkSource::Text { text, at, height, angle, font, color, style, exprs } = &source.source else { return None };
     let values = [at.x, at.y, *height, *angle, style.letter_spacing, style.line_spacing];
     let text = exprs.text.as_ref().map_or_else(|| text.clone(), |e| format!("{FORMULA}{e}"));
     let exprs =
         [exprs.x.clone(), exprs.y.clone(), exprs.height.clone(), exprs.angle.clone(), exprs.letter_spacing.clone(), exprs.line_spacing.clone()];
-    Some((text, font.clone().unwrap_or_default(), values, style.clone(), exprs))
+    Some((text, font.clone().unwrap_or_default(), *color, values, style.clone(), exprs))
 }
 
 /// Whether the saved words of `link` follow an expression.
@@ -293,7 +332,7 @@ fn kind_for(app: &SolveApp, entity: &str) -> Option<Kind> {
     let sketch = app.session.active_sketch?;
     let sk = app.session.doc.sketch(sketch).ok()?;
     let link = sk.curves.iter().find(|curve| curve.id == entity).and_then(|curve| curve.link.clone())?;
-    let (text, font, original, style, exprs) = source(app, sketch, &link)?;
+    let (text, font, color, original, style, exprs) = source(app, sketch, &link)?;
     let (scale, unit) = crate::prefs::unit_scale(&app.session.doc.units);
     let values = fields(&original, &exprs, unit, scale);
     let mut tx = Tx {
@@ -304,6 +343,8 @@ fn kind_for(app: &SolveApp, entity: &str) -> Option<Kind> {
         text,
         initial_font: font.clone(),
         font,
+        initial_color: color,
+        color,
         initial: values.clone(),
         values,
         original,
@@ -460,12 +501,18 @@ pub(crate) fn refresh(app: &SolveApp, k: &mut Tx) -> bool {
     if k.shown.as_ref() == Some(&current) {
         return true;
     }
-    let (text, font, original, style, exprs) = current;
+    let (text, font, color, original, style, exprs) = current;
     if style != k.initial_style {
         if k.style == k.initial_style {
             k.style = style.clone();
         }
         k.initial_style = style;
+    }
+    if color != k.initial_color {
+        if k.color == k.initial_color {
+            k.color = color;
+        }
+        k.initial_color = color;
     }
     if original != k.original || exprs != k.exprs {
         let (scale, unit) = crate::prefs::unit_scale(&app.session.doc.units);
@@ -528,6 +575,29 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput]
     if !bold_enabled {
         k.style.bold = false;
     }
+    let mut automatic = k.color.is_none();
+    let mut rgb = k.color.unwrap_or_else(|| {
+        let ink = crate::brush_3d::ink_color(None);
+        [ink.r(), ink.g(), ink.b()]
+    });
+    let mut color_activated = false;
+
+    let font_arg = (!k.font.trim().is_empty()).then_some(k.font.trim());
+    let font_note = (!k.text.trim_start().starts_with(FORMULA))
+        .then(|| solidcraft_engine::sketch::sketch_text_font_note(font_arg, &k.text, k.style.bold, k.style.italic))
+        .flatten();
+    let font_status = font_note.as_ref().and_then(|note| {
+        if !note.missing_scripts.is_empty() {
+            let scripts = note.missing_scripts.join(", ");
+            Some(("font_missing_script", tr!("sketch_text.missing_script_font", scripts = scripts.as_str())))
+        } else if !note.fallback_families.is_empty() {
+            let families = note.fallback_families.join(", ");
+            Some(("font_fallback", tr!("sketch_text.fallback_font", families = families.as_str())))
+        } else {
+            None
+        }
+    });
+
     let mut fields = vec![
         Field::control(
             "content",
@@ -553,6 +623,11 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput]
                 chosen: &mut chosen_font,
             },
         ),
+    ];
+    if let Some((id, text)) = &font_status {
+        fields.push(Field::status(id, text));
+    }
+    fields.extend([
         Field::control(
             "style",
             Control::Emphasis {
@@ -583,7 +658,18 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput]
                 targets: &["dialog:Vertical baseline", "dialog:Vertical top", "dialog:Vertical middle", "dialog:Vertical bottom"],
             },
         ),
-    ];
+    ]);
+    fields.push(Field::accessory(
+        "color",
+        Accessory::ColorWheelToggle {
+            label: "Color",
+            caption: "Automatic",
+            rgb: &mut rgb,
+            automatic: &mut automatic,
+            activated: &mut color_activated,
+        },
+    ));
+
     let on_path = k.style.path.is_some();
     let (xy, rest) = k.values.split_at_mut(2);
     if let [x, y] = xy {
@@ -614,6 +700,7 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput]
         fields.push(Field::section("path_options", "Options", true, vec![Field::toggle("reverse", "Reverse", &mut k.style.reverse)]));
     }
     let enter = render(host, fields);
+    k.color = if automatic { None } else { Some(rgb) };
     if let Some(font) = chosen_font {
         k.font = font;
         k.font_filter.clear();
@@ -738,6 +825,17 @@ fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
     if k.font.trim() != k.initial_font.trim() {
         params["font"] = json!(k.font.trim());
     }
+
+    // Compare with the current design colour, which may have changed during live preview.
+    let current_color = source(app, k.sketch, &k.link).map(|current| current.2).ok_or_else(|| "text source no longer exists".to_string())?;
+
+    if k.color != current_color {
+        params["color"] = match k.color {
+            Some(rgb) => json!(rgb),
+            None => Value::Null,
+        };
+    }
+
     Ok(params)
 }
 
@@ -757,6 +855,67 @@ mod tests {
             Some(Kind::Text(k)) => k,
             _ => panic!("Edit Text is not open"),
         }
+    }
+
+    fn set_text_color(app: &mut SolveApp, color: Option<[u8; 3]>) {
+        match app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(Kind::Text(k)) => k.color = color,
+            _ => panic!("Edit Text is not open"),
+        }
+    }
+
+    #[test]
+    fn text_color_can_return_to_automatic_after_preview() {
+        let (mut h, link, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+
+        // Select red and generate the edit parameters.
+        set_text_color(&mut h.app, Some([255, 0, 0]));
+        let params = edit_params(&h.app, tx(&h.app)).unwrap();
+        assert_eq!(params["color"], json!([255, 0, 0]));
+
+        // Apply the change to the document, simulating a live preview.
+        h.app.run("sketch.edit_text", params).unwrap();
+
+        // Select Automatic again.
+        set_text_color(&mut h.app, None);
+        let params = edit_params(&h.app, tx(&h.app)).unwrap();
+
+        // The command must explicitly clear the custom colour.
+        assert_eq!(params["color"], Value::Null);
+
+        // Apply the change and verify the document.
+        h.app.run("sketch.edit_text", params).unwrap();
+
+        let sid = h.app.session.active_sketch.unwrap();
+        assert_eq!(source(&h.app, sid, &link).unwrap().2, None);
+    }
+
+    #[test]
+    fn text_color_can_return_to_previous_custom_color_after_preview() {
+        let (mut h, link, _) = setup();
+
+        // Start with red as the document's initial color.
+        h.app.session.execute("sketch.edit_text", &json!({"link": link, "color": [255, 0, 0]})).unwrap();
+
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+
+        // Select blue.
+        set_text_color(&mut h.app, Some([0, 0, 255]));
+        let params = edit_params(&h.app, tx(&h.app)).unwrap();
+        assert_eq!(params["color"], json!([0, 0, 255]));
+
+        // Apply blue to the document, simulating a live preview.
+        h.app.session.execute("sketch.edit_text", &params).unwrap();
+
+        // Select the original red again.
+        set_text_color(&mut h.app, Some([255, 0, 0]));
+        let params = edit_params(&h.app, tx(&h.app)).unwrap();
+
+        // Red must be sent explicitly, not omitted.
+        assert_eq!(params["color"], json!([255, 0, 0]));
     }
 
     #[test]
@@ -911,6 +1070,7 @@ mod tests {
             height: 20.0,
             angle: std::f64::consts::FRAC_PI_2,
             font: None,
+            color: None,
             style: TextStyle::default(),
             exprs: Default::default(),
         };
@@ -940,7 +1100,7 @@ mod tests {
         let LinkSource::Text { at, height, angle, .. } = original else { panic!("text source") };
         assert_eq!(
             h.app.session.doc.sketch(sid).unwrap().link(&link).unwrap().source,
-            LinkSource::Text { text: "O".into(), at, height, angle, font: None, style: TextStyle::default(), exprs: Default::default() }
+            LinkSource::Text { text: "O".into(), at, height, angle, font: None, color: None, style: TextStyle::default(), exprs: Default::default() }
         );
         h.app.session.selection = vec![Sel::SketchCurve { id: h.app.session.doc.sketch(sid).unwrap().curves[0].id.clone(), sketch: None }];
         h.app.start("sketch.edit_text");
@@ -1634,6 +1794,98 @@ mod tests {
         assert_eq!(h.app.session.selection.len(), 2);
     }
 
+    /// The start of every line the hover highlight draws in the profile-outline colour.
+    fn hover_points(h: &Harness) -> Vec<(f64, f64)> {
+        let scene = crate::viewport::build_highlight(&h.app).merged();
+        let hover = crate::viewport::c4(solidcraft_theme::Tokens::get().hover_profile_edge);
+        let float = |line: &[u8], at: usize| line.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0.0, |b| f64::from(f32::from_le_bytes(b)));
+        [&scene.overlay, &scene.lines]
+            .into_iter()
+            .flat_map(|bytes| bytes.as_chunks::<{ crate::gpu::LINE_SIZE }>().0.iter())
+            .filter(|line| {
+                let index = line.get(24..28).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes);
+                scene.palette.get(crate::gpu::PaletteIndex(index)) == Some(hover)
+            })
+            .map(|line| (float(line, 0), float(line, 4)))
+            .collect()
+    }
+
+    /// Hovering a letter of a sketch text lights the whole text, as a click picks it, and no other
+    /// text: the second "IO", 20 mm above, lights alone when it is hovered.
+    #[test]
+    fn hovering_a_letter_lights_the_whole_text_and_no_other() {
+        let (mut h, sid, i, ring, _) = letters();
+        // The first text's I and O ring, read before the second text changes the profile list.
+        let state = h.app.session.world_state().unwrap();
+        let profiles = &state.sketch(sid).unwrap().profiles;
+        let (ring_at, i_at) = (profiles[ring].centroid, profiles[i].centroid);
+        h.app.run("sketch.text", json!({"text":"IO","at":[0,20],"height":10})).unwrap();
+        h.app.session.selection.clear();
+        h.app.cam.distance = 90.0;
+        h.frames(3);
+        // A point of the lit outlines near `x`, in the first text (y under 15) or the second.
+        let lit = |points: &[(f64, f64)], x: f64, second: bool| points.iter().any(|&(px, py)| (px - x).abs() < 3.0 && (py > 15.0) == second);
+        // Hover the I of the first text: its O's ring lights too, the second text stays dark.
+        let [px, py] = h.at(&json!({"sketch":[i_at.x, i_at.y]})).unwrap();
+        h.step(&json!({"move":[px, py]})).unwrap();
+        h.frames(2);
+        let points = hover_points(&h);
+        assert!(lit(&points, i_at.x, false), "the hovered letter is lit: {points:?}");
+        assert!(lit(&points, ring_at.x, false), "the other letter of the hovered text is lit: {points:?}");
+        assert!(!points.iter().any(|&(_, y)| y > 15.0), "the other text stays dark: {points:?}");
+        // Hover the second text's I: only that text lights.
+        let [px, py] = h.at(&json!({"sketch":[i_at.x, i_at.y + 20.0]})).unwrap();
+        h.step(&json!({"move":[px, py]})).unwrap();
+        h.frames(2);
+        let points = hover_points(&h);
+        assert!(lit(&points, i_at.x, true) && lit(&points, ring_at.x, true), "the second text lights whole: {points:?}");
+        assert!(!points.iter().any(|&(_, y)| y < 15.0), "the first text stays dark: {points:?}");
+    }
+
+    /// Extrude's Profiles list holds the letter I alone (picked with Shift), then Shift is released
+    /// and the pointer is on the I in the view. Returns the harness, the sketch, the I's profile, and
+    /// the x of the I and of the other letter, read before the dialog opens.
+    fn extrude_with_one_letter() -> (Harness, u64, usize, f64, f64) {
+        let (mut h, sid, i, ring, _) = letters();
+        let profiles = h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles.clone();
+        let (i_at, ring_at) = (profiles[i].centroid, profiles[ring].centroid);
+        h.app.session.selection.clear();
+        h.app.finish_sketch();
+        h.frames(3);
+        h.step(&json!({"start":"solid.extrude"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"world":[i_at.x, i_at.y, 0.0]},"shift":true})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Profile { sketch: sid, index: i }]);
+        h.step(&json!({"move":{"world":[i_at.x, i_at.y, 0.0]}})).unwrap();
+        h.frames(2);
+        (h, sid, i, i_at.x, ring_at.x)
+    }
+
+    /// A dialog row under the pointer lights exactly its item: the row of the one letter picked
+    /// does not light the other letter of its text.
+    #[test]
+    fn hovering_a_list_row_lights_only_that_letter() {
+        let (mut h, sketch, i, i_x, ring_x) = extrude_with_one_letter();
+        h.app.dialog.as_mut().unwrap().list_hover = Some((0, Sel::Profile { sketch, index: i }));
+        let points = hover_points(&h);
+        let near = |x: f64| points.iter().any(|&(px, _)| (px - x).abs() < 3.0);
+        assert!(near(i_x), "the row's letter is lit: {points:?}");
+        assert!(!near(ring_x), "the other letter of its text stays dark: {points:?}");
+    }
+
+    /// The pointer on a letter in the view, with the dialog open and nothing in its list, still
+    /// lights the whole text.
+    #[test]
+    fn hovering_a_letter_in_the_view_still_lights_the_whole_text_with_a_dialog_open() {
+        let (mut h, _, _, i_x, ring_x) = extrude_with_one_letter();
+        // The list is empty: a letter in it would be drawn as picked, not hovered.
+        h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
+        let points = hover_points(&h);
+        let near = |x: f64| points.iter().any(|&(px, _)| (px - x).abs() < 3.0);
+        assert!(near(i_x) && near(ring_x), "the whole text is lit: {points:?}");
+    }
+
     /// The style of text `link` in the active sketch.
     fn style_of(h: &Harness, link: &str) -> TextStyle {
         let sid = h.app.session.active_sketch.unwrap();
@@ -1736,5 +1988,21 @@ mod tests {
         assert_eq!(style_of(&h, &link).path, None);
         h.step(&json!({"widget":"Cancel"})).unwrap();
         assert_eq!(style_of(&h, &link), TextStyle::default());
+    }
+
+    #[test]
+    fn indic_text_uses_fallback_without_error_in_edit_text() {
+        let (mut h, link, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Text", "नमस्ते");
+        h.frames(3);
+        assert!(h.app.dialog.as_ref().unwrap().error.is_none());
+        ok(&mut h);
+        assert!(!editing(&h.app));
+        let sid = h.app.session.active_sketch.unwrap();
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        assert!(matches!(&sk.link(&link).unwrap().source, LinkSource::Text { text, font: None, .. } if text == "नमस्ते"));
+        assert!(!h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles.is_empty());
     }
 }

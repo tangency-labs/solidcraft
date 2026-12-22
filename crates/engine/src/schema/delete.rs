@@ -35,7 +35,7 @@ pub struct SelectionDeleteParams {
     #[serde(default)]
     pub preserve_projection_link: bool,
     /// What to delete, as selection items: `{"type": "feature", "id": 3}`, `{"type": "body",
-    /// "name": "Body1"}`, `{"type": "sketch_curve", "id": "c1"}` and so on. At most 10000. Items
+    /// "name": "Body1"}`, `{"type": "joint_origin", "name": "Seat"}` and so on. At most 10000. Items
     /// that can't be deleted (an origin plane, an edge or vertex, a profile outside the sketch
     /// being edited) are named in `skipped`.
     #[serde(default)]
@@ -102,6 +102,7 @@ impl JsonSchema for SelectionItems {
         let point = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
         let text = json!({"type": "string"});
         let count = json!({"type": "integer", "minimum": 0});
+        let opt_count = json!({"type": ["integer", "null"], "minimum": 0});
         // One object per kind of item: `type` and the keys it needs.
         let item = |kind: &str, keys: &[(&str, &Value)], optional: &[(&str, &Value)]| {
             let mut properties = serde_json::Map::new();
@@ -125,12 +126,13 @@ impl JsonSchema for SelectionItems {
             "items": {"anyOf": [
                 item("occurrence", &[("path", &path)], &[]),
                 item("body", &[("name", &text)], &[]),
+                item("joint_origin", &[("name", &text)], &[]),
                 item("edge", &[("body", &text), ("index", &count), ("point", &point)], &[]),
                 item("face", &[("body", &text), ("index", &count), ("point", &point)], &[]),
                 item("feature", &[("id", &count)], &[]),
                 item("drawing", &[("drawing", &id), ("object", &id)], &[]),
                 item("sketch_curve", &[("id", &text)], &[("sketch", &count)]),
-                item("sketch_point", &[("id", &text)], &[]),
+                item("sketch_point", &[("id", &text)], &[("sketch", &opt_count)]),
                 item("sketch_midpoint", &[("id", &text)], &[]),
                 item("external_sketch_curve", &[("sketch", &count), ("id", &text)], &[]),
                 item("external_sketch_point", &[("sketch", &count), ("id", &text)], &[]),
@@ -209,6 +211,15 @@ impl JsonSchema for JointList {
     }
 }
 
+/// One occurrence a delete removed (or would remove).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DeletedOccurrence {
+    /// The occurrence, by id.
+    pub occurrence: u64,
+    /// Its name (`Bracket:2`).
+    pub name: String,
+}
+
 /// What `selection.delete` returns. With `dry_run` it says what would happen.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SelectionDeleteResult {
@@ -219,14 +230,26 @@ pub struct SelectionDeleteResult {
     /// These sketches are also included by name in `deleted`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub emptied_ink_sketches: Vec<u64>,
+    /// The occurrences that went (or would go): the ones asked for, alone while their component
+    /// has others, and those a deleted component took with it. Left out when none went.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_occurrences: Vec<DeletedOccurrence>,
     /// The ids of the joints that went (or would go): the ones asked for, and those on an
     /// occurrence deleted.
     pub deleted_joints: Vec<u64>,
+    /// The names of the named joint origins that went (or would go): the ones asked for, and
+    /// those on an occurrence deleted. Left out when none went.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_joint_origins: Vec<String>,
     /// The bodies still there that got a Remove feature, by name.
     pub bodies: Vec<String>,
     /// The names of the features that would fail (or now fail) to rebuild without what went,
     /// also those after a rolled-back marker.
     pub would_fail: Vec<String>,
+    /// The names of the joints and mates that solved before and cannot now (the face, edge or
+    /// origin they hold would go or went). They stay in the design. Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub would_fail_joints: Vec<String>,
     /// Why some items were not deleted (an origin plane, an edge or vertex, …), each reason once.
     pub skipped: Vec<String>,
     /// A drawing's delete: the ids of the views that went, asked for or with them.
@@ -250,6 +273,13 @@ pub struct SelectionDeleteResult {
     /// A drawing's delete: the ids of the manual centre lines that went, with their views or on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub centre_lines: Option<Vec<String>>,
+    /// A drawing's delete: the ids of the pitch circles that went, with their views or on their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centre_circles: Option<Vec<String>>,
+    /// A drawing's delete: the ids of the revision tags that went. A tag sits on its sheet, so only
+    /// those asked for go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
     /// A drawing's delete: the ids of the placed symbols that went, with their views or on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed_symbols: Option<Vec<String>>,

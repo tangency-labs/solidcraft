@@ -310,7 +310,7 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
         plugin.ribbon_groups = runtime.ribbon_groups;
         plugin.groups = runtime.permissions.command_groups;
     }
-    plugin.images = crate::plugin_images::load_with_groups(dir, &plugin.id, &plugin.entries, &plugin.ribbon_groups);
+    plugin.images = crate::plugin_images::load_all(dir, &plugin.id, &plugin.entries, &plugin.ribbon_groups, Some(&plugin.declarations));
     plugin.swatches = crate::plugin_images::load_swatches(dir, &plugin.entries);
     Ok((plugin, executable))
 }
@@ -968,6 +968,7 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
                 crate::scenario::publish_target("prefs:plugins:install_url", url.rect);
                 if url.clicked() {
                     app.plugin_install.url = Some(String::new());
+                    app.plugin_install.url_focus = true;
                 }
             }
         });
@@ -1023,7 +1024,8 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
         }
         ui.add_space(8.0);
         let was_expanded = app.preferences.plugin_limits_expanded;
-        let advanced = crate::ui_kit::checkbox(ui, tr!("prefs.plugins_advanced_limits"), &mut app.preferences.plugin_limits_expanded);
+        let advanced = crate::ui_kit::checkbox(ui, tr!("prefs.plugins_advanced_limits"), &mut app.preferences.plugin_limits_expanded)
+            .backing_on_hover_text(tr!("prefs.plugins_advanced_limits_tip"));
         crate::scenario::publish_target("prefs:plugins:advanced_limits", advanced.rect);
         if was_expanded && !app.preferences.plugin_limits_expanded {
             // Do not leave a hidden, unfinished fuel or memory change pending for Apply.
@@ -1240,6 +1242,45 @@ fn plugin_settings(app: &mut SolveApp, ui: &mut egui::Ui, plugin: &Plugin, on: b
             }
         });
     });
+}
+
+/// Each plugin effect that is on, with a switch to turn it off, also when its plugin is off or gone.
+pub(crate) fn effects_on(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let prefs = &app.preferences;
+    let on = [("panel", prefs.panel_shader.clone()), ("background", prefs.background_shader.clone()), ("tint", prefs.tint_shader.clone())];
+    if on.iter().all(|(_, key)| key.is_empty()) {
+        return;
+    }
+    let dir = if cfg!(target_arch = "wasm32") { None } else { app.session.plugin_state.plugins_dir() };
+    let plugins = dir.map(|dir| crate::plugin_slots::preferences_inventory(app, &dir)).unwrap_or_default();
+    for (kind, key) in on.into_iter().filter(|(_, key)| !key.is_empty()) {
+        let (owner, shader) = key.split_once('/').unwrap_or((key.as_str(), key.as_str()));
+        let plugin = plugins.iter().find(|p| p.id == owner);
+        let (kind_label, listed) = match kind {
+            "panel" => ("prefs.panel_shader", plugin.map(|p| &p.panels)),
+            "background" => ("prefs.background_shader", plugin.map(|p| &p.shaders)),
+            _ => ("prefs.tint_shader", plugin.map(|p| &p.tints)),
+        };
+        let name = listed.and_then(|list| list.iter().find(|(k, _)| *k == key)).map_or(shader, |(_, name)| name.as_str());
+        let label = solidcraft_ui_text::format(
+            "prefs.plugin_effect",
+            &[("kind", solidcraft_ui_text::tr(kind_label)), ("name", name), ("plugin", plugin.map_or(owner, |p| p.name.as_str()))],
+        );
+        let mut still_on = true;
+        crate::ui_kit::row(ui, &label, |ui| {
+            let switch = crate::ui_kit::theme_option_switch(ui, &label, &mut still_on)
+                .backing_on_hover_text(solidcraft_ui_text::tr_by_id("prefs.plugin_effect_tip"));
+            crate::scenario::publish_target(&format!("prefs:plugin_effect:{kind}"), switch.rect);
+        });
+        if !still_on {
+            let prefs = &mut app.preferences;
+            match kind {
+                "panel" => prefs.panel_shader.clear(),
+                "background" => prefs.background_shader.clear(),
+                _ => prefs.tint_shader.clear(),
+            }
+        }
+    }
 }
 
 /// A shader's settings as sliders, stored in `shader_settings` as `key/setting`.
@@ -2038,6 +2079,101 @@ mod tests {
         assert!(h.app.plugin_install.url.is_some(), "the URL form opens");
     }
 
+    /// Install from URL… hands the keyboard to its repository field, as other one-field prompts
+    /// do, so typing fills it and not the Preferences search behind the dialog (#35802). Also
+    /// while the window itself is not focused (the control channel types into it then, as an
+    /// agent driving the app or a display without a window manager does): egui's field still
+    /// takes the text, so Preferences must leave it alone.
+    #[cfg(not(feature = "mas"))]
+    #[test]
+    fn install_from_url_field_takes_the_keyboard_from_preferences_search() {
+        for window_unfocused in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.prefs", serde_json::json!({"open": "Plugins"}));
+            h.frames(3);
+            h.step(&serde_json::json!({"click": {"handle": "prefs:plugins:install_url"}})).expect("press Install from URL…");
+            h.window_unfocused = window_unfocused;
+            h.frames(3);
+            assert!(crate::scenario::rect_of("prefs:plugins:url").is_some(), "the URL form is open");
+            h.step(&serde_json::json!({"text": "abc"})).expect("type an address");
+            h.frames(2);
+            assert_eq!(h.app.prefs_window.shell.filter, "", "typed text went to Preferences search (window unfocused: {window_unfocused})");
+            assert_eq!(
+                h.app.plugin_install.url.as_deref(),
+                Some("abc"),
+                "the repository field holds the typed text (window unfocused: {window_unfocused})"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "mas"))]
+    fn key(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// The URL form's field takes the keyboard once when the form opens, not on every frame: Tab
+    /// moves on to Cancel (Review package waits for an address), typing then still stays out of the
+    /// Preferences search, and Space presses Cancel (#35802).
+    #[cfg(not(feature = "mas"))]
+    #[test]
+    fn install_from_url_tab_reaches_cancel_and_space_presses_it() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", serde_json::json!({"open": "Plugins"}));
+        h.frames(3);
+        h.step(&serde_json::json!({"click": {"handle": "prefs:plugins:install_url"}})).expect("press Install from URL…");
+        h.frames(3);
+        let field = h.ctx.memory(|m| m.focused()).expect("the repository field has the keyboard");
+        h.frame_with(vec![key(egui::Key::Tab, true), key(egui::Key::Tab, false)]);
+        h.frames(3);
+        let now = h.ctx.memory(|m| m.focused());
+        assert!(now.is_some() && now != Some(field), "Tab leaves the repository field: {now:?}");
+        h.frame_with(vec![egui::Event::Text("xyz".into())]);
+        h.frames(2);
+        assert_eq!(h.app.prefs_window.shell.filter, "", "typing after Tab went to Preferences search");
+        assert_eq!(h.app.plugin_install.url.as_deref(), Some(""), "typing after Tab went to the repository field");
+        h.frame_with(vec![key(egui::Key::Space, true)]);
+        h.frame_with(vec![key(egui::Key::Space, false)]);
+        h.frames(2);
+        assert!(h.app.plugin_install.url.is_none(), "Space pressed Cancel");
+        assert!(h.app.plugin_install.ask.is_none() && !busy(&h.app), "Cancel fetched nothing");
+    }
+
+    /// On Home, Preferences draws before the URL form, so it reads the form's claim on the keys a
+    /// frame late: once the form closes, the next frame's typing goes to the Preferences search
+    /// again rather than nowhere (#35802). The window is unfocused so that only the form's own
+    /// claim is under test, not its field's.
+    #[cfg(not(feature = "mas"))]
+    #[test]
+    fn typing_right_after_the_url_form_closes_reaches_preferences_search() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = true;
+        h.call("ui.prefs", serde_json::json!({"open": "Plugins"}));
+        h.frames(3);
+        h.step(&serde_json::json!({"click": {"handle": "prefs:plugins:install_url"}})).expect("press Install from URL…");
+        h.window_unfocused = true;
+        h.frames(3);
+        assert!(h.app.home.open, "Preferences shows over Home");
+        let field = crate::scenario::rect_of("prefs:plugins:url").expect("the URL form is open");
+        // The form's Cancel: Preferences' own footer has one too, further down.
+        let cancel = crate::scenario::handles("dialog:Cancel")
+            .into_iter()
+            .map(|(_, at)| at)
+            .filter(|at| at.y > field.bottom())
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("the form's Cancel");
+        h.frame_with(vec![egui::Event::PointerMoved(cancel)]);
+        let button =
+            |pressed| egui::Event::PointerButton { pos: cancel, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.frame_with(vec![button(true)]);
+        h.frame_with(vec![button(false)]);
+        assert!(h.app.plugin_install.url.is_none(), "Cancel closed the form");
+        h.frame_with(vec![egui::Event::Text("q".into())]);
+        h.frames(2);
+        assert_eq!(h.app.prefs_window.shell.filter, "q", "typing right after the form closed went nowhere");
+    }
+
     /// The Mac App Store build (`mas`, issue #26091) installs plugins from a file only: Install
     /// plugin… stays, Install from URL… is left out for a short note, and a URL form opened any
     /// other way closes without fetching anything (App Review guideline 2.5.2).
@@ -2669,5 +2805,114 @@ mod tests {
         assert!(matches_query(&plugin, "commercial"));
         assert!(matches_query(&plugin, "0.1"));
         assert!(!matches_query(&plugin, "bearing"));
+    }
+
+    const GLASS: &str = r#"{"id":"test-glass","name":"Test glass","version":"1","description":"","capabilities":["shaders@0.2"],"shaders":[
+        {"id":"frost","name":"Frost","kind":"panel","source":"frost.wgsl"},
+        {"id":"sky","name":"Sky","kind":"background","source":"sky.wgsl"},
+        {"id":"amber","name":"Amber","kind":"tint","source":"amber.wgsl"}]}"#;
+
+    fn appearance(installed: bool, set: impl FnOnce(&mut crate::prefs::Prefs)) -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let dir = h.dir.join("plugins");
+        std::fs::create_dir_all(&dir).unwrap();
+        if installed {
+            write(&dir, "test-glass", GLASS);
+        }
+        // Frames already ran: this also drops whatever they read of the folder while it was empty.
+        h.use_plugins_dir(dir);
+        set(&mut h.app.preferences);
+        h.call("ui.resize", serde_json::json!({"width":1600,"height":1100}));
+        h.call("ui.prefs", serde_json::json!({"language":"en","open":"Appearance"}));
+        h.frames(4);
+        h
+    }
+
+    fn effect_rows() -> Vec<&'static str> {
+        ["panel", "background", "tint"]
+            .into_iter()
+            .filter(|kind| crate::scenario::handle_at(&format!("prefs:plugin_effect:{kind}")).is_some())
+            .collect()
+    }
+
+    fn shows(label: &str) -> bool {
+        crate::scenario::handle_at(&format!("prefs:theme_option_switch:{label}")).is_some()
+    }
+
+    fn click(h: &mut crate::scenario::Harness, handle: &str) {
+        crate::prefs::reveal_preference(h, handle);
+        h.step(&serde_json::json!({"click":{"handle":handle}})).unwrap();
+        h.frames(3);
+    }
+
+    fn effects(h: &crate::scenario::Harness) -> [&str; 3] {
+        let p = &h.app.preferences;
+        [p.panel_shader.as_str(), p.background_shader.as_str(), p.tint_shader.as_str()]
+    }
+
+    #[test]
+    fn plugin_effects_that_are_on_show_in_appearance_and_switch_off_there() {
+        let mut h = appearance(true, |p| {
+            p.panel_shader = "test-glass/frost".into();
+            p.background_shader = "test-glass/sky".into();
+            p.tint_shader = "test-glass/amber".into();
+        });
+        assert_eq!(effect_rows(), ["panel", "background", "tint"]);
+        assert!(shows("Panel backdrop: Frost (Test glass)"));
+        assert!(shows("Background effect: Sky (Test glass)"));
+        assert!(shows("Tint: Amber (Test glass)"));
+        click(&mut h, "prefs:plugin_effect:panel");
+        assert_eq!(effects(&h), ["", "test-glass/sky", "test-glass/amber"]);
+        assert_eq!(effect_rows(), ["background", "tint"]);
+        click(&mut h, "prefs:plugin_effect:background");
+        click(&mut h, "prefs:plugin_effect:tint");
+        assert_eq!(effects(&h), ["", "", ""]);
+        assert!(effect_rows().is_empty());
+    }
+
+    #[test]
+    fn a_turned_off_plugins_effect_still_shows_in_appearance_and_clears() {
+        let mut h = appearance(true, |p| {
+            p.disabled_plugins.insert("test-glass".into());
+            p.panel_shader = "test-glass/frost".into();
+        });
+        assert_eq!(effect_rows(), ["panel"]);
+        assert!(shows("Panel backdrop: Frost (Test glass)"));
+        click(&mut h, "prefs:plugin_effect:panel");
+        assert_eq!(effects(&h), ["", "", ""]);
+        assert!(h.app.preferences.disabled_plugins.contains("test-glass"), "the plugin stays off");
+        assert!(effect_rows().is_empty());
+    }
+
+    #[test]
+    fn a_removed_plugins_effect_still_shows_in_appearance_and_clears() {
+        let mut h = appearance(false, |p| p.tint_shader = "test-glass/amber".into());
+        assert_eq!(effect_rows(), ["tint"]);
+        assert!(shows("Tint: amber (test-glass)"));
+        click(&mut h, "prefs:plugin_effect:tint");
+        assert_eq!(effects(&h), ["", "", ""]);
+        assert!(effect_rows().is_empty());
+    }
+
+    #[test]
+    fn appearance_has_no_plugin_effect_rows_when_none_is_on() {
+        let _h = appearance(true, |_| {});
+        assert!(effect_rows().is_empty());
+    }
+
+    #[test]
+    fn choosing_a_theme_leaves_plugin_effects_on() {
+        let mut h = appearance(true, |p| {
+            p.panel_shader = "test-glass/frost".into();
+            p.background_shader = "test-glass/sky".into();
+            p.tint_shader = "test-glass/amber".into();
+        });
+        for theme in ["light", "dark"] {
+            click(&mut h, &format!("prefs:theme:{theme}"));
+            assert_eq!(h.app.preferences.theme, theme);
+            assert_eq!(effects(&h), ["test-glass/frost", "test-glass/sky", "test-glass/amber"]);
+            assert_eq!(effect_rows(), ["panel", "background", "tint"]);
+        }
     }
 }
