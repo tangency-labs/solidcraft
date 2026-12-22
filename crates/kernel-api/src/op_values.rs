@@ -73,6 +73,11 @@ pub struct FaceOffset {
     /// source's own whichever way they meet it. Not set where only the offset's geodesics went on
     /// onto a joined face: its curves are then the picked source's alone, in its order.
     pub continued: bool,
+    /// Why the offset does not run on everywhere it would, where that is not for want of a face to
+    /// run on to (a crease, a corner and the outline are `stopped_at`): the joined faces could not
+    /// be read, carrying on across them failed (a fold, too many faces, a fit past the tolerance)
+    /// so it stays on one face, or a piece it runs on along was left out. Each with its reason.
+    pub warnings: Vec<String>,
     /// From an edge: the edge's point nearest the point asked, where the link finds the edge
     /// again next time (so it follows the edge as the model changes).
     pub edge_at: Option<Vec3>,

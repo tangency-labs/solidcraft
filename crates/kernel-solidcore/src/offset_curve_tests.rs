@@ -427,3 +427,61 @@ fn an_offset_from_the_picked_edge_alone_is_not_continued() {
     assert!((total - 10.0).abs() < 2e-3, "{total}");
     assert!(!r.continued, "{r:?}");
 }
+
+/// Carrying on that fails says so and keeps the face's own offset. On the issue's sheet (#34046) a
+/// line on the plane from (14, 0, 5) to (17, 0, 9), 5 long along (3, 4) / 5, offset 5 toward +x
+/// along (4, -3) / 5 is the line (18, 0, 2)-(21, 0, 6) unrolled: it crosses onto the cylinder at
+/// x = 20, 2/3 along. The curvature jumps there (the plane's 0 to the cylinder's (3/5)² / 10), so
+/// no cubic through the kernel's 1025 stations is within 1e-9 of it (its spans are 0.005 long: an
+/// error of about 0.036 · 0.005² / 30 = 3e-8), though every sliver of it is. It stays on the plane,
+/// as before #34046, where the offset is straight: (18, 0, 2)-(20, 0, 14/3), 10/3 long, with a
+/// warning. At the usual tolerance it is carried on, 5 long, without one.
+#[test]
+fn an_offset_that_cannot_be_carried_on_stays_on_its_face_and_says_why() {
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let body = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }, quarter]], 0.0, 10.0).unwrap();
+    let on_plane = Vec3::new(10.0, 0.0, 5.0);
+    let plane = (0..2).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(on_plane, 1e-6).is_some()).unwrap();
+    let line = [(brep::Curve::Line { start: [14.0, 0.0, 5.0], end: [17.0, 0.0, 9.0] }, [0.0, 1.0])];
+    let toward = Vec3::new(18.0, 0.0, 4.0);
+    let r = offset_on_face(&body, plane, OffsetFrom::Curves(&line), 5.0, toward, TOL).unwrap();
+    let total: f64 = r.curves.iter().map(length).sum();
+    assert!((total - 5.0).abs() < 1e-3 && r.warnings.is_empty(), "{total} {r:?}");
+
+    let r = offset_on_face(&body, plane, OffsetFrom::Curves(&line), 5.0, toward, 1e-9).unwrap();
+    let total: f64 = r.curves.iter().map(length).sum();
+    assert!((total - 10.0 / 3.0).abs() < 1e-4, "{total} {r:?}");
+    assert!(r.clipped, "{r:?}");
+    assert_eq!(r.warnings.len(), 1, "{r:?}");
+    assert!(r.warnings[0].contains("not carried on across a smooth edge") && r.warnings[0].contains("tolerance"), "{r:?}");
+}
+
+/// A piece of the chain that cannot be offset is left out and said. Two coplanar sheets sewn along
+/// x = 20: the square A, x and y in [0, 20], and B beside it, whose bottom edge is the quarter
+/// circle R3 about (20, 3) up from A's bottom edge, tangent to it. The offset 5 of A's bottom edge
+/// is the line y = 5, 20 long; along the arc, 5 is past its radius 3, so it folds over itself.
+#[test]
+fn a_piece_of_the_chain_that_folds_is_said() {
+    let a = patch_region(
+        &Plane::XY,
+        &Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]), holes: vec![] },
+    )
+    .unwrap();
+    let side = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+    let arc = Seg2::Arc { center: Vec2::new(20.0, 3.0), radius: 3.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let outer = Loop2 { segs: vec![arc, side([23.0, 3.0], [23.0, 20.0]), side([23.0, 20.0], [20.0, 20.0]), side([20.0, 20.0], [20.0, 0.0])] };
+    let b = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+    let body = stitch(&[&a, &b], 1e-6).unwrap();
+    let on_a = Vec3::new(10.0, 10.0, 0.0);
+    // both faces lie on the plane z = 0: A's trims hold the point
+    let holds = |f: usize| {
+        let trims = crate::iso::FaceTrims::new(&body, f).unwrap();
+        trims.uv_of(on_a, 1e-6).is_some_and(|uv| trims.contains(uv, [1e-6; 2]))
+    };
+    let face = (0..2).find(|&f| holds(f)).unwrap();
+    let r = offset_on_face(&body, face, OffsetFrom::Edge(Vec3::new(10.0, 0.0, 0.0)), 5.0, on_a, TOL).unwrap();
+    let total: f64 = r.curves.iter().map(length).sum();
+    assert!((total - 20.0).abs() < 1e-3 && r.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.y - 5.0).abs() < 1e-6)), "{total} {r:?}");
+    assert!(!r.continued, "{r:?}");
+    assert!(r.warnings.iter().any(|w| w.contains("folds over itself")), "{r:?}");
+}

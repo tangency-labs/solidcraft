@@ -254,7 +254,7 @@ fn edit_reopens_the_offset_curve_and_ok_changes_it_in_place() {
     assert!((ys.clone().fold(f64::INFINITY, f64::min)).abs() < 1e-9 && (ys.fold(f64::NEG_INFINITY, f64::max) - 30.0).abs() < 1e-9);
 }
 
-/// The status line's words for a reply, and none for a reply without a deviation.
+/// The status line's words for a reply, its first warning after them, and none for a reply without a deviation.
 #[test]
 fn the_status_line_gives_the_deviation_and_a_cut() {
     assert_eq!(
@@ -266,6 +266,11 @@ fn the_status_line_gives_the_deviation_and_a_cut() {
         solidcraft_ui_text::format("ui.offset_curve_done_clipped", &[("deviation", "0.000000")])
     );
     assert_eq!(status(&json!({"link": "j1"})), None);
+    // the first of its warnings after them
+    assert_eq!(
+        status(&json!({"deviation": 0.0, "clipped": true, "warnings": ["the offset stays on one face.", "more"]})).unwrap(),
+        format!("{} the offset stays on one face.", solidcraft_ui_text::format("ui.offset_curve_done_clipped", &[("deviation", "0.000000")]))
+    );
 }
 
 /// Remember dialog values on: an Edit's OK keeps its values for the next Offset Curve, but not

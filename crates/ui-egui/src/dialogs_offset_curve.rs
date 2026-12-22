@@ -150,11 +150,17 @@ pub fn edit(app: &mut SolveApp, link: &str) -> bool {
 }
 
 /// What the status line says after OK: the deviation the command reports, and whether the face's
-/// edge cut the curve short. `None` for a reply without a deviation.
+/// edge cut the curve short, then the first of its warnings (why it did not run on across a smooth
+/// edge). `None` for a reply without a deviation.
 pub fn status(reply: &Value) -> Option<String> {
     let deviation = reply.get("deviation").and_then(Value::as_f64)?;
     let id = if reply.get("clipped").and_then(Value::as_bool).unwrap_or(false) { "ui.offset_curve_done_clipped" } else { "ui.offset_curve_done" };
-    Some(solidcraft_ui_text::format(id, &[("deviation", &format!("{deviation:.6}"))]))
+    let mut said = solidcraft_ui_text::format(id, &[("deviation", &format!("{deviation:.6}"))]);
+    if let Some(w) = reply.get("warnings").and_then(Value::as_array).and_then(|w| w.first()).and_then(Value::as_str) {
+        said.push(' ');
+        said.push_str(w);
+    }
+    Some(said)
 }
 
 #[cfg(test)]
