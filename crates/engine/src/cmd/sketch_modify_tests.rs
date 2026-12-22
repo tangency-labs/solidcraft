@@ -557,6 +557,38 @@ fn analytic_trim_and_break_use_freeform_cutters() {
     assert!(shape.dist(Vec2::new(4.8296, 1.2941)) > 0.5);
 }
 
+/// #34203: Trim on a spline in a large sketch was refused with "intersection work limit
+/// exceeded": every short line of the sketch was tested against each span of the spline along its
+/// whole infinite line, so lines that never meet the spline used up the limit. Those lines are
+/// passed over now, and the trim cuts where it does with no other lines in the sketch.
+#[test]
+fn trim_on_a_spline_in_a_large_sketch_passes_over_lines_far_from_it() {
+    let trimmed = |band: usize, above: usize| {
+        let mut s = new_sketch();
+        let points: Vec<[f64; 2]> = (0..40).map(|i| [10.0 * i as f64, if i % 2 == 0 { -10.0 } else { 10.0 }]).collect();
+        let spline = ids(&run(&mut s, "sketch.spline.control_point", json!({"points": points, "connect": false}))["curves"])[0].clone();
+        run(&mut s, "sketch.line", json!({"points": [[105, -30], [105, 30]], "connect": false}));
+        // Short lines that do not touch the spline: `band` inside its height, `above` over it.
+        for (n, low) in [(band, -4.0), (above, 96.0)] {
+            for i in 0..n {
+                let (x, y) = (1000.0 + 5.0 * (i % 20) as f64, low + 8.0 * i as f64 / n as f64);
+                run(&mut s, "sketch.line", json!({"points": [[x, y], [x + 2.0, y]], "connect": false}));
+            }
+        }
+        match s.execute("sketch.trim", &json!({"curve": spline, "at": [52, 3]})) {
+            Ok(_) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let sk = sketch(&s);
+        Ok((0..sk.curves.len()).filter(|&ci| sk.curves[ci].kind.is_freeform()).map(|ci| format!("{:?}", sk.exact_segs(ci))).collect::<Vec<_>>())
+    };
+    let alone = trimmed(0, 0).unwrap();
+    assert_eq!(alone.len(), 1, "one spline piece is left: {alone:?}");
+    for (band, above) in [(400, 0), (0, 1000), (400, 1000)] {
+        assert_eq!(trimmed(band, above).as_ref(), Ok(&alone), "{band} lines in the band, {above} above it");
+    }
+}
+
 /// #15619: two crossing lines trimmed back to a corner hold it with one Coincident. The first
 /// trim pins its new end on the other line; the second joins the ends, and that pin goes.
 #[test]
@@ -7287,6 +7319,56 @@ fn freeform_offsets_trim_folds_and_round_chain_corners_into_an_extrudable_wall()
         assert_eq!(volume.len(), 1);
         assert!(volume[0] > 0.0 && (volume[0] - 10.0 * ring).abs() < 0.02 * volume[0], "{volume:?} against {areas:?}");
     }
+}
+
+#[test]
+fn a_splines_offset_trims_the_fold_of_a_hook_at_its_end() {
+    // #33927: the last two control points nearly meet, so the spline ends in a hook far
+    // smaller than the offset distance. On the hook's inner side the plain offset folds there
+    // and its tail runs back over the source without crossing the rest of the offset: it was
+    // refused ("no interior certificate correspondence"). The offset is cut back where it stops
+    // being the distance from the source, the end piece trimmed away. The last point 1 mm past
+    // the third one folds nothing and builds as before. (The hook's outer side, where the offset
+    // swings round the hook, is a fit of its own and not this.)
+    for last in [[19.996, 0.003], [19.9, 0.01], [19.0, 0.1], [21.0, -0.1]] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 1], [20, 0], last]}));
+        let before = s.doc.to_json();
+        let out = run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": "0.5", "chain": false}));
+        let curves = ids(&out["curves"]);
+        assert!(!curves.is_empty(), "{last:?}: {out}");
+        // The offset's distance from the spline and how far it runs are checked where the cut is
+        // made (solidcore's `cad_geom::offset_ends` and the sketch's freeform offset tests); here
+        // the command builds it, its distance drives it and undo takes it back.
+        let curves_now = |s: &Session| curves.iter().filter(|c| sketch(s).curve_index(c).is_some()).count();
+        assert_eq!(curves_now(&s), curves.len(), "{last:?}: {out}");
+        let built = s.doc.to_json();
+        // The distance still drives it: a rebuild at another distance trims it again.
+        let param = out["param"].as_str().unwrap_or_else(|| panic!("the offset is driven by its distance: {out}"));
+        run(&mut s, "parameters.change", json!({"name": param, "expression": "0.4 mm"}));
+        assert_eq!(curves_now(&s), curves.len(), "{last:?}: the rebuild at 0.4 mm keeps the offset");
+        assert_ne!(s.doc.to_json(), built, "{last:?}: the rebuild at 0.4 mm moves the offset");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "{last:?}");
+    }
+}
+
+#[test]
+fn a_hooked_splines_offset_that_passes_its_other_end_too_closely_is_still_refused() {
+    // #33927 review: the hook at the first point is cut back, but the spline's last point
+    // (0, -2) comes back 0.5 mm from the offset's point (0, -1.5), nearer than the distance
+    // 1.5 mm. Cutting the ends does not mend that, so the offset is refused as in 0.69.0.
+    let mut s = new_sketch();
+    let points = json!([[-14.336, -0.378], [-15, 0], [-5, 0], [0, 0], [5, 0], [9, 0], [10, -5], [6, -8], [1, -6], [1, -5], [0, -2]]);
+    run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+    let before = s.doc.to_json();
+    let error = match s.execute("sketch.offset", &json!({"curves": ["s1"], "distance": "-1.5", "chain": false})) {
+        Ok(out) => panic!("the offset passes (0, -2) 0.5 mm away and must be refused: {out}"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("larger than the tightest bend on that side"), "{error}");
+    assert_eq!(s.doc.to_json(), before, "a refused offset leaves the sketch as it was");
 }
 
 #[test]

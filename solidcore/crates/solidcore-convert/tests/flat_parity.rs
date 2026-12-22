@@ -262,7 +262,7 @@ fn one(
     z.as_object_mut().unwrap().remove("version");
     // `PARITY_DUMP=<dir>` and `PARITY_ONLY=<part of a name>`: both records written there
     if let (Ok(dir), Ok(only)) = (std::env::var("PARITY_DUMP"), std::env::var("PARITY_ONLY")) {
-        if name.contains(&only) {
+        if name.contains(&only.replace('\\', "/")) {
             let stem = name.replace(['/', ':'], "_");
             std::fs::write(format!("{dir}/{stem}.in.json"), a.to_string()).unwrap();
             std::fs::write(format!("{dir}/{stem}.out.json"), z.to_string()).unwrap();
@@ -586,7 +586,12 @@ fn parity(stride: usize) {
             .read_to_string(&mut text)
             .unwrap();
         let records: Value = serde_json::from_str(&text).unwrap();
-        let short = f.strip_prefix(corpus()).unwrap_or(&f).display().to_string();
+        // The pinned body names use forward slashes on every platform.
+        let short = f
+            .strip_prefix(corpus())
+            .unwrap_or(&f)
+            .to_string_lossy()
+            .replace('\\', "/");
         for (id, how) in bodies {
             let record: Record = serde_json::from_value(records[&id].clone()).unwrap();
             let unchecked: Vec<usize> = how["unchecked"]
