@@ -3,7 +3,7 @@
 //!
 //! Deviations: no upstream counterpart. No recursion; all walks are source-count bounded.
 
-use cad_geom::simple_region::proven_simple;
+use cad_geom::simple_region::{proven_simple, simple_region_gap};
 use cad_values::profile::{Loop2, Region2};
 use solidcore_kernel::math::det;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -22,7 +22,7 @@ use solidcore_kernel::{Brep, Result};
 
 use super::geometry::{MeshPlane, normalize};
 use super::topology::{self, Face, Region, Side};
-use super::{MAX_WALL_WORK, ReconstructionError, TriMesh, invalid, native};
+use super::{MAX_WALL_WORK, ReconstructionError, TriMesh, invalid, mesh_size, native};
 
 const COPLANAR: f64 = 1e-7;
 type Owners = BTreeMap<(u32, u32), usize>;
@@ -620,10 +620,10 @@ fn coplanar_area(mesh: &TriMesh, (n, distance): (Vec3, f64), t: usize) -> Result
 ///
 /// Where the two sides of a fold lie on each other they bound nothing, so the surface there is
 /// the sum of the triangles' signed areas. That sum has the joined triangles' boundary, whose
-/// edges are the ones a single one of them uses. When this boundary is one simple region
+/// edges are the ones a single one of them uses. When this boundary is proven one simple region
 /// ([`net_region`]) the sum covers the region once and everything else zero times, so the region
-/// is the face. Any other boundary covers some place twice or backwards, or pinches at a vertex:
-/// no single face has it, and the groups stay as they are.
+/// is the face. Without that proof all the groups that meet at the folds stay as they are: the
+/// boundary crosses or touches itself, encloses two regions apart, or has a part too thin.
 fn cancel_folds(
     k: &Kernel,
     mesh: &TriMesh,
@@ -737,10 +737,10 @@ fn cancel_folds(
 }
 
 /// `plane`, turned to the side the triangles' signed areas add up on, when all of them lie on it
-/// and their net boundary is one simple region: closed loops that share no vertex and keep the
-/// body's zone tolerance apart, one outer loop with every other loop a hole in it. `None` when
-/// any of that is not shown, or past the bound on the pairs of edges compared (`work` counts
-/// them over the whole mesh).
+/// and their net boundary is one simple region: closed loops that share no vertex, one outer loop
+/// with every other loop a hole in it, all of it [`simple_region_gap`] apart, so the kernel's
+/// checks take the face. `None` when any of that is not shown, or past the bound on the pairs of
+/// edges compared (`work` counts them over the whole mesh).
 pub(super) fn net_region(
     mesh: &TriMesh,
     triangles: &[usize],
@@ -776,7 +776,15 @@ pub(super) fn net_region(
         return Ok(None);
     }
     *work += pairs;
-    let Some(frame) = MeshPlane::from_normal(normal * distance, normal) else {
+    let rim = next
+        .keys()
+        .map(|&v| point(mesh, v))
+        .collect::<Result<Vec<_>>>()?;
+    // Measured from a corner of the face, so its place in the model costs no digits.
+    let Some(frame) = rim
+        .first()
+        .and_then(|&origin| MeshPlane::from_normal(origin, normal))
+    else {
         return Ok(None);
     };
     let mut region = Region2::default();
@@ -805,7 +813,8 @@ pub(super) fn net_region(
             region.holes.push(lp);
         }
     }
-    Ok((outers == 1 && proven_simple(&region, topology::ZONE)).then_some((normal, distance)))
+    let gap = simple_region_gap(mesh_size(&rim));
+    Ok((outers == 1 && proven_simple(&region, gap)).then_some((normal, distance)))
 }
 
 /// Split any planar triangle group whose boundary has a vertex with out-degree >= 2.

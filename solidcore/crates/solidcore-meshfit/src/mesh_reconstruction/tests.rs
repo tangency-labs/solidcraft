@@ -965,7 +965,7 @@ fn a_fold_in_a_flat_face_cancels_to_the_area_that_is_left() {
 /// A pyramid 6 mm high on a 10 mm square whose base is a fan about one point of its plane. The
 /// fan's signed areas add up to the square wherever the point lies. Beside one side of the
 /// square one triangle of the fan folds back, beside a corner two do, and what sticks out is
-/// covered once each way. The base is the square, in any position: 5 faces, 8 edges, 5
+/// covered once each way. Inside it nothing folds: that fan converts so already. The base is the square, in any position: 5 faces, 8 edges, 5
 /// vertices, 200 mm3.
 #[test]
 fn a_flat_fan_about_a_point_outside_its_face_is_that_face() {
@@ -1041,9 +1041,10 @@ fn a_fold_over_a_hole_keeps_the_hole() {
 }
 
 /// Two triangles on one side, (0, 0) to (10, 0), the second folded back over the first: they
-/// leave a face when the second's third corner lies inside the first triangle. On its boundary
-/// or past it the net boundary touches or crosses itself, off its plane the two are no fold, and
-/// two triangles that meet at one corner only pinch there.
+/// leave a face when one lies inside the other but for that side. With the second's third corner
+/// on the first's boundary or beside it the net boundary touches or crosses itself, off the plane
+/// the two are no fold, 1e-5 mm below the first's corner they leave slivers no solid has room for,
+/// and two triangles that meet at one corner only pinch there.
 #[test]
 fn a_fold_leaves_a_face_only_where_its_net_boundary_is_simple() {
     let net = |corner: Vec3, triangles: Vec<[u32; 3]>, facing: f64| {
@@ -1071,14 +1072,37 @@ fn a_fold_leaves_a_face_only_where_its_net_boundary_is_simple() {
         assert_eq!(net(inside, fold.clone(), facing), up);
         assert_eq!(net(inside, turned.clone(), facing), down);
     }
+    // The first triangle, 40 mm2, inside the second, 60 mm2.
+    let above = Vec3::new(5., 12., 0.);
+    assert_eq!(net(above, fold.clone(), 1.), down);
     for (what, corner) in [
+        ("a sliver", Vec3::new(5., 8. - 1e-5, 0.)),
         ("on the boundary", Vec3::new(7.5, 4., 0.)),
-        ("past the boundary", Vec3::new(12., 4., 0.)),
+        ("beside the triangle", Vec3::new(12., 4., 0.)),
         ("off the plane", Vec3::new(5., 2., 1e-3)),
     ] {
         assert_eq!(net(corner, fold.clone(), 1.), None, "{what}");
     }
     assert_eq!(net(inside, vec![[0, 1, 2], [2, 5, 4]], 1.), None, "a pinch");
+}
+
+/// A fold can leave a strip. One 0.01 mm wide is a face; one 5e-6 mm wide is thinner than the
+/// kernel tells two edges apart (2e-5 mm), and the two sides of the fold stay as they were.
+#[test]
+fn a_fold_leaves_no_face_too_thin_for_the_kernel() {
+    for (width, face) in [(0.01, true), (5e-6, false)] {
+        let mesh = TriMesh {
+            positions: vec![
+                Vec3::ZERO,
+                Vec3::new(10., 0., 0.),
+                Vec3::new(10., width, 0.),
+                Vec3::new(0., width, 0.),
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        };
+        let net = faceted::net_region(&mesh, &[0, 1], (Vec3::Z, 0.), &mut 0).unwrap();
+        assert_eq!(net.is_some(), face, "{width}");
+    }
 }
 
 /// A cube with one edge chamfered 5e-6 mm across: the chamfer is a face of its own, thinner than
