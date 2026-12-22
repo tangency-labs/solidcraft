@@ -397,6 +397,27 @@ impl<'a> Builder<'a> {
             s.unproduced.retain(|b| !meshes.contains_key(b));
         }
         self.ir.geometry.bodies.retain(|b| !meshes.contains_key(&b.id));
+        // The writer writes a placement of one mesh alone, both of one name, as that mesh, hidden
+        // where the placement is: a hidden mesh that is all its definition holds hides the
+        // definition's placements too.
+        let model = &mut self.ir.model;
+        let mut held: HashMap<&ProductDefinitionId, (usize, bool)> = HashMap::new();
+        for t in &model.tessellations {
+            if let Meshed::Definition { definition, visible, .. } = &t.of {
+                let (count, hidden) = held.entry(definition).or_insert((0, true));
+                *count += 1;
+                *hidden &= *visible == Some(false);
+            }
+        }
+        let hidden: HashSet<&ProductDefinitionId> = model
+            .product_definitions
+            .iter()
+            .filter(|d| d.bodies.is_empty() && d.occurrences.is_empty() && held.get(&d.id) == Some(&(1, true)))
+            .map(|d| &d.id)
+            .collect();
+        for o in model.occurrences.iter_mut().filter(|o| hidden.contains(&o.prototype)) {
+            o.visible = Some(false);
+        }
     }
 
     /// Each definition placed once, holding one body and placing nothing, whose body is named

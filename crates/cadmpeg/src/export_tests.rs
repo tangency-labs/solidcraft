@@ -531,6 +531,26 @@ fn a_meshes_only_export_writes_every_body_with_its_look() {
     assert!(needle.contains("rel material:binding = ") && needle.contains("/Looks/Red>"), "{usda}");
 }
 
+/// A body hidden in every shown placement stays hidden in a meshes-only file, also when it is named
+/// as its placement, where cadmpeg's writer writes the two as one mesh.
+#[test]
+fn a_hidden_body_of_a_meshes_only_export_stays_hidden() {
+    let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
+    for name in ["frame", "Frame:1"] {
+        let mut model = galvanometer(&frame, &needle, &[], 0);
+        let structure = model.structure.as_mut().unwrap();
+        structure.placements.retain(|p| p.component == FRAME);
+        structure.walked = [vec![], vec![FRAME_AT]].into_iter().collect();
+        structure.parts.truncate(1);
+        structure.parts[0].body.definition = name.into();
+        structure.parts[0].hidden_in = 1;
+        let options = ExportOptions { meshes_only: true, ..options("design.usda") };
+        let usda = String::from_utf8(export(&model, Format::Usd, &options).unwrap().bytes).unwrap();
+        assert_eq!(usda.matches("def Mesh \"").count(), 1, "{usda}");
+        assert!(usda.contains("token visibility = \"invisible\""), "{name}: {usda}");
+    }
+}
+
 /// A body with an exact B-rep whose display mesh cannot be made is written as its B-rep alone,
 /// with a warning naming it; the meshes' size cap stays fatal, and so does a failed mesh of a body
 /// with no exact shape, which has nothing else to be written as.
