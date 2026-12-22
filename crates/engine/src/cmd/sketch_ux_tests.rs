@@ -3002,8 +3002,41 @@ fn cancel_refuses_once_undo_has_gone_back_past_where_the_sketch_was_opened() {
     assert!(s.active_sketch.is_some());
     let before = s.doc.to_json();
     let e = s.execute("sketch.cancel", &json!({})).unwrap_err().to_string();
-    assert!(e.contains("Undo"), "{e}");
+    // What it names leaves the sketch from here; Undo, which led here, doesn't (#35188).
+    assert!(e.contains("Finish Sketch") && !e.contains("use Undo"), "{e}");
     assert_eq!(s.doc.to_json(), before, "nothing changed");
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.active_sketch, None);
+    assert!(s.doc.sketch(s.doc.features[0].id).unwrap().curves.is_empty(), "the sketch stays as Undo left it");
+}
+
+/// A sketch opened in the window that Undo has emptied goes when it is finished, so the refused
+/// Cancel Sketch says that instead of promising to leave it as it is (#35188). With something
+/// left in it, the sketch stays and the message says so.
+#[test]
+fn a_refused_cancel_says_when_finish_sketch_removes_the_emptied_sketch() {
+    for (drawn_first, goes) in [(1, true), (2, false)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        for y in 0..drawn_first {
+            run(&mut s, "sketch.line", json!({"points": [[0, y], [10, y]], "infer": false}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        s.mark_sketch_entered_by_person();
+        run(&mut s, "sketch.line", json!({"points": [[0, 5], [10, 5]], "infer": false}));
+        // The line of this edit, then the last one drawn before it.
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        let id = s.active_sketch.expect("the sketch is still open");
+        assert_eq!(s.doc.sketch(id).unwrap().curves.is_empty(), goes);
+        let e = s.execute("sketch.cancel", &json!({})).unwrap_err().to_string();
+        assert_eq!(e.contains("Finish Sketch to leave it, which removes the sketch because it is empty now"), goes, "{e}");
+        assert_eq!(e.contains("Finish Sketch to leave it as it is now"), !goes, "{e}");
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(s.active_sketch, None);
+        assert_eq!(s.doc.feature(id).is_none(), goes, "Finish Sketch does what the message says");
+    }
 }
 
 /// A line tangent to a free circle, one end dragged off the line: the other end stays where it

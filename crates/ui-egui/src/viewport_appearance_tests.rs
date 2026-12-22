@@ -466,11 +466,36 @@ fn an_appearance_edit_resolves_only_the_bodies_it_changes() {
     app.run("solid.box", json!({"length": 20, "width": 15, "height": 10, "body_name": "A"})).unwrap();
     app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "B"})).unwrap();
     let _ = build_scene(&app);
-    let before = app.viewport.appearance.lock().unwrap().resolved;
+    let before = app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
     app.run("appearance.assign", json!({"bodies": ["A"], "color": "#336699"})).unwrap();
     let _ = build_scene(&app);
-    let after = app.viewport.appearance.lock().unwrap().resolved;
+    let after = app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(after.saturating_sub(before), 1, "only the body whose look changed is resolved again");
+}
+
+#[test]
+fn hovering_and_clearing_selection_reuses_the_cached_face_appearances() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.ui.ground_shadow = false;
+    app.set_origin_shown(false);
+    app.run("solid.box", json!({"length": 20, "width": 15, "height": 10, "body_name": "Part"})).unwrap();
+    app.run("appearance.assign", json!({"faces": [[10, 7.5, 10]], "color": "#cc3344"})).unwrap();
+    let _ = build_scene(&app);
+    let resolved = app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
+    for index in 0..6 {
+        app.viewport.hover = Some(super::Hit::Face { body: "Part".into(), index, point: Vec3::new(10.0, 7.5, 10.0) });
+        let _ = super::build_highlight(&app);
+    }
+    app.run("select.set", json!({"items": [{"type": "face", "body": "Part", "index": 0}]})).unwrap();
+    let _ = super::build_highlight(&app);
+    app.run("select.clear", json!({})).unwrap();
+    app.viewport.hover = None;
+    let _ = super::build_highlight(&app);
+    assert_eq!(
+        app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed),
+        resolved,
+        "hovering faces and clearing selection must not resolve appearances again",
+    );
 }
 
 #[test]
@@ -1886,6 +1911,37 @@ fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
     app.viewport.lod_rest.moved_at -= super::REFINE_STILL_MS + 1.0;
     assert!(!super::thin_edges(&app, &renamed).1.contains("Lettering"));
     assert_ne!(super::base_scene_key(&app, &renamed), held);
+}
+
+#[test]
+fn thin_edges_rebuilds_when_a_cold_hidden_body_becomes_shown() {
+    let mut setup = SolveApp::new(Session::default(), Services::default());
+    setup.run("solid.box", json!({"length": 55, "width": 25, "height": 1.6, "body_name": "Board", "operation": "new"})).unwrap();
+    setup
+        .run("solid.box", json!({"length": 20, "width": 0.1, "height": 0.01, "corner": [15, 12, 1.6], "body_name": "Ink", "operation": "new"}))
+        .unwrap();
+    setup.run("solid.move", json!({"bodies": ["Ink"], "axis": [0, 0, 1], "origin": [25, 12.05, 0], "angle": "45 deg"})).unwrap();
+
+    // Fresh session clone leaves `Ink` cold while hidden.
+    let mut app = SolveApp::new(Session::new((*setup.session.doc).clone()), Services::default());
+    // What is hidden belongs to the session, not to the document it was made from.
+    app.session.visibility.hidden_bodies = vec!["Ink".into()];
+    app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+    app.cam.target = Vec3::new(25.0, 12.05, 1.61);
+    app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    app.cam.distance = 75.0;
+
+    let world = crate::open_meshing::session_world(&app.session);
+    assert!(!app.body_drawn("Ink"));
+    assert!(!world.bodies.iter().find(|b| b.name == "Ink").unwrap().mesh_in_place_made());
+    let _ = super::thin_edges(&app, &world);
+
+    // Showing `Ink` does not change the `ModelState` Arc, so `thin_edges` must invalidate the outline entry.
+    app.run("browser.visibility", json!({"items": ["Ink"], "visible": true})).unwrap();
+    let shown = crate::open_meshing::session_world(&app.session);
+    assert!(std::sync::Arc::ptr_eq(&world, &shown), "visibility does not allocate a new world");
+    let (_, masked) = super::thin_edges(&app, &shown);
+    assert!(masked.contains("Ink"), "rotated thin stroke must be masked once shown");
 }
 
 /// A curve that blends into the coloured part its sketch is drawn on gets the halo and keeps its

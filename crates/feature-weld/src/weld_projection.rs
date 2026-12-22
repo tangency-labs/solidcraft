@@ -654,6 +654,7 @@ pub fn projection_weld_as_found(
     projections: &[Projection],
     dimple: Option<SpotSide>,
 ) -> Result<ProjectionFound> {
+    let _span = solidcraft_profile::span("weld", "projection_weld_as_found");
     if projections.is_empty() {
         return bad("a projection weld with no projections");
     }
@@ -783,9 +784,9 @@ fn curved(sheets: &[&Body], site: &SpotSite, p: Projection, size: f64, tol: f64)
         let (sheet, face, b) = if side == SpotSide::Upper { (upper.sheet, upper.far, b_up) } else { (lower.sheet, lower.near, b_low) };
         let (on, out) = (along(site.at, site.normal, level), site.normal.map(|v| sense * v));
         let face_sheet = face_sheet(b, face, tol).map_err(at)?;
-        let slab = match mark_slab(&face_sheet, on, out, extent + r[3] + h, h, reach).map_err(at)? {
+        let slab = match mark_slab(&face_sheet, on, out, extent + r[3] + h, h).map_err(at)? {
             Ok(slab) => slab,
-            Err(e) => return Err(at(fold_fit(e, &face_sheet, on, out, size, extent + r[3], h, reach, sheet, face).map_err(at)?)),
+            Err(e) => return Err(at(fold_fit(e, &face_sheet, on, out, size, extent + r[3], h, sheet, face).map_err(at)?)),
         };
         for (k, zone) in ZONES.into_iter().enumerate() {
             // a zone no wider than the zone tolerance is not drawn: an edge zone held to the band's

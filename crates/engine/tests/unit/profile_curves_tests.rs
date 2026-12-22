@@ -762,6 +762,101 @@ fn an_extrude_of_every_profile_says_when_its_loop_comes_to_cross_itself() {
     assert_eq!(warning(&s), None);
 }
 
+/// The note of `notched_block`'s extrude while `D` runs the notch wall `l4` past the bottom line.
+const BLOCK_CROSSES: &str = "the outline of `Profile` crosses itself (`l1` and `l4` cross), so it bounds 2 regions and `Block` extrudes each of them";
+
+/// `parameters.change` setting one parameter: by `name`, or (`many`) in `changes`.
+fn change(s: &mut Session, many: bool, name: &str, expression: &str) -> Value {
+    let p = if many { json!({"changes": {name: expression}}) } else { json!({"name": name, "expression": expression}) };
+    run(s, "parameters.change", p)
+}
+
+/// The warning of the design's last feature (the extrude) on the timeline.
+fn block_warning(s: &Session) -> Option<String> {
+    let block = s.doc.features.last().map(|f| f.id).unwrap_or_default();
+    s.model.result(block).and_then(|r| r.warning.clone())
+}
+
+/// `notched_block`'s outline and a second one like it beside it, whose notch wall `l10` is driven
+/// by `E` (20 mm), in one sketch, extruded 10 mm with every profile.
+fn two_notched_blocks() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "20 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "E", "expression": "20 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [20, 30], [20, 10], [0, 10]], "closed": true, "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": [[100, 50], [140, 50], [140, 80], [120, 80], [120, 60], [100, 60]], "closed": true, "infer": true}));
+    for (line, value) in
+        [("l1", "40 mm"), ("l2", "30 mm"), ("l3", "20 mm"), ("l4", "D"), ("l7", "40 mm"), ("l8", "30 mm"), ("l9", "20 mm"), ("l10", "E")]
+    {
+        run(&mut s, "sketch.dimension", json!({"entities": [line], "value": value}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "name": "Block"}));
+    s
+}
+
+/// The `parameters.change` reply says when the change gives a feature a warning (#29849): a
+/// parameter that makes the loop cross itself lists the extrude and its note in `warnings`, by
+/// name and in `changes`.
+#[test]
+fn a_parameter_change_that_makes_a_loop_cross_itself_says_so_in_its_reply() {
+    for many in [false, true] {
+        let mut s = notched_block();
+        let reply = change(&mut s, many, "D", "35 mm");
+        assert_eq!(block_warning(&s).as_deref(), Some(BLOCK_CROSSES), "many: {many}");
+        assert_eq!(reply["errors"], json!([]), "{reply}");
+        assert_eq!(reply["warnings"], json!([{"feature": "Block", "warning": BLOCK_CROSSES}]), "{reply}");
+    }
+}
+
+/// A change that keeps the crossing but changes the note (a second outline comes to cross as well)
+/// lists the feature with its warning as it is now.
+#[test]
+fn a_parameter_change_that_changes_a_warning_gives_the_new_one_in_its_reply() {
+    let second = "the outline of `Profile` crosses itself (`l7` and `l10` cross), so it bounds 2 regions and `Block` extrudes each of them";
+    let both = format!("{BLOCK_CROSSES}; {second}");
+    for many in [false, true] {
+        let mut s = two_notched_blocks();
+        assert_eq!((volumes(&s).len(), block_warning(&s)), (2, None), "many: {many}");
+        change(&mut s, many, "D", "35 mm");
+        assert_eq!(block_warning(&s).as_deref(), Some(BLOCK_CROSSES), "many: {many}");
+        let reply = change(&mut s, many, "E", "35 mm");
+        assert_eq!(volumes(&s).len(), 4, "every profile is still taken: {reply}");
+        assert_eq!(block_warning(&s).as_deref(), Some(both.as_str()), "many: {many}");
+        assert_eq!(reply["warnings"], json!([{"feature": "Block", "warning": both}]), "{reply}");
+    }
+}
+
+/// A change that leaves every warning as it was lists none: no warning before or after, or the
+/// same note before and after (the wall runs further past the bottom line).
+#[test]
+fn a_parameter_change_that_leaves_the_warnings_as_they_were_lists_none() {
+    for many in [false, true] {
+        let mut s = notched_block();
+        let reply = change(&mut s, many, "D", "25 mm");
+        assert_eq!(block_warning(&s), None, "many: {many}");
+        assert!(reply.get("warnings").is_none(), "{reply}");
+        change(&mut s, many, "D", "35 mm");
+        let reply = change(&mut s, many, "D", "40 mm");
+        assert_eq!(block_warning(&s).as_deref(), Some(BLOCK_CROSSES), "many: {many}");
+        assert!(reply.get("warnings").is_none(), "{reply}");
+    }
+}
+
+/// A change that ends a warning lists the feature with `warning: null`, so a caller that read the
+/// note in an earlier reply learns that it no longer holds.
+#[test]
+fn a_parameter_change_that_ends_a_warning_lists_it_as_null() {
+    for many in [false, true] {
+        let mut s = notched_block();
+        change(&mut s, many, "D", "35 mm");
+        let reply = change(&mut s, many, "D", "20 mm");
+        assert_eq!((volumes(&s).len(), block_warning(&s)), (1, None), "many: {many}");
+        assert_eq!(reply["warnings"], json!([{"feature": "Block", "warning": null}]), "{reply}");
+    }
+}
+
 /// A loop that only touches itself says nothing: one whose corner lies on another of its sides,
 /// and a bow tie whose two middle corners are at one point. Each bounds two regions where they
 /// touch, but no two of its curves cross.
