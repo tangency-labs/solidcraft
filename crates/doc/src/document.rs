@@ -2176,8 +2176,9 @@ pub enum FeatureKind {
         continuity: [Continuity; 2],
         /// Along three or more guide rails the walls lean beside a section that is not square to
         /// the loft, as designs saved before that was mended built them, so their result stays as
-        /// it was (`format/pending/loft-rails-leaning.rs`). Off for a new loft and after any
-        /// redefine: the loft then meets every section and follows every rail.
+        /// it was (`format/pending/loft-rails-leaning.rs`). Off for a new loft, and after
+        /// a redefine that changes what its shape is made from (its sections, rails, ends or
+        /// connectors): the loft then meets every section and follows every rail.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rails_leaning: bool,
     },
@@ -4162,8 +4163,9 @@ pub enum FeatureKind {
         sampled_sections: bool,
         /// Along three or more guide rails the walls lean beside a section that is not square to
         /// the loft, as designs saved before that was mended built them, so their result stays as
-        /// it was (`format/pending/loft-rails-leaning.rs`). Off for a new loft and after any
-        /// redefine: the loft then meets every section and follows every rail.
+        /// it was (`format/pending/loft-rails-leaning.rs`). Off for a new loft, and after
+        /// a redefine that changes what its shape is made from (its sections, rails, ends or
+        /// connectors): the loft then meets every section and follows every rail.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rails_leaning: bool,
     },

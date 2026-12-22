@@ -4,7 +4,8 @@
 //! and its walls tilted there. This step marks every saved loft along three or more rails
 //! `rails_leaning`, so a design saved before keeps the shape it was saved with, and what refers to
 //! its faces and edges still finds them, as #20545's `sampled_ends` does for sampled ends. A new
-//! loft has no mark, and any redefine drops it: the loft is then made anew, on its rails. The last
+//! loft has no mark. An edit that leaves its sections, rails, ends and connectors as they were keeps
+//! it, one that changes any of them drops it and says so: the loft is then on its rails. The last
 //! release opens a design with this change with a warning about the newer format, builds every such
 //! loft leaning, as it always did, and keeps the field it cannot read when saving.
 use serde_json::Value;
