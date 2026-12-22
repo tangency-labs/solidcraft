@@ -2234,6 +2234,97 @@ fn a_loft_sheet_to_a_turned_square_is_a_band() {
     assert_eq!(all, (0..8).collect::<Vec<_>>());
 }
 
+/// A loft sheet between two lines running opposite ways is a bow tie: every ruling passes
+/// through (5, 0, 2.5), so its signed area is 0 and it is no face. It was returned as one face
+/// whose own check fails (found by SCX's truth catalogue); now it is refused. The same lines
+/// running the same way give the 10 by 5 rectangle.
+#[test]
+fn a_loft_sheet_between_lines_running_opposite_ways_is_refused() {
+    rig_fixes();
+    let bow_tie = [
+        vec![line([0.0; 3], [10.0, 0.0, 0.0])],
+        vec![line([10.0, 0.0, 5.0], [0.0, 0.0, 5.0])],
+    ];
+    match loft_sheet(&bow_tie, 1) {
+        Err(Error::Refused { operation, reason }) => {
+            assert_eq!(operation, "loft");
+            assert!(reason.contains("folds or crosses itself"), "{reason}");
+        }
+        other => panic!("the bow tie must be refused, got {:?}", other.map(|_| ())),
+    }
+    let (rectangle, _) = loft_sheet(
+        &[
+            vec![line([0.0; 3], [10.0, 0.0, 0.0])],
+            vec![line([0.0, 0.0, 5.0], [10.0, 0.0, 5.0])],
+        ],
+        1,
+    )
+    .unwrap();
+    assert!(rectangle.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// Four squares, each (x, y, side, z) by its low corner: (0, 0, 10, 0), (8, 1, 8, 2),
+/// (8, 0, 10, 10), (20, 0, 10, 11), at degree 3. The second is far to the side and close above
+/// the first, the last close above the third: the walls rise above the last plane and come back
+/// down through the last square, and the body was returned with its own check reporting
+/// edge-surface gaps of 0.018 against 1e-5 (found by SCX's truth catalogue). Now it is refused;
+/// the first three alone (#29644) still build, valid.
+#[test]
+fn a_loft_whose_walls_come_back_through_its_end_is_refused() {
+    rig_fixes();
+    let three = vec![
+        square(0.0, 0.0, 10.0, 0.0),
+        square(8.0, 1.0, 8.0, 2.0),
+        square(8.0, 0.0, 10.0, 10.0),
+    ];
+    let b = loft(&three, 3, true).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let mut four = three;
+    four.push(square(20.0, 0.0, 10.0, 11.0));
+    match loft(&four, 3, true) {
+        Err(Error::Refused { operation, reason }) => {
+            assert_eq!(operation, "loft");
+            assert!(reason.contains("validity check"), "{reason}");
+        }
+        other => panic!(
+            "the crossed loft must be refused, got {:?}",
+            other.map(|_| ())
+        ),
+    }
+}
+
+/// Five squares, each (x, y, half side, height) of its centre, whose heights go up and then
+/// back down below the first: the loft's walls follow them, and the shell came out inside out
+/// with a positive volume (234.65) and a clean check, its lowest cap (the last square, at
+/// height -2.0174) facing up into the loft (found by SCX's truth catalogue). A cap with the
+/// whole loft on its outer side has no solid behind it: the loft is refused at degree 2 and 3.
+#[test]
+fn a_loft_whose_sections_go_back_down_inside_out_is_refused() {
+    rig_fixes();
+    let five: Vec<Vec<Curve>> = [
+        (0.0628, -3.5622, 2.3156, 0.0),
+        (3.3121, -0.5796, 5.6389, 4.1540),
+        (-0.0385, 2.0569, 5.2397, 5.4236),
+        (1.1716, 1.6496, 2.1569, 1.2687),
+        (3.4517, 1.6753, 5.1091, -2.0174),
+    ]
+    .iter()
+    .map(|&(cx, cy, h, z)| square(cx - h, cy - h, 2.0 * h, z))
+    .collect();
+    for degree in [2, 3] {
+        match loft(&five, degree, true) {
+            Err(Error::Refused { operation, reason }) => {
+                assert_eq!(operation, "loft");
+                assert!(reason.contains("inside out"), "degree {degree}: {reason}");
+            }
+            other => panic!(
+                "degree {degree}: the inside-out loft must be refused, got {:?}",
+                other.map(|b| b.volume(1e-9))
+            ),
+        }
+    }
+}
+
 /// A loft at degree 1 between two 40 by 40 squares 20 apart, each with a circular hole of
 /// radius 5 on the axis, is the block less the straight bore: 32000 - 500 pi. A circle has no
 /// corner, so where each is drawn from (its reference direction) or which way round it runs

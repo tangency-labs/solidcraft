@@ -95,11 +95,15 @@ pub use solidcore::sweep::skin_round_walls::StationMap;
 /// A profile arc of [`skin_with_round_walls`]: its centre, its axis and its radius.
 pub type ProfileArc = ([f64; 3], [f64; 3], f64);
 
-use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Outward};
+use crate::body::{
+    finish_closed, finish_proved, finish_under, level2_verdict, Body, Contract, Expect,
+    Level2Verdict, Outward,
+};
 use crate::error::status;
 use crate::order::{self, Order};
 use crate::session::{read_body, run, with_body};
 use crate::{Error, Result};
+use solidcore::sweep::loft_crossing::{a_planar_face_faces_its_own_body, sections_may_cross};
 
 /// A call's own refusal, else the value: as the kernel's calls answer inside [`run`].
 type Out<T> = std::result::Result<T, Error>;
@@ -2433,7 +2437,8 @@ pub fn unify_loft_curves(columns: &[Vec<LoftCurve>]) -> Result<Vec<Vec<LoftCurve
 ///
 /// # Errors
 /// [`Error::Argument`] for a section or number refused; the kernel's status; [`Error::Empty`],
-/// [`Error::NotSolid`].
+/// [`Error::NotSolid`]; [`Error::Refused`] for a skin that fails the validity check (walls that
+/// cross each other or the ends, or fold) or comes out inside out.
 pub fn loft(sections: &[Vec<Curve>], degree: u32, cap: bool) -> Result<Body> {
     loft_with(sections, degree, cap, LoftOptions::default())
 }
@@ -2588,7 +2593,7 @@ fn skinned_loft(
     }
     let ends = leave_ends(leaves);
     let all: Vec<Curve> = sections.iter().flatten().cloned().collect();
-    making("loft", |k| {
+    making_held("loft", |k| {
         let made = parsed!(parse(k, &all));
         if sections
             .iter()
@@ -2597,17 +2602,70 @@ fn skinned_loft(
             return Ok(Err(Error::Argument));
         }
         let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
+        let suspect = sections_may_cross(k, &counts, &made.curves, cap)?;
         if ends == [SkinEnd::Free; 2] {
             if let Some(planar) = planar_sides(k, &counts, &made.curves, cap)? {
-                return Ok(planar);
+                return Ok(planar.map(|b| (b, None)));
             }
         }
         let curves = made.refs();
         let skin = create_loft_primitive(k, &counts, &curves, degree as usize, cap, ends, starts);
         match skin {
-            Ok(r) => finish_closed(k, r.brep, if cap { Expect::SOLID } else { Expect::FACES }),
+            Ok(r) => skin_finished(k, r.brep, cap, suspect),
             Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         }
+    })
+}
+
+/// A loft's skin as its result. Where its sections may make it cross or fold (`suspect`, the
+/// kernel's `sweep::loft_crossing::sections_may_cross`), the skin is checked at level 2 (and a
+/// solid's volume sign read) before it is returned, and refused by name where it fails, as it
+/// is where a cap has the whole loft on its outer side (the kernel's
+/// `sweep::loft_crossing::a_planar_face_faces_its_own_body`): a loft through four squares whose
+/// walls come back through its last section, a sheet between two lines running opposite ways,
+/// a loft whose sections go back down and come out inside out with a positive volume (found by
+/// SCX's truth catalogue). A solid that passes keeps the proof the check makes
+/// ([`level2_verdict`]), so no later operation proves it again. Other skins are returned as
+/// the kernel made them, unchecked, as before.
+///
+/// # Errors
+/// The kernel's, from the tests.
+fn skin_finished(
+    k: &mut Kernel,
+    brep: Brep,
+    cap: bool,
+    suspect: bool,
+) -> solidcore::Result<Out<(Brep, Option<Outward>)>> {
+    let expect = if cap { Expect::SOLID } else { Expect::FACES };
+    let mut b = match finish_closed(k, brep, expect)? {
+        Ok(b) => b,
+        Err(e) => return Ok(Err(e)),
+    };
+    if !suspect {
+        return Ok(Ok((b, None)));
+    }
+    Ok(match level2_verdict(k, &mut b, cap)? {
+        Level2Verdict::Passes(_)
+            if cap && a_planar_face_faces_its_own_body(k, &b, b.tolerance())? =>
+        {
+            Err(Error::Refused {
+                operation: "loft",
+                reason: "the loft comes out inside out: a cap has the whole loft on its outer side",
+            })
+        }
+        Level2Verdict::Passes(proof) => Ok((b, proof)),
+        Level2Verdict::Fails => Err(Error::Refused {
+            operation: "loft",
+            reason: if cap {
+                "the loft's walls cross each other or its ends, or fold: it fails the validity check"
+            } else {
+                "the lofted sheet folds or crosses itself: it fails the validity check"
+            },
+        }),
+        Level2Verdict::InsideOut => Err(Error::Refused {
+            operation: "loft",
+            reason: "the loft comes out inside out: its sections turn back across each other",
+        }),
     })
 }
 
@@ -2962,6 +3020,7 @@ fn skinned_sheet(
                 }
             }
             let counts = vec![n; sections.len()];
+            let suspect = sections_may_cross(k, &counts, &made.curves, false)?;
             let (skin, sources) = match create_skin_primitive_with_sources_and_ends(
                 k,
                 &counts,
@@ -2978,7 +3037,7 @@ fn skinned_sheet(
                 SkinSources::Traced(faces) => Some(faces),
                 SkinSources::NotTraced { .. } => None,
             };
-            Ok(finish_closed(k, skin.brep, Expect::FACES)?.map(|b| (b, traced)))
+            Ok(skin_finished(k, skin.brep, false, suspect)?.map(|(b, _)| (b, traced)))
         },
     )?;
     let (brep, traced) = made?;

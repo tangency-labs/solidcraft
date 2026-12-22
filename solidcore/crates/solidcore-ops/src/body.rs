@@ -1563,6 +1563,58 @@ fn level2(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<Option<BrepCheck>> 
     }
 }
 
+/// What a result's validity check at level 2 says, and for a solid its volume's sign
+/// ([`level2_verdict`]).
+pub(crate) enum Level2Verdict {
+    /// The check fails.
+    Fails,
+    /// The check passes and the solid's volume is proved negative: it is inside out.
+    InsideOut,
+    /// The check passes (or cannot be run, [`level2`]): for a solid whose volume is proved
+    /// positive, with the proof that it is valid and faces out, for the body to keep so that
+    /// no later operation proves it again.
+    Passes(Option<Outward>),
+}
+
+/// The level-2 check of `b` and, with `solid`, its volume's sign: [`Level2Verdict`]. The check
+/// at level 2 holds every test the proof's level-0 check makes, so a pass with no unsure
+/// region and a positive volume is that proof ([`prove_naming`]). A volume whose sign is not
+/// decided, or a region whose material is unsure, passes with no proof.
+///
+/// # Errors
+/// The kernel's other errors from the check and the volume's sign, a cancellation among them.
+pub(crate) fn level2_verdict(
+    k: &mut Kernel,
+    b: &mut Brep,
+    solid: bool,
+) -> solidcore::Result<Level2Verdict> {
+    give_missing_trims(k, b)?;
+    let Some(c) = level2(k, b)? else {
+        return Ok(Level2Verdict::Passes(None));
+    };
+    if !c.is_valid() {
+        return Ok(Level2Verdict::Fails);
+    }
+    if !solid {
+        return Ok(Level2Verdict::Passes(None));
+    }
+    if let Err(e) = no_unsure_region(b) {
+        if e.is_unported_or_cancelled() {
+            return Err(e);
+        }
+        return Ok(Level2Verdict::Passes(None));
+    }
+    Ok(match solidcore::mass::enclosure::volume_sign(k, b)? {
+        solidcore::mass::enclosure::VolumeSign::Positive(_) => {
+            Level2Verdict::Passes(Some(Outward {
+                settings: Box::new(Settings::of(k)),
+            }))
+        }
+        solidcore::mass::enclosure::VolumeSign::Negative(_) => Level2Verdict::InsideOut,
+        solidcore::mass::enclosure::VolumeSign::Undecided(_) => Level2Verdict::Passes(None),
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests: the level-2 checks of an input this thread made ([`Expect::with_valid`]).
