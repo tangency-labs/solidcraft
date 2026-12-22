@@ -105,7 +105,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_loft")
         .contract(&SURFACE_LOFT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (closed ones with a 3D sketch curve: both ends g0, no rails); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); connectors?, leave? (as solid.loft; planar sketch sections, both ends g0; on open sections each connector also splits the sections into strips that pair); faced?: bool (default true: through sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); sampled_sections?: bool (default false: sections drawn in a 3D sketch, both ends g0, are lofted through their own curves exactly, with or without rails, an open loft without rails that the exact loft cannot build (past its size limits, a strip of no area, any other refusal) blended with a warning saying why; true, open sections without rails: blended through points sampled along each section, which rounds their corners, as surface lofts saved before it keep; closed sections are always exact); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep); keep_between?: [first, last] (two section indices counted from 0 in `sections` order, first before last: the loft still runs through every section, shaped by all of them, but keeps only its part between those two, each wall cut back exactly to where they lie on it; not where the sections are blended through sampled points). A surface body: ruled between two sections, smooth through three or more; no caps", feature_common_doc!())),
+        .params(concat!("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (closed ones with a 3D sketch curve: both ends g0, no rails); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); centerline?: {sketch, curves: [ids in order]} (as solid.loft; closed sections of planar sketches, both ends g0, not with rails, connectors or leave); connectors?, leave? (as solid.loft; planar sketch sections, both ends g0; on open sections each connector also splits the sections into strips that pair); faced?: bool (default true: through sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); sampled_sections?: bool (default false: sections drawn in a 3D sketch, both ends g0, are lofted through their own curves exactly, with or without rails, an open loft without rails that the exact loft cannot build (past its size limits, a strip of no area, any other refusal) blended with a warning saying why; true, open sections without rails: blended through points sampled along each section, which rounds their corners, as surface lofts saved before it keep; closed sections are always exact); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep); keep_between?: [first, last] (two section indices counted from 0 in `sections` order, first before last: the loft still runs through every section, shaped by all of them, but keeps only its part between those two, each wall cut back exactly to where they lie on it; not where the sections are blended through sampled points or follow a centerline). A surface body: ruled between two sections, smooth through three or more; no caps", feature_common_doc!())),
     CommandSpec::new("surface.offset", "Offset Surface", crate::checked!("surface.offset", offset)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_offset")
@@ -675,12 +675,17 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         }
     };
     let (rails, rail_fit) = super::features::guide_rails(s, p, cmd, "loft", None)?;
+    // A centerline the walls follow, as a solid loft's (#7754).
+    let centerline = super::features::loft_centerline(s, p, cmd)?;
     let faced = match p.get("faced") {
         None | Some(Value::Null) => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faced` must be true or false"))?,
     };
     let stays_surface = stays_surface(p, cmd)?;
     let (connectors, leave) = super::features::loft_shape_params(p, cmd, sections.len())?;
+    if centerline.is_some() && (!connectors.is_empty() || solidcraft_doc::LoftEndLeave::any_set(&leave)) {
+        return Err(bad(cmd, "a loft along a centerline takes no connectors, end angle or strength: remove them, or the centerline"));
+    }
     if !connectors.is_empty() && sections.iter().any(|sec| sec.body.is_some()) {
         return Err(bad(cmd, "a section picked from a body's edges takes no connector yet: remove the connectors, or draw that section in a sketch"));
     }
@@ -720,6 +725,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         crown,
         rails,
         rail_fit,
+        centerline,
         faced,
         stays_surface,
         connectors,
@@ -1585,8 +1591,9 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?.to_string();
     match s.model.state().body(&body) {
         None => return Err(bad(cmd, format!("no body `{body}`"))),
-        // A solid is not trimmed to an open shell: Split Body cuts it.
-        Some(b) if !b.body.is_surface() && !b.body.is_mesh() => {
+        // A solid is not trimmed to an open shell: Split Body cuts it. A surface body that closes on
+        // itself (a full Surface Revolve) is no solid, though the kernel holds it as one.
+        Some(b) if !b.is_surface() && !b.body.is_mesh() => {
             return Err(bad(cmd, format!("`{body}` is a solid: Trim takes a surface body (Split Body cuts a solid)")));
         }
         Some(_) => {}
@@ -10761,6 +10768,43 @@ mod tests {
             assert!((volume(&s, "Box") - 1000.0).abs() < 1e-6, "the box is still a solid of 1000 mm³");
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A surface body that closes on itself is not refused as a solid: the can of radius 10 and
+    /// height 20 a full Surface Revolve makes, cut at z = 8 by a plane or a picked face, keeps its
+    /// bottom and its wall 8 high, 100π + 2π·10·8 = 260π, two faces and an open rim. The same
+    /// cylinder as a solid is refused.
+    #[test]
+    fn trim_cuts_a_closed_revolved_surface() {
+        let mut s = Session::default();
+        // XZ's own y runs down: at -20 the can's top is z = 20.
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        let ids = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, -20], [0, -20]]}))["created"]["curves"].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.revolve", json!({"sketch": "S", "axis": "Z", "curves": ids, "body_name": "Can"}));
+        assert!(s.model.state().body("Can").unwrap().is_closed_sheet());
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [50, 0, 0], "operation": "new", "body_name": "Solid"}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 8, "name": "T8"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 8, "name": "K"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-15, -15], "p1": [15, 15]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "K", "body_name": "Knife"}));
+        for cut in [json!({"plane": "T8"}), json!({"tool": {"body": "Knife", "point": [0, 0, 8]}})] {
+            let of = |body: &str, keep: [f64; 3]| {
+                let mut p = cut.clone();
+                p["body"] = json!(body);
+                p["keep"] = json!(keep);
+                p
+            };
+            run(&mut s, "surface.trim", of("Can", [5.0, 0.0, 0.0]));
+            let want = 260.0 * std::f64::consts::PI;
+            assert!((area(&s, "Can") - want).abs() < want * 1e-9, "{cut}: {}, not {want}", area(&s, "Can"));
+            let can = s.model.state().body("Can").unwrap().clone();
+            assert_eq!((can.body.face_count(), can.is_closed_sheet()), (2, false), "{cut}");
+            run(&mut s, "edit.undo", json!({}));
+            let refused = s.execute("surface.trim", &of("Solid", [55.0, 0.0, 0.0])).unwrap_err().to_string();
+            assert!(refused.contains("`Solid` is a solid"), "{cut}: {refused}");
+        }
     }
 
     /// A surface listed twice is refused by Stitch and Thicken, naming it, and the design is left

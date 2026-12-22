@@ -21,6 +21,12 @@ pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]
     solidcraft_kernel_solidcore::loft_along_centerline(sections, centerline)
 }
 
+/// [`solidcraft_kernel_solidcore::loft_sheet_along_centerline`], marking the Loft operation's family used.
+pub fn loft_sheet_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_sheet_along_centerline(sections, centerline)
+}
+
 /// [`solidcraft_kernel_solidcore::loft_blend`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<Body> {
@@ -292,6 +298,17 @@ pub fn half_space(body: &Body, plane: &Plane, positive: bool) -> Result<(Option<
         return solidcraft_kernel_solidcore::half_space_with(body, plane, positive, |body, tool| crate::boolean(body, tool, BoolOp::Intersect));
     }
     solidcraft_kernel_solidcore::half_space(body, plane, positive)
+}
+
+/// [`solidcraft_kernel_solidcore::half_space_part`], marking the Boolean operation's family
+/// used. For a body another kernel holds, the intersection with the box is the router's boolean
+/// ([`crate::boolean`]), which that kernel makes; the box is solidcore's.
+pub fn half_space_part(body: &Body, plane: &Plane, positive: bool) -> Result<Option<Body>> {
+    let _ = which(OpKind::Boolean);
+    if body.held_body().is_some() {
+        return solidcraft_kernel_solidcore::half_space_part_with(body, plane, positive, |body, tool| crate::boolean(body, tool, BoolOp::Intersect));
+    }
+    solidcraft_kernel_solidcore::half_space_part(body, plane, positive)
 }
 
 /// [`solidcraft_kernel_solidcore::half_space_body_sized`], marking the Boolean operation's family

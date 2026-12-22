@@ -870,6 +870,18 @@ fn a_surface_loft_kept_between_two_sections_keeps_them_through_an_edit() {
     assert!(matches!(d.kind, Kind::Surface(Surf::Loft { keep_between: Some([1, 2]), .. })), "{:?}", d.kind);
     ok(&mut h);
     assert_eq!(kept(&h), Some([1, 2]));
+    // A loft along a centerline is not cut at its sections: no rows while the rail type says one.
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    for (centerline, shown) in [(1, false), (0, true)] {
+        let Kind::Surface(Surf::Loft { rail_type, .. }) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("a surface loft") };
+        *rail_type = centerline;
+        h.frames(3);
+        assert_eq!(h.widget("Keep part between sections").is_some(), shown);
+        assert_eq!(h.widget("From section").is_some(), shown);
+    }
+    ok(&mut h);
+    assert_eq!(kept(&h), Some([1, 2]));
     // Turning it off in an edit gives the whole loft back.
     h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
     h.frames(8);
