@@ -8324,11 +8324,10 @@ fn leaving_what_stands(
     if loose <= out.solid_count()? {
         return Ok(None);
     }
-    let deep = 4.0 * p.reach;
     let mut kept = Vec::new();
     for f in p.band_faces() {
         // the layer from the face's plane out, `near` to `far` in from the edge
-        let past = |near: f64, far: f64| {
+        let past = |[near, far]: [f64; 2]| {
             let ring = [
                 P::new(p.from, near),
                 P::new(p.to, near),
@@ -8345,16 +8344,11 @@ fn leaving_what_stands(
                 },
                 holes: Vec::new(),
             };
-            let (lo, hi) = if f.outward > 0.0 {
-                (0.0, deep)
-            } else {
-                (-deep, 0.0)
-            };
-            crate::prism::extrude_in_frame(&f.frame, &over, lo, hi)
+            crate::prism::extrude_in_frame(&f.frame, &over, f.outside)
         };
         let standing = crate::boolean::boolean(
             out.copy()?,
-            past(0.0, f.width)?,
+            past([0.0, f.width])?,
             crate::BooleanOp::Intersect,
         )?;
         let Some(standing) = standing else {
@@ -8366,11 +8360,11 @@ fn leaving_what_stands(
         })??;
         // the layer first, so no side of what stands is left for its column's sides to meet
         if !footprints.is_empty() {
-            kept.push(past(-deep, deep)?);
+            kept.push(past(f.across)?);
         }
         for footprint in &footprints {
             kept.push(crate::prism::extrude_in_frame(
-                &f.frame, footprint, -deep, deep,
+                &f.frame, footprint, f.across,
             )?);
         }
     }

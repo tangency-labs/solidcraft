@@ -169,8 +169,12 @@ pub struct RunOut {
 pub struct BandFace {
     /// The face's plane: x along the edge from its start, y into the face.
     pub frame: Frame,
-    /// Which way along the frame's normal (`x × y`) the face looks: 1 or -1.
-    pub outward: f64,
+    /// The levels along the frame's normal (`x × y`) from the face's plane out, past the whole
+    /// section.
+    pub outside: [f64; 2],
+    /// The levels, or the distances in from the edge, from past the whole section on one side
+    /// of the face's plane, or of the edge, to past it on the other.
+    pub across: [f64; 2],
     /// How far in from the edge the band runs.
     pub width: f64,
 }
@@ -189,6 +193,7 @@ impl RunOut {
         let [Some(i0), Some(i1)] = into else {
             return Vec::new();
         };
+        let deep = 4.0 * self.reach;
         [(self.bands[0], i0, i1), (self.bands[1], i1, i0)]
             .into_iter()
             .filter_map(|(band, i, other)| {
@@ -199,11 +204,12 @@ impl RunOut {
                         y_axis: [i.x, i.y, i.z],
                     },
                     // the material of a convex edge lies on the other face's side of this one
-                    outward: if along.cross(i).dot(other) < 0.0 {
-                        1.0
+                    outside: if along.cross(i).dot(other) < 0.0 {
+                        [0.0, deep]
                     } else {
-                        -1.0
+                        [-deep, 0.0]
                     },
+                    across: [-deep, deep],
                     width: band?,
                 })
             })

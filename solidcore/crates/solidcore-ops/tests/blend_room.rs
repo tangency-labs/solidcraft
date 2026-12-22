@@ -2095,24 +2095,24 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
         )
     };
     let block = |x: (f64, f64), y: (f64, f64), z: (f64, f64)| {
-        let line = |a: (f64, f64), b: (f64, f64)| solidcore_ops::sweep::Curve::Line {
+        let line = |a: (f64, f64), b: (f64, f64)| sweep::Curve::Line {
             start: [a.0, a.1, z.0],
             end: [b.0, b.1, z.0],
         };
         let ring = [(x.0, y.0), (x.1, y.0), (x.1, y.1), (x.0, y.1)];
         let sides: Vec<_> = (0..4).map(|i| line(ring[i], ring[(i + 1) % 4])).collect();
-        solidcore_ops::sweep::extrude(
+        sweep::extrude(
             &sides,
             [0.0, 0.0, 1.0],
             z.1 - z.0,
             0.0,
-            solidcore_ops::sweep::DraftCorner::default(),
+            sweep::DraftCorner::default(),
             true,
         )
         .unwrap()
     };
-    let joined = |a: Body, b: Body, op| solidcore_ops::boolean::boolean(a, b, op).unwrap().unwrap();
-    let union = solidcore_ops::BooleanOp::Union;
+    let joined = |a: Body, b: Body, op| boolean::boolean(a, b, op).unwrap().unwrap();
+    let union = BooleanOp::Union;
     let round = step_round_taken(1.0, 0.2, false) * 20.0;
     let pin_column = 0.4 * (dropped(0.5) - dropped(0.1));
     let u = 0.19_f64.sqrt();
@@ -2217,7 +2217,7 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
             b = joined(
                 b,
                 block((9.1, 9.5), (top - 0.1, top + 1.0), (12.0, 12.4)),
-                solidcore_ops::BooleanOp::Subtract,
+                BooleanOp::Subtract,
             );
         }
         if solids == 2 {

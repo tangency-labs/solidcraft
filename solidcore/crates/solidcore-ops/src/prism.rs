@@ -911,7 +911,7 @@ pub fn extrude_planar_regions(
     )
 }
 
-/// The solid of the kernel's `region` in `frame`'s coordinates from level `lo` to level `hi`
+/// The solid of the kernel's `region` in `frame`'s coordinates between the levels `[lo, hi]`
 /// ([`extrude::extrude_region`]).
 ///
 /// # Errors
@@ -919,8 +919,7 @@ pub fn extrude_planar_regions(
 pub(crate) fn extrude_in_frame(
     frame: &Frame,
     region: &kp::Region2,
-    lo: f64,
-    hi: f64,
+    [lo, hi]: [f64; 2],
 ) -> Result<Body> {
     let made = run("extrude_in_frame", |k| {
         let b = extrude::extrude_region(k, frame, region, lo, hi)?;
