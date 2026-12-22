@@ -18992,10 +18992,36 @@ fn turned_about(kind: &FeatureKind) -> Option<&AxisRef> {
 }
 
 /// Whether the world axis through the origin along the unit `direction` lies in `plane`, as a
-/// Revolve takes a world axis: the plane passes through the origin and holds the axis's unit
-/// point too.
+/// Revolve takes a world axis: the plane passes through the origin, and the axis runs square to
+/// its normal. Each is held to its own tolerance.
 pub fn world_axis_in_plane(plane: &Plane, direction: Vec3) -> bool {
-    plane.height(Vec3::ZERO).abs() <= 1e-9 && plane.height(direction).abs() <= 1e-9
+    plane.height(Vec3::ZERO).abs() <= 1e-9 && direction.dot(plane.normal()).abs() <= 1e-9
+}
+
+#[cfg(test)]
+mod world_axis_in_plane_tests {
+    use super::*;
+
+    /// The XY plane lowered by `offset` and tilted about Y so that X leaves it by `tilt`: the
+    /// origin lies `offset` above it, and X's unit point `tilt` further, along its normal
+    /// (tilt, 0, 1), whose length differs from 1 by under 1e-18.
+    fn lowered_and_tilted(offset: f64, tilt: f64) -> Plane {
+        Plane { origin: Vec3::new(0.0, 0.0, -offset), x: Vec3::new(1.0, 0.0, -tilt), y: Vec3::Y }
+    }
+
+    /// The origin's distance from the plane and the axis's slope out of it are each held to
+    /// 1e-9 on its own, as a Revolve on `main` holds them: a plane 9.5e-10 off the origin takes
+    /// X, which leaves it by 1e-10, though X's unit point then lies 1.05e-9 from the plane, and
+    /// 7.5e-10 of each passes too. 2e-9 of either is refused.
+    #[test]
+    fn a_world_axis_holds_its_distance_and_its_slope_each_to_its_own_tolerance() {
+        assert!(world_axis_in_plane(&lowered_and_tilted(9.5e-10, 1e-10), Vec3::X));
+        assert!(world_axis_in_plane(&lowered_and_tilted(7.5e-10, 7.5e-10), Vec3::X));
+        assert!(!world_axis_in_plane(&lowered_and_tilted(2e-9, 0.0), Vec3::X));
+        assert!(!world_axis_in_plane(&lowered_and_tilted(0.0, 2e-9), Vec3::X));
+        assert!(world_axis_in_plane(&Plane::XZ, Vec3::Z));
+        assert!(!world_axis_in_plane(&Plane::XZ, Vec3::Y));
+    }
 }
 
 /// The world axis `axis` names: its letter, and its direction through the origin.
