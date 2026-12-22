@@ -1802,6 +1802,29 @@ impl<O: SolutionObject> Default for GlobalSolver<'_, O> {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#29889, #31834): how far a curve lies from what it was
+/// intersected with at 1/4, 1/2 and 3/4 of the way between two hits (one reading alone can land
+/// on a third crossing), for a solver to ask whether two hits
+/// [`GlobalSolver::identical_solutions`] calls one are one contact: it calls them one wherever
+/// each parameter agrees within 1e-4 of its interval, however far apart the hits lie. `gap` is
+/// the distance at a fraction of the way; `None` where it cannot be had at one of the three.
+///
+/// # Errors
+///
+/// Those of `gap`.
+pub(crate) fn gaps_between_hits(
+    mut gap: impl FnMut(f64) -> Result<Option<f64>>,
+) -> Result<Option<[f64; 3]>> {
+    let mut gaps = [0.0; 3];
+    for (f, read) in [0.25, 0.5, 0.75].into_iter().zip(&mut gaps) {
+        match gap(f)? {
+            Some(gap) if gap.is_finite() => *read = gap,
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(gaps))
+}
+
 /// `1 - index` of a two-tree branch; upstream wraps around (and then reads
 /// out of bounds) for index 2.
 fn other_index(index: usize) -> Result<usize> {

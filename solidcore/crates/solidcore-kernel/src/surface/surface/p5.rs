@@ -82,7 +82,8 @@ use crate::geom::extent1d::{Extent1d, ExtentNd, ExtentPointType};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{
-    GlobalSolver, PreferredSolution, SolutionPairType, SolutionRequested, SolverOperation,
+    gaps_between_hits, GlobalSolver, PreferredSolution, SolutionPairType, SolutionRequested,
+    SolverOperation,
 };
 use crate::geom::local_solve_nd::{BoundaryHandler, LocalSolveNd, TerminationReason};
 use crate::geom::object::ObjectRef;
@@ -2535,25 +2536,18 @@ fn curve_leaves_surface_between<O: SolutionObject>(
     let Some(domain) = ignored(surface.natural_uv_domain_with_nurb(k))? else {
         return Ok(false);
     };
-    for f in [0.25, 0.5, 0.75] {
+    let gaps = gaps_between_hits(|f| {
         let Some(on_curve) = ignored(curve.evaluate_point(k, t1 + (t2 - t1) * f))? else {
-            return Ok(false);
+            return Ok(None);
         };
         let opts = DropPointOptions {
             guess_uv: Some(uv1 + (uv2 - uv1) * f),
             ..DropPointOptions::default()
         };
-        let Some(drop) = ignored(surface.drop_point::<O>(k, on_curve, &domain, &opts))? else {
-            return Ok(false);
-        };
-        if !(drop.success && drop.gap.is_finite()) {
-            return Ok(false);
-        }
-        if drop.gap > tol {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+        let drop = ignored(surface.drop_point::<O>(k, on_curve, &domain, &opts))?;
+        Ok(drop.filter(|d| d.success).map(|d| d.gap))
+    })?;
+    Ok(gaps.is_some_and(|gaps| gaps.iter().any(|gap| *gap > tol)))
 }
 
 /// The shared body of the four `IdenticalSolutions` overrides: the parent's verdict, then

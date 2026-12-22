@@ -213,11 +213,12 @@ use crate::geom::geom_utility::p2::{
     evaluate_curve_continuity, frenet_from_derivatives, ContinuityType, CurveEval,
 };
 use crate::geom::global_solver::{
-    resolve_object_zone_tol_3d, Branch, GlobalSolve, GlobalSolver, ObjectZoneTol,
-    PreferredSolution, SolutionPairType, SolutionRequested, SolverOperation,
+    gaps_between_hits, resolve_object_zone_tol_3d, Branch, GlobalSolve, GlobalSolver,
+    ObjectZoneTol, PreferredSolution, SolutionPairType, SolutionRequested, SolverOperation,
 };
 use crate::geom::object::{NotifyOperation, ObjectRef};
-use crate::geom::solution_array::{ParameterDomains, Solution, SolutionObject};
+use crate::geom::solution_array::{ParameterDomains, Solution, SolutionObject, SolutionType};
+use crate::geom::tol::{xsect_tol_3d, SmallTopoType};
 use crate::geom::tree::{AuxDataType, NodeData, Tree, TreeNode};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{acos, Point3, Vec3};
@@ -4804,6 +4805,51 @@ impl<'t, O: SolutionObject + 't> CurvePropertyGs<'t, O> {
     }
 }
 
+impl<O: SolutionObject> CurvePropertyGs<'_, O> {
+    /// Not upstream (tangency-labs/solidcraft#31834): for
+    /// [`CurvePropertyType::PlaneIntersection`], whether the curve lies farther from the plane
+    /// than two bodies' tolerances together over the middle of the way between two of its
+    /// single crossings with it, so that they are two crossings and not one contact.
+    ///
+    /// [`GlobalSolver::identical_solutions`] calls two crossings one wherever their parameters
+    /// agree within 1e-4 of the curve's interval. On a circle of radius `r` that is an arc whose
+    /// sagitta grows with `r`: a plane 1e-4 below the top of a circle of radius 8000 crosses it
+    /// at two points 2.5 apart, 5.6e-5 of the interval, and one of the two was lost, with it one
+    /// of the two circles the plane cuts from a torus.
+    ///
+    /// The bound is the intersection tolerance ([`xsect_tol_3d`]), or the solve's own where that
+    /// is larger, and the curve must pass it at all of 1/4, 1/2 and 3/4 of the way
+    /// ([`gaps_between_hits`]), so a thinner stretch keeps the one solution it had. All three is
+    /// a measured choice, not a proved one: with the bound passed at the middle alone, a plane
+    /// 2.02e-5 to 2.2e-5 inside a torus of tube radius 8000 gave both circles and the boolean
+    /// then refused, where it had left the torus whole. It fits how a boolean places faces, by
+    /// stepping off the crossing into the stretch beside it, where faces no farther apart than
+    /// the bound read as lying on each other.
+    ///
+    /// On a closed curve two crossings either side of its ends have parameters a whole interval
+    /// apart and are never called identical, so the way between them never runs through the
+    /// ends. A plane the curve touches, or runs along within the bound, keeps one solution.
+    fn curve_leaves_plane_between(&self, sol1: &Solution<O>, sol2: &Solution<O>) -> Result<bool> {
+        if self.property != CurvePropertyType::PlaneIntersection
+            || sol1.solution_type != SolutionType::SingleValue
+            || sol2.solution_type != SolutionType::SingleValue
+        {
+            return Ok(false);
+        }
+        let (Some(curve), Some(offset)) = (self.curve, self.property_value) else {
+            return Ok(false);
+        };
+        let (k, normal) = (self.kernel, self.opt(0)?);
+        let bound = xsect_tol_3d(k, SmallTopoType::NormalSize).max(self.base.tolerance_3d);
+        let (t1, t2) = (sol1.start.param(0)?, sol2.start.param(0)?);
+        let gaps = gaps_between_hits(|f| {
+            let point = ignored(curve.evaluate_point(k, t1 + (t2 - t1) * f))?;
+            Ok(point.map(|p| (p.dot(normal) + offset).abs()))
+        })?;
+        Ok(gaps.is_some_and(|gaps| gaps.iter().all(|gap| *gap > bound)))
+    }
+}
+
 impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CurvePropertyGs<'t, O> {
     fn solver(&self) -> &GlobalSolver<'t, O> {
         &self.base
@@ -4829,6 +4875,10 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CurvePropertyGs<'t, O> {
     /// `SmGlobalSolver::IdenticalSolutions` (not overridden upstream), with the
     /// solution curve's natural interval read from the curve the tree decomposes (see
     /// `TreeCurves`), as for `CcGlobalSolver`.
+    ///
+    /// Not upstream (tangency-labs/solidcraft#31834): two crossings of a plane it calls
+    /// identical stay one unless the curve leaves the plane between them
+    /// (`curve_leaves_plane_between`).
     fn identical_solutions(
         &self,
         sol1: &Solution<O>,
@@ -4838,7 +4888,11 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CurvePropertyGs<'t, O> {
             trees: [self.base.trees[0], None],
             curves: [self.curve, None],
         };
-        self.base.identical_solutions_in(sol1, sol2, &domains)
+        let (pair, preferred) = self.base.identical_solutions_in(sol1, sol2, &domains)?;
+        if pair == SolutionPairType::Identical && self.curve_leaves_plane_between(sol1, sol2)? {
+            return Ok((SolutionPairType::DiffParameters, None));
+        }
+        Ok((pair, preferred))
     }
 }
 
