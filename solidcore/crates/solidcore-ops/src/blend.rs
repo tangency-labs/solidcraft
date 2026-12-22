@@ -2102,19 +2102,35 @@ struct Picked(usize);
 
 impl AttributeHandlers for Picked {}
 
+/// The attribute id of [`Picked`] through the turns of [`sides_in_turns`], apart from
+/// [`PICKED_ID`]: a turn's overflowing rounds tag their edges by their places among that turn's
+/// picks ([`overflow_first`]) and read the first such tag, so under one id they would read the
+/// turns' places instead and leave picks sharp.
+const SIDE_PICKED_ID: u64 = ids::USER_1 - 10;
+
 /// The attribute [`Picked`] on `e`, with its handle.
 fn picked_on(b: &Brep, e: EdgeId) -> Option<(AttributeHandle, usize)> {
+    picked_under(b, e, PICKED_ID)
+}
+
+/// The attribute [`Picked`] under the id `tag` on `e`, with its handle.
+fn picked_under(b: &Brep, e: EdgeId, tag: u64) -> Option<(AttributeHandle, usize)> {
     let (h, a) = b
         .entity_attributes(EntityRef::Edge(e))
         .into_iter()
-        .find(|(_, a)| a.attribute_id() == PICKED_ID)?;
+        .find(|(_, a)| a.attribute_id() == tag)?;
     a.application_value::<Picked>().map(|p| (h, p.0))
 }
 
 /// `b` with [`Picked`] off its edges.
 fn untagged(b: &mut Brep) -> solidcore::Result<()> {
+    untagged_under(b, PICKED_ID)
+}
+
+/// `b` with [`Picked`] under the id `tag` off its edges.
+fn untagged_under(b: &mut Brep, tag: u64) -> solidcore::Result<()> {
     for e in b.edge_list().to_vec() {
-        if let Some((h, _)) = picked_on(b, e) {
+        if let Some((h, _)) = picked_under(b, e, tag) {
             b.remove_attribute(EntityRef::Edge(e), h)?;
         }
     }
@@ -4699,6 +4715,7 @@ fn crossing_in_turns(
             },
             caps: None,
             whole: kind == Blend::Chamfer,
+            tag: PICKED_ID,
         };
         if let Some((out, made, _)) = in_turns(body, turned, &sequence)? {
             body.take_from(&out);
@@ -4725,7 +4742,8 @@ enum Side {
 /// inside edges first where a convex band passes a concave foot's end (a failed generated-edge
 /// map), outside edges first where the two overlap on the wall between them.
 /// A tangent chain or a shared vertex must never be split between those turns. `None`, `body`
-/// untouched, where the picks are all of one side, or a turn is refused.
+/// untouched, where the picks are all of one side, a turn is refused, or the turns leave some
+/// of a picked edge sharp ([`left_sharp`]).
 fn sides_in_turns(
     body: &Body,
     asked: Asked<'_>,
@@ -4791,10 +4809,15 @@ fn sides_in_turns(
         },
         caps: None,
         whole: false,
+        tag: SIDE_PICKED_ID,
     };
     let Some((out, made, seen)) = in_turns(body, turned, &[0, 1])? else {
         return Ok(None);
     };
+    // the last word: a chain is rounded whole or not at all
+    if left_sharp(body, &places, &out)? {
+        return Ok(None);
+    }
     if !body.take_from_unchanged(&out, seen) {
         return Err(Error::ChangedMeanwhile);
     }
@@ -4803,6 +4826,98 @@ fn sides_in_turns(
         holes: Vec::new(),
         made,
     }))
+}
+
+/// Whether a sharp edge of `out` still runs along one of the edges of `body` at `places` in its
+/// edge list: that edge did not get its round, or not along its whole length. A round takes an
+/// outside edge off the surface and buries an inside one, so no point of a rounded edge is left
+/// on a crease; an edge a neighbouring round consumed leaves none either. A piece left sharp
+/// lies on its edge, so it holds the edge's middle or has its own middle on the edge.
+///
+/// # Errors
+/// The kernel's, reading the copies and dropping the middles onto the edges.
+fn left_sharp(body: &Body, places: &[usize], out: &Body) -> Result<bool> {
+    // each asked edge's middle
+    let asked = measure_body("blend_left_sharp", body, |k, b| {
+        let native = b.edge_list().to_vec();
+        let mut asked = Vec::new();
+        for &p in places {
+            let Some(&e) = native.get(p) else {
+                return Ok(Err(Error::Exception));
+            };
+            asked.push(middle_of(k, b, e)?);
+        }
+        Ok(Ok::<_, Error>(asked))
+    })??;
+    // the result's edges through an asked edge's middle, and every result edge's own middle
+    let (through, middles) = measure_body("blend_left_sharp", out, |k, b| {
+        let (mut through, mut middles) = (Vec::new(), Vec::new());
+        for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+            for &m in &asked {
+                if runs_through(k, b, e, m)? {
+                    through.push(i);
+                    break;
+                }
+            }
+            middles.push(middle_of(k, b, e)?);
+        }
+        Ok(Ok::<_, Error>((through, middles)))
+    })??;
+    // and those whose own middle is on an asked edge
+    let along = measure_body("blend_left_sharp", body, |k, b| {
+        let native = b.edge_list().to_vec();
+        let mut along = through;
+        for (i, &m) in middles.iter().enumerate() {
+            for &p in places {
+                let Some(&e) = native.get(p) else {
+                    return Ok(Err(Error::Exception));
+                };
+                if runs_through(k, b, e, m)? {
+                    along.push(i);
+                    break;
+                }
+            }
+        }
+        Ok(Ok::<_, Error>(along))
+    })??;
+    measure_body("blend_left_sharp", out, |k, b| {
+        let native = b.edge_list().to_vec();
+        for &i in &along {
+            let Some(&e) = native.get(i) else {
+                return Ok(Err(Error::Exception));
+            };
+            // an edge not proved smooth counts as sharp
+            if !matches!(
+                solidcore::query::tangent_edge::tangent_all_along(k, b, e, TURN_OVER_ANGLE)?,
+                Some(solidcore::query::tangent_edge::Tangency::Tangent)
+            ) {
+                return Ok(Ok::<_, Error>(true));
+            }
+        }
+        Ok(Ok(false))
+    })?
+}
+
+/// The point half way along `e`'s interval, with the edge's tolerance.
+fn middle_of(k: &Kernel, b: &Brep, e: EdgeId) -> solidcore::Result<(Vec3, f64)> {
+    let interval = edge::interval(b, e)?;
+    let curve =
+        edge::curve(b, e)?.ok_or_else(|| SolidError::null_pointer("ops::blend::middle_of"))?;
+    let point = curve.evaluate_point(k, half_way(interval.min(), interval.max()))?;
+    Ok((point, edge::tolerance(b, e)?))
+}
+
+/// Whether `e` passes through `point`, within the wider of its tolerance, the point's edge's and
+/// the body's.
+fn runs_through(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    (point, tolerance): (Vec3, f64),
+) -> solidcore::Result<bool> {
+    let reach = tolerance.max(edge::tolerance(b, e)?).max(b.tolerance());
+    Ok(solidcore::query::edge::closest_point(k, b, e, point)?
+        .is_some_and(|near| near.distance <= reach))
 }
 
 /// (#26813) The rounds of `asked` built in two steps where their chain passes a vertex at
@@ -5162,6 +5277,7 @@ fn pinched_wall_in_turns(
             },
             caps: None,
             whole: false,
+            tag: PICKED_ID,
         };
         if let Some((out, made, seen)) = in_turns(body, turned, &sequence)? {
             if !body.take_from_unchanged(&out, seen) {
@@ -5329,6 +5445,7 @@ fn turned_over_in_turns(
         },
         caps: None,
         whole: false,
+        tag: PICKED_ID,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made, _))) => {
@@ -5445,6 +5562,7 @@ fn sides_turned_over_in_turns(
         },
         caps: None,
         whole: false,
+        tag: PICKED_ID,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, ..))) => {
@@ -5468,6 +5586,8 @@ struct Turned<'a> {
     caps: Option<f64>,
     /// (#19967) Whether a later turn takes an edge only while its ends are still `body`'s.
     whole: bool,
+    /// The attribute id each asked edge's [`Picked`] is carried under.
+    tag: u64,
 }
 
 /// How each turn of [`in_turns`] builds its asked edges.
@@ -5542,6 +5662,7 @@ fn in_turns(
         build,
         caps,
         whole,
+        tag,
     } = turned;
     let (out, seen) = body.copy_counted()?;
     let mut ends_of = Vec::new();
@@ -5554,7 +5675,7 @@ fn in_turns(
             ends_of.push(edge_end_points(b, e)?);
             b.add_attribute(
                 EntityRef::Edge(e),
-                Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
+                Attribute::application(tag, Behavior::Copy, Picked(i)),
             )?;
         }
         if let TurnBuild::Sides { along, .. } = build {
@@ -5589,7 +5710,7 @@ fn in_turns(
             for &i in &mine {
                 let mut left = false;
                 for (place, &e) in edges.iter().enumerate() {
-                    if picked_on(b, e).is_none_or(|(_, p)| p != i) {
+                    if picked_under(b, e, tag).is_none_or(|(_, p)| p != i) {
                         continue;
                     }
                     if whole
@@ -5718,7 +5839,7 @@ fn in_turns(
     }
     // the marks off, the faces the turns made by index
     let made = with_body("blend_in_turns", &out, |_, b| {
-        untagged(b)?;
+        untagged_under(b, tag)?;
         let mut made = Vec::new();
         for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
             let attributes = b.entity_attributes(EntityRef::Face(f));
@@ -5845,6 +5966,7 @@ fn full_round_in_turns(
         },
         caps: Some(radius),
         whole: false,
+        tag: PICKED_ID,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made, _))) => {
