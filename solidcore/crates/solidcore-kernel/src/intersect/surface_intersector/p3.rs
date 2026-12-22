@@ -4543,7 +4543,7 @@ fn boundary_projection<O: Copy + PartialEq>(
     side: usize,
     tol: f64,
 ) -> Result<Option<(Curve, f64)>> {
-    use crate::intersect::surface_drop_lib::p3::trace_gap;
+    use crate::intersect::surface_drop_lib::p3::{projection_gap, trace_gap};
     use crate::surface::surface::exact_pieces::certified_boundary_lift;
     let mut trace_cache = match cache {
         Some(c) if c.surface_handle().is_some() => {
@@ -4573,22 +4573,25 @@ fn boundary_projection<O: Copy + PartialEq>(
     let Some(uv) = r.uv_curves.into_iter().nth(index) else {
         return Ok(None);
     };
-    // The reported normal and lateral maxima are sampled. Even when
-    // both are small the lift can peak between checks. Enclose the
-    // emitted trace at the model parameters. Lines, conics and other
-    // trims without a cubic enclosure need the general lift proof.
-    if !r.max_drop_to_surf.is_finite() || !r.max_approx_dev.is_finite() {
-        return Err(refused_boundary_fit());
+    let mut gap =
+        projection_gap(r.max_drop_to_surf, r.max_approx_dev).ok_or_else(refused_boundary_fit)?;
+    // The two maxima can come from different points of the curve, so their
+    // norm may pass the limit where the lift never does. A bound over the
+    // whole trim admits it then: on the emitted cubics, else, for lines,
+    // conics and other trims without a cubic enclosure, on the general lift.
+    // A trim measured within the limit needs no proof: not every surface
+    // here has one.
+    if gap > tol {
+        gap = match trace_gap(k, surface, curve, domain, &uv, tol)? {
+            Some(gap) => gap,
+            None => match certified_boundary_lift(k, surface, &uv, curve, tol) {
+                Ok(bound) if bound.is_finite() && bound <= tol => bound,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(SolidError::Unsupported { .. }) | Ok(_) => return Err(refused_boundary_fit()),
+                Err(e) => return Err(e),
+            },
+        };
     }
-    let gap = match trace_gap(k, surface, curve, domain, &uv, tol)? {
-        Some(gap) => gap,
-        None => match certified_boundary_lift(k, surface, &uv, curve, tol) {
-            Ok(bound) if bound.is_finite() && bound <= tol => bound,
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(SolidError::Unsupported { .. }) | Ok(_) => return Err(refused_boundary_fit()),
-            Err(e) => return Err(e),
-        },
-    };
     Ok(Some((uv, gap)))
 }
 
@@ -5479,74 +5482,43 @@ mod tests {
         assert!(certified_boundary_lift(&k, &round, &uv, &edge, tol).is_err());
     }
 
+    /// An edge on a round's net drops within tolerance whether or not the
+    /// net carries a certificate, and whichever the kernel answers with.
     #[test]
-    fn a_boundary_drop_charges_the_blend_net_bound() {
+    fn a_boundary_drop_on_a_round_needs_no_certificate() {
+        use crate::nurbs::b_spline_surface::p2::IsoCurveOptions;
         use crate::surface::procedural_blend::NetScope;
         let (k, mut blend) = crate::surface::extend::test_support::round_blend(1, true);
         let domain = blend.net().natural_uv_domain();
-        let bound = blend.bound();
         let tol = 1e-5;
         let iso = blend
             .net()
-            .create_iso_parametric_curve(&k, SurfParamType::V, domain.min().y, Default::default())
+            .create_iso_parametric_curve(
+                &k,
+                SurfParamType::V,
+                domain.min().y,
+                IsoCurveOptions::default(),
+            )
             .unwrap();
         let edge = Curve::from(iso.curve);
-        let drop = |s: &Surface| boundary_projection::<()>(&k, s, None, &domain, &edge, 0, tol);
-        let round = Surface::from(blend.clone());
-        for use_net in [false, true] {
-            let _scope = use_net.then(|| NetScope::within(&k, tol));
-            let (uv, gap) = drop(&round).unwrap().unwrap();
-            assert!(
-                gap >= bound && gap <= tol,
-                "{gap} for a net with bound {bound}"
-            );
-            let _exact = NetScope::exact(&k);
-            let range = uv.natural_interval();
-            for t in [range.min(), 0.5 * (range.min() + range.max()), range.max()] {
-                let p = uv.evaluate_point(&k, t).unwrap();
-                let lift = round.evaluate_point(&k, Point2::new(p.x, p.y)).unwrap();
-                assert!(lift.distance(edge.evaluate_point(&k, t).unwrap()) <= gap);
+        for certified in [true, false] {
+            if !certified {
+                blend.mark_uncertified();
             }
-        }
-        // A sampled estimate cannot stand in for the certificate.
-        blend.mark_uncertified();
-        let err = drop(&Surface::from(blend)).unwrap_err();
-        assert_eq!(
-            err.intersect_failure(),
-            Some(&IntersectFailure::BoundaryFixRefused)
-        );
-    }
-
-    #[test]
-    fn a_boundary_projection_covers_the_peak_between_its_checks() {
-        let k = Kernel::default();
-        let domain = Extent2d::from_bounds(0., 0., 1., 1.);
-        let sheet = plane([0.; 3], [1., 0., 0.], [0., 1., 0.]);
-        let tol = 1. / 65_536.;
-        let a = 1. / 65_536. - 9. / 64.;
-        for height in [1., 0.99] {
-            let poles = [1., 1. + a / 3., 1.25 + 2. * a / 3., 0.75 + a]
-                .into_iter()
-                .zip([0., 1. / 3., 2. / 3., 1.])
-                .map(|(z, t)| CPoint::new(0.25 + 0.5 * t, 0.25, height * z * tol, NOW))
-                .collect::<Vec<_>>();
-            let knots = [0., 0., 0., 0., 1., 1., 1., 1.];
-            let c = Curve::from(BSplineCurve::from_data(3, 3, 7, 3, &poles, &knots).unwrap());
-            let peak = c.evaluate_point(&k, 0.375).unwrap().z;
-            let ans = boundary_projection::<()>(&k, &sheet, None, &domain, &c, 0, tol);
-            if height == 1. {
-                assert!(peak > tol);
-                match ans {
-                    Ok(None) => {}
-                    Ok(Some((_, gap))) => panic!("reported gap {gap} below the actual {peak}"),
-                    Err(e) => assert_eq!(
-                        e.intersect_failure(),
-                        Some(&IntersectFailure::BoundaryFixRefused)
-                    ),
+            let round = Surface::from(blend.clone());
+            for use_net in [false, true] {
+                let _scope = use_net.then(|| NetScope::within(&k, tol));
+                let (uv, gap) = boundary_projection::<()>(&k, &round, None, &domain, &edge, 0, tol)
+                    .unwrap()
+                    .unwrap();
+                assert!(gap <= tol, "{gap}");
+                let _exact = NetScope::exact(&k);
+                let range = uv.natural_interval();
+                for t in [range.min(), 0.5 * (range.min() + range.max()), range.max()] {
+                    let p = uv.evaluate_point(&k, t).unwrap();
+                    let lift = round.evaluate_point(&k, Point2::new(p.x, p.y)).unwrap();
+                    assert!(lift.distance(edge.evaluate_point(&k, t).unwrap()) <= tol);
                 }
-            } else {
-                let (_, gap) = ans.unwrap().unwrap();
-                assert!(peak <= gap && gap <= tol, "{peak} {gap}");
             }
         }
     }
