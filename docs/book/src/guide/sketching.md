@@ -151,7 +151,9 @@ several corners at once: pick the corners, set the size once, and every corner i
 cut alike in one undo step. A fillet radius that needs the whole length of a line removes that
 line, as when both ends of a slot are rounded. A message names the line and offers **Undo**,
 because a smaller radius later does not bring the line back. Where the line ended at a corner, a
-construction line takes its place, and points held on the line stay held on it.
+construction line takes its place, and points held on the line stay held on it, unless holding them
+would stop the sketch from solving or move its geometry. The message names the kinds of constraint
+that were removed with the line.
 
 Line draws a chain: each click adds a segment from the last point, and a right-click or Esc
 ends the chain. A click on the chain's first point closes the outline and ends the chain; the

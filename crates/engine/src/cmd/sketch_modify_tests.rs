@@ -2674,6 +2674,64 @@ fn a_point_that_would_stop_the_fillet_from_solving_is_let_go() {
     }
 }
 
+/// #35963: the same on a drawing's sheet, whose dimensions are expressions and whose edits are
+/// refused when they do not solve: the fillet still works, and lets the point go.
+#[test]
+fn a_point_that_would_stop_a_sheets_fillet_from_solving_is_let_go() {
+    for (r, goes) in [(4.99991, true), (5.0, false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 5}));
+        let made = run(&mut s, "drawing.create", json!({}));
+        run(&mut s, "drawing.sketch.create", json!({"owner": made["sheets"][0]["id"]}));
+        run(&mut s, "sketch.line", json!({"points": [[20, 20], [50, 20], [50, 25]], "ids": ["floor", "wall"]}));
+        run(&mut s, "sketch.constraint.horizontal", json!({"line": "floor"}));
+        let point = run(&mut s, "sketch.point", json!({"point": [50, 22]}))["point"].clone();
+        let id = run(&mut s, "sketch.constraint.coincident", json!({"a": point, "b": "wall"}))["constraint"].clone();
+        run(&mut s, "sketch.constraint.fix", json!({"entities": [point, "floor.start", "wall.end"]}));
+        let f = run(&mut s, "sketch.fillet", json!({"a": "floor", "b": "wall", "radius": r}));
+        assert_eq!(f["sketch"]["solved"], true, "{r}: {f}");
+        let released = if goes { json!([{"id": id, "kind": "Coincident"}]) } else { Value::Null };
+        assert_eq!(f["released"], released, "{r}: {f}");
+    }
+}
+
+/// #35963: the end of the floor's offset, 3 below it, is held on the wall's line. The fillet cuts
+/// the floor back to x = 25 and the offset with it, so holding that end at the wall would tilt the
+/// wall, or conflict where the wall is fixed upright. It is let go and named, the offset ends at
+/// (25, -3), and nothing else moves. A point on the wall that the offset does not take along stays
+/// held.
+#[test]
+fn an_offsets_end_held_on_a_line_a_fillet_uses_up_does_not_pull_the_sketch() {
+    for (offset_end, upright) in [(true, false), (true, true), (false, false)] {
+        let mut s = new_sketch();
+        let l = outline_with_a_short_wall(&mut s);
+        let below = run(&mut s, "sketch.offset", json!({"curves": [l[0]], "distance": 3, "side": [15, -5], "chain": false}));
+        let end = format!("{}.end", below["curves"][0].as_str().unwrap());
+        let held = if offset_end {
+            run(&mut s, "sketch.constraint.coincident", json!({"a": end, "b": l[1]}))["constraint"].clone()
+        } else {
+            run(&mut s, "sketch.point", json!({"point": format!("on:{}:30,2", l[1])}))["created"]["constraints"][0].clone()
+        };
+        if upright {
+            run(&mut s, "sketch.constraint.fix", json!({"entities": [format!("{}.end", l[1])]}));
+            run(&mut s, "sketch.constraint.vertical", json!({"line": l[1]}));
+        }
+        let before = sketch(&s);
+        let end = before.points[before.resolve_point(&end).unwrap()].id.clone();
+        let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": 5}));
+        let case = format!("offset end {offset_end}, upright {upright}: {f}");
+        assert_eq!(f["sketch"]["solved"], true, "{case}");
+        let released = if offset_end { json!([{"id": held, "kind": "Coincident"}]) } else { Value::Null };
+        assert_eq!(f["released"], released, "{case}");
+        let sk = sketch(&s);
+        for was in &before.points {
+            let now = sk.points.iter().find(|q| q.id == was.id).unwrap_or_else(|| panic!("{} is gone", was.id));
+            let to = if was.id == end { Vec2::new(25.0, -3.0) } else { was.pos };
+            assert!(now.pos.dist(to) < 1e-6, "{case}: {} is at {:?}, not {to:?}", was.id, now.pos);
+        }
+    }
+}
+
 /// #35963: a 20 x 10 rectangle rounded with r = 5 at all four corners in one call is a slot: both
 /// 10 mm ends are used up, each by the second of its two rounds, so the arcs run into each other
 /// and no construction line is left. The reply names both ends, the Vertical each had and the
