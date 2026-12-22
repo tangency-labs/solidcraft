@@ -454,7 +454,6 @@ impl FilletSession<'_> {
         kept_by: &[(FaceId, FilletSolverId)],
         deleted_by: &[(FaceId, FilletSolverId)],
     ) -> Result<Option<Vec<FaceId>>> {
-        use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
         use crate::geom::extent3d::Extent3d;
         use crate::topology::edgeuse::p1 as eu1;
         use crate::topology::{edge, face, loopuse, EdgeId};
@@ -465,47 +464,91 @@ impl FilletSession<'_> {
         }
 
         let mut all_blended_edges: Vec<EdgeId> = Vec::new();
-        let mut convex_blended_edges: Vec<EdgeId> = Vec::new();
-        let mut convex_solvers: BTreeSet<FilletSolverId> = BTreeSet::new();
+        let mut solver_edges: Vec<(FilletSolverId, EdgeId)> = Vec::new();
         let mut support_faces: BTreeSet<FaceId> = BTreeSet::new();
         for &solver in &self.executive.solvers {
             let FilletObject::Solver(id) = solver else {
                 continue;
             };
-            let blended_edge = {
-                let base = self.objects.solver(id)?.base();
-                let edge_opt = match base.edgeuse(0)? {
-                    Some(eu) => eu1::edge(self.objects.target, eu)?,
-                    None => None,
-                };
-                for &g in &base.fillet_geoms {
-                    let geom = self.objects.pseudo.geom(g)?;
-                    for ii in 0..2 {
-                        let Some(rail) = geom.rail(ii) else {
-                            continue;
-                        };
-                        let rec = self.objects.pseudo.fillet_edge(rail)?;
-                        if let Some(f) = rec.original_face() {
-                            support_faces.insert(f);
-                        }
-                        for &sf in rec.split_faces() {
-                            support_faces.insert(sf);
-                        }
+            let base = self.objects.solver(id)?.base();
+            if let Some(eu) = base.edgeuse(0)? {
+                if let Some(e) = eu1::edge(self.objects.target, eu)? {
+                    if !all_blended_edges.contains(&e) {
+                        all_blended_edges.push(e);
+                    }
+                    solver_edges.push((id, e));
+                }
+            }
+            for &g in &base.fillet_geoms {
+                let geom = self.objects.pseudo.geom(g)?;
+                for ii in 0..2 {
+                    let Some(rail) = geom.rail(ii) else {
+                        continue;
+                    };
+                    let rec = self.objects.pseudo.fillet_edge(rail)?;
+                    if let Some(f) = rec.original_face() {
+                        support_faces.insert(f);
+                    }
+                    for &sf in rec.split_faces() {
+                        support_faces.insert(sf);
                     }
                 }
-                edge_opt
-            };
-            if let Some(e) = blended_edge {
-                if !all_blended_edges.contains(&e) {
-                    all_blended_edges.push(e);
+            }
+        }
+
+        let deleted_set: BTreeSet<FaceId> = deleted.iter().copied().collect();
+        // Edges separating the deleted region from the surviving body (or open lamina edges).
+        let mut boundary_edges: BTreeSet<EdgeId> = BTreeSet::new();
+        for &f in deleted {
+            for e in face::p4::edges(self.objects.target, f, None, false, None)? {
+                let adj = edge::faces(self.objects.target, e, None)?;
+                if adj.len() < 2 || adj.iter().any(|nb| !deleted_set.contains(nb)) {
+                    boundary_edges.insert(e);
                 }
-                if edge_bounds_material(self.objects.target, e)?
-                    && !is_concave_edge(k, self.objects.target, e)?
-                {
-                    convex_solvers.insert(id);
-                    if !convex_blended_edges.contains(&e) {
-                        convex_blended_edges.push(e);
+            }
+        }
+
+        // Fast read-only topology screen: skip binormal/bounding-box work whenever no deleted
+        // face carries an untouched inner loop or sits isolated off the blend's supports.
+        let mut has_candidate = false;
+        for &f in deleted {
+            for l in face::p2::loops(self.objects.target, f, false, None)? {
+                if !loopuse::is_outer_loop(self.objects.target, l)? {
+                    let rim = loopuse::loop_edges(self.objects.target, l)?;
+                    if !rim.is_empty()
+                        && !rim
+                            .into_iter()
+                            .flatten()
+                            .any(|e| boundary_edges.contains(&e) || all_blended_edges.contains(&e))
+                    {
+                        has_candidate = true;
+                        break;
                     }
+                }
+            }
+            if has_candidate {
+                break;
+            }
+            if !support_faces.contains(&f)
+                && !face::p4::edges(self.objects.target, f, None, false, None)?
+                    .iter()
+                    .any(|e| boundary_edges.contains(e) || all_blended_edges.contains(e))
+            {
+                has_candidate = true;
+                break;
+            }
+        }
+        if !has_candidate {
+            return Ok(None);
+        }
+
+        let mut convex_blended_edges: Vec<EdgeId> = Vec::new();
+        let mut convex_solvers: BTreeSet<FilletSolverId> = BTreeSet::new();
+        for (id, e) in solver_edges {
+            if edge_is_concave_readonly(k, self.objects.target, e)? == Some(false) {
+                convex_solvers.insert(id);
+                if !convex_blended_edges.contains(&e) {
+                    convex_blended_edges.push(e);
                 }
             }
         }
@@ -524,18 +567,6 @@ impl FilletSession<'_> {
             .iter()
             .filter_map(|&(f, sid)| convex_solvers.contains(&sid).then_some(f))
             .collect();
-
-        let deleted_set: BTreeSet<FaceId> = deleted.iter().copied().collect();
-        // Edges separating the deleted region from the surviving body (or open lamina edges).
-        let mut boundary_edges: BTreeSet<EdgeId> = BTreeSet::new();
-        for &f in deleted {
-            for e in face::p4::edges(self.objects.target, f, None, false, None)? {
-                let adj = edge::faces(self.objects.target, e, None)?;
-                if adj.len() < 2 || adj.iter().any(|nb| !deleted_set.contains(nb)) {
-                    boundary_edges.insert(e);
-                }
-            }
-        }
 
         let body_tol = self.objects.target.tolerance();
         let sheet_tol = self
@@ -616,9 +647,7 @@ impl FilletSession<'_> {
                 }
 
                 for &e in &rim {
-                    if edge_bounds_material(self.objects.target, e)?
-                        && is_concave_edge(k, self.objects.target, e)?
-                    {
+                    if edge_is_concave_readonly(k, self.objects.target, e)? == Some(true) {
                         return Ok(Some(comp_faces));
                     }
                 }
@@ -1032,6 +1061,57 @@ impl FilletSession<'_> {
         }
         Ok(())
     }
+}
+
+/// Same concavity criterion as `rails_fit::is_concave_edge`, but without creating UV trim
+/// curves or inflating edge tolerances on `target` mid-trim (`ok_to_make_uv_trim_curve: false`).
+/// Returns `Ok(None)` when `edge_id` bounds no solid material (e.g. a sheet edge).
+fn edge_is_concave_readonly(
+    k: &Kernel,
+    target: &mut crate::topology::Brep,
+    edge_id: crate::topology::EdgeId,
+) -> Result<Option<bool>> {
+    use crate::topology::{edge, edgeuse::p1 as eu1, edgeuse::p2 as eu2, shell};
+
+    let mut material_eu = None;
+    for use_ in edge::edgeuses(target, edge_id, None, None)? {
+        if !eu1::is_loop_edgeuse(target, use_)? {
+            continue;
+        }
+        let Some(sh) = eu1::shell(target, use_)? else {
+            continue;
+        };
+        let Some(reg) = shell::shell_region(target, sh)? else {
+            continue;
+        };
+        if target.region(reg)?.is_void() == 0 {
+            material_eu = Some(use_);
+            break;
+        }
+    }
+    let Some(eu) = material_eu else {
+        return Ok(None);
+    };
+    let Some(radial_eu) = eu1::radial(target, eu)? else {
+        return Ok(None);
+    };
+    let ivl = target.edge(edge_id)?.interval;
+    let options = eu2::StepOffOptions {
+        ok_to_make_uv_trim_curve: false,
+        ..eu2::StepOffOptions::default()
+    };
+    for i in 0..10u64 {
+        let t = (i as f64 + 1.0) / 11.0;
+        let p = ivl.evaluate(t);
+        let r = eu2::evaluate_binormal_step_off(k, target, eu, p, 0.0, &options)?;
+        let r2 = eu2::evaluate_binormal_step_off(k, target, radial_eu, p, 0.0, &options)?;
+        if r2.face_normal.dot(r.binormal) > -crate::math::EFF_ZERO
+            && r.face_normal.dot(r2.binormal) > -crate::math::EFF_ZERO
+        {
+            return Ok(Some(false));
+        }
+    }
+    Ok(Some(true))
 }
 
 /// Returns `(origin, outward_normal)` for a planar face `f` bounding a solid region
