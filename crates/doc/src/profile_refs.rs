@@ -1673,6 +1673,7 @@ mod tests {
                         extent: serde_json::from_value(json!({"distance":"2"})).unwrap(),
                         operation: crate::Operation::NewBody,
                         targets: vec![],
+                        target_features: Vec::new(),
                     },
                     None,
                 )
