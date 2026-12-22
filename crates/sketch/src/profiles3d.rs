@@ -21,7 +21,7 @@ use solidcraft_geom::prelude::*;
 
 use crate::model::{Curve, CurveKind, Sketch};
 use crate::profiles::find_profiles;
-use crate::wire::WireSpace;
+use crate::wire::{WireArc, WireSpace};
 
 /// A closed loop of sketch curves lying in a plane of its own, with the ids of the curves
 /// bounding it. The region is in the plane's own coordinates (`plane.origin + u·plane.x +
@@ -45,6 +45,9 @@ const MERGE_TOL: f64 = 1e-5;
 const MAX_EDGES: usize = crate::profiles::MAX_PROFILE_EDGES;
 /// Distinct planes considered.
 const MAX_PLANES: usize = 256;
+/// An exact arc lies in a plane when its normal is within this (degrees) of the plane's, either
+/// way: 1e-9 rad.
+const ARC_PLANE_DEG: f64 = 5.729_577_951_308_232e-8;
 /// A face smaller than this (mm²) is round-off, not a profile.
 const MIN_AREA: f64 = 1e-9;
 
@@ -133,11 +136,22 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
         }
     }
     let mut wire_ids: HashSet<String> = HashSet::new();
+    // The wires drawn as exact arcs, each with the nodes its samples start and end at: a loop
+    // traced in the arc's own plane takes the arc itself, not its samples (#32991).
+    let mut arcs: Vec<(&str, WireArc, usize, usize)> = Vec::new();
     for w in &sk.wires {
         if w.space != WireSpace::Component {
             continue;
         }
         wire_ids.insert(w.id.clone());
+        if let (Some(arc), Some(&first), Some(&last)) = (w.arc, w.pts.first(), w.pts.last())
+            && w.pts.len() >= 2
+            && w.pts.iter().all(|p| p.is_finite())
+            && edges.len() + w.pts.len() <= MAX_EDGES
+            && cad_geom::arc_plane::samples_span_arc(first, last, arc.start, arc.end, MERGE_TOL)
+        {
+            arcs.push((w.id.as_str(), arc, nodes.add(first), nodes.add(last)));
+        }
         for pair in w.pts.windows(2) {
             if pair[0].dist(pair[1]) > MERGE_TOL && edges.len() < MAX_EDGES {
                 let (a, b) = (nodes.add(pair[0]), nodes.add(pair[1]));
@@ -173,14 +187,73 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
         let mut temp = Sketch::new();
         let mut at: HashMap<usize, usize> = HashMap::new();
         let mut bad = false;
+        // The exact arcs that lie in this plane (their own plane is it: the centre on it, the
+        // normal along its normal), each as the arc it is; its samples are left out below.
+        // With each, whether its normal points against the plane's.
+        let mut in_plane: HashMap<&str, Option<(WireArc, usize, usize, bool)>> = arcs
+            .iter()
+            .filter(|&&(id, _, a, b)| a != b && edges_on.iter().any(|e| e.id == id))
+            .filter_map(|&(id, arc, a, b)| {
+                let against =
+                    cad_geom::arc_plane::arc_sense_in_plane(arc.center, arc.normal, arc.radius, cand.n, cand.off, MERGE_TOL, ARC_PLANE_DEG)?;
+                Some((id, Some((arc, a, b, against))))
+            })
+            .collect();
+        let project = |p: Vec3| Vec2 { x: (p - basis.origin).dot(basis.x), y: (p - basis.origin).dot(basis.y) };
         for e in &edges_on {
+            // An arc stands where the first of its samples' edges stood: loops are listed in the
+            // order of their first curve, and a saved Patch keeps its loops by that number (#36574).
+            if let Some(slot) = in_plane.get_mut(e.id.as_str()) {
+                if let Some((arc, a, b, against)) = slot.take() {
+                    // Its ends are the nodes its neighbours end at, one sketch point each.
+                    let mut ends = [0usize; 2];
+                    for (slot, end) in ends.iter_mut().zip([a, b]) {
+                        *slot = match at.get(&end) {
+                            Some(&i) => i,
+                            None => match temp.add_point(project(nodes.pts[end]), None) {
+                                Ok(i) => {
+                                    at.insert(end, i);
+                                    i
+                                }
+                                Err(_) => {
+                                    bad = true;
+                                    break;
+                                }
+                            },
+                        };
+                    }
+                    let Ok(c) = temp.add_point(project(arc.center), None) else {
+                        bad = true;
+                        break;
+                    };
+                    if bad {
+                        break;
+                    }
+                    let [a, b] = ends;
+                    // Counter-clockwise about the arc's normal: the other way round seen from the plane's
+                    // other side.
+                    let (a, b) = if against { (b, a) } else { (a, b) };
+                    temp.curves.push(Curve {
+                        id: e.id.clone(),
+                        kind: CurveKind::Arc { c, a, b },
+                        construction: false,
+                        reversed: false,
+                        link: None,
+                        centerline: false,
+                        fixed: false,
+                        infinite: false,
+                        spline_handle_of: None,
+                        spline_control_polygon_of: None,
+                        cut_from: None,
+                    });
+                }
+                continue;
+            }
             for end in [e.a, e.b] {
                 if at.contains_key(&end) {
                     continue;
                 }
-                let p = nodes.pts[end];
-                let q = Vec2 { x: (p - basis.origin).dot(basis.x), y: (p - basis.origin).dot(basis.y) };
-                match temp.add_point(q, None) {
+                match temp.add_point(project(nodes.pts[end]), None) {
                     Ok(i) => {
                         at.insert(end, i);
                     }
