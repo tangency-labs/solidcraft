@@ -2922,6 +2922,51 @@ fn trim_editor_keeps_the_further_sheets_points_in_a_moved_part() {
     }
 }
 
+/// Edit Feature of a trim by a solid whose points to keep are not all on a face: the box can't show
+/// those, and OK without a change still keeps what the trim kept. The 40 x 40 sheet at z = 10 is
+/// cut by the cube (0..20)³: 400 inside, 1200 outside. Dropping the point 50 above the sheet would
+/// leave one point, which keeps the inside alone; the list of one point above the cube picks the
+/// square under it, and the same point by itself keeps the outside. A new pick replaces them.
+#[test]
+fn trim_editor_keeps_points_that_are_on_no_face() {
+    for (keep, shown, want) in [(json!([[5, 5, 10], [-5, -5, 60]]), 1, 1600.0), (json!([[10, 10, 21]]), 0, 400.0), (json!([10, 10, 21]), 0, 1200.0)] {
+        for repick in [false, true] {
+            let mut h = Harness::new();
+            h.app.run("sketch.create", json!({"plane": "XY", "offset": 10, "name": "S"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [30, 30]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("surface.patch", json!({"sketch": "S", "body_name": "Sheet"})).unwrap();
+            h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Cube"})).unwrap();
+            let trim = json!({"body": "Sheet", "tool": {"body": "Cube"}, "keep": keep});
+            let id = h.app.run("surface.trim", trim).unwrap()["feature"].as_u64().unwrap();
+            let area = |h: &mut Harness| {
+                let measured = h.app.run("inspect.measure", json!({})).unwrap();
+                let sheet = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Sheet").unwrap();
+                sheet["area_mm2"].as_f64().unwrap()
+            };
+            assert!((area(&mut h) - want).abs() < 1e-6, "{keep}: new trim");
+            h.app.edit_feature(id);
+            assert_eq!(h.app.dialog.as_ref().unwrap().inputs[2].items.len(), shown, "{keep}: the points on a face are shown");
+            let want = if repick {
+                let on_the_sheet = crate::dialogs::face_sel_on(&h.app.session, Some("Sheet"), Vec3::new(-5.0, 15.0, 10.0)).unwrap();
+                let d = h.app.dialog.as_mut().unwrap();
+                d.inputs[2].items = vec![on_the_sheet];
+                1200.0
+            } else {
+                want
+            };
+            let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_or_else(|e| panic!("{keep}, {repick}: {e}"));
+            crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+            for (name, sent) in commands {
+                assert!(sent.get("saved_keep_points").is_none(), "{sent}");
+                h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{name} {sent}: {e:?}"));
+            }
+            let after = area(&mut h);
+            assert!((after - want).abs() < 1e-6, "{keep}, picked again {repick}: {after}, not {want}, after OK");
+        }
+    }
+}
+
 /// Trim's kept fixed plane is dropped when another tool is picked, by a click or a box, so
 /// deselecting the replacement does not bring the old plane back.
 #[test]

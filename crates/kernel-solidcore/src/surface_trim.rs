@@ -44,7 +44,8 @@ pub fn trim(body: &Body, tool: &SplitTool, keep: Vec3) -> Result<Body> {
 ///
 /// The tool may be a solid (#34048): the surface is cut where the solid's boundary meets it, its
 /// faces as they are, and `Side` keeps every region on the side of the solid its point is on,
-/// inside the material or outside it, while `Regions` picks regions as for a sheet.
+/// inside the material or outside it, while `Regions` picks regions as for a sheet. A solid also
+/// cuts a surface that closes on itself (a full Surface Revolve), which a whole sheet does not.
 pub fn trim_sheet_keep(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Body> {
     sheet_trim(body, sheet, keep)?.ok_or_else(|| {
         KernelError::Invalid(if sheet.is_surface() {
@@ -67,10 +68,15 @@ fn sheet_trim(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Option<Body>>
     if std::ptr::eq(body, sheet) {
         return Err(KernelError::Invalid("a surface cannot trim itself".into()));
     }
-    if !body.is_surface() {
-        return Err(KernelError::Invalid("a whole-body trim cuts a surface body (Split Body cuts a solid)".into()));
-    }
+    // The kernel holds a surface that closes on itself as a solid: the design, which tells the two
+    // apart, refuses a solid here. A solid's boundary cuts either; a sheet cuts open ones only.
     let by_solid = !sheet.is_surface();
+    if !body.is_surface() && !by_solid {
+        return Err(KernelError::Invalid(
+            "a surface that closes on itself can't be trimmed by a whole sheet yet: cut it by a plane, by one face of the sheet (give a point on it) or by a solid"
+                .into(),
+        ));
+    }
     crate::guard("trim sheet", || {
         let (target, order) = crate::splitface::tagged("trim sheet", body)?;
         let tool = crate::native::smlib_body(sheet)?;

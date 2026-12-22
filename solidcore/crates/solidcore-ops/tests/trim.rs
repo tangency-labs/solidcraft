@@ -958,11 +958,31 @@ fn a_solid_trims_a_sheet_of_several_faces() {
     }
 }
 
+/// A sheet that closes on itself, here the whole boundary of the cube [0, 20]^3, is cut by the
+/// block [5, 30] x [-5, 25]^2: across x = 5 only. Outside it is the face x = 0 and four walls
+/// 5 long, 400 + 4 * 5 * 20 = 800; inside, the face x = 20 and four walls 15 long,
+/// 400 + 4 * 15 * 20 = 1600. Five faces each, open where they were cut.
+#[test]
+fn a_solid_trims_a_closed_sheet_open() {
+    let shell = solidcore_ops::make_box([0.0; 3], [20.0; 3]).unwrap();
+    let block = solidcore_ops::make_box([5.0, -5.0, -5.0], [30.0, 25.0, 25.0]).unwrap();
+    for (p, expected) in [([0.0, 10.0, 10.0], 800.0), ([20.0, 10.0, 10.0], 1600.0)] {
+        let kept = trim_sheet_by_solid(&shell, &block, SolidKeep::Side(p)).unwrap();
+        assert!(
+            rel(area(&kept), expected) < 1e-9,
+            "{p:?}: {} vs {expected}",
+            area(&kept)
+        );
+        assert_eq!(kept.counts().unwrap()[0], 5, "{p:?}");
+        assert!(!kept.is_manifold_solid().unwrap(), "{p:?}: open");
+    }
+}
+
 /// What a trim by a solid refuses: a side picked on the solid's boundary; a sheet the solid
 /// does not part (wholly inside it, wholly outside it, or standing on it along a fold); a side asked of a sheet lying on the
 /// cube's top z = 20 (the square [0, 20]^2 of it is on the boundary and has no side, though
 /// points still pick the ring around it, 1600 - 400 = 1200); a cutter that is no closed solid
-/// (a sheet), a target that is no sheet (the solid itself), and bad picks.
+/// (a sheet), the solid itself as the target, and bad picks.
 #[test]
 fn a_trim_by_a_solid_refuses_what_it_cannot_tell() {
     let target = planar_faces(&square(-10.0, 30.0, 10.0)).unwrap();

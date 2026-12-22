@@ -443,13 +443,14 @@ pub fn trim_sheet(body: &Body, sheet: &Body, points: &[[f64; 3]]) -> Result<Body
 /// each of its faces ([`Body::face_internal_points`], [`Body::classify_points`], one call for
 /// all of them). Points on the solid's boundary say nothing; the region's other faces decide.
 /// Every region is cut off from the others wherever the solid's boundary crosses the sheet, so
-/// its faces agree: faces that disagree are refused rather than kept on one side. Both
-/// operands and their provenance are preserved.
+/// its faces agree: faces that disagree are refused rather than kept on one side. `body` may
+/// also be one closed manifold shell (a sheet that closes on itself), cut as [`split_sheet`]
+/// cuts one. Both operands and their provenance are preserved.
 ///
 /// # Errors
 /// - [`Error::Argument`]: no point, more than [`MAX_REGION_PICKS`], a coordinate that is not
-///   finite, the same operand twice, a `body` that is not one or more sheets, or a `solid` that
-///   is not a closed manifold solid;
+///   finite, the same operand twice, a `body` that is neither one or more sheets nor a closed
+///   manifold shell, or a `solid` that is not a closed manifold solid;
 /// - [`Error::CurveDoesNotCut`]: the solid's boundary separates no region of the sheet, or
 ///   (keeping a side) every region is on one side of it: the sheet lies wholly inside or
 ///   outside the solid, or only touches it;
@@ -467,7 +468,7 @@ pub fn trim_sheet_by_solid(body: &Body, solid: &Body, keep: SolidKeep<'_>) -> Re
     // The operands are checked here, before a point is classified: against a cutter that is no
     // solid a side would mean nothing.
     let (cut, order, region, tolerance) =
-        sheet_regions("trim_sheet_by_solid", body, solid, false, Cutter::Solid)?;
+        sheet_regions("trim_sheet_by_solid", body, solid, true, Cutter::Solid)?;
     let kept = match keep {
         SolidKeep::Side(p) => {
             let want = solid.classify_point(p)?;
