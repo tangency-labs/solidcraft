@@ -98,6 +98,20 @@ fn unjoined(e: &Error) -> bool {
     }
 }
 
+/// The parts [`swept_volume`] joins, apart: the body where it starts and the prism of each face
+/// that leaves it. Together they are every point the body passes through, whether or not the
+/// kernel can join them into one solid, so what the sweep meets is what one of them meets.
+/// `body` is unchanged.
+///
+/// # Errors
+/// Those of [`swept_volume`] but the ones of joining the parts.
+pub fn swept_parts(body: &Body, motion: &Motion) -> Result<Vec<Body>> {
+    let motion = motion.checked().map_err(refused)?;
+    let (cut, _) = cut_at_characteristics(body, &motion)?;
+    let sorted = sort(&cut, &motion)?;
+    parts_from_cut(&cut, &sorted, &motion)
+}
+
 /// [`swept_volume`] of the body cut at its characteristics, under the checked `motion`.
 fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
     let sorted = sort(cut, motion)?;
@@ -110,6 +124,26 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
         return assemble(&sorted, motion, &kept, false, &sorted.front, false);
     }
     // otherwise the solid united with the prism of each front face
+    let bodies = parts_from_cut(cut, &sorted, motion)?;
+    // a union can lose a piece that lies along another within its tolerance and say nothing
+    let mut why = Error::Unsupported(NOT_JOINED);
+    let backwards = bodies.iter().rev().map(Body::copy).collect::<Result<_>>()?;
+    for order in [bodies, backwards] {
+        match crate::boolean::union_all(order).and_then(|swept| {
+            let whole = bounds_the_sweep(&swept, cut, motion)?;
+            Ok(whole.then_some(swept))
+        }) {
+            Ok(Some(swept)) => return Ok(swept),
+            Ok(None) => {}
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(e) => why = e,
+        }
+    }
+    Err(why)
+}
+
+/// The cut body and the prism each of its front faces sweeps ([`swept_parts`]).
+fn parts_from_cut(cut: &Body, sorted: &Sorted, motion: &Motion) -> Result<Vec<Body>> {
     let mut bodies = vec![cut.copy()?];
     for (fi, &is_front) in sorted.front.iter().enumerate() {
         if !is_front {
@@ -132,23 +166,9 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
         if let Some(m) = mark.get_mut(fi) {
             *m = true;
         }
-        bodies.push(assemble(&sorted, motion, &mark, true, &mark, true)?);
+        bodies.push(assemble(sorted, motion, &mark, true, &mark, true)?);
     }
-    // a union can lose a piece that lies along another within its tolerance and say nothing
-    let mut why = Error::Unsupported(NOT_JOINED);
-    let backwards = bodies.iter().rev().map(Body::copy).collect::<Result<_>>()?;
-    for order in [bodies, backwards] {
-        match crate::boolean::union_all(order).and_then(|swept| {
-            let whole = bounds_the_sweep(&swept, cut, motion)?;
-            Ok(whole.then_some(swept))
-        }) {
-            Ok(Some(swept)) => return Ok(swept),
-            Ok(None) => {}
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            Err(e) => why = e,
-        }
-    }
-    Err(why)
+    Ok(bodies)
 }
 
 /// Whether the boundary of `swept` is free of what the swept volume of `solid` under `motion`
