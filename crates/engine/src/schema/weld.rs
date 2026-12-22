@@ -523,7 +523,7 @@ mod tests {
             let reply = s.execute("weld.status", &json!({"id":id})).unwrap();
             assert!(conforms(&schema, &schema, &reply), "{reply}");
             assert_eq!(reply["welds"][0]["status"], "built", "{reply}");
-            reply["welds"][0].get("notes").and_then(Value::as_array).cloned().unwrap_or_default()
+            reply["welds"][0].get("notes").and_then(serde_json::Value::as_array).cloned().unwrap_or_default()
         };
         let clashes = |s: &mut Session| {
             let notes = notes(s);
