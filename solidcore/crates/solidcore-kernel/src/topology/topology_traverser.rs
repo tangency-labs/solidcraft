@@ -1702,6 +1702,29 @@ mod tests {
         assert_eq!(walk, from_start);
     }
 
+    /// (#32446 review) Which broken links a walk reports depends on the order it visits: the walk
+    /// from the start ends at the last asked vertex, as on `main`, and the meeting walk visits in
+    /// another order. On a chain of 4 vertices whose use at v2 on the edge to v3 has no mate,
+    /// asked from v2 about v0 and v2, the walk from the start reads that use first and reports
+    /// it; the meeting walk joins v0 to v2 through v1 before it would, and answers that both are
+    /// joined, which they are. What it keeps is what bherbruck's case broke: every vertex it
+    /// marks is joined by links it read, and it leaves a vertex unjoined only after reading every
+    /// link on the start's side.
+    #[test]
+    fn a_broken_link_off_the_joining_path_is_reported_only_by_a_walk_that_reads_it() {
+        let mut k = Kernel::default();
+        let lock = MarkLock::new(
+            std::slice::from_mut(&mut k.context),
+            0,
+            crate::geom::context::ALL_MARKS,
+        )
+        .unwrap();
+        let (b, shell, v) = chain_with_an_unlinked_use(4, 2);
+        let [walk, from_start] = both_walk_answers(&mut k, &b, shell, v[2], &[v[0], v[2]], &lock);
+        assert!(from_start.is_err(), "{from_start:?}");
+        assert_eq!(walk, Ok((vec![v[0], v[2]], BTreeSet::new())));
+    }
+
     #[test]
     fn wire_split_check_detects_connected_and_split_wire_components() {
         let mut k = Kernel::default();
