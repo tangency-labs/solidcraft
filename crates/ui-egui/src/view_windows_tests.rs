@@ -203,6 +203,25 @@ fn a_shortcut_key_in_the_main_window_with_view_windows_does_not_type_into_the_di
     extrude_key_then_pick(2, |_| None);
 }
 
+/// #29141: the Keep level key is read in a popped-out model view that has the keyboard, as in the
+/// main window (CodeRabbit on #31614).
+#[test]
+fn the_keep_level_key_is_read_in_a_view_window() {
+    let (mut h, children) = windows(1);
+    h.app.preferences.level_key = "K".into();
+    FOCUSED.with(|f| *f.borrow_mut() = Some(children[0]));
+    frame(&mut h, Vec::new());
+    let held = |h: &Harness| crate::prefs::level_key::active(&h.app).held(&h.app, egui::Modifiers::NONE);
+    let key =
+        |pressed| egui::Event::Key { key: egui::Key::K, physical_key: Some(egui::Key::K), pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    send(children[0], vec![key(true)]);
+    frame(&mut h, Vec::new());
+    assert!(held(&h), "K down in the view window");
+    send(children[0], vec![key(false)]);
+    frame(&mut h, Vec::new());
+    assert!(!held(&h), "and up again");
+}
+
 /// Move a panel into its own window.
 fn pop_out(h: &mut Harness, panel: &str) {
     let window = json!({"type": "window", "host": format!("{panel}-window"), "origin": {"x": 40, "y": 40},

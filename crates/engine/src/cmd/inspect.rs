@@ -63,9 +63,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ClassifyPointsResult>)
         .params(
             "body: name; points: 1–256 world-space [x,y,z] in mm; face?: face name or point on a face → results in input order: \
-             {class: inside|outside|on}; on also gives face (persistent name) and normal (outward unit vector). Exact trimmed geometry at the body's \
-             modelling tolerance; mesh bodies refused. At shared edges/vertices, face selects the normal, otherwise the first containing face \
-             in model.faces order",
+             {class: inside|outside|on}. Boundary results include face (persistent name) and normal (outward unit vector). Exact trimmed geometry. \
+             In a face interior the gap may reach the sum of the body and face tolerances (0.00002 mm if each is 0.00001 mm). \
+             At a vertex the sum of the body and vertex tolerances applies per axis. At shared edges/vertices, face selects the normal, \
+             otherwise the first containing face in model.faces order. Mesh bodies refused",
         ),
     CommandSpec::new("inspect.distance_to_body", "Distance to Body", crate::checked!("inspect.distance_to_body", distance_to_body))
         .icon("inspect")
@@ -944,6 +945,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                 let (error, warning) = (r.and_then(|r| r.error.clone()), r.and_then(|r| r.warning.clone()));
                 let error_code = r.and_then(|r| r.error_code.as_ref()).map(Into::into);
                 let note = r.and_then(solidcraft_doc::FeatureResult::info_note);
+                let notice = r.and_then(|r| r.state.kept_separate(f.id)).map(|k| super::features::kept_separate_notice(f.id, k));
                 if timeline_detail == TimelineDetail::Summary {
                     return TimelineRow::Summary(TimelineSummary {
                         id: f.id,
@@ -953,6 +955,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                         error_code,
                         warning,
                         note,
+                        notice,
                         suppressed: f.suppressed.then_some(true),
                         rolled_back: (i >= marker).then_some(true),
                     });
@@ -967,6 +970,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                     error_code,
                     warning,
                     note,
+                    notice,
                     ms: r.map(|r| r.ms),
                 })
             })
@@ -1288,8 +1292,10 @@ fn surface_fields(kind: FaceSurfaceKind) -> SurfaceFields {
         FaceSurfaceKind::Analytic(FaceSurface::Sphere { center, radius }) => {
             SurfaceFields { sphere: Some(FaceSphere { center: center.into(), radius }), ..only(SurfaceType::Sphere) }
         }
+        // A lemon's ring radius is negative in the kernel (#34092); the reply's is more than 0, its
+        // tube then wider than its ring.
         FaceSurfaceKind::Analytic(FaceSurface::Torus { center, axis, major, minor }) => SurfaceFields {
-            torus: Some(FaceTorus { center: center.into(), axis: Vec3::from(axis).into(), major, minor }),
+            torus: Some(FaceTorus { center: center.into(), axis: Vec3::from(axis).into(), major: major.abs(), minor }),
             ..only(SurfaceType::Torus)
         },
         FaceSurfaceKind::Spline => only(SurfaceType::Spline),
@@ -1351,6 +1357,7 @@ fn commands(s: &mut Session, _p: &Value) -> Result<Value> {
                     label: entry.name,
                     tab: String::new(),
                     panel: String::new(),
+                    ribbon: Vec::new(),
                     icon: "play".into(),
                     shortcut: None,
                     params: "approval, params: declared entry inputs (engine.describe)".into(),

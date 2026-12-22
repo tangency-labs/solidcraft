@@ -55,7 +55,7 @@ use std::sync::Arc;
 use crate::blend::blend_corner::mixed::algebra::{self, Crv, Side, V4};
 use crate::blend::blend_corner::tight_spec::TightCornerSpec;
 use crate::blend::blend_setback::{
-    containment_kept, fill_hole_counted, Face, Fill, FillStats, Round,
+    containment_kept, fill_hole_with_spring_lifts, valid_spring_lifts, Face, Fill, FillStats, Round,
 };
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -184,6 +184,8 @@ pub struct SetbackFill {
     /// the refill re-runs the rule at the same certification, so the degree it picks
     /// matches the fill's own.
     pub(crate) certified: bool,
+    /// The axial spring shifts in face order, or empty for an unshifted fill.
+    pub(crate) spring_lifts: Vec<f64>,
 }
 
 /// One of a Setback's fill patches: the fill's definition (shared by its patches) and the
@@ -671,7 +673,22 @@ impl SetbackFill {
             convex,
             containment,
             certified,
+            spring_lifts: Vec::new(),
         })
+    }
+
+    /// Keep the cylindrical spring coefficients selected when this fill was built.
+    ///
+    /// # Errors
+    /// A malformed list of lifts or one that would move a non-cylindrical spring.
+    pub fn with_spring_lifts(mut self, lifts: Vec<f64>) -> Result<Self> {
+        if !valid_spring_lifts(&self.faces, &lifts) {
+            return Err(refuse(
+                "a setback needs one finite spring lift per face, zero off cylinders",
+            ));
+        }
+        self.spring_lifts = lifts;
+        Ok(self)
     }
 
     /// The fill the definition gives: the rule run on it ([`fill_hole`]), and its
@@ -695,13 +712,14 @@ impl SetbackFill {
         // the refill verifies the definition's geometry (it rebuilds the same patches):
         // a fill built with the certificate must refill with it (the degree it picked),
         // and a fill built without it (the growth's fallback, #13775) without
-        let fill = fill_hole_counted(
+        let fill = fill_hole_with_spring_lifts(
             k,
             &self.faces,
             &rounds,
             self.order,
             self.tol,
             certify,
+            &self.spring_lifts,
             &mut FillStats::default(),
         )
         .map_err(|r| r.error)?;
@@ -712,11 +730,9 @@ impl SetbackFill {
     }
 
     /// Whether the definition holds `faces` and `rounds` number for number as the rule
-    /// ([`fill_hole_counted`]) reads them: the faces as they are, and each round's rails'
-    /// direction, end and side and its NURBS form (`same_surface`: the blend layer's
-    /// `same_nurb_form`, all the rule takes of its surface). The rule is a function of
-    /// those, so where they are the same numbers the refill is the same call and makes the
-    /// same fill.
+    /// ([`fill_hole_with_spring_lifts`]) reads them: the faces, each round's rail direction,
+    /// end, side and NURBS form. The caller supplies the same spring lifts when it creates
+    /// the fill and keeps its definition.
     ///
     /// # Errors
     ///
@@ -1246,6 +1262,9 @@ impl CornerDefinition {
                 }
                 fill.tol *= factor;
                 fill.containment *= factor;
+                for lift in &mut fill.spring_lifts {
+                    *lift *= factor;
+                }
             }
             Self::Mixed(d) => {
                 // (its ribbons' scalars are not kept under a scale)

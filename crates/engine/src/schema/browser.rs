@@ -297,8 +297,8 @@ const MAX_PATH: usize = 64;
 /// `body.rename` take, in characters.
 const MAX_NAME_CHARS: usize = 128;
 
-/// The folders the browser lists items in, which a group or a move is in.
-const FOLDERS: [&str; 5] = ["bodies", "sketches", "construction", "welds", "weld_symbols"];
+/// The folders the browser lists items in, which a group, move or order is in (`components`: the placed sub-components).
+const GROUP_FOLDERS: [&str; 6] = ["bodies", "sketches", "construction", "welds", "weld_symbols", "components"];
 /// The folders `browser.visibility` takes whole.
 const VISIBILITY_FOLDERS: [&str; 6] = ["bodies", "sketches", "construction", "origin", "joints", "all"];
 
@@ -363,15 +363,15 @@ fn some_group<'de, D: Deserializer<'de>>(d: D) -> Result<Option<GroupId>, D::Err
     GroupId::deserialize(d).map(Some)
 }
 
-/// One of the browser folders a group or an item list is in.
+/// One of the browser folders a group, move or item list is in.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrowserFolder(pub String);
 
 impl<'de> Deserialize<'de> for BrowserFolder {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::String(f) if FOLDERS.contains(&f.as_str()) => Ok(BrowserFolder(f)),
-            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches, construction, welds or weld_symbols"))),
+            Value::String(f) if GROUP_FOLDERS.contains(&f.as_str()) => Ok(BrowserFolder(f)),
+            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches, construction, welds, weld_symbols or components"))),
         }
     }
 }
@@ -381,19 +381,19 @@ impl JsonSchema for BrowserFolder {
         "BrowserFolder".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"description": "A browser folder: bodies, sketches, construction, welds (the Welds folder) or weld_symbols (the Annotations folder's weld symbols).", "type": "string", "enum": FOLDERS})
+        json_schema!({"description": "A browser folder: bodies, sketches, construction, welds (the Welds folder), weld_symbols (the Annotations folder's weld symbols) or components (the placed sub-components).", "type": "string", "enum": GROUP_FOLDERS})
     }
 }
 
-/// `browser.order`'s folder: one of those, or `components`, the placed sub-components.
+/// `browser.order`'s folder: one of those.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OrderFolder(pub String);
 
 impl<'de> Deserialize<'de> for OrderFolder {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::String(f) if f == "components" || FOLDERS.contains(&f.as_str()) => Ok(OrderFolder(f)),
-            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches, construction, welds or weld_symbols"))),
+            Value::String(f) if GROUP_FOLDERS.contains(&f.as_str()) => Ok(OrderFolder(f)),
+            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches, construction, welds, weld_symbols or components"))),
         }
     }
 }
@@ -406,7 +406,7 @@ impl JsonSchema for OrderFolder {
         json_schema!({
             "description": "A browser folder: bodies, sketches, construction, welds, weld_symbols or components.",
             "type": "string",
-            "enum": ["bodies", "sketches", "construction", "welds", "weld_symbols", "components"]
+            "enum": GROUP_FOLDERS
         })
     }
 }
@@ -662,7 +662,7 @@ pub enum EntryKey {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserGroupParams {
-    /// The folder: bodies, sketches, construction, welds or weld_symbols. Needed unless `parent` gives it.
+    /// The folder: bodies, sketches, construction, welds, weld_symbols or components. Needed unless `parent` gives it.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "BrowserFolder")]
     pub folder: Option<BrowserFolder>,

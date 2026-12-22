@@ -2868,6 +2868,7 @@ impl<'target> FilletSession<'target> {
         let set_back_vertices = &*set_back_vertices;
         let set_back_fills = &*set_back_fills;
         let expected_corners = self.executive.filleted_vertices.len();
+        let split_ends_at_notches = self.executive.split_ends_at_notches;
         let mut completed_corners = 0;
         let mut unclassified_roll_over = false;
         let mut roll_over_refusal = None;
@@ -3107,6 +3108,8 @@ impl<'target> FilletSession<'target> {
                 // chain meets the cliff, looks for rail ends across the cliff's tangent seam;
                 // its other corners are made as in any pass
                 corner.roll_over = roll_over_ends.contains(&vertex);
+                // (#34108) the End split along a notch's line, as the session's caller asked
+                corner.split_at_notch = split_ends_at_notches;
                 // #22151: the Mixed corner of a round is a Coons fill, no rolling ball's
                 // surface: refused at its vertex, and noted as the Roll-over's cusp, which the
                 // caller builds in two passes, B1 first (`rollover::classify_cusp`). Two
@@ -3992,6 +3995,16 @@ impl<'target> FilletSession<'target> {
         self.executive.keep_edges = keep;
     }
 
+    /// Not upstream (tangency-labs/solidcraft#34108): whether an Nx1 End whose two side edges
+    /// lie on two faces meeting at the vertex along a straight notch edge is built split along
+    /// the notch's line, each part of its cap on its own face. Off (the default): the End keeps
+    /// its cap on one face, as every round that builds so is built. A caller turns it on to
+    /// build again a round whose first construction left no valid body (the ops blend, after
+    /// its pointer check failed). Set it before [`Self::create_corners`], which reads it.
+    pub fn set_split_ends_at_notches(&mut self, split: bool) {
+        self.executive.split_ends_at_notches = split;
+    }
+
     /// Whether chamfers are made as designs saved before their sizes were measured exactly were
     /// built (`on`): a knife edge's chamfer is the chord between the contacts of the ball of
     /// radius its distance, equal distances only. Off (the default), the sizes asked: a knife
@@ -4721,6 +4734,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 executive.options.global_merge = true;
             }
         }
+        corner.place_run_into_end_face(target, pseudo)?;
         let mut context = SessionCornerEdgeContext {
             k: &mut *k,
             target,
