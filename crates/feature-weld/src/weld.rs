@@ -606,7 +606,7 @@ impl WeldSettings {
     /// alone, with the arrow side's picks. Where the two types read their joint from different
     /// pick groups (a fillet's `line`, a groove weld's `groove`), the arrow side's group names the
     /// other side's joint too.
-    fn other_settings(&self) -> Option<WeldSettings> {
+    pub(crate) fn other_settings(&self) -> Option<WeldSettings> {
         let o = self.other_side.as_ref()?;
         let mut other = WeldSettings {
             weld_type: o.weld_type.clone(),

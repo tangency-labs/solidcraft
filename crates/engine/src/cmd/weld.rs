@@ -16,6 +16,8 @@ use serde_json::Value;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::weld::{MAX_WELDS, WeldPick, WeldRecord, WeldSettings};
 use solidcraft_doc::weld_symbol_place::Placement;
+/// The AWS weld symbol standard, as `symbol_standard` names it: it calls a fillet out by its leg.
+const AWS: &str = "aws_a2_4_2020";
 const CREATE: TypedContract<WeldCreateParams> = TypedContract::new();
 const DELETE: TypedContract<WeldDeleteParams> = TypedContract::new();
 const EDIT: TypedContract<WeldEditParams> = TypedContract::new();
@@ -309,6 +311,11 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         // web left its unnamed edge pick "not where it was picked", lost)
         let parts: Vec<&solidcraft_doc::ModelBody> = state.bodies.iter().collect();
         solidcraft_doc::weld_follow::name_new_picks(&mut settings, &parts);
+    }
+    // a throat still here in an AWS design has no leg that keeps it, so no callout either (W42)
+    if s.doc.weld_standard.as_deref() == Some(AWS) {
+        by_leg(s, &mut settings)
+            .map_err(|why| bad(CMD, format!("the design's weld standard {AWS} sizes a fillet by its leg, and {why}: give its leg z")))?;
     }
     if let Some(old) = replace {
         let at = s.doc.welds.iter().position(|w| w.id == old).ok_or_else(|| bad(CMD, "the weld to replace does not exist"))?;
@@ -617,7 +624,16 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     settings.symbol_look = settings.symbol_look.filter(|look| !look.is_default());
     // The form may contain expressions it cannot evaluate locally. Build the same supported
     // symbol after evaluation, retaining null for unsupported types and groove shapes.
-    let symbol = symbol.or_else(|| settings.symbol().ok());
+    let mut symbol = symbol.or_else(|| settings.symbol().ok());
+    // AWS A2.4 calls a fillet out by its leg: in an AWS design a throat given (or the default one)
+    // is saved as the leg that keeps it, and a symbol built from the settings follows (W42). One
+    // that cannot be is refused as it is placed ([`create_parsed`]), with its picks complete.
+    if s.doc.weld_standard.as_deref() == Some(AWS) {
+        let built = symbol.is_none() || symbol == settings.symbol().ok();
+        if by_leg(s, &mut settings).is_ok() && built {
+            symbol = settings.symbol().ok();
+        }
+    }
     Ok((settings, symbol))
 }
 
@@ -796,13 +812,16 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
         // whose symbol still has no form under the new standard refuses the switch, named.
         if let Some(name) = &standard {
             let mut welds = s.doc.welds.clone();
+            // (the legs are worked out on each weld's own joint, with its own face)
             for weld in &mut welds {
                 weld.settings.symbol_standard = name.clone();
-                if name == "aws_a2_4_2020" {
+                if name == AWS {
                     // a symbol built from the settings follows them, as weld.edit's does; one the
                     // weld was given stays
                     let built = weld.symbol.is_some() && weld.symbol == weld.settings.symbol().ok();
-                    by_leg(&mut weld.settings);
+                    by_leg(s, &mut weld.settings).map_err(|why| {
+                        bad(CMD, format!("{} cannot be sized by its leg for {AWS}: {why}. Give it a leg z, then switch", weld.name()))
+                    })?;
                     if built {
                         weld.symbol = weld.settings.symbol().ok();
                     }
@@ -817,20 +836,13 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
     }
     serde_json::to_value(WeldDesignStandard { standard, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
-/// A fillet sized by its throat `a` sized instead by the equal leg the kernel builds for that
-/// throat between faces at a right angle (z = a·√2), the same bead at 90°; other welds and
-/// fillets already sized by their leg are left alone. Its own size meaning is the symbol's when the
-/// weld has none of its own.
-fn by_leg(settings: &mut solidcraft_doc::weld::WeldSettings) {
-    use solidcraft_kernel::bead::{self, Size};
-    if settings.weld_type != "fillet" || settings.size_by_leg || settings.size.contains_key("s") {
-        return;
-    }
-    let Some(&a) = settings.size.get("a") else { return };
-    let Some(([leg, _], _)) = bead::legs_and_throat(Size::Throat(a), std::f64::consts::FRAC_PI_2, 0.0) else { return };
-    settings.size.remove("a");
-    settings.size.insert("z".into(), leg);
-    settings.size_by_leg = true;
+/// A fillet sized by its throat `a` sized instead by the equal leg that keeps that throat on the
+/// model as it is now ([`solidcraft_doc::weld_build::size_by_leg`]), so its bead stays the same.
+/// Why it cannot be, in words; the settings are then left as they were.
+fn by_leg(s: &Session, settings: &mut WeldSettings) -> std::result::Result<(), String> {
+    let state = s.world_state().map_err(|e| e.to_string())?;
+    let parts: Vec<(&str, &solidcraft_kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::size_by_leg(settings, &parts).map_err(|why| s.weld_text(&why))
 }
 /// The first weld of `welds` whose symbol has no callout under the standard `name`, in words:
 /// its number and the drawing's reason. `None` when every weld can be drawn under it.

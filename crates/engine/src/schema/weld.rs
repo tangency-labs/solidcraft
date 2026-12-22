@@ -307,6 +307,80 @@ mod tests {
         assert_eq!((s.doc.welds[0].settings.size_by_leg, s.doc.welds[0].settings.size.get("a").copied()), (false, Some(5.0)), "and its throat");
         assert_eq!(s.doc.welds.iter().map(|w| w.symbol.clone()).collect::<Vec<_>>(), symbol_before, "and its symbol");
     }
+    /// AlexanderMech and the review on #29347: under AWS a throat becomes the leg that keeps it at the
+    /// weld's own joint angle and with its own face, on a switch and for a new weld; joints at
+    /// different angles, which no one leg serves, refuse the switch by the weld's name.
+    #[test]
+    fn an_aws_design_sizes_fillets_by_the_leg_that_keeps_their_throat() {
+        use solidcraft_doc::weld_tolerance::ACCURACY;
+        // a base 8 high and a web leaning over it, its +x side 120 degrees to the base's top
+        let leaning = |s: &mut Session, extra: serde_json::Value| {
+            s.execute("solid.box", &json!({"length":120,"width":40,"height":8,"corner":[-60,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+            s.execute("sketch.create", &json!({"plane":"XZ"})).unwrap();
+            let lean = 30.0 / 3f64.sqrt();
+            let points = json!([[4.0, 8.0], [4.0 - lean, 38.0], [-8.0 - lean, 38.0], [-8.0, 8.0], [4.0, 8.0]]);
+            s.execute("sketch.line", &json!({"points":points})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("solid.extrude", &json!({"distance":40,"symmetric":true,"operation":"new","body_name":"Web"})).unwrap();
+            let state = s.model.state();
+            let hit = |name: &str, from: [f64; 3], dir: [f64; 3]| {
+                let hits = state.body(name).unwrap().body.face_hits_by_ray(from, dir).unwrap();
+                hits.into_iter().min_by(|a, b| a.distance.total_cmp(&b.distance)).unwrap()
+            };
+            let (side, top) = (hit("Web", [40.0, 0.0, 20.0], [-1.0, 0.0, 0.0]), hit("Base", [20.0, 0.0, 50.0], [0.0, 0.0, -1.0]));
+            let mut weld = json!({"weld_type":"fillet","face":"flat","size":{"a":5},"picks":{"line":[
+                {"face":side.point,"body":"Web","index":side.face},
+                {"face":top.point,"body":"Base","index":top.face}
+            ]}});
+            weld.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            weld
+        };
+        let volume = |s: &Session| s.weld_beads().iter().map(|b| b.body.volume_at(1e-9).unwrap()).sum::<f64>();
+        let leg = |s: &Session| {
+            let w = &s.doc.welds[0].settings;
+            assert!(w.size_by_leg && !w.size.contains_key("a"), "{:?}", w.size);
+            w.size["z"]
+        };
+        let aws = json!({"standard":"aws_a2_4_2020"});
+        // 120 degrees: a 5 throat takes a 10 leg, and the bead stays as it was
+        let mut s = Session::default();
+        let weld = leaning(&mut s, json!({}));
+        s.execute("weld.create", &weld).unwrap();
+        let before = volume(&s);
+        s.execute("weld.standard", &aws).unwrap();
+        assert!((leg(&s) - 10.0).abs() < 1e-6, "{}", leg(&s));
+        assert!((volume(&s) - before).abs() < before * 1e-6, "{} against {before}", volume(&s));
+        // the web leans the other way on its other side (60 degrees): no one leg keeps both throats
+        let mut s = Session::default();
+        let weld = leaning(&mut s, json!({"both_sides":true}));
+        s.execute("weld.create", &weld).unwrap();
+        let doc = s.doc.clone();
+        let refused = s.execute("weld.standard", &aws);
+        assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("W1") && e.to_string().contains("no one leg")), "{refused:?}");
+        assert_eq!(s.doc, doc, "every weld updates or none does");
+        // a concave face 1 deep: the throat counts the dip and stays 5
+        let mut s = Session::default();
+        let weld = crate::tests::tee_weld(&mut s, 0, json!({"face":"concave","size":{"a":5,"h":1}}));
+        s.execute("weld.create", &weld).unwrap();
+        let before = volume(&s);
+        s.execute("weld.standard", &aws).unwrap();
+        assert!(leg(&s) > 5.0 * std::f64::consts::SQRT_2 + 1.0, "the leg takes the dip: {}", leg(&s));
+        let built = solidcraft_kernel::bead::legs_and_throat(solidcraft_kernel::bead::Size::Legs([leg(&s); 2]), std::f64::consts::FRAC_PI_2, -1.0);
+        assert!(built.is_some_and(|(_, throat)| (throat - 5.0).abs() < ACCURACY), "{built:?}");
+        assert!((volume(&s) - before).abs() < before * 1e-6, "{} against {before}", volume(&s));
+        // a new weld with no size in an AWS design: its default throat is saved as its leg, so its
+        // symbol draws
+        let mut s = Session::default();
+        s.execute("weld.standard", &aws).unwrap();
+        let weld = crate::tests::tee_weld(&mut s, 0, json!({}));
+        s.execute("weld.create", &weld).unwrap();
+        assert!((leg(&s) - 3.0 * std::f64::consts::SQRT_2).abs() < 1e-6, "{}", leg(&s));
+        let symbol = s.doc.welds[0].symbol.clone().unwrap();
+        use solidcraft_feature_weld::symbol_drawing::{Convention, Style};
+        let round = |v: f64| Ok((format!("{v:.1}"), (v * 10.0).round() / 10.0));
+        let drawn = symbol.draw(Convention::AwsA2_4_2020, Style::default(), round, |t, h| t.len() as f64 * h * 0.6).unwrap();
+        assert!(drawn.text.iter().any(|t| t.text == "4.2"), "{:?}", drawn.text.iter().map(|t| &t.text).collect::<Vec<_>>());
+    }
     /// W55 (#24180): the design's weld sequence is set, read in order, kept when set again (no
     /// undo step), undone, left by a deleted weld, cleared and saved only when set; an unknown or
     /// repeated weld is refused.
