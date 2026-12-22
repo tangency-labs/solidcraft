@@ -1,0 +1,1 @@
+split: an extension in a trim carries the sides beside a curved sheet's moved side on along the parameter lines they run along, not off them, each as one edge (#37094, #37095)
