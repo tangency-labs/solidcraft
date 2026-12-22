@@ -759,7 +759,8 @@ pub(crate) fn on_face(error: KernelError, face: Option<usize>) -> KernelError {
     let code = crate::failure::code_for(&error);
     match (error, face) {
         (KernelError::Wrapper { call, mut error, note }, Some(face)) => {
-            error.face = Some(face);
+            // a face past `u32::MAX` isn't named: the refusal stands without it
+            error.face = u32::try_from(face).ok();
             crate::failure::with_code(KernelError::Wrapper { call, error, note }, code)
         }
         (error, _) => error,

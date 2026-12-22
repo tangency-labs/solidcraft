@@ -15,7 +15,7 @@ use crate::{DocError, Document, ModelBody, RefusedFace, RefusedFaces, RefusedGro
 /// and `pull` the direction its faces are judged against (a draft's pull from its neutral plane).
 pub(crate) fn of_kernel(doc: &Document, mb: &ModelBody, e: KernelError, head: RefusedHead, pull: &Pull) -> DocError {
     let (face, cause) = match &e {
-        KernelError::Wrapper { error, .. } => (error.face, error.offset),
+        KernelError::Wrapper { error, .. } => (error.face.and_then(|f| usize::try_from(f).ok()), error.offset),
         _ => (None, None),
     };
     let Some(face) = face.filter(|&f| f < mb.body.face_count()) else { return DocError::Kernel(e) };
