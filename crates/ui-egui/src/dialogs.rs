@@ -4078,7 +4078,8 @@ impl Dialog {
     pub fn sync_input_chains(&mut self, s: &Session) {
         // a weld's chain is the sketch's it floats on: the edges of parts its builder follows
         let weld = matches!(self.kind, Kind::Weld(_));
-        for inp in &mut self.inputs {
+        let boundary = matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::Boundary { .. }));
+        for (index, inp) in self.inputs.iter_mut().enumerate() {
             if inp.chain != Some(true) || inp.items == inp.chain_written {
                 continue;
             }
@@ -4105,7 +4106,7 @@ impl Dialog {
                         continue;
                     }
                     None if weld => crate::dialogs_weld::tangent_curves(s, &x),
-                    None => curve_edges(s, &x),
+                    None => input_curve_chain(s, &x, boundary && index == 0),
                 };
                 if old && chain.iter().any(|y| gone.contains(y)) {
                     continue;
@@ -4340,6 +4341,30 @@ pub(crate) fn curve_edges(s: &Session, sel: &Sel) -> Vec<Sel> {
                 out.push(Sel::Edge { body: body.clone(), index: i, point: polyline_mid(e) });
             }
         }
+    }
+    out
+}
+
+/// Keep the pick first for paths. Boundary's first input can form a loop and needs
+/// the sketch curves in walking order even when the pick was in the middle.
+fn input_curve_chain(s: &Session, sel: &Sel, loop_order: bool) -> Vec<Sel> {
+    let mut out = curve_edges(s, sel);
+    let (id, source) = match sel {
+        Sel::SketchCurve { id, sketch } => (id, sketch.or(s.active_sketch).or_else(|| curves_sketch_in(s, std::slice::from_ref(id), None))),
+        Sel::ExternalSketchCurve { id, sketch } => (id, Some(*sketch)),
+        _ => return out,
+    };
+    if let Some(source) = source {
+        let state = crate::open_meshing::session_world(s);
+        let chain = solidcraft_engine::doc::construct::sketch_curve_chain(&state, source, id);
+        // Preserve the active sketch's unnamed picks and Project's external references.
+        if loop_order {
+            out.clear();
+        }
+        out.extend(chain.into_iter().filter(|other| loop_order || other != id).map(|id| match sel {
+            Sel::SketchCurve { sketch, .. } => Sel::SketchCurve { id, sketch: *sketch },
+            _ => Sel::ExternalSketchCurve { id, sketch: source },
+        }));
     }
     out
 }

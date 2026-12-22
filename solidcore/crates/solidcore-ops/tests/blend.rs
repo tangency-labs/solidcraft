@@ -6864,6 +6864,129 @@ fn a_round_on_an_arc_shorter_than_its_diameter_meets_the_next_side_at_its_own_cr
     assert!(nearest(crossing(1.0)) > 1.0, "{}", nearest(crossing(1.0)));
 }
 
+/// The circle through (0, 10), (-7.5, 5) and (0, 0), #33590's three-point arc: its centre is
+/// `(ARC_X, 5)` and its radius `ARC_R`. The arc left of its chord covers 225.24 degrees and
+/// leaves 134.76 open.
+const ARC_X: f64 = -25.0 / 12.0;
+const ARC_R: f64 = 65.0 / 12.0;
+
+/// The plate from y = 0 to 10 and up to x = 35, 25 high on z = 0, its left side that arc. The
+/// arc dips under y = 0 before it ends at the origin, so it meets the bottom side there at a
+/// concave corner.
+fn plate_with_an_arc_turning_back() -> Body {
+    let line = |start: [f64; 2], end: [f64; 2]| Curve::Line {
+        start: [start[0], start[1], 0.0],
+        end: [end[0], end[1], 0.0],
+    };
+    let end = det::atan2(5.0, -ARC_X);
+    let profile = [
+        line([0.0, 0.0], [35.0, 0.0]),
+        line([35.0, 0.0], [35.0, 10.0]),
+        line([35.0, 10.0], [0.0, 10.0]),
+        Curve::Arc {
+            center: [ARC_X, 5.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: ARC_R,
+            start: end,
+            end: 2.0 * PI - end,
+        },
+    ];
+    let up = [0.0, 0.0, 1.0];
+    extrude(&profile, up, 25.0, 0.0, DraftCorner::default(), true).unwrap()
+}
+
+/// What a chamfer or a round of size `d` takes off that plate along its bottom side at z = 0.
+/// The blend ends on the arc's cylinder carried on past the corner, `x = right(y)`, the right
+/// side of its circle: the material inside the cylinder stays, the arc's dip with it, and the
+/// cap there carries the arc's own face on. At height y the blend takes the part up to `z(y)`,
+/// `d - y` for a chamfer and `d - sqrt(2 d y - y^2)` for a round, from that cylinder to x = 35:
+/// `int_0^d z(y) (35 - right(y)) dy`, here over `y = d (1 - cos t)`, which makes the round's
+/// `z = d (1 - sin t)`. Two rules agree to 1e-13, far under the 1e-9 the volumes are held to.
+fn taken_beside_the_arc(kind: Blend, d: f64) -> f64 {
+    let f = |t: f64| {
+        let y = d * (1.0 - det::cos(t));
+        let z = if kind == Blend::Chamfer {
+            d - y
+        } else {
+            d * (1.0 - det::sin(t))
+        };
+        let right = ARC_X + (ARC_R * ARC_R - (y - 5.0) * (y - 5.0)).sqrt();
+        z * (35.0 - right) * d * det::sin(t)
+    };
+    let a = gauss(&f, 0.0, PI / 2.0, 20, 8);
+    let b = gauss(&f, 0.0, PI / 2.0, 30, 16);
+    assert!((a - b).abs() <= 1e-13 * a.abs(), "{a} {b}");
+    b
+}
+
+/// #33590: the plate's bottom edge, chamfered and rounded. The rail on the bottom face, y = d,
+/// meets the arc's circle on its right side, all the way up to the arc's other end, y = 10. A
+/// quarter of the open turn past the corner is the circle's point at y = 1.9954, and every size
+/// from there on was refused: the rail was ended on the arc itself, at the far side. The result
+/// has the plate's six faces and the blend's: the cap is part of the arc's face.
+#[test]
+fn a_blend_ends_on_an_arc_that_turns_back_as_far_round_as_its_rail_meets_it() {
+    all_fixes();
+    let before = volume(&plate_with_an_arc_turning_back());
+    for kind in [Blend::Chamfer, Blend::Round] {
+        for d in [1.0, 1.99, 1.9954, 2.0, 3.0, 5.0, 7.0, 9.9] {
+            let b = plate_with_an_arc_turning_back();
+            let e = edge_at(&b, [17.5, 0.0, 0.0]);
+            blend(&b, kind, &[e], &[d], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("{kind:?} {d}: {err}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{kind:?} {d}");
+            let (got, want) = (volume(&b), before - taken_beside_the_arc(kind, d));
+            assert!(rel(got, want) < 1e-9, "{kind:?} {d}: {got}, exact {want}");
+            assert_eq!(b.to_record().unwrap().0.faces.len(), 7, "{kind:?} {d}");
+        }
+    }
+}
+
+/// The plate's two long edges at z = 0, which end on the two sides of the arc, blended in one
+/// call: the two ends share the turn the arc leaves open. The plate is the same turned over, so
+/// each blend takes off what it takes alone, up to where their rails meet, at 5.
+#[test]
+fn two_blends_that_end_on_the_two_sides_of_one_arc_share_its_open_turn() {
+    all_fixes();
+    let before = volume(&plate_with_an_arc_turning_back());
+    for kind in [Blend::Chamfer, Blend::Round] {
+        for d in [1.5, 2.5, 4.8] {
+            let b = plate_with_an_arc_turning_back();
+            let edges = [
+                edge_at(&b, [17.5, 0.0, 0.0]),
+                edge_at(&b, [17.5, 10.0, 0.0]),
+            ];
+            blend(&b, kind, &edges, &[d], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("{kind:?} {d}: {err}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{kind:?} {d}");
+            let (got, want) = (volume(&b), before - 2.0 * taken_beside_the_arc(kind, d));
+            assert!(rel(got, want) < 1e-9, "{kind:?} {d}: {got}, exact {want}");
+        }
+    }
+}
+
+/// The same plate past its room: at 10 the rail is the plate's far side, where the arc's other
+/// end is, so the blend's end would close the arc's cylinder; at 11 the rail passes over the
+/// whole circle, whose top is at 5 + 65/12 = 10.42. Both are refused as too large for the
+/// faces, not as a step that failed, and the plate is left as it was.
+#[test]
+fn a_blend_past_the_arc_it_ends_on_is_refused_as_too_large() {
+    all_fixes();
+    let b = plate_with_an_arc_turning_back();
+    let before = volume(&b);
+    let e = edge_at(&b, [17.5, 0.0, 0.0]);
+    for kind in [Blend::Chamfer, Blend::Round] {
+        for d in [10.0, 11.0] {
+            match blend(&b, kind, &[e], &[d], &[], Corners::Filled) {
+                Err(Error::NoRoom | Error::TooLarge { .. }) => {}
+                other => panic!("{kind:?} {d}: {other:?}"),
+            }
+            assert_eq!(volume(&b).to_bits(), before.to_bits(), "{kind:?} {d}");
+        }
+    }
+}
+
 /// solidcore#2250's box: 40 x 30 x 20, its top back edge chamfered 5 (V0 23500); A, the
 /// chamfer's top edge (a 135 degree wedge), and B, the bottom front edge (90 degrees), rounded
 /// curvature-continuously r 2 in one call, in either order. Each round takes off its own ball's
