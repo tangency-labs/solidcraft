@@ -2080,6 +2080,9 @@ fn mirror_y(r: &Region2) -> Region2 {
     Region2 { outer: m(&r.outer), holes: r.holes.iter().map(|h| m(h).reversed()).collect() }
 }
 
+/// Evaluates the sheet metal feature `f` (see [`sheet_feature`]) and adds to its warning what the
+/// build found of a sheet's flat lying over itself, whichever feature doubles it. A sheet that lay
+/// so before the feature, and as much, is not said again: the feature that did it says so.
 pub(super) fn sheet_eval(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -2087,6 +2090,18 @@ pub(super) fn sheet_eval(
     st: &mut ModelState,
     warning: &mut Option<String>,
 ) -> Result<()> {
+    let over = |s: &crate::SurfaceSheet| s.notes.iter().find(|n| n.starts_with(crate::LIES_OVER_ITSELF)).cloned();
+    let before: Vec<Option<String>> = st.surface_sheets.iter().map(over).collect();
+    sheet_feature(doc, vals, f, st, warning)?;
+    for (i, sheet) in st.surface_sheets.iter().enumerate() {
+        if let Some(note) = over(sheet).filter(|n| before.get(i).and_then(Option::as_ref) != Some(n)) {
+            append_warning(warning, note);
+        }
+    }
+    Ok(())
+}
+
+fn sheet_feature(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     use crate::sheet;
     match &f.kind {
         FeatureKind::SheetBase { sketch, profiles, rule, flip } => {
@@ -2577,7 +2592,10 @@ pub(super) fn sheet_eval(
             st.surface_sheets.set(i, sk);
             rebuild_surface_sheet(st, i)?;
             for note in st.surface_sheets.get(i).map(|s| s.notes.clone()).unwrap_or_default() {
-                append_warning(warning, note);
+                // That one `sheet_eval` says, for every feature.
+                if !note.starts_with(crate::LIES_OVER_ITSELF) {
+                    append_warning(warning, note);
+                }
             }
             Ok(())
         }

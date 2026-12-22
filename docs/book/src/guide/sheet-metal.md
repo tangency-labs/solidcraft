@@ -256,6 +256,12 @@ edges stops its two free ends short and leaves its corners alone. They never app
 junctions between an edge's segments, and are left off the further bends of `then`. They are
 zero or more.
 
+Beside another flange, set a flange back at least as far as that flange's bend reaches in from
+its edge: R + T at 90° and `inside`. Stopped shorter than that, its bend and the other one would
+both take the same corner of the sheet. Where any sheet metal feature makes the flat lie over
+itself like this, no flat piece folds into the part: it is built as asked where it can be, and
+the feature says where the flat is doubled and by how much.
+
 ```json
 {"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"position":"outside",
  "start_setback":"2 mm","end_setback":"2 mm"}}

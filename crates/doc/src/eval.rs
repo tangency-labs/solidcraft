@@ -4767,6 +4767,19 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // edge read from either face) rebuild once.
         "recognize-start-face-rounding".hash(&mut h);
     }
+    if matches!(
+        f.kind,
+        FeatureKind::SheetFlange { .. }
+            | FeatureKind::SheetContour { .. }
+            | FeatureKind::SheetPath { .. }
+            | FeatureKind::SheetHem { .. }
+            | FeatureKind::SheetFold { .. }
+            | FeatureKind::SheetJog { .. }
+    ) {
+        // Saved bends that leave the sheet's flat lying over itself said nothing of it: they rebuild
+        // once, so the feature says so.
+        "sheet-flat-lies-over-itself".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Patch { .. } | FeatureKind::Repair { .. } | FeatureKind::Form { .. }) {
         // Saved fills (Patch, Repair's patched holes, Form Surface) predating the fill solved
         // about a point of its own (#30233) rebuild once.

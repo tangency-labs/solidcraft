@@ -874,6 +874,67 @@ pub(crate) fn refuse_overlaps(
     Ok(())
 }
 
+/// What a sheet metal feature says of a flat that lies over itself (see [`lies_over_itself`]).
+pub const LIES_OVER_ITSELF: &str = "laid flat, the sheet lies over itself";
+
+/// How much of a flat lies over the rest of it (see [`lies_over_itself`]).
+pub(crate) struct Over {
+    /// How much of the flat is there twice (mm²).
+    pub area: f64,
+    /// The middle of the largest patch two pieces share, and a panel it lies on or beside: the one
+    /// both pieces belong to where there is one. `None` where no two pieces are found to share any.
+    pub near: Option<(Vec2, usize)>,
+}
+
+/// How much of the flat `dev` lays out as `pieces` lies over the rest of it: what they hold
+/// together, less what `flat`, the pieces joined, holds. `None` where every piece lies clear of the
+/// others but for the edges they share. Two bends that reach into one corner, or a flange laid out
+/// over another, put more metal in the folded sheet than there is in its flat, and no flat piece
+/// folds into it. The pieces are only looked at in pairs once the areas say that some do overlap.
+pub(crate) fn lies_over_itself(dev: &Development, pieces: &[(Piece, Region2)], flat: &[Region2]) -> Option<Over> {
+    let laid: f64 = pieces.iter().map(|(_, r)| r.area()).sum();
+    let outline: f64 = pieces.iter().flat_map(|(_, r)| r.loops()).flat_map(|l| &l.segs).map(|s| s.length()).sum();
+    let area = laid - flat.iter().map(|r| r.area()).sum::<f64>();
+    // Rounding, as in `meeting`.
+    if !(area > 10.0 * CLOSE * outline) {
+        return None;
+    }
+    let of = |x: &Piece| match *x {
+        Piece::Panel(p) | Piece::Tab(_, p) => [p, p],
+        Piece::Zone(z) => dev.zones.get(z).map_or([usize::MAX; 2], |zone| zone.panels),
+    };
+    let boxes: Vec<Aabb2> = pieces.iter().map(|(_, r)| loop_box(&r.outer)).collect();
+    let mut largest = 0.0;
+    let mut near = None;
+    for (k, ((x, a), reach)) in pieces.iter().zip(&boxes).enumerate() {
+        for ((y, b), other) in pieces.iter().zip(&boxes).skip(k + 1) {
+            if boxes_clear(reach, std::slice::from_ref(other)) {
+                continue;
+            }
+            let (a, b) = (holes_near(a, b), holes_near(b, a));
+            let (from_a, from_b) = (RegionOrigins::unknown(&a), RegionOrigins::unknown(&b));
+            // A budget of its own: finding the place takes nothing from the build's.
+            let mut work = FlatWork::new();
+            let Ok(common) = planar_boolean(&[a], &[b], BoolOp::Intersect, &[from_a], &[from_b], &mut work) else { continue };
+            for r in &common.geometry {
+                if r.area() > largest {
+                    largest = r.area();
+                    let [p, q] = of(x);
+                    let shared = of(y).into_iter().find(|s| *s == p || *s == q);
+                    near = Some((crate::sheet_surface_cuts::loop_box(&r.outer).center(), shared.unwrap_or(p)));
+                }
+            }
+        }
+    }
+    Some(Over { area, near })
+}
+
+/// Region `r` with only the holes that reach region `of`'s box: a hole clear of it can't meet `of`.
+fn holes_near(r: &Region2, of: &Region2) -> Region2 {
+    let reach = [loop_box(&of.outer)];
+    Region2 { outer: r.outer.clone(), holes: r.holes.iter().filter(|h| !boxes_clear(&loop_box(h), &reach)).cloned().collect() }
+}
+
 /// How region `a`, a flange's piece hanging from the bend whose zone is `zone`, meets region `b`
 /// in the flat: `None` where they lie apart, or touch only at points. Two pieces the sheet joins
 /// (`joined`) may share edges, and only overlapping is looked for. Read from their union: its area
@@ -883,14 +944,10 @@ pub(crate) fn refuse_overlaps(
 fn meeting(a: &Region2, b: &Region2, zone: &Zone, joined: bool, work: &mut FlatWork) -> Result<Option<Meets>> {
     let area = |rs: &[Region2]| rs.iter().map(|r| r.area()).sum::<f64>();
     let length = |rs: &[Region2]| rs.iter().flat_map(Region2::loops).flat_map(|l| &l.segs).map(|s| s.length()).sum::<f64>();
-    // Each with only the holes that reach the other's box: a hole clear of it can't meet the other
-    // piece, and adds as much to the pair's area and outline as to their union's, so leaving it out
-    // changes neither difference, and keeps a plate's hundreds of cut holes out of the booleans.
-    let near = |r: &Region2, of: &Region2| {
-        let reach = [loop_box(&of.outer)];
-        Region2 { outer: r.outer.clone(), holes: r.holes.iter().filter(|h| !boxes_clear(&loop_box(h), &reach)).cloned().collect() }
-    };
-    let (a, b) = (&near(a, b), &near(b, a));
+    // Each with only the holes that reach the other's box: any other adds as much to the pair's area
+    // and outline as to their union's, so leaving it out changes neither difference, and keeps a
+    // plate's hundreds of cut holes out of the booleans.
+    let (a, b) = (&holes_near(a, b), &holes_near(b, a));
     let pair = [a.clone(), b.clone()];
     let (whole, outline) = (area(&pair), length(&pair));
     let union = planar_union(Regions::unknown(pair.to_vec()), work)?.geometry;

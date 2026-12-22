@@ -3958,6 +3958,110 @@ fn a_tongue_on_stretches_of_a_holes_edge_bends_each_its_own_way() {
     }
 }
 
+/// A 100 x 80 plate of 2 mm sheet (R 4, K 0.5) with a flange 25 high on the edge along x, set back
+/// `by` from the corner at the origin, then one 20 high on the edge along y, which runs to it.
+fn flange_set_back_beside_another(by: f64) -> Session {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "G", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "4 mm", "gap": "1 mm", "active": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 80]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Tray"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 25, "start_setback": by}));
+    run(&mut s, "sheet.flange", json!({"edges": [[0, 40, 2]], "height": 20}));
+    s
+}
+
+/// What the sheet's last feature says of its flat lying over itself.
+fn lies_over(s: &Session) -> Option<String> {
+    s.model.results.last().and_then(|r| r.warning.clone()).filter(|w| w.contains(solidcraft_doc::LIES_OVER_ITSELF))
+}
+
+/// A bend at 90 degrees reaches R + T = 6 in from its edge, along the whole of it. One that stops
+/// `by` short of the same corner takes that corner's square over again from `by` to 6 along its own
+/// edge: (6 - by) x 6 of the flat twice, and as much metal too many in the solid, which nothing said.
+/// Set back 6 or more, or not at all (the two then close the corner), nothing is doubled. The
+/// feature that doubles it says so and where, and a later one elsewhere does not say it again.
+#[test]
+fn a_flange_set_back_less_than_the_bend_beside_it_reaches_says_the_flat_lies_over_itself() {
+    for by in [1.0, 2.5, 5.0] {
+        let mut s = flange_set_back_beside_another(by);
+        let said = lies_over(&s).unwrap_or_else(|| panic!("{by}: {:?}", s.model.results));
+        let twice = (6.0 - by) * 6.0;
+        assert!(said.contains(&format!("near ({:.3}, 3.000, ", (by + 6.0) / 2.0)) && said.contains(&format!(" {twice:.3} mm²")), "{by}: {said}");
+        let (solid, blank) = (exact_volume(&s), flat_area(&flat(&mut s)) * 2.0);
+        assert!((solid - blank - twice * 2.0).abs() < 1e-6, "{by}: {solid} from a flat of {blank}");
+        run(&mut s, "sheet.flange", json!({"edges": [[100, 40, 2]], "height": 20, "start_setback": 6, "end_setback": 6}));
+        assert_eq!(lies_over(&s), None, "{by}: said again");
+    }
+    for by in [0.0, 6.0, 8.0] {
+        let mut s = flange_set_back_beside_another(by);
+        assert!(no_errors_or_warnings(&s), "{by}: {:?}", s.model.results);
+        let (solid, blank) = (exact_volume(&s), flat_area(&flat(&mut s)) * 2.0);
+        assert!((solid - blank).abs() < 1e-6, "{by}: {solid} from a flat of {blank}");
+    }
+}
+
+/// Where the doubled metal leaves the solid's faces nothing to join on, the refusal says that and
+/// not that the faces can't be sewn: the same two flanges at R 3, the second one set back 2.
+#[test]
+fn a_part_its_doubled_flat_leaves_unbuilt_is_refused_for_that() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "G", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "3 mm", "gap": "1 mm", "active": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 80]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Tray"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20}));
+    let error = s.execute("sheet.flange", &json!({"edges": [[0, 40, 2]], "height": 20, "end_setback": 2})).unwrap_err().to_string();
+    assert!(error.contains(solidcraft_doc::LIES_OVER_ITSELF) && error.contains(" mm²"), "{error}");
+}
+
+/// A path flange and a hem say it too: on each edge of an L's inside corner, their flats both take
+/// the corner's air.
+#[test]
+fn a_path_flange_and_a_hem_say_their_flat_lies_over_itself() {
+    let tray = || {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "G", "thickness": "1.5 mm", "k_factor": 0.5, "bend_radius": "1.5 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [120, 0], [120, 50], [50, 50], [50, 110], [0, 110]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Tray"}));
+        run(&mut s, "sheet.hem", json!({"edges": [[85, 50, 1.5]], "length": 10, "gap": 1}));
+        assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+        s
+    };
+    let mut hems = tray();
+    run(&mut hems, "sheet.hem", json!({"edges": [[50, 80, 1.5]], "length": 10, "gap": 1}));
+    assert!(lies_over(&hems).is_some(), "{:?}", hems.model.results);
+    let mut path = tray();
+    run(&mut path, "sketch.create", json!({"plane": "XZ", "name": "Path"}));
+    run(&mut path, "sketch.line", json!({"points": [[50, 1.5], [50, 21.5]], "ids": ["p1"]}));
+    run(&mut path, "sketch.finish", json!({}));
+    run(&mut path, "sheet.path_flange", json!({"edge": [50, 80, 1.5], "sketch": "Path", "curves": ["p1"]}));
+    assert!(lies_over(&path).is_some(), "{:?}", path.model.results);
+}
+
+/// A tray 0.69.1 saved with its flat doubled, and nothing said, says so when it opens.
+#[test]
+fn a_tray_saved_with_its_flat_over_itself_says_so_when_it_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("over-itself.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-flat-lies-over-itself-0.69.1.sc")).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(lies_over(&s).is_some_and(|w| w.contains(" 30.000 mm²")), "{:?}", s.model.results);
+}
+
 /// A tongue's ends set back from its hole's corners stand where their set-backs put them, square
 /// across the edge, in place of the relief width it gives up there otherwise: 5 at each end of the
 /// hole's 40 mm bottom edge leave a bend of 30 (x 85 … 115), its reliefs beside it in the hole.

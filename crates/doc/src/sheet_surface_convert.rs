@@ -5406,6 +5406,7 @@ impl SurfaceSheet {
         // A flange on a hole's edge must lie clear in the hole when laid flat.
         crate::sheet_surface::refuse_overlaps(&self.sheet, &self.junctions, &dev, &pieces, &mut work)?;
         let regions = crate::sheet_surface::join_pieces(&pieces, &mut work)?;
+        let over = crate::sheet_surface::lies_over_itself(&dev, &pieces, &regions);
         self.check_countersinks(&dev, &pieces)?;
         self.laid_out(&dev, &pieces, regions)?;
         // The loose pieces lie in the flat where their panels do.
@@ -5421,6 +5422,21 @@ impl SurfaceSheet {
             let frames = folded.places.clone();
             (Some(folded), frames)
         };
+        // A flat that lies over itself is built as asked where it can be, with a note; where the
+        // solid's faces can't be joined for it, the note is why.
+        let over = over.map(|over| {
+            let place = over.near.and_then(|(q, panel)| {
+                let (flat, frame) = (dev.placements.get(panel).copied().flatten()?, frames.get(panel).copied().flatten()?);
+                Some(format!(" near {}", at(frame.point(flat.inverse().point(q).extend(0.0)))))
+            });
+            format!(
+                "{}{}, {:.3} mm² of it: no flat piece folds into this part, so make a flange there shorter or set it back further",
+                crate::LIES_OVER_ITSELF,
+                place.unwrap_or_default(),
+                over.area
+            )
+        });
+        let refused = |e: DocError| over.clone().map_or(e, DocError::Invalid);
         let (solid_pieces, solid_origins) = if self.countersinks.is_empty() {
             (pieces, piece_origins)
         } else {
@@ -5459,7 +5475,8 @@ impl SurfaceSheet {
                     &holes,
                     &mut work,
                     &keep,
-                )?
+                )
+                .map_err(refused)?
             }
             // Laid flat in the sheet's flat: the same faces, so the flat's are the folded
             // sheet's (#7990), and the same holes cut into the solid.
@@ -5471,7 +5488,8 @@ impl SurfaceSheet {
                 &modelled(None)?,
                 &mut work,
                 &keep,
-            )?,
+            )
+            .map_err(refused)?,
         };
         let made = made.into_inner();
         let at = |k: &Option<String>| k.as_deref().and_then(|k| k.parse::<usize>().ok()).and_then(|k| made.get(k).cloned());
@@ -5502,6 +5520,7 @@ impl SurfaceSheet {
         let (body, names) = self.recessed_named(body, names, &frames)?;
         let (body, names) = self.countersunk_named(body, names, &frames)?;
         let (body, names) = self.bored(body, names, &frames)?;
+        self.notes.extend(over);
         self.parts = crate::sheet::ranked(names.iter().map(|n| n.as_ref().and_then(|n| n.0.clone())).collect());
         self.frames = names.into_iter().map(|n| n.and_then(|n| n.1)).collect();
         Ok(body)
