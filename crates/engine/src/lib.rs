@@ -4929,6 +4929,7 @@ impl Session {
             self.doc_mut().reserved_body_names.clear();
         }
         let mut pins: Vec<(u64, Vec<String>)> = Vec::new();
+        let mut by_place: Vec<(u64, bool)> = Vec::new();
         let mut kept_pins: Vec<(u64, Vec<String>)> = Vec::new();
         let mut piece_pins: Vec<(u64, Vec<(u64, String)>)> = Vec::new();
         let mut reserve: Vec<String> = Vec::new();
@@ -4963,6 +4964,12 @@ impl Session {
                     .filter(|n| solidcraft_doc::is_counted_body_name(n) && !self.doc.reserved_body_names.contains(**n))
                     .map(|n| n.to_string()),
             );
+            // Whether the names stored below are those of the copies' places (#36370). A mark stays
+            // while the copies of its one source touch: the names past the pieces keep their places.
+            let placed = f.stores_by_place(made.len(), layout);
+            if placed != f.pattern_names_by_place && (placed || layout.is_some() || f.pins_every_body_name()) {
+                by_place.push((f.id, placed));
+            }
             // The material a cut kept keeps its names in a list of its own (#29393).
             if let Some(names) = f.kept_names_pinned(&kept) {
                 kept_pins.push((f.id, names));
@@ -5042,11 +5049,17 @@ impl Session {
             }
         }
         self.made_bodies = made_bodies;
-        if pins.is_empty() && kept_pins.is_empty() && piece_pins.is_empty() && reserve.is_empty() {
+        if pins.is_empty() && by_place.is_empty() && kept_pins.is_empty() && piece_pins.is_empty() && reserve.is_empty() {
             return;
         }
         // The fingerprints that stand: taken before the pins change the design.
-        let renamed: Vec<u64> = pins.iter().chain(&kept_pins).map(|(id, _)| *id).chain(piece_pins.iter().map(|(id, _)| *id)).collect();
+        let renamed: Vec<u64> = pins
+            .iter()
+            .chain(&kept_pins)
+            .map(|(id, _)| *id)
+            .chain(by_place.iter().map(|(id, _)| *id))
+            .chain(piece_pins.iter().map(|(id, _)| *id))
+            .collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
         for (id, names) in pins {
@@ -5054,6 +5067,11 @@ impl Session {
                 f.body_names = names;
                 // Stored as the copies have them now: read source by source from here on (#12114).
                 f.pattern_names_in_order = false;
+            }
+        }
+        for (id, placed) in by_place {
+            if let Some(f) = doc.feature_mut(id) {
+                f.pattern_names_by_place = placed;
             }
         }
         for (id, names) in kept_pins {

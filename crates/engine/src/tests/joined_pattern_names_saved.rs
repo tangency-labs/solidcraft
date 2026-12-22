@@ -102,3 +102,50 @@ fn pieces_of_a_joined_pattern_keep_their_names_whatever_is_skipped() {
     run(&mut s, "body.rename", json!({"body": third, "name": "End"}));
     twice(&mut s, "a skip added, renamed");
 }
+
+/// Every piece's name, place along x and volume, in order along x.
+fn pieces(s: &mut Session) -> Vec<(String, i64, i64)> {
+    let m = run(s, "inspect.measure", json!({}));
+    let of = |b: &Value| {
+        let x = b["bbox"]["min"][0].as_f64().unwrap().round() as i64;
+        (b["name"].as_str().unwrap().to_string(), x, b["volume_mm3"].as_f64().unwrap().round() as i64)
+    };
+    let mut all: Vec<_> = m["bodies"].as_array().unwrap().iter().map(of).collect();
+    all.sort_by_key(|p| p.1);
+    all
+}
+
+/// Five 40 x 40 x 5 plates 100 apart, one renamed to End and its top raised by 1 (9600 mm³ where
+/// the others have 8000). While copies are skipped every other piece keeps its name, and once they
+/// are back End is the same piece and is raised again.
+#[test]
+fn a_skipped_copy_of_a_joined_pattern_has_its_name_again_when_it_is_back() {
+    for (named, x, skip, left) in [
+        ("Plate (3)", 200, json!([3]), vec![("Plate", 0), ("Plate (2)", 100), ("Plate (4)", 300), ("Plate (5)", 400)]),
+        ("Plate (4)", 300, json!([2, 3, 4]), vec![("Plate", 0), ("Plate (5)", 400)]),
+    ] {
+        for source in [json!({"features": ["PlateBox"]}), json!({"bodies": ["Plate"]})] {
+            let row = |skip: &Value| {
+                let mut p = json!({"dir1": [1, 0, 0], "count1": 5, "spacing1": 100, "join": true, "skip": skip, "name": "Row"});
+                p.as_object_mut().unwrap().extend(source.as_object().unwrap().clone());
+                p
+            };
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "name": "PlateBox", "body_name": "Plate"}));
+            run(&mut s, "solid.pattern.rectangular", row(&json!([])));
+            run(&mut s, "body.rename", json!({"body": named, "name": "End"}));
+            run(&mut s, "solid.offset_face", json!({"body": "End", "faces": [[x + 5, 5, 5]], "distance": 1, "name": "Raise"}));
+            let whole = pieces(&mut s);
+            assert!(whole.contains(&("End".to_string(), x, 9600)), "{whole:?}");
+            let again = |s: &mut Session, skip: &Value| {
+                run(s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": row(skip)}));
+            };
+            again(&mut s, &skip);
+            let left: Vec<_> = left.iter().map(|(name, x)| (name.to_string(), *x, 8000)).collect();
+            assert_eq!(pieces(&mut s), left, "{named} skipped, {source}");
+            again(&mut s, &json!([]));
+            assert_eq!(pieces(&mut s), whole, "{named} back, {source}");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        }
+    }
+}

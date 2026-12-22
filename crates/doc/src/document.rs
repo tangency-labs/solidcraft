@@ -7074,6 +7074,12 @@ pub struct Feature {
     /// (`Session::pin_body_names`), so later count changes keep each name with its source.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pattern_names_in_order: bool,
+    /// This Pattern with Join stores the names of its pieces by the places of the copies they are,
+    /// a skipped copy's name staying in its own place (#36370). The session sets it when it stores
+    /// them so. Without it (saved before then, or names given with the pattern) they can be stored
+    /// one after another too, see `eval::joined_name_places`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pattern_names_by_place: bool,
     /// The component this feature made by inserting a file (STEP, IGES or a mesh file) into the
     /// design: the top of the component tree it built. Deleting the feature removes that tree
     /// ([`Document::remove_component_tree`]) while the feature is still in it; once moved into
@@ -7207,16 +7213,17 @@ impl Feature {
     /// out, whose names it keeps after its bodies (#16857). The copies of the sources a body
     /// Pattern left out keep theirs too (`left_out`, see [`Self::pattern_pins`]).
     pub fn pin_body_names(&mut self, made: &[String], left_out: &[usize], layout: Option<&crate::PatternBodyLayout>) {
-        let ordered_by_layout = layout.is_some_and(|layout| {
-            layout.made_slots.len() == made.len()
-                && layout.copies_per_source <= made.len().saturating_add(self.body_names.len()).saturating_add(crate::MAX_PATTERN_INSTANCES)
-        });
+        let ordered_by_layout = self.fits_layout(made.len(), layout).is_some();
         if let Some((names, _)) = self.pattern_pins(made, left_out, layout) {
+            self.pattern_names_by_place = self.stores_by_place(made.len(), layout);
             self.body_names = names;
             if ordered_by_layout {
                 self.pattern_names_in_order = false;
             }
             return;
+        }
+        if self.stores_by_place(made.len(), layout) {
+            self.pattern_names_by_place = true;
         }
         let slots = self.body_name_slots_left_out(made.len(), left_out);
         let len = slots.last().map_or(0, |s| s + 1);
@@ -7257,6 +7264,25 @@ impl Feature {
         matches!(&self.kind, FeatureKind::Pattern { bodies, .. } if bodies.len() > 1)
     }
 
+    /// `layout` when it has a place for each of the `made` copies.
+    fn fits_layout<'a>(&self, made: usize, layout: Option<&'a crate::PatternBodyLayout>) -> Option<&'a crate::PatternBodyLayout> {
+        layout.filter(|layout| {
+            layout.made_slots.len() == made
+                && layout.copies_per_source <= made.saturating_add(self.body_names.len()).saturating_add(crate::MAX_PATTERN_INSTANCES)
+        })
+    }
+
+    /// Whether the names of the `made` pieces a Join leaves are stored by place
+    /// (`pattern_names_by_place`): by the places in `layout` ([`Self::pattern_pins`]), or, when no
+    /// copy of its one source is skipped, one for each copy in order, which is the same.
+    pub fn stores_by_place(&self, made: usize, layout: Option<&crate::PatternBodyLayout>) -> bool {
+        let FeatureKind::Pattern { join: true, bodies, pattern, .. } = &self.kind else { return false };
+        match layout {
+            Some(_) => self.fits_layout(made, layout).is_some(),
+            None => made > 0 && bodies.len() < 2 && pattern.skips().is_empty() && crate::eval::skipped_members(pattern).is_empty(),
+        }
+    }
+
     /// The names a Pattern stores when it made the copies `made` (in the
     /// order it made them) and could not copy the sources `left_out` (indices into its bodies),
     /// with the slot each of `made` takes among them. The names are stored source by source,
@@ -7266,12 +7292,9 @@ impl Feature {
     /// places, and its copies the next source's names once it is back. `None` when the pattern
     /// left none out (or `made` does not split evenly into the sources it copied).
     pub fn pattern_pins(&self, made: &[String], left_out: &[usize], layout: Option<&crate::PatternBodyLayout>) -> Option<(Vec<String>, Vec<usize>)> {
-        let FeatureKind::Pattern { bodies, join, .. } = &self.kind else { return None };
+        let FeatureKind::Pattern { bodies, .. } = &self.kind else { return None };
         let sources = bodies.len();
-        if let Some(layout) = layout.filter(|layout| {
-            layout.made_slots.len() == made.len()
-                && layout.copies_per_source <= made.len().saturating_add(self.body_names.len()).saturating_add(crate::MAX_PATTERN_INSTANCES)
-        }) {
+        if let Some(layout) = self.fits_layout(made.len(), layout) {
             // Feature patterns that make separate bodies have one ordered sequence of output slots.
             let sources = sources.max(1);
             let copies = layout.copies_per_source;
@@ -7288,11 +7311,6 @@ impl Feature {
                     })
                 })
                 .collect();
-            // The pieces a Join leaves take their names from these places again, which an empty
-            // skipped place before the last tells from names stored one after another (#36370).
-            if *join && let Some(last) = layout.made_slots.iter().max() {
-                names.iter_mut().take(*last).for_each(String::clear);
-            }
             for (name, &slot) in made.iter().zip(&layout.made_slots) {
                 names.get_mut(slot)?.clone_from(name);
             }
@@ -10122,6 +10140,7 @@ impl Document {
             section_face_order: false,
             plate_face_history: false,
             pattern_names_in_order: false,
+            pattern_names_by_place: false,
             made_component: None,
             link_faces: Vec::new(),
             link_threads: Vec::new(),

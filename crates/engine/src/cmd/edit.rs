@@ -1503,6 +1503,17 @@ fn counted_names_from(s: &Session, ids: &[u64]) -> Vec<BodyNamePins> {
         .collect()
 }
 
+/// Whether an edit of the pattern `f` finds the names of its copies stored by their places
+/// (`Feature::pattern_names_by_place`): a Join says so itself, and without one they always are
+/// when its result has places for them.
+fn names_by_place(s: &Session, f: &Feature) -> bool {
+    match f.kind {
+        FeatureKind::Pattern { join: true, .. } => f.pattern_names_by_place,
+        FeatureKind::Pattern { .. } => s.model.result(f.id).is_some_and(|r| r.state.pattern_body_layout(f.id).is_some()),
+        _ => false,
+    }
+}
+
 /// The sheet metal changes a later feature drops, as (feature that made the change, feature that
 /// drops it) over the results in history order: a sheet's mark (`SurfaceSheet::altered_by`) turns
 /// on at the feature that made the change and off at the one that rebuilds the body from its sheet.
@@ -2754,7 +2765,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if let FeatureKind::Pattern { bodies: old, .. } = &f.kind {
         if set.get("body_names").is_some() {
             nf.pattern_names_in_order = nf.pins_every_body_name();
+            nf.pattern_names_by_place = false;
         } else {
+            nf.pattern_names_by_place = names_by_place(s, &f);
             if f.pins_every_body_name() && !f.pattern_names_in_order {
                 let pinned: Vec<String> = s
                     .model
@@ -5878,6 +5891,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         std::collections::HashMap::new()
     };
+    let placed = names_by_place(s, &old);
     let pattern_pinned: Vec<String> = if matches!(old.kind, FeatureKind::Pattern { .. })
         && params.get("body_name").is_none()
         && params.get("body_names").is_none()
@@ -5939,7 +5953,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
             if params.get("body_names").is_some() {
                 slot.pattern_names_in_order = slot.pins_every_body_name();
+                slot.pattern_names_by_place = false;
             } else if params.get("body_name").is_none() {
+                slot.pattern_names_by_place = placed;
                 if !pattern_pinned.is_empty() && pattern_pinned.len() != slot.body_names.len() {
                     slot.body_names = pattern_pinned;
                 }
