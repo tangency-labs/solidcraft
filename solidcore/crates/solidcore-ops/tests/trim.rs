@@ -959,7 +959,7 @@ fn a_solid_trims_a_sheet_of_several_faces() {
 }
 
 /// What a trim by a solid refuses: a side picked on the solid's boundary; a sheet the solid
-/// does not part (wholly inside it, wholly outside it); a side asked of a sheet lying on the
+/// does not part (wholly inside it, wholly outside it, or standing on it along a fold); a side asked of a sheet lying on the
 /// cube's top z = 20 (the square [0, 20]^2 of it is on the boundary and has no side, though
 /// points still pick the ring around it, 1600 - 400 = 1200); a cutter that is no closed solid
 /// (a sheet), a target that is no sheet (the solid itself), and bad picks.
@@ -985,6 +985,16 @@ fn a_trim_by_a_solid_refuses_what_it_cannot_tell() {
                 "{keep:?}"
             );
         }
+    }
+    // A V standing on the cube's top, its fold on the line x = 10, z = 20, y in [5, 15]: the two
+    // only touch, both halves are outside, so neither side has anything to trim away.
+    let v = folded(&[[0.0, 30.0], [10.0, 20.0], [20.0, 30.0]], 5.0, 10.0);
+    for p in [[10.0, 10.0, 10.0], [10.0, 10.0, 40.0]] {
+        assert_eq!(
+            trim_sheet_by_solid(&v, &cube, SolidKeep::Side(p)).err(),
+            Some(Error::CurveDoesNotCut),
+            "{p:?}"
+        );
     }
     // The sheet z = 20 over the cube's top: the part on the top is on the boundary.
     let lid = planar_faces(&square(-10.0, 30.0, 20.0)).unwrap();
