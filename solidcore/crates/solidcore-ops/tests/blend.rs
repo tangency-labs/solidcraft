@@ -29766,6 +29766,51 @@ fn variable_sphere_rim_closed_chain() {
     }
 }
 
+/// A radius that dips where two edges of the rim meet, by more than one edge can cover: each
+/// round ends there on its own circle of the ball, and the ball's sphere fills the zone between
+/// them. The removed volume is the mean along the rim of what a constant round of each radius
+/// removes, short of terms in the square of the radius's slope (under 0.3 % here).
+#[test]
+fn variable_sphere_rim_whose_radius_dips_at_a_joint() {
+    use solidcore_ops::blend::fillet_variable_chain_from;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+    all_fixes();
+    let sphere = boolean(
+        make_sphere([0.0; 3], 25.0).unwrap(),
+        make_box([-26.0, -26.0, 15.0], [52.0, 52.0, 25.0]).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let sharp = PI * 56000.0 / 3.0;
+    for (end, middle) in [(1.0, 3.0), (2.8, 4.0), (2.8, 5.6)] {
+        let b = sphere.copy().unwrap();
+        let e = edge_at(&b, [12.0, 16.0, 15.0]);
+        let edges = tangent_chain(&b, None, &[e], &[], 2.0_f64.to_radians())
+            .unwrap()
+            .members;
+        fillet_variable_chain_from(
+            &b,
+            &edges,
+            [20.0, 0.0, 15.0],
+            1,
+            &[0.0, 0.0, 0.5, 1.0, 1.0],
+            &[end, middle, end],
+        )
+        .unwrap();
+        b.check_solid().unwrap();
+        // Simpson's rule on the linear law
+        let removed = |r: f64| sharp - rounded_sphere_rim_volume(r);
+        let mean = (removed(end) + 4.0 * removed(0.5 * (end + middle)) + removed(middle)) / 6.0;
+        let made = sharp - b.volume(1e-9).unwrap();
+        assert!(
+            (made - mean).abs() < 0.01 * mean,
+            "{end} {middle}: {made} vs {mean}"
+        );
+    }
+}
+
 /// The command's box is an extruded polygon, rather than the box primitive.
 #[test]
 fn variable_sphere_rim_with_extruded_cut_tool() {
