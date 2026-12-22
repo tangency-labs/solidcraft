@@ -2885,10 +2885,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
                 // drill is narrower and the cone goes higher. With no bore known, there is no move.
                 // A wood screw's cone is seated the same way, so in a countersink only as wide as its
                 // head its rim stands proud of the face by the rim's height.
-                let at_rim = match sh {
-                    Shape::Screw { d, head: Head::Countersunk { k, .. }, .. } => [0.0, 0.0, -k - wall.shank_offset(Some(d))],
-                    _ => [0.0, 0.0, 0.0],
-                };
+                let at_rim = [0.0, 0.0, countersunk_seat(&sh, wall.radius).unwrap_or(0.0)];
                 // On a flat face: seated at the picked point, its z the face's outward normal.
                 let host = match seat_origin {
                     SeatOrigin::Named(origin) => origin,
@@ -3223,6 +3220,22 @@ fn hole_picks(p: &Value, cmd: &str) -> Result<Vec<Vec3>> {
     }
 }
 
+/// The shank's radius less the bore's (`radius`, 0 where no bore is known, which moves nothing):
+/// how far a countersunk head's seat moves along the axis past the foot of its cone.
+fn bore_offset(radius: f64, diameter: Option<f64>) -> f64 {
+    diameter.filter(|_| radius > 0.0).map_or(0.0, |d| d / 2.0 - radius)
+}
+
+/// Where on its axis a countersunk screw `sh` is seated in a bore of `radius` (0: none known): the
+/// foot of its head's cone, moved by the bore's radius over the shank's ([`bore_offset`]), so that
+/// its 90° cone lies on the countersink's. `None` for any other part, seated at its origin.
+fn countersunk_seat(sh: &Shape, radius: f64) -> Option<f64> {
+    match sh {
+        Shape::Screw { d, head: Head::Countersunk { k, .. }, .. } => Some(-k - bore_offset(radius, Some(*d))),
+        _ => None,
+    }
+}
+
 /// Where a pick on a hole's rim seats a part.
 #[derive(Clone, Copy, Debug)]
 struct HoleWall {
@@ -3256,7 +3269,7 @@ impl HoleWall {
     }
 
     fn shank_offset(&self, diameter: Option<f64>) -> f64 {
-        diameter.filter(|_| self.radius > 0.0).map_or(0.0, |d| d / 2.0 - self.radius)
+        bore_offset(self.radius, diameter)
     }
 
     /// The two picks seat on one hole: at one point, or on one axis line with walls that meet.
@@ -3908,6 +3921,56 @@ pub(super) fn follow_rebuilt_faces(s: &mut Session, old: &[(u64, &'static str)],
     }
 }
 
+/// A countersunk screw's seats follow a change of its size (#35494). Its seat joint holds it at
+/// the point on its axis that [`countersunk_seat`] gives for its size and the hole's bore, as
+/// `parts.fastener` seated it, and the size changes both the head and the shank. So each joint
+/// that holds an occurrence of `comp` at the old size's seat point, its z along the axis, goes to
+/// the new size's: the bore is the round face the joint's other side is on, as `st` (the design
+/// before the resize rolled it back) has it, and a flat face has none. A joint at any other point
+/// of the part (one made by hand) stays where it is, as does a seat whose hole has changed size
+/// since, in its own feature or a later one (it is at no seat of the old size, or its face is
+/// gone), or one on the mouth of a hole in a curved face, whose joint names no bore. A change of
+/// length alone moves nothing.
+fn reseat_countersunk(s: &mut Session, st: &solidcraft_doc::ModelState, comp: u64, old: &Shape, new: &Shape) {
+    use solidcraft_doc::joints::{JointOrigin, Snap};
+    let doc = &s.doc;
+    // The new seat of `o`, held against `host`, where it is on the part at the old size's seat.
+    let reseated = |o: &JointOrigin, host: &JointOrigin| -> Option<f64> {
+        let Snap::Point { point, z: Some(z), x: None } = &o.snap else { return None };
+        let on_part = doc.occurrences.iter().any(|x| x.id == o.part() && x.component == comp);
+        if !on_part || point.x != 0.0 || point.y != 0.0 || z.x != 0.0 || z.y != 0.0 || z.z.abs() != 1.0 {
+            return None;
+        }
+        let radius = match host.snap {
+            Snap::CircleCenter { .. } => doc.origin_radius(st, host).ok()?,
+            _ => 0.0,
+        };
+        let was = countersunk_seat(old, radius)?;
+        if (point.z - was).abs() > 1e-9 * was.abs().max(1.0) {
+            return None;
+        }
+        countersunk_seat(new, radius)
+    };
+    let moves: Vec<(usize, bool, f64)> = doc
+        .assembly
+        .joints
+        .iter()
+        .enumerate()
+        .flat_map(|(i, j)| [reseated(&j.a, &j.b).map(|z| (i, true, z)), reseated(&j.b, &j.a).map(|z| (i, false, z))])
+        .flatten()
+        .collect();
+    if moves.is_empty() {
+        return;
+    }
+    let joints = &mut s.doc_mut().assembly.joints;
+    for (i, on_a, z) in moves {
+        let Some(j) = joints.get_mut(i) else { continue };
+        if let Snap::Point { point, .. } = &mut (if on_a { &mut j.a } else { &mut j.b }).snap {
+            point.z = z;
+        }
+    }
+}
+
 /// Whether `rest`, what a component's name has behind its part's library name `default`, is only what
 /// [`solidcraft_doc::copy_name`] numbers copies with (` (2)`, ` (2)(3)`) or nothing: the name is then
 /// as automatic as the library's.
@@ -3966,6 +4029,10 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         let placed = s.doc.body_frames_with_source(&st);
         (st, placed)
     });
+    // The holes a countersunk screw is seated in, as the design has them (#35494): rolled back to
+    // rebuild the part below, it would show a hole a later feature widened as it was before.
+    let old_shape = shape(&part.family, &part.size, part.length).ok();
+    let seated_in = old_shape.as_ref().and_then(|old| countersunk_seat(old, 0.0)).map(|_| s.model.state());
     let features: Vec<_> = s.doc.features.iter().enumerate().filter(|(_, f)| f.component == comp).collect();
     let position = features.first().map(|(index, _)| *index);
     let body_name = features.iter().flat_map(|(_, f)| &f.body_names).find(|name| !name.trim().is_empty()).cloned();
@@ -3989,6 +4056,9 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let new_kinds = feature_kinds(s, &made);
     s.doc_mut().restore_feature_configuration(held, &same_kinds_map(&old_kinds, &new_kinds));
     follow_rebuilt_faces(s, &old_kinds, &new_kinds, &drawn);
+    if let (Some(old), Some(st)) = (&old_shape, &seated_in) {
+        reseat_countersunk(s, st, comp, old, &sh);
+    }
     let bodies: Vec<String> = s.model.state().bodies.iter().filter(|b| s.doc.model_body_component(b) == comp).map(|b| b.name.clone()).collect();
     for name in bodies {
         s.doc_mut().materials.entry(name).or_insert_with(|| "Steel".to_string());
@@ -4767,6 +4837,92 @@ mod tests {
         let (lo, hi) = bbox(&s, "CSK M8x20");
         assert!((hi.z - 10.0).abs() < 0.02 && (lo.z + 10.0).abs() < 0.02, "{lo:?} {hi:?}");
         assert!((hi.x - lo.x - 17.92).abs() < 1e-3, "{lo:?} {hi:?}");
+    }
+
+    /// #35494: a countersunk screw resized to another size sits as one inserted at that size does,
+    /// its seat moved for the new head and shank. In the clearance countersink of an M6, an M5
+    /// resized to M6 sits flush (it kept the M5's seat, 1.12 mm lower), and resized back it sits as
+    /// an M5 inserted there does. In a tapped countersink, whose bore is narrower than the shank, an
+    /// M6 resized to M8 sits flush too. A change of length alone keeps the seat.
+    #[test]
+    fn a_countersunk_screw_resized_sits_as_one_inserted_at_its_new_size() {
+        let clearance =
+            json!({"position": [20, 15, 10], "type": "countersink", "diameter": 6.6, "cs_diameter": 13.44, "cs_angle": "90 deg", "depth": 10});
+        let tapped =
+            json!({"position": [20, 15, 10], "type": "countersink", "thread": "M8x1.25", "cs_diameter": 17.92, "cs_angle": "90 deg", "depth": 10});
+        // A plate with `hole`, a `size` screw 20 long seated at `at` on its rim, and that screw's component.
+        let seated = |hole: &Value, size: &str, at: [f64; 3]| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+            run(&mut s, "solid.hole", hole.clone());
+            let r = run(&mut s, "parts.fastener", json!({"family": "countersunk_socket_screw", "size": size, "length": 20, "at": at}));
+            assert!(r["joint"].as_u64().is_some(), "{r}");
+            (s, r["component"].clone())
+        };
+        let z = |s: &Session| {
+            let (lo, hi) = bbox(s, "CSK");
+            [lo.z, hi.z]
+        };
+        let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
+
+        let rim = [23.3, 15.0, 6.4];
+        let (m6, _) = seated(&clearance, "M6", rim);
+        let (m5, _) = seated(&clearance, "M5", rim);
+        let (want6, want5) = (z(&m6), z(&m5));
+        assert!((want6[1] - 10.0).abs() < 0.02 && (want5[1] - 8.88).abs() < 0.02, "{want6:?} {want5:?}");
+        let (mut s, screw) = seated(&clearance, "M5", rim);
+        run(&mut s, "parts.resize", json!({"component": screw, "size": "M6", "length": 20}));
+        assert!(near(z(&s), want6), "{:?} {want6:?}", z(&s));
+        run(&mut s, "parts.resize", json!({"component": screw, "size": "M5", "length": 20}));
+        assert!(near(z(&s), want5), "{:?} {want5:?}", z(&s));
+        run(&mut s, "parts.resize", json!({"component": screw, "length": 25}));
+        assert!(near(z(&s), [want5[1] - 25.0, want5[1]]), "{:?} {want5:?}", z(&s));
+
+        // The tap drill is 6.8, so the bore's wall is at r = 3.4 and meets the countersink at z = 4.44.
+        let rim = [23.4, 15.0, 4.3];
+        let (m8, _) = seated(&tapped, "M8", rim);
+        let want8 = z(&m8);
+        assert!((want8[1] - 10.0).abs() < 0.02, "{want8:?}");
+        let (mut s, screw) = seated(&tapped, "M6", rim);
+        run(&mut s, "parts.resize", json!({"component": screw, "size": "M8", "length": 20}));
+        assert!(near(z(&s), want8), "{:?} {want8:?}", z(&s));
+
+        // A DIN 7997 wood screw has a rim above its cone and is seated the same way: in a 90°
+        // countersink Ø9 over a Ø4.5 bore, a 4 resized to 3.5 sits as a 3.5 inserted there, its
+        // head top at 9.18, not at the 4's 9.70.
+        let wood = json!({"position": [20, 15, 10], "type": "countersink", "diameter": 4.5, "cs_diameter": 9, "cs_angle": "90 deg", "depth": 10});
+        let screwed = |size: &str| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Board"}));
+            run(&mut s, "solid.hole", wood.clone());
+            let r = run(&mut s, "parts.fastener", json!({"family": "wood_screw", "size": size, "length": 30, "at": [23.5, 15, 9]}));
+            assert!(r["joint"].as_u64().is_some(), "{r}");
+            (s, r["component"].clone())
+        };
+        let wood_z = |s: &Session| {
+            let (lo, hi) = bbox(s, "Wood Screw");
+            [lo.z, hi.z]
+        };
+        let (want4, want35) = (wood_z(&screwed("4").0), wood_z(&screwed("3.5").0));
+        assert!((want4[1] - 9.70).abs() < 0.02 && (want35[1] - 9.18).abs() < 0.02, "{want4:?} {want35:?}");
+        let (mut s, screw) = screwed("4");
+        run(&mut s, "parts.resize", json!({"component": screw, "size": "3.5", "length": 30}));
+        assert!(near(wood_z(&s), want35), "{:?} {want35:?}", wood_z(&s));
+        run(&mut s, "parts.resize", json!({"component": screw, "size": "4", "length": 30}));
+        assert!(near(wood_z(&s), want4), "{:?} {want4:?}", wood_z(&s));
+
+        // A bore widened since by a later hole is not the one the screw was seated in (its joint no
+        // longer finds the face): its seat stays at the point it had, though the resize rebuilds the
+        // screw in the timeline before that hole, where the bore is still the old one.
+        let (mut s, screw) = seated(&clearance, "M5", [23.3, 15.0, 6.4]);
+        run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "type": "simple", "diameter": 6.8, "depth": 10}));
+        let seat = |s: &Session| match &s.doc.assembly.joints[0].b.snap {
+            solidcraft_doc::joints::Snap::Point { point, .. } => point.z,
+            other => panic!("{other:?}"),
+        };
+        let was = seat(&s);
+        run(&mut s, "parts.resize", json!({"component": screw, "size": "M6", "length": 20}));
+        assert_eq!(seat(&s), was);
     }
 
     /// #2091: the second and larger ISO sizes, M2, M2.5, M14, M24 and M30, are in the screw, bolt,

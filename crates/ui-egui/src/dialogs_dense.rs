@@ -2625,6 +2625,16 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
         Kind::Measure { result, show, dual_units, spacing, labels, .. } => {
+            let mut quick = app.preferences.quick_measure;
+            render(
+                host,
+                [Field::toggle("quick_measure", tr!("measure.quick_on_selection"), &mut quick)
+                    .with_help(tr!("help.view.quick_measure"))
+                    .target("measure:quick_measure")],
+            );
+            if quick != app.preferences.quick_measure {
+                let _ = app.run("view.quick_measure", json!({"on":quick}));
+            }
             let drawn = labels.hovered_axis;
             measure_rows(app, host, result.as_ref(), show, dual_units, spacing, &mut labels.hovered_axis);
             // The view was painted before these rows: paint it again for the new hover.
@@ -2969,6 +2979,7 @@ fn measure_rows(
             copy_text: copy_text.clone(),
             selected: choice.map(|candidate| Some(candidate) == current),
             copy: *copy,
+            flagged: false,
         })
         .collect();
     let (mut chosen, mut hovered) = (None, None);
@@ -2979,6 +2990,7 @@ fn measure_rows(
             crate::tool_form::Accessory::Readouts {
                 namespace: "measure",
                 secondary_label,
+                wrapped: false,
                 rows: readouts,
                 chosen: &mut chosen,
                 hovered: &mut hovered,
