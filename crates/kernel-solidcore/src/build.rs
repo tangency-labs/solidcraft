@@ -1337,6 +1337,11 @@ pub(crate) fn loft_plan(sections: &[(Plane, Loop2)]) -> Result<(LoftPieces, usiz
     loft_plan_by(sections, None, Pins::default())
 }
 
+/// [`loft_plan`] with the sections' `joins`: the pieces of one drawn curve flagged as such.
+pub(crate) fn loft_plan_joined(sections: &[(Plane, Loop2)], joins: LoftJoins) -> Result<(LoftPieces, usize)> {
+    loft_plan_by(sections, joins, Pins::default())
+}
+
 /// [`loft_plan`] with the sections' `joins`, matched with `pins`.
 fn loft_plan_by(sections: &[(Plane, Loop2)], joins: LoftJoins, pins: Pins) -> Result<(LoftPieces, usize)> {
     let (reversed, numbered, loops, first) = loft_start(sections, joins, pins)?;
