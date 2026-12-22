@@ -108,7 +108,17 @@
 //! split's two), the two asked at one reach and
 //! one of them proved no longer than it ([`Curve::proved_length_at_most`]), or than the reach
 //! of the chain's corner at its other end ([`corner_reach_factor`]: a ball against the walls of
-//! two chain edges meeting at an angle a touches each r cot(a / 2) from their vertex). A boss's
+//! two chain edges meeting at an angle a touches each r cot(a / 2) from their vertex), or ending
+//! there in a cusp with another chain edge ([`within_corner_reach`]: the blends of a line
+//! running tangentially into an arc of radius R, the face between them narrowing to nothing,
+//! cross R acos((R - d) / (R + d)) from the tangent point, about 2 sqrt(d R) for a small d, which
+//! no multiple of the size bounds). The next piece across a seam's own vertex need not be
+//! picked where the session runs the picked edge on into it (`runs_on_across_seams`, #2864):
+//! it is blended at that edge's size along its side, and the gap the seam is turned into is the
+//! one it leaves with the chain. A post joined to a rounded bar in a second boolean, its seam
+//! ending on its foot 35.13 degrees from where a top rim runs tangentially into the foot, had
+//! the foot blended in two pieces there, the piece between the seam and the rim not picked:
+//! the chamfers came out with four faces more or were refused (solidcraft#36264). A boss's
 //! seam 0.70 mm short of a pocket's side wall, the boss's floor edge meeting the wall's at
 //! 48.19 degrees, lies within the corner's reach from a round of 0.313: the corner's round runs
 //! on past the seam into the piece across it, which the piece's own round does not reach, and
@@ -712,9 +722,14 @@ fn pieces(
                 }
                 continue;
             }
+            // whether N is the next piece across the seam's own vertex
+            let mut own_seam = false;
             let (n, split, touch) = match side_edgeuse_across_seam_vertex(k, b, eu, at, tol_deg)? {
                 Some(next) => match eu1::edge(b, next)? {
-                    Some(n) => (n, None, None),
+                    Some(n) => {
+                        own_seam = true;
+                        (n, None, None)
+                    }
                     None => continue,
                 },
                 None => match across_seam_split(k, b, e, at, tol_deg)? {
@@ -731,11 +746,11 @@ fn pieces(
                 },
             };
             // two pieces joined are one edge, which takes one size; past a seam that touches
-            // the chain, the next piece may be one the session runs a picked edge on into, which
-            // takes that edge's size and side
+            // the chain or ends on it, the next piece may be one the session runs a picked edge
+            // on into, which takes that edge's size and side
             let j = match edges.iter().position(|&x| x == n) {
                 Some(j) => j,
-                None if touch.is_some() => {
+                None if touch.is_some() || own_seam => {
                     if run_ons.is_none() {
                         run_ons = Some(runs_on_across_seams(k, b, edges, tol_deg)?);
                     }
@@ -829,6 +844,11 @@ fn pieces(
                 if !out.faces.contains(&f) {
                     out.faces.push(f);
                 }
+            }
+            // a next piece the session runs on into: the blend covers it too, so the gap is
+            // the one it leaves with the chain
+            if !edges.contains(&n) && !out.run_on.contains(&n) {
+                out.run_on.push(n);
             }
         }
     }
@@ -1772,6 +1792,14 @@ fn no_longer_than(k: &Kernel, b: &Brep, e: EdgeId, limit: f64) -> Result<bool> {
 /// ([`corner_reach_factor`]). A piece within that reach has the corner's blend run on past the
 /// seam, which the piece's solver does not reach (solidcraft#30374).
 ///
+/// A piece whose other end is a cusp with another edge of the chain on a face of both (the two
+/// leave that vertex within the kernel's angular tolerance of one direction, [`cusp_at`]) is
+/// within reach whatever its length: the face between them narrows to nothing, and the two
+/// blends cross only where it is as wide as both bands, R acos((R - d) / (R + d)) from the
+/// tangent point for a line into an arc of radius R, a distance no multiple of the size bounds
+/// (solidcraft#36264). The corner factor leaves a cusp out (the blend corner's Roll-over
+/// takes it), so it is read here.
+///
 /// # Errors
 /// Those of the topology walks, the curve evaluation and the length enclosure.
 fn within_corner_reach(
@@ -1786,11 +1814,47 @@ fn within_corner_reach(
     let far = if s == Some(at) { z } else { s };
     let factor = match far {
         Some(far) if far != at => {
+            if cusp_at(k, b, piece, far, edges, k.tolerances.ang_tol_deg)? {
+                return Ok(true);
+            }
             corner_reach_factor(k, b, piece, far, edges, k.tolerances.ang_tol_deg)?
         }
         _ => 1.0,
     };
     no_longer_than(k, b, piece, reach * factor)
+}
+
+/// Whether edge `e` of the chain `edges` meets another edge of the chain at its end `v` in a
+/// cusp: the other edge, on a face of `e`'s, leaves `v` along `e` within `ang_tol_deg`
+/// ([`corner_reach_factor`]'s cusp). An edge whose tangent there cannot be evaluated is none.
+///
+/// # Errors
+/// Those of the topology walks and an evaluation's cancellation.
+fn cusp_at(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    v: VertexId,
+    edges: &[EdgeId],
+    ang_tol_deg: f64,
+) -> Result<bool> {
+    let cusp = det::cos(ang_tol_deg.to_radians());
+    let Some(te) = leaving(k, b, e, v)? else {
+        return Ok(false);
+    };
+    let on_e = edge::faces(b, e, None)?;
+    for x in vertex::edges(b, v, None)? {
+        if x == e || !edges.contains(&x) {
+            continue;
+        }
+        if !edge::faces(b, x, None)?.iter().any(|f| on_e.contains(f)) {
+            continue;
+        }
+        if leaving(k, b, x, v)?.is_some_and(|tx| te.dot(tx) >= cusp) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// How far, in sizes, a blend reaches along edge `e` of the chain `edges` from its end `v`: the

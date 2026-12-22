@@ -2262,6 +2262,7 @@ mod barrel_join;
 mod blend_fit;
 mod blend_surface_seam_saved;
 mod chamfer_open_rim_saved;
+mod chamfer_post_seam_saved;
 mod chamfer_two_distance_saved;
 mod component_frames;
 mod curvature_mitre_saved;

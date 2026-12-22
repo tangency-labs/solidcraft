@@ -4856,6 +4856,7 @@ fn crossing_in_turns(
             },
             caps: None,
             whole: kind == Blend::Chamfer,
+            off_seams: false,
         };
         if let Some((out, made, _)) = in_turns(body, turned, &sequence)? {
             body.take_from(&out);
@@ -5226,6 +5227,7 @@ fn pinched_wall_in_turns(
             },
             caps: None,
             whole: false,
+            off_seams: false,
         };
         if let Some((out, made, seen)) = in_turns(body, turned, &sequence)? {
             if !body.take_from_unchanged(&out, seen) {
@@ -5393,6 +5395,7 @@ fn turned_over_in_turns(
         },
         caps: None,
         whole: false,
+        off_seams: true,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made, _))) => {
@@ -5509,6 +5512,7 @@ fn sides_turned_over_in_turns(
         },
         caps: None,
         whole: false,
+        off_seams: true,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, ..))) => {
@@ -5532,6 +5536,9 @@ struct Turned<'a> {
     caps: Option<f64>,
     /// (#19967) Whether a later turn takes an edge only while its ends are still `body`'s.
     whole: bool,
+    /// (#36264) Whether every asked edge is taken off the short pieces of closed faces' seams
+    /// together, before the first turn ([`off_short_seam_pieces`]).
+    off_seams: bool,
 }
 
 /// How each turn of [`in_turns`] builds its asked edges.
@@ -5606,6 +5613,7 @@ fn in_turns(
         build,
         caps,
         whole,
+        off_seams,
     } = turned;
     let (out, seen) = body.copy_counted()?;
     let mut ends_of = Vec::new();
@@ -5641,6 +5649,51 @@ fn in_turns(
         }
         Ok(Ok(()))
     })??;
+    // (#36264) the seams of closed faces taken off the whole asked chain before the first turn:
+    // a turn's chain is only part of it, and an earlier turn's blend can end on a closed face
+    // across a seam that ends on an edge a later turn takes (a bar's top rim chamfered first,
+    // its bevel ending on a post's wall across the seam that ends on the post's foot, inside
+    // the cusp where the rim runs tangentially into the foot). Each asked edge as it is then
+    // carries its tag again
+    if off_seams {
+        with_body("blend_in_turns", &out, |k, b| {
+            let native = b.edge_list().to_vec();
+            let mut picked = Vec::new();
+            for place in places {
+                let Some(&e) = native.get(*place) else {
+                    return Ok(Err(Error::Exception));
+                };
+                picked.push(e);
+            }
+            let sizes: Vec<f64> = match build {
+                TurnBuild::Blend { each, .. } => each.to_vec(),
+                TurnBuild::Sides {
+                    distance, second, ..
+                } => {
+                    let reach = match second {
+                        ChamferSecond::Distance(d) => ChamferSize::Distances([distance, d]),
+                        ChamferSecond::Angle(angle) => {
+                            ChamferSize::DistanceAngle { distance, angle }
+                        }
+                    }
+                    .right_wedge_reach();
+                    picked.iter().map(|_| reach).collect()
+                }
+            };
+            if let Some(off) = off_short_seam_pieces(k, b, &picked, &picked, &sizes)? {
+                *b = off.body;
+                for &(i, e) in &off.kept {
+                    if picked_on(b, e).is_none() {
+                        b.add_attribute(
+                            EntityRef::Edge(e),
+                            Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
+                        )?;
+                    }
+                }
+            }
+            Ok(Ok(()))
+        })??;
+    }
     for &t in sequence {
         let mine: Vec<usize> = (0..places.len())
             .filter(|&i| turn_of.get(i).copied().flatten() == Some(t))
@@ -5907,6 +5960,7 @@ fn full_round_in_turns(
         },
         caps: Some(radius),
         whole: false,
+        off_seams: false,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made, _))) => {
