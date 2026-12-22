@@ -378,6 +378,12 @@ fn swap_visibility_keeps_sketch_rows_and_viewport_in_step() {
     let rows = super::entries(&h.app, component, "sketches");
     h.app.run("browser.swap_visibility", json!({})).unwrap();
     assert_eq!(rows.len(), 2);
+    let design = crate::context_menu::Target::Component { id: 0 };
+    assert!(
+        crate::context_menu::entries(&h.app, &design).iter().any(|item| {
+            item.id == "browser.visibility" && item.params.as_ref().is_some_and(|p| p["folder"] == "sketches" && p["visible"] == true)
+        })
+    );
     let world = h.app.session.world_state().unwrap();
     for (row, &id) in rows.iter().zip(&sketches) {
         assert!(row.is_visible(&h.app, Some(&[own])));

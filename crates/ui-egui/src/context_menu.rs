@@ -2423,7 +2423,11 @@ fn sketches_hidden(app: &SolveApp) -> bool {
     let s = &app.session;
     let groups: Vec<String> = s.doc.browser_groups.iter().filter(|g| g.folder == "sketches").map(|g| format!("/g{}", g.id)).collect();
     let held: std::collections::BTreeSet<u64> = s.model.state().sketches.iter().map(|x| x.feature).collect();
-    s.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Sketch { .. }) && held.contains(&f.id) && !crate::browser::sketch_visible(app, f.id))
+    s.visibility.hidden_sketch_copies.iter().any(|(id, paths)| held.contains(id) && !paths.is_empty())
+        || s.doc
+            .features
+            .iter()
+            .any(|f| matches!(f.kind, FeatureKind::Sketch { .. }) && held.contains(&f.id) && !crate::browser::sketch_visible(app, f.id))
         || s.visibility.hidden_folders.iter().any(|k| k.ends_with("/sketches") || groups.iter().any(|g| k.ends_with(g.as_str())))
 }
 

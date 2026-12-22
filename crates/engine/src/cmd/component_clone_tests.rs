@@ -2882,6 +2882,29 @@ fn a_copy_of_a_component_kept_out_of_the_history_bar_is_kept_out_too() {
 }
 
 #[test]
+fn swap_visibility_paste_new_maps_hidden_sketches_in_the_selected_assembly() {
+    let mut s = Session::default();
+    let assembly = component(&mut s, "Assembly");
+    let child = component(&mut s, "Part");
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY","name":"Aux"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[3,3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    box2(&mut s);
+    run(&mut s, "component.activate", json!({"component":0}));
+    let path = s.doc.first_path(child);
+    s.visibility.hidden_sketch_copies.entry(sketch).or_default().insert(path.clone());
+    let copy = copy(&mut s, assembly)["occurrence"].as_u64().unwrap();
+    let hidden = &s.visibility.hidden_sketch_copies;
+    assert_eq!(hidden.len(), 2);
+    assert!(hidden[&sketch].contains(&path));
+    let (&id, paths) = hidden.iter().find(|(id, _)| **id != sketch).unwrap();
+    let copy_path = s.doc.first_path(s.doc.feature(id).unwrap().component);
+    assert_eq!(copy_path.first(), Some(&copy));
+    assert_ne!(copy_path.last(), path.last());
+    assert!(paths.contains(&copy_path));
+}
+
+#[test]
 fn a_copy_of_a_component_shows_its_sketches_and_planes_as_the_original_does() {
     let mut s = Session::default();
     let knob = component(&mut s, "Knob");

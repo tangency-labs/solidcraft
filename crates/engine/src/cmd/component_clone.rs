@@ -2131,17 +2131,27 @@ fn build_to(
     }
     // What the source placement hides, its copy hides (#25107).
     if let Some(o) = source_occurrence.as_ref().filter(|_| !origin.other_design && into.is_none())
-        && !s.visibility.hidden_bodies.is_empty()
+        && (!s.visibility.hidden_bodies.is_empty() || !s.visibility.hidden_sketch_copies.is_empty())
     {
         let from = super::component::occurrence_path(s, params, o.id, CMD).unwrap_or_else(|_| [s.doc.first_path(o.parent), vec![o.id]].concat());
-        let before = s.placed_body_names();
-        scratch.hide_copied_bodies(
-            &before,
-            &s.visibility.hidden_bodies,
-            (&from, &clone_path),
-            |b| bodies.get(b).cloned(),
-            |o| occurrences.get(&o).copied(),
-        );
+        if !s.visibility.hidden_bodies.is_empty() {
+            scratch.hide_copied_bodies(
+                &s.placed_body_names(),
+                &s.visibility.hidden_bodies,
+                (&from, &clone_path),
+                |b| bodies.get(b).cloned(),
+                |o| occurrences.get(&o).copied(),
+            );
+        }
+        // Only the copied placement contributes exceptions, even when siblings share a sketch.
+        for (id, paths) in &s.visibility.hidden_sketch_copies {
+            let Some(&new) = features.get(id) else { continue };
+            for path in paths {
+                let Some(tail) = path.strip_prefix(from.as_slice()) else { continue };
+                let Some(rest) = tail.iter().map(|o| occurrences.get(o).copied()).collect::<Option<Vec<_>>>() else { continue };
+                scratch.visibility.hidden_sketch_copies.entry(new).or_default().insert([clone_path.as_slice(), rest.as_slice()].concat());
+            }
+        }
     }
     // A sketch the browser hides or shows in a particular way, and a plane dragged to a size of its own,
     // are so in the copy too.
