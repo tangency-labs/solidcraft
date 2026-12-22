@@ -1516,6 +1516,55 @@ fn press_ok(h: &mut crate::scenario::Harness) {
     h.settle();
 }
 
+/// #32956: switching move types builds one transform. Apply must not carry it
+/// over to the next move, even when the same body is picked again.
+#[test]
+fn apply_keeps_move_open_and_starts_a_separate_move() {
+    let mut h = translated_box();
+    let left = |h: &crate::scenario::Harness| h.app.session.world_state().unwrap().body("Body1").unwrap().body.exact_bounds().unwrap().min.x;
+    let start = left(&h);
+    let mut d = h.app.dialog.take().unwrap();
+    // Translate to Free Move carries the 10 mm in X. By way of Rotate it is folded into the
+    // move so far, so the 5 mm typed below is added to it.
+    switch_type(&h.app, &mut d, ROTATE);
+    switch_type(&h.app, &mut d, FREE);
+    h.app.dialog = Some(d);
+    type_x(&mut h, "5 mm");
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+    h.settle();
+    assert!((left(&h) - start - 15.0).abs() < 1e-6);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(matches!(d.kind, Kind::Move { mode: FREE, .. }));
+    assert_eq!(d.active, 0);
+    assert!(d.inputs.iter().all(|input| input.items.is_empty()));
+    d.inputs[0].items.push(body("Body1"));
+    type_x(&mut h, "3 mm");
+    press_ok(&mut h);
+    assert!(h.app.dialog.is_none());
+    assert!((left(&h) - start - 18.0).abs() < 1e-6);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!((left(&h) - start - 15.0).abs() < 1e-6);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!((left(&h) - start).abs() < 1e-6);
+}
+
+#[test]
+fn apply_keeps_create_copy_and_cancel_leaves_the_copy_in_place() {
+    let mut h = translated_box();
+    h.app.dialog.as_mut().unwrap().extra.insert("copy".into(), json!(true));
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+    h.settle();
+    assert!(copies(h.app.dialog.as_ref().unwrap()));
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 2);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 1);
+}
+
 /// Where the placement of `occurrence` is along X: the pending one while it is not captured.
 fn placement_x(h: &crate::scenario::Harness, occurrence: u64) -> f64 {
     let captured = h.app.session.doc.occurrences.iter().find(|o| o.id == occurrence).map(|o| o.transform).unwrap();

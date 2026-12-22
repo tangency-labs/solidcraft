@@ -72,28 +72,36 @@ fn a_prism_whose_large_rounds_meet_is_offset_at_every_height() {
 
 /// `offset-prism-large-rounds-0.69.0.sc`, saved by SolidCraft 0.69.0: that prism 12 high, its end
 /// moved out 1. 0.69.0 reduced the rounds to the circle that fits, 6.229, and left flats between
-/// them; this build makes them the size asked for, 6.3. Opened, the prism is shown as saved, the
-/// rebuild says it came out differently and keeps it, and Undo shows it rebuilt. Then it builds
-/// at every height it is given. Before, the Offset Face was refused at some.
+/// them. A round keeps the size it was saved with while its edges and faces are the same (#36476),
+/// so the design opens and rebuilds with 6.229 and nothing is said. Another height changes them:
+/// the rounds then get the size asked for, 6.3, their warning names both sizes, and the Offset
+/// Face builds at every height, where it was refused at some. Back at 12 the rounds are 6.229
+/// again: 5 R² sin(2π/5) / 2 - r² (5 tan(π/5) - π) of the section.
 #[test]
 fn a_prism_with_large_rounds_offset_by_0_69_0_takes_another_height() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-prism-large-rounds-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
-    let saved = prism(&mut s);
-    assert_eq!(saved.1, 12, "as 0.69.0 saved it");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
-    assert_eq!(prism(&mut s), saved, "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
-    for height in [12, 5, 10, 25, 31, 80] {
-        if height != 12 {
-            run(&mut s, "timeline.edit", json!({"feature": "E", "set": {"extent": extent(height)}}));
-        }
+    assert!(!said.contains("differently"), "{said}");
+    let fillet = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Fillet { .. })).unwrap().id;
+    let reduced = 2.5 * 7.7 * 7.7 * (0.4 * PI).det_sin() - 6.229 * 6.229 * (5.0 * (PI / 5.0).det_tan() - PI);
+    let built = |s: &mut Session, height: u32, section: f64, faces: u64| {
         let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
         assert!(errors.is_empty(), "{height} high: {errors:?}");
-        let (volume, faces) = prism(&mut s);
-        let want = outline() * f64::from(height + 1);
-        assert!(rel(volume, want) < 1e-6 && faces == 7, "{height} high: {volume} with {faces} faces, against {want}");
+        let (volume, count) = prism(s);
+        let want = section * f64::from(height + 1);
+        assert!(rel(volume, want) < 1e-6 && count == faces, "{height} high: {volume} with {count} faces, against {want}");
+        s.model.result(fillet).and_then(|r| r.warning.clone()).unwrap_or_default()
+    };
+    built(&mut s, 12, reduced, 12);
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    built(&mut again, 12, reduced, 12);
+    for height in [5, 10, 25, 31, 80] {
+        run(&mut s, "timeline.edit", json!({"feature": "E", "set": {"extent": extent(height)}}));
+        let warning = built(&mut s, height, outline(), 7);
+        assert!(warning.contains("6.229") && warning.contains("6.3"), "{height} high: {warning}");
     }
+    run(&mut s, "timeline.edit", json!({"feature": "E", "set": {"extent": extent(12)}}));
+    built(&mut s, 12, reduced, 12);
 }
