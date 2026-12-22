@@ -74,6 +74,7 @@ fn classify_kind_mode(kind: &FeatureKind) -> Option<KindFrameMode> {
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Pipe { operation, .. }
+        | FeatureKind::SolidSweep { operation, .. }
         | FeatureKind::Coil { operation, .. }
             if *operation != Operation::NewBody =>
         {
@@ -789,7 +790,7 @@ pub(super) fn prepare_brought_kind(kind: &mut FeatureKind, info: &BroughtExterna
                 leave.retain(|id| kept.contains(&id.0));
             }
         }
-        FeatureKind::Remove { bodies } | FeatureKind::Scale { bodies, .. } | FeatureKind::Align { bodies, .. } => {
+        FeatureKind::Remove { bodies, .. } | FeatureKind::Scale { bodies, .. } | FeatureKind::Align { bodies, .. } => {
             if !info.affected_bodies.is_empty() {
                 *bodies = body_list;
             }
@@ -847,6 +848,7 @@ pub(super) fn prepare_brought_feature(
             | FeatureKind::Loft { .. }
             | FeatureKind::Sweep { .. }
             | FeatureKind::Pipe { .. }
+            | FeatureKind::SolidSweep { .. }
             | FeatureKind::Coil { .. }
     ) && !info.affected_bodies.is_empty()
     {

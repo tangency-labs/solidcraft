@@ -213,9 +213,14 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.edit_sketch(id);
             }
         }
+        "ui.editSketchInPlace" => {
+            if let Some(id) = id_of(p, "sketch") {
+                app.open_sketch(id, None, None, crate::SketchOpen::InPlace);
+            }
+        }
         "ui.enterBrush3d" => {
             if let Some(id) = id_of(p, "sketch") {
-                app.open_sketch(id, None, None, false);
+                app.open_sketch(id, None, None, crate::SketchOpen::KeepView);
                 if app.session.active_sketch == Some(id) {
                     app.start(crate::brush_3d::COMMAND);
                 }
@@ -267,19 +272,21 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.moveOccurrence" => {
             if let Some(o) = id_of(p, "occurrence") {
-                if crate::joint_handles::begin(app, o) {
-                    return true;
-                }
-                // Move/Copy on the component: it moves by its placement, at the placement named.
                 let path: Vec<u64> =
                     p.get("path").and_then(Value::as_array).map(|p| p.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
                 let path = if path.last() == Some(&o) { path } else { crate::dialogs_move::first_path(app, o) };
-                crate::dialogs_move::open_on_occurrence(app, path, false);
+                let paths = crate::browser::selected_occurrence_paths(app, &path);
+                if paths.len() > 1 {
+                    crate::joint_handles::close(app);
+                } else if crate::joint_handles::begin(app, o) {
+                    return true;
+                }
+                crate::dialogs_move::open_on_occurrences(app, paths, false);
             }
         }
         "ui.canvasVisible" | "ui.canvasLocked" => {
             // One `canvas.edit` for each canvas, merged into one undo step.
-            let (doc, mark) = (app.session.doc.clone(), crate::agent_chat::UndoMark::of(&app.session.undo));
+            let (doc, mark) = (app.session.doc.clone(), crate::undo_merge::UndoMark::of(&app.session.undo));
             for canvas in p.get("canvases").and_then(Value::as_array).into_iter().flatten() {
                 let mut params = p.clone();
                 if let Some(params) = params.as_object_mut() {
@@ -288,7 +295,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 }
                 let _ = app.run("canvas.edit", params);
             }
-            crate::agent_chat::merge_undo(&mut app.session.undo, &doc, &mark, "Edit Canvas");
+            crate::undo_merge::merge_undo(&mut app.session.undo, &doc, &mark, "Edit Canvas");
         }
         "ui.editJoint" | "ui.editJointLimits" | "ui.driveJoint" | "ui.animateJoint" => {
             if let Some(id) = id_of(p, "joint") {
@@ -374,12 +381,12 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.editPointCloud" => {
-            if let Some(c) = id_of(p, "cloud") {
+            if let Some(c) = p.get("cloud").and_then(ObjectId::from_json) {
                 app.tree.cloud_panel = Some(crate::browser::CloudPanel::new(app, c));
             }
         }
         "scan.align" if item.params.is_some() => {
-            if let Some(c) = id_of(p, "cloud") {
+            if let Some(c) = p.get("cloud").and_then(ObjectId::from_json) {
                 app.dialog = Some(crate::dialogs_scan_align::start_for_cloud(&app.session, c));
             } else {
                 app.start("scan.align");
