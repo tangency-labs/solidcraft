@@ -737,14 +737,14 @@ pub(crate) fn walls_meet_beyond_face(
     at: Vec3,
     tolerance: f64,
 ) -> Result<bool> {
-    let Some(top) = proved_plane(k, face, exact_class(k, face, tolerance)?)? else {
+    let Some(top) = proved_plane(k, face, exact_class(k, face, tolerance)?.as_ref())? else {
         return Ok(false);
     };
     let (mut side, mut bore) = (None, None);
     for wall in walls {
         match exact_class(k, wall, tolerance)? {
             Some(Exact::Quadric(q @ Implicit::Cone { tan_angle: 0.0, .. })) => bore = Some(q),
-            class => match proved_plane(k, wall, class)? {
+            class => match proved_plane(k, wall, class.as_ref())? {
                 Some(plane) => side = Some(plane),
                 None => return Ok(false),
             },
@@ -784,9 +784,9 @@ pub(crate) fn walls_meet_beyond_face(
 /// # Errors
 ///
 /// Those of the surface's form.
-fn proved_plane(k: &Kernel, surface: &Surface, class: Option<Exact>) -> Result<Option<Tangent>> {
+fn proved_plane(k: &Kernel, surface: &Surface, class: Option<&Exact>) -> Result<Option<Tangent>> {
     match class {
-        Some(Exact::Plane(plane)) => Ok(Some(plane)),
+        Some(Exact::Plane(plane)) => Ok(Some(*plane)),
         Some(Exact::Net(_)) => {
             let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
                 return Ok(None);
