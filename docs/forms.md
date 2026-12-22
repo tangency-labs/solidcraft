@@ -644,7 +644,12 @@ fewer segments around the axis or a larger angle. So is a profile whose curve
 through its stations swings onto or across the axis between them, as one close
 to the axis with few segments can: use more segments along the profile. A profile
 that meets the axis at both ends takes at least 3 segments, a closed one at
-least 3, and a full turn at least 3 around the axis. Closed ends are refused
+least 3, and a full turn at least 3 around the axis. Each segment around the
+axis spans less than a half turn, so a part of a turn of 180 degrees or more
+takes at least 2: between two rings a half turn apart the cage would pass
+through the axis, and further apart it would run the short way round, against
+the turn, with its faces inward. A profile that meets the axis has enough
+segments from its poles. Closed ends are refused
 for a part of a turn of a closed profile that lies along the axis with one
 side; make a full turn, or clear **Close ends**. An open profile takes no
 closed ends, so the setting does not matter for it.
