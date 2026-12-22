@@ -8835,6 +8835,8 @@ fn chamfer_sides_impl(
     contract: Contract,
     in_turn: InTurn,
 ) -> Result<()> {
+    // (the method's path is not general over the guard's lifetime)
+    #[allow(clippy::redundant_closure_for_method_calls)]
     let mut selected = crate::session::read_for_selection("chamfer_sides", body, |b| b.content())?;
     let once = |selection: &mut Content| {
         chamfer_sides_once(
