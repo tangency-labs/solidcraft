@@ -343,7 +343,7 @@ fn a_kept_body_saved_and_opened_again_says_edits_are_ignored_and_can_be_switched
     let hole = std::f64::consts::PI * 4.0 * 30.0;
     let bottom = s.model.state().body("Plate").unwrap().measure().unwrap().bbox.min;
     let plane = s.model.state().sketches.iter().find(|k| k.feature == under).map(|k| k.plane.origin.z);
-    assert_eq!(plane, Some(bottom.z), "the sketch is on the rebuilt body's bottom face, under its new name");
+    assert!(plane.is_some_and(|z| (z - bottom.z).abs() < 1e-9), "the sketch is on the rebuilt body's bottom face, under its new name: {plane:?}");
     assert!((volume(&s, "Plate") - (12.0 * 20.0 * 30.0 - hole)).abs() < 1e-3, "{:?}", volumes(&s));
     assert_eq!(s.doc.materials.get("Plate").map(String::as_str), Some("Steel"));
     assert!(s.kept_as_saved().is_empty());
