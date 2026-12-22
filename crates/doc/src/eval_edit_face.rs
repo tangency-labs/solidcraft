@@ -67,8 +67,8 @@ const SAME_KNOT: f64 = 1e-12;
 struct NetNow {
     degree: NetCounts,
     count: NetCounts,
-    /// Its knots along u and v on `[0, 1]`, as the kernel gives a field on this net; read only for
-    /// a refusal.
+    /// Its knots along u and v on `[0, 1]`, as the kernel gives a field on this net; read only
+    /// where the kernel refused a changed net.
     knots: Option<[Vec<f64>; 2]>,
     /// Whether its surface is rational: it then takes an edit only on the net it was made on,
     /// whether the edit moves an edge or not.
@@ -170,10 +170,15 @@ pub(super) fn eval(f: &Feature, st: &mut ModelState, warning: &mut Option<String
     let as_counts = |c: [usize; 2]| NetCounts { u: u32::try_from(c[0]).unwrap_or(u32::MAX), v: u32::try_from(c[1]).unwrap_or(u32::MAX) };
     let now = NetNow { degree: as_counts(net.degree), count: as_counts(net.count), knots: None, rational: net.rational };
     let edited = kernel::nets::field_face(&mb.body, fi, &kernel_field(field)).map_err(|why| {
-        // A field that moves nothing is on the face's net as it is now, its knots mapped as the
-        // saved field's were.
-        let still = kernel::nets::face_field(&mb.body, fi, &[], kernel::nets::FieldLocks::default());
-        refused(why, made_on, field, &NetNow { knots: still.ok().map(|f| f.knots), ..now.clone() })
+        // Only a changed net's message names the knots. A field that moves nothing is on the
+        // face's net as it is now, its knots mapped as the saved field's were.
+        let knots = match why {
+            NetEditRefused::NetChanged { .. } => {
+                kernel::nets::face_field(&mb.body, fi, &[], kernel::nets::FieldLocks::default()).ok().map(|still| still.knots)
+            }
+            _ => None,
+        };
+        refused(why, made_on, field, &NetNow { knots, ..now.clone() })
     })?;
     if now.count != made_on.count || now.degree != made_on.degree {
         let note = format!(
