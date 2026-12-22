@@ -41,6 +41,7 @@
 
 use super::arrange::{cross2, len2, signed_depth, sub2};
 use super::planar::{after, Flat, Seg, P2};
+use crate::math::det;
 
 /// The distances the check is made to.
 #[derive(Clone, Copy, Debug)]
@@ -75,37 +76,59 @@ const STRAY: f64 = 1.2;
 /// How far along a loop that runs close to itself or another nothing need be shown beside it, as
 /// a multiple of the distance allowed: the tip of a hole narrows to nothing.
 const TIP: f64 = 8.0;
-/// The most places looked at along such stretches.
+/// The line beside a loop that its parts are looked for on runs [`Limits::near`] from it. In
+/// that measure: how far from every chord a piece of it is free (further than any candidate not
+/// shown lies from one), how near to them it is taken up, how short a piece is told by its middle,
+/// and the steps, in radians, it goes round a corner in.
+const FREE: f64 = 0.9;
+const TAKEN: f64 = 0.97;
+const LEAST_BESIDE: f64 = 0.1;
+const ROUND: f64 = 0.1;
+/// The most places looked at along such stretches, and the most stretches on one side.
 const MOST_BESIDE: usize = 20_000;
+/// Roundings of the motion's largest number a point carried back by it is off by, at the most.
+const ROUNDINGS: f64 = 16.0;
 /// The most cells looked at before the region is refused.
 const MOST_CELLS: usize = 2_000_000;
+/// The work of a cell, beside the places looked at, in edges the polygon's depth is taken to.
+const CELL_WORK: usize = 16;
 /// The most instants a point is shown never covered by.
 const MOST_INSTANTS: usize = 4_000_000;
 /// The most candidates left not shown.
 const MOST_UNSHOWN: usize = 4096;
 
-/// The polygon's place at one instant: turned by the angle of cosine `c` and sine `s`, then
-/// moved by `o`.
+/// The polygon's place at one instant: turned about its middle `from` by the angle of cosine `c`
+/// and sine `s`, the middle then at `to`. So a polygon far from the origin loses no digits: the
+/// turn is read off two points of it as far apart as it is wide, and has only its own width for
+/// a lever.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Place {
     c: f64,
     s: f64,
-    o: P2,
+    from: P2,
+    to: P2,
 }
 
 impl Place {
-    fn of(flat: &Flat<'_>, t: f64) -> Place {
-        let o = flat.at([0.0; 2], t);
-        let x = sub2(flat.at([1.0, 0.0], t), o);
+    /// The place at `t` of a polygon within `reach` of `from`.
+    fn of(flat: &Flat<'_>, (from, reach): (P2, f64), t: f64) -> Place {
+        let to = flat.at(from, t);
+        let aside = [from[0] + if reach > 0.0 { reach } else { 1.0 }, from[1]];
+        let x = sub2(flat.at(aside, t), to);
+        let wide = aside[0] - from[0];
         Place {
-            c: x[0],
-            s: x[1],
-            o,
+            c: x[0] / wide,
+            s: x[1] / wide,
+            from,
+            to,
         }
     }
     fn back(&self, q: P2) -> P2 {
-        let d = sub2(q, self.o);
-        [self.c * d[0] + self.s * d[1], self.c * d[1] - self.s * d[0]]
+        let d = sub2(q, self.to);
+        [
+            self.from[0] + self.c * d[0] + self.s * d[1],
+            self.from[1] + self.c * d[1] - self.s * d[0],
+        ]
     }
 }
 
@@ -284,6 +307,18 @@ impl Outline {
         to >= 1.0
     }
 
+    /// Whether no chord comes within `reach` of `z`.
+    fn free(&self, z: [P2; 2], reach: f64) -> bool {
+        let q = mid2(z[0], z[1]);
+        let half = 0.5 * len2(sub2(z[1], z[0]));
+        let free = core::cell::Cell::new(true);
+        self.visit(
+            &mut |b| free.get() && to_box(q, b) <= reach + half,
+            &mut |_, c| free.set(free.get() && apart(z, c) > reach),
+        );
+        free.get()
+    }
+
     /// The loops' winding number about `p`.
     fn winding(&self, p: P2) -> i32 {
         let mut n = 0;
@@ -408,6 +443,8 @@ pub(super) struct Cover<'a> {
     polygon: &'a [P2],
     /// A disc that holds the polygon.
     about: (P2, f64),
+    /// How far rounding may put a point carried back by the motion from where it is.
+    rounding: f64,
     /// Its places at instants from 0 to 1, in order.
     places: Vec<(f64, Place)>,
     /// The most any of its points moves by over the whole motion, were it all at its fastest.
@@ -418,19 +455,6 @@ pub(super) struct Cover<'a> {
 impl<'a> Cover<'a> {
     /// The places of `polygon` under the motion `grid` cuts from 0 to 1.
     pub(super) fn of(flat: &'a Flat<'a>, polygon: &'a [P2], grid: &[f64]) -> Cover<'a> {
-        // every interval alike, however short
-        let mut each = PLACES_PER_INTERVAL;
-        while grid.len().max(2).saturating_sub(1).saturating_mul(each) < LEAST_PLACES {
-            each += 1;
-        }
-        let mut places = vec![(0.0, Place::of(flat, 0.0))];
-        for w in grid.windows(2) {
-            if let (Some(&a), Some(&b)) = (w.first(), w.get(1)) {
-                #[allow(clippy::cast_precision_loss)] // small counts
-                let at = |k: usize| a + (b - a) * (k as f64 / each as f64);
-                places.extend((1..=each).map(|k| (at(k), Place::of(flat, at(k)))));
-            }
-        }
         let mut middle = [0.0; 2];
         for p in polygon {
             #[allow(clippy::cast_precision_loss)] // a small count
@@ -441,11 +465,26 @@ impl<'a> Cover<'a> {
             .iter()
             .map(|p| len2(sub2(*p, middle)))
             .fold(0.0, f64::max);
+        let about = (middle, reach * (1.0 + 1e-12));
+        // every interval alike, however short
+        let mut each = PLACES_PER_INTERVAL;
+        while grid.len().max(2).saturating_sub(1).saturating_mul(each) < LEAST_PLACES {
+            each += 1;
+        }
+        let mut places = vec![(0.0, Place::of(flat, about, 0.0))];
+        for w in grid.windows(2) {
+            if let (Some(&a), Some(&b)) = (w.first(), w.get(1)) {
+                #[allow(clippy::cast_precision_loss)] // small counts
+                let at = |k: usize| a + (b - a) * (k as f64 / each as f64);
+                places.extend((1..=each).map(|k| (at(k), Place::of(flat, about, at(k)))));
+            }
+        }
         Cover {
             flat,
             polygon,
-            about: (middle, reach * (1.0 + 1e-12)),
+            about,
             places,
+            rounding: ROUNDINGS * f64::EPSILON * (flat.largest() + len2(middle) + reach),
             rate: grid
                 .windows(2)
                 .filter_map(|w| Some(flat.bounds(middle, reach, *w.first()?, *w.get(1)?).speed))
@@ -455,7 +494,13 @@ impl<'a> Cover<'a> {
     }
 
     fn depth(&self, place: &Place, q: P2) -> f64 {
+        self.flat.spend(self.polygon.len());
         signed_depth(self.polygon, place.back(q))
+    }
+
+    /// [`Flat::spend`].
+    pub(super) fn spend(&self, work: usize) -> bool {
+        self.flat.spend(work)
     }
 
     fn instant(&self, k: usize) -> f64 {
@@ -466,7 +511,7 @@ impl<'a> Cover<'a> {
     /// `q`. Found, it is so; not found, nothing is known.
     pub(super) fn covers(&mut self, q: P2, r: f64) -> bool {
         for t in self.hints {
-            if self.depth(&Place::of(self.flat, t), q) > r {
+            if self.depth(&Place::of(self.flat, self.about, t), q) > r {
                 return true;
             }
         }
@@ -523,7 +568,7 @@ impl<'a> Cover<'a> {
     /// An instant in `[lo, hi]` deeper than `r`, by golden section.
     fn peak(&self, q: P2, r: f64, [mut lo, mut hi]: [f64; 2]) -> Option<f64> {
         let g = 0.618_033_988_749_894_9;
-        let depth = |t: f64| self.depth(&Place::of(self.flat, t), q);
+        let depth = |t: f64| self.depth(&Place::of(self.flat, self.about, t), q);
         let (mut x1, mut x2) = (hi - g * (hi - lo), lo + g * (hi - lo));
         let (mut f1, mut f2) = (depth(x1), depth(x2));
         for _ in 0..GOLDEN {
@@ -560,12 +605,12 @@ impl<'a> Cover<'a> {
             .collect();
         let mut left = MOST_INSTANTS;
         while let Some([t0, t1]) = todo.pop() {
-            if left == 0 {
+            if left == 0 || self.flat.halted() {
                 return false;
             }
             left -= 1;
             let m = 0.5 * (t0 + t1);
-            let away = -self.depth(&Place::of(self.flat, m), q);
+            let away = -self.depth(&Place::of(self.flat, self.about, m), q) - self.rounding;
             if away <= 0.0 {
                 return false;
             }
@@ -611,7 +656,7 @@ impl Check<'_, '_> {
     fn look(&mut self, z: [P2; 2], off: f64) -> Shown {
         let near = self.limits.near * (1.0 - FLAT);
         // rounding, far under the least looked at
-        let off = off + 1e-6 * self.limits.speck;
+        let off = off + 1e-6 * self.limits.speck + self.cover.rounding;
         if off < near && self.outline.along(z, near - off) {
             return Shown::Yes;
         }
@@ -624,7 +669,7 @@ impl Check<'_, '_> {
         if clear > r && self.outline.winding(q) == 1 && self.cover.covers(q, r) {
             return Shown::Yes;
         }
-        if r > 0.125 * self.limits.speck {
+        if r > (0.125 * self.limits.speck).max(2.0 * self.cover.rounding) {
             return Shown::Not;
         }
         if self.outline.winding(q) != 1 {
@@ -637,7 +682,10 @@ impl Check<'_, '_> {
     /// One more cell; `None` past the most.
     fn count(&mut self) -> Option<()> {
         self.cells += 1;
-        (self.cells <= MOST_CELLS && self.unshown.len() <= MOST_UNSHOWN).then_some(())
+        (self.cells <= MOST_CELLS
+            && self.unshown.len() <= MOST_UNSHOWN
+            && self.cover.flat.spend(CELL_WORK))
+        .then_some(())
     }
 
     /// Whether the box of candidates within `off` of `z` is to be halved; `None` for one out of
@@ -783,9 +831,10 @@ impl Check<'_, '_> {
         true
     }
 
-    /// Whether each loop has the region covered on its left and never covered on its right, on
-    /// every stretch between where the loops come within `2 near` of each other.
-    fn sides(&mut self, grid: &[f64]) -> Option<()> {
+    /// Whether each loop has the region covered on its left and never covered on its right
+    /// ([`Check::side`]), and where it runs close to itself or another lies along the region's
+    /// boundary ([`Check::along_swept`]).
+    fn sides(&mut self) -> Option<()> {
         let near = self.limits.near;
         let reach = 2.0 * (near + self.limits.speck);
         for lp in self.outline.loops.clone() {
@@ -829,43 +878,113 @@ impl Check<'_, '_> {
                 }
                 close.push(is_close);
             }
-            // the stretches of one kind, cut open where the kind changes
-            let turn = (0..close.len())
-                .find(|&k| close.get(k) != close.get(if k == 0 { close.len() - 1 } else { k - 1 }))
-                .unwrap_or(0);
-            let mut stretches: Vec<Vec<usize>> = Vec::new();
-            let mut last = None;
-            for k in (turn..close.len()).chain(0..turn) {
-                let kind = *close.get(k)?;
-                if last != Some(kind) {
-                    stretches.push(Vec::new());
-                    last = Some(kind);
-                }
-                stretches.last_mut()?.push(k);
-            }
             self.along_swept(&chords, &close)?;
-            let mut seen = [false; 2];
-            for ks in &stretches {
-                for (side, seen) in seen.iter_mut().enumerate() {
-                    let left = side == 0;
-                    if let Some(q) = self.beside(&chords, ks, left) {
-                        let right = if left {
-                            self.outline.winding(q) == 1 && self.cover.covers(q, self.limits.speck)
-                        } else {
-                            self.outline.winding(q) == 0 && self.cover.never(q, grid)
-                        };
-                        if !right {
-                            return None;
-                        }
-                        *seen = true;
-                    }
-                }
-            }
-            if seen != [true; 2] {
-                return None;
-            }
+            self.side(&chords, true)?;
+            self.side(&chords, false)?;
         }
         Some(())
+    }
+
+    /// Whether the region is shown on one side of the loop `chords` as it is to be: covered all
+    /// along its left, never covered along its right.
+    ///
+    /// Take the loops' chords fattened by `(1 − FLAT) near`, which hold every candidate not shown
+    /// inside. What is left of the plane falls into parts, each wholly in the swept region or
+    /// wholly out of it, and in or out of the loops: one point of each says which. A part with
+    /// any point `near` from the chords has one on the line drawn that far from the loop's side
+    /// (round its corners too). That line is cut into pieces that are shown free (nowhere within
+    /// [`FREE`] of a chord: each in one part), taken up (all of it within [`TAKEN`] of the chords:
+    /// no point of it is `near` from them), or so short that their middle speaks for them.
+    /// Free pieces that follow each other are one run, in one part; one point is shown for every
+    /// run, or the loops are refused. So every part is asked about, however short the stretch it
+    /// lies along.
+    fn side(&mut self, chords: &[[P2; 2]], left: bool) -> Option<()> {
+        let near = self.limits.near;
+        // the free pieces of this run, each its middle and the way out from the loop there, and
+        // where the last one ends
+        let mut run: Vec<(P2, P2)> = Vec::new();
+        let mut end: Option<P2> = None;
+        let mut runs = 0;
+        for (z, n) in lines_beside(chords, left, near)? {
+            let mut todo = vec![z];
+            while let Some(z) = todo.pop() {
+                if !self.cover.flat.spend(CELL_WORK) {
+                    return None;
+                }
+                let m = mid2(z[0], z[1]);
+                let free = if self.outline.free(z, FREE * near) {
+                    Some(z)
+                } else if self.outline.along(z, TAKEN * near) {
+                    None
+                } else if len2(sub2(z[1], z[0])) > LEAST_BESIDE * near {
+                    todo.push([m, z[1]]);
+                    todo.push([z[0], m]);
+                    continue;
+                } else {
+                    self.outline.free([m, m], FREE * near).then_some([m, m])
+                };
+                let Some([from, to]) = free else {
+                    continue;
+                };
+                if !end.is_some_and(|e| self.outline.free([e, from], FREE * near)) {
+                    self.told(&run, left)?;
+                    run.clear();
+                    runs += 1;
+                    if runs > MOST_BESIDE {
+                        return None;
+                    }
+                }
+                run.push((m, n));
+                end = Some(to);
+            }
+        }
+        // a loop with nothing beside it on one side bounds no part that is told
+        (runs > 0).then_some(())?;
+        self.told(&run, left)
+    }
+
+    /// Whether a point of the part of the plane that `run` lies in is shown covered (`left`) or
+    /// never covered, and the loops have it so. The furthest from the loops is asked first: each
+    /// place is taken outward as far as nothing of the loops comes nearer than the loop's own
+    /// side, each step within the disc about the last that the loops leave free.
+    fn told(&mut self, run: &[(P2, P2)], left: bool) -> Option<()> {
+        if run.is_empty() {
+            return Some(());
+        }
+        let near = self.limits.near;
+        let mut found: Vec<(f64, P2)> = Vec::new();
+        let mut last = None;
+        for part in 1..8 {
+            let k = run.len() * part / 8;
+            if last == Some(k) {
+                continue;
+            }
+            last = Some(k);
+            let &(p, n) = run.get(k)?;
+            let mut best = (near, p);
+            loop {
+                let out = 1.5 * best.0;
+                let by = out - near;
+                let q = [p[0] + n[0] * by, p[1] + n[1] * by];
+                if out > 1e9 * near || self.outline.clearance(q, out) < 0.9 * out {
+                    break;
+                }
+                best = (out, q);
+            }
+            found.push(best);
+        }
+        found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let least = self.limits.speck + self.cover.rounding;
+        found
+            .iter()
+            .any(|&(_, q)| {
+                if left {
+                    self.outline.winding(q) == 1 && self.cover.covers(q, least)
+                } else {
+                    self.outline.winding(q) == 0 && self.cover.never(q, self.grid)
+                }
+            })
+            .then_some(())
     }
 
     /// Whether the loop `chords` runs along the swept region's boundary where a point either side
@@ -908,6 +1027,10 @@ impl Check<'_, '_> {
                     return None;
                 }
                 let p = lerp2(c[0], c[1], (at + 0.5 * step) / l);
+                // a long chord may leave the region between its ends (a fin right across a hole)
+                if l > step && !self.cover.covers(p, -STRAY * near) {
+                    return None;
+                }
                 // the last place of a run is the one that counts: none before it is looked at
                 // until the run is half used up
                 if run >= 0.5 * TIP * near && self.free_beside(p, c) {
@@ -951,41 +1074,45 @@ impl Check<'_, '_> {
         let q = [p[0] + n[0] * 0.5 * wide, p[1] + n[1] * 0.5 * wide];
         self.outline.winding(q) == 0 && self.cover.never(q, self.grid)
     }
+}
 
-    /// A point on one side of the stretch `ks` of a loop, square to one of its chords, as far
-    /// out as nothing else of the loops comes nearer than it. `None` where every one of them
-    /// has another part of the loops within the distance allowed there.
-    fn beside(&self, chords: &[[P2; 2]], ks: &[usize], left: bool) -> Option<P2> {
-        let mut best: Option<(f64, P2)> = None;
-        for part in 1..8 {
-            let Some(c) = ks.get(ks.len() * part / 8).and_then(|&k| chords.get(k)) else {
-                continue;
+/// The lines `out` from the loop `chords` on one side of it, in order, each with the way out from
+/// the loop there: one beside each chord, and where the loop turns away from that side the arc
+/// round the corner between two, in steps of at most [`ROUND`]. `None` for a loop of no length.
+fn lines_beside(chords: &[[P2; 2]], left: bool, out: f64) -> Option<Vec<([P2; 2], P2)>> {
+    let mut each: Vec<([P2; 2], P2)> = Vec::new();
+    for &[a, b] in chords {
+        let e = sub2(b, a);
+        let l = len2(e);
+        if l > 0.0 {
+            let n = [e[1] / l, -e[0] / l];
+            each.push(([a, b], if left { [-n[0], -n[1]] } else { n }));
+        }
+    }
+    let on = |p: P2, n: P2| [p[0] + n[0] * out, p[1] + n[1] * out];
+    let mut before = each.last()?.1;
+    let mut lines = Vec::new();
+    for &([a, b], n) in &each {
+        let turn = det::atan2(cross2(before, n), before[0] * n[0] + before[1] * n[1]);
+        if (if left { -turn } else { turn }) > 0.0 || turn.abs() > 3.0 {
+            // away from the side: a turn right back goes round the side it is on
+            let turn = if left { -turn.abs() } else { turn.abs() };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // at most 32
+            let steps = (turn.abs() / ROUND).ceil().max(1.0) as usize;
+            let way = |k: f64| {
+                let (s, c) = (det::sin(turn * k), det::cos(turn * k));
+                [before[0] * c - before[1] * s, before[1] * c + before[0] * s]
             };
-            let e = sub2(c[1], c[0]);
-            let l = len2(e);
-            if l <= 0.0 {
-                continue;
-            }
-            let n = if left {
-                [-e[1] / l, e[0] / l]
-            } else {
-                [e[1] / l, -e[0] / l]
-            };
-            let q = mid2(c[0], c[1]);
-            let mut out = 1.5 * self.limits.near;
-            while out < 1e9 * self.limits.near {
-                let p = [q[0] + n[0] * out, q[1] + n[1] * out];
-                if self.outline.clearance(p, out) < 0.9 * out {
-                    break;
-                }
-                if best.is_none_or(|(b, _)| out > b) {
-                    best = Some((out, p));
-                }
-                out *= 1.5;
+            for k in 0..steps {
+                #[allow(clippy::cast_precision_loss)] // small counts
+                let at = |x: f64| way((k as f64 + x) / steps as f64);
+                lines.push(([on(a, at(0.0)), on(a, at(1.0))], at(0.5)));
             }
         }
-        best.map(|(_, p)| p)
+        lines.push(([on(a, n), on(b, n)], n));
+        before = n;
     }
+    Some(lines)
 }
 
 /// Whether `b` runs over a part of `a` the same way, within `off` of it.
@@ -1053,7 +1180,7 @@ fn shown(check: &mut Check<'_, '_>, polygon: &[P2], grid: &[f64]) -> Option<()> 
     if check.outline.loops.is_empty() {
         return None;
     }
-    check.sides(grid)?;
+    check.sides()?;
     let n = polygon.len();
     let flat = check.cover.flat;
     for (i, &a) in polygon.iter().enumerate() {

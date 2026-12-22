@@ -21,6 +21,8 @@
 //!
 //! Deviations: no upstream counterpart.
 
+use core::cell::Cell;
+
 use super::moves::{Bounds, Moves};
 use super::{cross, dot, norm, sub, Motion, Refusal, V};
 use crate::nurbs::math::MODEL_TOL;
@@ -52,6 +54,12 @@ const FITS: [f64; 2] = [1.0, 1.0 / 16.0];
 const SHORT: f64 = 100.0;
 /// How far the loops may be from the boundary of what the polygon sweeps, in fits' tolerances.
 const NEAR: f64 = 20.0;
+/// The work ([`Flat::spend`]) between two asks whether to stop, some hundredths of a second, and
+/// the most done before the region is refused.
+const POLL: u64 = 1 << 20;
+const MOST_WORK: u64 = 1 << 34;
+/// The work of fitting a curve over one interval.
+const FIT_WORK: usize = 1024;
 /// Bisections of a sign change, and the deepest a fitted piece is halved.
 const BISECTIONS: usize = 60;
 const DEEPEST: usize = 40;
@@ -149,12 +157,48 @@ fn keeps_plane(moves: &Moves, n: V) -> bool {
 pub(super) struct Flat<'a> {
     moves: &'a Moves,
     plane: Plane,
+    /// Asked now and then whether to stop.
+    stop: &'a dyn Fn() -> bool,
+    /// The work done, in edges a point's depth in the polygon is taken to.
+    spent: Cell<u64>,
+    halt: Cell<Option<Refusal>>,
 }
 
 impl Flat<'_> {
     #[cfg(test)]
     pub(super) fn new(moves: &Moves, plane: Plane) -> Flat<'_> {
-        Flat { moves, plane }
+        Flat::until(moves, plane, &|| false)
+    }
+    fn until<'a>(moves: &'a Moves, plane: Plane, stop: &'a dyn Fn() -> bool) -> Flat<'a> {
+        Flat {
+            moves,
+            plane,
+            stop,
+            spent: Cell::new(0),
+            halt: Cell::new(None),
+        }
+    }
+    /// Counts `work` done, and asks whether to stop each time [`POLL`] more is. `false` once it
+    /// is to stop or more than [`MOST_WORK`] is done: nothing found from then on counts.
+    pub(super) fn spend(&self, work: usize) -> bool {
+        let before = self.spent.get();
+        let now = before.saturating_add(work as u64);
+        self.spent.set(now);
+        if self.halt.get().is_none() && before / POLL != now / POLL {
+            if (self.stop)() {
+                self.halt.set(Some(Refusal::Cancelled));
+            } else if now > MOST_WORK {
+                self.halt.set(Some(Refusal::TooMuchWork));
+            }
+        }
+        !self.halted()
+    }
+    pub(super) fn halted(&self) -> bool {
+        self.halt.get().is_some()
+    }
+    /// The largest number the motion and the plane are given by.
+    pub(super) fn largest(&self) -> f64 {
+        self.moves.largest() + norm(self.plane.origin)
     }
     /// `q` moved by the motion's fraction `t`.
     pub(super) fn at(&self, q: P2, t: f64) -> P2 {
@@ -326,25 +370,37 @@ fn sign_changes(g: &impl Fn(f64) -> f64, grid: &[f64]) -> Vec<f64> {
 /// - [`Refusal::Section`] for a plane that is not finite with unit axes square to each other, a
 ///   corner that is not finite, or a tolerance that is not finite and positive;
 ///   [`Refusal::SurfaceKind`] for fewer than three corners;
-/// - [`Refusal::Motion`] for moves that are not finite or do not keep the plane on itself, or a
-///   curve that does not fit;
-/// - [`Refusal::Region`] where the loops are not shown to bound the region swept.
+/// - [`Refusal::Motion`] for moves that are not finite, [`Refusal::OutOfPlane`] for ones that do
+///   not keep the plane on itself, [`Refusal::Fit`] for a curve that does not fit;
+/// - [`Refusal::Region`] where the loops are not shown to bound the region swept, and
+///   [`Refusal::TooMuchWork`] where that takes more than is done for one region.
 pub fn region_loops(
     moves: &Moves,
     plane: Plane,
     polygon: &[P2],
     tolerance: f64,
 ) -> Result<(Vec<Vec<Seg>>, f64), Refusal> {
+    region_loops_until(moves, plane, polygon, tolerance, &|| false)
+}
+
+/// [`region_loops`], given up when `stop`, asked every few hundredths of a second, says so.
+///
+/// # Errors
+/// As [`region_loops`]; [`Refusal::Cancelled`] once `stop` says to.
+pub fn region_loops_until(
+    moves: &Moves,
+    plane: Plane,
+    polygon: &[P2],
+    tolerance: f64,
+    stop: &dyn Fn() -> bool,
+) -> Result<(Vec<Vec<Seg>>, f64), Refusal> {
     let moves = moves.checked()?;
     checked_section(plane, polygon, tolerance)?;
     let n = cross(plane.x, plane.y);
     if !keeps_plane(&moves, n) {
-        return Err(Refusal::Motion);
+        return Err(Refusal::OutOfPlane);
     }
-    let flat = Flat {
-        moves: &moves,
-        plane,
-    };
+    let flat = Flat::until(&moves, plane, stop);
     let turning: f64 = moves
         .steps
         .iter()
@@ -371,6 +427,9 @@ pub fn region_loops(
         };
         let (curves, error) = boundary_curves(&flat, polygon, &grid, fit)?;
         for joining in JOINING {
+            if let Some(why) = flat.halt.get() {
+                return Err(why);
+            }
             let eps = joining * fit;
             let Some(loops) = super::arrange::loops(&mut cover, &curves, eps, 0.5 * eps) else {
                 continue;
@@ -388,7 +447,7 @@ pub fn region_loops(
             }
         }
     }
-    Err(Refusal::Region)
+    Err(flat.halt.get().unwrap_or(Refusal::Region))
 }
 
 /// The curves the boundary of what `polygon` sweeps can run along, fitted to `tolerance` over
@@ -482,7 +541,10 @@ fn boundary_curves(
             if t1 - t0 <= 0.0 {
                 continue;
             }
-            let (c, e) = fitted(&path, t0, t1, tolerance).ok_or(Refusal::Motion)?;
+            if !flat.spend(FIT_WORK) {
+                return Err(flat.halt.get().unwrap_or(Refusal::Region));
+            }
+            let (c, e) = fitted(&path, t0, t1, tolerance).ok_or(Refusal::Fit)?;
             error = error.max(e);
             curve.extend(c);
         }
@@ -552,7 +614,10 @@ fn boundary_curves(
                     *m.first().ok_or(Refusal::Motion)?,
                     *m.get(1).ok_or(Refusal::Motion)?,
                 );
-                let (c, e) = fitted(&env, s0, s1, tolerance).ok_or(Refusal::Motion)?;
+                if !flat.spend(FIT_WORK) {
+                    return Err(flat.halt.get().unwrap_or(Refusal::Region));
+                }
+                let (c, e) = fitted(&env, s0, s1, tolerance).ok_or(Refusal::Fit)?;
                 error = error.max(e);
                 curve.extend(c);
             }
@@ -697,6 +762,7 @@ pub fn prism_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
 
     fn loops_area(loops: &[Vec<Seg>]) -> f64 {
         let mut a = 0.0;
@@ -835,6 +901,114 @@ mod tests {
             for hole in holes {
                 assert!((hole / -area - 1.0).abs() <= 0.01, "{away}: {hole}");
             }
+        }
+    }
+
+    /// A six-sided bar far from the origin turned a whole turn about an axis `d` beside the
+    /// middle of one side leaves a hole of radius `d`: built with it or refused, never filled in,
+    /// though the numbers the motion is given by leave only some digits of `d`.
+    #[test]
+    fn a_small_hole_far_from_the_origin_is_never_filled_in() {
+        for (c, w, d) in [
+            ([-577_466.0, 845_114.0], 235.0, 6.2e-4),
+            ([-4_703.0, -29_883.0], 25.0, 9.2e-5),
+            ([-16_463.0, 2_623.0], 32.0, 1.3e-6),
+            ([848_487.0, 910_962.0], 100.0, 4.6e-2),
+            ([848_487.0, 910_962.0], 100.0, 1.0),
+            ([3e6, -7e6], 1.0, 1e-5),
+        ] {
+            let at = |k: i32, r: f64| {
+                let a = f64::from(k) * core::f64::consts::PI / 6.0 + 0.3;
+                [c[0] + r * det::cos(a), c[1] + r * det::sin(a)]
+            };
+            let hexagon: Vec<P2> = (0..6).map(|k| at(2 * k, w)).collect();
+            let axis = at(1, w * det::cos(core::f64::consts::PI / 6.0) + d);
+            let moves = Moves {
+                steps: vec![Motion::Turn {
+                    point: [axis[0], axis[1], 0.0],
+                    axis: [0.0, 0.0, 1.0],
+                    angle: 2.0 * core::f64::consts::PI,
+                }],
+            };
+            let (_, plane, _) = square_turned();
+            match region_loops(&moves, plane, &hexagon, 1e-7 * 4.0 * w) {
+                Ok((loops, _)) => assert_eq!(loops.len(), 2, "{c:?} {d}"),
+                Err(e) => {
+                    assert_eq!(e, Refusal::Region, "{c:?} {d}");
+                    assert!(d < 1e-2, "{c:?} {d} refused");
+                }
+            }
+        }
+    }
+
+    /// A block with a slot in it slid along the slot leaves a slit as wide as the slot: built with
+    /// it or refused, never closed up, from a hundredth of the distance the loops may be off by to
+    /// a thousand of it; and built from three of it on.
+    #[test]
+    fn a_thin_slit_is_built_or_refused_never_closed_up() {
+        let tolerance = 5e-7;
+        let near = NEAR * tolerance;
+        let (_, plane, _) = square_turned();
+        for k in [
+            0.01, 0.5, 0.8, 1.2, 1.6, 2.0, 2.5, 3.0, 4.0, 5.0, 30.0, 1000.0,
+        ] {
+            let g = 0.5 * k * near;
+            let block = [
+                [-1.0, 0.0],
+                [1.0, 0.0],
+                [1.0, 3.0],
+                [g, 3.0],
+                [g, 1.0],
+                [-g, 1.0],
+                [-g, 3.0],
+                [-1.0, 3.0],
+            ];
+            let moves = Moves {
+                steps: vec![Motion::Slide {
+                    by: [0.0, 1.0, 0.0],
+                }],
+            };
+            match region_loops(&moves, plane, &block, tolerance) {
+                Ok((loops, _)) => {
+                    assert_eq!(loops.len(), 1, "{k}");
+                    let slit = 8.0 - loops_area(&loops);
+                    assert!((slit / (4.0 * g) - 1.0).abs() <= 0.2, "{k}: {slit}");
+                }
+                Err(e) => {
+                    assert_eq!(e, Refusal::Region, "{k}");
+                    assert!(k < 3.0, "{k} refused");
+                }
+            }
+        }
+    }
+
+    /// Told to stop, a motion that takes long gives up at the next ask.
+    #[test]
+    fn a_long_motion_stops_when_told_to() {
+        let (_, plane, square) = square_turned();
+        let moves = Moves {
+            steps: vec![
+                Motion::Turn {
+                    point: [0.0; 3],
+                    axis: [0.0, 0.0, 1.0],
+                    angle: 80.0 * core::f64::consts::PI,
+                },
+                Motion::Slide {
+                    by: [30.0, 0.0, 0.0],
+                },
+            ],
+        };
+        for n in [1, 5, 40] {
+            let asked = Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                asked.get() >= n
+            };
+            assert_eq!(
+                region_loops_until(&moves, plane, &square, 3e-6, &stop).err(),
+                Some(Refusal::Cancelled)
+            );
+            assert_eq!(asked.get(), n, "asked once more after it said to stop");
         }
     }
 
