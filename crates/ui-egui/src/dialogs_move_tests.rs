@@ -1524,6 +1524,9 @@ fn apply_keeps_move_open_and_starts_a_separate_move() {
     let left = |h: &crate::scenario::Harness| h.app.session.world_state().unwrap().body("Body1").unwrap().body.exact_bounds().unwrap().min.x;
     let start = left(&h);
     let mut d = h.app.dialog.take().unwrap();
+    // Translate to Free Move carries the 10 mm in X. By way of Rotate it is folded into the
+    // move so far, so the 5 mm typed below is added to it.
+    switch_type(&h.app, &mut d, ROTATE);
     switch_type(&h.app, &mut d, FREE);
     h.app.dialog = Some(d);
     type_x(&mut h, "5 mm");
