@@ -1056,8 +1056,9 @@ impl ProceduralBlend {
     /// each rail, turns at the station of the chain's vertex. The rails are the round's
     /// boundary edges: the check refuses an edge curve that turns at an interior knot
     /// (`SmBSplineCurve` Test #7 and #8, "Kink at interior knot", judged at
-    /// [`crate::geom::tol::ANG_TOL_DEG`]), so the face is split there instead, each side
-    /// a face of its own and each rail two edges meeting at a vertex.
+    /// [`crate::geom::tol::ANG_TOL_DEG`]), so a face in a body refused for
+    /// that alone is split there, each side a face of its own and each rail two edges meeting
+    /// at a vertex.
     ///
     /// At a clamped knot of full multiplicity the net's row is on the surface, and a rail's
     /// tangent leaves it backwards along the row before and forwards along the row after it,
