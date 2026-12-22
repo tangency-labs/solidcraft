@@ -2954,6 +2954,27 @@ fn lock_file_advice(path: &str) -> Option<EngineError> {
     Some(EngineError::Other(format!("{path}: this is SolidCraft's lock file for {name}{holder}. Open {name} instead.")))
 }
 
+/// For an OBJ's material library (`.mtl`, written beside every OBJ export): that it holds only the
+/// materials of an OBJ model and that the `.obj` is the file to open, naming the one beside it
+/// when the caller may see it there (#34300). Outside the caller's folders, the scope's refusal
+/// (which says how to allow the folder) instead. `None` for any other extension.
+fn material_library_advice(path: &str) -> Option<EngineError> {
+    let file = std::path::Path::new(path);
+    if !file.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("mtl")) {
+        return None;
+    }
+    if let Err(refusal) = solidcraft_io::vfs::check(path) {
+        return Some(EngineError::Other(refusal.to_string()));
+    }
+    // A folder named like the model is not it: only a file counts, so `plane.OBJ` is still found.
+    let beside = ["obj", "OBJ"].into_iter().map(|ext| file.with_extension(ext)).find(|obj| solidcraft_io::vfs::is_file(&obj.to_string_lossy()));
+    let open = match beside.as_ref().and_then(|obj| obj.file_name()) {
+        Some(name) => format!("Open {} beside it instead.", name.to_string_lossy()),
+        None => "Open the .obj file it goes with instead.".to_string(),
+    };
+    Some(EngineError::Other(format!("{path}: this is a material library, which holds only the materials of an OBJ model. {open}")))
+}
+
 /// Whether `path`, one the caller may read, names nothing at all: not a file that is there and
 /// cannot be reached.
 fn nothing_at(path: &str) -> bool {
@@ -2982,6 +3003,9 @@ fn unreadable_design(path: &str, error: &solidcraft_io::IoError) -> EngineError 
         Ok(()) if nothing_at(path) => return EngineError::Other(format!("{path}: file not found")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return EngineError::Other(error.to_string()),
         _ => {}
+    }
+    if let Some(error) = material_library_advice(path) {
+        return error;
     }
     let extension = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default();
     if solidcraft_io::is_design_path(path) || solidcraft_io::is_drawing_path(path) {
