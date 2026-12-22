@@ -3891,6 +3891,144 @@ fn a_rational_patchs_boundary_is_proved_where_the_edge_has_its_knots_and_weights
     );
 }
 
+/// The circle of radius `r` about the z axis at height `z`, over the angles `at`, as one exact
+/// quadratic arc between each two of them (weight cos of half the arc's angle at the tangents'
+/// corner): its homogeneous points, on knots 0, 1, 2, …
+fn arcs(r: f64, z: f64, at: &[f64]) -> Vec<[f64; 4]> {
+    let mut out = vec![homogeneous(
+        [r * det::cos(at[0]), r * det::sin(at[0]), z],
+        1.0,
+    )];
+    for w in at.windows(2) {
+        let (half, mid) = (0.5 * (w[1] - w[0]), 0.5 * (w[0] + w[1]));
+        let corner = r / det::cos(half);
+        out.push(homogeneous(
+            [corner * det::cos(mid), corner * det::sin(mid), z],
+            det::cos(half),
+        ));
+        out.push(homogeneous(
+            [r * det::cos(w[1]), r * det::sin(w[1]), z],
+            1.0,
+        ));
+    }
+    out
+}
+
+/// The knots of [`arcs`] with `spans` arcs.
+fn arc_knots(spans: usize) -> Vec<f64> {
+    let mut knots = vec![0.0];
+    for k in 0..=spans {
+        knots.extend([k as f64; 2]);
+    }
+    knots.push(spans as f64);
+    knots
+}
+
+/// #33440: a quarter rim held as a circle (one quadratic arc) on a ruled patch whose net writes
+/// the rim as arcs of 0.4 rad and of 5e-6 rad in turn. The pcurve runs along the patch's side with
+/// a point at each of the net's knots, each where the circle passes that knot's angle, and lifts
+/// onto the circle everywhere, not only at the points the reader checks. Either way round, and on
+/// a patch whose other rim turns where this one stands. An arc of another radius is no boundary.
+#[test]
+fn a_circle_on_a_patch_that_writes_it_as_uneven_arcs_has_its_exact_pcurve() {
+    let (long, short) = (0.4, 5e-6);
+    // The angles of the knots on the two rims: one turns while the other all but stands.
+    let mut angles = [vec![0.0], vec![0.0]];
+    for k in 0..6 {
+        for (side, a) in angles.iter_mut().enumerate() {
+            a.push(a[k] + if (k + side) % 2 == 0 { long } else { short });
+        }
+    }
+    let (r, height) = (40.0, 3500.0);
+    let nets = [arcs(r, 0.0, &angles[0]), arcs(r, height, &angles[1])];
+    let patch = Surface::RationalSpline {
+        u_knots: arc_knots(6),
+        v_knots: vec![0., 0., 1., 1.],
+        homogeneous: nets[0]
+            .iter()
+            .zip(&nets[1])
+            .map(|(a, b)| vec![*a, *b])
+            .collect(),
+    };
+    let on = SurfaceEval::new(&patch).unwrap();
+    for (side, at) in angles.iter().enumerate() {
+        for reversed in [false, true] {
+            let ends = if reversed {
+                [at[6], at[0]]
+            } else {
+                [at[0], at[6]]
+            };
+            let rim = |r: f64| Curve::RationalSpline {
+                knots: vec![0., 0., 0., 1., 1., 1.],
+                homogeneous: arcs(r, height * side as f64, &ends),
+            };
+            let found = boundary_iso(&patch, &rim(r), [0., 1.], 1e-9)
+                .unwrap()
+                .expect("the rim is the patch's side");
+            assert_eq!(found.side, side);
+            let Curve2::RationalSpline { knots, homogeneous } = &found.pcurve else {
+                panic!("a rational pcurve: {:?}", found.pcurve);
+            };
+            assert_eq!(homogeneous.len(), 7, "a point at each knot of the net");
+            let circle = CurveEval::new(&rim(r)).unwrap();
+            let turned = |t: f64| {
+                let p = circle.point(t).unwrap();
+                det::atan2(p.y, p.x)
+            };
+            for (t, q) in knots[1..8].iter().zip(homogeneous) {
+                let k = (q[0] / q[2]).round() as usize;
+                assert!((q[0] / q[2] - k as f64).abs() < 1e-12, "{q:?}");
+                assert!((turned(*t) - at[k]).abs() < 1e-12, "knot {k} at {t}");
+            }
+            for i in 0..=5000 {
+                let t = f64::from(i) / 5000.0;
+                let lifted = on.point(eval(&found.pcurve, t).unwrap()).unwrap();
+                let off = lifted.dist(circle.point(t).unwrap());
+                assert!(
+                    off <= found.gap,
+                    "{off} mm off at {t}, proved {}",
+                    found.gap
+                );
+            }
+            // The same arc as a part of a longer one: a rim on its circle's own form.
+            let (more, whole) = (0.2, 6.0 / 5.0);
+            let past = Curve::RationalSpline {
+                knots: vec![0., 0., 0., whole, whole, whole],
+                homogeneous: arcs(
+                    r,
+                    height * side as f64,
+                    &[ends[0], ends[1] + more * (ends[1] - ends[0])],
+                ),
+            };
+            let long = CurveEval::new(&past).unwrap();
+            // Where the longer arc reaches the side's end, by halving on its angle.
+            let (mut lo, mut hi) = (0.0, whole);
+            for _ in 0..60 {
+                let mid = 0.5 * (lo + hi);
+                let p = long.point(mid).unwrap();
+                if (det::atan2(p.y, p.x) < ends[1]) == reversed {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            let part = boundary_iso(&patch, &past, [0., lo], 1e-9)
+                .unwrap()
+                .expect("a part of an arc is the patch's side");
+            for i in 0..=5000 {
+                let t = lo * (f64::from(i) / 5000.0);
+                let lifted = on.point(eval(&part.pcurve, t).unwrap()).unwrap();
+                let off = lifted.dist(long.point(t).unwrap());
+                assert!(off <= part.gap, "{off} mm off at {t}, proved {}", part.gap);
+            }
+            // An arc 0.01 mm off the side is not it within 0.001 mm.
+            assert!(boundary_iso(&patch, &rim(r + 0.01), [0., 1.], 1e-3)
+                .unwrap()
+                .is_none());
+        }
+    }
+}
+
 /// A face's parameter box drops the sides it does not hold before they are ranked: the line is the
 /// face's boundary only where the box holds it.
 #[test]

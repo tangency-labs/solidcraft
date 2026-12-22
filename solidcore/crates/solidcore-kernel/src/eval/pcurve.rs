@@ -30,15 +30,18 @@
 //!
 //! Deviations: the B-spline cut and the knot span search are kept here ([`segment`],
 //! [`find_span`]) as the routine had them.
+use super::boundary_mobius::mobius;
 use super::boundary_reparam::reparametrised;
 use super::spline::{EvalSurface, Nurbs};
 use super::uv::{self, Domain};
 use super::vec::{v3, VecExt};
 use super::{Axes, Curve, Curve2, CurveEval, EvalError, Surface, SurfaceEval};
+use crate::geom::certified::{next_down, next_up};
 use crate::math::det;
 use crate::math::Vec3;
 use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::crv_deviation::{certified_distance, norm_up};
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::{gamma, CPoint, NOW, UNIT};
 use crate::nurbs::srf_basic::{Direction, Surface as NlSurface};
 use crate::nurbs::srf_tool::p1::extract_iso_crv;
@@ -404,7 +407,8 @@ const MAX_BOUNDARY_POINTS: usize = 4096;
 /// A pcurve running along a whole boundary curve of a spline patch, and the bound that proves it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundaryIso {
-    /// The straight line in (u, v) along the boundary, on the edge's interval.
+    /// The pcurve along the boundary, on the edge's interval: a straight line in (u, v), at one
+    /// pace or, where the edge runs at a pace of its own, at the edge's.
     pub pcurve: Curve2,
     /// A proved bound (mm) on how far the edge is from the surface at the pcurve's lift, at
     /// every parameter: the largest distance between the edge and the boundary curve at the
@@ -415,10 +419,10 @@ pub struct BoundaryIso {
     pub side: usize,
 }
 
-/// The pcurve of an edge that is a whole boundary curve of the polynomial patch `surface`, with
-/// a proved bound on its gap, or `None` where that cannot be proved within `cap` mm (another
-/// surface, a rational or periodic patch, an edge that is not a whole line or B-spline curve,
-/// one that lies on no boundary or runs on it at another pace than a straight (u, v) line).
+/// The pcurve of an edge that is a whole boundary curve of the spline patch `surface`, with a
+/// proved bound on its gap, or `None` where that cannot be proved within `cap` mm (another
+/// surface, a periodic patch, an edge that is not a whole line or B-spline curve, one that lies
+/// on no boundary).
 ///
 /// The four boundary curves of the patch are its end iso-curves, which are copies of control
 /// rows. Each is put on the edge's interval by an affine map of its knots (a B-spline's own
@@ -744,9 +748,17 @@ fn boundary_of(
         (Direction::V, u0, [u0, v0], [u0, v1]),
         (Direction::V, u1, [u1, v0], [u1, v1]),
     ];
+    // The edge's ends: its curve's own where the interval reaches them.
+    let end = |t: f64, knot: Option<&f64>, own: Option<&CPoint>| {
+        if knot == Some(&t) {
+            point_of(own?)
+        } else {
+            edge.derivs(t, Side::Left, 0).ok()?.first().copied()
+        }
+    };
     let (e0, e1) = (
-        point_of(edge.cpts().first()?)?,
-        point_of(edge.cpts().last()?)?,
+        end(t0, edge.knots().first(), edge.cpts().first())?,
+        end(t1, edge.knots().last(), edge.cpts().last())?,
     );
     let mut best: Option<BoundaryIso> = None;
     for (side, (dir, at, a, b)) in sides.into_iter().enumerate() {
@@ -775,7 +787,8 @@ fn boundary_of(
             };
             // The straight line at the edge's own pace where it is proved; failing that (an edge
             // that lies on the boundary at a pace of its own is far from it at equal parameter),
-            // the line along the boundary with the pace the edge has ([`reparametrised`]).
+            // the line along the boundary with the pace the edge has ([`reparametrised`], and
+            // [`mobius`] for a rational one).
             let line = proved.filter(|g| *g <= cap).map(|gap| {
                 let (from, to) = if reversed { (b, a) } else { (a, b) };
                 (
@@ -788,7 +801,13 @@ fn boundary_of(
             });
             let found = line.or_else(|| {
                 if edge.is_rational() || iso.is_rational() {
-                    return None;
+                    // A polynomial one against a rational one has no proof here.
+                    return (edge.is_rational() && iso.is_rational())
+                        .then(|| {
+                            let natural = [[u0, u1], [v0, v1]];
+                            rational_along(&edge, &iso, reversed, [t0, t1], (dir, at), natural)
+                        })
+                        .flatten();
                 }
                 // Asked at the policy's own cap whatever the caller's, so one answer serves every
                 // ask of the edge; the caller's cap is applied to it below.
@@ -821,6 +840,47 @@ fn boundary_of(
     best
 }
 
+/// The pcurve of a rational edge along the boundary curve `iso` (the parameter of the other
+/// direction than `dir` held at `at`) at the edge's own pace, and its proved gap: a rational
+/// spline of degree 1 ([`mobius`]). A rim held as a circle on a face whose net writes the circle
+/// as arcs (#33440).
+fn rational_along(
+    edge: &NlCurve,
+    iso: &NlCurve,
+    reversed: bool,
+    interval: [f64; 2],
+    (dir, at): (Direction, f64),
+    [ru, rv]: [[f64; 2]; 2],
+) -> Option<(f64, Curve2)> {
+    let m = mobius(edge, iso, reversed, interval)?;
+    // `x` times the weight `w`, as the double that divided by `w` is `x` again where there is
+    // one, else inside the patch's range: a rounded product may land a unit past the patch.
+    let weighted = |x: f64, w: f64, [lo, hi]: [f64; 2]| {
+        let h = x * w;
+        let near = [h, next_down(h), next_up(h)];
+        let found = near.into_iter().find(|h| h / w == x);
+        found
+            .or_else(|| near.into_iter().find(|h| h / w >= lo && h / w <= hi))
+            .unwrap_or(h)
+    };
+    let homogeneous = m
+        .iso
+        .iter()
+        .zip(&m.weights)
+        .map(|(g, w)| {
+            if dir == Direction::U {
+                [weighted(*g, *w, ru), weighted(at, *w, rv), *w]
+            } else {
+                [weighted(at, *w, ru), weighted(*g, *w, rv), *w]
+            }
+        })
+        .collect();
+    let mut knots = vec![*m.params.first()?];
+    knots.extend(&m.params);
+    knots.push(*m.params.last()?);
+    Some((m.gap, Curve2::RationalSpline { knots, homogeneous }))
+}
+
 /// A curve whose weights are all exactly 1 as the polynomial curve it is (the weighted
 /// coordinates are the coordinates, so nothing is computed): the boundary of a rational patch
 /// along a direction in which it is not rational is such a curve.
@@ -849,8 +909,9 @@ fn point_of(p: &CPoint) -> Option<Vec3> {
 }
 
 /// The edge's curve as a polynomial NLib curve over exactly `[t0, t1]`, and the most (mm) that
-/// forming it moved it. `None` for any record but a line or a B-spline that covers `[t0, t1]`
-/// as its whole domain.
+/// forming it moved it. `None` for any record but a line, a B-spline that covers `[t0, t1]` as
+/// its whole domain, or a rational one that covers `[t0, t1]`, given whole (its domain may be
+/// longer: a part arc on its circle's form).
 ///
 /// Claim: the formed curve is within `moved` of the record at every parameter of `[t0, t1]`.
 ///
@@ -873,7 +934,10 @@ fn edge_form(curve: &Curve, [t0, t1]: [f64; 2]) -> Option<(NlCurve, f64)> {
             return None;
         }
         let degree = knots.len().checked_sub(homogeneous.len() + 1)?;
-        if degree == 0 || knots.first() != Some(&t0) || knots.last() != Some(&t1) {
+        // An arc's form may run past the arc (it stands on the quarter grid of its circle).
+        let covers =
+            knots.first().is_some_and(|a| *a <= t0) && knots.last().is_some_and(|b| *b >= t1);
+        if degree == 0 || !covers {
             return None;
         }
         let pw = homogeneous
@@ -2324,7 +2388,7 @@ pub fn restart_curve(curve: &Curve, start: f64) -> crate::Result<Curve> {
     // positive w preserves that enclosure; outward rounding of the two divisions
     // therefore encloses p. Compare each coordinate
     // separately: neither model tolerances nor another axis can widen this bound.
-    let up = crate::geom::certified::next_up;
+    let up = next_up;
     let down = |x: f64| -up(-x);
     let enclosure = |x: f64, w: f64| [down(down(x) / w), up(up(x) / w)];
     for (t, h) in [tx, ty, tz].into_iter().zip([hx, hy, hz]) {
