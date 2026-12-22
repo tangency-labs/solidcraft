@@ -4,14 +4,16 @@
 //!
 //! Not upstream: the fork's C API builds the same curve for its variable fillet
 //! (`law_along`). Chain shares within parameter rounding of a law knot keep
-//! that knot as their shared boundary, so a joint does not create a sliver corner.
+//! that knot as their shared boundary, so a joint does not create a sliver corner. Where the
+//! law turns at such a joint, each edge keeps its own side of the law only.
 //! No recursion.
 
-use super::{FilletLaw, FilletLawKind};
+use super::{turns_at, FilletLaw, FilletLawKind};
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::p1::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
+use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::crv_nurb::greville_abscissa;
 use crate::topology::edge as topo_edge;
 use crate::topology::vertex as topo_vertex;
@@ -197,11 +199,41 @@ impl FilletLaw {
             };
             let mut law = Self::of_radii(degree, knots, radii, reversed)?;
             law.edge_map = chain_law_map(from, to, reversed)?;
+            law.end_where_it_turns(k)?;
             if let Some(slot) = laws.get_mut(i) {
                 *slot = Some(law);
             }
         }
         Ok(laws.into_iter().collect())
+    }
+
+    /// Ends the law curve at each end of the edge map where the radius turns. A law running
+    /// on past a joint where it turns has the next edge's slope at the joint: this edge's
+    /// round then ends with tangents leaning the wrong way, its rails turn back on
+    /// themselves there and its surface folds. Ended at the joint, the law has its own slope
+    /// there and is continued past it as its own end span, as each side of a corner inside
+    /// an edge is. A law that does not turn at the joint keeps running on.
+    ///
+    /// # Errors
+    /// Those of the law curve's evaluation and of its trim.
+    fn end_where_it_turns(&mut self, k: &Kernel) -> Result<()> {
+        let map = self.edge_map;
+        let FilletLawKind::BSpline { law_curve, .. } = &mut self.kind else {
+            return Ok(());
+        };
+        let whole = law_curve.natural_interval();
+        let turns = |t: f64| -> Result<bool> {
+            Ok(t > whole.min() && t < whole.max() && turns_at(law_curve, t)?)
+        };
+        let (at_min, at_max) = (turns(map.min())?, turns(map.max())?);
+        if !at_min && !at_max {
+            return Ok(());
+        }
+        let mut own = Extent1d::from_min_max(
+            if at_min { map.min() } else { whole.min() },
+            if at_max { map.max() } else { whole.max() },
+        );
+        law_curve.trim(k, &mut own, TrimMode::Silent)
     }
 }
 
@@ -336,6 +368,42 @@ mod tests {
         let mut law = FilletLaw::of_radii(1, &knots, &[1.0, 2.0, 1.0], false).unwrap();
         law.edge_map = chain_law_map(0.0, interior, false).unwrap();
         assert_eq!(law.corner_parameters(&edge, false).unwrap().len(), 1);
+    }
+
+    /// A law of 1, 2, 1 along two edges meeting at its peak: each edge has its own slope at
+    /// the joint and past it (the radius grows by 1 along each edge toward the joint, and goes
+    /// on growing past it as its own span), whichever way the edge runs.
+    #[test]
+    fn a_law_turning_at_a_joint_keeps_each_edges_own_slope() {
+        let k = Kernel::default();
+        let edge = Extent1d::from_min_max(0.0, 1.0);
+        let knots = [0.0, 0.0, 0.5, 1.0, 1.0];
+        for (from, to) in [(0.0, 0.5), (0.5, 1.0)] {
+            for reversed in [false, true] {
+                let mut law = FilletLaw::of_radii(1, &knots, &[1.0, 2.0, 1.0], reversed).unwrap();
+                law.edge_map = chain_law_map(from, to, reversed).unwrap();
+                law.end_where_it_turns(&k).unwrap();
+                // the edge's parameter at the joint, and which way is off the edge
+                let (joint, off) = if (from == 0.0) == reversed {
+                    (0.0, -1.0)
+                } else {
+                    (1.0, 1.0)
+                };
+                for (past, radius) in [(-0.25, 1.75), (0.0, 2.0), (0.25, 2.25)] {
+                    let [r, slope, _] = law.evaluate(joint + off * past, &edge, false).unwrap();
+                    assert!((r - radius).abs() < 1e-12, "{from} {reversed} {past}: {r}");
+                    assert!(
+                        (slope - off).abs() < 1e-12,
+                        "{from} {reversed} {past}: {slope}"
+                    );
+                }
+            }
+        }
+        // a law with one slope through the joint is left whole
+        let mut law = FilletLaw::of_radii(1, &knots, &[1.0, 1.5, 2.0], false).unwrap();
+        law.edge_map = chain_law_map(0.0, 0.5, false).unwrap();
+        law.end_where_it_turns(&k).unwrap();
+        assert_eq!(law.law_curve().unwrap().natural_interval().max(), 1.0);
     }
 
     #[test]

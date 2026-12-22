@@ -188,14 +188,7 @@ impl FilletLaw {
             {
                 continue;
             }
-            // slopes in the lower and the upper interval at the knot
-            let left = law_curve.evaluate(law_t, 1, false, false)?;
-            let right = law_curve.evaluate(law_t, 1, true, false)?;
-            let (Some(left), Some(right)) = (left.get(1), right.get(1)) else {
-                return Err(defect(OP_CORNERS, ONE_DERIVATIVE));
-            };
-            let (d_left, d_right) = (left.x, right.x);
-            if (d_left - d_right).abs() <= EFF_ZERO * (1.0 + d_left.abs() + d_right.abs()) {
+            if !turns_at(law_curve, law_t)? {
                 continue;
             }
             // the edge parameter of the knot (the inverse of the map in Evaluate)
@@ -211,6 +204,18 @@ impl FilletLaw {
         }
         Ok(corners)
     }
+}
+
+/// Whether the radius of `law_curve` turns at its parameter `law_t`: its slopes `x'` in the
+/// span below and the span above differ.
+fn turns_at(law_curve: &BSplineCurve, law_t: f64) -> Result<bool> {
+    let below = law_curve.evaluate(law_t, 1, false, false)?;
+    let above = law_curve.evaluate(law_t, 1, true, false)?;
+    let (Some(below), Some(above)) = (below.get(1), above.get(1)) else {
+        return Err(defect(OP_CORNERS, ONE_DERIVATIVE));
+    };
+    let (below, above) = (below.x, above.x);
+    Ok((below - above).abs() > EFF_ZERO * (1.0 + below.abs() + above.abs()))
 }
 
 const OP_CORNERS: &str = "blend::fillet_standard_solver::p1::FilletLaw::corner_parameters";

@@ -29773,7 +29773,7 @@ fn variable_sphere_rim_with_extruded_cut_tool() {
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::{make_sphere, BooleanOp};
 
-    fn recorded(body: Body) -> Body {
+    fn recorded(body: &Body) -> Body {
         let (record, _) = body.to_record().unwrap();
         Body::from_record(&record, true).unwrap().0
     }
@@ -29794,9 +29794,9 @@ fn variable_sphere_rim_with_extruded_cut_tool() {
     )
     .unwrap();
     let sphere = recorded(
-        boolean(
-            recorded(make_sphere([0.0; 3], 25.0).unwrap()),
-            recorded(tool),
+        &boolean(
+            recorded(&make_sphere([0.0; 3], 25.0).unwrap()),
+            recorded(&tool),
             BooleanOp::Subtract,
         )
         .unwrap()

@@ -14375,6 +14375,7 @@ fn variable_fillet_builds_the_cut_sphere_rim() {
     };
     let both = json!([{"body": "Part", "index": 0}, {"body": "Part", "index": 1}]);
     let point = json!([[20, 0, 15]]);
+    let mut refused = Vec::new();
     for (edges, radius, middle) in [(both.clone(), 1.0, Some(2.0)), (both, 0.28, None), (point.clone(), 1.0, None), (point, 2.8, Some(5.6))] {
         let mut s = cut_sphere();
         let before = volume(&mut s);
@@ -14383,7 +14384,10 @@ fn variable_fillet_builds_the_cut_sphere_rim() {
             params["mid"] = json!([[0.5, mid]]);
         }
         let result = s.execute("solid.fillet", &params);
-        assert!(result.is_ok(), "{params}: {result:?}");
+        if let Err(e) = result {
+            refused.push(format!("{params}: {e}"));
+            continue;
+        }
         let actual = volume(&mut s);
         assert!(actual > 0.0 && actual < before, "{params}: {actual} vs {before}");
         let constant_volume = |r| {
@@ -14401,6 +14405,7 @@ fn variable_fillet_builds_the_cut_sphere_rim() {
             assert!(rel(actual, expected) < 1e-8, "{params}: {actual} vs {expected}");
         }
     }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
 }
 
 #[test]
