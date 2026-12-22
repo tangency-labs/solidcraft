@@ -236,7 +236,6 @@ impl ConeMotion {
     /// `h = c + mu rho`, `|mu| <= lean`, give
     /// `|rho_lambda| (|F_rho| - |F_h| lean) <= |F_h| (|c_lambda| + |h_lambda|)`.
     fn rim_travel(&self, heights: Affine, lean: Ivl) -> Result<f64> {
-        let one = Ivl::from(1.0);
         let height = Affine {
             origin: heights.origin - self.apex.origin,
             rate: heights.rate - self.apex.rate,
