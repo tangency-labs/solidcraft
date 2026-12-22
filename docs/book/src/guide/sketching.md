@@ -805,6 +805,14 @@ by others, still holding) keep their usual look. Preferences › Sketch › **Co
 the conflict colour** (on by default) turns this off: then only the glyphs and dimensions of the
 failing constraints are red, as in earlier versions.
 
+With **Constraints** visible and no tool or dialog open, the Sketch Palette offers
+**Select redundant constraints** when the solver finds individual geometric constraints
+implied by others. For example, two horizontal lines are already parallel. Select the
+redundant constraints to highlight their symbols, then press **Delete** to remove them
+or **Esc** to clear the selection. One undo restores the deleted constraints.
+The selection leaves out dimensions, constraints held by groups or owned by patterns,
+and shared midpoint symbols whose deletion could remove other constraints.
+
 ## Profiles
 
 Closed loops become profiles automatically, including regions split by crossing lines and
