@@ -65,7 +65,8 @@ pub(crate) const MAX_SPLINE_DEGREE: usize = 16;
 /// EDGE_TOLERANCE and VERTEX_TOLERANCE). Geometry that
 /// would need more is refused, with how far off it lies.
 pub(crate) const MAX_TOLERANCE: f64 = 1.0;
-/// A vertex's tolerance over its largest gap from its curves and surfaces.
+/// A vertex's tolerance over its largest gap from its curves and surfaces, up to [`MAX_TOLERANCE`]
+/// ([`vertex_cover`]).
 pub(crate) const VERTEX_GAP_MARGIN: f64 = 1.5;
 /// A record tolerance over the largest vertex gap SMLib's check passes: the kernel takes half a
 /// record tolerance as its zone (`convert.rs`) and holds a vertex's gaps to half its zone
@@ -76,8 +77,10 @@ pub(crate) const CHECKED_GAP_FACTOR: f64 = 4.0;
 /// the `stated` one ([`Assembly::stated`]): [`VERTEX_GAP_MARGIN`] of the gap, and as much as
 /// SMLib's check asks of it ([`CHECKED_GAP_FACTOR`]) up to what the file states. A gap the stated
 /// tolerance covers stays covered when the solid is read finer; one it does not stays a gap.
+/// The margin stops at [`MAX_TOLERANCE`]: a gap below that is covered by a tolerance a vertex may
+/// have, with less room over it.
 pub(crate) fn vertex_cover(gap: f64, stated: f64) -> f64 {
-    (VERTEX_GAP_MARGIN * gap).max((CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * gap).min(stated))
+    (VERTEX_GAP_MARGIN * gap).min(MAX_TOLERANCE.max(gap)).max((CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * gap).min(stated))
 }
 
 /// The most a vertex's tolerance is given over the body's: the kernel grows a vertex to cover a
@@ -893,10 +896,10 @@ impl<'t> Assembly<'t> {
         self.vertices.get(v as usize).map(|v| v.point).ok_or_else(|| "vertex reference".to_string())
     }
 
-    /// A vertex `gap` mm from where its edge's curve puts it: refused if far off, else its
-    /// tolerance covers the gap.
+    /// A vertex `gap` mm from where its edge's curve puts it: refused if no tolerance a vertex may
+    /// have ([`MAX_TOLERANCE`]) covers the gap, else its tolerance does.
     pub(crate) fn raise_vertex(&mut self, v: u32, gap: f64, edge: u64) -> R<()> {
-        if !(VERTEX_GAP_MARGIN * gap <= MAX_TOLERANCE) {
+        if !(gap <= MAX_TOLERANCE) {
             return Err(format!("edge #{edge}: a vertex lies {gap} mm off its curve"));
         }
         if let Some(x) = self.vertices.get_mut(v as usize) {
@@ -1667,7 +1670,7 @@ impl<'t> Assembly<'t> {
                 {
                     let p = v3(x.point);
                     let gap = surface.project(p, None, f64::INFINITY).and_then(|q| surface.point(q)).map_or(f64::INFINITY, |s| s.dist(p));
-                    if !(VERTEX_GAP_MARGIN * gap <= MAX_TOLERANCE) {
+                    if !(gap <= MAX_TOLERANCE) {
                         return Err(format!("face #{}: a vertex loop's vertex lies {gap} mm off its surface", face.origin));
                     }
                     x.tolerance = x.tolerance.max(vertex_cover(gap, self.stated));

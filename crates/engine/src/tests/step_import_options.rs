@@ -690,3 +690,30 @@ fn step_box_with_zero_support_control_row_is_closed() {
     assert!((total_volume(&mut s) - 1.).abs() < 1e-10);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// SolidCraft 0.69.0 saved `necked-blocks-loose-rim-0.69.0.sc` with one inserted STEP file: blocks
+/// of 12 x 12 x 5 and 8 x 8 x 5 joined through a round hole whose rim's two vertices lie
+/// `1.3 / sqrt(2)` = 0.919 mm off its curves. It refused the rim, so the body came in as surfaces
+/// without the two faces the rim lies on: 10 of its 12. The rim's vertices are now covered by
+/// their tolerance (`exchange-vertex-gap-up-to-the-limit.txt`), so the design is shown as saved at
+/// first, then the rebuild says it came out differently. An inserted file's body is its link's, so
+/// it is shown as rebuilt, not kept as saved: the closed solid of
+/// `12 * 12 * 5 + 8 * 8 * 5` = 1040 mm^3.
+#[test]
+fn a_loose_rim_inserted_by_0_69_0_says_it_came_out_differently() {
+    let body = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "{m}");
+        let b = &m["bodies"][0];
+        (b["faces"].as_u64().unwrap(), b["closed"].as_bool().unwrap(), b["volume_mm3"].as_f64())
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/necked-blocks-loose-rim-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(body(&mut opened), (10, false, None), "shown as 0.69.0 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("shown as rebuilt"), "{said}");
+    let (faces, closed, volume) = body(&mut opened);
+    assert!(faces == 12 && closed, "{faces} faces, closed: {closed}");
+    assert!(volume.is_some_and(|v| (v - 1040.0).abs() < 1e-6 * 1040.0), "{volume:?} vs 1040");
+}

@@ -883,8 +883,9 @@ impl<'b, 'a> Builder<'b, 'a> {
         // Topology first: a straight edge whose vertices lie off its LINE (a direction or a
         // magnitude written wrong) is the segment between its vertices, which the faces it
         // bounds share. So is a B-spline whose control points all lie on one line within the
-        // tolerance: that is a LINE written as a spline. Any other curve is the edge's shape,
-        // and a vertex far off it is refused.
+        // tolerance: that is a LINE written as a spline. Any other curve is the edge's shape:
+        // the vertex's tolerance covers the gap, and one no tolerance covers is refused
+        // (`raise_vertex`).
         let far = gaps.iter().any(|g| !(VERTEX_GAP_MARGIN * g <= MAX_TOLERANCE));
         if far && !closed && ps != pe {
             let line = matches!(curve, BCurve::Line { .. });
