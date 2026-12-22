@@ -3547,6 +3547,67 @@ fn a_capsule_open_at_a_split_dome_keeps_the_dome_up_to_the_inner_wall() {
     }
 }
 
+/// A 30 x 16 x 14 block with one long top edge rounded 5, the round split lengthwise into two
+/// faces and only those open (#33991). The two walls' insets meet each other before either
+/// reaches the round, so each wall ends square where the round begins: the cavity is the box
+/// inside the walls and, along it, what of the round's quarter circle lies outside that box,
+///
+/// (30 - 2t) ((16 - 2t)(14 - 2t) + 25 pi / 4 - (5 - t)^2).
+///
+/// The pieces joined into one face are refused, as the whole round is, and the shell is made
+/// with them apart.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_block_open_at_a_split_round_shells_with_its_walls_cut_square() {
+    all_fixes();
+    let quarter = 25.0 * PI / 4.0;
+    let middle = 9.0 + 5.0 * 0.5f64.sqrt();
+    for (split, walls) in [(middle, vec![1.5, 2.0, 3.0, 4.0]), (11.0, vec![3.0, 4.0])] {
+        for t in walls {
+            let b = make_box([-15.0, -8.0, 0.0], [30.0, 16.0, 14.0]).unwrap();
+            let edge = edge_at(&b, [0.0, -8.0, 14.0]);
+            blend(&b, Blend::Round, &[edge], &[5.0], &[], Corners::Filled).unwrap();
+            let round = |b: &Body, o: &Order| -> Vec<usize> {
+                let k = Kernel::default();
+                (0..o.faces.len())
+                    .filter(|&i| {
+                        let at = face_bounding_box(&k, &b.lock(), o.faces[i], true).unwrap();
+                        at.min().z > 9.0 - 1e-6 && at.max().y < -3.0 + 1e-6
+                    })
+                    .collect()
+            };
+            let tool = crate::split::Tool {
+                surface: solidcore_record::brep::Surface::Plane {
+                    origin: [0.0, 0.0, split],
+                    u_axis: [1.0, 0.0, 0.0],
+                    v_axis: [0.0, 1.0, 0.0],
+                },
+                domain: [[-50.0, 50.0], [-50.0, 50.0]],
+            };
+            let o = order(&b);
+            let whole = round(&b, &o);
+            assert_eq!(whole.len(), 1);
+            let (b, _) = crate::split::split_faces(&b, &o, &whole, &[tool])
+                .unwrap()
+                .unwrap();
+            let o = order(&b);
+            let open = round(&b, &o);
+            assert_eq!(open.len(), 2, "split at {split}");
+            if let Err(e) = shell(&b, &o, &open, -t) {
+                panic!("split at {split}, wall {t}: {e:?}");
+            }
+            assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+            let inside = (16.0 - 2.0 * t) * (14.0 - 2.0 * t) + quarter - (5.0 - t) * (5.0 - t);
+            let v = 30.0 * (16.0 * 14.0 - 25.0 + quarter) - (30.0 - 2.0 * t) * inside;
+            assert!(
+                rel(volume(&b), v) < 1e-9,
+                "split at {split}, wall {t}: {} {v}",
+                volume(&b)
+            );
+        }
+    }
+}
+
 /// The capsule with its ball turned 70 degrees first, so that the sphere's pole lies 1.7 from
 /// the edge where the dome begins and its seam runs across the dome, the dome split across and
 /// upright (#33991): the same solid as the capsule, so 124 pi for a wall of 1. The joined

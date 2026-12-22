@@ -20,6 +20,9 @@
 //! otherwise the faces stay as they were. It is decided from the input's geometry, before
 //! anything is offset.
 //!
+//! A shell refused with the pieces joined is made again with them apart
+//! (`shell_brep_simple_reporting`).
+//!
 //! Bounds: no recursion; each open face is tried at most once.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,6 +46,15 @@ const OP: &str = "offset::offset_executive::open_splits";
 /// How many times the body's tolerance an edge of the copy may grow to in a join: the trims
 /// made again on the joined surface can lie a little farther from a rim than those before.
 const GROWTH: f64 = 10.0;
+
+/// What a shell does with open faces that are pieces of one surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OpenSplits {
+    /// Makes them one face where a wall ends on their surface ([`join`]).
+    Joined,
+    /// Takes them as they were picked.
+    Apart,
+}
 
 /// An edge between two open faces on one surface, and the two faces.
 type Split = (EdgeId, [FaceId; 2]);
@@ -253,6 +265,16 @@ fn splits(k: &Kernel, b: &Brep, open: &[FaceId]) -> Result<Vec<Split>> {
         }
     }
     Ok(found)
+}
+
+/// Whether any two of the open faces `open` of `b` are pieces of one surface that meet along an
+/// edge.
+///
+/// # Errors
+///
+/// Those of listing `b`'s edges and of the surfaces' comparison; a cancellation.
+pub(super) fn any(k: &Kernel, b: &Brep, open: &[FaceId]) -> Result<bool> {
+    Ok(!splits(k, b, open)?.is_empty())
 }
 
 /// The faces `splits` join to `face`, itself among them, and the splits between them.

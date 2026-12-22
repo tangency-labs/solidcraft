@@ -967,7 +967,11 @@ keeps its split, and so does the result. The pieces of a sphere are first given 
 joined sphere is placed about the wall's axis, so that no pole lies beside its rim. The joined
 copy stands only where no wall loses a crossing it had and, where some lacked theirs, one gains
 it; where each edge keeps to ten times the body's tolerance (or its own, if larger); and where the
-joined face passes the trimming check. Otherwise the faces stay as they were
+joined face passes the trimming check. Otherwise the faces stay as they were. A shell refused with
+the pieces joined, and with the seams turned clear, is made again with the pieces apart
+(`shell_brep_simple_reporting`): a block open at a round along one edge builds with the round in
+two pieces and is refused with it in one, as the two walls' insets meet before either reaches the
+opening (`a_block_open_at_a_split_round_shells_with_its_walls_cut_square`)
 (`a_capsule_open_at_a_split_dome_keeps_the_dome_up_to_the_inner_wall`,
 `solidcore-ops/src/offset/tests.rs`).
 
