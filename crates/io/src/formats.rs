@@ -676,6 +676,9 @@ pub fn plugin_open_filters() -> Vec<(String, Vec<String>)> {
 }
 
 #[cfg(test)]
+mod lists_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
