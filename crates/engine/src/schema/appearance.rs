@@ -21,15 +21,15 @@ use crate::params;
 #[schemars(deny_unknown_fields, transform = identification_target)]
 pub struct IdentificationColorParams {
     /// Body name. Placements share the definition's colour.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub body: Option<String>,
     /// Feature whose surviving faces to mark, by id.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u64")]
     pub feature: Option<u64>,
     /// Component id, or 0 for the design root.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u64")]
     pub component: Option<u64>,
     /// Omit or pass null to clear this assignment.
