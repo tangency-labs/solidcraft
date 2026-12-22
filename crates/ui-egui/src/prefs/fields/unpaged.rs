@@ -126,10 +126,6 @@ macro_rules! unpaged_preferences {
             /// Importer options, by plugin id and entry name: each entry's own "Remember these options"
             /// choice and its last-run values. Bookkeeping, never design data.
             plugin_importer_options: std::collections::BTreeMap<String, std::collections::BTreeMap<String, crate::plugin_menu::ImporterMemory>> = std::collections::BTreeMap::new();
-            /// Press Pull extrudes a solid's flat face, straight walls on its outline, rather than moving
-            /// the face with the faces beside it following (#20226). The Flat face row of the Press Pull
-            /// window, kept for the next time; no Preferences page shows or resets it.
-            press_pull_extrudes_faces: bool = false;
             /// Resource identities and history belong to the user, never the design.
             render_library_favorites: std::collections::BTreeSet<(String, String)> = Default::default();
             render_library_recent: std::collections::VecDeque<(String, String)> = Default::default();

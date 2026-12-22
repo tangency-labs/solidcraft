@@ -51,7 +51,7 @@ fn a_profile_picked_from_below_extrudes_down() {
     }
 }
 
-/// A 20 x 20 x 10 box and an extrude from its top: the top face itself (Press Pull), or a
+/// A 20 x 20 x 10 box and an extrude from its top: the top face itself, or a
 /// 10 x 10 square sketched on it.
 fn box_with_top_extrude(face: bool) -> Harness {
     let mut h = Harness::new();
@@ -66,8 +66,7 @@ fn box_with_top_extrude(face: bool) -> Harness {
     h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
     h.settle();
     if face {
-        h.app.preferences.press_pull_extrudes_faces = true;
-        h.step(&json!({"start":"solid.press_pull"})).unwrap();
+        h.step(&json!({"start":"solid.extrude"})).unwrap();
         h.step(&json!({"click":{"world":[10,10,10]}})).unwrap();
     } else {
         // The new sketch's profile is taken at once.
@@ -84,7 +83,7 @@ fn drag_to(h: &mut Harness, z: f64) {
 }
 
 /// Pushed into the box the top cuts; dragged on far past the bottom it stays a Cut (a cut
-/// through), for a face (Press Pull) and a profile on it alike.
+/// through), for a face and a profile on it alike.
 #[test]
 fn a_drag_past_the_far_side_stays_a_cut() {
     for face in [true, false] {
@@ -219,31 +218,38 @@ fn press_pull_drags_a_hole_wall() {
     assert!((v - (24000.0 - std::f64::consts::PI * 9.0 * 20.0)).abs() / v < 5e-4, "{v}");
 }
 
-/// Pressing on a top face and pulling it up extrudes or moves it, as Press Pull's Flat face row
-/// says, by the distance dragged, without any tool being started; letting go leaves the window open
-/// until OK.
+/// A 20 x 20 x 10 box with direct interaction on, `sketched` with a 10 x 10 square on its top.
+fn box_to_pull(sketched: bool) -> Harness {
+    let mut h = Harness::new();
+    h.app.preferences.direct_interaction = true;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+    if sketched {
+        h.app.run("sketch.create", json!({"plane":{"origin":[0,0,10],"x_dir":[1,0,0],"y_dir":[0,1,0]}})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[5,5],"p1":[15,15]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+    }
+    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    h
+}
+
+/// Pressing on a top face and pulling it moves it, as Press Pull does, by the distance dragged, up
+/// or down into the body, without any tool being started; letting go leaves the window open until OK.
 #[test]
-fn pulling_a_face_up_extrudes_it() {
-    for extrudes in [true, false] {
-        let mut h = Harness::new();
-        h.app.preferences.direct_interaction = true;
-        h.app.preferences.press_pull_extrudes_faces = extrudes;
-        h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
-        h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
-        h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
-        h.settle();
-        h.step(&json!({"drag":[{"world":[10,10,10]},{"world":[10,10,20]}]})).unwrap();
+fn pulling_a_face_moves_it() {
+    for to in [20.0, 5.0] {
+        let mut h = box_to_pull(false);
+        h.step(&json!({"drag":[{"world":[10,10,10]},{"world":[10,10,to]}]})).unwrap();
         h.frames(4);
         assert!(h.app.dialog.is_some(), "the window stays open after the release");
-        if extrudes {
-            assert_eq!(state(&h), (0, JOIN, true), "pulled out: Join");
-        } else {
-            assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::OffsetFaces { .. }), "the face moves");
-        }
+        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::OffsetFaces { .. }), "the face moves");
         h.step(&json!({"key":"Enter"})).unwrap();
-        assert!(h.app.dialog.is_none(), "OK applied the extrude");
+        assert!(h.app.dialog.is_none(), "OK applied the move");
         let (lo, hi) = bounds_z(&h);
-        assert!(lo.abs() < 1e-6 && hi > 10.5, "the box grew upward: z {lo}..{hi}");
+        assert!(lo.abs() < 1e-6 && (hi - to).abs() < 0.5, "the top follows the pull to {to}: z {lo}..{hi}");
+        assert!((volume(&h) - 400.0 * hi).abs() < 1e-6, "still a whole box: {}", volume(&h));
     }
 }
 
@@ -379,19 +385,27 @@ fn a_sideways_box_drag_released_with_an_upward_move_does_not_extrude() {
     assert!(h.app.dialog.is_none(), "no extrude window");
 }
 
-/// Pulling a face down into the body cuts, and the window waits for OK as well.
+/// Extrude on a face pulled down into the body cuts, and the window waits for OK as well.
 #[test]
 fn pulling_a_face_down_into_the_body_cuts() {
-    let mut h = Harness::new();
-    h.app.preferences.direct_interaction = true;
-    h.app.preferences.press_pull_extrudes_faces = true;
-    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
-    h.settle();
-    h.step(&json!({"drag":[{"world":[10,10,10]},{"world":[10,10,5]}]})).unwrap();
-    h.frames(4);
+    let mut h = box_to_pull(false);
+    h.step(&json!({"start":"solid.extrude"})).unwrap();
+    h.step(&json!({"click":{"world":[10,10,10]}})).unwrap();
+    h.frames(2);
+    drag_to(&mut h, 5.0);
     assert_eq!(state(&h).1, CUT, "pushed into the box: Cut");
+}
+
+/// Pressing on a sketch profile and pulling it, with no tool started, extrudes it: up out of the
+/// body joins, down into it cuts.
+#[test]
+fn pulling_a_profile_extrudes_it() {
+    for (to, operation) in [(20.0, JOIN), (5.0, CUT)] {
+        let mut h = box_to_pull(true);
+        h.step(&json!({"drag":[{"world":[10,10,10]},{"world":[10,10,to]}]})).unwrap();
+        h.frames(4);
+        assert_eq!(state(&h).1, operation, "pulled to {to}");
+    }
 }
 
 /// The automatic operation probes the bodies' triangles: an open window asks for it once per

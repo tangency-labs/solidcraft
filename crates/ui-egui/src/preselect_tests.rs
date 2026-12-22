@@ -1733,8 +1733,7 @@ fn press_pull_on_a_flat_along_a_pin_carries_the_round_on() {
 }
 
 /// Which picks Press Pull moves (#20226): flat faces of one solid. Faces of two bodies (Offset Face
-/// takes one body's), an open body's, a profile, and all of them with the Flat face
-/// row on Extrude, are extruded as before.
+/// takes one body's), an open body's and a profile are extruded as before.
 #[test]
 fn press_pull_moves_only_flat_faces_of_one_solid() {
     let moves = |app: &mut SolveApp, picks: Vec<Sel>| {
@@ -1763,24 +1762,20 @@ fn press_pull_moves_only_flat_faces_of_one_solid() {
     assert!(moves(&mut app, vec![a.clone()]));
     let two = vec![a.clone(), on(&app, "Body1", side)];
     assert!(moves(&mut app, two));
-    assert!(!moves(&mut app, vec![a.clone(), b]), "two bodies");
+    assert!(!moves(&mut app, vec![a, b]), "two bodies");
     let sketch = app.session.doc.features.last().unwrap().id;
     assert!(!moves(&mut app, vec![Sel::Profile { sketch, index: 0 }]), "a profile");
-    app.preferences.press_pull_extrudes_faces = true;
-    assert!(!moves(&mut app, vec![a]), "the row on Extrude");
 
     let mut app = app_with(json!([cube, {"command": "face.delete", "params": {"faces": [[5, 5, 0]], "heal": false}}]));
     let open = on(&app, "Body1", top);
     assert!(!moves(&mut app, vec![open]), "an open body");
 }
 
-/// The Flat face row of a Press Pull window (#20226): with nothing picked first, the window has no
-/// row; the click on the flat face turns it to Move; Extrude and Move swap the window's kind and
-/// keep the pick and the distance, and the next Press Pull opens as the last choice. The feature
-/// made undoes as one step and opens from the History as Offset Face, with no such row.
+/// A flat face clicked in a Press Pull window opened with nothing picked (#20226): the window turns
+/// to moving the face, by Offset Face's start distance or the one typed before the click. The feature
+/// made undoes as one step and opens from the History as Offset Face.
 #[test]
-fn press_pull_s_flat_face_row_switches_between_move_and_extrude() {
-    const ROW: &str = "Flat face";
+fn press_pull_moves_a_flat_face_clicked_in_its_window() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0]})).unwrap();
     h.step(&json!({"call": "ui.view", "params": {"view": "home"}})).unwrap();
@@ -1788,55 +1783,17 @@ fn press_pull_s_flat_face_row_switches_between_move_and_extrude() {
     h.settle();
     h.step(&json!({"start": "solid.press_pull"})).unwrap();
     h.frames(2);
-    assert!(h.widget(ROW).is_none(), "nothing picked: no row");
     h.step(&json!({"click": {"world": [10, 10, 10]}})).unwrap();
     h.frames(3);
-    let kind = h.app.dialog.as_ref().map(|d| &d.kind);
-    assert!(matches!(kind, Some(Kind::OffsetFaces { distance }) if distance == "2 mm"), "untouched, it starts as Offset Face does: {kind:?}");
+    assert_eq!(press_pull_form(&h), (true, "2 mm".into(), 1), "untouched, it starts as Offset Face does");
     h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
     h.app.run("select.clear", json!({})).unwrap();
     h.step(&json!({"start": "solid.press_pull"})).unwrap();
     h.frames(2);
-    h.step(&json!({"click": {"handle": "dialog:Distance"}})).unwrap();
-    h.step(&json!({"key": "A", "cmd": true})).unwrap();
-    h.step(&json!({"text": "3 mm"})).unwrap();
+    type_distance(&mut h, "4 mm");
     h.step(&json!({"click": {"world": [10, 10, 10]}})).unwrap();
     h.frames(3);
-    // Whether the window moves the face, its distance and how many faces it has.
-    let form = |h: &crate::scenario::Harness| {
-        let d = h.app.dialog.as_ref().expect("the window is open");
-        assert!(d.press_pull);
-        let (moves, distance) = match &d.kind {
-            Kind::OffsetFaces { distance } => (true, distance.clone()),
-            Kind::Extrude { distance, .. } => (false, distance.clone()),
-            other => panic!("{other:?}"),
-        };
-        (moves, distance, d.inputs[0].items.len())
-    };
-    assert_eq!(form(&h), (true, "3 mm".into(), 1), "the typed distance stays");
-    assert!(h.widget(ROW).is_some());
-    h.step(&json!({"widget": "Extrude", "near": ROW})).unwrap();
-    h.frames(3);
-    assert_eq!(form(&h), (false, "3 mm".into(), 1));
-    assert!(h.app.preferences.press_pull_extrudes_faces);
-    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
-
-    // Kept for the next time, and back.
-    let top = face(&h.app, Vec3::new(10.0, 10.0, 10.0));
-    h.app.session.selection = vec![top];
-    h.step(&json!({"start": "solid.press_pull"})).unwrap();
-    h.frames(3);
-    assert!(!form(&h).0, "opens as the last choice");
-    h.step(&json!({"widget": "Reverse Direction"})).unwrap();
-    h.frames(2);
-    let before = form(&h).1;
-    h.step(&json!({"widget": "Move", "near": ROW})).unwrap();
-    h.frames(3);
-    assert_eq!(form(&h), (true, format!("-({before})"), 1), "a reversed extrude goes the other way");
-    if let Some((.., distance)) = h.app.dialog.as_mut().and_then(Dialog::primary) {
-        *distance = "4 mm".into();
-    }
-    h.frames(3);
+    assert_eq!(press_pull_form(&h), (true, "4 mm".into(), 1), "the typed distance stays");
     h.step(&json!({"key": "Enter"})).unwrap();
     h.settle();
     assert!(h.app.dialog.is_none());
@@ -1847,7 +1804,6 @@ fn press_pull_s_flat_face_row_switches_between_move_and_extrude() {
     h.step(&json!({"call": "ui.editFeature", "params": {"feature": made}})).unwrap();
     h.frames(3);
     assert!(h.app.dialog.as_ref().is_some_and(|d| !d.press_pull && matches!(&d.kind, Kind::OffsetFaces { distance } if distance == "4 mm")));
-    assert!(h.widget(ROW).is_none(), "an edit has no row");
     h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
     h.settle();
     h.app.run("edit.undo", json!({})).unwrap();
@@ -1855,21 +1811,38 @@ fn press_pull_s_flat_face_row_switches_between_move_and_extrude() {
     assert_eq!(h.app.session.doc.features.len(), 1);
 }
 
-/// A 20 × 20 × 10 box with its top selected and Press Pull started on it.
-fn press_pull_on_a_top() -> (crate::scenario::Harness, Sel) {
+/// Whether the Press Pull window moves its faces, its distance and how many picks it has.
+fn press_pull_form(h: &crate::scenario::Harness) -> (bool, String, usize) {
+    let d = h.app.dialog.as_ref().expect("the window is open");
+    assert!(d.press_pull);
+    let (moves, distance) = match &d.kind {
+        Kind::OffsetFaces { distance } => (true, distance.clone()),
+        Kind::Extrude { distance, .. } => (false, distance.clone()),
+        other => panic!("{other:?}"),
+    };
+    (moves, distance, d.inputs[0].items.len())
+}
+
+/// Two 20 × 20 × 10 boxes with the first one's top selected and Press Pull started on it. The tops
+/// of both: with the second's picked too the window extrudes, without it the window moves (#20226).
+fn press_pull_on_a_top() -> (crate::scenario::Harness, Sel, Sel) {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0]})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [40, 0, 0], "operation": "new"})).unwrap();
     let top = face(&h.app, Vec3::new(10.0, 10.0, 10.0));
+    let other = crate::dialogs::face_sel(&h.app.session, Vec3::new(50.0, 10.0, 10.0)).unwrap();
     h.app.session.selection = vec![top.clone()];
     h.step(&json!({"start": "solid.press_pull"})).unwrap();
     h.frames(3);
-    (h, top)
+    (h, top, other)
 }
 
-/// Chooses `side` in the Flat face row.
-fn choose_flat_face(h: &mut crate::scenario::Harness, side: &str) {
-    h.step(&json!({"widget": side, "near": "Flat face"})).unwrap();
+/// Picks `sel` in the open window, or takes it out when it is picked, and checks that the window
+/// then moves its faces or not.
+fn toggle_pick(h: &mut crate::scenario::Harness, sel: &Sel, moves: bool) {
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, sel.clone());
     h.frames(3);
+    assert_eq!(press_pull_form(h).0, moves);
 }
 
 /// Types `text` over the window's distance.
@@ -1880,69 +1853,63 @@ fn type_distance(h: &mut crate::scenario::Harness, text: &str) {
     h.frames(2);
 }
 
-/// Cancel after the Flat face row changed the window puts back the selection Press Pull started
-/// from, not the picks made in the window (#20226).
+/// Cancel after the picks switched the window puts back the selection Press Pull started from, not
+/// the picks made in the window (#20226).
 #[test]
-fn cancel_after_switching_the_flat_face_row_restores_the_first_selection() {
+fn cancel_after_the_picks_switch_press_pull_restores_the_first_selection() {
     for instead in [false, true] {
-        let (mut h, top) = press_pull_on_a_top();
-        let side = face(&h.app, Vec3::new(20.0, 10.0, 5.0));
-        let d = h.app.dialog.as_mut().unwrap();
-        d.pick(&h.app.session, side.clone());
+        let (mut h, top, other) = press_pull_on_a_top();
+        toggle_pick(&mut h, &other, false);
         if instead {
-            d.pick(&h.app.session, top.clone());
+            toggle_pick(&mut h, &top, true);
         }
-        let picked = if instead { vec![side] } else { vec![top.clone(), side] };
-        assert_eq!(d.inputs[0].items, picked);
-        choose_flat_face(&mut h, "Extrude");
-        let d = h.app.dialog.as_ref().unwrap();
-        assert!(matches!(d.kind, Kind::Extrude { .. }) && d.inputs[0].items == picked);
+        let picked = if instead { vec![other] } else { vec![top.clone(), other] };
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, picked);
         h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
         assert!(h.app.dialog.is_none());
         assert_eq!(h.app.session.selection, vec![top], "instead {instead}");
     }
 }
 
-/// A Press Pull window dragged aside stays there when the Flat face row switches it (#20226).
+/// A Press Pull window dragged aside stays there when its picks switch it (#20226).
 #[test]
-fn a_dragged_window_stays_put_when_the_flat_face_row_switches_it() {
-    let (mut h, _) = press_pull_on_a_top();
+fn a_dragged_window_stays_put_when_the_picks_switch_press_pull() {
+    let (mut h, _, other) = press_pull_on_a_top();
     let title = crate::scenario::handle_at("dialog:title").unwrap();
     h.call("ui.drag", json!({"x0": title.x, "y0": title.y, "x1": title.x - 300.0, "y1": title.y, "steps": 8}));
     h.frames(4);
     let left = |h: &crate::scenario::Harness| h.app.viewport.dialog_rect.unwrap().min.x;
     let dragged = left(&h);
-    for side in ["Extrude", "Move"] {
-        choose_flat_face(&mut h, side);
-        assert!((left(&h) - dragged).abs() < 50.0, "{side}: dragged to {dragged}, now at {}", left(&h));
+    for moves in [false, true] {
+        toggle_pick(&mut h, &other, moves);
+        assert!((left(&h) - dragged).abs() < 50.0, "moves {moves}: dragged to {dragged}, now at {}", left(&h));
     }
 }
 
-/// A distance typed in Move that reads as Extrude's start distance is still a typed one: it stays
-/// through Extrude and back (#20226).
+/// A distance typed for a move that reads as Extrude's start distance is still a typed one: it
+/// stays when another body's face turns the window to Extrude, and back (#20226).
 #[test]
-fn a_typed_distance_like_extrude_s_start_survives_the_flat_face_row() {
-    let (mut h, _) = press_pull_on_a_top();
+fn a_typed_distance_like_extrude_s_start_survives_the_switch() {
+    let (mut h, _, other) = press_pull_on_a_top();
     let start = crate::dialogs::extrude_start_distance(&h.app);
     type_distance(&mut h, &start);
-    choose_flat_face(&mut h, "Extrude");
-    choose_flat_face(&mut h, "Move");
-    let kind = &h.app.dialog.as_ref().unwrap().kind;
-    assert!(matches!(kind, Kind::OffsetFaces { distance } if *distance == start), "{start}: {kind:?}");
+    toggle_pick(&mut h, &other, false);
+    toggle_pick(&mut h, &other, true);
+    assert_eq!(press_pull_form(&h), (true, start, 1));
 }
 
 /// A reversed extrude's distance typed as a formula (`=3 mm`) moves the face 3 mm the other way
 /// (#20226).
 #[test]
 fn a_reversed_formula_distance_is_negated_for_move() {
-    let (mut h, _) = press_pull_on_a_top();
-    choose_flat_face(&mut h, "Extrude");
+    let (mut h, _, other) = press_pull_on_a_top();
+    toggle_pick(&mut h, &other, false);
     h.step(&json!({"widget": "Reverse Direction"})).unwrap();
     h.frames(2);
     type_distance(&mut h, "=3 mm");
-    choose_flat_face(&mut h, "Move");
-    let Some(Kind::OffsetFaces { distance }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("{:?}", h.app.dialog) };
-    assert_eq!(h.app.session.doc.eval(distance, ValueKind::Length).ok(), Some(-3.0), "{distance}");
+    toggle_pick(&mut h, &other, true);
+    let distance = press_pull_form(&h).1;
+    assert_eq!(h.app.session.doc.eval(&distance, ValueKind::Length).ok(), Some(-3.0), "{distance}");
 }
 
 /// Whether an accessibility node labeled `text` is drawn inside the published rect
