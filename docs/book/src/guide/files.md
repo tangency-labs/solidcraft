@@ -344,7 +344,8 @@ runs: holes filled over their own corners, doubled, flipped and stray facets put
 the repair cannot close is refused, naming the edges left.
 
 **Replace source mesh** is on by default: the solid takes the mesh body's place and name. Untick
-it (`replace_source: false`) to keep the mesh and add the solid beside it as `<mesh> Solid`.
+it (`replace_source: false`) to keep the mesh and add the solid beside it as `<mesh> Solid`, where
+the mesh shows: a placement of the mesh is built into the new solid.
 
 To convert a standalone STL file without adding it to the open design, use
 `file.stl_to_step` with `input` and `output` paths. It imports the STL into a temporary design,
