@@ -202,15 +202,8 @@ fn polyhedron_record(hs: &[HalfSpace], verts: &[Vec3], faces: &[(usize, Vec<usiz
 /// came from (face certificates: sketches and press-pulls attach to them), and the body keeps
 /// the lines its faces were split along on purpose.
 pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
-    shell_ending_square(b, open, &[], thickness)
-}
-
-/// [`shell`], the walls beside the opened faces at `square` (picks of `open`) ending square at
-/// their edges where such a face is a cone, instead of running on to it: a variable-radius
-/// Fillet's round, which a body does not tell from a tapered corner.
-pub fn shell_ending_square(b: &Body, open: &[Vec3], square: &[Vec3], thickness: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "shell");
-    crate::offset_backend::shell(b, open, square, thickness)?.inherit_split_lines(&[b]).with_shell_planar_sources(b, thickness, open)
+    crate::offset_backend::shell(b, open, thickness)?.inherit_split_lines(&[b]).with_shell_planar_sources(b, thickness, open)
 }
 
 /// Grow the closed solid `b` by `distance` along its faces' outward normals (negative: shrink it),

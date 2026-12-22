@@ -4453,12 +4453,10 @@ fn a_variable_round_runs_from_its_start() {
 /// The round takes no less than the constant round of its smallest radius and no more than that
 /// of its largest on the same edge: between two planes the region a ball of radius r cuts off
 /// at the edge grows with r. The body has the upright boss's faces, edges and vertices; the round
-/// is one face, which carries the round's definition where the law stays positive: a law that
-/// runs out to nothing past the edge's foot (the plate's cases, and 2 to 0 alone) leaves the
-/// round a skin held to the tolerance (#15256) without its definition (that is
-/// tangency-labs/solidcraft#15657), while 2 to 1 alone stays positive and keeps it. (The upright
-/// boss's own round compared to this before; a linear round between planes is now its cone
-/// where the cone covers it, T-5031, so the rule is stated for the drafted one.)
+/// is one face, which carries the round's definition as the upright boss's round does: a law
+/// that runs out to nothing past the edge's foot (the plate's cases, and 2 to 0 alone) leaves
+/// the upright round a skin held to the tolerance (#15256) without its definition too (that is
+/// tangency-labs/solidcraft#15657), while 2 to 1 alone stays positive and keeps it.
 #[test]
 fn a_variable_round_on_a_drafted_boss_s_upright_edge_builds() {
     use solidcore_ops::{boolean::boolean, BooleanOp};
@@ -4557,13 +4555,9 @@ fn a_variable_round_on_a_drafted_boss_s_upright_edge_builds() {
             removed > least && removed < most,
             "{case}: removed {removed}, not between {least} and {most}"
         );
-        let (_, _, upright_counts) = round(0.0, plate, end);
+        let (_, upright, upright_counts) = round(0.0, plate, end);
         assert_eq!(defined.len(), 1, "{case}: the round's faces");
-        // the drafted round carries its definition where its law stays positive past the
-        // edge's foot (2 to 1 alone), as the upright one did before a linear round between
-        // planes was built as its cone (which the upright one now is where it is covered)
-        let keeps = !plate && end > 0.0;
-        assert_eq!(defined, vec![keeps], "{case}: the round's definition");
+        assert_eq!(defined, upright, "{case}: the round's definition");
         assert_eq!(counts, upright_counts, "{case}: faces, edges, vertices");
     }
 }
@@ -4576,9 +4570,7 @@ fn a_variable_round_on_a_drafted_boss_s_upright_edge_builds() {
 /// 10 s at opt 3), its net 23 inner knots along the round; now 3 and 66 (0.6 s), and 1.
 /// The net is the balls' envelope within its certified bound wherever sampled (its distance
 /// from the law's balls, measured without the certificate: 1.6e-14, the bound 3.2e-6), and
-/// the body is sound. (T-5031: a linear law between planes is now built as its cone, with no
-/// net; the law here is two linear pieces, 2 to 4 to 5, so the round is two nets, each its
-/// side's balls' envelope, 1.6e-14 and 1.7e-14 off them against bounds 1.0e-8 and 2.4e-10.)
+/// the body is sound.
 #[test]
 fn a_variable_round_s_net_is_certified_on_wide_pieces() {
     all_fixes();
@@ -4586,17 +4578,7 @@ fn a_variable_round_s_net_is_certified_on_wide_pieces() {
     let (from, middle) = ([10.0, 0.0, 30.0], [10.0, 10.0, 30.0]);
     let e = edge_at(&b, middle);
     let start = vertex_at(&b, from);
-    // a law of two linear pieces, 2 to 4 to 5 (r = 2 + 4 y, then 3 + 2 y): a linear one
-    // between planes is built as its cone, which leaves no procedural net
-    fillet_variable(
-        &b,
-        e,
-        start,
-        1,
-        &[0.0, 0.0, 0.5, 1.0, 1.0],
-        &[2.0, 4.0, 5.0],
-    )
-    .unwrap();
+    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     let (_, made) = kernel_copy(&b);
     // the ball of radius 2 at the start touches the faces x = 10 and z = 30
@@ -4633,13 +4615,7 @@ fn a_variable_round_s_net_is_certified_on_wide_pieces() {
                     d.min().y + c * (d.max().y - d.min().y),
                 );
                 let p = net.evaluate_point(uv).unwrap();
-                // each piece is the envelope of its own side's balls, its law carried on past
-                // the corner (where the round's trim cuts it), so a point of either piece's net
-                // is on one side's envelope
-                let off = balls
-                    .off(p, |y| 2.0 + 4.0 * y)
-                    .min(balls.off(p, |y| 3.0 + 2.0 * y));
-                worst = worst.max(off);
+                worst = worst.max(balls.off(p, |y| 2.0 + 3.0 * y));
             }
         }
         eprintln!(
@@ -4649,8 +4625,7 @@ fn a_variable_round_s_net_is_certified_on_wide_pieces() {
         assert!(inner.len() <= 2, "{} inner knots", inner.len());
         assert!(worst <= bound, "{worst} over {bound}");
     }
-    // the law's corner splits the round in two pieces
-    assert_eq!(rounds, 2);
+    assert_eq!(rounds, 1);
 }
 
 /// tangency-labs/solidcraft#18324: a kernel a boolean copies for its workers shares the
@@ -4665,17 +4640,7 @@ fn a_kernel_sharing_a_recertify_memo_certifies_nothing_the_parent_did() {
     let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
     let e = edge_at(&b, [10.0, 10.0, 30.0]);
     let start = vertex_at(&b, [10.0, 0.0, 30.0]);
-    // a law of two linear pieces, 2 to 4 to 5: a linear one between planes is built as its
-    // cone, which leaves no procedural face
-    fillet_variable(
-        &b,
-        e,
-        start,
-        1,
-        &[0.0, 0.0, 0.5, 1.0, 1.0],
-        &[2.0, 4.0, 5.0],
-    )
-    .unwrap();
+    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
     let (record, _) = b.to_record().unwrap();
     let blends = record
         .faces
@@ -4734,17 +4699,7 @@ fn a_records_procedural_blend_is_certified_once_on_a_kernel() {
     let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
     let e = edge_at(&b, [10.0, 10.0, 30.0]);
     let start = vertex_at(&b, [10.0, 0.0, 30.0]);
-    // a law of two linear pieces, 2 to 4 to 5: a linear one between planes is built as its
-    // cone, which leaves no procedural face
-    fillet_variable(
-        &b,
-        e,
-        start,
-        1,
-        &[0.0, 0.0, 0.5, 1.0, 1.0],
-        &[2.0, 4.0, 5.0],
-    )
-    .unwrap();
+    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
     let (record, _) = b.to_record().unwrap();
     let blends = record
         .faces
@@ -4833,17 +4788,7 @@ fn a_record_a_kernel_wrote_is_read_back_without_certifying_its_blends_again() {
     let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
     let e = edge_at(&b, [10.0, 10.0, 30.0]);
     let start = vertex_at(&b, [10.0, 0.0, 30.0]);
-    // a law of two linear pieces, 2 to 4 to 5: a linear one between planes is built as its
-    // cone, which leaves no procedural face
-    fillet_variable(
-        &b,
-        e,
-        start,
-        1,
-        &[0.0, 0.0, 0.5, 1.0, 1.0],
-        &[2.0, 4.0, 5.0],
-    )
-    .unwrap();
+    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
     let (record, _) = b.to_record().unwrap();
     let blends = record
         .faces
@@ -4903,17 +4848,7 @@ fn a_records_blend_faces_keep_their_uv_trims_on_read() {
     let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
     let e = edge_at(&b, [10.0, 10.0, 30.0]);
     let start = vertex_at(&b, [10.0, 0.0, 30.0]);
-    // a law of two linear pieces, 2 to 4 to 5: a linear one between planes is built as its
-    // cone, which leaves no procedural face
-    fillet_variable(
-        &b,
-        e,
-        start,
-        1,
-        &[0.0, 0.0, 0.5, 1.0, 1.0],
-        &[2.0, 4.0, 5.0],
-    )
-    .unwrap();
+    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
     let (record, _) = b.to_record().unwrap();
     let mut k = Kernel {
         fixes: solidcore::kernel::UpstreamFixes::all(),
@@ -4959,17 +4894,7 @@ fn a_records_unchecked_blend_faces_keep_their_uv_trims_on_read() {
     let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
     let e = edge_at(&b, [10.0, 10.0, 30.0]);
     let start = vertex_at(&b, [10.0, 0.0, 30.0]);
-    // a law of two linear pieces, 2 to 4 to 5: a linear one between planes is built as its
-    // cone, which leaves no procedural face
-    fillet_variable(
-        &b,
-        e,
-        start,
-        1,
-        &[0.0, 0.0, 0.5, 1.0, 1.0],
-        &[2.0, 4.0, 5.0],
-    )
-    .unwrap();
+    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
     let (record, _) = b.to_record().unwrap();
     let unchecked: Vec<usize> = record
         .faces
@@ -7968,21 +7893,12 @@ fn a_sloped_rib_rolls_over_beside_a_round_built_unproved() {
     let b2 = nearest_edge(&bare, [-5.0, 1.0, 0.0]);
     blend(&bare, Blend::Round, &[b1, b2], &[r], &[], Corners::Filled).unwrap();
     let rolled = 2216.0 - bare.volume(1e-12).unwrap();
-    // the block's far bottom edge x = -20, z = -5, rounded 2 to 1 through 1.8 with the setting
-    // off (a quadratic law: a linear one between planes is built as its cone, with no
-    // procedural face)
+    // the block's far bottom edge x = -20, z = -5, rounded 2 to 1 with the setting off
     let b = sloped_rib(1.0);
     let far = nearest_edge(&b, [-20.0, 0.0, -5.0]);
     let start = vertex_at(&b, [-20.0, -10.0, -5.0]);
     solidcore_ops::session::certifying(false, || {
-        fillet_variable(
-            &b,
-            far,
-            start,
-            2,
-            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-            &[2.0, 1.8, 1.0],
-        )
+        fillet_variable(&b, far, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0])
     })
     .unwrap();
     let (mut record, _) = b.to_record().unwrap();
@@ -31544,9 +31460,8 @@ fn cone_round_area(angle: f64, length: f64, r0: f64, r1: f64) -> f64 {
 
 /// The cone of a linear variable round has the closed form's area ([`cone_round_area`]) and the
 /// part the rolling ball's volume ([`rolling_ball_cut`]), whatever the angle of its edge: where
-/// the round turns past 91 degrees (an edge sharper than some 89) the cone's net has two spans,
-/// and a boundary drawn wrong on the second left the area off by up to 0.023 mm2 with the
-/// volume right.
+/// the round turns past 91 degrees (an edge sharper than some 89) a boundary drawn wrong once left
+/// the area off by up to 0.023 mm2 with the volume right.
 #[test]
 fn a_linear_variable_round_has_its_cone_s_area_at_any_edge_angle() {
     use solidcore_record::brep::Surface as S;
@@ -31584,7 +31499,7 @@ fn a_linear_variable_round_has_its_cone_s_area_at_any_edge_angle() {
         assert!(rel(got, want) < 1e-9, "{case}: volume {got} vs {want}");
         let (record, order) = b.to_record().unwrap();
         let cones: Vec<usize> = (0..record.faces.len())
-            .filter(|&i| matches!(record.faces[i].surface, S::Cone { .. }))
+            .filter(|&i| matches!(record.faces[i].surface, S::Blend { .. }))
             .collect();
         assert_eq!(cones.len(), 1, "{case}");
         let got = b.face_area(&order, cones[0], 1e-10).unwrap();
@@ -31595,8 +31510,8 @@ fn a_linear_variable_round_has_its_cone_s_area_at_any_edge_angle() {
 }
 
 /// A block 60 x 40 x 20 with its upright edge at the origin rounded from `r0` to `r1`, shelled
-/// inward with the round open and named to end its walls square (`shell_ending_square`, as the
-/// app names a variable round): they do at its two rails, at every wall thickness. The same rule holds where the insets of the two sides meet before they reach the
+/// inward with the round open: its walls end square at the round's two rails, at every wall
+/// thickness. The same rule holds where the insets of the two sides meet before they reach the
 /// round (a wall thicker than the material beside it, its radius times `1 - 1/√2`) and where they
 /// would cross it, so one formula gives the volume on both sides of that step (1.435 for a radius
 /// of 4.9). Were they run on to the round where they reach it, a wall of 1.44 would make a part 44
@@ -31638,15 +31553,7 @@ fn a_block_shelled_open_through_a_variable_round_ends_its_walls_square() {
             .face_at(&order, [middle, middle, 10.0], 0.1)
             .unwrap()
             .unwrap();
-        solidcore_ops::offset::shell_ending_square(
-            b,
-            &order,
-            &[round],
-            &[round],
-            -wall,
-            solidcore_ops::Contract::Proved,
-        )
-        .unwrap_or_else(|e| panic!("{case}: {e}"));
+        solidcore_ops::shell(b, &order, &[round], -wall).unwrap_or_else(|e| panic!("{case}: {e}"));
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
         let inset = (60.0 - 2.0 * wall) * (40.0 - 2.0 * wall) * (20.0 - 2.0 * wall);
         let (low, high) = (wall, 20.0 - wall);
@@ -31657,9 +31564,9 @@ fn a_block_shelled_open_through_a_variable_round_ends_its_walls_square() {
     }
 }
 
-/// The corner of a tapered block is a cone, as a round of evenly changing radius is. Opened and
-/// not named to end its walls square, it has the walls beside it run on to it, as a round of one
-/// radius has. A 60 x 40 outline with a corner of radius 5, 20 high, its sides leaning 5 degrees
+/// The corner of a tapered block is a cone, as a round of evenly changing radius is, but it carries
+/// no rolling ball's definition. Opened, it has the walls beside it run on to it, as a round of
+/// one radius has. A 60 x 40 outline with a corner of radius 5, 20 high, its sides leaning 5 degrees
 /// out or in, walls 0.8 and 1.2.
 ///
 /// At each height the outline and its corner's radius `r` have grown by the lean, and a side's
@@ -31814,7 +31721,8 @@ fn a_prism_with_a_steep_round_on_its_sharp_edge_shells() {
 /// envelope, a right circular cone about the balls' centres' line, built in closed form
 /// (`exact_round::cone`): on brep-bench's cube edge (1 to 2, and the same from the edge's other
 /// end), hexagonal prism edge (1 to 4, the faces at 120 degrees) and L block's inside edge (1
-/// to 3, concave, its arc of 92 degrees two of the kernel's circle spans) its face is a cone, the
+/// to 3, concave, its arc of 92 degrees two of the kernel's circle spans) its face is one blend of that
+/// definition on the cone's own net, the
 /// body valid, its volume the derived rolling-ball volume ([`rolling_ball_cut`]) to 1e-9, and
 /// its normal along each rail the face's beside it (G1, 0 degrees).
 #[test]
@@ -31967,7 +31875,7 @@ fn a_linear_variable_round_between_planes_is_its_cone() {
         );
         let (record, _) = b.to_record().unwrap();
         let cones: Vec<usize> = (0..record.faces.len())
-            .filter(|&i| matches!(record.faces[i].surface, S::Cone { .. }))
+            .filter(|&i| matches!(record.faces[i].surface, S::Blend { .. }))
             .collect();
         assert_eq!(
             cones.len(),
@@ -31975,14 +31883,6 @@ fn a_linear_variable_round_between_planes_is_its_cone() {
             "{}: {:?}",
             case.name,
             record.faces.iter().map(|f| &f.surface).collect::<Vec<_>>()
-        );
-        assert!(
-            !record
-                .faces
-                .iter()
-                .any(|f| matches!(f.surface, S::Blend { .. })),
-            "{}: a procedural face is left",
-            case.name
         );
         // G1 along both rails: the cone's normal there is a face's beside it
         let cone = FaceSurface::of(&record, cones[0]).unwrap();

@@ -121,19 +121,18 @@ pub(crate) fn shell(body: &Body, points: &[[f64; 3]], tolerance: f64, thickness:
         return Err(Error::Argument);
     }
     let open = picked_faces("smlib_shell", body, points, tolerance)?;
-    shell_faces(body, &open, &[], thickness)
+    shell_faces(body, &open, thickness)
 }
 
-/// Open faces identified in the operand's own order, carrying that order through the copy; the
-/// walls beside those in `square` end square (`solidcore_ops::offset::shell_ending_square`).
-pub(crate) fn shell_faces(body: &Body, open: &[usize], square: &[usize], thickness: f64) -> Result<Body> {
+/// Open faces identified in the operand's own order, carrying that order through the copy.
+pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64) -> Result<Body> {
     if open.len() > crate::MAX_POINTS || !distance_ok(thickness) {
         return Err(Error::Argument);
     }
     const CALL: &str = "smlib_shell";
     let (w, order) = ordered_copy(CALL, body)?;
     match ops_as(CALL, &[("brep", body)], offset_error, || {
-        solidcore_ops::offset::shell_ending_square(&w, &order, open, square, thickness, solidcore_ops::Contract::Closed)
+        solidcore_ops::offset::shell_with(&w, &order, open, thickness, solidcore_ops::Contract::Closed)
     }) {
         Ok(()) => Ok(w),
         // (#18568) said why where a face's outline touches itself: the copy was put back as it

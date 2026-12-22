@@ -11,16 +11,16 @@ fn face_types(s: &mut Session) -> Value {
 /// `fillet/variable-radius-edge`), when the round was traced as a procedural blend face (6
 /// planes and one other; volume 995.0090583084769 mm3, 6e-13 over the rolling ball's closed
 /// form). This build makes a linear round on a straight edge between planes in closed form,
-/// as its balls' cone (the blend family's pending result version,
-/// `blend-linear-variable-round-cone.txt`): built here, its round is one cone face and the part
+/// on its balls' cone (the blend family's pending result version,
+/// `blend-linear-variable-round-cone.txt`): built here, its round is one blend face and the part
 /// the closed form 1000 - A (2^3 - 1^3) / (3 k), k = 0.1 and A = 1 / (1 - k^2) - sqrt(1 + k^2)
 /// arccos(sqrt((1 + k^2) / 2)) sqrt(2) / (1 - k^2)^(3/2) the corner's area at radius 1 (the
 /// rolling ball's, varrad-measure-b), to 1e-12. The saved file opens as saved; its recheck
-/// rebuilds the round as this build's cone, the part the same shape to well within its
+/// rebuilds the round as this build's, the part the same shape to well within its
 /// tolerance (6e-10 mm3), so nothing is said to have come out differently.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form
-fn a_linear_variable_round_saved_by_0_67_1_is_rebuilt_as_its_cone() {
+fn a_linear_variable_round_saved_by_0_67_1_is_rebuilt_on_its_cone() {
     let saved_volume = 995.0090583084769;
     let k = 0.1_f64;
     let q = (1.0 + k * k) / 2.0;
@@ -34,7 +34,7 @@ fn a_linear_variable_round_saved_by_0_67_1_is_rebuilt_as_its_cone() {
     round(&mut fresh);
     let now = volume(&mut fresh);
     assert!(((now - closed_form) / closed_form).abs() < 1e-12, "{now} vs {closed_form}");
-    assert_eq!(face_types(&mut fresh)["cone"], json!(1));
+    assert_eq!(face_types(&mut fresh)["other"], json!(1));
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-round-cube-edge-0.67.1.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
@@ -43,13 +43,13 @@ fn a_linear_variable_round_saved_by_0_67_1_is_rebuilt_as_its_cone() {
     let said = opened.settle_recheck(true).join(" ");
     assert!(!said.contains("came out differently"), "{said}");
     assert!(((volume(&mut opened) - closed_form) / closed_form).abs() < 1e-12, "{said}");
-    assert_eq!(face_types(&mut opened)["cone"], json!(1), "{said}");
+    assert_eq!(face_types(&mut opened)["other"], json!(1), "{said}");
 }
 
 /// SolidCraft 0.69.0 saved `shell-open-at-variable-round-0.69.0.sc`: a block 60 x 40 x 20 with its
 /// upright edge at the origin rounded from 3 to 3.5, shelled 1.5 with the round open. The material
 /// beside the round is thinner than the wall, so the walls beside it end square at its rails. With
-/// the round built as a cone the shell is the same one: it opens and rechecks with no error and
+/// the round built on its cone the shell is the same one: it opens and rechecks with no error and
 /// nothing said to have come out differently.
 ///
 /// Its volume (derived in solidcore-ops' `a_block_shelled_open_through_a_variable_round_ends_its_walls_square`)
@@ -68,14 +68,14 @@ fn a_shell_open_at_a_variable_round_saved_by_0_69_0_stays() {
 }
 
 /// A Shell opened at a variable round ends the walls beside it square, as before the round was
-/// built as a cone: a block 60 x 40 x 20 with its edge at the origin rounded from 4.9 to 5.1, at
+/// built on its cone: a block 60 x 40 x 20 with its edge at the origin rounded from 4.9 to 5.1, at
 /// walls either side of 1.435, where the insets of the two sides begin to cross the round. The
 /// same formula gives both volumes (derived in solidcore-ops'
 /// `a_block_shelled_open_through_a_variable_round_ends_its_walls_square`). It holds for the round's
-/// mirrored copy too, and for a round a later feature cuts short, which the Fillet still made.
+/// mirrored copy too, and for a round a later feature cuts short.
 ///
-/// The same part imported from STEP is a block with a cone, which no Fillet of the design made:
-/// its walls run on to the cone, as they did before, and it is the larger part.
+/// The same part imported from STEP is a block with a cone that carries no rolling ball's
+/// definition: its walls run on to the cone, as they did before, and it is the larger part.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form
 fn a_shell_open_at_a_variable_round_ends_square_and_at_an_imported_cone_runs_on() {

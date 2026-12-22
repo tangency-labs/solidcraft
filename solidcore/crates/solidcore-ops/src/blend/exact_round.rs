@@ -23,7 +23,8 @@
 use solidcore::blend::exact_round::{
     self as x, arc, ball_centre, corner_face, curve_points, grown, interval_has_length,
     keep_definitions, line_parameter, overlap, plane_loops_hold, plane_pcurve, round_face,
-    same_point, surface_points, End, KeptCorner, KeptRound, PlaneEdge, Round, RoundFace, Side,
+    same_point, surface_points, End, KeptCorner, KeptLinear, KeptRound, PlaneEdge, Round,
+    RoundFace, Side,
 };
 use solidcore::eval as k;
 use solidcore::topology::brep::p3::brep_copy;
@@ -62,9 +63,8 @@ pub(crate) enum Made {
     },
     /// A corner's patch on the ball of `radius` about `centre`.
     Corner { centre: x::V3, radius: f64 },
-    /// A round whose radius varies along its edge ([`cone`]): a piece of its cone, with no
-    /// definition of a class beside it.
-    Cone,
+    /// A round whose radius varies along its edge ([`cone`]), by its balls.
+    Linear(x::LinearRolling),
 }
 
 /// One use of an edge on a face.
@@ -1217,9 +1217,14 @@ fn build(
             },
         ];
         let fi = u32::try_from(faces.len()).ok()?;
+        // (a varying round's face is its net alone: its definition is put on it in the body)
+        let nurbs = match rf.rolling {
+            Some(_) => None,
+            None => Some(record_surface(rf.net).ok()?),
+        };
         faces.push(r::Face {
             surface: record_surface(rf.label).ok()?,
-            nurbs: Some(record_surface(rf.net).ok()?),
+            nurbs,
             domain: rf.domain,
             loops: vec![Loop::Edges { edges: uses }],
         });
@@ -1230,14 +1235,13 @@ fn build(
             forward: rd.round.convex(),
         });
         made.push(fi);
-        made_as.push(if rd.round.varies() {
-            Made::Cone
-        } else {
-            Made::Round {
+        made_as.push(match rf.rolling {
+            Some(rolling) => Made::Linear(rolling),
+            None => Made::Round {
                 supports: [rd.uses[0].face, rd.uses[1].face],
                 radius: rd.round.radius(),
                 centre: ends.get(ri)?[0].centre,
-            }
+            },
         });
     }
     // each corner's patch: the ball's triangle between its three contacts, bounded by the three
@@ -1682,7 +1686,7 @@ fn rounds_on(
             .position(|f| *f == Some(input))
             .and_then(|i| made_order.faces.get(i).copied())
     };
-    let (mut kept_rounds, mut kept_corners) = (Vec::new(), Vec::new());
+    let (mut kept_rounds, mut kept_corners, mut kept_linear) = (Vec::new(), Vec::new(), Vec::new());
     for (&face, made_as) in made.iter().zip(&rounded.made_as) {
         match *made_as {
             Made::Round {
@@ -1705,10 +1709,10 @@ fn rounds_on(
                 centre,
                 radius,
             }),
-            Made::Cone => {}
+            Made::Linear(rolling) => kept_linear.push(KeptLinear { face, rolling }),
         }
     }
-    match keep_definitions(k, &mut out, &kept_rounds, &kept_corners) {
+    match keep_definitions(k, &mut out, &kept_rounds, &kept_corners, &kept_linear) {
         Ok(()) => {}
         Err(e) if e.is_cancelled() => return Err(e),
         Err(_) => return Ok(None),

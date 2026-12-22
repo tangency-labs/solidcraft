@@ -899,6 +899,18 @@ impl ConeOf {
     }
 }
 
+/// The balls of a round whose radius runs linearly along its edge, over its net's v from 0 to 1:
+/// what its definition is made of ([`keep_definitions`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LinearRolling {
+    /// The centres of the balls at v = 0 and v = 1; the others lie on the line between them.
+    pub centres: [V3; 2],
+    /// Those balls' radii.
+    pub radii: [f64; 2],
+    /// Where those balls touch the face at u = 0, and the face at u = 1.
+    pub rails: [[V3; 2]; 2],
+}
+
 /// A round's face: its cylinder and the net it is parameterised on (u along the section's arc,
 /// v along the edge in its contact lines' parameter), its domain, its contact lines and the
 /// pcurves of its loop.
@@ -906,6 +918,8 @@ impl ConeOf {
 pub struct RoundFace {
     /// The cylinder.
     pub label: Surface,
+    /// The balls a round of a varying radius is rolled by; `None` for a constant one.
+    pub rolling: Option<LinearRolling>,
     /// The net: the start's end arc, as its rational quadratic, swept along the edge.
     pub net: Surface,
     /// The net's box.
@@ -978,6 +992,7 @@ pub fn round_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<Rou
     // side 0's contact line at u = ua, side 1's at u = ub
     let (ua, ub) = if u0_side == 0 { (0.0, 1.0) } else { (1.0, 0.0) };
     Some(RoundFace {
+        rolling: None,
         // its origin on the axis at the lines' parameter 0
         label: Surface::Cylinder {
             frame: Frame {
@@ -1007,14 +1022,15 @@ pub fn round_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<Rou
 /// (square on a plane, at the edge's start and end): a piece of its cone, as [`round_face`]'s
 /// is of its cylinder. `None` unless both ends are open.
 ///
-/// The net is in the cone's own parametrisation, so that the cone label proves on it: u along
-/// its circles square to its axis, as a circle's rational quadratic arc (end weights 1, the
-/// middle the cosine of half its turn), between the two contact lines, which are lines of the
-/// cone through its apex (each ball touches a face along one); v along those lines, in
-/// proportion to the height along the axis, from the lowest to the highest point of the
-/// face's two end arcs. Each row is the start's end arc seen from the apex (a central
-/// projection takes a conic's rational quadratic arc to one with weights `w eta`, `eta` each
-/// control point's height), its weights made symmetric by a change of its parameter
+/// The net is the one a rolling-ball round of this law is stored as (its definition certifies it,
+/// [`keep_definitions`]): u from 0 to 1 along the circles the balls touch their envelope in,
+/// square to the cone's axis, each one rational quadratic arc (end weights 1, the middle the
+/// cosine of half its turn) between the two contact lines, which are lines of the cone through
+/// its apex; v along those lines, in proportion to the height along the axis, from the lowest to
+/// the highest point of the face's two end arcs. Along v the net is a straight line, written as
+/// a cubic. Each row is the start's end arc seen from the apex (a central projection takes a
+/// conic's rational quadratic arc to one with weights `w eta`, `eta` each control point's
+/// height), its weights made symmetric by a change of its parameter
 /// `s -> u = s / (lambda (1 - s) + s)`, `lambda = sqrt(a0 / a2)` for weights `a`.
 ///
 /// The ends are plane sections of the cone (ellipse arcs, [`Round::section`]), so the face is
@@ -1075,13 +1091,7 @@ fn cone_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<RoundFac
     if !(exceeds(turn, 0.0) && exceeds(core::f64::consts::PI, turn)) {
         return None;
     }
-    // the kernel's spans of a circle's arc: one under 91 degrees, two under 181
-    let spans: usize = if turn.to_degrees() < 91.0 { 1 } else { 2 };
     let slope = norm(first) / height(*e0.contacts.get(u0_side)?);
-    let angle_of = |p: V3| {
-        let o = off(p);
-        det::atan2(dot(o, ax2), dot(o, ax1))
-    };
     // each end's arc as the face's loop runs it (the start's the way u does, the end's back),
     // as homogeneous control points [w p, w]
     let arc_of = |end: &End, side: usize| -> Option<[[f64; 4]; 3]> {
@@ -1116,10 +1126,11 @@ fn cone_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<RoundFac
         return None;
     }
     let v_of = |h: f64| (sense * h - lo) / (hi - lo);
-    // the rows: the circle's arc at heights lo and hi in `spans` equal spans, each a circle's
-    // rational quadratic (end weights 1, the middle the cosine of half its turn)
-    let step = turn / spans as f64;
-    let middle = det::cos(0.5 * step);
+    // the rows: the circle's arc at heights lo and hi, and at the thirds between
+    let middle = det::cos(0.5 * turn);
+    if !exceeds(middle, 0.0) {
+        return None;
+    }
     let at = |h: f64, angle: f64, reach: f64| -> V3 {
         let r = slope * h * reach;
         add(
@@ -1130,38 +1141,29 @@ fn cone_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<RoundFac
             ),
         )
     };
-    let mut homogeneous: Vec<Vec<[f64; 4]>> = Vec::new();
-    for i in 0..=2 * spans {
-        let angle = step * 0.5 * i as f64;
-        let (reach, w) = if i % 2 == 1 {
-            (1.0 / middle, middle)
-        } else {
-            (1.0, 1.0)
-        };
-        homogeneous.push(
-            [lo, hi]
-                .iter()
-                .map(|&m| {
-                    let p = at(sense * m, angle, reach);
-                    [p[0] * w, p[1] * w, p[2] * w, w]
-                })
-                .collect(),
-        );
-    }
-    let mut u_knots = vec![0.0, 0.0, 0.0];
-    for i in 1..spans {
-        let k = i as f64 / spans as f64;
-        u_knots.extend([k, k]);
-    }
-    u_knots.extend([1.0, 1.0, 1.0]);
+    let homogeneous = [
+        (0.0, 1.0, 1.0),
+        (0.5 * turn, 1.0 / middle, middle),
+        (turn, 1.0, 1.0),
+    ]
+    .iter()
+    .map(|&(angle, reach, w)| {
+        [lo, lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0, hi]
+            .iter()
+            .map(|&m| {
+                let p = at(sense * m, angle, reach);
+                [p[0] * w, p[1] * w, p[2] * w, w]
+            })
+            .collect()
+    })
+    .collect();
     let net = Surface::RationalSpline {
-        u_knots,
-        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
         homogeneous,
     };
-    // each end arc's pcurve: the arc cut where it crosses the rows' span ends (seen from the
-    // apex), each piece taken to its span's parameter by a change of its own parameter (linear
-    // [D] times its quadratic weight [W], in Bernstein form), v its height
+    // each end arc's pcurve: its u by a change of its own parameter (linear [D] times its
+    // quadratic weight [W], in Bernstein form), v its height
     let times = |l: [f64; 2], q: [f64; 3]| -> [f64; 4] {
         [
             l[0] * q[0],
@@ -1170,102 +1172,37 @@ fn cone_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<RoundFac
             l[1] * q[2],
         ]
     };
-    let mix = |a: [f64; 4], b: [f64; 4], t: f64| -> [f64; 4] {
-        [
-            a[0] + (b[0] - a[0]) * t,
-            a[1] + (b[1] - a[1]) * t,
-            a[2] + (b[2] - a[2]) * t,
-            a[3] + (b[3] - a[3]) * t,
-        ]
-    };
-    let eval = |h: &[[f64; 4]; 3], t: f64| -> Option<V3> {
-        let a = mix(h[0], h[1], t);
-        let b = mix(h[1], h[2], t);
-        point(&mix(a, b, t))
-    };
-    let pcurve = |h: &[[f64; 4]; 3], u_start: f64| -> Option<Curve2> {
-        // the arc's parameters where it crosses a span's end, in its order
-        let backward = u_start > 0.5;
-        let mut cuts = vec![0.0];
-        for i in 1..spans {
-            let target = step * i as f64;
-            let (mut a, mut b) = (0.0, 1.0);
-            for _ in 0..80 {
-                let m = 0.5 * (a + b);
-                let past = angle_of(eval(h, m)?) > target;
-                if past == backward {
-                    a = m;
-                } else {
-                    b = m;
-                }
-            }
-            cuts.push(0.5 * (a + b));
+    let pcurve = |h: &[[f64; 4]; 3], [ua, ub]: [f64; 2]| -> Option<Curve2> {
+        let w = [h[0][3], h[1][3], h[2][3]];
+        let z = [
+            height(point(&h[0])?),
+            height(point(&h[1])?),
+            height(point(&h[2])?),
+        ];
+        let mu0 = (w[0] * z[0] / (w[2] * z[2])).sqrt();
+        if !(mu0.is_finite() && exceeds(mu0, 0.0)) {
+            return None;
         }
-        cuts.push(1.0);
-        // its pieces, cut in turn
-        let mut rest = *h;
-        let mut done = 0.0;
-        let mut knots = vec![0.0; 4];
-        let mut points: Vec<[f64; 3]> = Vec::new();
-        for (k, pair) in cuts.windows(2).enumerate() {
-            let [_, b] = *pair else {
-                return None;
-            };
-            let tau = (b - done) / (1.0 - done);
-            let piece = if k + 1 == spans {
-                rest
-            } else {
-                let a01 = mix(rest[0], rest[1], tau);
-                let a12 = mix(rest[1], rest[2], tau);
-                let mid = mix(a01, a12, tau);
-                let left = [rest[0], a01, mid];
-                rest = [mid, a12, rest[2]];
-                left
-            };
-            done = b;
-            let w = [piece[0][3], piece[1][3], piece[2][3]];
-            let q = [point(&piece[0])?, point(&piece[1])?, point(&piece[2])?];
-            let a0 = w[0] * height(q[0]);
-            let a2 = w[2] * height(q[2]);
-            let mu0 = (a0 / a2).sqrt();
-            if !(mu0.is_finite() && exceeds(mu0, 0.0)) {
-                return None;
-            }
-            let span = if backward { spans - 1 - k } else { k };
-            let (u_lo, u_hi) = (span as f64 / spans as f64, (span + 1) as f64 / spans as f64);
-            let (ua, ub) = if backward { (u_hi, u_lo) } else { (u_lo, u_hi) };
-            let vw = [
-                w[0] * v_of(height(q[0])),
-                w[1] * v_of(height(q[1])),
-                w[2] * v_of(height(q[2])),
-            ];
-            let weight = times([mu0, 1.0], w);
-            let u = times([ua * mu0, ub], w);
-            let v = times([mu0, 1.0], vw);
-            // a later piece shares the last one's end point, but the changes of parameter give
-            // that point another weight in each: scaled to the last one's weight (which leaves
-            // the piece's curve and parameter as they are), its first control is the last one's
-            // and is left out
-            let (start, joined) = match points.last() {
-                Some([_, _, before]) => (1, before / weight[0]),
-                None => (0, 1.0),
-            };
-            if !(joined.is_finite() && exceeds(joined, 0.0)) {
-                return None;
-            }
-            for ((uc, vc), wc) in u.iter().zip(&v).zip(&weight).skip(start) {
-                points.push([uc * joined, vc * joined, wc * joined]);
-            }
-            knots.extend([b, b, b]);
-        }
-        // (the last knot's multiplicity is 4)
-        knots.push(1.0);
+        let weight = times([mu0, 1.0], w);
+        let u = times([ua * mu0, ub], w);
+        let v = times(
+            [mu0, 1.0],
+            [w[0] * v_of(z[0]), w[1] * v_of(z[1]), w[2] * v_of(z[2])],
+        );
         Some(Curve2::RationalSpline {
-            knots,
-            homogeneous: points,
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            homogeneous: u
+                .iter()
+                .zip(&v)
+                .zip(&weight)
+                .map(|((u, v), w)| [*u, *v, *w])
+                .collect(),
         })
     };
-    let arcs = [pcurve(&arcs3[0], 0.0)?, pcurve(&arcs3[1], 1.0)?];
+    let arcs = [
+        pcurve(&arcs3[0], [0.0, 1.0])?,
+        pcurve(&arcs3[1], [1.0, 0.0])?,
+    ];
     let contact = |side: usize| -> Option<Curve2> {
         Some(Curve2::Spline {
             knots: vec![t0, t0, t1, t1],
@@ -1275,27 +1212,22 @@ fn cone_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<RoundFac
             ],
         })
     };
-    // the label: its axis z along the edge (as v runs), its origin the start's ball's centre,
-    // x toward u = 0 (u runs anticlockwise about z)
-    let z = along;
-    let q0 = *e0.contacts.get(u0_side)?;
-    let offset = sub(q0, c0);
-    let x = unit(sub(offset, scale(z, dot(offset, z))))?;
-    let y = cross(z, x);
-    let r_start = norm(sub(p0, c0));
-    let cos = cone.cos2.sqrt();
-    // the radius grows along z where the cone's axis runs along it
-    let sin = (1.0 - cone.cos2).sqrt() * sense;
+    // the balls that touch the net's first and last row: a ball's circle on the cone is
+    // `cos^2` of its centre's distance from the apex up the axis, its radius `sin` of it
+    let sin = (1.0 - cone.cos2).sqrt();
+    let ball = |m: f64| {
+        let far = sense * m / cone.cos2;
+        (add(cone.apex, scale(cone.axis, far)), far * sin)
+    };
+    let ((first_centre, first_radius), (last_centre, last_radius)) = (ball(lo), ball(hi));
+    let rail = |angle: f64| [lo, hi].map(|m| at(sense * m, angle, 1.0));
     Some(RoundFace {
-        label: Surface::Cone {
-            frame: Frame {
-                origin: c0,
-                x_axis: x,
-                y_axis: y,
-            },
-            radius_at_origin: r_start / cos,
-            half_angle: det::atan2(sin, cos),
-        },
+        label: net.clone(),
+        rolling: Some(LinearRolling {
+            centres: [first_centre, last_centre],
+            radii: [first_radius, last_radius],
+            rails: [rail(0.0), rail(turn)],
+        }),
         net,
         domain: [[0.0, 1.0], [0.0, 1.0]],
         u0_side,
@@ -1596,6 +1528,16 @@ pub struct KeptRound {
     pub centre: V3,
 }
 
+/// A face of a body built from [`round_face`] for a round whose radius varies, for
+/// [`keep_definitions`].
+#[derive(Clone, Copy, Debug)]
+pub struct KeptLinear {
+    /// The round's face.
+    pub face: FaceId,
+    /// Its balls.
+    pub rolling: LinearRolling,
+}
+
 /// A corner face of a body built from [`corner_face`], for [`keep_definitions`]: the face, its
 /// ball's centre and radius.
 #[derive(Clone, Copy, Debug)]
@@ -1611,7 +1553,8 @@ pub struct KeptCorner {
 /// Each round's and corner's face of `b` given the definition the fillet sessions give theirs:
 /// a round, the exact round of the line class on its two planes (#2485); a corner, the ball's
 /// corner on its sphere bounded by its loop's curves (#2357); each certified on its face's net,
-/// as the sessions certify theirs.
+/// as the sessions certify theirs. A round whose radius varies becomes the rolling-ball blend of
+/// its law, as the sessions' is, on its own net ([`linear_blend`]).
 ///
 /// # Errors
 ///
@@ -1621,6 +1564,7 @@ pub fn keep_definitions(
     b: &mut Brep,
     rounds: &[KeptRound],
     corners: &[KeptCorner],
+    linear: &[KeptLinear],
 ) -> crate::Result<()> {
     use crate::blend::fillet_exact::ClassInputs;
     use crate::math::Point2;
@@ -1679,7 +1623,88 @@ pub fn keep_definitions(
         definition.recertify(k, surface)?;
         surface.set_corner_definition(definition);
     }
+    for round in linear {
+        let tolerance = b.tolerance();
+        let surface = b
+            .face_mut(round.face)?
+            .surface
+            .as_mut()
+            .ok_or_else(missing)?;
+        *surface = linear_blend(k, surface, &round.rolling, tolerance)?;
+    }
     Ok(())
+}
+
+/// The rolling-ball blend of a radius running linearly along the line of the balls' centres, on
+/// `net`, its cone's own ([`cone_face`]): the definition a fillet session writes for such a round,
+/// its two stations the net's first and last row. The net lies on the definition to rounding;
+/// how far it is proved to, whatever "Certify geometry" says, is the bound the definition states.
+fn linear_blend(
+    k: &Kernel,
+    net: &crate::surface::surface::Surface,
+    rolling: &LinearRolling,
+    tolerance: f64,
+) -> crate::Result<crate::surface::surface::Surface> {
+    use crate::blend::fillet_section::recertify::rebound;
+    use crate::geom::extent2d::Extent2d;
+    use crate::math::{Point3, Vec2};
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::surface::plane::Plane;
+    use crate::surface::procedural_blend::{BlendDefinitionInput, ProceduralBlend};
+    use crate::surface::surface::{Surface as KernelSurface, SurfaceKind};
+    let v3 = |a: V3| Vec3::new(a[0], a[1], a[2]);
+    let refused = |why: &'static str| crate::SolidError::invalid_input(OP_KEEP, why);
+    let SurfaceKind::BSpline(net) = net.kind() else {
+        return Err(refused("a varying round's face is not its net"));
+    };
+    let [c0, c1] = rolling.centres;
+    let [r0, r1] = rolling.radii;
+    // each face the ball rolls on: its plane by the first contact, x along the rail, its normal
+    // toward the ball, wide enough for every contact
+    let mut supports = Vec::new();
+    let mut seeds = Vec::new();
+    for [p0, p1] in rolling.rails {
+        let x = v3(sub(p1, p0));
+        let normal = v3(sub(c0, p0));
+        let length = x.length();
+        let room = length + r0.max(r1);
+        supports.push(KernelSurface::from(Plane::new(
+            v3(p0),
+            x,
+            normal.cross(x),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-room, -room, length + room, room),
+        )));
+        seeds.push(BSplineCurve::create_line_segment(
+            2,
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(length, 0.0, 0.0),
+        )?);
+    }
+    let ([s0, s1], [seed0, seed1]) = (supports.as_slice(), seeds.as_slice()) else {
+        return Err(refused("a round rolls on two faces"));
+    };
+    let leader = BSplineCurve::create_line_segment(3, v3(c0), v3(c1))?;
+    let law =
+        BSplineCurve::create_line_segment(3, Point3::new(r0, 0.0, 0.0), Point3::new(r1, 0.0, 0.0))?;
+    let input = BlendDefinitionInput {
+        supports: [s0, s1],
+        sides: [1.0, 1.0],
+        offsets: [r0, r0],
+        law: Some(&law),
+        order: 1,
+        thumbweight: 0.0,
+        leader: &leader,
+        seeds: [seed0, seed1],
+        bound: tolerance,
+        chamfer: None,
+    };
+    let mut blend = ProceduralBlend::create(k, net, &input, |order, _| order == 1)?;
+    // the net's v runs along the edge, its u across
+    blend.def.swapped = true;
+    blend.def.bound = rebound(k, &blend, tolerance)?
+        .ok_or_else(|| refused("the cone's net is not proved on its rolling ball"))?;
+    Ok(KernelSurface::from(blend))
 }
 
 const OP_KEEP: &str = "blend::exact_round::keep_definitions";

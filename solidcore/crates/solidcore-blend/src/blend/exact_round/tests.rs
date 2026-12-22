@@ -76,22 +76,10 @@ fn a_box_corner_s_ball_is_r_in_from_each_face() {
 
 /// The pcurve of each end of a linear variable round's cone, on the cone's net, is that end's
 /// arc at the same parameter, all along it: in a wedge of 170 to 45 degrees the round turns
-/// about 10 to 135 degrees, one of the kernel's circle spans under 91 and two past it, where the
-/// pcurve is two pieces. Whichever end is the larger, and for radii growing slowly or fast.
+/// about 10 to 135 degrees. Whichever end is the larger, and for radii growing slowly or fast.
 #[test]
 fn a_cone_round_s_end_pcurves_are_its_end_arcs() {
-    let piece = |knots: &[f64], t: f64| {
-        // the Bezier piece of `t` between the distinct knots, and the parameter in it
-        let mut ends = knots.to_vec();
-        ends.dedup();
-        let i = ends
-            .windows(2)
-            .position(|w| t <= w[1])
-            .unwrap_or(ends.len() - 2);
-        (i, (t - ends[i]) / (ends[i + 1] - ends[i]), ends.len() - 1)
-    };
     let length = 20.0;
-    let mut two_spans = 0;
     for wedge in [45.0_f64, 60.0, 80.0, 89.0, 90.0, 91.0, 120.0, 150.0, 170.0] {
         let w = wedge.to_radians();
         let (sin, cos) = (det::sin(w), det::cos(w));
@@ -121,9 +109,7 @@ fn a_cone_round_s_end_pcurves_are_its_end_arcs() {
             ];
             let face = round_face(&round, [&ends[0], &ends[1]], [true, true]).unwrap();
             let Surface::RationalSpline {
-                u_knots,
-                homogeneous: net,
-                ..
+                homogeneous: net, ..
             } = &face.net
             else {
                 panic!("{:?}", face.net)
@@ -139,28 +125,25 @@ fn a_cone_round_s_end_pcurves_are_its_end_arcs() {
                     panic!("{form:?}")
                 };
                 let Curve2::RationalSpline {
-                    knots,
-                    homogeneous: flat,
+                    homogeneous: flat, ..
                 } = arc
                 else {
                     panic!("{arc:?}")
                 };
                 for i in 0..=64 {
                     let t = f64::from(i) / 64.0;
-                    let (k, s, pieces) = piece(knots, t);
-                    two_spans += usize::from(pieces == 2);
-                    let cubic: Vec<[f64; 4]> = flat[3 * k..3 * k + 4]
-                        .iter()
-                        .map(|h| [h[0], h[1], 0.0, h[2]])
+                    let cubic: Vec<[f64; 4]> =
+                        flat.iter().map(|h| [h[0], h[1], 0.0, h[2]]).collect();
+                    let [u, v, _] = bezier(&cubic, t).unwrap();
+                    // (each row across, then the cubic through the rows' points along)
+                    let rows: Vec<[f64; 4]> = (0..4)
+                        .map(|j| {
+                            let row: Vec<[f64; 4]> = net.iter().map(|c| c[j]).collect();
+                            let [x, y, z] = bezier(&row, u).unwrap();
+                            [x, y, z, 1.0]
+                        })
                         .collect();
-                    let [u, v, _] = bezier(&cubic, s).unwrap();
-                    let (k, s, _) = piece(u_knots, u);
-                    let row = |j: usize| -> V3 {
-                        let row: Vec<[f64; 4]> =
-                            net[2 * k..2 * k + 3].iter().map(|c| c[j]).collect();
-                        bezier(&row, s).unwrap()
-                    };
-                    let on_cone = add(row(0), scale(sub(row(1), row(0)), v));
+                    let on_cone = bezier(&rows, v).unwrap();
                     let on_arc = bezier(homogeneous, t).unwrap();
                     let gap = norm(sub(on_cone, on_arc));
                     // rounding goes with the apex's distance and is under 1e-10 at the farthest
@@ -170,5 +153,4 @@ fn a_cone_round_s_end_pcurves_are_its_end_arcs() {
             }
         }
     }
-    assert!(two_spans > 0, "no round here turns past one span");
 }

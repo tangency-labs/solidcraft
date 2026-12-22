@@ -807,20 +807,18 @@ mod tests {
         let faces: Vec<usize> = (0..rec.faces.len())
             .filter(|&i| matches!(rec.faces[i].surface, Surface::Blend { .. }))
             .collect();
-        assert!(!faces.is_empty(), "a procedural round");
+        assert_eq!(faces.len(), 1, "one round");
         (rec, faces[0])
     }
 
     /// The 10 x 20 x 30 block at the origin with its edge x = 10, z = 30 rounded from radius 2 at
-    /// y = 0 to 4 half way and 5 at y = 20 (`tests/blend.rs`): a procedural blend, its first
-    /// piece. (A law of two pieces: a linear law between planes is built as its cone, T-5031.)
+    /// y = 0 to 5 at y = 20 (`tests/blend.rs`): a procedural blend.
     fn variable_round() -> (Brep, usize) {
         crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
             .unwrap();
         let b = crate::body::make_box([0.; 3], [10., 20., 30.]).unwrap();
         let (edge, start) = edge_and_vertex(&b, [10., 10., 30.], [10., 0., 30.]);
-        crate::blend::fillet_variable(&b, edge, start, 1, &[0., 0., 0.5, 1., 1.], &[2., 4., 5.])
-            .unwrap();
+        crate::blend::fillet_variable(&b, edge, start, 1, &[0., 0., 1., 1.], &[2., 5.]).unwrap();
         one_blend(&b)
     }
 
@@ -860,8 +858,7 @@ mod tests {
         assert!(eps > 0. && eps.is_finite(), "ε {eps}");
         let opts = Options::default();
         let def = prepare(&rec, &opts).unwrap();
-        // (the round's two pieces, one each side of its law's corner)
-        assert_eq!(def.report.surfaces.get("cone"), Some(&2));
+        assert_eq!(def.report.surfaces.get("cone"), Some(&1));
         let view = View::new(Vec3::new(1., 0.2, -1.), Vec3::new(0., 0., 1.)).unwrap();
         let p = Placement {
             body: 0,
@@ -972,13 +969,11 @@ mod tests {
     /// other face with 0.
     #[test]
     fn blend_faces_reach_the_kernel_with_their_certified_bound() {
-        let (rec, _) = variable_round();
+        let (rec, face) = variable_round();
+        let eps = certified_bound(&rec, face);
         let body = kernel_body(&rec, &|| false).unwrap();
-        // each piece of the round (one each side of its law's corner) with its own bound
         for (i, f) in body.faces.iter().enumerate() {
-            let blend = matches!(rec.faces[i].surface, Surface::Blend { .. });
-            let want = if blend { certified_bound(&rec, i) } else { 0. };
-            assert_eq!(f.bound, want, "face {i}");
+            assert_eq!(f.bound, if i == face { eps } else { 0. }, "face {i}");
         }
 
         let plate = crate::body::make_box([0.; 3], [30., 30., 10.]).unwrap();

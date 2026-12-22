@@ -16,11 +16,6 @@
 //! The wall then ends on the open face, as it does at an edge where the two meet at an
 //! angle, and the open face keeps the zone between the edge and the crossing.
 //!
-//! The caller can name open faces to be bridged whatever their surface ([`with_square_openings`]):
-//! a round whose radius changes evenly along its edge is a cone, and so is a tapered corner, but
-//! the walls beside the round end square, as beside a round of any other changing radius, whose
-//! net is no class decided here.
-//!
 //! The rule: bridge, unless the wall's offset is a plane, cone or cylinder whose straight
 //! lines across the edge are certified here to cross the open face's surface, for every
 //! point along the whole edge, more than the body's tolerance inside the open face's side,
@@ -55,14 +50,13 @@
 //!
 //! Bounds: no recursion; the pieces are halved by [`interval_maximum`] under its caps.
 
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use super::opening_sides::{cut_off_at_both_ends, InsetOf};
 use super::{
     along_line, edge_nurbs, edge_pieces, euclidean, exact_class, interval_maximum, mean_value,
-    plan_of, plane_trace, point_and_tangent, quadric, roots, round_up, sqrt, AnalyticSupport, Di,
-    Dv, Exact, Implicit, Ivl, PieceBound, Plan, Slack, Trace,
+    plan_of, plane_trace, point_and_tangent, quadric, roots, round_up, sqrt, Di, Dv, Exact,
+    Implicit, Ivl, PieceBound, Plan, Slack, Trace,
 };
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::Ellipse;
@@ -75,75 +69,6 @@ use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
 use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId};
 
 const OP: &str = "offset::offset_executive::reach::opening_crossing";
-
-thread_local! {
-    /// The cones whose open faces are bridged, while [`with_square_openings`] runs.
-    static SQUARE: RefCell<Vec<Implicit>> = const { RefCell::new(Vec::new()) };
-}
-
-/// `run` with the walls beside the open faces `faces` of `b` ending square at their edges where
-/// such a face is a cone: no wall's offset is run on to that cone. A cylinder, a sphere and any
-/// other surface are as ever, and so is every shell once `run` has returned.
-///
-/// # Errors
-///
-/// [`SolidError::NotFound`](crate::SolidError::NotFound) for a face `b` does not have.
-pub fn with_square_openings<T>(b: &Brep, faces: &[FaceId], run: impl FnOnce() -> T) -> Result<T> {
-    /// Puts back what was named before, also where `run` unwinds.
-    struct Before(Vec<Implicit>);
-    impl Drop for Before {
-        fn drop(&mut self) {
-            SQUARE.set(core::mem::take(&mut self.0));
-        }
-    }
-    let mut cones = Vec::new();
-    for &face in faces {
-        let equation = crate::topology::face::p2::surface(b, face)?
-            .and_then(AnalyticSupport::of)
-            .map(|support| support.implicit());
-        if let Some(cone @ Implicit::Cone { tan_angle, .. }) = equation {
-            if tan_angle != 0.0 {
-                cones.push(cone);
-            }
-        }
-    }
-    let _before = Before(SQUARE.replace(cones));
-    Ok(run())
-}
-
-/// Whether `target` is one of the cones named to [`with_square_openings`]: the same axis, and
-/// the same radius along it, to `tolerance` (a seam turned round the axis moves the stored frame
-/// by its rounding).
-fn ends_square(target: &Implicit, tolerance: f64) -> bool {
-    let Implicit::Cone {
-        origin,
-        axis,
-        radius,
-        tan_angle,
-    } = *target
-    else {
-        return false;
-    };
-    SQUARE.with_borrow(|cones| {
-        cones.iter().any(|cone| {
-            let Implicit::Cone {
-                origin: o,
-                axis: a,
-                radius: r,
-                tan_angle: t,
-            } = *cone
-            else {
-                return false;
-            };
-            let across = origin - o;
-            let along = across.dot(a);
-            (axis - a).length() <= EFF_ZERO
-                && (across - a * along).length() <= tolerance
-                && (t - tan_angle).abs() <= EFF_ZERO
-                && (r + t * along - radius).abs() <= tolerance
-        })
-    })
-}
 
 /// The ruling of the cone (a cylinder for `tan_angle = 0`) `cone` in the meridian half-plane
 /// of `p`, on the nappe of positive radius: the line through
@@ -649,9 +574,6 @@ pub(in crate::offset) fn opening_crossing(
     let Some(section) = Section::of(k, b, open_use, moved)? else {
         return Ok(None);
     };
-    if ends_square(section.target(), tolerance) {
-        return Ok(None);
-    }
     let trace = |p: Dv, t: Dv| section.trace(p, t);
     let into = |p: Dv, t: Dv| section.open_side(p, t);
     let f = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {

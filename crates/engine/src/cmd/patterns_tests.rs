@@ -7399,11 +7399,8 @@ fn mirror_of_two_holes_placed_from_edges_makes_both_copies() {
 }
 
 /// #16912: the mirror or pattern copy of a curvature or spline fillet is the same fillet, not a
-/// constant-radius round: no face is a cylinder, the result has twice the original's blend faces,
-/// and twice as much of the box is gone. The spline fillet's radius runs linearly, 12 to 3, along an
-/// edge between two flat faces, so its rolling ball's face is exactly a cone and is built as one;
-/// the copy, on a body that already has a cone, may be the same surface traced as a freeform one, so
-/// both kinds are counted.
+/// constant-radius round: its face is the original's kind of surface (no cylinder), so the result
+/// has twice the original's blend faces of that kind.
 #[test]
 fn copies_of_a_curvature_or_spline_fillet_keep_its_type() {
     let face_types = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["face_types"].clone();
@@ -7415,23 +7412,18 @@ fn copies_of_a_curvature_or_spline_fillet_keep_its_type() {
         ("solid.mirror", json!({"features": ["Round"], "plane": {"origin": [0, 20, 0], "normal": [0, 1, 0]}})),
         ("solid.pattern.rectangular", json!({"features": ["Round"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 40})),
     ];
-    let blends = |types: &serde_json::Value| ["cone", "other"].iter().filter_map(|kind| types[kind].as_u64()).sum::<u64>();
     for fillet in &fillets {
         for (id, p) in &copies {
             let mut s = Session::default();
             run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 30, "body_name": "Box"}));
-            let plain = volume(&mut s);
             run(&mut s, "solid.fillet", fillet.clone());
             let one = face_types(&mut s);
-            let cut = plain - volume(&mut s);
-            let made = blends(&one);
-            assert!(made > 0 && one.get("cylinder").is_none(), "{fillet}: {one}");
+            let other = one["other"].as_u64().unwrap_or(0);
+            assert!(other > 0 && one.get("cylinder").is_none(), "{fillet}: {one}");
             run(&mut s, id, p.clone());
             let both = face_types(&mut s);
             assert!(both.get("cylinder").is_none(), "{id} of {fillet}: {both}");
-            assert_eq!(blends(&both), 2 * made, "{id} of {fillet}: {one} then {both}");
-            let cut_twice = plain - volume(&mut s);
-            assert!(rel(cut_twice, 2.0 * cut) < 1e-6, "{id} of {fillet}: {cut} mm³ gone, then {cut_twice} mm³");
+            assert_eq!(both["other"].as_u64(), Some(2 * other), "{id} of {fillet}: {one} then {both}");
         }
     }
 }

@@ -1099,34 +1099,20 @@ fn an_angled_hole_is_refused_as_a_hole() {
     assert!(!e.contains("undercut"), "{e}");
 }
 
-/// Faces of a later Fillet's round that can't be checked for draft (a variable round whose radius
-/// grows at two rates, held as a blend) get the advice its other faces would, to move Parting Draft
-/// before the Fillet, not "by hand" (F5). One that grows at one rate, 2 to 5, is a cone: its normals
-/// turn from the side's, square to the pull, to the top's, along it, and never lean back, so it is
-/// refused as a constant round there is, for too little draft, with the same advice.
+/// Faces of a later Fillet's round that can't be checked for draft (a variable round) get the
+/// advice its other faces would, to move Parting Draft before the Fillet, not "by hand" (F5).
 #[test]
 fn a_fillet_s_faces_that_can_t_be_checked_get_the_fillet_s_advice() {
-    let two_rates = json!({"type": "spline", "radii": ["4", "5"], "knots": [0, 0, 0.5, 1, 1]});
-    let one_rate = json!({"type": "variable", "radius2": 5});
-    for (law, why) in [
-        (two_rates, "can't be checked for draft"),
-        (one_rate, "has less than the draft angle and can't follow the drafted walls yet"),
-        (json!({}), "has less than the draft angle and can't follow the drafted walls yet"),
-    ] {
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "center": [0, 0, 0], "body_name": "B"}));
-        let mut fillet = json!({"edges": [[0, 15, 10]], "radius": 2, "name": "Round"});
-        if law.get("type").is_some() {
-            fillet["start"] = json!([-20, 15, 10]);
-        }
-        for (key, value) in law.as_object().unwrap() {
-            fillet[key] = value.clone();
-        }
-        run(&mut s, "solid.fillet", fillet);
-        let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5, "body": "B"})).expect_err("refused").to_string();
-        assert!(e.contains(why) && e.contains("move Parting Draft before Round in the History"), "{law}: {e}");
-        assert!(!e.contains("by hand") && !e.contains("undercut"), "{law}: {e}");
-    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "center": [0, 0, 0], "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[0, 15, 10]], "radius": 2, "type": "variable", "radius2": 5, "start": [-20, 15, 10], "name": "Round"}),
+    );
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5, "body": "B"})).expect_err("refused").to_string();
+    assert!(e.contains("can't be checked for draft") && e.contains("move Parting Draft before Round in the History"), "{e}");
+    assert!(!e.contains("by hand"), "{e}");
 }
 
 /// A later feature aimed at a body whose name Split body changed is refused and told the

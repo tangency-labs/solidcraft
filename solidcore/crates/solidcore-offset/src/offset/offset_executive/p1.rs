@@ -3221,19 +3221,11 @@ impl OffsetExecutive {
         // from its UV loops, which need them counterclockwise (the SM_OT_SAME faceuse's
         // sense); upstream takes an inset's SM_OT_OPPOSITE loops, which made that face
         // inside out and the clip empty.
-        // Not upstream (#34940): nor is a cone's face clipped whose loops lie in the domain. The
-        // face's own domain is its whole net's, which can run past the loops to where the
-        // offset's apex cuts it, and the clip gives each edge its UV line's parameters: a
-        // neighbour's edge along it keeps the original's, and the two no longer match
-        // (`insert_breaks`).
-        let offset_domain = surface.natural_uv_domain_with_nurb(kernel)?;
         let fits = original
             .face(face_id)?
             .uv_domain
-            .is_contained_by(&offset_domain, EFF_ZERO)
-            || self.operation == OffsetOperation::LocalOperation
-            || (matches!(surface.kind(), SurfaceKind::Cone(_))
-                && trims_lie_in(kernel, original, face_id, &offset_domain)?);
+            .is_contained_by(&surface.natural_uv_domain_with_nurb(kernel)?, EFF_ZERO)
+            || self.operation == OffsetOperation::LocalOperation;
         let loop_orientation = if fits { orientation } else { OrientType::Same };
         // The translated-3D-curve plane case (cpp:3560–3600) is `#if 0` upstream.
         let mut curves = face::create_curves_from_face(
@@ -3244,7 +3236,11 @@ impl OffsetExecutive {
             false,
             true,
         )?;
-        if fits {
+        let offset_domain = surface.natural_uv_domain_with_nurb(kernel)?;
+        let face_domain = original.face(face_id)?.uv_domain;
+        if face_domain.is_contained_by(&offset_domain, EFF_ZERO)
+            || self.operation == OffsetOperation::LocalOperation
+        {
             // (there since the null-surface return above: no failure to report)
             let Some(surface) = offset_surface.take() else {
                 return Ok(());
@@ -4049,33 +4045,6 @@ impl OffsetExecutive {
             )
         })?
     }
-}
-
-/// Whether the control points of every UV trim curve of `face`'s loops, and so the curves,
-/// lie in `domain`. `false` where an edge use has no trim curve of its own.
-///
-/// # Errors
-///
-/// Those of the topology queries and of the curves' boxes.
-fn trims_lie_in(
-    kernel: &Kernel,
-    original: &mut Brep,
-    face_id: FaceId,
-    domain: &Extent2d,
-) -> Result<bool> {
-    let curves =
-        face::create_curves_from_face(kernel, original, face_id, OrientType::Same, false, true)?;
-    let Some(mut uv_curves) = curves.uv_curves else {
-        return Ok(false);
-    };
-    for curve in &mut uv_curves {
-        let bbox = uv_curve_bounding_box(kernel, curve)?;
-        let (min, max) = (bbox.min(), bbox.max());
-        if !Extent2d::from_bounds(min.x, min.y, max.x, max.y).is_contained_by(domain, EFF_ZERO) {
-            return Ok(false);
-        }
-    }
-    Ok(!uv_curves.is_empty())
 }
 
 /// (Not upstream, WR-671.) Raises `offset_edge` of `result` to the tolerance of the

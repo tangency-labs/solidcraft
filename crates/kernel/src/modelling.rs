@@ -545,17 +545,6 @@ pub fn chamfer_end(body: &Body, end: &EndChamfer) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (walls that cannot be offset that far).
 pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
-    shell_ending_square(b, open, &[], thickness)
-}
-
-/// [`shell`], the walls beside the opened faces at `square` (picks of `open`) ending square at
-/// their edges where such a face is a cone, instead of running on to it: a variable-radius
-/// Fillet's round, which a body does not tell from a tapered corner. A body another kernel holds
-/// is shelled that kernel's way.
-///
-/// # Errors
-/// As [`shell`].
-pub fn shell_ending_square(b: &Body, open: &[Vec3], square: &[Vec3], thickness: f64) -> Result<Body> {
     if let Some(made) = held_body_as(b, OpKind::Shell, |k, h| k.shell(h, open, thickness), |made| adopt::shell(b, open, thickness, made)) {
         return made;
     }
@@ -564,9 +553,7 @@ pub fn shell_ending_square(b: &Body, open: &[Vec3], square: &[Vec3], thickness: 
         return made;
     }
     match which(OpKind::Shell) {
-        Which::Solidcore => {
-            crate::held_kernel::reran(OpKind::Shell.name(), || solidcraft_kernel_solidcore::shell_ending_square(b, open, square, thickness))
-        }
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell(b, open, thickness)),
     }
 }
 

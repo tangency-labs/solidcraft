@@ -116,9 +116,9 @@ pub fn normal_angle_interval(
     Ok(native_failure(interval(k, b, f, fu, direction))?.flatten())
 }
 
-/// [`normal_angle_interval`] narrowed, for a cylinder or cone face less than a whole turn, by the
-/// arc of its own normals ([`axis_arc_interval`], exact but for rounding, where the closed forms
-/// reach some 0.0175° past a quarter round's, and further past a cone's): for a caller that needs the tighter bound (the
+/// [`normal_angle_interval`] narrowed, for a cylinder face less than a whole turn, by the arc of
+/// its own normals ([`cylinder_arc_interval`], exact but for rounding, where the closed forms
+/// reach some 0.0175° past a quarter round's): for a caller that needs the tighter bound (the
 /// pull-side query, `query::pull_side`). [`normal_angle_interval`] itself is left as it was, so
 /// what other features read from it (an overhang report, a weld's footprint) does not change.
 ///
@@ -190,8 +190,8 @@ fn round_interval(
     }
 }
 
-/// [`axis_arc_interval`] of face `f` (its use `fu`) from `direction`, where `f` is on a
-/// cylinder or cone whose net isn't fitted; `None` for any other face, a direction with no length or a
+/// [`cylinder_arc_interval`] of face `f` (its use `fu`) from `direction`, where `f` is on a
+/// cylinder whose net isn't fitted; `None` for any other face, a direction with no length or a
 /// use that isn't the face's.
 fn arc_interval(
     k: &Kernel,
@@ -213,8 +213,8 @@ fn arc_interval(
         return Ok(None);
     };
     match surface.kind() {
-        SurfaceKind::Cone(_) if !surface.net_is_fitted() => {
-            axis_arc_interval(k, b, f, fu, surface, d)
+        SurfaceKind::Cone(c) if c.semi_angle_deg() == 0.0 && !surface.net_is_fitted() => {
+            cylinder_arc_interval(k, b, f, fu, surface, d)
         }
         _ => Ok(None),
     }
@@ -510,7 +510,7 @@ fn torus_axial_interval(
     Ok((lo > 0.0 || hi < PI).then_some([lo, hi]))
 }
 
-/// How many even steps [`axis_arc_interval`] reads a face's sweep in: each turns
+/// How many even steps [`cylinder_arc_interval`] reads a cylinder face's sweep in: each turns
 /// less than half a turn, as a circle's parameter turns at most a quarter in each eighth.
 const ARC_STEPS: u32 = 8;
 
@@ -525,15 +525,10 @@ const ARC_STEPS: u32 = 8;
 /// sweep, so a whole turn, whose two ends can be one point, is told from an arc of no width
 /// (and gives no arc bound). The net's bound reaches past an arc's own normals by its
 /// pieces' cones (a quarter round across `d` by about 0.0175°); this one by rounding only.
-///
-/// On a cone of radius `r0 + h tan(a)` at height `h` along the axis `Z`, on the nappe where that
-/// radius is positive, the outward normals are `sigma (cos(a) (cos(phi) X + sin(phi) Y) -
-/// sin(a) Z)`; on the other nappe `+ sin(a) Z`. So their cosines to `d` are the cylinder's times
-/// `cos(a)`, moved by `-/+ sigma sin(a) d . Z`. A face whose box reaches the apex gives none.
 /// `None` where the box is not proved or covers a whole turn, a point does not evaluate or
 /// lies on the axis, the placement's axes are not orthonormal, no point gives the sense, or the
 /// bound is the whole `0..=pi`.
-fn axis_arc_interval(
+fn cylinder_arc_interval(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
@@ -574,38 +569,6 @@ fn axis_arc_interval(
             angle_at(t, 0.5)
         }
     };
-    let semi_angle = c.semi_angle_deg().to_radians();
-    let (sin, cos) = if semi_angle == 0.0 {
-        (0.0, 1.0)
-    } else {
-        (det::sin(semi_angle), det::cos(semi_angle))
-    };
-    let z = rev.position().z_axis();
-    // on a cone, how the normals' part along the axis goes with their radial part: by the sign
-    // of the radius, which is affine along a line of the cone, so its two ends decide it
-    let mut tilt = 0.0;
-    if sin != 0.0 {
-        let radius = c.base_radius();
-        let signed = |n: f64| -> Result<Option<f64>> {
-            let q = if rev.swap_uv() {
-                uv.evaluate(n, 0.5)
-            } else {
-                uv.evaluate(0.5, n)
-            };
-            let p = match qbrep::evaluate_surface_point(k, Some(surface), q) {
-                Ok(p) => p,
-                Err(SolidError::InvalidInput { .. }) => return Ok(None),
-                Err(e) => return Err(e),
-            };
-            let value = radius * cos + (p - o).dot(z) * sin;
-            let error = gamma(64) * (radius.abs() + p.length() + o.length());
-            Ok(above(value.abs(), error).then(|| value.signum()))
-        };
-        match (signed(0.0)?, signed(1.0)?) {
-            (Some(one), Some(other)) if one == other => tilt = -one * sin,
-            _ => return Ok(None),
-        }
-    }
     let turn = 2.0 * PI;
     // The sweep unwrapped step by step along the box's angular parameter: each step turns less
     // than half a turn (a circle's parameter turns at most a quarter in each eighth), so the
@@ -694,11 +657,10 @@ fn axis_arc_interval(
     };
     // the cosine of the outward normals' angle to d, then the angles
     let g = gamma(16);
-    let along = tilt * d.dot(z);
     let (cos_lo, cos_hi) = if sigma > 0.0 {
-        (s * cos * least + along, s * cos * most + along)
+        (s * least, s * most)
     } else {
-        (-s * cos * most - along, -s * cos * least - along)
+        (-s * most, -s * least)
     };
     let (cos_lo, cos_hi) = ((cos_lo - g).max(-1.0), (cos_hi + g).min(1.0));
     let g = gamma(8);
@@ -1266,71 +1228,6 @@ mod tests {
                     close(inward, other),
                     "{swap} [{a0}, {a1}] {d:?}: {inward:?}, want {other:?}"
                 );
-            }
-        }
-    }
-
-    /// A face of a cone less than a whole turn, on either nappe and in either sense, seen from
-    /// several directions: its normals are `(cos(phi), sin(phi), -tan(a))` over their length on
-    /// the nappe that widens along `+z`, so their angles are the hull of those at the arc's ends
-    /// and at `phi_d` and its opposite where the arc holds them.
-    #[test]
-    fn a_cone_s_arc_bounds_its_normals_exactly() {
-        let mut k = Kernel::default();
-        let deg = PI / 180.0;
-        for (r0, r1) in [(2.0, 3.0), (3.0, 2.0), (2.0, 2.1)] {
-            let slope: f64 = r1 - r0;
-            let len = det::sqrt(1.0 + slope * slope);
-            for swap in [false, true] {
-                for (a0, a1) in [(0.0, 90.0), (30.0, 60.0), (10.0, 200.0)] {
-                    for d in [
-                        Vec3::Z,
-                        Vec3::X,
-                        Vec3::Y,
-                        Vec3::new(0.6, 0.0, 0.8),
-                        Vec3::new(0.0, -0.6, 0.8),
-                    ] {
-                        let cone = Cone::new_bounded(
-                            Vec3::ZERO,
-                            Vec3::X,
-                            Vec3::Y,
-                            r0,
-                            r1,
-                            a0,
-                            a1,
-                            1.0,
-                            swap,
-                            false,
-                            false,
-                        );
-                        let angle_to = |phi: f64| {
-                            let n = Vec3::new(det::cos(phi), det::sin(phi), -slope) / len;
-                            det::acos(n.dot(d).clamp(-1.0, 1.0))
-                        };
-                        let toward = det::atan2(d.y, d.x);
-                        let mut angles = vec![angle_to(a0 * deg), angle_to(a1 * deg)];
-                        for i in -4..=4 {
-                            let phi = toward + PI * f64::from(i);
-                            if phi > a0 * deg && phi < a1 * deg {
-                                angles.push(angle_to(phi));
-                            }
-                        }
-                        let lo = angles.iter().copied().fold(PI, f64::min);
-                        let hi = angles.iter().copied().fold(0.0, f64::max);
-                        // the helper's grid steps up to 19 degrees and can miss the least angle; the
-                        // bound's tightness is checked against the closed form below
-                        let got = arc_sheet_intervals(&mut k, Surface::from(cone), d, 0.2);
-                        // the two senses in the helper's order, the least angle first
-                        let mut want = [[lo, hi], [PI - hi, PI - lo]];
-                        want.sort_by(|x, y| x[0].total_cmp(&y[0]));
-                        for (got, want) in got.into_iter().zip(want) {
-                            assert!(
-                                (got[0] - want[0]).abs() < 1e-7 && (got[1] - want[1]).abs() < 1e-7,
-                                "{r0} {r1} {swap} [{a0}, {a1}] {d:?}: {got:?}, want {want:?}"
-                            );
-                        }
-                    }
-                }
             }
         }
     }
