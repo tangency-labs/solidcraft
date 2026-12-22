@@ -170,14 +170,14 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         }
     }
 
-    for ((base, outward), mut support, (mode_key, key)) in
+    for (((base, outward), support), (mode_key, key)) in
         frame.ends.into_iter().zip([start, end]).zip([("start_mode", "start_offset"), ("end_mode", "end_offset")])
     {
         let Some(&mut mode) = end_mode(d, mode_key) else { continue };
         let offset = expression(d, key).and_then(|(_, v)| length(v)).unwrap_or_default();
         let to_support = mode == 3 || (mode == 0 && extend && !normal);
         let distance = if to_support { support.as_ref().map_or(0., |s| s.distance - offset) } else { -offset };
-        if let Some((text, snap, _)) = arrow(key, base, outward, distance, true, support.take())
+        if let Some((text, snap, _)) = arrow(key, base, outward, distance, true, support)
             && !text.is_empty()
             && let Some(along) = length(&text)
         {
