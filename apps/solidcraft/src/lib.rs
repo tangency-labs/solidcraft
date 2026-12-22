@@ -2416,6 +2416,9 @@ pub fn run() -> eframe::Result {
     // The control channel's wake (#743): the event loop's waker, handed over when the loop
     // starts, so the control server serves requests without waiting for a GUI frame.
     let wake = control_server::Wake::default();
+    if solidcraft_engine::geom::env::var_os("WINDOW_RUNNER").is_some() {
+        log::warn!("SOLIDCRAFT_WINDOW_RUNNER is no longer used and is ignored: every start runs on the app's own window runner");
+    }
     let options = own_runner::Options {
         viewport: app_viewport(custom_titlebar)?,
         // Kept with the other settings, not in a folder named after the app id. Safe mode reads

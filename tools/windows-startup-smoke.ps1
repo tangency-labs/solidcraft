@@ -23,6 +23,11 @@ $cases = @(
     # Safe mode and the software renderer run on our own window runner too.
     @{ Name = 'safe mode, own runner'; Graphics = $null; Env = @{}; Args = @('--safe-mode'); Expect = 'runs on its own runner' },
     @{ Name = 'software renderer'; Graphics = $null; Env = @{ SOLIDCRAFT_RENDERER = 'cpu' }; Args = @(); Expect = 'runs on its own runner' },
+    # The variable that chose eframe's window code: ignored, and the log says so.
+    @{ Name = 'retired SOLIDCRAFT_WINDOW_RUNNER'; Graphics = $null; Env = @{ SOLIDCRAFT_WINDOW_RUNNER = 'eframe' }; Args = @(); Expect = 'SOLIDCRAFT_WINDOW_RUNNER is no longer used' },
+    # A saved graphics API Windows doesn't have, past the start-up test: the first window fails and
+    # the app starts again on the software renderer, on our own window runner.
+    @{ Name = 'first window fails'; Graphics = '{"backend":"metal"}'; Env = @{ SOLIDCRAFT_GPU_PROBE = 'off' }; Args = @(); Expect = 'trying the software renderer' },
     # The device lost three times: each time a new one draws, the
     # design is unchanged, and the session ends on the software renderer (WARP here).
     @{ Name = 'device lost three times'; Graphics = $null; Env = @{}; Args = @(); Expect = 'making a new one'; Lose = 3 }

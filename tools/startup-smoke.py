@@ -20,14 +20,19 @@ import sys
 import tempfile
 import time
 
-# Each case: its name, its environment and its arguments.
-CASES = [
-    ("default", {}, []),
-    ("safe mode (software renderer)", {}, ["--safe-mode"]),
-    ("software renderer", {"SOLIDCRAFT_RENDERER": "cpu"}, []),
-]
 # The log says it in every case.
 OWN_RUNNER = "runs on its own runner"
+# Each case: its name, its environment, its arguments, graphics.json and what else the log says.
+CASES = [
+    ("default", {}, [], None, []),
+    ("safe mode (software renderer)", {}, ["--safe-mode"], None, []),
+    ("software renderer", {"SOLIDCRAFT_RENDERER": "cpu"}, [], None, []),
+    # The variable that chose eframe's window code: ignored, and the log says so.
+    ("retired SOLIDCRAFT_WINDOW_RUNNER", {"SOLIDCRAFT_WINDOW_RUNNER": "eframe"}, [], None, ["SOLIDCRAFT_WINDOW_RUNNER is no longer used"]),
+    # A saved graphics API this system doesn't have, past the start-up test: the first window
+    # fails and the app starts again on the software renderer.
+    ("first window fails", {"SOLIDCRAFT_GPU_PROBE": "off"}, [], '{"backend":"dx12"}', ["trying the software renderer"]),
+]
 
 
 def free_port() -> int:
@@ -36,7 +41,7 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def run_case(app: str, name: str, extra: dict, args: list[str]) -> tuple[bool, str, float]:
+def run_case(app: str, extra: dict, args: list[str], graphics: str | None, says: list[str]) -> tuple[bool, str, float]:
     root = pathlib.Path(tempfile.mkdtemp(prefix="solidcraft-startup-"))
     try:
         home = root / "home"
@@ -45,6 +50,8 @@ def run_case(app: str, name: str, extra: dict, args: list[str]) -> tuple[bool, s
         home.mkdir()
         crashes.mkdir()
         settings.mkdir()
+        if graphics:
+            (settings / "graphics.json").write_text(graphics)
         port = free_port()
         token = "5ca1ab1e" * 4  # the app takes 32 hex characters or more
         env = dict(os.environ)
@@ -57,7 +64,7 @@ def run_case(app: str, name: str, extra: dict, args: list[str]) -> tuple[bool, s
             "SOLIDCRAFT_SETTINGS_DIR": str(settings),
             "SOLIDCRAFT_CONTROL_TOKEN": token,
         })
-        for inherited in ("SOLIDCRAFT_SAFE_MODE", "SOLIDCRAFT_RENDERER"):
+        for inherited in ("SOLIDCRAFT_WINDOW_RUNNER", "SOLIDCRAFT_SAFE_MODE", "SOLIDCRAFT_RENDERER", "WGPU_BACKEND"):
             env.pop(inherited, None)
         env.update(extra)
         start = time.monotonic()
@@ -100,8 +107,9 @@ def run_case(app: str, name: str, extra: dict, args: list[str]) -> tuple[bool, s
         err = (root / "app.log").read_text(errors="replace")
         if ok and any(crashes.rglob("report.json")):
             ok, why = False, "a crash report was written"
-        if ok and OWN_RUNNER not in err:
-            ok, why = False, f"the log does not say '{OWN_RUNNER}'"
+        for line in [OWN_RUNNER, *says]:
+            if ok and line not in err:
+                ok, why = False, f"the log does not say '{line}'"
         if not ok:
             print(err[-4000:])
         return ok, why, first
@@ -116,10 +124,10 @@ def main() -> int:
     app = sys.argv[1]
     runs = int(sys.argv[sys.argv.index("--runs") + 1]) if "--runs" in sys.argv else 1
     failed = []
-    for name, extra, args in CASES:
+    for name, extra, args, graphics, says in CASES:
         times = []
         for _ in range(runs):
-            ok, why, first = run_case(app, name, extra, args)
+            ok, why, first = run_case(app, extra, args, graphics, says)
             if not ok:
                 print(f"FAIL: {name}: {why}")
                 failed.append(name)
