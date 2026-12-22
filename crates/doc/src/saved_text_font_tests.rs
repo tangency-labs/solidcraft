@@ -140,6 +140,7 @@ fn missing_font_static_with_curves_keeps_saved_outlines_while_expr_and_path_warn
         height: 6.0,
         angle: 0.0,
         font: None,
+        color: None,
         style: solidcraft_sketch::TextStyle { path: Some(path_id), ..Default::default() },
         exprs: Default::default(),
     };
@@ -161,6 +162,7 @@ fn adopting_saved_model_restores_missing_glyph_warning_without_reevaluation_or_d
         height: 6.0,
         angle: 0.0,
         font: None,
+        color: None,
         style: Default::default(),
         exprs: Default::default(),
     };
@@ -174,6 +176,7 @@ fn adopting_saved_model_restores_missing_glyph_warning_without_reevaluation_or_d
             extent: serde_json::from_str(r#"{"distance":"2"}"#).unwrap(),
             operation: crate::Operation::NewBody,
             targets: Vec::new(),
+            target_features: Vec::new(),
             thin: None,
         },
         None,

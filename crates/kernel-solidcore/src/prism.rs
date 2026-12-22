@@ -19,6 +19,38 @@ const MAX_PLANAR_SEGMENTS: usize = 8192;
 /// arcs only: kernel-api's value. The booleans here keep free-form curves exact.
 pub use solidcraft_kernel_api::op_values::PLANAR_FIT_TOL;
 
+/// Exact round offset of planar line-and-arc regions; positive grows material, negative shrinks
+/// it. Holes offset with the material. An inward offset may remove a region completely.
+pub fn offset_planar_regions(regions: &[Region2], distance: f64) -> Result<Vec<Region2>> {
+    crate::guard("planar round offset", || {
+        solidcore_ops::prism::offset_planar_regions(regions, distance).map_err(|error| match error {
+            solidcore_ops::Error::Argument => {
+                KernelError::Invalid("planar round offset needs a finite distance and a bounded line-and-arc profile".into())
+            }
+            error => planar_error(error),
+        })
+    })
+}
+
+/// The closed region within `radius` of a planar path of lines and circular arcs, including
+/// round ends and joins, from solidcore's exact circular buffer and planar boolean.
+pub fn buffer_planar_path(segments: &[Seg2], radius: f64) -> Result<Vec<Region2>> {
+    crate::guard("planar path buffer", || {
+        solidcore_ops::prism::buffer_planar_path(segments, radius).map_err(|error| match error {
+            solidcore_ops::Error::Argument => {
+                KernelError::Invalid("planar path buffer needs a positive finite radius and a bounded line-and-arc path".into())
+            }
+            error => planar_error(error),
+        })
+    })
+}
+
+/// Subtract independent openings as holes and boolean only touching groups. The count reports
+/// groups refused within the planar geometry limits; existing base holes are preserved.
+pub fn subtract_planar_openings(base: &[Region2], openings: &[Region2]) -> Result<(Vec<Region2>, usize)> {
+    crate::guard("grouped planar openings", || solidcore_ops::prism::subtract_planar_openings(base, openings).map_err(planar_error))
+}
+
 /// Boolean of planar regions bounded by straight lines, circular arcs and free-form segments,
 /// exact: every boundary of the result is a piece of a boundary of `a` or `b`, cut where it
 /// crosses the other. Disjoint results and retained islands are returned as separate regions, in
@@ -225,7 +257,7 @@ fn ops_contour(c: Contour) -> solidcore_ops::prism::Contour {
 
 /// Fill options as solidcore takes them.
 fn ops_options(o: &FillOptions) -> solidcore_ops::prism::FillOptions {
-    solidcore_ops::prism::FillOptions { face: ops_contour(o.face), second_face: o.second_face.map(ops_contour), depth: o.depth }
+    solidcore_ops::prism::FillOptions { face: ops_contour(o.face), second_face: o.second_face.map(ops_contour), depth: o.depth, run_out: o.run_out }
 }
 
 /// solidcore's fill side as kernel-api's.
@@ -521,6 +553,84 @@ mod planar_tests {
     use super::*;
     use cad_geom::det::DetMath;
     use solidcore_record::Loop2;
+    #[test]
+    fn solder_mask_ring_island_receives_its_own_opening() {
+        let base = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(-5.0, -5.0), Vec2::new(5.0, -5.0), Vec2::new(5.0, 5.0), Vec2::new(-5.0, 5.0)]),
+            holes: Vec::new(),
+        };
+        let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, 2.0), holes: vec![Loop2::circle(Vec2::ZERO, 1.0).reversed()] };
+        let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, 0.25), holes: Vec::new() };
+        let (regions, skipped) = subtract_planar_openings(&[base], &[ring, disc]).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(regions.len(), 2);
+        assert!(regions.iter().all(|r| r.holes.len() == 1));
+        // A 10 by 10 board loses a radius-2/radius-1 annulus and radius-0.25 disc.
+        let expected = 100.0 - std::f64::consts::PI * (4.0 - 1.0 + 0.0625);
+        let actual = regions.iter().map(Region2::area).sum::<f64>();
+        assert!((actual - expected).abs() < 1e-7, "expected {expected}, measured {actual}");
+    }
+
+    #[test]
+    fn solder_mask_base_island_keeps_its_opening_inside_another_regions_cutout() {
+        let square = |half: f64| Loop2::polygon(&[Vec2::new(-half, -half), Vec2::new(half, -half), Vec2::new(half, half), Vec2::new(-half, half)]);
+        let board = Region2 { outer: square(5.0), holes: vec![square(2.0).reversed()] };
+        let island = Region2 { outer: square(1.0), holes: Vec::new() };
+        let opening = Region2 { outer: Loop2::circle(Vec2::ZERO, 0.25), holes: Vec::new() };
+        let (regions, skipped) = subtract_planar_openings(&[board, island], &[opening]).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(regions.len(), 2);
+        assert!(regions.iter().all(|r| r.holes.len() == 1));
+        // Outer 100 minus cutout 16 plus island 4 minus the radius-0.25 pad opening.
+        let expected = 88.0 - std::f64::consts::PI * 0.0625;
+        let actual = regions.iter().map(Region2::area).sum::<f64>();
+        assert!((actual - expected).abs() < 1e-7, "expected {expected}, measured {actual}");
+    }
+
+    #[test]
+    fn solder_mask_grouped_openings_keep_sparse_holes_and_edge_cuts() {
+        let base = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(62.0, 0.0), Vec2::new(62.0, 52.0), Vec2::new(0.0, 52.0)]),
+            holes: vec![Loop2::circle(Vec2::new(61.0, 51.0), 0.2).reversed()],
+        };
+        let mut openings: Vec<Region2> = (0..3000)
+            .map(|i| Region2 { outer: Loop2::circle(Vec2::new(1.0 + f64::from(i % 60), 1.0 + f64::from(i / 60)), 0.25), holes: Vec::new() })
+            .collect();
+        // A circle centred on the left edge removes half its area; the other 3000
+        // circles and the original drill each lie wholly inside the board.
+        openings.push(Region2 { outer: Loop2::circle(Vec2::new(0.0, 51.0), 0.25), holes: Vec::new() });
+        let (regions, skipped) = subtract_planar_openings(&[base], &openings).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].holes.len(), 3001);
+        let actual = regions.iter().map(Region2::area).sum::<f64>();
+        let expected = 62.0 * 52.0 - std::f64::consts::PI * (3000.5 * 0.25 * 0.25 + 0.2 * 0.2);
+        assert!((actual - expected).abs() < 1e-6, "expected {expected}, measured {actual}");
+    }
+
+    #[test]
+    fn solder_mask_one_oversized_group_keeps_other_openings() {
+        let base = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(-2.0, -2.0), Vec2::new(5.0, -2.0), Vec2::new(5.0, 2.0), Vec2::new(-2.0, 2.0)]),
+            holes: vec![Loop2::circle(Vec2::ZERO, 0.1).reversed()],
+        };
+        let points: Vec<Vec2> = (0..8193)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * f64::from(i) / 8193.0;
+                Vec2::new(0.5 * angle.det_cos(), 0.5 * angle.det_sin())
+            })
+            .collect();
+        let bad = Region2 { outer: Loop2::polygon(&points), holes: Vec::new() };
+        let mut openings = vec![bad];
+        openings.push(Region2 { outer: Loop2::circle(Vec2::new(3.0, 0.0), 0.25), holes: Vec::new() });
+        let (regions, skipped) = subtract_planar_openings(&[base], &openings).unwrap();
+        assert_eq!(skipped, 1);
+        assert_eq!(regions[0].holes.len(), 2);
+        // Only the valid opening and original drill are removed from the 7 by 4 board.
+        let expected = 28.0 - std::f64::consts::PI * (0.25 * 0.25 + 0.1 * 0.1);
+        assert!((regions[0].area() - expected).abs() < 1e-8);
+    }
+
     #[test]
     fn single_prism_intersection_uses_common_height_in_both_orders() {
         for k in [1.0, 0.05] {

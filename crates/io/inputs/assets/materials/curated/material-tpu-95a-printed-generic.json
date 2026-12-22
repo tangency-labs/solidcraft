@@ -1,0 +1,118 @@
+{
+  "id": "material-tpu-95a-printed-generic",
+  "look": "appearance-abs-molded-pbr",
+  "card": {
+    "schema_version": 2,
+    "designation": "TPU 95A (printed, generic)",
+    "family": "polymer",
+    "description": "Prusament TPU 95A (\"95A\" is the product name), technical datasheet version 1.0, linked from https://prusament.com/materials/prusament-tpu-95a/ . The specimens table has a Horizontal column only. Tensile values are to ISO 37 (the rubber test); the \"modulus at 100 / 200 / 300 %\" values are stresses at given strains, not a Young's modulus, so the card has no modulus.\nSpecimens: Original Prusa i3 MK4S, Prusa Slicer 2.8.1, 0.20 SPEED, brass nozzle 0.4 mm, solid layers top 0, bottom 0, perimeters 2, infill 100% rectilinear, infill print speed 36 mm/s, nozzle 220 °C all layers, bed 75 °C all layers, extrusion multiplier 1.08, cooling 50 %, other parameters default.\nPrusa Polymers sheet: table \"Mechanical properties of 3D printed testing specimens\" (no basis word) and \"Typical material properties | Typical Value | Method\". \"Vertical xz\" is direction xz; a plain \"Horizontal\" gets no direction value and is quoted in the state. The sheet says its results are for information and comparison only. The sheet states no dry or conditioned state, annealing or test speed.",
+    "designations": [
+      "Prusament TPU 95A",
+      "Thermoplastic Polyurethane"
+    ],
+    "sources": [
+      {
+        "id": "NEW-3",
+        "title": "Prusa Polymers, \"Technical datasheet, Prusament TPU 95A\", V1.0 (Version: 1.0 / Last update: 29-05-2025)",
+        "kind": "public_reference",
+        "license": "Facts cited from Prusa Polymers a.s.'s public page; the page is not copied or redistributed.",
+        "reference": "https://storage.googleapis.com/prusa3d-content-prod-14e8-wordpress-prusament-prod/2025/05/80316f6d-tds-prusament_tpu_95a_en-1.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1250
+        },
+        "source_id": "NEW-3",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; ISO 1183",
+          "method": "ISO 1183"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_a",
+          "value": 92
+        },
+        "source_id": "NEW-3",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "measured Shore A 92; product name \"95A\"; method \"Prusa Polymers\"; printed \"92 ± 0.4\"",
+          "method": "Prusa Polymers"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_d",
+          "value": 39
+        },
+        "source_id": "NEW-3",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "method \"Prusa Polymers\"; printed \"39 ± 0.7\"",
+          "method": "Prusa Polymers"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 41400000
+        },
+        "source_id": "NEW-3",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; ISO 37; direction Xy (printed \"Horizontal\"; Prusa's own PA11 sheet heads the same table \"Horizontal xy\", the only direction printed); printed \"41.4 ± 1.3\"",
+          "direction": "xy",
+          "method": "ISO 37"
+        }
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 5.633
+        },
+        "source_id": "NEW-3",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; printed \"maximum elongation\"; ISO 37; direction Xy (printed \"Horizontal\"; Prusa's own PA11 sheet heads the same table \"Horizontal xy\"); printed \"563.3 ± 13.1\"",
+          "direction": "xy",
+          "method": "ISO 37"
+        }
+      },
+      {
+        "data": {
+          "kind": "heat_deflection",
+          "k": 351.75,
+          "load_pa": 1800000
+        },
+        "source_id": "NEW-3",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; ISO 75; 1.80 MPa",
+          "method": "ISO 75"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}
