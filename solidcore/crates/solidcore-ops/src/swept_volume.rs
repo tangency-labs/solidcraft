@@ -211,7 +211,10 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
     if envelope_embeds(cut, &sorted, motion)? {
         // the envelope shell bounds the swept volume
         let kept: Vec<bool> = sorted.front.iter().map(|f| !f).collect();
-        return assemble(&sorted, motion, &kept, false, &sorted.front, false);
+        let swept = assemble(&sorted, motion, &kept, false, &sorted.front, false)?;
+        if reads_back(&swept)? {
+            return Ok(swept);
+        }
     }
     // otherwise the solid united with the prism of each front face
     let mut bodies = vec![cut.copy()?];
@@ -243,7 +246,7 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
     let backwards = bodies.iter().rev().map(Body::copy).collect::<Result<_>>()?;
     for order in [bodies, backwards] {
         match crate::boolean::union_all(order).and_then(|swept| {
-            let whole = bounds_the_sweep(&swept, cut, motion)?;
+            let whole = bounds_the_sweep(&swept, cut, motion)? && reads_back(&swept)?;
             Ok(whole.then_some(swept))
         }) {
             Ok(Some(swept)) => return Ok(swept),
@@ -253,6 +256,39 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
         }
     }
     Err(why)
+}
+
+/// Whether the kernel can read `swept` back from its own record: the record passes its checks,
+/// each pcurve covers its edge ([`crate::record_check::pcurves_cover_edges`]) and the kernel
+/// builds it. A body that fails is held here but not once it is recorded, where a measure or the
+/// next operation would be the first to say so.
+///
+/// # Errors
+/// A cancel and spent fuel.
+fn reads_back(swept: &Body) -> Result<bool> {
+    use crate::record_check::{pcurves_cover_edges, validate_built};
+    let read = swept.to_record().and_then(|(record, _)| {
+        if validate_built(&record).is_err() || !pcurves_cover_edges(&record) {
+            return Ok(false);
+        }
+        Body::from_record(&record, true).map(|_| true)
+    });
+    match read {
+        Err(e) if stops(&e) => Err(e),
+        read => Ok(read.unwrap_or(false)),
+    }
+}
+
+/// `swept`, refused by name where the kernel cannot read it back ([`reads_back`]).
+///
+/// # Errors
+/// [`Error::Unsupported`] ([`NOT_JOINED`]); those of [`reads_back`].
+fn read_back(swept: Body) -> Result<Body> {
+    if reads_back(&swept)? {
+        Ok(swept)
+    } else {
+        Err(Error::Unsupported(NOT_JOINED))
+    }
 }
 
 /// Whether the boundary of `swept` is free of what the swept volume of `solid` under `motion`
@@ -1329,7 +1365,7 @@ pub fn swept_volume_along(body: &Body, path: &[PathPiece]) -> Result<Body> {
     // side, then united at once
     let swept =
         crate::session::map_parallel(pieces, |(placed, motion)| swept_volume(&placed, &motion))?;
-    crate::boolean::union_all(swept)
+    crate::boolean::union_all(swept).and_then(read_back)
 }
 
 /// Whether `e` stops the work (a cancel, spent fuel) and must pass up whatever else was tried.
@@ -1436,7 +1472,7 @@ fn matrix(affine: &crate::sweep::Affine) -> [[f64; 4]; 4] {
 pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body> {
     let read = rounds_read(body)?;
     let body = read.as_ref().unwrap_or(body);
-    match along_curve_at_once(body, path) {
+    match along_curve_at_once(body, path).and_then(read_back) {
         Err(e @ Error::Unsupported(_)) => match along_one_line(body, path) {
             Err(stop) if stops(&stop) => Err(stop),
             // it is a slide the kernel takes, and what may build instead is another length

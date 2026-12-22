@@ -2441,6 +2441,85 @@ fn a_mill_with_filleted_rims_is_carried() {
     }
 }
 
+/// A stepped mill, its foot chamfered and both rims of its neck rounded, turned about an axis
+/// along its own: the union joins the walls to the tool along arcs whose parameters differ in the
+/// last digits, and what it makes reads back from its record, to be measured and cut.
+///
+/// Every slice square to the axis is a disc of radius `ρ`, its centre `d` from the turn's axis
+/// and carried by `L = dθ`, so it sweeps `πρ² + 2ρL`. With `∫ρ dz` and `∫ρ² dz` over the chamfer
+/// (a cone from 3.2 to 4 over 0.8), the foot (4 by 3.5), the lower round (`ρ = 2.9 - √(r² - s²)`,
+/// `s` from 0 to `r`: `2.9 r - πr²/4` and `2.9² r - 2.9 πr²/2 + 2r³/3`), the neck (2.4 by 4.4) and
+/// the upper round (`ρ = 1.9 + √(r² - s²)`): `V = π∫ρ² + 2L∫ρ`. Its area is the tool's own, twice
+/// its profile's length times `L` (the walls outside and inside, at `d ± ρ`), and `2L` times the
+/// widths of its flats: 3.2, 1.9 and the step's 4 - 2.9.
+#[test]
+fn a_turned_stepped_mill_with_rounded_rims_reads_back() {
+    use solidcore_ops::blend::{blend_ordered, BlendOptions};
+    use solidcore_ops::record_check::{pcurves_cover_edges, validate_built};
+    use solidcore_record::brep::Curve as Label;
+    all_fixes();
+    let foot = make_cylinder([0.0; 3], 4.0, 4.3).unwrap();
+    let neck = make_cylinder([0.0, 0.0, 4.3], 2.4, 5.4).unwrap();
+    let mill = boolean(foot, neck, BooleanOp::Union).unwrap().unwrap();
+    let r = 0.5;
+    for (kind, radius, z, size) in [
+        (Blend::Chamfer, 4.0, 0.0, 0.8),
+        (Blend::Round, 2.4, 4.3, r),
+        (Blend::Round, 2.4, 9.7, r),
+    ] {
+        let (record, order) = mill.to_record().unwrap();
+        let on = |e: &Label| match e {
+            Label::Circle { frame, radius: at } => {
+                (frame.origin[2] - z).abs() < 1e-9 && (at - radius).abs() < 1e-9
+            }
+            _ => false,
+        };
+        let rim = record.edges.iter().position(|e| on(&e.curve)).unwrap();
+        let options = BlendOptions::default();
+        blend_ordered(
+            &mill,
+            &order,
+            kind,
+            &[rim],
+            &[size],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap();
+    }
+    let quarter = PI * r * r / 4.0;
+    let first = 0.8 * 3.6 + 4.0 * 3.5 + (2.9 * r - quarter) + 2.4 * 4.4 + (1.9 * r + quarter);
+    let second = 0.8 * (3.2 * 3.2 + 3.2 * 4.0 + 16.0) / 3.0
+        + 16.0 * 3.5
+        + (2.9 * 2.9 * r - 5.8 * quarter)
+        + 2.4 * 2.4 * 4.4
+        + (1.9 * 1.9 * r + 3.8 * quarter)
+        + 4.0 * r * r * r / 3.0;
+    let slant = 0.8 * std::f64::consts::SQRT_2;
+    let tool_area = PI * (3.2 * 3.2 + 1.9 * 1.9 + 16.0 - 2.9 * 2.9)
+        + PI * 7.2 * slant
+        + TAU * (4.0 * 3.5 + 2.4 * 4.4 + (2.9 + 1.9) * r * FRAC_PI_2);
+    let profile = slant + 3.5 + 4.4 + PI * r;
+    matches("the stepped mill", &mill, PI * second, tool_area);
+    let angle = degrees(50.3551);
+    let length = 16.6 * angle;
+    let turn = Motion::Turn {
+        point: [0.0, 16.6, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        angle,
+    };
+    let swept = swept_volume(&mill, &turn).unwrap();
+    let volume = PI * second + 2.0 * length * first;
+    let area = tool_area + 2.0 * length * (profile + 3.2 + 1.9 + 1.1);
+    matches("the stepped mill turned", &swept, volume, area);
+    let (record, _) = swept.to_record().unwrap();
+    validate_built(&record).unwrap();
+    assert!(pcurves_cover_edges(&record));
+    let (read, _) = Body::from_record(&record, true).unwrap();
+    matches("the same, read back", &read, volume, area);
+}
+
 /// A tube with its outer rim rounded by a fillet still has its bore: along a bent path it is
 /// refused by name, not built without the bore's track.
 #[test]
