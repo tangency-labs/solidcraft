@@ -2,7 +2,7 @@ use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::{Mat, apply_point};
-use solidcraft_geom::{Mesh, Vec3Geom as _};
+use solidcraft_geom::{Mesh, MeshGeom as _, Vec3Geom as _};
 use solidcraft_kernel::api::record::Vec3;
 use std::cell::Cell;
 
