@@ -17,7 +17,7 @@ use solidcraft_engine::{Sel, Session};
 
 use super::{Dialog, Kind, TO_OBJECT, TO_OBJECT2, feature_frame};
 use crate::dialogs_surface::Surf;
-use crate::selection::{BODIES, SelInput, SelectionExt as _};
+use crate::selection::{SelInput, SelectionExt as _};
 
 /// The pick input for the bodies a Join joins, a Cut cuts or an Intersect keeps.
 pub(crate) const TARGETS: &str = "Target Bodies";
@@ -158,9 +158,14 @@ fn profile_body(s: &Session, d: &Dialog) -> Option<String> {
     (inside || solidcraft_engine::joinable_body(s, &body)).then_some(body)
 }
 
-/// [`profile_body`] when it is in a component inside the active one.
-pub(crate) fn inside_body(s: &Session, d: &Dialog) -> Option<String> {
-    profile_body(s, d).filter(|body| !solidcraft_engine::joinable_body(s, body))
+/// The bodies Target Bodies fill in with when the operation is Join, or empty (All) when none
+/// apply or the user cleared Target Bodies: used by automatic operation checks so New Body, Join
+/// and Cut all probe the same target scope (#35310).
+pub(crate) fn join_default_targets(s: &Session, d: &Dialog) -> Vec<String> {
+    if d.auto_targets.cleared {
+        return Vec::new();
+    }
+    default_targets(s, d, crate::op_auto::JOIN).0
 }
 
 /// The bodies Target Bodies fill in with ([`sync`]), and among them each side's To body
@@ -382,11 +387,14 @@ pub(crate) fn set_input(inputs: &mut Vec<SelInput>, active: &mut usize, extra: &
     let at = inputs.iter().position(|i| i.label == TARGETS);
     match (at, tip) {
         (None, Some(tip)) => {
-            let mut input = SelInput::new(TARGETS, BODIES, true).tip(tip).follows_control();
+            let mut input = SelInput::new(TARGETS, crate::selection::BODY_OR_FEATURE, true).tip(tip).follows_control();
             // Stored targets kept aside while the operation had no Target Bodies move into the
             // input, which now owns the selection.
             if let Some(Value::Array(targets)) = extra.remove("targets") {
-                input.items = targets.iter().filter_map(Value::as_str).map(|name| Sel::Body { name: name.into() }).collect();
+                input.items.extend(targets.iter().filter_map(Value::as_str).map(|name| Sel::Body { name: name.into() }));
+            }
+            if let Some(Value::Array(features)) = extra.remove("target_features") {
+                input.items.extend(features.iter().filter_map(Value::as_u64).map(|id| Sel::Feature { id }));
             }
             inputs.push(input);
         }
@@ -415,6 +423,7 @@ pub(crate) fn set_input(inputs: &mut Vec<SelInput>, active: &mut usize, extra: &
 pub(crate) fn seed_edit(d: &mut Dialog, f: &Feature) {
     let Some(operation) = operation(&d.kind) else { return };
     let (targets, to_body_apart) = stored_targets(&f.kind);
+    let target_features = f.kind.target_features();
     let targets: Vec<String> = targets.iter().map(|name| name.0.clone()).collect();
     let participants = &f.participants;
     // Every body, or every body of one part: All in the box, kept as stored.
@@ -423,15 +432,23 @@ pub(crate) fn seed_edit(d: &mut Dialog, f: &Feature) {
         if !targets.is_empty() {
             d.extra.insert("targets".into(), json!(targets));
         }
+        if !target_features.is_empty() {
+            d.extra.insert("target_features".into(), json!(target_features));
+        }
         return;
     }
     set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation);
     if let Some(input) = d.inputs.iter_mut().find(|i| i.label == TARGETS) {
-        let names = if targets.is_empty() && !scope { participants } else { &targets };
-        input.items = names.iter().filter(|b| *b != "*").map(|name| Sel::Body { name: name.clone() }).collect();
+        let names = if targets.is_empty() && target_features.is_empty() && !scope { participants } else { &targets };
+        input.items = names
+            .iter()
+            .filter(|b| *b != "*")
+            .map(|name| Sel::Body { name: name.clone() })
+            .chain(target_features.iter().map(|id| Sel::Feature { id: id.0 }))
+            .collect();
     }
     d.auto_targets.by_hand = true;
-    d.auto_targets.kept_scope = (targets.is_empty() && scope).then(|| participants.clone());
+    d.auto_targets.kept_scope = (targets.is_empty() && target_features.is_empty() && scope).then(|| participants.clone());
     if to_body_apart {
         let join = operation == crate::op_auto::JOIN;
         d.auto_targets.to_key = to_picks(d).map(|pick| Some((pick, join)));
@@ -468,9 +485,12 @@ pub(crate) fn put(d: &Dialog, params: &mut Value) {
     map.insert("participants".into(), kept.map_or_else(|| json!([]), |scope| json!(scope)));
     if input.items.is_empty() {
         map.remove("targets");
+        map.remove("target_features");
         map.insert("all_bodies_touched".into(), json!(true));
     } else {
-        map.insert("targets".into(), json!(input.items.body_names()));
+        map.remove("targets");
+        map.remove("target_features");
+        super::put_bodies_and_features(params, &input.items, "targets", "target_features", None);
     }
 }
 

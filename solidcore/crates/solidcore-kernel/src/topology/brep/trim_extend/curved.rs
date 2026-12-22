@@ -7,10 +7,10 @@
 //! - The picked edge moves `distance` outward across the surface: to its geodesic offset
 //!   ([`geodesic_offset`]), each point the end of the geodesic of length `distance` that leaves
 //!   the edge square to it, away from the face (the side the face's outer loop does not wind
-//!   round, its winding the kernel's [`compute_loop_orientation_3d`]). An edge smooth but for
-//!   knots where it is only once differentiable (a rational circle's quarters) is offset piece
-//!   by piece between them; one whose pieces' offsets do not meet (a corner within the edge) is
-//!   refused.
+//!   round, its winding the kernel's [`compute_loop_orientation_3d`]). An edge is offset piece
+//!   by piece between its knots (a rational circle's quarters, a cubic's simple knots: the
+//!   offset's interpolant converges slowly across any of them); one whose pieces' offsets do
+//!   not meet (a corner within the edge) is refused.
 //! - Each neighbouring edge is carried on along the geodesic leaving its end along its end
 //!   tangent ([`geodesic_from`]: on a plane a straight line, as [`super::extend_trim`] carries
 //!   it; on a cylinder a ruling, a circle or a helix) to where it meets the moved edge carried
@@ -42,7 +42,8 @@
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::curve::geodesic_offset::{
-    geodesic_end, geodesic_from, geodesic_offset, geodesic_offset_between, Side,
+    geodesic_end, geodesic_from, geodesic_offset, geodesic_offset_between, GeodesicError, Overrun,
+    Side,
 };
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -56,7 +57,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
-use crate::surface::extend::{Continuity, SideExtension};
+use crate::surface::extend::{Continuity, ExtendRefusal, SideExtension};
 use crate::surface::side::BoxSide;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
@@ -162,6 +163,27 @@ impl Trim {
     }
 }
 
+/// An extension of the trim refused as too long for the face, `refusal` saying why: no
+/// distance is named (the route measures none that works; a shorter one may).
+fn too_long(refusal: ExtendRefusal) -> SolidError {
+    SolidError::ExtendRefused {
+        operation: OP,
+        refusal,
+        distance: None,
+    }
+}
+
+/// A refusal of the offsets and geodesics as this extension's: an overrun, by its variant, is
+/// the distance too long ([`too_long`]: it folds, or leaves the surface); any other is the
+/// kernel's as it is.
+fn overran(e: GeodesicError) -> SolidError {
+    match e {
+        GeodesicError::Overrun(Overrun::Folds) => too_long(ExtendRefusal::Folds),
+        GeodesicError::Overrun(Overrun::Leaves) => too_long(ExtendRefusal::LeavesSurface),
+        GeodesicError::Kernel(e) => e,
+    }
+}
+
 /// Face `f` of `b`, on a curved surface (not a plane: [`super::extend_trim`] grows a plane's
 /// trim), with its edge `e` (on its outer loop) moved `distance` outward across the surface
 /// and its neighbouring edges carried along their geodesics to meet it, the surface continued
@@ -170,18 +192,23 @@ impl Trim {
 ///
 /// # Errors
 ///
+/// - `ExtendRefused`, naming no distance, for a distance too long for the face: the picked
+///   edge's geodesic offset folds over itself (the distance past the edge's radius of curvature
+///   on the surface, [`ExtendRefusal::Folds`]); it or a carrying geodesic leaves the surface past
+///   a side that cannot be continued ([`ExtendRefusal::LeavesSurface`], both told by
+///   their [`Overrun`] variant); the grown trim runs past the surface's continuation
+///   ([`ExtendRefusal::PastContinuation`]) or crosses the face's own outline
+///   ([`ExtendRefusal::CrossesOutline`]);
 /// - `InvalidInput`: a distance not finite and positive; `e` not an edge of `f`'s outer loop;
-///   the picked edge's geodesic offset refused ([`geodesic_offset`]: it folds over itself, the
-///   distance past the edge's radius of curvature on the surface; it leaves the surface past a
-///   side that cannot be continued; the surface is singular on its way);
+///   the picked edge's geodesic offset refused otherwise ([`geodesic_offset`]: the surface is
+///   singular on its way);
 /// - `Unsupported`: a plane, a vertex loop, an outer loop of fewer than three edges, an edge the
 ///   outer loop runs along twice (a seam), a face whose outer loop does not run round it
 ///   counter-clockwise about its normal, a picked edge with a corner within it, a neighbour
 ///   that never meets the moved edge within [`REACH`] times the distance (parallel to it, or at
 ///   a shallow angle), neighbours that meet the moved edge the wrong way round, a grown trim
-///   that crosses the face's own outline, runs past the surface's continuation, or that the
-///   kernel's check refuses; a moved edge proved farther than the body's tolerance from the
-///   surface;
+///   that the kernel's check refuses; a moved edge proved farther than the body's tolerance
+///   from the surface;
 /// - `NotConverged`: the offset or a geodesic not within a tenth of the body's tolerance;
 /// - those of the extension ([`Surface::extended_sides`], refused past a pole, an apex or a
 ///   full turn, or a weight that vanishes), of the lifts, the intersections and the face
@@ -273,14 +300,12 @@ pub fn extend_trim_on_surface(
         };
         let on_whole = on.natural_uv_domain_with_nurb(k)?;
         if !sides_crossed(k, &on, &on_whole, trim.fresh(), tol)?.is_empty() {
-            return Err(unsupported(
-                "the grown trim runs past the surface's continuation",
-            ));
+            return Err(too_long(ExtendRefusal::PastContinuation));
         }
         (on, trim)
     };
     if crosses_itself(k, &trim, tol)? {
-        return Err(unsupported("the grown trim crosses the face's own outline"));
+        return Err(too_long(ExtendRefusal::CrossesOutline));
     }
 
     // the face facing the way the old one did: its upward use's sense against the surface's
@@ -569,7 +594,7 @@ fn geodesic(
     reach: f64,
     tol: f64,
 ) -> Result<Curve> {
-    let g = geodesic_from(k, s, dom, from, d, reach, 0.1 * tol)?;
+    let g = geodesic_from(k, s, dom, from, d, reach, 0.1 * tol).map_err(overran)?;
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
     if !(g.worst <= 0.1 * tol) {
         // the geodesic is not within a tenth of the tolerance
@@ -677,11 +702,16 @@ fn corner(
 /// geodesics shot there, [`geodesic_offset_between`]: not proved), and each piece whose distance
 /// from `s` is enclosed ([`moved_edge_gap`]) proved within `tol` of it over its whole length: the
 /// face is built again from it, so a piece proved off the surface between the points measured
-/// is refused (one not enclosed is taken on the measured gaps, and counted): piece by piece between the curve's knots where it is at most once
-/// differentiable (as many as its degree less one: a rational circle's quarters, a cubic fit's
-/// Hermite joints), each piece interpolated on its own (an interpolating cubic does not converge
-/// across a jump in the curve's second derivative), joined end to end on the curve's own
-/// parameters. A knot within the tolerance of an end of `ivl` (along the curve) makes no piece.
+/// is refused (one not enclosed is taken on the measured gaps, and counted): piece by piece between
+/// the curve's interior knots, each piece interpolated on its own, joined end to end on the
+/// curve's own parameters. At every knot, not only where the curve is at most once
+/// differentiable (a rational circle's quarters, a cubic fit's Hermite joints): an interpolating
+/// cubic does not converge across a jump in the curve's second derivative, and across a jump in
+/// its third (a cubic's simple knot, the surface's knot line the edge lies on) it converges too
+/// slowly to reach a tenth of the tolerance (#32916: a fit-point loft's edge, its six simple knots
+/// in one piece, still 1.1e-5 off at 1025 stations against a stop of 1e-6; split at them, each
+/// piece within 1.4e-7 at 257). A knot within the tolerance of an end of `ivl` (along the curve)
+/// makes no piece.
 /// Where two pieces' offsets do not meet within the tolerance the curve turns at the knot (a
 /// corner, the offsets `2 d sin(a / 2)` apart for a turn `a`): refused.
 #[allow(clippy::too_many_arguments)]
@@ -698,12 +728,11 @@ fn offset_by_pieces(
     let mut breaks = vec![ivl.min()];
     // the knots of the curve's own form (a conic's are its rational quarters'); one that cannot
     // be read is a failure, not a curve without joints
-    let (knots, mults) = curve.knots(k, Some(ivl))?;
-    let degree = curve.degree()?;
-    for (kn, m) in knots.into_iter().zip(mults) {
-        // where the curve is at most once differentiable: an interpolating cubic converges to
-        // it only on either side
-        if !(kn > ivl.min() && kn < ivl.max() && m + 1 >= degree) {
+    let (knots, _) = curve.knots(k, Some(ivl))?;
+    for kn in knots {
+        // every interior knot: an interpolating cubic converges to the offset only on either
+        // side of a jump in any of its first three derivatives
+        if !(kn > ivl.min() && kn < ivl.max()) {
             continue;
         }
         // farther than the tolerance from either end along the curve (its speed there times
@@ -725,10 +754,12 @@ fn offset_by_pieces(
         let mut part = curve.copy(k)?;
         let mut span = Extent1d::from_raw(*a, *z);
         part.trim(k, &mut span, TrimMode::Silent)?;
-        let off = geodesic_offset(k, s, dom, &part, &span, distance, side, 0.1 * tol)?;
+        let off =
+            geodesic_offset(k, s, dom, &part, &span, distance, side, 0.1 * tol).map_err(overran)?;
         // read at the spans' quarter points too, not only their middles
         let between =
-            geodesic_offset_between(k, s, dom, &part, &span, &off, distance, side, 0.1 * tol)?;
+            geodesic_offset_between(k, s, dom, &part, &span, &off, distance, side, 0.1 * tol)
+                .map_err(overran)?;
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
         if !(off.worst.max(between) <= 0.1 * tol) {
             // the offset is not within a tenth of the tolerance
@@ -837,7 +868,9 @@ fn trimmed(
     };
     // the moved edge's ends and its directions there, as the geodesics reach them (not through
     // the offset's fit)
-    let end = |t: f64| geodesic_end(k, on, &dom, &picked.curve, t, distance, side, 0.1 * tol);
+    let end = |t: f64| {
+        geodesic_end(k, on, &dom, &picked.curve, t, distance, side, 0.1 * tol).map_err(overran)
+    };
     let ((m0, d0), (m1, d1)) = (end(t_start)?, end(t_end)?);
     let (v0, v1) = (picked.start(k)?, picked.end(k)?);
     let c0 = corner(
@@ -1437,16 +1470,19 @@ mod tests {
 
     /// Moved 25 up, past the slanted top's radius of curvature on the cylinder (unrolled,
     /// z'' = sin(s / 10) / 20 is 1/20 at its middle, where z' = 0: the radius is 20), the top's
-    /// offset folds over itself: refused with that reason. A plane's trim is not this route's.
+    /// offset folds over itself: refused as too long, by its kind ([`ExtendRefusal::Folds`]),
+    /// naming no distance. A plane's trim is not this route's.
     #[test]
     fn an_offset_that_folds_and_a_plane_are_refused() {
         let mut k = Kernel::default();
         let (b, f) = trimmed_face(&mut k, false, slanted_top(), 15.0);
         let top = edge_at(&k, &b, [0.0, 10.0, 10.0]);
         match extend_trim_on_surface(&mut k, &b, f, top, 25.0, Continuity::Natural) {
-            Err(SolidError::InvalidInput { reason, .. }) => {
-                assert!(reason.contains("folds over itself"), "{reason}");
-            }
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::Folds,
+                distance: None,
+                ..
+            }) => {}
             other => panic!("{other:?}"),
         }
         let plane =
@@ -1463,6 +1499,33 @@ mod tests {
                 Err(SolidError::InvalidInput { .. })
             ));
         }
+    }
+
+    /// Each overrun of the offsets and geodesics is this extension's refusal as too long, by
+    /// its variant and naming no distance; any other refusal of theirs passes through as it is.
+    #[test]
+    fn each_overrun_is_refused_as_too_long_by_its_variant() {
+        for (o, why) in [
+            (Overrun::Folds, ExtendRefusal::Folds),
+            (Overrun::Leaves, ExtendRefusal::LeavesSurface),
+        ] {
+            match overran(GeodesicError::Overrun(o)) {
+                SolidError::ExtendRefused {
+                    operation,
+                    refusal,
+                    distance: None,
+                } => assert_eq!((operation, refusal), (OP, why)),
+                other => panic!("{o:?}: {other:?}"),
+            }
+        }
+        let other = SolidError::invalid_input("curve::geodesic_offset", "a distance finite");
+        assert!(matches!(
+            overran(GeodesicError::Kernel(other)),
+            SolidError::InvalidInput {
+                operation: "curve::geodesic_offset",
+                reason: "a distance finite",
+            }
+        ));
     }
 
     /// The cylinder of radius 10 about z, `h` high, round half its turn (u 0 to 180 degrees) or
@@ -1650,12 +1713,11 @@ mod tests {
         let (b, f) = unrolled_face(&mut k, 35.0, &hook);
         let tip = edge_at(&k, &b, unrolled_point(7.0, 10.0));
         match extend_trim_on_surface(&mut k, &b, f, tip, 5.0, Continuity::Natural) {
-            Err(SolidError::Unsupported { reason, .. }) => {
-                assert!(
-                    reason.contains("crosses the face's own outline"),
-                    "{reason}"
-                );
-            }
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::CrossesOutline,
+                distance: None,
+                ..
+            }) => {}
             other => panic!("{:?}", other.map(|_| ())),
         }
     }
