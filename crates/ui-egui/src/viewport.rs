@@ -2760,9 +2760,7 @@ pub(crate) fn body_face_rgba(app: &SolveApp, b: &solidcraft_engine::doc::ModelBo
     let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
     let resolved = resolve_appearance(app, doc, b);
     let base = resolved.component.or(resolved.body).unwrap_or(Tokens::get().body);
-    let faces = (0..b.body.face_count())
-        .map(|f| c4(resolved.face_looks.get(&f).map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]))))
-        .collect();
+    let faces = (0..b.body.face_count()).map(|f| c4(resolved.face_looks.get(&f).map_or(base, look_color))).collect();
     (c4(base), faces)
 }
 
@@ -4679,7 +4677,7 @@ fn body_scene(
                 let measured = |mm: f64| (mm * 10.0).round().max(1.0) / 10.0;
                 let width = measured(*strips.widths.get(&f)?);
                 let own_look = face_looks.get(&(f as usize));
-                let c = own_look.map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]));
+                let c = own_look.map_or(base, look_color);
                 // as see-through as the face it lies on
                 let opacity = own_look.map_or(opacity, |l| l.opacity);
                 let alpha = if opacity * display < 0.999 { glass_alpha(opacity, display) } else { 255 };
@@ -4698,7 +4696,7 @@ fn body_scene(
                 let mut look_keys: Vec<([u8; 4], crate::gpu::TriClass, crate::gpu::Material)> = Vec::new();
                 for f in 0..faces {
                     let look = face_looks.get(&f);
-                    let color = look.map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]));
+                    let color = look.map_or(base, look_color);
                     let opacity = look.map_or(opacity, |l| l.opacity);
                     let (rgba, class) = if faded {
                         (at_display(c4(color.gamma_multiply(0.35)), display), crate::gpu::TriClass::Faded)
@@ -11992,7 +11990,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                                 mesh_faces(&lit, |t| t as usize == f, |p, n| feedback.hover_face_tri(p, n, slot));
                             }
                             None => {
-                                let c = resolved.face_looks.get(&f).map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]));
+                                let c = resolved.face_looks.get(&f).map_or(base, look_color);
                                 face_tris(
                                     &mut feedback,
                                     &lit,
@@ -12200,6 +12198,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
 /// (`drag_layer::free_for_preview`).
 pub(crate) fn preview_layer_free(app: &SolveApp) -> bool {
     drag_layer::free_for_preview(app)
+}
+
+/// The colour of a face's own look.
+fn look_color(look: &solidcraft_engine::doc::appearance::Look) -> Color32 {
+    Color32::from_rgb(look.color[0], look.color[1], look.color[2])
 }
 
 /// A body's display colour (appearance, material or imported colour), if it has one.
