@@ -19,14 +19,14 @@
 use std::collections::BTreeMap;
 
 use solidcore::sweep::swept_volume::{self as kernel, Characteristic, Reach, Refusal, Side};
-use solidcore_record::brep::sweep::{SweepDefinition, SweepMap, SweepMotion};
 use solidcore_record::brep::Budget;
+use solidcore_record::brep::sweep::{SweepDefinition, SweepMap, SweepMotion};
 use solidcore_record::brep::{
     Brep as Record, Curve2, Edge, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface,
 };
 
 use crate::body::Body;
-use crate::split::{split_faces, Tool};
+use crate::split::{Tool, split_faces};
 use crate::{Error, Result};
 
 pub use solidcore::sweep::swept_volume::Motion;
@@ -39,8 +39,7 @@ const ACROSS_ITSELF: &str =
     "swept volume: a face this motion may carry across itself is not swept yet";
 
 /// Why a swept volume put together from its parts is refused.
-const NOT_JOINED: &str =
-    "swept volume: what the tool's faces pass through could not be joined into one solid; try a longer move or a larger angle, or turn the tool a little";
+const NOT_JOINED: &str = "swept volume: what the tool's faces pass through could not be joined into one solid; try a longer move or a larger angle, or turn the tool a little";
 
 /// No reach: for asking only what kind of characteristic a surface has.
 const NO_REACH: Reach<'static> = Reach {
@@ -188,6 +187,20 @@ fn in_halves(body: &Body, cut: &Body, motion: &Motion) -> Result<Body> {
     }
 }
 
+/// The parts [`swept_volume`] joins, apart: the body where it starts and the prism of each face
+/// that leaves it. Together they are every point the body passes through, whether or not the
+/// kernel can join them into one solid, so what the sweep meets is what one of them meets.
+/// `body` is unchanged.
+///
+/// # Errors
+/// Those of [`swept_volume`] but the ones of joining the parts.
+pub fn swept_parts(body: &Body, motion: &Motion) -> Result<Vec<Body>> {
+    let motion = motion.checked().map_err(refused)?;
+    let (cut, _) = cut_at_characteristics(body, &motion)?;
+    let sorted = sort(&cut, &motion)?;
+    parts_from_cut(&cut, &sorted, &motion)
+}
+
 /// [`swept_volume`] of the body cut at its characteristics, under the checked `motion`.
 fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
     let sorted = sort(cut, motion)?;
@@ -200,6 +213,26 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
         return assemble(&sorted, motion, &kept, false, &sorted.front, false);
     }
     // otherwise the solid united with the prism of each front face
+    let bodies = parts_from_cut(cut, &sorted, motion)?;
+    // a union can lose a piece that lies along another within its tolerance and say nothing
+    let mut why = Error::Unsupported(NOT_JOINED);
+    let backwards = bodies.iter().rev().map(Body::copy).collect::<Result<_>>()?;
+    for order in [bodies, backwards] {
+        match crate::boolean::union_all(order).and_then(|swept| {
+            let whole = bounds_the_sweep(&swept, cut, motion)?;
+            Ok(whole.then_some(swept))
+        }) {
+            Ok(Some(swept)) => return Ok(swept),
+            Ok(None) => {}
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(e) => why = e,
+        }
+    }
+    Err(why)
+}
+
+/// The cut body and the prism each of its front faces sweeps ([`swept_parts`]).
+fn parts_from_cut(cut: &Body, sorted: &Sorted, motion: &Motion) -> Result<Vec<Body>> {
     let mut bodies = vec![cut.copy()?];
     for (fi, &is_front) in sorted.front.iter().enumerate() {
         if !is_front {
@@ -222,23 +255,9 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
         if let Some(m) = mark.get_mut(fi) {
             *m = true;
         }
-        bodies.push(assemble(&sorted, motion, &mark, true, &mark, true)?);
+        bodies.push(assemble(sorted, motion, &mark, true, &mark, true)?);
     }
-    // a union can lose a piece that lies along another within its tolerance and say nothing
-    let mut why = Error::Unsupported(NOT_JOINED);
-    let backwards = bodies.iter().rev().map(Body::copy).collect::<Result<_>>()?;
-    for order in [bodies, backwards] {
-        match crate::boolean::union_all(order).and_then(|swept| {
-            let whole = bounds_the_sweep(&swept, cut, motion)?;
-            Ok(whole.then_some(swept))
-        }) {
-            Ok(Some(swept)) => return Ok(swept),
-            Ok(None) => {}
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            Err(e) => why = e,
-        }
-    }
-    Err(why)
+    Ok(bodies)
 }
 
 /// Whether the boundary of `swept` is free of what the swept volume of `solid` under `motion`
@@ -1505,7 +1524,7 @@ fn ball_along(
     tangent: [f64; 3],
     path: &[crate::sweep::Curve],
 ) -> Result<Body> {
-    use crate::sweep::{curve_sweep, revolve, Curve, SweepFrame};
+    use crate::sweep::{Curve, SweepFrame, curve_sweep, revolve};
     let [x, y] = crate::affine::frame_axes(tangent, [0.0, 0.0, 1.0])
         .or_else(|_| crate::affine::frame_axes(tangent, [1.0, 0.0, 0.0]))?;
     // the profile: the ball's great circle square to the path where it starts
@@ -1645,7 +1664,7 @@ fn upright_along(
     tangent: [f64; 3],
     path: &[crate::sweep::Curve],
 ) -> Result<Body> {
-    use crate::sweep::{curve_sweep, Curve, SweepFrame};
+    use crate::sweep::{Curve, SweepFrame, curve_sweep};
     let mut points = Vec::new();
     let mut arc_axes = Vec::new();
     for c in path {
