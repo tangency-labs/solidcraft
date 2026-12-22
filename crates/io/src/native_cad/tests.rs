@@ -111,15 +111,17 @@ const MEMBERS_ASM: &[u8] = include_bytes!("../../../cadmpeg/src/fixtures/creo/as
 const EMPTY_PRT: &[u8] = include_bytes!("../../../cadmpeg/src/fixtures/creo/empty_part.prt");
 
 /// A Creo assembly opened from a folder reads the part it places from the file beside it, the
-/// latest version of it (version 2 holds the tetrahedron, version 1 nothing), whichever reader is
+/// latest version of it (version 10 holds the tetrahedron, the others nothing), whichever reader is
 /// chosen: two placements of one solid, a component for each.
 #[test]
 fn a_creo_assembly_reads_its_parts_from_its_folder() {
     let dir = std::env::temp_dir().join(format!("solidcraft-creo-assembly-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("top.asm.4"), MEMBERS_ASM).unwrap();
-    std::fs::write(dir.join("bracket.prt.1"), EMPTY_PRT).unwrap();
-    std::fs::write(dir.join("Bracket.PRT.2"), TETRA_PRT).unwrap();
+    for older in ["bracket.prt", "bracket.prt.1", "bracket.prt.9"] {
+        std::fs::write(dir.join(older), EMPTY_PRT).unwrap();
+    }
+    std::fs::write(dir.join("Bracket.PRT.10"), TETRA_PRT).unwrap();
     let file = dir.join("top.asm.4").to_string_lossy().to_string();
     for reader in [crate::StepReader::SolidCraft, crate::StepReader::Cadmpeg] {
         let sf =
@@ -179,6 +181,11 @@ fn a_creo_part_imports_and_a_cut_one_is_refused() {
     assert_eq!(sf.name, "tetra");
     let e = native_cad_records(&TETRA_PRT[..TETRA_PRT.len() / 2], "cut.prt").expect_err("cut");
     assert!(e.starts_with("cut.prt"), "{e}");
+    // Another program's `.prt` says what it is not.
+    for other in [&b"UGII part file of another program"[..], b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\0\0\0\0", b""] {
+        let e = native_cad_records(other, "other.prt").expect_err("not Creo");
+        assert_eq!(e, "other.prt: not a Creo file, though it is named like one");
+    }
 }
 
 #[test]
@@ -1693,4 +1700,20 @@ fn a_polar_pitch_becomes_an_angle_only_where_it_means_the_same() {
     assert_eq!(design::polar_angle(deg(120.0), 4.0), None);
     assert_eq!(design::polar_angle(deg(119.999_999_980_866_68), 4.0), None);
     assert_eq!(design::polar_angle(deg(150.0), 4.0), None);
+}
+
+/// macOS's file dialog goes by a name's last extension, which for `plate.prt.12` is the version.
+#[test]
+fn a_dialog_that_goes_by_the_last_extension_lists_creo_versions() {
+    let listed = |name: &str| {
+        let last = std::path::Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_string();
+        dialog_last_extensions("prt").contains(&last)
+    };
+    for name in ["plate.prt", "plate.prt.1", "plate.prt.12", "plate.prt.99"] {
+        assert!(listed(name), "{name}");
+    }
+    for name in ["plate.prt.bak", "notes.txt", "plate.prt.0"] {
+        assert!(!listed(name), "{name}");
+    }
+    assert_eq!(dialog_last_extensions("step"), ["step"]);
 }
