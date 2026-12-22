@@ -1,6 +1,6 @@
 # Surface tools: how they fit together
 
-Status: draft for discussion. Checked against main at `2ad2afeedf` on 2026-12-22.
+Status: draft for discussion. Checked against main at `2ad2afeedf` on 2026-12-22; stopping at a body, `to` and `keep` at `e8ca966c1b`.
 
 The [Surfacing milestone](https://github.com/tangency-labs/solidcraft/milestone/16) and #772 say which surface tools to build, and in what order. This page is about how those tools fit together, so that each new one behaves like the rest. The rules themselves are in `.agents/skills/solidcraft-surfaces/SKILL.md`; this page gives the reasons, the shared code, the names and the defaults.
 
@@ -15,18 +15,18 @@ There are about thirty `surface.*` commands, from many contributors. Most work w
 | Rule | Reason |
 |---|---|
 | 1. What builds keeps building | A saved design that stops building costs its owner more than a better method gives. Reviews already ask for it (#35202, #35842). |
-| 2. Saved designs are tested | Tests on new designs can't show that an old one moved. |
-| 3. Nothing lost without a word | A missing hole is easy to overlook until the part is made. |
-| 4. Editing keeps what the window doesn't show | A window often has one box where a script gave several values (#35565). |
+| 2. Saved designs are tested | Tests on new designs can't show that an old one moved. The release's CLI makes one without a window: `solidcraft-cli run script.json --save old.sc`. Keep it in `crates/engine/src/tests/fixtures/` with the version in its name. |
+| 3. Nothing lost that wasn't asked for | A missing hole is easy to overlook until the part is made. Dropping the side that isn't kept is what Trim and To Next are for, so that needs no warning. |
+| 4. Editing keeps what the window doesn't show | A window often has one box where a script gave several values (#35565). Editing an Extend made up to a face used to show Distance and keep the face out of sight, until #19452. |
 | 5. Errors say what to do | "Status 1001" gives the user nothing to try next. |
 | 6. Bodies are used where they are shown | In a moved component, where a body is stored and where it is shown differ (#31349, #31489). |
 | 7. Name a copy | A bug fixed in one copy stays in the other. |
 | 8. Name the nearest tool | Whether Surface from Net and T-spline Surface overlap came up only when both already had PRs (#32924). |
 | 9. Use the shared code | A fix there reaches every tool that calls it. |
-| 10. State the accuracy | The next tool, and the person, can't see an error that nobody reports. |
+| 10. State the accuracy | The next tool, and the person, can't see an error that nobody reports. A plain trim, split or extrude fits nothing and matches no neighbour, so it has nothing to measure. Extend in `tangent` or `curvature` mode does have a join to measure. |
 | 11. Makes a body, changes one, or edits a feature | Later features find faces by name, so the names must survive a change. |
 | 12. Use the names, defaults and forms | Someone who knows one tool can guess the next. |
-| 13. Test or refuse by name | These are the shapes where surface tools have failed before. |
+| 13. Test the shapes it takes | These are the shapes where surface tools have failed before. An option on a tested command needs only the ones it changes. One curved sheet is the least, because flat ones hide errors: three sheets trimmed as a list with Extend on can leave a corner on a curved base a few hundredths of a millimetre open (#37041). Refusing valid input because nobody tried it helps no one, so say in the PR that it is untested. |
 
 ## The shared code
 
@@ -34,6 +34,7 @@ There are about thirty `surface.*` commands, from many contributors. Most work w
 |---|---|---|
 | Extend | `crates/kernel-solidcore/src/surface_extend.rs` for a sheet, `Surface::extended_by_distance` for a bare surface | the surface is a cutting tool: the split already extends it |
 | Trim or split | `solidcore_ops::split` for a tool on one surface, `solidcore_ops::trim` for a body or curves | the target is a solid: use a boolean |
+| Stop at a body | `solidcore_ops::stop`: `stop_at_bodies` for walls, `stop_extension` for a sheet that was extended, `extrude_to_next` for a solid. Surface Extrude To Next, Extend up to a body and Extrude To Next use them, through `crates/kernel-solidcore/src/surface_trim.rs`. | the target is one picked face, whose surface is extended: use `trim_keep` in the same file, as Surface Extrude To Object does |
 | Offset | the staged construction in solidcore-offset; the older executive goes once it is replaced (`solidcore/docs/offset-and-shell.md`) | offsetting a curve along a face: use the geodesic offset |
 | Join | `solidcore_ops::stitch`, then check that each edge you meant to join did join. Counting edges can mislead when a stitch splits one (#32972). | |
 | Match a neighbour | `crates/kernel-solidcore/src/bridge.rs` between edges, `crates/kernel-solidcore/src/fill.rs` for patches | |
@@ -76,6 +77,10 @@ For new parameters. Released names stay, so scripts keep working.
 | Fullness | `crown` | Patch, Boundary and Loft have it; Blend says `bulge` |
 | Leave a closed result a surface | `stays_surface` | followed on every path through the command (#36288) |
 | Keep the input body | `keep_original` | |
+| Where it ends: a picked face, point, plane or body | `to`, with `to_offset` to go past it, and `to_next` for the first body in the way | Extrude, Revolve, Hole and Surface Extrude say `to`, and their windows say To Object. Extend and Thread say `up_to`, and keep it. Blend's `to` is something else: its second side. |
+| Which pieces stay | `keep`, and `keep_with` for the other bodies | Surface Trim has both: points on the pieces to keep |
+
+Extend shouldn't also accept `to`. Its `up_to` takes other forms (`{body, point}`, `"bounds"`, `"each_other"`) than `to` does in Surface Extrude (`[x, y, z]`), so a script couldn't carry over anyway, and one parameter would have two names.
 
 ## Other recommendations
 
