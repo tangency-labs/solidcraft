@@ -175,6 +175,31 @@ fn child() {
             assert_eq!(replay.doc.sketch(id).ok(), s.doc.sketch(id).ok(), "the replay drags the sketch to the same place");
             println!("SKETCH_DRAG_JOURNAL_OK");
         }
+        // Live frames in a drawing's sketch change no design until the drag's end saves them: the
+        // frames and the end are journaled, so a replay ends in the same place.
+        "sheet_sketch_drag" => {
+            let sheet = s.execute("drawing.create", &json!({})).unwrap()["sheets"][0]["id"].clone();
+            s.execute("drawing.sketch.create", &json!({"owner": sheet})).unwrap();
+            let line = s.execute("sketch.line", &json!({"points": [[10, 10], [50, 20]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+            let end = format!("{line}.end");
+            for k in 1..=3 {
+                let (from, to) = ([49.0 + k as f64, 20.0], [50.0 + k as f64, 20.0]);
+                s.execute("sketch.drag", &json!({"entity": end, "from": from, "to": to, "live": true})).unwrap();
+            }
+            s.execute("sketch.drag_end", &json!({})).unwrap();
+            let journal = read_live_journal(STATE.get().unwrap());
+            assert_eq!(journal.base, json!("new"), "the drag frames continue the replay");
+            let commands: Vec<&str> = journal.replay.iter().filter_map(|c| c["command"].as_str()).collect();
+            assert!(commands.ends_with(&["sketch.line", "sketch.drag", "sketch.drag", "sketch.drag", "sketch.drag_end"]), "{commands:?}");
+            let mut replay = Session::default();
+            replay.seed_ids(journal.ids.unwrap());
+            for command in &journal.replay {
+                replay.execute(command["command"].as_str().unwrap(), &command["params"]).unwrap();
+            }
+            let saved = |s: &Session| s.doc.drawings[0].sketches[0].sketch.clone();
+            assert_eq!(saved(&replay), saved(&s), "the replay drags the sketch to the same place");
+            println!("SHEET_DRAG_JOURNAL_OK");
+        }
         "form_replay" => {
             s.execute("form.prototype.create", &json!({"primitive":"face","segments":[2,2,1],"levels":0})).unwrap();
             let commands = [
@@ -404,6 +429,14 @@ fn live_sketch_drag_frames_keep_the_replay() {
     let directory = fresh_dir("sketch-drag");
     let (output, ok) = run_child(&directory, "sketch_drag");
     assert!(ok && output.contains("SKETCH_DRAG_JOURNAL_OK"), "{output}");
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn live_drag_frames_in_a_drawing_sketch_keep_the_replay() {
+    let directory = fresh_dir("sheet-sketch-drag");
+    let (output, ok) = run_child(&directory, "sheet_sketch_drag");
+    assert!(ok && output.contains("SHEET_DRAG_JOURNAL_OK"), "{output}");
     let _ = fs::remove_dir_all(directory);
 }
 

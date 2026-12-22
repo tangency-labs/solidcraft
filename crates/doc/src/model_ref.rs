@@ -6,6 +6,7 @@
 
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
+use solidcraft_sketch::LinkSource;
 
 /// An edge of a body, by its persistent name.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -18,6 +19,20 @@ pub struct ModelEdge {
     /// The occurrences the body is placed through, from the top; empty for the design's own body.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<u64>,
+}
+
+impl ModelEdge {
+    /// The link source a view sketch keeps for this edge: the same four fields.
+    pub fn to_source(&self) -> LinkSource {
+        let ModelEdge { body, origin_feature, name, path } = self.clone();
+        LinkSource::ViewEdge { body, origin_feature, name, path }
+    }
+
+    /// The edge a view-edge link source names; `None` for any other source.
+    pub fn from_source(source: &LinkSource) -> Option<ModelEdge> {
+        let LinkSource::ViewEdge { body, origin_feature, name, path } = source else { return None };
+        Some(ModelEdge { body: body.clone(), origin_feature: *origin_feature, name: name.clone(), path: path.clone() })
+    }
 }
 
 /// A face of a body, by its persistent name, as [`ModelEdge`] names an edge.

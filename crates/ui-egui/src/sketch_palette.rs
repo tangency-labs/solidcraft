@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 
 use crate::SolveApp;
+use crate::sketch_view::{InHand, tool_sketch, tool_solved};
 use solidcraft_theme::Tokens;
 
 pub(crate) const INSTANCE_ID: &str = "sketch-options";
@@ -56,7 +57,7 @@ impl SketchOpenView {
 
 thread_local! {
     /// The drawing line type (0 normal, 1 construction, 2 centerline) and the sketch it is for.
-    static MODE: Cell<(u8, Option<u64>)> = const { Cell::new((0, None)) };
+    static MODE: Cell<(u8, Option<InHand>)> = const { Cell::new((0, None)) };
 }
 
 /// Option keys and existing localized labels. The primary design rows are selected below;
@@ -113,12 +114,12 @@ pub fn dof_text(dof: usize, ok: bool, has_geometry: bool) -> String {
 /// 2 centerline, 3 infinite); a new sketch starts normal.
 pub fn mode(app: &SolveApp) -> u8 {
     let (m, sk) = MODE.with(Cell::get);
-    if sk.is_some() && sk == app.session.active_sketch { m } else { 0 }
+    if sk.is_some() && sk == tool_sketch(app) { m } else { 0 }
 }
 
 /// Switch the drawing line type (with a status hint).
 pub fn set_mode(app: &mut SolveApp, m: u8) {
-    MODE.with(|c| c.set((m, app.session.active_sketch)));
+    MODE.with(|c| c.set((m, tool_sketch(app))));
     if let Some(d) = app.dialog.as_mut()
         && let crate::dialogs::Kind::SketchProject { construction, .. } | crate::dialogs::Kind::SketchIntersect { construction, .. } = &mut d.kind
     {
@@ -214,8 +215,7 @@ pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
         return;
     }
     let lines: Vec<String> = if m == 2 || m == 3 {
-        let st = app.session.model.state();
-        let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return };
+        let Some(ss) = tool_solved(app) else { return };
         curves
             .iter()
             .filter(|c| {
@@ -268,8 +268,7 @@ fn selected_linetypes(app: &SolveApp) -> [bool; 4] {
     if curves.is_empty() {
         return types;
     }
-    let st = crate::open_meshing::session_world(&app.session);
-    let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return types };
+    let Some(ss) = tool_solved(app) else { return types };
     for c in curves.iter().filter_map(|id| ss.sketch.curve_index(id).and_then(|i| ss.sketch.curves.get(i))) {
         let k = if c.infinite {
             3
@@ -296,8 +295,7 @@ pub fn set_linetype(app: &mut SolveApp, kind: u8) {
         return;
     }
     let lines: Vec<String> = {
-        let st = crate::open_meshing::session_world(&app.session);
-        let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return };
+        let Some(ss) = tool_solved(app) else { return };
         curves
             .iter()
             .filter(|id| {

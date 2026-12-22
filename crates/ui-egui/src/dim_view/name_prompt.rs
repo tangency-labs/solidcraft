@@ -5,6 +5,7 @@
 
 use super::{Edit, FRESH, insert_reference, reevaluate, shown_error};
 use crate::SolveApp;
+use crate::sketch_view::{InHand, tool_sketch};
 use crate::ui_kit::{Container, Surface};
 use egui::{Pos2, vec2};
 use serde_json::json;
@@ -42,7 +43,7 @@ impl Naming {
 thread_local! {
     /// The prompt opened from a driven dimension's right-click menu (#28554), with the design tab
     /// and the sketch it was opened in. No value is being typed, so the name goes in nowhere.
-    static ALONE: RefCell<Option<((usize, u64), Naming)>> = const { RefCell::new(None) };
+    static ALONE: RefCell<Option<((usize, InHand), Naming)>> = const { RefCell::new(None) };
 }
 
 /// The prompt opened from a driven dimension's menu is open.
@@ -58,7 +59,7 @@ pub(super) fn close_alone() {
 /// Ask for the name of the driven dimension `constraint` of the sketch being edited, beside the
 /// dimension's text. Nothing opens while a value is being typed: that box has its own prompt.
 pub(super) fn open_alone(app: &SolveApp, constraint: &str) {
-    let Some(sketch) = app.session.active_sketch else { return };
+    let Some(sketch) = tool_sketch(app) else { return };
     if super::editing() {
         return;
     }
@@ -77,7 +78,7 @@ pub(super) fn show_alone(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let Some((owner, mut naming)) = ALONE.with(|a| a.borrow_mut().take()) else { return };
-    if app.session.active_sketch != Some(owner.1) {
+    if tool_sketch(app) != Some(owner.1) {
         return;
     }
     match draw(app, ctx, &mut naming, None) {
@@ -103,10 +104,8 @@ pub(super) fn show_alone(app: &mut SolveApp, ctx: &egui::Context) {
 pub(super) fn suggestion(app: &SolveApp, constraint: &str) -> String {
     let doc = &app.session.doc;
     let sketch = app.session.active_sketch.and_then(|id| doc.feature(id)).filter(|f| matches!(f.kind, FeatureKind::Sketch { .. }));
-    let measures = app
-        .session
-        .active_sketch
-        .and_then(|id| doc.sketch(id).ok())
+    let measures = tool_sketch(app)
+        .and_then(|hand| hand.record(&app.session))
         .and_then(|sk| sk.constraints.iter().find(|c| c.id == constraint).map(|c| measures(&c.kind)))
         .unwrap_or("dimension");
     let base = match sketch.map(|f| identifier(&f.name)).filter(|s| !s.is_empty()) {

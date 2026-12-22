@@ -19,7 +19,7 @@ pub struct CheckParams {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingKind {
-    /// A dimension, balloon, note or placed symbol whose reference isn't found.
+    /// A dimension, balloon, note, placed symbol or view sketch's link whose reference isn't found.
     Lost,
     /// One whose reference is found more than once.
     Ambiguous,

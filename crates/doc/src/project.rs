@@ -2012,6 +2012,13 @@ fn exact_edges(body: &crate::ModelBody, plane: &Plane, edges: &[usize]) -> Resul
     exact_edges_within(body, plane, edges, &mut { solidcraft_kernel::projection::NET_WORK })
 }
 
+/// Edge `e` of `body` as a drawing view on `plane` draws it: its exact curves there. A mesh body's
+/// edges aren't read exactly, so it is refused.
+pub(crate) fn projected_edge(body: &crate::ModelBody, plane: &Plane, e: usize) -> Result<Vec<LinkGeom>> {
+    let curves = exact_edges(body, plane, &[e])?.pop().flatten();
+    curves.ok_or_else(|| DocError::Invalid(format!("body `{}` is a mesh: its edges aren't read exactly", body.name)))
+}
+
 /// [`exact_edges`] drawing the big nets on `nets`, the body's budget a caller that reads its edges
 /// in several calls starts at the kernel's `NET_WORK`. `&mut 0` reads no big net (one edge per
 /// call, nothing to share).
@@ -3870,13 +3877,8 @@ pub(crate) fn refresh_sketch_links_with(
                         {
                             placement.seen = Some(now);
                         }
-                        if update.rebuilt && !update.dropped.is_empty() {
-                            warn.push(format!(
-                                "projected {} changed shape; removed {} on geometry that is gone ({})",
-                                l.source.describe_with(&|id| doc.feature_label(id)),
-                                if update.dropped.len() == 1 { "1 constraint".to_string() } else { format!("{} constraints", update.dropped.len()) },
-                                update.dropped.join(", ")
-                            ));
+                        if let Some(dropped) = dropped_constraints(&l.source.describe_with(&|id| doc.feature_label(id)), &update) {
+                            warn.push(dropped);
                         } else if r.moved {
                             warn.push(format!(
                                 "projected {} was re-found on the nearest geometry",
@@ -3913,6 +3915,17 @@ pub(crate) fn refresh_sketch_links_with(
     let author = frame.map_or((placed.component, crate::IDENTITY), |(c, m)| (*c, *m));
     warn.extend(pierce::refresh_pierces(doc, placed.raw, (author.0, &author.1), sketch_plane, sk));
     Ok(warn)
+}
+
+/// What reading the projected `reference` again took from the sketch: the constraints on geometry
+/// that is gone. `None` when it took nothing.
+pub(crate) fn dropped_constraints(reference: &str, update: &solidcraft_sketch::LinkUpdate) -> Option<String> {
+    let count = match update.dropped.len() {
+        0 => return None,
+        1 => "1 constraint".to_string(),
+        n => format!("{n} constraints"),
+    };
+    update.rebuilt.then(|| format!("projected {reference} changed shape; removed {count} on geometry that is gone ({})", update.dropped.join(", ")))
 }
 
 /// A face link whose stored `name` finds no face of `body` now, found again as the one face its

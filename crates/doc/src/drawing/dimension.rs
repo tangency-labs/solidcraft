@@ -108,6 +108,7 @@ use crate::tolerance::{
 use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
 use solidcraft_feature_drawing::line_intersection::{self, Line3};
 use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_surface};
+use solidcraft_sketch::LinkGeom;
 
 use crate::appearance::{face_index_at, pick_tolerance};
 pub use crate::model_ref::{
@@ -2245,6 +2246,14 @@ pub(super) struct Edges {
     frame: Mat,
 }
 
+impl Edges {
+    /// `plane` in the frame its body is placed in: what the kernel reads the body's edges against.
+    /// `None` when the placement flattens it.
+    fn in_body(&self, plane: &Plane) -> Option<Plane> {
+        mat_inverse(&self.frame).and_then(|back| map_plane(&back, plane))
+    }
+}
+
 /// One body's face names, read once for the leads a lost reference lists: the edge each blend face
 /// rounds (without its `~k`), by face, and the feature that made each face.
 struct Leads {
@@ -2638,7 +2647,7 @@ impl<'a> Lookup<'a> {
         let face_on = || Status::Unmeasurable(format!("edge `{}` isn't a circle in this view (it isn't parallel to it)", edge.name));
         let (index, line) = piece;
         let through = Plane { origin: *line.first().ok_or_else(face_on)?, ..*basis };
-        let local = mat_inverse(&found.frame).and_then(|back| map_plane(&back, &through)).ok_or_else(face_on)?;
+        let local = found.in_body(&through).ok_or_else(face_on)?;
         let body = self.state.bodies.get(found.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
         let pieces = body.body.planar_edges_within(&local, &[*index], &mut 0).pop().flatten().ok_or_else(face_on)?;
         let not_round = || Status::Unmeasurable(format!("edge `{}` isn't a circle or an arc", edge.name));
@@ -2668,6 +2677,26 @@ impl<'a> Lookup<'a> {
         let (radius, points) =
             read(segs).or_else(|| read(body.body.end_tangent_circle_projection(&local, *index).and_then(segments))).ok_or_else(not_round)?;
         Ok((radius, points.map(|p| apply_point(&found.frame, local.to_world(p)))))
+    }
+
+    /// The curves a view sketch's link to `edge` has: the edge as the view through `basis` draws it,
+    /// in the view plane's own coordinates, read exactly from the body, never from its mesh. An edge
+    /// seen end on has no curve, and a split one's pieces are listed and none is chosen.
+    pub(super) fn view_edge(&mut self, edge: &ModelEdge, basis: &Plane) -> std::result::Result<Vec<LinkGeom>, Status> {
+        let found = self.edges(edge)?;
+        if !found.whole {
+            return Err(Status::Ambiguous(edge_candidates(&edge.body, &found)));
+        }
+        let (index, _) = found.pieces.first().ok_or_else(|| Status::lost(format!("edge `{}` no longer exists", edge.name)))?;
+        let body = self.state.bodies.get(found.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+        // A placement is rigid, so the plane's coordinates are the same in the body's frame.
+        let local = mat_inverse(&found.frame).and_then(|back| map_plane(&back, basis));
+        let local = local.ok_or_else(|| Status::Unmeasurable(format!("edge `{}` can't be read where its body is placed", edge.name)))?;
+        let curves = crate::project::projected_edge(body, &local, *index).map_err(|e| Status::Unmeasurable(e.to_string()))?;
+        if curves.is_empty() || curves.iter().any(|curve| matches!(curve, LinkGeom::Point(_))) {
+            return Err(Status::Unmeasurable(format!("edge `{}` is seen end on in this view, so it has no line there", edge.name)));
+        }
+        Ok(curves)
     }
 
     /// The straight line `edge` names, from end to end, in the design's frame: a straight edge

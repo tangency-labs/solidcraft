@@ -268,8 +268,8 @@ pub fn commit_arc(app: &mut SolveApp, arc: &str, start: Vec2, end: Vec2, through
         return;
     }
     let curves: Vec<String> = {
-        let st = crate::open_meshing::session_world(&app.session);
-        let Some(sk) = app.session.active_sketch.and_then(|s| st.sketch(s)).map(|s| &s.sketch) else { return };
+        let Some(ss) = crate::sketch_view::tool_solved(app) else { return };
+        let sk = &ss.sketch;
         let Some(i) = sk.curve_index(arc) else { return };
         let (Some(centre), Some(r)) = (sk.center(i), sk.radius(i)) else { return };
         let mut ids: Vec<String> = Vec::new();
@@ -418,8 +418,7 @@ pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     if items.is_empty() {
         return;
     }
-    let st = crate::open_meshing::session_world(&app.session);
-    let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return };
+    let Some(ss) = crate::sketch_view::tool_solved(app) else { return };
     let to = |p: Vec2| proj.to_screen(ss.plane.to_world(p));
     let tk = Tokens::get();
     let mut display_budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
@@ -463,7 +462,7 @@ pub(crate) struct Meeting {
 /// constraint. A third hover drops the oldest.
 #[derive(Default)]
 pub(crate) struct Tracking {
-    sketch: Option<u64>,
+    sketch: Option<crate::sketch_view::InHand>,
     document: std::sync::Weak<solidcraft_engine::doc::Document>,
     anchor: Option<TrackRef>,
     previous: Option<TrackRef>,
@@ -729,7 +728,7 @@ impl Tracking {
 pub(crate) fn track_and_show(app: &mut SolveApp, painter: &egui::Painter, proj: &Proj, cursor: Option<egui::Pos2>) {
     crate::scenario::publish_count("sketch_tracking_guides", 0.0);
     let document = std::sync::Arc::downgrade(&app.session.doc);
-    let active = app.session.active_sketch;
+    let active = crate::sketch_view::tool_sketch(app);
     let points = app.preferences.sketch_tracking_points && app.tool.as_ref().is_some_and(|t| matches!(t.kind, crate::tools::Kind::Draw(_)));
     let tracking = &mut app.viewport.tracking;
     if tracking.sketch != active || !tracking.document.ptr_eq(&document) {
@@ -739,8 +738,7 @@ pub(crate) fn track_and_show(app: &mut SolveApp, painter: &egui::Painter, proj: 
     // frame placed every moved body again in each frame of a joint drag (#6325).
     let wanted =
         active.zip(cursor).filter(|_| app.preferences.sketch_tracking_guides && !crate::drag_snap::suppressed() && app.viewport.point_drag.is_none());
-    let state = wanted.map(|_| crate::open_meshing::session_world(&app.session));
-    let Some((ss, cursor)) = wanted.zip(state.as_deref()).and_then(|((id, cursor), state)| state.sketch(id).map(|ss| (ss, cursor))) else {
+    let Some((ss, cursor)) = wanted.and_then(|(hand, cursor)| Some((hand.solved(&app.session)?, cursor))) else {
         *tracking = Tracking::default();
         return;
     };

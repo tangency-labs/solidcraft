@@ -395,8 +395,8 @@ fn on_curve_axis(app: &SolveApp, t: &Tool, p: &(Vec2, Option<String>)) -> Option
     if ang == v.angle() {
         return None;
     }
-    let st = crate::open_meshing::session_world(&app.session);
-    let sk = &st.sketch(app.session.active_sketch?)?.sketch;
+    let ss = crate::sketch_view::tool_solved(app)?;
+    let sk = &ss.sketch;
     let shape = sk.shape(sk.curve_index(curve)?)?;
     let dir = Vec2::from_angle(ang);
     let horizontal = dir.y.abs() < dir.x.abs();
@@ -660,8 +660,8 @@ fn input_stage(t: &Tool) -> usize {
 
 /// The straight line a parallel construction offset is measured from.
 fn reference_line(app: &SolveApp, id: &str) -> Option<(Vec2, Vec2)> {
-    let state = crate::open_meshing::session_world(&app.session);
-    let sketch = &state.sketch(app.session.active_sketch?)?.sketch;
+    let ss = crate::sketch_view::tool_solved(app)?;
+    let sketch = &ss.sketch;
     let index = sketch.curve_index(id)?;
     let solidcraft_engine::sketch::CurveKind::Line { a, b } = sketch.curves.get(index)?.kind else { return None };
     Some((sketch.point(a)?, sketch.point(b)?))
@@ -1005,9 +1005,7 @@ fn rectangle_switch(ui: &mut egui::Ui, t: &mut Tool) {
 
 fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option<Vec2> {
     let tk = Tokens::get();
-    let sid = app.session.active_sketch?;
-    let st = crate::open_meshing::session_world(&app.session);
-    let plane = st.sketch(sid)?.plane;
+    let plane = crate::sketch_view::tool_solved(app)?.plane;
     // When the pointer is over the value box itself after releasing on a shared centre (#8899),
     // the tool may have no hover for a frame: still show the boxes from the first point.
     let hover = t.hover.clone().or_else(|| t.pts.last().map(|(p, id)| (*p + Vec2::X, id.clone())));

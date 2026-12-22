@@ -538,8 +538,7 @@ pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         return;
     }
     let Some(s) = current() else { return };
-    let st = crate::open_meshing::session_world(&app.session);
-    let Some(ss) = app.session.active_sketch.and_then(|i| st.sketch(i)) else { return };
+    let Some(ss) = crate::sketch_view::tool_solved(app) else { return };
     let to = |p: Vec2| proj.to_screen(ss.plane.to_world(p));
     let tk = Tokens::get();
     for (a, b) in &s.guides {

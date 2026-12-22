@@ -921,7 +921,9 @@ fn drag_required(schema: &mut Schema) {
 /// by `to` minus `from`; a circle or arc grabbed on its edge takes the radius to `to`. Long
 /// moves keep the solution branch, and arcs cannot sweep through their starts. With
 /// `live: true` (one frame of a drag; such calls are not checked against this schema yet), later
-/// features stay stale until `sketch.drag_end`, and `dof` stays from before the drag.
+/// features stay stale until `sketch.drag_end`, and `dof` stays from before the drag. In a
+/// drawing's sheet or view sketch the frames move a working copy of the sketch, which
+/// `sketch.drag_end` saves.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = drag_required)]
 pub struct DragParams {
@@ -1009,13 +1011,18 @@ impl JsonSchema for DragConstraint {
 /// End a drag made of `sketch.drag` frames with `live: true`: add the constraint it let go on
 /// (not kept if it over-constrains the sketch), then evaluate the whole model once. Returns the
 /// constraint's result and the sketch's solved state and degrees of freedom. It reads only the
-/// design, not the evaluated model.
+/// design, not the evaluated model. In a drawing's sheet or view sketch it saves the drag as one
+/// undo step, and evaluates nothing.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct DragEndParams {
     /// The constraint to add, `{command, params}`. Default: none.
     #[serde(default)]
     pub constraint: Option<DragConstraint>,
+    /// In a drawing's sheet or view sketch: drop the drag, leaving the sketch as it was before it
+    /// and adding no constraint. Undo a model sketch's drag with `edit.undo`. Default: false.
+    #[serde(default)]
+    pub cancel: Option<bool>,
     /// The sketch. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,

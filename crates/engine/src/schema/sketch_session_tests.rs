@@ -55,7 +55,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<MovePointParams>(), &["point", "sketch", "to"]);
     assert_keys(input_schema_for::<MovePointsParams>(), &["moves", "sketch", "tolerance"]);
     assert_keys(input_schema_for::<DragParams>(), &["entity", "from", "live", "sketch", "to", "with"]);
-    assert_keys(input_schema_for::<DragEndParams>(), &["constraint", "sketch"]);
+    assert_keys(input_schema_for::<DragEndParams>(), &["cancel", "constraint", "sketch"]);
     assert_keys(input_schema_for::<DimensionTextParams>(), &["at", "dimension", "reset", "sketch"]);
     assert_keys(
         input_schema_for::<OptionsParams>(),
@@ -338,7 +338,7 @@ fn what_the_types_accept_the_handlers_run() {
         ("sketch.move_point", json!({"point": "origin", "to": {"x": 0, "y": 0}})),
         ("sketch.move_points", json!({"moves": [{"point": "origin", "to": [0, 0]}, {"near": [10, -10], "to": [10, -10]}], "tolerance": null})),
         ("sketch.drag", json!({"entity": bottom, "to": [0, -10], "from": null, "with": null, "live": null})),
-        ("sketch.drag_end", json!({"constraint": null})),
+        ("sketch.drag_end", json!({"constraint": null, "cancel": false})),
         ("sketch.create", json!({"plane": "XY", "frame": null, "flip": false, "project_edges": "ignored"})),
     ] {
         assert!(messages(id, p.clone()).is_empty(), "{id} {p}");
@@ -437,6 +437,8 @@ fn the_schemas_take_what_the_handlers_read() {
         &[
             (json!({}), true),
             (json!({"constraint": {"command": "sketch.constraint.fix", "params": {"point": "p1"}}}), true),
+            (json!({"cancel": true}), true),
+            (json!({"cancel": "yes"}), false),
             (json!({"constraint": {"params": {}}}), false),
             (json!({"constraint": 5}), false),
         ],

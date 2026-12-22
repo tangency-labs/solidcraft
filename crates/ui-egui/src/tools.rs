@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
+use crate::sketch_view::{InHand, tool_sketch, tool_solved};
 use crate::tool_modifiers::{Audit, Binding, Match, ModAction, ModifierCombo, Scope, ToolModifiers, Trigger};
 use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 
@@ -330,12 +331,10 @@ const LINE_MIDDLE_PX: f32 = 8.0;
 /// The middle of the straight line among `hits` whose middle is within `radius` (screen pixels)
 /// of the cursor.
 fn midpoint_of(app: &SolveApp, proj: &Proj, hits: &[Hit], pos: Pos2, radius: f32) -> Option<(Vec2, String)> {
-    let sid = app.session.active_sketch?;
-    let state = crate::open_meshing::session_world(&app.session);
-    let ss = state.sketch(sid)?;
+    let ss = tool_solved(app)?;
     hits.iter().find_map(|hit| {
         let Hit::SketchCurve { sketch, id, straight: true, .. } = hit else { return None };
-        if *sketch != sid {
+        if *sketch != ss.feature {
             return None;
         }
         let l = ss.sketch.curve_index(id)?;
@@ -348,8 +347,9 @@ fn midpoint_of(app: &SolveApp, proj: &Proj, hits: &[Hit], pos: Pos2, radius: f32
 
 /// The active sketch's closest point or curve under the cursor.
 fn active_hit<'a>(hits: &'a [Hit], app: &SolveApp) -> Option<&'a Hit> {
+    let active = tool_sketch(app).map(InHand::id);
     hits.iter().find(|hit| match hit {
-        Hit::SketchPoint { sketch, .. } | Hit::SketchCurve { sketch, .. } => Some(*sketch) == app.session.active_sketch,
+        Hit::SketchPoint { sketch, .. } | Hit::SketchCurve { sketch, .. } => Some(*sketch) == active,
         _ => false,
     })
 }
@@ -399,9 +399,7 @@ pub(crate) fn constraint_cursor_icon(app: &SolveApp, tool: &Tool, proj: &Proj, p
 }
 
 fn horizontal_vertical_cursor_icon(app: &SolveApp, tool: &Tool, proj: &Proj, pos: Pos2, shift: bool) -> &'static str {
-    let Some(sid) = app.session.active_sketch else { return "c_hv" };
-    let state = crate::open_meshing::session_world(&app.session);
-    let Some(ss) = state.sketch(sid) else { return "c_hv" };
+    let Some(ss) = tool_solved(app) else { return "c_hv" };
     let hits = crate::viewport::pick_with_tool(app, Some(tool), proj, pos);
     let hit = active_hit(&hits, app);
     let picked = !tool.point_picks.is_empty();
@@ -621,17 +619,9 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                         None => Some(json!({"line": id})),
                         // Horizontal and Vertical on their own say which way: no `mode` is sent.
                         Some(point) if axis_of_tool(tool.cmd).is_some() => {
-                            let state = crate::open_meshing::session_world(&app.session);
-                            app.session
-                                .active_sketch
-                                .and_then(|sid| state.sketch(sid))
-                                .and_then(|ss| point_line_points(&ss.sketch, &point, &id))
-                                .map(|points| json!({"points": points}))
+                            tool_solved(app).and_then(|ss| point_line_points(&ss.sketch, &point, &id)).map(|points| json!({"points": points}))
                         }
-                        Some(point) => {
-                            let state = crate::open_meshing::session_world(&app.session);
-                            app.session.active_sketch.and_then(|sid| state.sketch(sid)).and_then(|ss| point_line_alignment(&ss.sketch, &point, &id))
-                        }
+                        Some(point) => tool_solved(app).and_then(|ss| point_line_alignment(&ss.sketch, &point, &id)),
                     };
                     if let Some(params) = params
                         && app.run(tool.cmd, params).is_ok()
@@ -655,7 +645,7 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             let mut hits = curve_operands(tool.cmd, crate::viewport::pick_with_tool(app, Some(&tool), proj, pos));
             // Another sketch's point is not one of this sketch's, whatever its id: it is
             // projected here when nothing of this sketch is picked (#25579).
-            let active = app.session.active_sketch;
+            let active = tool_sketch(app).map(InHand::id);
             let foreign = |h: &Hit| matches!(h, Hit::SketchPoint { sketch, .. } if Some(*sketch) != active);
             let foreign_point = hits.iter().find(|h| foreign(h)).cloned();
             hits.retain(|h| !foreign(h));
@@ -700,11 +690,7 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     .map(|r| r.to_string())
             };
             let three_d = takes_plane_pick(tool.cmd)
-                && active.is_some_and(|sid| {
-                    crate::open_meshing::session_world(&app.session)
-                        .sketch(sid)
-                        .is_some_and(|ss| ss.sketch.view.three_d || tool.picks.iter().any(|p| ss.sketch.wire_index(p).is_some()))
-                });
+                && tool_solved(app).is_some_and(|ss| ss.sketch.view.three_d || tool.picks.iter().any(|p| ss.sketch.wire_index(p).is_some()));
             let plane_pick = || {
                 if !three_d {
                     return None;
@@ -759,8 +745,7 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 if id.starts_with("mid:") { return Some(id); }
                 // An earlier dimension may already have materialized this midpoint.
                 // Picking that point retains the same midpoint intent on subsequent dimensions.
-                let state = crate::open_meshing::session_world(&app.session);
-                let ss = app.session.active_sketch.and_then(|sid| state.sketch(sid))?;
+                let ss = tool_solved(app)?;
                 let point = ss.sketch.resolve_point(&id)?;
                 ss.sketch.constraints.iter().find_map(|c| match c.kind {
                     solidcraft_engine::sketch::ConstraintKind::Midpoint { p, l } if !c.driven && p == point => {
@@ -770,28 +755,23 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 })
             }).filter(|id| {
                 let Some(line) = id.strip_prefix("mid:") else { return false };
-                let state = crate::open_meshing::session_world(&app.session);
-                app.session
-                    .active_sketch
-                    .and_then(|sid| state.sketch(sid))
-                    .is_some_and(|ss| {
-                        ss.sketch.curve_index(line).is_some_and(|l| solidcraft_engine::view::sketch_curve_visible(&ss.sketch, l))
-                            // A circle/arc and a line still measure their edge-to-edge gap.
-                            && tool.picks.first().is_none_or(|first| {
-                                ss.sketch.curve_index(first).is_none_or(|l| matches!(ss.sketch.shape(l), Some(solidcraft_engine::sketch::Shape::Line { .. })))
-                            })
-                    })
+                tool_solved(app).is_some_and(|ss| {
+                    ss.sketch.curve_index(line).is_some_and(|l| solidcraft_engine::view::sketch_curve_visible(&ss.sketch, l))
+                        // A circle/arc and a line still measure their edge-to-edge gap.
+                        && tool.picks.first().is_none_or(|first| {
+                            ss.sketch.curve_index(first).is_none_or(|l| matches!(ss.sketch.shape(l), Some(solidcraft_engine::sketch::Shape::Line { .. })))
+                        })
+                })
             });
+            let active = tool_sketch(app).map(InHand::id);
             let hit = midpoint
                 .as_deref()
                 .and_then(|id| id.strip_prefix("mid:"))
                 .map(|id| (id.to_string(), true, true))
                 .or_else(|| {
                     hits.iter().find_map(|h| match h {
-                        Hit::SketchPoint { sketch, id, .. } if Some(*sketch) == app.session.active_sketch => Some((id.clone(), false, true)),
-                        Hit::SketchCurve { sketch, id, straight, .. } if Some(*sketch) == app.session.active_sketch => {
-                            Some((id.clone(), true, *straight))
-                        }
+                        Hit::SketchPoint { sketch, id, .. } if Some(*sketch) == active => Some((id.clone(), false, true)),
+                        Hit::SketchCurve { sketch, id, straight, .. } if Some(*sketch) == active => Some((id.clone(), true, *straight)),
                         Hit::Axis { name, .. } => sketch_axis_of(app, name).map(|a| (a.to_string(), true, true)),
                         _ => None,
                     })
@@ -1260,7 +1240,8 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
     }
     let active = app.session.active_sketch;
     let state = crate::open_meshing::session_world(&app.session);
-    let sketch = active.and_then(|s| state.sketch(s)).map(|ss| &ss.sketch);
+    let own = tool_solved(app);
+    let sketch = own.as_ref().map(|ss| &ss.sketch);
     if tool.kind == Kind::HorizontalVertical {
         if selection.len() != 1 {
             return false;
@@ -1393,8 +1374,7 @@ pub(crate) fn projection_preselection(selection: &[solidcraft_engine::Sel]) -> O
 /// `x` or `y` when the origin axis `name` is the active sketch's own x or y axis: along it, and
 /// through the sketch's origin.
 pub(crate) fn sketch_axis_of(app: &SolveApp, name: &str) -> Option<&'static str> {
-    let st = crate::open_meshing::session_world(&app.session);
-    solidcraft_engine::sketch_selection::sketch_axis(st.sketch(app.session.active_sketch?)?, name)
+    solidcraft_engine::sketch_selection::sketch_axis(&tool_solved(app)?, name)
 }
 
 /// An origin axis as a pick of `tool`, or None when the tool does not take it. Any pick of
@@ -1430,8 +1410,7 @@ pub(crate) fn axis_operand(app: &SolveApp, name: &str) -> Option<Value> {
 /// The sketch's own `x` / `y` that origin axis `name` lies along, unless a curve or point of the
 /// active sketch has that id.
 fn own_axis(app: &SolveApp, name: &str) -> Option<&'static str> {
-    let st = crate::open_meshing::session_world(&app.session);
-    solidcraft_engine::sketch_selection::own_axis(st.sketch(app.session.active_sketch?)?, name)
+    solidcraft_engine::sketch_selection::own_axis(&tool_solved(app)?, name)
 }
 
 /// An origin axis picked in the browser while a pick tool that takes it runs: the same as
@@ -1488,7 +1467,8 @@ pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str) -> bool {
 /// The active sketch's point (`false`) or curve (`true`) under the cursor. Other sketches'
 /// entities are not this sketch's: they are projected first ([`project_pick`]).
 fn active_entity(app: &SolveApp, hits: &[Hit], cmd: &str) -> Option<(String, bool)> {
-    let active = app.session.active_sketch?;
+    let hand = tool_sketch(app)?;
+    let active = hand.id();
     hits.iter().find_map(|h| match h {
         // A node of a drawn 3D curve of this sketch is one of its points (#29210). The viewport
         // names it `{wire}:{index}`; the commands read `{wire}@{index}`. Only a tool that takes
@@ -1497,8 +1477,8 @@ fn active_entity(app: &SolveApp, hits: &[Hit], cmd: &str) -> Option<(String, boo
         Hit::SketchPoint3d { sketch, id, .. } if *sketch == active && takes_drawn_3d_point(cmd) => {
             let (wire, index) = id.rsplit_once(':')?;
             let r = format!("{wire}@{index}");
-            let st = crate::open_meshing::session_world(&app.session);
-            let sk = &st.sketch(active)?.sketch;
+            let ss = hand.solved(&app.session)?;
+            let sk = &ss.sketch;
             // A corner added with Include 3D Geometry is a one-point linked wire, which Coincident
             // holds a 3D point to where it is (#29215): the pick is that wire, not the model
             // vertex under it, which the tool would project onto the sketch plane.
@@ -1660,12 +1640,13 @@ fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
             let params = {
                 let state = crate::open_meshing::session_world(&app.session);
                 let active = app.session.active_sketch;
+                let own = tool_solved(app);
                 let normal = |id: u64| state.sketch(id).map(|ss| ss.plane.normal());
                 // Another sketch's curve went in as its reference: its kind chooses the roles too,
                 // when the sketch lies parallel to this one. Seen at an angle its projection may be
                 // of another kind (a line square to this sketch projects to a point), so the pick
                 // then fits any role, as before.
-                solidcraft_engine::sketch_selection::symmetry_args_with(&k, active.and_then(|id| state.sketch(id)).map(|ss| &ss.sketch), &|id| {
+                solidcraft_engine::sketch_selection::symmetry_args_with(&k, own.as_ref().map(|ss| &ss.sketch), &|id| {
                     let (n, m) = (normal(active?)?, normal(id)?);
                     let parallel = solidcraft_kernel::directions_aligned(n.into(), m.into(), 1.0 - 1e-12, true);
                     state.sketch(id).filter(|_| parallel).map(|ss| &ss.sketch)
@@ -2236,9 +2217,7 @@ pub(crate) fn number_picks(app: &SolveApp, t: &Tool, painter: &egui::Painter, pr
     if !matches!(t.kind, Kind::Pick(_)) {
         return;
     }
-    let Some(sid) = app.session.active_sketch else { return };
-    let st = crate::open_meshing::session_world(&app.session);
-    let Some(ss) = st.sketch(sid) else { return };
+    let Some(ss) = tool_solved(app) else { return };
     let at = |id: &String| match held_pick(app, t, &ss.sketch, &ss.plane, proj, id)? {
         HeldPick::Curve(ci) => proj.to_screen(ss.plane.to_world(crate::sketch_tools::curve_middle(&ss.sketch, ci)?)),
         HeldPick::At(sp) => Some(sp),
@@ -2275,11 +2254,11 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     if t.kind == Kind::Ext {
         return crate::sketch_tools::preview(app, t, painter, proj);
     }
-    let Some(sid) = app.session.active_sketch else { return };
+    let Some(hand) = tool_sketch(app) else { return };
     // While a dimension's value is typed, the picks are lit where that value puts them, as the
     // sketch is drawn (#31937).
-    let st = crate::dim_view::preview_world(app).unwrap_or_else(|| crate::open_meshing::session_world(&app.session));
-    let Some(ss) = st.sketch(sid) else { return };
+    let st = crate::dim_view::preview_world(app).unwrap_or_else(|| hand.world(&app.session));
+    let Some(ss) = st.sketch(hand.id()) else { return };
     let to = |p: Vec2| proj.to_screen(ss.plane.to_world(p));
     // Drawn straight onto the view: its side's colours (#4146).
     let tk = solidcraft_theme::Tokens::view();

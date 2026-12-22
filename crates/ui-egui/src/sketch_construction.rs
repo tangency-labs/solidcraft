@@ -169,8 +169,7 @@ pub(crate) fn segment_end(app: &SolveApp, t: &Tool, pointer: Vec2) -> Option<Vec
     let mode = construction_line_mode(t.cmd)?;
     let p = params(app, t, &(pointer, None), true)?;
     let length = p.get("length")?.as_f64()?;
-    let state = crate::open_meshing::session_world(&app.session);
-    let ss = app.session.active_sketch.and_then(|sid| state.sketch(sid))?;
+    let ss = crate::sketch_view::tool_solved(app)?;
     let lines = construction_line_solutions(&ss.sketch, &p, mode).ok()?;
     let line = *lines.get(construction_line_choice(&lines, &p).ok()?)?;
     Some(construction_segment(line, length, Some(pointer)).1)
@@ -179,8 +178,7 @@ pub(crate) fn segment_end(app: &SolveApp, t: &Tool, pointer: Vec2) -> Option<Vec
 /// How far along the line the pointer is from its start: the length of a segment with no typed
 /// length, which ends where the pointer is.
 fn pointer_length(app: &SolveApp, p: &Value, mode: &str, pointer: Vec2) -> Option<f64> {
-    let state = crate::open_meshing::session_world(&app.session);
-    let ss = app.session.active_sketch.and_then(|sid| state.sketch(sid))?;
+    let ss = crate::sketch_view::tool_solved(app)?;
     let lines = construction_line_solutions(&ss.sketch, p, mode).ok()?;
     let line = *lines.get(construction_line_choice(&lines, p).ok()?)?;
     let along = line.direction.len();
@@ -281,14 +279,13 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit], at: Option<(V
     let Some(mode) = construction_line_mode(tool.cmd) else { return };
     let refs = references(mode);
     if tool.picks.len() < refs {
-        let active = app.session.active_sketch;
+        let active = crate::sketch_view::tool_solved(app);
         let picked = hits.iter().find_map(|h| match h {
-            Hit::SketchCurve { sketch, id, .. } if Some(*sketch) == active => Some(id.clone()),
+            Hit::SketchCurve { sketch, id, .. } if active.as_ref().is_some_and(|ss| ss.feature == *sketch) => Some(id.clone()),
             _ => None,
         });
         if let Some(id) = picked {
-            let state = crate::open_meshing::session_world(&app.session);
-            let valid = active.and_then(|sid| state.sketch(sid)).is_some_and(|ss| {
+            let valid = active.is_some_and(|ss| {
                 ss.sketch.curve_index(&id).and_then(|i| ss.sketch.curves.get(i)).is_some_and(|c| {
                     use solidcraft_engine::sketch::CurveKind;
                     match mode {
@@ -366,15 +363,13 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         && !t.classic
         && !matches!(mode, "horizontal" | "vertical")
         && crate::dim_view::preview_world(app).is_none()
-        && let Some(sketch) =
-            app.session.active_sketch.and_then(|sid| crate::open_meshing::session_world(&app.session).sketch(sid).map(|ss| ss.plane))
+        && let Some(sketch) = crate::sketch_view::tool_solved(app).map(|ss| ss.plane)
         && let Some(at) = proj.to_screen(sketch.to_world(pointer.0))
     {
         readout(app, painter, proj, at, pointer.0);
     }
     let Some(p) = params(app, t, pointer, true) else { return };
-    let state = crate::open_meshing::session_world(&app.session);
-    let Some(ss) = app.session.active_sketch.and_then(|sid| state.sketch(sid)) else { return };
+    let Some(ss) = crate::sketch_view::tool_solved(app) else { return };
     let Ok(lines) = construction_line_solutions(&ss.sketch, &p, mode) else { return };
     let chosen = construction_line_choice(&lines, &p).ok();
     let tokens = solidcraft_theme::Tokens::get();

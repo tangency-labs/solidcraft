@@ -843,10 +843,10 @@ fn locate_places_a_rectangle_with_a_held_corner() {
     assert_eq!(ids(&r["created"]["points"]).first().map(String::as_str), Some(held), "{r}");
 }
 
-/// In a drawing sheet's sketch the rectangles draw from coordinates as before, and a snapped
-/// corner is refused in the words every sheet snap is, with nothing drawn.
+/// In a drawing sheet's sketch the rectangles draw from coordinates and from snaps to its own
+/// geometry; a corner snapped to the model is refused in the words every such sheet snap is.
 #[test]
-fn a_sheet_sketch_draws_rectangles_from_coordinates_and_refuses_a_snap() {
+fn a_sheet_sketch_draws_rectangles_from_coordinates_and_its_own_snaps_only() {
     let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 5}));
     let drawing = run(&mut s, "drawing.create", json!({"name": "Sheet"}));
@@ -861,6 +861,14 @@ fn a_sheet_sketch_draws_rectangles_from_coordinates_and_refuses_a_snap() {
         ("sketch.rectangle.two_point", json!({"p0": format!("on:{base}:20,10"), "p1": [40, 50]})),
         ("sketch.rectangle.two_point", json!({"p0": [20, 50], "p1": format!("mid:{base}")})),
         ("sketch.rectangle.center", json!({"center": format!("on:{base}:20,10"), "corner": [30, 16]})),
+    ] {
+        let r = run(&mut s, id, p);
+        assert_eq!(ids(&r["curves"]).len(), 4, "{r}");
+    }
+    for (id, p) in [
+        ("sketch.rectangle.two_point", json!({"p0": {"on_edge": [20, 0, 5]}, "p1": [40, 50]})),
+        ("sketch.rectangle.two_point", json!({"p0": [20, 50], "p1": "vertex:0,0,5"})),
+        ("sketch.rectangle.center", json!({"center": {"vertex": [0, 0, 5]}, "corner": [30, 16]})),
     ] {
         let e = s.execute(id, &p).map(|r| r.to_string()).unwrap_err().to_string();
         assert!(e.contains("not supported yet: automatic snap or projection in a sheet sketch"), "{id} {p}: {e}");

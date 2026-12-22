@@ -108,7 +108,7 @@ fn open(app: &mut SolveApp, size: Size, at: Vec2, screen: Pos2) -> bool {
     }
     let Some(sketch) = app.session.active_sketch else { return false };
     // A quick edit never adds a reference dimension when the size is already fixed.
-    match draft_of_kind(app, sketch, &[size.entity], Some(at), DimensionOrientation::Aligned, false, None, Some(size.dimension_type)) {
+    match draft_of_kind(app, InHand::Model(sketch), &[size.entity], Some(at), DimensionOrientation::Aligned, false, None, Some(size.dimension_type)) {
         Ok((param, expr, draft)) if !draft.driven => {
             open_draft(param, expr, draft);
             true

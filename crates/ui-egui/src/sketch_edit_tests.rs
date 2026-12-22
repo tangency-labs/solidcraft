@@ -2016,6 +2016,79 @@ fn sheet_sketch_context_follows_owner_focus_while_other_sheet_views_stay_normal(
     app.run("sketch.cancel", json!({})).unwrap();
 }
 
+/// The model's sketch is in hand in the view it is edited in; the sketch tools find it whichever view
+/// is painted.
+#[test]
+fn the_models_sketch_is_in_hand_only_in_the_view_it_is_edited_in() {
+    use crate::sketch_view::{InHand, active_sketch, in_hand, tool_sketch, tool_solved};
+    use serde_json::json;
+    let (mut app, _, _, sheet_view) = sheet_sketch_app();
+    assert_eq!((in_hand(&app), tool_sketch(&app)), (None, None), "no sketch is open");
+    app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    app.run("sketch.circle.center", json!({"center":[0,0],"radius":3})).unwrap();
+    let sketch = app.session.active_sketch.unwrap();
+    let hand = InHand::Model(sketch);
+    app.viewport.compass_view = app.session.sketching_view;
+    assert_eq!((in_hand(&app), tool_sketch(&app), active_sketch(&app)), (Some(hand), Some(hand), Some(sketch)));
+    assert!(std::sync::Arc::ptr_eq(&hand.world(&app.session), &crate::open_meshing::session_world(&app.session)));
+    assert_eq!(tool_solved(&app).unwrap().feature, sketch);
+    assert_eq!(hand.record(&app.session).unwrap().curves.len(), 1);
+    assert_ne!(app.session.sketching_view, Some(sheet_view));
+    app.viewport.compass_view = Some(sheet_view);
+    assert_eq!((in_hand(&app), tool_sketch(&app), active_sketch(&app)), (None, Some(hand), None));
+    app.run("sketch.finish", json!({})).unwrap();
+    assert_eq!((in_hand(&app), tool_sketch(&app)), (None, None));
+}
+
+/// A sheet's sketch is in hand only in its own view, and stays apart from a model sketch that has the
+/// same number.
+#[test]
+fn a_sheets_sketch_is_in_hand_only_in_its_view_and_is_never_the_model_sketch_of_that_number() {
+    use crate::sketch_view::{InHand, active_sketch, in_hand, tool_sketch, tool_solved};
+    use serde_json::json;
+    use solidcraft_engine::sketch::CurveKind;
+    use std::sync::Arc;
+    let (mut app, drawing, sheet, owner) = sheet_sketch_app();
+    app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    app.run("sketch.circle.center", json!({"center":[0,0],"radius":3})).unwrap();
+    let model = app.session.active_sketch.unwrap();
+    let model_view = app.session.sketching_view.unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    crate::documents::focus_view(&mut app, owner);
+    app.run("drawing.sketch.create", json!({"owner":solidcraft_engine::doc::ids::encode(sheet)})).unwrap();
+    app.run("sketch.line", json!({"points":[[10,10],[20,10]]})).unwrap();
+    let entry = app.session.active_sheet_sketch.clone().unwrap();
+    assert_eq!(entry.view, Some(owner));
+    assert_ne!(entry.sketch, model);
+
+    let holds_the_line = |app: &SolveApp, sketch: u64| {
+        let hand = InHand::Sheet { drawing, sketch };
+        assert_eq!((in_hand(app), tool_sketch(app), active_sketch(app)), (Some(hand), Some(hand), None));
+        let solved = tool_solved(app).unwrap();
+        assert_eq!(solved.feature, sketch);
+        assert!(matches!(solved.sketch.curves.as_slice(), [line] if matches!(line.kind, CurveKind::Line { .. })), "the sheet's line");
+        assert_eq!(hand.record(&app.session).unwrap().curves.len(), 1);
+        assert!(Arc::ptr_eq(&hand.world(&app.session), &hand.shown_world(app)), "kept from one call to the next");
+        assert!(hand.world(&app.session).bodies.is_empty());
+    };
+    app.viewport.compass_view = Some(owner);
+    holds_the_line(&app, entry.sketch);
+    app.viewport.compass_view = Some(model_view);
+    assert_eq!((in_hand(&app), tool_sketch(&app)), (None, None), "a model view beside the sheet has no sketch open");
+
+    // The drawing's sketch gets the number of the model's.
+    let owned = app.session.doc_mut().drawings.iter_mut().find(|d| d.id == drawing).unwrap();
+    let record = Arc::make_mut(owned).sketches.iter_mut().find(|record| record.id == entry.sketch).unwrap();
+    Arc::make_mut(record).id = model;
+    Arc::make_mut(app.session.active_sheet_sketch.as_mut().unwrap()).sketch = model;
+    app.viewport.compass_view = Some(owner);
+    holds_the_line(&app, model);
+    let circle = InHand::Model(model).solved(&app.session).unwrap();
+    assert!(matches!(circle.sketch.curves.as_slice(), [circle] if matches!(circle.kind, CurveKind::Circle { .. })), "the model's circle");
+    app.viewport.compass_view = Some(model_view);
+    assert_eq!((in_hand(&app), tool_sketch(&app)), (None, None));
+}
+
 #[test]
 fn closing_a_sheet_sketch_owner_finishes_and_its_notice_resolves_a_replacement_sheet_host() {
     use serde_json::json;

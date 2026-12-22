@@ -110,7 +110,7 @@ pub use fill::{
     ResolvedSketchFill, SheetFillProfile, SheetFillProfiles, SketchFill,
 };
 pub use newer::NewerDrawing;
-pub use sketch::{MAX_SHEET_SKETCHES, Owner, SheetSketch, SolvedSheetSketch};
+pub use sketch::{MAX_SHEET_SKETCHES, Owner, SheetSketch, SolvedSheetSketch, ViewLinkState};
 
 use balloon::Balloon;
 use by_id::ById;
@@ -1777,6 +1777,13 @@ impl Drawing {
         }
         for s in self.placed_symbols.iter_mut() {
             anchor(&mut Arc::make_mut(s).anchor, renames);
+        }
+        for s in self.sketches.iter_mut().filter(|s| !s.sketch.links.is_empty()) {
+            for link in &mut Arc::make_mut(s).sketch.links {
+                if let solidcraft_sketch::LinkSource::ViewEdge { body, .. } = &mut link.source {
+                    name(body, renames);
+                }
+            }
         }
         for f in self.feature_frames.iter_mut() {
             controls(&mut Arc::make_mut(f).controls, renames);

@@ -16,7 +16,7 @@ use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
 use cad_values::Vec2;
-use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, Hold, Sketch, conic_rho_from_point};
+use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, Hold, Sketch, SolveReport, conic_rho_from_point};
 
 use super::{Ent, Left, counted_solve};
 
@@ -142,8 +142,8 @@ impl Path {
 /// `live`: one frame of an interactive drag, whose held solves and cursor correction share
 /// one frame's work budget ([`Budget::frame`]); otherwise each has a solve's own.
 ///
-/// `solved`: the sketch as last evaluated. When it is unchanged and solved, a grabbed entity it
-/// determined is not dragged.
+/// `solved`: the sketch as last evaluated, with its report. When it is unchanged and solved, a
+/// grabbed entity it determined is not dragged.
 pub(super) fn drag_entity(
     sk: &mut Sketch,
     e: Ent,
@@ -151,17 +151,17 @@ pub(super) fn drag_entity(
     from: Vec2,
     to: Vec2,
     live: bool,
-    solved: Option<&solidcraft_doc::SolvedSketch>,
+    solved: Option<(&Sketch, &SolveReport)>,
 ) -> (Dragged, Left) {
     // An unchanged, solved entity with no freedom cannot follow a drag. Holding it at a
     // different position only makes its constraints conflict, and a large pattern would spend
     // minutes trying dense solves before returning to the same geometry (#2006).
-    if solved.is_some_and(|ss| {
-        ss.report.ok()
-            && ss.sketch == *sk
+    if solved.is_some_and(|(sketch, report)| {
+        report.ok()
+            && *sketch == *sk
             && match e {
-                Ent::Point(q) => ss.report.point_determined.get(q),
-                Ent::Curve(c) => ss.report.curve_determined.get(c),
+                Ent::Point(q) => report.point_determined.get(q),
+                Ent::Curve(c) => report.curve_determined.get(c),
             }
             .copied()
             .unwrap_or(false)

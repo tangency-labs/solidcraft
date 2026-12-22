@@ -3223,6 +3223,377 @@ fn sheet_review_shared_store_noop_keeps_the_document_and_record_arcs() {
     assert_eq!((s.undo.len(), s.redo.len(), s.evaluations), history);
 }
 
+/// A session editing a sheet's sketch, or a drawing view's, with one slanted line in it: the
+/// session, the drawing's id, the sketch's id and the line's.
+fn sheet_with_a_line(on_view: bool) -> (Session, u64, u64, String) {
+    let (mut s, made) = hosted_sheet_editor(on_view);
+    let id = |key: &str| ids::decode(made[key].as_str().unwrap()).unwrap();
+    let line = run(&mut s, "sketch.line", json!({"points":[[10,10],[50,20]],"connect":false}))["curves"][0].as_str().unwrap().to_string();
+    (s, id("drawing"), id("sketch"), line)
+}
+
+fn sketch_point(sketch: &solidcraft_sketch::Sketch, id: &str) -> cad_values::Vec2 {
+    sketch.resolve_point(id).and_then(|q| sketch.point(q)).unwrap_or_else(|| panic!("no point {id}"))
+}
+
+fn saved_point(s: &Session, drawing: u64, sketch: u64, id: &str) -> cad_values::Vec2 {
+    sketch_point(&s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch, id)
+}
+
+fn drag_params(entity: &str, from: [f64; 2], to: [f64; 2], live: bool) -> Value {
+    json!({"entity":entity,"from":from,"to":to,"live":live})
+}
+
+/// Live frames taking `entity` from (50, 20) to (54, 28).
+fn live_frames(s: &mut Session, entity: &str) {
+    for k in 0..4 {
+        let at = f64::from(k);
+        run(s, "sketch.drag", drag_params(entity, [50.0 + at, 20.0 + 2.0 * at], [51.0 + at, 22.0 + 2.0 * at], true));
+    }
+}
+
+#[test]
+fn a_live_sheet_drag_saves_the_drawing_once_at_its_end() {
+    use cad_values::Vec2;
+    for on_view in [false, true] {
+        let (mut s, drawing, sketch, line) = sheet_with_a_line(on_view);
+        let end = format!("{line}.end");
+        let (before, bytes, model) = (s.doc.clone(), s.doc.to_json(), s.model.state());
+        let steps = (s.undo.len(), s.redo.len(), s.evaluations);
+        assert!(s.sheet_sketch_drag().is_none() && !s.live_drag_open());
+        live_frames(&mut s, &end);
+        assert!(Arc::ptr_eq(&s.doc, &before), "a frame leaves the design alone");
+        assert_eq!(s.doc.to_json(), bytes);
+        assert_eq!((s.undo.len(), s.redo.len(), s.evaluations), steps, "and makes no undo step");
+        assert!(s.live_drag_open());
+        let shown = s.sheet_sketch_drag().expect("the window's copy").clone();
+        assert_eq!((shown.drawing, shown.id), (drawing, sketch));
+        assert!(sketch_point(&shown.sketch, &end).dist(Vec2::new(54.0, 28.0)) < 1e-9);
+
+        let ended = run(&mut s, "sketch.drag_end", json!({}));
+        assert_eq!(ended["sketch"]["solved"], json!(true), "{ended}");
+        assert_eq!((s.undo.len(), s.evaluations), (steps.0 + 1, steps.2), "one undo step");
+        assert_eq!(s.undo.last().unwrap().label, "Drag Sketch Geometry", "named for what the user did");
+        assert!(s.sheet_sketch_drag().is_none() && !s.live_drag_open());
+        assert!(Arc::ptr_eq(&s.model.state(), &model));
+
+        let (mut once, other_drawing, other_sketch, other_line) = sheet_with_a_line(on_view);
+        run(&mut once, "sketch.drag", drag_params(&format!("{other_line}.end"), [50.0, 20.0], [54.0, 28.0], false));
+        for at in ["start", "end"] {
+            let dragged = saved_point(&s, drawing, sketch, &format!("{line}.{at}"));
+            let scripted = saved_point(&once, other_drawing, other_sketch, &format!("{other_line}.{at}"));
+            assert!(dragged.dist(scripted) < 1e-9, "{at}: {dragged:?} {scripted:?}");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert!(Arc::ptr_eq(s.doc.drawing(drawing).unwrap(), before.drawing(drawing).unwrap()), "undo gives the start back");
+        run(&mut s, "edit.redo", json!({}));
+        assert!(saved_point(&s, drawing, sketch, &end).dist(Vec2::new(54.0, 28.0)) < 1e-9);
+    }
+}
+
+/// A frame costs one held solve and no copy of the design; a held point's costs no solve.
+#[test]
+fn a_live_sheet_drag_frame_solves_only_its_sketch_and_once() {
+    use crate::cmd::sketch::solve_counts;
+    let (mut s, _, _, line) = sheet_with_a_line(false);
+    let end = format!("{line}.end");
+    solve_counts::take();
+    crate::tests::doc_copies::take();
+    for k in 0..3 {
+        let at = f64::from(k);
+        run(&mut s, "sketch.drag", drag_params(&end, [50.0 + at, 20.0], [51.0 + at, 20.0], true));
+        assert_eq!(solve_counts::take(), (1, 0), "frame {k}");
+    }
+    assert_eq!(crate::tests::doc_copies::take(), 0);
+    run(&mut s, "sketch.drag_end", json!({}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities":[line],"fixed":true}));
+    let undo = s.undo.len();
+    solve_counts::take();
+    let held = run(&mut s, "sketch.drag", drag_params(&end, [53.0, 20.0], [90.0, 70.0], true));
+    assert_eq!(solve_counts::take(), (0, 0));
+    assert_eq!((&held["reached"], &held["at"]), (&json!(0.0), &json!([53.0, 20.0])));
+    run(&mut s, "sketch.drag_end", json!({}));
+    assert_eq!(s.undo.len(), undo, "a drag that moved nothing makes no undo step");
+}
+
+/// The model sketch's own drag solving: the same frames reach the same places on a sheet.
+#[test]
+fn a_live_sheet_drag_follows_its_constraints_as_a_model_sketch_does() {
+    let mut model = design();
+    run(&mut model, "sketch.create", json!({"plane":"XY"}));
+    let model_line = run(&mut model, "sketch.line", json!({"points":[[10,10],[50,20]],"connect":false}))["curves"][0].as_str().unwrap().to_string();
+    let (sheet, _, _, sheet_line) = sheet_with_a_line(false);
+    let mut replies = Vec::new();
+    for (mut s, line) in [(model, model_line), (sheet, sheet_line)] {
+        run(&mut s, "sketch.constraint.fix", json!({"entities":[format!("{line}.start")],"fixed":true}));
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line":line,"mode":"horizontal"}));
+        let end = format!("{line}.end");
+        let mut at = [50.0, 10.0];
+        let mut reached = Vec::new();
+        for to in [[55.0, 12.0], [60.0, 30.0], [70.0, 10.0]] {
+            let reply = run(&mut s, "sketch.drag", drag_params(&end, at, to, true));
+            at = [reply["at"][0].as_f64().unwrap(), reply["at"][1].as_f64().unwrap()];
+            reached.push((reply["reached"].as_f64().unwrap(), at, reply["retry"].clone()));
+        }
+        assert!(at[0] > 65.0 && (at[1] - 10.0).abs() < 1e-6, "slides along its line: {at:?}");
+        replies.push(reached);
+    }
+    for (model, sheet) in replies[0].iter().zip(&replies[1]) {
+        assert!((model.0 - sheet.0).abs() < 1e-6 && model.2 == sheet.2, "{model:?} {sheet:?}");
+        assert!((model.1[0] - sheet.1[0]).abs() < 1e-6 && (model.1[1] - sheet.1[1]).abs() < 1e-6, "{model:?} {sheet:?}");
+    }
+}
+
+#[test]
+fn a_cancelled_sheet_drag_leaves_the_drawing_and_its_history_alone() {
+    let (mut s, _, _, line) = sheet_with_a_line(false);
+    let end = format!("{line}.end");
+    let (before, undo) = (s.doc.clone(), s.undo.len());
+    live_frames(&mut s, &end);
+    let fix = json!({"command":"sketch.constraint.fix","params":{"entities":[line]}});
+    let reply = run(&mut s, "sketch.drag_end", json!({"cancel":true,"constraint":fix}));
+    assert!(reply["constraint"].is_null(), "a cancelled drag adds no constraint: {reply}");
+    assert!(Arc::ptr_eq(&s.doc, &before));
+    assert_eq!(s.undo.len(), undo);
+    assert!(s.sheet_sketch_drag().is_none());
+    // The next drag starts from what the drawing holds, not from the dropped copy.
+    run(&mut s, "sketch.drag", drag_params(&end, [50.0, 20.0], [50.0, 21.0], true));
+    let shown = s.sheet_sketch_drag().unwrap();
+    assert!(sketch_point(&shown.sketch, &end).dist(cad_values::Vec2::new(50.0, 21.0)) < 1e-9);
+    // With no drag open there is nothing to save or drop.
+    run(&mut s, "sketch.drag_end", json!({"cancel":true}));
+    for params in [json!({}), json!({"cancel":true}), json!({"constraint":null})] {
+        run(&mut s, "sketch.drag_end", params);
+        assert!(Arc::ptr_eq(&s.doc, &before));
+        assert_eq!(s.undo.len(), undo);
+    }
+    let why = refused(&mut s, "sketch.drag_end", json!({"cancel":"yes"}));
+    assert!(why.contains("cancel"), "{why}");
+}
+
+/// The constraint a drag lets go on is part of its one undo step, and one that cannot be added
+/// does not undo the drag.
+#[test]
+fn a_sheet_drags_end_adds_its_constraint_in_the_same_undo_step() {
+    let (mut s, drawing, sketch, line) = sheet_with_a_line(false);
+    let end = format!("{line}.end");
+    run(&mut s, "sketch.point", json!({"point":[54,30],"id":"mark","connect":false}));
+    let (before, undo) = (s.doc.clone(), s.undo.len());
+    live_frames(&mut s, &end);
+    let snap = json!({"command":"sketch.constraint.coincident","params":{"a":end,"b":"mark"}});
+    let reply = run(&mut s, "sketch.drag_end", json!({"constraint":snap}));
+    assert!(reply["constraint"].is_object() && reply["constraint"].get("error").is_none(), "{reply}");
+    assert_eq!(s.undo.len(), undo + 1);
+    assert!(saved_point(&s, drawing, sketch, &end).dist(saved_point(&s, drawing, sketch, "mark")) < 1e-6);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(Arc::ptr_eq(s.doc.drawing(drawing).unwrap(), before.drawing(drawing).unwrap()));
+
+    live_frames(&mut s, &end);
+    let bad = json!({"command":"sketch.constraint.coincident","params":{"a":end,"b":"no such point"}});
+    let reply = run(&mut s, "sketch.drag_end", json!({"constraint":bad}));
+    assert!(reply["constraint"]["error"].is_string(), "{reply}");
+    assert!(saved_point(&s, drawing, sketch, &end).dist(cad_values::Vec2::new(54.0, 28.0)) < 1e-9);
+}
+
+/// Whatever changes the design, or leaves the sketch, drops the drag: the drawing keeps what it
+/// held, and a late end saves nothing.
+#[test]
+fn a_sheet_drag_ends_with_any_change_and_never_saves_afterwards() {
+    for (command, params) in [
+        ("edit.undo", json!({})),
+        ("sketch.point", json!({"point":[90,90],"connect":false})),
+        ("sketch.drag", drag_params("mark", [80.0, 80.0], [81.0, 80.0], false)),
+        ("parameters.add", json!({"name":"Later","expression":"7 mm"})),
+        ("sketch.finish", json!({})),
+        ("sketch.cancel", json!({})),
+    ] {
+        for on_view in [false, true] {
+            let (mut s, drawing, sketch, line) = sheet_with_a_line(on_view);
+            let end = format!("{line}.end");
+            run(&mut s, "sketch.point", json!({"point":[80,80],"id":"mark","connect":false}));
+            live_frames(&mut s, &end);
+            run(&mut s, command, params.clone());
+            assert!(s.sheet_sketch_drag().is_none() && !s.live_drag_open(), "{command}");
+            let kept = s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).filter(|record| record.sketch.resolve_point(&end).is_some());
+            if let Some(kept) = kept {
+                assert!(sketch_point(&kept.sketch, &end).dist(cad_values::Vec2::new(50.0, 20.0)) < 1e-9, "{command}");
+            }
+            let (after, undo) = (s.doc.clone(), s.undo.len());
+            if s.sheet_sketching() {
+                run(&mut s, "sketch.drag_end", json!({}));
+            } else {
+                refused(&mut s, "sketch.drag_end", json!({}));
+            }
+            assert!(Arc::ptr_eq(&s.doc, &after), "{command}: a late end saves nothing");
+            assert_eq!(s.undo.len(), undo, "{command}");
+        }
+    }
+    // Redo, which a live frame leaves available, as it makes no undo step.
+    let (mut s, drawing, sketch, line) = sheet_with_a_line(false);
+    let end = format!("{line}.end");
+    run(&mut s, "sketch.point", json!({"point":[80,80],"id":"mark","connect":false}));
+    run(&mut s, "edit.undo", json!({}));
+    live_frames(&mut s, &end);
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.sheet_sketch_drag().is_none());
+    assert!(saved_point(&s, drawing, sketch, &end).dist(cad_values::Vec2::new(50.0, 20.0)) < 1e-9);
+    assert!(s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch.resolve_point("mark").is_some());
+}
+
+/// Its owner can't be deleted and no other drawing made while the sketch is edited; those
+/// refusals, a refused frame and a query leave the drag as it was.
+#[test]
+fn a_refusal_or_a_query_leaves_a_sheet_drag_open() {
+    let (mut s, drawing, sketch, line) = sheet_with_a_line(false);
+    let end = format!("{line}.end");
+    let sheet = ids::encode(s.doc.drawing(drawing).unwrap().sheets[0].id);
+    live_frames(&mut s, &end);
+    let shown = s.sheet_sketch_drag().unwrap().clone();
+    for (command, params) in [
+        ("drawing.sheet.delete", json!({"sheet":sheet,"contents":"delete"})),
+        ("drawing.create", json!({"name":"Other"})),
+        ("drawing.sketch.create", json!({"owner":sheet})),
+        ("sketch.drag", drag_params("nothing", [0.0, 0.0], [1.0, 1.0], true)),
+        ("sketch.drag", json!({"entity":end,"from":[54,28],"to":[60,30],"with":["nothing"],"live":true})),
+        ("sketch.drag", json!({"entity":end,"from":[54,28],"to":[60,30],"live":"frame"})),
+        ("sketch.drag_end", json!({"constraint":{"command":"solid.box","params":{}}})),
+        ("sketch.drag_end", json!({"sketch":ids::encode(drawing)})),
+    ] {
+        refused(&mut s, command, params.clone());
+        assert!(s.sheet_sketch_drag().is_some_and(|now| Arc::ptr_eq(now, &shown)), "{command} {params}");
+        assert!(saved_point(&s, drawing, sketch, &end).dist(cad_values::Vec2::new(50.0, 20.0)) < 1e-9, "{command} {params}");
+    }
+    run(&mut s, "parameters.list", json!({}));
+    assert!(s.sheet_sketch_drag().is_some_and(|now| Arc::ptr_eq(now, &shown)));
+    run(&mut s, "sketch.drag_end", json!({}));
+    assert!(saved_point(&s, drawing, sketch, &end).dist(cad_values::Vec2::new(54.0, 28.0)) < 1e-9);
+}
+
+#[test]
+fn hostile_sheet_drag_targets_never_panic_or_reach_the_drawing() {
+    let (mut s, _, _, line) = sheet_with_a_line(false);
+    let end = format!("{line}.end");
+    let (before, undo) = (s.doc.clone(), s.undo.len());
+    for to in [json!([null, 0]), json!(["NaN", 0]), json!([1e300, 0]), json!([0, -1e9]), json!([]), json!([1]), json!("NaN,0"), json!(null)] {
+        refused(&mut s, "sketch.drag", json!({"entity":end,"from":[50,20],"to":to.clone(),"live":true}));
+        assert!(s.sheet_sketch_drag().is_none(), "{to}");
+    }
+    for entity in [end.as_str(), line.as_str()] {
+        for to in [[9e8, -9e8], [1e-300, 0.0], [10.0, 10.0]] {
+            let _ = s.execute("sketch.drag", &drag_params(entity, [50.0, 20.0], to, true));
+            if let Some(shown) = s.sheet_sketch_drag() {
+                assert!(["start", "end"].iter().all(|at| sketch_point(&shown.sketch, &format!("{line}.{at}")).is_finite()), "{entity} {to:?}");
+            }
+            assert!(Arc::ptr_eq(&s.doc, &before), "{entity} {to:?}");
+        }
+        run(&mut s, "sketch.drag_end", json!({"cancel":true}));
+    }
+    assert!(Arc::ptr_eq(&s.doc, &before));
+    assert_eq!(s.undo.len(), undo);
+}
+
+/// A model sketch whose id is the sheet sketch's is another sketch: a sheet's drag leaves it be.
+#[test]
+fn a_sheet_drag_never_touches_a_model_sketch_with_the_same_id() {
+    use solidcraft_doc::drawing::{Owner, SheetSketch};
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    let id = s.active_sketch.unwrap();
+    let line = json!({"points":[[10,10],[50,20]],"connect":false});
+    let model_line = run(&mut s, "sketch.line", line.clone())["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let model = s.doc.sketch(id).unwrap().clone();
+    run(&mut s, "drawing.create", json!({}));
+    s.edit_drawing("test", |drawing| {
+        let sketch = solidcraft_sketch::Sketch::new();
+        drawing.sketches.push(Arc::new(SheetSketch { id, owner: Owner::Sheet(drawing.sheets[0].id), name: "Same id".into(), sketch, format: false }));
+        Ok(())
+    })
+    .unwrap();
+    let drawing = open_one(&s).id;
+    run(&mut s, "drawing.sketch.edit", json!({"sketch":ids::encode(id)}));
+    let line = run(&mut s, "sketch.line", line)["curves"][0].as_str().unwrap().to_string();
+    assert_eq!(line, model_line, "the same local names");
+    live_frames(&mut s, &format!("{line}.end"));
+    assert_eq!(s.doc.sketch(id).unwrap(), &model);
+    run(&mut s, "sketch.drag_end", json!({"sketch":id}));
+    assert_eq!(s.doc.sketch(id).unwrap(), &model);
+    assert!(saved_point(&s, drawing, id, &format!("{line}.end")).dist(cad_values::Vec2::new(54.0, 28.0)) < 1e-9);
+}
+
+/// A snap to the sketch's own geometry makes the same points and constraints on a sheet as in a
+/// model sketch, in the undo step of what is drawn from it.
+#[test]
+fn a_sheet_sketchs_own_snaps_make_what_a_model_sketchs_do() {
+    fn drawn(s: &mut Session, snap: usize) -> solidcraft_sketch::Sketch {
+        let mut line = |points: Value| run(s, "sketch.line", json!({"points":points,"connect":false}))["curves"][0].as_str().unwrap().to_string();
+        let (a, b) = (line(json!([[10, 10], [50, 20]])), line(json!([[20, 40], [40, 0]])));
+        let marker = [format!("mid:{a}"), format!("on:{a}:20,11"), format!("x:{a}+{b}:30,15")][snap].clone();
+        let undo = s.undo.len();
+        run(s, "sketch.circle.center", json!({"center":marker.clone(),"radius":5}));
+        run(s, "sketch.point", json!({"point":marker.clone()}));
+        assert_eq!(s.undo.len(), undo + 2, "{marker}: one undo step each");
+        match &s.active_sheet_sketch {
+            Some(entry) => s.doc.drawing(entry.drawing).unwrap().sheet_sketch(entry.sketch).unwrap().sketch.clone(),
+            None => s.doc.sketch(s.active_sketch.unwrap()).unwrap().clone(),
+        }
+    }
+    let kinds = |sketch: &solidcraft_sketch::Sketch| sketch.constraints.iter().map(|c| c.kind.clone()).collect::<Vec<_>>();
+    for (snap, kind, each) in [(0, "midpoint", 1), (1, "point_on_curve", 1), (2, "point_on_curve", 2)] {
+        let mut model = design();
+        run(&mut model, "sketch.create", json!({"plane":"XY"}));
+        let model = drawn(&mut model, snap);
+        let made = kinds(&model).iter().filter(|made| serde_json::to_value(made).unwrap()["type"] == kind).count();
+        assert!(made >= each, "{kind}: {made}");
+        for on_view in [false, true] {
+            let (mut sheet, _) = hosted_sheet_editor(on_view);
+            let sheet = drawn(&mut sheet, snap);
+            assert_eq!(kinds(&sheet), kinds(&model), "{kind}");
+            assert_eq!(sheet.points.len(), model.points.len(), "{kind}");
+            for q in 0..model.points.len() {
+                assert!(sheet.point(q).unwrap().dist(model.point(q).unwrap()) < 1e-6, "{kind}: point {q}");
+            }
+        }
+    }
+}
+
+proptest::proptest! {
+    // The same cases on every run: a failure here is the change's, never the seed's.
+    #![proptest_config(proptest::test_runner::Config {
+        cases: 12,
+        failure_persistence: None,
+        rng_seed: proptest::test_runner::RngSeed::Fixed(19046),
+        ..Default::default()
+    })]
+
+    /// Any run of frames (0: the line's end, 1: the line) and cancels (2) leaves the design's
+    /// bytes and the undo history as they were.
+    #[test]
+    fn any_run_of_sheet_drag_frames_and_cancels_leaves_the_drawing_alone(
+        steps in proptest::collection::vec((0_u8..3, -300.0..300.0_f64, -300.0..300.0_f64), 1..12),
+        on_view in proptest::bool::ANY,
+    ) {
+        let (mut s, _, _, line) = sheet_with_a_line(on_view);
+        let (before, bytes, undo) = (s.doc.clone(), s.doc.to_json(), s.undo.len());
+        let mut at = [50.0, 20.0];
+        for (step, x, y) in steps {
+            if step == 2 {
+                run(&mut s, "sketch.drag_end", json!({"cancel":true}));
+                at = [50.0, 20.0];
+            } else {
+                let entity = if step == 0 { format!("{line}.end") } else { line.clone() };
+                // A frame may be refused; it is never saved.
+                let _ = s.execute("sketch.drag", &drag_params(&entity, at, [x, y], true));
+                at = [x, y];
+            }
+            assert!(Arc::ptr_eq(&s.doc, &before));
+        }
+        run(&mut s, "sketch.drag_end", json!({"cancel":true}));
+        assert_eq!(s.doc.to_json(), bytes);
+        assert_eq!(s.undo.len(), undo);
+    }
+}
+
 // W38a R6: existing 2D constructors use the sheet receiver and never its model's snaps.
 #[test]
 fn sheet_next_snap_directives_cannot_modify_an_active_model_sketch() {
@@ -3242,13 +3613,15 @@ fn sheet_next_snap_directives_cannot_modify_an_active_model_sketch() {
     let state = s.model.state();
     let entry = s.active_sheet_sketch.clone();
     let history = (s.undo.len(), s.redo.len(), s.evaluations);
-    for marker in [
-        json!(format!("mid:{line}")),
-        json!(format!("on:{line}:10,0")),
-        json!("vertex:0,0,0"),
-        json!({"vertex":[0,0,0]}),
-        json!({"on_edge":[10,0,0]}),
-        json!({"vertex":false,"at":[31,43]}),
+    // The model's vertices and edges are refused; the names of its curves are nothing here.
+    for (marker, why) in [
+        (json!(format!("mid:{line}")), "unknown curve"),
+        (json!(format!("on:{line}:10,0")), "unknown curve"),
+        (json!(format!("x:{line}+{line}:10,0")), "unknown curve"),
+        (json!("vertex:0,0,0"), "not supported yet"),
+        (json!({"vertex":[0,0,0]}), "not supported yet"),
+        (json!({"on_edge":[10,0,0]}), "not supported yet"),
+        (json!({"vertex":false,"at":[31,43]}), "not supported yet"),
     ] {
         for (command, params) in [
             ("sketch.line", json!({"points":[marker.clone(),[55,43]]})),
@@ -3257,7 +3630,7 @@ fn sheet_next_snap_directives_cannot_modify_an_active_model_sketch() {
             ("sketch.arc.three_point", json!({"start":marker.clone(),"end":[41,43],"through":[36,48]})),
         ] {
             let error = refused(&mut s, command, params);
-            assert!(error.contains("not supported yet"), "{command}: {error}");
+            assert!(error.contains(why), "{command}: {error}");
             assert!(Arc::ptr_eq(&s.doc, &before));
             assert!(Arc::ptr_eq(&s.model.state(), &state));
             assert_eq!(s.active_sheet_sketch, entry);
@@ -4696,7 +5069,7 @@ fn sheet_batch_modify_refuses_foreign_owner_and_unpersisted_families_atomically(
         ("sketch.break", json!({"sketch":ids::encode(drawing),"curve":line,"points":[[30,10]]})),
         ("sketch.trim", json!({"sketch":ids::encode(drawing),"curve":line,"at":[30,10]})),
         ("sketch.drag", json!({"sketch":ids::encode(drawing),"entity":line,"from":[30,10],"to":[40,20]})),
-        ("sketch.drag", json!({"entity":line,"from":[30,10],"to":[40,20],"live":true})),
+        ("sketch.drag", json!({"sketch":ids::encode(drawing),"entity":line,"from":[30,10],"to":[40,20],"live":true})),
         ("sketch.drag", json!({"entity":line,"from":[30,10],"to":[40,20],"live":"frame"})),
         ("sketch.fillet", json!({"sketch":ids::encode(drawing),"a":line,"b":line,"radius":5})),
         ("sketch.mirror", json!({"sketch":ids::encode(drawing),"entities":[line],"line":line})),
@@ -4852,10 +5225,11 @@ fn sheet_batch_command_capability_matrix_refuses_unsafe_record_families() {
         "sketch.move",
         "sketch.mirror",
         "sketch.drag",
+        "sketch.drag_end",
     ] {
         assert!(find_command(id).unwrap().allowed(&s).is_ok(), "{id} should accept an active drawing-owned sketch");
     }
-    for id in ["sketch.text", "sketch.edit_text", "sketch.offset", "sketch.pattern.circular", "sketch.pattern.rectangular", "sketch.drag_end"] {
+    for id in ["sketch.text", "sketch.edit_text", "sketch.offset", "sketch.pattern.circular", "sketch.pattern.rectangular"] {
         assert!(find_command(id).unwrap().allowed(&s).is_err(), "{id} is not admitted on a sheet");
     }
     // Entering a model sketch is the model's command, which a sheet sketch never holds: it ends
@@ -5811,4 +6185,250 @@ fn a_drawing_file_never_opens_a_design_on_a_refused_path() {
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": file}));
     assert_eq!(opened.path.as_deref(), Some(part.as_str()), "a design beside the drawing still opens");
+}
+
+/// A parameter `Len` of 80 mm; a box `Box`, `Len` x 40 x 30 mm from the origin; a drawing of it, open,
+/// with its front view at 1:2; and a sketch on that view, being edited. The front view looks along +Y:
+/// its plane's x is the model's x and its y the model's z, from the model's origin. The session, the
+/// drawing, the view and the sketch.
+fn view_sketch_of_a_box() -> (Session, u64, u64, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Len", "expression": "80 mm"}));
+    run(&mut s, "solid.box", json!({"length": "Len", "width": 40, "height": 30, "body_name": "Box"}));
+    let sheet = run(&mut s, "drawing.create", json!({}))["sheets"][0]["id"].clone();
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:2", "position_mm": [200, 150]}))["view"].clone();
+    let made = run(&mut s, "drawing.sketch.create", json!({"owner": view}));
+    let id = |v: &Value| ids::decode(v.as_str().unwrap()).unwrap();
+    (s, id(&made["drawing"]), id(&view), id(&made["sketch"]))
+}
+
+/// Link `link` of sketch `sketch` in the drawing open, as the drawing holds it: its line's two ends,
+/// lower first, to a micrometre, and whether it is lost.
+fn linked_line(s: &Session, sketch: u64, link: &str) -> ([[f64; 2]; 2], bool) {
+    let d = open_one(s);
+    let sk = &d.sheet_sketch(sketch).unwrap().sketch;
+    let curve = &sk.curves[sk.link_curves(link)[0]];
+    let solidcraft_sketch::CurveKind::Line { a, b } = curve.kind else { panic!("{curve:?} is a line") };
+    let um = |i: usize| [sk.points[i].pos.x, sk.points[i].pos.y].map(|v| (v * 1000.0).round() / 1000.0 + 0.0);
+    let (a, b) = (um(a), um(b));
+    let ends = if (a[1], a[0]) <= (b[1], b[0]) { [a, b] } else { [b, a] };
+    (ends, sk.link(link).unwrap().lost)
+}
+
+/// `change` run on the model, with the drawing open closed first and opened again after; a sketch
+/// being edited is finished first.
+fn with_the_model(s: &mut Session, change: impl FnOnce(&mut Session)) {
+    if s.active_sheet_sketch.is_some() {
+        run(s, "sketch.finish", json!({}));
+    }
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    run(s, "drawing.close", json!({}));
+    change(s);
+    run(s, "drawing.open", drawing);
+}
+
+/// `drawing.sketch.inspect`'s first link of sketch `sketch`.
+fn first_link(s: &mut Session, sketch: u64) -> Value {
+    run(s, "drawing.sketch.inspect", json!({"sketch": ids::encode(sketch)}))["links"][0].clone()
+}
+
+/// Project in a view's sketch (#5425): the box's right edge comes in as a line at x 80, named as a
+/// drawing dimension names an edge, in one undo step. When `Len` becomes 90 the line follows to x 90
+/// within that model change's own undo step, and a point made coincident with its top end follows too.
+/// A fillet on the edge loses it: the line stays where it last was, the link says why, and the sketch
+/// is still drawn, with the linked line left off paper and the free point's line on it; reading it
+/// changes nothing. Undoing the fillet finds the edge again.
+#[test]
+fn view_edge_follows_the_model_and_keeps_its_line_when_lost() {
+    let (mut s, d, _, sketch) = view_sketch_of_a_box();
+    let steps = s.undo.len();
+    let made = run(&mut s, "sketch.project", json!({"refs": [{"edge": [80, 0, 15]}]}));
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    let link = made["links"][0]["link"].as_str().unwrap().to_string();
+    let at = |x: f64| [[x, 0.0], [x, 30.0]];
+    assert_eq!(linked_line(&s, sketch, &link), (at(80.0), false));
+    let source = &open_one(&s).sheet_sketch(sketch).unwrap().sketch.link(&link).unwrap().source.clone();
+    assert!(matches!(source, solidcraft_sketch::LinkSource::ViewEdge { body, .. } if body == "Box"), "{source:?}");
+    let top = {
+        let d = open_one(&s);
+        let sk = &d.sheet_sketch(sketch).unwrap().sketch;
+        sk.link_points(&link).into_iter().map(|p| &sk.points[p]).find(|p| (p.pos.x - 80.0).hypot(p.pos.y - 30.0) < 1e-6).unwrap().id.clone()
+    };
+    run(&mut s, "sketch.line", json!({"points": [[100, 30], [120, 30]]}));
+    run(&mut s, "sketch.point", json!({"point": [100, 30], "id": "pin", "connect": false}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "pin", "b": top}));
+    let pin = |s: &Session| {
+        let d = open_one(s);
+        let sk = &d.sheet_sketch(sketch).unwrap().sketch;
+        sk.points[sk.resolve_point("pin").unwrap()].pos
+    };
+    assert!((pin(&s).x - 80.0).hypot(pin(&s).y - 30.0) < 1e-6, "{:?}", pin(&s));
+
+    with_the_model(&mut s, |s| {
+        let steps = s.undo.len();
+        run(s, "parameters.change", json!({"name": "Len", "expression": "90 mm"}));
+        assert_eq!(s.undo.len(), steps + 1, "the link follows in the model change's own step");
+        let before = s.undo.last().unwrap().doc.drawing(d).unwrap().sheet_sketch(sketch).unwrap().sketch.clone();
+        assert_ne!(before, s.doc.drawing(d).unwrap().sheet_sketch(sketch).unwrap().sketch, "undoing the step takes the link back too");
+    });
+    assert_eq!(linked_line(&s, sketch, &link), (at(90.0), false));
+    assert!((pin(&s).x - 90.0).hypot(pin(&s).y - 30.0) < 1e-6, "{:?}", pin(&s));
+    assert_eq!(first_link(&mut s, sketch)["status"], "ok");
+
+    with_the_model(&mut s, |s| {
+        run(s, "solid.fillet", json!({"body": "Box", "radius": 4, "edges": [[90, 0, 15]]}));
+    });
+    let (doc, dirty) = (s.doc.clone(), s.is_dirty());
+    assert_eq!(linked_line(&s, sketch, &link), (at(90.0), true), "the line stays where it last was");
+    let lost = first_link(&mut s, sketch);
+    assert_eq!((&lost["link"], &lost["status"]), (&json!(link), &json!("lost")), "{lost}");
+    assert!(lost["why"].as_str().is_some_and(|why| !why.is_empty()), "{lost}");
+    let sheet = open_one(&s).sheets[0].id;
+    let scene = crate::drawing_scene::build(&s, &open_one(&s), sheet).unwrap();
+    let state = scene.sketches.iter().find(|state| state.sketch == sketch).unwrap();
+    assert_eq!(state.status.name(), "drawn", "{state:?}");
+    let group = scene.scene.groups.iter().find(|group| group.object == sketch).unwrap();
+    assert_eq!(group.items.len(), 1, "only the free line is printed: {group:?}");
+    assert!(Arc::ptr_eq(&s.doc, &doc) && s.is_dirty() == dirty, "reading changes nothing");
+
+    with_the_model(&mut s, |s| {
+        run(s, "edit.undo", json!({}));
+    });
+    assert_eq!(linked_line(&s, sketch, &link), (at(90.0), false), "found again");
+}
+
+/// Finishing a model sketch by starting another edit puts the model's evaluation off. A view sketch's
+/// link follows when it catches up, whether the window hands in the model it prepared, or Project in
+/// the view's sketch is the next to read it: the edge it then links is where the model has it now.
+#[test]
+fn view_edge_follows_an_evaluation_put_off_by_the_next_edit() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Len", "expression": "80 mm"}));
+    let base = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": ["Len", 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let block = run(&mut s, "solid.extrude", json!({"sketch": base, "distance": 30}))["feature"].as_u64().unwrap();
+    let sheet = run(&mut s, "drawing.create", json!({}))["sheets"][0]["id"].clone();
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:2", "position_mm": [200, 150]}))["view"].clone();
+    let sketch = ids::decode(run(&mut s, "drawing.sketch.create", json!({"owner": view}))["sketch"].as_str().unwrap()).unwrap();
+    let made = run(&mut s, "sketch.project", json!({"refs": [{"edge": [80, 0, 15]}]}));
+    let link = made["links"][0]["link"].as_str().unwrap().to_string();
+    let at = |x: f64| [[x, 0.0], [x, 30.0]];
+    assert_eq!(linked_line(&s, sketch, &link), (at(80.0), false));
+
+    let lengthen = |s: &mut Session, len: &str| {
+        run(s, "sketch.edit", json!({"sketch": base}));
+        run(s, "parameters.change", json!({"name": "Len", "expression": len}));
+        s.prepare_feature_edit_start(block).unwrap();
+        assert!(s.needs_sketch_finish_evaluation(), "the evaluation is put off");
+    };
+    with_the_model(&mut s, |s| {
+        lengthen(s, "90 mm");
+        let ready = s.ahead().refresh_sketch_model(solidcraft_doc::display_quality::DisplayQuality::Normal).unwrap();
+        assert!(s.accept_refreshed_sketch_model(ready));
+    });
+    assert_eq!(linked_line(&s, sketch, &link), (at(90.0), false), "the prepared model takes the link along");
+
+    with_the_model(&mut s, |s| lengthen(s, "100 mm"));
+    run(&mut s, "drawing.sketch.edit", json!({"sketch": ids::encode(sketch)}));
+    let made = run(&mut s, "sketch.project", json!({"refs": [{"edge": [95, 0, 0]}]}));
+    let bottom = made["links"][0]["link"].as_str().unwrap();
+    assert_eq!(linked_line(&s, sketch, bottom), ([[0.0, 0.0], [100.0, 0.0]], false), "Project reads the model as it is now");
+    assert_eq!(linked_line(&s, sketch, &link), (at(100.0), false));
+}
+
+/// A notch cut through the box's top front edge splits it in two: its link reads ambiguous, lists both
+/// pieces as candidates, and keeps its line; with the notch undone it is one edge again.
+#[test]
+fn view_edge_split_by_a_cut_is_ambiguous_and_keeps_its_line() {
+    let (mut s, _, _, sketch) = view_sketch_of_a_box();
+    let link = run(&mut s, "sketch.project", json!({"refs": [{"edge": [40, 0, 30]}]}))["links"][0]["link"].as_str().unwrap().to_string();
+    let top = [[0.0, 30.0], [80.0, 30.0]];
+    assert_eq!(linked_line(&s, sketch, &link), (top, false));
+    with_the_model(&mut s, |s| {
+        run(s, "solid.box", json!({"length": 10, "width": 5, "height": 5, "corner": [35, -1, 26], "operation": "cut", "targets": ["Box"]}));
+    });
+    assert_eq!(linked_line(&s, sketch, &link), (top, true));
+    let split = first_link(&mut s, sketch);
+    assert_eq!(split["status"], "ambiguous", "{split}");
+    let candidates = split["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2, "{split}");
+    assert!(candidates.iter().all(|c| c["edge"]["body"] == "Box"), "{split}");
+    with_the_model(&mut s, |s| {
+        run(s, "edit.undo", json!({}));
+    });
+    assert_eq!(linked_line(&s, sketch, &link), (top, false));
+}
+
+/// On an exploded view a link reads its edge where that view draws it, as the view's dimensions do: the
+/// Bolt's left edge, x 0 from z 20 to 30 as the design places it, is 50 mm higher on a view of
+/// exploded view Apart, which lifts the Bolt 50 mm.
+#[test]
+fn view_edge_on_an_exploded_view_reads_where_the_view_draws_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
+    let bolt = run(&mut s, "component.create", json!({"name": "Bolt"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 20], "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Nut"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 20], "body_name": "Nut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": bolt, "translate": [0, 0, 50]}]}));
+    let sheet = run(&mut s, "drawing.create", json!({}))["sheets"][0]["id"].clone();
+    for (exploded, at, z) in [("assembled", [100, 150], 20.0), ("Apart", [300, 150], 70.0)] {
+        let p = json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": at, "exploded": exploded});
+        let view = run(&mut s, "drawing.view.base", p)["view"].clone();
+        let sketch = ids::decode(run(&mut s, "drawing.sketch.create", json!({"owner": view}))["sketch"].as_str().unwrap()).unwrap();
+        let made = run(&mut s, "sketch.project", json!({"refs": [{"edge": [0, 0, 25], "path": [bolt]}]}));
+        let line = linked_line(&s, sketch, made["links"][0]["link"].as_str().unwrap());
+        assert_eq!(line, ([[0.0, z], [0.0, z + 10.0]], false), "{exploded}");
+        run(&mut s, "sketch.finish", json!({}));
+    }
+}
+
+/// What a view's sketch can't link to is refused with its reason, changing nothing: an edge the view
+/// sees end on, a reference that isn't an edge, a sheet's own sketch, a view of a design file the
+/// drawing can't read yet, a section view's cut edges, and a flat pattern view, whose lines aren't
+/// the model's whatever the edge's path.
+#[test]
+fn view_edge_refusals() {
+    let refuses = |s: &mut Session, refs: Value, why: &str| {
+        let (doc, steps) = (s.doc.clone(), s.undo.len());
+        let e = refused(s, "sketch.project", json!({"refs": [refs]}));
+        assert!(e.contains(why), "{refs}: {e}");
+        assert!(Arc::ptr_eq(&s.doc, &doc) && s.undo.len() == steps, "{refs}: nothing changed");
+    };
+    let (mut s, d, view, _) = view_sketch_of_a_box();
+    refuses(&mut s, json!({"edge": [80, 20, 30]}), "is seen end on in this view");
+    for not_an_edge in [json!("origin"), json!({"body": "Box"}), json!({"edge": [80, 0, 15], "body": "Box"})] {
+        refuses(&mut s, not_an_edge, "projects the edges its view draws");
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let sheet = ids::encode(open_one(&s).sheets[0].id);
+    run(&mut s, "drawing.sketch.create", json!({"owner": sheet}));
+    refuses(&mut s, json!({"edge": [80, 0, 15]}), "not supported yet: model projection in a sheet sketch");
+    run(&mut s, "sketch.finish", json!({}));
+
+    let line = json!({"kind": "full", "points": [[40.0, -10.0], [40.0, 40.0]], "arrows": "right"});
+    let section =
+        run(&mut s, "drawing.view.section", json!({"parent": ids::encode(view), "line": line, "place": {"at": [320.0, 150.0]}}))["view"].clone();
+    run(&mut s, "drawing.sketch.create", json!({"owner": section}));
+    refuses(&mut s, json!({"edge": [80, 0, 15]}), "not supported yet: a link to a section view's edges");
+    run(&mut s, "sketch.finish", json!({}));
+
+    // A file can name another design's file as the view's source; a drawing can't read one yet.
+    let mut linked = (*open_one(&s)).clone();
+    linked.sources[0].path = Some("other.solidcraft".into());
+    s.doc_mut().put_drawing(Arc::new(linked));
+    run(&mut s, "drawing.sketch.create", json!({"owner": ids::encode(view)}));
+    refuses(&mut s, json!({"edge": [80, 0, 15]}), "not supported yet: reading a linked design");
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.open_drawing, Some(d));
+
+    let mut s = crate::drawing_scene::tests::plate();
+    let flat = run(&mut s, "drawing.view.flat", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [300, 150]}))["view"].clone();
+    run(&mut s, "drawing.sketch.create", json!({"owner": flat}));
+    for edge in [json!({"edge": [50, 0, 2]}), json!({"edge": [50, 0, 2], "path": []})] {
+        refuses(&mut s, edge, "a flat pattern view draws its body's flat");
+    }
 }

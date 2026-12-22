@@ -78,8 +78,8 @@
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_doc::bom::{Tree, Unlisted};
@@ -90,9 +90,9 @@ use solidcraft_doc::drawing::flat_ref::{FlatFeatures, FlatKind, FlatRef, FlatSha
 use solidcraft_doc::drawing::note::{Anchor, Note};
 use solidcraft_doc::drawing::symbol::{PlacedSymbol, Symbol};
 use solidcraft_doc::drawing::view::{Cut, FlatOf, ResolvedView, View, ViewKind, ViewPlace};
-use solidcraft_doc::drawing::{Drawing, FillRegionStatus, ResolvedSketchFill, Sheet, SheetSketch, SketchFill, Updates};
+use solidcraft_doc::drawing::{Drawing, FillRegionStatus, ResolvedSketchFill, Sheet, SheetSketch, SketchFill, SolvedSheetSketch, Updates};
 use solidcraft_doc::drawing_view::TangentEdges;
-use solidcraft_doc::{DocError, Document, ModelState, ThreadInfo, expr::ParamDef, ids};
+use solidcraft_doc::{DocError, Document, ModelState, SolvedSketch, ThreadInfo, expr::ParamDef, ids};
 use solidcraft_feature_drawing::{detail_window, polyline_thin};
 use solidcraft_geom::cell::{Part, Projection};
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
@@ -1372,7 +1372,7 @@ fn draw_sketch(s: &Session, drawing: &Drawing, record: &SheetSketch) -> DrawnSke
         .and_then(|view| drawing.resolve_view(view).ok().map(|resolved| resolved.line_group.value))
         .or_else(|| paper.and_then(|on| on.line_group))
         .unwrap_or(drawing.line_group);
-    let result = drawing.solve_sheet_sketch(&s.doc, id).map_err(|e| bad(CMD, e.to_string())).and_then(|solved| {
+    let result = drawing.solve_sheet_sketch(&s.doc, None, id).map_err(|e| bad(CMD, e.to_string())).and_then(|solved| {
         sketch::styled_group(&solved, LineKind::Visible.width_mm(line_group), line_group, paper.is_some_and(|on| is_iso_a_sheet(on)))
     });
     match result {
@@ -1389,6 +1389,70 @@ fn draw_sketch(s: &Session, drawing: &Drawing, record: &SheetSketch) -> DrawnSke
             )),
         },
     }
+}
+
+/// One sketch of a drawing as [`sketch_world`] last solved it, and what it was solved from.
+struct SketchWorld {
+    doc: Arc<Document>,
+    drawing: Arc<Drawing>,
+    sketch: u64,
+    source: SourceInputs,
+    /// The live drag's copy it shows, if it was made from one.
+    live: Option<Arc<SolvedSheetSketch>>,
+    world: Arc<ModelState>,
+}
+
+/// A world that holds one thing: sketch `sketch` of drawing `drawing`, solved, on the XY plane in its
+/// own coordinates, with the sketch's id as its feature. The sketch tools read it as they read the
+/// model's world for a model sketch. Empty when the drawing has no such sketch or it can't be solved.
+/// While the sketch is dragged live it is as the last frame solved it ([`Session::sheet_sketch_drag`]).
+/// It is kept, and made again only once the drawing, a parameter or that copy changes, so a caller may
+/// ask at every frame.
+pub fn sketch_world(s: &Session, drawing: u64, sketch: u64) -> Arc<ModelState> {
+    let Some(d) = s.doc.drawing(drawing) else { return Arc::default() };
+    let live = s.sheet_sketch_drag().filter(|live| live.drawing == drawing && live.id == sketch);
+    let mut kept = s.drawing_scenes.sketch_world.lock().unwrap_or_else(PoisonError::into_inner);
+    let same =
+        |entry: &SketchWorld| entry.sketch == sketch && entry.drawing.id == drawing && entry.live.as_ref().map(Arc::as_ptr) == live.map(Arc::as_ptr);
+    if let Some(entry) = kept.as_mut().filter(|entry| same(entry)) {
+        if Arc::ptr_eq(&entry.doc, &s.doc) {
+            return entry.world.clone();
+        }
+        let same_drawing = Arc::ptr_eq(&entry.drawing, d) || same_sketch_context(&entry.drawing, d);
+        if same_drawing && entry.source == SourceInputs::of(&s.doc) {
+            entry.doc = s.doc.clone();
+            return entry.world.clone();
+        }
+    }
+    let mut world = ModelState::default();
+    let solved = match live {
+        Some(live) => Ok(live.as_ref().clone()),
+        None => d.solve_sheet_sketch(&s.doc, sketch),
+    };
+    if let Ok(solved) = solved {
+        world.sketches.push(Arc::new(SolvedSketch {
+            feature: sketch,
+            name: d.sheet_sketch(sketch).map(|record| record.name.clone()).unwrap_or_default(),
+            plane: Plane::XY,
+            profiles: solidcraft_sketch::find_profiles(&solved.sketch),
+            profiles_3d: Vec::new(),
+            ends: solidcraft_sketch::loose_ends(&solved.sketch),
+            sketch: solved.sketch,
+            report: solved.report,
+        }));
+    }
+    #[cfg(test)]
+    s.drawing_scenes.sketch_worlds.fetch_add(1, Ordering::Relaxed);
+    let world = Arc::new(world);
+    *kept = Some(SketchWorld {
+        doc: s.doc.clone(),
+        drawing: d.clone(),
+        sketch,
+        source: SourceInputs::of(&s.doc),
+        live: live.cloned(),
+        world: world.clone(),
+    });
+    world
 }
 
 #[derive(Clone, Debug)]
@@ -3719,6 +3783,8 @@ pub struct Cache {
     /// Metadata only: refresh once per document Arc, without evaluating expressions.
     source: Option<(Arc<Document>, Arc<SourceInputs>)>,
     context: Option<(Arc<Drawing>, Arc<SketchContext>)>,
+    /// The sketch last asked of [`sketch_world`], solved.
+    sketch_world: Mutex<Option<SketchWorld>>,
     /// The shown set of the world state views were last drawn from, worked out once for it.
     shown: Option<(Arc<ModelState>, std::result::Result<ShownSet, Unmeasured>)>,
     /// The bodies the views out of date have prepared for their exact lines, and the meshes they
@@ -3757,6 +3823,9 @@ pub struct Cache {
     projections: usize,
     #[cfg(test)]
     sketch_solves: usize,
+    /// Worlds [`sketch_world`] built, for tests: an unchanged sketch builds none.
+    #[cfg(test)]
+    sketch_worlds: AtomicU64,
     #[cfg(test)]
     fill_solves: usize,
     #[cfg(test)]
@@ -3841,6 +3910,12 @@ impl SectionCaches {
 struct SourceInputs {
     units: String,
     defs: Vec<ParamDef>,
+}
+
+impl SourceInputs {
+    fn of(doc: &Document) -> SourceInputs {
+        SourceInputs { units: doc.units.clone(), defs: doc.param_defs() }
+    }
 }
 
 /// All sketch records participate in the document's cumulative solve-admission budgets.
@@ -4433,7 +4508,7 @@ impl Cache {
         let source = match &self.source {
             Some((was, source)) if Arc::ptr_eq(was, doc) => source.clone(),
             _ => {
-                let next = SourceInputs { units: doc.units.clone(), defs: doc.param_defs() };
+                let next = SourceInputs::of(doc);
                 match &self.source {
                     Some((_, source)) if **source == next => source.clone(),
                     _ => Arc::new(next),

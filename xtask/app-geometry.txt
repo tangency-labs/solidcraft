@@ -2554,7 +2554,7 @@ crates/ui-egui/src/viewport.rs:rigid_moves_all_points components=33,sqrt=2
 crates/ui-egui/src/viewport.rs:round_pick_feedback cross=1
 crates/ui-egui/src/viewport.rs:seg_dist distance=1,dot=1
 crates/ui-egui/src/viewport.rs:shadow_radii components=2
-crates/ui-egui/src/viewport.rs:show_view components=1,distance=3,tangent_chain=1
+crates/ui-egui/src/viewport.rs:show_view components=1,distance=2,tangent_chain=1
 crates/ui-egui/src/viewport.rs:signed_axis_view dot=1
 crates/ui-egui/src/viewport.rs:turn_axis dot=1
 crates/ui-egui/src/viewport.rs:warm_shared_tris triangles=1

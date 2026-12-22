@@ -1,11 +1,91 @@
 //! Runtime projection of the design's sketch editor onto its owning view.
 use crate::SolveApp;
-use solidcraft_engine::{ViewContext, ViewDescriptor};
+use solidcraft_engine::doc::{ModelState, SolvedSketch};
+use solidcraft_engine::sketch::Sketch;
+use solidcraft_engine::{Session, ViewContext, ViewDescriptor};
 use solidcraft_views::{SketchSession, ViewKind};
+use std::sync::Arc;
 
+/// The sketch open for editing, with its owner. A drawing numbers its sketches apart from the model's
+/// features, so the two can have the same number: never compare or keep the bare number alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InHand {
+    /// A sketch of the model, by its feature.
+    Model(u64),
+    /// A sketch of a drawing, on a sheet or on one of its views.
+    Sheet { drawing: u64, sketch: u64 },
+}
+
+impl InHand {
+    /// The sketch the session's `sketch.*` commands edit now.
+    pub(crate) fn of(session: &Session) -> Option<InHand> {
+        match session.active_sheet_sketch.as_ref().filter(|_| session.sheet_sketching()) {
+            Some(entry) => Some(InHand::Sheet { drawing: entry.drawing, sketch: entry.sketch }),
+            None => session.active_sketch.map(InHand::Model),
+        }
+    }
+
+    /// Its number in [`InHand::world`], and in the hits and picks made on it.
+    pub(crate) fn id(self) -> u64 {
+        match self {
+            InHand::Model(sketch) | InHand::Sheet { sketch, .. } => sketch,
+        }
+    }
+
+    /// The world its solved geometry is in: the model's, or one that holds only the sheet sketch.
+    pub(crate) fn world(self, session: &Session) -> Arc<ModelState> {
+        match self {
+            InHand::Model(_) => crate::open_meshing::session_world(session),
+            InHand::Sheet { drawing, sketch } => solidcraft_engine::drawing_scene::sketch_world(session, drawing, sketch),
+        }
+    }
+
+    /// [`InHand::world`] as the viewport draws it ([`crate::open_meshing::shown_world`]).
+    pub(crate) fn shown_world(self, app: &SolveApp) -> Arc<ModelState> {
+        match self {
+            InHand::Model(_) => crate::open_meshing::shown_world(app),
+            InHand::Sheet { .. } => self.world(&app.session),
+        }
+    }
+
+    /// The sketch as its owner stores it, before the solve.
+    pub(crate) fn record(self, session: &Session) -> Option<&Sketch> {
+        match self {
+            InHand::Model(sketch) => session.doc.sketch(sketch).ok(),
+            InHand::Sheet { drawing, sketch } => session.doc.drawing(drawing)?.sheet_sketch(sketch).map(|record| &record.sketch),
+        }
+    }
+
+    pub(crate) fn solved(self, session: &Session) -> Option<Arc<SolvedSketch>> {
+        self.world(session).sketches.iter().find(|solved| solved.feature == self.id()).cloned()
+    }
+}
+
+/// The view being painted; the active one outside painting.
+fn painted(app: &SolveApp) -> u64 {
+    app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id)
+}
+
+/// The sketch open for editing in the view being painted.
+pub(crate) fn in_hand(app: &SolveApp) -> Option<InHand> {
+    tool_sketch(app).filter(|hand| matches!(hand, InHand::Sheet { .. }) || app.session.sketching_view == Some(painted(app)))
+}
+
+/// The sketch the sketch tools work on: the model's whichever view is painted, a sheet's only in the
+/// view it is edited in, so a model view beside it never draws it.
+pub(crate) fn tool_sketch(app: &SolveApp) -> Option<InHand> {
+    let here = || app.session.active_sheet_sketch.as_ref().is_some_and(|entry| entry.view == Some(painted(app)));
+    InHand::of(&app.session).filter(|hand| matches!(hand, InHand::Model(_)) || here())
+}
+
+/// [`tool_sketch`], solved.
+pub(crate) fn tool_solved(app: &SolveApp) -> Option<Arc<SolvedSketch>> {
+    tool_sketch(app)?.solved(&app.session)
+}
+
+/// The model's sketch open for editing in the view being painted.
 pub(crate) fn active_sketch(app: &SolveApp) -> Option<u64> {
-    let painted = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
-    (app.session.sketching_view == Some(painted)).then_some(app.session.active_sketch).flatten()
+    (app.session.sketching_view == Some(painted(app))).then_some(app.session.active_sketch).flatten()
 }
 
 pub(crate) fn name(app: &SolveApp, view: u64) -> Option<String> {
@@ -80,8 +160,7 @@ pub(crate) fn prepare_start(app: &mut SolveApp, explicit: Option<u64>) -> Result
 /// Lifecycle transitions do not participate in linked navigation. Once the user moves the
 /// owner camera away from this target, normal camera linking resumes.
 pub(crate) fn camera_transition(app: &mut SolveApp, source: u64, camera: solidcraft_viewport::Camera) -> bool {
-    let painted = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
-    if painted != source {
+    if painted(app) != source {
         return false;
     }
     let transition = app.sketch_camera_target.is_some_and(|target| target == camera || app.cam_anim.is_some_and(|animation| animation.to == target));

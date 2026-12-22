@@ -3074,7 +3074,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     {
         let mut params = json!({ "curve": curve, "point": point });
         if let Some(rect) = app.viewport.rect
-            && let Some(px_per_mm) = crate::sketch_tools::sketch_px_per_mm(&ss.plane, &crate::viewport::projection(app, rect))
+            && let Some(px_per_mm) = crate::sketch_tools::sketch_px_per_mm(&ss.plane, &crate::viewport::projection(app, rect), cad_values::Vec2::ZERO)
         {
             params["distance"] = json!(10.0 / f64::from(px_per_mm.max(1e-3)));
         }

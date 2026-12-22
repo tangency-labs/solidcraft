@@ -64,7 +64,8 @@ splines, radii and conic weights, and constraints checked by the existing
 `Sketch::validate`. Periodic splines use the existing validator. The fixed
 local origin must remain point zero. Input is not snapped or solved.
 
-**Explicitly not connected yet:** nonempty links (including generated text),
+**Explicitly not connected yet:** links (including generated text), but for a view
+sketch's links to its view's model edges ([below](#project-in-a-views-sketch)),
 patterns, offsets/freeform offsets and 3D wires, and the model-only slice/3D
 palette state. They are refused, not dropped. Linked points/curves are also
 refused. Enabling these auxiliary record families requires their bounded
@@ -305,7 +306,7 @@ because a model-only operation was attempted from the drawing.
 
 This first command slice deliberately does **not** enable dimensions that define
 parameters, the other sketch geometry/modify/constraint tools, text, patterns,
-offsets, clipboard, live drag or model projection paths in Drawing. They remain
+offsets, clipboard or model projection paths in Drawing. They remain
 explicitly unavailable, not silently redirected to model geometry. New source
 bindings, auxiliary payload validation, all-tools parity, cached solved-state
 presentation and actual native/browser editor UI acceptance remain subsequent
@@ -356,13 +357,14 @@ does not add radius expressions, drawing dimension definitions or source-edge
 projection. Ordinary modelling commands retain their existing behaviour.
 
 A design may retain an active model sketch while a drawing is open. Shared point
-preprocessing must not turn a model `mid:`, `on:`, `vertex:` or `on_edge` snap into
-a newly allocated model-local point id and then interpret that id on the sheet.
-The sheet route now has no model target and explicitly refuses these automatic
-snap/projection forms before it reads or changes a model sketch. This includes
-malformed marker objects that also contain an `at` fallback. Plain 2D points,
-expressions and exact existing local point ids remain available. The model snap
-path is unchanged. Dedicated sheet/view projection remains later work.
+preprocessing must not turn a snap into a newly allocated model-local point id and
+then interpret that id on the sheet. In a sheet or view sketch, `mid:<line>`,
+`on:<curve>:x,y` and `x:<a>+<b>:x,y` name that sketch's own curves. They make the same
+point and the same constraints as in a model sketch, in the same undo step as the
+geometry drawn from them. `vertex:`, `vertex` and `on_edge` name model geometry and
+are refused before a model sketch is read or changed. This includes malformed
+marker objects that also contain an `at` fallback. In a view's sketch, model
+edges come in with [Project](#project-in-a-views-sketch).
 
 Original synthetic tests use a deliberate model/sheet local-id collision,
 independently calculated circle centres/radii and signed arc endpoints,
@@ -423,11 +425,9 @@ projected geometry. The original model source and its parameters are read-only.
 Six remaining expression-parser sites for circle/arc point arguments have
 independent inch-design acceptance cases: circle through-point, all three
 three-point arc inputs, and centre-point arc centre/end. Source expressions
-remain authored while bare literals use paper millimetres. Until sheet-local
-snap resolution is implemented, `mid:`, `on:` and `x:` input markers and
-model `vertex`/`on_edge` projections refuse rather than implicitly reading
-the model's active sketch. Main's `x:` spelling is included proactively in
-this refusal, **not implemented** for sheet curves.
+remain authored while bare literals use paper millimetres. `mid:`, `on:` and `x:`
+read the sheet sketch's own curves (see R6); model `vertex`/`on_edge` projections
+refuse rather than implicitly reading the model's active sketch.
 
 Coincident, symmetry, dimensions and advanced constraints remain
 model-only pending dedicated qualification. Canonical Cancel and the shared
@@ -622,8 +622,8 @@ geometry commands** that can already be represented by the stored sheet
   center-point and arc slots, ellipse, cubic fit/control splines, degree-five
   control spline, conic, G1/G2 blend, and rounded rectangle.
 - Editing: fillet, three chamfers, trim, path trim, extend, break,
-  scale, move/copy, mirror, infinite line and a completed
-  non-live `sketch.drag` command.
+  scale, move/copy, mirror, infinite line and drag (`sketch.drag`,
+  completed or live).
 - Compound `sketch.draw.dimensioned` creates its supported geometry and paper
   driving dimensions together in **one** drawing edit; it never uses model
   parameters or the model-only automatic reference-dimension fallback.
@@ -643,12 +643,22 @@ pattern records, offset associations and 3D wires are still explicitly
 unavailable: admitting them requires their own bounded ownership/validation,
 resolution and persistence paths. They must not be silently discarded.
 
-The non-live drag command represents **one completed gesture per call**.
-Intermediate `live: true` sheet frames and `sketch.drag_end` are not enabled:
-a reliable single-undo pointer gesture and the native/browser hit-test
-provider must be integrated by the established UI owner. This code does not
-add a parallel sheet canvas, navigation handler, command registration or
-a second solver.
+A `sketch.drag` without `live` is **one completed gesture per call**: it saves the
+drawing and makes one undo step. A drag with the mouse sends `live: true` frames:
+
+- The first frame takes a working copy of the sketch. Each frame solves only that
+  copy, with the model sketch's drag solving. The saved drawing, its fills and the
+  undo history stay as they are.
+- `sketch.drag_end` saves the copy as one edit and one undo step, with the
+  constraint the drag let go on, if any. `{"cancel": true}` drops the copy instead.
+- A frame whose sketch cannot be solved is refused, and the copy stays as the frame
+  before it left it.
+- The copy is dropped when the design changes in any way before the end (an undo, a
+  redo, another edit, a parameter), and when the sketch is finished or cancelled. The
+  drawing then keeps what it held before the drag. A command that changes nothing
+  leaves the drag open.
+- With no drag open, `sketch.drag_end` only adds the constraint it is given.
+- `Session::sheet_sketch_drag` gives the window the solved copy to draw.
 
 The existing model command implementations and parameter semantics remain
 unchanged; `sketch.fillet` adds an `expression` output only in the sheet
@@ -684,3 +694,20 @@ in the existing Drawing test module cover literal/expression unit context,
 foreign redo branches, one-step compound history and refusal after a nested
 line creator. Their execution status belongs to the exact-source validation
 receipt; these cases alone do not establish the full CI or editor acceptance.
+
+### Project in a view's sketch
+
+`sketch.project` in a view's sketch takes edges that the view draws:
+`{"refs": [{"edge": [x, y, z], "path"?: [...]}]}`, picked as `drawing.dimension.add`
+picks an edge. Each one comes in as a linked curve, where the view sees the edge.
+
+- The link saves the edge by name. When the model, the view or a drawing's position,
+  configuration or exploded view changes, the curve moves with it, in the same undo
+  step. A renamed body keeps its links.
+- When the edge is gone, hidden, split in two or seen end on, the link is lost. The
+  curve stays where it last was, and the sketch still works. `drawing.sketch.inspect`
+  and `drawing.check` give the reason. When the edge is back, the link follows again.
+- A linked curve lies on the view's own line, so it is never printed.
+- These are refused, with the reason: a reference that is not an edge, an edge the
+  view does not draw or sees end on, a section view, a flat pattern view, a view of
+  another design file, and a sheet's own sketch.

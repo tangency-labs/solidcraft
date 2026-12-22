@@ -981,6 +981,19 @@ impl ForeignCopy {
     }
 }
 
+/// The working copy of a live drag in a sheet or view sketch: each `sketch.drag` frame with
+/// `live: true` moves it, and `sketch.drag_end` saves it. It is no part of the design, the undo
+/// history or a checkpoint. It counts only while the design and the sketch being edited are the
+/// ones it was taken from ([`Session::sheet_sketch_drag`]).
+#[derive(Clone, Debug)]
+pub(crate) struct SheetDrag {
+    /// The design it was taken from: held, so a change to the design makes another one.
+    pub(crate) doc: Arc<Document>,
+    pub(crate) entry: Arc<SheetSketchEdit>,
+    /// The sketch as the last frame solved it, made anew by each frame.
+    pub(crate) solved: Arc<solidcraft_doc::drawing::SolvedSheetSketch>,
+}
+
 /// A drawing-sketch editing entry. Its owner, a sheet or a view of the drawing, is never a model
 /// feature id. Original geometry is only the cancel boundary; Session keeps the one undo history.
 #[derive(Clone, Debug, PartialEq)]
@@ -1788,6 +1801,8 @@ pub struct Session {
     /// `sketch.drag_end` nor another change to the design has come since. The features after the
     /// sketch are as last evaluated until then (#25965).
     pub(crate) live_drag: bool,
+    /// The live drag open in the sheet or view sketch being edited, if any.
+    pub(crate) sheet_drag: Option<SheetDrag>,
     /// The component new sketches and features go into (0 = the root).
     pub active_component: u64,
     /// The placement used when authoring shared component geometry.
@@ -2899,6 +2914,7 @@ impl Session {
             linked_bodies: true,
             live_links: None,
             live_drag: false,
+            sheet_drag: None,
             active_component: 0,
             active_occurrence_path: None,
             pending_moves: Default::default(),
@@ -3515,6 +3531,15 @@ impl Session {
         !self.model_focus && self.active_sheet_sketch.as_ref().is_some_and(|entry| self.open_drawing == Some(entry.drawing))
     }
 
+    /// The sheet or view sketch being edited as a live drag shows it: the solved working copy,
+    /// which the drawing doesn't hold until `sketch.drag_end` saves it. Each frame makes a new
+    /// one. `None` with no drag open, and once the design or the sketch being edited has changed.
+    pub fn sheet_sketch_drag(&self) -> Option<&Arc<solidcraft_doc::drawing::SolvedSheetSketch>> {
+        let drag = self.sheet_drag.as_ref()?;
+        let current = Arc::ptr_eq(&drag.doc, &self.doc) && self.active_sheet_sketch.as_ref().is_some_and(|entry| Arc::ptr_eq(entry, &drag.entry));
+        current.then_some(&drag.solved)
+    }
+
     /// The drawing open, for `cmd`.
     pub fn drawing(&self, cmd: &str) -> Result<&Arc<solidcraft_doc::drawing::Drawing>> {
         self.open_drawing.and_then(|id| self.doc.drawing(id)).ok_or_else(|| params::bad(cmd, "open a drawing first (drawing.open)"))
@@ -3591,6 +3616,33 @@ impl Session {
             self.doc_mut().put_drawing(Arc::new(d));
         }
         Ok(out)
+    }
+
+    /// The model, or a drawing, changed from `previous`: view sketches' links follow it in the same
+    /// step ([`cmd::follow_view_links`]; `model` when the model may have changed). Only the drawings
+    /// and the world cache's document key change; nothing is evaluated.
+    fn follow_view_links(&mut self, previous: &Arc<Document>, model: bool) {
+        let changed = cmd::follow_view_links(self, previous, model);
+        if changed.is_empty() {
+            return;
+        }
+        let token_current = self.design_token_is_current();
+        let before = self.doc.clone();
+        let mut doc = (*self.doc).clone();
+        for drawing in changed {
+            doc.put_drawing(drawing);
+        }
+        self.doc = Arc::new(doc);
+        self.refresh_render(&before);
+        if token_current {
+            self.follow_design_token();
+        }
+    }
+
+    /// The model caught up with the design outside the command that changed it (an evaluation put
+    /// off, or its checks ending later): view sketches' links follow it now.
+    pub(crate) fn view_links_catch_up(&mut self) {
+        self.follow_view_links(&self.doc.clone(), true);
     }
 
     /// Source parameters can change a paper sketch without editing its record.
@@ -4189,6 +4241,7 @@ impl Session {
     pub fn settle_feature_checks(&mut self, wait: bool) -> bool {
         if self.model.settle_feature_checks(wait) && self.live_links.is_none() {
             self.refresh();
+            self.view_links_catch_up();
             return true;
         }
         false
@@ -4202,6 +4255,7 @@ impl Session {
             self.refreshed_doc = None;
             if self.live_links.is_none() {
                 self.refresh();
+                self.view_links_catch_up();
                 return true;
             }
         }
@@ -5351,7 +5405,7 @@ impl Session {
     /// `sketch.drag_end`, or until another command changes the design. A program that follows the
     /// design is told so (`in_progress` on `design.changed`, #25965).
     pub fn live_drag_open(&self) -> bool {
-        self.live_drag
+        self.live_drag || self.sheet_sketch_drag().is_some()
     }
 
     /// Revision of the document and its evaluated model within this session. Selecting or
@@ -5986,13 +6040,19 @@ impl Session {
         let host_jobs = self.render_jobs.host.clone();
         let additional_jobs = self.render_jobs.additional.clone();
         let live = spec.live.filter(|_| params.get("live").and_then(Value::as_bool) == Some(true));
+        // A sheet sketch's drag ends with whatever changed the design or closed the sketch.
+        if self.sheet_sketch_drag().is_none() {
+            self.sheet_drag = None;
+        }
+        let drag_before = self.sheet_drag.clone();
         // A disabled command must not evaluate a stale model merely because it was tried from a
-        // drawing. Shared sheet tools read only drawing data.
+        // drawing. Shared sheet tools read only drawing data, but for Project, which reads the edges
+        // a view's sketch links to.
         if self.open_drawing.is_some() {
             spec.allowed_for(self, params).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
         }
         let reads_model = spec.reads_model
-            && !(self.sheet_sketching() && spec.part == cmd::Part::Sketch)
+            && !(self.sheet_sketching() && spec.part == cmd::Part::Sketch && spec.id != "sketch.project")
             && !(spec.id == "selection.delete" && cmd::delete::in_drawing(self, params));
         let leaves_evaluation = self.leaves_evaluation.contains(&spec.id);
         // What an import's SMLib check found since it was shown is in the model a command reads.
@@ -6010,6 +6070,7 @@ impl Session {
                 let background = std::mem::replace(&mut self.background_checks, false);
                 self.refresh();
                 self.hide_split_pieces();
+                self.view_links_catch_up();
                 self.background_checks = background;
             }
         }
@@ -6038,6 +6099,8 @@ impl Session {
         }
         let open_drawing = self.open_drawing;
         let redo_watch_before = self.redo_watch.clone();
+        // A live sheet drag is saved by its end alone: that undo step is the drag's, by its name.
+        let step = if spec.id == "sketch.drag_end" && self.sheet_sketch_drag().is_some() { cmd::find_command("sketch.drag") } else { None };
         let mut before = Snapshot {
             part: open_drawing.filter(|_| match spec.part {
                 cmd::Part::Drawing => true,
@@ -6047,7 +6110,7 @@ impl Session {
                 cmd::Part::Open => cmd::delete::in_drawing(self, params),
                 cmd::Part::Model | cmd::Part::Any => false,
             }),
-            ..Snapshot::of(self, spec.label)
+            ..Snapshot::of(self, step.unwrap_or(spec).label)
         };
         // The closed save writers rename history in place, without changing its steps.
         // Retain only their lengths: pinning every old document would force copies on Save As.
@@ -6260,8 +6323,11 @@ impl Session {
         self.prune_drawing_selection();
         let crash_outcome = if outermost && crash::enabled() {
             let failed = r.as_ref().err().map(ToString::to_string);
-            // Commands that only read leave no trace (the journal keeps what a replay needs).
+            let dragged = |drag: &Option<SheetDrag>| drag.as_ref().map(|drag| Arc::as_ptr(&drag.solved));
+            // Commands that only read leave no trace (the journal keeps what a replay needs). A
+            // sheet sketch's drag frames leave the design alone, and its end saves what they made.
             let changed = !Arc::ptr_eq(&self.doc, &before.doc)
+                || dragged(&self.sheet_drag) != dragged(&drag_before)
                 || self.active_sketch != before.active_sketch
                 || self.active_sheet_sketch != before.active_sheet_sketch
                 || self.pending_moves != before.pending_moves
@@ -6329,6 +6395,7 @@ impl Session {
                     let pin = outermost && live_edit.is_none() && !render_only && !self.deferred_dirty && !is_save;
                     // A live frame opens a drag or keeps it open; any other change to the design ends it.
                     self.live_drag = live_edit.is_some() || (self.live_drag && !changed);
+                    let follow = outermost && live.is_none() && live_edit.is_none() && self.replacements == replacements;
                     match live_edit {
                         Some(edit) => {
                             let sketch = edit.sketch;
@@ -6355,6 +6422,10 @@ impl Session {
                     // whose unshared footprint exceeds the byte budget (#29271).
                     if !render_only && !display_only {
                         self.trim_step_evaluations();
+                    }
+                    // A put-off evaluation takes them along when it is done.
+                    if follow && !display_only && !leaves_evaluation {
+                        self.follow_view_links(&previous_doc, !render_only);
                     }
                     // A row the change added takes its item number in the same undo step; numbers
                     // draw nothing, so the model and the placed world stay.
@@ -6462,6 +6533,7 @@ impl Session {
                 self.redo_watch = redo_watch_before;
                 self.open_drawing = open_drawing;
                 self.active_sheet_sketch = before.active_sheet_sketch.clone();
+                self.sheet_drag = drag_before;
                 self.active_sketch = before.active_sketch;
                 self.sketching_view = before.sketching_view;
                 self.sketch_entry.clone_from(&before.sketch_entry);
@@ -6878,6 +6950,7 @@ impl Session {
             linked_bodies: self.linked_bodies,
             live_links: None,
             live_drag: false,
+            sheet_drag: None,
             active_component: self.active_component,
             active_occurrence_path: self.active_occurrence_path.clone(),
             pending_moves: self.pending_moves.clone(),
@@ -7167,6 +7240,7 @@ impl Session {
             linked_bodies: self.linked_bodies,
             live_links: None,
             live_drag: false,
+            sheet_drag: None,
             active_component: 0,
             active_occurrence_path: None,
             pending_moves: Default::default(),

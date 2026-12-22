@@ -519,6 +519,7 @@ fn sheet_sketch_strokes_refuse_hostile_geometry_without_a_polyline_fallback() {
     add(|s| s.sketch.curves[0].infinite = true);
     add(|s| s.sketch.view.three_d = true);
     add(|s| s.sketch.curves[0].link = Some("unresolved".into()));
+    add(|s| s.sketch.points[1].link = Some("unresolved".into()));
     add(|s| {
         s.sketch.equations.push(solidcraft_sketch::EquationCurve {
             curve: s.sketch.curves[0].id.clone(),
@@ -7893,6 +7894,60 @@ fn sheet_sketch_provider_source_key_reads_parameters_feature_inputs_and_units_wi
         assert_eq!(s.drawing_scenes.projections, 0);
         assert_eq!(s.model.is_stale(), was_stale, "paper resolution preserves the source model's evaluation state");
     }
+}
+
+/// What the sketch tools read of a sheet's sketch at every frame: solved once, then again only when
+/// the sketch or a parameter it can use has changed.
+#[test]
+fn a_sheet_sketchs_world_is_solved_once_and_again_only_after_a_change() {
+    let (mut s, drawing, id) = stroke_editor();
+    run(&mut s, "sketch.line", json!({"points":[["Inset + 5","10"],["Inset + 20","10"]],"infer":false}));
+    let built = |s: &Session| s.drawing_scenes.sketch_worlds.load(Ordering::Relaxed);
+    let starts = |world: &ModelState| {
+        let sketch = &world.sketch(id).unwrap().sketch;
+        sketch.curves.iter().map(|curve| sketch.points[curve.kind.point_ids()[0]].pos.x).collect::<Vec<_>>()
+    };
+    let first = sketch_world(&s, drawing, id);
+    assert_eq!((first.sketches.len(), first.bodies.len()), (1, 0), "only the sheet's sketch, nothing of the model");
+    assert_eq!(first.sketches[0].plane, Plane::XY);
+    assert!((starts(&first)[0] - 30.4).abs() < 1e-9);
+    for _ in 0..50 {
+        assert!(Arc::ptr_eq(&first, &sketch_world(&s, drawing, id)));
+    }
+    assert_eq!(built(&s), 1);
+
+    s.doc_mut().set_param("Inset", "2 in", Some("in"), None).unwrap();
+    let moved = sketch_world(&s, drawing, id);
+    assert!((starts(&moved)[0] - 55.8).abs() < 1e-9, "it follows the parameter");
+    assert_eq!(built(&s), 2);
+
+    run(&mut s, "sketch.line", json!({"points":[[70, 20],[80, 20]],"infer":false}));
+    let edited = sketch_world(&s, drawing, id);
+    assert_eq!(starts(&edited).len(), 2, "it follows an edit");
+    assert_eq!(built(&s), 3);
+
+    // Another sheet changes the document and the drawing, but nothing the sketch is solved from.
+    run(&mut s, "drawing.sheet.add", json!({"name":"Second"}));
+    assert!(Arc::ptr_eq(&edited, &sketch_world(&s, drawing, id)));
+    assert_eq!(built(&s), 3);
+
+    // A live drag shows as its last frame solved it, made once a frame; dropped, the saved sketch is back.
+    let line = edited.sketch(id).unwrap().sketch.curves[1].id.clone();
+    for (frame, to) in [[70.0, 25.0], [70.0, 30.0]].into_iter().enumerate() {
+        run(&mut s, "sketch.drag", json!({"entity":format!("{line}.start"),"from":[70.0, to[1] - 5.0],"to":to,"live":true}));
+        let dragged = sketch_world(&s, drawing, id);
+        assert!(Arc::ptr_eq(&dragged, &sketch_world(&s, drawing, id)));
+        let sketch = &dragged.sketch(id).unwrap().sketch;
+        assert!((sketch.points[sketch.curves[1].kind.point_ids()[0]].pos.y - to[1]).abs() < 1e-9, "frame {frame}");
+        assert_eq!(built(&s), 4 + frame as u64);
+    }
+    run(&mut s, "sketch.drag_end", json!({"cancel":true}));
+    let back = sketch_world(&s, drawing, id);
+    assert_eq!(starts(&back), starts(&edited));
+
+    // No such sketch, or no such drawing: a world with nothing in it.
+    assert!(sketch_world(&s, drawing, u64::MAX).sketches.is_empty());
+    assert!(sketch_world(&s, u64::MAX, id).sketches.is_empty());
 }
 
 #[test]

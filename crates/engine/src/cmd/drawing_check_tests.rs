@@ -566,6 +566,28 @@ fn a_lost_note_is_listed() {
     assert_eq!(of_kind(&checked(&mut s, json!({})), "lost"), [named("note", &note)]);
 }
 
+/// A view sketch's link keeps its line when its edge is gone, so the check is what says so: the sketch
+/// is listed as lost, with the link and why. A sheet's own sketch has no links and is never listed.
+#[test]
+fn a_lost_link_of_a_views_sketch_is_listed_as_its_sketch() {
+    let (mut s, chamfer) = plate();
+    let (sheet, view) = drawn(&mut s);
+    let sketch = run(&mut s, "drawing.sketch.create", json!({"owner": ids::encode(view)}))["sketch"].clone();
+    let link = run(&mut s, "sketch.project", json!({"refs": [{"edge": [50, 0, 8]}]}))["links"][0]["link"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "drawing.sketch.create", json!({"owner": ids::encode(sheet)}));
+    run(&mut s, "sketch.point", json!({"point": [5, 7]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(of_kind(&checked(&mut s, json!({})), "lost").is_empty());
+    with_the_model(&mut s, |s| {
+        run(s, "timeline.delete", json!({"feature": chamfer}));
+    });
+    let reply = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&reply, "lost"), [named("sketch", &sketch)], "{reply}");
+    let lost = reply["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "lost").unwrap();
+    assert!(lost["why"].as_str().unwrap().starts_with(&format!("link {link}: ")), "{lost}");
+}
+
 /// A finish mark: a line, and two texts that prompt for the roughness, one of them also reading the
 /// sheet's number.
 fn finish_mark(s: &mut Session) -> Value {
