@@ -1,0 +1,1 @@
+offset: Match Surface reads a station between two edges whose ends lie a little apart (an imported outline, 1e-6 apart) at the end of the edge it has passed; it was read somewhere else along that edge, which folded the matched face (#35723)
