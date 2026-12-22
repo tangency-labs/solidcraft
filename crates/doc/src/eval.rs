@@ -35358,6 +35358,12 @@ fn eval_feature_kind(
                         let cavity = if open.is_empty() {
                             cavity
                         } else {
+                            // The push is twice the wall and 1 mm, within the kernel's 1e6 mm.
+                            if t > 499_999.5 {
+                                return Err(DocError::Invalid(
+                                    "with a face opened, a shell's walls outward or to both sides can be at most 499999.5 mm thick".into(),
+                                ));
+                            }
                             Traced::step(kernel::offset_faces(&cavity.body, &open, 2.0 * t + 1.0)?, &[&cavity])
                         };
                         let cut = kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
