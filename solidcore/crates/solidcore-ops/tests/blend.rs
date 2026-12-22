@@ -15523,6 +15523,77 @@ fn a_notch_s_round_and_chamfer_end_across_the_cylinder_s_seam() {
     }
 }
 
+/// tangency-labs/solidcraft#36240: a rib's top edge rounded where the rib runs into a round boss
+/// builds wherever the boss's seam lies. The boss is a cylinder of radius 10 about +z, 20 high;
+/// the rib runs from its axis to x = 35, 12 wide and 12 high. The edge at y = 6 meets the boss
+/// at asin(6 / 10) = 36.87 degrees, and the round's contact line on the rib's top meets it at
+/// asin((6 - r) / 10): 30 degrees for r 1, 23.58 for r 2. A seam between them cuts the top's
+/// arc on the boss in two and crosses the round's end curve. The round was then refused as
+/// running off the top, and the end curve's piece past the seam could keep a UV trim a period
+/// outside the boss's face. The seams tried run through that range and past both its ends, on
+/// the edge at +y and its mirror image at -y.
+///
+/// Expected: a valid, closed solid, whose volume is the boss, plus the rib outside it
+/// (12 high: the strip 12 x 35 less the part of it over the boss, 6 * 8 + 100 asin(0.6)),
+/// less the corner the round takes: over y = 6 - r + r sin(a) its height
+/// r (1 - cos(a)) times the edge's length there, 35 - sqrt(100 - y^2), by Simpson's rule on
+/// 2000 panels.
+#[test]
+fn a_rib_s_top_edge_rounds_at_a_boss_wherever_its_seam_lies() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    rig_fixes();
+    let strip = 48.0 + 100.0 * (PI / 2.0 - det::acos(0.6));
+    let whole = PI * 100.0 * 20.0 + 12.0 * (12.0 * 35.0 - strip);
+    for r in [1.0_f64, 2.0] {
+        let f = |a: f64| {
+            let y = 6.0 - r + r * det::sin(a);
+            (35.0 - (100.0 - y * y).sqrt()) * r * (1.0 - det::cos(a)) * r * det::cos(a)
+        };
+        let n = 2000;
+        let h = PI / 2.0 / f64::from(n);
+        let mut corner = f(0.0) + f(PI / 2.0);
+        for i in 1..n {
+            corner += f(h * f64::from(i)) * if i % 2 == 1 { 4.0 } else { 2.0 };
+        }
+        let want = whole - corner * h / 3.0;
+        for seam in [
+            20.0, 24.0, 26.0, 28.0, 29.5, 30.5, 32.0, 33.0, 34.0, 35.13, 36.0, 36.5, 38.0, 120.0,
+        ] {
+            for sign in [1.0_f64, -1.0] {
+                let case = format!("r {r}, seam {seam} degrees, edge at {sign} y");
+                let start = (sign * f64::to_radians(seam)).rem_euclid(2.0 * PI);
+                let boss = extrude(
+                    &[Curve::Arc {
+                        center: [0.0; 3],
+                        axis: [0.0, 0.0, 1.0],
+                        reference: [1.0, 0.0, 0.0],
+                        radius: 10.0,
+                        start,
+                        end: start + 2.0 * PI,
+                    }],
+                    [0.0, 0.0, 1.0],
+                    20.0,
+                    0.0,
+                    DraftCorner::Curvature,
+                    true,
+                )
+                .unwrap();
+                let rib = make_box([0.0, -6.0, 0.0], [35.0, 12.0, 12.0]).unwrap();
+                let b = boolean(boss, rib, BooleanOp::Union).unwrap().unwrap();
+                let edge = edge_at(&b, [21.5, 6.0 * sign, 12.0]);
+                blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                let report = b.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}: {}", report.text);
+                b.check_solid().unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                let v = b.volume(1e-11).unwrap();
+                assert!(rel(v, want) < 1e-9, "{case}: {v} {want}");
+            }
+        }
+    }
+}
+
 /// SolidCraft #21938 helper: verify that blending `base` at `p` with `asked` is refused as
 /// `Error::TooLarge` of `want_kind`, matching `want_exact_peak - FitMargin` when given (never
 /// near zero), leaves `base` untouched, and optionally verifies that retrying at the named
