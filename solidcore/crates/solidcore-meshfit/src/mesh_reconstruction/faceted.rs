@@ -741,7 +741,7 @@ fn cancel_folds(
 /// with every other loop a hole in it, all of it [`simple_region_gap`] apart, so the kernel's
 /// checks take the face. `None` when any of that is not shown, or past the bound on the pairs of
 /// edges compared (`work` counts them over the whole mesh).
-pub(super) fn net_region(
+fn net_region(
     mesh: &TriMesh,
     triangles: &[usize],
     plane: (Vec3, f64),
@@ -989,4 +989,82 @@ fn connected_subgroups(subset: &[usize], adj: &BTreeMap<usize, Vec<usize>>) -> V
         components.push(comp);
     }
     components
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+
+    /// Two triangles on one side, (0, 0) to (10, 0), the second folded back over the first: they
+    /// leave a face when one lies inside the other but for that side. With the second's third corner
+    /// on the first's boundary or beside it the net boundary touches or crosses itself, off the plane
+    /// the two are no fold, 1e-5 mm below the first's corner they leave slivers no solid has room for,
+    /// and two triangles that meet at one corner only pinch there.
+    #[test]
+    fn a_fold_leaves_a_face_only_where_its_net_boundary_is_simple() {
+        let net = |corner: Vec3, triangles: Vec<[u32; 3]>, facing: f64| {
+            let mut mesh = TriMesh {
+                positions: vec![
+                    Vec3::ZERO,
+                    Vec3::new(10., 0., 0.),
+                    Vec3::new(5., 8., 0.),
+                    corner,
+                    Vec3::new(3., 12., 0.),
+                    Vec3::new(7., 12., 0.),
+                ],
+                triangles,
+            };
+            let all: Vec<_> = (0..mesh.triangles.len()).collect();
+            let plane = (Vec3::Z * facing, 0.);
+            let here = net_region(&mesh, &all, plane, &mut 0).unwrap();
+            // Far from the origin the products of the coordinates hold no square millimetre.
+            for p in &mut mesh.positions {
+                *p += Vec3::new(261_802_411., 868_228_427., 0.);
+            }
+            let there = net_region(&mesh, &all, plane, &mut 0).unwrap();
+            assert_eq!(here, there, "{corner:?}");
+            here
+        };
+        let up = Some((Vec3::Z, 0.));
+        let down = Some((-Vec3::Z, 0.));
+        let inside = Vec3::new(5., 2., 0.);
+        let fold = vec![[0, 1, 2], [1, 0, 3]];
+        let turned = vec![[1, 0, 2], [0, 1, 3]];
+        // The face looks the way the larger triangle does, whichever way the plane given looks.
+        for facing in [1., -1.] {
+            assert_eq!(net(inside, fold.clone(), facing), up);
+            assert_eq!(net(inside, turned.clone(), facing), down);
+        }
+        // The first triangle, 40 mm2, inside the second, 60 mm2.
+        let above = Vec3::new(5., 12., 0.);
+        assert_eq!(net(above, fold.clone(), 1.), down);
+        for (what, corner) in [
+            ("a sliver", Vec3::new(5., 8. - 1e-5, 0.)),
+            ("on the boundary", Vec3::new(7.5, 4., 0.)),
+            ("beside the triangle", Vec3::new(12., 4., 0.)),
+            ("off the plane", Vec3::new(5., 2., 1e-3)),
+        ] {
+            assert_eq!(net(corner, fold.clone(), 1.), None, "{what}");
+        }
+        assert_eq!(net(inside, vec![[0, 1, 2], [2, 5, 4]], 1.), None, "a pinch");
+    }
+
+    /// A fold can leave a strip. One 0.01 mm wide is a face; one 5e-6 mm wide is thinner than the
+    /// kernel tells two edges apart (2e-5 mm), and the two sides of the fold stay as they were.
+    #[test]
+    fn a_fold_leaves_no_face_too_thin_for_the_kernel() {
+        for (width, face) in [(0.01, true), (5e-6, false)] {
+            let mesh = TriMesh {
+                positions: vec![
+                    Vec3::ZERO,
+                    Vec3::new(10., 0., 0.),
+                    Vec3::new(10., width, 0.),
+                    Vec3::new(0., width, 0.),
+                ],
+                triangles: vec![[0, 1, 2], [0, 2, 3]],
+            };
+            let net = net_region(&mesh, &[0, 1], (Vec3::Z, 0.), &mut 0).unwrap();
+            assert_eq!(net.is_some(), face, "{width}");
+        }
+    }
 }
