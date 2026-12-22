@@ -440,12 +440,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let trimmed = match (tool_body, tool, curves) {
                 (Some(name), None, None) => {
                     if name == body {
-                        return Err(DocError::Invalid("the cutting sheet must be another body".into()));
+                        return Err(DocError::Invalid("the cutting body must be another body".into()));
                     }
                     let tb = tst.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
                     kernel::trim_sheet_keep(sheet, &tb.body, keeps)?
                 }
-                (Some(_), _, _) => return Err(DocError::Invalid("give a cutting sheet, a tool face or curves, not several tools".into())),
+                (Some(_), _, _) => return Err(DocError::Invalid("give a cutting body, a tool face or curves, not several tools".into())),
                 (None, Some(t), _) => {
                     let tb = tst.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
                     let (_, face) = tb

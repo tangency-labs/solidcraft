@@ -898,6 +898,66 @@ fn a_solid_keeps_every_region_on_the_side_its_point_is_on() {
     }
 }
 
+/// The line through the (x, z) points of `profile` run `width` along y from `y0`: an open sheet of
+/// one flat face a segment.
+fn folded(profile: &[[f64; 2]], y0: f64, width: f64) -> Body {
+    let lines: Vec<Curve> = profile
+        .windows(2)
+        .map(|w| line([w[0][0], y0, w[0][1]], [w[1][0], y0, w[1][1]]))
+        .collect();
+    extrude(
+        &lines,
+        [0.0, 1.0, 0.0],
+        width,
+        0.0,
+        DraftCorner::Tangent,
+        false,
+    )
+    .unwrap()
+}
+
+/// A sheet of several faces, trimmed by the cube [0, 20]^3: a region is what hangs together over
+/// the sheet's own joins, and its side is that of all its faces.
+///
+/// The fold at x = 10: the floor z = 10 from x = -10 to 10 and the wall x = 10 from z = 10 to 30,
+/// each 20 * 40 = 800, y in [-10, 30]. Inside the cube are the floor's x in [0, 10] and the wall's
+/// z in [10, 20], both y in [0, 20]: 200 + 200 = 400 in two faces still joined. Outside: the
+/// other 1600 - 400 = 1200, two faces.
+///
+/// The fold on the cube's wall x = 0: the floor z = 10 from x = -10 to 0 and the slope from
+/// (0, 10) to (12, 15), sqrt(144 + 25) = 13 long and inside the cube wherever y in [0, 20] is. The
+/// join lies on the cube's boundary and parts the two sides there. With y in [-10, 30]: inside is
+/// the slope's 13 * 20 = 260, one face; the outside is the floor's 10 * 40 = 400 and the slope's
+/// two margins 13 * 10 each, 660 in three faces. With y in [5, 15] the join is the only place the
+/// boundary meets the sheet: inside is the whole slope, 13 * 10 = 130, outside the floor, 100.
+#[test]
+fn a_solid_trims_a_sheet_of_several_faces() {
+    let cube = solidcore_ops::make_box([0.0; 3], [20.0; 3]).unwrap();
+    let inside = SolidKeep::Side([10.0, 10.0, 5.0]);
+    let outside = SolidKeep::Side([-5.0, 0.0, 0.0]);
+    let bent = folded(&[[-10.0, 10.0], [10.0, 10.0], [10.0, 30.0]], -10.0, 40.0);
+    let on_the_wall = [[-10.0, 10.0], [0.0, 10.0], [12.0, 15.0]];
+    let wide = folded(&on_the_wall, -10.0, 40.0);
+    let narrow = folded(&on_the_wall, 5.0, 10.0);
+    for (name, sheet, keep, expected, faces) in [
+        ("bent", &bent, inside, 400.0, 2),
+        ("bent", &bent, outside, 1200.0, 2),
+        ("wide", &wide, inside, 260.0, 1),
+        ("wide", &wide, outside, 660.0, 3),
+        ("narrow", &narrow, inside, 130.0, 1),
+        ("narrow", &narrow, outside, 100.0, 1),
+    ] {
+        let kept = trim_sheet_by_solid(sheet, &cube, keep)
+            .unwrap_or_else(|e| panic!("{name}, {keep:?}: {e}"));
+        assert!(
+            rel(area(&kept), expected) < 1e-9,
+            "{name}, {keep:?}: {} vs {expected}",
+            area(&kept)
+        );
+        assert_eq!(kept.counts().unwrap()[0], faces, "{name}, {keep:?}");
+    }
+}
+
 /// What a trim by a solid refuses: a side picked on the solid's boundary; a sheet the solid
 /// does not part (wholly inside it, wholly outside it); a side asked of a sheet lying on the
 /// cube's top z = 20 (the square [0, 20]^2 of it is on the boundary and has no side, though

@@ -90,8 +90,8 @@ fn sheet_trim(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Option<Body>>
             Err(solidcraft_smlib::Error::Refused(solidcore_ops::Error::Unsupported(why))) if why == solidcore_ops::trim::SHEET_PICK_ON_A_CUT => {
                 return Err(pick_on_the_cut());
             }
-            Err(solidcraft_smlib::Error::Refused(solidcore_ops::Error::Unsupported(why))) if by_solid => return Err(solid_refusal(why)),
-            Err(e) => return Err(crate::smlib_error(if by_solid { "trim by a solid" } else { "trim sheet" }, e)),
+            Err(e) if by_solid => return Err(solid_refusal(e)),
+            Err(e) => return Err(crate::smlib_error("trim sheet", e)),
         };
         let (mut out, history) = crate::splitface::brought_back("trim sheet", body, &order, &result)?;
         out.regularization_protected = true;
@@ -99,19 +99,24 @@ fn sheet_trim(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Option<Body>>
     })
 }
 
-/// A trim by a solid's refusal `why` ([`solidcore_ops::trim::trim_sheet_by_solid`]'s reason), in
-/// words that say what to do.
-fn solid_refusal(why: &'static str) -> KernelError {
-    use solidcore_ops::trim::{NOTHING_ON_THAT_SIDE, REGION_ON_BOTH_SIDES, SHEET_ON_THE_SOLID_BOUNDARY, SOLID_PICK_ON_THE_BOUNDARY};
+/// The error `e` of [`solidcore_ops::trim::trim_sheet_by_solid`], its own refusals in words that
+/// say what to do and any other as the kernel's.
+fn solid_refusal(e: solidcraft_smlib::Error) -> KernelError {
+    use solidcore_ops::trim::{REGION_ON_BOTH_SIDES, SHEET_ON_THE_SOLID_BOUNDARY, SOLID_PICK_ON_THE_BOUNDARY};
+    let solidcraft_smlib::Error::Refused(solidcore_ops::Error::Unsupported(why)) = &e else {
+        return crate::smlib_error("trim by a solid", e);
+    };
+    let why: &'static str = why;
     KernelError::Invalid(match why {
         SOLID_PICK_ON_THE_BOUNDARY => {
             format!("{why}: pick a point inside the solid to keep the surface inside it, or outside it to keep the rest")
         }
-        NOTHING_ON_THAT_SIDE => format!("{why}: pick a point on the other side"),
-        SHEET_ON_THE_SOLID_BOUNDARY | REGION_ON_BOTH_SIDES => {
+        SHEET_ON_THE_SOLID_BOUNDARY => {
             format!("{why}, so its side can't be told: pick the parts to keep with a list of points instead")
         }
-        why => why.to_string(),
+        // One uncut piece: a list of points could only keep or drop it whole.
+        REGION_ON_BOTH_SIDES => format!("{why}: the solid did not cut it where it crosses the solid's boundary"),
+        _ => return crate::smlib_error("trim by a solid", e),
     })
 }
 

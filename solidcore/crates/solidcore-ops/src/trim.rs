@@ -95,10 +95,6 @@ pub const SHEET_ON_THE_SOLID_BOUNDARY: &str = "a part of the surface lies on the
 pub const REGION_ON_BOTH_SIDES: &str =
     "a part of the surface runs both inside and outside the solid";
 
-/// Why [`trim_sheet_by_solid`] refuses a side of the solid that no region of the sheet is on,
-/// as its [`Error::Unsupported`] carries it.
-pub const NOTHING_ON_THAT_SIDE: &str = "no part of the surface lies on that side of the solid";
-
 /// What cuts a sheet in [`sheet_regions`]: one or more sheets, or a closed solid's boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cutter {
@@ -455,48 +451,37 @@ pub fn trim_sheet(body: &Body, sheet: &Body, points: &[[f64; 3]]) -> Result<Body
 ///   finite, the same operand twice, a `body` that is not one or more sheets, or a `solid` that
 ///   is not a closed manifold solid;
 /// - [`Error::CurveDoesNotCut`]: the solid's boundary separates no region of the sheet, or
-///   (keeping a side) every region is on the side kept: the sheet lies wholly inside or outside
-///   the solid, or only touches it;
+///   (keeping a side) every region is on one side of it: the sheet lies wholly inside or
+///   outside the solid, or only touches it;
 /// - [`Error::Unsupported`]: a point picking a side on the solid's boundary
 ///   ([`SOLID_PICK_ON_THE_BOUNDARY`]), a region on the boundary ([`SHEET_ON_THE_SOLID_BOUNDARY`])
-///   or on both sides ([`REGION_ON_BOTH_SIDES`]), no region on the side picked
-///   ([`NOTHING_ON_THAT_SIDE`]), or an ambiguous pick, as [`trim_sheet`];
+///   or on both sides ([`REGION_ON_BOTH_SIDES`]), or an ambiguous pick, as [`trim_sheet`];
 /// - the kernel's errors (a point in a region it is unsure is material: [`Error::UnsureRegion`]).
 pub fn trim_sheet_by_solid(body: &Body, solid: &Body, keep: SolidKeep<'_>) -> Result<Body> {
-    let side = match keep {
-        SolidKeep::Side(p) => {
-            region_picks_ok(std::slice::from_ref(&p))?;
-            Some(match solid.classify_point(p)? {
-                PointClass::OnBoundary => {
-                    return Err(Error::Unsupported(SOLID_PICK_ON_THE_BOUNDARY))
-                }
-                side => side,
-            })
-        }
-        SolidKeep::Regions(points) => {
-            region_picks_ok(points)?;
-            None
-        }
-    };
+    region_picks_ok(keep.points())?;
+    // The operands are checked here, before a point is classified: against a cutter that is no
+    // solid a side would mean nothing.
     let (cut, order, region, tolerance) =
         sheet_regions("trim_sheet_by_solid", body, solid, false, Cutter::Solid)?;
-    let kept = match side {
-        Some(want) => {
+    let kept = match keep {
+        SolidKeep::Side(p) => {
+            let want = solid.classify_point(p)?;
+            if want == PointClass::OnBoundary {
+                return Err(Error::Unsupported(SOLID_PICK_ON_THE_BOUNDARY));
+            }
             let sides = region_sides(&cut, &order, &region, solid)?;
             let kept: Vec<usize> = sides
                 .iter()
                 .filter(|(_, side)| *side == want)
                 .map(|(r, _)| *r)
                 .collect();
-            if kept.is_empty() {
-                return Err(Error::Unsupported(NOTHING_ON_THAT_SIDE));
-            }
-            if kept.len() == sides.len() {
+            // Every region on one side, this one or the other: the solid only touches the sheet.
+            if kept.is_empty() || kept.len() == sides.len() {
                 return Err(Error::CurveDoesNotCut);
             }
             kept
         }
-        None => picked_regions(&cut, &order, &region, tolerance, keep.points())?,
+        SolidKeep::Regions(points) => picked_regions(&cut, &order, &region, tolerance, points)?,
     };
     regions_kept(cut, &order, &region, &kept)
 }

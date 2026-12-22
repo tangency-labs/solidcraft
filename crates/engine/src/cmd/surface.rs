@@ -1649,7 +1649,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
             match t.get("point") {
                 None => {
                     if tb == body {
-                        return Err(bad(cmd, "the cutting sheet must be another body"));
+                        return Err(bad(cmd, "the cutting body must be another body"));
                     }
                     (xy(), None, Some(BodyName(tb)), None)
                 }
@@ -10828,18 +10828,24 @@ mod tests {
     /// `trim-by-solid-body-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI with its trim
     /// failing: the sheet at z = 10 (x, y from -10 to 30), the 20 mm cube (0..20)³ named `Tool`, and
     /// `TrimBySolid`, the sheet trimmed by `Tool`, keeping (5, 5, 10), which 0.69.0 refused ("a
-    /// whole-sheet trim takes two surface bodies"). A failure is saved without its result tag, so
-    /// it is built again on opening: the sheet is cut to the cube's inside, 20 × 20 = 400.
+    /// whole-sheet trim takes two surface bodies"). It opens as saved, the sheet uncut (40 × 40 =
+    /// 1600). A failure is saved without a result tag, so the rebuild tries it again and the trim
+    /// builds; the sheet came out differently, so it is kept as saved and said, as for any result
+    /// another build made, and Undo shows the sheet cut to the cube's inside, 20 × 20 = 400.
     #[test]
-    fn a_trim_by_a_solid_saved_failing_by_0_69_0_builds_on_opening() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/trim-by-solid-body-0.69.0.sc");
-        let mut s = Session::default();
-        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    fn a_trim_by_a_solid_saved_failing_by_0_69_0_is_tried_again_when_opened() {
+        let mut s = opened_0_62_0("trim-by-solid-body-0.69.0.sc");
+        let trim = s.doc.find_feature("TrimBySolid").expect("the trim").id;
+        let error = |s: &Session| s.model.results.iter().find(|r| r.id == trim).and_then(|r| r.error.clone());
+        assert!(error(&s).is_some_and(|e| e.contains("two surface bodies")), "{:?}", error(&s));
+        assert!((area(&s, "Sheet") - 1600.0).abs() < 1e-6, "as saved: {}", area(&s, "Sheet"));
         let said = s.settle_recheck(true).join(" ");
-        let id = s.doc.features.iter().find(|f| f.name == "TrimBySolid").expect("the trim").id;
-        let built = s.model.results.iter().find(|r| r.id == id).expect("evaluated");
-        assert!(built.error.is_none(), "the trim builds: {:?} ({said})", built.error);
-        assert!((area(&s, "Sheet") - 400.0).abs() < 1e-9, "{} ({said})", area(&s, "Sheet"));
+        assert!(said.contains("Sheet came out differently"), "{said}");
+        assert_eq!(error(&s), None, "the trim builds: {said}");
+        assert!(s.doc.find_feature("Sheet Saved Model").is_some(), "{said}");
+        assert!((area(&s, "Sheet") - 1600.0).abs() < 1e-6, "kept as saved: {}", area(&s, "Sheet"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "Sheet") - 400.0).abs() < 1e-6, "rebuilt: {}", area(&s, "Sheet"));
     }
 
     /// A surface listed twice is refused by Stitch and Thicken, naming it, and the design is left
