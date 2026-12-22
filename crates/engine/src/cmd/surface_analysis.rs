@@ -715,10 +715,12 @@ fn body_thickness(m: &crate::ThicknessMap, min: f64, max: Option<f64>, places: u
     let measured: Vec<(usize, f64)> = m.thickness.iter().copied().enumerate().filter(|(_, t)| t.is_finite()).collect();
     let thinnest = measured.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| place(*i));
     let thickest = measured.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| place(*i));
+    // A mesh position no triangle uses is no point of the surface: nothing there to measure.
+    let unused = if m.skipped.is_none() && !m.stopped { m.face.iter().filter(|f| **f == u32::MAX).count() } else { 0 };
     contract::BodyThickness {
         body: m.body.clone(),
         measured: measured.len(),
-        unmeasured: m.thickness.len().saturating_sub(measured.len()).saturating_sub(m.near_edge),
+        unmeasured: m.thickness.len().saturating_sub(measured.len()).saturating_sub(m.near_edge).saturating_sub(unused),
         near_edge: m.near_edge,
         skipped: m.skipped.map(str::to_string),
         not_measured: m.not_measured(),
@@ -3268,6 +3270,26 @@ mod tests {
         assert_eq!(out["complete"], json!(false));
         let why = out["incomplete"][0].as_str().unwrap();
         assert!(why.starts_with(&format!("{not} of {} points were not measured on Plate", measured + not)), "{why}");
+    }
+
+    /// A mesh position no triangle uses is not on the surface, so it does not make a check
+    /// incomplete (#36377).
+    #[test]
+    fn a_mesh_position_no_triangle_uses_is_not_counted_as_unmeasured() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 5})).unwrap();
+        s.execute("inspect.thickness", &json!({"min": 1})).unwrap();
+        let mut map = (*s.thickness_map(&s.model.state().bodies[0]).unwrap()).clone();
+        let whole = body_thickness(&map, 1.0, None, 5, &[]);
+        assert_eq!(whole.unmeasured, 0);
+        map.thickness.push(f64::NAN);
+        map.face.push(u32::MAX);
+        let with_unused = body_thickness(&map, 1.0, None, 5, &[]);
+        assert_eq!((with_unused.measured, with_unused.unmeasured), (whole.measured, 0));
+        // A point of a face without a thickness still counts.
+        map.thickness.push(f64::NAN);
+        map.face.push(0);
+        assert_eq!(body_thickness(&map, 1.0, None, 5, &[]).unmeasured, 1);
     }
 
     /// Points with no thickness and no reason of their own (a cone's tip has no surface direction)

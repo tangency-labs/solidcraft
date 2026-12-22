@@ -2294,7 +2294,7 @@ pub struct ContinuitySeam {
 /// The thickness of material behind each point of a body's display mesh, as a Thickness
 /// analysis measures it ([`Session::thickness_map`]): exact, from the body's faces, at the mesh's
 /// positions. View state only: the design is untouched.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ThicknessMap {
     /// The body measured.
     pub body: String,
