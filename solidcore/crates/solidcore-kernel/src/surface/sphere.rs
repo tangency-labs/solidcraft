@@ -3109,11 +3109,6 @@ impl Sphere {
         // and generator curves, as the sphere made from a NURB does.
         self.sync_domain_with_converters();
 
-        // The transform measured the converters' angles again on the moved NURB, whose
-        // rounding over a small radius turns them by more than the parameter zero: the
-        // STEP domain follows them, as for a sphere recognized from its NURB (#31840).
-        self.sync_domain_with_converters();
-
         // all done
         Ok(())
     }
