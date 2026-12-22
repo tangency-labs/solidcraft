@@ -686,6 +686,10 @@ fn evaluate_1st_derivatives(
     Ok((du, dv))
 }
 
+fn surface_derivative_limit(point: Vec3) -> f64 {
+    crate::surface::surface::p2::derivative_limit(point)
+}
+
 /// `SmCurve::LocalCurveIntersect(domain, other, other_domain, tol, guess, other_guess,
 /// ..)`: whether an intersection was found and its parameter on `rail` (the status is
 /// ignored upstream: a failure is no intersection; `Unported` is propagated).
@@ -1683,6 +1687,133 @@ impl BSplineSurface {
         }
     }
 
+    /// Stack-allocated fast path for [`BSplineSurface::evaluate`] at order `(1, 1)`
+    /// (`only_upper_half = true`): returns `[P, Su, Sv]` without heap allocation on the
+    /// common non-polynomial, non-degenerate-tangent path.
+    pub(crate) fn evaluate_1st_into(
+        &self,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+        non_zero_tangents: bool,
+        out: &mut [Vec3; 3],
+    ) -> Result<()> {
+        const OP: &str = OP_EVAL;
+        let flags = EvaluateFlags {
+            u_side,
+            v_side,
+            only_upper_half: true,
+            non_zero_tangents,
+        };
+        if self.form == BSplineSurfaceForm::Polynomial {
+            let m = self.evaluate(uv, 1, 1, flags)?;
+            let at = |i: usize, j: usize| {
+                m.get(i).and_then(|r| r.get(j)).copied().ok_or_else(|| {
+                    SolidError::b_spline(
+                        OP,
+                        BSplineFailure::Defect {
+                            why: SHORT_SURFACE_EVALUATION,
+                        },
+                    )
+                })
+            };
+            *out = [at(0, 0)?, at(1, 0)?, at(0, 1)?];
+            return Ok(());
+        }
+        let s_uv = self
+            .evaluation_domain()
+            .map_or(uv, |domain| domain.clamp_point(uv));
+        let sur = self
+            .nurb
+            .as_ref()
+            .ok_or_else(|| SolidError::b_spline(OP, BSplineFailure::NoNurbsForm))?;
+        let mut sd = [[Vec3::ZERO; 2]; 2];
+        sur.first_derivs_into(s_uv.x, s_uv.y, u_side, v_side, true, &mut sd)
+            .map_err(SolidError::nurbs_routine(OP))?;
+        let [[p, sv], [su, _]] = sd;
+        if non_zero_tangents {
+            let deriv_lim = surface_derivative_limit(p);
+            if su.length() < deriv_lim || sv.length() < deriv_lim {
+                let m = self.evaluate(uv, 1, 1, flags)?;
+                let at = |i: usize, j: usize| {
+                    m.get(i).and_then(|r| r.get(j)).copied().ok_or_else(|| {
+                        SolidError::b_spline(
+                            OP,
+                            BSplineFailure::Defect {
+                                why: SHORT_SURFACE_EVALUATION,
+                            },
+                        )
+                    })
+                };
+                *out = [at(0, 0)?, at(1, 0)?, at(0, 1)?];
+                return Ok(());
+            }
+        }
+        *out = [p, su, sv];
+        Ok(())
+    }
+
+    /// Stack-allocated fast path for [`BSplineSurface::evaluate`] at order `(2, 2)`
+    /// (`only_upper_half = true`): writes the upper half into `out` without heap
+    /// allocation on the common non-polynomial, non-degenerate-tangent path.
+    pub(crate) fn evaluate_2nd_into(
+        &self,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+        non_zero_tangents: bool,
+        out: &mut [[Vec3; 3]; 3],
+    ) -> Result<()> {
+        const OP: &str = OP_EVAL;
+        let flags = EvaluateFlags {
+            u_side,
+            v_side,
+            only_upper_half: true,
+            non_zero_tangents,
+        };
+        let copy_from = |m: &[Vec<Vec3>], out: &mut [[Vec3; 3]; 3]| -> Result<()> {
+            for (i, row) in out.iter_mut().enumerate() {
+                for (j, slot) in row.iter_mut().enumerate() {
+                    if i + j <= 2 {
+                        *slot = m.get(i).and_then(|r| r.get(j)).copied().ok_or_else(|| {
+                            SolidError::b_spline(
+                                OP,
+                                BSplineFailure::Defect {
+                                    why: SHORT_SURFACE_EVALUATION,
+                                },
+                            )
+                        })?;
+                    } else {
+                        *slot = Vec3::ZERO;
+                    }
+                }
+            }
+            Ok(())
+        };
+        if self.form == BSplineSurfaceForm::Polynomial {
+            let m = self.evaluate(uv, 2, 2, flags)?;
+            return copy_from(&m, out);
+        }
+        let s_uv = self
+            .evaluation_domain()
+            .map_or(uv, |domain| domain.clamp_point(uv));
+        let sur = self
+            .nurb
+            .as_ref()
+            .ok_or_else(|| SolidError::b_spline(OP, BSplineFailure::NoNurbsForm))?;
+        sur.second_derivs_into(s_uv.x, s_uv.y, u_side, v_side, true, out)
+            .map_err(SolidError::nurbs_routine(OP))?;
+        if non_zero_tangents {
+            let [[p, sv, _], [su, _, _], [_, _, _]] = *out;
+            let deriv_lim = surface_derivative_limit(p);
+            if su.length() < deriv_lim || sv.length() < deriv_lim {
+                let m = self.evaluate(uv, 2, 2, flags)?;
+                return copy_from(&m, out);
+            }
+        }
+        Ok(())
+    }
+
     /// `Evaluate` for a caller that ignores its status (as `SmSurface::IsPeriodic`
     /// does): the derivative array as upstream leaves it in `aDerivatives`, also when
     /// the zero-tangent repair fails after the NLib evaluation wrote it (the raw or
@@ -1853,7 +1984,7 @@ impl BSplineSurface {
             let orig_du_len = orig_du.length();
             let orig_dv_len = orig_dv.length();
 
-            let deriv_lim = crate::surface::surface::p2::derivative_limit(orig_pnt);
+            let deriv_lim = surface_derivative_limit(orig_pnt);
 
             // test
             let zero_du = orig_du_len < deriv_lim;
