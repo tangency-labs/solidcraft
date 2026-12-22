@@ -297,11 +297,22 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     let FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, whole_curves, symmetric, thickness_side } = &f.kind else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
+    let mut thickness_side = *thickness_side;
     let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
     if let Some(m) = at {
         let p = ss.plane;
         ss.plane = Plane::new(apply_point(m, p.origin), crate::apply_vector(m, p.x), crate::apply_vector(m, p.y))
             .ok_or_else(|| DocError::Invalid("the rib's sketch plane at the copy".into()))?;
+        // A mirror turns the copy's plane over: its normal points away from the mirrored normal,
+        // and the sides of an in-plane rib's wall are measured along it. A normal rib's sides lie
+        // in the plane, where the mirrored curves already carry them.
+        if !*normal && ss.plane.normal().dot(crate::apply_vector(m, p.normal())) < 0.0 {
+            thickness_side = match thickness_side {
+                crate::RibThicknessSide::Center => crate::RibThicknessSide::Center,
+                crate::RibThicknessSide::Side1 => crate::RibThicknessSide::Side2,
+                crate::RibThicknessSide::Side2 => crate::RibThicknessSide::Side1,
+            };
+        }
     }
     let t = val(vals, thickness, Kind::Length)?;
     if !(t > 0.0) {
@@ -329,9 +340,9 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     let mut tools = Vec::new();
     for g in &groups {
         tools.push(if *normal {
-            rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves, *symmetric, *thickness_side)?
+            rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves, *symmetric, thickness_side)?
         } else {
-            rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric, *thickness_side)?
+            rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric, thickness_side)?
         });
     }
     Ok(tools)

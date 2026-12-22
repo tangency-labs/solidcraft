@@ -10445,6 +10445,49 @@ fn rib_and_web_thickness_side_places_wall_on_one_side_of_curve_or_plane() {
     assert!(err.contains("unknown thickness side `sideways`"), "{err}");
 }
 
+/// The mirror of a rib with its wall on one side is the wall's mirror image, whichever side and
+/// direction: an angle bracket mirrored about its middle, y = 30, stays symmetric about it. The
+/// mirror turns an in-plane rib's sketch plane over, and its sides are measured along the
+/// plane's normal (#31936).
+#[test]
+fn a_mirrored_one_sided_rib_is_the_mirror_image() {
+    use solidcraft_kernel::PointClass;
+    // The first rib's wall in y, against its sketch plane at y = 14: the copy's is 60 less it.
+    for side in ["center", "side1", "side2"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 10, "corner": [0, 0, 0], "body_name": "Bracket"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 60, "height": 60, "corner": [0, 0, 0], "operation": "join"}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 14, "name": "Slope"}));
+        let plane = s.model.state().sketches.last().unwrap().plane;
+        let local = |p: Vec3| [(p - plane.origin).dot(plane.x), (p - plane.origin).dot(plane.y)];
+        let ends = [local(Vec3::new(10.0, 14.0, 50.0)), local(Vec3::new(50.0, 14.0, 10.0))];
+        let line = run(&mut s, "sketch.line", json!({"points": ends}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.rib",
+            json!({"sketch": "Slope", "curves": [line], "thickness": 4, "direction": "in_plane", "thickness_side": side, "name": "Rib"}),
+        );
+        run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 30, "name": "Middle"}));
+        run(&mut s, "solid.mirror", json!({"features": ["Rib"], "plane": "Middle", "name": "Twin"}));
+        let body = s.model.state().body("Bracket").unwrap().body.clone();
+        let measured = solidcraft_kernel::measure(&body).unwrap();
+        // The base, the upright and two triangles of 40 x 40 / 2, 4 thick.
+        assert!((measured.volume - (36_000.0 + 30_000.0 + 2.0 * 3_200.0)).abs() < 1e-6, "{side}: {}", measured.volume);
+        assert!((measured.centroid.y - 30.0).abs() < 1e-9, "{side}: {:?}", measured.centroid);
+        for off in [-3.0, -1.0, 1.0, 3.0] {
+            let at = |y: f64| body.classify_point(Vec3::new(20.0, y, 20.0)).unwrap();
+            assert_eq!(at(14.0 + off), at(46.0 - off), "{side} at {off}");
+            let filled = match side {
+                "center" => off.abs() < 2.0,
+                "side1" => off * plane.normal().y > 0.0,
+                _ => off * plane.normal().y < 0.0,
+            };
+            assert_eq!(at(14.0 + off) == PointClass::Inside, filled, "{side} at {off}");
+        }
+    }
+}
+
 /// A centred rib whose curves are read whole, with its first curve drawn from its join with the
 /// second (the second runs on from the same point): the wall is the same band, with the same
 /// face names and volume, as main built before the thickness side, which only reorients that
