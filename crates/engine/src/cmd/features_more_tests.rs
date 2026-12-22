@@ -9198,13 +9198,13 @@ fn a_connector_is_offered_on_3d_sections_of_a_spline_and_lines() {
                 run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
             }
             let mut draw = |curve: &str, points: &[[i32; 2]]| {
-                let (id, p) =
-                    if space { (format!("sketch.{curve}3d"), raised(points, y)) } else { (format!("sketch.{curve}"), json!({"points": points})) };
+                let id = if space { format!("sketch.{curve}3d") } else { format!("sketch.{curve}") };
+                let p = if space { raised(points, y) } else { json!({"points": points}) };
                 curves.extend(made(run(&mut s, &id, p)));
             };
             if y == 0 {
                 draw("line", &line);
-                draw("spline", &spline);
+                draw(if space { "spline" } else { "spline.fit_point" }, &spline);
             } else {
                 draw("line", &polyline);
             }

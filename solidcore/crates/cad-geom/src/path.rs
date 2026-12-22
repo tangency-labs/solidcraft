@@ -361,8 +361,8 @@ impl PathSpan {
     #[must_use]
     pub fn starting_at(&self, start: Vec3, most: f64) -> Option<PathSpan> {
         let gap = start - self.start();
-        // (a NaN fails the test)
-        if !(len3(gap) <= most) {
+        let moved = len3(gap);
+        if moved.is_nan() || moved > most {
             return None;
         }
         let bezier = |b: &SpaceBezier| {
@@ -409,7 +409,7 @@ impl PathSpan {
                 // The turn of `from` onto `to`: its cosine, and its axis times its sine.
                 let scale = 1.0 / (l0 * l1);
                 let c = crate::vector::dot(from.into(), to.into()) * scale;
-                if !(c > 0.0) {
+                if c.is_nan() || c <= 0.0 {
                     return None;
                 }
                 let k = cross3(from, to) * scale;
