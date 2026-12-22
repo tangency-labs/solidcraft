@@ -21,6 +21,10 @@
 //! A piece on the face that itself runs round the outline is cut there first, so each part is
 //! continued from its own middle, on its own side ([`parts_between_folds`]).
 //!
+//! A closed curve that leaves the face and comes back (a circle over its edge) is closed on the
+//! extended surface too. It goes on right round, uncut, where nothing turns it; where it does
+//! turn, the part between the turns may run over the point the closed curve starts at.
+//!
 //! A continuation that ends neither at the end of the source (its point on the projecting
 //! line through one of the source's ends), nor at a fold, nor where another of the curves
 //! goes on from it was cut by the extension's own limit
@@ -32,7 +36,7 @@
 //! Not upstream: SMLib projects onto the face's trimmed surface only. Deviations: none (no
 //! upstream counterpart). No recursion.
 
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::from_parameters::record_of;
 use crate::error::{Result, SolidError};
 use crate::eval::CurveEval;
@@ -40,6 +44,7 @@ use crate::geom::certified::unit;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::query::curve_folds::folds_along;
 use crate::surface::extend::Continuity;
@@ -142,7 +147,7 @@ pub fn project_past_face(
     let mut out: Vec<PastFace> = Vec::new();
     // each of `out`'s two ends
     let mut reached: Vec<[End; 2]> = Vec::new();
-    // (continuation index, its stretch, the index in `out`) for the stretches already made
+    // (continuation index, a stretch of it, the index in `out`) for the stretches already made
     let mut made: Vec<(usize, Extent1d, usize)> = Vec::new();
     for (piece, folds) in parts_between_folds(k, on, dir)? {
         let ivl = piece.natural_interval();
@@ -178,29 +183,56 @@ pub fn project_past_face(
             continue;
         };
         let wi = whole.natural_interval();
-        // a closed continuation has no ends to go on to; the face's piece stands
-        if whole.is_closed(k, &wi, near)? {
+        let closed = whole.is_closed(k, &wi, near)?;
+        // a closed curve that never leaves the face stands as the face gives it
+        if closed && piece.is_closed(k, &ivl, near)? {
             alone(piece)?;
             continue;
         }
-        let Some((stretch, folded)) = stretch(k, whole, t, dir)? else {
+        let Some((mut stretch, mut folded)) = stretch(k, whole, t, dir)? else {
             alone(piece)?;
             continue;
         };
-        let mut kept = whole.clone();
-        if stretch.min() > wi.min() || stretch.max() < wi.max() {
-            let mut trim = stretch;
-            match kept.trim(k, &mut trim, TrimMode::Silent) {
-                Ok(()) => {}
-                Err(e) if e.is_cancelled() => return Err(e),
-                Err(_) => {
-                    alone(piece)?;
-                    continue;
-                }
+        // the rest of a closed curve's stretch, past where it starts and ends
+        let mut over = None;
+        match folded {
+            [false, false] if closed => folded = [true, true],
+            [true, false] if closed => {
+                over = past_the_start(k, whole, wi.min(), wi.max(), stretch.min(), dir)?;
+                folded = [true, true];
             }
+            [false, true] if closed => {
+                over = past_the_start(k, whole, wi.max(), wi.min(), stretch.max(), dir)?;
+                folded = [true, true];
+            }
+            _ => {}
         }
-        made.push((i, stretch, out.len()));
-        reached.push(ends_of(k, whole, stretch, folded)?);
+        let mut stretches = vec![stretch];
+        let kept = match over {
+            Some(rest) => {
+                // in the curve's direction: the part that runs up to its end, then on from its start
+                let (first, then) = if rest.min() > stretch.min() {
+                    (rest, stretch)
+                } else {
+                    (stretch, rest)
+                };
+                stretches.push(rest);
+                let joined = joined_over_start(k, whole, first, then)?;
+                if let Some(c) = &joined {
+                    stretch = c.natural_interval();
+                }
+                joined
+            }
+            None => trimmed(k, whole, stretch)?,
+        };
+        let Some(kept) = kept else {
+            alone(piece)?;
+            continue;
+        };
+        for s in stretches {
+            made.push((i, s, out.len()));
+        }
+        reached.push(ends_of(k, &kept, stretch, folded)?);
         out.push(PastFace {
             on_face: vec![piece],
             whole: Some(kept),
@@ -227,6 +259,64 @@ pub fn project_past_face(
         }
     }
     Ok(out)
+}
+
+/// `c` cut to `stretch` (as it is where that is all of it); `None` where the cut fails. Only a
+/// cancellation is an error.
+fn trimmed(k: &Kernel, c: &Curve, stretch: Extent1d) -> Result<Option<Curve>> {
+    let all = c.natural_interval();
+    let mut kept = c.clone();
+    if stretch.min() <= all.min() && stretch.max() >= all.max() {
+        return Ok(Some(kept));
+    }
+    let mut trim = stretch;
+    match kept.trim(k, &mut trim, TrimMode::Silent) {
+        Ok(()) => Ok(Some(kept)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The stretch of the closed curve `c` past the point it starts at, from its end `from` (the
+/// other one, `other`, is where the stretch so far reached that point) to the first fold on the
+/// way to `to`, the fold the stretch so far ends at. `None` where the curve turns back at the
+/// starting point itself.
+fn past_the_start(
+    k: &Kernel,
+    c: &Curve,
+    from: f64,
+    other: f64,
+    to: f64,
+    dir: Vec3,
+) -> Result<Option<Extent1d>> {
+    let (before, after) = (across_of(k, c, other, dir)?, across_of(k, c, from, dir)?);
+    if after.0.dot(before.0) <= 0.0 && !(before.1 > FOLD && after.1 > FOLD) {
+        return Ok(None);
+    }
+    let fold = follow(k, c, from, after.0, to, dir)?.unwrap_or(to);
+    Ok((fold != from).then(|| Extent1d::from_min_max(fold.min(from), fold.max(from))))
+}
+
+/// The closed curve `c` over `first`, which runs up to its end, and on over `then`, from its
+/// start, as one curve; `None` where it cannot be cut or joined so. Only a cancellation is an
+/// error.
+fn joined_over_start(
+    k: &Kernel,
+    c: &Curve,
+    first: Extent1d,
+    then: Extent1d,
+) -> Result<Option<Curve>> {
+    let (Some(a), Some(b)) = (trimmed(k, c, first)?, trimmed(k, c, then)?) else {
+        return Ok(None);
+    };
+    let (CurveKind::BSpline(a), CurveKind::BSpline(b)) = (a.kind(), b.kind()) else {
+        return Ok(None);
+    };
+    match BSplineCurve::create_by_joining(&mut [a.clone(), b.clone()], None) {
+        Ok(joined) => Ok(Some(Curve::from(joined))),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// An end of a curve made: where it is, the unit direction the curve leaves its other points in
@@ -259,13 +349,13 @@ fn ends_of(k: &Kernel, c: &Curve, ivl: Extent1d, folds: [bool; 2]) -> Result<[En
 /// it, is its near half and its far half, each continued on its own side. A curve whose turns
 /// cannot be found stays whole.
 fn parts_between_folds(k: &Kernel, on: Vec<Curve>, dir: Vec3) -> Result<Vec<(Curve, [bool; 2])>> {
-    let mut parts = Vec::with_capacity(on.len());
+    let mut parts = Vec::new();
     for piece in on {
         let ivl = piece.natural_interval();
         let mut cuts = vec![(ivl.min(), false)];
         cuts.extend(folds(k, &piece, dir)?.into_iter().map(|t| (t, true)));
         cuts.push((ivl.max(), false));
-        let mut made = Vec::with_capacity(cuts.len());
+        let mut made = Vec::new();
         for w in cuts.windows(2) {
             let &[(lo, from_fold), (hi, to_fold)] = w else {
                 continue;
@@ -546,34 +636,35 @@ fn stretch(k: &Kernel, c: &Curve, t: f64, dir: Vec3) -> Result<Option<(Extent1d,
     let mut ends = [ivl.min(), ivl.max()];
     let mut folded = [false, false];
     for (side, end) in [ivl.min(), ivl.max()].into_iter().enumerate() {
-        let mut prev = (t, w0);
-        for i in 1..=SAMPLES {
-            let s = param(Extent1d::from_raw(t, end), i, SAMPLES);
-            let w = across(k, c, s, dir)?;
-            // past each sharp turn of the source between the last sample and this one
-            let mut fold = None;
-            for _ in 0..TURNS {
-                if w.dot(prev.1) > 0.0 {
-                    break;
-                }
-                match turn_back(k, c, dir, prev.0, prev.1, s)? {
-                    (a, Turn::Fold) => {
-                        fold = Some(a);
-                        break;
-                    }
-                    (_, Turn::Source { at, across }) => prev = (at, across),
-                }
+        if let Some(a) = follow(k, c, t, w0, end, dir)? {
+            if let (Some(e), Some(f)) = (ends.get_mut(side), folded.get_mut(side)) {
+                *e = a;
+                *f = true;
             }
-            if let Some(a) = fold {
-                if let (Some(e), Some(f)) = (ends.get_mut(side), folded.get_mut(side)) {
-                    *e = a;
-                    *f = true;
-                }
-                break;
-            }
-            prev = (s, w);
         }
     }
     let [lo, hi] = ends;
     Ok((hi > lo).then(|| (Extent1d::from_min_max(lo, hi), folded)))
+}
+
+/// The first fold of `c` on the way from `t` (its tangent there square to `dir` `w0`) to `end`,
+/// past each sharp turn of the source on the way; `None` where there is none.
+fn follow(k: &Kernel, c: &Curve, t: f64, w0: Vec3, end: f64, dir: Vec3) -> Result<Option<f64>> {
+    let mut prev = (t, w0);
+    for i in 1..=SAMPLES {
+        let s = param(Extent1d::from_raw(t, end), i, SAMPLES);
+        let w = across(k, c, s, dir)?;
+        // past each sharp turn of the source between the last sample and this one
+        for _ in 0..TURNS {
+            if w.dot(prev.1) > 0.0 {
+                break;
+            }
+            match turn_back(k, c, dir, prev.0, prev.1, s)? {
+                (a, Turn::Fold) => return Ok(Some(a)),
+                (_, Turn::Source { at, across }) => prev = (at, across),
+            }
+        }
+        prev = (s, w);
+    }
+    Ok(None)
 }

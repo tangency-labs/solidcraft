@@ -3281,6 +3281,46 @@ fn project_to_surface_leaves_out_curves_that_miss_and_keeps_only_the_near_side()
     assert_eq!(s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.wires.len(), before);
 }
 
+/// Project to Surface past the edge of a circle over it: radius 8 about (0, 50) in front of a
+/// cylinder of radius 20, and of a box's flat side at y = 20, both 50 high. Without `past_edge` it
+/// stops at z = 50; with it the whole circle is one closed curve on the surface continued, z 42
+/// to 58, and nothing is said to be cut.
+#[test]
+fn project_to_surface_past_the_edge_takes_a_circle_right_round() {
+    for round in [true, false] {
+        for past in [false, true] {
+            let mut s = Session::default();
+            if round {
+                run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 50}));
+            } else {
+                run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 50, "corner": [-20, -20, 0]}));
+            }
+            // On XZ the sketch's y runs along world -Z.
+            let src = run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 40}))["sketch"].as_u64().unwrap();
+            run(&mut s, "sketch.circle.center", json!({"center": [0, -50], "radius": 8, "id": "c"}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 60}));
+            let r =
+                run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": src, "curve": "c"}], "face": [0, 20, 20], "past_edge": past}));
+            let what = format!("round {round}, past {past}: {r}");
+            assert!(r.get("cut_at_edge").is_none() || !past, "{what}");
+            let st = s.model.state();
+            let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+            assert_eq!(sk.wires.len(), 1, "{what}");
+            let pts = &sk.wires[0].pts;
+            let z = pts.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], p| [lo.min(p.z), hi.max(p.z)]);
+            let top = if past { 58.0 } else { 50.0 };
+            assert!((z[0] - 42.0).abs() < 0.05 && (z[1] - top).abs() < 0.05, "{what}: {z:?}");
+            for p in pts {
+                let off = if round { p.x.det_hypot(p.y) - 20.0 } else { p.y - 20.0 };
+                assert!(off.abs() < 1e-3 && p.y > 0.0, "{what}: {p:?}");
+                assert!(!past || ((p.x.det_hypot(p.z - 50.0)) - 8.0).abs() < 1e-3, "{what}: {p:?}");
+            }
+            assert_eq!(pts.first().unwrap().dist(*pts.last().unwrap()) < 1e-3, past, "{what}");
+        }
+    }
+}
+
 /// Past the face's edge round a whole cylinder's outline (#34823), radius 20: a level line at
 /// y = 40 from x = -30 runs past the wall's side at x = -20 and ends in front of it, at x = 5, so
 /// its projection runs round the outline onto the far half. Only the near half is drawn, from

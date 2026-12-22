@@ -2325,6 +2325,74 @@ fn a_projection_round_a_whole_cylinder_keeps_each_side_apart() {
     }
 }
 
+/// Circles projected along -y onto the whole wall of radius 20 (its top at z = 50), from in front
+/// of it, starting at each quarter of the circle in turn. Radius 8 about (0, 50): on the face the
+/// lower half; continued, the whole circle, closed, its points on the cylinder, z 42 to 58.
+/// Radius 10 about (-15, 45): the wall's outline x = -20 cuts it at z = 45 ± √75, and the near
+/// part between is one curve from the one to the other over x = -5, z 35 to 55, wherever on it
+/// the circle starts. Nothing is cut.
+#[test]
+fn a_circle_over_a_round_wall_s_edge_goes_on_right_round() {
+    let (b, order) = round_wall(TAU);
+    for reference in [[1.0, 0.0, 0.0], Z, [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]] {
+        for (at, radius, closed) in [
+            ([0.0, 40.0, 50.0], 8.0, true),
+            ([-15.0, 40.0, 45.0], 10.0, false),
+        ] {
+            let seg = [circle(at, [0.0, -1.0, 0.0], reference, radius)];
+            let what = format!("radius {radius} from {reference:?}");
+            let pieces =
+                project_curves_past_face(&b, &order, 0, &seg, [0.0, -1.0, 0.0], 1e-6).unwrap();
+            assert!(pieces.iter().all(|p| !p.cut), "{what}: {pieces:?}");
+            let near: Vec<&Curve> = pieces
+                .iter()
+                .map(|p| &p.whole.as_ref().expect("continued").0)
+                .filter(|c| cartesian(c).iter().map(|q| q[1]).sum::<f64>() > 0.0)
+                .collect();
+            assert_eq!(near.len(), 1, "{what}: {pieces:?}");
+            let mut z = [f64::INFINITY, f64::NEG_INFINITY];
+            let mut far_x = f64::NEG_INFINITY;
+            let Curve::Nurbs { knots, .. } = near[0] else {
+                panic!("expected a NURBS curve, got {:?}", near[0])
+            };
+            let (from, to) = (knots[0], knots[knots.len() - 1]);
+            let read = solidcore_ops::eval_curve::ExactCurve::read(near[0]).unwrap();
+            for i in 0..=400 {
+                let p = read
+                    .point(from + (to - from) * f64::from(i) / 400.0)
+                    .unwrap();
+                let q = [p.x, p.y, p.z];
+                assert!((q[0].hypot(q[1]) - 20.0).abs() < 1e-5, "{what}: {q:?}");
+                assert!(q[1] > -6.4e-3, "{what}: {q:?}");
+                let off = (q[0] - at[0]).hypot(q[2] - at[2]) - radius;
+                assert!(off.abs() < 1e-5, "{what}: {q:?}");
+                z = [z[0].min(q[2]), z[1].max(q[2])];
+                far_x = far_x.max(q[0]);
+            }
+            assert!(
+                (z[0] - at[2] + radius).abs() < 1e-2 && (z[1] - at[2] - radius).abs() < 1e-2,
+                "{what}: {z:?}"
+            );
+            assert!((far_x - at[0] - radius).abs() < 1e-2, "{what}: {far_x}");
+            let [first, last] = curve_ends(near[0]);
+            let gap = (0..3)
+                .map(|i| (first[i] - last[i]).abs())
+                .fold(0.0, f64::max);
+            if closed {
+                assert!(gap < 1e-5, "{what}: {first:?} {last:?}");
+            } else {
+                for q in [first, last] {
+                    assert!(
+                        (q[0] + 20.0).abs() < 1e-5
+                            && ((q[2] - 45.0).abs() - 75f64.sqrt()).abs() < 1e-2,
+                        "{what}: {q:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The parabola y = 100 (x - 6)² from x = 0 to 10 at z = 10 (as a Bézier: (0, 3600), (5, -2400),
 /// (10, 1600)) projected along -z onto the flat sheet x 0..6.5, y 0..100 at z = 0. On the sheet
 /// it runs from x = 5 (y = 100) through its vertex to x = 6.5; its tangent swings from one side
