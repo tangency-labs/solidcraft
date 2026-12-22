@@ -874,11 +874,13 @@ fn net_doubles_back(k: &Kernel, s: &Surface, part: &BSplineSurface, tol: f64) ->
     // which one ulp of a coordinate is above past about 8192 mm from the origin, so
     // it reads a collapsed pole row carrying one ulp of noise as a zigzag that
     // reverses at every point (WR-737, #2560)
-    let non_monotonic = grid_has_non_monotonic_points_to_rounding(
+    let non_monotonic = grid_non_monotonic(
         &net.points,
         net.v_count,
         closed_row,
         closed_col,
+        Zero::Rounding,
+        Poles::of(&net, tol)?,
     )?;
     Ok(non_monotonic && (closed_row || closed_col || !certify_monotone_net(part, &net)?))
 }
@@ -1453,7 +1455,14 @@ pub fn grid_has_non_monotonic_points(
     closed_col: bool,
     closed_row: bool,
 ) -> Result<bool> {
-    grid_non_monotonic(points, row_size, closed_col, closed_row, Zero::Absolute)
+    grid_non_monotonic(
+        points,
+        row_size,
+        closed_col,
+        closed_row,
+        Zero::Absolute,
+        Poles::default(),
+    )
 }
 
 /// [`grid_has_non_monotonic_points`] taking a step for no step when it is within the
@@ -1490,7 +1499,14 @@ pub fn grid_has_non_monotonic_points_to_rounding(
     closed_col: bool,
     closed_row: bool,
 ) -> Result<bool> {
-    grid_non_monotonic(points, row_size, closed_col, closed_row, Zero::Rounding)
+    grid_non_monotonic(
+        points,
+        row_size,
+        closed_col,
+        closed_row,
+        Zero::Rounding,
+        Poles::default(),
+    )
 }
 
 /// A bound on the rounding of the step from `p0` to `p1`, both Euclidean control points of
@@ -1541,6 +1557,54 @@ impl Zero {
     }
 }
 
+/// The end rows and columns of a net that are poles: every control point within a tolerance
+/// of the others. The surface is one point along such a line, so its steps are the noise of
+/// whatever made the net and carry no direction, however they compare with the rounding of
+/// their own points ([`Zero::Rounding`]): the corner patch of a shell, 3000 mm from the
+/// origin, has a pole whose five points alternate by 7.3e-12, sixteen units in the last
+/// place (tangency-labs/solidcraft#32234). An interior line within the tolerance is no
+/// pole; tests #2 and #3 speak for it, at the same tolerance and by the same box.
+#[derive(Clone, Copy, Default)]
+struct Poles {
+    /// The first and the last row.
+    rows: [bool; 2],
+    /// The first and the last column.
+    cols: [bool; 2],
+}
+
+impl Poles {
+    /// The poles of `net`: its end lines whose points lie in a box no side of which is
+    /// longer than `tol`.
+    fn of(net: &ControlPointNet, tol: f64) -> Result<Self> {
+        let (rows, cols) = (net.u_count, net.v_count);
+        if rows == 0 || cols == 0 {
+            return Ok(Self::default());
+        }
+        let pole = |start: usize, step: usize, len: usize| -> Result<bool> {
+            let mut line = Extent3d::new();
+            for l in 0..len {
+                let p = net.points.get(start + l * step);
+                line.add_point(*p.ok_or_else(|| invalid("point grid index past the points"))?);
+            }
+            Ok(line.size().max_dimension() <= tol)
+        };
+        Ok(Self {
+            rows: [pole(0, 1, cols)?, pole((rows - 1) * cols, 1, cols)?],
+            cols: [pole(0, cols, rows)?, pole(cols - 1, cols, rows)?],
+        })
+    }
+
+    /// Whether row `i` of `count` is a pole.
+    const fn row(self, i: usize, count: usize) -> bool {
+        (self.rows[0] && i == 0) || (self.rows[1] && i + 1 == count)
+    }
+
+    /// Whether column `j` of `count` is a pole.
+    const fn col(self, j: usize, count: usize) -> bool {
+        (self.cols[0] && j == 0) || (self.cols[1] && j + 1 == count)
+    }
+}
+
 /// Test #5's turn between two successive differences that carry a direction.
 fn turns_back(v1: Vec3, v0: Vec3) -> bool {
     let ang_rad = v1.angle_between(v0).unwrap_or(0.0); // out: 0 to Pi
@@ -1549,13 +1613,14 @@ fn turns_back(v1: Vec3, v0: Vec3) -> bool {
 
 /// [`grid_has_non_monotonic_points`] over a way of recognising a step that carries no
 /// direction (`zero`), passing over such a step instead of making it the last difference
-/// where `zero` says so.
+/// where `zero` says so, and over the steps along the net's `poles`.
 fn grid_non_monotonic(
     points: &[Point3],
     row_size: usize,
     closed_col: bool,
     closed_row: bool,
     zero: Zero,
+    poles: Poles,
 ) -> Result<bool> {
     if row_size == 0 {
         return Err(invalid("point grid row size is zero"));
@@ -1576,6 +1641,11 @@ fn grid_non_monotonic(
     let mut idx = 0;
     let mut ii = 0;
     while ii < row_cnt && monotonic_row {
+        if poles.row(ii, row_cnt) {
+            idx += row_size;
+            ii += 1;
+            continue;
+        }
         // pick iteration bounds for closed and open cases
         let (mut j0, mut j1) = if closed_row {
             (idx + row_size - 1, idx)
@@ -1639,6 +1709,11 @@ fn grid_non_monotonic(
     let mut idx = 0;
     let mut jj = 0;
     while jj < col_cnt && monotonic_col {
+        if poles.col(jj, col_cnt) {
+            idx += 1;
+            jj += 1;
+            continue;
+        }
         // pick iteration bounds for closed and open cases
         let (mut i0, mut i1) = if closed_col {
             ((idx + size).wrapping_sub(row_size), idx)
@@ -3919,6 +3994,75 @@ mod tests {
         pts[2 * 4 + 2] = [0.2, 2.0, 0.0];
         let folded = bspline(3, 3, &BEZ3, &BEZ3, &pts);
         assert!(fails_net_fold_test(&k, &folded).unwrap());
+    }
+
+    /// tangency-labs/solidcraft#32234: the closed shell of a rounded block has a corner patch
+    /// whose pole, one point 7681 mm from the origin, was control points 2^-37 (7.3e-12) to
+    /// either side of it in turn: steps of 1.5e-11, where the rounding of two such points is
+    /// 8.5e-12, so each step looked like the net turning back. The end line lies within the
+    /// tolerance tests #2 and #3 take a line for collapsed at, so it is a pole and has no
+    /// direction. Here a flat fan of four lines out of that point, its pole each of the four
+    /// end lines in turn. A pole 2e-8 mm across still counts as one for the fold test, though
+    /// such a side, a point only nearly, fails `SmSurface` test #5. An end line that zigzags
+    /// over 2e-2 mm is no pole, nor does a pole hide the line beside it doubling back.
+    #[test]
+    fn issue_32234_a_noisy_pole_line_is_not_a_reversal() {
+        // `noise`: how far the pole's points are apart along x; `beside`: the y of the four
+        // points of the line beside the pole
+        let fan = |noise: f64, beside: [f64; 4]| -> Vec<[f64; 3]> {
+            let zigzag = [0.0, -noise, noise, -noise];
+            let mut pts = Vec::new();
+            for (i, spread) in [-1.5, -0.5, 0.5, 1.5].into_iter().enumerate() {
+                pts.push([3000.0 + zigzag[i], 5000.0, 5000.0]);
+                pts.push([3100.0, 5000.0 + beside[i], 5000.0]);
+                pts.push([3200.0, 5000.0 + 100.0 * spread, 5000.0]);
+                pts.push([3300.0, 5000.0 + 150.0 * spread, 5000.0]);
+            }
+            pts
+        };
+        // the four nets with the pole as first column, last column, first row and last row
+        let turned = |pts: &[[f64; 3]]| -> [Vec<[f64; 3]>; 4] {
+            let of = |at: fn(usize, usize) -> usize| -> Vec<[f64; 3]> {
+                (0..16).map(|l| pts[at(l / 4, l % 4)]).collect()
+            };
+            [
+                of(|i, j| 4 * i + j),
+                of(|i, j| 4 * i + 3 - j),
+                of(|i, j| 4 * j + i),
+                of(|i, j| 4 * j + 3 - i),
+            ]
+        };
+        let k = Kernel::default();
+        let even = [-75.0, -25.0, 25.0, 75.0];
+        let two_to_minus_37 = 1.0 / 137_438_953_472.0;
+        let folded = vec![(B_SPLINE_SURFACE_TYPE, 5)];
+        let nearly_a_point = vec![(SURFACE_TYPE, 5)];
+        for (what, noise, beside, failed) in [
+            ("an exact pole", 0.0, even, vec![]),
+            ("the issue's pole", two_to_minus_37, even, vec![]),
+            ("a pole 2e-8 across", 1.0e-8, even, nearly_a_point),
+            ("an end line 2e-2 long", 1.0e-2, even, folded.clone()),
+            (
+                "a line beside the pole that doubles back",
+                two_to_minus_37,
+                [-75.0, 200.0, -200.0, 75.0],
+                folded.clone(),
+            ),
+        ] {
+            for (side, pts) in turned(&fan(noise, beside)).iter().enumerate() {
+                let s = bspline(3, 3, &BEZ3, &BEZ3, pts);
+                assert_eq!(
+                    failed_tests(&k, &s),
+                    (failed.is_empty(), failed.clone()),
+                    "{what}, side {side}"
+                );
+                assert_eq!(
+                    fails_net_fold_test(&k, &s).unwrap(),
+                    failed == folded,
+                    "{what}, side {side}: the fold test alone"
+                );
+            }
+        }
     }
 
     /// A grid whose one line walks `back` along x while its neighbour walks `straight`,
