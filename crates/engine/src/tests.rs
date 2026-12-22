@@ -2230,6 +2230,7 @@ mod primitive_points;
 mod rim_cut;
 mod robustness;
 mod rounded_loft_face;
+mod shell_ring_open_end_saved;
 mod sphere_lens;
 mod spiral_join;
 mod step_import_options;
