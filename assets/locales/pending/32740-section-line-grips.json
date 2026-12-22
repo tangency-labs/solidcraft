@@ -1,26 +1,34 @@
 {
   "en": {
-    "ui.drawing_section.refused": "Not kept: {why}"
+    "ui.drawing_section.refused": "Not kept: {why}",
+    "ui.drawing_section.too_short": "each part of the cutting line is at least {least} mm long on the sheet"
   },
   "ar": {
-    "ui.drawing_section.refused": "لن يُحفظ: {why}"
+    "ui.drawing_section.refused": "لن يُحفظ: {why}",
+    "ui.drawing_section.too_short": "طول كل جزء من خط القطع لا يقل عن {least} مم على الورقة"
   },
   "de": {
-    "ui.drawing_section.refused": "Nicht übernommen: {why}"
+    "ui.drawing_section.refused": "Nicht übernommen: {why}",
+    "ui.drawing_section.too_short": "jeder Teil der Schnittlinie ist auf dem Blatt mindestens {least} mm lang"
   },
   "he": {
-    "ui.drawing_section.refused": "לא יישמר: {why}"
+    "ui.drawing_section.refused": "לא יישמר: {why}",
+    "ui.drawing_section.too_short": "אורך כל חלק של קו החיתוך הוא לפחות {least} מ״מ על הגיליון"
   },
   "ja": {
-    "ui.drawing_section.refused": "保持されません: {why}"
+    "ui.drawing_section.refused": "保持されません: {why}",
+    "ui.drawing_section.too_short": "切断線の各部分は、シート上で {least} mm 以上の長さが必要です"
   },
   "ko": {
-    "ui.drawing_section.refused": "유지되지 않음: {why}"
+    "ui.drawing_section.refused": "유지되지 않음: {why}",
+    "ui.drawing_section.too_short": "절단선의 각 부분은 시트에서 {least} mm 이상이어야 합니다"
   },
   "vi": {
-    "ui.drawing_section.refused": "Không được giữ: {why}"
+    "ui.drawing_section.refused": "Không được giữ: {why}",
+    "ui.drawing_section.too_short": "mỗi đoạn của đường cắt dài ít nhất {least} mm trên tờ"
   },
   "zh": {
-    "ui.drawing_section.refused": "不会保留：{why}"
+    "ui.drawing_section.refused": "不会保留：{why}",
+    "ui.drawing_section.too_short": "剖切线的每一段在图纸上至少长 {least} mm"
   }
 }

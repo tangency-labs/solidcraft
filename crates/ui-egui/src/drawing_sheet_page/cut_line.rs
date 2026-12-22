@@ -73,6 +73,18 @@ impl Cut {
         CuttingLine::new(kind, plane, self.arrows).map_err(|e| e.to_string())
     }
 
+    /// Whether the grips have made a part of the line shorter on the sheet than the Section View tool
+    /// draws one ([`section::LEAST_MM`]): an end dropped a hair off the other leaves a line nobody can
+    /// see or take hold of. A part drawn shorter than that already may still be moved or made longer;
+    /// the last 1e-9 mm is a move's rounding.
+    fn too_short(&self) -> bool {
+        let drawn = self.drawn.points_mm();
+        self.points.windows(2).zip(drawn.windows(2)).any(|(now, was)| {
+            let length = now[0].dist(now[1]);
+            length < section::LEAST_MM && length < was[0].dist(was[1]) - 1e-9
+        })
+    }
+
     /// The same section with line `line` on the parent's plane.
     fn with(&self, line: &CuttingLine) -> Cut {
         Cut { points: line.points().iter().map(|p| self.drawn.to_sheet(*p)).collect(), arrows: line.arrows(), drawn: self.drawn.clone() }
@@ -199,6 +211,9 @@ impl GripSet for Cut {
     }
 
     fn release(&self) -> Result<Value, String> {
+        if self.too_short() {
+            return Err(tr!("ui.drawing_section.too_short", least = &section::LEAST_MM.to_string()).to_string());
+        }
         Ok(section::line_edit(self.drawn.view, &self.line()?))
     }
 
@@ -327,7 +342,29 @@ mod tests {
         let why = past.release().unwrap_err();
         assert!(why.contains("turns away from its arrows"), "{why}");
         let onto = half().reshape(Grip::End(2), Vec2::new(100.0, 40.0), Vec2::new(0.0, 10.0), NONE);
-        assert!(onto.release().unwrap_err().contains("apart"), "an end on its corner: {:?}", onto.release());
+        assert!(onto.release().unwrap_err().contains("0.5 mm"), "an end on its corner: {:?}", onto.release());
+    }
+
+    /// A drop a hair off the other end is refused as one on it is (#32741): at 150% scale the pointer
+    /// lands beside the end, not on it, and a line that short can't be seen or taken hold of again.
+    #[test]
+    fn a_line_dragged_too_short_to_see_is_refused() {
+        // On the sheet: (90, 50) to (110, 50).
+        let full = cut(SectionKind::Full, &[(-20.0, 0.0), (20.0, 0.0)], ArrowSide::Right, 0.0);
+        let end_at = |c: &Cut, x: f64| c.reshape(Grip::End(1), Vec2::ZERO, Vec2::new(x, 50.0) - c.points[1], NONE).release();
+        for x in [90.0, 90.00002, 89.99998, 90.49, 89.51] {
+            let why = end_at(&full, x).unwrap_err();
+            assert!(why.contains("0.5 mm"), "an end at {x}: {why}");
+        }
+        assert!(end_at(&full, 90.51).is_ok(), "as short as the Section View tool draws one");
+        // A command's own line 0.2 mm long on the sheet moves and grows, and doesn't shrink.
+        let short = cut(SectionKind::Full, &[(-0.2, 0.0), (0.2, 0.0)], ArrowSide::Right, 0.3);
+        for by in [Vec2::new(40.0, -7.3), Vec2::new(-1234.5, 987.6)] {
+            assert!(short.reshape(Grip::Whole, Vec2::ZERO, by, NONE).release().is_ok(), "moved by {by:?}");
+        }
+        let along = short.points[1] - short.points[0];
+        assert!(short.reshape(Grip::End(1), Vec2::ZERO, along * 0.5, NONE).release().is_ok(), "longer");
+        assert!(short.reshape(Grip::End(1), Vec2::ZERO, along * -0.5, NONE).release().is_err(), "shorter");
     }
 
     #[test]

@@ -2919,7 +2919,6 @@ fn detail_region(
     Ok(region)
 }
 
-/// View `view` of `d`'s map from its plane to its sheet, as `s` measures it.
 /// Section view `id`'s full cutting line lined up as `to` says on its parent's sheet
 /// ([`section_line::lined_up`]), as `set.line` takes it.
 fn aligned_line(s: &mut Session, id: u64, to: LineAlignment) -> Result<CuttingLineParam> {
@@ -2940,6 +2939,7 @@ fn aligned_line(s: &mut Session, id: u64, to: LineAlignment) -> Result<CuttingLi
     Ok(CuttingLineParam { kind: SectionKindParam(line.kind()), points, arrows: ArrowSideParam(line.arrows()) })
 }
 
+/// View `view` of `d`'s map from its plane to its sheet, as `s` measures it.
 fn paper_map_of(s: &mut Session, d: &Drawing, view: u64, cmd: &str) -> Result<Similarity2> {
     let resolved = d.resolve_view(view).map_err(|e| bad(cmd, e.to_string()))?;
     let on = crate::drawing_view::on_sheet(s, d, view, cmd)?;

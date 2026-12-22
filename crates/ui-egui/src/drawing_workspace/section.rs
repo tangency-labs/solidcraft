@@ -36,8 +36,9 @@ use super::edge_pick::{self, Shape};
 /// How far beside a view's boundary the line may start, in paper mm: a cutting line runs past the
 /// part it cuts.
 const NEAR_MM: f64 = 20.0;
-/// The shortest line the tool takes, in paper mm (the Detail tool's least region).
-const LEAST_MM: f64 = 0.5;
+/// The shortest part of a line the tool and the line's grips take, in paper mm (the Detail tool's least
+/// region).
+pub(crate) const LEAST_MM: f64 = 0.5;
 /// The arrows' length on paper, in mm.
 const ARROW_MM: f64 = 6.0;
 
