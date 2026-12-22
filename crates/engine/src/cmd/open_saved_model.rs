@@ -490,8 +490,12 @@ fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
         }
     }
     // A face held another way can still bulge between the points looked at (#36318: a narrow bump
-    // in a wall).
-    if on.is_none() || !volume_changed(a, b) {
+    // in a wall): a flat one is measured by itself, whatever its share of the volume.
+    let (on_a, on_b) = on.as_ref()?;
+    if bulged(on_a, on_b, tol) {
+        return Some(FOLLOWS_ITS_CURVE.to_string());
+    }
+    if !volume_changed(a, b) {
         return None;
     }
     let flat = |body: &solidcraft_kernel::Body, i: usize| {
@@ -502,6 +506,48 @@ fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
     };
     let curved = (0..a.face_count()).filter(|i| flat(a, *i) && !flat(b, *i)).count();
     Some(if curved == 0 { CHANGED_SHAPE } else { FOLLOWS_ITS_CURVE }.to_string())
+}
+
+/// Whether a spline face of `b` runs along one of `a`'s flat faces, all round its edges, and leaves
+/// its plane by more than `tol` in between ([`strays`]).
+fn bulged(a: &Target, b: &Target, tol: f64) -> bool {
+    let plane = |f: usize| match solidcraft_kernel::face_surface_kind(a.body, f) {
+        solidcraft_kernel::FaceSurfaceKind::Analytic(solidcraft_kernel::FaceSurface::Plane { normal, point }) => {
+            Some((normal.vec(), [point.x, point.y, point.z]))
+        }
+        _ => None,
+    };
+    let near = tol + BASE_TOL;
+    (0..b.members).filter(|f| !analytic(b.body, *f)).any(|f| {
+        let Some(marks) = b.samples.get(f).filter(|marks| !marks.is_empty()) else { return false };
+        // The flat face it was: every edge point of the spline is on it.
+        let was = marks.last().map(|mark| a.near(*mark)).unwrap_or_default().into_iter().chain([f]).find_map(|m| {
+            let (n, o) = plane(m)?;
+            let off = move |p: [f64; 3]| ((p[0] - o[0]) * n.x + (p[1] - o[1]) * n.y + (p[2] - o[2]) * n.z).abs();
+            marks.iter().all(|p| off(*p) <= near).then_some(off)
+        });
+        was.is_some_and(|off| strays(b, f, off, near))
+    })
+}
+
+/// Whether spline face `f` of `on`'s body has a point farther than `near` by `off`, its distance
+/// from a plane. Looked at in each knot span at one more place along u and v than the degree: a
+/// polynomial that is 0 at that many places is 0 all along, so no bump lies between them, however
+/// narrow. A face whose net is not read cannot tell.
+fn strays(on: &Target, f: usize, off: impl Fn([f64; 3]) -> f64, near: f64) -> bool {
+    let Ok(net) = solidcraft_kernel::nets::face_net(on.body, f, solidcraft_kernel::nets::MAX_NET_POINTS) else { return false };
+    let [us, vs] = [0, 1].map(|k| {
+        let [lo, hi] = net.domain[k];
+        let n = net.degree[k] + 1;
+        let spans = net.knots[k].windows(2).map(|w| [w[0].max(lo), w[1].min(hi)]).filter(|[x, y]| y > x);
+        spans.flat_map(|[x, y]| (0..n).map(move |i| x + (y - x) * (i as f64 + 0.5) / n as f64)).collect::<Vec<f64>>()
+    });
+    us.iter().any(|u| {
+        vs.iter().any(|v| {
+            // (only what lies inside the face's loops is the face)
+            on.query.face_point(f, [*u, *v]).is_some_and(|p| off([p.x, p.y, p.z]) > near && on.query.face_contains(f, p, near))
+        })
+    })
 }
 
 /// Whether the volumes of `a` and `b` differ by more than either is known to: each body's boundary

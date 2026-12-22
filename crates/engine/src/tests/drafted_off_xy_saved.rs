@@ -161,3 +161,73 @@ fn features_lost_with_a_bump_on_a_body_joined_later_are_suppressed_too() {
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "no step fails: {:?}", opened.model.results);
     assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as 0.69.0 saved it");
 }
+
+/// `extrude-spline-side-bump-{003,0003}[-filleted]-0.69.0.sc`: the two designs above with the point
+/// raised only 0.03 and 0.003, saved by SolidCraft 0.69.0. The bump then adds 0.012 and 0.0012 mm3
+/// to 320: less than a body's tolerance times its area can hide, but the wall was flat and is a
+/// spline now, up to 2/3 of the raise off its plane (a cubic's middle basis value). Opened now,
+/// the body is kept as saved and said to have come out differently, for the same reason at any
+/// height; the fillet, which the wall no longer takes, stays suppressed, so no step fails; and
+/// Undo shows the rebuilt body, with its bump.
+#[test]
+fn a_low_bump_lost_by_0_69_0_is_kept_as_saved_and_said() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
+    for (height, file) in [(0.03, "03"), (0.003, "003")] {
+        for filleted in [false, true] {
+            let case = format!("raised {height}, filleted {filleted}");
+            let path = fixtures.join(format!("extrude-spline-side-bump-0{file}{}-0.69.0.sc", if filleted { "-filleted" } else { "" }));
+            let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+            run(&mut opened, "doc.open", json!({"path": path}));
+            let volume = |s: &mut Session| body_volumes(s).into_iter().map(|(_, v)| v).sum::<f64>();
+            let saved = if filleted { 320.0 - (1.0 - PI / 4.0) * 0.25 * 8.0 } else { 320.0 };
+            assert!((volume(&mut opened) - saved).abs() < 1e-6, "{case}: shown as saved");
+            let said = opened.settle_recheck(true).join(" ");
+            assert!(said.contains("Body1 came out differently") && said.contains("The body as it was saved is kept"), "{case}: {said}");
+            assert!(said.contains("a flat side now follows the curve it was drawn with"), "{case}: {said}");
+            assert!((volume(&mut opened) - saved).abs() < 1e-6, "{case}: kept as saved");
+            assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{case}: no step fails: {:?}", opened.model.results);
+            assert_eq!(said.contains("so it is suppressed in the timeline"), filleted, "{case}: {said}");
+            assert_eq!(opened.doc.features.iter().any(|f| f.name == "Fillet1" && f.suppressed), filleted, "{case}");
+            run(&mut opened, "edit.undo", json!({}));
+            let bumped = 320.0 + height * 0.04 * 10.0;
+            let got = volume(&mut opened);
+            assert!((got - bumped).abs() < 1e-6, "{case}: {got} against {bumped} rebuilt");
+        }
+    }
+}
+
+/// A Fillet, Chamfer, Shell or Offset Face on a side with a narrow bump (#36318: the wall above,
+/// the point at x = 2.84 raised 0.3, 0.03 or 0.003) that is refused says where the bump is, half
+/// way up the wall at that point, and what helps. One on another side is made, and one refused
+/// there for its own size doesn't blame the bump.
+#[test]
+fn a_feature_refused_at_a_narrow_bump_names_it() {
+    let wall = |height: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let points: Vec<[f64; 2]> = (0..=200).map(|i| [f64::from(i) * 0.04, if i == 71 { height } else { 0.0 }]).collect();
+        run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+        run(&mut s, "sketch.line", json!({"points": [[8, 0], [8, -4], [0, -4], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10}));
+        s
+    };
+    let note = "The flat side at (2.840, 0.000, 5.000) has a narrow bump, which is in the way. Straighten the spline";
+    for height in [0.3, 0.03, 0.003] {
+        // (a refused command leaves the design as it was)
+        let mut s = wall(height);
+        for (id, params) in [
+            ("solid.fillet", json!({"edges": [[5, 0, 10]], "radius": 0.5})),
+            ("solid.chamfer", json!({"edges": [[5, 0, 10]], "distance": 0.3})),
+            ("solid.shell", json!({"faces": [[4, -2, 10]], "thickness": 0.5})),
+            ("solid.offset_face", json!({"faces": [[5, 0, 5]], "distance": 1})),
+        ] {
+            let refused = s.execute(id, &params).map(|_| ()).unwrap_err().to_string();
+            assert!(refused.contains(note), "raised {height}, {id}: {refused}");
+            assert!(solidcraft_doc::bump_note::bump_note(&refused).is_some_and(|n| n.starts_with(note)), "{refused}");
+        }
+        let refused = s.execute("solid.fillet", &json!({"edges": [[4, -4, 10]], "radius": 50})).map(|_| ()).unwrap_err().to_string();
+        assert!(!refused.contains("narrow bump"), "{refused}");
+        run(&mut s, "solid.fillet", json!({"edges": [[4, -4, 10]], "radius": 0.4}));
+    }
+}
