@@ -2428,8 +2428,11 @@ pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [u
             .collect()
     };
     let walls = solidcore_ops::loft_relimit::relimit_between_sections(body.record(), sections.len(), keep, &sample).map_err(relimit_failure)?;
+    // One wall has nothing to be sewn to: sewn all the same, a part that ends where it starts (the
+    // loft runs out and back through one place) would be sewn to itself there, which is refused.
+    let sew = walls.len() > 1;
     let pieces = walls.into_iter().enumerate().map(|(i, wall)| (wall, vec![record::from_face(0, i, Change::Modified)])).collect();
-    let step = sheet_of(pieces, true, &[body])?;
+    let step = sheet_of(pieces, sew, &[body])?;
     // A loft through sketch sections is made from no operand bodies: its history names profile
     // segments, which the composed history keeps.
     Ok(record::after(step, body, &[]))

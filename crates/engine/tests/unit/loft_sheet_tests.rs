@@ -212,14 +212,22 @@ fn a_shifted_loft_saved_by_0_69_0_says_it_came_out_differently() {
 }
 
 /// A surface loft through 20 long lines along x at the given (y, z), whole and kept between each
-/// pair of sections in `keeps`: the bodies' areas, the whole's first.
-fn kept_areas(at: &[[f64; 2]], keeps: &[[usize; 2]]) -> (Session, Vec<f64>) {
+/// pair of sections in `keeps`: the bodies' areas, the whole's first. `bent`: each section is two
+/// lines instead, meeting 2 across from the middle of the one, so the loft has two walls.
+fn kept_areas(at: &[[f64; 2]], keeps: &[[usize; 2]], bent: bool) -> (Session, Vec<f64>) {
     let mut s = crate::session();
     let mut sections = Vec::new();
     for (i, [y, z]) in at.iter().enumerate() {
         let name = format!("S{i}");
-        line_section(&mut s, &name, *y, *z);
-        sections.push(json!({"sketch": name, "curves": ["l"]}));
+        if bent {
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+            run(&mut s, "sketch.line", json!({"points": [[-10, y], [0, y + 2.0], [10, y]], "ids": ["l", "m"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            sections.push(json!({"sketch": name, "curves": ["l", "m"]}));
+        } else {
+            line_section(&mut s, &name, *y, *z);
+            sections.push(json!({"sketch": name, "curves": ["l"]}));
+        }
     }
     run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Whole"}));
     let mut areas = vec![measure(&s, "Whole").area];
@@ -239,7 +247,7 @@ fn kept_areas(at: &[[f64; 2]], keeps: &[[usize; 2]]) -> (Session, Vec<f64>) {
 #[test]
 fn a_surface_loft_that_comes_back_to_its_first_section_is_kept_by_the_sections_order() {
     let ring = [[0.0, 0.0], [10.0, 10.0], [0.0, 25.0], [-10.0, 10.0], [0.0, 0.0]];
-    let (s, areas) = kept_areas(&ring, &[[0, 1], [1, 2], [2, 3], [3, 4], [1, 4], [2, 4]]);
+    let (s, areas) = kept_areas(&ring, &[[0, 1], [1, 2], [2, 3], [3, 4], [1, 4], [2, 4]], false);
     let [whole, first, second, third, last, past_first, half] = areas[..] else { panic!("{areas:?}") };
     let same = |a: f64, b: f64, what: &str| assert!((a - b).abs() < 1e-6 * whole, "{what}: {a} vs {b}");
     same(last, first, "the last part is the first's mirror image");
@@ -255,12 +263,13 @@ fn a_surface_loft_that_comes_back_to_its_first_section_is_kept_by_the_sections_o
 /// A loft that runs out to its third section and back through its second again (the fourth is on
 /// the same line), and one whose fourth section is 2e-4 off the second. A part that starts or ends
 /// at one of the two is cut there and not at the other, by the sections' order, and each part with
-/// the rest makes up the whole.
+/// the rest makes up the whole, one wall or two. The part between the two starts and ends on one
+/// line.
 #[test]
 fn a_surface_loft_that_runs_out_and_back_is_kept_by_the_sections_order() {
-    for off in [0.0, 2e-4] {
+    for (off, bent) in [(0.0, false), (2e-4, false), (0.0, true)] {
         let there_and_back = [[0.0, 0.0], [0.0, 10.0], [12.0, 20.0], [off, 10.0], [-15.0, 5.0]];
-        let (s, areas) = kept_areas(&there_and_back, &[[0, 1], [1, 4], [0, 3], [3, 4], [1, 3]]);
+        let (s, areas) = kept_areas(&there_and_back, &[[0, 1], [1, 4], [0, 3], [3, 4], [1, 3]], bent);
         let [whole, first, rest, to_fourth, last, middle] = areas[..] else { panic!("{areas:?}") };
         let same = |a: f64, b: f64, what: &str| assert!((a - b).abs() < 1e-6 * whole, "{off}, {what}: {a} vs {b}");
         same(first + rest, whole, "cut at the second section");
