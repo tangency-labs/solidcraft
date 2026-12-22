@@ -28,27 +28,6 @@ impl SectionRay {
     }
 }
 
-/// The surviving endpoints of a display segment using the renderer's shared ray interval.
-pub fn section_segment(
-    segment: [Vec3; 2],
-    span: impl FnOnce(Vec3, Vec3) -> Option<[f64; 2]>,
-) -> Option<[Vec3; 2]> {
-    kernel::section_segment(segment.map(vec3), |o, d| {
-        span(record_vec3(o), record_vec3(d))
-    })
-    .map(|s| s.map(record_vec3))
-}
-
-/// Whether the entire rational control hull is on a plane's discarded side.
-pub fn section_excludes_hull(
-    origin: Vec3,
-    normal: Vec3,
-    slack: f64,
-    controls: impl ExactSizeIterator<Item = [f64; 4]>,
-) -> bool {
-    kernel::section_excludes_hull(vec3(origin), vec3(normal), slack, controls)
-}
-
 /// Whether every point of the enclosed rational control hull is on the discarded side.
 pub fn section_excludes_enclosed_hull(
     origin: Vec3,
@@ -57,23 +36,6 @@ pub fn section_excludes_enclosed_hull(
     controls: impl ExactSizeIterator<Item = [[f64; 2]; 4]>,
 ) -> bool {
     kernel::section_excludes_enclosed_hull(vec3(origin), vec3(normal), slack, controls)
-}
-
-/// Wound polygon left by sectioning one display triangle. Each plane is an
-/// origin and a normal pointing towards the side to remove.
-pub fn section_triangle(
-    triangle: [Vec3; 3],
-    planes: impl IntoIterator<Item = (Vec3, Vec3)>,
-    plane_limit: usize,
-) -> Vec<Vec3> {
-    kernel::section_triangle(
-        triangle.map(vec3),
-        planes.into_iter().map(|(o, n)| (vec3(o), vec3(n))),
-        plane_limit,
-    )
-    .into_iter()
-    .map(record_vec3)
-    .collect()
 }
 
 /// Native UV Bernstein restrictions retaining the source coefficient enclosures.

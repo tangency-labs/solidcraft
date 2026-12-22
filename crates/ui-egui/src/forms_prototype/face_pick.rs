@@ -48,7 +48,7 @@ impl RetainedContext {
             return Err(CaptureError::ContextNotReady);
         }
         let mut records = Vec::new();
-        for entry in context::retained_entries(app).filter(|entry| !entry.mesh_reference) {
+        for entry in context::retained_entries(app) {
             if records.len() >= ray::MAX_CONTEXT {
                 return Err(CaptureError::GeometryBudget);
             }
@@ -64,7 +64,7 @@ impl RetainedContext {
             return false;
         }
         let mut before = self.records.iter();
-        for entry in context::retained_entries(app).filter(|entry| !entry.mesh_reference) {
+        for entry in context::retained_entries(app) {
             let (Some(old), Some(new)) = (before.next(), &entry.exact) else { return false };
             if !new.try_record().is_ok_and(|record| std::ptr::eq(old.as_ref(), record)) {
                 return false;

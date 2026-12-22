@@ -448,41 +448,9 @@ impl SectionRay {
     }
 }
 
-/// Clip the finite segment with the renderer's ray/half-space interval. The
-/// callback receives its homogeneous line parameterization, from 0 to 1.
-pub fn section_segment(
-    [a, b]: [Vec3; 2],
-    span: impl FnOnce(Vec3, Vec3) -> Option<[f64; 2]>,
-) -> Option<[Vec3; 2]> {
-    let dir = b - a;
-    let [low, high] = span(a, dir)?;
-    if low.is_nan() || high.is_nan() {
-        return None;
-    }
-    let (low, high) = (low.max(0.), high.min(1.));
-    if low >= high {
-        return None;
-    }
-    let clipped = [
-        if low == 0. { a } else { a + dir * low },
-        if high == 1. { b } else { a + dir * high },
-    ];
-    clipped.iter().all(|p| p.is_finite()).then_some(clipped)
-}
-
-/// A positive rational hull lies wholly on the discarded side of a section
-/// plane only if every homogeneous control lies strictly beyond its tolerance.
-/// Evaluate n·(xyz - w*origin) - w*slack directly with outward intervals.
-pub fn section_excludes_hull(
-    origin: Vec3,
-    normal: Vec3,
-    slack: f64,
-    controls: impl ExactSizeIterator<Item = [f64; 4]>,
-) -> bool {
-    section_excludes_enclosed_hull(origin, normal, slack, controls.map(|p| p.map(|x| [x, x])))
-}
-
-/// As the exact-control version, with each source coefficient outward enclosed.
+/// Whether a positive rational hull lies wholly on the discarded side of a section plane: every
+/// homogeneous control, given as an outward enclosure, lies strictly beyond its tolerance.
+/// Evaluates n·(xyz - w*origin) - w*slack directly with outward intervals.
 pub fn section_excludes_enclosed_hull(
     origin: Vec3,
     normal: Vec3,
@@ -517,38 +485,6 @@ pub fn section_excludes_enclosed_hull(
     })
 }
 
-/// Clip a display triangle against at most `plane_limit` planes. The retained side
-/// of each plane is the half-space opposite its normal. The boundary retains
-/// the triangle's winding order and can be drawn as a convex polygon.
-pub fn section_triangle(
-    triangle: [Vec3; 3],
-    planes: impl IntoIterator<Item = (Vec3, Vec3)>,
-    plane_limit: usize,
-) -> Vec<Vec3> {
-    let mut polygon = triangle.to_vec();
-    let mut clipped = Vec::new();
-    for (origin, normal) in planes.into_iter().take(plane_limit) {
-        let Some(mut start) = polygon.last().copied() else {
-            break;
-        };
-        let mut a = normal.dot(start - origin);
-        for &end in &polygon {
-            let b = normal.dot(end - origin);
-            if (a < 0.0 && b > 0.0) || (a > 0.0 && b < 0.0) {
-                clipped.push(start + (end - start) * (a / (a - b)));
-            }
-            if b <= 0.0 {
-                clipped.push(end);
-            }
-            start = end;
-            a = b;
-        }
-        std::mem::swap(&mut clipped, &mut polygon);
-        clipped.clear();
-    }
-    polygon
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,49 +502,15 @@ mod tests {
         assert!(SectionRay::new(Vec3::ZERO, Vec3::X, [-5., -2.]).is_none());
     }
     #[test]
-    fn section_segment_uses_the_rendered_line_and_rejects_an_empty_span() {
-        let segment = [Vec3::X * 2., Vec3::X * 10.];
-        assert_eq!(
-            section_segment(segment, |o, d| {
-                assert_eq!(o, Vec3::X * 2.);
-                assert_eq!(d, Vec3::X * 8.);
-                Some([0.25, 0.75])
-            }),
-            Some([Vec3::X * 4., Vec3::X * 8.])
-        );
-        assert!(section_segment(segment, |_, _| Some([1., 2.])).is_none());
-    }
-    #[test]
     fn section_hull_needs_all_positive_controls_beyond_the_slack() {
         let (o, n) = (Vec3::X * 2., Vec3::X);
-        let test = |net: &[[f64; 4]]| section_excludes_hull(o, n, 0.5, net.iter().copied());
+        let test = |net: &[[f64; 4]]| {
+            let enclosed = net.iter().map(|p| p.map(|x| [x, x]));
+            section_excludes_enclosed_hull(o, n, 0.5, enclosed)
+        };
         assert!(test(&[[6., 0., 0., 2.], [3., 1., 0., 1.]]));
         assert!(!test(&[[5., 0., 0., 2.], [3., 1., 0., 1.]]));
         assert!(!test(&[[3., 1., 0., 0.]]));
-    }
-
-    #[test]
-    fn section_triangle_preserves_winding_through_two_cuts() {
-        let p = |x, y| Vec3::new(x, y, 0.0);
-        let triangle = [p(-2.0, -2.0), p(2.0, -2.0), p(0.0, 2.0)];
-        assert_eq!(
-            section_triangle(triangle, [(Vec3::ZERO, Vec3::X), (Vec3::ZERO, Vec3::Y)], 2),
-            [p(-1.0, 0.0), p(-2.0, -2.0), p(0.0, -2.0), p(0.0, 0.0)]
-        );
-        assert_eq!(
-            section_triangle(triangle, [(Vec3::ZERO, Vec3::Z)], 1),
-            triangle
-        );
-        assert!(section_triangle(triangle, [(p(0.0, -3.0), Vec3::Y)], 1).is_empty());
-        let accepted = std::iter::repeat_n((Vec3::ZERO, Vec3::Z), 2);
-        assert_eq!(
-            section_triangle(
-                triangle,
-                accepted.chain(std::iter::repeat((p(0.0, -3.0), Vec3::Y))),
-                2
-            ),
-            triangle
-        );
     }
 
     /// The kernel's ray frame before it moved to `cad_geom::ray_frame`, verbatim.

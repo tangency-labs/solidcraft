@@ -190,6 +190,10 @@ pub fn boolean(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
 pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result<Option<Body>> {
     let both = [a, b];
     usable("SmApiBoolean", &both)?;
+    // (#33616) the operation whose solids met but none of whose intersection could be
+    // imprinted: refused here by that reason. Only here: inside a fillet or an offset the same
+    // kernel failure stays the generic one their fallbacks act on.
+    let not_imprinted = std::cell::Cell::new(None);
     let d = run_taking("SmApiBoolean", &operands(&both), |k| {
         let [a, b] = &both;
         let mut operands = [take(a), take(b)];
@@ -203,8 +207,26 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         } else {
             sm::boolean(k, ca, cb, operation(op)).map(|out| out.result)
         };
-        finish_or_refute_empty(k, res, witnesses, expect, contract)
-    })?;
+        let done = finish_or_refute_empty(k, res, witnesses, expect, contract);
+        if let Err(e) = &done {
+            if matches!(
+                e.boolean_failure(),
+                Some(BooleanFailure::IntersectionNotImprinted)
+            ) {
+                not_imprinted.set(Some(e.operation()));
+            }
+        }
+        done
+    });
+    let d = match (d, not_imprinted.get()) {
+        (Err(_), Some(operation)) => {
+            return Err(Error::Refused {
+                operation,
+                reason: BooleanFailure::INTERSECTION_NOT_IMPRINTED,
+            })
+        }
+        (d, _) => d?,
+    };
     result(d, Ok(None))
 }
 

@@ -572,6 +572,7 @@ impl Span {
     }
 }
 
+/// [`Span`] of the ray `at + dir·t`; None when the section has no planes or keeps no part of it.
 fn kept_span(at: Vec3, dir: Vec3, clip: &[(Vec3, f64)], margin: f64) -> Option<Span> {
     if clip.is_empty() {
         return None;
@@ -687,6 +688,7 @@ mod tests {
         assert_eq!(section_ray_span(Vec3::X, planes), Some(([f64::NEG_INFINITY, 4.0], None)));
     }
 
+    /// Lines are cut by the section in 3D: the kept piece ends on the plane.
     #[test]
     fn section_clips_lines_at_the_plane() {
         let clip = [(Vec3::X, 2.0)];

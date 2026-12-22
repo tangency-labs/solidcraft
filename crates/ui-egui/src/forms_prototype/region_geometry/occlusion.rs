@@ -2698,7 +2698,6 @@ mod tests {
             color: None,
             exact: None,
             detached_companion: false,
-            mesh_reference: false,
         });
         for perspective in [false, true] {
             let proj = projection(perspective);

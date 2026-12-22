@@ -13,6 +13,9 @@
 //! - [`thicken`]: a sheet thickened, or moved back by half first.
 //! - [`offset_sheet`]: every face of a sheet moved onto its surface's offset
 //!   (`SmApiOffsetBrepFull`).
+//! - [`offset_sheet_joined`]: a sheet's faces moved as one sheet, extended or trimmed to meet
+//!   across their sharp edges (the construction's one-sided thicken, #32027);
+//!   [`sheet_turns_sharply`] says whether a sheet has such an edge.
 //! - [`offset_solid`]: a closed solid grown or shrunk, its convex edges extended or rounded.
 //! - [`certified_offset_net`]: the certified B-spline that stands in for an implicit offset
 //!   surface where the offset cannot be kept (an export).
@@ -26,6 +29,9 @@
 use solidcore::error::offset::OffsetFailure;
 use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
+use solidcore::offset::construction::extract::ConstructionOptions;
+use solidcore::offset::construction::extract_sheet::construct_offset_sheet;
+use solidcore::offset::construction::mitres::sheet_meets_sharply;
 use solidcore::offset::draft::{draft_surface, refuse_closing_wall, Draft, DraftRefusal};
 use solidcore::offset::offset_executive::by_shell::{offset_by_shell, shell_by_shell};
 use solidcore::offset::offset_executive::closed_thicken::{
@@ -33,7 +39,8 @@ use solidcore::offset::offset_executive::closed_thicken::{
 };
 use solidcore::offset::offset_executive::p1::certified_offset_surface;
 use solidcore::offset::offset_executive::p2::{
-    local_operation_simple, offset_brep_simple, shell_brep_simple, OffsetOptions, ShellOptions,
+    inset_cutting_necks, local_operation_simple, offset_brep_simple, shell_brep_simple,
+    OffsetOptions, ShellOptions,
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
@@ -43,8 +50,13 @@ use solidcore::offset::wall_room::{
     face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
 };
 use solidcore::surface::surface::{Surface, SurfaceKind};
+use solidcore::topology::brep::local_events::{
+    classify_planar, Decision, EventKind as LocalKind, EventReport,
+    Unclassified as LocalUnclassified,
+};
 use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
 use solidcore::topology::brep::p2::is_manifold_solid;
+use solidcore::topology::brep::sheet::turn_over_sheet;
 use solidcore::{Brep, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Proof};
@@ -140,6 +152,22 @@ pub fn certified_offset_net(
         }
         _ => Ok(None),
     }
+}
+
+/// Whether the offsets by `distance` of the B-spline `net`'s two sides meet within `tolerance`
+/// across each of its interior knots of multiplicity its degree, proved in exact Bernstein
+/// arithmetic ([`solidcore::offset::construction::sheets::c0_joints_meet`]): the net is
+/// tangent continuous there closely enough that an offset of it is one surface, not a crease.
+/// `false` for a distance that is not finite or a tolerance that is not positive.
+///
+/// # Errors
+/// The kernel's: a net whose knots or patches cannot be read.
+pub fn offset_joints_meet(
+    net: &solidcore::nurbs::srf_basic::Surface,
+    distance: f64,
+    tolerance: f64,
+) -> solidcore::Result<bool> {
+    solidcore::offset::construction::sheets::c0_joints_meet(net, distance, tolerance)
 }
 
 /// (#18568) For a shell that failed without saying why: where a face of `b` has an outline
@@ -309,6 +337,9 @@ fn offset_refused(
         OffsetFailure::Collapses {
             distance, radius, ..
         } => OffsetRefusal::Collapses { distance, radius },
+        OffsetFailure::NarrowerThanWall { distance, .. } => {
+            OffsetRefusal::NarrowerThanWall { distance }
+        }
         OffsetFailure::WallsMeetAcross {
             distance, largest, ..
         } => OffsetRefusal::WallsMeetAcross { distance, largest },
@@ -361,6 +392,31 @@ fn offset_refused(
             ends,
             rims,
         },
+        OffsetFailure::SheetFaceVanishes { distance, .. } => {
+            OffsetRefusal::SheetFaceVanishes { distance }
+        }
+        OffsetFailure::SheetOffsetEmpty { distance } => {
+            OffsetRefusal::SheetOffsetEmpty { distance }
+        }
+        OffsetFailure::SheetNonManifold { edge } => OffsetRefusal::SheetNonManifold {
+            edge: edge_index(index(EntityRef::Edge(edge))),
+        },
+        OffsetFailure::SheetClosedBesideOpen { .. } => OffsetRefusal::SheetClosedBesideOpen,
+        OffsetFailure::SheetNotJoined {
+            defect,
+            stage,
+            cause,
+            edge,
+            unextended,
+            ..
+        } => OffsetRefusal::SheetNotJoined {
+            defect,
+            stage,
+            cause,
+            edge: edge.and_then(|e| edge_index(index(EntityRef::Edge(e)))),
+            unextended: unextended.map(|(kind, _)| kind),
+            unextended_operation: unextended.map(|(_, operation)| operation),
+        },
         OffsetFailure::Unsound { what } => match unsound(what, index) {
             Some(what) => OffsetRefusal::Unsound { what },
             None => unnamed(&o),
@@ -379,6 +435,14 @@ fn offset_refused(
 fn face_index(e: Option<RecordEntity>) -> Option<usize> {
     match e {
         Some(RecordEntity::Face(i)) => Some(i),
+        _ => None,
+    }
+}
+
+/// A record edge's index, `None` for another entity or none.
+fn edge_index(e: Option<RecordEntity>) -> Option<usize> {
+    match e {
+        Some(RecordEntity::Edge(i)) => Some(i),
         _ => None,
     }
 }
@@ -593,6 +657,9 @@ fn replace_closed(
     made: Brep,
     expect: Expect,
 ) -> solidcore::Result<Result<()>> {
+    // (a runaway offset fit raises the body's tolerance: its other faces are stated at it)
+    let mut made = made;
+    solidcore::topology::face::p3::raise_faces_to_body_tolerance(&mut made)?;
     Ok(finish_closed(k, made, expect)?.map(|r| *b = r))
 }
 
@@ -650,6 +717,17 @@ pub fn shell_with(
             reason = "the asked thickness's size: a sign, not geometry"
         )]
         let inward = -thickness;
+        // A uniform prism opened at one end face: the body less the prism of its section moved
+        // in by the wall, in closed form, where the kernel proves the route covers it
+        // (`prism_shell`); every other shell as before.
+        if thickness < 0.0 && expect.solid() {
+            if let Some(made) = solidcore::prism::shell::prism_shell(k, b, &open, inward)? {
+                return match contract {
+                    Contract::Proved => replace_keeping(k, b, made, expect, kept),
+                    Contract::Closed => replace_closed(k, b, made, expect),
+                };
+            }
+        }
         if thickness < 0.0 && expect.solid() {
             // Proved: the expect proved the input a valid solid facing out just now. Closed: the
             // input counts as a solid by its topology (the contract), so its orientation is
@@ -751,6 +829,19 @@ pub fn offset_faces_with(
         // once built (`ring_failed`): its edit is rolled back with the body, so the general move
         // starts from the body as it was, and the ring never refuses a wall the general move
         // would move. A cancelled call, or one out of fuel, stops there.
+        // A whole torus (one face) moved past its hole: the solid's every face moved, so the
+        // move is the solid's offset, trimmed at the axis as [`offset_solid`] trims it (the
+        // general move keeps the tube crossing itself through the axis, and is refused). The
+        // face made keeps the moved face's attributes, as a face the general move moves does.
+        if let [f] = picked.as_slice() {
+            if let Some(mut made) = torus_grown_past_its_hole(k, b, distance)? {
+                carry_face_attributes(b, *f, &mut made)?;
+                return match contract {
+                    Contract::Proved => replace_keeping(k, b, made, expect, kept),
+                    Contract::Closed => replace_closed(k, b, made, expect),
+                };
+            }
+        }
         let ring = match picked.as_slice() {
             [f] => match solidcore::topology::brep::local_operation::offset_complete_cylinder(
                 k, b, *f, distance,
@@ -764,11 +855,36 @@ pub fn offset_faces_with(
             _ => false,
         };
         if !ring {
+            // (the general move leaves its B-rep unspecified where it fails: the rings' retry
+            // below starts from this copy of the body as it was)
+            let before = if picked.len() > 1 {
+                Some(b.clone_standing_for_self()?)
+            } else {
+                None
+            };
             let mut exec = OffsetFacesExecutive::new();
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
-                return Ok(Err(
-                    faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)))
-                ));
+                let refused =
+                    faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)));
+                if let Some(before) = before {
+                    *b = before;
+                }
+                // (not upstream) several complete cylinder walls whose rings reach each other
+                // (two holes grown until they merge): the general move leaves the walls that
+                // cross uncut and is refused; they move by their rings together instead
+                let rings = picked.len() > 1
+                    && match solidcore::topology::brep::local_operation::offset_complete_cylinders(
+                        k, b, &picked, distance,
+                    ) {
+                        Ok(found) => found.is_some(),
+                        Err(e) => match ring_failed(status(e, &in_order(order))) {
+                            Some(stop) => return Ok(Err(stop)),
+                            None => false,
+                        },
+                    };
+                if !rings {
+                    return Ok(Err(refused));
+                }
             }
         }
         let moved = std::mem::take(b);
@@ -777,6 +893,29 @@ pub fn offset_faces_with(
             Contract::Closed => replace_closed(k, b, moved, expect),
         }
     })?
+}
+
+/// Gives every face of `made` the attributes face `f` of `b` carries: `made` is built in `f`'s
+/// place, so it carries what rides on `f` (its tags among them), as a face a local operation
+/// moves keeps them.
+///
+/// # Errors
+/// The kernel's, from the face walk and the attribute writes.
+fn carry_face_attributes(b: &Brep, f: FaceId, made: &mut Brep) -> solidcore::Result<()> {
+    // (a copy as the kernel's propagation places one: no users yet; a temporary one is not
+    // passed on)
+    let carried: Vec<Attribute> = b
+        .entity_attributes(EntityRef::Face(f))
+        .into_iter()
+        .filter(|(_, a)| a.behavior() != Behavior::Temp)
+        .map(|(_, a)| a.make_copy())
+        .collect();
+    for g in solidcore::topology::brep::p1::faces(made, None)? {
+        for a in &carried {
+            made.add_attribute(EntityRef::Face(g), a.make_copy())?;
+        }
+    }
+    Ok(())
 }
 
 /// Rotate one face's supporting surface about `axis` through `origin` by `angle` radians,
@@ -879,6 +1018,273 @@ pub fn transform_face_with(
     })?
 }
 
+/// The topology events that moving the record faces `faces` by `motion` causes, and how much of
+/// the motion each one needs, without building the result (solidcore #3608, step L2).
+///
+/// Only planar faces are followed: a vertex of a moved face where three planes meet moves on a
+/// closed-form path, and an edge there whose length reaches zero is an event. A face whose
+/// edges all reach zero together closes to a point, and one whose edges all but two that do
+/// not touch reach zero together closes to an edge. A moved face whose plane comes to lie on a
+/// neighbour's plane, the normals the same way, is an event too; a face that closes between
+/// them makes two faces neighbours. The rest is named in [`LocalEvents::unclassified`]. The
+/// body is only read.
+///
+/// ```
+/// use solidcore_ops::make_box;
+/// use solidcore_ops::offset::{local_events, EventKind, Motion};
+///
+/// let b = make_box([0.0; 3], [10.0, 10.0, 15.0]).unwrap();
+/// let order = b.to_record().unwrap().1;
+/// // the top is the face whose centroid is at z = 15
+/// let top = (0..order.faces.len())
+///     .find(|&f| b.face_centroid(&order, f, 1e-8).unwrap().centroid[2] == 15.0)
+///     .unwrap();
+/// let down = Motion { translate: [0.0, 0.0, -20.0], origin: [0.0; 3], axis: [0.0, 0.0, 1.0], angle: 0.0 };
+/// let found = local_events(&b, &order, &[top], down).unwrap();
+/// // three quarters of the way down the four side edges shrink to points, and so each side
+/// // closes to an edge (its top edge meets its bottom edge)
+/// let edges = found.events.iter().filter(|e| matches!(e.kind, EventKind::EdgeVanishes { .. }));
+/// let sides = found.events.iter().filter(|e| matches!(e.kind, EventKind::FaceToEdge { .. }));
+/// assert_eq!((edges.count(), sides.count()), (4, 4));
+/// assert!(found.events.iter().all(|e| e.t[0] <= 0.75 && 0.75 <= e.t[1]));
+/// ```
+///
+/// # Errors
+/// [`Error::Argument`] for a face past the record or not in the body, a motion that is not
+/// finite or a turn with no axis; the kernel's own refusal of a read.
+pub fn local_events(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    motion: Motion,
+) -> Result<LocalEvents> {
+    let Motion {
+        translate,
+        origin,
+        axis,
+        angle,
+    } = motion;
+    let picked = faces
+        .iter()
+        .map(|&f| order::face(order, f))
+        .collect::<Result<Vec<FaceId>>>()?;
+    let motion = FaceMotion::new(
+        Vec3::from_array(translate),
+        Vec3::from_array(origin),
+        Vec3::from_array(axis),
+        angle,
+    )
+    .map_err(|_| Error::Argument)?;
+    let report = read_body("LocalEvents", body, |k, b| {
+        let in_body = b.face_list();
+        if !picked.iter().all(|f| in_body.contains(f)) {
+            return Ok(Err(Error::Argument));
+        }
+        Ok(match classify_planar(k, b, &picked, &motion) {
+            Ok(r) => Ok(r),
+            Err(e) => Err(status(e, &in_order(order))),
+        })
+    })??;
+    LocalEvents::in_record(&report, order)
+}
+
+/// What [`local_events`] found: the events in order of their fraction of the motion, and what
+/// it could not follow.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LocalEvents {
+    /// The events in `(0, 1]` of the motion, earliest first.
+    pub events: Vec<Event>,
+    /// What could not be followed, each once.
+    pub unclassified: Vec<Unclassified>,
+}
+
+/// One topology event of a face move.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Event {
+    /// What happens.
+    pub kind: EventKind,
+    /// The fraction of the motion at which it happens, as an enclosure `[lo, hi]`.
+    pub t: [f64; 2],
+    /// How it was decided.
+    pub decided: Decided,
+}
+
+/// A topology event, with record indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    /// Record edge `edge` shrinks to a point.
+    EdgeVanishes {
+        /// The record edge.
+        edge: usize,
+    },
+    /// Record face `face` closes to an edge.
+    FaceToEdge {
+        /// The record face.
+        face: usize,
+    },
+    /// Record face `face` closes to a point.
+    FaceToPoint {
+        /// The record face.
+        face: usize,
+    },
+    /// Two record faces come to lie on one plane.
+    Cosurface {
+        /// The record faces: the moved one, then the neighbour.
+        faces: [usize; 2],
+    },
+}
+
+/// How an [`Event`] was decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decided {
+    /// By exact signs.
+    Exact,
+    /// By a certified enclosure of one root.
+    Certified,
+    /// The enclosure cannot tell the event from none: count it as an event.
+    Ambiguous,
+}
+
+/// What [`local_events`] could not follow, with record indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unclassified {
+    /// A face at a moved vertex is not a plane.
+    NotPlanar {
+        /// The record face.
+        face: usize,
+    },
+    /// A moved vertex where other than three faces meet.
+    VertexDegree {
+        /// The record vertex.
+        vertex: usize,
+        /// How many faces meet there.
+        degree: usize,
+    },
+    /// The planes at a moved vertex become parallel during the motion.
+    Degenerate {
+        /// The record vertex.
+        vertex: usize,
+    },
+    /// An edge whose length has no closed form here.
+    NotClosedForm {
+        /// The record edge.
+        edge: usize,
+    },
+    /// A turn and a move together, or a turn of more than a full turn.
+    Motion,
+    /// A moved vertex whose exact arithmetic leaves the range of doubles.
+    OutOfRange {
+        /// The record vertex.
+        vertex: usize,
+    },
+    /// A moved face and a neighbour whose exact arithmetic leaves the range of doubles, so
+    /// whether they come to lie on one plane is not decided.
+    OutOfRangeFaces {
+        /// The record faces: the moved one, then the neighbour.
+        faces: [usize; 2],
+    },
+    /// A record face of other than one loop that loses edges: whether it closes is not
+    /// followed.
+    Loops {
+        /// The record face.
+        face: usize,
+    },
+    /// A record face with no known side, so which way it faces is not known.
+    Orientation {
+        /// The record face.
+        face: usize,
+    },
+}
+
+impl LocalEvents {
+    /// The kernel's report with its entities as record indices; [`Error::Argument`] for an
+    /// entity `order` does not hold.
+    fn in_record(report: &EventReport, order: &Order) -> Result<Self> {
+        let at = |list: &[_], id| list.iter().position(|x| *x == id).ok_or(Error::Argument);
+        let face = |f: FaceId| at(&order.faces, f);
+        let edge = |e| {
+            order
+                .edges
+                .iter()
+                .position(|x| *x == e)
+                .ok_or(Error::Argument)
+        };
+        let vertex = |v| {
+            order
+                .vertices
+                .iter()
+                .position(|x| *x == v)
+                .ok_or(Error::Argument)
+        };
+        let events = report
+            .events
+            .iter()
+            .map(|e| {
+                let kind = match e.kind {
+                    LocalKind::EdgeVanishes { edge: x } => {
+                        EventKind::EdgeVanishes { edge: edge(x)? }
+                    }
+                    LocalKind::FaceToEdge { face: x } => EventKind::FaceToEdge { face: face(x)? },
+                    LocalKind::FaceToPoint { face: x } => EventKind::FaceToPoint { face: face(x)? },
+                    LocalKind::Cosurface { faces: [x, y] } => EventKind::Cosurface {
+                        faces: [face(x)?, face(y)?],
+                    },
+                };
+                let decided = match e.decided {
+                    Decision::Exact => Decided::Exact,
+                    Decision::Certified => Decided::Certified,
+                    Decision::Ambiguous => Decided::Ambiguous,
+                };
+                Ok(Event {
+                    kind,
+                    t: [e.at.lo, e.at.hi],
+                    decided,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let unclassified = report
+            .unclassified
+            .iter()
+            .map(|u| {
+                Ok(match *u {
+                    LocalUnclassified::NotPlanar { face: x } => {
+                        Unclassified::NotPlanar { face: face(x)? }
+                    }
+                    LocalUnclassified::VertexDegree { vertex: x, degree } => {
+                        Unclassified::VertexDegree {
+                            vertex: vertex(x)?,
+                            degree,
+                        }
+                    }
+                    LocalUnclassified::Degenerate { vertex: x } => {
+                        Unclassified::Degenerate { vertex: vertex(x)? }
+                    }
+                    LocalUnclassified::NotClosedForm { edge: x } => {
+                        Unclassified::NotClosedForm { edge: edge(x)? }
+                    }
+                    LocalUnclassified::Motion => Unclassified::Motion,
+                    LocalUnclassified::OutOfRange { vertex: x } => {
+                        Unclassified::OutOfRange { vertex: vertex(x)? }
+                    }
+                    LocalUnclassified::Loops { face: x } => Unclassified::Loops { face: face(x)? },
+                    LocalUnclassified::Orientation { face: x } => {
+                        Unclassified::Orientation { face: face(x)? }
+                    }
+                    LocalUnclassified::OutOfRangeFaces { faces: [x, y] } => {
+                        Unclassified::OutOfRangeFaces {
+                            faces: [face(x)?, face(y)?],
+                        }
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            events,
+            unclassified,
+        })
+    }
+}
+
 /// Why the kernel's face move whose blends follow ([`OffsetFacesExecutive`], a face offset's or
 /// a draft's) refused, as the operation's error, where it refused (`None` for a failure of its
 /// own, to be mapped from its status): where the kernel says why the blends cannot follow,
@@ -939,9 +1345,38 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
         }
         match shell_brep_full(k, b, thickness, &[]) {
             Ok(made) => replace_closed(k, b, made, expect),
+            Err(e) if !symmetric && thickness > 0.0 && extended_face_collapses(&e) => {
+                // (solidcraft#13704) a face whose offset collapses (a bend thickened to its axis
+                // or past it, a half sphere to its centre) is mated across only by an inward
+                // move: the same solid is the sheet turned over and thickened against its new
+                // normals, which is tried once; the sheet is turned back when that fails too
+                turn_over_sheet(k, b)?;
+                #[allow(
+                    clippy::float_arithmetic,
+                    reason = "the same thickness against the turned sheet's normals: a sign"
+                )]
+                let against = -thickness;
+                match shell_brep_full(k, b, against, &[]) {
+                    Ok(made) => replace_closed(k, b, made, expect),
+                    Err(again) if again.is_cancelled() => Err(again),
+                    Err(_) => {
+                        turn_over_sheet(k, b)?;
+                        Ok(Err(status(e, &in_list(b))))
+                    }
+                }
+            }
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
+}
+
+/// Whether `e` is the extended offset's refusal of a face whose offset collapses to no surface
+/// ([`OffsetFailure::ExtendedFaceCollapses`]): an outward move does not mate across such a face.
+fn extended_face_collapses(e: &SolidError) -> bool {
+    matches!(
+        e.failure().map(|f| &f.reason),
+        Some(Reason::Offset(OffsetFailure::ExtendedFaceCollapses { .. }))
+    )
 }
 
 /// The closed single-shell sheet `body` thickened into a hollow two-shell solid by `thickness`
@@ -1039,6 +1474,77 @@ pub fn offset_sheet_with(body: &Body, distance: f64, contract: Contract) -> Resu
     })?
 }
 
+/// The faces of the sheet `body` moved by `distance` along their normals as one sheet
+/// (tangency-labs/solidcraft#32027): faces meeting across a sharp edge extended until their
+/// offsets meet, or trimmed where they cross, each face on its source's exact (or certified)
+/// offset ([`construct_offset_sheet`], the `d` side of the one-sided thicken from `0` to
+/// `distance`). Faces that close (a block's six) give the offset solid. Each face of the result
+/// carries its source face's attributes (an application's provenance). Under `contract`, as
+/// [`offset_sheet_with`].
+///
+/// The body's faces must face one way across their shared edges (the caller turns them, as for
+/// a thicken).
+///
+/// # Errors
+/// [`Error::Argument`] for a distance not finite, zero or past 1e6; [`Error::OffsetRefused`]
+/// with [`OffsetRefusal::SheetFaceVanishes`] (the face named), [`OffsetRefusal::SheetOffsetEmpty`]
+/// [`OffsetRefusal::SheetNonManifold`] (the edge named),
+/// [`OffsetRefusal::SheetClosedBesideOpen`] (a face of the closed set named) or
+/// [`OffsetRefusal::SheetNotJoined`] (the construction could not close the joined offset: what it
+/// found, the face and edge beside it named; a caller moves the faces apart); the
+/// construction's other refusals.
+pub fn offset_sheet_joined(body: &Body, distance: f64, contract: Contract) -> Result<()> {
+    if !distance_ok(distance) {
+        return Err(Error::Argument);
+    }
+    with_body_proof("offset::offset_sheet_joined", body, |k, b, proof, kept| {
+        let expect = Expect::under(k, b, proof, contract)?;
+        match construct_offset_sheet(k, b, distance, &ConstructionOptions::default()) {
+            Ok(made) => match contract {
+                Contract::Proved => replace_keeping(k, b, made, expect, kept),
+                Contract::Closed => replace_closed(k, b, made, expect),
+            },
+            Err(e) => Ok(Err(status(e, &in_lists(b)))),
+        }
+    })?
+}
+
+/// Whether two faces of `body` turn sharply across an edge they share, for an offset by
+/// `distance`: as the construction's Stage S2 classifies the edge
+/// ([`sheet_meets_sharply`]: a sampled witness, else its whole-edge tangency proof on the
+/// offsets at `distance`), read on a copy. A sheet with such an edge is one
+/// [`offset_sheet_joined`] joins; one without is all smooth or single faces, which a
+/// face-by-face offset sews (tangency-labs/solidcraft#32027).
+///
+/// # Errors
+/// [`Error::Argument`] for a distance not finite, zero or past 1e6; the construction's S1
+/// refusals for the faces at `distance` (a face that folds); the kernel's.
+pub fn sheet_turns_sharply(body: &Body, distance: f64) -> Result<bool> {
+    if !distance_ok(distance) {
+        return Err(Error::Argument);
+    }
+    let options = solidcore::offset::construction::mitres::MitreOptions::default();
+    read_body("offset::sheet_turns_sharply", body, |k, b| {
+        let mut work = b.clone_standing_for_self_keeping_definitions()?;
+        Ok(
+            match sheet_meets_sharply(k, &mut work, distance, &options) {
+                Ok(sharp) => Ok(sharp),
+                Err(e) => Err(status(e, &in_lists(b))),
+            },
+        )
+    })?
+}
+
+/// A face's or edge's index among the faces or edges of `b`, for a call that takes no
+/// [`Order`]; a vertex is unnamed.
+fn in_lists(b: &Brep) -> impl Fn(EntityRef) -> Option<RecordEntity> + '_ {
+    move |e| match e {
+        EntityRef::Face(f) => position(b.face_list(), f).map(RecordEntity::Face),
+        EntityRef::Edge(x) => position(b.edge_list(), x).map(RecordEntity::Edge),
+        _ => None,
+    }
+}
+
 /// A sheet offset's kernel error as the operation's ([`status`]). The kernel's sheet offset
 /// reports a face it could not offset as a generic failure that keeps the face's own refusal as
 /// its cause (`collapse_offset_status`), which [`status`] reads as a bare status. Where the
@@ -1090,6 +1596,18 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
                 Err(e) => Err(e),
             },
             Err(e) => Err(e),
+        };
+        // (solidcore#3762) a sharp inset refused where a neck narrower than two insets joins
+        // two heads: each head's inset, the neck cut out first
+        let made = match made {
+            Err(e) if !e.is_cancelled() && !round && distance < 0.0 => {
+                match inset_cutting_necks(k, b, options) {
+                    Ok(Some(inset)) => Ok(inset),
+                    Err(again) if again.is_cancelled() => Err(again),
+                    _ => Err(e),
+                }
+            }
+            made => made,
         };
         match made {
             Ok(made) => replace_closed(k, b, made, Expect::SOLID),

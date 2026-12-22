@@ -800,16 +800,6 @@ impl SectionRay {
     }
 }
 
-/// The portion of a display segment inside the section.
-pub fn section_segment(segment: [Vec3; 2], span: impl FnOnce(Vec3, Vec3) -> Option<[f64; 2]>) -> Option<[Vec3; 2]> {
-    match which(OpKind::Query) {
-        #[cfg(feature = "solidcore")]
-        Which::Solidcore => services::forms_view_queries::section_segment(segment, span),
-        #[cfg(not(feature = "solidcore"))]
-        Which::Stub => None,
-    }
-}
-
 /// Whether the entire enclosed rational control hull is outside the section.
 pub fn section_excludes_enclosed_hull(origin: Vec3, normal: Vec3, slack: f64, controls: impl ExactSizeIterator<Item = [[f64; 2]; 4]>) -> bool {
     match which(OpKind::Query) {
@@ -817,16 +807,6 @@ pub fn section_excludes_enclosed_hull(origin: Vec3, normal: Vec3, slack: f64, co
         Which::Solidcore => services::forms_view_queries::section_excludes_enclosed_hull(origin, normal, slack, controls),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => false,
-    }
-}
-
-/// Clip a display triangle against the active section planes.
-pub fn section_triangle(triangle: [Vec3; 3], planes: impl IntoIterator<Item = (Vec3, Vec3)>, plane_limit: usize) -> Vec<Vec3> {
-    match which(OpKind::Query) {
-        #[cfg(feature = "solidcore")]
-        Which::Solidcore => services::forms_view_queries::section_triangle(triangle, planes, plane_limit),
-        #[cfg(not(feature = "solidcore"))]
-        Which::Stub => Vec::new(),
     }
 }
 

@@ -3,7 +3,7 @@ use solidcore::form_subdivision as kernel;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::Vec3;
 
-pub use kernel::StepEdge;
+pub use kernel::{regular_net, step_faces, StepEdge};
 
 /// Evaluate the ordered Catmull–Clark coordinate masks in the kernel.
 pub fn step_points(
