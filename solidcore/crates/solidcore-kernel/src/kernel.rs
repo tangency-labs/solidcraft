@@ -157,6 +157,10 @@ pub struct Caches {
     /// [`Self::uv_drop_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
     /// changes no result, only speed.
     pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    /// Not upstream (#33805): a memo a higher layer keeps through the kernel, typed by that
+    /// layer (the offset's sampled nets, `offset::construction::sheets::SampledNetMemo`, which
+    /// this base layer cannot name). Clearing it changes no result, only speed.
+    pub(crate) layer_memo: Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>>,
     /// Not upstream (#18166): whether a lazily built UV trim raises its edge's tolerance by
     /// the trim's proved distance from the edge (`topology::edgeuse::p3::trim_raise_distance`),
     /// as it does by default, or by upstream's sampled distance, as a file's translation asks
@@ -220,6 +224,7 @@ impl Default for Caches {
             fit_gap_memo: Arc::default(),
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
+            layer_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),
@@ -251,7 +256,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 83;
+const COUNTERS: usize = 86;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -288,6 +293,7 @@ pub struct WorkCounters {
     feet_tm_coefficients: Cell<u64>,
     mass_iso_evaluations: Cell<u64>,
     mass_closure_evaluations: Cell<u64>,
+    mass_turned_passes: Cell<u64>,
     coincident_curves_classified: Cell<u64>,
     containment_edge_drops: Cell<u64>,
     loop_walks: Cell<u64>,
@@ -354,6 +360,8 @@ pub struct WorkCounters {
     boundary_solve_cache_copies: Cell<u64>,
     derived_cache_tree_builds: Cell<u64>,
     face_trim_domains: Cell<u64>,
+    heal_candidate_snapshots: Cell<u64>,
+    heal_candidate_checks: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -497,6 +505,13 @@ impl WorkCounters {
     #[must_use]
     pub fn mass_closure_evaluations(&self) -> u64 {
         self.mass_closure_evaluations.get()
+    }
+
+    /// Bodies the precise mass properties measured a second time, turned so that the one
+    /// direction they are thin along is z (`turned_pass`). Not the fork's.
+    #[must_use]
+    pub fn mass_turned_passes(&self) -> u64 {
+        self.mass_turned_passes.get()
     }
 
     /// Edge curves of two coincident faces that `FaceIntersect` classifies on both: those
@@ -1047,6 +1062,23 @@ impl WorkCounters {
         self.face_trim_domains.get()
     }
 
+    /// Copies of a whole B-rep that the partial-coincidence heal took to try a candidate edit
+    /// and roll it back if refused (`heal::partial_coincidence`'s rollback guard). A candidate
+    /// its certification refuses takes none (#32995): with one copy each, the heal grew with
+    /// the candidates times the body's size. Not the fork's.
+    #[must_use]
+    pub fn heal_candidate_snapshots(&self) -> u64 {
+        self.heal_candidate_snapshots.get()
+    }
+
+    /// Checks of a B-rep as it was before a candidate edit of the partial-coincidence heal
+    /// (its local check, loop crossings and seams), made only for an edit that is kept up to
+    /// them (#32995). Not the fork's.
+    #[must_use]
+    pub fn heal_candidate_checks(&self) -> u64 {
+        self.heal_candidate_checks.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -1066,6 +1098,7 @@ impl WorkCounters {
         self.feet_tm_coefficients.set(0);
         self.mass_iso_evaluations.set(0);
         self.mass_closure_evaluations.set(0);
+        self.mass_turned_passes.set(0);
         self.coincident_curves_classified.set(0);
         self.containment_edge_drops.set(0);
         self.loop_walks.set(0);
@@ -1132,6 +1165,8 @@ impl WorkCounters {
         self.boundary_solve_cache_copies.set(0);
         self.derived_cache_tree_builds.set(0);
         self.face_trim_domains.set(0);
+        self.heal_candidate_snapshots.set(0);
+        self.heal_candidate_checks.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1452,6 +1487,18 @@ impl WorkCounters {
             .set(self.face_trim_domains.get().saturating_add(1));
     }
 
+    /// Counts one copy of a B-rep taken to try a partial-coincidence heal candidate.
+    pub(crate) fn add_heal_candidate_snapshot(&self) {
+        self.heal_candidate_snapshots
+            .set(self.heal_candidate_snapshots.get().saturating_add(1));
+    }
+
+    /// Counts one check of a B-rep as it was before a partial-coincidence heal candidate.
+    pub(crate) fn add_heal_candidate_check(&self) {
+        self.heal_candidate_checks
+            .set(self.heal_candidate_checks.get().saturating_add(1));
+    }
+
     /// Counts one evaluation of a mass-property iso-curve integrand.
     pub(crate) fn add_mass_iso_evaluation(&self) {
         self.mass_iso_evaluations
@@ -1462,6 +1509,12 @@ impl WorkCounters {
     pub(crate) fn add_mass_closure_evaluation(&self) {
         self.mass_closure_evaluations
             .set(self.mass_closure_evaluations.get().saturating_add(1));
+    }
+
+    /// Counts one body measured again turned ([`WorkCounters::mass_turned_passes`]).
+    pub(crate) fn add_mass_turned_pass(&self) {
+        self.mass_turned_passes
+            .set(self.mass_turned_passes.get().saturating_add(1));
     }
 
     /// Every counter, in the order the struct declares them ([`Counted`] names them by it).
@@ -1485,6 +1538,7 @@ impl WorkCounters {
             feet_tm_coefficients,
             mass_iso_evaluations,
             mass_closure_evaluations,
+            mass_turned_passes,
             coincident_curves_classified,
             containment_edge_drops,
             loop_walks,
@@ -1551,6 +1605,8 @@ impl WorkCounters {
             boundary_solve_cache_copies,
             derived_cache_tree_builds,
             face_trim_domains,
+            heal_candidate_snapshots,
+            heal_candidate_checks,
         } = self;
         [
             face_pairs,
@@ -1570,6 +1626,7 @@ impl WorkCounters {
             feet_tm_coefficients,
             mass_iso_evaluations,
             mass_closure_evaluations,
+            mass_turned_passes,
             coincident_curves_classified,
             containment_edge_drops,
             loop_walks,
@@ -1636,6 +1693,8 @@ impl WorkCounters {
             boundary_solve_cache_copies,
             derived_cache_tree_builds,
             face_trim_domains,
+            heal_candidate_snapshots,
+            heal_candidate_checks,
         ]
     }
 

@@ -3,7 +3,9 @@
 //! the cable as the least-bending curve of those lengths through its anchors
 //! ([`solidcraft_feature_route::shape`]), swept along tangent circular arcs fitted to it; a route
 //! without lays it along its anchors, straight between them and round at the corners it rounds
-//! ([`solidcraft_feature_route::laid_arcs`]).
+//! ([`solidcraft_feature_route::laid_arcs`]); a Cable feature with a corner radius also rounds
+//! the corners the route leaves sharp, for its body only
+//! ([`solidcraft_feature_route::body_corners`]).
 //!
 //! Every shape is solved afresh from the anchors where they are, without the pose before: the
 //! body is the same wherever the design was moved from. A motion study that follows a loop from
@@ -14,20 +16,22 @@ use super::*;
 use crate::routes::{AcceptedInstallation, CableRoute, RouteAnchor, RouteSection};
 use cad_geom::ribbon::{Lay, Station};
 use solidcraft_feature_route::shape::{Hold, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, shape};
-use solidcraft_feature_route::{LaidError, RibbonLaidError, RoundedOutcome, Unrounded, laid_arcs};
+use solidcraft_feature_route::{LaidError, RibbonLaidError, RoundedOutcome, Unrounded, body_corners, laid_arcs};
 
 fn invalid(why: impl Into<String>) -> DocError {
     DocError::Invalid(why.into())
 }
 
-/// The body of Cable feature `f` along route `route`.
-pub(super) fn tool(doc: &Document, f: &Feature, route: u64) -> Result<Traced> {
+/// The body of Cable feature `f` along route `route`, rounding the corners a route without
+/// lengths leaves sharp at `corner_radius` where the feature gives one; `warning` names the
+/// corners rounded smaller to fit.
+pub(super) fn tool(doc: &Document, f: &Feature, route: u64, corner_radius: Option<f64>, warning: &mut Option<String>) -> Result<Traced> {
     if f.component != 0 {
         return Err(invalid("a cable's body is made in the top assembly, where its route's anchors are placed"));
     }
     let route = doc.cable_routes.iter().find(|r| r.id == route).ok_or_else(|| invalid("the cable route this body follows was deleted"))?;
     if let Some(RouteSection::Ribbon { width, thickness }) = route.section {
-        return ribbon_tool(doc, route, width, thickness);
+        return ribbon_tool(doc, route, width, thickness, corner_radius, warning);
     }
     let radius = route
         .od
@@ -40,7 +44,7 @@ pub(super) fn tool(doc: &Document, f: &Feature, route: u64) -> Result<Traced> {
     let accepted = route.accepted.as_ref().and_then(AcceptedInstallation::seed);
     let segs: Vec<kernel::PathSeg> = match &route.lengths {
         Some(lengths) => solved(route, &placed, lengths, accepted.as_ref())?,
-        None => laid(route, &placed)?,
+        None => laid(route, &placed, corner_radius, warning)?,
     };
     let body = swept_cable_body(radius, &segs)?;
     Ok(crate::lineage::pipe_tool(body, Loop2::circle(Vec2::ZERO, radius).segs.len()))
@@ -67,8 +71,17 @@ const RIBBON_SECTION_TURN: f64 = std::f64::consts::PI / 18.0;
 const RIBBON_SECTIONS: usize = 50;
 
 /// The body of a flat cable along `route`: its rectangle swept along the route as laid along its
-/// anchors, its face turned as [`solidcraft_feature_route::laid_ribbon`] lays it.
-fn ribbon_tool(doc: &Document, route: &CableRoute, width: f64, thickness: f64) -> Result<Traced> {
+/// anchors, its face turned as [`solidcraft_feature_route::laid_ribbon`] lays it. With
+/// `corner_radius` it also rounds the corners the route leaves sharp, as a round cable's body
+/// does ([`laid`]); the ribbon lies flat around each of those unless an anchor there holds its face.
+fn ribbon_tool(
+    doc: &Document,
+    route: &CableRoute,
+    width: f64,
+    thickness: f64,
+    corner_radius: Option<f64>,
+    warning: &mut Option<String>,
+) -> Result<Traced> {
     let name = &route.name;
     if !(width.is_finite() && thickness.is_finite() && width > 0.0 && thickness > 0.0) {
         return Err(invalid(format!("cable route `{name}`'s ribbon needs a width and a thickness above 0")));
@@ -80,16 +93,22 @@ fn ribbon_tool(doc: &Document, route: &CableRoute, width: f64, thickness: f64) -
     }
     let placed = route.anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
     let normals = route.anchors.iter().map(|a| placed_normal(doc, a)).collect::<Vec<_>>();
-    let (path, lay) = laid_ribbon(route, &placed, &normals)?;
+    let (path, lay) = laid_ribbon(route, &placed, &normals, corner_radius, warning)?;
     let body = swept_ribbon_body(&path, &lay, width, thickness).map_err(|e| invalid(format!("the flat cable of route `{name}`: {e}")))?;
     Ok(crate::lineage::pipe_tool(body, 4))
 }
 
-/// A flat cable along `route` through its placed anchors, its face held by `normals` (world).
-/// The errors name the route and the anchor.
-fn laid_ribbon(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)], normals: &[Option<Vec3>]) -> Result<(Vec<kernel::PathSeg>, Lay)> {
+/// A flat cable along `route` through its placed anchors, its face held by `normals` (world),
+/// its corners as [`corners`] rounds them. The errors name the route and the anchor.
+fn laid_ribbon(
+    route: &CableRoute,
+    placed: &[(Vec3, Option<Vec3>)],
+    normals: &[Option<Vec3>],
+    corner_radius: Option<f64>,
+    warning: &mut Option<String>,
+) -> Result<(Vec<kernel::PathSeg>, Lay)> {
     let pose: Vec<Vec3> = placed.iter().map(|&(p, _)| p).collect();
-    let corners: Vec<(usize, f64)> = route.anchors.iter().enumerate().filter_map(|(i, a)| a.round.then_some((i, a.radius?))).collect();
+    let corners = corners(route, &pose, corner_radius, warning)?;
     let name = &route.name;
     match solidcraft_feature_route::laid_ribbon(&pose, &corners, normals) {
         Ok(laid) => Ok((laid.path, laid.lay)),
@@ -231,13 +250,41 @@ pub fn installation_now(doc: &Document, route: &CableRoute) -> Result<(Shape, Ve
     Ok((solved, placed))
 }
 
-/// The cable along its placed anchors: straight between them, round at each corner it rounds.
-/// A corner it turns without rounding, or rounds more widely than its spans hold, is the
-/// feature's error, naming the anchor: a tube swept through either would not keep the route.
-fn laid(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)]) -> Result<Vec<kernel::PathSeg>> {
+/// The cable along its placed anchors: straight between them, round at each corner it rounds,
+/// and with `corner_radius` round at each other corner it turns at, as large as fits up to that
+/// radius (`warning` names those rounded smaller). A corner it turns without rounding, or rounds
+/// more widely than its spans hold, is the feature's error, naming the anchor: a tube swept
+/// through either would not keep the route.
+fn laid(
+    route: &CableRoute,
+    placed: &[(Vec3, Option<Vec3>)],
+    corner_radius: Option<f64>,
+    warning: &mut Option<String>,
+) -> Result<Vec<kernel::PathSeg>> {
     let pose: Vec<Vec3> = placed.iter().map(|&(p, _)| p).collect();
-    let corners: Vec<(usize, f64)> = route.anchors.iter().enumerate().filter_map(|(i, a)| a.round.then_some((i, a.radius?))).collect();
+    let corners = corners(route, &pose, corner_radius, warning)?;
     laid_arcs(&pose, &corners).map_err(|e| laid_error(&route.name, e))
+}
+
+/// The corners a cable's body rounds along `pose`, each its anchor and radius: the route's own
+/// rounded corners, and with `corner_radius` every other corner it turns at, as large as fits up
+/// to that radius (`warning` names those rounded smaller; [`body_corners`]).
+fn corners(route: &CableRoute, pose: &[Vec3], corner_radius: Option<f64>, warning: &mut Option<String>) -> Result<Vec<(usize, f64)>> {
+    let mut corners: Vec<(usize, f64)> = route.anchors.iter().enumerate().filter_map(|(i, a)| a.round.then_some((i, a.radius?))).collect();
+    let name = &route.name;
+    if let Some(radius) = corner_radius {
+        let (all, smaller) = body_corners(pose, &corners, radius)
+            .ok_or_else(|| invalid(format!("the Cable feature of route `{name}` needs a corner radius above 0 mm")))?;
+        corners = all;
+        if !smaller.is_empty() {
+            let at: Vec<String> = smaller.iter().map(|&(i, r)| format!("anchor {} at {r:.2} mm", i + 1)).collect();
+            *warning = Some(format!(
+                "cable route `{name}`: the corner radius of {radius} mm does not fit every corner where the parts are now, so the body rounds smaller there: {}",
+                at.join(", ")
+            ));
+        }
+    }
+    Ok(corners)
 }
 
 /// Why route `name` cannot be laid along its anchors, naming the anchor.
@@ -245,7 +292,7 @@ fn laid_error(name: &str, e: LaidError) -> DocError {
     match e {
         LaidError::Invalid => invalid(format!("cable route `{name}` needs two anchors apart, and its rounded corners between them")),
         LaidError::Sharp { corner } => invalid(format!(
-            "cable route `{name}` turns at anchor {} without rounding it, which a swept cable cannot follow: round that corner, or give the route its cable's lengths",
+            "cable route `{name}` turns at anchor {} without rounding it, which a swept cable cannot follow: round that corner, give the Cable feature a `corner_radius`, or give the route its cable's lengths",
             corner + 1
         )),
         LaidError::Rounding(outcome) => invalid(match outcome {

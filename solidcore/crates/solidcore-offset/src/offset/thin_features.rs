@@ -69,14 +69,15 @@ const MAX_DIRECTIONS: usize = 64;
 pub(in crate::offset) const TANGENT_DEG: f64 = 0.5;
 
 /// Whether `e` is the refusal of an offset by a feature narrower than twice the wall: a face
-/// whose offset collapses, folds, or meets its opposite face, or an edge whose offset closes
-/// to nothing.
+/// whose offset collapses (a plane narrower than the wall too), folds, or meets its opposite
+/// face, or an edge whose offset closes to nothing.
 #[must_use]
 pub fn refused_for_a_thin_feature(e: &SolidError) -> bool {
     matches!(
         e.failure().map(|f| &f.reason),
         Some(Reason::Offset(
             OffsetFailure::Collapses { .. }
+                | OffsetFailure::NarrowerThanWall { .. }
                 | OffsetFailure::EdgeVanishes { .. }
                 | OffsetFailure::WallsMeetAcross { .. }
                 | OffsetFailure::Folds { .. }
