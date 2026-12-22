@@ -2259,13 +2259,23 @@ fn nurb_offset_unfolded_counted(
         } else {
             FOLD_BATCH
         };
-        let open = stack.split_off(stack.len().saturating_sub(batch));
-        halved += open.len();
-        examined += 4 * open.len();
-        if examined > FOLD_BOXES || open.iter().any(|&(_, depth, _)| depth >= FOLD_DEPTH) {
+        let mut shares: Vec<Vec<OpenBox>> = Vec::new();
+        let mut taken = 0usize;
+        while taken < batch {
+            let most = FOLD_SHARE.min(batch - taken);
+            let share: Vec<OpenBox> = std::iter::from_fn(|| stack.pop()).take(most).collect();
+            if share.is_empty() {
+                break;
+            }
+            taken += share.len();
+            shares.push(share);
+        }
+        halved += taken;
+        examined += 4 * taken;
+        let too_deep = |&(_, depth, _): &OpenBox| depth >= FOLD_DEPTH;
+        if examined > FOLD_BOXES || shares.iter().flatten().any(too_deep) {
             return Ok(None);
         }
-        let shares: Vec<_> = open.chunks(FOLD_SHARE).collect();
         let halve_all = |share: &[OpenBox]| -> Option<Vec<OpenBox>> {
             let mut left = Vec::new();
             for &item in share {
