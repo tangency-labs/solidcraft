@@ -14237,7 +14237,12 @@ pub(crate) fn parting_draft_flat_back(app: &SolveApp, inputs: &[SelInput], saved
 pub(crate) fn plane_sel(s: &Session, pl: &PlaneRef) -> Option<Sel> {
     match pl {
         PlaneRef::Origin { name } => Some(Sel::Plane { name: name.clone(), feature: None }),
-        PlaneRef::Construction { feature, .. } => s.doc.feature(feature.0).map(|f| Sel::Plane { name: f.name.clone(), feature: Some(f.id) }),
+        PlaneRef::Construction { feature, .. } => match s.doc.feature(feature.0) {
+            Some(f) => Some(Sel::Plane { name: f.name.clone(), feature: Some(f.id) }),
+            // A pattern's copy of a plane, which has no feature (#26900).
+            None => solidcraft_engine::doc::construct::copy_of(feature.0)
+                .map(|_| Sel::Plane { name: s.doc.feature_label(feature.0), feature: Some(feature.0) }),
+        },
         PlaneRef::Custom { plane } => face_sel(s, plane.origin),
         // The point picked on the face: the plane's origin can lie off the face (#3567).
         PlaneRef::Face { at, .. } => face_sel(s, *at),

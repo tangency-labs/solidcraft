@@ -1093,15 +1093,30 @@ impl Mapper<'_> {
             Ok(None) => self.s.doc.find_feature(&name),
             Err(_) => return None,
         };
+        // A pattern's copy of a plane (#26900), in its pattern's component.
+        let state = self.s.model.state();
+        let copy = || {
+            let c = state
+                .construct
+                .iter()
+                .find(|c| solidcraft_doc::construct::copy_of(c.feature).is_some() && (c.name == name || c.feature.to_string() == name))?;
+            Some((self.s.doc.feature(solidcraft_doc::construct::made_by(c.feature))?, c.feature))
+        };
+        let (named, at) = match named {
+            Some(f) => (Some(f), f.id),
+            None => match copy() {
+                Some((pattern, id)) => (Some(pattern), id),
+                None => (None, 0),
+            },
+        };
         let (source, plane) = match named {
-            Some(f) if is_plane(f) => {
+            Some(f) if is_plane(f) || at != f.id => {
                 let source =
                     if f.component == self.s.active_component { self.f.active } else { self.s.placed_document().component_transform(f.component) };
                 if alike(&source, &target) {
                     return None;
                 }
-                let state = self.s.model.state();
-                let found = state.construct.iter().find(|c| c.feature == f.id).and_then(|c| match &c.geom {
+                let found = state.construct.iter().find(|c| c.feature == at).and_then(|c| match &c.geom {
                     solidcraft_doc::construct::ConstructGeom::Plane(p) => Some(*p),
                     _ => None,
                 });

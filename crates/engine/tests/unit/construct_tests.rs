@@ -3404,9 +3404,11 @@ fn pattern_on_path_copies_construction_geometry_that_can_be_sketched_on() {
     run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 40, "body_name": "Post"}));
     run(&mut s, "construct.plane.tangent", json!({"face": {"face": [10, 0, 20]}, "name": "T"}));
     run(&mut s, "construct.point.vertex", json!({"point": {"point": [10, 0, 30]}, "name": "P"}));
-    let params =
-        json!({"features": ["T", "P"], "path_body": "Post", "path_edges": [[0, 10, 40]], "count": 4, "spacing": "step", "orientation": "path"});
-    run(&mut s, "solid.pattern.path", params);
+    for source in ["T", "P"] {
+        let params =
+            json!({"features": [source], "path_body": "Post", "path_edges": [[0, 10, 40]], "count": 4, "spacing": "step", "orientation": "path"});
+        run(&mut s, "solid.pattern.path", params);
+    }
     let round = |p: Vec3, z: f64| ((p.x * p.x + p.y * p.y).sqrt() - 10.0).abs() < 1e-6 && (p.z - z).abs() < 1e-6;
     let mut seen = vec![plane(&s, "T").origin];
     for k in 2..=4 {
@@ -3426,6 +3428,49 @@ fn pattern_on_path_copies_construction_geometry_that_can_be_sketched_on() {
     let now = plane(&s, "T (2)").origin;
     assert!(now.dist(was) > 1.0 && round(now, 20.0), "the copy follows the spacing: {now:?}");
     assert!(near(on(&s), now), "the sketch follows the copy: {:?}", on(&s));
+    // A copy keeps its id while the count changes round it, so what stands on it stays.
+    let count = |s: &mut Session, n: u32| {
+        let pattern = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Pattern { .. })).unwrap().id;
+        let params =
+            json!({"features": ["T"], "path_body": "Post", "path_edges": [[0, 10, 40]], "count": n, "spacing": "step", "orientation": "path"});
+        run(s, "timeline.redefine", json!({"feature": pattern, "command": "solid.pattern.path", "params": params}));
+    };
+    count(&mut s, 2);
+    assert!(construction_planes(&s).iter().all(|p| p.1 != "T (3)"), "two instances leave no third copy");
+    count(&mut s, 4);
+    assert!(near(on(&s), plane(&s, "T (2)").origin), "the sketch is still on the copy");
+    // What stands on a copy depends on its pattern.
+    let pattern = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Pattern { .. })).unwrap().id;
+    assert!(s.doc.feature(sk).unwrap().kind.referenced_features().contains(&pattern));
+}
+
+/// #26900: copies of construction geometry in a moved component are where the component is, as
+/// their source is, and a sketch of the component on a copy is there too.
+#[test]
+fn a_pattern_of_construction_geometry_in_a_moved_component_is_where_the_component_is() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 40, "base": [100, 0, 0], "body_name": "Post"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [110, 0, 20]}, "name": "T"}));
+    let quarter = std::f64::consts::PI * 5.0;
+    run(
+        &mut s,
+        "solid.pattern.path",
+        json!({"features": ["T"], "path_body": "Post", "path_edges": [[100, 10, 40]], "count": 2, "spacing": quarter, "orientation": "path"}),
+    );
+    let copy = plane(&s, "T (2)").origin;
+    assert!((Vec3::new(copy.x - 100.0, copy.y, 0.0).len() - 10.0).abs() < 1e-6 && copy.dist(plane(&s, "T").origin) > 1.0, "{copy:?}");
+    let sk = run(&mut s, "sketch.create", json!({"plane": "T (2)"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let at = s.world_state().unwrap().sketch(sk).unwrap().plane.origin;
+    assert!(near(at, copy), "the sketch is on the copy where it is shown: {at:?} against {copy:?}");
+    // Read from the root, the copy is where its component puts it too.
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 40, "corner": [80, -30, 0], "body_name": "Block"}));
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": "T (2)"}));
+    let pieces = s.world_state().unwrap().bodies.iter().filter(|b| b.name.starts_with("Block")).count();
+    assert_eq!(pieces, 2, "the split cuts on the copy where it is shown");
 }
 
 /// #26900: construction geometry is copied on its own. A pattern of it and of a solid feature, or
@@ -3437,11 +3482,16 @@ fn a_pattern_of_construction_geometry_takes_nothing_else() {
     run(&mut s, "construct.plane.tangent", json!({"face": {"face": [10, 0, 20]}, "name": "T"}));
     let path = json!({"path_body": "Post", "path_edges": [[0, 10, 40]], "count": 3, "spacing": 10});
     let count = s.doc.features.len();
-    for (extra, why) in [(json!({"features": ["T", "Cylinder1"]}), "with a solid feature"), (json!({"features": ["T"], "join": true}), "joined")] {
+    for (extra, want) in [
+        (json!({"features": ["T", "Cylinder1"]}), "copies one construction plane, axis or point on its own"),
+        (json!({"features": ["T", "T"]}), "copies one construction plane, axis or point on its own"),
+        (json!({"features": ["T"], "join": true}), "`join` is for bodies"),
+        (json!({"features": ["T"], "count": 5000, "spacing": 0.001}), "at most 4094 copies"),
+    ] {
         let mut params = path.clone();
         params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         let e = s.execute("solid.pattern.path", &params).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(e.contains("construction geometry"), "{why}: {e}");
+        assert!(e.contains(want), "{want}: {e}");
     }
     assert_eq!(s.doc.features.len(), count, "nothing is added");
 }

@@ -217,12 +217,8 @@ impl FeatureKind {
                 }
             }
             Ref::Feature(id) => {
-                if let Some(n) = ids.get(&id.0) {
-                    *id = FeatureId(*n);
-                } else if let Some((pattern, source, instance)) = crate::construct::copy_of(id.0)
-                    && let Some(copy) = ids.get(&pattern).and_then(|p| crate::construct::copy_id(*p, source, instance))
-                {
-                    *id = FeatureId(copy);
+                if let Some(n) = crate::construct::moved_id(id.0, ids) {
+                    *id = FeatureId(n);
                 }
             }
             Ref::FeatureName(name) => {

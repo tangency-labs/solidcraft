@@ -423,25 +423,36 @@ fn construct_owner(ctx: &Ctx, feature: u64) -> u64 {
     ctx.doc.feature(made_by(feature)).map_or(ctx.component, |f| f.component)
 }
 
-/// Copies of construction geometry a pattern makes (#26900) are construction geometry of their own
-/// without a feature: each is known by an id this bit marks, out of reach of feature ids, which
-/// holds the pattern's id, which of its sources it copies and the instance (2 and up; the source is
-/// the first). So a copy keeps its id when the pattern's count changes, and a reference to it is
-/// one to the pattern.
-const COPY: u64 = 1 << 62;
-/// The most copies of each source, and the most sources, a pattern's copy ids hold.
+/// A pattern's copies of construction geometry (#26900) are construction geometry without a
+/// feature of their own. Each is known by an id read in fields: bit 52 marks a copy, bits 24 to 51
+/// hold the pattern's feature id, bits 12 to 23 which of its sources it copies and bits 0 to 11
+/// the instance (2 and up; the source is the first). So a copy keeps its id when the pattern's
+/// count changes, a reference to it holds it where it holds a construction feature's id and older
+/// releases read it, and it stays below 2^53, which a JSON reader in JavaScript keeps exact.
+/// Wherever a construction reference's id is looked up as a feature, look up [`made_by`] instead.
+const COPY: u64 = 1 << 52;
+/// The highest instance, and the most sources, a pattern's copy ids hold.
 pub const MAX_COPIES: usize = (1 << 12) - 1;
 
 /// The id of instance `instance` (2 and up) of source `source` of pattern `pattern`.
 pub fn copy_id(pattern: u64, source: usize, instance: usize) -> Option<u64> {
-    (pattern < 1 << 38 && source <= MAX_COPIES && (2..=MAX_COPIES).contains(&instance))
+    ((1..1 << 28).contains(&pattern) && source <= MAX_COPIES && (2..=MAX_COPIES).contains(&instance))
         .then_some(COPY | pattern << 24 | (source as u64) << 12 | instance as u64)
 }
 
 /// The pattern, source and instance of copy `id`; `None` for any other id.
 pub fn copy_of(id: u64) -> Option<(u64, usize, usize)> {
-    let instance = (id & 0xfff) as usize;
-    (id >> 62 == 1 && instance >= 2).then_some(((id >> 24) & ((1 << 38) - 1), ((id >> 12) & 0xfff) as usize, instance))
+    let (pattern, source, instance) = ((id >> 24) & ((1 << 28) - 1), ((id >> 12) & 0xfff) as usize, (id & 0xfff) as usize);
+    (id >> 52 == 1 && pattern > 0 && instance >= 2).then_some((pattern, source, instance))
+}
+
+/// `id`, a construction feature's or a copy's, as references to it are moved to new features
+/// (`ids`, by old feature id): a copy moves with its pattern. `None` when it does not move.
+pub fn moved_id(id: u64, ids: &BTreeMap<u64, u64>) -> Option<u64> {
+    match ids.get(&id) {
+        Some(new) => Some(*new),
+        None => copy_of(id).and_then(|(pattern, source, instance)| copy_id(*ids.get(&pattern)?, source, instance)),
+    }
 }
 
 /// The feature that makes the construction geometry `id`: its pattern for a copy, else itself.
@@ -1336,7 +1347,8 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
         }
     });
     if let Some(id) = later {
-        let name = ctx.doc.feature(id).map_or_else(|| id.to_string(), |f| f.name.clone());
+        // A copy of a pattern there is named after its source (#26900); an id of nothing, as given.
+        let name = if ctx.doc.feature(made_by(id)).is_some() { ctx.doc.feature_label(id) } else { id.to_string() };
         return Err(bad(format!("`{name}` must come before the feature that uses it in the timeline")));
     }
     match &r.0 {

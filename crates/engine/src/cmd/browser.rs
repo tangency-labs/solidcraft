@@ -4245,8 +4245,9 @@ fn later_plane(s: &Session, id: u64, p: &Value, cmd: &str) -> Result<Option<u64>
     let Some(v @ (Value::String(_) | Value::Number(_))) = p.get("plane") else { return Ok(None) };
     let solidcraft_doc::PlaneRef::Construction { feature, .. } = super::features::plane_param(s, Some(v), cmd)? else { return Ok(None) };
     let sketch = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?;
-    // A pattern's copy of a plane comes where its pattern does (#26900).
-    Ok(s.doc.feature_index(solidcraft_doc::construct::made_by(feature.0)).filter(|at| *at > sketch).map(|_| feature.0))
+    // A pattern's copy of a plane comes where its pattern does (#26900): the sketch goes after that.
+    let made = solidcraft_doc::construct::made_by(feature.0);
+    Ok(s.doc.feature_index(made).filter(|at| *at > sketch).map(|_| made))
 }
 
 /// Redefine sketch `id` onto construction plane `plane`, which comes after it: the sketch moves to

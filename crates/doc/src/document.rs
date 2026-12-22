@@ -9886,7 +9886,9 @@ impl Document {
             && let Some(FeatureKind::Pattern { features, .. }) = self.feature(pattern).map(|f| &f.kind)
             && let Some(source) = features.get(source)
         {
-            return format!("{} ({instance})", self.feature_label(source.0));
+            // Its source by name, not through this again: a file may list a copy as its own source.
+            let name = self.feature(source.0).map(|f| f.name.clone()).or_else(|| self.deleted_feature_names.get(&source.0).cloned());
+            return format!("{} ({instance})", name.unwrap_or_else(|| format!("#{}", source.0)));
         }
         match self.feature(id) {
             Some(f) => f.name.clone(),

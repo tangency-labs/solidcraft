@@ -762,7 +762,7 @@ fn collect_link_source_prereqs(
             }
         }
         LinkSource::ConstructionPlane { feature } => {
-            prereqs.insert(*feature);
+            prereqs.insert(solidcraft_engine::doc::construct::made_by(*feature));
         }
         LinkSource::Edge { body, .. }
         | LinkSource::Face { body, .. }

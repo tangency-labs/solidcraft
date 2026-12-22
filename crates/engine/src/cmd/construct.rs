@@ -362,7 +362,7 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
                 // Kept by its id (#28953): an id or a name finds the axis here, once.
                 match construction_feature(s, a, "construction axis", cmd)? {
                     Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => GeoRef::Axis { feature: f.id.into() },
-                    None if let Some(id) = copy_named(s, a, |g| matches!(g, solidcraft_doc::construct::ConstructGeom::Axis { .. })) => {
+                    None if let Some(id) = copy_named(s, a, |g| matches!(g, solidcraft_doc::construct::ConstructGeom::Axis { .. }), cmd)? => {
                         GeoRef::Axis { feature: id.into() }
                     }
                     // A component origin axis: saved as its datum, so it follows the placement.
@@ -376,7 +376,7 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
         Ok(GeoForm::ConstructPoint(n)) => {
             match construction_feature(s, n, "construction point", cmd)? {
                 Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => GeoRef::ConstructPoint { feature: f.id.into() },
-                None if let Some(id) = copy_named(s, n, |g| matches!(g, solidcraft_doc::construct::ConstructGeom::Point(_))) => {
+                None if let Some(id) = copy_named(s, n, |g| matches!(g, solidcraft_doc::construct::ConstructGeom::Point(_)), cmd)? => {
                     GeoRef::ConstructPoint { feature: id.into() }
                 }
                 // A component origin's O point: its datum, so it follows the placement.
@@ -423,12 +423,27 @@ pub(crate) fn construction_feature<'a>(s: &'a Session, key: &str, what: &str, cm
     })
 }
 
-/// A pattern's copy of construction geometry (#26900) that `kind` takes, by its name ("Plane1 (2)")
-/// or its id. It has no feature, so [`construction_feature`] does not find it.
-pub(crate) fn copy_named(s: &Session, key: &str, kind: impl Fn(&solidcraft_doc::construct::ConstructGeom) -> bool) -> Option<u64> {
+/// A pattern's copy of construction geometry (#26900) that `kind` takes, by its id or its name
+/// ("Plane1 (2)") among the copies of the active component's patterns. It has no feature, so
+/// [`construction_feature`] does not find it. A name several copies share is refused with their ids,
+/// as one several construction features share is.
+pub(crate) fn copy_named(s: &Session, key: &str, kind: impl Fn(&solidcraft_doc::construct::ConstructGeom) -> bool, cmd: &str) -> Result<Option<u64>> {
+    use solidcraft_doc::construct::{copy_of, made_by};
     let st = s.model.state();
-    let mut found = st.construct.iter().filter(|c| solidcraft_doc::construct::copy_of(c.feature).is_some() && kind(&c.geom));
-    found.find(|c| c.name == key || c.feature.to_string() == key).map(|c| c.feature)
+    let copies = || st.construct.iter().filter(|c| copy_of(c.feature).is_some() && kind(&c.geom));
+    if let Some(c) = copies().find(|c| c.feature.to_string() == key) {
+        return Ok(Some(c.feature));
+    }
+    let here = |c: &&solidcraft_doc::construct::Construct| s.doc.feature(made_by(c.feature)).is_some_and(|p| p.component == s.active_component);
+    let named: Vec<u64> = copies().filter(|c| c.name == key).filter(here).map(|c| c.feature).collect();
+    match named.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(*one)),
+        several => {
+            let ids = several.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+            Err(bad(cmd, format!("several copies are called `{key}` (ids {ids}): give the copy's id")))
+        }
+    }
 }
 
 fn t_param(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Expr> {

@@ -367,8 +367,8 @@ pub fn remap_plane_clone(
     // Construction features and edge bodies are references `remap_plane` leaves to the walk.
     copy.walk_refs_mut(&mut |r| match r {
         Ref::Feature(id) => {
-            if let Some(new) = ids.get(&id.0) {
-                *id = crate::FeatureId(*new);
+            if let Some(new) = crate::construct::moved_id(id.0, ids) {
+                *id = crate::FeatureId(new);
             }
         }
         Ref::Body(name) => {
@@ -400,7 +400,7 @@ fn check_plane_copied(plane: &PlaneRef, ids: &BTreeMap<u64, u64>, bodies: &BTree
         return Err(crate::DocError::Invalid("clone plane reference depth exceeded".into()));
     }
     match plane {
-        PlaneRef::Construction { feature, .. } if !ids.contains_key(&feature.0) => Err(outside_copy()),
+        PlaneRef::Construction { feature, .. } if !ids.contains_key(&crate::construct::made_by(feature.0)) => Err(outside_copy()),
         PlaneRef::Sketch { sketch } if !ids.contains_key(&sketch.0) => Err(outside_copy()),
         PlaneRef::Face { anchor: Some(anchor), .. } if !bodies.contains_key(&anchor.target.body) => Err(outside_copy()),
         PlaneRef::Face { anchor: None, name: Some(name), .. } => check_name_copied(name, ids, bodies),
@@ -434,7 +434,9 @@ fn check_geo_copied(g: &crate::construct::GeoRef, ids: &BTreeMap<u64, u64>, bodi
         GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } | GeoRef::SketchPlane { sketch } if !ids.contains_key(sketch) => {
             Err(outside_copy())
         }
-        GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } if !ids.contains_key(&feature.0) => Err(outside_copy()),
+        GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } if !ids.contains_key(&crate::construct::made_by(feature.0)) => {
+            Err(outside_copy())
+        }
         GeoRef::Face { name: Some(name), .. } | GeoRef::Edge { name: Some(name), .. } => check_name_copied(name, ids, bodies),
         GeoRef::PlacedEdge { body, name, .. } => {
             if !bodies.contains_key(body.as_ref()) {

@@ -6873,7 +6873,7 @@ impl PlacementReads {
                 }
             }),
             GeoRef::Plane { plane: PlaneRef::Construction { feature, .. } } => {
-                if let Some(source) = doc.feature(feature.0) {
+                if let Some(source) = doc.feature(crate::construct::made_by(feature.0)) {
                     self.components.insert(source.component);
                 }
                 return;
@@ -7058,7 +7058,7 @@ impl PlacementReads {
         use crate::construct::GeoRef as G;
         match g {
             G::Point { .. } | G::Origin | G::World { .. } | G::Datum { .. } => {}
-            G::Axis { feature } | G::ConstructPoint { feature } => match doc.feature(feature.0) {
+            G::Axis { feature } | G::ConstructPoint { feature } => match doc.feature(crate::construct::made_by(feature.0)) {
                 Some(feat) => {
                     if feat.component != comp {
                         self.components.insert(feat.component);
@@ -9271,7 +9271,7 @@ fn plane_datum_paths(p: &PlaneRef, out: &mut Vec<Vec<u64>>) {
 fn plane_construction_owners(doc: &Document, comp: u64, p: &PlaneRef, out: &mut std::collections::BTreeSet<u64>) {
     match p {
         PlaneRef::Construction { feature, placement: None } => {
-            if let Some(owner) = doc.features.iter().find(|f| f.id == feature.0).map(|f| f.component)
+            if let Some(owner) = doc.features.iter().find(|f| f.id == crate::construct::made_by(feature.0)).map(|f| f.component)
                 && owner != comp
             {
                 out.insert(owner);
@@ -9325,7 +9325,7 @@ fn geo_construction_owners(doc: &Document, comp: u64, g: &crate::construct::GeoR
     match g {
         crate::construct::GeoRef::Plane { plane } => plane_construction_owners(doc, comp, plane, out),
         crate::construct::GeoRef::Axis { feature } | crate::construct::GeoRef::ConstructPoint { feature } => {
-            if let Some(owner) = doc.feature(feature.0).map(|f| f.component)
+            if let Some(owner) = doc.feature(crate::construct::made_by(feature.0)).map(|f| f.component)
                 && owner != comp
             {
                 out.insert(owner);
@@ -9639,7 +9639,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             AxisRef::World { .. } => Some(0),
             AxisRef::Construction { feature } | AxisRef::Model { geo: crate::construct::GeoRef::Axis { feature } } => st
                 .and_then(|st| st.construct.iter().find(|c| c.feature == feature.0))
-                .map(|c| doc.feature(c.feature).map_or(0, |feature| feature.component)),
+                .map(|c| doc.feature(crate::construct::made_by(c.feature)).map_or(0, |feature| feature.component)),
             AxisRef::SketchLine { sketch: Some(sketch), .. } => doc.feature(*sketch).map(|s| s.component),
             AxisRef::Model { geo: crate::construct::GeoRef::PlacedEdge { path, author_path, .. } } => {
                 reads.paths.push(path.clone());
@@ -19154,7 +19154,7 @@ pub(crate) fn construction_point_in(doc: &Document, st: &ModelState, feature: cr
     if doc.occurrences.is_empty() {
         return Ok(*p);
     }
-    let owner = doc.feature(c.feature).map_or(0, |f| f.component);
+    let owner = doc.feature(crate::construct::made_by(c.feature)).map_or(0, |f| f.component);
     // The same definition is authored in this occurrence, even when it is not the first.
     // Its point is already in the author coordinates; using the first occurrence here
     // would introduce the difference between the two placements.
@@ -19212,7 +19212,7 @@ fn construction_axis_in_with(
         return Err(DocError::Invalid(format!("`{}` is not a construction axis", c.name)));
     };
     let Some(doc) = doc else { return Ok((*origin, *dir)) };
-    let owner = doc.feature(c.feature).map_or(0, |f| f.component);
+    let owner = doc.feature(crate::construct::made_by(c.feature)).map_or(0, |f| f.component);
     if owner == author || doc.occurrences.is_empty() {
         return Ok((*origin, *dir));
     }
@@ -21736,7 +21736,7 @@ fn revolve_to_at(
 ) -> Result<crate::construct::ObjectAt> {
     // A deleted plane leaves nothing to name it by, so the error says it is gone.
     if let crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature, .. } } = &r.0
-        && doc.feature(feature.0).is_none()
+        && doc.feature(crate::construct::made_by(feature.0)).is_none()
     {
         return Err(DocError::Invalid("revolve to plane: the plane it turns to was deleted; pick another plane".into()));
     }
@@ -23454,9 +23454,7 @@ fn feature_tools_with_constructor(
                 && !revolve_plane_holds_axis(turn_axis, target)
             {
                 let name = match to_ref.as_ref().map(|r| &r.0) {
-                    Some(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature, .. } }) => {
-                        doc.feature(feature.0).map(|f| f.name.clone()).unwrap_or_default()
-                    }
+                    Some(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature, .. } }) => doc.feature_label(feature.0),
                     Some(crate::construct::GeoRef::Plane { plane: PlaneRef::Origin { name } | PlaneRef::Face { name: Some(name), .. } }) => {
                         name.clone()
                     }
@@ -28958,20 +28956,24 @@ fn pattern_total_extent(
     Ok(resolved)
 }
 
-/// Whether a pattern copies construction geometry (#26900): every one of `features` is a
-/// construction plane, axis or point. One that copies it with anything else is refused.
-fn construction_sources(doc: &Document, features: &[FeatureId]) -> Result<bool> {
+/// Whether a pattern copies construction geometry (#26900): its one feature is a construction plane,
+/// axis or point. One that copies it with anything else, or several, is refused, as the command
+/// refuses it: a copy's id holds which source it copies by its place in the list, so one source
+/// keeps every copy's id when the list is edited.
+pub fn construction_sources(doc: &Document, features: &[FeatureId]) -> Result<bool> {
     let construction = |id: &FeatureId| doc.feature(id.0).is_some_and(|g| g.kind.is_construction());
-    match features.iter().filter(|id| construction(id)).count() {
-        0 => Ok(false),
-        n if n == features.len() => Ok(true),
-        _ => Err(DocError::Invalid("a pattern copies construction geometry on its own: make another pattern for the features".into())),
+    match (features.iter().filter(|id| construction(id)).count(), features.len()) {
+        (0, _) => Ok(false),
+        (1, 1) => Ok(true),
+        _ => Err(DocError::Invalid(
+            "a pattern copies one construction plane, axis or point on its own: make another pattern for each of the others".into(),
+        )),
     }
 }
 
 /// Where a pattern of construction geometry sits: its first source's origin, axis origin or point.
-fn construction_seed(st: &ModelState, features: &[FeatureId]) -> Option<Vec3> {
-    let first = features.first()?;
+fn construction_seed(doc: &Document, st: &ModelState, features: &[FeatureId]) -> Option<Vec3> {
+    let first = features.first().filter(|id| doc.feature(id.0).is_some_and(|g| g.kind.is_construction()))?;
     st.construct.iter().find(|c| c.feature == first.0).map(|c| match &c.geom {
         crate::construct::ConstructGeom::Plane(p) => p.origin,
         crate::construct::ConstructGeom::Axis { origin, .. } => *origin,
@@ -28984,7 +28986,8 @@ fn construction_seed(st: &ModelState, features: &[FeatureId]) -> Option<Vec3> {
 /// source and instance, "Plane1 (2)". The sources are of the pattern's own component.
 fn pattern_constructions(doc: &Document, vals: &BTreeMap<String, Value>, st: &mut ModelState, f: &Feature, features: &[FeatureId]) -> Result<()> {
     let mats = own_copies(doc, vals, st, f)?;
-    if mats.len() >= crate::construct::MAX_COPIES || features.len() > crate::construct::MAX_COPIES {
+    // As many as a copy's id holds.
+    if mats.len() >= crate::construct::MAX_COPIES {
         return Err(DocError::Invalid(format!("a pattern makes at most {} copies of construction geometry", crate::construct::MAX_COPIES - 1)));
     }
     let mut copies = Vec::with_capacity(mats.len() * features.len());
@@ -29001,7 +29004,8 @@ fn pattern_constructions(doc: &Document, vals: &BTreeMap<String, Value>, st: &mu
             .find(|c| c.feature == id.0)
             .ok_or_else(|| DocError::Unknown(format!("construction `{}` (it must come earlier in the timeline)", doc.feature_label(id.0))))?;
         for (i, m) in mats.iter().enumerate() {
-            let feature = crate::construct::copy_id(f.id, k, i + 2).ok_or_else(|| DocError::Invalid("the pattern's id is out of range".into()))?;
+            let feature = crate::construct::copy_id(f.id, k, i + 2)
+                .ok_or_else(|| DocError::Invalid("this design has too many features for a pattern of construction geometry".into()))?;
             let name = format!("{} ({})", source.name, i + 2);
             copies.push(crate::construct::Construct { feature, name, geom: source.geom.placed(m), bodies: Vec::new() });
         }
@@ -29018,7 +29022,7 @@ fn own_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f
                 (components.is_empty() && doc.is_component_pattern(f.id)).then(|| chained_pattern_seed_origin(doc, f.component, features)).flatten()
             });
             // Construction geometry is measured along a path from where it sits.
-            let seed = seed.or_else(|| construction_sources(doc, features).unwrap_or(false).then(|| construction_seed(st, features)).flatten());
+            let seed = seed.or_else(|| construction_seed(doc, st, features));
             let copier = doc.feature_index(f.id);
             source_pattern_transforms(doc, vals, st, f.component, pattern, PatternSources { features, bodies, placements, seed, copier })
         }
@@ -38536,7 +38540,7 @@ fn state_in_frame_pinned<'a>(
         return Ok(Cow::Borrowed(st));
     }
     let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
-    let comp_of_feature = |id: u64| doc.feature(id).map(|f| f.component).unwrap_or(0);
+    let comp_of_feature = |id: u64| doc.feature(crate::construct::made_by(id)).map(|f| f.component).unwrap_or(0);
     let rel = |c: u64| {
         let pinned = if c == comp { None } else { pins.iter().find(|p| p.component == c) };
         match pinned {
@@ -38909,7 +38913,7 @@ fn world_state_placed(
     // Looked up once: every sketch, construction and tap asked the timeline, and every placement
     // went through all bodies, each time searching (a large assembly paid this every command).
     let feature_components: std::collections::HashMap<u64, u64> = doc.features.iter().rev().map(|f| (f.id, f.component)).collect();
-    let comp_of_feature = |id: u64| feature_components.get(&id).copied().unwrap_or(0);
+    let comp_of_feature = |id: u64| feature_components.get(&crate::construct::made_by(id)).copied().unwrap_or(0);
     let mut first_occ_by_comp: std::collections::HashMap<u64, &crate::Occurrence> = std::collections::HashMap::new();
     for o in doc.active_occurrences() {
         first_occ_by_comp.entry(o.component).or_insert(o);
@@ -39108,6 +39112,7 @@ pub(crate) fn construction_planes_in_frame<'a>(
     use std::borrow::Cow;
     // The component of a feature, read from the timeline without `Document::feature`'s search counter.
     fn owner_of(doc: &Document, id: u64) -> Option<u64> {
+        let id = crate::construct::made_by(id);
         doc.features.iter().find(|f| f.id == id).map(|f| f.component)
     }
     fn foreign(doc: &Document, comp: u64, plane: &PlaneRef) -> bool {
