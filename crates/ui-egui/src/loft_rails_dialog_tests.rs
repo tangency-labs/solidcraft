@@ -140,6 +140,44 @@ fn sketch_at(h: &mut Harness, name: &str, z: i32, draw: &[(&str, serde_json::Val
     h.app.session.doc.find_feature(name).unwrap().id
 }
 
+#[test]
+fn browser_sketches_fill_loft_rails_centerlines_and_open_surface_sections() {
+    let mut h = Harness::new();
+    let (base, top, rail) = setup(&mut h);
+    let center = sketch_at(
+        &mut h,
+        "Center",
+        0,
+        &[("sketch.options", json!({"sketch_3d":true})), ("sketch.line3d", json!({"points":[[0,0,0],[0,0,20],[0,0,40]]}))],
+    );
+    let wires = h.app.session.doc.sketch(center).unwrap().wires.iter().map(|w| w.id.clone()).collect::<Vec<_>>();
+    for command in ["solid.loft", "surface.loft"] {
+        let mut d = crate::dialogs::Dialog::for_command(&h.app, command).unwrap();
+        d.active = 0;
+        for sketch in [base, top] {
+            assert!(d.pick_sketch(&h.app.session, sketch));
+        }
+        d.active = 1;
+        assert!(d.pick_sketch(&h.app.session, rail));
+        let commands = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+        assert_eq!(commands[0].1["rails"], json!([{"sketch":rail,"curves":["out"]}]));
+        if let Kind::Loft { rail_type, .. } = &mut d.kind {
+            *rail_type = crate::dialogs_sweep::rail_type_index(true);
+            assert!(d.pick_sketch(&h.app.session, center));
+            let commands = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+            assert_eq!(commands[0].1["centerline"], json!({"sketch":center,"curves":wires}));
+        } else {
+            d.active = 0;
+            d.inputs[0].items.clear();
+            for sketch in [rail, center, rail] {
+                assert!(d.pick_sketch(&h.app.session, sketch));
+            }
+            let commands = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+            assert_eq!(commands[0].1["sections"], json!([{"sketch":rail,"curves":["out"]},{"sketch":center,"curves":wires}]));
+        }
+    }
+}
+
 /// Two sections can come from one sketch (#8221): Surface Loft from one line of `A`, over `B`'s,
 /// back to `A`'s other line makes three sections in pick order, and an edit keeps them.
 #[test]
@@ -829,5 +867,147 @@ fn a_surface_loft_that_samples_its_3d_sections_keeps_that_through_an_edit() {
         h.frames(8);
         ok(&mut h);
         assert_eq!(says(&h), sampled, "{body}");
+    }
+}
+
+/// Circles `A`, `C` and `D` (z = 0, 36 and 54) and a 16 mm square `B` (z = 18) that a line cuts into
+/// two profiles: the sketch ids of A, B, C and D.
+fn whole_sketch_sections(h: &mut Harness) -> [u64; 4] {
+    ["A", "B", "C", "D"].map(|name| {
+        let z = match name {
+            "A" => 0,
+            "B" => 18,
+            "C" => 36,
+            _ => 54,
+        };
+        h.app.run("sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+        if name == "B" {
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [-8, -8], "p1": [8, 8]})).unwrap();
+            h.app.run("sketch.line", json!({"points": [[0, -8], [0, 8]]})).unwrap();
+        } else {
+            h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 12, "id": "ring"})).unwrap();
+        }
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.session.doc.find_feature(name).unwrap().id
+    })
+}
+
+/// Every feature's definition and every body's area and volume.
+fn shape(h: &mut Harness) -> (Vec<FeatureKind>, serde_json::Value) {
+    let kinds = h.app.session.doc.features.iter().map(|f| f.kind.clone()).collect();
+    let bodies = h.app.run("inspect.measure", json!({})).unwrap()["total"].clone();
+    (kinds, bodies)
+}
+
+fn edit(h: &mut Harness, feature: &str) {
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":feature}})).unwrap();
+    h.frames(8);
+}
+
+fn sent_sections(h: &Harness) -> serde_json::Value {
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    commands[0].1["params"]["sections"].clone()
+}
+
+/// A command's section may be a whole sketch, without `profiles` (#36436). Edit Feature lists its
+/// profiles, and OK without a change keeps the loft as it was: a sketch in two profiles stays one
+/// section, however the section names them.
+#[test]
+fn editing_a_loft_of_whole_sketches_lists_them_and_keeps_its_shape() {
+    for command in ["surface.loft", "solid.loft"] {
+        for profiles in [None, Some(json!("all")), Some(json!([0, 1]))] {
+            let mut h = Harness::new();
+            let [a, b, c, _] = whole_sketch_sections(&mut h);
+            let mut split = json!({"sketch": b});
+            if let Some(profiles) = &profiles {
+                split["profiles"] = profiles.clone();
+            }
+            h.app.run(command, json!({"sections": [{"sketch": a}, split, {"sketch": c}], "name": "Loft"})).unwrap();
+            let before = shape(&mut h);
+            edit(&mut h, "Loft");
+            let pick = |sketch, index| Sel::Profile { sketch, index };
+            assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [pick(a, 0), pick(b, 0), pick(b, 1), pick(c, 0)], "{command} {profiles:?}");
+            ok(&mut h);
+            assert_eq!(shape(&mut h), before, "{command} {profiles:?}");
+        }
+    }
+}
+
+/// Changing the picks changes only the sections they belong to: the others stay whole sketches.
+#[test]
+fn a_surface_loft_keeps_its_whole_sketches_while_other_sections_change() {
+    let mut h = Harness::new();
+    let [a, b, c, d] = whole_sketch_sections(&mut h);
+    h.app.run("surface.loft", json!({"sections": [{"sketch": a}, {"sketch": b}, {"sketch": c}], "name": "Loft"})).unwrap();
+    edit(&mut h, "Loft");
+    let whole = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+    let items = |h: &mut Harness, items: Vec<Sel>| h.app.dialog.as_mut().unwrap().inputs[0].items = items;
+    let more = Sel::Profile { sketch: d, index: 0 };
+    items(&mut h, [&whole[..3], std::slice::from_ref(&more)].concat());
+    assert_eq!(sent_sections(&h), json!([{"sketch": a}, {"sketch": b}, {"sketch": d, "profiles": [0]}]));
+    // Half of the split square is that half.
+    items(&mut h, vec![whole[0].clone(), whole[2].clone(), whole[3].clone()]);
+    assert_eq!(sent_sections(&h), json!([{"sketch": a}, {"sketch": b, "profiles": [1]}, {"sketch": c}]));
+    // A second visit to a sketch is a section of its own, picked as a profile (#8221).
+    items(&mut h, [&whole[..], &whole[..1]].concat());
+    assert_eq!(sent_sections(&h), json!([{"sketch": a}, {"sketch": b}, {"sketch": c}, {"sketch": a, "profiles": [0]}]));
+}
+
+/// Connectors hold one point a section, so they stay only while the sections keep their number.
+#[test]
+fn editing_a_surface_loft_of_whole_sketches_keeps_its_connectors() {
+    let mut h = Harness::new();
+    let [a, _, c, d] = whole_sketch_sections(&mut h);
+    let connector: Vec<_> = [0.1, 0.2, 0.3].iter().map(|at| json!({"curve": "ring", "at": at})).collect();
+    h.app.run("surface.loft", json!({"sections": [{"sketch": a}, {"sketch": c}, {"sketch": d}], "connectors": [connector], "name": "Loft"})).unwrap();
+    let before = shape(&mut h);
+    edit(&mut h, "Loft");
+    ok(&mut h);
+    assert_eq!(shape(&mut h), before);
+}
+
+/// `loft-whole-sketches-0.69.0.sc` was saved by the 0.69.0 release: a surface loft `Loft` through the
+/// whole sketches A (a circle), B (a square a line cuts in two) and C (a circle), and a Thicken of it.
+#[test]
+fn editing_a_loft_of_whole_sketches_saved_by_0_69_keeps_its_shape_and_the_thicken_after_it() {
+    let mut h = Harness::new();
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/loft-whole-sketches-0.69.0.sc");
+    h.app.run("doc.open", json!({"path": file})).unwrap();
+    let before = shape(&mut h);
+    edit(&mut h, "Loft");
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 4);
+    ok(&mut h);
+    assert_eq!(shape(&mut h), before);
+    assert!(h.app.session.model.state().bodies.iter().all(|b| b.body.face_count() > 0));
+    // 0.69.0 measured 2667.6672845642056 mm³ for the thickened loft.
+    let volume = before.1["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 2667.6672845642056).abs() < 1e-6 * volume, "{volume}");
+}
+
+/// A Surface Loft 0.69.0 saved a little off its three rails (the engine's
+/// `loft-rails-taper-0.69.0.sc`, worked out in its `loft_rails_tests.rs`) keeps its 2126.42527 mm2
+/// when Edit is accepted without a change, and the window says nothing. With two rails swapped it
+/// follows them, two flat walls of 0.375 (√7600000 + √8440000) mm2, and the window says so.
+#[test]
+fn an_older_loft_moves_onto_its_rails_only_when_its_edit_changes_them_and_says_so() {
+    let mut h = Harness::new();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/loft-rails-taper-0.69.0.sc");
+    h.app.run("doc.open", json!({"path": path})).unwrap();
+    let area = |h: &mut Harness| h.app.run("inspect.measure", json!({"bodies": ["Skin"]})).unwrap()["bodies"][0]["area_mm2"].as_f64().unwrap();
+    let flat = 0.375 * (7_600_000f64.sqrt() + 8_440_000f64.sqrt());
+    for (swap, want) in [(false, 2126.425269570262), (true, flat)] {
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":"Loft"}})).unwrap();
+        h.frames(8);
+        h.app.status = None;
+        if swap {
+            let d = h.app.dialog.as_mut().unwrap();
+            let first = std::mem::take(&mut d.inputs[1].items);
+            d.inputs[1].items = std::mem::replace(&mut d.inputs[2].items, first);
+        }
+        ok(&mut h);
+        let said = h.app.status.as_ref().is_some_and(|(s, ..)| s.contains("guide rails"));
+        assert_eq!(said, swap, "{:?}", h.app.status);
+        let now = area(&mut h);
+        assert!((now - want).abs() < 1e-6 * want, "swapped {swap}: {now}, wanted {want}");
     }
 }
