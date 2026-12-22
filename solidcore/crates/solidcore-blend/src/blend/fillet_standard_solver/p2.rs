@@ -3233,12 +3233,13 @@ impl CircularCrossSectionFsg {
     ///
     /// On a constant round ending at a point, sample the normal turn at both
     /// rails between sections and refine the fit if it exceeds the angular
-    /// tolerance. This samples the fit, it does not prove a global bound.
+    /// tolerance. This samples the fit, it does not prove a global bound. If
+    /// the refinement cannot meet the tolerance, the fit through the solver's
+    /// own sections stands, with its own curves.
     ///
     /// # Errors
     ///
     /// Those of [`CircularCrossSectionFsg::create_surface_from_curves`].
-    /// [`BlendFailure::SkinNormalPastStationCap`] if the normal still misses after refinement.
     pub fn create_surface(
         &self,
         k: &Kernel,
@@ -3248,14 +3249,24 @@ impl CircularCrossSectionFsg {
         rail1: &mut BSplineCurve,
         rail2: &mut BSplineCurve,
     ) -> Result<BSplineSurface> {
-        self.fit_circular_skin(
+        let rails = [&mut *rail1, &mut *rail2];
+        match self.fit_circular_skin(k, approx_tol_3d, solver_type, center_line, rails, None) {
+            Err(e) if !e.is_cancelled() => {}
+            fitted => return fitted,
+        }
+        let varies = solver_type.ball_radius_varies();
+        let [mut centre, mut left, mut right] =
+            [&*center_line, &*rail1, &*rail2].map(BSplineCurve::clone_exact);
+        let skin = self.create_surface_of_sections(
             k,
             approx_tol_3d,
-            solver_type,
-            center_line,
-            [rail1, rail2],
-            None,
-        )
+            varies,
+            &mut centre,
+            &mut left,
+            &mut right,
+        )?;
+        (*center_line, *rail1, *rail2) = (centre, left, right);
+        Ok(skin)
     }
 
     /// The two contact rails close to one point at either end of the round.
@@ -3529,7 +3540,8 @@ impl CircularCrossSectionFsg {
 
     /// Seek the bound of [`Self::create_radius_checked_skin`] at a collapsed
     /// end without requiring it (#3750). If two further halvings of the spans
-    /// cannot prove it, or the sections are not refined at all, the ordinary
+    /// cannot prove it with the normals within their limit, or the sections are
+    /// not refined at all, the ordinary
     /// skin of [`Self::create_surface`] stands with its own curves. The
     /// caller's curves change only on success.
     pub(crate) fn create_radius_preferred_skin(
@@ -5155,22 +5167,27 @@ mod tests {
                 approximate_arcs: false,
                 ..Default::default()
             };
-            let result = fsg.create_surface(
-                &k,
-                1e-5,
-                FilletSolverType::ConstRadius,
-                &mut c,
-                &mut a,
-                &mut b,
-            );
-            if fits {
-                result.unwrap();
-            } else {
-                // The normals still miss after all permitted refinements.
-                assert_eq!(
-                    result.unwrap_err().kind(),
-                    crate::error::ErrorKind::NotWithinTolerance
-                );
+            let mut ordinary = [&c, &a, &b].map(BSplineCurve::copy);
+            let skin = fsg
+                .create_surface(
+                    &k,
+                    1e-5,
+                    FilletSolverType::ConstRadius,
+                    &mut c,
+                    &mut a,
+                    &mut b,
+                )
+                .unwrap();
+            if !fits {
+                // The normals still miss after all permitted refinements:
+                // the fit through the solver's own sections stands.
+                let [oc, oa, ob] = &mut ordinary;
+                let plain = fsg
+                    .create_surface_of_sections(&k, 1e-5, false, oc, oa, ob)
+                    .unwrap();
+                assert_eq!(skin.gw_nurb().unwrap(), plain.gw_nurb().unwrap());
+                assert_eq!(a.nurb_ref().unwrap(), oa.nurb_ref().unwrap());
+                assert_eq!(b.nurb_ref().unwrap(), ob.nurb_ref().unwrap());
             }
             let knots = a.knots(None).unwrap().0;
             assert_eq!(knots[1], 0.25);
@@ -5926,7 +5943,10 @@ mod tests {
         assert!(on_centre(&a, &c));
         let [mut c, mut a, mut b] = [centre.copy(), left.copy(), right.copy()];
         let solver = FilletSolverType::ConstRadius;
-        if let Err(e) = fsg.create_surface(&k, tolerance, solver, &mut c, &mut a, &mut b) {
+        // The refit itself: `create_surface` keeps the first fit on a miss.
+        let refit =
+            fsg.fit_circular_skin_in_place(&k, tolerance, solver, &mut c, [&mut a, &mut b], None);
+        if let Err(e) = refit {
             assert!(
                 matches!(
                     e.blend_failure(),
@@ -5994,8 +6014,8 @@ mod tests {
     }
 
     /// Stop during the scan, before trial insertion and when the trial
-    /// starts fitting. Both callers keep their original curves after
-    /// cancellation or a failed refit.
+    /// starts fitting. Both callers keep their original curves after a
+    /// cancellation, and the checked one after a failed refit.
     #[test]
     fn a_refit_stopped_after_its_scan_inserts_no_station() {
         use crate::kernel::CancelToken;
@@ -6033,25 +6053,30 @@ mod tests {
                     let solver = FilletSolverType::ConstRadius;
                     fsg.create_surface(&k, 1e-5, solver, &mut c, &mut a, &mut b)
                 };
-                let error = result.unwrap_err();
-                assert_eq!(
-                    [&c, &a, &b].map(|r| r.nurb_ref().unwrap().clone()),
-                    original
-                );
-                error
+                result.inspect_err(|_| {
+                    assert_eq!(
+                        [&c, &a, &b].map(|r| r.nurb_ref().unwrap().clone()),
+                        original
+                    );
+                })
             };
             for polls in [scanned, scanned + 1, scanned + 2] {
-                let e = run(CancelToken::after_polls(polls));
+                let e = run(CancelToken::after_polls(polls)).unwrap_err();
                 assert!(
                     matches!(e, SolidError::Cancelled { operation: OP }),
                     "{through_caller} {polls}: {e:?}"
                 );
             }
             // The first poll inside the next fit occurs after inserting the trial stations.
-            let e = run(CancelToken::after_polls(scanned + 3));
+            let e = run(CancelToken::after_polls(scanned + 3)).unwrap_err();
             assert!(matches!(e, SolidError::Cancelled { operation: "blend::fillet_standard_solver::p1::CircularCrossSectionFsg::create_surface_from_curves" }), "{e:?}");
-            let e = run(CancelToken::new());
-            assert_eq!(e.kind(), crate::error::ErrorKind::NotWithinTolerance);
+            match run(CancelToken::new()) {
+                Ok(_) => assert!(!through_caller),
+                Err(e) => {
+                    assert!(through_caller);
+                    assert_eq!(e.kind(), crate::error::ErrorKind::NotWithinTolerance);
+                }
+            }
         }
     }
 
@@ -6536,10 +6561,8 @@ mod tests {
         let tolerance = 4e-5;
         let radius = 2.0;
         let mut centre = line(p(0.0, 0.0, 0.0), p(0.0, 0.0, 1.0));
-        // Wider rails reach the ordinary fit's own normal limit first:
-        // `a_cubic_at_a_collapsed_end_cannot_hide_a_bad_normal`.
-        let mut left = line(p(1.0, 0.0, 0.0), p(1.0, -0.1, 1.0));
-        let mut right = line(p(1.0, 0.0, 0.0), p(1.0, 0.1, 1.0));
+        let mut left = line(p(1.0, 0.0, 0.0), p(1.0, 0.0, 1.0));
+        let mut right = line(p(1.0, 0.0, 0.0), p(0.0, 1.0, 1.0));
         let mut original_centre = centre.copy();
         let original = fsg
             .create_surface(
