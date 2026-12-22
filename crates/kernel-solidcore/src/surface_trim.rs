@@ -121,15 +121,22 @@ pub fn split_sheet_where_it_cuts(body: &Body, sheet: &Body) -> Result<Option<Vec
 /// A surface body trimmed by a tool, keeping what `keep` says. Each kept face is the face it is
 /// a piece of (its history is over `[body]`).
 ///
-/// The body is split where the tool meets it ([`crate::splitface::split_any`]), each piece's side
+/// The body is split where the tool meets it ([`crate::splitface::split_if_crossed`]), each piece's side
 /// read at a point inside it ([`face_sides`]), and the pieces not kept are taken away ([`crate::surfaces::faces_taken_away`]); both carry their history, so the kept
 /// faces are the body's own, cut.
 pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> {
+    trim_keep_if_crossed(body, tool, keep)?.ok_or_else(crate::splitface::misses_the_faces)
+}
+
+/// [`trim_keep`], `None` where the tool misses the whole body instead of that refusal (#32938: a
+/// caller that goes on with the body as it is reads the miss here, not in the refusal's words);
+/// a tool that stops inside the body, and every other failure, is still an error.
+pub(crate) fn trim_keep_if_crossed(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Option<Body>> {
     body.require_brep("trim")?;
     check_keep(&keep)?;
     let all: Vec<usize> = (0..body.face_count()).collect();
-    let (split, _) = crate::splitface::split_any(body, &all, tool)?;
-    keep_pieces(body, &split, tool, keep, nearest_faces)
+    let Some((split, _)) = crate::splitface::split_if_crossed(body, &all, tool)? else { return Ok(None) };
+    keep_pieces(body, &split, tool, keep, nearest_faces).map(Some)
 }
 
 /// Which face of a body each point picks, given the region of each face: [`nearest_faces`] or
@@ -646,7 +653,11 @@ fn on_one_surface(x: &Body) -> bool {
     let region = x.outline_bounds();
     let first = (crate::face_surface_kind(x, 0), x.face_exact(0));
     (1..x.face_count()).all(|k| match (&first, crate::face_surface_kind(x, k)) {
-        ((crate::FaceSurfaceKind::Analytic(s0), _), crate::FaceSurfaceKind::Analytic(sk)) => crate::same_surface(s0, &sk, tol, &region),
+        // A lemon (a turned barrel's side, #34092) is compared by its exact surface, as it was
+        // before it was read as a torus.
+        ((crate::FaceSurfaceKind::Analytic(s0), _), crate::FaceSurfaceKind::Analytic(sk)) if !s0.is_lemon() && !sk.is_lemon() => {
+            crate::same_surface(s0, &sk, tol, &region)
+        }
         ((_, Some(e0)), _) => x.face_exact(k).is_some_and(|ek| crate::same_exact_surface(e0, &ek, tol)),
         _ => false,
     })
@@ -839,6 +850,16 @@ fn reach(x: &Body, m: &Meet, other: &Body, one: bool, sheet: &Body, name: &str) 
         Ok(crate::distance::point_closest(p, sheet, crate::distance::Members::Faces(&faces))?.ok_or_else(unmeasured)?.distance)
     })?;
     crate::extend_surface(x, &edges, &natural(ExtendLimit::UpToBody(sheet))).map(Some).map_err(named)
+}
+
+/// Surface `x` extended up to the one-face sheet `face`, as [`mutual_trim`] extends it, where it
+/// stops short of that face's surface; `None` where it meets it as it is.
+pub(crate) fn extended_to_face(x: &Body, face: &Body) -> Result<Option<Body>> {
+    let m = match face_meet(x, &SplitTool::Face { body: face, face: 0 }, false)? {
+        FaceMeet::Short => Meet::Short,
+        FaceMeet::Split(_) | FaceMeet::Ends => return Ok(None),
+    };
+    reach(x, &m, face, true, face, "first")
 }
 
 /// A natural extension of the edges picked, with their neighbours, up to `limit`.
