@@ -1056,3 +1056,94 @@ fn a_helical_seam_of_a_rolled_tube_unrolls_to_straight_lines() {
     let slope = std::f64::consts::TAU * 148.5 / 1500.0;
     assert!(slanted.len() == 2 && slanted.iter().all(|k| (k - slope).abs() < 1e-3), "{slanted:?} against {slope}");
 }
+
+/// #36249: a 40 x 1 wall with a half-annular hem (R 0.5 to 1.5) and an optional
+/// 4 x 1 returning layer. Extrusion is 20 mm; revolution is 90° about z = -6.
+fn wall_with_fold(extruded: bool, revolved: bool, hem: bool, returning: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Section"}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [0, 0]]}));
+    if hem {
+        run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "through": [-0.5, 0.5], "end": [0, 1]}));
+        let points = if returning { json!([[0, 1], [4, 1], [4, 2], [0, 2]]) } else { json!([[0, 1], [0, 2]]) };
+        run(&mut s, "sketch.line", json!({"points": points}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [0, 2], "through": [-1.5, 0.5], "end": [0, -1]}));
+    } else {
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -1]]}));
+    }
+    run(&mut s, "sketch.line", json!({"points": [[0, -1], [40, -1], [40, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    if extruded {
+        run(&mut s, "solid.extrude", json!({"sketch": "Section", "distance": 20, "direction": "negative", "body_name": "Part"}));
+    }
+    if revolved {
+        let operation = if extruded { "join" } else { "new" };
+        run(
+            &mut s,
+            "solid.revolve",
+            json!({"sketch": "Section", "axis": {"origin": [0, 0, -6], "dir": [1, 0, 0]}, "angle": 90,
+                   "operation": operation, "body_name": "Part"}),
+        );
+    }
+    s
+}
+
+/// The XZ sketch's positive second coordinate points towards -Z. Thus the wall's
+/// revolution has radii 6..7, and the return's has radii 4..5. Their volumes are
+/// 40*(7²-6²)*π/4 = 130π and 4*(5²-4²)*π/4 = 9π.
+/// The half-annular fold has area π*(1.5²-0.5²)/2 = π; its centroid is 5.5 from
+/// the axis, so Pappus gives π*5.5*π/2 = 2.75π². The extrusion is (44+π)*20.
+/// Total = 880 + 159π + 2.75π² = 1406.655 mm³ (rounded), including the fold.
+#[test]
+fn a_fold_following_a_bend_refuses_without_changing_the_solid() {
+    let pi = std::f64::consts::PI;
+    for (extruded, returning) in [(true, true), (false, true), (true, false)] {
+        let mut s = wall_with_fold(extruded, true, true, returning);
+        let return_area = if returning { 4.0 } else { 0.0 };
+        let straight = if extruded { (40.0 + return_area + pi) * 20.0 } else { 0.0 };
+        let expected = straight + 130.0 * pi + return_area * 9.0 * pi / 4.0 + 2.75 * pi * pi;
+        assert!((volume(&mut s) - expected).abs() < 1e-5, "{extruded}/{returning}: {} vs {expected}", volume(&mut s));
+        let features = s.doc.features.len();
+        // Both the active rule and a new rule measured from the body must refuse.
+        for params in [json!({"body": "Part"}), json!({"body": "Part", "new_rule": "Read"})] {
+            let error = s.execute("sheet.recognize", &params).unwrap_err().to_string();
+            assert!(error.contains("a hem or fold follows a bend at face `"), "{error}");
+            assert!(error.contains("at (") && error.contains("cannot be unfolded"), "{error}");
+            assert!((volume(&mut s) - expected).abs() < 1e-5, "{error}");
+            assert_eq!(s.doc.features.len(), features);
+            assert!(s.doc.sheet.rules.is_empty(), "no rule created on refusal");
+            assert!(s.model.state().surface_sheets.is_empty(), "no sheet created on refusal");
+        }
+    }
+}
+
+/// Without the hem: 40*20 + 130π = 1208.407 mm³. Without the bend:
+/// (40+4+π)*20 = 942.832 mm³. Both are developable and keep all their material.
+#[test]
+fn a_bend_without_a_hem_and_a_flat_hem_still_recognize() {
+    let pi = std::f64::consts::PI;
+    for (revolved, hem, expected) in [(true, false, 800.0 + 130.0 * pi), (false, true, (44.0 + pi) * 20.0)] {
+        let mut s = wall_with_fold(true, revolved, hem, true);
+        assert!((volume(&mut s) - expected).abs() < 1e-5);
+        run(&mut s, "sheet.recognize", json!({"body": "Part", "new_rule": "Read"}));
+        assert_eq!(s.model.state().surface_sheets.len(), 1);
+        assert!((volume(&mut s) - expected).abs() < 1e-5, "{} vs {expected}", volume(&mut s));
+    }
+}
+
+/// A loft with planar sides is still a sheet: the parallel faces y = 0 and y = 1
+/// enclose a trapezium of height 20 and widths 40 and 20. Volume = (40+20)/2*20*1.
+#[test]
+fn a_lofted_transition_with_planar_sides_still_recognizes() {
+    let mut s = Session::default();
+    for (name, z, left, right) in [("Wide", 0, 0, 40), ("Narrow", 20, 10, 30)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [left, 0], "p1": [right, 1]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Wide"}, {"sketch": "Narrow"}], "body_name": "Transition"}));
+    assert!((volume(&mut s) - 600.0).abs() < 1e-5);
+    run(&mut s, "sheet.recognize", json!({"body": "Transition", "new_rule": "Read"}));
+    assert_eq!(s.model.state().surface_sheets.len(), 1);
+    assert!((volume(&mut s) - 600.0).abs() < 1e-5);
+}

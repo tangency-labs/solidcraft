@@ -228,6 +228,30 @@ fn translated_detail(locale: Locale, text: &str, id: &str) -> Option<String> {
     Some(format!("{before}{}{after}", locale.text(id)))
 }
 
+/// Recognition refusals keep face names and coordinates literal in command and timeline errors.
+fn sheet_recognition_refusal(locale: Locale, text: &str) -> Option<String> {
+    let (before, detail) = text.split_once("Cannot recognise sheet metal: ")?;
+    for (prefix, suffix, id) in [
+        (
+            "a hem or fold follows a bend at face `",
+            ". This torus face curves in two directions and cannot be unfolded. The solid is unchanged.",
+            "diagnostic.sheet_recognize_fold_on_bend",
+        ),
+        (
+            "face `",
+            " is not accounted for by a panel, bend, roll or sheet edge. The solid is unchanged.",
+            "diagnostic.sheet_recognize_unaccounted_face",
+        ),
+    ] {
+        let Some(detail) = detail.strip_prefix(prefix) else { continue };
+        let Some((location, after)) = detail.split_once(suffix) else { continue };
+        let Some((face, point)) = location.rsplit_once("` at ") else { continue };
+        let message = locale.format(id, &[("face", face), ("point", point)]);
+        return Some(format!("{before}{message}{after}"));
+    }
+    None
+}
+
 /// A revolve can report the same axis hint in a command error or a timeline diagnostic.
 fn revolve_axis_hint(locale: Locale, text: &str) -> Option<String> {
     if !text.ends_with('?') {
@@ -604,6 +628,9 @@ impl LocaleNames for Locale {
         if let Some(message) = delete_face_grew(self, text) {
             return message;
         }
+        if let Some(message) = sheet_recognition_refusal(self, text) {
+            return message;
+        }
         if let Some(message) = curve_pick_error(self, text) {
             return message;
         }
@@ -693,7 +720,8 @@ pub fn tr_engine_error(error: &str) -> String {
     // `EngineError::BadParams` carries `invalid parameters for `<command>`: ` in front.
     let text = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, text)| text);
     let locale = solidcraft_ui_text::locale();
-    if let Some(message) = revolve_axis_hint(locale, text)
+    if let Some(message) = sheet_recognition_refusal(locale, text)
+        .or_else(|| revolve_axis_hint(locale, text))
         .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))
         .or_else(|| translated_detail(locale, text, "diagnostic.thread_flat_face"))
     {
@@ -1388,6 +1416,22 @@ mod tests {
                 assert_ne!(translated, message, "{language}: {reason:?} must be translated");
                 assert!(!translated.contains(reason), "{language}: English reason left in {translated}");
             }
+        }
+    }
+
+    #[test]
+    fn sheet_recognition_refusals_translate_with_literal_face_and_point() {
+        install();
+        for message in [
+            "Cannot recognise sheet metal: a hem or fold follows a bend at face `F4:side` at (1.000, 2.000, 3.000). This torus face curves in two directions and cannot be unfolded. The solid is unchanged.",
+            "Cannot recognise sheet metal: face `F4:side` at (1.000, 2.000, 3.000) is not accounted for by a panel, bend, roll or sheet edge. The solid is unchanged.",
+        ] {
+            let wrapped = format!("sheet.recognize: {message}; another warning");
+            assert_eq!(Locale::for_language("en").diagnostic(&wrapped), wrapped);
+            let translated = Locale::for_language("de").diagnostic(&wrapped);
+            assert_ne!(translated, wrapped);
+            assert!(translated.contains("`F4:side`") && translated.contains("(1.000, 2.000, 3.000)"), "{translated}");
+            assert!(translated.starts_with("sheet.recognize: ") && translated.ends_with("; another warning"));
         }
     }
 

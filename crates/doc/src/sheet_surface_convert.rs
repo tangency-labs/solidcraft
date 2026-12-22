@@ -1434,6 +1434,7 @@ fn read_surfaces(
     // other's face too, and the other still joins the larger face to its own.
     let (mut stepped, mut unjoined): (BTreeMap<usize, (usize, usize, usize)>, BTreeSet<usize>) = (BTreeMap::new(), BTreeSet::new());
     let mut partial: BTreeSet<usize> = BTreeSet::new();
+    let mut step_faces = BTreeSet::new();
     if recognizing && !surface {
         let mut around: Vec<Vec<(usize, usize)>> = vec![Vec::new(); count];
         for e in 0..edge_count {
@@ -1476,6 +1477,7 @@ fn read_surfaces(
             if meets.iter().filter(|(_, g)| g == g1 || g == g2).count() != 2 {
                 continue;
             }
+            step_faces.insert(r);
             stepped.insert(*e1, (*g1, *g2, *e2));
             unjoined.extend(meets.iter().map(|(e, _)| *e).filter(|e| e != e1));
         }
@@ -1956,6 +1958,48 @@ fn read_surfaces(
             found.dedup_by(|x, y| (*x - *y).abs() <= tol * 10.0);
             let list: Vec<String> = found.iter().map(|e| format!("{e:.3}")).collect();
             return err(format!("walls {} mm thick: not one sheet; Convert takes its surfaces", list.join(" and ")));
+        }
+    }
+
+    // Account for the whole solid before measuring or applying a rule. The walk alone is
+    // insufficient: it cannot cross an unsupported surface and used to silently lose a fold
+    // following a bend (#36249). Rims need an adjacency to BOTH faces across the thickness;
+    // adjacency to just one sheet face does not make an unsupported surface an edge face.
+    if recognizing && !surface {
+        let mut skins = side.clone();
+        for &f in &side {
+            if let Some((_, back, true)) = behind(f)
+                && !skins.contains(&back)
+            {
+                skins.extend(walk(back));
+            }
+        }
+        let mut accounted = skins.clone();
+        accounted.extend(&step_faces);
+        for &f in &skins {
+            for g in 0..count {
+                if recessed(f, g) || (touches_across(f, g) && rim(f, g)) {
+                    accounted.insert(g);
+                }
+            }
+        }
+        let missing: Vec<usize> = (0..count).filter(|f| !accounted.contains(f)).collect();
+        // Name the doubly curved fold first, rather than a returning panel beyond it.
+        let torus = missing.iter().copied().find(|f| matches!(face_surface(b, *f), Some(FaceSurface::Torus { .. })));
+        if let Some(f) = torus.or_else(|| missing.first().copied()) {
+            let name = face_names.get(f).cloned().unwrap_or_else(|| f.to_string());
+            let point = at(face_point(&q, f).unwrap_or_default());
+            return err(if torus.is_some() {
+                format!(
+                    "Cannot recognise sheet metal: a hem or fold follows a bend at face `{name}` at {point}. \
+                     This torus face curves in two directions and cannot be unfolded. The solid is unchanged."
+                )
+            } else {
+                format!(
+                    "Cannot recognise sheet metal: face `{name}` at {point} is not accounted for by a panel, bend, roll or sheet edge. \
+                     The solid is unchanged."
+                )
+            });
         }
     }
 
