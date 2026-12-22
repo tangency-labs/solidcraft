@@ -87,12 +87,15 @@ impl Card<'_> {
 /// it is although what was below it went (a finished operation's row, a notice that timed out). A button that
 /// dropped away under the pointer would miss the click. Where its place isn't free any more, it moves.
 fn kept_room(free: Rect, place: toast::Place, last: Rect, pointer: Option<egui::Pos2>) -> Option<Rect> {
-    let anchored = match place {
-        toast::Place::Corner => last.right() - free.right(),
-        toast::Place::Centre => last.center().x - free.center().x,
+    // Where a toast is held across: the corner's by its right edge, the centre's by its middle.
+    let held = |r: Rect| match place {
+        toast::Place::Corner => r.right(),
+        toast::Place::Centre => r.center().x,
     };
-    let stays =
-        pointer.is_some_and(|p| last.contains(p)) && anchored.abs() < 0.5 && last.top() >= free.top() - 0.5 && last.bottom() < free.bottom() - 0.5;
+    let stays = pointer.is_some_and(|p| last.contains(p))
+        && (held(last) - held(free)).abs() < 0.5
+        && last.top() >= free.top() - 0.5
+        && last.bottom() < free.bottom() - 0.5;
     stays.then(|| Rect::from_min_max(free.min, egui::pos2(free.right(), last.bottom())))
 }
 
