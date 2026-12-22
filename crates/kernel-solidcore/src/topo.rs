@@ -1106,7 +1106,9 @@ pub fn end_opening(b: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) 
     // boolean leaves a rim in (a seam can leave one a few 1e-5 mm off its circle), by the face's
     // radius and not the part's size.
     let tol = b.tolerance().max(radius * 1e-4).max(1e-6);
-    // whether circle pieces of radius `r` span the whole way round, within what `tol` allows
+    // whether circle pieces of radius `r` span the whole way round. An arc of up to 4 `tol` may be
+    // missing (about 0.001 mm on an M5 hole), so on a coarse imported body (`tol` 0.05 mm) a slot
+    // narrower than about 0.2 mm through the cone still counts as the whole way round.
     let full = |spans: f64, r: f64| spans >= TAU - 1e-6 - 4.0 * tol / r;
     let parallel = |a: Vec3| cad_geom::vector::directions_aligned(a.into(), (*k).into(), 1.0 - 1e-9, true);
     let along = |p: Vec3| cad_geom::vector::distance_along(p.into(), centre.into(), (*k).into());
