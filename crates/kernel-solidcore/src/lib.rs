@@ -73,7 +73,7 @@ pub use splitface::{
 pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
 pub use surfaces::{loft_sheet_end_frames, loft_shown};
-pub use swept_volume::swept_volume;
+pub use swept_volume::{swept_volume, swept_volume_along};
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 #[cfg(test)]

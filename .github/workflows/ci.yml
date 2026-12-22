@@ -396,7 +396,10 @@ jobs:
             # The queue lands the very commit its merge_group run tested (Tickets' batches: the very
             # commit their batch/** push run tested). If that run passed, testing the push again
             # proves nothing new; otherwise (a merge that skipped the queue, or the API cannot
-            # answer) test everything.
+            # answer) test it. A release's batch (batch/*-release-jump) tests nothing (see
+            # release_batch), so its run does not count: the push after a release is main's canary,
+            # testing what the release changed (2026-12-20: 0.69.0's format fold broke a sheet test,
+            # its batch and main's push tested nothing, and every batch after it went red).
             # The API through curl and grep, which every runner image has.
             if [ -z "$cache_key" ]; then
               tested=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
@@ -405,7 +408,7 @@ jobs:
               if [ "${tested:-0}" -eq 0 ]; then
                 tested=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                   "https://api.github.com/repos/$REPO/actions/workflows/ci.yml/runs?event=push&head_sha=$PUSH_SHA&status=success&per_page=100" \
-                  | grep -c '"head_branch": *"batch/' || echo 0)
+                  | grep -o '"head_branch": *"batch/[^"]*"' | grep -vc -- '-release-jump"' || true)
               fi
             fi
             # A release's version PR changes Cargo.lock (a cache key) and its batch already passed this very
@@ -418,7 +421,7 @@ jobs:
               if [ -n "$release" ]; then
                 tested=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                   "https://api.github.com/repos/$REPO/actions/workflows/ci.yml/runs?event=push&head_sha=$PUSH_SHA&status=success&per_page=100" \
-                  | grep -c '"head_branch": *"batch/' || echo 0)
+                  | grep -o '"head_branch": *"batch/[^"]*"' | grep -vc -- '-release-jump"' || true)
                 if [ "${tested:-0}" -gt 0 ]; then
                   echo "Release $release: its batch already tested $PUSH_SHA; the cache key change ($cache_key) only rebuilds the caches."
                   cache_key=
@@ -440,10 +443,17 @@ jobs:
                 | grep -o '"head_sha": *"[0-9a-f]*"' | head -n 1 | grep -o '[0-9a-f]\{40\}') \
               && [ -n "$tested" ] && git merge-base --is-ancestor "$tested" "$PUSH_SHA" \
               && git diff --no-renames --name-only -z "$tested" "$PUSH_SHA" > "$RUNNER_TEMP/ci-paths" \
-              && select_packages "$RUNNER_TEMP/ci-paths" && [ "$full" != true ] && [ -z "$packages" ]; then
+              && select_packages "$RUNNER_TEMP/ci-paths" && [ "$full" != true ]; then
               # Nothing a build reads changed since the last push to this branch whose run passed (the
-              # push before may never have run: a newer push cancels a waiting one).
-              echo "$tested..$PUSH_SHA changes no code: repository checks only."
+              # push before may never have run: a newer push cancels a waiting one): repository checks.
+              # Else the packages it reaches (scripts/ci/affected.py), as a pull request would: an
+              # untested landing (a release, a merge outside the batcher) gets its native checks.
+              if [ -z "$packages" ]; then
+                echo "$tested..$PUSH_SHA changes no code: repository checks only."
+              else
+                echo "$tested..$PUSH_SHA was not tested by a batch: native checks for the affected packages: $packages"
+                native=true
+              fi
             else
               # Code changed (or the push can't be compared): main runs everything but Windows.
               # The merge queue ran Windows for the changes that reach it, and the nightly runs it
