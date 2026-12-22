@@ -15,6 +15,10 @@
 //! warning, and the feature builds as the build that changed it showed it. In an open design the
 //! note is never there (`None`): it is written as the design is saved ([`serialize_features`]) and
 //! taken out as it is read ([`settle`]), so no edit here has to keep it up.
+//!
+//! A thickness that varies is kept only where its sheets are surely the saved ones: made by the
+//! same features of the same design. A feature given on its own, as a file has it (`timeline.add`),
+//! doesn't say which design that is, so there it is dropped with a warning ([`settle_recorded`]).
 
 use std::collections::BTreeMap;
 
@@ -24,7 +28,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
 use crate::expr::is_bare_number;
-use crate::{BodyName, Document, Expr, Feature, FeatureKind, Position};
+use crate::{Expr, Feature, FeatureKind, Position};
 
 /// The one distance, the picks and the settings that a feature's other distances were saved with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -37,11 +41,6 @@ pub struct SavedWith {
     /// with any distances (which side of the sheet) is not here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, Value>,
-    /// The names the feature's sheets had. A design's own features tell its sheets by what made
-    /// them (in `settings`), whatever they are called; a feature given on its own, for another
-    /// design, has only their names ([`settle_recorded`]).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sheets: Vec<BodyName>,
 }
 
 /// Nothing of it is the feature's: no input, reference or pick to walk.
@@ -50,9 +49,6 @@ impl crate::walk::Walk for SavedWith {}
 /// The field a [`SavedWith`] is saved in, and those that go with it.
 const NOTE: &str = "distances_saved_with";
 const FIELDS: [&str; 1] = ["varying"];
-
-/// The setting that holds the sheets by what made them ([`sheet_id`]).
-const SHEETS: &str = "bodies";
 
 /// Two picks this near (mm) are one: a window gives a pick back through its body's placement,
 /// which rounds.
@@ -64,7 +60,6 @@ struct Own<'a> {
     picks: Vec<Vec3>,
     /// [`SavedWith::settings`], as they are now.
     settings: BTreeMap<String, Value>,
-    sheets: &'a [BodyName],
     /// Whether the feature goes by a distance at all (an extension that goes up to a target doesn't).
     by_distance: bool,
     saved_with: Option<&'a SavedWith>,
@@ -78,7 +73,7 @@ fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
             // them where they are when it gives the feature other sheets, or moves it to another
             // part.
             let settings = [
-                (SHEETS, (!bodies.is_empty()).then(|| bodies.iter().map(|sheet| sheet_id(&sheet.0, earlier)).collect())),
+                ("bodies", (!bodies.is_empty()).then(|| bodies.iter().map(|sheet| sheet_id(&sheet.0, earlier)).collect())),
                 ("body_features", (!body_features.is_empty()).then(|| json!(body_features))),
                 ("component", (feature.component != 0).then(|| json!(feature.component))),
             ];
@@ -86,7 +81,6 @@ fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
                 distance: thickness,
                 picks: Vec::new(),
                 settings: settings.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))).collect(),
-                sheets: bodies,
                 by_distance: true,
                 saved_with: distances_saved_with.as_ref(),
             })
@@ -131,12 +125,7 @@ fn shown(e: &Expr) -> String {
 
 impl Own<'_> {
     fn note(&self) -> SavedWith {
-        SavedWith {
-            distance: self.distance.clone(),
-            picks: self.picks.iter().copied().map(Position).collect(),
-            settings: self.settings.clone(),
-            sheets: self.sheets.to_vec(),
-        }
+        SavedWith { distance: self.distance.clone(), picks: self.picks.iter().copied().map(Position).collect(), settings: self.settings.clone() }
     }
 
     /// Whether the feature is still what its distances were saved with (one saved without a note
@@ -168,38 +157,38 @@ pub(crate) fn settle(features: &mut [Feature]) -> Vec<String> {
 fn settle_one(feature: &mut Feature, earlier: &[Feature]) -> Option<String> {
     let stale = own(feature, earlier).is_some_and(|own| !own.as_saved());
     let said = stale.then(|| {
-        let (each, count) = each(&feature.kind);
-        let more = count.saturating_sub(each.len());
-        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        let sizes = sizes_it_had(&feature.kind);
         format!(
-            "changed in an older SolidCraft, which reads one size for the whole feature: the sizes it had ({}{more}) are dropped, and it builds as that version built it",
-            each.join(", ")
+            "changed in an older SolidCraft, which reads one size for the whole feature: {sizes} are dropped, and it builds as that version built it"
         )
     });
     take(&mut feature.kind, stale);
     said
 }
 
-/// Settle a feature given on its own, as a design's file has it (`timeline.add`), to go into
-/// `design`: `saved_with` is what the file says its distances go with. What to say of those
-/// dropped, which a feature read as a design of its own would lose with that design's warnings.
+/// "the sizes it had (1 mm, 3 mm)", the first [`NAMED`] of them.
+fn sizes_it_had(kind: &FeatureKind) -> String {
+    let (each, count) = each(kind);
+    let more = count.saturating_sub(each.len());
+    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+    format!("the sizes it had ({}{more})", each.join(", "))
+}
+
+/// Settle a feature given on its own, as a design's file has it (`timeline.add`): `saved_with` is
+/// what the file says its distances go with. What to say of those dropped, which a feature read as
+/// a design of its own would lose with that design's warnings.
 ///
-/// Its sheets are the saved ones where they have the names they were saved with, or where `design`
-/// has them from the features the file says made them: in another design the features that make
-/// the same sheets have other ids.
-pub fn settle_recorded(feature: &mut Feature, mut saved_with: SavedWith, design: &Document) -> Option<String> {
-    let earlier = design.features.get(..design.marker.unwrap_or(usize::MAX).min(design.features.len())).unwrap_or_default();
-    if let Some(own) = own(feature, earlier)
-        && !saved_with.sheets.is_empty()
-        && saved_with.sheets == own.sheets
-        && let Some(now) = own.settings.get(SHEETS)
-    {
-        saved_with.settings.insert(SHEETS.to_owned(), now.clone());
-    }
-    if let FeatureKind::Thicken { distances_saved_with, .. } = &mut feature.kind {
-        *distances_saved_with = Some(saved_with);
-    }
-    settle_one(feature, earlier)
+/// A varying thickness always is: its sheets are told by the ids of the features that made them,
+/// every design counts those from 1, and nothing says which design they are of.
+pub fn settle_recorded(feature: &mut Feature, saved_with: SavedWith) -> Option<String> {
+    let FeatureKind::Thicken { thickness, varying: Some(_), distances_saved_with, .. } = &mut feature.kind else { return None };
+    let everywhere = shown(thickness);
+    *distances_saved_with = Some(saved_with);
+    let sizes = sizes_it_had(&feature.kind);
+    take(&mut feature.kind, true);
+    Some(format!(
+        "{sizes} are dropped, and it is {everywhere} thick everywhere: they go with a sheet of the design it was saved in, and nothing says that this is that sheet; give them again with surface.thicken"
+    ))
 }
 
 /// Leave out of `raw`, a feature of a newer build's file, the distances [`settle`] dropped from

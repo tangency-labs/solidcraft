@@ -67,11 +67,11 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // is refused unwrapped is read again as written, and kept when its kind holds the `definition`.
     let ((mut feature, dropped), step_raw) = {
         let unwrapped = step_feature(raw, true, &s.doc);
-        match recorded_feature(cmd, &unwrapped, &s.doc) {
+        match recorded_feature(cmd, &unwrapped) {
             Ok(f) => (f, unwrapped),
             Err(e) => {
                 let verbatim = step_feature(raw, false, &s.doc);
-                match recorded_feature(cmd, &verbatim, &s.doc) {
+                match recorded_feature(cmd, &verbatim) {
                     Ok(f) if raw.contains_key("definition") && serde_json::to_value(&f.0).is_ok_and(|v| v.get("definition").is_some()) => {
                         (f, verbatim)
                     }
@@ -205,10 +205,9 @@ fn resolve_plane_refs(v: &mut Value, doc: &Document) {
 /// The feature, through the checks a design file gets when it opens (numbers, sketch sizes, 3D
 /// curves, face attachments…), so a script step can hold nothing a design could not. With it, what
 /// to say of its sizes that were dropped: a feature as a design file has it says what its sizes
-/// were saved with ([`solidcraft_doc::SavedWith`]), which is checked against `doc`, the design it goes
-/// into. The one-feature design below has none of the features before it, and nobody sees its
-/// load warnings.
-fn recorded_feature(cmd: &str, raw: &Map<String, Value>, doc: &Document) -> Result<(Feature, Option<String>)> {
+/// were saved with ([`solidcraft_doc::SavedWith`]), which is settled here, as nobody sees the load
+/// warnings of the one-feature design below.
+fn recorded_feature(cmd: &str, raw: &Map<String, Value>) -> Result<(Feature, Option<String>)> {
     let mut raw = raw.clone();
     let saved_with: Option<solidcraft_doc::SavedWith> = match raw.remove("distances_saved_with") {
         None => None,
@@ -235,7 +234,7 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>, doc: &Document) -> Resu
     let mut d = Document::from_json(&design.to_string()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     let mut f = d.features.pop().ok_or_else(|| bad(cmd, "invalid feature"))?;
     f.param_names = inputs;
-    let dropped = saved_with.and_then(|saved_with| solidcraft_doc::settle_recorded(&mut f, saved_with, doc));
+    let dropped = saved_with.and_then(|saved_with| solidcraft_doc::settle_recorded(&mut f, saved_with));
     Ok((f, dropped))
 }
 

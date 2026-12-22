@@ -13,7 +13,7 @@ use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
 use super::features::{add_feature, axis_param, built_length, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id};
-use super::varying_size::varying_size;
+use super::varying_size::{is_stored_length, varying_size};
 use crate::params::{bad, bool_, direction3, expr, expr_problem, num_any, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
@@ -1448,10 +1448,12 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
 /// ([`varying_size`]). Whether it stays on one side of zero over the sheet is the kernel's to check.
 fn thicken_thickness(s: &Session, p: &Value, cmd: &str) -> Result<(Expr, Option<solidcraft_doc::SizePlaces>)> {
     if let Some(Value::Object(varying)) = p.get("thickness") {
-        // the places can be anywhere, so one size at each is one thickness, saved as one
+        // the places can be anywhere, so one size at each is one thickness, saved as one; a length
+        // is the same however it is written, both read in the design's units
         let (thickness, places) = varying_size(s, varying, "thickness", solidcraft_doc::VARYING_THICKNESS_PLACES, cmd)?;
-        let varies = !places.all_one_size(&thickness);
-        return Ok((thickness, varies.then_some(places)));
+        let first = Expr::new(s.doc.with_design_unit(&thickness, Kind::Length));
+        let one = places.then.iter().all(|next| is_stored_length(s, Some(&Value::from(next.size.as_str())), &first));
+        return Ok((thickness, (!one).then_some(places)));
     }
     let thickness = required_expr(p, "thickness", cmd, "`thickness` is required")?;
     check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
@@ -10123,35 +10125,90 @@ mod tests {
         }
     }
 
-    /// `timeline.add` of the Thicken 1 to 3 mm thick across the sheet (#34045), onto the same sheet
-    /// in a design whose features have other ids: as `timeline.inspect` has it, and as its file has
-    /// it, with what the varying thickness was saved with, it builds the same 800 with nothing
-    /// said. One whose thickness an older build made 2 builds as that build showed, 2 everywhere
-    /// (20 · 20 · 2 = 800 too, but 2 high, not 3), and the reply says the sizes are dropped.
+    /// `timeline.add` of the Thicken 1 to 3 mm thick across the sheet (#34045). As its design's file
+    /// has it, the varying thickness goes with a sheet told by the id of the feature that made it,
+    /// which another design's can have too: it is dropped, and the reply says so. So it is
+    /// - in its own design, onto its own sheet (1 everywhere: 20 · 20 · 1 = 400, 1 high);
+    /// - there onto a sheet another feature has made under the old one's name since;
+    /// - in another design whose `Sheet` is made by a feature of the same id;
+    /// - with the thickness an older build made 2, which stays (800, 2 high).
+    ///
+    /// As `timeline.inspect` has it, it says nothing of a design and is built as given: 800, 3 high.
     #[test]
-    fn a_varying_thickness_is_kept_or_said_to_be_dropped_by_timeline_add() {
-        let mut s = Session::default();
-        square_sheet_20(&mut s);
-        run(&mut s, "surface.thicken", rising_1_to_3());
+    fn a_varying_thickness_given_as_its_file_has_it_is_dropped_by_timeline_add() {
+        let made = || {
+            let mut s = Session::default();
+            square_sheet_20(&mut s);
+            run(&mut s, "surface.thicken", rising_1_to_3());
+            s
+        };
+        let mut s = made();
         let inspected = run(&mut s, "timeline.inspect", json!({"feature": "Thicken"}));
         let in_file = feature_in_file(&s, "Thicken");
         assert!(in_file.get("distances_saved_with").is_some(), "{in_file}");
         let mut changed = in_file.clone();
         changed["thickness"] = json!("2");
-        for (mut feature, high, dropped) in [(inspected, 3.0, false), (in_file, 3.0, false), (changed, 2.0, true)] {
-            let mut t = Session::default();
-            run(&mut t, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0]}));
-            square_sheet_20(&mut t);
-            // a new id and input names, as the box has taken some
+        let add = |t: &mut Session, mut feature: Value, (volume_is, high, dropped): (f64, f64, bool), what: &str| {
+            // a new id and input names, as the design may have taken them
             feature["id"] = json!(0);
             feature.as_object_mut().unwrap().remove("param_names");
-            let reply = run(&mut t, "timeline.add", json!({ "feature": feature }));
-            assert!(reply["error"].is_null(), "{reply}");
-            assert!((volume(&t, "Wedge") - 800.0).abs() < 1e-6, "{}", volume(&t, "Wedge"));
-            assert!((bbox(&t, "Wedge").max.z - high).abs() < 1e-9, "{:?}", bbox(&t, "Wedge"));
+            let reply = run(t, "timeline.add", json!({ "feature": feature }));
+            assert!(reply["error"].is_null(), "{what}: {reply}");
+            assert!((volume(t, "Wedge") - volume_is).abs() < 1e-6, "{what}: {}", volume(t, "Wedge"));
+            assert!((bbox(t, "Wedge").max.z - high).abs() < 1e-9, "{what}: {:?}", bbox(t, "Wedge"));
             let said = reply["warning"].as_str().unwrap_or_default();
-            assert_eq!(said.contains("the sizes it had (1 mm, 3 mm) are dropped"), dropped, "{reply}");
-            assert_eq!(said.is_empty(), !dropped, "{reply}");
+            assert_eq!(said.contains("the sizes it had (1 mm, 3 mm) are dropped"), dropped, "{what}: {reply}");
+            assert_eq!(said.is_empty(), !dropped, "{what}: {reply}");
+            assert_eq!(feature_in_file(t, "Thicken").get("varying").is_none(), dropped, "{what}");
+        };
+        run(&mut s, "timeline.delete", json!({"feature": "Thicken"}));
+        add(&mut s, in_file.clone(), (400.0, 1.0, true), "its own design");
+
+        let mut s = made();
+        run(&mut s, "timeline.delete", json!({"feature": "Thicken"}));
+        let old = s.doc.features.iter().find(|f| f.body_names.iter().any(|made| made == "Sheet")).unwrap().id;
+        for gone in [old.to_string(), "S".into()] {
+            run(&mut s, "timeline.delete", json!({ "feature": gone }));
+        }
+        square_sheet_20(&mut s);
+        assert!(s.doc.feature(old).is_none(), "the new sheet's maker has an id of its own");
+        add(&mut s, in_file.clone(), (400.0, 1.0, true), "another sheet of the name");
+
+        for (feature, want, what) in [
+            (in_file, (400.0, 1.0, true), "another design"),
+            (changed, (800.0, 2.0, true), "changed by an older build"),
+            (inspected, (800.0, 3.0, false), "as inspected"),
+        ] {
+            let mut t = Session::default();
+            square_sheet_20(&mut t);
+            add(&mut t, feature, want, what);
+        }
+    }
+
+    /// One length at both places is one thickness however it is written (#34045), a bare number in
+    /// the design's units: the sheet is 400 · t. Two lengths, a bare 1 beside 1 mm in an inch
+    /// design among them, vary; so do two parameters that are equal now, or one and a length.
+    #[test]
+    fn thicken_takes_one_length_at_both_places_as_one_thickness() {
+        for (units, a, b, varies) in [
+            ("mm", json!("1 mm"), json!("0.1 cm"), false),
+            ("mm", json!(1), json!("1 mm"), false),
+            ("in", json!(1), json!("25.4 mm"), false),
+            ("in", json!(1), json!("1 mm"), true),
+            ("mm", json!("w"), json!("w"), false),
+            ("mm", json!("w"), json!("v"), true),
+            ("mm", json!("w"), json!("1 mm"), true),
+        ] {
+            let mut s = Session::default();
+            square_sheet_20(&mut s);
+            for name in ["w", "v"] {
+                run(&mut s, "parameters.add", json!({"name": name, "expression": "1 mm"}));
+            }
+            run(&mut s, "document.units", json!({"units": units}));
+            let mut p = rising_1_to_3();
+            p["thickness"] = json!({"sizes": [{"at": [0, 0, 0], "size": a}, {"at": [20, 0, 0], "size": b}]});
+            run(&mut s, "surface.thicken", p);
+            assert_eq!(feature_in_file(&s, "Thicken").get("varying").is_some(), varies, "{a} and {b} in {units}");
         }
     }
 

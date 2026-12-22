@@ -43,13 +43,6 @@ impl SizePlaces {
         Some((own, SizePlaces { at: Position(at), then }))
     }
 
-    /// Whether every place has the size written at the first, `own`. A tool that takes places
-    /// anywhere can then save that size alone; one that checks where they are keeps them, so that
-    /// a place that is off is refused whatever its size.
-    pub fn all_one_size(&self, own: &Expr) -> bool {
-        self.then.iter().all(|place| place.size == *own)
-    }
-
     /// Move every place by `m`, for a feature that keeps them in a frame other than the one its
     /// component's geometry is in.
     pub fn move_by(&mut self, m: &crate::Mat) {
@@ -104,16 +97,14 @@ mod tests {
     }
 
     /// The first place's size is the feature's own and the others follow in the order given; one
-    /// size at every place keeps its places, and is told apart.
+    /// size at every place keeps its places.
     #[test]
     fn the_first_places_size_is_the_features_own() {
         let given = |sizes: &[&str]| sizes.iter().zip([0.0, 20.0, 40.0]).map(|(size, x)| (at(x), Expr::new(*size))).collect::<Vec<_>>();
         let (own, places) = SizePlaces::of_given(given(&["1", "w", "1"])).unwrap();
         assert_eq!((own.as_str(), places.points()), ("1", vec![at(0.0), at(20.0), at(40.0)]));
-        assert!(!places.all_one_size(&own));
         assert_eq!(places.then.iter().map(|p| p.size.as_str()).collect::<Vec<_>>(), ["w", "1"]);
         let (own, places) = SizePlaces::of_given(given(&["5", "5"])).unwrap();
-        assert!(places.all_one_size(&own));
         assert_eq!((own.as_str(), places.points()), ("5", vec![at(0.0), at(20.0)]));
         assert_eq!(SizePlaces::of_given(Vec::new()), None);
     }
