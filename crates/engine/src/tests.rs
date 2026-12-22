@@ -2263,6 +2263,7 @@ mod blend_fit;
 mod chamfer_open_rim_saved;
 mod chamfer_two_distance_saved;
 mod component_frames;
+mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
 mod drafted_off_xy_saved;
@@ -13655,6 +13656,46 @@ fn multi_profile_extrude_names_every_body_after_body_name() {
     let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
     assert!(names.iter().all(|n| n.starts_with("Ribs")), "{names:?}");
     assert!(rel(volume(&mut s), 4500.0) < 1e-6);
+}
+
+/// A `body_name` another body already has numbers every new body after it, the first one too:
+/// not a generic BodyN for the first while the rest are `Black (3)`, `Black (4)` (#33207).
+#[test]
+fn multi_profile_extrude_numbers_every_body_when_the_body_name_is_taken() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 50, 0], "operation": "new_body", "body_name": "Black"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    for x in [0, 10, 20] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 5, 30]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10", "operation": "new_body", "body_name": "Black"}));
+    let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["Black", "Black (2)", "Black (3)", "Black (4)"], "no generic BodyN among them");
+}
+
+/// With the names stored as ["Black", "Black (2)"] and "Black" already another body's, the first
+/// output is numbered past the name the second output keeps: the second stays "Black (2)" and
+/// the first takes "Black (3)", not "Black (2)" twice.
+#[test]
+fn a_taken_first_name_is_numbered_past_the_names_stored_for_later_outputs() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 50, 0], "operation": "new_body", "body_name": "Black"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    for x in [0, 10] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 5, 30]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "solid.extrude", json!({"distance": "10", "operation": "new_body", "body_names": ["Black", "Black (2)"]}));
+    let feature = made["feature"].as_u64().unwrap();
+    let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["Black", "Black (2)", "Black (3)"], "three bodies, three names");
+    // The second profile (x from 10 to 15) is the second output: it keeps its stored name.
+    let state = s.model.state();
+    let second = state.bodies.iter().filter(|b| b.feature == feature).find(|b| b.mesh().bounds().min.x > 9.0).expect("the second profile's body");
+    assert_eq!(second.name, "Black (2)", "the second output keeps the name stored for it");
 }
 
 /// Renaming one pattern copy leaves the other copies' names alone (#265).

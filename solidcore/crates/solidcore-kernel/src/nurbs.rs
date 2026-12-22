@@ -44,7 +44,6 @@ pub mod nurbs_crv;
 pub mod nurbs_srf;
 pub mod offset_field;
 pub mod planar_offset;
-pub mod relief_field;
 pub mod spiral;
 pub mod srf_adv;
 pub mod srf_basic;

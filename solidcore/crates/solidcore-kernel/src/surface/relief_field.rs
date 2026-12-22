@@ -37,7 +37,7 @@ use crate::nurbs::srf_basic::Surface;
 use crate::nurbs::srf_rebuild::uniform_on;
 use crate::surface::cylinder_circle::Cylinder;
 
-const OP: &str = "nurbs::relief_field";
+const OP: &str = "surface::relief_field";
 
 /// The field's degree each way.
 const DEGREE: usize = 3;
