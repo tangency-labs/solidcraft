@@ -3161,6 +3161,70 @@ fn curvature_rounds_of_an_arc_and_a_line_mitre_section_by_section() {
     }
 }
 
+/// Two flat walls 10 tall and 20 long, mirror images about x = 0, meeting on Z at a turn of
+/// `turn` degrees and sewn to the flat floor on their +Y side: an open sheet. Both floor
+/// edges are rounded curvature-continuously in one call, the walls drawn from either end and
+/// the edges picked in either order. The rounds are mirror images, so their areas are equal.
+/// 0.69.0 traced their mitre, and where the trace stopped short it refused the sheet or left
+/// one round running on past the corner with no error (94.379 against 62.909 mm² at 1
+/// degree, radius 2).
+#[test]
+fn curvature_rounds_on_a_sheet_that_turns_are_mirror_images() {
+    all_fixes();
+    let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+    for (turn, r) in [(1.9_f64, 5.0), (10.0, 2.0)] {
+        let half = 0.5 * turn.to_radians();
+        let (x, y) = (20.0 * half.cos(), 20.0 * half.sin());
+        let (left, corner, right) = ([-x, y, 0.0], [0.0; 3], [x, y, 0.0]);
+        let (back_right, back_left) = ([x, y + 20.0, 0.0], [-x, y + 20.0, 0.0]);
+        for (from_right, swapped) in [(false, false), (false, true), (true, false)] {
+            let case = format!("turn {turn}, r {r}, from right {from_right}, swapped {swapped}");
+            let walls = if from_right {
+                [line(right, corner), line(corner, left)]
+            } else {
+                [line(left, corner), line(corner, right)]
+            };
+            let walls = extrude(
+                &walls,
+                [0.0, 0.0, 1.0],
+                10.0,
+                0.0,
+                DraftCorner::default(),
+                false,
+            )
+            .unwrap();
+            let floor = solidcore_ops::sweep::planar_faces(&[
+                line(left, corner),
+                line(corner, right),
+                line(right, back_right),
+                line(back_right, back_left),
+                line(back_left, left),
+            ])
+            .unwrap();
+            let b = solidcore_ops::stitch::sew(&[&walls, &floor], 1e-6)
+                .unwrap()
+                .body;
+            let mut edges = [
+                edge_at(&b, [-0.5 * x, 0.5 * y, 0.0]),
+                edge_at(&b, [0.5 * x, 0.5 * y, 0.0]),
+            ];
+            if swapped {
+                edges.reverse();
+            }
+            blend(&b, Blend::Curvature, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let (_, order) = b.to_record().unwrap();
+            let rounds: Vec<f64> = (0..order.faces.len())
+                .filter(|&f| b.face_plane_normal(&order, f).unwrap().is_none())
+                .map(|f| b.face_area(&order, f, 1e-6).unwrap())
+                .collect();
+            assert_eq!(rounds.len(), 2, "{case}: {rounds:?}");
+            assert!(rel(rounds[0], rounds[1]) < 1e-5, "{case}: {rounds:?}");
+        }
+    }
+}
+
 /// #30357: a U-channel, its walls 20 thick, its outline lines and quarter arcs (R 40 inside,
 /// R 60 outside), the inner arcs drawn through three points so that each meets its two lines
 /// `kink` degrees off tangent: past it (`kink` > 0) or short of it. The inner
@@ -32306,6 +32370,107 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
         let (got, want) = (volume(&b) - before, added(r));
         assert!(rel(got, want) < 1e-9, "r {r}: {got} vs {want}");
+    }
+}
+
+/// tangency-labs/solidcraft#34666: a box 40 x 30 x 20, its four upright edges rounded 5, a ball
+/// taken out wholly inside it (a void), then its top rim rounded 2. Where the ball reaches past
+/// the round's surface, the round opens into the void: the material it takes is the clear
+/// part's less the ball's piece beyond the round's surface (the void already took it). Before,
+/// the round was built straight through the void (or refused as breaking through, where one of
+/// its sections happened to meet the ball). The ball's piece: across each section of the round
+/// (normal to its axis, at distance s from the ball's centre along it) the ball's disc of radius
+/// rho = sqrt(R^2 - s^2), its centre d off the axis, outside the round's circle of radius 2 (all
+/// of it in the round's corner, between the box's faces): pi rho^2 less the two circles'
+/// overlap, integrated over s.
+#[test]
+fn a_round_reaching_into_a_void_opens_into_it() {
+    use solidcore_ops::{boolean::boolean, make_sphere, BooleanOp};
+    rig_fixes();
+    let rounded_box = || {
+        let b = make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap();
+        let uprights: Vec<usize> = [[0.0, 0.0], [40.0, 0.0], [0.0, 30.0], [40.0, 30.0]]
+            .iter()
+            .map(|&[x, y]| nearest_edge(&b, [x, y, 10.0]))
+            .collect();
+        blend(&b, Blend::Round, &uprights, &[5.0], &[], Corners::Filled).unwrap();
+        b
+    };
+    let c = 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let rim_points = [
+        [20.0, 0.0, 20.0],
+        [20.0, 30.0, 20.0],
+        [0.0, 15.0, 20.0],
+        [40.0, 15.0, 20.0],
+        [c, c, 20.0],
+        [40.0 - c, c, 20.0],
+        [c, 30.0 - c, 20.0],
+        [40.0 - c, 30.0 - c, 20.0],
+    ];
+    // the material the rim's round takes from the box with the ball at `centre`
+    let taken = |centre: [f64; 3], radius: f64| {
+        let b = rounded_box();
+        let b = boolean(b, make_sphere(centre, radius).unwrap(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let before = b.volume(1e-12).unwrap();
+        let rim: Vec<usize> = rim_points.iter().map(|&p| nearest_edge(&b, p)).collect();
+        let made = blend(&b, Blend::Round, &rim, &[2.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{centre:?} {radius}: {e:?}"));
+        assert!(made.dropped.iter().all(|d| !d), "{centre:?}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{centre:?}");
+        before - b.volume(1e-12).unwrap()
+    };
+    // the ball's piece beyond the round's circle (radius 2), its centre d off the round's axis
+    let beyond = |d: f64, big: f64| {
+        let r = 2.0_f64;
+        let outside = |rho: f64| {
+            if d + rho <= r {
+                return 0.0;
+            }
+            let overlap = if d + r <= rho {
+                PI * r * r
+            } else {
+                let a = ((d * d + rho * rho - r * r) / (2.0 * d * rho)).clamp(-1.0, 1.0);
+                let b = ((d * d + r * r - rho * rho) / (2.0 * d * r)).clamp(-1.0, 1.0);
+                let k = (-d + rho + r) * (d + rho - r) * (d - rho + r) * (d + rho + r);
+                rho * rho * a.acos() + r * r * b.acos() - 0.5 * k.max(0.0).sqrt()
+            };
+            PI * rho * rho - overlap
+        };
+        // where rho = r - d, the disc first reaches past the circle
+        let s0 = (big * big - (r - d) * (r - d)).sqrt();
+        let n = 200_000;
+        let h = 2.0 * s0 / f64::from(n);
+        let mut sum = 0.0;
+        for i in 0..=n {
+            let s = -s0 + f64::from(i) * h;
+            let w = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            sum += w * outside((big * big - s * s).max(0.0).sqrt());
+        }
+        sum * h / 3.0
+    };
+    let clear = taken([20.0, 6.0, 14.0], 1.9);
+    // the balls of #34666: by the y = 0 run (axis y = 2, z = 18) and by the x = 0 run (x = 2)
+    for (centre, radius, d) in [
+        ([20.0, 1.91, 18.09], 1.9, 0.09 * 2f64.sqrt()),
+        ([20.0, 1.52, 18.48], 1.5, 0.48 * 2f64.sqrt()),
+        ([1.91, 15.0, 18.09], 1.9, 0.09 * 2f64.sqrt()),
+    ] {
+        let lens = beyond(d, radius);
+        assert!(lens > 1e-3, "{centre:?}: {lens}");
+        let got = taken(centre, radius);
+        let want = clear - lens;
+        assert!(
+            (got - want).abs() < 1e-9 * clear,
+            "{centre:?}: {got} vs {want} (lens {lens})"
+        );
     }
 }
 
