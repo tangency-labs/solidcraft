@@ -267,8 +267,8 @@ fn labels(record: &Sheet) -> Set {
             text_direction: crate::drawing_dimension_paper::TextDirection::Aligned,
             text_height: solidcraft_doc::drawing::DEFAULT_TEXT_MM,
             ends: Vec::new(),
-            dates: Default::default(),
         },
+        Default::default(),
         &[],
         true,
     )
@@ -1550,6 +1550,23 @@ fn changing_the_text_height_draws_the_dimensions_again() {
     let taller = settled(&mut s, sheet);
     assert_eq!(bytes(&taller.scene), bytes(&built(&s, sheet).scene), "as a fresh sheet draws it");
     assert_ne!(bytes(&taller.scene), bytes(&usual.scene), "the sheet was drawn again");
+}
+
+/// Another date format sets the title block's date again and no dimension (#22084), as none shows a
+/// date; another language sets them again.
+#[test]
+fn changing_the_date_format_draws_no_dimension_again() {
+    use crate::drawing_dimension_paper::dimension_texts;
+    let (mut s, sheet, [front, _]) = front_and_top();
+    run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}}));
+    settled(&mut s, sheet);
+    dimension_texts::take();
+    run(&mut s, "drawing.set", json!({"dates": "day_month_year_dot"}));
+    settled(&mut s, sheet);
+    assert_eq!(dimension_texts::take(), 0);
+    run(&mut s, "drawing.set", json!({"language": "de"}));
+    settled(&mut s, sheet);
+    assert!(dimension_texts::take() > 0);
 }
 
 /// A drawing's length format is part of what its dimensions are drawn in: changing it draws the
@@ -3943,7 +3960,7 @@ fn a_sheet_note_paints_over_view_annotations_whatever_order_they_join_in() {
     let (record, on) = (sheet_of(&d, sheet).unwrap(), views_on(&s, &d, sheet).unwrap());
     let shown = crate::drawing_view::shown(&s);
     let lettering = Lettering::of(&s, &d);
-    let (text, _) = block_text(record, &lettering, &[], true).unwrap();
+    let (text, _) = block_text(record, &lettering, d.dates, &[], true).unwrap();
     let (notes, _) = sheet_texts(&s, &d, sheet, &lettering, true);
     let mut prepared = PreparedBodies::default();
     let drawn = on.iter().map(|(id, view, centre)| (*id, *centre, draw(&s, &[], &shown, &[], &mut prepared, None, *id, view)));

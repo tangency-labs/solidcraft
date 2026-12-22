@@ -95,6 +95,7 @@ use solidcraft_doc::drawing_view::TangentEdges;
 use solidcraft_doc::{DocError, Document, ModelState, ThreadInfo, expr::ParamDef, ids};
 use solidcraft_feature_drawing::{detail_window, polyline_thin};
 use solidcraft_geom::cell::{Part, Projection};
+use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_sheet::{PaperSize, SheetSize};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame, is_paper_coordinate};
@@ -1066,7 +1067,7 @@ fn built_sheet(
         drawn.push((*id, *centre, lines, shows));
     }
     let lettering = Lettering::of(s, drawing);
-    let (text, _) = block_text(record, &lettering, &cell_texts(s, drawing, sheet), true)?;
+    let (text, _) = block_text(record, &lettering, drawing.dates, &cell_texts(s, drawing, sheet), true)?;
     let (texts, _) = sheet_texts(s, drawing, sheet, &lettering, true);
     let (labels, _) = view_labels(drawing, drawing.views.iter().map(|v| &**v).filter(|v| labels_on(drawing, v, sheet)), &lettering, true);
     let tables = sheet_tables(s, drawing, record, &lettering, true);
@@ -1599,8 +1600,6 @@ struct Lettering {
     /// The drawing's dimension text height: a change draws its dimensions again.
     text_height: f64,
     ends: Vec<Option<EndStyle>>,
-    /// How its dates show (#22084): a change sets its title block again.
-    dates: solidcraft_geom::date::DateFormat,
 }
 
 impl Lettering {
@@ -1616,7 +1615,6 @@ impl Lettering {
             text_direction: crate::drawing_dimension_paper::TextDirection::of(d),
             text_height: d.text_height,
             ends: d.sheets.iter().map(|sheet| sheet.terminator).collect(),
-            dates: d.dates,
         }
     }
 }
@@ -3602,13 +3600,15 @@ fn cell_texts(s: &Session, d: &Drawing, sheet: u64) -> Vec<CellText> {
 }
 
 /// Sheet `record`'s title block text, its cells as `cells` gives them, set on paper in `lettering`'s
-/// font and language: nothing without a block. Also whether a text waits for a font to fall back
-/// to, which only the window's sheet leaves to the search's thread (`wait` false).
-fn block_text(record: &Sheet, lettering: &Lettering, cells: &[CellText], wait: bool) -> Result<(Set, bool)> {
+/// font and language, a date's hint in `dates` (kept out of the lettering, as no dimension or note shows
+/// a date and a change of it draws none of them again): nothing without a block. Also whether a text
+/// waits for a font to fall back to, which only the window's sheet leaves to the search's thread
+/// (`wait` false).
+fn block_text(record: &Sheet, lettering: &Lettering, dates: DateFormat, cells: &[CellText], wait: bool) -> Result<(Set, bool)> {
     let fonts = PaperFonts::new(&lettering.font, &lettering.language, wait);
     let (mut set, mut pending) = match (&record.title_block, record.title_block_layout().map_err(|e| bad(CMD, e.to_string()))?) {
         (Some(block), Some(placed)) => {
-            let laid = title_block_text::lay(block, &placed, &fonts, cells, &lettering.language, lettering.dates);
+            let laid = title_block_text::lay(block, &placed, &fonts, cells, &lettering.language, dates);
             (laid.set(), laid.pending)
         }
         _ => (Set::default(), false),
@@ -4645,7 +4645,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
         Some(last) => (last.cells.clone(), last.text.clone(), last.notes.clone(), last.labels.clone(), last.tables.clone(), false),
         None => {
             let cells = cell_texts(s, &d, sheet);
-            let (text, block_pending) = block_text(record, &lettering, &cells, false)?;
+            let (text, block_pending) = block_text(record, &lettering, d.dates, &cells, false)?;
             let (notes, notes_pending) = sheet_texts(s, &d, sheet, &lettering, false);
             let (labels, labels_pending) = view_labels(&d, d.views.iter().map(|v| &**v).filter(|v| labels_on(&d, v, sheet)), &lettering, false);
             let tables = sheet_tables(s, &d, record, &lettering, false);
