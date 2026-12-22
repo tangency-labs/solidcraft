@@ -320,11 +320,7 @@ fn datum_layout(s: &Session, d: &Drawing, datum: &DatumFeature) -> (Option<GdtLa
         None => (None, None),
     };
     match datum_on_sheet(s, d, datum, &on, lines.as_deref()) {
-        Ok(laid) => {
-            let no_room = || "its dimension line leaves no room for its triangle: move it off the line".to_owned();
-            let why = why.or_else(|| lines.as_ref().filter(|_| laid.triangle.is_none()).map(|_| no_room()));
-            (Some(layout_result(&laid, &on)), why)
-        }
+        Ok(laid) => (Some(layout_result(&laid, &on)), why),
         Err(why) => (None, Some(why)),
     }
 }

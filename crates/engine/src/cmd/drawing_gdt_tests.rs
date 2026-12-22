@@ -477,9 +477,6 @@ fn a_layout_follows_the_sheet_on_a_dimension_and_says_why_there_is_none() {
     assert!(near(&points(&datum["layout"]["leaders"][0]), &[[220.0, 180.0], [220.0, 195.0]]), "{datum}");
     let (_, head) = drawn_box_and_head(&s, &datum["datum"]);
     assert_eq!(head, Some(points(&datum["layout"]["triangle"])), "{datum}");
-    // Its box down on that line leaves the triangle no room, and the reply says so.
-    let low = run(&mut s, DATUM_EDIT, json!({"datum": datum["datum"], "set": {"at": [20, 30]}, "dry_run": true}));
-    assert!(low["layout"].get("triangle").is_none() && low["layout_why"].as_str().unwrap().contains("no room for its triangle"), "{low}");
     let frame = run(
         &mut s,
         FRAME_ADD,
