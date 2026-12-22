@@ -13187,6 +13187,165 @@ fn a_lying_holes_inset_dipping_through_the_open_bottom_never_leaves_the_plate_so
     }
 }
 
+/// A piece of a section in the plane: a disc (its centre and radius) or a rectangle (its low
+/// and high corners).
+#[derive(Clone, Copy, Debug)]
+enum Piece {
+    Disc([f64; 2], f64),
+    Rect([f64; 2], [f64; 2]),
+}
+
+impl Piece {
+    /// The piece's chord on the line through `x` along y, from its low end to its high end.
+    #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+    fn chord(self, x: f64) -> Option<[f64; 2]> {
+        match self {
+            Piece::Disc([cx, cy], r) => {
+                let h = r * r - (x - cx) * (x - cx);
+                (h > 0.0).then(|| [cy - h.sqrt(), cy + h.sqrt()])
+            }
+            Piece::Rect(lo, hi) => (x > lo[0] && x < hi[0]).then_some([lo[1], hi[1]]),
+        }
+    }
+
+    /// The least and greatest x of the piece.
+    fn ends(self) -> [f64; 2] {
+        match self {
+            Piece::Disc([cx, _], r) => [cx - r, cx + r],
+            Piece::Rect(lo, hi) => [lo[0], hi[0]],
+        }
+    }
+}
+
+/// The x of each point where the boundaries of `a` and `b` cross: two circles, or a circle and
+/// a rectangle's side along x (a side along y is at one of the rectangle's ends).
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn crossings(a: Piece, b: Piece) -> Vec<f64> {
+    match (a, b) {
+        (Piece::Disc(c, r), Piece::Disc(e, s)) => {
+            let (dx, dy) = (e[0] - c[0], e[1] - c[1]);
+            let d = (dx * dx + dy * dy).sqrt();
+            if d == 0.0 || d >= r + s || d <= (r - s).abs() {
+                return Vec::new();
+            }
+            let along = (d * d + r * r - s * s) / (2.0 * d);
+            let off = (r * r - along * along).sqrt();
+            let x = c[0] + along * dx / d;
+            vec![x - off * dy / d, x + off * dy / d]
+        }
+        (Piece::Disc(c, r), Piece::Rect(lo, hi)) | (Piece::Rect(lo, hi), Piece::Disc(c, r)) => {
+            [lo[1], hi[1]]
+                .into_iter()
+                .filter_map(|y| {
+                    let h = r * r - (y - c[1]) * (y - c[1]);
+                    (h > 0.0).then(|| h.sqrt())
+                })
+                .flat_map(|h| [c[0] - h, c[0] + h])
+                .collect()
+        }
+        (Piece::Rect(..), Piece::Rect(..)) => Vec::new(),
+    }
+}
+
+/// The area of `outer` less the union of `holes`: the length of the section's chord along y,
+/// integrated over x. The chord is its piece of `outer`'s chord less the union of the holes'
+/// chords; between two x where pieces end or their boundaries cross it is a sum of square
+/// roots of quadratics and constants, smooth, so [`integral`] takes each such stretch apart.
+fn section_area(outer: Piece, holes: &[Piece]) -> f64 {
+    let all: Vec<Piece> = std::iter::once(outer)
+        .chain(holes.iter().copied())
+        .collect();
+    let [from, to] = outer.ends();
+    let mut xs: Vec<f64> = vec![from, to];
+    for (i, &a) in all.iter().enumerate() {
+        xs.extend(a.ends());
+        for &b in &all[i + 1..] {
+            xs.extend(crossings(a, b));
+        }
+    }
+    xs.retain(|&x| x >= from && x <= to);
+    xs.sort_by(f64::total_cmp);
+    xs.dedup();
+    let length = |x: f64| {
+        let Some([low, high]) = outer.chord(x) else {
+            return 0.0;
+        };
+        let mut cut: Vec<[f64; 2]> = holes
+            .iter()
+            .filter_map(|h| h.chord(x))
+            .map(|[l, h]| [l.max(low), h.min(high)])
+            .filter(|[l, h]| h > l)
+            .collect();
+        cut.sort_by(|p, q| p[0].total_cmp(&q[0]));
+        let (mut removed, mut reach) = (0.0, low);
+        for [l, h] in cut {
+            let l = l.max(reach);
+            if h > l {
+                removed += h - l;
+                reach = h;
+            }
+        }
+        high - low - removed
+    };
+    xs.windows(2).map(|w| integral(w[0], w[1], length)).sum()
+}
+
+/// solidcraft#34146's part with its second hole blind: a cylinder of radius 24, 20 high, less
+/// the box 0 <= x <= 16, 2 <= y <= 13 and a hole of radius 5 about (-11, 7) through it, and a
+/// hole of radius 6 about (18, 6) from a floor at z = 1.5 or 5 up through the top. That hole
+/// breaks into the box and out of the side. The part is shelled `t` inward, open at the top.
+/// The blind hole's inset crosses itself at its foot and is rebuilt with its seam. Then the
+/// open face's copy came out with a wrong outline, as in #34146 with a through hole: the
+/// pocket above the box and the first hole stayed solid without a message (10183.12 removed
+/// at 3.5). The part is now refused there, since a point of that pocket that every correct
+/// shell hollows is solid (`cavity::solid_where_hollow`); a later fix of #34146 may build it.
+///
+/// The blind floor's inset (z = floor - t) lies below the cavity's floor (z = t), so the
+/// cavity is the one of a through hole: z from t up to the top, its section the disc of radius
+/// 24 - t less the box grown by t and the holes' discs grown by t (`section_area`). The box
+/// grows with sharp corners where its corners are in the material. Its corner (16, 2) lies in
+/// the second hole, and the square the box grows into there lies inside that hole's disc grown
+/// by t, so the box grows into the one rectangle. These volumes are the issue's, found by hand.
+#[test]
+fn a_round_part_with_a_blind_hole_beside_its_pocket_is_hollowed_whole_or_refused() {
+    all_fixes();
+    for (t, floor, by_hand) in [
+        (3.2, 5.0, 12750.82),
+        (3.5, 1.5, 11596.61),
+        (3.5, 5.0, 11596.61),
+        (4.5, 1.5, 8377.14),
+    ] {
+        let section = section_area(
+            Piece::Disc([0.0, 0.0], 24.0 - t),
+            &[
+                Piece::Rect([-t, 2.0 - t], [16.0 + t, 13.0 + t]),
+                Piece::Disc([-11.0, 7.0], 5.0 + t),
+                Piece::Disc([18.0, 6.0], 6.0 + t),
+            ],
+        );
+        let cavity = section * (20.0 - t);
+        assert!((cavity - by_hand).abs() < 0.006, "wall {t}: {cavity}");
+        let round = turned_cylinder([0.0; 3], 24.0, 20.0);
+        let pocket = make_box([0.0, 2.0, -1.0], [16.0, 11.0, 22.0]).unwrap();
+        let part = crate::boolean::boolean(round, pocket, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let b = drilled(
+            part,
+            &[([-11.0, 7.0], 5.0, -1.0), ([18.0, 6.0], 6.0, floor)],
+        );
+        let want = volume(&b) - cavity;
+        let top = face(&b, &order(&b), |x| {
+            (x.min.z - 20.0).abs() < 1e-6 && (x.max.z - 20.0).abs() < 1e-6
+        });
+        if shell(&b, &order(&b), &[top], -t).is_ok() {
+            let v = volume(&b);
+            assert!(rel(v, want) < 1e-9, "wall {t}, floor {floor}: {v} {want}");
+            assert!(b.is_manifold_solid().unwrap(), "wall {t}, floor {floor}");
+        }
+    }
+}
+
 /// solidcraft#31610: the block |x| <= 30, |y| <= 20, 0 <= z <= 12, its upright edges rounded at
 /// 8 and its bottom edge at `r`, with a step 15 wide and 8 deep cut into its front (y = -20)
 /// down to z = `h` about each x of `steps`, shelled `t` inward, open at the top or closed. Where
