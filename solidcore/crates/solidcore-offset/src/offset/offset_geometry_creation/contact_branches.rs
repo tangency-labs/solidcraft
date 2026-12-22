@@ -394,6 +394,7 @@ mod tests {
     use crate::math::Point2;
     use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::math::CPoint;
+    use crate::surface::surface::p2::TsectCurveType;
 
     /// The polyline through `points` as a B-spline of degree 1, its knots at 0, 1, 2, ...
     fn polyline(dim: u64, points: &[Point3]) -> Curve {
@@ -442,7 +443,7 @@ mod tests {
                 ssi.curves_3d.push(polyline(3, &xyz));
                 ssi.surface1_uv_curves.push(Some(polyline(2, &uv)));
                 ssi.surface2_uv_curves.push(Some(polyline(2, &uv)));
-                ssi.curve_types.push(Default::default());
+                ssi.curve_types.push(TsectCurveType::default());
                 ssi.deviations.push(0.0);
             }
             ssi
