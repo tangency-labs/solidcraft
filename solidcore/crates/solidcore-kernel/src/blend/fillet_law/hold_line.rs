@@ -88,6 +88,10 @@ const MAX_CLOSE: u32 = 200;
 /// Why a hold line gives no law: what is wrong with it, in a few words.
 pub type HoldRefusal = &'static str;
 
+/// The part of a hold line over its surface, and whether its first and its last end are where the
+/// surface ends ([`on_surface`]).
+type OnSurface = (Vec<Vec3>, [bool; 2]);
+
 /// One face of the round's two, as the law reads it.
 struct Side3<'a> {
     surface: &'a Surface,
@@ -389,7 +393,7 @@ fn on_surface(
     on: &Side3<'_>,
     pts: &[Vec3],
     slack: f64,
-) -> Result<std::result::Result<(Vec<Vec3>, [bool; 2]), HoldRefusal>> {
+) -> Result<std::result::Result<OnSurface, HoldRefusal>> {
     let mut over = Vec::new();
     for p in pts {
         over.push(!on.past_end(k, *p, slack)?);

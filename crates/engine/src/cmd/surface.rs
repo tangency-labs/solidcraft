@@ -1954,7 +1954,7 @@ mod tests {
                 let dd: f64 = d.iter().map(|x| x * x).sum();
                 let t = if dd > 0.0 { ((0..3).map(|i| (p[i] - w[0][i]) * d[i]).sum::<f64>() / dd).clamp(0.0, 1.0) } else { 0.0 };
                 let q: P = std::array::from_fn(|i| w[0][i] + t * d[i]);
-                let far = (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f64>().sqrt();
+                let far = (0..3).map(|i| (p[i] - q[i]).det_powi(2)).sum::<f64>().sqrt();
                 if far < best.0 {
                     best = (far, q);
                 }
