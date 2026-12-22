@@ -10094,5 +10094,5 @@ fn balloon_tool_points_at_the_edge_drawn_on_a_section() {
     click_paper(&mut h, 330.0, 150.0);
     let balloons = h.app.session.drawing("drawing.inspect").unwrap().balloons.clone();
     assert_eq!(balloons.len(), 1, "{:?}", status(&h));
-    assert_eq!(balloons[0].edge, bush_round_edge(&h, part, [0.0, 0.0, 8.0], 30.0), "it points at the flange's rim");
+    assert_eq!(balloons[0].edge, Some(bush_round_edge(&h, part, [0.0, 0.0, 8.0], 30.0)), "it points at the flange's rim");
 }
