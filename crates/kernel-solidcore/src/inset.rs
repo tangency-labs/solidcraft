@@ -129,7 +129,8 @@ fn inset_unless_stopped(body: &Body, face: usize, distance: f64, keep: &[Vec3], 
     }
     let seams = seams(f);
     let size = body.size().max(1e-9);
-    keeps_inside(r, size, keep, distance, planar, &seams)?;
+    let sheet = if planar { None } else { Some(crate::surfaces::face_sheet(body, face)?) };
+    keeps_inside(r, size, keep, distance, sheet.as_ref().map(Body::record), &seams)?;
     let cut = crate::surface_trim::trim_dropped_curves(NAME, body, &chains, keep, refusal)?;
     reaches_no_edge(r, size, cut.record(), distance, &seams)?;
     Ok(cut)
@@ -350,14 +351,24 @@ pub(crate) fn reaches_no_edge(r: &brep::Brep, size: f64, cut: &brep::Brep, dista
 /// `size` across (`seams` left out): it is in the band the inset trims away, and where the face
 /// is narrower than twice the distance the offsets of facing edges cross and bound a piece of
 /// that band too, which the cut would keep. Measured in space, where on a plane the distance is
-/// the one along the face; on a curved face a chord is a little shorter than the geodesic it
-/// spans (a thousandth shorter where the surface turns about 0.15 rad along it), which the check
-/// allows. An edge that can't be measured fails the check ([`edge_distance`]).
-pub(crate) fn keeps_inside(r: &brep::Brep, size: f64, keep: &[Vec3], distance: f64, planar: bool, seams: &[usize]) -> Result<()> {
-    let slack = if planar { 1e-9 } else { 1e-3 };
+/// the one along the face. On a curved face (`curved`, the face as a sheet of its own) the
+/// distance along it is never shorter, so a point at least `distance` away in space is clear; one
+/// up to a thousandth nearer (as far as the two differ where the surface turns about 0.15 rad
+/// along it) is measured along the face ([`along_face`]), and a nearer one is refused. An edge
+/// that can't be measured fails the check ([`edge_distance`]).
+pub(crate) fn keeps_inside(r: &brep::Brep, size: f64, keep: &[Vec3], distance: f64, curved: Option<&brep::Brep>, seams: &[usize]) -> Result<()> {
+    let least = distance * (1.0 - 1e-9);
     for k in keep {
         for (_, e) in r.edges.iter().enumerate().filter(|(i, _)| !seams.contains(i)) {
-            if edge_distance(e, *k, size)? < distance * (1.0 - slack) {
+            let (apart, nearest) = nearest_on_edge(e, *k, size)?;
+            if apart >= least {
+                continue;
+            }
+            let clear = match curved {
+                Some(sheet) if apart >= distance * (1.0 - 1e-3) => along_face(sheet, e, *k, nearest, distance, size)? >= least,
+                _ => false,
+            };
+            if !clear {
                 return Err(too_far(distance));
             }
         }
@@ -365,15 +376,49 @@ pub(crate) fn keeps_inside(r: &brep::Brep, size: f64, keep: &[Vec3], distance: f
     Ok(())
 }
 
+/// How many times [`along_face`] aims again.
+const AIMS: usize = 8;
+
+/// How far the edge `e` lies from `p` along the one-face `sheet`, `nearest` its point nearest `p`
+/// in space: the length of the geodesic from `p` to where it meets the edge, aimed at `nearest`
+/// and then at the edge's point nearest to where it passed. Where the two distances differ by a
+/// thousandth at most, the geodesic so aimed is the shortest to within about a millionth.
+fn along_face(sheet: &brep::Brep, e: &brep::Edge, p: Vec3, nearest: Vec3, distance: f64, size: f64) -> Result<f64> {
+    let fine = size * 1e-9;
+    let unmeasured = |e| crate::body::ops_failure(UNMEASURED, e);
+    crate::watch::under_stop(|| {
+        let (mut aim, mut along) = (nearest, 0.0);
+        for _ in 0..AIMS {
+            let line = solidcore_ops::curve::geodesic_toward(sheet, p.into(), aim.into(), 1.01 * distance, size * 1e-7).map_err(unmeasured)?;
+            let passes = solidcore_ops::curve::closest_point(&line.curve, aim.into(), fine)
+                .map_err(unmeasured)?
+                .ok_or_else(|| KernelError::Failed(format!("{UNMEASURED}: no point of it is nearest")))?;
+            along = passes.parameter;
+            let (off, next) = nearest_on_edge(e, Vec3::from(passes.point), size)?;
+            if off <= size * 1e-7 {
+                break;
+            }
+            aim = next;
+        }
+        Ok(along)
+    })
+}
+
 /// What the checks say of an edge they could not measure.
 const UNMEASURED: &str = "inset surface: could not measure the distance to an edge of the face";
 
-/// How far `p` lies from the edge `e` of a sheet `size` across. An edge the kernel does not
-/// measure is an error, never one far enough away, and a cancel is passed on as one.
+/// How far `p` lies from the edge `e` of a sheet `size` across ([`nearest_on_edge`]).
 fn edge_distance(e: &brep::Edge, p: Vec3, size: f64) -> Result<f64> {
+    Ok(nearest_on_edge(e, p, size)?.0)
+}
+
+/// How far `p` lies from the edge `e` of a sheet `size` across, and the edge's point nearest it.
+/// An edge the kernel does not measure is an error, never one far enough away, and a cancel is
+/// passed on as one.
+fn nearest_on_edge(e: &brep::Edge, p: Vec3, size: f64) -> Result<(f64, Vec3)> {
     crate::watch::under_stop(|| solidcore_ops::curve::closest_point_over(e.parameters(), e.interval, p.into(), size * 1e-9))
         .map_err(|e| crate::body::ops_failure(UNMEASURED, e))?
-        .map(|near| near.distance)
+        .map(|near| (near.distance, Vec3::from(near.point)))
         .ok_or_else(|| KernelError::Failed(format!("{UNMEASURED}: no point of it is nearest")))
 }
 
