@@ -256,6 +256,42 @@ fn a_mesh_kept_by_record_is_the_mesh_made_afresh() {
     assert!(same_mesh(&other.mesh(&ot).unwrap(), &other.mesh_of(&other.mesh_plan(&ot).unwrap()).unwrap()));
 }
 
+/// `Body::mesh_face_centres` reads the triangles of `Body::mesh` at its tolerance, to the bit,
+/// without the display edges' flags: its centres are the area-weighted ones saved piece numbers were
+/// given by, the unflagged triangles kept by record never stand in for a mesh (the next `mesh` is the
+/// flagged one made afresh), and a flagged mesh kept first is read as it is.
+#[test]
+fn mesh_face_centres_read_the_meshes_triangles_without_its_edge_flags() {
+    let bits = |centres: &[Vec3]| -> Vec<[u64; 3]> { centres.iter().map(|c| [c.x.to_bits(), c.y.to_bits(), c.z.to_bits()]).collect() };
+    let centres_of = |m: &Mesh, n: usize| -> Vec<[u64; 3]> {
+        let mut acc = vec![(0.0_f64, Vec3::ZERO); n];
+        for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+            let [a, b, c] = m.tri(t).unwrap();
+            let ar = (b - a).cross(c - a).len() * 0.5;
+            let slot = &mut acc[*f as usize];
+            slot.0 += ar;
+            slot.1 += (a + b + c) * (ar / 3.0);
+        }
+        bits(&acc.into_iter().map(|(ar, c)| if ar > 0.0 { c / ar } else { Vec3::ZERO }).collect::<Vec<_>>())
+    };
+    let tol = 0.01;
+    let t = crate::MeshTolerance::chord(tol);
+    // Unflagged first: the centres of the flagged mesh made afresh.
+    let body = plate();
+    let fresh = body.mesh_of(&body.mesh_plan(&t).unwrap()).unwrap();
+    let centres = body.mesh_face_centres(tol).unwrap();
+    assert_eq!(bits(&centres), centres_of(&fresh, body.face_count()));
+    // The triangles kept for the record are not given for a mesh: that is flagged, as made afresh.
+    assert!(same_mesh(&body.mesh(&t).unwrap(), &fresh));
+    // Flagged first (now kept): the same centres again.
+    assert_eq!(bits(&body.mesh_face_centres(tol).unwrap()), bits(&centres));
+    // A body made anew, meshed before its centres are asked for.
+    let other = plate();
+    let mesh = other.mesh(&t).unwrap();
+    assert_eq!(bits(&other.mesh_face_centres(tol).unwrap()), centres_of(&mesh, other.face_count()));
+    assert!(same_mesh(&other.mesh(&t).unwrap(), &mesh));
+}
+
 #[test]
 fn face_list_measures_an_eccentric_bore_without_tessellating() {
     let stock = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 5.0).unwrap();
