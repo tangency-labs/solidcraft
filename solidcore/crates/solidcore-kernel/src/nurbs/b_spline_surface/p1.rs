@@ -596,12 +596,14 @@ impl NurbSlot {
             return false;
         };
         *self.0.copies_as_is.get_or_init(|| {
-            let fixed = |knots: &[f64]| {
+            let fixed = |knots: &[f64], degree: usize| {
                 let mut k = knots.to_vec();
-                fixup_knot_vector_observed(&mut k, EFF_ZERO_PARAM)
-                    && k.iter().zip(knots).all(|(a, b)| a.to_bits() == b.to_bits())
+                (fixup_knot_vector_observed(&mut k, EFF_ZERO_PARAM)
+                    && k.iter().zip(knots).all(|(a, b)| a.to_bits() == b.to_bits()))
+                    || overfills_a_knot(&k, knots, degree)
             };
-            nurb.is_compact() && fixed(nurb.u_knots()) && fixed(nurb.v_knots())
+            let (p, q) = nurb.degrees();
+            nurb.is_compact() && fixed(nurb.u_knots(), p) && fixed(nurb.v_knots(), q)
         })
     }
 }
@@ -614,6 +616,32 @@ impl From<Option<Surface>> for NurbSlot {
             copies_as_is: OnceLock::new(),
             content_id: OnceLock::new(),
         }))
+    }
+}
+
+/// The most times one knot repeats in `knots`.
+fn most_repeats(knots: &[f64]) -> usize {
+    knots
+        .chunk_by(|a, b| a == b)
+        .map(<[f64]>::len)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Whether the clean-up that made `fixed` of `knots` merged two breaks into a knot that repeats
+/// more than `degree + 1` times. No basis has such a knot, so the control points no longer fit it.
+fn overfills_a_knot(fixed: &[f64], knots: &[f64], degree: usize) -> bool {
+    let most = most_repeats(fixed);
+    most > degree.saturating_add(1) && most > most_repeats(knots)
+}
+
+/// [`fixup_knot_vector`] on the knots of a net of this `degree`, left as they were where it
+/// would merge two breaks into a knot no basis has ([`overfills_a_knot`]).
+fn fixup_net_knots(knots: &mut [f64], degree: usize) {
+    let mut fixed = knots.to_vec();
+    fixup_knot_vector(&mut fixed, EFF_ZERO_PARAM);
+    if !overfills_a_knot(&fixed, knots, degree) {
+        knots.copy_from_slice(&fixed);
     }
 }
 
@@ -970,8 +998,9 @@ impl BSplineSurface {
                 .as_ref()
                 .map(|src| {
                     let mut nurb = copy_nurb_surface(src);
-                    fixup_knot_vector(nurb.u_knots_mut(), EFF_ZERO_PARAM);
-                    fixup_knot_vector(nurb.v_knots_mut(), EFF_ZERO_PARAM);
+                    let (p, q) = nurb.degrees();
+                    fixup_net_knots(nurb.u_knots_mut(), p);
+                    fixup_net_knots(nurb.v_knots_mut(), q);
                     nurb
                 })
                 .into()
@@ -2923,6 +2952,11 @@ mod tests {
         let canonical = surface.canonical().unwrap();
         assert_eq!(canonical.u_multiplicities, mult.to_vec());
         assert_eq!(canonical.control_points, points);
+        // A copy is the same surface: the offset, mirror and inversion all work on one.
+        let copied = surface.copy().canonical().unwrap();
+        assert_eq!(copied.u_knots, canonical.u_knots);
+        assert_eq!(copied.u_multiplicities, canonical.u_multiplicities);
+        assert_eq!(copied.control_points, canonical.control_points);
     }
 
     #[test]
