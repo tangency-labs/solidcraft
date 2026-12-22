@@ -5826,12 +5826,14 @@ fn knot_crossing(tw: &[[Ivl; 3]], knots: &[Vec<f64>; 2]) -> Option<f64> {
 /// Not upstream: the Bézier points `pts` (homogeneous, enclosed) cut at `s` in `(0, 1)` by de
 /// Casteljau, as enclosures of the exact points of the two parts, each over `[0, 1]`: the part
 /// over `[0, s]`, then the part over `[s, 1]`. `s` is an enclosure of the exact cut parameter
-/// ([`bezier_part`]'s fractions) or that parameter itself. Each new coordinate
-/// `(1 - s) x0 + s x1` is a convex combination of the two it comes from, so its enclosure is
-/// cut to their hull: a coordinate the points share stays exact (a trim along its net's end
-/// row stays on it). In this form its width is the mean of the two widths and a rounding
-/// (#36256); `x0 + s (x1 - x0)` would count `x0`'s width twice, doubling it a level at a half,
-/// and leave a piece of degree 17 or 51 as wide as its points lie apart.
+/// ([`bezier_part`]'s fractions) or that parameter itself. Each new coordinate is a convex
+/// combination of the two it comes from, so its enclosure is cut to their hull: a coordinate the
+/// points share stays exact (a trim along its net's end row stays on it). It is the narrower of
+/// two forms of it, each an enclosure, so their common part is one too: `x0 + s (x1 - x0)`
+/// rounds the small difference of near points, but counts `x0`'s width twice, doubling it a
+/// level at a half (a piece of degree 17 or 51 comes out as wide as its points lie apart);
+/// `(1 - s) x0 + s x1` (#36256) keeps the mean of the two widths, but rounds products of the
+/// coordinates' own size.
 fn split_bezier<const N: usize>(
     pts: &[[Ivl; N]],
     s: impl Into<Ivl>,
@@ -5853,10 +5855,10 @@ fn split_bezier<const N: usize>(
                         let (Some(a), Some(b)) = (a, b) else {
                             return Ivl::from(f64::NAN);
                         };
-                        let x = rest * a + t * b;
+                        let (x, y) = (a + t * (b - a), rest * a + t * b);
                         Ivl {
-                            lo: x.lo.max(a.lo.min(b.lo)),
-                            hi: x.hi.min(a.hi.max(b.hi)),
+                            lo: x.lo.max(y.lo).max(a.lo.min(b.lo)),
+                            hi: x.hi.min(y.hi).min(a.hi.max(b.hi)),
                         }
                     });
                 }
@@ -14946,25 +14948,31 @@ mod tests {
         assert!((0.4..=0.4 + 1e-12).contains(&level), "{level}");
     }
 
-    /// #36256: cut in halves again and again as [`refined_ratio_bound`] cuts, a piece of
-    /// degree 40, `x = 1 + 2 σ` with its points on a line and 1e-13 wide, stays that narrow about
-    /// the polynomial's own values but for the roundings: a level takes two products and a sum,
-    /// each rounded outwards on both sides by at most an ulp of 3, `2 ε`.
+    /// #36256: cut in halves again and again as [`refined_ratio_bound`] cuts, a piece of degree
+    /// 40, `x = 1 + 2 σ` with its points on a line and 1e-13 wide, encloses the polynomial's own
+    /// points on each part and stays that narrow but for the roundings. A level takes
+    /// `(1 - s) x0`, `s x1`, their sum and `1 - s`: at a half and up to 3, results of 1.5, 1.5, 3
+    /// and 0.5 (times 3), widened on both sides by less than 1.05 ε of their size: under
+    /// `2 · 7.5 · 1.05 ε`, 16 ε.
     #[test]
     fn halving_a_piece_of_high_degree_keeps_its_enclosures_narrow() {
-        let n = 40;
-        let mut part: Vec<[Ivl; 1]> = (0..=n)
+        let n: u32 = 40;
+        let on_line = |start: f64, i: usize| start + (3.0 - start) * i as f64 / f64::from(n);
+        let mut part: Vec<[Ivl; 1]> = (0..=n as usize)
             .map(|i| {
-                let x = 1.0 + 2.0 * i as f64 / n as f64;
+                let x = on_line(1.0, i);
                 [Ivl::new(x - 5e-14, x + 5e-14)]
             })
             .collect();
         for cut in 1..=6 {
             part = split_bezier(&part, 0.5).1;
             let start = 3.0 - 2.0 * det::powi(0.5, cut);
-            assert!(part[0][0].lo <= start && start <= part[0][0].hi);
+            for (i, x) in part.iter().enumerate() {
+                let want = on_line(start, i);
+                assert!(x[0].lo <= want && want <= x[0].hi, "{want} not in {x:?}");
+            }
             let widest = part.iter().map(|x| x[0].hi - x[0].lo).fold(0.0, f64::max);
-            let roundings = f64::from(cut) * n as f64 * 12.0 * f64::EPSILON;
+            let roundings = f64::from(cut) * f64::from(n) * 16.0 * f64::EPSILON;
             assert!(
                 widest <= 1.01e-13 + roundings,
                 "{widest:e} after {cut} cuts"
