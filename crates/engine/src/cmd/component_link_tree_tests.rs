@@ -375,6 +375,25 @@ fn a_saved_assembly_reopens_with_its_subassemblies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A part a linked subassembly keeps has no link of its own here: Update Links asked for it
+/// names the subassembly to update, alone or in a list, and changes nothing.
+#[test]
+fn update_links_on_a_part_of_a_linked_subassembly_names_the_subassembly() {
+    let dir = scratch("inner-update");
+    let unit = save_unit(&dir);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": unit, "structure": true}));
+    let before = s.doc.clone();
+    for params in [json!({"component": "plate"}), json!({"components": ["unit", "pin"]})] {
+        let why = s.execute("component.update_links", &params).unwrap_err().to_string();
+        assert!(why.contains("of the linked subassembly unit: update unit instead"), "{params}: {why}");
+        assert!(!why.contains("not linked to a design"), "{params}: {why}");
+    }
+    assert_eq!(s.doc, before, "nothing changed");
+    assert_eq!(run(&mut s, "component.update_links", json!({"component": "unit"}))["unchanged"], json!(["unit"]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn subassemblies_nest_in_subassemblies() {
     let dir = scratch("levels");
@@ -798,6 +817,34 @@ fn breaking_the_link_of_a_flexible_occurrence_keeps_the_components_and_makes_it_
     assert!(s.doc.assembly.joints.is_empty(), "the design's own joint is not carried");
     assert_eq!(boxes(&s), shifted(&saved, [0, 0, 5]), "both parts are as the design was saved, then moved together");
     assert_eq!(s.doc.components.iter().map(|c| c.name.clone()).collect::<Vec<_>>(), components, "the kept components stay");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Break Link on a linked subassembly says what it takes away (#34020): the joints a flexible
+/// occurrence had from its design, by name, and that the kept components, held by the link
+/// before (by its joints or as one rigid piece), are free to move on their own afterwards.
+#[test]
+fn breaking_the_link_of_a_subassembly_names_the_joints_it_removes_and_frees_the_parts() {
+    let dir = scratch("break-says-what-goes");
+    let hinge = save_hinge(&dir);
+    let warnings = |out: &Value| out["warnings"].as_array().cloned().unwrap_or_default().iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    // Flexible: the design's joint is a joint here until the link is broken.
+    let mut s = Session::default();
+    let top = run(&mut s, "component.insert_design", json!({"path": hinge, "flexible": true}))["component"].as_u64().unwrap();
+    let names: Vec<String> = s.doc.assembly.joints.iter().map(|j| j.name.clone()).collect();
+    assert_eq!(names, ["Hinge"]);
+    let out = run(&mut s, "component.break_link", json!({"component": top}));
+    assert!(s.doc.assembly.joints.is_empty());
+    let said = warnings(&out);
+    assert!(said.iter().any(|w| w.contains("removed") && w.contains("Hinge")), "the reply names the joint it removed: {out}");
+    assert!(said.iter().any(|w| w.contains("move on its own")), "the reply says the parts are free now: {out}");
+    // Rigid: no joint goes, but the parts that moved as one are free afterwards, and it says so.
+    let mut s = Session::default();
+    let top = run(&mut s, "component.insert_design", json!({"path": hinge, "structure": true}))["component"].as_u64().unwrap();
+    let out = run(&mut s, "component.break_link", json!({"component": top}));
+    let said = warnings(&out);
+    assert!(said.iter().all(|w| !w.contains("removed")), "no joint was removed: {out}");
+    assert!(said.iter().any(|w| w.contains("move on its own")), "the reply says the parts are free now: {out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3236,7 +3283,13 @@ fn an_envelope_of_a_kept_component_is_refused_before_anything_is_evaluated() {
     let mut s = Session::default();
     run(&mut s, "component.insert_design", json!({"path": unit, "structure": true}));
     let plate = component(&s, "plate");
-    let kind = solidcraft_doc::FeatureKind::BoundingSolid { bodies: Vec::new(), contents: true, margin: "0".into(), margins: None };
+    let kind = solidcraft_doc::FeatureKind::BoundingSolid {
+        bodies: Vec::new(),
+        body_features: Vec::new(),
+        contents: true,
+        margin: "0".into(),
+        margins: None,
+    };
     let default_name = s.doc.unique_name(kind.base_name());
     let (design, undo, recomputed) = (serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.model.recomputed);
     for (params, name) in [(json!({"component": plate}), default_name.as_str()), (json!({"component": plate, "name": " Hull ", "margin": 2}), "Hull")]
@@ -3253,6 +3306,81 @@ fn an_envelope_of_a_kept_component_is_refused_before_anything_is_evaluated() {
     }
     assert_eq!(serde_json::to_string(&*s.doc).unwrap(), design, "the design is as it was");
     assert_eq!(s.undo.len(), undo);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The warnings of an Update Links reply that say a linked design holds older bodies of a design
+/// it links itself.
+fn older_nested_notes(reply: &Value) -> Vec<String> {
+    reply["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|w| w.contains("holds older bodies"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A part changed on disk after the subassembly that links it was saved with its bodies: the
+/// assembly that links the subassembly takes it as saved, and its Update Links says, every time,
+/// that the subassembly holds older bodies of the part, until the subassembly is updated and saved.
+#[test]
+fn update_links_names_a_nested_part_newer_than_the_linked_subassembly_holds() {
+    let dir = scratch("nested-older");
+    let (part, sub) = (dir.join("bracket.sc"), dir.join("frame.sc"));
+    save_part(&part, [40.0, 20.0, 5.0], "Bracket", "BR-1");
+    let mut frame = Session::default();
+    run(&mut frame, "solid.box", json!({"length": 40, "width": 2, "height": 2, "corner": [0, 22, 0], "body_name": "Rail"}));
+    run(&mut frame, "component.insert_design", json!({"path": part, "structure": true}));
+    run(&mut frame, "file.save", json!({"path": sub}));
+
+    let mut top = Session::default();
+    run(&mut top, "component.insert_design", json!({"path": sub, "name": "Frame", "structure": true}));
+    assert!((volume(&mut top) - 4160.0).abs() < 1e-6, "{}", volume(&mut top));
+    let reply = run(&mut top, "component.update_links", json!({}));
+    assert!(older_nested_notes(&reply).is_empty(), "{reply}");
+
+    // The part gets thicker; the subassembly is not opened.
+    save_part(&part, [40.0, 20.0, 8.0], "Bracket", "BR-1");
+    for _ in 0..2 {
+        let reply = run(&mut top, "component.update_links", json!({}));
+        assert_eq!(reply["unchanged"], json!(["Frame"]), "{reply}");
+        let notes = older_nested_notes(&reply);
+        assert_eq!(notes.len(), 1, "{reply}");
+        assert!(notes[0].starts_with("Frame: ") && notes[0].contains("frame.sc") && notes[0].contains("bracket.sc"), "{reply}");
+        assert!((volume(&mut top) - 4160.0).abs() < 1e-6, "the assembly keeps what the subassembly holds: {}", volume(&mut top));
+    }
+
+    // The subassembly takes the new part and is saved: the assembly reads it, with nothing to say.
+    let mut frame = open(&sub);
+    run(&mut frame, "component.update_links", json!({}));
+    run(&mut frame, "file.save", json!({}));
+    let reply = run(&mut top, "component.update_links", json!({}));
+    assert_eq!(reply["updated"], json!(["Frame"]), "{reply}");
+    assert!(older_nested_notes(&reply).is_empty(), "{reply}");
+    assert!((volume(&mut top) - 6560.0).abs() < 1e-6, "{}", volume(&mut top));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A subassembly saved without its linked bodies reads its part again as it opens: the assembly
+/// takes the new part and has no older bodies to name.
+#[test]
+fn update_links_names_no_older_part_of_a_subassembly_saved_without_linked_bodies() {
+    let dir = scratch("nested-left-out");
+    let (part, sub) = (dir.join("bracket.sc"), dir.join("frame.sc"));
+    save_part(&part, [40.0, 20.0, 5.0], "Bracket", "BR-1");
+    let mut frame = Session::default();
+    run(&mut frame, "solid.box", json!({"length": 40, "width": 2, "height": 2, "corner": [0, 22, 0], "body_name": "Rail"}));
+    run(&mut frame, "component.insert_design", json!({"path": part}));
+    run(&mut frame, "file.save", json!({"path": sub, "linked_bodies": false}));
+
+    let mut top = Session::default();
+    run(&mut top, "component.insert_design", json!({"path": sub, "name": "Frame"}));
+    save_part(&part, [40.0, 20.0, 8.0], "Bracket", "BR-1");
+    let reply = run(&mut top, "component.update_links", json!({}));
+    assert!(older_nested_notes(&reply).is_empty(), "{reply}");
+    assert!((volume(&mut top) - 6560.0).abs() < 1e-6, "{}", volume(&mut top));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
