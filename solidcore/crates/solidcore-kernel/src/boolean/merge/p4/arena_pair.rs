@@ -1079,51 +1079,52 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         k: &Kernel,
         topo: H,
         found: Option<H>,
+        other_class: PointClassType,
         point: Point3,
         tolerance: f64,
     ) -> crate::Result<Option<PointClassification<H>>> {
         use crate::topology::proto_topology::p1::proto::are_connected;
         // Reclassify on the source when the whole B-rep's classification landed on another
-        // shell, or on a back-to-back slit face (or an edge/vertex bordering one) on the same
-        // shell (#33496). Otherwise the whole B-rep's classification is upstream's and stays.
+        // shell (#34101), or across a back-to-back slit on the same shell (#33496).
+        // Otherwise the whole B-rep's classification is upstream's and stays.
         let Some(found) = found else {
             return Ok(None);
         };
+        let mut is_same_shell = false;
         if found.b == topo.b {
             let found_shells = self.topo_shells(found)?;
             let topo_shells = self.topo_shells(topo)?;
             let same_shell = found_shells.is_empty()
                 || topo_shells.is_empty()
                 || topo_shells.iter().any(|s| found_shells.contains(s));
+            is_same_shell = same_shell;
             if same_shell {
+                if are_connected(self, Some(topo), Some(found))? {
+                    return Ok(None);
+                }
                 let b = self.brep_r(found)?;
-                let slit_sibling = match found.kind {
-                    K_FACE => topo.kind == K_FACE
-                        && crate::boolean::merge::coincident_edges::faces_back_to_back_coincident(
-                            k,
-                            b,
-                            fid(topo),
-                            fid(found),
-                        )?,
-                    K_EDGE | K_VERTEX => {
-                        let incident = if found.kind == K_EDGE {
-                            ed::faces(b, eid(found), None)?
-                        } else {
-                            vx::faces(b, vid(found))?
-                        };
-                        let mut borders_slit = false;
-                        for f in incident {
-                            if crate::boolean::merge::coincident_edges::face_has_back_to_back_sibling(
-                                k, b, f,
-                            )? {
-                                borders_slit = true;
-                                break;
-                            }
-                        }
-                        borders_slit
-                    }
-                    _ => false,
+                let topo_faces = match topo.kind {
+                    K_FACE => vec![fid(topo)],
+                    K_EDGE => ed::faces(b, eid(topo), None)?,
+                    _ => Vec::new(),
                 };
+                let found_faces = match found.kind {
+                    K_FACE => vec![fid(found)],
+                    K_EDGE => ed::faces(b, eid(found), None)?,
+                    K_VERTEX => vx::faces(b, vid(found))?,
+                    _ => Vec::new(),
+                };
+                let mut slit_sibling = false;
+                'slit: for &tf in &topo_faces {
+                    for &ff in &found_faces {
+                        if crate::boolean::merge::coincident_edges::faces_back_to_back_coincident(
+                            k, b, tf, ff,
+                        )? {
+                            slit_sibling = true;
+                            break 'slit;
+                        }
+                    }
+                }
                 if !slit_sibling {
                     return Ok(None);
                 }
@@ -1134,6 +1135,14 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             K_EDGE => ProtoTopology::edge_faces(self, topo)?,
             _ => return Err(invalid("not a face or edge handle")),
         };
+        // On a same-shell back-to-back slit, overriding a partner-side vertex with a face
+        // interior creates a vertex loopuse inside `topo` and glues it to that corner vertex.
+        // Only allow that when the other operand crosses `point` through a face interior
+        // (so real imprinted edges connect to the vertex); when the other operand only grazes
+        // `point` along an edge or vertex, deleting the grazing imprint edge later leaves an
+        // orphaned vertex loopuse inside `topo` (#33496).
+        let allow_face_interior =
+            !is_same_shell || found.kind != K_VERTEX || other_class == PointClassType::Face;
         // An edge's point is classified on each face of the edge in turn: the first that
         // finds the edge or one of its ends.
         for face in faces {
@@ -1141,7 +1150,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             self.face_point_3d_classify(k, face, point, tolerance, true, &mut pc, None)?;
             let on = match pc.point_class() {
                 PointClassType::Vertex | PointClassType::Edge => true,
-                PointClassType::Face => topo.kind == K_FACE,
+                PointClassType::Face => allow_face_interior && topo.kind == K_FACE,
                 _ => false,
             };
             if on && are_connected(&*self, Some(topo), pc.object())? {

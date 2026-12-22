@@ -13104,5 +13104,43 @@ Shape { geometry Box { size 2 2 2 } }",
             let v = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
             assert!((v - want_vol).abs() < 1e-4, "{label}: vol {v} vs {want_vol}: {m}");
         }
+
+        // Slanted cuts starting at the slit corner (200, -39) must keep the bend (1 shell,
+        // 2 bend cylinders, bend volume ~2513.27 mm^3 intact rather than dropped into 2 shells).
+        let slanted_cases: &[(&str, &[[f64; 2]], bool, f64)] = &[
+            ("slanted_1_extrude", &[[200.0, -39.0], [200.0, -20.5], [230.0, -20.5], [210.0, -37.0], [200.0, -39.0]], false, 86233.27),
+            ("slanted_2_extrude", &[[200.0, -39.0], [200.0, -25.0], [229.9, -25.0], [214.8, -37.0], [200.0, -39.0]], false, 86347.27),
+            ("slanted_2_combine", &[[200.0, -39.0], [200.0, -25.0], [229.9, -25.0], [214.8, -37.0], [200.0, -39.0]], true, 86347.27),
+            ("slanted_3_combine", &[[200.0, -39.0], [200.0, -25.0], [209.5, -27.0], [200.0, -39.0]], true, 86780.27),
+        ];
+        for &(label, pts, use_combine, exact_vol) in slanted_cases {
+            let mut s = Session::default();
+            s.execute("sheet.manage_rules", &json!({"name":"Sheet","thickness":2,"bend_radius":1,"k_factor":0.44,"active":true})).unwrap();
+            s.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap();
+            s.execute("sketch.line", &json!({"points":[[-250,-39],[250,-39],[250,39],[-250,39],[-250,-39]]})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("sheet.flange", &json!({"type":"base","sketch":"Plate","flip":true,"name":"Base"})).unwrap();
+            s.execute("sheet.flange", &json!({"type":"edge","edges":[[0,-39,-2]],"height":12,"position":"material_outside","start_setback":50,"end_setback":50,"bend_relief_shape":"tear","name":"Flange"})).unwrap();
+            s.execute("sketch.create", &json!({"plane":"XY","name":"C"})).unwrap();
+            s.execute("sketch.line", &json!({"points": pts})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            if use_combine {
+                s.execute("solid.extrude", &json!({"sketch":"C","operation":"new","distance":1,"two_sided":true,"distance2":3,"name":"Tool"}))
+                    .unwrap();
+                s.execute("solid.combine", &json!({"target":"Body1","tools":["Body2"],"operation":"cut"}))
+                    .unwrap_or_else(|e| panic!("{label}: combine failed: {e:?}"));
+            } else {
+                s.execute("solid.extrude", &json!({"sketch":"C","operation":"cut","distance":5,"direction":"negative","name":"Cut"}))
+                    .unwrap_or_else(|e| panic!("{label}: extrude failed: {e:?}"));
+            }
+            let m = s.execute("inspect.measure", &json!({})).unwrap();
+            assert_eq!(m["body_count"], 1, "{label}: {m}");
+            let body = &m["bodies"][0];
+            assert_eq!(body["closed"], true, "{label}: {m}");
+            assert_eq!(body["kernel"]["shells"], 1, "{label}: {m}");
+            assert_eq!(body["face_types"]["cylinder"].as_u64(), Some(2), "{label}: bend cylinders lost: {m}");
+            let v = body["volume_mm3"].as_f64().unwrap();
+            assert!((v - exact_vol).abs() < 10.0, "{label}: vol {v} vs {exact_vol} (bend lost?): {m}");
+        }
     }
 }

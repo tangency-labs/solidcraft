@@ -15877,12 +15877,12 @@ fn issue_33496_cut_along_tear_relief_slit() {
     // Exact [F, E, V] counts derived from the 12-face planar tear plate (direct, round_tripped):
     // - cut_x = -0.001: all 12 faces survive + 2 cut walls (y=0, x=-0.001), +4 corner vertices -> [14, 32, 20].
     // - cut_x =  0.0:   merges the two coplanar x=0 faces (11 faces, dropping the (0,-8,-2..0)
-    //   seam); direct drops the 2 collinear y=-10 imprint vertices -> [11, 25, 16], while
-    //   round_tripped retains them at (0, -10, -1.5) and (0, -10, -3.5) -> [11, 27, 18].
+    //   seam) and drops the 2 collinear y=-10 imprint vertices in both direct and round_tripped
+    //   modes -> [11, 25, 16].
     // - cut_x = +0.001: 12 faces + flange step wall (y=-10), +4 step vertices -> [13, 31, 20].
     for &(cut_x, want_vol, want_direct, want_rt) in &[
         (-0.001, 1240.02, [14, 32, 20], [14, 32, 20]),
-        (0.0, 1240.0, [11, 25, 16], [11, 27, 18]),
+        (0.0, 1240.0, [11, 25, 16], [11, 25, 16]),
         (0.001, 1239.98, [13, 31, 20], [13, 31, 20]),
     ] {
         for &(mode, use_rt, want_counts) in &[
@@ -16265,6 +16265,94 @@ fn issue_33496_cut_along_tear_relief_slit() {
             let rep = res.check(CheckLevel::All).unwrap();
             assert!(rep.is_valid(), "{label}: result invalid: {}", rep.text);
             assert_eq!(res.solid_count().unwrap(), 1, "{label}: solid count");
+            let got = volume(&res);
+            assert!(
+                (got - want_vol).abs() < 1e-4,
+                "{label}: volume {got:.6} != expected {want_vol:.6}"
+            );
+        }
+    }
+
+    // Slanted cuts starting at the slit corner (200, -39) (PR #33586 review): must keep the bend
+    // (1 shell, 2 cylinder faces, exact volume).
+    let slanted_cases: &[(&str, &[[f64; 2]], f64, f64, f64)] = &[
+        (
+            "slanted_1",
+            &[
+                [200.0, -39.0],
+                [200.0, -20.5],
+                [230.0, -20.5],
+                [210.0, -37.0],
+            ],
+            0.0,
+            5.0,
+            v_total - 680.0,
+        ),
+        (
+            "slanted_2",
+            &[
+                [200.0, -39.0],
+                [200.0, -25.0],
+                [229.9, -25.0],
+                [214.8, -37.0],
+            ],
+            1.0,
+            4.0,
+            v_total - 566.0,
+        ),
+        (
+            "slanted_3",
+            &[[200.0, -39.0], [200.0, -25.0], [209.5, -27.0]],
+            1.0,
+            4.0,
+            v_total - 133.0,
+        ),
+    ];
+    for &(case_name, poly, z_top, depth, want_vol) in slanted_cases {
+        for &(mode, use_rt) in &[("direct", false), ("round_tripped", true)] {
+            let label = format!("sheet_flange {mode} {case_name}");
+            let plate = make_sheet_flange_tear_plate();
+            let prof: Vec<Curve> = (0..poly.len())
+                .map(|i| {
+                    let [x0, y0] = poly[i];
+                    let [x1, y1] = poly[(i + 1) % poly.len()];
+                    Curve::Line {
+                        start: [x0, y0, z_top],
+                        end: [x1, y1, z_top],
+                    }
+                })
+                .collect();
+            let tool = extrude(
+                &prof,
+                [0.0, 0.0, -1.0],
+                depth,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            let (plate, tool) = if use_rt {
+                (round_tripped(&plate), round_tripped(&tool))
+            } else {
+                (plate, tool)
+            };
+            let res = boolean(plate, tool, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("{label}: boolean failed: {e:?}"))
+                .unwrap_or_else(|| panic!("{label}: boolean returned empty"));
+            let rep = res.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "{label}: result invalid: {}", rep.text);
+            assert_eq!(res.solid_count().unwrap(), 1, "{label}: solid count");
+            let (rec, _) = res.to_record().unwrap();
+            let cyls = rec
+                .faces
+                .iter()
+                .filter(|f| matches!(f.surface, Surface::Cylinder { .. }))
+                .count();
+            assert!(cyls >= 2, "{label}: expected bend cylinders, got {cyls}");
+            assert!(
+                rec.faces.iter().all(|f| f.loops.len() == 1),
+                "{label}: unexpected multi-loop / orphaned vertex-loop face"
+            );
             let got = volume(&res);
             assert!(
                 (got - want_vol).abs() < 1e-4,
