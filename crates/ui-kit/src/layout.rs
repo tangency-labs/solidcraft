@@ -1408,7 +1408,7 @@ pub fn line<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 pub fn image(ui: &mut Ui, source: &str, alt: &str) -> Response {
     match crate::plugin_ui::package_picture(ui, source) {
         Some(texture) => {
-            let size = texture.size_vec2();
+            let size = texture.resolution_vec2();
             let width = size.x.min(ui.available_width()).max(1.0);
             let response = ui.add(egui::Image::new((texture.id(), size * (width / size.x.max(1.0)))));
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, alt));
