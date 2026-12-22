@@ -726,7 +726,8 @@ impl<'a> TrimmedFace<'a> {
     /// length times the area element there ([`FaceSurfaceSample::jacobian`]). The areas sum to
     /// the midpoint rule's value of the face's area, which tends to it as the counts grow. Then
     /// the points of its trims, standing for no area ([`TrimmedFace::boundary_samples`], each
-    /// curve at twice the larger count plus one points, from 2 to 257, its ends among them):
+    /// curve at twice the larger count plus one points, from 2 to 257, its ends among them,
+    /// evaluated at their parameters clamped to the surface's domain):
     /// the middles of the pieces keep half a piece from the edges, where two faces meet, and the
     /// vertices.
     ///
@@ -755,9 +756,16 @@ impl<'a> TrimmedFace<'a> {
         }
         let along = nu.max(nv).saturating_mul(2).saturating_add(1).clamp(2, 257);
         let along = u16::try_from(along).unwrap_or(257);
-        for uv in self.boundary_samples(along)? {
+        let trims = self.boundary_samples(along)?;
+        // Only the point of a trim's sample is wanted: its normal may be undefined (an apex),
+        // and a trim's parameters may stray from the surface's domain by a rounding.
+        let surface = super::p2::surface(self.brep, self.face)?
+            .ok_or_else(|| null("the face has no surface"))?;
+        let _exact = crate::surface::procedural_blend::NetScope::exact(self.kernel);
+        for [u, v] in trims {
             self.kernel.check_cancelled(OP)?;
-            out.push((self.sample(uv)?.point, 0.0));
+            let uv = self.natural.clamp_point(Point2::new(u, v));
+            out.push((surface.evaluate_point(self.kernel, uv)?, 0.0));
         }
         Ok(out)
     }
