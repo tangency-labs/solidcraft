@@ -699,6 +699,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         rails,
         rail_fit,
         faced,
+        rails_leaning: false,
         stays_surface,
         connectors,
         leave,
