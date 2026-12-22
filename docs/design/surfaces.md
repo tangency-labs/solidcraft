@@ -55,6 +55,7 @@ There are about thirty `surface.*` commands, from many contributors. Most work w
 - **Why `g2` to match:** the person is already improving a join.
 - **Other programs:** Alias starts its N-sided surface at position, and Alias Square and Creo's Boundary Blend start with no constraint. We found no stated default for blending or matching, and couldn't confirm NX's defaults, so `g1` and `g2` are our judgement.
 - **The case against:** `g0` leaves a crease nobody asked for. We think reporting the measured continuity (rule 10) answers that better than a default that fails more often.
+- **Another view:** JesperWe starts new fills tangent wherever there is a face to meet, and at `g0` where there is only a curve. That gives a better first result if it nearly always builds.
 - **What would change our minds:** real patches rebuilt at `g1`, nearly all of them building, with flat ones still planes.
 
 No released default changes. Patch, Loft and curve networks leave `g0` out of the saved file, so a missing level there must go on meaning `g0`.
@@ -90,18 +91,32 @@ For new parameters. Released names stay, so scripts keep working.
 **3. Default continuity:** see above.
 
 **4. Smooth chains: on for edges, off for faces.** Fillet and Chamfer follow edges by default; Shell and Offset don't follow faces. An edge that gets split later stays covered, while a face chain on a rounded part can take the whole skin.
-- *Against:* a script can get more edges than it picked.
+- *Against:* a script can get more edges than it picked, so scripts should give `chain` and the reply says what was followed.
 
-**5. A pick on an edge that two faces share: refuse.** `one_face_at` does this and says to pick inside one face. Otherwise the order of the faces decides.
-- *Against:* a script whose point drifts onto an edge stops working. If that turns out to be common, take the nearer face and warn.
+**5. A pick on an edge that two faces share: take one only for a reason, and say which.** If the tool has a sensible basis to choose, it takes that face, reports it and lets the person switch. With no basis to choose, it refuses, as `one_face_at` does, and says to pick inside one face. The order of the faces is not a basis.
+- *Against:* the automatic choice can be wrong, which is why the reply has to name it.
 
-**6. T-splines that meet a model: share reading the neighbour and measuring the seam, not the solver.** T-spline Surface (`surface.tspline`, #32745) is built from its own control points, and its result is an ordinary sheet that every other tool should take. JesperWe has described plans on #32924 to attach sides to edges and fill holes. Two tools shouldn't disagree about whether a seam is `g2`.
-- *When to use which:* Patch for an opening you won't reshape, a T-spline for one you will, Match when an existing surface must keep its far side.
-- *Against:* that work is well along, so sharing should follow it and not delay it. If its neighbour reader is the better one, share that.
+**6. T-splines that meet a model: share everything around the surface, and keep each tool's way of shaping it.** T-spline Surface (`surface.tspline`, #32745) is built from its own control points, and its result is an ordinary sheet that every other tool should take. JesperWe has attaching to edges, filling openings and replacing faces working on a branch, and proposed this split in #36297:
+
+| Building block | Responsible for | Layer | Used by |
+|---|---|---|---|
+| Neighbour | position, tangent and curvature of the face beside an edge, and which face that is | kernel | Patch, Blend, Match, Loft ends, T-spline attach, fill and replace |
+| Edge matching | making a side meet that neighbour, exactly where possible, including at a shared corner | kernel | T-splines, perhaps Match |
+| Opening | which loop is the rim, which are holes, where the corners are | kernel | T-spline fill, and Patch if it takes holes |
+| Layout | dividing an opening into four-sided regions | `solidcore-nurbs` | Patch, Repair, T-spline fill and replace |
+| Fairing | smoothness measures and their solvers | `solidcore-nurbs` | Fair, Patch, T-spline starting shapes |
+| Distance to an old face | how far a new surface strays, sampled or proven | kernel | Rebuild Surface, T-spline replace |
+| Edge splitting | cutting an edge exactly, keeping its curve and history | solidcore-ops | fill, Stitch, Match, Extend |
+| Sewing with history | joining the result into a body, keeping names, saying what didn't join | solidcore-ops | fill, replace, Blend, Match, Extend |
+| Continuity report | gap, angle and curvature difference, measured one way | kernel, reported by solidcore-ops | every tool, and rule 10 |
+
+- *Why the shaping stays separate:* Patch finds the best surface for you, a T-spline must leave your control points alone, and Blend and Loft build from sections. One solver for all of them would be worse at each.
+- *When to use which:* Patch to close a hole you won't touch again, or for `g3` and `g4`. A T-spline to shape the result by hand. Match when you already have a surface and want one edge to meet another.
+- *Against:* moving a tool onto a shared block can change its results, so each move is its own PR under rules 1 and 2.
 
 **7. Class-A:** see below.
 
-**8. Who decides: one named owner, as welds have (#24180).** The maintainer names the owner and settles disagreements, and T-spline questions go to whoever leads that work.
+**8. Who decides: one named owner, as welds have (#24180).** The maintainer names the owner, this page is the record, and kernel changes still go through the solidcore owners.
 - *Against:* one person can become a bottleneck. The maintainer may prefer to decide.
 
 ## Toward Class-A
