@@ -93,8 +93,9 @@ fn cross_once_at_most(a: &Hull, b: &Hull) -> bool {
     for d in a.sides().filter(|d| d.len2() > 0.0) {
         for e in b.sides().filter(|e| e.len2() > 0.0) {
             let c = d.cross(e);
-            // Not told from parallel (or not a number).
-            if !(c.abs() > 1e-12 * d.len() * e.len()) || c * turn < 0.0 {
+            // Else not told from parallel (or not a number).
+            let turns = c.abs() > 1e-12 * d.len() * e.len();
+            if !turns || c * turn < 0.0 {
                 return false;
             }
             turn = c;
