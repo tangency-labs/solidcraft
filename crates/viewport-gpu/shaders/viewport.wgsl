@@ -1047,11 +1047,11 @@ fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
 }
 
 /// The studio light summed in linear light, encoded once (#7974): the key and the eye fill as in
-/// [`lit_color`], over a sky fill that grows as the face turns up, and the 4% every dielectric
+/// [`lit_color`], over a sky fill that grows as the face turns up (`light_up`), and the 4% every dielectric
 /// reflects of that sky (a little more toward grazing), so a near-black face keeps a gradient. The sky
 /// and the fill are what ambient occlusion (`visibility`) takes away. sRGB out.
 fn sky_lit(base: vec3<f32>, n: vec3<f32>, diff: f32, fill: f32, visibility: f32) -> vec3<f32> {
-    let up = dot(n, normalize(u.sky.xyz)) * 0.5 + 0.5;
+    let up = dot(n, light_up(normalize(u.back.xyz))) * 0.5 + 0.5;
     let sky = mix(0.18, 0.42, up);
     // Schlick's rise toward grazing, tempered so mid-tones only gain a soft rim.
     let fresnel = 0.04 + 0.2 * pow(1.0 - fill, 5.0);
@@ -1282,7 +1282,7 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     var v = back;
     if (u.eye.w > 0.5) { v = normalize(u.eye.xyz - i.wp); }
     let nv = clamp(dot(n, v), 0.0, 1.0);
-    let up = normalize(u.sky.xyz);
+    let up = light_up(back);
     var front = back - up * dot(back, up);
     if (dot(front, front) < 1e-6) { front = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(up.x) > 0.9); }
     front = normalize(front);
@@ -1310,6 +1310,34 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     let mapped = pbr_neutral(mix(dielectric, metal, metallic));
     if (u.back.w > 0.5) { return vec4<f32>(mapped, base.a); }
     return vec4<f32>(srgb_encode(mapped), base.a);
+}
+
+/// Up for the light of a view looking along `-v`: the world's (`sky.xyz`, else +Z), turned over
+/// when the view looks up at the model from below, so the model seen from below is lit as the
+/// mirror image of it seen from above (the studio's sky then lies under it, its floor over it). A
+/// view from above or level with the model is lit as always.
+fn light_up(v: vec3<f32>) -> vec3<f32> {
+    var up = vec3<f32>(0.0, 0.0, 1.0);
+    if (dot(u.sky.xyz, u.sky.xyz) > 0.25) {
+        up = normalize(u.sky.xyz);
+    }
+    return select(up, -up, dot(v, up) < 0.0);
+}
+
+/// The key light of a view looking along `-v`: 0.8 toward the eye plus (-0.3, 0.2, 0.6), above
+/// the model, or, from below, that light mirrored across the level plane (as `light_up`), so an
+/// underside seen from below is lit as a top seen from above. `raster::Light` is the CPU's.
+fn key_light(v: vec3<f32>) -> vec3<f32> {
+    let up = light_up(v);
+    var above = vec3<f32>(0.0, 0.0, 1.0);
+    if (dot(u.sky.xyz, u.sky.xyz) > 0.25) {
+        above = normalize(u.sky.xyz);
+    }
+    var light = vec3<f32>(-0.3, 0.2, 0.6);
+    if (dot(up, above) < 0.0) {
+        light = light - above * (2.0 * dot(light, above));
+    }
+    return normalize(v * 0.8 + light);
 }
 
 /// [`lit`] in a colour of its own: a whole highlighted body is lit in its colour lifted by the
@@ -1347,7 +1375,7 @@ fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f3
             return finished(i, n, visibility, base);
         }
     }
-    let key = normalize(v * 0.8 + vec3<f32>(-0.3, 0.2, 0.6));
+    let key = key_light(v);
     let diff = max(dot(n, key), 0.0);
     let fill = max(dot(n, v), 0.0);
     let h = normalize(key + v);

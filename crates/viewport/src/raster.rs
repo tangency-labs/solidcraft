@@ -87,8 +87,12 @@ pub(crate) struct Light {
 }
 
 impl Light {
+    /// The key light sits above the model, or, seen from below (`view_dir` pointing down), mirrored
+    /// under it, so an underside seen from below is lit as a top seen from above. The GPU's is
+    /// `key_light` in viewport.wgsl.
     pub(crate) fn new(view_dir: Vec3) -> Self {
-        let key = (view_dir * 0.8 + Vec3::new(-0.3, 0.2, 0.6)).normalized().unwrap_or(view_dir);
+        let above = if view_dir.z < 0.0 { -0.6 } else { 0.6 };
+        let key = (view_dir * 0.8 + Vec3::new(-0.3, 0.2, above)).normalized().unwrap_or(view_dir);
         let half = (key + view_dir).normalized().unwrap_or(view_dir);
         Self { view_dir, key, half }
     }
@@ -705,6 +709,28 @@ mod tests {
         // A segment lying on a plane stays, within the slack.
         let on = clip_segment(Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 5.0, 0.0), &both, 1e-9);
         assert_eq!(on, Some((Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 5.0, 0.0))));
+    }
+
+    /// Seen from below, a model is lit as the mirror image of it seen from above: an underside
+    /// toward the eye as bright as a top, and every view from above or level lit as before.
+    #[test]
+    fn a_model_seen_from_below_is_lit_as_seen_from_above() {
+        let back = |view: StandardView| {
+            let mut cam = Camera::default();
+            cam.set_view(view);
+            cam.back()
+        };
+        let toward_eye = |view_dir: Vec3| Light::new(view_dir).shade(view_dir, [0.5; 3]);
+        let (bottom, top) = (toward_eye(back(StandardView::Bottom)), toward_eye(back(StandardView::Top)));
+        assert!((0..3).all(|k| (bottom[k] - top[k]).abs() < 1e-9), "from below {bottom:?}, from above {top:?}");
+        let mirror = |v: Vec3| Vec3::new(v.x, v.y, -v.z);
+        let (view, n) = (Vec3::new(0.5, -0.6, 0.62).normalized().unwrap(), Vec3::new(0.3, -0.2, 0.93).normalized().unwrap());
+        assert_eq!(Light::new(mirror(view)).shade(mirror(n), [0.5; 3]), Light::new(view).shade(n, [0.5; 3]));
+        for view in [StandardView::Top, StandardView::Front, StandardView::Right, StandardView::Iso] {
+            let v = back(view);
+            let before = (v * 0.8 + Vec3::new(-0.3, 0.2, 0.6)).normalized().unwrap();
+            assert_eq!(Light::new(v).key, before, "{view:?} is lit as before");
+        }
     }
 
     #[test]
