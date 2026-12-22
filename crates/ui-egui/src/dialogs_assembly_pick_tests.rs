@@ -46,7 +46,7 @@ fn face_snap(pick: Vec3) -> Snap {
 }
 
 fn edge_snap(pick: Vec3) -> Snap {
-    Snap::Edge { pick, edge: None, face: None, corner: None, axis: None }
+    Snap::Edge { pick, edge: None, face: None, corner: None, axis: None, exact_tangent: true }
 }
 
 #[test]

@@ -2161,3 +2161,53 @@ fn a_joint_on_the_inner_edge_of_a_u_saved_by_0_69_0_keeps_its_part_in_place() {
         [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [555.0, 0.0, 10.0]],
     );
 }
+
+/// A 200 x 10 x 6 bracket whose bottom is joined at (100, 505, 0) to the middle of the top rim of
+/// a radius 12 cylinder, saved by 0.69.0. The rim starts at r (c, s), so its middle is -r (c, s),
+/// where the tangent with its left towards the centre is (s, -c). The bracket's own -y goes along
+/// that x, so its x goes to (c, s) and its y to (-s, c), and its origin is the middle less its turned
+/// (100, 505, 0). 0.69.0 took the tangent from a display chord ending there, half a chord away.
+#[test]
+fn a_joint_on_a_rim_saved_by_0_69_0_keeps_its_chord_direction_until_picked_again() {
+    const FIXTURE: &str = "joint-cylinder-rim-edge-0.69.0.sc";
+    let saved = [
+        [0.7911631301906545, 0.6116051842708051, 0.0],
+        [-0.6116051842708051, 0.7911631301906545, 0.0],
+        [0.0, 0.0, 1.0],
+        [219.92988671979543, -467.6027665204831, 10.0],
+    ];
+    a_part_on_an_edge_stays_where_0_69_0_saved_it(FIXTURE, "Bracket:1", saved);
+
+    let (c, s) = (9.814418317895727 / 12.0, 6.904867347122086 / 12.0);
+    let exact = [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0], [-112.0 * c + 505.0 * s, -112.0 * s - 505.0 * c, 10.0]];
+    let open = || {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(FIXTURE);
+        let mut session = Session::default();
+        session.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        session
+    };
+    let check = |session: &Session, want: &[[f64; 3]; 4], when: &str| {
+        let placed = session.doc.occurrences.iter().find(|o| o.name == "Bracket:1").expect("the joined part");
+        for (got, want) in placed.transform.iter().zip(want) {
+            for (got, want) in got.iter().zip(want) {
+                assert!((got - want).abs() < 1e-9, "{when}: {:?}", placed.transform);
+            }
+        }
+    };
+    let rim = json!({"occurrence": "Panel", "edge": [12, 0, 10]});
+
+    let mut session = open();
+    session.execute("joint.edit", &json!({"joint": "J", "name": "Rim", "offset": 0})).unwrap();
+    session.execute("joint.solve", &json!({})).unwrap();
+    check(&session, &saved, "edited, the edge left as it was");
+    session.execute("joint.edit", &json!({"joint": "Rim", "a": rim})).unwrap();
+    check(&session, &exact, "picked again");
+
+    let mut session = open();
+    session.execute("joint.delete", &json!({"joint": "J"})).unwrap();
+    // Picks are in the world: the bracket's (100, 505, 0) is where 0.69.0 put it, at the rim's middle.
+    let bottom = json!({"occurrence": "Bracket", "face": [-9.814418317895727, -6.904867347122085, 10.0]});
+    session.execute("joint.create", &json!({"type": "rigid", "a": rim, "b": bottom})).unwrap();
+    session.execute("joint.solve", &json!({})).unwrap();
+    check(&session, &exact, "made new");
+}

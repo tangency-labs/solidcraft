@@ -8,6 +8,10 @@
 //! always been saved with), square to the edge, and x = y × z runs along it; at a
 //! corner x and y run along the two edges, away from the corner into the face, in the order that
 //! makes the frame right-handed.
+//!
+//! An origin saved without `exact_tangent` whose edge, or whose corner's other edge, is curved is
+//! read from the display chords, as it was when it was saved ([`chord_frame`]): the exact tangent
+//! would turn its part by about half a chord. New and re-picked origins use the exact curves.
 
 use crate::kernel;
 use cad_values::Vec3;
@@ -45,6 +49,21 @@ fn exact_or<T>(answer: kernel::Result<Option<T>>, older: impl FnOnce() -> Option
         Some(value) => Some(value),
         None => older(),
     })
+}
+
+/// [`tol`] as origins read from the display chords have always taken it.
+fn chord_tol(b: &ModelBody) -> f64 {
+    (b.body.size() * 2e-3).max(1e-3)
+}
+
+/// The display-chord polyline nearest `p`, and how far it is.
+fn nearest_chords(edges: &[Vec<Vec3>], p: Vec3) -> Option<(usize, f64)> {
+    edges
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (i, e.windows(2).filter_map(|w| Some(p.dist_to_segment(*w.first()?, *w.last()?))).fold(f64::INFINITY, f64::min)))
+        .filter(|(_, d)| d.is_finite())
+        .min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
 /// Ask the owning kernel before using the existing display-edge allowance.
@@ -145,6 +164,56 @@ fn face_of(b: &ModelBody, i: usize, name: Option<&str>, pick: Vec3) -> Result<(u
         .ok_or_else(|| DocError::Invalid("joint origin: no planar face beside that edge".into()))
 }
 
+/// [`face_of`]'s choice as origins read from the display chords have always made it: the face's
+/// outward normal and centroid, as measured for display.
+fn chord_face(b: &ModelBody, i: usize, name: Option<&str>, pick: Vec3) -> Result<(Vec3, Vec3)> {
+    let beside: Vec<usize> = if b.body.is_mesh() {
+        Vec::new()
+    } else {
+        b.body.topology().edge_uses(i).map(|uses| uses.map(|u| u.face as usize).collect()).unwrap_or_default()
+    };
+    let infos = b.joint_faces()?;
+    let planar = |f: usize| infos.iter().find(|x| x.index == f).and_then(|x| x.plane_normal.map(|n| (n, x.centroid, x.area)));
+    let chosen = match name {
+        Some(n) => {
+            let (f, _) = crate::naming::face_on_body(b, n, pick)
+                .ok_or_else(|| DocError::Invalid(format!("joint origin: the face `{n}` no longer exists (edit the joint to pick again)")))?;
+            if !beside.contains(&f) {
+                return Err(DocError::Invalid(format!("joint origin: the face `{n}` no longer meets its edge (edit the joint to pick again)")));
+            }
+            planar(f)
+        }
+        None => beside.iter().filter_map(|f| planar(*f)).max_by(|a, b| a.2.total_cmp(&b.2)),
+    };
+    chosen.map(|(n, c, _)| (n, c)).ok_or_else(|| DocError::Invalid("joint origin: no planar face beside that edge".into()))
+}
+
+/// The frame, in the body's coordinates, of an origin on edge `i` read from the display chords
+/// `edges`. `corner`: the other edge's name, and its index when the name still finds one.
+fn chord_frame(b: &ModelBody, edges: &[Vec<Vec3>], i: usize, face: Option<&str>, pick: Vec3, corner: Option<(&str, Option<usize>)>) -> Result<Mat> {
+    let bad = || DocError::Invalid("joint origin: degenerate frame".into());
+    let e = edges.get(i).ok_or_else(bad)?;
+    let (z, centroid) = chord_face(b, i, face, pick)?;
+    match corner {
+        None => {
+            let (mid, along) = cad_geom::polyline::polyline_middle_frame(e).ok_or_else(bad)?;
+            frame(mid, z, Some(cad_geom::frame::flattened_edge_x(along, z, mid, centroid))).ok_or_else(bad)
+        }
+        Some((other, j)) => {
+            let j =
+                j.ok_or_else(|| DocError::Invalid(format!("joint origin: the edge `{other}` no longer exists (edit the joint to pick again)")))?;
+            let f = edges.get(j).ok_or_else(bad)?;
+            let t = chord_tol(b);
+            let tips = |e: &[Vec3]| e.first().into_iter().chain(e.last()).copied().collect::<Vec<_>>();
+            let at = cad_geom::frame::meeting_ends(&tips(e), &tips(f), t)
+                .ok_or_else(|| DocError::Invalid(format!("joint origin: its edges no longer meet at a corner (`{other}`)")))?;
+            let away = |line: &[Vec3]| cad_geom::polyline::polyline_leaving(line, at, t).ok_or_else(bad);
+            let x = cad_geom::frame::planar_corner_x(z, away(e)?, away(f)?).ok_or_else(bad)?;
+            frame(at, z, Some(x)).ok_or_else(bad)
+        }
+    }
+}
+
 /// An edge's end at `p` (within `tol`) and the direction it leaves the end in.
 fn exact_leaving(b: &ModelBody, i: usize, p: Vec3, tol: f64) -> Option<Vec3> {
     let curve = b.body.edge_curve(i)?;
@@ -164,14 +233,21 @@ fn leaving(b: &ModelBody, i: usize, p: Vec3, tolerance: f64) -> Option<Vec3> {
 
 /// The frame of an edge snap in its component's coordinates.
 pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap) -> Result<Mat> {
-    let Snap::Edge { pick, edge, face, corner, axis } = snap else { return Err(DocError::Invalid("not an edge origin".into())) };
+    let Snap::Edge { pick, edge, face, corner, axis, exact_tangent } = snap else {
+        return Err(DocError::Invalid("not an edge origin".into()));
+    };
     let bad = || DocError::Invalid("joint origin: degenerate frame".into());
     let gone = |what: &str| DocError::Invalid(format!("joint origin: {what} no longer exists (edit the joint to pick again)"));
     let mut found = None;
     for b in component_bodies(doc, st, comp) {
         let (m, inv) = placement(doc, b);
         let local = apply_point(&inv, *pick);
-        if let Some(i) = edge_index(b, edge.as_deref(), local)? {
+        // One saved without the mark and without a name was found on the display chords.
+        let at_pick = match edge {
+            None if !exact_tangent => nearest_chords(&b.mesh().edges, local).filter(|(_, d)| *d <= chord_tol(b)).map(|(i, _)| i),
+            _ => edge_index(b, edge.as_deref(), local)?,
+        };
+        if let Some(i) = at_pick {
             found = Some((b, i, local, m));
             break;
         }
@@ -180,33 +256,39 @@ pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap
         Some(n) => gone(&format!("the edge `{n}`")),
         None => DocError::Invalid("joint origin: no edge there".into()),
     })?;
-    let ends = ends(b)?;
-    let e = ends.get(i).and_then(Option::as_ref).ok_or_else(bad)?;
-    let (face_index, z) = face_of(b, i, face.as_deref(), pick)?;
-    let local = match corner {
-        None => {
-            let (mid, along) = half_length(b, i)?.ok_or_else(bad)?;
-            // The centroid's side, not the material's: they differ on a cutout's edge, where the
-            // material's side would turn the parts of saved joints round (#33070).
-            let side = centroid(b, face_index)?.ok_or_else(bad)?;
-            let x = cad_geom::frame::planar_edge_x(along, z, mid, side).ok_or_else(bad)?;
-            frame(mid, z, Some(x)).ok_or_else(bad)
+    // The corner's other edge. The pick lies on edge `i`, not on this one: a name the pick would
+    // decide finds `i`.
+    let other = corner.as_deref().and_then(|name| crate::name_lookup::locate_edge(b, name, pick).ok().map(|hit| hit.edge).filter(|j| *j != i));
+    let straight = |e: usize| kernel::query::Query::of(&b.body).edge_is_line(e);
+    let drawn = (!exact_tangent && !(straight(i) && (corner.is_none() || other.is_some_and(straight)))).then(|| b.mesh());
+    let exact_frame = || -> Result<Mat> {
+        let ends = ends(b)?;
+        let e = ends.get(i).and_then(Option::as_ref).ok_or_else(bad)?;
+        let (face_index, z) = face_of(b, i, face.as_deref(), pick)?;
+        match corner {
+            None => {
+                let (mid, along) = half_length(b, i)?.ok_or_else(bad)?;
+                // The centroid's side, not the material's: they differ on a cutout's edge, where the
+                // material's side would turn the parts of saved joints round (#33070).
+                let side = centroid(b, face_index)?.ok_or_else(bad)?;
+                let x = cad_geom::frame::planar_edge_x(along, z, mid, side).ok_or_else(bad)?;
+                frame(mid, z, Some(x)).ok_or_else(bad)
+            }
+            Some(name) => {
+                let j = other.ok_or_else(|| gone(&format!("the edge `{name}`")))?;
+                let f = ends.get(j).and_then(Option::as_ref).ok_or_else(bad)?;
+                let t = tol(b);
+                let at = cad_geom::frame::meeting_ends(e, f, t)
+                    .ok_or_else(|| DocError::Invalid(format!("joint origin: its edges no longer meet at a corner (`{name}`)")))?;
+                let (de, df) = (leaving(b, i, at, t).ok_or_else(bad)?, leaving(b, j, at, t).ok_or_else(bad)?);
+                let x = cad_geom::frame::planar_corner_x(z, de, df).ok_or_else(bad)?;
+                frame(at, z, Some(x)).ok_or_else(bad)
+            }
         }
-        Some(other) => {
-            // The pick lies on edge `i`, not on this one: a name the pick would decide finds `i`.
-            let j = crate::name_lookup::locate_edge(b, other, pick)
-                .ok()
-                .map(|hit| hit.edge)
-                .filter(|j| *j != i)
-                .ok_or_else(|| gone(&format!("the edge `{other}`")))?;
-            let f = ends.get(j).and_then(Option::as_ref).ok_or_else(bad)?;
-            let t = tol(b);
-            let at = cad_geom::frame::meeting_ends(e, f, t)
-                .ok_or_else(|| DocError::Invalid(format!("joint origin: its edges no longer meet at a corner (`{other}`)")))?;
-            let (de, df) = (leaving(b, i, at, t).ok_or_else(bad)?, leaving(b, j, at, t).ok_or_else(bad)?);
-            let x = cad_geom::frame::planar_corner_x(z, de, df).ok_or_else(bad)?;
-            frame(at, z, Some(x)).ok_or_else(bad)
-        }
+    };
+    let local = match &drawn {
+        Some(m) => chord_frame(b, &m.edges, i, face.as_deref(), pick, corner.as_deref().map(|name| (name, other))),
+        None => exact_frame(),
     }?;
     // A z of its own: x from z alone, at the point the edge gives.
     let local = match axis {
@@ -219,9 +301,11 @@ pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap
                 EdgeAxis::Fixed(_) => want,
                 // The edge's run, the way `want` points.
                 EdgeAxis::Along(_) => {
-                    let run = match corner {
-                        None => half_length(b, i)?.map(|(_, tangent)| tangent),
-                        Some(_) => leaving(b, i, at, tol(b)),
+                    let run = match (&drawn, corner) {
+                        // From the chords' first point to their last.
+                        (Some(m), _) => m.edges.get(i).and_then(|e| Some(*e.last()? - *e.first()?)),
+                        (None, None) => half_length(b, i)?.map(|(_, tangent)| tangent),
+                        (None, Some(_)) => leaving(b, i, at, tol(b)),
                     }
                     .ok_or_else(bad)?;
                     cad_geom::frame::oriented_direction(run, want).ok_or_else(bad)?
@@ -293,14 +377,14 @@ pub fn edge_snap(doc: &Document, st: &ModelState, comp: u64, pick: Vec3, on: Opt
             )
         }
     };
-    Ok(Snap::Edge { pick, edge: names.get(i).cloned().filter(|n| !n.is_empty()), face, corner, axis: None })
+    Ok(Snap::Edge { pick, edge: names.get(i).cloned().filter(|n| !n.is_empty()), face, corner, axis: None, exact_tangent: true })
 }
 
 /// Edge snap `snap` of component `comp` given z `z` (component coordinates) of its own: along the
 /// edge when the edge runs that way (so a hinge on it keeps turning about it), else fixed.
 pub fn edge_axis(doc: &Document, st: &ModelState, comp: u64, snap: Snap, z: Vec3) -> Snap {
-    let Snap::Edge { pick, edge, face, corner, .. } = snap else { return snap };
-    let with = |axis| Snap::Edge { pick, edge: edge.clone(), face: face.clone(), corner: corner.clone(), axis: Some(axis) };
+    let Snap::Edge { pick, edge, face, corner, exact_tangent, .. } = snap else { return snap };
+    let with = |axis| Snap::Edge { pick, edge: edge.clone(), face: face.clone(), corner: corner.clone(), axis: Some(axis), exact_tangent };
     let along = with(EdgeAxis::Along(z));
     let runs =
         edge_frame(doc, st, comp, &along).is_ok_and(|m| z.normalized().is_some_and(|z| Vec3::new(m[2][0], m[2][1], m[2][2]).dot(z) > 1.0 - 1e-9));

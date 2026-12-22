@@ -165,11 +165,11 @@ fn a_corner_whose_other_edge_is_gone_asks_again() {
         Some(Vec3::new(1.0, 0.0, 5.0)),
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    let solidcraft_doc::joints::Snap::Edge { pick, edge, face: Some(face), corner: Some(_), axis } = snap else { panic!("{snap:?}") };
+    let solidcraft_doc::joints::Snap::Edge { pick, edge, face: Some(face), corner: Some(_), axis, exact_tangent } = snap else { panic!("{snap:?}") };
     // The top face, and a face of the boss (a feature with faces on the plate) that no face
     // answers to: the edge the pick lies on would take that name's place.
     let corner = Some(format!("{face}|F{boss}:side:l99"));
-    let stale = solidcraft_doc::joints::Snap::Edge { pick, edge, face: Some(face), corner, axis };
+    let stale = solidcraft_doc::joints::Snap::Edge { pick, edge, face: Some(face), corner, axis, exact_tangent };
     let origin = solidcraft_doc::joints::JointOrigin::new(0, stale);
     assert!(solidcraft_doc::joints::resolve_origin(&s.doc, &st, &origin).is_err());
 }

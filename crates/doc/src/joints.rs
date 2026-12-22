@@ -160,6 +160,11 @@ pub enum Snap {
         /// not on a face): the point still follows the edge, found by name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         axis: Option<EdgeAxis>,
+        /// A curved edge's middle and directions come from its exact curve. New and re-picked
+        /// origins save it; one saved without it keeps the display chords' direction, so its part
+        /// stays where it was saved (`joints_edge.rs`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact_tangent: bool,
     },
     /// A point, z along `z` (default +Z) and x toward `x` laid square to z (default: one chosen
     /// from z alone).

@@ -143,6 +143,24 @@ pub fn planar_edge_x(
     y.cross(normal).normalized()
 }
 
+/// [`planar_edge_x`] as joints saved before exact tangents worked it out, to the last bit: y is
+/// the part of the way to `centroid` square to `normal` and to `along`, and x = y x `normal`,
+/// not made unit (the frame it goes into does that).
+pub fn flattened_edge_x(
+    along: cad_values::Vec3,
+    normal: cad_values::Vec3,
+    mid: cad_values::Vec3,
+    centroid: cad_values::Vec3,
+) -> cad_values::Vec3 {
+    use crate::vec_geom::Vec3Geom;
+    let to_c = centroid - mid;
+    let across = to_c - along * to_c.dot(along);
+    let y = (across - normal * across.dot(normal))
+        .normalized()
+        .unwrap_or_else(|| normal.cross(along));
+    y.cross(normal)
+}
+
 /// Right-handed x axis at the intersection of two planar edge tangents.
 pub fn planar_corner_x(
     normal: cad_values::Vec3,
