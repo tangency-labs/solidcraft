@@ -3872,8 +3872,10 @@ enum InTurn {
 /// ([`FilletSession::set_split_ends_at_notches`]). [`blend_impl_in`] asks it only of a round's
 /// second try, after the first left a body whose pointer check failed; every blend inside that
 /// try (its turns, its pieces) is asked it too.
+/// [`crate::offset::offset_faces_with`] asks it the same way of the blends a face move puts
+/// back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SplitEnds {
+pub(crate) enum SplitEnds {
     No,
     AtNotches,
 }

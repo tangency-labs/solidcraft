@@ -32549,10 +32549,31 @@ mod round_runs_out_onto_cone {
 /// over the section's arc, z = 4 - r + r sin t.
 #[test]
 fn a_round_ending_on_two_faces_meeting_at_its_end_runs_to_each() {
+    all_fixes();
+    for c in [7.0, 13.0] {
+        for r in [0.5, 1.0, 2.0] {
+            let b = notch_body(c);
+            let before = volume(&b);
+            let e = nearest_edge(&b, [5.0, 0.0, 4.0]);
+            let made = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("c {c} r {r}: {e:?}"));
+            assert_eq!(made.dropped, [false], "c {c} r {r}");
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "c {c} r {r}");
+            let (got, want) = (before - volume(&b), notch_taken(c, r));
+            assert!(rel(got, want) < 1e-9, "c {c} r {r}: {got} vs {want}");
+        }
+    }
+}
+
+/// The lean of [`notch_body`]'s front face: y = -1 + z / 4.
+const NOTCH_LEAN: f64 = 0.25;
+
+/// The leaning low block 15 x 7 x 4 joined to the tall block with a groove (`c` = 7) or a bulge
+/// (`c` = 13) of [`a_round_ending_on_two_faces_meeting_at_its_end_runs_to_each`] (SCX 187).
+fn notch_body(c: f64) -> Body {
     use solidcore_ops::{boolean::boolean, BooleanOp};
     use std::f64::consts::FRAC_PI_2;
-    all_fixes();
-    let k = 0.25_f64;
+    let k = NOTCH_LEAN;
     // a rotation about `axis` by `angle`, as `Body::transform` takes it (row j the image of axis j)
     let turn = |axis: [f64; 3], angle: f64| {
         let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
@@ -32573,82 +32594,161 @@ fn a_round_ending_on_two_faces_meeting_at_its_end_runs_to_each() {
         m[3][3] = 1.0;
         m
     };
-    let body = |c: f64| {
-        let low = make_box([0.0, -1.0, 0.0], [15.0, 7.0, 4.0]).unwrap();
-        let front = make_box([0.0, -500.0, -500.0], [1000.0, 1000.0, 1000.0]).unwrap();
-        front.transform(&turn([0.0, 0.0, 1.0], -FRAC_PI_2)).unwrap();
-        front.transform(&turn([1.0, 0.0, 0.0], -k.atan())).unwrap();
-        let mut shift = [[0.0; 4]; 4];
-        for (i, row) in shift.iter_mut().enumerate() {
-            row[i] = 1.0;
-        }
-        shift[3][1] = -1.0;
-        front.transform(&shift).unwrap();
-        let low = boolean(low, front, BooleanOp::Subtract).unwrap().unwrap();
-        let block = make_box([10.0, -2.0, 0.0], [10.0, 8.0, 8.0]).unwrap();
-        let cylinder = make_cylinder([c, 3.0, -1.0], 18f64.sqrt(), 10.0).unwrap();
-        let tall = if c < 10.0 {
-            boolean(block, cylinder, BooleanOp::Subtract)
-                .unwrap()
-                .unwrap()
-        } else {
-            let piece = make_box([0.0, -1.0, 0.0], [10.0, 8.0, 8.0]).unwrap();
-            let piece = boolean(cylinder, piece, BooleanOp::Intersect)
-                .unwrap()
-                .unwrap();
-            boolean(block, piece, BooleanOp::Union).unwrap().unwrap()
-        };
-        boolean(low, tall, BooleanOp::Union).unwrap().unwrap()
+    let low = make_box([0.0, -1.0, 0.0], [15.0, 7.0, 4.0]).unwrap();
+    let front = make_box([0.0, -500.0, -500.0], [1000.0, 1000.0, 1000.0]).unwrap();
+    front.transform(&turn([0.0, 0.0, 1.0], -FRAC_PI_2)).unwrap();
+    front.transform(&turn([1.0, 0.0, 0.0], -k.atan())).unwrap();
+    let mut shift = [[0.0; 4]; 4];
+    for (i, row) in shift.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+    shift[3][1] = -1.0;
+    front.transform(&shift).unwrap();
+    let low = boolean(low, front, BooleanOp::Subtract).unwrap().unwrap();
+    let block = make_box([10.0, -2.0, 0.0], [10.0, 8.0, 8.0]).unwrap();
+    let cylinder = make_cylinder([c, 3.0, -1.0], 18f64.sqrt(), 10.0).unwrap();
+    let tall = if c < 10.0 {
+        boolean(block, cylinder, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    } else {
+        let piece = make_box([0.0, -1.0, 0.0], [10.0, 8.0, 8.0]).unwrap();
+        let piece = boolean(cylinder, piece, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        boolean(block, piece, BooleanOp::Union).unwrap().unwrap()
     };
-    let taken = |c: f64, r: f64| {
-        let disc = |u: f64| {
-            0.5 * (u * (18.0 - u * u).max(0.0).sqrt()
-                + 18.0 * (u / 18f64.sqrt()).clamp(-1.0, 1.0).asin())
-        };
-        let across = |y0: f64, y1: f64| {
-            let mut sum = 0.0;
-            let mut y0 = y0;
-            if y0 < 0.0 {
-                sum += 10.0 * (y1.min(0.0) - y0);
-                y0 = 0.0;
-            }
-            if y1 > y0 {
-                let bulge = if c < 10.0 { 1.0 } else { -1.0 };
-                sum += c * (y1 - y0) + bulge * (disc(y1 - 3.0) - disc(y0 - 3.0));
-            }
-            sum
-        };
-        let q1 = (1.0 + k * k).sqrt();
-        let (zc, yc) = (4.0 - r, r * (q1 - k));
-        let t0 = (k / q1).asin();
-        let n = 20_000;
-        let step = (FRAC_PI_2 - t0) / f64::from(n);
+    boolean(low, tall, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// The material a round of radius `r` along the front top edge of [`notch_body`]`(c)` takes off:
+/// its section between the top and the front face, across x from 0 to x = 10 where y < 0 and to
+/// the cylinder, c +- sqrt(18 - (y - 3)^2), where y > 0, integrated over the section's arc
+/// (Simpson).
+fn notch_taken(c: f64, r: f64) -> f64 {
+    use std::f64::consts::FRAC_PI_2;
+    let k = NOTCH_LEAN;
+    let disc = |u: f64| {
+        0.5 * (u * (18.0 - u * u).max(0.0).sqrt()
+            + 18.0 * (u / 18f64.sqrt()).clamp(-1.0, 1.0).asin())
+    };
+    let across = |y0: f64, y1: f64| {
         let mut sum = 0.0;
-        for i in 0..=n {
-            let t = t0 + f64::from(i) * step;
-            let weight = if i == 0 || i == n {
-                1.0
-            } else if i % 2 == 1 {
-                4.0
-            } else {
-                2.0
-            };
-            let z = zc + r * t.sin();
-            sum += weight * across(-k * (4.0 - z), yc - r * t.cos()) * r * t.cos();
+        let mut y0 = y0;
+        if y0 < 0.0 {
+            sum += 10.0 * (y1.min(0.0) - y0);
+            y0 = 0.0;
         }
-        sum * step / 3.0
+        if y1 > y0 {
+            let bulge = if c < 10.0 { 1.0 } else { -1.0 };
+            sum += c * (y1 - y0) + bulge * (disc(y1 - 3.0) - disc(y0 - 3.0));
+        }
+        sum
     };
+    let q1 = (1.0 + k * k).sqrt();
+    let (zc, yc) = (4.0 - r, r * (q1 - k));
+    let t0 = (k / q1).asin();
+    let n = 20_000;
+    let step = (FRAC_PI_2 - t0) / f64::from(n);
+    let mut sum = 0.0;
+    for i in 0..=n {
+        let t = t0 + f64::from(i) * step;
+        let weight = if i == 0 || i == n {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        let z = zc + r * t.sin();
+        sum += weight * across(-k * (4.0 - z), yc - r * t.cos()) * r * t.cos();
+    }
+    sum * step / 3.0
+}
+
+/// SCX 187's round (tangency-labs/solidcraft#34108) given a new radius by Offset Faces on its
+/// face: the round is taken off and put back at `r - distance` (the clean-round path of the
+/// face move, solidcraft#23043), its End again on the two faces meeting at the notch. The put
+/// back builds as Fillet builds it, split along the notch's line, and the part is the same as
+/// the round made at the new radius at once: it takes [`notch_taken`] at that radius.
+#[test]
+fn a_round_ending_at_a_notch_takes_a_new_radius_by_offset_faces() {
+    use solidcore_ops::offset_faces;
+    all_fixes();
     for c in [7.0, 13.0] {
-        for r in [0.5, 1.0, 2.0] {
-            let b = body(c);
+        for (r, distance) in [(1.0, -0.5), (1.0, 0.5), (2.0, 1.0)] {
+            let b = notch_body(c);
             let before = volume(&b);
             let e = nearest_edge(&b, [5.0, 0.0, 4.0]);
             let made = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
                 .unwrap_or_else(|e| panic!("c {c} r {r}: {e:?}"));
             assert_eq!(made.dropped, [false], "c {c} r {r}");
-            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "c {c} r {r}");
-            let (got, want) = (before - volume(&b), taken(c, r));
-            assert!(rel(got, want) < 1e-9, "c {c} r {r}: {got} vs {want}");
+            let order = b.own_order();
+            let round = notch_round_face(&b, r);
+            assert!(
+                made.made.contains(&round),
+                "c {c} r {r}: {round} {:?}",
+                made.made
+            );
+            offset_faces(&b, &order, &[round], distance)
+                .unwrap_or_else(|e| panic!("c {c} r {r} by {distance}: {e:?}"));
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "c {c} r {r} by {distance}"
+            );
+            let to = r - distance;
+            let (got, want) = (before - volume(&b), notch_taken(c, to));
+            assert!(
+                rel(got, want) < 1e-9,
+                "c {c} r {r} by {distance} (to {to}): {got} vs {want}"
+            );
+        }
+    }
+}
+
+/// The face of the round of radius `r` along [`notch_body`]'s front top edge: the face holding
+/// its point at x = 5 midway round its section, out from the section's centre (yc, 4 - r)
+/// along the bisector of the top's and the front face's normals.
+fn notch_round_face(b: &Body, r: f64) -> usize {
+    let k = NOTCH_LEAN;
+    let q1 = (1.0 + k * k).sqrt();
+    let (ny, nz) = (-1.0 / q1, 1.0 + k / q1);
+    let n = (ny * ny + nz * nz).sqrt();
+    let mid = [5.0, r * (q1 - k) + r * ny / n, 4.0 - r + r * nz / n];
+    b.face_at(&b.own_order(), mid, 1e-6)
+        .unwrap()
+        .unwrap_or_else(|| panic!("r {r}: no face at {mid:?}"))
+}
+
+/// SCX 187's round (tangency-labs/solidcraft#34108) taken off again: its face has five edges
+/// (the End runs onto the two faces meeting at the notch, its two end edges meeting on the
+/// notch's line), and the removal gives the sharp body back, the same faces, edges and
+/// vertices and the same volume as before it was rounded, with one sharp edge.
+#[test]
+fn removing_a_round_ending_at_a_notch_gives_the_sharp_body_back() {
+    use solidcore_ops::blend::remove_blends;
+    all_fixes();
+    for c in [7.0, 13.0] {
+        for r in [0.5, 1.0, 2.0] {
+            let b = notch_body(c);
+            let (counts, before) = (b.counts().unwrap(), volume(&b));
+            let e = nearest_edge(&b, [5.0, 0.0, 4.0]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("c {c} r {r}: {e:?}"));
+            let round = notch_round_face(&b, r);
+            let removed = remove_blends(&b, &b.own_order(), &[round])
+                .unwrap_or_else(|e| panic!("c {c} r {r}: {e}"));
+            assert!(
+                rel(removed.radius, r) < 1e-9,
+                "c {c} r {r}: {}",
+                removed.radius
+            );
+            assert_eq!(removed.sharp.len(), 1, "c {c} r {r}");
+            let report = removed.body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "c {c} r {r}: {}", report.text);
+            assert_eq!(removed.body.counts().unwrap(), counts, "c {c} r {r}");
+            let got = volume(&removed.body);
+            assert!(rel(got, before) < 1e-9, "c {c} r {r}: {got} vs {before}");
         }
     }
 }

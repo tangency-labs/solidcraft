@@ -1,0 +1,1 @@
+offset: Offset Faces on a round whose End was built across a notch takes it off and puts it back at its new radius, its End split at the notch again, where it was refused (#34108)

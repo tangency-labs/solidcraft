@@ -491,6 +491,31 @@ pub struct FilletRemoval {
     exact_only: bool,
     /// Not upstream (WR-606, `m_bNotExact`): see [`FilletRemoval::not_exact`].
     not_exact: bool,
+    /// Not upstream (tangency-labs/solidcraft#34108): the End of a round built across a
+    /// notch ([`SplitEnd`]), where the fillet face has five edges.
+    split_end: Option<SplitEnd>,
+}
+
+/// Not upstream (tangency-labs/solidcraft#34108): an end of the fillet face made of two
+/// edges on two end faces that meet along a third edge, the notch, at the vertex between
+/// them (the End a round builds across a notch,
+/// `blend::fillet_corner::topology::nx1_end`'s `notch_split`). The new corner lies on the
+/// notch's line: both end faces and both tangent faces pass through it. The two end edges go,
+/// their vertex is glued into the corner with the corners' own, and the notch runs to it.
+#[derive(Debug, Clone)]
+struct SplitEnd {
+    /// The end it is (an index of `end_edges`, `end_faces`, `corners`).
+    which_end: usize,
+    /// The end edge at each side's corner.
+    edges: [EdgeId; 2],
+    /// The end face across each of them.
+    faces: [FaceId; 2],
+    /// The vertex between the two end edges.
+    vertex: VertexId,
+    /// The edge between the two end faces at that vertex.
+    notch: EdgeId,
+    /// The new corner's UV position on each end face.
+    uv_new: [Point2; 2],
 }
 
 impl FilletRemoval {
@@ -516,6 +541,7 @@ impl FilletRemoval {
             corners: Default::default(),
             exact_only: false,
             not_exact: false,
+            split_end: None,
         }
     }
 
@@ -566,6 +592,7 @@ impl FilletRemoval {
         // For both ends:
         for which_end in 0..2 {
             self.calc_new_corner_vertices(k, b, which_end)?;
+            self.split_end_corner(k, b, which_end)?;
             // For both sides at this end:
             for which_side in 0..2 {
                 self.find_side_edge_extensions(k, b, which_end, which_side)?;
@@ -585,14 +612,19 @@ impl FilletRemoval {
                     .uv_end_surf_new
                     .get(ii)
                     .ok_or_else(|| null("end index"))?;
-                let faces = [self.end_face(ii)?, self.tan_face(ii)?];
-                let uvs = [
+                let mut faces = vec![self.end_face(ii)?, self.tan_face(ii)?];
+                let mut uvs = vec![
                     [uv_end_new, uv_end_new],
                     [
                         self.corner(0, ii)?.uv_tan_surf_new,
                         self.corner(1, ii)?.uv_tan_surf_new,
                     ],
                 ];
+                // (#34108) a split end's second end face grows to the corner too
+                if let Some(se) = self.split_at(ii) {
+                    faces.push(se.faces[1]);
+                    uvs.push([se.uv_new[1], se.uv_new[1]]);
+                }
                 for (face, face_uvs) in faces.into_iter().zip(uvs) {
                     let srf = face_surface(b, face)?;
                     let domain = srf.natural_uv_domain_with_nurb(k)?;
@@ -662,6 +694,173 @@ impl FilletRemoval {
         )
     }
 
+    /// Not upstream (#34108): the split end at `which_end`, if that end is one.
+    fn split_at(&self, which_end: usize) -> Option<&SplitEnd> {
+        self.split_end
+            .as_ref()
+            .filter(|se| se.which_end == which_end)
+    }
+
+    /// The end face at the corner of `which_end` and `which_side`: the end's own, or at a
+    /// split end the face of that side's end edge.
+    fn corner_end_face(&self, which_end: usize, which_side: usize) -> Result<FaceId> {
+        match self.split_at(which_end) {
+            Some(se) => se
+                .faces
+                .get(which_side)
+                .copied()
+                .ok_or_else(|| null("side index")),
+            None => self.end_face(which_end),
+        }
+    }
+
+    /// The end edge at the corner of `which_end` and `which_side` (as
+    /// [`Self::corner_end_face`]).
+    fn corner_end_edge(&self, which_end: usize, which_side: usize) -> Result<EdgeId> {
+        match self.split_at(which_end) {
+            Some(se) => se
+                .edges
+                .get(which_side)
+                .copied()
+                .ok_or_else(|| null("side index")),
+            None => self.end_edge(which_end),
+        }
+    }
+
+    /// The new corner's UV position on [`Self::corner_end_face`].
+    fn corner_uv_end_new(&self, which_end: usize, which_side: usize) -> Result<Point2> {
+        match self.split_at(which_end) {
+            Some(se) => se
+                .uv_new
+                .get(which_side)
+                .copied()
+                .ok_or_else(|| null("side index")),
+            None => self
+                .uv_end_surf_new
+                .get(which_end)
+                .copied()
+                .ok_or_else(|| null("end index")),
+        }
+    }
+
+    /// Not upstream (#34108): a five-edged fillet face whose two tangent edges are apart by
+    /// one edge on one side and two on the other, the two meeting at a vertex of three edges
+    /// whose third lies between their two end faces (an End built across a notch): the
+    /// tangent and end edges set, the split end noted, and each corner's vertex. Refused
+    /// otherwise, as a face not four-sided.
+    fn collect_split_end(&mut self, k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<()> {
+        let mut tangent = Vec::with_capacity(edges.len());
+        for &e in edges {
+            tangent.push(edge::is_tangent_edge(k, b, e, TANGENCY_TOL_DEG, false)?);
+        }
+        let at: Vec<usize> = tangent
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &t)| t.then_some(i))
+            .collect();
+        let [i, j] = at[..] else {
+            return Err(refused(R::NotFourEdges));
+        };
+        let n = edges.len();
+        let edge_at = |m: usize| -> Result<EdgeId> {
+            edges
+                .get(m % n)
+                .copied()
+                .ok_or_else(|| null("fillet face edge index"))
+        };
+        let (gap0, gap1) = (j - i - 1, n - (j - i) - 1);
+        let (split_end, single, pair) = match (gap0, gap1) {
+            (1, 2) => (1, edge_at(i + 1)?, [edge_at(j + 1)?, edge_at(j + 2)?]),
+            (2, 1) => (0, edge_at(j + 1)?, [edge_at(i + 1)?, edge_at(i + 2)?]),
+            _ => return Err(refused(R::NotFourEdges)),
+        };
+        let (t0, t1) = (edge_at(i)?, edge_at(j)?);
+        // the vertex between the pair, and each one's other vertex
+        let ends = |e: EdgeId| -> Result<[VertexId; 2]> {
+            let verts = edge::vertices(b, e, None)?;
+            match verts.as_slice() {
+                [Some(v0), Some(v1)] => Ok([*v0, *v1]),
+                _ => Err(refused(R::EdgeWithoutTwoVertices)),
+            }
+        };
+        let (p0, p1) = (ends(pair[0])?, ends(pair[1])?);
+        let Some(&mid) = p0.iter().find(|v| p1.contains(v)) else {
+            return Err(refused(R::NotFourEdges));
+        };
+        let far = |p: [VertexId; 2]| if p[0] == mid { p[1] } else { p[0] };
+        let (far0, far1) = (far(p0), far(p1));
+        // each of the pair at the side whose tangent edge it meets
+        let (tv0, tv1) = (ends(t0)?, ends(t1)?);
+        let side_of = |v: VertexId| -> Option<usize> {
+            if tv0.contains(&v) {
+                Some(0)
+            } else if tv1.contains(&v) {
+                Some(1)
+            } else {
+                None
+            }
+        };
+        let by_side = match (side_of(far0), side_of(far1)) {
+            (Some(0), Some(1)) => [(pair[0], far0), (pair[1], far1)],
+            (Some(1), Some(0)) => [(pair[1], far1), (pair[0], far0)],
+            _ => return Err(refused(R::EndEdgeMissesTangentEdges)),
+        };
+        let fil_face = self.face_to_delete;
+        let across = |b: &Brep, e: EdgeId| -> Result<FaceId> {
+            let faces = edge::faces(b, e, None)?;
+            match faces.as_slice() {
+                [f0, f1] if *f0 == fil_face => Ok(*f1),
+                [f0, f1] if *f1 == fil_face => Ok(*f0),
+                _ => Err(refused(R::EdgeNotBetweenTwoFaces)),
+            }
+        };
+        let faces = [across(b, by_side[0].0)?, across(b, by_side[1].0)?];
+        if faces[0] == faces[1] {
+            return Err(refused(R::NotFourEdges));
+        }
+        // the notch: the third edge at the middle vertex, between the two end faces
+        let at_mid = vertex::edges(b, mid, None)?;
+        let [_, _, _] = at_mid[..] else {
+            return Err(refused(R::NotFourEdges));
+        };
+        let Some(&notch) = at_mid.iter().find(|e| !pair.contains(e)) else {
+            return Err(refused(R::NotFourEdges));
+        };
+        let mut notch_faces = edge::faces(b, notch, None)?;
+        notch_faces.sort_unstable();
+        let mut want = faces.to_vec();
+        want.sort_unstable();
+        if notch_faces != want {
+            return Err(refused(R::NotFourEdges));
+        }
+        self.tan_edges = [Some(t0), Some(t1)];
+        let mut end_edges = [Some(single); 2];
+        if let Some(slot) = end_edges.get_mut(split_end) {
+            *slot = Some(by_side[0].0);
+        }
+        self.end_edges = end_edges;
+        // the single end's corners: its vertex at each tangent edge
+        let single_ends = ends(single)?;
+        for which_side in 0..2 {
+            let tv = if which_side == 0 { tv0 } else { tv1 };
+            let Some(&v) = single_ends.iter().find(|v| tv.contains(v)) else {
+                return Err(refused(R::EndEdgeMissesTangentEdges));
+            };
+            self.corner_mut(1 - split_end, which_side)?.vertex = Some(v);
+            self.corner_mut(split_end, which_side)?.vertex =
+                Some(by_side.get(which_side).ok_or_else(|| null("side index"))?.1);
+        }
+        self.split_end = Some(SplitEnd {
+            which_end: split_end,
+            edges: [by_side[0].0, by_side[1].0],
+            faces,
+            vertex: mid,
+            notch,
+            uv_new: [Point2::UNDEF; 2],
+        });
+        Ok(())
+    }
+
     /// `CollectFilletTopology`: the two tangent and two end edges, the faces across
     /// them, the four corner vertices with their UV positions in their three faces and
     /// their side edges, and the fillet surface's orientation to the ends and sides.
@@ -670,6 +869,11 @@ impl FilletRemoval {
 
         // Assumption: GetEdges() returns Edges ordered around the Loop.
         let edges = crate::topology::face::p4::edges(b, self.face_to_delete, None, false, None)?;
+        // Not upstream (#34108): an End built across a notch, five edges
+        if edges.len() == 5 {
+            self.collect_split_end(k, b, &edges)?;
+            return self.collect_fillet_faces_and_corners(k, b);
+        }
         let [e0, e1, e2, e3] = edges.as_slice() else {
             return Err(refused(R::NotFourEdges));
         };
@@ -747,6 +951,16 @@ impl FilletRemoval {
             }
         } // end double loop on two ends / two sides.
 
+        self.collect_fillet_faces_and_corners(k, b)
+    }
+
+    /// The second half of `CollectFilletTopology`: the faces across the tangent and end
+    /// edges, each corner's UV positions and side edge, and the fillet surface's orientation.
+    #[allow(clippy::too_many_lines)] // one upstream routine's second half
+    fn collect_fillet_faces_and_corners(&mut self, k: &Kernel, b: &mut Brep) -> Result<()> {
+        let tangent =
+            |b: &mut Brep, e: EdgeId| edge::is_tangent_edge(k, b, e, TANGENCY_TOL_DEG, false);
+
         // Find the adjacent Faces.
         // Also, all Surfaces have to be SmBSplineSurfaces.
         // because of CreateExtendedSurface().
@@ -791,6 +1005,12 @@ impl FilletRemoval {
                 return Err(refused(R::EndFaceNotBSpline));
             }
         } // end for loop on two ends of fillet
+          // (#34108) a split end's second end face, a B-spline surface as the first
+        if let Some(se) = self.split_end.as_ref() {
+            if !is_b_spline(b, se.faces[1])? {
+                return Err(refused(R::EndFaceNotBSpline));
+            }
+        }
 
         // Fill in surface uv info for the vertices.
         // There are four Vertices, each is in three Faces.
@@ -801,7 +1021,7 @@ impl FilletRemoval {
                     self.corner(which_end, which_side)?.vertex,
                     "every corner's vertex is set when the edges are sorted",
                 )?;
-                let end_face = self.end_face(which_end)?;
+                let end_face = self.corner_end_face(which_end, which_side)?;
                 let tan_face = self.tan_face(which_side)?;
 
                 // Fillet Face:
@@ -831,7 +1051,7 @@ impl FilletRemoval {
                 let mut high_end = false;
                 let mut side_tangent = false;
                 if vertex_edges.len() == 3 {
-                    let end_edge = self.end_edge(which_end)?;
+                    let end_edge = self.corner_end_edge(which_end, which_side)?;
                     let tan_edge = self.tan_edge(which_side)?;
                     for &this_edge in &vertex_edges {
                         if this_edge == end_edge || this_edge == tan_edge {
@@ -870,6 +1090,13 @@ impl FilletRemoval {
                 corner.side_edge_tangent = side_tangent;
             } // end inner loop
         } // end double loop on four corners, filling in surface uv and side-edge info
+          // (#34108) a split end's corners each have their side edge: the end edges go and
+          // their vertices are glued into the corner
+        if let Some(we) = self.split_end.as_ref().map(|se| se.which_end) {
+            if self.corner(we, 0)?.no_side_edge() || self.corner(we, 1)?.no_side_edge() {
+                return Err(refused(R::NotFourEdges));
+            }
+        }
 
         // Now set the orientation of the fillet surface w.r.t. our Ends and Sides:
         // Look at the directions of the vectors between corner uv values.
@@ -952,7 +1179,12 @@ impl FilletRemoval {
 
         let c0 = self.corner(which_end, 0)?;
         let c1 = self.corner(which_end, 1)?;
-        let uv_end: Point2 = (c0.uv_end_surf_old + c1.uv_end_surf_old) / 2.0;
+        // (#34108) at a split end, the end face is side 0's, and its corner's position on it
+        let uv_end: Point2 = if self.split_at(which_end).is_some() {
+            c0.uv_end_surf_old
+        } else {
+            (c0.uv_end_surf_old + c1.uv_end_surf_old) / 2.0
+        };
         let uv_tan0 = c0.uv_tan_surf_old;
         let uv_tan1 = c1.uv_tan_surf_old;
 
@@ -1010,10 +1242,53 @@ impl FilletRemoval {
         )
     }
 
+    /// Not upstream (#34108): at a split end, the new corner (found on side 0's end face)
+    /// on side 1's end face too, within the removal's tolerance: its UV position there. Both
+    /// end faces pass through the notch's line, so it does; a corner off it stops the
+    /// removal, the B-rep unchanged.
+    fn split_end_corner(&mut self, k: &Kernel, b: &Brep, which_end: usize) -> Result<()> {
+        use crate::surface::surface::p4::NoObject;
+        use crate::surface::surface::p5::DropPointOptions;
+        let Some(se) = self.split_at(which_end) else {
+            return Ok(());
+        };
+        let other = se.faces[1];
+        let point = *self
+            .new_vtx_pts
+            .get(which_end)
+            .ok_or_else(|| null("end index"))?;
+        let uv0 = *self
+            .uv_end_surf_new
+            .get(which_end)
+            .ok_or_else(|| null("end index"))?;
+        let surf = out_of_bounds_copy(b, other)?;
+        let mut domain = surf.natural_uv_domain_with_nurb(k)?;
+        domain.expand_relative(2.0);
+        let opts = DropPointOptions {
+            guess_uv: Some(self.corner(which_end, 1)?.uv_end_surf_old),
+            ..DropPointOptions::default()
+        };
+        let dropped = surf.drop_point::<NoObject>(k, point, &domain, &opts)?;
+        if !dropped.success {
+            return Err(stopped(RemovalStop::CornerNotSolved));
+        }
+        let on = surf.evaluate_point(k, dropped.result_uv)?;
+        if !on.closer_than(self.tol_3d, point) {
+            return Err(stopped(RemovalStop::CornerNotSolved));
+        }
+        if let Some(se) = self.split_end.as_mut() {
+            se.uv_new = [uv0, dropped.result_uv];
+        }
+        Ok(())
+    }
+
     /// Not upstream: the side, if any, where the end face at `which_end` touches the
     /// tangent face along their side edge: one side only (an end touching both tangent faces
     /// leaves no corner between them).
     fn touching_side(&self, which_end: usize) -> Result<Option<usize>> {
+        if self.split_at(which_end).is_some() {
+            return Ok(None);
+        }
         let touching = [
             self.corner(which_end, 0)?.side_edge_tangent,
             self.corner(which_end, 1)?.side_edge_tangent,
@@ -1341,10 +1616,7 @@ impl FilletRemoval {
             }
             side_edge_extent.set_min_max(t0, t1)?;
             let side_tol = edge::tolerance(b, side)?;
-            let uv_end_new = *self
-                .uv_end_surf_new
-                .get(which_end)
-                .ok_or_else(|| null("end index"))?;
+            let uv_end_new = self.corner_uv_end_new(which_end, which_side)?;
             let uv_tan_new = self.corner(which_end, which_side)?.uv_tan_surf_new;
 
             // Do End-face uv curve first, then Tan-face uv curve. (Upstream keeps the
@@ -1352,7 +1624,7 @@ impl FilletRemoval {
             // use on its face.)
             let mut uv_curve: Option<Curve> = None;
             for (face, target) in [
-                (self.end_face(which_end)?, uv_end_new),
+                (self.corner_end_face(which_end, which_side)?, uv_end_new),
                 (self.tan_face(which_side)?, uv_tan_new),
             ] {
                 let edgeuse = edge::edgeuse_of_face(b, side, Some(face))?;
@@ -1399,11 +1671,8 @@ impl FilletRemoval {
             } // end both faces
         } else {
             // We have to intersect the end part and append to the edge curve.
+            let uv_end_new = self.corner_uv_end_new(which_end, which_side)?;
             let corner = self.corner(which_end, which_side)?;
-            let uv_end_new = *self
-                .uv_end_surf_new
-                .get(which_end)
-                .ok_or_else(|| null("end index"))?;
             let surface0_points = [corner.uv_end_surf_old, uv_end_new];
             let surface1_points = [corner.uv_tan_surf_old, corner.uv_tan_surf_new];
 
@@ -1416,7 +1685,7 @@ impl FilletRemoval {
             )?;
             let start_dir: Vec3 = new_vtx_pt - b.vertex(vtx)?.point;
 
-            let end_surf = out_of_bounds_copy(b, self.end_face(which_end)?)?;
+            let end_surf = out_of_bounds_copy(b, self.corner_end_face(which_end, which_side)?)?;
             let tan_surf = out_of_bounds_copy(b, self.tan_face(which_side)?)?;
             let mut uv_domain_end = end_surf.natural_uv_domain_with_nurb(k)?;
             let mut uv_domain_tan = tan_surf.natural_uv_domain_with_nurb(k)?;
@@ -1658,6 +1927,12 @@ impl FilletRemoval {
                     .ok_or_else(|| null("end index"))?,
             );
             grow_face(k, b, face, &face_domain)?;
+            // (#34108) a split end's second end face
+            if let Some((face, uv)) = self.split_at(i).map(|se| (se.faces[1], se.uv_new[1])) {
+                let mut face_domain = crate::topology::face::p2::uv_domain(b, face)?;
+                face_domain.add_point(uv);
+                grow_face(k, b, face, &face_domain)?;
+            }
 
             // Now do the side (tangent) faces.  These have two new uv points.
             let face = self.tan_face(i)?;
@@ -1697,6 +1972,13 @@ impl FilletRemoval {
                 let zone = tol::zone_tol3d(k, new_tol);
                 vertex::set_tolerance(b, v, zone, true, true)?;
             }
+            // (#34108) a split end's middle vertex to the corner too, the notch run to it
+            if let Some((mid, notch)) = self.split_at(which_end).map(|se| (se.vertex, se.notch)) {
+                set_vertex_point(k, b, mid, new_vtx_pt)?;
+                let zone = tol::zone_tol3d(k, new_tol);
+                vertex::set_tolerance(b, mid, zone, true, true)?;
+                self.notch_to_corner(k, b, notch, mid, new_vtx_pt)?;
+            }
 
             // For the side edges: append the last bit of intersection if necessary.
             for which_side in 0..2 {
@@ -1710,6 +1992,46 @@ impl FilletRemoval {
         self.install_new_edge(k, b)
     }
 
+    /// Not upstream (#34108): the notch edge's end at the split end's middle vertex `mid`
+    /// moved along its curve to the new corner `point` (its interval's end there set to the
+    /// corner's parameter; the corner lies on the notch's line, past `mid`, within its curve).
+    fn notch_to_corner(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        notch: EdgeId,
+        mid: VertexId,
+        point: Point3,
+    ) -> Result<()> {
+        let curve = edge_curve(b, notch)?;
+        let along = curve.natural_interval();
+        let dropped = curve.drop_point(
+            k,
+            &along,
+            point,
+            None,
+            self.tol_3d,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if !dropped.success || dropped.distance > self.tol_3d {
+            return Err(stopped(RemovalStop::CornerNotSolved));
+        }
+        let t = dropped.parameter;
+        let mut ivl = edge::interval(b, notch)?;
+        let at_start = edge::start_vertex(b, notch)? == Some(mid);
+        let (t0, t1) = if at_start {
+            (t, ivl.max())
+        } else {
+            (ivl.min(), t)
+        };
+        if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
+            return Err(stopped(RemovalStop::CornerNotSolved));
+        }
+        ivl.set_min_max(t0, t1)?;
+        edge::set_interval(b, notch, &ivl)
+    }
+
     /// The side edge part of `DoRemoval` at one corner: the edge's domain grows to the
     /// new corner's parameter, or the intersection piece is joined onto its curve and UV
     /// trim curves and its domain reset to the far vertex's drop and the joined end.
@@ -1721,7 +2043,7 @@ impl FilletRemoval {
         which_side: usize,
     ) -> Result<()> {
         let tol = self.tol_3d;
-        let end_face = self.end_face(which_end)?;
+        let end_face = self.corner_end_face(which_end, which_side)?;
         let tan_face = self.tan_face(which_side)?;
         let corner = self.corner(which_end, which_side)?;
         let side_edge = own(
@@ -1995,6 +2317,18 @@ impl FilletRemoval {
                 continue;
             }
             let (v0, v1) = (c0.vertex, c1.vertex);
+            // (#34108) a split end: both its end edges go, and its middle vertex is glued
+            // into the corner with the corners' own
+            if let Some((edges, mid)) = self.split_at(which_end).map(|se| (se.edges, se.vertex)) {
+                for end_edge in edges {
+                    with_kernel_callbacks(k, b, |k, b, env| {
+                        brep_p4::delete_edge(k, b, &mut DeleteEnv::from_notify(env), end_edge, None)
+                    })?;
+                }
+                crate::topology::brep::p5::glue_vertices(k, b, v0, v1, None)?;
+                crate::topology::brep::p5::glue_vertices(k, b, v0, Some(mid), None)?;
+                continue;
+            }
             let end_edge = self.end_edge(which_end)?;
             with_kernel_callbacks(k, b, |k, b, env| {
                 brep_p4::delete_edge(k, b, &mut DeleteEnv::from_notify(env), end_edge, None)
@@ -2043,6 +2377,27 @@ impl FilletRemoval {
                         .at(EntityRef::Edgeuse(eu))
                         .into_error());
                     }
+                }
+            }
+        }
+
+        // Not upstream (#34108): the notch run to a split end's corner, its UV trims made
+        // anew from its curve
+        if let Some(notch) = self.split_end.as_ref().map(|se| se.notch) {
+            let uses = b.edge(notch)?.edgeuses.clone();
+            for &eu in &uses {
+                // (status ignored)
+                ignore_status(eu1::delete_uv_trim_curve(b, eu))?;
+            }
+            for &eu in &uses {
+                get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
+                if eu1::uv_trim_curve(b, eu)?.0.is_none() {
+                    return Err(Failure::new(
+                        OP,
+                        BlendFailure::RemovalStopped(RemovalStop::UvTrimNotMade),
+                    )
+                    .at(EntityRef::Edgeuse(eu))
+                    .into_error());
                 }
             }
         }
