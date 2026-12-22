@@ -1097,15 +1097,16 @@ impl Recovery<'_> {
     }
 
     /// Not upstream (#16948): whether the balls of geometry `geom`, whose rail `which` rides
-    /// `side` from the face `rolled_off` to the face `beyond`, are held by that edge as traced:
-    /// at nine points inside the other rail, the ball's centre `r` from the other rail's face
-    /// along its outward normal lies `r` from `side` (within the solver's fit and twice the
-    /// edge's tolerance, the bound a rail rolled onto an edge is accepted on), and the
-    /// ball lies in the closed fan between the two faces' outward normals at that point of the
-    /// edge, to within the same bound its centre is known to ([`held_by_edge`]). The pipe's fan is
-    /// taken at the edge's middle; this holds it where the ball is. At the piece's two ends the
-    /// ball touches `rolled_off` as well, on the fan's bound, and a point near an end lies as near
-    /// it as the edge crosses the rail flatly, so no angle inside the fan is asked for.
+    /// `side` from the face `rolled_off` to the face `beyond`, are held by that edge as traced.
+    /// Checked at nine points spread evenly inside the other rail ([`RIDE_CHECKS`]), not between
+    /// them: the ball's centre `r` from the other rail's face along its outward normal lies `r`
+    /// from `side` (within the solver's fit and twice the edge's tolerance, the bound a rail
+    /// rolled onto an edge is accepted on), and the ball lies in the closed fan between the two
+    /// faces' outward normals at that point of the edge, to within the same bound its centre is
+    /// known to ([`held_by_edge`]). The pipe's fan is taken at the edge's middle; this looks at it
+    /// where the ball is. At the piece's two ends the ball touches `rolled_off` as well, on the
+    /// fan's bound, and a point near an end lies as near it as the edge crosses the rail flatly,
+    /// so no angle inside the fan is asked for.
     ///
     /// # Errors
     /// `SM_ERR_NULL_POINTER` for a missing rail, curve or offset surface; those of the drops,

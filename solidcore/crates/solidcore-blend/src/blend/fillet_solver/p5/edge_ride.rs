@@ -10,8 +10,8 @@
 //! (`rails_fit.rs`, `concave_blend_walls_past`). The rails' judgement takes a run off the face
 //! between the edge's ends that leaves and comes back across the same such edge as ridden, not
 //! as an overflow; the rollover recovery after it puts the ball of the run's piece on the edge's
-//! pipe (`recovery.rs`, `rides_run`, `ride_end`) and holds each ball to the faces' fan after the
-//! trace (`ride_carried`).
+//! pipe (`recovery.rs`, `rides_run`, `ride_end`) and checks nine balls of it against the faces'
+//! fan after the trace (`ride_carried`).
 //!
 //! A round rides only where its caller asks (`FilletSession::set_ride_edges`): the caller builds
 //! it so after the round was refused, so a round that builds another way keeps its result. The
