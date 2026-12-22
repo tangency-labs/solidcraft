@@ -414,6 +414,10 @@ pub(crate) fn picked_feature(app: &SolveApp) -> Option<u64> {
         | Sel::ExternalSketchPoint { sketch, .. }
         | Sel::PlacedSketchPoint { sketch, .. }
         | Sel::SketchCurve { sketch: Some(sketch), .. } => sketch_feature(app, *sketch),
+        // A point of the open sketch named with it, as a 3D point of it always is.
+        Sel::SketchPoint { id } if Sel::point_sketch(id).is_some_and(|(sketch, _)| app.session.active_sketch == Some(sketch)) => {
+            app.session.active_sketch.and_then(|sketch| sketch_feature(app, sketch))
+        }
         item if of_open_sketch(item) => app
             .tree
             .open_sketch_pick
@@ -434,10 +438,14 @@ pub(crate) fn from_view(app: &SolveApp) -> [Option<u64>; 2] {
 
 /// Whether `item` is a curve, point, midpoint or constraint of the open sketch that names no
 /// sketch: it means whichever sketch is open, and a pick of it outlives Finish Sketch (a command
-/// started from it takes it).
+/// started from it takes it). A point Finish Sketch left named with its sketch is not one.
 fn of_open_sketch(item: &solidcraft_engine::Sel) -> bool {
     use solidcraft_engine::Sel;
-    matches!(item, Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. })
+    match item {
+        Sel::SketchPoint { id } => Sel::point_sketch(id).is_none(),
+        Sel::SketchCurve { sketch: None, .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } => true,
+        _ => false,
+    }
 }
 
 /// Note which sketch was open when the picks of open-sketch geometry were made. The same picks
@@ -552,7 +560,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::SurfaceTspline { .. } => "surface_tspline",
         FeatureKind::SurfaceMatch { .. } => "continuity",
         FeatureKind::SurfaceFair { .. } => "surface_fair",
-        FeatureKind::SurfaceRebuild { .. } => "surface_fair",
+        FeatureKind::SurfaceRebuild { .. } | FeatureKind::SurfaceFromNet { .. } => "surface_fair",
         FeatureKind::EditFace { .. } => "surface_fair",
         FeatureKind::SurfaceMorph { .. } => "surface_morph",
         FeatureKind::Revolve { .. } => "revolve",
@@ -931,6 +939,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let find = if rule.many { json!({ "features": targets }) } else { json!({ "feature": id }) };
     v.push(Item::action("ui.findBrowser", "Find in Browser", "list").with(find));
     if !rule.many {
+        v.extend(convert_blend_items(&feature.kind, id));
         v.extend(transfer_items(&feature.kind, id));
     }
     v.extend([
@@ -1008,6 +1017,22 @@ pub(crate) fn transfer_tip(doc: &Document, kind: &FeatureKind) -> Option<String>
     let bodies = bodies.iter().map(|b| crate::i18n::tr_name(&b.0)).collect::<Vec<_>>().join(", ");
     let (from, to) = (component(*from), component(*to));
     Some(solidcraft_ui_text::format("timeline.body_transfer_moves", &[("bodies", &bodies), ("from", &from), ("to", &to)]))
+}
+
+/// In-place Fillet <-> Chamfer conversion menu item for History, Browser and 2D Timeline menus
+/// (#31985). Disabled with the engine's refusal reason when the blend does not map one-to-one.
+pub(crate) fn convert_blend_items(kind: &FeatureKind, id: u64) -> Vec<Item> {
+    let (label_key, icon, target) = match kind {
+        FeatureKind::Fillet { .. } => ("timeline.convert_to_chamfer", "chamfer", "chamfer"),
+        FeatureKind::Chamfer { .. } => ("timeline.convert_to_fillet", "fillet", "fillet"),
+        _ => return Vec::new(),
+    };
+    let refusal = solidcraft_engine::convert_blend_refusal(kind);
+    vec![
+        Item::action("solid.convert_blend", solidcraft_ui_text::tr_by_id(label_key), icon)
+            .with(json!({ "feature": id, "target": target }))
+            .off_because(refusal),
+    ]
 }
 
 /// A body transfer's menu items, in the History and in the Browser (#26732): Find in Browser for
@@ -2502,7 +2527,7 @@ mod tests {
             ("two_edges", PointDef::TwoEdges { a: point(), b: point() }),
             ("three_planes", PointDef::ThreePlanes { a: point(), b: point(), c: point() }),
             ("center", PointDef::Center { of: point() }),
-            ("edge_plane", PointDef::EdgeAndPlane { edge: point(), plane: point() }),
+            ("edge_plane", PointDef::EdgeAndPlane { edge: point(), plane: point(), other_side: false }),
             ("along_path", PointDef::AlongPath { path: point(), t: "0.5".into(), chain: false }),
             ("average", PointDef::Average { points: vec![point(), point()] }),
         ] {
@@ -2513,7 +2538,7 @@ mod tests {
             ("axis_point", PlaneRef::AxisPoint { axis: reference(), point: reference() }),
             ("two_edges", PlaneRef::TwoEdges { a: reference(), b: reference() }),
             ("three_points", PlaneRef::ThreePoints { a: reference(), b: reference(), c: reference() }),
-            ("tangent", PlaneRef::Tangent { face: reference(), at: Vec3::ZERO, reference: None, angle: None }),
+            ("tangent", PlaneRef::Tangent { face: reference(), at: Vec3::ZERO, reference: None, angle: None, point: None }),
             ("along_path", PlaneRef::AlongPath { path: reference(), t: "0.5".into(), chain: false, lie_along: false }),
             ("perpendicular", PlaneRef::Perpendicular { plane: reference(), line: reference() }),
         ] {
@@ -2543,6 +2568,10 @@ mod tests {
                 "surface.rebuild",
                 json!({"type":"surface_rebuild", "body":"A", "faces":[[0,0,0]], "degree":{"u":3,"v":3}, "spans":{"u":4,"v":4}, "tolerance":"0.01"}),
             ),
+            (
+                "surface.from_net",
+                json!({"type":"surface_from_net", "net":{"degree":{"u":1,"v":1}, "control_points":[[[0,0,0],[0,1,0]],[[1,0,0],[1,1,0]]]}}),
+            ),
             ("solid.rib", json!({"type":"rib", "sketch":0, "curves":[], "thickness":"2"})),
             ("solid.web", json!({"type":"rib", "sketch":0, "curves":[], "thickness":"2", "web":true})),
             ("solid.finger_joint", json!({"type":"finger_joint", "bodies":["A","B"], "count":3, "clearance":"0"})),
@@ -2558,6 +2587,8 @@ mod tests {
     fn a_path_pattern_keeps_its_path_icon_in_history() {
         use solidcraft_engine::doc::{FeatureKind, PatternKind};
         let feature = FeatureKind::Pattern {
+            faces: Vec::new(),
+            faces_body: None,
             body_name_template: None,
             body_name_start: None,
             features: Vec::new(),
@@ -3654,6 +3685,22 @@ mod tests {
         assert_eq!(crate::timeline::picked_feature(&h.app), None, "the next sketch is not lit for the last one's pick");
     }
 
+    /// A point named with its sketch (a 3D point of a sketch always is) lights that sketch while
+    /// it is open, and nothing once another sketch is.
+    #[test]
+    fn a_point_named_with_its_sketch_lights_it_only_while_it_is_open() {
+        let mut h = Harness::new();
+        let first = h.app.run("sketch.create", json!({"plane": "XY", "name": "First"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.session.selection = vec![solidcraft_engine::Sel::SketchPoint { id: format!("{first}:w:0") }];
+        crate::timeline::follow_view_pick(&mut h.app);
+        assert_eq!(crate::timeline::picked_feature(&h.app), Some(first), "a 3D point of the open sketch lights it");
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XZ", "name": "Second"})).unwrap();
+        h.app.session.selection = vec![solidcraft_engine::Sel::SketchPoint { id: format!("{first}:w:0") }];
+        crate::timeline::follow_view_pick(&mut h.app);
+        assert_eq!(crate::timeline::picked_feature(&h.app), None, "the second sketch is not lit for a point of the first");
+    }
+
     /// A face picked in the view lights the feature that made it, the hole rather than the block
     /// it was cut into, and scrolls both timelines to it once; hovering finds the same feature.
     #[test]
@@ -3757,6 +3804,10 @@ mod tests {
                 h.app.run("solid.hole", json!({"position": [10, 10, 10], "diameter": 6, "depth": "10 mm", "name": "Hole"})).unwrap()["feature"]
                     .as_u64()
                     .unwrap();
+            // Exact names of the cut can already be resolved when its evaluation is cached.
+            // An in-place Move keeps its naming history instead of detaching it for the cache,
+            // so the hover meets a genuinely unnamed body while the hole stays the face's maker.
+            h.app.run("solid.move", json!({"bodies": ["Plate"], "translate": [1, 0, 0]})).unwrap();
             (h, hole)
         };
         // The hole's face, found on a second plate, so nobody asks the first one for its names.
@@ -5751,5 +5802,49 @@ mod tests {
             check(&mut h, b, "another tab's design", true, |h| parked = Some(std::mem::replace(&mut h.app.session, other)));
             check(&mut h, b, "back to the first tab", true, |h| h.app.session = parked.take().expect("the first tab"));
         }
+    }
+
+    #[test]
+    fn context_menu_converts_fillet_and_chamfer_in_place_and_explains_refusals() {
+        use crate::context_menu::{Target, items, run_item};
+
+        let mut h = Harness::new();
+        let _lang = solidcraft_ui_text::scope("en");
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 30, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        let box_id = h.app.session.doc.features[0].id;
+        assert!(
+            items(&h.app, &Target::Timeline { feature: box_id }).iter().all(|item| item.id != "solid.convert_blend"),
+            "non-blend features do not offer blend conversion"
+        );
+
+        let fillet_id =
+            h.app.run("solid.fillet", json!({"edges": [[15, 0, 20]], "radius": 3, "name": "EdgeTreat"})).unwrap()["feature"].as_u64().unwrap();
+        for target in [Target::Timeline { feature: fillet_id }, Target::Feature { id: fillet_id }] {
+            let entries = items(&h.app, &target);
+            let convert = entries.iter().find(|item| item.id == "solid.convert_blend").expect("Convert to Chamfer item");
+            assert_eq!(convert.label, "Convert to Chamfer");
+            assert!(convert.enabled && convert.tip.is_none());
+        }
+        let convert = items(&h.app, &Target::Timeline { feature: fillet_id }).into_iter().find(|item| item.id == "solid.convert_blend").unwrap();
+        run_item(&mut h.app, &convert, egui::pos2(0.0, 0.0));
+        assert!(matches!(h.app.session.doc.feature(fillet_id).unwrap().kind, FeatureKind::Chamfer { .. }));
+
+        let convert_back = items(&h.app, &Target::Feature { id: fillet_id })
+            .into_iter()
+            .find(|item| item.id == "solid.convert_blend")
+            .expect("Convert to Fillet item");
+        assert_eq!(convert_back.label, "Convert to Fillet");
+        assert!(convert_back.enabled && convert_back.tip.is_none());
+        run_item(&mut h.app, &convert_back, egui::pos2(0.0, 0.0));
+        assert!(matches!(h.app.session.doc.feature(fillet_id).unwrap().kind, FeatureKind::Fillet { .. }));
+
+        // Non-1:1 blends show the item disabled with the refusal reason tooltip.
+        let angle_cmd = json!({"edges": [[15, 30, 20]], "distance": 2, "angle": "30 deg", "name": "Angled"});
+        let angle_chamfer = h.app.run("solid.chamfer", angle_cmd).unwrap()["feature"].as_u64().unwrap();
+        let entries = items(&h.app, &Target::Timeline { feature: angle_chamfer });
+        let disabled = entries.iter().find(|item| item.id == "solid.convert_blend").expect("disabled Convert to Fillet item");
+        assert!(!disabled.enabled);
+        assert!(disabled.tip.as_deref().is_some_and(|tip| tip.contains("distance-and-angle")));
     }
 }

@@ -591,6 +591,7 @@ pub(in crate::offset) fn opening_crossing(
         ))
     };
     let found = interval_maximum(
+        k,
         &section.cn,
         section.interval,
         &f,
