@@ -1147,6 +1147,24 @@ fn a_symmetric_rib_ending_on_a_round_wall_meets_it_across_the_whole_thickness() 
     assert!((got - want).abs() < 1e-4, "{got} vs {want}");
 }
 
+/// A symmetric rib's end drawn on a round flange, r 10 from z = 12 to 16, held on a stem of r 2 above
+/// the plate. Between flange and plate nothing is at x = 10, so the end's edge can't go on as a whole:
+/// the rib stays where it was drawn, not run into the open below the flange.
+#[test]
+fn a_symmetric_rib_end_does_not_run_into_the_gap_below_a_round_flange() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 4, "corner": [-15, -15, 0], "operation": "new", "body_name": "Body1"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 8, "base": [0, 0, 4], "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 4, "base": [0, 0, 12], "operation": "join"}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 14], [40, 14]], "ids": ["top"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"thickness": 6, "curves": ["top"], "extend": false, "symmetric": true}));
+    assert!(in_body(&s, "Body1", [20.0, 2.5, 9.0]), "the rib");
+    assert!(!in_body(&s, "Body1", [9.8, 0.0, 8.0]) && !in_body(&s, "Body1", [9.8, 2.5, 8.0]), "below the flange");
+}
+
 /// `rib-ends-on-round-wall-0.69.0.sc` was saved by the 0.69.0 release: the eight ribs of
 /// [`assert_ribs_on_a_boss`], with two slivers at each. It rebuilds without them; where the rebuild
 /// says it came out differently it keeps the saved shape, and Undo shows the new one.

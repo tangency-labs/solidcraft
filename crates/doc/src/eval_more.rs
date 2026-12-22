@@ -664,6 +664,12 @@ fn rib_tool(
     // With a `run`, the end is drawn on a wall that curves away across the thickness: the edge
     // goes on by that much wherever that is in the wall at both of the rib's faces, from the
     // curve's end down into the floor, so no sliver of air is left at its corners (#29931).
+    const PARTS: usize = 16;
+    // Whether the end's edge, `h` long, can go on by `run` from its point `p`: into the wall it
+    // is on, not another one past a gap, and in it at both of the rib's faces.
+    let runs_on = |p: Vec2, dir: Vec2, h: f64, run: Vec2| {
+        entry(p, dir, 2.0 * h, 0.0).is_some_and(|(from, out)| from <= run.len() && run.len() <= out) && rib_faces_inside(st, ss, t, p + run)
+    };
     let end_fill = |tip: Vec2, h: f64, dir: Vec2, run: Option<Vec2>| -> Vec<Vec2> {
         // A curve often ends exactly on the wall's top edge, where a ray can slip past, so ask a
         // hair down the end's edge. The rays meet the body's mesh, whose chords stand a little off a
@@ -673,14 +679,11 @@ fn rib_tool(
         if (!touches && run.is_none()) || h <= tol {
             return Vec::new();
         }
-        const PARTS: usize = 16;
         let mut out = Vec::new();
         for i in 0..=PARTS {
             if let Some(run) = run {
                 let p = tip + n * (h * i as f64 / PARTS as f64);
-                // In the wall the edge is on, not in another one past a gap.
-                let same = || entry(p, dir, 2.0 * h, 0.0).is_some_and(|(from, out)| from <= run.len() && run.len() <= out);
-                if i == 0 || (same() && rib_faces_inside(st, ss, t, p + run)) {
+                if i == 0 || runs_on(p, dir, h, run) {
                     out.push(p + run);
                     continue;
                 }
@@ -714,7 +717,7 @@ fn rib_tool(
     if symmetric {
         // Both sides, each to its own next face: one band about the curves, its ends square. A
         // side that faces no body stays on the curves, so the wall grows to the other alone. An end
-        // drawn on a curved wall goes on into it, where that is in the wall at both its corners.
+        // drawn on a curved wall goes on into it, where the whole of its edge can.
         let back = run_side(n * -1.0);
         if let (Err(e), Err(_)) = (&wall, &back) {
             return Err(e.clone());
@@ -728,8 +731,9 @@ fn rib_tool(
         let (ahead, behind) = (side(wall, n), side(back, n * -1.0));
         let run_on = |a: Option<&Vec2>, b: Option<&Vec2>, run: Option<Vec2>| -> Vec<Vec2> {
             let (Some(a), Some(b), Some(run)) = (a, b, run) else { return Vec::new() };
-            let corners = vec![*a + run, *b + run];
-            if corners.iter().all(|q| rib_faces_inside(st, ss, t, *q)) { corners } else { Vec::new() }
+            let Some(dir) = run.normalized() else { return Vec::new() };
+            let whole = (0..=PARTS).all(|i| runs_on(a.lerp(*b, i as f64 / PARTS as f64), dir, a.dist(*b), run));
+            if whole { vec![*a + run, *b + run] } else { Vec::new() }
         };
         let last = run_on(ahead.last(), behind.last(), runs.1);
         let first = run_on(behind.first(), ahead.first(), runs.0);
