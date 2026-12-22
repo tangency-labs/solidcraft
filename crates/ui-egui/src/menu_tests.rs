@@ -488,27 +488,54 @@ fn face_menu_lists_only_what_acts_on_the_faces() {
     }
 }
 
-/// #21776: Export Face as DXF offers the body's name, then writes the right-clicked face.
+/// #27422: Export Face as DXF opens a sketch of the right-clicked face instead of asking for a
+/// file. The face's edges are in it as profile curves linked to the face, also where the design
+/// projects references as construction and starts a sketch on a face empty (both stay so), and
+/// the sketch's Export DXF then writes them.
 #[test]
-fn export_face_as_dxf_writes_the_face_to_the_file_picked() {
+fn export_face_as_dxf_opens_a_sketch_of_the_face() {
     let mut h = crate::scenario::Harness::new();
-    let offered = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
-    let (seen, dir) = (offered.clone(), h.dir.clone());
-    h.app.services.pick_save = Some(Box::new(move |name, _| {
-        seen.borrow_mut().push(name.to_string());
-        Box::pin(std::future::ready(Some(dir.join(name).to_string_lossy().into_owned())))
+    let asked = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = asked.clone();
+    h.app.services.pick_save = Some(Box::new(move |_, _| {
+        seen.set(true);
+        Box::pin(std::future::ready(None))
     }));
+    h.app.session.project_construction = true;
+    h.app.session.auto_project = false;
     h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Plate"})).unwrap();
     h.app.run("select.set", json!({"items": [{"type": "face", "body": "Plate", "point": [20, 15, 20]}]})).unwrap();
     let items = context_menu::items(&h.app, &Target::Viewport);
     context_menu::run_item(&mut h.app, &find(&items, "Export Face as DXF…"), pos2(0.0, 0.0));
     h.frames(3);
-    assert_eq!(*offered.borrow(), ["Plate.dxf"]);
-    let text = std::fs::read_to_string(h.dir.join("Plate.dxf")).unwrap();
+    assert!(!asked.get(), "a file was asked for");
+    let id = h.app.session.active_sketch.expect("an open sketch");
+    let name = h.app.session.doc.feature(id).unwrap().name.clone();
+    assert!(h.app.status.as_ref().is_some_and(|(text, ..)| text.contains(&name)), "{:?}", h.app.status);
+    {
+        let world = h.app.session.world_state().unwrap();
+        let solved = world.sketch(id).unwrap();
+        assert!((solved.plane.origin.z - 20.0).abs() < 1e-9 && solved.plane.normal().z.abs() > 0.999, "the sketch is on the top face");
+        let sk = &solved.sketch;
+        assert_eq!(sk.curves.len(), 4, "the face's four edges");
+        assert!(sk.curves.iter().all(|c| !c.construction && c.link.is_some()), "linked profile curves");
+        let pts: Vec<_> = (0..sk.points.len()).filter_map(|k| sk.point(k)).collect();
+        let span =
+            |f: fn(&cad_values::Vec2) -> f64| pts.iter().map(f).fold(f64::NEG_INFINITY, f64::max) - pts.iter().map(f).fold(f64::INFINITY, f64::min);
+        let mut size = [span(|p| p.x), span(|p| p.y)];
+        size.sort_by(f64::total_cmp);
+        assert!((size[0] - 30.0).abs() < 1e-6 && (size[1] - 40.0).abs() < 1e-6, "{size:?}");
+    }
+    assert!(h.app.session.project_construction && !h.app.session.auto_project, "the design's own choices are kept");
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let path = h.dir.join("Plate.dxf");
+    h.app.run("sketch.export_dxf", json!({"sketch": id, "path": path.to_string_lossy()})).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
     assert_eq!(solidcraft_engine::io::read_dxf(&text).unwrap().len(), 4);
-    // With its top taken off the box is a surface body, which has no such export.
-    h.app.run("face.delete", json!({"faces": [[20, 15, 20]], "heal": false})).unwrap();
-    h.app.run("select.set", json!({"items": [{"type": "face", "body": "Plate", "point": [20, 0, 10]}]})).unwrap();
+    // A box with its top taken off is a surface body, which has no such export.
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[100,0,0],"body_name":"Tray"})).unwrap();
+    h.app.run("face.delete", json!({"faces": [[105, 5, 10]], "heal": false})).unwrap();
+    h.app.run("select.set", json!({"items": [{"type": "face", "body": "Tray", "point": [105, 0, 5]}]})).unwrap();
     let items = context_menu::items(&h.app, &Target::Viewport);
     assert!(items.iter().any(|i| i.label == "Create Sketch"), "a flat face is selected");
     assert!(!items.iter().any(|i| i.label == "Export Face as DXF…"), "offered for a surface body");

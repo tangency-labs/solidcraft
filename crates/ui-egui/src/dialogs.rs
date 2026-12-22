@@ -9725,8 +9725,29 @@ pub fn start_sketch(app: &mut SolveApp, sel: &Sel) -> Result<(), String> {
     start_sketch_in_view(app, sel, None)
 }
 
+/// Export Face as DXF (#27422): a sketch on the face with the face's edges in it, opened, to
+/// adjust and then save through the sketch's Export DXF. The edges come in linked to the face and
+/// as profile curves, even where the design projects references as construction or starts a sketch
+/// on a face empty: a DXF leaves construction curves out, so the file would be empty.
+pub fn start_face_dxf_sketch(app: &mut SolveApp, face: &Sel) -> Result<(), String> {
+    let construction = std::mem::replace(&mut app.session.project_construction, false);
+    let started = start_sketch_with(app, face, None, true);
+    app.session.project_construction = construction;
+    started?;
+    if let Some(name) = app.session.active_sketch.and_then(|id| app.session.doc.feature(id)).map(|f| f.name.clone()) {
+        let export = solidcraft_ui_text::tr_label("Export DXF…").to_string();
+        app.set_status(tr!("ui.face_dxf_sketch_opened", sketch = &name, export = &export), false);
+    }
+    Ok(())
+}
+
 /// A pen stroke belongs to the view it was pressed in, even before that view takes focus.
 pub(crate) fn start_sketch_in_view(app: &mut SolveApp, sel: &Sel, view: Option<u64>) -> Result<(), String> {
+    start_sketch_with(app, sel, view, false)
+}
+
+/// `face_edges`: project the face's edges whatever the design's own choice is.
+fn start_sketch_with(app: &mut SolveApp, sel: &Sel, view: Option<u64>, face_edges: bool) -> Result<(), String> {
     let mut params = match sel {
         Sel::Plane { name, feature } => json!({ "plane": shown_origin_plane(app, name).unwrap_or_else(|| json!(Sel::pick_key(name, *feature))) }),
         Sel::Face { .. } => json!({
@@ -9742,6 +9763,9 @@ pub(crate) fn start_sketch_in_view(app: &mut SolveApp, sel: &Sel, view: Option<u
     }
     if let Some(view) = view {
         params["view"] = json!(view);
+    }
+    if face_edges {
+        params["project_edges"] = json!(true);
     }
     let before = app.settled_cam();
     app.run("sketch.create", params).map_err(|error| crate::friendly_error("sketch.create", &error))?;
