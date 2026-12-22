@@ -568,7 +568,8 @@ fn a_closed_sweep_along_an_edge_saved_by_0_69_0_keeps_its_solid() {
 
 /// The same 0.69.0 design, its sweep moved onto a sketch's circle of radius 10 at the same
 /// height: along a sketch's curves the saved `stays_surface: true` was always followed, so the
-/// ring is a surface body, as 0.69.0 makes it, of the same 160π mm².
+/// ring is a surface body, as 0.69.0 makes it, of the same 160π mm². Redefined along the edge
+/// first, with no setting or a null one, it keeps its solid and the setting it follows later.
 #[test]
 fn a_sweep_along_an_edge_saved_by_0_69_0_moved_onto_a_sketch_follows_its_setting() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edge-path-closed-sweep-0.69.0.sc");
@@ -587,6 +588,16 @@ fn a_sweep_along_an_edge_saved_by_0_69_0_moved_onto_a_sketch_follows_its_setting
     assert_eq!(f.as_object_mut().unwrap().remove("edge_path_stays"), Some(json!(true)));
     let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     assert_eq!(kind(&s, "Ring"), (false, true));
+    let along = json!({"sketch": "Prof", "path_body": "Cyl", "path_edges": [[10, 0, 20]]});
+    let mut null = along.clone();
+    null["stays_surface"] = Value::Null;
+    for params in [along, null] {
+        run(&mut s, "timeline.redefine", json!({"feature": "RingSweep", "command": "surface.sweep", "params": params.clone()}));
+        assert_eq!(kind(&s, "Ring"), (false, true), "{params}");
+        let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let sweep = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "RingSweep").unwrap();
+        assert_eq!((&sweep["stays_surface"], sweep.get("edge_path_stays")), (&json!(true), None), "{params}");
+    }
     let onto = json!({"sketch": "Prof", "path_sketch": "Path", "path": ["c"]});
     run(&mut s, "timeline.redefine", json!({"feature": "RingSweep", "command": "surface.sweep", "params": onto}));
     assert_eq!(kind(&s, "Ring"), (true, false));
