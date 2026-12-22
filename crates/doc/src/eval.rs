@@ -37269,6 +37269,9 @@ fn eval_feature_kind(
             };
             if !mode.is_mesh() {
                 use solidcraft_feature_image_relief::{Grey, spline_relief};
+                // The rectangle is cut out of the face, then raised: a kept one names the split's rules
+                // too. The offset's are the kind's own (`model_cache::required_family`).
+                kernel::result_versions::mark_family(kernel::result_versions::Family::Split);
                 let raised = KEPT_SPLINE_RELIEF.get(&source.body, (image.data.len(), image.hash.clone(), relief), || {
                     let grey = Grey::decode(image.data.as_bytes()).map_err(relief_refused)?;
                     spline_relief(&source.body, &grey, &relief).map_err(relief_refused)

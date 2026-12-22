@@ -6144,6 +6144,20 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         s.visibility.hidden_bodies.extend(hides);
         s.refresh_display();
     }
+    // A mesh relief hid the solid it was made from. Made again as a spline it is that solid.
+    let raised = |f: &solidcraft_doc::Feature| match &f.kind {
+        FeatureKind::ImageRelief { body, mode, .. } => Some((body.0.clone(), mode.is_mesh())),
+        _ => None,
+    };
+    if let (Some((was_on, true)), Some((on, false))) = (raised(&old), s.doc.feature(id).and_then(raised)) {
+        let solids: Vec<String> =
+            s.body_frames().iter().filter(|(_, own, _)| *own == was_on || *own == on).map(|(world, ..)| world.clone()).collect();
+        let hidden = s.visibility.hidden_bodies.len();
+        s.visibility.hidden_bodies.retain(|b| !solids.contains(b));
+        if s.visibility.hidden_bodies.len() != hidden {
+            s.refresh_display();
+        }
+    }
     // A feature behind the history marker is not built, so the edit changes nothing in the model
     // yet: the reply says so, or the edit would look as if it had silently failed (#8100). Its
     // warning is the one the constructor met building it in the trial, at its place.

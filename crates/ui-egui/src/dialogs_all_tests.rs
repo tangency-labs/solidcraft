@@ -6984,6 +6984,35 @@ fn image_relief_dialog_chooses_its_image_and_an_edit_keeps_it() {
     assert!(matches!(items.as_slice(), [Sel::Face { body, .. }] if body == "Block Relief"), "{items:?}");
 }
 
+/// Changing a relief between Spline and Mesh in its window leaves the relief on screen: OK shows the
+/// solid a spline is, and hides the one a mesh stands round. An edit that keeps Mesh asks for neither.
+#[test]
+fn image_relief_edited_from_spline_to_mesh_and_back_shows_the_relief() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Block"})).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(8, 8, image::Luma([255u8]))).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let path = crate::scenario::image_file(png.get_ref());
+    let made = h.app.run("mesh.image_relief", json!({"face":[10,10,10],"path":path,"width":8,"resolution":0.5})).unwrap();
+    let id = made["feature"].as_u64().unwrap();
+    let hidden = |h: &Harness| h.app.session.visibility.hidden_bodies.iter().any(|b| b == "Block");
+    assert!(!hidden(&h));
+    for (to_mesh, hides) in [(true, Some(true)), (true, None), (false, None)] {
+        h.app.edit_feature(id);
+        h.frames(4);
+        let Kind::ImageRelief { mesh, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+        *mesh = to_mesh;
+        let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["hide_body"].as_bool();
+        assert_eq!(sent, hides, "to mesh {to_mesh}");
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(10);
+        assert!(h.app.dialog.is_none());
+        assert_eq!(hidden(&h), to_mesh);
+        assert_eq!(h.app.session.model.state().body("Block Relief").is_some(), to_mesh);
+    }
+}
+
 /// A face Spline mode does not take is refused with one button that makes the relief as a mesh there.
 #[test]
 fn an_image_relief_a_spline_cannot_make_offers_the_mesh_in_one_click() {

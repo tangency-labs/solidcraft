@@ -2420,6 +2420,41 @@ fn an_image_relief_made_again_hides_its_body_when_asked() {
     assert!(!hidden(&s));
 }
 
+/// A mesh relief that hid its solid, made again as a spline, is that solid: it shows. Made a mesh again
+/// it hides it when asked. One undo takes back each, and a refused edit changes neither.
+#[test]
+fn an_image_relief_changed_between_mesh_and_spline_shows_the_body_it_is_on() {
+    let mut s = Session::new(Document::default());
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    let params =
+        |mode: &str, width: f64, hide: bool| json!({"face": [10, 10, 10], "mode": mode, "width": width, "resolution": 0.5, "hide_body": hide});
+    let mut first = params("mesh", 8.0, true);
+    first["path"] = json!(grey_png(8, 8, 255));
+    let id = run(&mut s, "mesh.image_relief", first)["feature"].as_u64().unwrap();
+    // the bodies there are, and whether the solid is hidden
+    let seen = |s: &Session| {
+        let bodies: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        (bodies, s.visibility.hidden_bodies.iter().any(|b| b == "Block"))
+    };
+    let mesh = (vec!["Block".to_string(), "Block Relief".to_string()], true);
+    let spline = (vec!["Block".to_string()], false);
+    assert_eq!(seen(&s), mesh);
+    let again = |params: Value| json!({"feature": id, "command": "mesh.image_relief", "params": params});
+    // an image wider than the face is no spline
+    assert!(s.execute("timeline.redefine", &again(params("spline", 30.0, false))).is_err());
+    assert_eq!(seen(&s), mesh, "a refused edit");
+    run(&mut s, "timeline.redefine", again(params("spline", 8.0, false)));
+    assert_eq!(seen(&s), spline);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(seen(&s), mesh, "undone");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(seen(&s), spline, "redone");
+    run(&mut s, "timeline.redefine", again(params("mesh", 8.0, true)));
+    assert_eq!(seen(&s), mesh);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(seen(&s), spline, "undone");
+}
+
 /// A 10 mm block whose top carries a needle: the facet A B M, with M 0.0003 µm off the middle
 /// of the 10 mm side A-B. Flat with the top, the needle joined the facet A M X1, which shares only
 /// half of A-B, and the face's outline ran A to B and back B to M along one line (#18259). Level,

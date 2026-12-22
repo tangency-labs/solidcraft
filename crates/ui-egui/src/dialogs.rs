@@ -11544,8 +11544,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let [Sel::Face { body, .. }] = sels(d, 0) else { return Err("pick one face of a solid or a mesh body".into()) };
             let Some(point) = face_points(0).into_iter().next() else { return Err("pick one face of a solid or a mesh body".into()) };
             // A new mesh relief hides its body on OK, as the preview did: an engraved one is inside it.
+            // So does one that was a spline, which was that body itself.
+            let was_spline = |(id, _): (u64, Option<usize>)| {
+                app.session.doc.feature(id).is_some_and(|f| matches!(&f.kind, FeatureKind::ImageRelief { mode, .. } if !mode.is_mesh()))
+            };
             let mut p = json!({"body": body, "face": point});
-            if d.editing.is_none() && *mesh {
+            if *mesh && d.editing.is_none_or(was_spline) {
                 p["hide_body"] = json!(true);
             }
             // A spline's window has neither Mapping nor Tile.
