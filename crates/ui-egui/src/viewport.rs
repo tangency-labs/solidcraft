@@ -10071,6 +10071,15 @@ pub(crate) fn moved_body_outline(sc: &mut GpuScene, mesh: &solidcraft_engine::ge
     }
 }
 
+/// Whether the hover lights this whole body and a Move/Copy dialog moves it.
+fn moved_hover(
+    b: &solidcraft_engine::doc::ModelBody,
+    hovered_whole: &std::collections::HashSet<&str>,
+    moved: &std::collections::HashSet<String>,
+) -> bool {
+    hovered_whole.contains(b.name.as_str()) && moved.contains(&b.name)
+}
+
 fn edge_lines(sc: &mut GpuScene, e: &[Vec3], cols: EdgeColours, w: f32, normals: &[[[f32; 3]; 2]]) {
     seen_edge_lines(sc, e, cols, w, normals);
     hidden_edge_lines(sc, e, cols, w);
@@ -12110,6 +12119,18 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         let stand_ins: Vec<&std::sync::Arc<solidcraft_engine::geom::Mesh>> =
             if stood_in { app.preview.outlines.iter().filter(|(name, _)| *name == b.name).map(|(_, m)| m).collect() } else { Vec::new() };
         if stood_in && stand_ins.is_empty() {
+            // A body Move/Copy moves has no outline in the preview: its row in the Selection list
+            // lights its edges where it stands, as picking outlines it (#35555).
+            if moved_hover(b, &hovered_whole, &move_outlined) {
+                let base = base_shown(b);
+                if has_pickable_outline(&base) {
+                    let m = carry(b).unwrap_or(solidcraft_engine::doc::IDENTITY);
+                    for (_, e) in base.edges.iter().enumerate().filter(|(ei, _)| base.edge_pickable(*ei)) {
+                        let moved: Vec<Vec3> = e.iter().map(|p| solidcraft_engine::doc::apply_point(&m, *p)).collect();
+                        whole_body_edge_lines(&mut feedback, &moved, hover_edge, 1.5);
+                    }
+                }
+            }
             continue;
         }
         let whole = hovered_whole.contains(b.name.as_str());
