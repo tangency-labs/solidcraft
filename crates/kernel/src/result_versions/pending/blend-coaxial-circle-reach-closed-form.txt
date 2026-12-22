@@ -1,1 +1,0 @@
-blend: where a fillet runs out beside a cylinder or cone, the circle edges about its axis have their reach bounded in closed form instead of by halving, so their tolerances change in their last digits, the shape not at all (#27232)

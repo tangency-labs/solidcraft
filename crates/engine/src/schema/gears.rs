@@ -60,7 +60,9 @@ pub struct GearInsertParams {
 }
 
 /// Change an inserted gear's values and rebuild its teeth in place; the component, its placement
-/// and its joints stay. One undo step.
+/// and its joints stay. A straight external gear without a built-in bore can keep holes
+/// drilled at positions after insertion. If an edit cannot keep them it leaves the design
+/// unchanged. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GearEditParams {

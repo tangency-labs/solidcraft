@@ -41,9 +41,28 @@ pub enum AfterLoss {
 }
 
 /// [`AfterLoss`] for the `losses`-th loss this session; `software` when the session already
-/// draws on the software renderer (nothing further to fall back to: make it again).
+/// chose the software renderer at launch (its normal setup already requests it).
 pub fn after_loss(losses: u32, software: bool) -> AfterLoss {
     if losses >= SOFTWARE_AFTER && !software { AfterLoss::Software } else { AfterLoss::Recreate }
+}
+
+/// After a hardware device was lost, a driver reset can leave just the software adapter
+/// visible on the old instance (#32896). Try a fresh instance once, before configuring the
+/// first surface. Keep a working device if the second attempt fails or also gives software.
+pub(crate) async fn prefer_hardware<T, E>(
+    retry: bool,
+    first: Result<T, E>,
+    adapter: impl Fn(&T) -> wgpu::DeviceType,
+    fresh: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    if !retry || first.as_ref().is_ok_and(|device| adapter(device) != wgpu::DeviceType::Cpu) {
+        return first;
+    }
+    log::info!("graphics: no hardware device after a loss; trying a fresh instance");
+    match fresh.await {
+        Ok(device) if first.is_err() || adapter(&device) != wgpu::DeviceType::Cpu => Ok(device),
+        _ => first,
+    }
 }
 
 /// A new device asked for: made with `config` (`None`: the painter's own), else, when that makes
@@ -104,8 +123,8 @@ impl TextureShadow {
                 let Some((whole, options)) = self.textures.get_mut(&id) else { return };
                 *options = delta.options;
                 let whole = Arc::make_mut(whole);
-                let [width, height] = whole.size;
-                let [patch_width, patch_height] = image.size;
+                let [width, height] = whole.resolution();
+                let [patch_width, patch_height] = image.resolution();
                 for row in 0..patch_height {
                     let to_y = y + row;
                     if to_y >= height || x >= width {
@@ -114,7 +133,7 @@ impl TextureShadow {
                     let count = patch_width.min(width - x);
                     let from = row * patch_width;
                     let to = to_y * width + x;
-                    if let (Some(src), Some(dst)) = (image.pixels.get(from..from + count), whole.pixels.get_mut(to..to + count)) {
+                    if let (Some(src), Some(dst)) = (image.pixels().get(from..from + count), whole.pixels_mut().get_mut(to..to + count)) {
                         dst.copy_from_slice(src);
                     }
                 }
@@ -161,6 +180,43 @@ mod tests {
     }
 
     #[test]
+    fn a_temporary_software_adapter_gets_one_more_hardware_attempt() {
+        use wgpu::DeviceType::{Cpu, IntegratedGpu};
+        let choose = |first, second| pollster::block_on(prefer_hardware(true, first, |d: &(_, u8)| d.0, std::future::ready(second)));
+        let cpu = Ok((Cpu, 1));
+        let gpu = Ok((IntegratedGpu, 2));
+        let failed = Err("no device");
+        assert_eq!(choose(cpu, gpu), gpu);
+        assert_eq!(choose(cpu, Ok((Cpu, 2))), cpu);
+        assert_eq!(choose(cpu, failed), cpu);
+        assert_eq!(choose(failed, gpu), gpu);
+        assert_eq!(choose(failed, failed), failed);
+        for (retry, first) in [(true, gpu), (false, cpu), (false, failed)] {
+            let got = pollster::block_on(prefer_hardware(retry, first, |d| d.0, async { panic!("unexpected adapter retry") }));
+            assert_eq!(got, first);
+        }
+    }
+
+    #[test]
+    fn surface_changes_survive_a_return_from_software() {
+        use crate::painter::Painter;
+        let config = WgpuConfiguration::default();
+        let mut changed = config.surface;
+        changed.present_mode = wgpu::PresentMode::AutoNoVsync;
+        changed.desired_maximum_frame_latency = Some(3);
+        assert_ne!(config.surface, changed);
+        let mut painter = pollster::block_on(Painter::new(egui::Context::default(), config.clone(), false, Default::default()));
+        // No window or device needed. Include a setting already active on the fallback.
+        for surface in [config.surface, changed] {
+            painter.set_surface_config(config.surface);
+            painter.reset_device(Some(WgpuConfiguration { surface, ..config.clone() }));
+            painter.set_surface_config(changed);
+            painter.reset_device(None);
+            assert_eq!(painter.surface_config(), changed);
+        }
+    }
+
+    #[test]
     fn a_software_request_is_not_replaced_by_a_plain_one() {
         let reset = DeviceReset::default();
         assert!(reset.take().is_none() && !reset.pending());
@@ -189,7 +245,7 @@ mod tests {
         assert_eq!(*id, font);
         assert!(delta.is_whole());
         let ImageData::Color(got) = &delta.image;
-        let white: Vec<usize> = got.pixels.iter().enumerate().filter(|(_, p)| **p == Color32::WHITE).map(|(i, _)| i).collect();
+        let white: Vec<usize> = got.pixels().iter().enumerate().filter(|(_, p)| **p == Color32::WHITE).map(|(i, _)| i).collect();
         // (3, 1) and (3, 2) in a 4-wide image.
         assert_eq!(white, vec![7, 11]);
     }

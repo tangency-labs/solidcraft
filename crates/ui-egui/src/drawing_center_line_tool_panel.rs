@@ -2,8 +2,9 @@
 //! The tool, its picks and what Apply adds live in `drawing_workspace::centre_line`; this builds only the
 //! card's fields and actions.
 //!
-//! It is a placing tool (D08): Finish puts it away, and Apply adds what the picked holes make and keeps
-//! the tool in hand for the next holes. The Holes selector is the shared `Control::Pick`: it shows how
+//! It is a placing tool (D08): the picked holes are on the sheet as they are clicked. Apply keeps
+//! them and starts the next line or circle; Finish does too, or with none started puts the tool
+//! away. The Holes selector is the shared `Control::Pick`: it shows how
 //! many holes are picked, waits for picks while the tool is in hand, and its × drops them.
 
 use crate::SolveApp;
@@ -20,9 +21,9 @@ const CARD: &str = "drawing:center_line";
 pub(crate) struct Rows<'a> {
     /// How many holes are picked.
     pub(crate) holes: usize,
-    /// What Apply will make from them, or why the last Apply made nothing.
+    /// What they are on the sheet, or why the last hole was refused.
     pub(crate) result: &'a str,
-    /// The last Apply was refused: the result line says why.
+    /// The last hole was refused: the result line says why.
     pub(crate) refused: bool,
     pub(crate) overshoot: &'a mut String,
     /// Set when the Holes selector's × is pressed.
@@ -30,7 +31,8 @@ pub(crate) struct Rows<'a> {
 }
 
 /// The tool's card while it is in hand. Apply can be pressed with two or more holes picked. The
-/// answer: Apply, Cancel (Finish, Escape or the close button), or none while the card stays open.
+/// answer: Apply, Ok (Finish), Cancel (Escape or the close button), or none while the card stays
+/// open.
 pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, rows: Rows<'_>) -> Option<Action> {
     let Rows { holes, result, refused, overshoot, clear } = rows;
     // Labels are keys or English labels: the card's footer translates them, as a feature form's.

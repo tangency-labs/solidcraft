@@ -292,6 +292,7 @@ fn same_look_selects_the_objects_with_that_appearance() {
 fn every_selection_kind_is_taken() {
     let items = [
         json!({"type": "occurrence", "path": [1, 2]}),
+        json!({"type": "joint_origin", "name": "Seat"}),
         json!({"type": "body", "name": "A"}),
         json!({"type": "edge", "body": "A", "index": 1, "point": [1, 2, 3]}),
         json!({"type": "face", "body": "A", "index": 1, "point": [1, 2, 3]}),
@@ -300,6 +301,8 @@ fn every_selection_kind_is_taken() {
         json!({"type": "sketch_curve", "id": "c1", "sketch": 2}),
         json!({"type": "sketch_curve", "id": "c1", "sketch": null}),
         json!({"type": "sketch_point", "id": "p1"}),
+        json!({"type": "sketch_point", "id": "p1", "sketch": 2}),
+        json!({"type": "sketch_point", "id": "p1", "sketch": null}),
         json!({"type": "sketch_midpoint", "id": "l1"}),
         json!({"type": "external_sketch_curve", "sketch": 2, "id": "c1"}),
         json!({"type": "external_sketch_point", "sketch": 2, "id": "p1"}),
