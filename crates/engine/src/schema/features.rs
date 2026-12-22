@@ -17,11 +17,11 @@ use super::component::{MirrorAsSchema, MirrorComponentsResult, MirrorSymmetrySch
 use super::config::NameList;
 use super::motion::require;
 use super::types::{
-    AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, DraftCornerParam, EdgeRefs, ExtentKeyword,
-    ExtrudeOperation, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletOverflowParam, FilletTurnParam, FilletTypeParam,
-    FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis,
-    PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint,
-    ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
+    AngleExpr, AxisDirExpr, ChamferCornerParam, CombineOperation, ConventionParam, Direction3, DirectionParam, DraftCornerParam, EdgeRefs,
+    ExtentKeyword, ExtrudeOperation, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletOverflowParam, FilletTurnParam,
+    FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis,
+    PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam,
+    ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -1604,6 +1604,8 @@ pub struct ChamferParams {
     /// edges.
     #[serde(default)]
     pub tangent_chain: Option<bool>,
+    #[serde(default)]
+    pub corner: Option<ChamferCornerParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -1659,8 +1661,8 @@ fn pattern_reversed2<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D:
     reversed_at(d, "reversed2")
 }
 
-/// Copy features, bodies or components evenly round an axis. Give one of `features`, `bodies` or
-/// `components`. One undo step.
+/// Copy features, bodies, components or picked faces evenly round an axis. Give one of
+/// `features`, `bodies`, `components` or `faces`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PatternCircularParams {
@@ -1677,6 +1679,15 @@ pub struct PatternCircularParams {
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
+    /// The faces of a pocket, hole or boss of one body, by a point on each or their names: what
+    /// they close in is copied, and each copy cut from or joined to that body. Where the picked
+    /// faces alone do not close, the rest of the pocket or boss is taken too and the reply warns.
+    /// Not with `features`, `bodies`, `components`, `occurrences` or `join`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faces: Option<FaceRefs>,
+    /// The body `faces` are on. Default: the one body the points lie on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     /// The components to place more of, by id or name, each from its first placement. The reply
     /// then lists the new occurrences. Not with `occurrences`.
     #[serde(default)]
@@ -1936,8 +1947,8 @@ fn skipped_pattern_members_schema(_: &mut SchemaGenerator) -> Schema {
             {"anyOf":[{"type":"integer","minimum":0}, name]}, member]}})
 }
 
-/// Copy features, bodies or components in a row, or a grid with a second direction. Give one of
-/// `features`, `bodies` or `components`. One undo step.
+/// Copy features, bodies, components or picked faces in a row, or a grid with a second direction.
+/// Give one of `features`, `bodies`, `components` or `faces`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = rectangular_required)]
 pub struct PatternRectangularParams {
@@ -1954,6 +1965,15 @@ pub struct PatternRectangularParams {
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
+    /// The faces of a pocket, hole or boss of one body, by a point on each or their names: what
+    /// they close in is copied, and each copy cut from or joined to that body. Where the picked
+    /// faces alone do not close, the rest of the pocket or boss is taken too and the reply warns.
+    /// Not with `features`, `bodies`, `components`, `occurrences` or `join`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faces: Option<FaceRefs>,
+    /// The body `faces` are on. Default: the one body the points lie on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     /// The components to place more of, by id or name, each from its first placement. The reply
     /// then lists the new occurrences. Not with `occurrences`.
     #[serde(default)]
@@ -2545,17 +2565,17 @@ fn thread_steep_flank_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 fn thread_tip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    thread_word(d, &["none", "start", "both"], |t| match t {
-        "chamfer" => "tip `chamfer` is now `both` (every free end) or `start` (the end the thread starts from)".to_string(),
-        t => format!("unknown tip `{t}` (none, start or both)"),
+    thread_word(d, &["none", "start", "end", "both"], |t| match t {
+        "chamfer" => "tip `chamfer` is now `both` (every free end), `start` (the start only) or `end` (the far end only)".to_string(),
+        t => format!("unknown tip `{t}` (none, start, end or both)"),
     })
 }
 
 fn thread_tip_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Chamfered ends, on any thread, cosmetic or modelled: on a shaft a chamfered end as in ISO 4753, the last teeth tapering into the cone; in a hole a countersunk entry. none; start (the end the thread starts from, which must be free: not with an `offset`, which starts the thread inside the face); or both (each free end the thread reaches). A modelled thread's chamfered end is the same cut as a Chamfer of that rim after the Thread: the cone trims the thread's first teeth. Default: none.",
+        "description": "Chamfered ends, on any thread, cosmetic or modelled: on a shaft a chamfered end as in ISO 4753, the last teeth tapering into the cone; in a hole a countersunk entry. none; start (the end the thread starts from, which must be free: not with an `offset`, which starts the thread inside the face); end (only the far end, which must be free); or both (each free end the thread reaches). A modelled thread's chamfered end is the same cut as a Chamfer of that rim after the Thread: the cone trims the thread's first teeth. Default: none.",
         "type": ["string", "null"],
-        "enum": ["none", "start", "both", null]
+        "enum": ["none", "start", "end", "both", null]
     })
 }
 
@@ -2772,13 +2792,13 @@ pub struct ThreadParams {
     #[schemars(schema_with = "thread_tip_schema")]
     pub tip: Option<String>,
     /// A chamfered end's angle to the axis, on any thread, cosmetic or modelled: a shaft's tip, a
-    /// hole's countersunk entry. Default: 45 deg. Only with `tip: start` or `both`.
+    /// hole's countersunk entry. Default: 45 deg. Only with `tip: start`, `end` or `both`.
     #[serde(default)]
     pub chamfer_angle: Option<AngleExpr>,
     /// A chamfered end's depth, radial: on a shaft from the major diameter, in a hole from the
     /// minor. Default for a metric shaft: down to the external minor diameter d3 = d - 1.226869 P
     /// (ISO 724), the largest ISO 4753 allows; for every other thread as far past its root in
-    /// proportion to its depth (1.226869 / 1.082532 of it). Only with `tip: start` or `both`.
+    /// proportion to its depth (1.226869 / 1.082532 of it). Only with `tip: start`, `end` or `both`.
     #[serde(default)]
     pub chamfer_depth: Option<LengthExpr>,
     /// Gone: always refused, with a note. A thread's start runs off its free end, plain or

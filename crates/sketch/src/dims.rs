@@ -535,8 +535,6 @@ pub fn extension_start(p: Vec2, q: Vec2, gap: f64) -> Vec2 {
 
 /// How close to a gap clear of its view's lines an ordinate leader's start counts as clear: rounding.
 const CLEAR_MM: f64 = 1e-6;
-/// How near a straight line of its view an ordinate leader runs along it: drawn over it.
-const ALONG_MM: f64 = 0.01;
 /// The fewest millimetres a leader's start moves on along it in each step of [`clear_start`]'s search,
 /// and the most steps: a leader across a whole sheet in its smallest steps.
 const CLEAR_STEP_MM: f64 = 1e-4;
@@ -560,14 +558,7 @@ pub fn clear_start(p: Vec2, u: Vec2, across: f64, lines: &[Seg2], gap: f64) -> V
         return first;
     }
     // A straight line it runs along, from the leader's point: past its far end.
-    let side = u.perp();
-    let along = |seg: &&Seg2| match **seg {
-        Seg2::Line { a, b } => {
-            let parallel = (b - a).normalized().is_some_and(|v| v.perp().dot(u).abs() <= 1e-9);
-            (parallel && side.dot(a - p).abs() <= ALONG_MM && side.dot(b - p).abs() <= ALONG_MM).then(|| u.dot(a - p).max(u.dot(b - p)))
-        }
-        _ => None,
-    };
+    let along = |seg: &&Seg2| cad_geom::in_line::along_line(p, u, seg).map(|(a, b)| a.max(b));
     let mut t = near.iter().filter_map(along).fold(p.dist(first), f64::max);
     // Then on until it is a gap clear of every line: no nearer start can be, as a point moved by `d`
     // along the leader comes at most `d` nearer a line.

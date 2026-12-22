@@ -707,7 +707,27 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   own faces, and no vertex or face has all its edges blended, the swallow is decided from those
   lines before anything is built, and each edge's prism, carried along its line, is cut from the
   part as it was (`blend::run_out::plan_past_swallowed_edges`). Tests: `blend_room.rs`
-  `a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands`.
+  `a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands`, `blend_crossing.rs`
+  `rounds_converging_onto_a_rounded_cap_build_past_the_cap_s_swallow`.
+  Two parallel edges of a flat strip blended so wide that their bands into the strip together
+  reach past its width swallow it, where the faces beyond the strip make a convex corner past it
+  (`swallowed_strips`; between parallel faces, a box end's sides, the full round and the refusal past
+  it stay the executives'). Two rounds of one radius and nothing
+  else roll off the strip onto the faces beyond it: one round of the corner those faces' planes
+  make, as if the strip were not there, where its contact lines lie on them past the strip and
+  its ball stays clear of the strip (`onto_faces_beyond`). Otherwise (chamfers, rounds in a
+  chain) the blends meet each other in a crease along it, what their prisms take off together,
+  neither band ending on the strip. Test: `blend_room.rs`
+  `both_edges_of_a_strip_blended_wider_than_it_swallow_it`.
+  A convex blend refused where its bands swallow a small face bounded by picked edges (every
+  vertex of the face ends a picked edge of it, two or more of its edges are picked, and its other
+  edges are short, at most four sizes: a corner cut whose top and both uprights are rounded with
+  the cube's top edges) is built as the blend of the part with that face taken out and its
+  neighbours extended to meet (Delete Face's heal): the picked edges kept and the new edges
+  between faces across picked edges of it are blended, and the result is taken only where it lies
+  within the part as it was, so the heal's fill is all taken off again. Every face is the kernel's
+  own. (`blend::consume`, ops `blend::consume::blend_consuming_faces`.) Test: `blend_room.rs`
+  `a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge`.
   Where the rounded edges meet G1 at a vertex of three edges and the side edge leaves the
   vertex along one of them (a chamfer's top edge running tangent into a cone's rim, the cone
   cutting into the chamfer), the face between that edge and the side edge closes to a point
@@ -773,6 +793,22 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   refused as unsupported, naming the vertex. Rails that cross only
   past the vertex along one edge, or behind it along both, are refused without being told
   apart.
+  When two opposite edges in a four-edge Turn are rounded and their rails cross a side
+  edge at different points, the round whose rail crosses farther from the corner runs
+  on to the face across that edge. The other rail ends where it meets the continuing
+  round on its own trimmed face. At a side edge classified as tangent by the corner's
+  Join angle, the continuing round touches the face across the edge. The side cut is a
+  tangent end (§3.1), built from the seam toward the split end. For the rail crossing,
+  the two crossings' separation gives the initial step into the retained side of the
+  seam. The mitre holds its two rail endpoints and uses the existing section solver
+  between them. The fitted curve is accepted only when the trim gap is bounded along
+  its whole length on both exact rounds.
+  Inserting such a corner can place both ends of a short one-sided cut at the same
+  point before stitching. When exactly one curve endpoint still matches that point,
+  an upper bound on the curve's length plus its matching endpoint's gap and that
+  endpoint's evaluation rounding encloses the cut in the existing vertex and edge zones. This permits squeezing the cut at the
+  point chosen during imprinting. The regression is
+  `a_round_along_a_chamfer_round_a_drafted_rounded_tray_builds` in the blend ops tests.
 - **Swept.** Each round ends on its own section in the plane through the side edge square to its
   edge; the section is revolved about the side edge through the corner's turn. Between planes at a
   straight side edge this is an exact torus segment (a horn torus touching the axis at the side
@@ -1002,12 +1038,19 @@ stays on its wall, a round wider than both its faces (no ball tangent to one fac
 the other's rim), and every other configuration (a round of several, curved end faces) is trimmed
 at its crease as above. Tests: `round_past_its_wall_on_the_continued_wall.rs`.
 
+A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
+top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its
+distance on the wider face to the far edge, the triangle of the edge, that contact and the far
+edge taken off, and the narrow face is swallowed (`blend::run_out::plan_past_narrow_side`). Rolled
+past (the default of saved designs and of chamfers SolidCraft makes), it is built as below. Test:
+`blend_room.rs` `a_chamfer_wider_than_a_low_step_keeps_its_foot_or_keeps_main_s_shelf_rolled_past`.
+
 A convex chamfer whose rail runs off its face into the body's material, past the top edge of a wall
 that hangs from the face, is built as if the face went on: the face is continued along its plane
 under the chamfer, and the chamfer takes exactly what lies in the body. The wall keeps its top as a
 flat at the face's height, a shelf. This holds too where the rail leaves the face past an end of the
 chamfered edge, at an end where the face's side edge is concave: a window whose inner corners are
-filled, so that its ceiling stops short of its sides (#27668). The end there is left open and cut by
+filled, so that its ceiling stops short of its sides. The end there is left open and cut by
 the plane of the face that ends the chamfer. A round is refused there, naming the radius at which its
 rail reaches the hanging wall: its face would meet the shelf tangentially. Within about a thousandth
 of a millimetre past that size the shelf is smaller than the tolerance it is sewn to, and the chamfer
@@ -1216,7 +1259,7 @@ certificate), `fillet_solver` (the trace and the §3.3 checks), `fillet_overflow
 |---|---|
 | [#2400](https://github.com/tangency-labs/solidcore/issues/2400) | delete the old corner hierarchy |
 | [#2361](https://github.com/tangency-labs/solidcore/issues/2361) | several concave rounds at one vertex; mixed corners with every edge blended |
-| [#2343](https://github.com/tangency-labs/solidcore/issues/2343) | the Setback beside curved faces. The curved Setback is carried in steps (`blend_setback/curved.rs` is the fill; the ledge corner's Roll-over is a separate build); step 3 (the cylinder's free coefficient) and step 5 (four or more rounds, and the cone grown or placed) are queued |
+| Curved Setback | the Setback beside curved faces (`blend_setback/curved.rs`). A certified unshifted fill keeps its original setbacks. For unequal rounds on a cylinder that need a lift, the free axial coefficient follows the chord between its neighbouring control points. If that curve reaches the trim, the construction looks for a proved fit in the coefficient range bounded by the face. The ledge corner is a Roll-over. |
 | [#2344](https://github.com/tangency-labs/solidcore/issues/2344) | the least certifying setback scale; streamed QP rows |
 | [#2346](https://github.com/tangency-labs/solidcore/issues/2346) | a G2 setback fill beside circular rounds |
 | [#2347](https://github.com/tangency-labs/solidcore/issues/2347) | the G2 setback fill held convex |
