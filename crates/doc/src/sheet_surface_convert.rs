@@ -371,7 +371,7 @@ fn face_chart(b: &Body, q: &Query, shape: &Shape, f: usize, sag: f64, tol: f64) 
             {
                 vec![line]
             } else {
-                curve_through(&chart)
+                curve_through(&ts.iter().copied().zip(chart.iter().copied()).collect::<Vec<_>>())
             });
             uses.push(UseChart { edge: e, loop_index: 0, segments: (start..segs.len()).collect(), forward, ts, points, chart });
         }

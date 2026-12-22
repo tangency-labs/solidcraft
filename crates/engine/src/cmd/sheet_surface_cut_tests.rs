@@ -2537,6 +2537,56 @@ fn a_blind_hole_whose_floor_fills_its_rim_is_a_pocket_of_the_flat() {
     }
 }
 
+/// The flat's cut-out, point by point: where it turns more than 120 degrees from one step to the
+/// next, which no outline of a drill does.
+fn turned_back(s: &mut Session) -> Vec<Value> {
+    let flat = flat(s);
+    let outline = flat["cutouts"][0].as_array().cloned().unwrap_or_default();
+    assert!(outline.len() > 8, "{flat}");
+    let at = |i: usize| {
+        let p = &outline[i % outline.len()];
+        Vec2::new(p[0].as_f64().unwrap_or(f64::NAN), p[1].as_f64().unwrap_or(f64::NAN))
+    };
+    let sharp = |i: &usize| {
+        let (on, next) = (at(i + 1) - at(*i), at(i + 2) - at(i + 1));
+        !(on.dot(next) >= -0.5 * on.length() * next.length())
+    };
+    (0..outline.len()).filter(sharp).map(|i| outline[(i + 1) % outline.len()].clone()).collect()
+}
+
+/// A drill straight down through a bend leaves an outline in the flat that has points close
+/// together by its corners. The curve through them ran on past the corner and hooked back, by up
+/// to 0.09 mm, and three of these five crossed themselves, in the flat pattern and its DXF.
+#[test]
+fn a_drill_down_through_a_bend_leaves_no_hook_in_the_flat() {
+    for (bend, r, y) in [(10.0, 1.0, 3.6), (10.0, 1.0, 5.4), (10.0, 2.0, 4.5), (6.0, 0.8, 4.0), (6.0, 2.0, 4.4)] {
+        let mut s = session();
+        rule(&mut s, "Wide", T, 0.44, bend, 0.5);
+        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": T, "body_name": "Plate"}));
+        run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, T]}));
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 30}));
+        run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": [50, y, -10], "axis": "Z", "operation": "cut"}));
+        let hooks = turned_back(&mut s);
+        assert!(hooks.is_empty(), "R {bend}, a drill of {r} at {y}: {hooks:?}");
+    }
+}
+
+/// The second of those drills in a design saved by 0.69.1, hook and all: opened as that build
+/// saved it, or as if this one had, the sheet is built again and the hook is gone.
+#[test]
+fn a_drill_saved_with_a_hook_in_the_flat_opens_without_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-drill-through-bend-0.69.1.sc");
+    for path in [saved.clone(), crate::tests::retagged(&saved, dir.path())] {
+        let mut s = session();
+        run(&mut s, "doc.open", json!({"path": path}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently") && s.model.results.iter().all(|r| r.error.is_none()), "{path:?}: {said:?}");
+        let hooks = turned_back(&mut s);
+        assert!(hooks.is_empty(), "{path:?}: {hooks:?}");
+    }
+}
+
 /// `sheet-slot-equal-halves-0.62.0.sc` was saved by SolidCraft 0.62.0: a 20 x 10 x 1 panel read
 /// with `sheet.recognize`, a 0.2 mm slot cut down its middle, then a flange on the edge at x = 20.
 /// 0.62.0 kept the right half as the panel. The left half is kept now, so the flange's edge is on a

@@ -606,6 +606,16 @@ fn rip_bands(sheet: &Sheet, maps: &[Flatten], j: usize, joint: &Joint, rip: &Rip
             }
             inner.push(map.point(*q + square * (*d / length)).map_err(unlaid)?);
         }
+        // Its points lie as far along it as they are from each other.
+        let mut along = 0.0;
+        let inner: Vec<(f64, Vec2)> = inner
+            .iter()
+            .zip(inner.iter().take(1).chain(&inner))
+            .map(|(p, before)| {
+                along += p.dist(*before);
+                (along, *p)
+            })
+            .collect();
         *slot = Some(RipBand { inner: curve_through(&inner), ends, middle });
     }
     Ok(out)
@@ -1320,32 +1330,45 @@ fn apart(qa: &[Vec2], qb: &[Vec2], margin: f64) -> bool {
     qb.iter().all(|p| side(p) > hi + margin) || qb.iter().all(|p| side(p) < lo - margin)
 }
 
-/// A curve through `points` in order: a line where they lie on one, else a clamped cubic spline
-/// through every one of them, joined with no change of curvature.
-pub fn curve_through(points: &[Vec2]) -> Vec<Seg2> {
-    let (Some(&a), Some(&b)) = (points.first(), points.last()) else {
+/// A curve through `points` in order, each with its place along the curve (its parameter there, or
+/// a length along it, rising or falling): a line where they lie on one, else a clamped cubic spline
+/// through every one of them, joined with no change of curvature. The places are the spline's own:
+/// read as evenly spaced instead, it would run on past a point much nearer the next than the others
+/// are (the first after a corner) and turn back to it. Points within [`EDGE_TOL`] of each other
+/// are one, whose way from one to the next is only rounding.
+pub fn curve_through(points: &[(f64, Vec2)]) -> Vec<Seg2> {
+    let (Some(&(first, a)), Some(&(last, b))) = (points.first(), points.last()) else {
         return Vec::new();
     };
     let Some(d) = (b - a).normalized() else {
         return Vec::new();
     };
-    if points.iter().all(|p| (*p - a).cross(d).abs() <= RIP_TOL) {
+    if points.iter().all(|(_, p)| (*p - a).cross(d).abs() <= RIP_TOL) {
         return vec![Seg2::Line { a, b }];
     }
-    let n = points.len();
-    // Its way at its ends to second order: (-3 p0 + 4 p1 - p2) / 2, and the same from the end.
-    // Two points have no third from either end.
-    let back = |k: usize| n.checked_sub(k).and_then(|i| points.get(i));
-    let (start, end) = match (points.get(1), points.get(2), back(2), back(3)) {
-        (Some(p1), Some(p2), Some(q1), Some(q2)) if n > 2 => ((*p1 * 4.0 - a * 3.0 - *p2) * 0.5, (b * 3.0 - *q1 * 4.0 + *q2) * 0.5),
-        _ => (b - a, b - a),
+    let mut kept = vec![(first, a)];
+    for &(at, p) in points {
+        if kept.last().is_some_and(|(before, q)| *before != at && q.dist(p) > EDGE_TOL) && at != last && p.dist(b) > EDGE_TOL {
+            kept.push((at, p));
+        }
+    }
+    kept.push((last, b));
+    let (places, kept): (Vec<f64>, Vec<Vec2>) = kept.into_iter().unzip();
+    let spans: Vec<f64> = places.iter().zip(places.iter().skip(1)).map(|(p, q)| (q - p).abs()).collect();
+    // Its way at an end to second order: the parabola's through the three points there. Two points
+    // have no third.
+    let ways: Vec<(Vec2, f64)> = kept.iter().zip(kept.iter().skip(1)).zip(&spans).map(|((p, q), h)| ((*q - *p) * (1.0 / h), *h)).collect();
+    let end_way = |first: Option<&(Vec2, f64)>, next: Option<&(Vec2, f64)>| match (first, next) {
+        (Some((w, h)), Some((w1, h1))) => *w + (*w - *w1) * (h / (h + h1)),
+        (first, _) => first.map_or(d, |(w, _)| *w),
     };
-    let rates = clamped_rates(points, 1.0, start, end);
-    points
-        .windows(2)
+    let (mut on, mut back) = (ways.iter(), ways.iter().rev());
+    let rates = clamped_rates(&kept, &spans, end_way(on.next(), on.next()), end_way(back.next(), back.next()));
+    kept.windows(2)
         .zip(rates.windows(2))
-        .filter_map(|(p, m)| match (p, m) {
-            ([p0, p1], [m0, m1]) => Some(Seg2::Cubic { p0: *p0, p1: *p0 + *m0 * (1.0 / 3.0), p2: *p1 - *m1 * (1.0 / 3.0), p3: *p1 }),
+        .zip(&spans)
+        .filter_map(|((p, m), h)| match (p, m) {
+            ([p0, p1], [m0, m1]) => Some(Seg2::Cubic { p0: *p0, p1: *p0 + *m0 * (h / 3.0), p2: *p1 - *m1 * (h / 3.0), p3: *p1 }),
             _ => None,
         })
         .collect()
@@ -2262,7 +2285,7 @@ fn spline(at: &dyn Fn(f64) -> Vec2, a: f64, b: f64) -> Option<Vec<Seg2>> {
     for spans in 1..=MAX_TEAR_SPANS {
         let h = (b - a) / spans as f64;
         let points: Vec<Vec2> = (0..=spans).map(|i| at(a + h * i as f64)).collect();
-        let rates = clamped_rates(&points, h, start, end);
+        let rates = clamped_rates(&points, &vec![h; spans], start, end);
         let segs: Vec<Seg2> = points
             .windows(2)
             .zip(rates.windows(2))
@@ -2283,51 +2306,28 @@ fn spline(at: &dyn Fn(f64) -> Vec2, a: f64, b: f64) -> Option<Vec<Seg2>> {
     None
 }
 
-/// A clamped cubic spline's rates (per unit of its parameter) at `points`, `h` apart: `start` and
-/// `end` at its ends, and between them those that keep its curvature unbroken,
-/// `m[i - 1] + 4 m[i] + m[i + 1] = 3 (p[i + 1] - p[i - 1]) / h`, solved down the tridiagonal.
-fn clamped_rates(points: &[Vec2], h: f64, start: Vec2, end: Vec2) -> Vec<Vec2> {
-    let n = points.len().saturating_sub(1);
-    let mut m = vec![start; n + 1];
-    if let Some(last) = m.last_mut() {
-        *last = end;
-    }
-    if n < 2 {
-        return m;
-    }
-    // Forward sweep over the inner rates 1 ..= n - 1, then back. Every index below is within
-    // 0 ..= n, the lengths of `m`, `diag` and `rhs` (`points` has n + 1).
-    let (mut diag, mut rhs) = (vec![4.0; n + 1], vec![Vec2::ZERO; n + 1]);
-    let at = |v: &[Vec2], i: usize| v.get(i).copied().unwrap_or(Vec2::ZERO);
-    for i in 1..n {
-        if let Some(r) = rhs.get_mut(i) {
-            *r = (at(points, i + 1) - at(points, i - 1)) * (3.0 / h);
+/// A clamped cubic spline's rates (per unit of its parameter) at `points`, `spans` apart: `start`
+/// and `end` at its ends, and between them those that keep its curvature unbroken,
+/// `h₁ m[i - 1] + 2 (h₀ + h₁) m[i] + h₀ m[i + 1] = 3 (h₁ c₀ / h₀ + h₀ c₁ / h₁)`, `h₀` and `c₀` the
+/// span and the chord before point `i` and `h₁` and `c₁` those after it.
+fn clamped_rates(points: &[Vec2], spans: &[f64], start: Vec2, end: Vec2) -> Vec<Vec2> {
+    // Down the tridiagonal: each rate is its row's first number less the rate after it by the second.
+    let mut rows = vec![(start, 0.0)];
+    for (p, h) in points.windows(3).zip(spans.windows(2)) {
+        if let ([p0, p1, p2], [h0, h1], Some(&(own, share))) = (p, h, rows.last()) {
+            let by = 1.0 / (2.0 * (h0 + h1) - h1 * share);
+            let bent = (*p1 - *p0) * (3.0 * h1 / h0) + (*p2 - *p1) * (3.0 * h0 / h1);
+            rows.push(((bent - own * *h1) * by, h0 * by));
         }
     }
-    if let Some(r) = rhs.get_mut(1) {
-        *r -= start;
+    // And back up it from the end.
+    let mut rates = vec![end];
+    for (own, share) in rows.iter().rev() {
+        let after = rates.last().copied().unwrap_or(end);
+        rates.push(*own - after * *share);
     }
-    if let Some(r) = rhs.get_mut(n - 1) {
-        *r -= end;
-    }
-    for i in 2..n {
-        let f = 1.0 / diag.get(i - 1).copied().unwrap_or(1.0);
-        if let Some(d) = diag.get_mut(i) {
-            *d -= f;
-        }
-        let carried = at(&rhs, i - 1) * f;
-        if let Some(r) = rhs.get_mut(i) {
-            *r -= carried;
-        }
-    }
-    for i in (1..n).rev() {
-        let next = if i + 1 < n { at(&m, i + 1) } else { Vec2::ZERO };
-        let value = (at(&rhs, i) - next) * (1.0 / diag.get(i).copied().unwrap_or(1.0));
-        if let Some(slot) = m.get_mut(i) {
-            *slot = value;
-        }
-    }
-    m
+    rates.reverse();
+    rates
 }
 
 /// The relief a corner cuts from the flat: centered where its two bends' zones' center lines

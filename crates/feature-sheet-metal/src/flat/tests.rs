@@ -1104,7 +1104,28 @@ fn a_point_of_the_folded_sheet_maps_back_to_the_flat() {
 fn two_points_the_line_test_misses_make_one_straight_cubic() {
     let (a, b) = (Vec2::ZERO, Vec2::new(1e12, 34_300_000_000_003.0));
     let third = (b - a) * (1.0 / 3.0);
-    assert_eq!(super::curve_through(&[a, b]), vec![Seg2::Cubic { p0: a, p1: a + third, p2: b - third, p3: b }]);
+    let [Seg2::Cubic { p0, p1, p2, p3 }] = super::curve_through(&[(0.0, a), (1.0, b)])[..] else { panic!("one cubic") };
+    assert!(p0 == a && p3 == b && p1.dist(a + third) < 0.1 && p2.dist(b - third) < 0.1, "{p0:?} {p1:?} {p2:?} {p3:?}");
+}
+
+/// A curve through points of a quarter circle of 2 mm, the second only 0.001 mm on from the first
+/// and the rest 0.196 mm apart, as a cut's outline has them just past a corner: it stays on the
+/// circle and runs one way. Read as evenly spaced it ran 0.0013 mm off it and back over itself.
+#[test]
+fn a_curve_through_points_unevenly_apart_stays_on_them_and_runs_one_way() {
+    let turns = [0.0, 0.0005].into_iter().chain((1..=16).map(|i| FRAC_PI_2 * f64::from(i) / 16.0));
+    let points: Vec<(f64, Vec2)> = turns.map(|t| (t, Vec2::new(t.det_cos(), t.det_sin()) * 2.0)).collect();
+    let curve = super::curve_through(&points);
+    assert_eq!(curve.len(), 17);
+    for seg in &curve {
+        let on: Vec<Vec2> = (0..=40).map(|k| seg.point_at(f64::from(k) / 40.0)).collect();
+        for step in on.windows(2) {
+            assert!((step[0].length() - 2.0).abs() < 1e-5 && step[0].cross(step[1]) > 0.0, "{step:?}");
+        }
+    }
+    // A point met twice, or again within rounding, is one.
+    let twice: Vec<(f64, Vec2)> = points.iter().flat_map(|(t, p)| [(*t, *p), (*t + 1e-9, *p + Vec2::new(1e-9, 0.0))]).collect();
+    assert_eq!(super::curve_through(&twice).len(), 17);
 }
 
 /// The sheet's rule is bounded as the rule's own check bounds it: a thickness of more than 0, and

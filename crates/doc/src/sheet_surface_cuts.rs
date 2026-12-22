@@ -1061,10 +1061,10 @@ fn opposing_breakthrough_pair(a: &Countersink, b: &Countersink, t: f64, tol: f64
                 hi = mid;
             }
         }
-        pts.push(origin + dir * (0.5 * (lo + hi)));
+        pts.push((k as f64, origin + dir * (0.5 * (lo + hi))));
     }
-    let Some(first) = pts.first().copied() else { return Ok(Vec::new()) };
-    pts.push(first);
+    let Some((_, first)) = pts.first().copied() else { return Ok(Vec::new()) };
+    pts.push((N as f64, first));
     let (Some(head), Some(tail)) = (pts.get(..=N / 2), pts.get(N / 2..)) else { return Ok(Vec::new()) };
     let mut segs = curve_through(head);
     segs.extend(curve_through(tail));

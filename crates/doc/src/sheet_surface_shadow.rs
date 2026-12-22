@@ -777,8 +777,24 @@ impl Reader<'_> {
 }
 
 /// A piece of the outline: its points in space, in order, its exact segments in the chart where
-/// known, and a wall face bounding it (for orienting open boundary chains).
-struct Piece(Vec<Vec3>, Vec<Seg2>, Option<usize>);
+/// known, a wall face bounding it (for orienting open boundary chains), and each point's place
+/// along it: on an edge its parameter, on a fold how far the fold has run.
+struct Piece(Vec<Vec3>, Vec<Seg2>, Option<usize>, Vec<f64>);
+
+impl Piece {
+    /// The fold of wall `f` along `path`.
+    fn fold(path: Vec<Vec3>, f: usize) -> Piece {
+        let mut run = 0.0;
+        let steps = path.iter().zip(path.iter().take(1).chain(&path));
+        let along = steps
+            .map(|(p, before)| {
+                run += p.dist(*before);
+                run
+            })
+            .collect();
+        Piece(path, Vec::new(), Some(f), along)
+    }
+}
 
 /// The shadow on the panel `name` in `slab` of what a cut took through it, from the body `now`
 /// it left and the faces it made there (`walls`, faces of `now`), as regions of the panel's
@@ -898,7 +914,7 @@ pub(crate) fn shadow(
                     edge.corners.sort_by(|x, y| x.0.total_cmp(&y.0));
                 }
             }
-            folds.push(Piece(path, Vec::new(), Some(f)));
+            folds.push(Piece::fold(path, f));
         }
     }
     // A wall whose edges lean both ways with no corner on them has a fold all round inside it.
@@ -921,7 +937,7 @@ pub(crate) fn shadow(
         if let Some((a, b)) = pair {
             let from = r.seed(f, a, b)?;
             let (path, _) = r.fold(f, from, None, &[from], &edges)?;
-            folds.push(Piece(path, Vec::new(), Some(f)));
+            folds.push(Piece::fold(path, f));
         }
     }
     // The edges' pieces on the outline: between corners, where their walls lean as the outline
@@ -938,9 +954,10 @@ pub(crate) fn shadow(
             if !edge.kind.outline(&wide) {
                 continue;
             }
-            let mut pts = vec![edge.curve.point(a).ok_or_else(unread)?];
-            pts.extend(samples.iter().filter(|(t, _)| *t > a && *t < b).map(|(_, p)| *p));
-            pts.push(edge.curve.point(b).ok_or_else(unread)?);
+            let mut pts = vec![(a, edge.curve.point(a).ok_or_else(unread)?)];
+            pts.extend(samples.iter().filter(|(t, _)| *t > a && *t < b));
+            pts.push((b, edge.curve.point(b).ok_or_else(unread)?));
+            let (along, pts) = pts.into_iter().unzip();
             // On flat material the chart takes rigidly, a line or a circle is one exactly: within
             // one piece of it, or across pieces the chart takes alike (laid out flat, a hole across
             // a tangent line).
@@ -949,7 +966,7 @@ pub(crate) fn shadow(
                 [Some(k), Some(l), Some(m)] if k == l && l == m => exact(&edge.curve, a, b, &k.0, &k.1),
                 _ => Vec::new(),
             };
-            pieces.push(Piece(pts, segs, edge.kind.wall()));
+            pieces.push(Piece(pts, segs, edge.kind.wall(), along));
         }
     }
     let loops = assemble(&r, pieces, around, sheet_outline)?;
@@ -1156,19 +1173,19 @@ fn cycle_to_segs(
     let mut runs: Vec<Run> = Vec::new();
     let mut last: Option<Vec2> = None;
     for (k, back) in cycle {
-        let Piece(points, exact, _) = nth(pieces, *k, "outline piece")?;
+        let Piece(points, exact, _, along) = nth(pieces, *k, "outline piece")?;
         if !exact.is_empty() {
             let segs: Vec<Seg2> = if *back { exact.iter().rev().map(Seg2::reversed).collect() } else { exact.clone() };
             last = segs.last().map(Seg2::end);
             runs.push(Run::Exact(segs));
             continue;
         }
-        let mut pts: Vec<Vec3> = points.clone();
+        let mut pts: Vec<(f64, Vec3)> = along.iter().copied().zip(points.iter().copied()).collect();
         if *back {
             pts.reverse();
         }
         let mut run = Vec::new();
-        for p in pts {
+        for (at, p) in pts {
             let mut c = r.slab.depth(p).ok_or_else(broken)?.at;
             if r.slab.angular()
                 && let Some(prev) = last
@@ -1176,7 +1193,7 @@ fn cycle_to_segs(
                 c.y += ((prev.y - c.y) / TAU).round() * TAU;
             }
             last = Some(c);
-            run.push(c);
+            run.push((at, c));
         }
         runs.push(Run::Points(run));
     }
@@ -1191,12 +1208,12 @@ fn cycle_to_segs(
         let (end, start) = (prev_run.end(), next_run.start());
         match (prev_run, next_run) {
             (Run::Points(prev), Run::Exact(_)) => {
-                if let (Some(p), Some(s)) = (prev.last_mut(), start) {
+                if let (Some((_, p)), Some(s)) = (prev.last_mut(), start) {
                     *p = s;
                 }
             }
             (_, Run::Points(next)) => {
-                if let (Some(p), Some(e)) = (next.first_mut(), end) {
+                if let (Some((_, p)), Some(e)) = (next.first_mut(), end) {
                     *p = e;
                 }
             }
@@ -1211,12 +1228,12 @@ fn cycle_to_segs(
     if closed {
         match runs.as_mut_slice() {
             [.., Run::Points(tail)] => {
-                if let Some(l) = tail.last_mut() {
+                if let Some((_, l)) = tail.last_mut() {
                     *l = first;
                 }
             }
             [Run::Points(head), ..] => {
-                if let Some(f) = head.first_mut() {
+                if let Some((_, f)) = head.first_mut() {
                     *f = finish;
                 }
             }
@@ -1225,11 +1242,11 @@ fn cycle_to_segs(
     }
     if r.slab.angular() {
         let pts = || runs.iter().filter_map(|run| if let Run::Points(v) = run { Some(v) } else { None }).flatten();
-        let mean = pts().map(|p| p.y).sum::<f64>() / pts().count().max(1) as f64;
+        let mean = pts().map(|(_, p)| p.y).sum::<f64>() / pts().count().max(1) as f64;
         let shift = ((around - mean) / TAU).round() * TAU;
         for run in &mut runs {
             if let Run::Points(v) = run {
-                for p in v {
+                for (_, p) in v {
                     p.y += shift;
                 }
             }
@@ -1240,7 +1257,7 @@ fn cycle_to_segs(
             .flat_map(|run| match run {
                 Run::Points(run) => {
                     let n = run.len();
-                    let is_loop = n > 2 && run.first().zip(run.last()).is_some_and(|(a, b)| a.dist(*b) <= r.tol * 1e-3);
+                    let is_loop = n > 2 && run.first().zip(run.last()).is_some_and(|((_, a), (_, b))| a.dist(*b) <= r.tol * 1e-3);
                     match (is_loop, run.get(..=n / 2), run.get(n / 2..)) {
                         (true, Some(head), Some(tail)) => vec![Run::Points(head.to_vec()), Run::Points(tail.to_vec())],
                         _ => vec![Run::Points(run)],
@@ -1281,7 +1298,7 @@ fn orient_open_chain(
     let h = (r.step * 0.05).max(r.tol * 100.0).min(0.05);
     let mut steps: Vec<[Vec2; 2]> = Vec::new();
     for &(k, _) in cycle {
-        let Piece(pts, _, wall) = nth(pieces, k, "outline piece")?;
+        let Piece(pts, _, wall, _) = nth(pieces, k, "outline piece")?;
         let Some(f) = *wall else { continue };
         let interior: Vec<Vec3> = if pts.len() >= 3 {
             [pts.len() / 2, pts.len() / 4, (3 * pts.len()) / 4]
@@ -1327,23 +1344,24 @@ fn close_open_chains(
     Ok((closed.loops, junctions))
 }
 
-/// A run of an outline in the chart: points a curve is put through, or exact segments.
+/// A run of an outline in the chart: points a curve is put through, each with its place along it,
+/// or exact segments.
 enum Run {
-    Points(Vec<Vec2>),
+    Points(Vec<(f64, Vec2)>),
     Exact(Vec<Seg2>),
 }
 
 impl Run {
     fn start(&self) -> Option<Vec2> {
         match self {
-            Run::Points(v) => v.first().copied(),
+            Run::Points(v) => v.first().map(|(_, p)| *p),
             Run::Exact(segs) => segs.first().map(Seg2::start),
         }
     }
 
     fn end(&self) -> Option<Vec2> {
         match self {
-            Run::Points(v) => v.last().copied(),
+            Run::Points(v) => v.last().map(|(_, p)| *p),
             Run::Exact(segs) => segs.last().map(Seg2::end),
         }
     }
@@ -1352,8 +1370,8 @@ impl Run {
     fn extent(&self) -> f64 {
         match self {
             Run::Points(v) => {
-                let Some(v0) = v.first().filter(|_| v.len() >= 2) else { return 0.0 };
-                v.iter().map(|p| p.dist(*v0)).fold(0.0, f64::max)
+                let Some((_, v0)) = v.first().filter(|_| v.len() >= 2) else { return 0.0 };
+                v.iter().map(|(_, p)| p.dist(*v0)).fold(0.0, f64::max)
             }
             Run::Exact(segs) => segs.iter().map(Seg2::length).sum(),
         }
