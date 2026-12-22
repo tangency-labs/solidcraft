@@ -2823,6 +2823,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         keep_from_curved_level_on_the_same_face(s, &f, &mut nf);
     }
     keep_scale_thread_records(&f, &mut nf);
+    keep_connectors_nearest_for_the_same_points(&f.kind, &mut nf.kind);
     if !sets_path(set, "extent.pick_clamped") {
         keep_pick_clamped_for_the_same_picks(&f, &mut nf);
     }
@@ -4805,8 +4806,8 @@ fn keep_pick_clamped_for_the_same_picks(before: &Feature, after: &mut Feature) {
 /// A loft's saved connectors taken at the nearest place of a section (`nearest`) stay so through an
 /// edit or a redefine that leaves them and the sections as they were, so the loft keeps its shape;
 /// one given anew, or on other sections, is on the curve it names.
-fn keep_connectors_nearest_for_the_same_points(before: &Feature, after: &mut Feature) {
-    let (was, now) = match (&before.kind, &mut after.kind) {
+pub(super) fn keep_connectors_nearest_for_the_same_points(before: &FeatureKind, after: &mut FeatureKind) {
+    let (was, now) = match (before, after) {
         (FeatureKind::Loft { sections: s0, connectors: c0, .. }, FeatureKind::Loft { sections, connectors, .. }) if s0 == sections => {
             (c0, connectors)
         }
@@ -5785,7 +5786,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_from_level_on_the_same_face(s, &old, &mut new);
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     keep_scale_thread_records(&old, &mut new);
-    keep_connectors_nearest_for_the_same_points(&old, &mut new);
+    keep_connectors_nearest_for_the_same_points(&old.kind, &mut new.kind);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);

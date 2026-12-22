@@ -8009,13 +8009,26 @@ impl Session {
     /// section ([`doc::LoftHandles`]), in the space the viewport draws: through the placement the
     /// loft's component is shown at. Read only: the work is done on a scratch copy.
     pub fn loft_handles(&self, command: &str, params: &serde_json::Value) -> Result<doc::LoftHandles> {
-        cmd::loft_handles(self, command, params, None)
+        cmd::loft_handles(self, command, params, None, None)
     }
 
     /// [`Session::loft_handles`] that also proposes a new connector through `at`, a point of one
     /// section ([`doc::LoftHandles::proposed`]).
     pub fn loft_handles_at(&self, command: &str, params: &serde_json::Value, at: Option<&doc::LoftHandleAt>) -> Result<doc::LoftHandles> {
-        cmd::loft_handles(self, command, params, at)
+        cmd::loft_handles(self, command, params, None, at)
+    }
+
+    /// [`Session::loft_handles_at`] for an edit of the loft `edited` (a feature id): the handles of
+    /// the loft `timeline.redefine` would make of it, whose unchanged connectors stay as they were
+    /// saved.
+    pub fn loft_handles_editing(
+        &self,
+        command: &str,
+        params: &serde_json::Value,
+        edited: Option<u64>,
+        at: Option<&doc::LoftHandleAt>,
+    ) -> Result<doc::LoftHandles> {
+        cmd::loft_handles(self, command, params, edited, at)
     }
 
     /// [`Session::loft_handles`] of the existing loft or surface loft named `feature`, as it is

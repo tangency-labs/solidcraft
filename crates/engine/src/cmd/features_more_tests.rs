@@ -8856,7 +8856,23 @@ fn a_connector_where_a_section_crosses_itself_is_on_the_curve_it_names() {
         let kept = edit(same.clone());
         assert!((kept - saved).abs() < 1e-6 * saved, "{same}: {kept} vs {saved}");
     }
+    // The window's dots, asked for by the parameters of an edit of it, are the saved loft's too.
+    let params = json!({"sections": sections, "connectors": connectors, "body_name": "L"});
+    let loft = s.doc.find_feature("Loft").unwrap().id;
+    let stored = serde_json::to_value(s.loft_handles_of_at("Loft", None).unwrap()).unwrap();
+    let edited = serde_json::to_value(s.loft_handles_editing("surface.loft", &params, Some(loft), None).unwrap()).unwrap();
+    assert_eq!(edited["connectors"], stored["connectors"]);
+    assert_ne!(serde_json::to_value(s.loft_handles("surface.loft", &params).unwrap()).unwrap()["connectors"], stored["connectors"]);
+    // `timeline.edit` with the same connectors, given without the mark, keeps the shape as well.
+    let given = json!([{"points": connectors[0]}]);
+    run(&mut s, "timeline.edit", json!({"feature": "Loft", "set": {"connectors": given}}));
+    assert!((area(&mut s, "L") - saved).abs() < 1e-6 * saved, "timeline.edit: {}", area(&mut s, "L"));
     // Taken away and given anew, it is on its curve.
+    let mut edit = |more: Value| {
+        let mut params = json!({"sections": sections, "body_name": "L"});
+        params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": params}));
+    };
     edit(json!({"connectors": []}));
     edit(json!({"connectors": connectors}));
     assert!((area(&mut s, "L") - plain).abs() < 1e-6 * plain, "edited: {} vs {plain}", area(&mut s, "L"));
@@ -8872,6 +8888,50 @@ fn a_connector_where_a_section_crosses_itself_is_on_the_curve_it_names() {
         let sections = json!([{"sketch": first, "curves": curves}, {"sketch": "B3", "curves": curves}]);
         run(&mut s, "surface.loft", json!({"sections": sections, "connectors": connectors, "body_name": name}));
         assert!((area(&mut s, name) - plain).abs() < 1e-6 * plain, "{name}: {} vs {plain}", area(&mut s, name));
+    }
+}
+
+/// A connector on a planar curve that crosses itself is at the fraction it names, not at the other
+/// pass through the same point (#36244). A's spline has six spans of equal share and passes (0,0) at
+/// 1/6 and 5/6; B's does not cross itself. What to expect comes from the same sections drawn in 3D
+/// sketches, where a point is taken by its span and fraction alone, and from the loft without it.
+#[test]
+fn a_connector_on_a_planar_curve_that_crosses_itself_is_at_its_fraction() {
+    let mut s = Session::default();
+    let a = [[-20, -10], [0, 0], [12, 14], [0, 22], [-12, 14], [0, 0], [20, -10]];
+    let b = [[-20, -10], [-10, 0], [0, 6], [6, 10], [12, 6], [20, 0], [30, -10]];
+    let mut sections = Vec::new();
+    for space in [false, true] {
+        let mut pair = Vec::new();
+        for (name, y, points) in [("A", 0, a), ("B", 30, b)] {
+            let name = format!("{name}{space}");
+            let made = if space {
+                run(&mut s, "sketch.create3d", json!({"name": name}));
+                run(&mut s, "sketch.spline3d", json!({"points": points.map(|[x, z]| [x, y, z])}))
+            } else {
+                run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+                run(&mut s, "sketch.spline", json!({"points": points}))
+            };
+            run(&mut s, "sketch.finish", json!({}));
+            pair.push(json!({"sketch": name, "curves": made["curves"]}));
+        }
+        sections.push(pair);
+    }
+    let mut area = |pair: &[Value], at: Option<f64>| {
+        let connectors: Vec<Value> =
+            at.iter().map(|at| json!([{"curve": pair[0]["curves"][0], "at": at}, {"curve": pair[1]["curves"][0], "at": at}])).collect();
+        run(&mut s, "surface.loft", json!({"sections": pair, "connectors": connectors, "body_name": "L"}));
+        let made = s.doc.features.last().unwrap().name.clone();
+        let area = run(&mut s, "inspect.measure", json!({"bodies": ["L"]}))["bodies"][0]["area_mm2"].as_f64().unwrap();
+        run(&mut s, "timeline.delete", json!({"feature": made}));
+        area
+    };
+    let plain = area(&sections[0], None);
+    for at in [1.0 / 6.0, 5.0 / 6.0] {
+        let (planar, space) = (area(&sections[0], Some(at)), area(&sections[1], Some(at)));
+        // (taken at the other pass, it comes out 7% larger)
+        assert!((planar - plain).abs() < 0.02 * plain, "at {at}: {planar}, {plain} without a connector");
+        assert!((planar - space).abs() < 0.02 * plain, "at {at}: {planar}, {space} in 3D sketches");
     }
 }
 

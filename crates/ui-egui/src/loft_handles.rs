@@ -111,6 +111,8 @@ struct Dropped {
 struct Asked {
     command: String,
     params: Value,
+    /// The feature the dialog edits.
+    edited: Option<u64>,
     revision: u64,
     component: u64,
     sketch: Option<u64>,
@@ -356,7 +358,7 @@ fn menu_point(d: &Dialog) -> Option<LoftHandleAt> {
 pub(crate) fn add_from_menu(app: &mut SolveApp) {
     let Some(d) = app.dialog.as_ref().filter(|d| applies(d)) else { return };
     let (Some(at), Some(asked)) = (menu_point(d), d.loft_shape.asked.clone()) else { return };
-    let reply = app.session.loft_handles_at(&asked.command, &asked.params, Some(&at));
+    let reply = app.session.loft_handles_editing(&asked.command, &asked.params, asked.edited, Some(&at));
     let Some(d) = app.dialog.as_mut() else { return };
     d.loft_shape.menu_at = None;
     let count = d.loft_shape.shown.as_ref().map_or(0, |s| s.outlines.len());
@@ -542,6 +544,7 @@ fn loft_params(app: &SolveApp, d: &Dialog) -> Option<Asked> {
     matches!(cmd.as_str(), "solid.loft" | "surface.loft").then_some(Asked {
         command: cmd,
         params: p,
+        edited: d.editing.map(|(id, _)| id),
         revision: s.revision,
         component: s.active_component,
         sketch: s.active_sketch,
@@ -557,7 +560,7 @@ fn refresh(app: &SolveApp, d: &mut Dialog, asked: &Asked) -> Option<Arc<Shown>> 
     if state.drag.is_none() && state.asked.as_ref() != Some(asked) {
         // What the last Add Connector could not do belongs to the dialog as it was.
         state.notice = None;
-        match app.session.loft_handles(&asked.command, &asked.params) {
+        match app.session.loft_handles_editing(&asked.command, &asked.params, asked.edited, None) {
             Ok(handles) => {
                 state.shown = Some(Arc::new(Shown::new(handles)));
                 state.fresh = true;

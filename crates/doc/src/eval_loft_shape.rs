@@ -231,19 +231,20 @@ pub(super) fn resolved(c: usize, s: usize, point: &LoftConnectorPoint, sec: &Sha
     if nearest {
         return Ok(found);
     }
-    Ok(own_place(sec, &pieces, p)?.unwrap_or(found))
+    Ok(own_place(sec, &pieces, p, point.at)?.unwrap_or(found))
 }
 
 /// The place of `p`, a point of the sketch curve drawn as `pieces`, on a segment of `sec` that is
 /// part of that curve (its start, its middle and its end lie on it), where more than one segment
-/// passes through `p`: a section can cross itself there, or `p` is where two curves meet. `None`
-/// where one segment alone does, or none of them is the curve's.
-fn own_place(sec: &ShapeSection, pieces: &[Seg2], p: Vec2) -> Result<Option<kernel::LoftPoint>> {
+/// passes through `p`: a section can cross itself there, or `p` is where two curves meet. A curve
+/// that crosses itself passes `p` twice: of its segments, the one whose stretch of the curve is
+/// nearest the fraction `at`. `None` where one segment alone does, or none of them is the curve's.
+fn own_place(sec: &ShapeSection, pieces: &[Seg2], p: Vec2, at: f64) -> Result<Option<kernel::LoftPoint>> {
     let tolerance = on_section_tolerance(sec.segs);
-    let at = sec.ss.plane.to_world(p);
+    let q = sec.ss.plane.to_world(p);
     let mut through = Vec::new();
     for (i, seg) in sec.segs.iter().enumerate() {
-        if let Some((place, distance)) = kernel::loft_section_point(&sec.ss.plane, std::slice::from_ref(seg), at)?
+        if let Some((place, distance)) = kernel::loft_section_point(&sec.ss.plane, std::slice::from_ref(seg), q)?
             && distance <= tolerance
         {
             through.push((kernel::LoftPoint { piece: i, fraction: place.fraction }, seg));
@@ -252,13 +253,26 @@ fn own_place(sec: &ShapeSection, pieces: &[Seg2], p: Vec2) -> Result<Option<kern
     if through.len() < 2 {
         return Ok(None);
     }
-    let on_it = |seg: &Seg2| {
-        [0.0, 0.5, 1.0].into_iter().all(|t| {
-            let q = on_curve(std::slice::from_ref(seg), t);
-            q.and_then(|q| curve_fraction(pieces, q, None)).is_some_and(|(_, distance)| distance <= tolerance)
-        })
+    // The fraction of the curve at `t` of a segment that is part of it.
+    let along = |seg: &Seg2, t: f64| {
+        let q = on_curve(std::slice::from_ref(seg), t)?;
+        curve_fraction(pieces, q, None).filter(|(_, distance)| *distance <= tolerance).map(|(fraction, _)| fraction)
     };
-    Ok(through.into_iter().find(|(_, seg)| on_it(seg)).map(|(place, _)| place))
+    // How far `at` is from the segment's stretch of the curve. Its ends may be where the curve
+    // crosses itself, at either fraction, so the stretch is read inside it: as long either side of
+    // its middle as its quarter points are apart.
+    let off = |seg: &Seg2| {
+        let (middle, a, b) = (along(seg, 0.5)?, along(seg, 0.25)?, along(seg, 0.75)?);
+        (along(seg, 0.0).is_some() && along(seg, 1.0).is_some()).then(|| ((at - middle).abs() - (b - a).abs()).max(0.0))
+    };
+    let mut best: Option<(kernel::LoftPoint, f64)> = None;
+    for (place, seg) in through {
+        // (a rounding's difference is none: the first of two segments that meet there)
+        if let Some(off) = off(seg).filter(|off| best.as_ref().is_none_or(|(_, b)| *off < b - 1e-6)) {
+            best = Some((place, off));
+        }
+    }
+    Ok(best.map(|(place, _)| place))
 }
 
 /// A point of a loft section, for the app: where it is (in the frame the loft is built in), the

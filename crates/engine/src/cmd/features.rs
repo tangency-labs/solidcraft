@@ -9438,19 +9438,24 @@ pub(crate) fn loft_shape_params(p: &Value, cmd: &str, count: usize) -> Result<(V
 /// What the app draws to edit a loft's shape (#16528, [`solidcraft_doc::loft_handles`]): for the
 /// loft `command` (`solid.loft` or `surface.loft`) would make with `params`, worked out on a
 /// scratch copy of the session, so a dialog's preview and an existing feature's parameters both
-/// give it. Nothing in `s` changes.
+/// give it. `edited` is the loft the parameters are an edit of: its connectors that they leave as
+/// they were are taken as the edit takes them. Nothing in `s` changes.
 pub(crate) fn loft_handles(
     s: &Session,
     command: &str,
     params: &Value,
+    edited: Option<u64>,
     at: Option<&solidcraft_doc::LoftHandleAt>,
 ) -> Result<solidcraft_doc::LoftHandles> {
     let mut scratch = s.scratch();
-    let kind = match command {
+    let mut kind = match command {
         "solid.loft" => loft_kind(&mut scratch, params)?,
         "surface.loft" => super::surface::surface_loft_kind(&mut scratch, params)?,
         _ => return Err(EngineError::Other("loft handles are for solid.loft or surface.loft".into())),
     };
+    if let Some(f) = edited.and_then(|id| s.doc.feature(id)) {
+        super::edit::keep_connectors_nearest_for_the_same_points(&f.kind, &mut kind);
+    }
     // A section given as a body face is a sketch the copy made: evaluate it.
     scratch.refresh();
     let st = scratch.model.state();
