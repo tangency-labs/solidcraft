@@ -385,11 +385,14 @@ fn body_tolerance(body: &solidcraft_kernel::Body) -> f64 {
 
 /// `what` and, when the volumes differ, both of them.
 fn with_volume(what: String, saved: &ModelBody, rebuilt: &ModelBody) -> String {
-    let volume = |b: &ModelBody| solidcraft_kernel::measure(&b.body).ok().map(|m| m.volume);
     match (volume(saved), volume(rebuilt)) {
         (Some(x), Some(y)) if (x - y).abs() > 1e-6 * x.abs().max(y.abs()).max(1.0) => format!("{what}; volume {x:.3} mm³ saved, {y:.3} mm³ rebuilt"),
         _ => what,
     }
+}
+
+fn volume(b: &ModelBody) -> Option<f64> {
+    solidcraft_kernel::measure(&b.body).ok().map(|m| m.volume)
 }
 
 fn mesh_difference(saved: &ModelBody, rebuilt: &ModelBody) -> Option<String> {
@@ -535,9 +538,10 @@ impl Session {
     /// What came out differently in this design as this build rebuilt it, against `saved`, the
     /// model another build saved in its file, for a caller that goes on with the rebuild (the
     /// command line's `--in`), where `doc.open` keeps the saved bodies ([`keep_saved_model`]). To
-    /// be asked before anything changes the design. One line for each body and each sheet's
-    /// press-in hardware; none when everything matches, or when `saved` was saved while its
-    /// checks ran ([`SavedModel::is_unchecked`]), which no rebuild is compared with.
+    /// be asked before anything changes the design. One line for each body, with its volumes also
+    /// when they are the same, and one for each sheet's press-in hardware; none when everything
+    /// matches, or when `saved` was saved while its checks ran ([`SavedModel::is_unchecked`]),
+    /// which no rebuild is compared with.
     pub fn rebuilt_differently(&self, saved: &SavedModel) -> Vec<String> {
         if saved.is_unchecked() {
             return Vec::new();
@@ -547,13 +551,18 @@ impl Session {
         let changes = differing(&saved, &rebuilt);
         let bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
         let hardware = hardware_differing(&saved, &rebuilt, &self.doc, &bodies);
-        let line = |(body, why, still_built): &(&ModelBody, Option<String>, bool)| {
-            format!(
-                "{} came out differently when this version of SolidCraft rebuilt the design ({}): {}",
-                body.name,
-                why.as_deref().unwrap_or_default(),
-                if *still_built { "the rebuilt body is used" } else { "the design is used without it" }
-            )
+        let line = |(body, why, _): &(&ModelBody, Option<String>, bool)| {
+            let why = why.as_deref().unwrap_or_default();
+            let now = rebuilt.body(&body.name);
+            let volumes = match (volume(body), now.and_then(volume)) {
+                // `why` has them where they differ, and always for a mesh.
+                _ if why.contains(" mm³ rebuilt") => String::new(),
+                (Some(x), Some(y)) => format!("; volume {x:.3} mm³ saved, {y:.3} mm³ rebuilt"),
+                (Some(x), None) => format!("; volume {x:.3} mm³ saved"),
+                (None, _) => String::new(),
+            };
+            let used = if now.is_some() { "the rebuilt body is used" } else { "the design is used without it" };
+            format!("{} came out differently when this version of SolidCraft rebuilt the design ({why}{volumes}): {used}", body.name)
         };
         changes.iter().map(line).chain(hardware).collect()
     }

@@ -10785,12 +10785,14 @@ Shape { geometry Box { size 2 2 2 } }",
         // 40 x 20 less the 3 mm hole, 20 and 10 mm tall: (800 - 9 pi) x height.
         let taller = said(&block(20.0, 10.0));
         let area = 800.0 - 9.0 * std::f64::consts::PI;
-        let volumes_said = format!("volume {:.3} mm³ saved, {:.3} mm³ rebuilt", 20.0 * area, 10.0 * area);
-        assert_eq!(taller.len(), 1, "{taller:?}");
-        assert!(taller[0].starts_with("Block came out differently") && taller[0].contains(&volumes_said), "{taller:?}");
-        assert!(taller[0].ends_with("the rebuilt body is used"), "{taller:?}");
+        let volumes_said = |saved: f64| format!("volume {:.3} mm³ saved, {:.3} mm³ rebuilt", saved * area, 10.0 * area);
         let moved = said(&block(10.0, 15.0));
-        assert!(moved.len() == 1 && moved[0].starts_with("Block came out differently"), "{moved:?}");
+        for (lines, saved) in [(&taller, 20.0), (&moved, 10.0)] {
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].starts_with("Block came out differently") && lines[0].ends_with("the rebuilt body is used"), "{lines:?}");
+            assert_eq!(lines[0].matches(&volumes_said(saved)).count(), 1, "{lines:?}");
+            assert_eq!(lines[0].matches("volume").count(), 1, "{lines:?}");
+        }
 
         let mut extra = block(10.0, 10.0);
         extra
@@ -10798,7 +10800,18 @@ Shape { geometry Box { size 2 2 2 } }",
             .unwrap();
         let gone = said(&extra);
         assert_eq!(gone.len(), 1, "Block matches: {gone:?}");
-        assert!(gone[0].starts_with("Ghost ") && gone[0].contains("no longer built") && gone[0].ends_with("used without it"), "{gone:?}");
+        assert!(gone[0].starts_with("Ghost ") && gone[0].ends_with("used without it"), "{gone:?}");
+        assert!(gone[0].contains("(it is no longer built; volume 125.000 mm³ saved)"), "{gone:?}");
+
+        // From a file: only the model of another build is read, never one this build takes.
+        let dir = tempfile::tempdir().unwrap();
+        let other = block(20.0, 10.0);
+        let stale = with_stale_model(dir.path(), "stale.sc", &here.doc, &other.model.saved(&other.doc).unwrap());
+        let read = solidcraft_io::read_stale_model(&std::fs::read(stale).unwrap()).unwrap();
+        assert_eq!(here.rebuilt_differently(&read), taller);
+        let current = here.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap();
+        assert!(DesignContainerReader::new(Cursor::new(current.as_slice())).unwrap().has_model_cache());
+        assert!(solidcraft_io::read_stale_model(&current).is_none());
 
         let taller = block(20.0, 10.0);
         let mut unchecked = taller.model.saved(&taller.doc).unwrap();

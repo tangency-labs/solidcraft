@@ -806,9 +806,8 @@ pub fn load(path: &str) -> Result<Session, String> {
 /// `load`, with scripts and recipes run at the parameter-check level `check`, which the
 /// session keeps.
 fn load_checked(path: &str, check: solidcraft_engine::schema::ParamCheck) -> Result<Session, String> {
-    let mut s = read_session(path, check, solidcraft_engine::kernel::Validation::default())?;
-    settle_import_checks(&mut s);
-    Ok(s)
+    let options = InputOptions { check, validation: solidcraft_engine::kernel::Validation::default(), fail_on_import_warnings: false };
+    load_with(path, options, Next::Other).map(|(s, _)| s)
 }
 
 /// Options for the input file, before any positional script or parameter overrides.
@@ -830,15 +829,17 @@ enum Next {
 }
 
 /// `load_checked` with the command's input options. `next` is what the caller does first. With the
-/// session, what the read said came out differently ([`note_rebuilt_differently`]).
+/// session, what came out differently in its design ([`note_rebuilt_differently`]).
 fn load_with(path: &str, options: InputOptions, next: Next) -> Result<(Session, Vec<String>), String> {
-    let (mut s, differs) = read_input(path, options)?;
+    let (mut s, other_build) = read_input(path, options)?;
     settle_import_checks_before(&mut s, next);
     // The reader's own warnings stopped the load in `read_input`. SMLib's check of the parts
     // ends only here, after the read: a part it fails or healed is an import warning too.
     if options.fail_on_import_warnings && is_import_file(path) && print_import_check_warnings(path, &s) {
         return Err(import_warnings_stop(path));
     }
+    // After the checks: a part one healed is another body, and the one the command goes on with.
+    let differs = other_build.map(|saved| note_rebuilt_differently(path, &s, &saved)).unwrap_or_default();
     Ok((s, differs))
 }
 
@@ -872,6 +873,8 @@ fn settle_import_checks_before(s: &mut Session, next: Next) {
     s.settle_import_checks();
 }
 
+/// The session of [`read_input`] alone, its imports' checks still running.
+#[cfg(test)]
 fn read_session(
     path: &str,
     check: solidcraft_engine::schema::ParamCheck,
@@ -881,15 +884,11 @@ fn read_session(
 }
 
 /// Say on stderr, one line each, what came out differently in the design `s` as this build
-/// rebuilt it, against the model another build saved in its file (`bytes`), and return the lines
-/// (#36738). A window keeps the bodies as they were saved and says so; the command line goes on
-/// with the rebuilt ones. A file without such a model has nothing to compare: one this build
-/// saved, a signed one, plain JSON.
-fn note_rebuilt_differently(path: &str, s: &mut Session, bytes: &[u8]) -> Vec<String> {
-    let Some((_, saved)) = solidcraft_engine::io::read_design_with_stale_model(bytes) else { return Vec::new() };
-    // A part an import's check heals is another body: compared as the command goes on with it.
-    settle_import_checks(s);
-    let lines = s.rebuilt_differently(&saved);
+/// rebuilt it, against `saved`, the model another build saved in its file at `path`, and return
+/// the lines (#36738). `doc.open` keeps the bodies as they were saved and says so; the command
+/// line goes on with the rebuilt ones.
+fn note_rebuilt_differently(path: &str, s: &Session, saved: &solidcraft_engine::doc::SavedModel) -> Vec<String> {
+    let lines = s.rebuilt_differently(saved);
     for line in &lines {
         solidcraft_engine::note!("{path}: warning: {line}");
     }
@@ -907,9 +906,13 @@ fn report_rebuilt_differently(out: &mut Value, differs: &[String]) {
     }
 }
 
-/// The session the input file at `path` gives, and what came out differently in it
-/// ([`note_rebuilt_differently`]).
-fn read_input(path: &str, InputOptions { check, validation, fail_on_import_warnings }: InputOptions) -> Result<(Session, Vec<String>), String> {
+/// The session the input file at `path` gives, and the model another build saved in it, which the
+/// session does not use: `None` for a file without one, such as one this build saved, a signed one
+/// or plain JSON.
+fn read_input(
+    path: &str,
+    InputOptions { check, validation, fail_on_import_warnings }: InputOptions,
+) -> Result<(Session, Option<solidcraft_engine::doc::SavedModel>), String> {
     // Designs with a newer format or cyclic links still open. Keep stdout for the caller.
     let warn = |warning: &str| solidcraft_engine::note!("{path}: warning: {warning}");
     let mut s = Session::default();
@@ -921,7 +924,7 @@ fn read_input(path: &str, InputOptions { check, validation, fail_on_import_warni
         if warned && fail_on_import_warnings {
             return Err(import_warnings_stop(path));
         }
-        return Ok((s, Vec::new()));
+        return Ok((s, None));
     }
     let bytes = solidcraft_engine::io::limits::read(path, solidcraft_engine::io::limits::Kind::Design).map_err(|e| format!("{path}: {e}"))?;
     if solidcraft_engine::io::is_design_container(&bytes) {
@@ -947,8 +950,9 @@ fn read_input(path: &str, InputOptions { check, validation, fail_on_import_warni
         // was read from the file, on the command line as in the window (#30605).
         session.disk = solidcraft_engine::io::design_lock::stamp(path);
         session.param_check = check;
-        let differs = note_rebuilt_differently(path, &mut session, &bytes);
-        return Ok((session, differs));
+        // A file whose model was taken holds no other build's.
+        let other_build = if saved.is_some() { None } else { solidcraft_engine::io::read_stale_model(&bytes) };
+        return Ok((session, other_build));
     }
     let v: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?;
     if v.get("format").and_then(Value::as_str).is_some_and(|f| solidcraft_engine::doc::format::version_of(f).is_some()) {
@@ -961,7 +965,7 @@ fn read_input(path: &str, InputOptions { check, validation, fail_on_import_warni
         let script = script_of(v)?;
         run_script_warning(&mut s, path, &script)?;
     }
-    Ok((s, Vec::new()))
+    Ok((s, None))
 }
 
 /// The command script `v` is: itself, or the script an oracle recipe (`features`, no `commands`)
