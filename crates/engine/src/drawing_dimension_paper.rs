@@ -32,9 +32,10 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, EPS};
 use solidcraft_sketch::{DimFrame, DimLayout, DimSizes, DimText, Outcome, PaperFonts, TextStyle, dim_layout_sized, encode_text, turned_back};
 
-/// How far a dimension's line stands past what it measures, on paper: a new one's place, and where a
-/// dragged one snaps (#29986). Until the drafting profile gives it.
-pub(crate) const PART_OFFSET_MM: f64 = 10.0;
+/// How far a dimension's line stands past what it measures, on paper, where nothing gives its own
+/// offset. A new one's place and where a dragged one snaps are the drawing's
+/// ([`Drawing::dimension_spacing`]).
+const PART_OFFSET_MM: f64 = 10.0;
 /// A dimension's sizes on paper, defaulting to text above an unbroken line (ISO 129-1).
 const SIZES: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: PART_OFFSET_MM, above: true };
 
@@ -1404,6 +1405,24 @@ pub(crate) fn solid_lines(group: &Group) -> impl Iterator<Item = &Seg2> {
 /// ([`solidcraft_sketch::clear_start`]).
 fn clear_start(p: Vec2, u: Vec2, across: f64, lines: &[Seg2]) -> Vec2 {
     solidcraft_sketch::clear_start(p, u, across, lines, SIZES.gap)
+}
+
+/// Extra clearance over the stored midpoint offset, for the negative and positive sides.
+pub(crate) fn face_end_clearance(
+    dimension: &Dimension,
+    resolved: &Resolved,
+    frame: &ViewFrame,
+    rotation: f64,
+    breaks: Option<&BreakMap>,
+) -> Option<[f64; 2]> {
+    let DimensionKind::Faces { direction, .. } = &dimension.kind else { return None };
+    let points = anchor_points(resolved, frame, Turn::of(rotation), breaks)?;
+    let &[a0, a1, b0, b1] = points.as_slice() else { return None };
+    let extra = |side| {
+        let (p, q, coords) = across_ends([a0, a1], [b0, b1], *direction, side)?;
+        Some((coords.across(p) - coords.across(q)).abs() * 0.5)
+    };
+    Some([extra(-1.0)?, extra(1.0)?])
 }
 
 /// A line between two silhouettes or faces, each from one end to the other, at the ends on the side `offset`
