@@ -9,15 +9,18 @@
 //! ([`ContinuedWall::of`]), whose crease with the round the keep-surface overflow trims at
 //! (`rails_fit.rs`, `concave_blend_walls_past`). The rails' judgement takes a run off the face
 //! between the edge's ends that leaves and comes back across the same such edge as ridden, not
-//! as an overflow, and only where that trim is on; the rollover recovery after it puts the ball
-//! of the run's piece on the edge's pipe (`recovery.rs`, `rides_run`, `ride_end`) and holds each
-//! ball to the faces' fan after the trace (`ride_carried`). A ride that fails is refused as the
-//! run was, and the ops blend builds the blend again with the trim off, which gives main's
-//! refusal and the size that fits.
+//! as an overflow; the rollover recovery after it puts the ball of the run's piece on the edge's
+//! pipe (`recovery.rs`, `rides_run`, `ride_end`) and holds each ball to the faces' fan after the
+//! trace (`ride_carried`).
+//!
+//! A round rides only where its caller asks (`FilletSession::set_ride_edges`): the caller builds
+//! it so after the round was refused, so a round that builds another way keeps its result. The
+//! refused session says whether a rail could have ridden (`FilletSession::left_an_edge_ride`).
+//! A ride that fails is refused as the run was: the ops blend builds the blend again without it.
 //!
 //! | Rust | Upstream |
 //! |------|----------|
-//! | [`edge_ride`], [`EdgeRide`] | none |
+//! | [`edge_ride`], [`EdgeRide`], [`ride_beyond`] | none |
 //!
 //! Deviations: none of upstream's; there is no recursion.
 
@@ -39,24 +42,22 @@ pub(in crate::blend::fillet_solver) struct EdgeRide {
     pub beyond: FaceId,
 }
 
-/// What `solver`'s rail `which`, on `face`, rides where it leaves `face` across `side`: the
-/// pipe about `side` from `face` to its face beyond, for a constant round of circular section
-/// whose own edge is concave (it adds material), across a side edge that bounds material, is
-/// convex and not tangent, between `face` and one other face that does not carry on as a plane,
-/// cylinder or cone ([`ContinuedWall::of`]). `None` otherwise, or where the edge has no pipe
-/// ([`edge_pipe_between`]).
+/// The face beyond `side` from `face` where `solver`'s rail on `face` may ride `side`, leaving
+/// `face` across it: for a constant round of circular section whose own edge is concave (it adds
+/// material), across a side edge that bounds material, is convex and not tangent, between `face`
+/// and one other face that does not carry on as a plane, cylinder or cone
+/// ([`ContinuedWall::of`]). `None` otherwise. Whether the edge has a pipe the ball can roll on is
+/// [`edge_ride`]'s.
 ///
 /// # Errors
-/// Those of the topology queries, the convexity and tangency tests, the wall's reading and the
-/// pipe's construction.
-pub(in crate::blend::fillet_solver) fn edge_ride(
+/// Those of the topology queries, the convexity and tangency tests and the wall's reading.
+pub(in crate::blend::fillet_solver) fn ride_beyond(
     solver: &dyn FilletSolverOps,
     k: &Kernel,
     target: &mut Brep,
     face: FaceId,
     side: EdgeId,
-    which: usize,
-) -> Result<Option<EdgeRide>> {
+) -> Result<Option<FaceId>> {
     let base = solver.solver();
     let circular = base
         .fsg
@@ -88,13 +89,34 @@ pub(in crate::blend::fillet_solver) fn edge_ride(
         [a, b] if *b == face && *a != face => *a,
         _ => return Ok(None),
     };
-    if ContinuedWall::of(k, target, beyond)?.is_some() {
+    Ok(ContinuedWall::of(k, target, beyond)?
+        .is_none()
+        .then_some(beyond))
+}
+
+/// What `solver`'s rail `which`, on `face`, rides where it leaves `face` across `side`
+/// ([`ride_beyond`]): the pipe about `side` from `face` to its face beyond. `None` where it rides
+/// nothing there, or the edge has no pipe ([`edge_pipe_between`]).
+///
+/// # Errors
+/// Those of [`ride_beyond`] and of the pipe's construction.
+pub(in crate::blend::fillet_solver) fn edge_ride(
+    solver: &dyn FilletSolverOps,
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    side: EdgeId,
+    which: usize,
+) -> Result<Option<EdgeRide>> {
+    let Some(beyond) = ride_beyond(solver, k, target, face, side)? else {
         return Ok(None);
-    }
-    let Some(slot) = base.surface(which)? else {
+    };
+    let Some(slot) = solver.solver().surface(which)? else {
         return Ok(None);
     };
     let radius = slot.surface.offset_distance().abs();
-    Ok(edge_pipe_between(k, target, side, [face, beyond], radius)?
-        .map(|support| EdgeRide { support, beyond }))
+    Ok(
+        edge_pipe_between(k, target, side, [face, beyond], radius)?
+            .map(|support| EdgeRide { support, beyond }),
+    )
 }

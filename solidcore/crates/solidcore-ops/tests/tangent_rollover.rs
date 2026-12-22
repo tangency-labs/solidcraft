@@ -32,8 +32,8 @@ use solidcore_ops::blend::{blend, Blend, Corners};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::{
-    blend_with, make_box, make_cylinder, session, BlendOptions, Body, BooleanOp, CheckLevel,
-    Contract, Error, FitKind, RoomReason,
+    blend_with, edge_rides_left, make_box, make_cylinder, session, BlendOptions, Body, BooleanOp,
+    CheckLevel, Contract, EdgeOverflow, Error, FitKind, RoomReason,
 };
 use solidcore_record::brep::Surface as RecordSurface;
 
@@ -5233,36 +5233,45 @@ fn arch(z0: f64, bump: f64, s: f64) -> (f64, f64, f64, f64) {
 /// The L of a floor 20 x 20 x 2 and a wall 2 thick (x in 0..2) along y, whose top is [`arch`]:
 /// the wall's profile in x = 0 extruded 2 along x, joined to the floor.
 fn arched_l(z0: f64, bump: f64) -> Body {
+    arched_l_run(z0, bump, false)
+}
+
+/// [`arched_l`], its wall's profile run the other way round where `reversed`: the same solid,
+/// its arch drawn from y = 0 to 20 instead of from 20 to 0.
+fn arched_l_run(z0: f64, bump: f64, reversed: bool) -> Body {
     use solidcore_ops::sweep::{extrude, Curve as Path, DraftCorner};
-    let top = Path::Nurbs {
-        degree: 4,
-        points: [
-            [20.0, z0],
-            [15.0, z0],
-            [10.0, z0 + 8.0 * bump / 3.0],
-            [5.0, z0],
-            [0.0, z0],
-        ]
-        .iter()
-        .map(|&[y, z]| [0.0, y, z, 1.0])
-        .collect(),
-        knots: vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0],
-    };
-    let profile = [
-        Path::Line {
-            start: [0.0, 0.0, 0.0],
-            end: [0.0, 20.0, 0.0],
-        },
-        Path::Line {
-            start: [0.0, 20.0, 0.0],
-            end: [0.0, 20.0, z0],
-        },
-        top,
-        Path::Line {
-            start: [0.0, 0.0, z0],
-            end: [0.0, 0.0, 0.0],
-        },
+    let mut points: Vec<[f64; 4]> = [
+        [20.0, z0],
+        [15.0, z0],
+        [10.0, z0 + 8.0 * bump / 3.0],
+        [5.0, z0],
+        [0.0, z0],
+    ]
+    .iter()
+    .map(|&[y, z]| [0.0, y, z, 1.0])
+    .collect();
+    let mut corners = [
+        [0.0, 0.0, z0],
+        [0.0, 0.0, 0.0],
+        [0.0, 20.0, 0.0],
+        [0.0, 20.0, z0],
     ];
+    if reversed {
+        points.reverse();
+        corners.reverse();
+    }
+    let mut profile: Vec<Path> = corners
+        .windows(2)
+        .filter_map(|ends| match ends {
+            &[start, end] => Some(Path::Line { start, end }),
+            _ => None,
+        })
+        .collect();
+    profile.push(Path::Nurbs {
+        degree: 4,
+        points,
+        knots: vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+    });
     let wall = extrude(
         &profile,
         [1.0, 0.0, 0.0],
@@ -5584,8 +5593,9 @@ fn the_dip_fill_oracle_is_the_square_corner_s_closed_form() {
 /// [`arched_l`] is 12 high at its ends and dips to 10 at its middle ([`arch`] with `bump` -2);
 /// rounded R9 at its foot, the rail on the wall runs 11 high, so it leaves the wall where the
 /// arch is lower than that, between y = 4.59 and 15.41. It was refused (the rail leaves the face
-/// it rolls on). Now the ball touches the wall from each end face to where the arch is 11 high,
-/// and rides the arch's edge between, which stays sharp: an edge between the arch and the round.
+/// it rolls on), and still is unless the caller asks for the ride ([`EdgeOverflow::RideEdges`]).
+/// Then the ball touches the wall from each end face to where the arch is 11 high, and rides the
+/// arch's edge between, which stays sharp: an edge between the arch and the round.
 ///
 /// The round is built in three pieces, each a face, split at the ball's sections at T1 and T2
 /// (where the arch is 11 high): on the wall from y = 0 to T1, on the edge from T1 to T2, on the
@@ -5607,12 +5617,34 @@ fn the_dip_fill_oracle_is_the_square_corner_s_closed_form() {
 fn a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there() {
     fixes();
     for r in [9.0, 8.5] {
-        dipping_arch_round(r);
+        dipping_arch_round(-2.0, r, false);
     }
 }
 
-/// [`a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`] at radius `r`.
-fn dipping_arch_round(r: f64) {
+/// Rounds `edges` of `b` by `r` rolling on the sharp edge the rail leaves its face across
+/// ([`EdgeOverflow::RideEdges`]), after checking that this is asked for: without it the round is
+/// refused, the body stays as it is, and [`edge_rides_left`] says that a ride was left out.
+fn ride_after_refusal(b: &Body, edges: &[usize], r: f64) {
+    let counts = b.counts().unwrap();
+    let left = edge_rides_left();
+    let refused = blend(b, Blend::Round, edges, &[r], &[], Corners::Filled);
+    assert!(
+        matches!(refused, Err(Error::TooLarge { .. })),
+        "R{r} without the ride: {refused:?}"
+    );
+    assert_eq!(b.counts().unwrap(), counts);
+    assert!(edge_rides_left() > left, "R{r}: the ride left out is noted");
+    let riding = BlendOptions {
+        edge_overflow: EdgeOverflow::RideEdges,
+        ..BlendOptions::default()
+    };
+    blend_with(b, Blend::Round, edges, &[r], &[], Corners::Filled, riding)
+        .unwrap_or_else(|err| panic!("R{r}: {err:?}"));
+}
+
+/// [`a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`] at radius `r`, on the arch
+/// that dips by `-bump`, its wall drawn the other way round where `reversed`.
+fn dipping_arch_round(bump: f64, r: f64, reversed: bool) {
     use solidcore::intersect::point_class::PointClassType;
     use solidcore::query::api_queries::{
         edge_closest_point, face_bounding_box, face_classify_uv, surface_closest_point,
@@ -5620,18 +5652,16 @@ fn dipping_arch_round(r: f64) {
     use solidcore::Vec3;
 
     const FIT: f64 = 1e-5;
-    let (z0, bump) = (12.0, -2.0);
-    let b = arched_l(z0, bump);
+    let z0 = 12.0;
+    let b = arched_l_run(z0, bump, reversed);
     let before = b.volume(1e-10).unwrap();
     // the L of `a_round_wider_than_an_arched_wall_rolls_on_its_curved_top_edge`
     assert_eq!(b.counts().unwrap(), [8, 18, 12]);
-    let e = edge_at(&b, [2.0, 10.0, 2.0]);
-    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
-        .unwrap_or_else(|err| panic!("{err:?}"));
+    ride_after_refusal(&b, &[edge_at(&b, [2.0, 10.0, 2.0])], r);
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report}");
     assert_eq!(b.solid_count().unwrap(), 1);
-    assert_eq!(b.counts().unwrap(), [12, 28, 18], "R{r}");
+    assert_eq!(b.counts().unwrap(), [12, 28, 18], "R{r}, dip {bump}");
     let (k, mut brep) = common::kernel_copy(&b);
     // the arch's edge stays an edge at its middle, between the arch and the round: neither of
     // its faces is a plane. The edge there is the rail the round's piece on the edge's pipe was

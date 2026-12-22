@@ -1020,8 +1020,11 @@ end (#24374). Tests: `tangent_rollover.rs` `a_round_wider_than_a_strip_rolls_on_
 Where the rail of a constant round of circular section leaves its face only partway, between
 the edge's ends, and comes back onto it across the same sharp edge, convex where the rail
 crosses it, whose face beyond carries on as no plane, cylinder or cone (so no wall carried on
-trims the round, the crease trim of this section), the ball rides that edge between the two
-crossings: the run's piece of the round has the edge's pipe as its support on that side, the
+trims the round, the crease trim of this section), the ball can ride that edge between the two
+crossings. A round rides only where its caller asks for it (`EdgeOverflow::RideEdges`,
+`FilletSession::set_ride_edges`), and is refused otherwise with the ride left out noted
+(`edge_rides_left`): SolidCraft asks once every other way of building the round was refused, so a
+round that builds without it keeps its result (#16948). The run's piece of the round has the edge's pipe as its support on that side, the
 pieces before and after keep the face, and the rail meets the edge where the ball touches both
 (`fillet_solver/p5/edge_ride.rs`). After the trace each ball of the piece is held to the fan of
 the two faces' normals where it touches the edge; a ride that does not hold, or does not build,

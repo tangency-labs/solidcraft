@@ -440,6 +440,19 @@ pub enum EdgeOverflow {
     /// The round rolls past the far edge on the face continued and is trimmed at its crease
     /// with the face beyond, swallowing the edge (how designs saved before #30466 were built).
     RollPast,
+    /// As [`Self::KeepEdges`], and a concave round, alone or of several edges, whose contact line
+    /// leaves its face partway across a sharp convex edge and comes back across it rolls on that
+    /// edge between the two crossings, where it is refused without (#16948). Asked only to build
+    /// again a round that was refused and left such a ride out ([`edge_rides_left`]): a round
+    /// that builds without it keeps its result.
+    RideEdges,
+}
+
+impl EdgeOverflow {
+    /// Whether a lone round keeps the far edge of a face it is bigger than.
+    fn keeps_edges(self) -> bool {
+        self != Self::RollPast
+    }
 }
 
 /// A corner set back: its vertex and the setback along each of its edges.
@@ -1348,6 +1361,8 @@ struct ConcaveTrim {
     /// ([`FilletSession::set_split_ends_at_notches`], #34108): only a round's second try
     /// ([`SplitEnds`]).
     split_ends_at_notches: bool,
+    /// Its concave rounds ride a sharp edge partway ([`EdgeOverflow::RideEdges`]).
+    ride_edges: bool,
 }
 
 impl ConcaveTrim {
@@ -1381,12 +1396,19 @@ impl ConcaveTrim {
             met_a_turn: std::cell::Cell::new(false),
             keep_edges: true,
             split_ends_at_notches: false,
+            ride_edges: false,
         }
+    }
+
+    /// This trim, its rounds riding edges where `overflow` asks for it.
+    fn riding(mut self, overflow: EdgeOverflow) -> Self {
+        self.ride_edges = overflow == EdgeOverflow::RideEdges;
+        self
     }
 
     /// This trim, its rounds keeping edges as `overflow` says.
     fn overflowing(mut self, overflow: EdgeOverflow) -> Self {
-        self.keep_edges = overflow == EdgeOverflow::KeepEdges;
+        self.keep_edges = overflow.keeps_edges();
         self
     }
 
@@ -1885,6 +1907,7 @@ fn pass_on(
         }
         s.set_mark_corner_patches(p.patches);
         s.set_concave_overflow_trim(p.trim.on);
+        s.set_ride_edges(p.trim.ride_edges);
         let call = SessionCall {
             corner,
             patches: p.patches,
@@ -1939,6 +1962,9 @@ fn pass_on(
         // [`blend_session`]'s retry
         if s.took_concave_overflow_trim() {
             p.trim.taken.set(true);
+        }
+        if s.left_an_edge_ride() {
+            RIDES_LEFT.with(|n| n.set(n.get().wrapping_add(1)));
         }
         if s.auto_turn_asked() {
             p.trim.auto_turn_asked.set(true);
@@ -3667,6 +3693,11 @@ thread_local! {
 }
 
 thread_local! {
+    /// How many fillet sessions of this thread left a ride out ([`edge_rides_left`]).
+    static RIDES_LEFT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
     /// This thread's knife-edge chamfers are by the ball ([`chamfers_as_before`]).
     static CHAMFERS_AS_BEFORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -3706,6 +3737,15 @@ pub fn chamfers_as_before(as_before: bool) -> ChamfersAsBeforeScope {
 #[must_use]
 pub fn edges_kept() -> u64 {
     EDGES_KEPT.with(std::cell::Cell::get)
+}
+
+/// How many of this thread's fillet sessions judged a concave round's contact line as running
+/// off its face where [`EdgeOverflow::RideEdges`] may roll the ball on the edge it leaves across
+/// (a count that only grows). A caller whose blend was refused and sees the count unchanged knows
+/// that asking for [`EdgeOverflow::RideEdges`] gives the same refusal.
+#[must_use]
+pub fn edge_rides_left() -> u64 {
+    RIDES_LEFT.with(std::cell::Cell::get)
 }
 
 /// Whether [`blend_impl_in`] builds one turn of [`crossing_in_turns`] or
@@ -3897,7 +3937,7 @@ fn blend_impl_in(
     // shelf, which a chamfer rolled past keeps)
     if kind == Blend::Chamfer
         && edges.len() == 1
-        && options.edge_overflow == EdgeOverflow::KeepEdges
+        && options.edge_overflow.keeps_edges()
         && in_turn == InTurn::No
         && setbacks.is_empty()
         && corners == Corners::Filled
@@ -4324,8 +4364,7 @@ fn blend_impl_in(
             // trimmed at its crease with the floor's plane, as a round wider than its wall is
             // asked to ([`EdgeOverflow`]: a lone round's choice, rounds of several roll past)
             if kind == Blend::Round && in_turn == InTurn::No && !any_swept(turn, edge_turns) {
-                let keep_edges =
-                    edges.len() == 1 && options.edge_overflow == EdgeOverflow::KeepEdges;
+                let keep_edges = edges.len() == 1 && options.edge_overflow.keeps_edges();
                 let note = crate::session::note();
                 let code = crate::session::code_now();
                 match crate::attempts::run_opt("ops.blend.past_narrow_side", || {
@@ -5729,10 +5768,13 @@ fn blend_session(
     } else {
         EdgeOverflow::RollPast
     };
-    if overflow == EdgeOverflow::KeepEdges {
+    if overflow.keeps_edges() {
         EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
     }
-    let trim = ConcaveTrim::on().overflowing(overflow).splitting(split);
+    let trim = ConcaveTrim::on()
+        .overflowing(overflow)
+        .splitting(split)
+        .riding(options.edge_overflow);
     let tried = crate::attempts::begin("ops.session.run");
     let first = run(crossing, &trim);
     tried.end(&first);

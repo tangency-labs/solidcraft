@@ -98,6 +98,13 @@ pub trait RailClassificationContext {
     fn trims_concave_overflow(&self) -> bool {
         true
     }
+    /// Not the fork's (#16948): whether a concave round whose rail leaves its face partway
+    /// across a sharp convex edge rides that edge ([`RailsFit::rides_edge`]) instead of being
+    /// judged as running off its face. The live session's says what its caller set
+    /// (`FilletSession::set_ride_edges`); off everywhere else.
+    fn rides_edges(&self) -> bool {
+        false
+    }
     /// The planar cliff closing this rim at the blend's joined endpoint.
     fn continued_cliff(
         &self,
