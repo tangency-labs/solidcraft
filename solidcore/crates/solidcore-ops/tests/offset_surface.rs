@@ -11,6 +11,49 @@
 
 use std::f64::consts::PI;
 
+#[test]
+fn parabolic_sheet_opposite_offsets_cancel_the_curvature_term() {
+    use solidcore_ops::history::recorded;
+    use solidcore_ops::offset::thicken;
+    use solidcore_ops::sweep::{loft_sheet, Curve};
+    let sections: Vec<_> = (0..50)
+        .map(|i| {
+            let z = 120.0 * f64::from(i) / 49.0;
+            vec![Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [-20.0, 0.0, z, 1.0],
+                    [0.0, 4.0, z, 1.0],
+                    [20.0, 0.0, z, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            }]
+        })
+        .collect();
+    let mut volume = 0.0;
+    for t in [-3.0, 3.0] {
+        let (rib, _) = loft_sheet(&sections, 3).unwrap();
+        let (_, order) = rib.to_record().unwrap();
+        let history = recorded(&rib, &order, Made::Offset, || thicken(&rib, t, false)).unwrap();
+        let mut origins: Vec<_> = history
+            .faces
+            .iter()
+            .flat_map(|face| face.origins.iter().copied())
+            .collect();
+        origins.sort_unstable();
+        let mut expected = vec![FaceOrigin::Face(0), FaceOrigin::OffsetOf(0)];
+        expected.extend((0..4).map(FaceOrigin::AlongEdge));
+        expected.sort_unstable();
+        assert_eq!(origins, expected);
+        assert_eq!(rib.counts().unwrap(), [6, 12, 8]);
+        volume += rib.volume(1e-8).unwrap();
+    }
+    // y = 2 - x^2/200. Integrating the normal Jacobian 1 - k*t
+    // on [-3,3] gives six times the sheet area.
+    let length = 20.0 * 1.04_f64.sqrt() + 100.0 * 0.2_f64.asinh();
+    assert!(rel(volume, 6.0 * 120.0 * length) < 1e-6, "{volume}");
+}
+
 use solidcore_ops::history::{recorded_into, Change, FaceOrigin, Made};
 use solidcore_ops::{make_box, make_cylinder, make_sphere, offset_surface, session, Body, Order};
 use solidcore_record::brep::{

@@ -1,0 +1,1 @@
+make: affine lofts use one span along the run, and corresponding cubic profile spans can share breaks by reparametrization, changing the loft between sections and avoiding thin split faces

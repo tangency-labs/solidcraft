@@ -809,6 +809,62 @@ fn simplified(c: &SectionCurve, breaks: &[f64]) -> Result<SectionCurve> {
     Ok(out)
 }
 
+/// Where corresponding breaks occupy disjoint intervals, map their midranges
+/// onto each section's original breaks. A quadratic taking width h to width k
+/// has endpoint speeds summing to 2k/h. Carry the right speed to the next
+/// span for C1 and require both speeds positive throughout the chain.
+fn aligned_spans(chains: &[Chain], breaks: &[Vec<f64>]) -> Option<(Vec<Chain>, Vec<f64>)> {
+    let first = breaks.first()?;
+    if first.is_empty() || breaks.iter().any(|b| b.len() != first.len()) {
+        return None;
+    }
+    let mut common = Vec::new();
+    let mut previous = 0.0;
+    for i in 0..first.len() {
+        let (mut lo, mut hi) = (1.0_f64, 0.0_f64);
+        for b in breaks {
+            let u = *b.get(i)?;
+            lo = lo.min(u);
+            hi = hi.max(u);
+        }
+        if !(previous < lo && hi < 1.0) {
+            return None;
+        }
+        common.push(lo.midpoint(hi));
+        previous = hi;
+    }
+    let mut aligned = Vec::new();
+    for (c, b) in chains.iter().zip(breaks) {
+        let mut next = c.clone();
+        next.degree *= 2;
+        let (mut x, mut y, mut speed) = (0.0, 0.0, 1.0);
+        let ends = common
+            .iter()
+            .copied()
+            .zip(b.iter().copied())
+            .chain([(1.0, 1.0)]);
+        for ((span, width), (u, v)) in next.spans.iter_mut().zip(&mut next.widths).zip(ends) {
+            let slope = (v - y) / (u - x);
+            let a = speed / (2.0 * slope);
+            if !(0.0 < a && a < 1.0) {
+                return None;
+            }
+            *span = compose(span, [0.0, a, 1.0], [1.0; 3])?;
+            // The denominator of a polynomial section is identically one.
+            for h in span {
+                h[3] = 1.0;
+            }
+            *width = u - x;
+            (x, y, speed) = (u, v, 2.0 * slope - speed);
+        }
+        if least_gap(&next.spans) < MIN_CONTROL_GAP {
+            return None;
+        }
+        aligned.push(next);
+    }
+    Some((aligned, common))
+}
+
 /// The curves of one column of chains on one degree and one knot vector over `[0, 1]`, sharing
 /// a knot where the sections nearly agree (see the module notes).
 fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
@@ -903,6 +959,28 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
     }
     for ((m, b), n) in moved.iter_mut().zip(&breaks).zip(&needed) {
         carry_unneeded(m, b, n);
+    }
+    // A union needs at least one control per distinct interior knot. Even
+    // at full multiplicity the composed basis needs only 2p per joint.
+    let mut p = p;
+    if p == 3
+        && needed.iter().flatten().all(|&n| n)
+        && chains
+            .iter()
+            .flat_map(|c| &c.spans)
+            .flatten()
+            .all(|h| h[3] == 1.0)
+    {
+        let mut distinct: Vec<_> = moved.iter().flatten().copied().collect();
+        distinct.sort_by(f64::total_cmp);
+        distinct.dedup();
+        if distinct.len() + p > 2 * p * chains.first().map_or(0, |c| c.spans.len()) {
+            if let Some((aligned, common)) = aligned_spans(&chains, &breaks) {
+                chains = aligned;
+                moved.fill(common);
+                p *= 2;
+            }
+        }
     }
     let mut curves: Vec<SectionCurve> = Vec::new();
     for (c, b) in chains.iter().zip(&moved) {
@@ -1951,6 +2029,36 @@ mod tests {
             .iter()
             .map(|s| cubic(s.map(|q| [q.x, q.y, pts[0][2]])))
             .collect()
+    }
+
+    #[test]
+    fn varying_bows_share_spans_and_keep_every_fit_point() {
+        let sections: Vec<_> = (0..50)
+            .map(|i| {
+                let t = f64::from(i) / 49.0;
+                let pts: Vec<_> = (0..8)
+                    .map(|j| {
+                        let x = 2.0 * f64::from(j) / 7.0 - 1.0;
+                        [20.0 * x, (2.0 + t) * (1.0 - x * x), 120.0 * t]
+                    })
+                    .collect();
+                RunSection {
+                    pieces: fit(&pts),
+                    joins: vec![true; 7],
+                }
+            })
+            .collect();
+        let runs = loft_runs(&sections, false, true).unwrap();
+        for (section, row) in sections.iter().zip(&runs) {
+            let curve = &row[0].curve;
+            let breaks = interior(curve.degree, &curve.knots);
+            assert_eq!(breaks.len(), 6);
+            for (piece, (u, _)) in section.pieces.iter().zip(breaks) {
+                assert!(at(curve, u).distance(at(piece, 1.0)) < 1e-10);
+            }
+            assert!(at(curve, 0.0).distance(at(&section.pieces[0], 0.0)) < 1e-10);
+            assert!(at(curve, 1.0).distance(at(&section.pieces[6], 1.0)) < 1e-10);
+        }
     }
 
     /// A fit point spline's spans join into one curve that passes through the same points, C2:
