@@ -2264,6 +2264,7 @@ mod blend_surface_seam_saved;
 mod chamfer_open_rim_saved;
 mod chamfer_two_distance_saved;
 mod component_frames;
+mod countersink_seat_saved;
 mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
@@ -2298,10 +2299,13 @@ mod robustness;
 mod rounded_loft_face;
 mod sphere_lens;
 mod spiral_join;
+mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod sweep_into_itself;
 mod thin_lens_saved;
+mod torus_junction_saved;
 mod torus_round_used_saved;
+mod transform_face_through_saved;
 mod xz_plane;
 
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and
