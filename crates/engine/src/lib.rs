@@ -6168,7 +6168,11 @@ impl Session {
             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
             && self.doc.next_id < self.issued_ids
         {
+            // The raise is no change of the design: the copy shares the design's revision, given
+            // here if it had none yet, and the design keeps it when it is put back (#35773).
+            self.design_revision();
             self.doc_mut().next_id = self.issued_ids;
+            self.share_design_revision(Arc::as_ptr(&before.doc));
             Some(Arc::downgrade(&self.doc))
         } else {
             None
