@@ -461,6 +461,7 @@ pub const SECTIONS: &[Section] = &[
             "sheet.recognize",
         ],
     },
+    Section { tab: "SHEET METAL", panel: "MODIFY", promoted: 2, ids: &["solid.fillet", "solid.chamfer"] },
     Section { tab: "SHEET METAL", panel: "FLAT", promoted: 3, ids: &["sheet.unfold", "sheet.refold", "sheet.flat_pattern"] },
     Section { tab: "SHEET METAL", panel: "OUTPUT", promoted: 2, ids: &["sheet.export_dxf", "sheet.export_bend_table"] },
     Section { tab: "SHEET METAL", panel: "RULES", promoted: 1, ids: &["sheet.manage_rules"] },
