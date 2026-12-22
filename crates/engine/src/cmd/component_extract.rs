@@ -23,6 +23,7 @@ use std::path::Path;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::config::Column;
+use solidcraft_doc::expr::{Kind, unit_info};
 use solidcraft_doc::metadata::{DESCRIPTION, FINISH, MATERIAL, PART_NUMBER, PART_NUMBER_EXPRESSION, REVISION};
 use solidcraft_doc::{DesignLink, Document, FeatureKind, Metadata, ModelBody, ModelState, PlaneRef};
 
@@ -1742,7 +1743,7 @@ pub(super) fn break_link(s: &mut Session, comp: u64, link: &DesignLink) -> Resul
         return Err(bad(cmd, "move the timeline marker to the end before Break Link"));
     }
     let mut stack: Vec<std::path::PathBuf> = s.path.iter().map(|own| absolute(Path::new(own))).collect();
-    match bring_history(s, comp, link, &mut stack, &mut out) {
+    match bring_history(s, comp, link, &mut stack, &mut out, &mut None) {
         Ok(next) => {
             s.accept_computed(next)?;
             out.history = true;
@@ -1827,12 +1828,14 @@ pub(crate) fn unlinked(s: &Session) -> Result<Unlinked> {
 
 /// The linked design of `comp` in `s`, opened on its own in the configuration the link selects,
 /// with its own links broken the same way (`stack`: the files being read, which a link back to
-/// one of them would loop through).
+/// one of them would loop through). `table_in` is told the file the configuration table it ends
+/// up with is from: this one, or one it links.
 fn open_linked(
     s: &Session,
     link: &DesignLink,
     stack: &mut Vec<std::path::PathBuf>,
     out: &mut BreakLinkResult,
+    table_in: &mut Option<String>,
 ) -> std::result::Result<Session, String> {
     if link.path.is_empty() {
         return Err("it was linked from a design open in the session that has no file, so there is no history to read".into());
@@ -1848,6 +1851,9 @@ fn open_linked(
     let bytes = super::read_linked_file(&file, s.path.as_deref(), false).map_err(|p| p.reason)?;
     let (doc, saved) = super::parse_design_bytes(&super::Source::File(file.clone()), &bytes).map_err(|e| e.to_string())?;
     let mut part = Session::opened_at_validating(doc, saved.as_ref(), Some(&shown), s.validation());
+    if !part.doc.configs.is_empty() {
+        *table_in = Some(shown.clone());
+    }
     if let Some(row) = link.configuration {
         if part.doc.configs.row_identity(row) != link.configuration_identity {
             let why = super::configuration_mismatch(&part.doc, row);
@@ -1874,8 +1880,12 @@ fn open_linked(
             continue;
         }
         let mut inner_out = empty_reply();
-        match bring_history(&part, c, &inner, stack, &mut inner_out) {
+        let mut inner_table = None;
+        match bring_history(&part, c, &inner, stack, &mut inner_out, &mut inner_table) {
             Ok(next) => {
+                if table_in.is_none() && !next.doc.configs.is_empty() {
+                    *table_in = inner_table;
+                }
                 part = next;
                 out.nested_links.push(inner_file);
             }
@@ -1929,8 +1939,9 @@ fn bring_history(
     link: &DesignLink,
     stack: &mut Vec<std::path::PathBuf>,
     out: &mut BreakLinkResult,
+    table_in: &mut Option<String>,
 ) -> std::result::Result<Session, String> {
-    let part = open_linked(s, link, stack, out)?;
+    let part = open_linked(s, link, stack, out, table_in)?;
     let cmd = "component.break_link";
     let text = |e: EngineError| match e {
         EngineError::BadParams { msg, .. } => msg,
@@ -2035,8 +2046,10 @@ fn bring_history(
     next.refresh();
     number_the_only_part(&mut next, s, comp, &new_ids);
     if !part.doc.configs.is_empty() {
-        let file = resolve(s.path.as_deref(), &link.path).display().to_string();
+        // A design with no table of its own has the one of a design it links.
+        let file = table_in.clone().unwrap_or_else(|| resolve(s.path.as_deref(), &link.path).display().to_string());
         if origin.with_configs {
+            let materials = next.doc.user_materials.clone();
             match bring_configurations(&mut next, &part, &copied) {
                 Ok(left_out) => {
                     if !left_out.is_empty() {
@@ -2058,7 +2071,10 @@ fn bring_history(
                             .push(format!("{name} keeps the link's own value of {}: activating a configuration row replaces it", own.join(", ")));
                     }
                 }
-                Err(why) => out.notices.push(format!("{name}: the configuration table of {file} could not be brought in: {why}")),
+                Err(why) => {
+                    next.doc_mut().user_materials = materials;
+                    out.notices.push(format!("{name}: the configuration table of {file} could not be brought in: {why}"));
+                }
             }
             next.refresh();
         } else {
@@ -2091,15 +2107,28 @@ fn bring_configurations(next: &mut Session, part: &Session, copied: &crate::cmd:
     const ROW_MATERIAL: &str = "\u{0}configuration";
     let mut source = (*part.doc).clone();
     if source.units != next.doc.units {
-        let values = source.param_values().0;
-        let lengths: Vec<String> = source
-            .params
-            .iter()
-            .filter(|p| !p.model && p.unit.is_empty() && values.get(&p.name).is_some_and(|v| v.len == 1 && v.ang == 0 && v.mass == 0))
-            .map(|p| p.name.clone())
-            .collect();
+        // A feature's input reads a number in the design's units, so its cells are written with
+        // the unit they had; a user parameter reads its cells in its own unit, which came with it.
         let units = source.units.clone();
-        source.preserve_configuration_units(&units, &lengths);
+        let values = source.param_values().0;
+        source.preserve_configuration_units(&units, &[]);
+        let inputs: BTreeSet<String> = source
+            .features
+            .iter()
+            .flat_map(|f| f.param_names.iter().zip(f.kind.inputs()).filter(|(_, (_, _, kind))| *kind == Kind::Length).map(|(n, _)| n.clone()))
+            .collect();
+        // So is a sum (`10 / 2`), as a feature's own is.
+        if let Some((Kind::Length, scale)) = unit_info(units.trim()) {
+            for row in &mut source.configs.rows {
+                for (column, cell) in source.configs.columns.iter().zip(&mut std::sync::Arc::make_mut(row).cells) {
+                    if matches!(column, Column::Param(name) if inputs.contains(name))
+                        && let Some(written) = crate::cmd::clipboard_foreign::keep_length_expression(cell, &units, scale, &values)
+                    {
+                        *cell = written;
+                    }
+                }
+            }
+        }
     }
     for (index, column) in part.doc.configs.columns.iter().enumerate() {
         if !matches!(column, Column::Material(body) if copied.config_maps.bodies.contains_key(body)) {
@@ -3053,6 +3082,69 @@ mod tests {
         assert_eq!(row_names(&opened), ["Default", "Small", "Large"]);
         assert_eq!(opened.doc.configs.columns, [solidcraft_doc::config::Column::Param("w".into())]);
         assert_eq!(shapes(&opened), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36025: an inch part into a design in mm. A number typed without a unit keeps its inches: a
+    /// user parameter's by the unit that came with it, a feature input's written into the cell.
+    #[test]
+    fn break_link_keeps_the_units_of_an_inch_parts_configurations() {
+        let dir = folder("break-configurations-inch");
+        let file = dir.join("plate.sc");
+        let mut part = Session::default();
+        run(&mut part, "document.units", json!({"units": "in"}));
+        run(&mut part, "parameters.add", json!({"name": "w", "expression": "2"}));
+        run(&mut part, "solid.box", json!({"length": "1 in", "width": "w", "height": "0.5 in", "body_name": "Plate"}));
+        let inputs = part.doc.all_param_exprs();
+        let height = inputs.iter().find(|(_, e, _)| e.starts_with("0.5")).map(|(name, _, _)| name.clone()).unwrap();
+        run(&mut part, "config.configure", json!({"params": ["w", height]}));
+        let (w_key, h_key) = ("param:w".to_string(), format!("param:{height}"));
+        run(&mut part, "config.row", json!({"name": "Small", "values": {(w_key.clone()): "1", (h_key.clone()): "0.5 / 2"}}));
+        run(&mut part, "config.row", json!({"name": "Large", "values": {(w_key): "4", (h_key): "1"}}));
+        run(&mut part, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        break_configured_link(&mut s, &file);
+        // 1 in long, so the volume in cubic inches is width x height.
+        let cubic_inches = |s: &Session| total_volume(s) / (25.4_f64 * 25.4 * 25.4);
+        assert!((cubic_inches(&s) - 4.0).abs() < 1e-6, "{}", cubic_inches(&s));
+        for (row, expected) in [("Small", 0.25), ("Default", 1.0), ("Large", 4.0)] {
+            run(&mut s, "config.activate", json!({"row": row}));
+            assert!((cubic_inches(&s) - expected).abs() < 1e-6, "{row}: {}", cubic_inches(&s));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36025: a table from a design linked inside the linked one comes through, and a design
+    /// with its own table is told the file that keeps the rows.
+    #[test]
+    fn break_link_brings_a_nested_links_configurations_and_names_its_file() {
+        let dir = folder("break-configurations-nested");
+        let (inner, outer) = (dir.join("inner.sc"), dir.join("outer.sc"));
+        save_configured_part(&inner);
+        let mut middle = Session::default();
+        run(&mut middle, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [40, 0, 0], "body_name": "Cube"}));
+        run(&mut middle, "component.insert_design", json!({"path": inner}));
+        run(&mut middle, "file.save", json!({"path": outer}));
+        for own_table in [false, true] {
+            let mut s = Session::default();
+            if own_table {
+                run(&mut s, "parameters.add", json!({"name": "d", "expression": "3 mm"}));
+                run(&mut s, "config.configure", json!({"params": ["d"]}));
+            }
+            let comp = run(&mut s, "component.insert_design", json!({"path": outer}))["component"].as_u64().unwrap();
+            let out = run(&mut s, "component.break_link", json!({"component": comp}));
+            assert_eq!((&out["history"], &out["warnings"]), (&json!(true), &json!([])), "{out}");
+            let notices: Vec<&str> = out["notices"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            if own_table {
+                assert!(notices.iter().any(|n| n.contains("inner.sc") && n.contains("Default, Small, Large")), "{out}");
+                assert!(notices.iter().all(|n| !n.contains("outer.sc")), "{out}");
+                assert_eq!(row_names(&s), ["Default"]);
+            } else {
+                assert!(notices.is_empty(), "{out}");
+                assert_eq!(row_names(&s), ["Default", "Small", "Large"]);
+                assert_eq!(s.doc.configs.columns, [solidcraft_doc::config::Column::Param("w".into())]);
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
