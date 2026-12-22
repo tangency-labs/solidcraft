@@ -6034,19 +6034,26 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         // Preserve `unretried` for any feature so a live preview can retry certified (#29568).
         return Err(if blend || res.unretried { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
     }
-    // The pieces of a joined Pattern whose copies touch keep their names when other copies are
-    // skipped: the trial has the pieces now, and is built again with the names moved.
-    if matches!(old.kind, FeatureKind::Pattern { join: true, .. }) && params.get("body_name").is_none() && params.get("body_names").is_none() {
-        let pieces = |s: &Session| {
-            let r = s.model.result(id).filter(|r| r.error.is_none() && !r.skipped)?;
-            Some((r.state.bodies.iter().filter(|b| b.feature == id).count(), r.state.pattern_body_layout(id).cloned()))
-        };
-        if let (Some((was, was_at)), Some((now, now_at))) = (pieces(s), pieces(&trial))
-            && let Some(f) = trial.doc_mut().feature_mut(id)
-            && f.move_touching_names((was, was_at.as_ref()), (now, now_at.as_ref()))
+    // The pieces of a joined Pattern keep their names when other copies are skipped, or the copies
+    // move apart or together: the trial has the pieces now, and is built again with the names moved.
+    let layout = |s: &Session| s.model.result(id).filter(|r| r.error.is_none() && !r.skipped).map(|r| r.state.pattern_body_layout(id).cloned());
+    if matches!(old.kind, FeatureKind::Pattern { join: true, .. })
+        && params.get("body_name").is_none()
+        && params.get("body_names").is_none()
+        && let (Some(was_at), Some(now_at)) = (layout(s), layout(&trial))
+    {
+        let pieces = |s: &Session| solidcraft_doc::pattern_piece_places(&s.doc, &s.model.state_before(id), &s.model.result(id)?.state, id);
+        if let (Some(was), Some(now)) = (pieces(s), pieces(&trial))
+            && was.copies == now.copies
         {
-            built_alone += trial.model.last_recomputed;
-            trial.refresh();
+            let later = trial.doc.features.iter().skip_while(|f| f.id != id).skip(1);
+            let asked = solidcraft_doc::highest_number_asked(later, &now.source);
+            if let Some(f) = trial.doc_mut().feature_mut(id)
+                && f.move_piece_names((&now.source, asked), now.copies.len(), (&was.pieces, was_at.as_ref()), (&now.pieces, now_at.as_ref()))
+            {
+                built_alone += trial.model.last_recomputed;
+                trial.refresh();
+            }
         }
     }
     // What this edit rebuilt: the trial computed the edited feature and the features after it. The
