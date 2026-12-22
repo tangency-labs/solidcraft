@@ -148,7 +148,9 @@ supported yet. Chamfer cuts a corner with an arc, a conic or a spline side the s
 side is cut back exactly, on its own curve, to its point at the chamfer distance from the corner,
 and a line joins the two cut ends. Fillet and chamfer take
 several corners at once: pick the corners, set the size once, and every corner is rounded or
-cut alike in one undo step.
+cut alike in one undo step. A fillet radius that needs the whole length of a line removes that
+line, as when both ends of a slot are rounded. A message names the line and offers **Undo**,
+because a smaller radius later does not bring the line back.
 
 Line draws a chain: each click adds a segment from the last point, and a right-click or Esc
 ends the chain. A click on the chain's first point closes the outline and ends the chain; the
@@ -185,6 +187,25 @@ the curves. Choose **Sketch tab → Modify → Move/Copy Sketch Entities** (`ske
 move or copy them, or **Sketch Scale** (`sketch.scale`) in the same panel to resize them.
 The Model tab's Move/Copy moves bodies. In scripts, `sketch.insert_svg` and
 `sketch.insert_dxf` also accept `at: [x, y]` and `scale` to position and size curves during import.
+
+A DXF from a 3D scanner or a survey has points at different heights. The Insert DXF window
+flattens it onto the sketch plane unless you tick **Keep Z (3D sketch)**. Then lines, points and
+polylines keep their Z and come in as 3D lines in a 3D sketch, one sketch per layer. Arcs, circles
+and polyline bulges come in as 3D arcs. The file's units apply. **Place by: Middle** puts the middle of the drawing at the origin in X and Y, and **File
+origin** keeps the file's own X and Y; both keep the file's heights. The **Z** box (`at_z` in
+scripts, in millimetres) moves the placed heights up or down, as X and Y move them across, so a
+floor surveyed at -1978 comes in at 0 with Z set to 1978.
+Splines, text and block inserts are left out, and the reply counts them. Insert as group and Simplify do not
+apply. In scripts, pass `three_d: true` to `sketch.insert_dxf`. Three more keys apply then:
+`layers` reads only the named layers, `by_layer: false` puts everything in one sketch, and
+`flatten: 2` snaps each closed loop that lies within 2 mm of a plane (measured after the drawing is
+placed) onto that plane. Measured corners are never exactly flat, so without `flatten` SolidCraft
+finds none of them as planar 3D loops; with it, it finds the loops that are flat enough.
+
+The Sketch Palette's **Sketch Grid** option, under **More**, hides the open sketch's grid. New
+sketches start with the choice you made last, in other designs and after a restart too. A sketch
+you already have keeps its own choice. Outside a sketch, **Grid** in the view bar's **Display**
+menu decides: with it off, selecting a plane shows no grid either.
 
 The Sketch Palette's **Construction Geometries** option hides construction curves while you
 work. A hidden construction curve cannot be picked by a click or by a box. Nothing invisible
@@ -326,7 +347,7 @@ constrain and dimension the sketch's own geometry to it. The constraint tools an
 take a model edge or vertex directly, and another sketch's curve too: the click projects it
 into the sketch first (the status line says so) and uses the projection. Projected points
 carry their projection or lost colours, Break Link sits with the projection's actions, and
-projections are listed under their sketch in the browser and history.
+projections are listed under their sketch in the browser; the history lists them too with "Show sketch contents" in its ⋯ menu.
 A consistent constraint only between projections is kept and reported as redundant, as on
 other fixed geometry. Commands can request `if_redundant: "refuse"` to refuse it instead.
 A conflicting constraint is always refused. A dimension on projected geometry alone can
@@ -451,6 +472,14 @@ another line, or a tangency. The dimension shows the distance they set. This wor
 offsets of lines, arcs and circles. A rounded convex outline whose corners can retire, and an
 offset of a spline, ellipse or conic, keep a driving distance.
 
+A dimension placed on one of an offset's own curves drives the offset's sources: the side of
+an offset rectangle dimensioned to a new length resizes the source rectangle to keep the
+offset's distance, as if the source side were dimensioned to that length plus twice the
+offset distance. This works where the offset's curves can be held one offset of their
+sources while the sketch solves — lines, arcs, and chains of them. An offset of a lone
+circle, a rounded convex outline or a spline keeps its curves derived from the source, so a
+dimension on those measures only: it is refused as driving or placed as a reference.
+
 Offsets of smooth ellipses, conics and splines follow their source after dimension changes,
 dragging and reopening a design. Their stored cubic spline has a whole-span normal-distance
 error bound of 0.002 mm. Singular tangents, curvature cusps, possible self-intersections and
@@ -524,6 +553,35 @@ keeps the alignment: the new point gets a Horizontal or Vertical constraint with
 point it lined up with, in the shape's undo step, unless the sketch already sets it. With the
 preference off, drawing lines up only with the previous point, one axis at a time.
 
+### Move and copy about world axes
+
+Open **Move/Copy Sketch Entities** (M) and select the curves or points to move. Enable
+the **3D manipulator** to use world X, Y and Z. Drag an arrow to move along its axis or
+a ring to rotate about it. The dialog accepts distances and angles for each axis.
+Enable **Create Copy** to move a copy and retain the source geometry.
+
+Enable **Move anchor** to change where the arrows and rings sit without moving the
+selected geometry or changing its preview. Place the anchor on a line with a click,
+drag it along an axis, or enter its coordinates. With sketch **Snap** on, it can snap
+to line ends, midpoints and grid spacing along a line. Turn **Move anchor** off to move
+or rotate the geometry about the new anchor.
+
+Moving supported planar geometry out of its sketch plane turns it into 3D curves.
+Complete circles and arc segments keep their exact geometry. Planar constraints and
+filled profiles no longer apply to geometry that leaves the plane. A spatial copy
+keeps those constraints and profiles on the original. **Cancel** discards the preview.
+
+Scripts call `sketch.move` with `spatial.translate` and `spatial.center` in world
+millimetres and `spatial.rotation` in degrees about X, then Y, then Z. Use the
+`spatial` form on its own, without the sketch-relative `translate`, `z`, `angle`
+or `center` fields.
+
+```json
+{"command":"sketch.move","params":{"entities":["l1"],"copy":true,"spatial":{"translate":[0,0,10],"rotation":[0,45,0],"center":[0,0,0]}}}
+```
+
+### Drawing in 3D
+
 Enable **3D Sketch** in the Sketch Palette to draw lines, arcs, splines and points off the plane.
 An [equation curve](equation-curves.md) takes a third rule, **z(t)**, there too.
 
@@ -537,9 +595,23 @@ kind of spline as a path or a rail.
 
 **3D Sketch**, in the menu of the Model tab's Sketch panel, starts such a sketch in one step: it
 asks for no plane, turns 3D Sketch on and starts 3D Line, and the view stays as it is. The sketch
-rests on the XY origin plane of the active component, so a click in empty space lands there. To
-leave that plane, snap to a vertex, edge or face of the model or to a point already drawn in 3D,
-or finish the line, click one of its points and drag the X, Y or Z arrow.
+rests on the XY origin plane of the active component. With a 3D tool, a click in empty space lands
+on the XY, YZ or ZX plane that faces the view, through the last point placed: turn the view to a
+side to draw on that side. The label beside the cursor names the plane. (A sketch on a plane you
+picked, with 3D Sketch turned on afterwards, keeps that plane for such clicks.) To land elsewhere,
+press Tab in 3D Line for another plane (see below), snap to a vertex, edge or face of the model or
+to a point already drawn in 3D, or finish the line, click one of its points and drag the X, Y or Z
+arrow.
+
+**3D Line** draws in a plane. A click that snaps to nothing lands on that plane, at any angle,
+as a line does in a flat sketch. In a sketch started with 3D Sketch it is the plane facing the
+view, as above, until you press Tab; on a plane you picked it starts parallel to that plane. It
+passes through the last point you clicked, or through the sketch origin before the first. Press Tab to
+step it through XY, YZ and ZX: draw the segments that lie in one plane, press Tab where the path
+turns into the next, and carry on. They are the active component's planes, so in a component you
+turned they turn with it. The status bar and a label beside the cursor name the plane.
+Once you have pressed Tab the plane stays as it is after each point and while you orbit, pan or
+zoom, until you press Tab again or start the tool again. In a flat sketch, and in every other tool, Tab does what it did before.
 
 **Fillet** rounds the corner where two 3D lines share an end point, for the bends of a tube or
 pipe path: pick the two lines and give the radius. Both lines are shortened and a 3D arc in
@@ -696,7 +768,8 @@ far within the edge it lies. Click the side of the circle that faces away from t
 measure to that far edge instead. Where you place the dimension picks the direction, as for two
 points: above or below them, the horizontal distance; beside them, the vertical distance. A
 horizontal distance goes to the circle's leftmost or rightmost point, whichever side of the
-centre you clicked, and a vertical one to its lowest or highest. In scripts, `far` lists the
+centre you clicked, and a vertical one to its lowest or highest. The same holds for a round
+edge of a body, such as a hole's rim, clicked straight in the view. In scripts, `far` lists the
 circles measured to their far edge:
 `{"command": "sketch.dimension", "params": {"entities": ["origin", "c1"], "far": ["c1"], "type": "horizontal"}}`.
 
@@ -746,6 +819,14 @@ so the constraint to change or remove is easy to find. Constraints that are only
 by others, still holding) keep their usual look. Preferences › Sketch › **Conflicting geometry in
 the conflict colour** (on by default) turns this off: then only the glyphs and dimensions of the
 failing constraints are red, as in earlier versions.
+
+With **Constraints** visible and no tool or dialog open, the Sketch Palette offers
+**Select redundant constraints** when the solver finds individual geometric constraints
+implied by others. For example, two horizontal lines are already parallel. Select the
+redundant constraints to highlight their symbols, then press **Delete** to remove them
+or **Esc** to clear the selection. One undo restores the deleted constraints.
+The selection leaves out dimensions, constraints held by groups or owned by patterns,
+and shared midpoint symbols whose deletion could remove other constraints.
 
 ## Profiles
 

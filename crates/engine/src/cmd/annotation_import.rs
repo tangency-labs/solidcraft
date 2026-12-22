@@ -17,7 +17,6 @@ use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
 use solidcraft_doc::naming::{edge_names, face_names, face_spot};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::gdt::{Characteristic, DatumReference, MaterialModifier, Zone, ZoneShape};
-use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{PmiItem, PmiMaterial, PmiMeasured, PmiToleranceKind, PmiZone, StepImport};
 
 use super::standard_of;
@@ -131,9 +130,8 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
             }
             _ => {
                 let edge = edge_names(b).get(which).filter(|n| !n.is_empty()).cloned().ok_or("its edge has no name")?;
-                // The box goes beside the edge's start, from the body's record.
-                let record = b.body.record();
-                let start = record.edges.get(which).and_then(|e| record.vertices.get(e.vertices[0] as usize)).map(|v| Vec3::from(v.point));
+                // The box goes beside the edge's start vertex.
+                let start = b.body.topology().edge_vertices(which).and_then(|[v, _]| b.body.vertex_point(v as usize));
                 let local = start.map(|p| on.to_local(p)).map_or([0.0, 0.0], |p| [p.x, p.y]);
                 Ok((
                     ModelControls::Edge {

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel as kernel;
 use solidcraft_kernel::api::{Loop2, Plane, Seg2, Vec2, Vec3};
+use solidcraft_sketch::Sketch;
 
 use super::{ModelState, SolvedSketch};
 use crate::config::ExactSketchCurves;
@@ -29,7 +30,116 @@ pub(crate) struct ShapeSection<'a> {
 /// The pieces a sketch curve is drawn as, which its parameter runs through
 /// ([`crate::LoftConnectorPoint`]): a free-form curve's exact pieces, else its segments.
 fn curve_pieces(ss: &SolvedSketch, ci: usize) -> Vec<Seg2> {
-    ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci))
+    sketch_curve_pieces(&ss.sketch, ci)
+}
+
+fn sketch_curve_pieces(sketch: &Sketch, ci: usize) -> Vec<Seg2> {
+    sketch.exact_segs(ci).unwrap_or_else(|| sketch.segs(ci))
+}
+
+impl Document {
+    /// Whether a loft has a connector with a point on sketch `sketch`.
+    pub fn has_loft_connectors_on(&self, sketch: u64) -> bool {
+        self.features
+            .iter()
+            .any(|f| connector_sections(&f.kind).is_some_and(|(connectors, sections)| !connectors.is_empty() && sections.contains(&Some(sketch))))
+    }
+
+    /// A Break or Trim took sketch `sketch` from `before` to `after`: each loft connector's point
+    /// on a curve it cut stays where it was, on the piece that now holds it. A point no piece
+    /// holds is left as it is. A section of such a Surface Loft that lists its curves takes the
+    /// new pieces of the ones it lists, so it keeps its whole run and the point's curve is on it.
+    pub fn follow_loft_connectors(&mut self, sketch: u64, before: &Sketch, after: &Sketch) {
+        // The curves the cut made: none when it only shortened a curve.
+        let made: Vec<usize> =
+            (0..after.curves.len()).filter(|&i| after.curves.get(i).is_some_and(|c| before.curve_index(&c.id).is_none())).collect();
+        let moved = |point: &LoftConnectorPoint| -> Option<LoftConnectorPoint> {
+            let p = on_curve(&sketch_curve_pieces(before, before.curve_index(&point.curve)?), point.at)?;
+            let tolerance = on_section_tolerance(&sketch_curve_pieces(before, before.curve_index(&point.curve)?));
+            let kept = after.curve_index(&point.curve);
+            if kept.and_then(|i| on_curve(&sketch_curve_pieces(after, i), point.at)).is_some_and(|q| q.dist(p) <= tolerance) {
+                return None;
+            }
+            kept.into_iter()
+                .chain(made.iter().copied())
+                .filter_map(|i| {
+                    let (at, distance) = curve_fraction(&sketch_curve_pieces(after, i), p, None)?;
+                    let curve = after.curves.get(i)?.id.clone();
+                    (distance <= tolerance).then_some((distance, LoftConnectorPoint { curve, at }))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, point)| point)
+        };
+        // Each new curve with the one it was cut from: the one its middle lay on.
+        let cut_from: Vec<(String, String)> = made
+            .iter()
+            .filter_map(|&i| {
+                let middle = on_curve(&sketch_curve_pieces(after, i), 0.5)?;
+                let old = (0..before.curves.len()).find(|&j| {
+                    let pieces = sketch_curve_pieces(before, j);
+                    curve_fraction(&pieces, middle, None).is_some_and(|(_, distance)| distance <= on_section_tolerance(&pieces))
+                })?;
+                Some((before.curves.get(old)?.id.clone(), after.curves.get(i)?.id.clone()))
+            })
+            .collect();
+        let ids: Vec<u64> = self.features.iter().map(|f| f.id).collect();
+        for id in ids {
+            let Some(f) = self.feature(id) else { continue };
+            let Some((connectors, sections)) = connector_sections(&f.kind) else { continue };
+            if connectors.is_empty() || !sections.contains(&Some(sketch)) {
+                continue;
+            }
+            let lists_cut = matches!(&f.kind, FeatureKind::SurfaceLoft { sections, .. }
+                if sections.iter().any(|s| s.body.is_none() && s.sketch.0 == sketch && cut_from.iter().any(|(old, _)| s.curves.contains(old))));
+            let mut changes = Vec::new();
+            for (c, connector) in connectors.iter().enumerate() {
+                for (s, point) in connector.points.iter().enumerate() {
+                    if sections.get(s) == Some(&Some(sketch))
+                        && let Some(new) = moved(point)
+                    {
+                        changes.push((c, s, new));
+                    }
+                }
+            }
+            if changes.is_empty() && !lists_cut {
+                continue;
+            }
+            if let Some(f) = self.feature_mut(id)
+                && let FeatureKind::Loft { connectors, .. } | FeatureKind::SurfaceLoft { connectors, .. } = &mut f.kind
+            {
+                for (c, s, new) in changes {
+                    if let Some(point) = connectors.get_mut(c).and_then(|x| x.points.get_mut(s)) {
+                        *point = new;
+                    }
+                }
+            }
+            if let Some(f) = self.feature_mut(id)
+                && let FeatureKind::SurfaceLoft { sections, .. } = &mut f.kind
+            {
+                for section in sections.iter_mut().filter(|s| s.body.is_none() && s.sketch.0 == sketch) {
+                    for (old, new) in &cut_from {
+                        if let Some(i) = section.curves.iter().position(|c| c == old)
+                            && !section.curves.contains(new)
+                        {
+                            section.curves.insert(i + 1, new.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A loft's connectors and the sketch each of its sections is drawn in (`None` for a section
+/// picked from a body's edges).
+fn connector_sections(kind: &FeatureKind) -> Option<(&[LoftConnector], Vec<Option<u64>>)> {
+    match kind {
+        FeatureKind::Loft { sections, connectors, .. } => Some((connectors, sections.iter().map(|s| Some(s.sketch.0)).collect())),
+        FeatureKind::SurfaceLoft { sections, connectors, .. } => {
+            Some((connectors, sections.iter().map(|s| s.body.is_none().then_some(s.sketch.0)).collect()))
+        }
+        _ => None,
+    }
 }
 
 /// The point of a curve (its `pieces`) at the fraction `at` of its parameter (solidcore's
@@ -562,7 +672,7 @@ fn handles_of(
 /// `at`, when given, asks for a new connector through that point ([`LoftHandles::proposed`]).
 pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, component: u64, at: Option<&LoftHandleAt>) -> Result<LoftHandles> {
     match kind {
-        FeatureKind::Loft { sections, rails, centerline, connectors, leave, continuity, .. } => {
+        FeatureKind::Loft { sections, rails, centerline, connectors, leave, continuity, measured_spacing, .. } => {
             if sections.iter().any(|s| s.point.is_some()) {
                 return Err(DocError::Invalid("a loft to a point has no connectors or end arrows".into()));
             }
@@ -590,12 +700,14 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             // with holes or rails takes no end angle, and has none).
             let plain = rails.is_empty() && !holes;
             let flat: Vec<bool> = joins.iter().flatten().copied().collect();
+            let homogeneous_spacing = !*measured_spacing;
             let frames: EndFrames = Box::new(move |shape: &kernel::LoftShape, secs: &[(Plane, Vec<Seg2>)]| {
                 if !plain {
                     return None;
                 }
                 let outlines: Vec<(Plane, Loop2)> = secs.iter().map(|(p, segs)| (*p, Loop2 { segs: segs.clone() })).collect();
-                kernel::loft_end_frames(&outlines, &flat, shape).ok()
+                let shape = kernel::LoftShape { homogeneous_spacing, ..shape.clone() };
+                kernel::loft_end_frames(&outlines, &flat, &shape).ok()
             });
             let refused = if !rails.is_empty() {
                 LeaveRefused::both(RAILS_TAKE_NO_LEAVE)
@@ -610,16 +722,17 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             };
             handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, at)
         }
-        FeatureKind::SurfaceLoft { sections, rails, rail_fit, connectors, leave, continuity, .. } => {
+        FeatureKind::SurfaceLoft { sections, rails, rail_fit, connectors, leave, continuity, measured_spacing, .. } => {
             let mut found = Vec::with_capacity(sections.len());
-            for sec in sections {
+            for (i, sec) in sections.iter().enumerate() {
                 if sec.body.is_some() || super::surface::section_in_space(st, sec) {
                     return Err(DocError::Invalid(
                         "not supported yet: connectors and end arrows on a surface loft through 3D sketch curves or a body's edges".into(),
                     ));
                 }
                 let raw = super::surface::loft_section_sketch(doc, st, sec)?;
-                found.push(super::surface::planar_loft_section_in(doc, raw, component, sec)?);
+                let section = super::surface::planar_loft_section_in(doc, raw, component, sec);
+                found.push(section.map_err(|e| super::surface::in_loft_section(e, i, raw))?);
             }
             let sections: Vec<ShapeSection> = found.iter().map(|(ss, segs)| ShapeSection { ss, segs: segs.as_slice() }).collect();
             let joins: Vec<Vec<bool>> = sections.iter().map(|s| super::surface::section_joins(s.ss, s.segs)).collect();
@@ -630,8 +743,10 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             // The frames of the sheet as it is built, through the same sections and rails.
             let fit = super::kernel_rail_fit(*rail_fit);
             let (frame_joins, frame_rails) = (joins.clone(), rails.clone());
+            let homogeneous_spacing = !*measured_spacing;
             let frames: EndFrames = Box::new(move |shape: &kernel::LoftShape, secs: &[(Plane, Vec<Seg2>)]| {
-                kernel::loft_sheet_end_frames(secs, &frame_joins, &frame_rails, fit, shape).ok()
+                let shape = kernel::LoftShape { homogeneous_spacing, ..shape.clone() };
+                kernel::loft_sheet_end_frames(secs, &frame_joins, &frame_rails, fit, &shape).ok()
             });
             let refused = if !rails.is_empty() {
                 LeaveRefused::both(RAILS_TAKE_NO_LEAVE)

@@ -66,7 +66,8 @@ pub struct CornerJoinParams {
     pub covering: SheetRimName,
     /// The central edge name of the covered flange.
     pub covered: SheetRimName,
-    /// Butt by default, including an explicit null.
+    /// Butt by default, including an explicit null: a rip, with both flanges cut back square from
+    /// the corner's diagonal by half the gap.
     #[serde(default)]
     pub kind: Option<CornerJoinType>,
     /// Partial overlap's distance. Ignored by Butt and Full Overlap.
@@ -90,7 +91,8 @@ pub struct FlangeCornerParams {
     pub covering: SheetRimName,
     /// The source rim of the covered flange.
     pub covered: SheetRimName,
-    /// Butt by default, including an explicit null.
+    /// Butt by default, including an explicit null: a rip, with both flanges cut back square from
+    /// the corner's diagonal by half the gap.
     #[serde(default)]
     pub kind: Option<CornerJoinType>,
     /// Partial overlap's distance. Ignored by Butt and Full Overlap.
@@ -155,15 +157,27 @@ impl JsonSchema for FlangeEdges {
         let point = generator.subschema_for::<Point3>();
         let angle = generator.subschema_for::<AngleExpr>();
         let height = generator.subschema_for::<LengthExpr>();
+        let relief = json_schema!({
+            "description": "The bend relief asked for at the junction after this segment (never the last segment of an edge, nor a junction the next segment merges across): a notch `width` across the junction, centred on it, from `depth` before the deeper bend line out to the nearer far edge; width and depth default to the rule's relief_width and relief_depth. `notch` is no relief; `tear` is the junction's own cut with no width, started `depth` deeper; `round` is refused.",
+            "type": "object",
+            "properties": {
+                "shape": {"enum": ["straight", "rectangular", "obround", "tear", "notch"]},
+                "width": {"anyOf": [height.clone(), {"type": "null"}]},
+                "depth": {"anyOf": [height.clone(), {"type": "null"}]}
+            },
+            "required": ["shape"],
+            "additionalProperties": false
+        });
         let segment = json_schema!({
-            "description": "One stretch of the edge: from and to are fractions 0…1 of the stretch the sheet still has there (the first from is 0, the last to is 1, and each from is the to of the one before); angle, height and flip are its own where given.",
+            "description": "One stretch of the edge: from and to are fractions 0…1 of the stretch the sheet still has there (the first from is 0, the last to is 1, and each from is the to of the one before); angle, height, flip and relief are its own where given.",
             "type": "object",
             "properties": {
                 "from": {"type": "number", "minimum": 0, "maximum": 1},
                 "to": {"type": "number", "minimum": 0, "maximum": 1},
                 "angle": {"anyOf": [angle, {"type": "null"}]},
                 "height": {"anyOf": [height, {"type": "null"}]},
-                "flip": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}
+                "flip": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+                "relief": {"anyOf": [relief, {"type": "null"}]}
             },
             "required": ["from", "to"],
             "additionalProperties": false
@@ -558,8 +572,9 @@ pub struct FlangeParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
-    /// Base and contour: the sheet metal rule, by name. Default: the active rule. Ignored by an
-    /// edge flange, which takes its sheet's.
+    /// Base and contour: the sheet metal rule, by name. Default: the active rule. An edge flange
+    /// takes its sheet's: that rule's name is accepted, another is refused (`k_factor` or
+    /// `bend_allowance` gives its bends another K-factor; the rule was ignored before #32315).
     #[serde(default)]
     pub rule: Option<String>,
     /// Base: the thickness goes to the other side of the sketch plane. Contour: the material goes
@@ -627,6 +642,18 @@ pub struct FlangeParams {
     /// Edge: how far each flange's flat runs on past its bend's end. Default: 0.
     #[serde(default)]
     pub end_extension: Option<LengthExpr>,
+    /// Edge: the K-factor these flanges' bends unfold by, 0 to 1, in place of the rule's; the
+    /// folded part is the same, the flat differs. Not with `bend_allowance`. Refused on a base or
+    /// contour flange. Default: the rule's.
+    #[serde(default)]
+    pub k_factor: Option<super::types::NumberExpr>,
+    /// Edge: the bend allowance of each of these flanges' bends, the flat length of its bend
+    /// zone at the bend's own angle, more than 0, in place of the rule's K-factor: the bend
+    /// unfolds by the K-factor (allowance / angle in radians − radius) / thickness, which may lie
+    /// outside 0 to 1 as a measured allowance does. Not with `k_factor`. Refused on a base or
+    /// contour flange. Default: none.
+    #[serde(default)]
+    pub bend_allowance: Option<LengthExpr>,
     /// Edge: the sheet metal body. Default: the sheet with an edge nearest the first point.
     #[serde(default)]
     pub body: Option<String>,
@@ -926,15 +953,15 @@ pub struct FoldParams {
     /// The fold line: a line of `sketch`, by id. Required unless `points` is given; ignored then.
     #[serde(default)]
     pub curve: Option<String>,
-    /// The bend angle. Default: 90 deg.
+    /// The bend angle: more than 0 and at most 180 deg. Default: 90 deg.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
     /// The inner bend radius. Default: the sheet's rule's.
     #[serde(default)]
     pub radius: Option<LengthExpr>,
     /// Where the line sits in the bend zone: its centre (centerline), its start or end, from the
-    /// side that stays, or the mould line (mould: where the outer faces meet). Default:
-    /// centerline.
+    /// side that stays, or the mould line (mould: where the outer faces meet; a fold of 180 deg has
+    /// none). Default: centerline.
     #[serde(default)]
     pub position: Option<FoldPosition>,
     /// A point on the side that stays, on the sheet. The fold is made with the side it lies on,

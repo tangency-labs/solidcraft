@@ -16,9 +16,10 @@
 //!   them, so any kernel takes any body.
 //! - **Configuration:** the kernel runs with the opt-in fixes the application names
 //!   ([`set_fixes`], by `UpstreamFixes` flag name); which ones is the application's choice, never
-//!   ops'. Everything else about the kernel (its tolerances, context, caches) is the kernel's
-//!   default: ops offers no way to change it, so every kernel the session makes is configured
-//!   alike ([`fresh`]). Each call takes them as it starts. A thread may name its own
+//!   ops'. One that names none runs with none, or in a build with the feature `all-fixes` with
+//!   every one from its first call on. Everything else about the kernel (its tolerances,
+//!   context, caches) is the kernel's default: ops offers no way to change it, so every kernel
+//!   the session makes is configured alike ([`fresh`]). Each call takes them as it starts. A thread may name its own
 //!   ([`set_thread_fixes`]), so tests with different fixes run side by side without racing
 //!   (#2983).
 //! - **Panics:** a panic inside a call is caught; the call's kernel, which it may have left
@@ -47,7 +48,7 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
-use solidcore::kernel::{CancelToken, Kernel, KernelOptions, UpstreamFixes};
+use solidcore::kernel::{CancelToken, ContactReadings, Kernel, KernelOptions, UpstreamFixes};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::BrepEdit;
@@ -220,6 +221,48 @@ pub fn certifies() -> bool {
     CERTIFY.with(Cell::get)
 }
 
+/// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]),
+/// putting back the thread's own after it, also when `f` panics.
+fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
+    struct Restore(ContactReadings);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONTACTS.with(|c| c.replace(std::mem::take(&mut self.0)));
+        }
+    }
+    let _restore = Restore(CONTACTS.with(|c| c.replace(readings)));
+    f()
+}
+
+/// `attempt`, an operation whose booleans may fail because an intersection took a narrow strip
+/// where two surfaces coincide for a line along which they touch, or the other way round
+/// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480). Near the tolerance
+/// the two cannot always be told apart, so where the first answer does not stand (`stands`) and
+/// some contact was in doubt, the operation runs again with every such contact read the other
+/// way. The first answer that stands is returned, and the first of all where none does, with
+/// its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
+///
+/// `stands` is asked of an answer only where a contact was in doubt. It is to be `true` for
+/// stopped work, which is then passed on and not tried again.
+pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let readings = ContactReadings::default();
+    let first = reading_contacts(readings.clone(), &mut attempt);
+    let mut others = readings.others().peekable();
+    if others.peek().is_none() || stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    for other in others {
+        let answer = reading_contacts(ContactReadings::by(other), &mut attempt);
+        if stands(&answer) {
+            return answer;
+        }
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
 /// The names of the fixes the kernel runs with now.
 #[must_use]
 pub fn fixes() -> Vec<&'static str> {
@@ -237,7 +280,20 @@ fn current_fixes() -> UpstreamFixes {
     FIXES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .unwrap_or_default()
+        .unwrap_or_else(unnamed_fixes)
+}
+
+/// The fixes of a process that has named none: every one of them in a build with the feature
+/// `all-fixes`, none without it. An application whose choice is all of them turns the feature on,
+/// so that its first call runs with them as every later one does: named by a call
+/// ([`set_fixes`]) they reach only the calls after it, and the same operation came out
+/// differently before and after.
+fn unnamed_fixes() -> UpstreamFixes {
+    if cfg!(feature = "all-fixes") {
+        UpstreamFixes::all()
+    } else {
+        UpstreamFixes::default()
+    }
 }
 
 /// Installs the failure callback (`None` removes it). It runs with no lock held; a call to ops
@@ -281,6 +337,118 @@ fn fresh() -> Kernel {
 fn most_idle() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
+}
+
+/// `work` on each of `items` (ops calls of its own, on bodies), the answers in the items' order:
+/// on up to [`most_idle`] threads, each running its calls as this thread's run (its fixes, its
+/// "Certify geometry", its fuel and its stop token). On one item, in the browser build (no
+/// threads), while a call profile is being collected ([`profiled`] reads this thread's) or when
+/// the system refuses a thread, the items run here in turn. On an error the items not yet
+/// started are skipped and the first error in the items' order is returned.
+///
+/// # Errors
+/// The first of `work`'s, in the items' order; [`Error::Internal`] for an item whose work
+/// panicked.
+pub(crate) fn map_parallel<T, R, F>(items: Vec<T>, work: F) -> Result<Vec<R>>
+where
+    T: Send,
+    R: Send,
+    F: Fn(T) -> Result<R> + Sync,
+{
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let n = items.len();
+    let workers = n.min(most_idle());
+    #[cfg(feature = "profile")]
+    let force_serial = PROFILES.with(|p| p.borrow().is_some());
+    #[cfg(not(feature = "profile"))]
+    let force_serial = false;
+    // a panic in `work` is the item's Error::Internal here as on the workers
+    let guarded = |item: T| {
+        catch_unwind(AssertUnwindSafe(|| work(item))).unwrap_or_else(|p| {
+            Err(Error::Internal(format!(
+                "map_parallel: {}",
+                message(p.as_ref())
+            )))
+        })
+    };
+    if cfg!(target_arch = "wasm32") || workers <= 1 || force_serial {
+        return items.into_iter().map(guarded).collect();
+    }
+    let inputs: Vec<Mutex<Option<T>>> = items.into_iter().map(|i| Mutex::new(Some(i))).collect();
+    let outputs: Vec<Mutex<Option<Result<R>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let (fixes, certify) = (current_fixes(), certifies());
+    let contacts = CONTACTS.with(|c| c.borrow().clone());
+    let (fuel, token) = (crate::fuel::current(), crate::cancel::current());
+    let run_loop = || loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let idx = next.fetch_add(1, Ordering::AcqRel);
+        let Some(slot) = inputs.get(idx) else {
+            break;
+        };
+        let Some(item) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+            continue;
+        };
+        let res = guarded(item);
+        if res.is_err() {
+            stop.store(true, Ordering::Release);
+        }
+        if let Some(out) = outputs.get(idx) {
+            *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(res);
+        }
+    };
+    let as_caller = || {
+        with_thread_fixes(fixes, || {
+            certifying(certify, || {
+                reading_contacts(contacts.clone(), || {
+                    crate::fuel::within(fuel, || match &token {
+                        Some(t) => crate::cancel::within(t, run_loop),
+                        None => run_loop(),
+                    });
+                });
+            });
+        });
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            // a thread the system refuses leaves its share to the others and this one
+            let _ = std::thread::Builder::new().spawn_scoped(scope, as_caller);
+        }
+        // this thread already runs under its own fixes, fuel and stop token: it takes its share
+        // as it is (joining its token again would count each poll of a counted token twice)
+        run_loop();
+    });
+    outputs
+        .into_iter()
+        .map(|o| {
+            o.into_inner()
+                .unwrap_or_else(PoisonError::into_inner)
+                .unwrap_or(Err(Error::Exception))
+        })
+        .collect()
+}
+
+/// The memos the calls this thread makes share, when the application named none
+/// ([`set_shared_memos`]): every kernel a call or its workers run on shares them for the call
+/// ([`run_with`], [`run_parallel`]), so what one of this thread's calls worked out serves its
+/// next ones, whichever pooled kernel each ran on, and other threads' calls add nothing to them.
+/// `None` when the application named memos: those are every kernel's already ([`fresh`]).
+fn thread_memos() -> Option<SharedMemos> {
+    let named = SHARED_MEMOS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some();
+    if named {
+        return None;
+    }
+    Some(THREAD_MEMOS.with(|m| {
+        m.borrow_mut()
+            .get_or_insert_with(SharedMemos::default)
+            .clone()
+    }))
 }
 
 /// A kernel for a call: the idle one given back last, or a fresh one when none is idle.
@@ -373,6 +541,9 @@ where
         let cancel = k.cancel.clone();
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
+        let contacts = k.contact_readings().clone();
+        // the caller's memos, which a pooled kernel may hold another thread's in place of
+        let memos = k.shared_memos();
         let call = CURRENT.with(Cell::get);
         #[cfg(test)]
         let counter_fn = COUNTED.with(Cell::get).map(|(counter, _)| counter);
@@ -404,17 +575,21 @@ where
             for _ in 1..workers {
                 let run_loop = &run_loop;
                 let stop = &stop;
+                let memos = &memos;
                 let cancel = cancel.clone();
+                let contacts = contacts.clone();
                 handles.push(scope.spawn(move || {
                     CURRENT.with(|c| c.set(call));
                     IN_CALL.with(|d| d.set(1));
                     let _depth = WorkerDepth;
                     let mut wk = take();
+                    wk.share_memos(memos);
                     start_clean(&mut wk);
                     wk.fixes = fixes;
                     wk.cancel.clone_from(&cancel);
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
+                    wk.set_contact_readings(contacts);
                     #[cfg(test)]
                     let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
                     run_loop(&mut wk);
@@ -492,10 +667,16 @@ where
 struct Empty(Option<(u64, u64)>);
 
 thread_local! {
+    /// The memos this thread's calls share when the application names none ([`thread_memos`]).
+    static THREAD_MEMOS: std::cell::RefCell<Option<SharedMemos>> =
+        const { std::cell::RefCell::new(None) };
     /// This thread's own fixes, when it named some ([`set_thread_fixes`]).
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
     /// This thread's "Certify geometry" ([`certifying`]).
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
+    /// How this thread's calls read contacts ([`settling_contacts`]).
+    static CONTACTS: std::cell::RefCell<ContactReadings> =
+        std::cell::RefCell::new(ContactReadings::default());
     /// How many kernel calls this thread is inside: a panic now is caught ([`run_on`]).
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
     /// Whether this thread is running the failure callback.
@@ -520,6 +701,44 @@ thread_local! {
     /// The last kernel error the call running on this thread typed into an [`Error`] ([`noted`]):
     /// its kind's code, its operation, its class, and the name of the variant it became.
     static NOTED: Cell<Option<(u16, &'static str, ErrorClass, &'static str)>> = const { Cell::new(None) };
+    /// The kernel's own statement of a kernel error the call running on this thread typed into
+    /// a bare status ([`keep_words`]), with that error's kind's code and operation.
+    static WORDS: std::cell::RefCell<Option<(u16, &'static str, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Keeps the kernel's own statement of `e` for the call running on this thread, where the call
+/// types `e` itself (into a bare status, [`Error::is_generic_kernel_failure`]) and answers with
+/// it as its refusal: such a refusal never reaches the session as the kernel's error, so its
+/// words would be lost ([`take_failure_detail`], solidcraft#29646). They become the call's
+/// failure detail only if the call refuses with a bare status noted from `e` ([`noted`]): a call
+/// that recovers and refuses with something else, or types another kernel error last, leaves
+/// none. Outside a call it does nothing.
+pub(crate) fn keep_words(e: &SolidError) {
+    if in_call() {
+        // (a thread being torn down keeps nothing)
+        let _ =
+            WORDS.try_with(|w| w.replace(Some((e.kind().code(), e.operation(), e.to_string()))));
+    }
+}
+
+/// The words [`keep_words`] kept, for a call that refused with `failed`: only where `failed` is a
+/// bare status and the last kernel error the call noted ([`noted`]) is the one the words are of,
+/// typed into that status.
+fn kept_words(
+    failed: Option<&Error>,
+    noted: Note,
+    words: Option<(u16, &'static str, String)>,
+) -> Option<String> {
+    let (Some(e), Some((kind, operation, _, typed)), Some((of_kind, of_operation, words))) =
+        (failed, noted, words)
+    else {
+        return None;
+    };
+    (e.is_generic_kernel_failure()
+        && typed == e.name()
+        && kind == of_kind
+        && operation == of_operation)
+        .then_some(words)
 }
 
 /// `r`, the kernel's error `e` as ops types it, noted for the call running on this thread: when
@@ -542,9 +761,40 @@ pub(crate) fn note() -> Note {
     NOTED.try_with(Cell::get).ok().flatten()
 }
 
+/// The failure code this thread holds for [`take_failure_code`], kept: an attempt that may
+/// fail on calls of its own takes it before, and puts it back with [`code_back`] where it gives
+/// up, so the code stays the failure the caller is answered with.
+pub(crate) fn code_now() -> Option<FailureCode> {
+    CODE.with(Cell::get)
+}
+
+/// Puts back a code taken with [`code_now`], forgetting any set since.
+pub(crate) fn code_back(c: Option<FailureCode>) {
+    CODE.with(|cell| cell.set(c));
+}
+
 /// Puts back a note taken with [`note`], forgetting what was noted since.
 pub(crate) fn note_back(n: Note) {
     let _ = NOTED.try_with(|c| c.set(n));
+}
+
+/// The failure code and the kernel's words the last failed call on this thread left
+/// ([`take_failure_code`], [`take_failure_detail`]), for work that tries a call and gives it up
+/// to put back ([`failure_back`]): a refusal it returns reports as the one before the try.
+pub(crate) type Failed = (Option<FailureCode>, Option<String>);
+
+/// The failure code and words to put back with [`failure_back`], left in place.
+pub(crate) fn failed_so_far() -> Failed {
+    (
+        CODE.try_with(Cell::get).ok().flatten(),
+        DETAIL.try_with(|d| d.borrow().clone()).ok().flatten(),
+    )
+}
+
+/// Puts back what [`failed_so_far`] took, forgetting what failed since.
+pub(crate) fn failure_back((code, detail): Failed) {
+    let _ = CODE.try_with(|c| c.set(code));
+    let _ = DETAIL.try_with(|d| d.replace(detail));
 }
 
 /// [`noted`] for a kernel error already taken apart: its kind's code, its operation and its
@@ -800,10 +1050,19 @@ fn run_with<T: Answer>(
     if token.as_ref().is_some_and(CancelToken::is_cancelled) {
         return Err(Error::Cancelled);
     }
-    let mut k = take();
+    // A call whose polls are counted runs on a fresh kernel: the memos a pooled kernel holds of
+    // its own change no result, only the work, so what they hold, which depends on the calls that
+    // ran on it before (other threads' among them), would change the count. The memos kernels
+    // share it shares as every call does: the application's, or this thread's.
+    let counted = token.as_ref().is_some_and(|c| c.polls().is_some());
+    let mut k = if counted { fresh() } else { take() };
+    if let Some(memos) = thread_memos() {
+        k.share_memos(&memos);
+    }
     start_clean(&mut k);
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
+    k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
     let tank = crate::fuel::limit(call).map(CancelToken::with_fuel);
@@ -822,8 +1081,9 @@ fn run_with<T: Answer>(
     // the operands as they come in, for a call that consumes them, when someone will read them
     let snapshot = (before && hook.is_some()).then(|| written(&k, inputs));
     STOPPED.with(|d| d.set(None));
-    // a kernel error an earlier call typed is not this call's
+    // a kernel error an earlier call typed is not this call's, nor its words
     NOTED.with(|n| n.set(None));
+    WORDS.with(|w| w.replace(None));
     // this thread collects profiles: the call's alone (earlier calls on this kernel left
     // records in it, dropped here)
     #[cfg(feature = "profile")]
@@ -864,6 +1124,7 @@ fn run_with<T: Answer>(
         .map_or_else(|| tank.as_ref().and_then(CancelToken::out_of_fuel), |e| e.0);
     TANK.with(|t| t.replace(None));
     let noted = NOTED.with(Cell::take);
+    let words = WORDS.with(std::cell::RefCell::take);
     let mut kernel_code = None;
     let (r, fit) = match caught {
         // Cancelled during the call: no result, even one the kernel finished first, and a
@@ -914,6 +1175,13 @@ fn run_with<T: Answer>(
         Ok(v) => v.refusal(),
         Err(e) => Some(e.clone()),
     };
+    // a bare status the call typed from a kernel error itself: the kernel's words it kept, as a
+    // call that failed with the kernel's error leaves them (solidcraft#29646)
+    if kernel_code.is_none() {
+        if let Some(words) = kept_words(failed.as_ref(), noted, words) {
+            DETAIL.with(|d| d.replace(Some(words)));
+        }
+    }
     let why = failed.map(|e| {
         // the kernel's error the call failed with, or the one its refusal is as ops typed it
         let code = kernel_code.unwrap_or_else(|| match noted {
@@ -1022,8 +1290,13 @@ pub fn with_body<T: Answer>(
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
-    run_on(call, &[("brep", body)], |k| {
+    let mut stale = false;
+    let r = run_on(call, &[("brep", body)], |k| {
         let mut b = body.lock();
+        // (not upstream) a retry that must find the body as its failed attempt left it
+        // ([`crate::body::expecting_unchanged`]) keeps nothing on a body changed since
+        let edits = b.edits();
+        stale = crate::body::changed_since_expected(body, edits);
         // the kernel puts the body back on a refusal or a panic; the panic is caught again
         // here only to release the body before it goes on
         let log_before = k.blend_face_log.clone();
@@ -1032,17 +1305,25 @@ pub fn with_body<T: Answer>(
             b.with_rollback(
                 |br| f(k, br),
                 |result| {
-                    committed = kept(result);
+                    committed = kept(result) && !stale;
                     committed
                 },
             )
         }));
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
+            // put back as it was: as it was counted
+            b.reset_edits(edits);
+        } else {
+            crate::body::expected_change_kept(body);
         }
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
-    })
+    });
+    if stale {
+        return Err(Error::ChangedMeanwhile);
+    }
+    r
 }
 
 /// [`with_body`] for an edit that proves its input and its result (a [`crate::Contract::Proved`]
@@ -1070,8 +1351,12 @@ pub(crate) fn with_body_proof<T: Answer>(
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
-    run_on(call, &[("brep", body)], |k| {
+    let mut stale = false;
+    let r = run_on(call, &[("brep", body)], |k| {
         let mut b = body.lock();
+        // (not upstream) as [`with_body`]: a retry keeps nothing on a body changed since its attempt
+        let edits = b.edits();
+        stale = crate::body::changed_since_expected(body, edits);
         let (brep, proof) = b.take_proof();
         let mut made = crate::body::Proof::default();
         let log_before = k.blend_face_log.clone();
@@ -1082,7 +1367,7 @@ pub(crate) fn with_body_proof<T: Answer>(
             brep.with_rollback(
                 |br| f(k, br, proof, &mut made),
                 |result| {
-                    committed = kept(result);
+                    committed = kept(result) && !stale;
                     committed
                 },
             )
@@ -1090,12 +1375,18 @@ pub(crate) fn with_body_proof<T: Answer>(
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
             k.work_counters.set_cylinder_rings(rings_before);
+            b.reset_edits(edits);
         } else {
             b.keep_proof(made);
+            crate::body::expected_change_kept(body);
         }
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
-    })
+    });
+    if stale {
+        return Err(Error::ChangedMeanwhile);
+    }
+    r
 }
 
 /// [`with_body`] for a ray fire (#24499): `f` gets, beside the B-rep, the slot of the search
@@ -1242,6 +1533,33 @@ pub fn measure_body<T: Answer>(
         let mut copy = copy.unwrap_or_else(|p| resume_unwind(p))?;
         f(k, &mut copy)
     })
+}
+
+/// [`measure_body`] of a body nobody else reads, which it takes: `f` runs on the body's own
+/// B-rep, not on a copy of it, since nothing reads the body after `f` (what `f` leaves on it, a
+/// cache, a trim, a panic part way, is dropped with it). For a caller that already made the copy
+/// it measures (SolidCraft's check of a body it copied to own), which [`measure_body`] would copy
+/// again.
+///
+/// # Errors
+/// As [`with_body`].
+pub(crate) fn measure_body_taken<T: Answer>(
+    call: &'static str,
+    body: Body,
+    f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
+) -> Result<T> {
+    if body.is_poisoned() {
+        return Err(unfinished(call));
+    }
+    let r = run_on(call, &[("brep", &body)], |k| {
+        let mut b = body.lock();
+        let r = catch_unwind(AssertUnwindSafe(|| f(k, &mut b)));
+        drop(b);
+        r.unwrap_or_else(|p| resume_unwind(p))
+    });
+    // the body goes with the call: nothing reads what the measure left on it
+    drop(body);
+    r
 }
 
 /// [`measure_body`] on a copy that maps the body's entities to their copies

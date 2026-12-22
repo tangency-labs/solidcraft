@@ -1,8 +1,9 @@
 //! Target Bodies: the bodies a feature's Join, Cut or Intersect changes, in one pick input that
 //! every window with an operation shares ([`operation`]).
 //!
-//! - The box shows the bodies OK stores, as soon as they are known ([`sync`]): the body the
-//!   profiles come from, and for an Extrude's Join To Object the bodies its sides run to.
+//! - The box shows the bodies OK stores, as soon as they are known ([`sync`]): for a Join, the
+//!   body the profiles come from, and for an Extrude's Join To Object the bodies its sides run
+//!   to. A Cut or Intersect starts at All.
 //! - A body picked or taken out by hand, or an edited feature's stored targets, are kept as
 //!   chosen. Cleared, the box says All: every body the feature meets, hidden or not, at each
 //!   rebuild (`all_bodies_touched`).
@@ -16,7 +17,7 @@ use solidcraft_engine::{Sel, Session};
 
 use super::{Dialog, Kind, TO_OBJECT, TO_OBJECT2, feature_frame};
 use crate::dialogs_surface::Surf;
-use crate::selection::{BODIES, SelInput, SelectionExt as _};
+use crate::selection::{SelInput, SelectionExt as _};
 
 /// The pick input for the bodies a Join joins, a Cut cuts or an Intersect keeps.
 pub(crate) const TARGETS: &str = "Target Bodies";
@@ -78,10 +79,11 @@ pub(crate) struct AutoTargets {
     /// The box was cleared (or an edited feature stored no targets): it stays empty, All, until
     /// a body is picked into it.
     cleared: bool,
-    /// An edited feature takes part in every body (`*`, made where the active component had no
-    /// body of its own): its All. OK keeps it, so an edit from a component with bodies of its own
-    /// doesn't narrow it to that component's ([`put`]).
-    every_body: bool,
+    /// An edited feature's All when it was stored as a scope, not as bodies: every body (`*`,
+    /// made where the active component had no body of its own), or every body of the part its
+    /// sketch is on (`*component:<id>`, T-6296). OK keeps it, so an edit neither narrows nor
+    /// widens it ([`put`]).
+    kept_scope: Option<Vec<String>>,
 }
 
 /// What the default targets depend on ([`default_targets`]).
@@ -143,22 +145,39 @@ fn profile_body(s: &Session, d: &Dialog) -> Option<String> {
     }
     let items = &d.inputs.first()?.items;
     let picks = if matches!(d.kind, Kind::Loft { .. }) { items.as_slice() } else { items.get(..1)? };
-    let body = picks.iter().find_map(|pick| match pick {
-        Sel::Face { body, .. } => Some(body.clone()),
-        Sel::Profile { sketch, .. } | Sel::SketchCurve { sketch: Some(sketch), .. } => solidcraft_engine::sketch_join_target(s, *sketch),
+    let (body, from_sketch) = picks.iter().find_map(|pick| match pick {
+        Sel::Face { body, .. } => Some((body.clone(), false)),
+        Sel::Profile { sketch, .. } | Sel::SketchCurve { sketch: Some(sketch), .. } => {
+            solidcraft_engine::sketch_join_target(s, *sketch).map(|body| (body, true))
+        }
         _ => None,
     })?;
-    solidcraft_engine::joinable_body(s, &body).then_some(body)
+    // A sketch's body may be in a component inside the active one, moved or turned: the command
+    // joins it there (#32041), and [`solidcraft_engine::sketch_join_target`] has checked that.
+    let inside = from_sketch && s.body_visible(&body) && s.model.state().body(&body).is_some_and(|b| !b.is_surface());
+    (inside || solidcraft_engine::joinable_body(s, &body)).then_some(body)
+}
+
+/// The bodies Target Bodies fill in with when the operation is Join, or empty (All) when none
+/// apply or the user cleared Target Bodies: used by automatic operation checks so New Body, Join
+/// and Cut all probe the same target scope (#35310).
+pub(crate) fn join_default_targets(s: &Session, d: &Dialog) -> Vec<String> {
+    if d.auto_targets.cleared {
+        return Vec::new();
+    }
+    default_targets(s, d, crate::op_auto::JOIN).0
 }
 
 /// The bodies Target Bodies fill in with ([`sync`]), and among them each side's To body
 /// ([`TO_PICKS`]).
 /// - Nothing picked to make the material from yet: none (All), until a face or profile says
 ///   which body.
-/// - A face or a sketch on a shown body's face: that body, for Join, Cut and Intersect alike;
-///   an Extrude's Join To Object adds the bodies its sides run to (#6424, #24929), each once.
-/// - Otherwise none: All, every body the feature meets, hidden or not. Hidden bodies get no
-///   rule of their own: visibility is no part of the design.
+/// - A Join from a face or a sketch on a shown body's face: that body; an Extrude's Join To
+///   Object adds the bodies its sides run to (#6424, #24929), each once.
+/// - Otherwise none: All, every body the feature meets, hidden or not. A Cut or Intersect from
+///   a sketch on a body's face goes through every body it meets, as it always did (T-6296): the
+///   face only says where the sketch is, not which bodies to cut. Hidden bodies get no rule of
+///   their own: visibility is no part of the design.
 fn default_targets(s: &Session, d: &Dialog, operation: usize) -> (Vec<String>, [Option<String>; 2]) {
     if d.inputs.first().is_none_or(|i| i.items.is_empty()) {
         return (Vec::new(), [None, None]);
@@ -168,18 +187,18 @@ fn default_targets(s: &Session, d: &Dialog, operation: usize) -> (Vec<String>, [
     if edited.is_some_and(|f| !f.participants.is_empty()) || d.extra.get("participants").and_then(Value::as_array).is_some_and(|p| !p.is_empty()) {
         return (Vec::new(), [None, None]);
     }
-    if let Some(body) = profile_body(s, d) {
+    if operation == crate::op_auto::JOIN
+        && let Some(body) = profile_body(s, d)
+    {
         let mut wanted = vec![body];
         let mut to = [None, None];
-        if operation == crate::op_auto::JOIN {
-            for (side, pick) in to_picks(d).iter().enumerate() {
-                if let Some(body) = pick.as_ref().and_then(|pick| to_pick_body(s, d, pick, side == 1))
-                    && !wanted.contains(&body)
-                    && let Some(slot) = to.get_mut(side)
-                {
-                    wanted.push(body.clone());
-                    *slot = Some(body);
-                }
+        for (side, pick) in to_picks(d).iter().enumerate() {
+            if let Some(body) = pick.as_ref().and_then(|pick| to_pick_body(s, d, pick, side == 1))
+                && !wanted.contains(&body)
+                && let Some(slot) = to.get_mut(side)
+            {
+                wanted.push(body.clone());
+                *slot = Some(body);
             }
         }
         return (wanted, to);
@@ -368,11 +387,14 @@ pub(crate) fn set_input(inputs: &mut Vec<SelInput>, active: &mut usize, extra: &
     let at = inputs.iter().position(|i| i.label == TARGETS);
     match (at, tip) {
         (None, Some(tip)) => {
-            let mut input = SelInput::new(TARGETS, BODIES, true).tip(tip).follows_control();
+            let mut input = SelInput::new(TARGETS, crate::selection::BODY_OR_FEATURE, true).tip(tip).follows_control();
             // Stored targets kept aside while the operation had no Target Bodies move into the
             // input, which now owns the selection.
             if let Some(Value::Array(targets)) = extra.remove("targets") {
-                input.items = targets.iter().filter_map(Value::as_str).map(|name| Sel::Body { name: name.into() }).collect();
+                input.items.extend(targets.iter().filter_map(Value::as_str).map(|name| Sel::Body { name: name.into() }));
+            }
+            if let Some(Value::Array(features)) = extra.remove("target_features") {
+                input.items.extend(features.iter().filter_map(Value::as_u64).map(|id| Sel::Feature { id }));
             }
             inputs.push(input);
         }
@@ -401,21 +423,32 @@ pub(crate) fn set_input(inputs: &mut Vec<SelInput>, active: &mut usize, extra: &
 pub(crate) fn seed_edit(d: &mut Dialog, f: &Feature) {
     let Some(operation) = operation(&d.kind) else { return };
     let (targets, to_body_apart) = stored_targets(&f.kind);
+    let target_features = f.kind.target_features();
     let targets: Vec<String> = targets.iter().map(|name| name.0.clone()).collect();
     let participants = &f.participants;
+    // Every body, or every body of one part: All in the box, kept as stored.
+    let scope = participants.iter().any(|b| b == "*") || f.part_scope().is_some();
     if !changes_bodies(operation) {
         if !targets.is_empty() {
             d.extra.insert("targets".into(), json!(targets));
+        }
+        if !target_features.is_empty() {
+            d.extra.insert("target_features".into(), json!(target_features));
         }
         return;
     }
     set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation);
     if let Some(input) = d.inputs.iter_mut().find(|i| i.label == TARGETS) {
-        let names = if targets.is_empty() && !participants.iter().any(|b| b == "*") { participants } else { &targets };
-        input.items = names.iter().filter(|b| *b != "*").map(|name| Sel::Body { name: name.clone() }).collect();
+        let names = if targets.is_empty() && target_features.is_empty() && !scope { participants } else { &targets };
+        input.items = names
+            .iter()
+            .filter(|b| *b != "*")
+            .map(|name| Sel::Body { name: name.clone() })
+            .chain(target_features.iter().map(|id| Sel::Feature { id: id.0 }))
+            .collect();
     }
     d.auto_targets.by_hand = true;
-    d.auto_targets.every_body = targets.is_empty() && participants.iter().any(|b| b == "*");
+    d.auto_targets.kept_scope = (targets.is_empty() && target_features.is_empty() && scope).then(|| participants.clone());
     if to_body_apart {
         let join = operation == crate::op_auto::JOIN;
         d.auto_targets.to_key = to_picks(d).map(|pick| Some((pick, join)));
@@ -442,18 +475,22 @@ fn stored_targets(kind: &FeatureKind) -> (&[solidcraft_engine::doc::BodyName], b
 /// `all_bodies_touched`, every body the feature meets. Either way `participants` is empty:
 /// Target Bodies alone say which bodies take part, so an edit drops the participants stored
 /// before (the bodies shown when it was made, #2464). The one exception: an edited feature that
-/// took part in every body (`*`) and is left at All keeps `*`. Nothing while the window has no
+/// took part in every body (`*`) or every body of a part (`*component:<id>`) and is left at All
+/// keeps that. Nothing while the window has no
 /// Target Bodies (New Body, or a window without them).
 pub(crate) fn put(d: &Dialog, params: &mut Value) {
     let Some(input) = input(d) else { return };
     let Some(map) = params.as_object_mut() else { return };
-    let every_body = input.items.is_empty() && d.auto_targets.every_body;
-    map.insert("participants".into(), if every_body { json!(["*"]) } else { json!([]) });
+    let kept = d.auto_targets.kept_scope.as_ref().filter(|_| input.items.is_empty());
+    map.insert("participants".into(), kept.map_or_else(|| json!([]), |scope| json!(scope)));
     if input.items.is_empty() {
         map.remove("targets");
+        map.remove("target_features");
         map.insert("all_bodies_touched".into(), json!(true));
     } else {
-        map.insert("targets".into(), json!(input.items.body_names()));
+        map.remove("targets");
+        map.remove("target_features");
+        super::put_bodies_and_features(params, &input.items, "targets", "target_features", None);
     }
 }
 

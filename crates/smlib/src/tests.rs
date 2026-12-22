@@ -10,13 +10,14 @@ fn a_chamfer_refused_for_room_is_worded_as_a_chamfer() {
         for why in
             [RoomReason::BallDoesNotFit, RoomReason::BallsFold, RoomReason::OffsetCollapses, RoomReason::FaceConsumed, RoomReason::RailLeavesFace]
         {
-            let text = Error::TooLarge { size: 2.5, kind, at, face: None, why: Some(why), builds: false }.to_string();
+            let text = Error::TooLarge { size: 2.5, kind, at, face: None, why: Some(why), builds: false, below: None }.to_string();
             assert!(!text.contains("ball") && !text.contains("roll"), "{kind:?} {why:?}: {text}");
             assert!(text.contains("chamfer") || text.contains("offset"), "{kind:?} {why:?}: {text}");
         }
     }
     let round =
-        Error::TooLarge { size: 2.5, kind: FitKind::Radius, at, face: None, why: Some(RoomReason::BallDoesNotFit), builds: false }.to_string();
+        Error::TooLarge { size: 2.5, kind: FitKind::Radius, at, face: None, why: Some(RoomReason::BallDoesNotFit), builds: false, below: None }
+            .to_string();
     assert!(round.contains("the rolling ball does not fit a face it rolls on"), "{round}");
 }
 
@@ -30,6 +31,7 @@ fn a_sized_blend_refusal_names_the_limiting_face() {
         face: Some([5.0, 0.5, 10.0]),
         why: Some(RoomReason::BandsOverlap),
         builds: false,
+        below: None,
     };
     let text = e.to_string();
     assert!(text.contains("the edge at (5.000, 0.000, 10.000)"), "{text}");
@@ -134,7 +136,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 }
 
 /// Entry points that ask no kernel, so have nothing to say here.
-const NO_KERNEL: [&str; 19] = [
+const NO_KERNEL: [&str; 23] = [
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -155,6 +157,13 @@ const NO_KERNEL: [&str; 19] = [
     // a thread's blend overflow (#30466): a setting the next blend reads, no kernel call
     "overflow_scope",
     "overflow",
+    // a thread's chamfer corner type: a setting the next chamfer reads, no kernel call
+    "chamfer_corner_scope",
+    "chamfer_corner",
+    // whether a blend since the scope kept edges: a thread-local count, no kernel call
+    "kept_edges",
+    // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
+    "with_input_checked",
 ];
 
 const ANSWERING: &[&str] = &[
@@ -217,11 +226,17 @@ const ANSWERING: &[&str] = &[
     "split_sheet",
     "untrim_face",
     "extend_sheet",
+    "extend_sheet_measured",
+    "extend_distances_at_corners",
     "face_points",
     "trim_by_dropped_curves",
     "stitch",
+    "stitch_at_requested_tolerance",
     "stitch_uncovered",
+    "sheet_from_net",
     "offset_sheet",
+    "offset_sheet_joined",
+    "turns_sharply",
     "classify_point",
     "classify_points",
     "mass_properties",
@@ -253,6 +268,7 @@ const ANSWERING: &[&str] = &[
     "project_curves",
     "face_section",
     "loft",
+    "loft_with",
     "sweep_stations",
     "loft_to_point",
     "loft_to_point_tangent",
@@ -312,7 +328,7 @@ fn every_entry_point_is_in_the_guard() {
 #[test]
 fn every_entry_point_answers() {
     use crate::sweeps::{Affine, Curve, DraftCorner, Ends, SweepFrame};
-    use crate::trim::{Continuation, Holes};
+    use crate::trim::{Continuation, Holes, Measure};
     use crate::{Blend, BooleanOp, ChamferSecond, CheckLevel, Turn};
     fn says<T>(_name: &str, r: Result<T>) -> Option<T> {
         r.ok()
@@ -403,11 +419,22 @@ fn every_entry_point_answers() {
     says("split_sheet", a.split_sheet(&sheet));
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
+    says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
+    says("extend_distances_at_corners", sheet.extend_distances_at_corners(&[p(5.0, 0.0, 5.0)], 0.1, 1.0, Continuation::Natural));
+    assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
+    assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
     says("face_points", a.face_points());
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
+    says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
+    says("sheet_from_net", Brep::sheet_from_net([1, 1], None, &[vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![[0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]], None));
+    says("sheet_from_net", Brep::sheet_from_net([3, 3], None, &[vec![[f64::NAN; 3]]], None));
     says("offset_sheet", sheet.offset_sheet(1.0));
+    says("offset_sheet_joined", sheet.offset_sheet_joined(1.0));
+    assert!(sheet.offset_sheet_joined(f64::NAN).is_err());
+    says("turns_sharply", sheet.turns_sharply(1.0));
+    assert!(sheet.turns_sharply(f64::NAN).is_err());
     says("classify_point", a.classify_point([1.0; 3]));
     says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
     says("mass_properties", a.mass_properties(1e-6));
@@ -441,7 +468,8 @@ fn every_entry_point_answers() {
     let lifted: Vec<Curve> = (0..4)
         .map(|i| Curve::Line { start: [square[i][0], square[i][1], 9.0], end: [square[(i + 1) % 4][0], square[(i + 1) % 4][1], 9.0] })
         .collect();
-    says("loft", Brep::loft(&[lines.clone(), lifted], 1, true));
+    says("loft", Brep::loft(&[lines.clone(), lifted.clone()], 1, true));
+    says("loft_with", Brep::loft_with(&[lines.clone(), lifted], 1, true, Default::default()));
     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     says("sweep_stations", Brep::sweep_stations(&lines, &[Affine { m: i3, t: [0.0; 3] }, Affine { m: i3, t: [0.0, 0.0, 2.0] }], Ends::Capped));
     says("loft_to_point", Brep::loft_to_point(&lines, p(5.0, 5.0, 12.0)));
@@ -919,6 +947,32 @@ fn a_work_limit_stops_a_call_at_its_count_and_says_so() {
     assert!(result.is_err() && !spent, "stopped from outside, not by the limit");
 }
 
+/// A stop met anywhere in making a sheet from a control net is the call's error, not a refusal
+/// of the net: each limit on the kernel's checks short of the one the call finishes within stops
+/// it with the outer cancellation, and at least one of them stops it past its own check before it
+/// starts, inside the kernel's work.
+#[test]
+fn a_sheet_from_a_net_stopped_anywhere_is_the_call_s_cancellation() {
+    let points = vec![vec![[0.0, 0.0, 0.0], [0.0, 10.0, 0.0]], vec![[10.0, 0.0, 0.0], [10.0, 10.0, 0.0]]];
+    let mut stopped = 0_u32;
+    for polls in 1..=100_000_u64 {
+        let (made, spent) = stop::within_polls(polls, || Brep::sheet_from_net([1, 1], None, &points, None));
+        match made {
+            Ok(Ok(_)) => {
+                assert!(!spent, "made, yet stopped at check {polls}");
+                assert!(stopped >= 2, "stopped only before it started: {stopped}");
+                return;
+            }
+            Ok(Err(why)) => panic!("stopped at check {polls}, the net came back refused: {why}"),
+            Err(e) => {
+                assert!(spent && e.to_string().contains("cancel"), "check {polls}: {e}");
+                stopped += 1;
+            }
+        }
+    }
+    panic!("the sheet was not made within 100000 checks");
+}
+
 /// Every call samples the same random points, whatever its kernel did before: what depends on
 /// them answers the same on any kernel of the pool. (Seven points of a box's first face, each
 /// dithered by a random draw, after the call has sampled the box's other faces.)
@@ -955,7 +1009,7 @@ fn every_call_starts_clean_on_any_kernel() {
 /// `#[cfg(test)]` item of another kind, or a `mod name;` declaration, hides no code).
 #[test]
 fn status_sites_only_shrink() {
-    const SITES: &[(&str, usize)] = &[("core/blend.rs", 6), ("core/measure.rs", 1), ("core/ssi.rs", 1), ("core/sweep.rs", 3)];
+    const SITES: &[(&str, usize)] = &[("core/blend.rs", 2), ("core/measure.rs", 1), ("core/ssi.rs", 1), ("core/sweep.rs", 3)];
     /// The lines of `text` outside its top-level inline test modules (rustfmt closes one with a
     /// `}` alone at the start of a line).
     fn code_lines(text: &str) -> Vec<&str> {

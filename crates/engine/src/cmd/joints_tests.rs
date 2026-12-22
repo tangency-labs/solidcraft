@@ -377,6 +377,168 @@ fn older_sketch_references_capture_the_saved_assembly_pose() {
     }
 }
 
+/// `Route`, a sketch in the grounded Harness part, projects a circle of a sketch in the hinged Arm.
+fn route_linked_to_a_hinged_arm() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Base", "grounded":true}));
+    run(&mut s, "solid.box", json!({"length":2, "width":2, "height":2, "body_name":"BaseBody"}));
+    run(&mut s, "component.create", json!({"name":"Arm", "parent":"root", "grounded":false}));
+    run(&mut s, "solid.box", json!({"length":2, "width":2, "height":2, "body_name":"ArmBody"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Source"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[10,0], "radius":2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.create", json!({"name":"Harness", "parent":"root", "grounded":true}));
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Route"}));
+    run(&mut s, "sketch.project", json!({"refs":[{"sketch":"Source", "curve":"c1"}], "projection_link":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "joint.as_built",
+        json!({"type":"revolute", "name":"Hinge", "a":"Base", "b":"Arm",
+        "at":{"occurrence":"Base", "point":[0,0,0], "z":[0,0,1]}}),
+    );
+    s
+}
+
+/// The world centre of the projected circle of sketch `id`, and how many source placements its links keep.
+fn route_circle(s: &Session, id: u64) -> (Vec3, usize) {
+    let state = s.model.state();
+    let ss = state.sketch(id).unwrap();
+    let solidcraft_sketch::CurveKind::Circle { c, .. } = ss.sketch.curves[0].kind else { panic!("expected circle") };
+    let center = ss.plane.to_world(ss.sketch.points[c].pos);
+    let Some(solidcraft_doc::FeatureKind::Sketch { sketch, .. }) = s.doc.feature(id).map(|f| &f.kind) else { panic!("expected sketch") };
+    (center, sketch.links.iter().map(|link| link.sketch_placements.len()).sum())
+}
+
+fn check_route_follows_the_hinge(mut s: Session, id: u64) {
+    assert_eq!(s.doc.feature(id).unwrap().component, 0);
+    assert_eq!(route_circle(&s, id).1, 0, "a root sketch keeps no source placement");
+    run(&mut s, "joint.drive", json!({"joint":"Hinge", "value":90}));
+    let (center, _) = route_circle(&s, id);
+    assert!(near(center, Vec3::new(0., 10., 0.)), "{center:?}");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut reopened, "joint.drive", json!({"joint":"Hinge", "value":180}));
+    let (center, pins) = route_circle(&reopened, id);
+    assert!(near(center, Vec3::new(-10., 0., 0.)), "{center:?}");
+    assert_eq!(pins, 0);
+}
+
+#[test]
+fn linked_sketch_moved_into_the_root_follows_the_joint() {
+    let mut s = route_linked_to_a_hinged_arm();
+    let id = s.doc.features.iter().find(|f| f.name == "Route").unwrap().id;
+    // In its part the sketch keeps the Arm where it was when the link was made.
+    assert_eq!(route_circle(&s, id).1, 1);
+    run(&mut s, "joint.drive", json!({"joint":"Hinge", "value":30}));
+    assert!(near(route_circle(&s, id).0, Vec3::new(10., 0., 0.)));
+    run(&mut s, "joint.drive", json!({"joint":"Hinge", "value":0}));
+    run(&mut s, "component.move_features", json!({"features":["Route"], "component":"root"}));
+    check_route_follows_the_hinge(s, id);
+}
+
+#[test]
+fn linked_sketch_pasted_into_the_root_follows_the_joint() {
+    let mut s = route_linked_to_a_hinged_arm();
+    run(&mut s, "timeline.copy", json!({"features":["Route"]}));
+    run(&mut s, "timeline.paste", json!({"component":"root"}));
+    let id = s.doc.features.last().unwrap().id;
+    check_route_follows_the_hinge(s, id);
+}
+
+#[test]
+fn root_sketch_follows_the_picked_copy_of_a_part_placed_twice() {
+    // A link to a sketch of a part placed twice names the copy it reads. A move into another part
+    // also stores the source placement. In the root the link reads the copy that was picked, live.
+    for (through_part, paste) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = route_linked_to_a_hinged_arm();
+        let arm = occ(&s, "Arm");
+        run(&mut s, "component.activate", json!({"component":"root"}));
+        let copy = run(&mut s, "occurrence.copy", json!({"occurrence":arm}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "occurrence.move", json!({"occurrence":copy, "translate":[0,30,0], "capture":true}));
+        let base = occ(&s, "Base");
+        run(
+            &mut s,
+            "joint.as_built",
+            json!({"type":"revolute", "name":"CopyHinge", "a":base, "b":copy,
+            "at":{"occurrence":"Base", "point":[0,30,0], "z":[0,0,1]}}),
+        );
+        run(&mut s, "component.activate", json!({"component":"Harness"}));
+        let mut id = run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Picked"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs":[{"sketch":"Source", "curve":"c1", "path":[copy]}], "projection_link":true}));
+        run(&mut s, "sketch.finish", json!({}));
+        if through_part {
+            run(&mut s, "component.create", json!({"name":"Part", "parent":"root", "grounded":true}));
+            run(&mut s, "component.move_features", json!({"features":["Picked"], "component":"Part"}));
+        }
+        let link = s.doc.sketch(id).unwrap().links[0].clone();
+        assert_eq!(link.placement.map(|p| p.source), Some(vec![copy]));
+        assert_eq!(link.sketch_placements.len(), usize::from(through_part));
+        if paste {
+            run(&mut s, "timeline.copy", json!({"features":["Picked"]}));
+            run(&mut s, "timeline.paste", json!({"component":"root"}));
+            id = s.doc.features.last().unwrap().id;
+        } else {
+            run(&mut s, "component.move_features", json!({"features":["Picked"], "component":"root"}));
+        }
+        let check = |s: &Session, expected: Vec3| {
+            let (center, pins) = route_circle(s, id);
+            assert_eq!(pins, 0, "through_part={through_part} paste={paste}");
+            assert!(!s.model.state().sketch(id).unwrap().sketch.links[0].lost, "through_part={through_part} paste={paste}");
+            assert!(near(center, expected), "through_part={through_part} paste={paste}: {center:?}");
+        };
+        check(&s, Vec3::new(10., 30., 0.));
+        run(&mut s, "joint.drive", json!({"joint":"Hinge", "value":90}));
+        check(&s, Vec3::new(10., 30., 0.));
+        run(&mut s, "joint.drive", json!({"joint":"CopyHinge", "value":180}));
+        check(&s, Vec3::new(-10., 30., 0.));
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&reopened, Vec3::new(-10., 30., 0.));
+        run(&mut reopened, "joint.drive", json!({"joint":"CopyHinge", "value":90}));
+        check(&reopened, Vec3::new(0., 40., 0.));
+    }
+}
+
+#[test]
+fn linked_sketch_pasted_into_the_root_of_another_design_reads_the_pasted_source() {
+    let mut s = route_linked_to_a_hinged_arm();
+    let arm = occ(&s, "Arm");
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(&mut s, "occurrence.copy", json!({"occurrence":arm}));
+    run(&mut s, "component.activate", json!({"component":"Harness"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Picked"}));
+    run(&mut s, "sketch.project", json!({"refs":[{"sketch":"Source", "curve":"c1", "path":[arm]}], "projection_link":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.copy", json!({"features":["Source", "Route", "Picked"]}));
+    let mut target = Session { foreign_copy: s.foreign_copy.clone(), ..Session::default() };
+    let pasted = run(&mut target, "timeline.paste", json!({"from_design":true, "component":"root"}));
+    // The source came along into the root: neither the stored placement nor the other design's
+    // occurrence path means anything here.
+    for made in &pasted["pasted"].as_array().unwrap()[1..] {
+        let id = made["id"].as_u64().unwrap();
+        let (center, pins) = route_circle(&target, id);
+        assert!(near(center, Vec3::new(10., 0., 0.)), "{center:?}");
+        assert_eq!(pins, 0);
+        let link = target.model.state().sketch(id).unwrap().sketch.links[0].clone();
+        assert!(!link.lost && link.placement.is_none(), "{link:?}");
+    }
+}
+
+#[test]
+fn saved_root_sketch_with_a_source_placement_builds_as_saved() {
+    // Designs saved before #27441 can hold a root sketch that kept its source placement.
+    // Opening one changes nothing: the sketch reads its source where the placement says.
+    let s = route_linked_to_a_hinged_arm();
+    let id = s.doc.features.iter().find(|f| f.name == "Route").unwrap().id;
+    let mut doc = (*s.doc).clone();
+    doc.feature_mut(id).unwrap().component = 0;
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+    assert_eq!(route_circle(&reopened, id).1, 1);
+    run(&mut reopened, "joint.drive", json!({"joint":"Hinge", "value":90}));
+    let (center, pins) = route_circle(&reopened, id);
+    assert!(near(center, Vec3::new(10., 0., 0.)), "{center:?}");
+    assert_eq!(pins, 1);
+}
+
 #[test]
 fn pasting_a_captured_plane_and_its_sketch_applies_the_paste_transform_once() {
     let mut s = knob_from_linked_sketch(true);
@@ -669,6 +831,36 @@ fn unground_reports_a_joint_whose_origin_was_removed() {
     assert!(s.doc.occurrences.iter().find(|o| o.id == b).unwrap().grounded);
 }
 
+/// A motion study that keys a joint whose picked face is gone exports samples that all stand
+/// still. The export now lists that joint under `unmoved`, as `motion.play` does, and leaves the
+/// list out when every keyed joint can move.
+#[test]
+fn an_export_of_a_study_keying_a_joint_whose_face_is_gone_says_why_the_samples_stand_still() {
+    let mut s = two_cubes();
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 3, "corner": [22, 2, -2], "operation": "join", "name": "Foot"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Hinge", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, -2]}}),
+    );
+    run(&mut s, "motion.study", json!({"name": "Swing", "steps": 2, "keys": [{"joint": "Hinge", "points": [[0, 0], [2, 90]]}]}));
+    let moves = |r: &Value| {
+        let at = |k: usize| r["samples"][k]["positions"].to_string();
+        at(0) != at(2)
+    };
+    let r = run(&mut s, "motion.export", json!({"study": "Swing", "samples": 3}));
+    assert!(moves(&r) && r.get("unmoved").is_none(), "{r}");
+    run(&mut s, "timeline.suppress", json!({"feature": "Foot"}));
+    let r = run(&mut s, "motion.export", json!({"study": "Swing", "samples": 3}));
+    assert!(!moves(&r), "the joint cannot turn B: {r}");
+    let unmoved = r["unmoved"].as_array().cloned().unwrap_or_default();
+    assert!(
+        unmoved.len() == 1 && unmoved[0]["name"] == "Hinge" && unmoved[0]["reason"].as_str().is_some_and(|w| w.contains("no longer exists")),
+        "{r}"
+    );
+}
+
 /// The session keeps what the last solve after a change said of each joint it left out, for the
 /// marks the Browser and the History draw every frame (#27039): set by the edit that breaks the
 /// joint, cleared by its undo, set again by the redo, gone with the joint.
@@ -703,6 +895,29 @@ fn joint_issues_follow_the_edits_that_break_and_mend_a_joint() {
     run(&mut copy, "timeline.suppress", json!({"feature": "Foot", "suppressed": false}));
     s.accept_computed(copy).unwrap();
     assert!(s.joint_issues().is_empty(), "{:?}", s.joint_issues());
+}
+
+/// A trace of a joint whose picked face is gone stood still and said nothing of why, where Drive
+/// Joints and Play give the reason and Sweep refuses with it. Its reply now lists the joint and
+/// why, as Play's `unmoved` does, and Keep Motion Trace names it when it refuses. A trace that
+/// moves lists nothing.
+#[test]
+fn a_trace_of_a_joint_whose_face_is_gone_says_why_the_point_stands_still() {
+    let mut s = two_cubes();
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 3, "corner": [22, 2, -2], "operation": "join", "name": "Foot"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let hinge =
+        json!({"type": "revolute", "name": "Hinge", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, -2]}});
+    run(&mut s, "joint.create", hinge);
+    let p = json!({"occurrence": "B", "point": [30, 10, 0], "joint": "Hinge", "from": 0, "to": 90, "samples": 3});
+    let moving = run(&mut s, "motion.trace", p.clone());
+    assert!(moving.get("unmoved").is_none(), "{moving}");
+    run(&mut s, "timeline.suppress", json!({"feature": "Foot"}));
+    let traced = run(&mut s, "motion.trace", p.clone());
+    assert_eq!(traced["unmoved"][0]["name"], "Hinge", "{traced}");
+    assert!(traced["unmoved"][0]["reason"].as_str().is_some_and(|r| r.contains("no longer exists")), "{traced}");
+    let refused = s.execute("motion.trace.keep", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("does not move (Hinge: joint origin: the face") && refused.contains("no longer exists"), "{refused}");
 }
 
 #[test]
@@ -1520,6 +1735,29 @@ fn bodies_of_one_component_get_components_first() {
     run(&mut s, "joint.create", p);
     // The first joint's A side stays; B lands on top of it.
     assert!(near(place(&s, "Body2", Vec3::new(25.0, 5.0, 0.0)), Vec3::new(5.0, 5.0, 10.0)));
+}
+
+/// A joint refused as it is made says which command was called: `joint.as_built` and
+/// `assembly.constraint.create` make theirs the way `joint.create` does, and their refusals read
+/// "invalid parameters for `joint.create`".
+#[test]
+fn a_joint_refused_as_it_is_made_names_the_command_that_made_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]}));
+    let faces = json!({"type": "mate", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}});
+    let e = s.execute("assembly.constraint.create", &faces).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("`assembly.constraint.create`") && !e.contains("joint.create"), "{e}");
+    run(&mut s, "component.from_bodies", json!({"bodies": ["Body1", "Body2"]}));
+    let one = occ(&s, "Body1");
+    let e = s.execute("joint.as_built", &json!({"type": "rigid", "a": one, "b": one})).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("`joint.as_built`") && e.contains("two different occurrences") && !e.contains("joint.create"), "{e}");
+    let e = s.execute(
+        "joint.create",
+        &json!({"type": "rigid", "a": {"occurrence": one, "point": [0, 0, 0]}, "b": {"occurrence": one, "point": [1, 0, 0]}}),
+    );
+    let e = e.map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("`joint.create`") && e.contains("two different occurrences"), "{e}");
 }
 
 /// #26373: a joint between two parts nothing fixed reaches still places them when another,
@@ -2566,6 +2804,32 @@ fn a_loop_through_a_ball_joint_at_rest_drives() {
     }
 }
 
+/// `joint.list` and `joint.inspect` give what they report for reading as the joints' values are
+/// given (#10747): a tilt of 30 degrees, and a link's offset of 30 degrees, read 30 and not
+/// 29.999999999999996.
+#[test]
+fn a_tilt_and_a_links_offset_are_read_back_as_they_were_typed() {
+    let mut s = Session::default();
+    part(&mut s, "Ground", [-1.0, -1.0, 0.0]);
+    let g = occ(&s, "Ground");
+    run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+    for (name, x) in [("Dial", 10.0), ("Rocker", 20.0), ("Lean", 30.0)] {
+        part(&mut s, name, [x - 1.0, -1.0, 0.0]);
+    }
+    pin(&mut s, "revolute", "Dial", "Ground", "Dial", Vec3::new(10.0, 0.0, 0.0), Vec3::Z);
+    pin(&mut s, "revolute", "Rocker", "Ground", "Rocker", Vec3::new(20.0, 0.0, 0.0), Vec3::Z);
+    run(&mut s, "joint.motion_link", json!({"a": "Dial", "b": "Rocker", "ratio": 0.3, "offset": 30}));
+    let at = |o: &str| json!({"occurrence": o, "point": [30, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]});
+    run(&mut s, "joint.create", json!({"type": "angle", "name": "Tilt", "a": at("Ground"), "b": at("Lean"), "angle": 30, "flip": true}));
+    let list = run(&mut s, "joint.list", json!({}));
+    assert_eq!(list["links"][0]["offset"], json!(30.0), "{list}");
+    assert_eq!(list["links"][0]["ratio"], json!(0.3), "{list}");
+    let r = run(&mut s, "joint.inspect", json!({"joint": "Tilt"}));
+    assert_eq!(r["joints"][0]["angle"], json!(30.0), "{r}");
+    let r = run(&mut s, "joint.inspect", json!({"joint": "Rocker"}));
+    assert_eq!(r["joints"][0]["links"][0]["offset"], json!(30.0), "{r}");
+}
+
 /// A link that turns the rocker 100 times as far as its dial: a small turn of the dial is a full
 /// turn of the rocker, which it can't make.
 #[test]
@@ -2656,6 +2920,7 @@ fn a_turn_carried_in_by_any_link_is_followed() {
         coupling: None,
         lift: Vec::new(),
         carried_cam: false,
+        offset_expr: None,
     });
     let r = run(&mut s, "joint.drive", json!({"joint": "A", "value": 720}));
     assert!(r["stopped_by_loop"].is_object(), "{r}");
@@ -2685,6 +2950,7 @@ fn a_loop_value_moves_through_whichever_link_carries_it() {
         coupling: None,
         lift: Vec::new(),
         carried_cam: false,
+        offset_expr: None,
     });
     let r = run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 60}));
     assert!(r["stopped_by_loop"].is_null() && r["conflicts"].as_array().map(Vec::len) == Some(0), "{r}");
@@ -2887,6 +3153,134 @@ fn hinged() -> Session {
 
 fn joint(s: &Session, name: &str) -> u64 {
     s.doc.assembly.joints.iter().find(|j| j.name == name).map(|j| j.id).unwrap()
+}
+
+/// #32824: even with no joints, the Joints folder controls the named origins. Their own eyes
+/// survive saving and undo independently of the folder and of the construction geometry.
+#[test]
+fn joint_origin_visibility_is_saved_undone_and_cleared_on_delete() {
+    let (dir, path) = temp_design("origins", "json");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20, "width":20, "height":10}));
+    let name = "Joint Origin1";
+    run(&mut s, "joint.origin", json!({"face":[0,0,10]}));
+    assert!(s.doc.assembly.joints.is_empty() && s.joint_origin_visible(name));
+
+    let show = "browser.visibility";
+    let undo = s.undo.len();
+    let hidden = run(&mut s, show, json!({"folder":"joints", "visible":false}));
+    assert_eq!(hidden["changed"], 1);
+    assert_eq!(hidden["visibility"]["hidden_joint_origins"], json!([name]));
+    assert!(!s.joint_origin_visible(name));
+    let again = run(&mut s, show, json!({"items":[name], "visible":false}));
+    assert_eq!(again["changed"], 0);
+    assert_eq!(s.undo.len(), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.joint_origin_visible(name));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(!s.joint_origin_visible(name));
+
+    run(&mut s, "file.save", json!({"path":path}));
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "doc.open", json!({"path":path}));
+    assert!(!s.joint_origin_visible(name));
+    assert_eq!(run(&mut s, show, json!({"joints":[name], "visible":true}))["changed"], 1);
+    run(&mut s, show, json!({"folder":"all", "visible":false}));
+    assert!(!s.joint_origin_visible(name));
+    run(&mut s, show, json!({"folder":"all", "visible":true}));
+    assert!(s.joint_origin_visible(name));
+
+    run(&mut s, show, json!({"items":[name], "visible":false}));
+    s.selection.push(crate::Sel::JointOrigin { name: name.into() });
+    run(&mut s, "joint.delete", json!({"origin":name}));
+    assert!(s.visibility.hidden_joint_origins.is_empty() && s.selection.is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.joint_origin_visible(name));
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "joint.origin", json!({"face":[0,0,10]}));
+    assert!(s.joint_origin_visible(name));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn joint_origin_visibility_distinguishes_names_and_checks_the_whole_request() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part", "grounded":false}));
+    let joint = json!({"type":"revolute", "a":0, "b":"Part", "name":"Hinge"});
+    let id = run(&mut s, "joint.as_built", joint.clone())["joint"].as_u64().unwrap();
+    for name in ["Hinge", "XY"] {
+        run(&mut s, "joint.origin", json!({"occurrence":0, "point":[0,0,0], "name":name}));
+    }
+    let show = "browser.visibility";
+    run(&mut s, show, json!({"items":["Hinge", "XY"], "visible":false}));
+    assert!(!s.joint_visible(id) && s.visibility.hidden_origin == ["XY"]);
+    assert!(s.joint_origin_visible("Hinge") && s.joint_origin_visible("XY"));
+    run(&mut s, show, json!({"joints":["Hinge"], "visible":true}));
+    assert!(s.joint_visible(id));
+    let origins = json!([{"origin":"Hinge"}, {"origin":"XY"}, {"origin":"Hinge"}]);
+    s.param_check = crate::schema::ParamCheck::Strict;
+    assert_eq!(run(&mut s, show, json!({"joints":origins, "visible":false}))["changed"], 2);
+    assert!(!s.joint_origin_visible("Hinge") && !s.joint_origin_visible("XY") && s.joint_visible(id));
+    assert_eq!(run(&mut s, show, json!({"folder":"joints", "visible":true}))["changed"], 2);
+    assert_eq!(s.visibility.hidden_origin, ["XY"]);
+
+    run(&mut s, "joint.as_built", joint);
+    let before = s.visibility.clone();
+    for mode in crate::schema::ParamCheck::ALL {
+        s.param_check = mode;
+        for invalid in [json!("Hinge"), json!({"origin":"unknown"}), json!({"origin":0}), json!({"origin":"XY", "extra":true})] {
+            let p = json!({"joints":[{"origin":"XY"}, invalid], "visible":false});
+            assert!(s.execute(show, &p).is_err(), "{p}");
+            assert_eq!(s.visibility, before);
+        }
+    }
+}
+
+/// A part with a joint origin on it, the origin selected, and what `selection.get` says of it.
+fn selected_seat(s: &mut Session) -> u64 {
+    run(s, "component.create", json!({"name":"Part", "grounded":false}));
+    run(s, "solid.box", json!({"length":10, "width":10, "height":10}));
+    run(s, "component.activate", json!({"component":"root"}));
+    let part = occ(s, "Part");
+    run(s, "joint.origin", json!({"name":"Seat", "occurrence":part, "point":[1,2,3]}));
+    run(s, "select.set", json!({"items":[{"type":"joint_origin", "name":"Seat"}]}));
+    part
+}
+
+fn seat(s: &mut Session) -> Value {
+    run(s, "selection.get", json!({}))["items"][0].clone()
+}
+
+/// #32824: `selection.get` says a joint origin is shown only while its triad is drawn: its own
+/// eye, its part and the Joints folders of the design and of its placement can each hide it.
+#[test]
+fn a_selected_joint_origin_is_reported_shown_only_while_its_triad_is_drawn() {
+    let mut s = Session::default();
+    let part = selected_seat(&mut s);
+    assert_eq!(seat(&mut s)["visible"], true);
+    for hide in [json!({"joints":[{"origin":"Seat"}]}), json!({"paths":[[part]]}), json!({"tree_folders":["c0/joints"]})] {
+        let mut p = hide.clone();
+        p["visible"] = json!(false);
+        run(&mut s, "browser.visibility", p.clone());
+        assert_eq!(seat(&mut s)["visible"], false, "{hide}");
+        p["visible"] = json!(true);
+        run(&mut s, "browser.visibility", p);
+        assert_eq!(seat(&mut s)["visible"], true, "{hide}");
+    }
+    s.visibility.hidden_folders.push(format!("{}/joints", Session::folder_scope(&[part])));
+    assert_eq!(seat(&mut s)["visible"], false);
+}
+
+/// #32824: `selection.get` puts a joint origin where its triad is drawn, which is with its part
+/// while that has a move not captured yet.
+#[test]
+fn a_selected_joint_origin_is_reported_where_its_moved_part_shows_it() {
+    let mut s = Session::default();
+    let part = selected_seat(&mut s);
+    assert_eq!(seat(&mut s)["position"], json!([1.0, 2.0, 3.0]));
+    run(&mut s, "occurrence.move", json!({"occurrence":part, "translate":[10,0,0], "capture":false}));
+    assert_eq!(s.doc.occurrences[0].transform, solidcraft_doc::IDENTITY);
+    assert_eq!(seat(&mut s)["position"], json!([11.0, 2.0, 3.0]));
 }
 
 /// #1160: hiding a joint hides only its glyph. It is saved with the design and is an undo step
@@ -3119,8 +3513,6 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     pin(&mut s, "revolute", "Azimuth", "Pedestal", "Turret", Vec3::new(51.0, 1.0, 2.0), Vec3::Z);
     let corner = Vec3::new(52.0, 0.0, 2.0);
     let start = place(&s, "Turret", corner);
-    // Author the study and route before driving any joint. In particular, a rebuild during
-    // authoring must not consume the new value stored by a drive that didn't move the turret.
     let keys = json!([{"joint": "Azimuth", "points": [[0, 0], [10, 90]]}, {"joint": "Shoulder", "points": [[0, 0], [10, 45]]}]);
     run(&mut s, "motion.study", json!({"name": "Scan", "steps": 10, "keys": keys}));
     let fixed = Vec3::new(0.0, 0.0, 2.0);
@@ -3133,16 +3525,19 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
         ]}),
     );
     assert!(near(place(&s, "Turret", corner), start), "authoring must not move the turret");
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
     let r = run(&mut s, "joint.drive", json!({"joint": "Azimuth", "value": 30, "quiet": true}));
     assert_eq!((&r["moved"], &r["unconnected"]), (&json!(false), &json!("Pedestal:1")), "{r}");
     assert!(r["reason"].as_str().is_some_and(|w| w.starts_with("Pedestal:1 is not connected to anything grounded")), "{r}");
     assert!(r.get("dof").is_none() && r.get("fixed").is_none(), "quiet: {r}");
-    // The value is set and answered in degrees, as asked; the turret stays where it was.
-    assert!((r["values"][0]["value"].as_f64().unwrap_or(f64::NAN) - 30.0).abs() < 1e-9 && r["values"][0]["unit"] == "deg", "{r}");
+    // The joint started at zero and the drive could not turn it.
+    assert_eq!((&r["requested"][0]["value"], &r["values"][0]["value"]), (&json!(30.0), &json!(0.0)), "{r}");
+    assert_eq!(r["values"][0]["unit"], "deg");
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == undo, "a refused drive changed the design");
     assert!(near(place(&s, "Turret", corner), start));
     let l = run(&mut s, "joint.list", json!({}));
     assert_eq!(l["floating"], json!([{"occurrences": ["Pedestal:1", "Turret:1"], "joints": ["Azimuth"]}]), "{l}");
-    // Editing a route changes no joint inputs and must not start applying the stored angle.
+    // Editing a route changes no joint inputs.
     let placed = s.doc.occurrences.clone();
     run(&mut s, "route.edit", json!({"route": "Turret cable", "name": "Cable"}));
     assert_eq!(s.doc.occurrences, placed, "renaming a route moved the turret");
@@ -3158,6 +3553,11 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
         assert_eq!(s.doc.occurrences, placed, "{cmd} of a route edit moved the turret");
     }
     assert_eq!(s.doc.cable_routes.len(), 1);
+    // #30841: an unrelated parameter forces a fresh solve, unlike a route rename.
+    run(&mut s, "parameters.add", json!({"name": "unused", "expression": "1"}));
+    assert!(near(place(&s, "Turret", corner), start), "adding an unused parameter moved the turret");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(near(place(&reopened, "Turret", corner), start), "reopening moved the turret");
     // A study keying both joints moves the arm and says the turret can't move.
     let r = run(&mut s, "motion.play", json!({"study": "Scan", "step": 10, "quiet": true}));
     assert_eq!(r["moved"], true, "{r}");
@@ -3168,6 +3568,9 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     // Playback and a sampled check must agree about the floating part after the
     // command's refresh, not just in the reply built before the refresh.
     assert!(near(place(&s, "Turret", corner), start), "playback moved the turret after reporting it unmoved");
+    let after_play = s.doc.occurrences.clone();
+    run(&mut s, "parameters.add", json!({"name": "another", "expression": "2"}));
+    assert_eq!(s.doc.occurrences, after_play, "a rebuild must keep both the driven arm and the floating turret in place");
     let checked = run(&mut s, "route.check", json!({"route": "Turret cable", "study": "Scan", "samples": 2}));
     let lengths = checked["lengths_mm"].as_array().unwrap();
     assert_eq!(lengths.len(), 2, "both study poses must be reached: {checked}");
@@ -3188,6 +3591,29 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     assert!(r["moved"] == true && r.get("reason").is_none() && r.get("unconnected").is_none() && r["dof"].is_array(), "{r}");
     assert!(!near(place(&s, "Turret", corner), start));
     assert_eq!(run(&mut s, "joint.list", json!({}))["floating"], json!([]));
+}
+
+#[test]
+fn a_refused_drive_keeps_the_joint_expression_and_does_not_report_reaching_a_limit() {
+    let mut s = two_cubes();
+    pin(&mut s, "revolute", "Base", "A", "B", Vec3::ZERO, Vec3::Z);
+    part(&mut s, "Stand", [50.0, 0.0, 0.0]);
+    part(&mut s, "Dial", [50.0, 0.0, 2.0]);
+    run(&mut s, "parameters.add", json!({"name": "tilt", "expression": "15 deg"}));
+    let at = |name: &str| json!({"occurrence": name, "point": [51, 1, 2], "z": [0, 0, 1]});
+    run(
+        &mut s,
+        "joint.create",
+        json!({
+            "name": "Pivot", "type": "revolute", "a": at("Stand"), "b": at("Dial"), "value": "tilt", "limits": [[-45, 45]]
+        }),
+    );
+    let r = run(&mut s, "joint.drive", json!({"joint": "Pivot", "index": 0, "value": 90}));
+    assert_eq!(r["unconnected"], "Stand:1", "{r}");
+    assert_eq!((&r["requested"][0]["value"], &r["values"][0]["value"]), (&json!(90.0), &json!(15.0)), "{r}");
+    assert!(r["held"].is_null() && r["warnings"].is_null(), "{r}");
+    run(&mut s, "parameters.change", json!({"name": "tilt", "expression": "25 deg"}));
+    assert!((values_of(&s, "Pivot")[0].to_degrees() - 25.0).abs() < 1e-9);
 }
 
 /// Two floating chains whose joints share a name: a filter keeps the chain of the joint it keeps,
@@ -4442,6 +4868,49 @@ fn new_joints_generate_type_prefixed_names_or_keep_custom_name() {
     assert_eq!(r3["name"], "CustomRigid");
 }
 
+/// A pick on a part inside a sub-assembly, given with the sub-assembly's occurrence: Frame (a
+/// grounded 40 x 40 x 5 plate) holds Bar, an r4 rod standing on (100, 0, 0), 20 mm tall. The
+/// joint was refused with "no cylindrical face there" alone, and with Bar's path and Frame's
+/// occurrence, with "path and occurrence disagree" alone: neither said which occurrence and path
+/// take the rod. Both say it now; the joint is still refused, then made with them.
+#[test]
+fn a_pick_inside_a_sub_assembly_names_the_occurrence_and_path_that_take_it() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Frame", "parent": "root"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Bar", "parent": "Frame"}));
+    run(&mut s, "solid.cylinder", json!({"base": [100, 0, 0], "axis": [0, 0, 1], "radius": 4, "height": 20, "operation": "new", "body_name": "Rod"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Block", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "body_name": "BlockBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (frame, bar) = (occ(&s, "Frame"), occ(&s, "Bar"));
+    run(&mut s, "occurrence.ground", json!({"occurrence": frame, "grounded": true}));
+    let joint = |a: Value| json!({"type": "rigid", "name": "Seat", "a": a, "b": {"occurrence": "Block", "face": [205, 5, 10]}});
+    let before = s.doc.clone();
+    let error = s.execute("joint.create", &joint(json!({"occurrence": frame, "circle": [104, 0, 20]}))).unwrap_err().to_string();
+    assert!(error.contains(&format!("is on occurrence {bar} (")), "{error}");
+    assert!(error.contains(&format!("inside occurrence {frame}")), "{error}");
+    assert!(error.contains(&format!("pass `occurrence: {bar}, path: [{frame}, {bar}]`")), "{error}");
+    assert_eq!(s.doc, before);
+    let error =
+        s.execute("joint.create", &joint(json!({"occurrence": frame, "path": [frame, bar], "circle": [104, 0, 20]}))).unwrap_err().to_string();
+    assert!(error.contains(&format!("`occurrence` is the last entry of `path` (here {bar})")), "{error}");
+    assert_eq!(s.doc, before);
+    let aligned = s
+        .execute(
+            "joint.create",
+            &joint(json!({"occurrence": frame, "circle": [104, 0, 20], "x": {"reference": {"type": "origin_axis", "axis": "X"}}})),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(!aligned.contains("pass `occurrence:"), "persistent alignment on nested path stays refused without unreachable hint: {aligned}");
+    assert_eq!(s.doc, before);
+    let r = run(&mut s, "joint.create", joint(json!({"occurrence": bar, "path": [frame, bar], "circle": [104, 0, 20]})));
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert_eq!(s.doc.assembly.joints.len(), 1);
+}
+
 /// A sub-assembly placed twice: Board (holding Header, a 10 mm cube from the origin, turned 90
 /// degrees about Z and moved 20 mm along Y in Board, so its top's centre is at (-5, 25, 10)) at
 /// the origin and again at +100 mm X, both grounded, and a free 2 mm Probe cube from the origin.
@@ -4459,6 +4928,48 @@ fn board_twice(s: &mut Session) -> (u64, u64, u64) {
     run(s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "ProbeBox"}));
     run(s, "component.activate", json!({"component": "root"}));
     (occ(s, "Board"), second, occ(s, "Header"))
+}
+
+/// A weld between the same part in two copies of a sub-assembly (Pin in Header, Board placed
+/// twice) ties the two copies: the two placements share Header's occurrence, so keyed by it alone
+/// they were one, and no joint was made. The joint's second side is on the second Board, inside
+/// it Header, as a joint origin picked there is (#11426).
+#[test]
+fn a_weld_between_two_copies_of_a_sub_assembly_ties_them() {
+    let mut s = Session::default();
+    let (first, second, header) = board_twice(&mut s);
+    let world = s.world_state().unwrap();
+    let pins: Vec<String> = world.bodies.iter().filter(|b| b.definition_name() == "Pin").map(|b| b.name.clone()).collect();
+    assert_eq!(pins.len(), 2, "{pins:?}");
+    let pick = |body: &str| solidcraft_doc::weld::WeldPick {
+        point: None,
+        edge: None,
+        face: Some([0.0, 0.0, 0.0]),
+        body: Some(body.into()),
+        index: Some(0),
+        name: None,
+        from_edges: None,
+        source: None,
+    };
+    let mut settings = solidcraft_doc::weld::WeldSettings::default();
+    settings.picks.insert("line".into(), pins.iter().map(|p| pick(p)).collect());
+    s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
+        id: 900,
+        number: 1,
+        label: None,
+        settings,
+        symbol: None,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+    });
+    let joints = s.doc.weld_joints(&s.model.state(), &[]);
+    let [joint] = joints.as_slice() else { panic!("one joint: {joints:?}") };
+    let mut sides = [(joint.a.occurrence, joint.a.inside.clone()), (joint.b.occurrence, joint.b.inside.clone())];
+    sides.sort();
+    let mut want = [(header, Vec::new()), (second, vec![header])];
+    want.sort();
+    assert_eq!(sides, want, "first copy {first}: {joint:?}");
 }
 
 #[test]
@@ -4639,6 +5150,25 @@ fn removing_the_part_inside_a_joint_origin_removes_its_joints() {
     assert!(s.doc.assembly.joints.is_empty(), "{:?}", s.doc.assembly.joints);
 }
 
+/// #32824: an origin that goes with its part takes its hide and its selection along, so a later
+/// origin of that name starts shown; undo brings the origin back hidden, as it was.
+#[test]
+fn a_hidden_joint_origin_removed_with_its_part_leaves_no_hide_or_selection_behind() {
+    let mut s = Session::default();
+    let (_, second, header) = board_twice(&mut s);
+    run(&mut s, "joint.origin", json!({"name": "Top", "occurrence": header, "path": [second, header], "face": [95, 25, 10]}));
+    run(&mut s, "browser.visibility", json!({"joints": [{"origin": "Top"}], "visible": false}));
+    run(&mut s, "select.set", json!({"items": [{"type": "joint_origin", "name": "Top"}]}));
+    assert!(!s.joint_origin_visible("Top") && s.selection.len() == 1);
+    run(&mut s, "component.delete", json!({"component": "Header"}));
+    assert!(s.doc.assembly.origins.is_empty(), "{:?}", s.doc.assembly.origins);
+    assert!(s.visibility.hidden_joint_origins.is_empty(), "{:?}", s.visibility.hidden_joint_origins);
+    assert!(s.selection.is_empty(), "{:?}", s.selection);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.assembly.origins.len(), 1);
+    assert!(!s.joint_origin_visible("Top"));
+}
+
 #[test]
 fn paste_new_takes_a_joint_origin_inside_a_repeated_sub_assembly_to_its_copy() {
     // Top holds Board twice (+100 mm X), each Board holds Header (a 10 mm cube, turned and moved
@@ -4737,6 +5267,36 @@ fn joint_sides_take_origin_datums() {
         }),
     );
     assert_eq!(r4["conflicts"], json!([]));
+}
+
+/// In an inch design a joint snapped to a construction plane offset `1 - w` (`w` at 0.2 in) sits on
+/// the plane where the rebuild puts it, 0.8 in (20.32 mm) up, not at 1 mm less 5.08 mm.
+#[test]
+fn a_joint_to_a_plane_offset_beside_a_parameter_reads_it_in_the_designs_unit() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "PartA", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    let plane = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "1 - w", "name": "WorkPlane"}))["feature"].as_u64().unwrap();
+    // A state that has not evaluated the plane yet (what a solve made before it sees) reads its offset by the expression.
+    let origin = solidcraft_doc::joints::JointOrigin {
+        occurrence: 0,
+        inside: Vec::new(),
+        snap: solidcraft_doc::joints::Snap::Plane {
+            plane: Box::new(solidcraft_doc::PlaneRef::Construction { feature: plane.into(), placement: None }),
+            pick: None,
+            x: None,
+        },
+    };
+    let m = solidcraft_doc::joints::resolve_origin(&s.doc, &solidcraft_doc::ModelState::default(), &origin).unwrap();
+    let at = solidcraft_doc::apply_point(&m, Vec3::new(0.0, 0.0, 0.0));
+    assert!(near(at, Vec3::new(0.0, 0.0, 20.32)), "{at:?}");
+    let part_a = occ(&s, "PartA");
+    let r = run(&mut s, "joint.create", json!({"type": "planar", "a": {"plane": "WorkPlane"}, "b": {"occurrence": part_a, "face": [25, 5, 0]}}));
+    assert_eq!(r["conflicts"], json!([]));
+    assert!(near(place(&s, "PartA", Vec3::new(25.0, 5.0, 0.0)), Vec3::new(25.0, 5.0, 20.32)), "{:?}", place(&s, "PartA", Vec3::new(25.0, 5.0, 0.0)));
 }
 
 #[test]
@@ -5243,6 +5803,133 @@ fn a_joint_between_two_grounded_parts_says_it_moves_neither() {
     assert_eq!(r["conflicts"][0]["why"], "both its parts are held in place (the root, A:1), so it can move neither", "{r}");
 }
 
+/// Welded parts act as one fixed joint (#24180). Plate (100 x 60 x 8) and Stem (100 x 8 x 40,
+/// standing on it) are parts of their own, neither grounded, welded by a fillet along the stem's
+/// front foot (W1): a drag of the stem takes the plate; with the plate grounded the stem cannot
+/// be dragged, and a joint that would lay the stem flat on the plate is refused, naming the weld.
+#[test]
+fn welded_parts_drag_as_one_and_a_joint_pulling_them_apart_is_refused() {
+    let mut s = Session::default();
+    for (name, corner, size) in [("Plate", [-50, -30, -8], [100, 60, 8]), ("Stem", [-50, -4, 0], [100, 8, 40])] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        let [length, width, height] = size;
+        run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let world = s.world_state().unwrap();
+    let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+        let body = &world.body(name).unwrap_or_else(|| panic!("no {name}")).body;
+        let index =
+            (0..body.face_count()).find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+        json!({"face": p, "body": name, "index": index})
+    };
+    let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+    run(&mut s, "weld.create", json!({"weld_type": "fillet", "size": {"a": 4}, "picks": {"line": line}}));
+    let (plate, stem) = (occ(&s, "Plate"), occ(&s, "Stem"));
+
+    let group = s.drag_group(&[stem]).unwrap();
+    assert!(group.iter().any(|p| p.last() == Some(&plate)), "the plate goes with the stem: {group:?}");
+
+    run(&mut s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
+    let why = s.drag_group(&[stem]).unwrap_err().to_string();
+    assert!(why.contains("W1 weld"), "{why}");
+
+    let before = s.doc.clone();
+    let flat =
+        json!({"type": "rigid", "name": "Flat", "a": {"occurrence": "Plate", "face": [0, -20, 0]}, "b": {"occurrence": "Stem", "face": [0, -4, 20]}});
+    let err = s.execute("joint.create", &flat).unwrap_err().to_string();
+    assert!(err.contains("Flat would pull apart the parts W1 welds"), "{err}");
+    assert_eq!(s.doc, before, "the design is as it was");
+
+    // WW3 (18 Dec): a slider from the plate's top to the stem's foot, driven 25 up, never lifts
+    // the stem off the plate it is welded to, and says why (the weld's joint), at the slider's
+    // creation or at its drive
+    let probe = Vec3::new(0.0, 0.0, 20.0);
+    let stood = place(&s, "Stem", probe);
+    let slider =
+        json!({"type": "slider", "name": "Lift", "a": {"occurrence": "Plate", "face": [0, -20, 0]}, "b": {"occurrence": "Stem", "face": [0, 0, 0]}});
+    let told = match s.execute("joint.create", &slider) {
+        Err(e) => e.to_string(),
+        Ok(created) => match s.execute("joint.drive", &json!({"joint": "Lift", "value": 25})) {
+            Err(e) => e.to_string(),
+            Ok(driven) => format!("{created} {driven}"),
+        },
+    };
+    assert!(near(place(&s, "Stem", probe), stood), "the stem stays on the plate: {told}");
+    assert!(told.contains("W1 weld"), "the weld is named: {told}");
+
+    // suppressed, the weld holds nothing: the stem drags alone and the Flat joint is made, as the
+    // refusal above told the user to do
+    let id = s.doc.welds[0].id;
+    s.doc_mut().assembly.joints.retain(|j| j.name != "Lift");
+    run(&mut s, "weld.suppress", json!({"ids": [id], "suppressed": true}));
+    let group = s.drag_group(&[stem]).unwrap();
+    assert!(!group.iter().any(|p| p.last() == Some(&plate)), "the stem goes alone: {group:?}");
+    s.execute("joint.create", &flat).unwrap();
+}
+
+/// A spot weld holds its sheets together although it is picked on the top sheet only (18 Dec):
+/// Bottom (60 x 40 x 1.5) and Top (60 x 40 x 1) lie flat on each other, parts of their own,
+/// neither grounded; a 5 mm spot picked on Top's upper face ties the sheet its bead reaches
+/// under it, also with no view to build the bead (the CLI): a drag of Bottom takes Top, and with
+/// Bottom grounded Top cannot be dragged.
+#[test]
+fn a_spot_picked_on_its_top_sheet_only_ties_the_sheet_under_it() {
+    let mut s = Session::default();
+    for (name, corner, size) in [("Bottom", [-30.0, -20.0, -1.5], [60.0, 40.0, 1.5]), ("Top", [-30.0, -20.0, 0.0], [60.0, 40.0, 1.0])] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        let [length, width, height] = size;
+        run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let world = s.world_state().unwrap();
+    let top = &world.body("Top").unwrap().body;
+    let p = [0.0, 0.0, 1.0];
+    let index = (0..top.face_count())
+        .find(|&f| top.face_square_level(f, [0.0, 0.0, 1.0].into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+        .unwrap();
+    run(&mut s, "weld.create", json!({"weld_type": "spot", "size": {"d": 5}, "picks": {"point": [{"face": p, "body": "Top", "index": index}]}}));
+    // no view builds the beads here (as in the CLI): a command that solves parts builds them first
+    run(&mut s, "joint.solve", json!({}));
+    let (bottom, top) = (occ(&s, "Bottom"), occ(&s, "Top"));
+
+    let group = s.drag_group(&[bottom]).unwrap();
+    assert!(group.iter().any(|p| p.last() == Some(&top)), "the top sheet goes with the bottom one: {group:?}");
+
+    run(&mut s, "occurrence.ground", json!({"occurrence": bottom, "grounded": true}));
+    let why = s.drag_group(&[top]).unwrap_err().to_string();
+    assert!(why.contains("W1 weld"), "{why}");
+}
+
+/// The sheet under a spot is tied before any edit that solves the assembly, not only before the
+/// moves and joint commands (the CLI has no view to build the bead): a parameter added right after
+/// the spot, then a drag of the bottom sheet takes the top one.
+#[test]
+fn a_spot_ties_the_sheet_under_it_before_an_edit_solves_the_assembly() {
+    let mut s = Session::default();
+    for (name, corner, size) in [("Bottom", [-30.0, -20.0, -1.5], [60.0, 40.0, 1.5]), ("Top", [-30.0, -20.0, 0.0], [60.0, 40.0, 1.0])] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        let [length, width, height] = size;
+        run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let world = s.world_state().unwrap();
+    let top = &world.body("Top").unwrap().body;
+    let p = [0.0, 0.0, 1.0];
+    let index = (0..top.face_count())
+        .find(|&f| top.face_square_level(f, [0.0, 0.0, 1.0].into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+        .unwrap();
+    run(&mut s, "weld.create", json!({"weld_type": "spot", "size": {"d": 5}, "picks": {"point": [{"face": p, "body": "Top", "index": index}]}}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "1 mm"}));
+    assert!(s.doc.weld_touches.lock().unwrap().values().any(|t| t.contains("Bottom")), "the spot's bead reaches the bottom sheet");
+    let (bottom, top) = (occ(&s, "Bottom"), occ(&s, "Top"));
+    let group = s.drag_group(&[bottom]).unwrap();
+    assert!(group.iter().any(|p| p.last() == Some(&top)), "the top sheet goes with the bottom one: {group:?}");
+}
+
 /// A rigid joint whose origin face is gone (its sketch circle replaced) still holds its part at
 /// the pose it had, the error stays on the rigid joint, and a revolute from that part to a leaf
 /// turns only the leaf: the part is not cut from the grounded base (#16139).
@@ -5452,6 +6139,27 @@ fn a_changed_joint_type_keeps_only_its_own_slots() {
     assert_eq!(s.doc.assembly.joints[0].dynamics.len(), 2);
     assert!(s.execute("joint.edit", &json!({"joint": "Sleeve", "type": "revolute"})).is_ok());
     assert_eq!(s.doc.assembly.joints[0].dynamics.len(), 1);
+}
+
+/// Effort, velocity, damping and friction are kept per value in N or N m, m/s or rad/s. A type
+/// change that turns a value's angle into a distance drops them, as it drops the value's limit: a
+/// hinge's 2 rad/s kept as a slider's 2 m/s went on to URDF, SDF, MJCF and the simulator.
+#[test]
+fn a_type_change_drops_the_dynamics_of_a_value_that_changes_unit() {
+    let mut s = sleeve();
+    let set = json!({"joint": "Sleeve", "effort": 4.0, "velocity": 2.0, "damping": 0.5, "friction": 0.1});
+    assert!(s.execute("joint.dynamics", &set).is_ok());
+    let velocity = |s: &Session| s.doc.assembly.joints[0].dynamics.first().copied().flatten().and_then(|d| d.velocity);
+    // A revolute's value is the sleeve's angle too: its dynamics stay.
+    assert!(s.execute("joint.edit", &json!({"joint": "Sleeve", "type": "revolute"})).is_ok());
+    assert_eq!(velocity(&s), Some(2.0));
+    // A slider's is a distance: they go, and the list shows none.
+    assert!(s.execute("joint.edit", &json!({"joint": "Sleeve", "type": "slider"})).is_ok());
+    assert!(s.doc.assembly.joints[0].dynamics.iter().all(Option::is_none), "{:?}", s.doc.assembly.joints[0].dynamics);
+    let list = run(&mut s, "joint.list", json!({}));
+    let value = &list["joints"][0]["values"][0];
+    assert_eq!(value["name"], "distance", "{list}");
+    assert!(value["dynamics"].is_null(), "{list}");
 }
 
 #[test]
@@ -5806,6 +6514,51 @@ fn capture_position_joint_baseline_multi_capture_reopen_and_uncaptured_drive() {
 }
 
 #[test]
+fn editing_a_captured_distance_or_angle_keeps_the_joint_drivable() {
+    use solidcraft_doc::joints::{Analysis, Held, solve_holding_with_analysis};
+
+    // Drive Joints checks relative motion, even when the component can move in the world (#32849).
+    let assert_free = |s: &Session| {
+        let pair = (occ(s, "A"), occ(s, "B"));
+        let solved = solve_holding_with_analysis(&s.doc, &s.model.state(), &Held::new(), Analysis::PairFreedom);
+        assert_eq!(solved.pair_dof.get(&pair), Some(&1), "{:?}", solved.errors);
+    };
+    for (kind, literal, expected) in [("slider", "1 mm", 1.0), ("revolute", "60 deg", 60_f64.to_radians())] {
+        let mut s = two_cubes();
+        let id = run(&mut s, "joint.create", json!({"type": kind, "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}))["joint"].as_u64().unwrap();
+        run(&mut s, "joint.drive", json!({"joint": id, "value": 3}));
+        let capture = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+        assert_free(&s);
+        // The Capture Position editor sends the typed text alongside the value.
+        run(
+            &mut s,
+            "timeline.redefine",
+            json!({
+                "feature": capture, "command": "component.capture_position",
+                "params": {"joints": [{"joint": id, "values": [3.0], "exprs": [literal]}]}
+            }),
+        );
+        assert_free(&s);
+        assert!((s.doc.assembly.joints[0].values[0] - expected).abs() < 1e-9);
+        assert!(matches!(
+            &s.doc.feature(capture).unwrap().kind,
+            solidcraft_doc::FeatureKind::CapturePosition { joints, .. } if joints[0].exprs[0].as_deref() == Some(literal)
+        ));
+
+        // Older files also stored the literal on the live joint.
+        let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        doc.assembly.joints[0].exprs.set_value(0, Some(literal.into()));
+        let mut reopened = Session::new(doc);
+        assert_free(&reopened);
+        run(&mut reopened, "joint.drive", json!({"joint": id, "value": 10}));
+        assert!((reopened.doc.assembly.joints[0].values[0] - expected).abs() > 0.01);
+        run(&mut reopened, "component.revert_position", json!({}));
+        assert!((reopened.doc.assembly.joints[0].values[0] - expected).abs() < 1e-9);
+        assert_free(&reopened);
+    }
+}
+
+#[test]
 fn capture_position_joint_exprs_sync_redefine_revert_and_legacy_captured() {
     let mut s = two_cubes();
     run(&mut s, "parameters.add", json!({"name": "gap", "expression": "5 mm"}));
@@ -6079,6 +6832,37 @@ fn uncaptured_joint_moves_and_revert_do_not_corrupt_occurrence_base_transform() 
     run(&mut s, "timeline.delete", json!({"feature": cp2}));
     run(&mut s, "timeline.delete", json!({"feature": cp1}));
     assert_eq!(s.doc.occurrences.iter().find(|o| o.id == b_occ).unwrap().base_transform, None);
+}
+
+#[test]
+fn namespace_pending_edits_roll_back_with_the_document_at_the_expression_limit() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let group = run(&mut s, "parameters.group.create", json!({"name":"ax","namespace":true}))["group"]["id"].as_u64().unwrap();
+    run(&mut s, "parameters.add", json!({"name":"ax.width","expression":"5 mm"}));
+    run(&mut s, "component.create", json!({"name":"Block","grounded":false,"activate":false}));
+    let block = occ(&s, "Block");
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "values": ["ax.width"], "name": "Rail"}),
+    );
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 15}));
+    let rail = s.doc.assembly.joints[0].id;
+    run(&mut s, "occurrence.move", json!({"occurrence":block,"translate":["ax.width",0,0],"capture":false}));
+    // Refresh re-evaluates the restored step. Keep its value equal to the recorded 5 mm position.
+    let full = format!("ax.width{} + 0 mm", " ".repeat(4096 - "ax.width + 0 mm".len()));
+    for joint in [true, false] {
+        s.pending_joint_bases.get_mut(&rail).unwrap().1[0] = Some(if joint { full.clone() } else { "ax.width".to_owned() });
+        let record = s.pending_move_records.iter_mut().find(|r| r.occurrence == block).unwrap();
+        record.step.translate[0] = if joint { "ax.width".into() } else { full.clone().into() };
+        let before = (s.doc.clone(), s.pending_joint_bases.clone(), s.pending_move_records.clone());
+        let error = s.execute("parameters.group.rename", &json!({"group":group,"name":"motor"})).unwrap_err().to_string();
+        assert!(error.contains("4096"), "{error}");
+        assert_eq!(s.doc, before.0);
+        assert_eq!(s.pending_joint_bases, before.1);
+        assert_eq!(s.pending_move_records, before.2);
+    }
 }
 
 #[test]
@@ -7114,6 +7898,70 @@ fn joint_edit_keep_in_place_rigid_preserves_poses_while_default_moves() {
 }
 
 #[test]
+fn joint_edit_with_new_faces_warns_when_it_keeps_flip() {
+    let stack = |flip: bool| {
+        let mut s = two_cubes();
+        run(&mut s, "joint.create", json!({"type": "rigid", "name": "Stack", "flip": flip, "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+        s
+    };
+    // A's +X face and B's -X face, wherever B now is.
+    let edit = |s: &mut Session, flip: Option<bool>| {
+        let b_side = place(s, "B", Vec3::new(20.0, 5.0, 5.0));
+        let mut req =
+            json!({"joint": "Stack", "a": {"occurrence": "A", "face": [10, 5, 5]}, "b": {"occurrence": "B", "face": [b_side.x, b_side.y, b_side.z]}});
+        if let Some(f) = flip {
+            req["flip"] = json!(f);
+        }
+        run(s, "joint.edit", req)
+    };
+
+    // New faces a and b, flip left out: the kept flip: true is named, and kept.
+    let mut s = stack(true);
+    let r = edit(&mut s, None);
+    let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings.len() == 1 && warnings[0].as_str().is_some_and(|w| w.starts_with("Stack:") && w.contains("flip: true") && w.contains("flip: false")),
+        "{r}"
+    );
+    assert!(s.doc.assembly.joints[0].flip, "the edit keeps the joint's flip");
+
+    // The flip given, either way: nothing to say.
+    for flip in [true, false] {
+        let mut s = stack(true);
+        let r = edit(&mut s, Some(flip));
+        assert!(r.get("warnings").is_none(), "{r}");
+        assert_eq!(s.doc.assembly.joints[0].flip, flip);
+    }
+    // A kept flip: false is joint.create's default: nothing to say.
+    let mut s = stack(false);
+    let r = edit(&mut s, None);
+    assert!(r.get("warnings").is_none(), "{r}");
+    // Only the offset, or only side b, changes: the flip still fits the faces it was set for.
+    let mut s = stack(true);
+    let r = run(&mut s, "joint.edit", json!({"joint": "Stack", "offset": 2}));
+    assert!(r.get("warnings").is_none(), "{r}");
+    let b_top = place(&s, "B", Vec3::new(25.0, 5.0, 10.0));
+    let r = run(&mut s, "joint.edit", json!({"joint": "Stack", "b": {"occurrence": "B", "face": [b_top.x, b_top.y, b_top.z]}}));
+    assert!(r.get("warnings").is_none(), "{r}");
+    // Alignment-only edits keep the saved faces and do not warn about kept flip.
+    let mut s = stack(true);
+    let r = run(
+        &mut s,
+        "joint.edit",
+        json!({
+            "joint": "Stack",
+            "a_alignment": {"reference": {"type": "origin_axis", "axis": "X"}},
+            "b_alignment": {"reference": {"type": "origin_axis", "axis": "X"}}
+        }),
+    );
+    assert!(r.get("warnings").is_none(), "{r}");
+    assert!(s.doc.assembly.joints[0].flip, "the edit keeps the joint's flip");
+    // The output schema describes the warnings.
+    let schema = crate::schema::output_schema_for::<crate::schema::joints::EditJointResult>().as_value().to_string();
+    assert!(schema.contains("\"warnings\""), "{schema}");
+}
+
+#[test]
 fn joint_edit_keep_in_place_revolute_slider_cylindrical_preserve_poses_and_drive() {
     // Revolute driven to 35 deg, then re-pointed along its axis.
     {
@@ -7289,6 +8137,33 @@ fn joint_edit_keep_in_place_tolerates_solver_noise_on_constraints_and_reports_re
 }
 
 #[test]
+fn joint_edit_keep_in_place_refusal_shows_a_microradian_tilt_and_its_limit() {
+    // A new origin on B tilted by 5e-6 rad, about B's own origin: parallel enough for a rigid
+    // joint (1e-5 rad), but the parts would turn by more than the 1e-6 rad keep_in_place holds
+    // them to. The refusal gave "off by 0.0000 mm and 0.000°".
+    let mut s = two_cubes();
+    run(&mut s, "joint.create", json!({"type": "rigid", "name": "Stack", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+    let before_doc = s.doc.clone();
+    let b_origin = place(&s, "B", Vec3::new(0.0, 0.0, 0.0));
+    let err = s
+        .execute(
+            "joint.edit",
+            &json!({
+                "joint": "Stack",
+                "b": {"occurrence": "B", "point": [b_origin.x, b_origin.y, b_origin.z], "z": [0, 5e-6, 1], "x": [1, 0, 0]},
+                "keep_in_place": true
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("0.000°") && !err.contains("0.0000 mm"), "{err}");
+    assert!(err.contains("cannot hold the parts in place"), "{err}");
+    assert!(err.contains("by 5.00e-6 rad") && err.contains("over the 1e-6 rad limit"), "{err}");
+    assert!(err.contains("within the 1e-4 mm limit"), "{err}");
+    assert_eq!(s.doc, before_doc);
+}
+
+#[test]
 fn joint_edit_keep_in_place_refuses_incompatible_origins_overrides_and_expressions_atomically() {
     // 1. Perpendicular axis on Revolute refuses without mutating s.doc.
     {
@@ -7460,6 +8335,7 @@ fn hinged_to_root(n: u64, joints: u64) -> Session {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let mut s = Session::default();
@@ -7489,14 +8365,15 @@ fn hinged_to_root(n: u64, joints: u64) -> Session {
 
 /// `joint.inspect` of every joint names each side's placement, component and path, and says where
 /// its origin is, from lookups made once: a search of the design for each took 14 s for 10,000
-/// joints among 100,000 placements.
+/// joints among 100,000 placements. The test counts the passes over the design, not the seconds,
+/// so a loaded machine cannot fail it.
 #[test]
 fn inspecting_the_most_joints_looks_their_parts_up_once() {
     let n = 100_000u64;
     let mut s = hinged_to_root(n, 10_000);
-    let started = std::time::Instant::now();
+    super::solve_counts::take_worlds();
     let r = run(&mut s, "joint.inspect", json!({}));
-    let took = started.elapsed();
+    let passes = super::solve_counts::take_worlds();
     let joints = r["joints"].as_array().expect("joints");
     assert_eq!(joints.len(), 10_000);
     // The first joint's B side is on placement 100,000, inside component 99,999's placement.
@@ -7509,8 +8386,8 @@ fn inspecting_the_most_joints_looks_their_parts_up_once() {
     assert_eq!(joints[0]["a"]["occurrence_name"], json!("root"));
     let last = &joints[9_999]["b"];
     assert_eq!((last["occurrence_name"].as_str(), last["path"].as_str()), (Some("O90001"), Some("O90001")), "{last}");
-    // Before, it took 14 s on an Apple M-series laptop.
-    assert!(took < std::time::Duration::from_secs(3), "joint.inspect took {took:?}");
+    // Where every placement is was worked out once for the 20,000 sides, not once for each.
+    assert_eq!(passes, 1, "joint.inspect worked out the placements' places {passes} times");
 }
 
 /// #26624: Move/Copy on the body of a part a Mate holds on a plane keeps the move along that
@@ -7562,6 +8439,7 @@ fn a_body_move_holds_the_most_joints_with_one_look_at_the_design() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let n = 100_000u64;
@@ -7601,16 +8479,16 @@ fn a_body_move_holds_the_most_joints_with_one_look_at_the_design() {
     let samples = [0usize, 5_000, 9_999];
     let expected: Vec<Option<Vec<f64>>> =
         samples.iter().map(|&i| solidcraft_doc::joints::values_holding_poses(&s.doc, &st, &s.doc.assembly.joints[i])).collect();
-    let started = std::time::Instant::now();
+    super::solve_counts::take_worlds();
     super::hold_after_body_move(&mut s, &[moved].into());
-    let took = started.elapsed();
+    let passes = super::solve_counts::take_worlds();
     for (&i, want) in samples.iter().zip(&expected) {
         let want = want.as_ref().expect("a hinge between two placements has values that hold them");
         assert_eq!(&s.doc.assembly.joints[i].values, want, "joint {i}");
     }
     assert_ne!(s.doc.assembly.joints[0].values, vec![0.5], "the first joint takes the values that hold its parts");
-    // Before, it took about 5 s on an Apple M-series laptop.
-    assert!(took < std::time::Duration::from_secs(2), "the hold took {took:?}");
+    // Where every placement is was worked out once for all the joints, not once for each.
+    assert_eq!(passes, 1, "the hold worked out the placements' places {passes} times");
 }
 
 /// A grounded 10 mm cube G with `n` cubes P1…Pn stacked on it, each held to the one below by a
@@ -7954,6 +8832,7 @@ fn a_solve_of_the_most_conflicts_names_their_parts_from_one_look() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let mut s = Session::default();
@@ -8016,6 +8895,7 @@ fn listing_the_most_joints_looks_their_parts_up_once() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let mut s = Session::default();
@@ -8065,4 +8945,118 @@ fn a_joint_origin_object_refuses_a_plane_name_the_root_and_a_part_share() {
     let why = s.execute("joint.origin", &json!({"name": "O", "plane": "Mid"})).unwrap_err().to_string();
     assert!(why.contains("several planes or axes"), "{why}");
     assert!(s.doc.assembly.origins.is_empty());
+}
+
+/// `joint.edit` given a side's `body` moves the side onto that body's placement, where another
+/// part's body holds the same point (the earlier placement won the tie and the `body` was left
+/// out), so the joint no longer goes when the other part is deleted.
+#[test]
+fn joint_edit_body_moves_the_side_onto_that_body_where_another_part_holds_the_point() {
+    let mut s = Session::default();
+    let old = run(&mut s, "component.create", json!({"name": "OldGearbox", "parent": "root", "activate": true}));
+    let old_occ = old["occurrence"].as_u64().expect("old occurrence");
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Gearbox"}));
+    let pinion = run(&mut s, "component.create", json!({"name": "Pinion", "parent": "root", "activate": true}));
+    let pinion_occ = pinion["occurrence"].as_u64().expect("pinion occurrence");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [25, 0, 0], "body_name": "PinionBody"}));
+    // Where the old gearbox is, and placed after it.
+    let new = run(&mut s, "component.create", json!({"name": "NewGearbox", "parent": "root", "activate": true}));
+    let new_occ = new["occurrence"].as_u64().expect("new occurrence");
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Gearbox (2)"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let a = json!({"occurrence": old_occ, "point": [10, 10, 10], "z": [0, 0, 1]});
+    let b = json!({"occurrence": pinion_occ, "point": [30, 5, 5], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"name": "Pivot", "type": "revolute", "a": a, "b": b}));
+    assert_eq!(s.doc.assembly.joints[0].a.occurrence, old_occ);
+
+    run(&mut s, "joint.edit", json!({"joint": "Pivot", "a": {"body": "Gearbox (2)", "point": [10, 10, 10], "z": [0, 0, 1]}}));
+    assert_eq!(s.doc.assembly.joints[0].a.occurrence, new_occ, "side a goes on the body named");
+
+    run(&mut s, "selection.delete", json!({"occurrences": [old_occ]}));
+    assert_eq!(s.doc.assembly.joints.len(), 1, "the joint stays when the old gearbox goes");
+    assert_eq!((s.doc.assembly.joints[0].name.as_str(), s.doc.assembly.joints[0].a.occurrence), ("Pivot", new_occ));
+}
+
+/// `body` in a joint origin puts it on that body's placement where several placements hold the
+/// point: a copy by its placed name (a point, or a face by its name), the body's own name for the
+/// placement of it nearest the point, a part in the second copy of a sub-assembly, a part over a
+/// body of the root.
+/// An unknown body, or one not on the occurrence given, is refused instead of left out.
+#[test]
+fn joint_origin_body_picks_its_placement_and_refuses_a_body_not_there() {
+    let mut s = Session::default();
+    let block = run(&mut s, "component.create", json!({"name": "Block", "parent": "root", "activate": true}));
+    let block_comp = block["component"].as_u64().expect("block component");
+    let first = block["occurrence"].as_u64().expect("first block");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    // A second placement of Block, where the first is.
+    let second = run(&mut s, "occurrence.copy", json!({"component": block_comp}))["occurrence"].as_u64().expect("second block");
+    assert_ne!(first, second);
+    let other = run(&mut s, "component.create", json!({"name": "Other", "parent": "root", "activate": true}));
+    let other_occ = other["occurrence"].as_u64().expect("other occurrence");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "OtherBox"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let on = |s: &Session, name: &str| s.doc.assembly.origins.iter().find(|o| o.name == name).map(|o| (o.origin.occurrence, o.origin.inside.clone()));
+
+    let copy_name = s.doc.world_body_name(&s.model.state(), "Cube", block_comp, &[second]);
+    run(&mut s, "joint.origin", json!({"name": "OnCopyPoint", "body": copy_name, "point": [5, 5, 5], "z": [0, 0, 1]}));
+    assert_eq!(on(&s, "OnCopyPoint"), Some((second, Vec::new())));
+    let face = run(&mut s, "model.faces", json!({"body": "Cube"}))["faces"][0]["name"].as_str().expect("face name").to_string();
+    run(&mut s, "joint.origin", json!({"name": "OnCopyFace", "body": copy_name, "face": face}));
+    assert_eq!(on(&s, "OnCopyFace"), Some((second, Vec::new())));
+    run(&mut s, "joint.origin", json!({"name": "OnFirst", "body": "Cube", "point": [5, 5, 5], "z": [0, 0, 1]}));
+    assert_eq!(on(&s, "OnFirst"), Some((first, Vec::new())));
+    // The body's own name, picked on a copy away from the others: that copy, as before.
+    let far = run(&mut s, "occurrence.copy", json!({"component": block_comp, "translate": [200, 0, 0]}))["occurrence"].as_u64().expect("far block");
+    run(&mut s, "joint.origin", json!({"name": "OnFar", "body": "Cube", "point": [205, 5, 5], "z": [0, 0, 1]}));
+    assert_eq!(on(&s, "OnFar"), Some((far, Vec::new())));
+    run(&mut s, "joint.origin", json!({"name": "OnSecondOwnName", "occurrence": second, "body": "Cube", "point": [5, 5, 5], "z": [0, 0, 1]}));
+    assert_eq!(on(&s, "OnSecondOwnName"), Some((second, Vec::new())));
+
+    // A part in a sub-assembly placed twice, the second copy where the first is.
+    run(&mut s, "component.create", json!({"name": "Sub", "parent": "root", "activate": true}));
+    let peg = run(&mut s, "component.create", json!({"name": "Peg", "parent": "Sub", "activate": true}));
+    let (peg_comp, peg_occ) = (peg["component"].as_u64().expect("peg component"), peg["occurrence"].as_u64().expect("peg occurrence"));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "body_name": "PegBox"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let sub_copy = run(&mut s, "occurrence.copy", json!({"component": "Sub"}))["occurrence"].as_u64().expect("second sub");
+    let nested = s.doc.world_body_name(&s.model.state(), "PegBox", peg_comp, &[sub_copy, peg_occ]);
+    run(&mut s, "joint.origin", json!({"name": "InSecondSub", "body": nested, "point": [65, 5, 5], "z": [0, 0, 1]}));
+    assert_eq!(on(&s, "InSecondSub"), Some((sub_copy, vec![peg_occ])));
+
+    // A part over a body of the root.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [90, 0, 0], "body_name": "Ground"}));
+    let cover = run(&mut s, "component.create", json!({"name": "Cover", "parent": "root", "activate": true}));
+    let cover_occ = cover["occurrence"].as_u64().expect("cover occurrence");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [90, 0, 0], "body_name": "CoverBox"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.origin", json!({"name": "OnCover", "body": "CoverBox", "point": [95, 5, 5], "z": [0, 0, 1]}));
+    assert_eq!(on(&s, "OnCover"), Some((cover_occ, Vec::new())));
+    run(&mut s, "joint.origin", json!({"name": "OnGround", "body": "Ground", "point": [95, 5, 5], "z": [0, 0, 1]}));
+    assert_eq!(on(&s, "OnGround"), Some((0, Vec::new())));
+
+    let why = s.execute("joint.origin", &json!({"name": "BadMissing", "body": "NoSuchBody", "point": [5, 5, 5]})).unwrap_err().to_string();
+    assert!(why.contains("no body `NoSuchBody`"), "{why}");
+    let elsewhere = json!({"name": "BadElsewhere", "occurrence": other_occ, "body": "Cube", "point": [35, 5, 5]});
+    let why = s.execute("joint.origin", &elsewhere).unwrap_err().to_string();
+    assert!(why.contains("not on that occurrence"), "{why}");
+    assert!(on(&s, "BadMissing").is_none() && on(&s, "BadElsewhere").is_none());
+}
+
+/// A number of 1e9 or more for a joint's value index or a motion link's number names nothing: it
+/// is refused as no such value or link, not read as left out (index 0, or a delete naming no link).
+#[test]
+fn a_huge_joint_index_or_link_number_names_nothing_and_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Part", "name": "Joint", "limits": [[-90, 90]]}));
+    let before = s.doc.to_json();
+    for huge in [serde_json::json!(1e9), serde_json::json!(1e12), serde_json::json!(1e300)] {
+        let e = s.execute("joint.limits", &serde_json::json!({"joint": "Joint", "index": huge, "min": -10, "max": 10})).unwrap_err().to_string();
+        assert!(e.contains("no such value"), "index {huge}: {e}");
+        let e = s.execute("joint.delete", &serde_json::json!({"link": huge})).unwrap_err().to_string();
+        assert!(e.contains("no such motion link"), "link {huge}: {e}");
+    }
+    assert_eq!(s.doc.to_json(), before, "nothing changed");
 }

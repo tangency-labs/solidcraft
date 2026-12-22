@@ -16,6 +16,7 @@ const SKETCH_ONLY_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixt
 const EMPTY_BODY_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/empty_body.FCStd");
 const FAR_LINE_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/far_line_block.FCStd");
 
+#[cfg(feature = "solidcore")]
 /// A placed FreeCAD box whose lines are held 705 m from their edges used to import and measure
 /// correctly but write a record its reader refused. Exercise the real import → linked design →
 /// save → fresh uncached reopen path, not just the still-live bodies from the saving session.
@@ -329,12 +330,15 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         edge_names: Vec::new(),
         face_names: Vec::new(),
         plain_face_names: false,
+        piece_face_names: false,
         participants: Vec::new(),
         shell_piece_order: false,
         kernel_piece_order: false,
         least_face_piece_order: false,
+        name_kept_by: None,
         section_face_order: false,
         plate_face_history: false,
+        closed_surface_models: false,
         pattern_names_in_order: false,
         made_component: None,
         link_faces: Vec::new(),
@@ -343,6 +347,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         keep_removed: false,
         kept_names: Vec::new(),
         requested_kept_names: Vec::new(),
+        split_names: Vec::new(),
         profile_frame: None,
         kind: solidcraft_doc::FeatureKind::Sketch {
             plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
@@ -746,4 +751,20 @@ fn iges_round_trip_preserves_a_translated_y_axis_cylinder() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Creo file with a version number names its component and the design it opens as without the
+/// version or the extension, opened or inserted.
+#[test]
+fn a_versioned_creo_file_is_named_without_its_version() {
+    let part = include_bytes!("../../../cadmpeg/src/fixtures/creo/closed_plane_intersection_brep.prt");
+    let (dir, path) = file("creo-version", "plate.prt.3", part);
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(opened.doc.name, "plate");
+    assert!(opened.doc.find_component("plate").is_some());
+    let mut inserted = Session::default();
+    let reply = run(&mut inserted, "file.insert_step", json!({"path": path}));
+    assert_eq!(reply["component_name"], "plate", "{reply}");
+    let _ = std::fs::remove_dir_all(dir);
 }

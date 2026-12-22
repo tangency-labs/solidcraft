@@ -30,6 +30,13 @@ use crate::session::{read_body, run, Answer};
 use crate::sweep::{coord_ok, CURVE_MAX_POINTS};
 use crate::{Error, Result};
 
+/// Test a centre-relative point against a circle's radius and plane within `tol`.
+/// `axes` is an orthonormal frame with the circle's normal last.
+#[must_use]
+pub fn point_on_circle(q: [f64; 3], axes: [[f64; 3]; 3], radius: f64, tol: f64) -> bool {
+    solidcore::eval::sphere::point_on_circle(q, axes, radius, tol)
+}
+
 /// Refine a circle fitted on one knot span with a wider fit certified over the trimmed arc.
 #[must_use]
 pub fn refine_circle(
@@ -67,6 +74,32 @@ pub fn ep_curve(points: &[[f64; 3]], degree: usize) -> Result<(Curve, f64)> {
     run("curve_fit::ep_curve", |_| {
         let params = param_values(&data, ParamMethod::ChordLength)?;
         let fit = interp(&data, degree, ParamMethod::ChordLength)?;
+        let bound = interpolation_bound(&fit, &params, &data)?;
+        Ok(record_of(&fit).map(|c| (c, bound)))
+    })?
+}
+
+/// As [`ep_curve`], the points taken at evenly spaced parameters instead of by their chord
+/// lengths: for points sampled evenly along a smooth parameter of their own (a curve's image
+/// under a smooth map), which a fit on that spacing follows with far fewer points where the
+/// image turns sharply.
+///
+/// # Errors
+/// As [`ep_curve`].
+pub fn ep_curve_uniform(points: &[[f64; 3]], degree: usize) -> Result<(Curve, f64)> {
+    if points.len() < 2 || points.len() > CURVE_MAX_POINTS || !points.iter().all(|p| coord_ok(p)) {
+        return Err(Error::Argument);
+    }
+    if points.windows(2).any(|w| w.first() == w.get(1)) {
+        return Err(Error::Argument);
+    }
+    if degree == 0 || degree >= points.len() || degree > MAX_DEGREE {
+        return Err(Error::Argument);
+    }
+    let data: Vec<Vec3> = points.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
+    run("curve_fit::ep_curve_uniform", |_| {
+        let params = param_values(&data, ParamMethod::Uniform)?;
+        let fit = interp(&data, degree, ParamMethod::Uniform)?;
         let bound = interpolation_bound(&fit, &params, &data)?;
         Ok(record_of(&fit).map(|c| (c, bound)))
     })?

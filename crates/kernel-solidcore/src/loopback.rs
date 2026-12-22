@@ -24,6 +24,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use solidcraft_kernel_api::body_values::Penetration;
 use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldCurve, HeldMesh, HeldPlane, HeldSurface};
 
 use crate::body::Body;
@@ -218,6 +219,11 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Some(made.map(|left| left.map(Self::hold_made)).map_err(BackendError::from))
     }
 
+    fn union_all(&self, bodies: &[&dyn HeldBody]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own: Vec<&Body> = bodies.iter().map(|b| Self::own(*b)).collect::<Option<_>>()?;
+        Self::held(crate::union_all(&own))
+    }
+
     fn fillet(
         &self,
         body: &dyn HeldBody,
@@ -306,9 +312,9 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         body: &dyn HeldBody,
         edge_at: solidcore_record::Vec3,
         start: solidcore_record::Vec3,
-        law: &solidcraft_kernel_api::RadiusLaw,
+        law: &solidcraft_kernel_api::op_values::RadiusSpline,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::fillet_variable_spline(Self::own(body)?, edge_at, start, &law.clone().into()))
+        Self::held(crate::fillet_variable_spline(Self::own(body)?, edge_at, start, law))
     }
 
     fn fillet_variable_chain(
@@ -316,9 +322,9 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         body: &dyn HeldBody,
         edges: &[solidcore_record::Vec3],
         start: solidcore_record::Vec3,
-        law: &solidcraft_kernel_api::RadiusLaw,
+        law: &solidcraft_kernel_api::op_values::RadiusSpline,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::fillet_variable_spline_chain(Self::own(body)?, edges, start, &law.clone().into()))
+        Self::held(crate::fillet_variable_spline_chain(Self::own(body)?, edges, start, law))
     }
 
     fn fillet_tapered(
@@ -326,11 +332,8 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         body: &dyn HeldBody,
         edges: &[solidcore_record::Vec3],
         radius: f64,
-    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<Option<solidcraft_kernel_api::EdgeTaper>>), BackendError>> {
-        let made = crate::fillet_tapered(Self::own(body)?, edges, radius).map(|(made, tapers)| {
-            let tapers = tapers.into_iter().map(|t| t.map(|t| solidcraft_kernel_api::EdgeTaper { start: t.start, law: (&t.spline).into() }));
-            (Self::hold_made(made), tapers.collect())
-        });
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<Option<solidcraft_kernel_api::op_values::Taper>>), BackendError>> {
+        let made = crate::fillet_tapered(Self::own(body)?, edges, radius).map(|(made, tapers)| (Self::hold_made(made), tapers));
         Some(made.map_err(BackendError::from))
     }
 
@@ -424,8 +427,8 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         path: &[solidcraft_kernel_api::PathSpan],
         options: &solidcraft_kernel_api::SweepOptions,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        let made = crate::sweep_api::segs(path)
-            .and_then(|path| crate::held_kernel::bypassed(|| crate::sweep_sheet_with(plane, chains, &path, &crate::sweep_api::control(options))));
+        let made =
+            crate::sweep_api::segs(path).and_then(|path| crate::held_kernel::bypassed(|| crate::sweep_sheet_with(plane, chains, &path, options)));
         Self::held(made)
     }
 
@@ -436,6 +439,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         fit: solidcraft_kernel_api::RailFit,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::held_kernel::bypassed(|| crate::loft_sheet_with_rails(sections, rails, fit)))
+    }
+
+    fn as_surface(&self, body: &dyn HeldBody) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::as_surface(Self::own(body)?))
     }
 
     fn copy_faces(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
@@ -471,6 +478,14 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
     fn stitch(&self, bodies: &[&dyn HeldBody], tol: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         let own: Vec<&Body> = bodies.iter().map(|b| Self::own(*b)).collect::<Option<_>>()?;
         Self::held(crate::stitch(&own, tol))
+    }
+
+    fn join_pieces(&self, bodies: &[&dyn HeldBody]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own: Vec<Body> = bodies.iter().map(|b| Self::own(*b).cloned()).collect::<Option<_>>()?;
+        match crate::join_apart(&own) {
+            Ok(made) => Self::held(Ok(made?)),
+            Err(e) => Some(Err(BackendError::from(e))),
+        }
     }
 
     fn thicken(&self, body: &dyn HeldBody, thickness: f64, symmetric: bool) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
@@ -568,7 +583,7 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         control_face: u64,
         options: &solidcraft_kernel_api::HeldMorph,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        use solidcore_ops::morph::{MorphMapMode, MorphOptions, MorphProjection};
+        use solidcraft_kernel_api::op_values::{MorphMapMode, MorphOptions, MorphProjection};
         let options = MorphOptions {
             projection: options.along.map_or(MorphProjection::Normal, MorphProjection::Direction),
             map_mode: if options.translate { MorphMapMode::Translate } else { MorphMapMode::NormalToNormal },
@@ -605,6 +620,21 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held_each(crate::split_body_by_faces(Self::own(body)?, Self::own(sheet)?, face, &faces))
     }
 
+    fn split_sheet_where_it_cuts(&self, body: &dyn HeldBody, sheet: &dyn HeldBody) -> Option<Result<Option<Vec<Arc<dyn HeldBody>>>, BackendError>> {
+        let made = crate::split_sheet_where_it_cuts(Self::own(body)?, Self::own(sheet)?);
+        Some(made.map(|parts| parts.map(|p| p.into_iter().map(Self::hold_made).collect())).map_err(BackendError::from))
+    }
+
+    fn offset_tool(
+        &self,
+        body: &dyn HeldBody,
+        faces: Option<&[solidcore_record::Vec3]>,
+        distance: f64,
+        round: Option<f64>,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::offset_tool(Self::own(body)?, faces, distance, round))
+    }
+
     fn split_body_by_sheet_where_it_cuts(
         &self,
         body: &dyn HeldBody,
@@ -622,6 +652,33 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         keep: solidcraft_kernel_api::TrimKeep<'_>,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::trim_keep(Self::own(body)?, &Self::tool(tool)?, keep))
+    }
+
+    fn untrim(
+        &self,
+        body: &dyn HeldBody,
+        face: u64,
+        holes: solidcraft_kernel_api::UntrimHoles<'_>,
+        outer: bool,
+        in_place: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::untrim(Self::own(body)?, usize::try_from(face).ok()?, holes, outer, in_place))
+    }
+
+    fn offset_surface(&self, body: &dyn HeldBody, faces: &[u64], distance: f64, tolerance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::surfaces::offset_faces(Self::own(body)?, &Self::indices(faces)?, distance, tolerance))
+    }
+
+    fn mutual_trim(
+        &self,
+        a: &dyn HeldBody,
+        b: &dyn HeldBody,
+        keep_a: solidcraft_kernel_api::TrimKeep<'_>,
+        keep_b: solidcraft_kernel_api::TrimKeep<'_>,
+        extend: bool,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Arc<dyn HeldBody>), BackendError>> {
+        let made = crate::mutual_trim(Self::own(a)?, Self::own(b)?, keep_a, keep_b, extend);
+        Some(made.map(|(ta, tb)| (Self::hold_made(ta), Self::hold_made(tb))).map_err(BackendError::from))
     }
 
     fn revolve_curves(
@@ -730,6 +787,27 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         )
     }
 
+    fn sweep_points(
+        &self,
+        plane: &solidcore_record::Plane,
+        region: &solidcore_record::Region2,
+        path: &solidcraft_kernel_api::PointPath,
+        options: &solidcraft_kernel_api::SweepOptions,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Self::held(crate::backend::Solidcore.sweep_points(plane, region, path, options))
+    }
+
+    fn mirror_symmetric(
+        &self,
+        parts: &[&dyn HeldBody],
+        origin: solidcore_record::Vec3,
+        normal: solidcore_record::Vec3,
+    ) -> Option<Result<bool, BackendError>> {
+        let own: Vec<&Body> = parts.iter().map(|b| Self::own(*b)).collect::<Option<_>>()?;
+        Some(crate::ops::mirror_symmetric(&own, origin, normal).map_err(BackendError::from))
+    }
+
     fn sweep_helix(
         &self,
         plane: &solidcore_record::Plane,
@@ -833,6 +911,124 @@ fn round_trip(body: &Body) -> crate::Result<Body> {
     Ok(Body { history: history.map(Arc::new), ..form }.with_unchecked_faces(body.unchecked_faces()))
 }
 
+/// The loopback's queries: solidcore's record queries of its own body
+/// ([`solidcore_ops::query::Query`], the record path's own), ids its record's indices.
+struct LoopbackQueries<'a>(solidcore_ops::query::Query<'a>);
+
+impl solidcraft_kernel_api::HeldQueries for LoopbackQueries<'_> {
+    fn edge_at(&self, edge: u64, t: f64) -> Option<([f64; 3], [f64; 3])> {
+        self.0.edge_at(usize::try_from(edge).ok()?, t).map(|(p, d)| (arr3(p), arr3(d)))
+    }
+
+    fn edge_interval(&self, edge: u64) -> Option<[f64; 2]> {
+        self.0.edge_interval(usize::try_from(edge).ok()?)
+    }
+
+    fn edge_faces(&self, edge: u64) -> Vec<u64> {
+        usize::try_from(edge).map(|e| self.0.edge_faces(e).into_iter().map(|f| f as u64).collect()).unwrap_or_default()
+    }
+
+    fn edge_is_line(&self, edge: u64) -> bool {
+        let curve = usize::try_from(edge).ok().and_then(|e| self.0.record().edges.get(e)).map(|e| &e.curve);
+        matches!(curve, Some(solidcore_record::brep::Curve::Line { .. }))
+    }
+
+    fn edge_points(&self, edge: u64, sag: f64) -> Option<Vec<(f64, [f64; 3])>> {
+        self.0.edge_points(usize::try_from(edge).ok()?, sag).map(|v| v.into_iter().map(|(t, p)| (t, arr3(p))).collect())
+    }
+
+    fn outline_stretches(
+        &self,
+        view: [f64; 3],
+        size: f64,
+    ) -> Result<Vec<solidcraft_kernel_api::query::OutlineStretch>, solidcraft_kernel_api::query::QueryRefused> {
+        self.0
+            .outline_stretches(v3(view), size)
+            .map(|s| {
+                s.into_iter()
+                    .map(|s| solidcraft_kernel_api::query::OutlineStretch { edge: s.edge, range: s.range, ends: s.ends, whole: s.whole })
+                    .collect()
+            })
+            .map_err(|e| solidcraft_kernel_api::query::QueryRefused(e.to_string()))
+    }
+
+    fn edge_distance(&self, edge: u64, point: [f64; 3], sag: f64) -> Option<f64> {
+        self.0.edge_distance(usize::try_from(edge).ok()?, v3(point), sag)
+    }
+
+    fn face_uv(&self, face: u64, point: [f64; 3], accept: f64) -> Option<[f64; 2]> {
+        self.0.face_uv(usize::try_from(face).ok()?, v3(point), accept)
+    }
+
+    fn face_normal(&self, face: u64, uv: [f64; 2]) -> Option<[f64; 3]> {
+        self.0.face_normal(usize::try_from(face).ok()?, uv).map(arr3)
+    }
+
+    fn face_contains(&self, face: u64, point: [f64; 3], accept: f64) -> bool {
+        usize::try_from(face).is_ok_and(|f| self.0.face_contains(f, v3(point), accept))
+    }
+
+    fn faces_at(&self, point: [f64; 3], accept: f64) -> Vec<(f64, u64)> {
+        self.0.faces_at(v3(point), accept).into_iter().map(|(d, f)| (d, f as u64)).collect()
+    }
+
+    fn faces_against(&self, normal: [f64; 3], samples: &[([f64; 3], [f64; 3])], accept: f64) -> Vec<u64> {
+        let samples: Vec<_> = samples.iter().map(|&(p, d)| (v3(p), v3(d))).collect();
+        self.0.faces_against(v3(normal), &samples, accept).into_iter().map(|f| f as u64).collect()
+    }
+
+    fn ray(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> Result<Vec<(f64, u64, [f64; 3])>, u64> {
+        self.0
+            .ray(v3(origin), v3(direction), accept, reach)
+            .map(|hits| hits.into_iter().map(|(t, f, p)| (t, f as u64, arr3(p))).collect())
+            .map_err(|f| f as u64)
+    }
+
+    fn ray_known(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>) {
+        let (hits, untested) = self.0.ray_known(v3(origin), v3(direction), accept, reach);
+        (hits.into_iter().map(|(t, f, p)| (t, f as u64, arr3(p))).collect(), untested.map(|f| f as u64))
+    }
+
+    fn cylinder_angle_in_v(&self, face: u64) -> Option<bool> {
+        self.0.cylinder_angle_in_v(usize::try_from(face).ok()?)
+    }
+
+    fn cylinder_axial_extent(&self, face: u64, tolerance: f64) -> Option<solidcraft_kernel_api::query::AxialExtent> {
+        self.0
+            .cylinder_axial_extent(usize::try_from(face).ok()?, tolerance)
+            .map(|e| solidcraft_kernel_api::query::AxialExtent { range: e.range, within_tolerance: e.within_tolerance })
+    }
+
+    fn face_point(&self, face: u64, uv: [f64; 2]) -> Option<[f64; 3]> {
+        self.0.face_point(usize::try_from(face).ok()?, uv).map(arr3)
+    }
+
+    fn closest_in_ball_known(&self, center: [f64; 3], radius: f64, accept: f64) -> (Option<(f64, u64, [f64; 3])>, Vec<u64>) {
+        let (closest, untested) = self.0.closest_in_ball_known(v3(center), radius, accept);
+        (closest.map(|(d, f, p)| (d, f as u64, arr3(p))), untested.into_iter().map(|f| f as u64).collect())
+    }
+
+    fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(u64, [f64; 2])> {
+        self.0.sharp_convex_edges(min_angle_rad, accept).into_iter().map(|(e, span)| (e as u64, span)).collect()
+    }
+
+    fn point_near_edges(&self, edges: &[(u64, [f64; 2])], p: [f64; 3], margin: f64) -> bool {
+        let mapped: Vec<(usize, [f64; 2])> = edges.iter().filter_map(|&(e, span)| Some((usize::try_from(e).ok()?, span))).collect();
+        if mapped.is_empty() {
+            return false;
+        }
+        self.0.point_near_edges(&mapped, v3(p), margin)
+    }
+}
+
+fn v3(a: [f64; 3]) -> solidcore_record::Vec3 {
+    solidcore_record::Vec3::new(a[0], a[1], a[2])
+}
+
+fn arr3(v: solidcore_record::Vec3) -> [f64; 3] {
+    [v.x, v.y, v.z]
+}
+
 impl HeldBody for Loopback {
     fn backend(&self) -> BackendId {
         BackendId(NAME)
@@ -904,6 +1100,14 @@ impl HeldBody for Loopback {
         }))
     }
 
+    fn face_surface_points(&self, face: u64, points: &[[f64; 3]]) -> Option<Result<Vec<Option<[f64; 3]>>, BackendError>> {
+        // solidcore's nearest points on its own body; ids are its record's indices.
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        Some(self.body.face_surface_points(face, points).map_err(BackendError::from))
+    }
+
     fn vertex_point(&self, vertex: u64) -> Option<Result<[f64; 3], BackendError>> {
         let point = usize::try_from(vertex).ok().and_then(|v| self.body.vertex_point(v));
         Some(point.map(|p| [p.x, p.y, p.z]).ok_or_else(|| BackendError::Invalid(format!("no vertex {vertex}"))))
@@ -915,6 +1119,20 @@ impl HeldBody for Loopback {
         };
         let arr = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
         Some(Ok(self.body.planar_face(face).map(|p| HeldPlane { origin: arr(p.origin), x: arr(p.x), y: arr(p.y) })))
+    }
+
+    fn sketch_plane(&self, face: u64) -> Option<Result<Option<HeldPlane>, BackendError>> {
+        // solidcore's answer on its own body; ids are its record's indices. Undecided (stopped
+        // before it decided) is left to the router.
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        let arr = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+        match self.body.sketch_plane_of_face(face) {
+            crate::body::SketchPlane::Flat(p) => Some(Ok(Some(HeldPlane { origin: arr(p.origin), x: arr(p.x), y: arr(p.y) }))),
+            crate::body::SketchPlane::NotFlat => Some(Ok(None)),
+            crate::body::SketchPlane::Undecided => None,
+        }
     }
 
     fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
@@ -931,6 +1149,7 @@ impl HeldBody for Loopback {
         let shape = Body {
             color: None,
             paint: None,
+            material: None,
             splits: None,
             face_sources: None,
             regularization_protected: false,
@@ -940,6 +1159,11 @@ impl HeldBody for Loopback {
         };
         let bytes = crate::native::encode_native_body(&shape).map_err(BackendError::from);
         Some(bytes.map(|bytes| solidcraft_kernel_api::StoredBody { version: VERSION.to_owned(), bytes }))
+    }
+
+    fn queries(&self) -> Option<Result<Box<dyn solidcraft_kernel_api::HeldQueries + '_>, BackendError>> {
+        // solidcore's record queries on its own body; its ids are its record's indices.
+        Some(Ok(Box::new(LoopbackQueries(solidcore_ops::query::Query::new(self.body.record())))))
     }
 
     fn face_exact(&self, face: u64) -> Option<Result<solidcraft_kernel_api::FaceExact, BackendError>> {
@@ -962,12 +1186,21 @@ impl HeldBody for Loopback {
         Some(t.ok_or_else(|| BackendError::Invalid(format!("no vertex {vertex}"))))
     }
 
+    fn planar_edges_tolerance(&self) -> Option<Result<f64, BackendError>> {
+        Some(Ok(self.body.planar_edges_tolerance()))
+    }
+
     fn moved(&self, matrix: [[f64; 4]; 4]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         // solidcore's own placed copy: its record moved when first read, and only when solidcore
         // moves it exactly ([`Body::moved_lazily`]); else the router moves the record.
         let motion = crate::placement::Rigid::of_matrix(&matrix)?;
         let body = self.body.moved_lazily(motion, matrix)?;
         Some(Ok(Arc::new(Loopback { body })))
+    }
+
+    fn transformed(&self, matrix: [[f64; 4]; 4]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        // solidcore's transform of its own body, with its history over it.
+        Some(crate::ops::transform_matrix(&self.body, matrix).map(LoopbackKernel::hold_made).map_err(BackendError::from))
     }
 
     fn check(&self, _faces: Option<&[u64]>, _rigor: solidcraft_kernel_api::Rigor) -> Option<Result<solidcraft_kernel_api::Validity, BackendError>> {
@@ -981,10 +1214,243 @@ impl HeldBody for Loopback {
         Some(self.body.prove(asked.as_deref()).map(|p| p.faces.into_iter().map(|(f, c)| (f as u64, c)).collect()).map_err(BackendError::from))
     }
 
+    fn mass(&self) -> Option<Result<solidcraft_kernel_api::HeldMass, BackendError>> {
+        // solidcore's integration of its own body, kept on it as for any body it measures.
+        let m = crate::measure::measure_mass(&self.body);
+        Some(m.map(|m| solidcraft_kernel_api::HeldMass { volume: m.volume, area: m.area, centroid: m.centroid.into() }).map_err(BackendError::from))
+    }
+
+    fn face_line_hit(&self, face: u64, through: [f64; 3], direction: [f64; 3]) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        // solidcore's meeting on its own body; ids are its record's indices.
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        let v = |a: [f64; 3]| solidcore_record::Vec3::new(a[0], a[1], a[2]);
+        Some(self.body.face_line_hit(face, v(through), v(direction)).map(|hit| hit.map(|p| [p.x, p.y, p.z])).map_err(BackendError::from))
+    }
+
+    fn face_square_level(
+        &self,
+        face: u64,
+        direction: [f64; 3],
+        origin: [f64; 3],
+    ) -> Option<Result<Option<solidcraft_kernel_api::SquareFaceLevel>, BackendError>> {
+        // solidcore's answer on its own body; ids are its record's indices.
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        let v = |a: [f64; 3]| solidcore_record::Vec3::new(a[0], a[1], a[2]);
+        Some(self.body.face_square_level(face, v(direction), v(origin)).map_err(BackendError::from))
+    }
+
+    fn face_area(&self, face: u64, accuracy: f64) -> Option<Result<Option<f64>, BackendError>> {
+        // solidcore's integration on its own body; ids are its record's indices.
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        Some(Ok(crate::topo::own_face_area(&self.body, face, accuracy)))
+    }
+
+    fn edges_within(&self, edges: &[u64], angle: f64) -> Option<Result<Vec<Option<bool>>, BackendError>> {
+        // solidcore's exact test on its own body; ids are its record's indices.
+        let Some(edges) = edges.iter().map(|&id| usize::try_from(id).ok()).collect::<Option<Vec<usize>>>() else {
+            return Some(Err(BackendError::Invalid("an edge id past the body's edges".into())));
+        };
+        Some(crate::blend::edges_within(&self.body, &edges, angle).map_err(BackendError::from))
+    }
+
+    fn edge_chain(&self, seeds: &[u64], passed_over: &[u64], angles: solidcraft_kernel_api::ChainAngles) -> Option<Result<Vec<u64>, BackendError>> {
+        // solidcore's walk on its own body; ids are its record's indices.
+        let index = |ids: &[u64]| ids.iter().map(|&id| usize::try_from(id).ok()).collect::<Option<Vec<usize>>>();
+        let (Some(seeds), Some(passed_over)) = (index(seeds), index(passed_over)) else {
+            return Some(Err(BackendError::Invalid("an edge id past the body's edges".into())));
+        };
+        Some(
+            crate::blend::chain_walk(&self.body, &seeds, &passed_over, angles)
+                .map(|c| c.into_iter().map(|e| e as u64).collect())
+                .map_err(BackendError::from),
+        )
+    }
+
+    fn merge_faces(&self, edges: &[u64]) -> Option<Result<Option<Arc<dyn HeldBody>>, BackendError>> {
+        // SMLib's join on its own body, as solidcore joins a body it holds; ids are its record's
+        // indices.
+        let Some(mut edges) = LoopbackKernel::indices(edges) else {
+            return Some(Err(BackendError::Invalid("an edge id past the body's edges".into())));
+        };
+        edges.sort_unstable();
+        edges.dedup();
+        let merged = crate::body::planar_regularize::merge_edges(&self.body, &edges);
+        Some(
+            merged
+                .map(|m| m.map(|(body, h)| LoopbackKernel::hold_made(body.with_checked_history(Some(h), &crate::record::counts(&[&self.body])))))
+                .map_err(BackendError::from),
+        )
+    }
+
+    fn face_distances(&self, point: [f64; 3], reach: f64) -> Option<Result<Vec<(u64, f64)>, BackendError>> {
+        // solidcore's exact distances on its own body; ids are its record's indices.
+        let near = self.body.face_distances_near(solidcore_record::Vec3::from(point), reach);
+        Some(near.map(|all| all.into_iter().map(|(f, d)| (f as u64, d)).collect()).map_err(BackendError::from))
+    }
+
+    fn meets(&self, other: &dyn HeldBody, tol: f64) -> Option<Result<bool, BackendError>> {
+        let other = other.as_any().downcast_ref::<Loopback>()?;
+        Some(self.body.meets_exact(&other.body, tol).map_err(BackendError::from))
+    }
+
+    fn interiors_disjoint(&self, other: &dyn HeldBody) -> Option<Result<Option<bool>, BackendError>> {
+        // solidcore's certified test on the two bodies it holds.
+        let other = other.as_any().downcast_ref::<Loopback>()?;
+        Some(Ok(crate::distance::interiors_disjoint(&self.body, &other.body)))
+    }
+
+    fn penetration(&self, other: &dyn HeldBody, tol: f64, remaining: &mut usize) -> Option<Result<Penetration, BackendError>> {
+        let other = other.as_any().downcast_ref::<Loopback>()?;
+        Some(crate::distance::penetration(&self.body, &other.body, tol, remaining).map_err(|e| match e {
+            crate::KernelError::Stopped(message) => BackendError::Cancelled(message),
+            e => BackendError::from(e),
+        }))
+    }
+
+    fn closest_to_point(&self, point: [f64; 3], faces: &[u64], edges: &[u64]) -> Option<Result<Option<([f64; 3], f64)>, BackendError>> {
+        // solidcore's exact nearest point on its own body; ids are its record's indices.
+        let (Some(faces), Some(edges)) = (LoopbackKernel::indices(faces), LoopbackKernel::indices(edges)) else {
+            return Some(Err(BackendError::Invalid("a face or edge id past the body's".into())));
+        };
+        let to = if edges.is_empty() { crate::Members::Faces(&faces) } else { crate::Members::Edges(&edges) };
+        Some(match crate::distance::point_closest(solidcore_record::Vec3::from(point), &self.body, to) {
+            Ok(found) => Ok(found.map(|d| (d.to.into(), d.distance))),
+            Err(crate::KernelError::Failed(why)) if why.contains("found no closest point") => Ok(None),
+            Err(e) => Err(BackendError::from(e)),
+        })
+    }
+
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
         // solidcore's classification names no face for a point on the boundary, which a held
         // answer must: the record answers instead (counted).
         None
+    }
+
+    fn point_on_face(&self, face: u64, point: [f64; 3], tolerance: f64) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        // solidcore's answer on its own body; ids are its record's indices.
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        let at = solidcore_record::Vec3::new(point[0], point[1], point[2]);
+        Some(self.body.point_lies_on_face(face, at, tolerance).map(|p| p.map(|p| [p.x, p.y, p.z])).map_err(BackendError::from))
+    }
+
+    fn point_within_face_outline(&self, face: u64, point: [f64; 3], tolerance: f64) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        // solidcore's answer on its own body; ids are its record's indices.
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        let at = solidcore_record::Vec3::new(point[0], point[1], point[2]);
+        Some(self.body.point_within_face_outline(face, at, tolerance).map(|p| p.map(|p| [p.x, p.y, p.z])).map_err(BackendError::from))
+    }
+
+    fn faces_clear_of_run_on(&self, column: &solidcraft_kernel_api::RunOnColumn) -> Option<Result<bool, BackendError>> {
+        // solidcore's proof on its own body.
+        let v = |a: [f64; 3]| solidcore_record::Vec3::new(a[0], a[1], a[2]);
+        let column_box = solidcraft_geom::Aabb3 { min: v(column.column_min), max: v(column.column_max) };
+        Some(Ok(self.body.faces_clear_above_plane_in_box(
+            v(column.origin),
+            v(column.normal),
+            column.radius,
+            column.top,
+            column_box,
+            column.plane_limit,
+            column.margin,
+        )))
+    }
+
+    fn point_classes(&self, points: &[[f64; 3]]) -> Option<Result<Vec<solidcraft_kernel_api::body_values::PointClass>, BackendError>> {
+        // solidcore's classification of its own body, all at once: the same as the record's.
+        let points: Vec<solidcore_record::Vec3> = points.iter().map(|p| solidcore_record::Vec3::new(p[0], p[1], p[2])).collect();
+        Some(self.body.classify_points(&points).map_err(BackendError::from))
+    }
+
+    fn face_normal_at(&self, face: u64, point: [f64; 3]) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        // solidcore's normal on its own body; ids are its record's indices.
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        let at = solidcore_record::Vec3::new(point[0], point[1], point[2]);
+        Some(self.body.face_normal_at(face, at).map(|n| n.map(|n| [n.x, n.y, n.z])).map_err(BackendError::from))
+    }
+
+    fn material_sides_at(
+        &self,
+        point: [f64; 3],
+        normal: [f64; 3],
+    ) -> Option<Result<solidcraft_kernel_api::body_values::MaterialSides, BackendError>> {
+        // solidcore's sides on its own body.
+        let v = |a: [f64; 3]| solidcore_record::Vec3::new(a[0], a[1], a[2]);
+        Some(self.body.material_sides_at(v(point), v(normal)).map_err(BackendError::from))
+    }
+
+    fn edge_datum(&self, edge: u64) -> Option<Result<solidcraft_kernel_api::EdgeDatum, BackendError>> {
+        // solidcore's datum reading of its own record's edge (ids are its record's indices): only
+        // "not straight" and "not a circle" say what the edge is not. Any other refusal (an edge
+        // with no length, say) is an error, so the record answers with solidcore's own refusal.
+        use solidcraft_kernel_api::datum::DatumRefusal;
+        use solidcraft_kernel_api::{DatumRefused, Datums as _};
+        let edge = usize::try_from(edge).ok()?;
+        let record = self.body.record();
+        let refused = |e: DatumRefused| BackendError::Invalid(e.to_string());
+        let line = match crate::backend::Solidcore.edge_line(record, edge) {
+            Ok(line) => Some(line),
+            Err(DatumRefused::Refused(DatumRefusal::NotStraight { .. })) => None,
+            Err(e) => return Some(Err(refused(e))),
+        };
+        let circle = match crate::backend::Solidcore.edge_circle(record, edge) {
+            Ok(circle) => Some(circle),
+            Err(DatumRefused::Refused(DatumRefusal::NotCircular { .. })) => None,
+            Err(e) => return Some(Err(refused(e))),
+        };
+        Some(Ok(solidcraft_kernel_api::EdgeDatum { line, circle }))
+    }
+
+    fn region_contacts(&self) -> Option<Result<Vec<solidcore_record::brep::part::RegionContact>, BackendError>> {
+        // solidcore's contacts of its own body's lumps.
+        Some(self.body.region_contacts().map_err(BackendError::from))
+    }
+
+    fn parts(&self, groups: &[Vec<usize>]) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
+        // solidcore's parts of its own body, each held by the loopback (history over it).
+        Some(self.body.parts(groups).map(|parts| parts.into_iter().map(LoopbackKernel::hold_made).collect()).map_err(BackendError::from))
+    }
+
+    fn fire_rays(&self, rays: &[([f64; 3], [f64; 3])]) -> Option<Vec<Result<Option<solidcraft_kernel_api::HeldRayPick>, BackendError>>> {
+        // solidcore's rays at its own body; ids are its record's indices.
+        let v = |a: [f64; 3]| solidcore_record::Vec3::new(a[0], a[1], a[2]);
+        let rays: Vec<(solidcore_record::Vec3, solidcore_record::Vec3)> = rays.iter().map(|&(o, d)| (v(o), v(d))).collect();
+        let id = |i: usize| i as u64;
+        Some(
+            self.body
+                .fire_rays(&rays)
+                .into_iter()
+                .map(|hit| {
+                    hit.map(|hit| {
+                        hit.map(|h| solidcraft_kernel_api::HeldRayPick {
+                            face: id(h.face),
+                            edge: h.edge.map(id),
+                            vertex: h.vertex.map(id),
+                            point: [h.point.x, h.point.y, h.point.z],
+                            normal: [h.normal.x, h.normal.y, h.normal.z],
+                            depth: h.depth,
+                        })
+                    })
+                    .map_err(BackendError::from)
+                })
+                .collect(),
+        )
+    }
+
+    fn point_class(&self, point: [f64; 3]) -> Option<Result<solidcraft_kernel_api::body_values::PointClass, BackendError>> {
+        // solidcore's classification of its own body: the same as the record's answer.
+        Some(self.body.classify_point(solidcore_record::Vec3::new(point[0], point[1], point[2])).map_err(BackendError::from))
     }
 }
 
@@ -1083,6 +1549,8 @@ mod tests {
         );
         assert_eq!((held.face_count(), held.edge_count()), (6, 12));
         assert_eq!(held.size().to_bits(), solid.size().to_bits(), "the same size, so the same tolerances");
+        let planar = held.held_body().and_then(|h| h.planar_edges_tolerance()).unwrap().unwrap();
+        assert_eq!(planar.to_bits(), solid.planar_edges_tolerance().to_bits(), "the adapter answers its own tolerance");
         assert_eq!(
             held.raycast_face(Vec3::new(5.0, 5.0, 100.0), Vec3::new(0.0, 0.0, -1.0)),
             solid.raycast_face(Vec3::new(5.0, 5.0, 100.0), Vec3::new(0.0, 0.0, -1.0))
@@ -1090,6 +1558,39 @@ mod tests {
         assert!(!held.is_surface());
         let given = held.held_body().and_then(|h| h.topology()).unwrap().unwrap();
         assert_eq!(crate::topology::canonical(&given).unwrap().0, crate::topology::record_topology(solid.record()));
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// Which edges of a held body join smoothly is the loopback's exact answer
+    /// ([`HeldBody::edges_within`]), the same as solidcore's on its own body: a rounded box's
+    /// round meets its faces smoothly, its other edges are creases.
+    #[test]
+    fn a_held_bodys_smooth_joins_are_its_kernels() {
+        let rounded = crate::fillet(&boxed(), &[Vec3::new(5.0, 0.0, 30.0)], 2.0).unwrap();
+        let held = hold(rounded.clone());
+        let edges: Vec<usize> = (0..rounded.edge_count()).collect();
+        let want = crate::blend::smooth_joins(&rounded, &edges).unwrap();
+        assert!(want.iter().any(|s| *s) && want.iter().any(|s| !*s), "{want:?}");
+        assert_eq!(held.held_edges_within(&edges, crate::smooth_edges::ANGLE).map(|g| g.len()), Some(edges.len()), "the loopback answers");
+        assert_eq!(crate::blend::smooth_joins(&held, &edges).unwrap(), want);
+    }
+
+    /// A held body's tangent chain is the loopback's walk ([`HeldBody::edge_chain`]), the
+    /// same chain, points and closing as solidcore's on its own body, and no record of it is
+    /// made: a box with its four vertical edges rounded, its top outline picked at one edge.
+    #[test]
+    fn a_held_bodys_tangent_chain_is_its_kernels_with_no_record() {
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let corners = [Vec3::new(0.0, 0.0, 10.0), Vec3::new(40.0, 0.0, 10.0), Vec3::new(40.0, 30.0, 10.0), Vec3::new(0.0, 30.0, 10.0)];
+        let rounded = crate::fillet(&block, &corners, 5.0).unwrap();
+        let pick = [Vec3::new(20.0, 30.0, 20.0)];
+        let (want_edges, want_points) =
+            (crate::blend::tangent_chain_edges(&rounded, &pick).unwrap(), crate::blend::tangent_chain(&rounded, &pick).unwrap());
+        assert_eq!(want_edges.len(), 8, "the top outline: {want_edges:?}");
+        let held = hold(rounded.clone());
+        assert_eq!(crate::blend::tangent_chain_edges(&held, &pick).unwrap(), want_edges);
+        assert_eq!(crate::blend::tangent_chain(&held, &pick).unwrap(), want_points);
+        assert!(crate::blend::tangent_chain_closes(&held, pick[0]).unwrap());
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
@@ -1110,7 +1611,8 @@ mod tests {
     /// planes it lies in, is parallel to, and is seen edge on or at a slant from. An edge of a
     /// cylinder is read along the cylinder's axis by that face, from the cylinder its kernel
     /// gives, whichever way the axis runs (a hole along z, and one along x where the frame's
-    /// first guess is the axis itself). No edge reads the record.
+    /// first guess is the axis itself). A straight edge reads as the same line. No edge reads
+    /// the record.
     #[test]
     fn a_held_edge_projects_as_solidcore_projects_it() {
         let ball = crate::sphere(Vec3::new(1.0, 2.0, 3.0), 4.0).unwrap();
@@ -1124,6 +1626,7 @@ mod tests {
             let held = hold(solid.clone());
             for e in 0..=solid.edge_count() {
                 assert_eq!(held.edge_exact(e), solid.edge_exact(e), "{what}: edge {e}");
+                assert_eq!(held.edge_line(e), solid.edge_line(e), "{what}: edge {e}");
                 for plane in &planes {
                     let project = |b: &Body| b.projected_edge(plane, e, 1000, 1e6);
                     assert_eq!(project(&held), project(&solid), "{what}: edge {e} in {plane:?}");
@@ -1198,6 +1701,504 @@ mod tests {
         }
     }
 
+    /// A held body's volume, area and centre are the loopback's answer ([`HeldBody::mass`]):
+    /// solidcore's integration of its own body, to the bit, for a drilled box.
+    #[test]
+    fn a_held_bodys_mass_is_solidcores_integration() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let want = crate::measure::measure_mass(&drilled).unwrap();
+        let held = hold(drilled);
+        let given = held.held_body().and_then(|h| h.mass()).unwrap().unwrap();
+        assert_eq!(given.volume.to_bits(), want.volume.to_bits());
+        assert_eq!(given.area.to_bits(), want.area.to_bits());
+        assert_eq!(given.centroid.map(f64::to_bits), [want.centroid.x, want.centroid.y, want.centroid.z].map(f64::to_bits));
+    }
+
+    /// Two faces of a held body on one plane are joined by its kernel ([`HeldBody::merge_faces`]),
+    /// as solidcore joins them on its own body: a box with one side split in two, joined back to
+    /// the box's six faces, with a history over the split box.
+    #[test]
+    fn a_held_bodys_faces_on_one_plane_are_joined_by_its_kernel() {
+        use solidcraft_geom::prelude::*;
+        let block = boxed();
+        let on_side = |b: &Body, f: usize| b.planar_face(f).is_some_and(|p| p.normal().dot(Vec3::X) > 0.999);
+        let side = (0..block.face_count()).find(|&f| on_side(&block, f)).unwrap();
+        let across = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 15.0), ..solidcore_record::Plane::XY };
+        let split = crate::split_faces(&block, &[side], &crate::SplitTool::Plane(across)).unwrap();
+        assert_eq!(split.face_count(), 7);
+        let topology = split.topology();
+        let seam: Vec<usize> = (0..split.edge_count())
+            .filter(|&e| {
+                let faces: Vec<u32> = topology.edge_uses(e).into_iter().flatten().map(|u| u.face).collect();
+                faces.len() == 2 && faces.iter().all(|&f| on_side(&split, f as usize))
+            })
+            .collect();
+        assert_eq!(seam.len(), 1, "the split line");
+        let (want, _) = crate::body::planar_regularize::merge_edges(&split, &seam).unwrap().expect("solidcore joins them");
+        let held = hold(split);
+        let made = held.held_body().unwrap().merge_faces(&[seam[0] as u64]).unwrap().unwrap().expect("the loopback joins them");
+        let joined = Body::held(made);
+        assert_eq!(joined.face_count(), 6);
+        assert_eq!(joined.record(), want.record());
+        assert!(matches!(joined.kernel_history(Some(&[&held])), Some(Ok(_))), "a history over the split box");
+    }
+
+    /// The face a point lies on, and the faces near it, are found on a held body by its kernel's
+    /// distances ([`HeldBody::face_distances`]), as solidcore finds them on its own body, with no
+    /// record made: a drilled box, at a corner, on its top, on the hole's wall and off the body.
+    #[test]
+    fn a_held_bodys_faces_at_a_point_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        for p in [Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 15.0, 30.0), Vec3::new(8.0, 5.0, 12.0), Vec3::new(50.0, 50.0, 50.0)] {
+            assert_eq!(held.face_at_point(p).unwrap(), drilled.face_at_point(p).unwrap(), "{p:?}");
+            assert_eq!(held.faces_within(p, 0.5).unwrap(), drilled.faces_within(p, 0.5).unwrap(), "{p:?}");
+            assert_eq!(held.face_within(p, 2.0).unwrap(), drilled.face_within(p, 2.0).unwrap(), "{p:?}");
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// The nearest point of a held body's faces or edges to a point is its kernel's
+    /// ([`HeldBody::closest_to_point`]), the same as solidcore's on its own body, with no record
+    /// made: a drilled box's hole wall and one of its edges, from inside the hole and outside.
+    #[test]
+    fn a_held_bodys_nearest_point_is_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let wall = (0..drilled.face_count()).find(|&f| drilled.planar_face(f).is_none()).unwrap();
+        let held = hold(drilled.clone());
+        for p in [Vec3::new(5.0, 5.0, 12.0), Vec3::new(-4.0, 5.0, 12.0), Vec3::new(12.0, 25.0, 35.0)] {
+            for to in [crate::Members::Faces(&[wall]), crate::Members::Edges(&[0, 3])] {
+                let want = crate::distance::point_closest(p, &drilled, to).unwrap().unwrap();
+                let given = crate::distance::point_closest(p, &held, to).unwrap().unwrap();
+                assert_eq!((given.to, given.distance.to_bits()), (want.to, want.distance.to_bits()), "{p:?}");
+            }
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// Whether two held bodies overlap is their kernel's certified answer
+    /// ([`HeldBody::interiors_disjoint`]), the same as solidcore's on its own bodies, with no
+    /// record made: a box against a block overlapping it, one touching it flush, and one apart.
+    #[test]
+    fn held_bodies_overlap_as_their_kernel_says_with_no_record() {
+        let block = |x: f64| crate::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 5.0, 5.0, 5.0)).unwrap();
+        let solid = boxed();
+        let held = hold(solid.clone());
+        for (what, other) in [("overlapping", block(8.0)), ("flush", block(10.0)), ("apart", block(20.0))] {
+            let want = crate::distance::interiors_disjoint(&solid, &other);
+            assert!(want.is_some(), "{what}: solidcore decides");
+            let held_other = hold(other);
+            assert_eq!(crate::distance::interiors_disjoint(&held, &held_other), want, "{what}");
+            assert_eq!(held_other.held_record_reads(), Some((false, 0)), "{what}: {:?}", crate::record_reads().sites);
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    #[test]
+    fn body_contact_between_held_boxes_uses_their_kernel() {
+        let held = hold(boxed());
+        for (x, expected) in [(9.9, true), (10.001, true), (10.01, false)] {
+            let other = crate::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 5.0, 5.0, 5.0)).unwrap();
+            let other = hold(other);
+            assert_eq!(held.meets(&other).unwrap(), expected, "other starts at x={x}");
+            assert_eq!(other.held_record_reads(), Some((false, 0)));
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)));
+    }
+
+    #[test]
+    fn body_contact_between_held_boxes_keeps_an_undecided_verdict() {
+        // The 7 mm diagonal gives the same contact reach as the 0.0014 mm gap.
+        let size = Vec3::new(2.0, 3.0, 6.0);
+        let corner = Vec3::new(2.0014, 0.0, 0.0);
+        let target = hold(crate::box_solid(Vec3::ZERO, size).unwrap());
+        let tool = hold(crate::box_solid(corner, corner + size).unwrap());
+
+        let contact = target.meets(&tool);
+        assert!(matches!(contact, Err(crate::KernelError::ContactUndecided(_))), "{contact:?}");
+        assert_eq!(target.held_record_reads(), Some((false, 0)));
+        assert_eq!(tool.held_record_reads(), Some((false, 0)));
+    }
+
+    /// A held body mirrored or scaled is its kernel's ([`HeldBody::transformed`]): the same record
+    /// as solidcore's transform of its own body, with a history over the held body that checks.
+    /// A drilled box mirrored across x = 0 and scaled by 2 along z.
+    #[test]
+    fn a_held_body_mirrored_or_scaled_is_its_kernels() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let stretch = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        for (what, m) in [("mirror", mirror), ("stretch", stretch)] {
+            let want = crate::ops::transform_matrix(&drilled, m).unwrap();
+            let held = hold(drilled.clone());
+            let made = held.held_body().unwrap().transformed(m).unwrap().unwrap();
+            let given = crate::adopt::made_of(made, &[&held]).unwrap();
+            assert_eq!(given.record(), want.record(), "{what}");
+            assert_eq!(given.history(), want.history(), "{what}: the same history over the body");
+        }
+    }
+
+    /// #32339: a body adopted from a held kernel's result keeps the lines the body it was made from
+    /// was split along on purpose, as solidcore's own operations keep them.
+    #[test]
+    fn a_body_adopted_from_a_held_result_keeps_the_split_lines_of_its_source() {
+        let line = vec![Vec3::new(0.0, 0.0, 15.0), Vec3::new(10.0, 0.0, 15.0)];
+        let split = boxed().with_split_lines(Some(Arc::new(vec![line.clone()])));
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let held = hold(boxed());
+        let made = held.held_body().unwrap().transformed(identity).unwrap().unwrap();
+        let from_one = crate::adopt::made_from(made.clone(), &split).unwrap();
+        assert_eq!(from_one.split_keep(), &[line.clone()][..], "made_from");
+        let from_many = crate::adopt::made_of(made, &[&split]).unwrap();
+        assert_eq!(from_many.split_keep(), &[line][..], "made_of");
+    }
+
+    /// A held body's face areas are its kernel's integration ([`HeldBody::face_area`]), the same
+    /// as solidcore's on its own body, with no record made: every face of a drilled box.
+    #[test]
+    fn a_held_bodys_face_areas_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        for f in 0..drilled.face_count() {
+            let want = crate::topo::own_face_area(&drilled, f, 1e-2).unwrap();
+            assert_eq!(held.held_face_area(f, 1e-2).flatten().map(f64::to_bits), Some(want.to_bits()), "face {f}");
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// What List Faces reads ([`Body::face_area`]) of a held body is its kernel's integration, the
+    /// same as solidcore's on its own body, with no record made; past the faces it is none.
+    #[test]
+    fn list_faces_areas_of_a_held_body_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        for f in 0..drilled.face_count() {
+            let want = drilled.face_area(f).unwrap().unwrap();
+            assert_eq!(held.face_area(f).unwrap().map(f64::to_bits), Some(want.to_bits()), "face {f}");
+        }
+        assert_eq!(held.face_area(drilled.face_count()).unwrap(), None);
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// The plane a sketch on a held body's face lies in is its kernel's answer
+    /// ([`HeldBody::sketch_plane`]), the same as solidcore's on its own body, with no record made:
+    /// every face of a box with a rounded edge (planes and the round, not flat).
+    #[test]
+    fn a_held_bodys_sketch_planes_are_its_kernels_with_no_record() {
+        let rounded = crate::fillet(&boxed(), &[Vec3::new(5.0, 0.0, 30.0)], 2.0).unwrap();
+        let held = hold(rounded.clone());
+        let mut flat = 0;
+        for f in 0..rounded.face_count() {
+            let want = rounded.sketch_plane_of_face(f);
+            flat += usize::from(matches!(want, crate::body::SketchPlane::Flat(_)));
+            assert_eq!(held.sketch_plane_of_face(f), want, "face {f}");
+        }
+        assert_eq!(flat, rounded.face_count() - 1, "every face but the round");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// A held body's faces met by a line and its faces square to a direction are its kernel's
+    /// answers ([`HeldBody::face_line_hit`], [`HeldBody::face_square_level`]), the same as
+    /// solidcore's on its own body, with no record made: every face of a drilled box, met by
+    /// lines through the hole's axis and off it, along each axis, and its levels along each axis.
+    #[test]
+    fn a_held_bodys_line_meetings_and_square_levels_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        let axes = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+        let (mut hits, mut square) = (0, 0);
+        for f in 0..drilled.face_count() {
+            for through in [Vec3::new(5.0, 5.0, 3.0), Vec3::new(1.5, 2.5, 3.5), Vec3::new(7.0, 5.0, 10.0)] {
+                for d in axes {
+                    let want = drilled.face_line_hit(f, through, d).unwrap();
+                    hits += usize::from(want.is_some());
+                    let bits = |p: Option<Vec3>| p.map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+                    assert_eq!(bits(held.face_line_hit(f, through, d).unwrap()), bits(want), "face {f} through {through:?} along {d:?}");
+                }
+            }
+            for d in axes {
+                let want = drilled.face_square_level(f, d, Vec3::new(1.0, 2.0, 3.0)).unwrap();
+                square += usize::from(want.is_some());
+                assert_eq!(held.face_square_level(f, d, Vec3::new(1.0, 2.0, 3.0)).unwrap(), want, "face {f} along {d:?}");
+            }
+        }
+        assert!(hits > 0 && square > 0, "some lines meet faces ({hits}) and some faces are square ({square})");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// The seams a continuity check is asked about, picked on a held body, are the ones solidcore
+    /// picks on its own ([`crate::continuity::pick_edges`]), found from the body's topology and
+    /// its kernel's edge curves, with no record made: every seam, points on a straight and a
+    /// round edge, an index, and a point near no edge.
+    #[test]
+    fn a_held_bodys_continuity_picks_are_solidcores_with_no_record() {
+        use crate::continuity::{EdgePick, pick_edges};
+        let rounded = crate::fillet(&boxed(), &[Vec3::new(5.0, 0.0, 30.0)], 2.0).unwrap();
+        let held = hold(rounded.clone());
+        let picks = [
+            vec![],
+            vec![EdgePick::Point(Vec3::new(0.0, 10.0, 0.0)), EdgePick::Point(Vec3::new(5.0, 0.0, 28.0))],
+            vec![EdgePick::Index(3), EdgePick::Point(Vec3::new(10.0, 20.0, 15.0))],
+        ];
+        for pick in &picks {
+            assert_eq!(pick_edges(&held, pick).unwrap(), pick_edges(&rounded, pick).unwrap(), "{pick:?}");
+        }
+        let far = [EdgePick::Point(Vec3::new(500.0, 500.0, 500.0))];
+        assert_eq!(pick_edges(&held, &far).unwrap_err().to_string(), pick_edges(&rounded, &far).unwrap_err().to_string());
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// Which side of a held body a point lies on (one point or many at once), and where a point
+    /// lies on one of its faces, are its kernel's answers ([`HeldBody::point_class`],
+    /// [`HeldBody::point_classes`], [`HeldBody::point_on_face`],
+    /// [`HeldBody::point_within_face_outline`]), the same as solidcore's on its own body, with no
+    /// record made: points inside, outside, in the hole and on the faces of a drilled box.
+    #[test]
+    fn a_held_bodys_point_classes_and_face_points_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        let points = [
+            Vec3::new(1.0, 15.0, 15.0),
+            Vec3::new(5.0, 5.0, 15.0),
+            Vec3::new(-1.0, 5.0, 5.0),
+            Vec3::new(0.0, 15.0, 15.0),
+            Vec3::new(8.0, 5.0, 15.0),
+            Vec3::new(10.0, 20.0, 30.0),
+        ];
+        let mut kinds = std::collections::BTreeSet::new();
+        for p in points {
+            let want = drilled.classify_point(p).unwrap();
+            kinds.insert(format!("{want:?}"));
+            assert_eq!(held.classify_point(p).unwrap(), want, "{p:?}");
+        }
+        assert_eq!(kinds.len(), 3, "inside, outside and on the boundary: {kinds:?}");
+        // All of them at once ([`HeldBody::point_classes`]): solidcore's batch, in order.
+        assert_eq!(held.classify_points(&points).unwrap(), drilled.classify_points(&points).unwrap());
+        // On a face, near one, over the hole's mouth: every face's answers are solidcore's.
+        let bits = |p: Option<Vec3>| p.map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+        let (mut on, mut within) = (0, 0);
+        for f in 0..drilled.face_count() {
+            for p in [
+                Vec3::new(0.0, 15.0, 15.0),
+                Vec3::new(5.0, 5.0, 30.0),
+                Vec3::new(8.0, 5.0, 15.0),
+                Vec3::new(10.0, 1.0, 1e-7),
+                Vec3::new(4.0, 4.0, 0.0),
+            ] {
+                let want = drilled.point_lies_on_face(f, p, 1e-6).unwrap();
+                on += usize::from(want.is_some());
+                assert_eq!(bits(held.point_lies_on_face(f, p, 1e-6).unwrap()), bits(want), "on face {f}: {p:?}");
+                let want = drilled.point_within_face_outline(f, p, 1e-6).unwrap();
+                within += usize::from(want.is_some());
+                assert_eq!(bits(held.point_within_face_outline(f, p, 1e-6).unwrap()), bits(want), "within face {f}: {p:?}");
+            }
+        }
+        assert!(on > 0 && within > on, "points on faces ({on}), and over the hole's mouth within its face's outline ({within})");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// Whether a hole's run-on column is clear of every face of a held body is its kernel's proof
+    /// ([`HeldBody::faces_clear_of_run_on`]), the same as solidcore's on its own body, with no
+    /// record made: a column standing on the box's top is clear, one rising through it is not.
+    #[test]
+    fn a_held_bodys_run_on_clearance_is_its_kernels_with_no_record() {
+        let solid = boxed();
+        let held = hold(solid.clone());
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let column =
+            |o: Vec3, top: f64| solidcraft_geom::Aabb3 { min: Vec3::new(o.x - 2.5, o.y - 2.5, o.z), max: Vec3::new(o.x + 2.5, o.y + 2.5, o.z + top) };
+        let cases = [(Vec3::new(5.0, 10.0, 30.0), 20.0, true), (Vec3::new(5.0, 10.0, 10.0), 30.0, false)];
+        for (o, top, clear) in cases {
+            let want = solid.faces_clear_above_plane_in_box(o, up, 2.0, top, column(o, top), 0.5, 1e-6);
+            assert_eq!(want, clear, "solidcore at {o:?}");
+            assert_eq!(held.faces_clear_above_plane_in_box(o, up, 2.0, top, column(o, top), 0.5, 1e-6), want, "{o:?}");
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// A held body's face normals are its kernel's ([`HeldBody::face_normal_at`]), the same as
+    /// solidcore's on its own body, a refusal too, with no record made: every face of a drilled
+    /// box and of a ball at points on and off them (a pole, the ball's centre).
+    #[test]
+    fn a_held_bodys_face_normals_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let ball = crate::sphere(Vec3::new(30.0, 0.0, 0.0), 4.0).unwrap();
+        let bits = |n: Option<Vec3>| n.map(|n| [n.x.to_bits(), n.y.to_bits(), n.z.to_bits()]);
+        let (mut normals, mut refused) = (0, 0);
+        for (body, points) in [
+            (&drilled, vec![Vec3::new(0.0, 15.0, 15.0), Vec3::new(8.0, 5.0, 15.0), Vec3::new(5.0, 5.0, 30.0), Vec3::new(4.0, 4.0, 0.0)]),
+            (&ball, vec![Vec3::new(30.0, 0.0, 4.0), Vec3::new(34.0, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0)]),
+        ] {
+            let held = hold(body.clone());
+            for f in 0..body.face_count() {
+                for &p in &points {
+                    match (body.face_normal_at(f, p), held.face_normal_at(f, p)) {
+                        (Ok(want), Ok(got)) => {
+                            normals += usize::from(want.is_some());
+                            assert_eq!(bits(got), bits(want), "face {f} at {p:?}");
+                        }
+                        (Err(want), Err(got)) => {
+                            refused += 1;
+                            assert_eq!(got.to_string(), want.to_string(), "face {f} at {p:?}");
+                        }
+                        (want, got) => panic!("face {f} at {p:?}: solidcore {want:?}, held {got:?}"),
+                    }
+                }
+            }
+            assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+        }
+        assert!(normals > 0, "normals found ({normals}; {refused} refused alike)");
+    }
+
+    /// Which sides of a plane through a point enter a held body's material is its kernel's answer
+    /// ([`HeldBody::material_sides_at`]), the same as solidcore's on its own body, with no record
+    /// made: on the faces of a drilled box, in it, outside it and at the hole's wall.
+    #[test]
+    fn a_held_bodys_material_sides_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        let mut seen = std::collections::BTreeSet::new();
+        for p in
+            [Vec3::new(5.0, 15.0, 30.0), Vec3::new(5.0, 15.0, 0.0), Vec3::new(1.0, 15.0, 15.0), Vec3::new(-5.0, 0.0, 0.0), Vec3::new(8.0, 5.0, 15.0)]
+        {
+            for n in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)] {
+                let want = drilled.material_sides_at(p, n).unwrap();
+                seen.insert((want.negative, want.positive));
+                assert_eq!(held.material_sides_at(p, n).unwrap(), want, "{p:?} along {n:?}");
+            }
+        }
+        assert!(seen.len() >= 3, "material on neither, one and both sides: {seen:?}");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// The face nearest a point on a held body, and how far, is found from its kernel's face
+    /// distances ([`HeldBody::face_distances`]), the same as solidcore's on its own body, with no
+    /// record made: points on, near and away from the faces of a drilled box.
+    #[test]
+    fn a_held_bodys_face_at_a_point_is_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        let mut found = 0;
+        for p in [
+            Vec3::new(0.0, 15.0, 15.0),
+            Vec3::new(8.0, 5.0, 15.0),
+            Vec3::new(10.0, 20.0, 30.0),
+            Vec3::new(5.0, 15.0, 30.01),
+            Vec3::new(50.0, 50.0, 50.0),
+        ] {
+            for tol in [1e-3, 0.05] {
+                let want = drilled.face_and_dist_at(p, tol);
+                found += usize::from(want.is_some());
+                assert_eq!(held.face_and_dist_at(p, tol).map(|(d, f)| (d.to_bits(), f)), want.map(|(d, f)| (d.to_bits(), f)), "{p:?} within {tol}");
+            }
+        }
+        assert!(found > 0, "some faces found");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// Rays fired at a held body meet it where its kernel says ([`HeldBody::fire_rays`]), the same
+    /// as solidcore's at its own body: the face, the edge or vertex passed through, the point,
+    /// normal and depth, a miss and an invalid ray's error alike, with no record made.
+    #[test]
+    fn a_held_bodys_ray_picks_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        let down = Vec3::new(0.0, 0.0, -1.0);
+        let rays = [
+            (Vec3::new(1.0, 15.0, 40.0), down),
+            (Vec3::new(5.0, 5.0, 40.0), down),
+            (Vec3::new(10.0, 20.0, 40.0), down),
+            (Vec3::new(5.0, 20.0, 40.0), down),
+            (Vec3::new(-5.0, 5.0, 15.0), Vec3::new(1.0, 0.0, 0.0)),
+            (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0)),
+        ];
+        let want = drilled.fire_rays(&rays);
+        let got = held.fire_rays(&rays);
+        assert_eq!(got.len(), want.len());
+        let (mut hits, mut through) = (0, 0);
+        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+            match (got, want) {
+                (Ok(got), Ok(want)) => {
+                    hits += usize::from(want.is_some());
+                    through += usize::from(want.is_some_and(|w| w.edge.is_some() || w.vertex.is_some()));
+                    assert_eq!(got, want, "ray {i}");
+                }
+                (Err(got), Err(want)) => assert_eq!(got.to_string(), want.to_string(), "ray {i}"),
+                _ => panic!("ray {i}: held {got:?}, solidcore {want:?}"),
+            }
+        }
+        assert!(hits >= 3 && through >= 1, "faces met ({hits}), an edge or a vertex passed through ({through})");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// A held body of several lumps is cut into its lumps and parts by its kernel
+    /// ([`HeldBody::parts`]), each the same as solidcore's cut of its own body: shape, history over
+    /// the body and construction sources, with no record of the body made. A position that is not
+    /// a lump is refused as solidcore refuses it.
+    #[test]
+    fn a_held_bodys_lumps_and_parts_are_its_kernels_with_no_record() {
+        let v = Vec3::new;
+        let rod = crate::cylinder(v(5.0, 5.0, -1.0), v(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let a = crate::box_solid(v(50.0, 0.0, 0.0), v(60.0, 10.0, 10.0)).unwrap().with_box_certificate(3).unwrap();
+        let b = crate::box_solid(v(100.0, 0.0, 0.0), v(104.0, 4.0, 4.0)).unwrap().with_box_certificate(4).unwrap();
+        let body = crate::ops::join_pieces(vec![drilled, a, b]).unwrap().unwrap();
+        assert_eq!(body.material_region_count(), 3);
+        assert!(body.face_sources().is_some_and(|s| s.iter().any(Option::is_some)), "the boxes' roles");
+        let held = hold(body.clone());
+        let groups = [vec![2, 0], vec![1]];
+        let (got_lumps, got_parts) = (held.lumps().unwrap(), held.parts(&groups).unwrap());
+        assert_eq!(held.region_contacts().unwrap(), body.region_contacts().unwrap(), "solidcore's contacts of the lumps");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+        let refused = held.parts(&[vec![3]]).expect_err("no lump 3");
+        assert_eq!(refused.to_string(), body.parts(&[vec![3]]).expect_err("no lump 3").to_string());
+        let (want_lumps, want_parts) = (body.lumps().unwrap(), body.parts(&groups).unwrap());
+        assert_eq!((got_lumps.len(), got_parts.len()), (3, 2));
+        for (what, got, want) in got_lumps.iter().chain(&got_parts).zip(want_lumps.iter().chain(&want_parts)).enumerate().map(|(i, (g, w))| (i, g, w))
+        {
+            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "piece {what}: the loopback holds it");
+            assert_eq!(got.record(), want.record(), "piece {what}: solidcore's shape, to the bit");
+            assert_eq!(got.history(), want.history(), "piece {what}: solidcore's history over the body");
+            assert_eq!(got.face_sources(), want.face_sources(), "piece {what}: solidcore's construction sources");
+            assert_eq!(got.regularization_protected, want.regularization_protected, "piece {what}");
+        }
+    }
+
+    /// A held body's edge read as a datum by its kernel ([`HeldBody::edge_datum`]): the line of a
+    /// straight edge and the circle of a round one, solidcore's to the bit, and neither where the
+    /// edge is not one, with no record made.
+    #[test]
+    fn a_held_bodys_edge_datum_is_its_kernels_with_no_record() {
+        use solidcraft_kernel_api::Datums as _;
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        let (mut lines, mut circles) = (0, 0);
+        for e in 0..drilled.edge_count() {
+            let got = held.held_edge_datum(e).unwrap();
+            let line = crate::backend::Solidcore.edge_line(drilled.record(), e).ok();
+            let circle = crate::backend::Solidcore.edge_circle(drilled.record(), e).ok();
+            assert_eq!((got.line, got.circle), (line, circle), "edge {e}");
+            lines += usize::from(line.is_some());
+            circles += usize::from(circle.is_some());
+        }
+        assert!(lines > 0 && circles > 0, "straight and round edges ({lines}, {circles})");
+        assert!(held.held_edge_datum(drilled.edge_count()).is_none(), "past the edges: the record answers");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
     /// The model cache stores a held body in its kernel's own form, with no record made, and
     /// reads it back held by that kernel: the same record, colour and size. A body of a kernel
     /// the build does not have, or of another version of it, is not read (the design replays).
@@ -1233,7 +2234,7 @@ mod tests {
 
     /// Saving and opening a design frame it by its bodies' boxes, read their edges and find the hole a
     /// point lies on: a held body answers each from its kernel (its tight box, its edges on the
-    /// exact curves it gives, the cylinder it gives with its side from the mesh) as solidcore
+    /// exact curves it gives, and the cylinder's boundary extent and side) as solidcore
     /// answers from the record, with no record made. Holes along z and along x (the axis turned
     /// to point the way solidcore's reading points it).
     #[test]
@@ -1256,6 +2257,11 @@ mod tests {
             assert_eq!(held.edge_faces_and_points(), solid.edge_faces_and_points(), "{what}");
             for p in probes {
                 assert_eq!(crate::cylinder_face_at(&held, p), crate::cylinder_face_at(&solid, p), "{what}: at {p:?}");
+            }
+            for face in 0..solid.face_count() {
+                let expected = crate::cylinder_face(&solid, face);
+                assert_eq!(expected.is_some(), matches!(crate::face_surface(&solid, face), Some(crate::FaceSurface::Cylinder { .. })));
+                assert_eq!(crate::cylinder_face(&held, face), expected, "{what}: face {face}");
             }
             assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
         }
@@ -1548,6 +2554,18 @@ mod tests {
         let made = LoopbackKernel::own(&*made).unwrap();
         assert_eq!(want.face_count(), 10);
         assert_eq!(made.record(), want.record());
+    }
+
+    #[test]
+    fn held_boxes_return_their_exact_penetration() {
+        let size = Vec3::new(10.0, 10.0, 10.0);
+        let offset = Vec3::new(8.0, 2.0, 2.0);
+        let a = LoopbackKernel::hold_made(crate::box_solid(Vec3::ZERO, size).unwrap());
+        let b = LoopbackKernel::hold_made(crate::box_solid(offset, offset + size).unwrap());
+        let mut remaining = usize::MAX;
+        let depth = a.penetration(&*b, 0.001, &mut remaining).unwrap().unwrap();
+        let Penetration::Bracket([lower, upper]) = depth else { panic!("{depth:?}") };
+        assert!(lower <= 2.0 && 2.0 <= upper && upper <= lower + 0.001 / 8.0, "{depth:?}");
     }
 
     /// A face the loopback split stays in two pieces on its own form: Offset Face on one piece

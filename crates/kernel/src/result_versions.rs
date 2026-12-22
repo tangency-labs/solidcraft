@@ -22,7 +22,9 @@ pub enum Family {
     Boolean,
     /// Fillets and chamfers.
     Blend,
-    /// Shells, thickening, face offsets and moves, drafts, Delete Face's heals.
+    /// Shells, thickening, face offsets and moves, drafts, Delete Face's heals; and surface
+    /// extensions (Surface Extend, and the sheet ends Midsurface carries with it), which move a
+    /// face's edges out along its surface ([`crate::extend_surface`]).
     Offset,
     /// Splits.
     Split,
@@ -89,7 +91,8 @@ impl Family {
             | OpKind::ControlNets
             | OpKind::Datum
             | OpKind::Measure
-            | OpKind::MeshFit => None,
+            | OpKind::MeshFit
+            | OpKind::TSplines => None,
         }
     }
 
@@ -109,13 +112,13 @@ impl Family {
 /// `result_versions/pending/` (its `README.md`), and the release folds those files into this table
 /// (`scripts/fold-result-versions-pending.sh`, run by `scripts/fold-format-pending.sh`).
 const BASE: [(Family, u32); Family::ALL.len()] = [
-    (Family::Make, 27),
-    (Family::Boolean, 38),
-    (Family::Blend, 48),
-    (Family::Offset, 29),
-    (Family::Split, 12),
-    (Family::Exchange, 17),
-    (Family::Sketch, 1),
+    (Family::Make, 139),
+    (Family::Boolean, 139),
+    (Family::Blend, 283),
+    (Family::Offset, 310),
+    (Family::Split, 105),
+    (Family::Exchange, 106),
+    (Family::Sketch, 17),
 ];
 
 /// The result changes no release has folded yet, one per file in `result_versions/pending/`:
@@ -206,7 +209,7 @@ thread_local! {
 /// Marks `op`'s family used on this thread ([`crate::which`] calls it for every operation it routes).
 pub(crate) fn mark(op: OpKind) {
     if let Some(family) = Family::of(op) {
-        USED.with(|u| u.set(u.get() | family.bit()));
+        mark_family(family);
     }
 }
 
@@ -214,6 +217,12 @@ pub(crate) fn mark(op: OpKind) {
 /// that does not go through [`crate::which`]).
 pub fn mark_family(family: Family) {
     USED.with(|u| u.set(u.get() | family.bit()));
+}
+
+/// Marks `used` on this thread: the families work on a helper thread used, taken there with
+/// [`take_used`], so the evaluation that handed it the work names them too.
+pub fn mark_used(used: Used) {
+    USED.with(|u| u.set(u.get() | used.0));
 }
 
 /// The families used on this thread since the last call, and starts over.
@@ -289,6 +298,35 @@ mod tests {
         assert_eq!(tag(take_used()), vec![("sketch", version(Family::Sketch))]);
     }
 
+    /// A surface extension is numbered with the offset family: a change to what it makes adds an
+    /// `offset-` file to `result_versions/pending/`.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_surface_extension_marks_the_offset_family() {
+        use solidcraft_kernel_api::record::Vec3;
+        let sheet = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let _ = take_used();
+        let opts = crate::ExtendOptions { mode: crate::ExtendMode::Natural, limit: crate::ExtendLimit::Distance(1.0), neighbours: false, angle: 0.0 };
+        let _ = crate::extend_surface(&sheet, &[], &opts);
+        assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
+    }
+
+    /// Surface Extend up to a body that grows its target ([`crate::extend_surface_growing_target`])
+    /// is of the offset family too: the crate root's own function marks it, not the adapter's
+    /// re-export, which marked none. A refused extension (no edge picked) marks it all the same.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_surface_extension_growing_its_target_marks_the_offset_family() {
+        use solidcraft_kernel_api::record::Vec3;
+        let sheet = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let target = crate::box_solid(Vec3::new(3.0, 0.0, 0.0), Vec3::new(4.0, 1.0, 1.0)).unwrap();
+        let _ = take_used();
+        let opts =
+            crate::ExtendOptions { mode: crate::ExtendMode::Natural, limit: crate::ExtendLimit::UpToBody(&target), neighbours: false, angle: 0.0 };
+        let _ = crate::extend_surface_growing_target(&sheet, &[], &opts);
+        assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
+    }
+
     #[test]
     fn a_tag_holds_only_with_this_builds_numbers() {
         let _ = take_used();
@@ -302,5 +340,33 @@ mod tests {
         assert_eq!(from_tag([("boolean", 2)]), None);
         assert_eq!(from_tag([("split", 2)]), None);
         assert_eq!(from_tag([]), Some(Used::default()));
+    }
+
+    /// A mutual trim is a split: run through the router ([`crate::mutual_trim`]), it marks the
+    /// split family, so a saved mutual trim's tag names the split family's number and a later
+    /// change to splits evaluates it again. Two 20 × 10 sheets crossing at right angles.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_mutual_trim_is_marked_a_split() {
+        use solidcraft_kernel_api::TrimKeep;
+        use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Vec2, Vec3};
+        let rect = |plane: &Plane, u0: f64, v0: f64, u1: f64, v1: f64| {
+            let outer = Loop2::polygon(&[Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1), Vec2::new(u0, v1)]);
+            crate::patch_region(plane, &Region2 { outer, holes: vec![] }).unwrap()
+        };
+        let floor = rect(&Plane::XY, -10.0, 0.0, 10.0, 10.0);
+        let wall = rect(&Plane::YZ, 0.0, -10.0, 10.0, 10.0);
+        let _ = take_used();
+        let (keep_floor, keep_wall) = (TrimKeep::Side(Vec3::new(5.0, 5.0, 0.0)), TrimKeep::Side(Vec3::new(0.0, 5.0, 5.0)));
+        crate::mutual_trim(&floor, &wall, keep_floor, keep_wall, false).unwrap();
+        assert!(take_used().has(Family::Split));
+        // A wall that stops 3 short of the floor (z = 3…10), extended up to it to meet: the
+        // extension up to the other surface is the trim's, of the split family, so a change to
+        // how far it extends (one `split-` file) evaluates a saved trim again.
+        let short = rect(&Plane::YZ, 0.0, 3.0, 10.0, 10.0);
+        assert!(crate::mutual_trim(&floor, &short, keep_floor, keep_wall, false).is_err());
+        let _ = take_used();
+        crate::mutual_trim(&floor, &short, keep_floor, keep_wall, true).unwrap();
+        assert!(take_used().has(Family::Split));
     }
 }
