@@ -226,6 +226,15 @@ fn open_found_rows(app: &mut SolveApp, rows: Vec<(String, bool)>) {
     app.tree.found_rows = opened;
 }
 
+fn open_component_group_ancestors(app: &SolveApp, path: &[u64], start_open: bool, rows: &mut Vec<(String, bool)>) {
+    for (depth, &occ_id) in path.iter().enumerate() {
+        let Some(parent_comp) = app.session.doc.occurrences.iter().find(|o| o.id == occ_id).map(|o| o.parent) else { continue };
+        let Some(parent_path) = path.get(..depth) else { continue };
+        let scope = if parent_path.is_empty() { "c0".to_string() } else { occurrence_key(parent_path) };
+        rows.extend(group_chain(app, parent_comp, "components", &occ_id.to_string()).into_iter().map(|id| (format!("{scope}/g{id}"), start_open)));
+    }
+}
+
 /// Open the rows down to an item of `folder` (keyed `key` there) in the placement at `path` of
 /// `component`: the design, the placements, the folder and the groups around the item. Rows that
 /// started closed and were opened by the last find close again unless they are on this path or
@@ -236,6 +245,7 @@ fn open_found_item_rows(app: &mut SolveApp, component: u64, path: &[u64], folder
     // An item of the design itself is in no placement: its folder is the design's (`c0`).
     let scope = if path.is_empty() { format!("c{component}") } else { occurrence_key(path) };
     let mut rows = vec![("c0".to_string(), true)];
+    open_component_group_ancestors(app, path, start_open, &mut rows);
     rows.extend((1..=path.len()).map(|depth| (occurrence_key(&path[..depth]), placement_start_open)));
     rows.push((format!("{scope}/{folder}"), start_open));
     rows.extend(group_chain(app, component, folder, key).into_iter().map(|id| (format!("{scope}/g{id}"), start_open)));
@@ -318,8 +328,10 @@ fn find_occurrence_in_tree(app: &mut SolveApp, path: &[u64]) {
     app.tree.reveal_construction = None;
     app.tree.found = None;
     app.tree.reveal_occurrence = Some(path.to_vec());
-    let placement_start_open = app.preferences.browser_components_open && rows_start_open(app);
+    let start_open = rows_start_open(app);
+    let placement_start_open = app.preferences.browser_components_open && start_open;
     let mut rows = vec![("c0".to_string(), true)];
+    open_component_group_ancestors(app, path, start_open, &mut rows);
     rows.extend((1..path.len()).map(|depth| (occurrence_key(&path[..depth]), placement_start_open)));
     open_found_rows(app, rows);
 }
@@ -817,6 +829,12 @@ fn group_item_shown(app: &SolveApp, g: &solidcraft_engine::doc::BrowserGroup, ke
         ("bodies", Some((names, path))) => !v.hidden_bodies.contains(&names.name(key, g.component, path)),
         ("bodies", None) => !v.hidden_bodies.iter().any(|b| b == key),
         ("sketches", _) => key.parse().is_ok_and(|id| sketch_visible(app, id)),
+        ("components", _) => {
+            let Ok(occ_id) = key.parse::<u64>() else { return true };
+            let mut child_path = placed.map_or_else(Vec::new, |(_, p)| p.to_vec());
+            child_path.push(occ_id);
+            !app.session.occurrence_hidden(&child_path)
+        }
         _ => key.parse().ok().and_then(|id| app.session.doc.feature(id)).is_none_or(|f| !v.hidden_origin.contains(&f.name)),
     }
 }
@@ -955,6 +973,18 @@ pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
     v.push(contents);
     if g.folder == "bodies" {
         v.push(isolate_bodies_item(app, &group_bodies(app, &state, id, placed)));
+    } else if g.folder == "components" {
+        let paths = crate::browser_search::component_group_paths(&app.session, id, &path);
+        if let Some(first) = paths.first() {
+            let has_bodies = paths.iter().any(|p| !app.session.occurrence_bodies(p, true).unwrap_or_default().is_empty());
+            if has_bodies {
+                let mut iso = crate::context_menu::isolate_occurrence_item(app, first);
+                if paths.len() > 1 {
+                    iso.params = Some(json!({ "paths": paths }));
+                }
+                v.push(iso);
+            }
+        }
     }
     let fold_params = if path.is_empty() { json!({ "group": id }) } else { json!({ "path": path, "group": id }) };
     v.push(Item::sep());
@@ -1176,9 +1206,28 @@ pub(crate) fn toggle_picked_folder(app: &mut SolveApp) -> bool {
     true
 }
 
-/// Selected browser items of the folder of a body or sketch, when more than one (for Group
-/// Selected in their menus).
+/// Selected browser items of the folder of a body, sketch, construction item or sibling
+/// component placement, when more than one (for Group Selected in their menus).
 pub fn selection_group(app: &SolveApp, target: &Target) -> Option<Value> {
+    if let Target::Occurrence { path } = target {
+        let occ_id = *path.last()?;
+        let parent = app.session.doc.occurrences.iter().find(|o| o.id == occ_id)?.parent;
+        let parent_path = &path[..path.len() - 1];
+        let mut items: Vec<String> = Vec::new();
+        for p in selected_occurrence_paths(app, path) {
+            if p.len() == path.len()
+                && p[..p.len() - 1] == *parent_path
+                && let Some(&id) = p.last()
+                && app.session.doc.occurrences.iter().any(|o| o.id == id && o.parent == parent)
+            {
+                let key = id.to_string();
+                if !items.contains(&key) {
+                    items.push(key);
+                }
+            }
+        }
+        return (items.len() > 1).then(|| json!({ "component": parent, "folder": "components", "items": items, "path": parent_path }));
+    }
     let (comp, folder) = match target {
         Target::Body { name } => {
             let st = crate::open_meshing::session_world(&app.session);
@@ -1229,7 +1278,9 @@ pub fn group_action(app: &mut SolveApp, action: &str, p: &Value) {
                 if let Some(parent) = parent {
                     set_open(app, &format!("{scope}/g{parent}"), start_open, true);
                 }
-                set_open(app, &format!("{scope}/{folder}"), start_open, true);
+                if folder != "components" {
+                    set_open(app, &format!("{scope}/{folder}"), start_open, true);
+                }
                 set_open(app, &format!("{scope}/g{g}"), start_open, true);
             }
         }
@@ -1699,21 +1750,80 @@ pub(crate) fn toggle_fold(app: &mut SolveApp, key: &str, default: bool) {
 /// Apply Expand All / Expand All Visible / Collapse All to the rows the command listed, whichever
 /// way each starts. They count as folded by hand: the next Find in Browser leaves them as they
 /// are.
-pub fn apply_fold(app: &mut SolveApp, open: bool, open_by_default: &[String], closed_by_default: &[String], close: &[String]) {
-    app.tree.found_rows.retain(|(row, _)| !open_by_default.contains(row) && !closed_by_default.contains(row) && !close.contains(row));
+pub fn apply_fold<K: AsRef<str>>(app: &mut SolveApp, open: bool, open_by_default: &[K], closed_by_default: &[K], close: &[K]) {
+    // The command sorts each list. Avoid rescanning the entire reply for every
+    // row temporarily opened by Find in Browser.
+    app.tree.found_rows.retain(|(row, _)| {
+        let absent = |keys: &[K]| keys.binary_search_by(|key| key.as_ref().cmp(row.as_str())).is_err();
+        absent(open_by_default) && absent(closed_by_default) && absent(close)
+    });
     let searching = app.tree.search.on();
     for key in open_by_default.iter().chain(closed_by_default) {
+        let key = key.as_ref();
         set_open(app, key, false, open);
         if !open && searching {
             app.tree.search.close(key);
         }
     }
     for key in close {
+        let key = key.as_ref();
         set_open(app, key, false, false);
         if searching {
             app.tree.search.close(key);
         }
     }
+}
+
+/// The most the preferences keep of the Browser's folds: the JSON text of the row keys of both
+/// sets together, each with its quotes and comma. The web app keeps the preferences in the
+/// browser's local storage, which takes about 5 MB for the whole site and refuses a value that
+/// does not fit: with it every other setting would stop being saved (#33144). Folds over this
+/// size stay as they are while the app runs; they are not saved, so the next start shows the
+/// Browser's rows as they start.
+pub(crate) const SAVED_FOLD_BYTES: usize = 1 << 20;
+
+/// Whether `keys` are within [`SAVED_FOLD_BYTES`] as JSON, where a quote or backslash takes two
+/// characters and a control character up to six.
+fn folds_fit<'a>(mut keys: impl Iterator<Item = &'a str>) -> bool {
+    let saved = |key: &str| {
+        key.bytes().fold(3_usize, |size, byte| {
+            size.saturating_add(match byte {
+                b'"' | b'\\' => 2,
+                0..=0x1f => 6,
+                _ => 1,
+            })
+        })
+    };
+    keys.try_fold(SAVED_FOLD_BYTES, |left, key| left.checked_sub(saved(key))).is_some()
+}
+
+/// The folds the preferences keep, closed rows first: every one, or none when they are over
+/// [`SAVED_FOLD_BYTES`], so what is saved is never a part of them. [`folds_from_prefs`] restores
+/// by the same rule.
+pub(crate) fn saved_folds(app: &SolveApp) -> (&BTreeSet<String>, &BTreeSet<String>) {
+    static NONE: BTreeSet<String> = BTreeSet::new();
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let (collapsed, expanded) = (&app.tree.collapsed, &app.tree.expanded);
+    if folds_fit(collapsed.iter().chain(expanded).map(String::as_str)) {
+        return (collapsed, expanded);
+    }
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::warn!(
+            "preferences: the Browser's {} folds are over {SAVED_FOLD_BYTES} bytes and are not saved",
+            collapsed.len().saturating_add(expanded.len())
+        );
+    }
+    (&NONE, &NONE)
+}
+
+/// The folds saved in the preferences `v`, closed rows first. Lists over [`SAVED_FOLD_BYTES`]
+/// (an earlier version saved every fold) restore none, as [`saved_folds`] saves none.
+pub(crate) fn folds_from_prefs(v: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
+    let keys = |list: &str| v.get(list).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    if !folds_fit(keys("browser_collapsed").chain(keys("browser_expanded"))) {
+        return Default::default();
+    }
+    (keys("browser_collapsed").map(str::to_owned).collect(), keys("browser_expanded").map(str::to_owned).collect())
 }
 
 /// Everything a frame's rows want done, applied after drawing.
@@ -2496,9 +2606,7 @@ fn component_rows_inner(
         let Some(slot) = root.folders.first_mut() else { return };
         let data = slot.get_or_insert_with(|| cache.folder(app, id, None, "bodies"));
         folder_rows_at(app, rows, id, None, "bodies", depth.saturating_sub(1), acts, data);
-        for path in &root.children {
-            occurrence_rows(app, rows, path, depth, acts, cache);
-        }
+        component_level(app, rows, id, None, &root.key, &root.component_rows, None, depth, &root.component_top_order, false, acts, cache);
         return;
     }
     let key = &root.key;
@@ -2538,12 +2646,14 @@ fn component_rows_inner(
         ..Default::default()
     };
     // Bodies and sketches dropped on a component move into it; a placement dropped on it moves
-    // into it (the design row: out to the design).
+    // into it (the design row: out to the design), or out of its component group when already here.
     let accept = |d: &Dragged, zone: Zone| {
         zone == Zone::Into
             && same_document(app, d)
-            && (item_drag(d).is_some_and(|d| d.comp != id && d.folder != "construction" && d.groups.is_empty())
-                || placement_drag(d).is_some_and(|d| occurrence_can_land(app, d, id)))
+            && (item_drag(d).is_some_and(|d| {
+                (d.folder == "components" && d.comp == id && !d.groups.is_empty())
+                    || (d.comp != id && d.folder != "construction" && d.folder != "components" && d.groups.is_empty())
+            }) || placement_drag(d).is_some_and(|d| occurrence_can_land(app, d, id) || grouped_children_of(app, d, id).is_some()))
     };
     let spec = Spec {
         key,
@@ -2614,9 +2724,27 @@ fn component_rows_inner(
         acts.menu = Some((p, Target::Component { id }));
     }
     if let Some((d, _, source)) = r.dropped_as::<ItemDrag>() {
-        acts.drop_from(source, DropAction::Component { to: id, folder: d.folder, keys: d.keys.clone(), path: None });
+        if d.folder == "components" && d.comp == id {
+            acts.drop_from(
+                source,
+                DropAction::Order {
+                    comp: id,
+                    folder: "components",
+                    keys: d.keys.clone(),
+                    groups: d.groups.clone(),
+                    order: order_before(&root.component_top_order, &d.entries(), None),
+                },
+            );
+        } else {
+            acts.drop_from(source, DropAction::Component { to: id, folder: d.folder, keys: d.keys.clone(), path: None });
+        }
     } else if let Some((d, _, source)) = r.dropped_as::<PlacementDrag>() {
-        acts.drop_from(source, DropAction::Reparent { paths: d.paths.clone(), parent: id, parent_path: Vec::new() });
+        if let Some(ids) = grouped_children_of(app, d, id) {
+            let keys: Vec<String> = ids.iter().map(u64::to_string).collect();
+            acts.drop_from(source, DropAction::Move { comp: id, folder: "components", keys, groups: Vec::new(), group: None, before: None });
+        } else {
+            acts.drop_from(source, DropAction::Reparent { paths: d.paths.clone(), parent: id, parent_path: Vec::new() });
+        }
     }
     if !open {
         return;
@@ -2658,8 +2786,188 @@ fn component_rows_inner(
         }
         light_hovered_weld(app, acts);
     }
-    for path in &root.children {
-        occurrence_rows(app, rows, path, d, acts, cache);
+    component_level(app, rows, id, None, key, &root.component_rows, None, d, &root.component_top_order, false, acts, cache);
+}
+
+/// Draw a component's placed children and `"components"` browser groups at `depth`, recursing
+/// into nested groups (just as `folder_level` does for `bodies`, `sketches` and `construction`).
+#[allow(clippy::too_many_arguments)]
+fn component_level(
+    app: &mut SolveApp,
+    rows: &mut Rows<'_>,
+    parent_comp: u64,
+    parent_path: Option<&[u64]>,
+    prefix: &str,
+    level: &[cache::ComponentRow],
+    holder: Option<ObjectId>,
+    depth: usize,
+    top: &[BrowserEntry],
+    faded: bool,
+    acts: &mut Actions,
+    cache: &mut cache::Cache,
+) {
+    let start_open = rows_start_open(app);
+    let searching = app.tree.search.on();
+    let at = parent_path.unwrap_or(&[]);
+    for row in level {
+        let group = match row {
+            cache::ComponentRow::Placement(child_path) => {
+                occurrence_rows(app, rows, parent_comp, child_path, depth, holder, top, acts, cache);
+                continue;
+            }
+            cache::ComponentRow::Group(g) => g,
+        };
+        let (id, gkey) = (group.id, &group.key);
+        let group_matches = app.tree.search.hits().is_some_and(|h| h.group(at, "components", id));
+        let has_match_inside =
+            app.tree.search.hits().is_none_or(|h| group.any_placement(&|p| h.lists(p)) || group.any_group(&|gid| h.group(at, "components", gid)));
+        if searching && !group_matches && !has_match_inside {
+            continue;
+        }
+        let gopen = is_open(app, gkey, start_open);
+        let gshown = !app.session.folder_hidden(gkey);
+        let group_faded = faded || !gshown;
+        let label = group.label.as_str();
+        let emphasis = app.tree.search.hits().filter(|_| group_matches).and_then(|h| h.span(label));
+        let count = group.count.to_string();
+        let level_of = app.session.doc.group_level(id);
+        let fits = |d: &ItemDrag, parent_level: usize| {
+            let doc = &app.session.doc;
+            d.groups.iter().all(|g| !doc.group_within(id, *g) && parent_level + doc.group_height(*g) <= solidcraft_engine::doc::MAX_GROUP_NESTING)
+        };
+        let accept = |d: &Dragged, zone: Zone| {
+            same_document(app, d)
+                && (item_drag(d).is_some_and(|d| {
+                    d.comp == parent_comp && d.folder == "components" && fits(d, if zone == Zone::Before { level_of - 1 } else { level_of })
+                }) || placement_drag(d).is_some_and(|d| placements_of_parent(app, d, parent_comp).is_some()))
+        };
+        let branch_lit =
+            (acts.lit.any() || !acts.lit.paths.is_empty()) && group.any_placement(&|p| acts.lit.paths.iter().any(|lp| lp.starts_with(p)));
+        let r = node_row(
+            rows,
+            Spec {
+                key: gkey,
+                drag: (!searching).then_some(DRAG_ITEMS),
+                drops: panel::Drops { before: true, into: true },
+                accept: Some(&accept),
+                ..Default::default()
+            },
+            Row {
+                depth,
+                fold: (!searching || has_match_inside).then_some(gopen),
+                eye: Some(gshown),
+                icon: "folder",
+                label,
+                name: true,
+                rename: true,
+                dim: group_faded || (searching && !group_matches),
+                count: &count,
+                emphasis,
+                mark: if branch_lit { Mark::Branch } else { Mark::None },
+                ..Default::default()
+            },
+        );
+        if let Some(rect) = r.rect {
+            crate::scenario::publish_handle(&format!("row:group:{id}"), rect.center());
+        }
+        if r.drag_started {
+            rows.drag_with(
+                vec![node_id(gkey)],
+                Some(Payload::new(ItemDrag { comp: parent_comp, folder: "components", keys: Vec::new(), groups: vec![id] })),
+            );
+        }
+        if r.slow_rename && app.dialog.is_none() {
+            start_inline_rename(app, crate::context_menu::RenameWhat::Group(id), r.name_at());
+        } else if r.fold {
+            toggle(app, gkey, start_open);
+        } else if r.clicked {
+            let took = dialog_takes_bodies(app) && {
+                let mut names = Vec::new();
+                for p in group.placements() {
+                    names.extend(app.session.occurrence_bodies(p, true).unwrap_or_default());
+                }
+                offer_bodies(app, &names, Take::Toggle)
+            };
+            if !took {
+                pick_folder(app, gkey);
+                toggle(app, gkey, start_open);
+            }
+        }
+        inline_rename(app, rows.ui(), r.name_at(), &group.label);
+        if r.eye {
+            if rows.ui().input(|i| i.modifiers.alt) {
+                toggle_group_contents(app, id, prefix);
+            } else {
+                toggle_folder(app, gkey);
+            }
+        }
+        if r.hovered {
+            let mut names = Vec::new();
+            for p in group.placements() {
+                names.extend(app.session.occurrence_bodies(p, true).unwrap_or_default());
+            }
+            acts.hover(names.iter());
+        }
+        if let Some(p) = r.secondary {
+            acts.menu = Some((p, Target::Group { id, scope: prefix.to_owned() }));
+        }
+        let before = BrowserEntry::Group(id);
+        if let Some((d, zone, source)) = r.dropped_as::<ItemDrag>() {
+            acts.drop_from(
+                source,
+                match (zone, holder) {
+                    (Zone::Into, _) => DropAction::Move {
+                        comp: parent_comp,
+                        folder: "components",
+                        keys: d.keys.clone(),
+                        groups: d.groups.clone(),
+                        group: Some(id),
+                        before: None,
+                    },
+                    (Zone::Before, Some(h)) => DropAction::Move {
+                        comp: parent_comp,
+                        folder: "components",
+                        keys: d.keys.clone(),
+                        groups: d.groups.clone(),
+                        group: Some(h),
+                        before: Some(before),
+                    },
+                    (Zone::Before, None) => DropAction::Order {
+                        comp: parent_comp,
+                        folder: "components",
+                        order: order_before(top, &d.entries(), Some(&before)),
+                        keys: d.keys.clone(),
+                        groups: d.groups.clone(),
+                    },
+                },
+            );
+        } else if let Some((d, zone, source)) = r.dropped_as::<PlacementDrag>()
+            && let Some(ids) = placements_of_parent(app, d, parent_comp)
+        {
+            let keys = displayed_placement_keys(&app.session.doc, parent_comp, &ids, top);
+            let dragged: Vec<BrowserEntry> = keys.iter().map(|k| BrowserEntry::item(k)).collect();
+            acts.drop_from(
+                source,
+                match (zone, holder) {
+                    (Zone::Into, _) => {
+                        DropAction::Move { comp: parent_comp, folder: "components", keys, groups: Vec::new(), group: Some(id), before: None }
+                    }
+                    (Zone::Before, Some(h)) => {
+                        DropAction::Move { comp: parent_comp, folder: "components", keys, groups: Vec::new(), group: Some(h), before: Some(before) }
+                    }
+                    (Zone::Before, None) => DropAction::Order {
+                        comp: parent_comp,
+                        folder: "components",
+                        order: order_before(top, &dragged, Some(&before)),
+                        keys,
+                        groups: Vec::new(),
+                    },
+                },
+            );
+        }
+        if gopen && (!searching || has_match_inside) {
+            component_level(app, rows, parent_comp, parent_path, prefix, &group.rows, Some(id), depth + 1, top, group_faded, acts, cache);
+        }
     }
 }
 
@@ -2683,14 +2991,25 @@ pub(crate) fn close_placement(app: &mut SolveApp, path: &[u64]) {
 
 /// A placement, rather than a component definition: repeated child IDs remain distinct
 /// because their complete paths are the selection and row identity.
-fn occurrence_rows(app: &mut SolveApp, rows: &mut Rows<'_>, path: &[u64], depth: usize, acts: &mut Actions, cache: &mut cache::Cache) {
+#[allow(clippy::too_many_arguments)]
+fn occurrence_rows(
+    app: &mut SolveApp,
+    rows: &mut Rows<'_>,
+    parent_comp: u64,
+    path: &[u64],
+    depth: usize,
+    holder: Option<ObjectId>,
+    top: &[BrowserEntry],
+    acts: &mut Actions,
+    cache: &mut cache::Cache,
+) {
     // Own this cached row while drawing: children can populate the cache without copying it.
     let Some((path, mut placement)) = cache.take_occurrence(app, path) else { return };
     let prev = (app.preferences.browser_color_tabs
         && app.tree.search.hits().is_none_or(|h| h.lists(&path))
         && (rows.next_visible() || is_open(app, &placement.key, true)))
     .then(|| set_tab_color(rows, component_tab_color(app, cache, placement.component)));
-    occurrence_rows_inner(app, rows, &path, depth, acts, cache, &mut placement);
+    occurrence_rows_inner(app, rows, parent_comp, &path, depth, holder, top, acts, cache, &mut placement);
     if let Some(prev) = prev {
         set_tab_color(rows, prev);
     }
@@ -2771,11 +3090,15 @@ fn count_placement_row(add: impl FnOnce(&mut PlacementRowWork)) {
 /// select, drag, drop, menu), then, when it is open, the rows below it: its folders, features,
 /// joints and the placements inside it. `placement` is its cached row, which `occurrence_rows`
 /// holds out of the cache meanwhile.
+#[allow(clippy::too_many_arguments)]
 fn occurrence_rows_inner(
     app: &mut SolveApp,
     rows: &mut Rows<'_>,
+    parent_comp: u64,
     path: &[u64],
     depth: usize,
+    holder: Option<ObjectId>,
+    top: &[BrowserEntry],
     acts: &mut Actions,
     cache: &mut cache::Cache,
     placement: &mut cache::Node,
@@ -2857,13 +3180,28 @@ fn occurrence_rows_inner(
     // any other row, moves the placement into this row's component. Bodies and sketches dropped on
     // it move into its component.
     let (component, occurrence) = (placement.component, placement.occurrence);
+    let holder_level = holder.map_or(0, |h| app.session.doc.group_level(h));
     let accept = |d: &Dragged, zone: Zone| {
         same_document(app, d)
             && match zone {
-                Zone::Before => placement_drag(d).is_some_and(|d| occurrence_sibling(app, d, occurrence).is_some()),
+                Zone::Before => {
+                    placement_drag(d).is_some_and(|d| occurrence_sibling(app, d, occurrence).is_some())
+                        || item_drag(d).is_some_and(|d| {
+                            d.folder == "components"
+                                && d.comp == parent_comp
+                                && !d.groups.is_empty()
+                                && d.groups.iter().all(|g| {
+                                    holder.is_none_or(|h| !app.session.doc.group_within(h, *g))
+                                        && holder_level + app.session.doc.group_height(*g) <= solidcraft_engine::doc::MAX_GROUP_NESTING
+                                })
+                        })
+                }
                 Zone::Into => {
-                    item_drag(d).is_some_and(|d| d.comp != component && d.folder != "construction" && d.groups.is_empty())
-                        || placement_drag(d).is_some_and(|d| occurrence_can_land(app, d, component))
+                    item_drag(d).is_some_and(|d| {
+                        (d.folder == "components" && d.comp == component && !d.groups.is_empty())
+                            || (d.comp != component && d.folder != "construction" && d.folder != "components" && d.groups.is_empty())
+                    }) || placement_drag(d)
+                        .is_some_and(|d| occurrence_can_land(app, d, component) || grouped_children_of(app, d, component).is_some())
                 }
             }
     };
@@ -2973,27 +3311,77 @@ fn occurrence_rows_inner(
         }
         acts.menu = Some((p, Target::Occurrence { path: path.to_vec() }));
     }
-    if let Some((d, _, source)) = r.dropped_as::<ItemDrag>() {
-        acts.drop_from(source, DropAction::Component { to: placement.component, folder: d.folder, keys: d.keys.clone(), path: Some(path.to_vec()) });
+    if let Some((d, zone, source)) = r.dropped_as::<ItemDrag>() {
+        if d.folder == "components" {
+            let before = BrowserEntry::item(&occurrence.to_string());
+            acts.drop_from(
+                source,
+                match (zone, holder) {
+                    (Zone::Into, _) => DropAction::Order {
+                        comp: component,
+                        folder: "components",
+                        keys: d.keys.clone(),
+                        groups: d.groups.clone(),
+                        order: order_before(&placement.component_top_order, &d.entries(), None),
+                    },
+                    (Zone::Before, Some(h)) => DropAction::Move {
+                        comp: parent_comp,
+                        folder: "components",
+                        keys: d.keys.clone(),
+                        groups: d.groups.clone(),
+                        group: Some(h),
+                        before: Some(before),
+                    },
+                    (Zone::Before, None) => DropAction::Order {
+                        comp: parent_comp,
+                        folder: "components",
+                        keys: d.keys.clone(),
+                        groups: d.groups.clone(),
+                        order: order_before(top, &d.entries(), Some(&before)),
+                    },
+                },
+            );
+        } else {
+            acts.drop_from(
+                source,
+                DropAction::Component { to: placement.component, folder: d.folder, keys: d.keys.clone(), path: Some(path.to_vec()) },
+            );
+        }
     } else if let Some((d, zone, source)) = r.dropped_as::<PlacementDrag>() {
         match (zone, occurrence_sibling(app, d, placement.occurrence)) {
             (Zone::Before, Some((parent, dragged))) => {
-                let mut order: Vec<u64> = app.session.doc.occurrences.iter().filter(|o| o.parent == parent).map(|o| o.id).collect();
-                app.session.doc.sort_placements(parent, &mut order);
-                let mut moving = Vec::with_capacity(dragged.len());
-                order.retain(|id| {
-                    if dragged.contains(id) {
-                        moving.push(*id);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                let at = order.iter().position(|o| *o == placement.occurrence).unwrap_or(order.len());
-                order.splice(at..at, moving);
-                acts.drop_from(source, DropAction::OccurrenceOrder { parent, order });
+                let keys = displayed_placement_keys(&app.session.doc, parent, &dragged, top);
+                let before = BrowserEntry::item(&placement.occurrence.to_string());
+                if let Some(h) = holder {
+                    acts.drop_from(
+                        source,
+                        DropAction::Move { comp: parent, folder: "components", keys, groups: Vec::new(), group: Some(h), before: Some(before) },
+                    );
+                } else {
+                    let entries: Vec<BrowserEntry> = keys.iter().map(|k| BrowserEntry::item(k)).collect();
+                    acts.drop_from(
+                        source,
+                        DropAction::Order {
+                            comp: parent,
+                            folder: "components",
+                            keys,
+                            groups: Vec::new(),
+                            order: order_before(top, &entries, Some(&before)),
+                        },
+                    );
+                }
             }
-            (Zone::Into, _) => acts.drop_from(source, DropAction::Reparent { paths: d.paths.clone(), parent: component, parent_path: path.to_vec() }),
+            (Zone::Into, _) => {
+                if let Some(ids) = grouped_children_of(app, d, component) {
+                    let keys: Vec<String> = ids.iter().map(u64::to_string).collect();
+                    acts.drop_from(
+                        source,
+                        DropAction::Move { comp: component, folder: "components", keys, groups: Vec::new(), group: None, before: None },
+                    );
+                } else {
+                    acts.drop_from(source, DropAction::Reparent { paths: d.paths.clone(), parent: component, parent_path: path.to_vec() });
+                }
+            }
             (Zone::Before, None) => {}
         }
     }
@@ -3023,9 +3411,21 @@ fn occurrence_rows_inner(
         features::rows(app, rows, placement.component, path, depth + 1, acts);
     }
     if path.len() < 64 {
-        for child in &placement.children {
-            occurrence_rows(app, rows, child, depth + 1, acts, cache);
-        }
+        let child_faded = !visible;
+        component_level(
+            app,
+            rows,
+            placement.component,
+            Some(path),
+            key,
+            &placement.component_rows,
+            None,
+            depth + 1,
+            &placement.component_top_order,
+            child_faded,
+            acts,
+            cache,
+        );
     }
 }
 
@@ -4612,7 +5012,7 @@ pub struct CanvasPanel {
     pub points: Vec<[f64; 2]>,
     /// Trace Region: how far a colour may differ from the clicked one (percent, 0 to 100).
     pub tolerance: f64,
-    /// Trace Region: Transient selection state, with one shared tolerance in the interactive card.
+    /// Trace Region: the card shares one tolerance by default and can edit each region separately.
     pub(crate) trace_state: crate::browser_canvas::TraceState,
     /// Undo depth when the panel opened.
     pub(crate) depth: usize,
@@ -5721,6 +6121,66 @@ fn occurrence_can_land(app: &SolveApp, d: &PlacementDrag, parent: u64) -> bool {
     moving
 }
 
+/// When every dragged placement is a direct child of `parent`, return their occurrence ids.
+fn placements_of_parent(app: &SolveApp, d: &PlacementDrag, parent: u64) -> Option<Vec<u64>> {
+    let occurrences = &app.session.doc.occurrences;
+    let mut ids = Vec::with_capacity(d.paths.len());
+    for path in &d.paths {
+        let id = path.last().copied()?;
+        occurrences.iter().find(|o| o.id == id && o.parent == parent)?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// When every dragged placement is already a direct child of `parent` and at least one sits in a
+/// `"components"` browser group, return their occurrence ids so dropping onto `parent` takes them
+/// out to the top level.
+fn grouped_children_of(app: &SolveApp, d: &PlacementDrag, parent: u64) -> Option<Vec<u64>> {
+    let ids = placements_of_parent(app, d, parent)?;
+    let any_grouped = ids.iter().any(|id| app.session.doc.group_of_item(parent, "components", &id.to_string()).is_some());
+    any_grouped.then_some(ids)
+}
+
+/// Placement keys in `ids`, ordered as they appear in `parent`'s `"components"` tree (top level
+/// and groups in displayed order, with any remaining ids appended in their given order).
+fn displayed_placement_keys(doc: &solidcraft_engine::doc::Document, parent: u64, ids: &[u64], top: &[BrowserEntry]) -> Vec<String> {
+    fn walk_group(
+        doc: &solidcraft_engine::doc::Document,
+        parent: u64,
+        group: ObjectId,
+        left: usize,
+        wanted: &std::collections::HashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        for e in doc.ordered_entries(parent, "components", Some(group)) {
+            match e {
+                BrowserEntry::Item(k) if wanted.contains(&k) && !out.contains(&k) => out.push(k),
+                BrowserEntry::Group(c) if left > 0 => walk_group(doc, parent, c, left - 1, wanted, out),
+                _ => {}
+            }
+        }
+    }
+    let keys: Vec<String> = ids.iter().map(u64::to_string).collect();
+    let wanted: std::collections::HashSet<String> = keys.iter().cloned().collect();
+    let mut out = Vec::with_capacity(keys.len());
+    for e in top {
+        match e {
+            BrowserEntry::Item(k) if wanted.contains(k) && !out.contains(k) => out.push(k.clone()),
+            BrowserEntry::Group(g) => walk_group(doc, parent, *g, solidcraft_engine::doc::MAX_GROUP_NESTING, &wanted, &mut out),
+            _ => {}
+        }
+    }
+    for k in keys {
+        if !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    out
+}
+
 /// For placements dropped before a sibling, their shared parent and occurrence ids to reorder.
 fn occurrence_sibling(app: &SolveApp, d: &PlacementDrag, target: u64) -> Option<(u64, Vec<u64>)> {
     let occurrences = &app.session.doc.occurrences;
@@ -5736,45 +6196,17 @@ fn occurrence_sibling(app: &SolveApp, d: &PlacementDrag, target: u64) -> Option<
 
 /// A drop, applied after the tree is drawn.
 enum DropAction {
-    OccurrenceOrder {
-        parent: u64,
-        order: Vec<u64>,
-    },
     /// Into a group (before an item of it), or out of groups.
-    Move {
-        comp: u64,
-        folder: &'static str,
-        keys: Vec<String>,
-        groups: Vec<ObjectId>,
-        group: Option<ObjectId>,
-        before: Option<BrowserEntry>,
-    },
+    Move { comp: u64, folder: &'static str, keys: Vec<String>, groups: Vec<ObjectId>, group: Option<ObjectId>, before: Option<BrowserEntry> },
     /// Out of groups, in this order of the folder's top level.
-    Order {
-        comp: u64,
-        folder: &'static str,
-        keys: Vec<String>,
-        groups: Vec<ObjectId>,
-        order: Vec<BrowserEntry>,
-    },
+    Order { comp: u64, folder: &'static str, keys: Vec<String>, groups: Vec<ObjectId>, order: Vec<BrowserEntry> },
     /// Into another component (bodies and sketches), dropped on the row of the placement `path`:
     /// that placement places the bodies, which a component placed more than once needs.
-    Component {
-        to: u64,
-        folder: &'static str,
-        keys: Vec<String>,
-        path: Option<Vec<u64>>,
-    },
+    Component { to: u64, folder: &'static str, keys: Vec<String>, path: Option<Vec<u64>> },
     /// Placements moved into another component (or the design, `parent` 0) as one edit.
-    Reparent {
-        paths: Vec<Vec<u64>>,
-        parent: u64,
-        parent_path: Vec<u64>,
-    },
+    Reparent { paths: Vec<Vec<u64>>, parent: u64, parent_path: Vec<u64> },
     /// A drawing's sheets, every one's id in the new order.
-    SheetOrder {
-        order: Vec<u64>,
-    },
+    SheetOrder { order: Vec<u64> },
 }
 
 fn entry_json(e: &BrowserEntry) -> Value {
@@ -5791,17 +6223,17 @@ fn entries_json(keys: &[String], groups: &[ObjectId]) -> Vec<Value> {
 
 fn apply_drop(app: &mut SolveApp, d: DropAction) {
     match d {
-        DropAction::OccurrenceOrder { parent, order } => {
-            let order: Vec<String> = order.iter().map(u64::to_string).collect();
-            let _ = app.run("browser.order", json!({ "folder": "components", "component": parent, "order": order }));
-        }
         DropAction::Move { comp, folder, keys, groups, group, before } => {
             let items = entries_json(&keys, &groups);
             let before = before.map(|b| entry_json(&b));
             let _ = app.run("browser.move", json!({ "component": comp, "folder": folder, "items": items, "group": group, "before": before }));
         }
         DropAction::Order { comp, folder, keys, groups, order } => {
-            let _ = app.run("browser.move", json!({ "component": comp, "folder": folder, "items": entries_json(&keys, &groups) }));
+            let needs_move = keys.iter().any(|k| app.session.doc.group_of_item(comp, folder, k).is_some())
+                || groups.iter().any(|g| app.session.doc.browser_group(*g).is_some_and(|g| g.parent.is_some()));
+            if needs_move {
+                let _ = app.run("browser.move", json!({ "component": comp, "folder": folder, "items": entries_json(&keys, &groups) }));
+            }
             let order: Vec<Value> = order.iter().map(entry_json).collect();
             let _ = app.run("browser.order", json!({ "component": comp, "folder": folder, "order": order }));
         }

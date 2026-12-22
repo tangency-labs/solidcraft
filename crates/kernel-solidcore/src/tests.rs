@@ -308,6 +308,32 @@ fn a_cylinder_rim_round_goes_to_step_as_its_torus() {
     let pappus = PI * big * big * height - 2.0 * PI * (big - r * (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI))) * (1.0 - PI / 4.0) * r * r;
     assert!(rel(a, pappus) < 1e-7 && rel(b, pappus) < 1e-7, "{a} {b} {pappus}");
 }
+/// A spline turned a full turn about an axis it does not touch is one rational B-spline face,
+/// closed around the axis and open along the profile (#34070). STEP says so: `u_closed .T.` (the
+/// angle: the net's first and last rows are one row) and `v_closed .F.` (the profile's ends are
+/// 20 apart), not `.U.`. No reader acts on the flags: the file reads back as the one with
+/// `.U.,.U.,.U.` reads, to the sheet's area.
+#[test]
+fn a_full_turn_of_a_spline_goes_to_step_closed_around_its_axis() {
+    let cubic = Seg2::Cubic { p0: Vec2::new(10.0, 0.0), p1: Vec2::new(16.0, 5.0), p2: Vec2::new(14.0, 12.0), p3: Vec2::new(12.0, 20.0) };
+    let sheet = revolve_sheet(&Plane::XZ, &[vec![cubic]], Vec2::ZERO, Vec2::Y, 0.0, 2.0 * PI).unwrap();
+    let text = step_export(&[&sheet], "turned").unwrap();
+    let flags: Vec<&str> = text
+        // (the B_SPLINE_SURFACE record of each complex entity, not RATIONAL_B_SPLINE_SURFACE)
+        .match_indices("()B_SPLINE_SURFACE(")
+        .map(|(i, _)| {
+            let end = i + text[i..].find(")B_SPLINE_SURFACE_WITH_KNOTS").unwrap();
+            &text[end - 11..end]
+        })
+        .collect();
+    assert_eq!(flags, [".T.,.F.,.U."], "{text}");
+    let area = |file: &str| measure(&step_import(file).unwrap().bodies.remove(0).body).unwrap().area;
+    let (flagged, unflagged) = (area(&text), area(&text.replace(".T.,.F.,.U.)", ".U.,.U.,.U.)")));
+    assert_eq!(flagged, unflagged);
+    let made = measure(&sheet).unwrap().area;
+    assert!(rel(flagged, made) < 1e-6, "{flagged} vs {made}");
+}
+
 /// A small round of a cylinder's rim builds whether the cylinder is the primitive (its seam at an
 /// odd angle) or an extruded circle (#16748: the primitive's was refused as larger than its faces
 /// allow, at any radius up to about a twentieth of the cylinder's). Pappus: the round takes off
@@ -639,9 +665,14 @@ fn tapered_extrudes() {
     let m = measure(&b).unwrap();
     assert!(rel(m.volume, v) < 1e-6, "{} vs {v}", m.volume);
     assert_eq!(m.merged.faces, 10);
-    // At 30° the hole would grow past the outer wall: refused, saying why.
-    let e = extrude_tapered(&Plane::XY, &ring, 30.0, 1.0, -30f64.to_radians(), crate::DraftCorner::default()).unwrap_err();
-    assert!(e.to_string().contains("hole"), "{e}");
+    // At 30° the hole's side passes the outer side at d = 7.5. The section up to there is
+    // the outer square less the hole, and nothing above: area (40 − 2tz)² − (10 + 2tz)²
+    // = 1500 − 200 t z, t = tan 30°, integrated to z = 7.5/t, which is 5625/t.
+    let b = extrude_tapered(&Plane::XY, &ring, 30.0, 1.0, -30f64.to_radians(), crate::DraftCorner::default()).unwrap();
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+    let v = 5625.0 / 30f64.to_radians().det_tan();
+    let m = measure(&b).unwrap();
+    assert!(rel(m.volume, v) < 1e-9, "{} vs {v}", m.volume);
 }
 
 /// A slot (two lines and two half-circles, tangent) tapered inward: every edge moves in by
@@ -860,8 +891,10 @@ fn tapered_extrude_between_with_a_foot() {
 }
 
 /// A taper steeper than a profile's details: a slot narrower than the taper closes partway up
-/// and the solid builds, the slot's walls meeting above where its end wall closes to a point; a
-/// ring's hole smaller than the taper closes the whole hole and is refused, saying why.
+/// and the solid builds, the slot's walls meeting above where its end wall closes to a point. A
+/// ring whose hole is smaller than the taper pinches that hole shut partway up and builds on
+/// (#33460): below the pinch the section is the outer circle less the hole, and above it the
+/// outer circle alone.
 #[test]
 fn tapered_extrude_closes_a_narrow_slot_and_refuses_a_closing_hole() {
     let slot = Loop2::polygon(&[
@@ -886,9 +919,106 @@ fn tapered_extrude_closes_a_narrow_slot_and_refuses_a_closing_hole() {
     let v = ((10.0 + 4.0 * t).det_powi(3) - 1000.0) / (6.0 * t) - 0.08 / t;
     let m = measure(&b).unwrap();
     assert!(rel(m.volume, v) < 1e-6, "{} vs {v}", m.volume);
-    let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, 5.0), holes: vec![Loop2::circle(Vec2::ZERO, 0.3).reversed()] };
-    let e = extrude_tapered(&Plane::XY, &ring, 2.0, 1.0, 10f64.to_radians(), crate::DraftCorner::default()).unwrap_err();
-    assert!(e.to_string().contains("the taper closes the profile"), "{e}");
+    let (outer_r, hole_r, height, angle) = (5.0, 0.3, 2.0, 10f64.to_radians());
+    let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, outer_r), holes: vec![Loop2::circle(Vec2::ZERO, hole_r).reversed()] };
+    let body = extrude_tapered(&Plane::XY, &ring, height, 1.0, angle, crate::DraftCorner::default()).unwrap();
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    // R = outer + t z, r = hole − t z. R² − r² = (outer² − hole²) + 2 t (outer + hole) z.
+    // The hole closes at z = hole/t. Above that only the outer circle remains.
+    let t = angle.det_tan();
+    let closes = hole_r / t;
+    let below = (outer_r * outer_r - hole_r * hole_r) * closes + t * (outer_r + hole_r) * closes * closes;
+    let (u0, u1) = (outer_r + t * closes, outer_r + t * height);
+    let above = (u1.det_powi(3) - u0.det_powi(3)) / (3.0 * t);
+    let v = PI * (below + above);
+    let m = measure(&body).unwrap();
+    assert!(rel(m.volume, v) < 1e-9, "{} vs {v}", m.volume);
+    assert!(m.bbox.min.z.abs() < 1e-6 && (m.bbox.max.z - height).abs() < 1e-6, "{:?}", m.bbox);
+}
+
+/// A hole that the taper drives through the outer wall still builds (#33460). A 40 mm square
+/// with a hole of radius 3 about (8, 20), 10 tall, drafted 30° inward: each wall moves
+/// d = z / √3. The hole first meets the left wall at d = 2.5 (z = 2.5√3) and then breaks
+/// through it. The section there is the inset square less the part of the grown circle that
+/// is still inside that square.
+#[test]
+fn a_tapered_extrude_builds_when_a_hole_breaks_the_side() {
+    let (side, height, angle) = (40.0, 10.0, 30f64.to_radians());
+    let (centre, radius) = (Vec2::new(8.0, 20.0), 3.0);
+    let region = Region2 {
+        outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(side, 0.0), Vec2::new(side, side), Vec2::new(0.0, side)]),
+        holes: vec![Loop2::circle(centre, radius).reversed()],
+    };
+    let body = extrude_tapered(&Plane::XY, &region, height, 1.0, -angle, crate::DraftCorner::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    // Area of the disk of radius `big` on the inside of the left wall. `gap` is how far the
+    // centre sits inside that wall (negative once the centre has crossed it).
+    let inside_wall = |big: f64, gap: f64| {
+        if gap >= big {
+            return PI * big * big;
+        }
+        if gap <= -big {
+            return 0.0;
+        }
+        let ratio = (-gap / big).clamp(-1.0, 1.0);
+        big * big * ratio.det_acos() + gap * (big * big - gap * gap).max(0.0).sqrt()
+    };
+    let section = |z: f64| {
+        let moved = z * angle.det_tan();
+        let span = side - 2.0 * moved;
+        span * span - inside_wall(radius + moved, centre.x - moved)
+    };
+    // Gauss–Legendre, 8 nodes, on 32 pieces. The area is smooth, including where the hole
+    // first touches the wall (the cap outside starts with height zero).
+    let (nodes, weights) = (
+        [0.183_434_642_495_649_8, 0.525_532_409_916_329, 0.796_666_477_413_626_7, 0.960_289_856_497_536_3],
+        [0.362_683_783_378_362, 0.313_706_645_877_887_3, 0.222_381_034_453_374_5, 0.101_228_536_290_376_3],
+    );
+    let pieces = 32;
+    let want: f64 = (0..pieces)
+        .map(|k| {
+            let (z0, dz) = (k as f64 * height / pieces as f64, height / pieces as f64);
+            let mid = z0 + 0.5 * dz;
+            nodes.iter().zip(weights).map(|(x, w)| w * (section(mid - 0.5 * dz * x) + section(mid + 0.5 * dz * x))).sum::<f64>() * 0.5 * dz
+        })
+        .sum();
+    let measured = measure(&body).unwrap();
+    assert!(rel(measured.volume, want) < 1e-4, "{} vs {want}", measured.volume);
+    assert!((measured.bbox.min.x).abs() < 1e-6 && (measured.bbox.max.x - side).abs() < 1e-6, "{:?}", measured.bbox);
+    assert!(measured.bbox.min.z.abs() < 1e-6 && (measured.bbox.max.z - height).abs() < 1e-6, "{:?}", measured.bbox);
+}
+
+/// Two holes that the taper drives into each other still build (#33460). A 40 × 20 plate,
+/// holes 6 × 6 whose inner sides are 4 apart, drafted 30° inward. Each wall moves
+/// d = z · tan 30°. The holes meet at d = 2 and overlap until d = 3 (the top). They stay
+/// clear of the outer wall: the side margins are 12 and 7, and a wall and a hole close
+/// that gap only at d = 6 and d = 3.5. Until they touch, the section is the inset plate
+/// less both grown squares. After that it is the inset plate less their union.
+#[test]
+fn a_tapered_extrude_builds_when_two_holes_grow_into_each_other() {
+    let angle = 30f64.to_radians();
+    let t = angle.det_tan();
+    let height = 3.0 / t;
+    let square =
+        |x0: f64, y0: f64| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x0, y0 + 6.0), Vec2::new(x0 + 6.0, y0 + 6.0), Vec2::new(x0 + 6.0, y0)]);
+    let region = Region2 {
+        outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(40.0, 0.0), Vec2::new(40.0, 20.0), Vec2::new(0.0, 20.0)]),
+        holes: vec![square(12.0, 7.0), square(22.0, 7.0)],
+    };
+    let body = extrude_tapered(&Plane::XY, &region, height, 1.0, -angle, crate::DraftCorner::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    // ∫ area dz = ∫ area(d) dd / t. Separate holes, d from 0 to 2:
+    // (40−2d)(20−2d) − 2(6+2d)² = 728 − 168d − 4d².
+    // Overlapping holes, d from 2 to 3. The overlap is (2d−4) by (6+2d), so the union is
+    // 2(6+2d)² − (2d−4)(6+2d) = 96 + 44d + 4d², and the section is 704 − 164d.
+    let separate = |d: f64| 728.0 * d - 84.0 * d * d - 4.0 / 3.0 * d * d * d;
+    let overlap = |d: f64| 704.0 * d - 82.0 * d * d;
+    let want = (separate(2.0) + overlap(3.0) - overlap(2.0)) / t;
+    let measured = measure(&body).unwrap();
+    assert!(rel(measured.volume, want) < 1e-9, "{} vs {want}", measured.volume);
+    assert!((measured.bbox.min.x).abs() < 1e-6 && (measured.bbox.max.x - 40.0).abs() < 1e-6, "{:?}", measured.bbox);
+    assert!((measured.bbox.min.y).abs() < 1e-6 && (measured.bbox.max.y - 20.0).abs() < 1e-6, "{:?}", measured.bbox);
+    assert!(measured.bbox.min.z.abs() < 1e-6 && (measured.bbox.max.z - height).abs() < 1e-6, "{:?}", measured.bbox);
 }
 
 /// A regular tetrahedron (corners (3, 3, 3), (3, -3, -3), (-3, 3, -3), (-3, -3, 3), edge
@@ -3492,6 +3622,92 @@ fn a_half_space_keeping_all_of_a_body_reports_its_faces_as_the_bodys_own() {
     }
     history.check(&kept, &[&body, &tool]).unwrap();
     assert!(half_space(&body, &below, false).unwrap().0.is_none());
+}
+
+#[test]
+fn half_space_part_matches_half_space_body_and_history_bit_for_bit() {
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let notch = box_solid(Vec3::new(4.0, -1.0, 25.0), Vec3::new(6.0, 21.0, 31.0)).unwrap();
+    let body = boolean(&block, &notch, BoolOp::Cut).unwrap().unwrap();
+
+    let below = Plane::from_normal(Vec3::new(0.0, 0.0, -5.0), Vec3::Z).unwrap();
+    let mid = Plane::from_normal(Vec3::new(0.0, 0.0, 15.0), Vec3::Z).unwrap();
+
+    for (label, plane, positive) in [("kept", &below, true), ("away", &below, false), ("cut", &mid, true)] {
+        let fast = half_space_part(&body, plane, positive).unwrap();
+        let (full, _) = half_space(&body, plane, positive).unwrap();
+        match (fast, full) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                assert_eq!(a.face_count(), b.face_count(), "{label}: face count");
+                assert_eq!(a.edge_count(), b.edge_count(), "{label}: edge count");
+                assert_eq!(a.face_sources(), b.face_sources(), "{label}: face_sources");
+                assert_eq!(a.history(), b.history(), "{label}: history bit-equality");
+                let ar = serde_json::to_vec(&brep_record(&a).unwrap()).unwrap();
+                let br = serde_json::to_vec(&brep_record(&b).unwrap()).unwrap();
+                assert_eq!(ar, br, "{label}: brep record bytes");
+                if label == "kept" {
+                    assert!(a.same(&b), "{label}: shared body identity");
+                }
+            }
+            (a, b) => panic!("{label}: presence mismatch: {} vs {}", a.is_some(), b.is_some()),
+        }
+    }
+}
+
+#[test]
+fn half_space_part_skips_half_box_sweep_when_wholly_on_one_side() {
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let below = Plane::from_normal(Vec3::new(0.0, 0.0, -5.0), Vec3::Z).unwrap();
+    let mid = Plane::from_normal(Vec3::new(0.0, 0.0, 15.0), Vec3::Z).unwrap();
+
+    let (kept, kept_builds) = crate::ops::half_box_builds_during(|| half_space_part(&block, &below, true).unwrap());
+    assert!(kept.is_some());
+    assert_eq!(kept_builds, 0, "wholly kept body must skip half_box extrusion");
+
+    let (away, away_builds) = crate::ops::half_box_builds_during(|| half_space_part(&block, &below, false).unwrap());
+    assert!(away.is_none());
+    assert_eq!(away_builds, 0, "wholly discarded body must skip half_box extrusion");
+
+    let (cut, cut_builds) = crate::ops::half_box_builds_during(|| half_space_part(&block, &mid, true).unwrap());
+    assert!(cut.is_some());
+    assert_eq!(cut_builds, 1, "crossing cut still builds half_box once");
+}
+
+#[test]
+fn half_space_part_refuses_non_finite_plane_like_half_space() {
+    let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let nan_origin = Plane { origin: Vec3::new(f64::NAN, 0.0, -5.0), ..Plane::XY };
+    let stretched = Plane { origin: Vec3::new(0.0, 0.0, -5.0), x: Vec3::new(2.0, 0.0, 0.0), y: Vec3::Y };
+    for bad in [&nan_origin, &stretched] {
+        for positive in [true, false] {
+            let expected = half_space(&body, bad, positive).unwrap_err().to_string();
+            let got = half_space_part(&body, bad, positive).unwrap_err().to_string();
+            assert_eq!(got, expected);
+        }
+    }
+}
+
+#[test]
+fn half_space_part_refuses_out_of_range_distance_like_half_space() {
+    let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let far = Plane::from_normal(Vec3::new(crate::build::BUILD_PARAMETER_LIMIT, 0.0, -5.0), Vec3::Z).unwrap();
+    for positive in [true, false] {
+        let expected = half_space(&body, &far, positive).unwrap_err().to_string();
+        let got = half_space_part(&body, &far, positive).unwrap_err().to_string();
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn half_space_part_refuses_mesh_body_like_half_space() {
+    let mesh = mesh_body(&[Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0)], &[[0, 1, 2]]).unwrap();
+    let below = Plane::from_normal(Vec3::new(0.0, 0.0, -5.0), Vec3::Z).unwrap();
+    for positive in [true, false] {
+        let expected = half_space(&mesh, &below, positive).unwrap_err().to_string();
+        let got = half_space_part(&mesh, &below, positive).unwrap_err().to_string();
+        assert_eq!(got, expected);
+    }
 }
 
 #[test]

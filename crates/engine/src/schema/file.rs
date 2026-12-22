@@ -124,12 +124,15 @@ pub(crate) fn export_writer(value: Option<&Value>, format: Format) -> Result<Opt
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum StepStructureParam {
+    /// Use the sole, untransformed top-level occurrence as the root, keeping its assembly tree.
+    Component,
     /// One product per placed body under a single assembly.
     Products,
 }
 
-/// Export bodies as a STEP file. By default a design with components and no `bodies` selection
-/// exports as an assembly, otherwise as one product. The file is STEP whatever the path's extension.
+/// Export bodies as a STEP file. By default a design with components exports as an assembly, with
+/// `bodies` only of the components those are in, and a design without as one product. The file is
+/// STEP whatever the path's extension.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStepParams {
@@ -163,7 +166,11 @@ pub struct ExportStepParams {
     #[serde(default)]
     pub pmi: Option<bool>,
     /// `products` writes each placed body as a separate product named after it under one assembly.
-    /// Face names, PMI and `instance_suffix: false` are refused with `products`.
+    /// `component` exports the only top-level occurrence as the root. It must have no rotation
+    /// or translation, the design must have no root bodies, no bodies may be selected, and with
+    /// `visible_only` no body may be hidden. Face names, named selections and PMI need a flat
+    /// export, so omit them with either choice.
+    /// `instance_suffix: false` is refused with `products`.
     #[serde(default)]
     pub structure: Option<StepStructureParam>,
     /// Keep the `:1`, `:2`, ... occurrence index suffix on exported STEP assembly occurrence names.
@@ -584,8 +591,9 @@ pub struct ExportParams {
     /// complete design, so they refuse a list.
     #[serde(default)]
     pub bodies: Option<StringList>,
-    /// True writes only the bodies the view shows, leaving hidden bodies out; when a body is
-    /// hidden, a design with components is written flat, as with `bodies`. Refused with a
+    /// True writes only the bodies the view shows, leaving hidden bodies out. When a body is
+    /// hidden, STEP by SolidCraft's own writer keeps the components of the bodies shown, and the
+    /// other formats write those bodies as they write a list of `bodies`. Refused with a
     /// non-empty `bodies`, when no body is visible, for an exporter plugin, and for design JSON,
     /// URDF, MJCF and SDF. Default: false, every body.
     #[serde(default)]
@@ -1434,7 +1442,8 @@ fn linked_bodies_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// The names of the KiCad board options `doc.open` takes (for a `.kicad_pcb` or `.kicad_pro`
 /// file), in the order [`kicad_open_properties`] lists them.
-pub const KICAD_OPEN_OPTIONS: &[&str] = &["thickness", "components", "copper", "silkscreen", "holes", "color", "representation", "component_bodies"];
+pub const KICAD_OPEN_OPTIONS: &[&str] =
+    &["thickness", "components", "copper", "silkscreen", "holes", "color", "representation", "component_bodies", "solder_mask"];
 
 /// The KiCad board options of `doc.open` as JSON Schema properties. `OpenParams` publishes these
 /// and the MCP `open` tool lists the same ones, so the two cannot name or describe them apart.
@@ -1445,6 +1454,11 @@ pub fn kicad_open_properties() -> Map<String, Value> {
         "copper": {
             "anyOf": [{"type": "string", "enum": ["none", "overlay", "mesh"]}, {"type": "boolean"}],
             "description": "KiCad board only: overlay (default: flat copper just above the board), none (leave the traces out) or mesh (modelled with thickness; true also means mesh, false none). Pads are included whenever copper is enabled",
+        },
+        "solder_mask": {
+            "type": "string",
+            "enum": ["none", "mesh"],
+            "description": "KiCad board only: none (default) or mesh (front and back solder mask with pad, via and graphic openings)",
         },
         "silkscreen": {"type": "boolean", "description": "KiCad board only: the silkscreen shapes and text (default true)"},
         "component_bodies": {"type": "string", "enum": ["mesh", "solid"], "description": "KiCad STEP component models: mesh (default) or exact solid bodies; VRML stays mesh"},
@@ -1479,6 +1493,9 @@ fn kicad_components_schema(_: &mut SchemaGenerator) -> Schema {
 }
 fn kicad_copper_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("copper")
+}
+fn kicad_solder_mask_schema(_: &mut SchemaGenerator) -> Schema {
+    kicad_option_schema("solder_mask")
 }
 fn kicad_silkscreen_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("silkscreen")
@@ -1626,6 +1643,10 @@ pub struct OpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_copper_schema")]
     pub copper: Option<Value>,
+    /// For a KiCad board only: `none` (default) or `mesh`, front and back solder mask with openings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "kicad_solder_mask_schema")]
+    pub solder_mask: Option<String>,
     /// For a KiCad board only (ignored for other files): the silkscreen. Default: true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_silkscreen_schema")]
