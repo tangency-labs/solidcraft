@@ -72,17 +72,24 @@ fn a_prism_whose_large_rounds_meet_is_offset_at_every_height() {
 
 /// `offset-prism-large-rounds-0.69.0.sc`, saved by SolidCraft 0.69.0: that prism 12 high, its end
 /// moved out 1. 0.69.0 reduced the rounds to the circle that fits, 6.229, and left flats between
-/// them. A height edit works the rounds out again at the size asked for, 6.3, and the Offset Face
-/// after them builds at every height. Before, it was refused at some.
+/// them; this build makes them the size asked for, 6.3. Opened, the prism is shown as saved, the
+/// rebuild says it came out differently and keeps it, and Undo shows it rebuilt. Then it builds
+/// at every height it is given. Before, the Offset Face was refused at some.
 #[test]
 fn a_prism_with_large_rounds_offset_by_0_69_0_takes_another_height() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-prism-large-rounds-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
-    assert_eq!(prism(&mut s).1, 12, "as 0.69.0 saved it");
-    s.settle_recheck(true);
-    for height in [5, 10, 25, 31, 80] {
-        run(&mut s, "timeline.edit", json!({"feature": "E", "set": {"extent": extent(height)}}));
+    let saved = prism(&mut s);
+    assert_eq!(saved.1, 12, "as 0.69.0 saved it");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert_eq!(prism(&mut s), saved, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    for height in [12, 5, 10, 25, 31, 80] {
+        if height != 12 {
+            run(&mut s, "timeline.edit", json!({"feature": "E", "set": {"extent": extent(height)}}));
+        }
         let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
         assert!(errors.is_empty(), "{height} high: {errors:?}");
         let (volume, faces) = prism(&mut s);

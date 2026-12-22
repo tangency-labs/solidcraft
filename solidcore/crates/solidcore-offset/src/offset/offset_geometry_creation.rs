@@ -4234,8 +4234,9 @@ fn line_trim_gap(k: &Kernel, surface: &Surface, c3: &Curve, uv: &Curve) -> Resul
 /// The largest angle in degrees between two faces' planes across a kept edge of a local operation
 /// at which the edge gives the end of a moved edge that runs up to it, as a tangent edge does
 /// (`end_on_kept_tangent_edge`; tangency-labs/solidcraft#36673). A crossing of two curves solved to
-/// the approximation tolerance is that over the angle's sine off: 11 times it at 5 degrees.
-const BLUNT_EDGE_DEG: f64 = 5.0;
+/// the approximation tolerance is that over the angle's sine off: 60 times it at 1 degree, twice at
+/// 30. Moves were refused for it at angles up to 11 degrees.
+const BLUNT_EDGE_DEG: f64 = 30.0;
 
 impl OffsetGeometryCreation {
     /// `SmOffsetGeometryCreation(dOffsetDistance, dThisApproxTol3d)`: tangency
