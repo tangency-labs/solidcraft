@@ -1717,8 +1717,7 @@ mod imp {
         .unwrap();
         let plane = Plane::new(a, Vec3::new(1., 0., 0.), Vec3::new(0., 0., 1.)).unwrap();
         let profile = Loop2::polygon(&[Vec2::new(2., 0.), Vec2::new(3., 0.), Vec2::new(3., 1.), Vec2::new(2., 1.)]);
-        let pieces: Vec<_> =
-            profile.segs.iter().map(|s| Piece { seg: *s, numbers: Vec::new(), drawn: *s, joins_previous: false }).collect();
+        let pieces: Vec<_> = profile.segs.iter().map(|s| Piece { seg: *s, numbers: Vec::new(), drawn: *s, joins_previous: false }).collect();
         for lead in [vec![crate::PathSeg::Line { a, b }], spline_line] {
             let mut route = lead;
             route.extend_from_slice(&bend);
