@@ -2654,13 +2654,19 @@ fn tangent_bends(n: &kernel::ExtendNote) -> Option<String> {
 /// to use the other, each by a point on it, in the body's own frame: the design's, but for a body
 /// `in_part` (a component other than the root), of which it says so. Nothing of another note.
 fn face_taken(n: &kernel::ExtendNote, body: &str, in_part: bool) -> Option<String> {
-    match n {
-        kernel::ExtendNote::ReferenceFaceTaken { taken, other } => Some(format!(
-            "Surface Extend: the picked edges lie between two faces of `{body}`, and the strip leaves the one at {taken}, its angle measured from that face. To use the other face, set `face` to a point on it, such as {other}{}.",
-            if in_part { " (points in the part's own coordinates)" } else { "" }
-        )),
-        _ => None,
-    }
+    let kernel::ExtendNote::ReferenceFaceTaken { points } = n else { return None };
+    let lies = format!("Surface Extend: a picked edge lies between two faces of `{body}`, and no `face` says which the strip leaves");
+    let Some((taken, other)) = points else {
+        return Some(format!(
+            "{lies}. It leaves one of them, its angle measured from that face; to choose, set `face` to a point on the one you want."
+        ));
+    };
+    // Not taken into the design's frame here: moving the part doesn't evaluate the feature again,
+    // so points in that frame would go stale.
+    let frame = if in_part { " Both points are in the part's own coordinates; `face` takes the design's." } else { "" };
+    Some(format!(
+        "{lies}. It leaves the one at {taken}, its angle measured from that face. To use the other, set `face` to a point on it, such as {other}.{frame}"
+    ))
 }
 
 /// What Surface Extend says about an edge whose distance `d` is met at the middle of its side

@@ -575,7 +575,7 @@ type Reading = (Vec3, Vec3, Vec3, Vec3);
 
 /// How many edges of a chain each face lies beside, from the faces of all their uses.
 fn edges_beside(faces: impl Iterator<Item = usize>) -> HashMap<usize, usize> {
-    let mut count = HashMap::new();
+    let mut count: HashMap<usize, usize> = HashMap::new();
     for f in faces {
         *count.entry(f).or_default() += 1;
     }

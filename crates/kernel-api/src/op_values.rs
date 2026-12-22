@@ -244,10 +244,9 @@ pub enum ExtendNote {
     /// picked edge's always do). The strip leaves the one, its angle measured from it; the other
     /// would turn it another way.
     ReferenceFaceTaken {
-        /// A point on the face taken, clear of its edges, in the body's frame.
-        taken: Vec3,
-        /// A point on the other face, clear of its edges: what `face` takes to use it instead.
-        other: Vec3,
+        /// A point on the face taken, clear of its edges, in the body's frame, and one on the
+        /// other face: what `face` takes to use it instead. `None` where the kernel finds none.
+        points: Option<(Vec3, Vec3)>,
     },
 }
 

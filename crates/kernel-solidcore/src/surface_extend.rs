@@ -2799,18 +2799,26 @@ const NAMING_CLEARANCE: f64 = 0.05;
 /// What is said of a law extension off `edges` between two faces with no reference face given,
 /// where the edges don't settle it ([`crate::surface_ruled::unsettled_faces`]): the face taken and
 /// the other, each by a point on it near the edge and clear of the face's own edges, so picking
-/// there finds that face.
+/// there finds that face; no points where the kernel finds none.
 fn face_taken(body: &Body, record: &brep::Brep, edges: &BTreeSet<usize>) -> Result<Vec<ExtendNote>> {
     let reach = NAMING_CLEARANCE * body.size();
     crate::surface_ruled::unsettled_faces(record, edges)
         .into_iter()
         .map(|(edge, taken, other)| {
-            let near = edge_middle(record, edge)?;
-            let point = |face: usize| match body.face_point_clear_of_edges(face, near, reach)? {
-                Some(p) => Ok(p),
-                None => crate::surface_untrim::face_point(body, face),
+            let point = |face: usize| -> Result<Vec3> {
+                match body.face_point_clear_of_edges(face, edge_middle(record, edge)?, reach) {
+                    Ok(Some(p)) => Ok(p),
+                    Err(e @ KernelError::Stopped(_)) => Err(e),
+                    Ok(None) | Err(_) => crate::surface_untrim::face_point(body, face),
+                }
             };
-            Ok(ExtendNote::ReferenceFaceTaken { taken: point(taken)?, other: point(other)? })
+            // The strip is built: a face the kernel finds no point on doesn't refuse it.
+            let points = match point(taken).and_then(|t| Ok((t, point(other)?))) {
+                Ok(points) => Some(points),
+                Err(e) if stopped() || matches!(e, KernelError::Stopped(_)) => return Err(e),
+                Err(_) => None,
+            };
+            Ok(ExtendNote::ReferenceFaceTaken { points })
         })
         .collect()
 }
@@ -5036,7 +5044,7 @@ mod tests {
         let c = 10.0 * 30f64.to_radians().det_cos();
         let (top, back) = (Vec3::new(20.0, 20.0 + c, 25.0), Vec3::new(20.0, 25.0, 20.0 + c));
         let taken_and_other = |notes: &[ExtendNote]| match notes {
-            [ExtendNote::StandsAlone, ExtendNote::ReferenceFaceTaken { taken, other }] => (*taken, *other),
+            [ExtendNote::StandsAlone, ExtendNote::ReferenceFaceTaken { points: Some(points) }] => *points,
             n => panic!("{n:?}"),
         };
         let (out, notes) = extend_surface_noted(&b, &at, &law(30.0, ExtendLimit::Distance(10.0))).unwrap();

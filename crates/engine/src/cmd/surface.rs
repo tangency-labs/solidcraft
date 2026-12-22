@@ -6164,7 +6164,7 @@ mod tests {
         let params = json!({"body": "Box", "edges": [shown_at(&frame, [10.0, 20.0, 20.0])], "mode": "law", "distance": 10});
         let made = run(&mut s, "surface.extend", params);
         let said = s.model.result(made["feature"].as_u64().unwrap()).unwrap().warning.clone().unwrap();
-        assert!(said.contains("between two faces of `Box`") && said.contains("(points in the part's own coordinates)"), "{said}");
+        assert!(said.contains("between two faces of `Box`") && said.contains("Both points are in the part's own coordinates"), "{said}");
     }
 
     #[cfg(feature = "solidcore")]
