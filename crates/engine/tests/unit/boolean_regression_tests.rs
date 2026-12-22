@@ -275,8 +275,11 @@ fn a_ball_joined_on_the_end_of_a_tilted_tube_builds_or_leaves_the_tube() {
                 assert_eq!(st.bodies.len(), 1, "{deg}°");
                 assert!(st.bodies[0].body.validity().is_empty(), "{deg}°: {:?}", st.bodies[0].body.validity());
             }
-            // refused, or built with the error on the feature: the tube is left as it was
-            _ if (after - tube).abs() < 1e-9 * tube => println!("{deg}°: refused: {:?}", ball.err()),
+            // refused with an error, and the tube alone is left as it was
+            Err(e) if (after - tube).abs() < 1e-9 * tube => {
+                assert_eq!(s.model.state().bodies.len(), 1, "{deg}°: {e:?}");
+                println!("{deg}°: refused: {e:?}");
+            }
             _ => panic!("{deg}°: the join made {after}, neither {joined} nor the tube's {tube}: {ball:?}"),
         }
     }
