@@ -1821,7 +1821,7 @@ mod tests {
         h.frames(3);
         assert!(!h.app.shell.cards.is_empty());
         h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
-        h.frames(3);
+        settle(&mut h);
         let p = crate::scenario::handle_at("axis_view:z").unwrap();
         h.call("ui.move", json!({"x":p.x,"y":p.y}));
         assert_eq!(crate::scenario::count_of("axis_view_highlights"), Some(1.0));
@@ -1858,7 +1858,7 @@ mod tests {
         h.app.forms_prototype.pick = Pick::Face;
         h.app.cam.pitch = std::f64::consts::FRAC_PI_2;
         h.app.cam.yaw = 0.0;
-        h.frames(3);
+        settle(&mut h);
         live_cad::install_for_test(&mut h.app);
         let exact = live_cad::selection_geometry(&h.app).unwrap();
         let native = exact.faces.iter().position(|owner| *owner == live_cad::ExactFaceOwner::Face(cap)).unwrap();
@@ -1892,7 +1892,7 @@ mod tests {
             let cap = create_capped_form(&mut h.app);
             h.app.forms_prototype.scale = scale;
             h.app.forms_prototype.pick = Pick::Face;
-            h.frames(3);
+            settle(&mut h);
             live_cad::install_for_test(&mut h.app);
             let form = h.app.session.forms_prototype.as_ref().unwrap();
             let before = form.definition();
@@ -2254,7 +2254,7 @@ mod tests {
             h.app.cam.fov = 0.0;
             fit(&mut h.app);
             h.app.cam.fov = 0.0;
-            h.frames(3);
+            settle(&mut h);
             let triad = triad(&h.app).unwrap();
             let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
             let (right, _, _) = h.app.cam.basis();
@@ -2414,7 +2414,7 @@ mod tests {
         h.app.forms_prototype.soft.radius = "6 mm".into();
         h.app.forms_prototype.translation_snap.enabled = true;
         h.app.forms_prototype.translation_snap.increment = "2 mm".into();
-        h.frames(3);
+        settle(&mut h);
         let form = h.app.session.forms_prototype.as_ref().unwrap();
         let source = form.definition();
         let undo = form.inspect()["undo"].as_u64().unwrap();
@@ -2510,7 +2510,7 @@ mod tests {
         h.app.forms_prototype.elements.insert(Element::Vertex(12));
         selection::sync(&mut h.app);
         h.app.forms_prototype.pick = Pick::Face;
-        h.frames(3);
+        settle(&mut h);
 
         let form = h.app.session.forms_prototype.as_ref().unwrap();
         let original = form.surface.vertices[12];
@@ -3176,9 +3176,9 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.call("ui.resize", json!({"width":1280,"height":720}));
         h.app.run("form.prototype.create", json!({"primitive":"box","segments":[2,2,2]})).unwrap();
-        h.frames(3);
+        settle(&mut h);
         assert!(start_from_header(&mut h.app, "form.prototype.insert_edge"));
-        h.frames(3);
+        settle(&mut h);
         let whole_loop = crate::scenario::handle_at("forms_insert_whole_loop").expect("Whole edge loop is drawn");
         assert!(whole_loop.y < 720.0, "Whole edge loop at {whole_loop:?} is below the window");
     }
@@ -3188,7 +3188,7 @@ mod tests {
         h.app.run("form.prototype.create", json!({"primitive":"face","segments":[1,1,1],"levels":0})).unwrap();
         // Refining faces is under the card's More.
         h.app.forms_prototype.more_open_by_default = true;
-        h.frames(3);
+        settle(&mut h);
         let before = h.app.session.forms_prototype.as_ref().unwrap().inspect();
         let handle = crate::scenario::handle_at;
         let inserted_at = handle("forms_insert_points").unwrap();
@@ -3198,7 +3198,7 @@ mod tests {
         assert!(handle("forms_refine_selected").is_some());
 
         crate::test_support::click(&mut h, "forms_insert_points");
-        h.frames(2);
+        settle(&mut h);
         assert!(handle("forms_pick_vertex").unwrap().y < handle("forms_insert_points").unwrap().y);
         assert!(handle("forms_commit_chain").is_some());
         assert!(handle("forms_insert_whole_loop").is_none());
@@ -3235,7 +3235,7 @@ mod tests {
         // card, and the card, drawn over it, keeps its clicks.
         let mut h = crate::scenario::Harness::new();
         h.app.run("form.prototype.create", json!({"primitive":"plane","size":4,"segments":[2,2,2],"levels":2})).unwrap();
-        h.frames(3);
+        settle(&mut h);
         h.app.cam.yaw = 0.0;
         h.app.cam.pitch = std::f64::consts::FRAC_PI_2;
         h.app.cam.fov = 0.0;
@@ -3472,7 +3472,7 @@ mod tests {
         h.app.cam.target = Vec3::ZERO;
         h.app.forms_prototype.pick = Pick::Face;
         live_cad::install_for_test(&mut h.app);
-        h.frames(3);
+        settle(&mut h);
         assert!(context::complete(&h.app));
         let projection = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
         let exact = live_cad::selection_geometry(&h.app).unwrap();
@@ -3931,7 +3931,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.run("form.prototype.create", json!({"primitive":"face","segments":[3,3,1]})).unwrap();
         h.app.forms_prototype.pick = Pick::Vertex;
-        h.frames(3);
+        settle(&mut h);
         let position = |h: &crate::scenario::Harness, id: usize| {
             let f = h.app.session.forms_prototype.as_ref().unwrap();
             let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
@@ -4095,7 +4095,7 @@ mod tests {
     fn all_filter_paints_unselected_surface_points_and_clicks_them() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("form.prototype.create", json!({})).unwrap();
-        h.frames(3);
+        settle(&mut h);
         assert!(h.app.forms_prototype.selected.is_empty());
         let positions = h.app.forms_prototype.projected.clone();
         assert!(positions.len() >= 4);
@@ -4129,7 +4129,7 @@ mod tests {
         for primitive in ["box", "quadball"] {
             let mut h = crate::scenario::Harness::new();
             h.app.run("form.prototype.create", json!({"primitive":primitive})).unwrap();
-            h.frames(3);
+            settle(&mut h);
             let f = h.app.session.forms_prototype.as_ref().unwrap();
             let before = f.cage.clone();
             let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
@@ -4146,6 +4146,7 @@ mod tests {
                 .unwrap();
             h.call("ui.click", json!({"x":pos.x,"y":pos.y}));
             crate::test_support::play(&mut h);
+            settle(&mut h);
             crate::test_support::click(&mut h, "forms_scale_mode");
             let [x0, y0] = h.at(&json!({"gizmo":"x"})).unwrap();
             let [x1, y1] = h.at(&json!({"gizmo":"x","by":[8,0,0]})).unwrap();
@@ -4157,6 +4158,7 @@ mod tests {
             assert_eq!(after.inspect()["undo"], 1);
             h.app.run("edit.undo", json!({})).unwrap();
             assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().cage, before);
+            settle(&mut h);
             crate::test_support::click(&mut h, "forms_pick_all");
             let end = pos + egui::vec2(35.0, -20.0);
             let shift = egui::Modifiers { shift: true, ..Default::default() };
@@ -4221,7 +4223,9 @@ mod tests {
         h.app.run("form.prototype.refine", json!({"faces":[0],"counts":[2,2]})).unwrap();
         h.app.forms_prototype.pick = Pick::Edge;
         fit(&mut h.app);
-        h.frames(3);
+        // Edges are picked on curves a worker prepares. Between the CAD preview's answer and theirs no
+        // edge can be picked, and on a loaded machine a fixed frame count can stop right there.
+        settle(&mut h);
         let form = h.app.session.forms_prototype.as_ref().unwrap();
         let before = form.definition();
         let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
@@ -4309,7 +4313,7 @@ mod tests {
         h.app.run("form.prototype.topology", json!({"tool":"delete_faces","faces":[16]})).unwrap();
         h.app.forms_prototype.pick = Pick::Edge;
         fit(&mut h.app);
-        h.frames(3);
+        settle(&mut h);
         let form = h.app.session.forms_prototype.as_ref().unwrap();
         let before = form.definition();
         let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
