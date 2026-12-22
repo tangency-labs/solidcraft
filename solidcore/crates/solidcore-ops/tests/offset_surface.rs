@@ -598,12 +598,8 @@ fn issue_32347_shell_chamfered_cylinder_far_from_origin() {
 /// coordinates near `1e5`; the ball's length test allows one rounding of its points'
 /// coordinates as well as `MEET` of the goal, so it is met. The corpus's four parts:
 /// 60 x 40 x 25 round 5 wall 3 and the 20 cube round 8 wall 2, each also at a hundredth.
-/// Far out, two more checks refused the 60 block. At full size a ball side's length was
-/// solved on the angle between its ends and accepted on their chord, 6.9e-11 to 1.2e-10
-/// apart there against a stop of 5.3e-11; it is now settled on the chord's. At a hundredth
-/// the circle certificate's extraction budget was sized on the world coordinates (1.7e7) and
-/// covered the plane's own minor; it now moves the net into the ball's frame first. So both
-/// parts build at both places.
+/// The 20 cube builds at both places; the 60 block only at the origin here, as it is still
+/// refused far out after its balls' length test is met (#32235 stays open for it).
 ///
 /// The volumes by hand. A box rounded by `r` on every edge is its inner box `p x q x s`
 /// (each side less `2r`) swept by a ball of radius `r`:
@@ -624,15 +620,29 @@ fn issue_32235_shell_fully_rounded_block_far_from_origin() {
     };
 
     let far = [100_000.0, -200_000.0, 50_000.0];
-    // (size, round, wall, volume) at a scale of 1
+    // (size, round, wall, volume) at a scale of 1, and whether it is tried far out
     let parts = [
-        ([60.0, 40.0, 25.0], 5.0, 3.0, 16200.0 + 2151.0 * PI),
-        ([20.0, 20.0, 20.0], 8.0, 2.0, 192.0 + 2192.0 / 3.0 * PI),
+        ([60.0, 40.0, 25.0], 5.0, 3.0, 16200.0 + 2151.0 * PI, false),
+        (
+            [20.0, 20.0, 20.0],
+            8.0,
+            2.0,
+            192.0 + 2192.0 / 3.0 * PI,
+            true,
+        ),
     ];
     let mut failures = Vec::new();
-    for (size, round, wall, volume) in parts {
-        let places = [(1.0, [0.0; 3]), (1.0, far), (0.01, [0.0; 3]), (0.01, far)];
-        for (s, corner) in places {
+    for (size, round, wall, volume, far_too) in parts {
+        let places = [
+            (1.0, [0.0; 3], false),
+            (1.0, far, true),
+            (0.01, [0.0; 3], false),
+            (0.01, far, true),
+        ];
+        for (s, corner, is_far) in places {
+            if is_far && !far_too {
+                continue;
+            }
             let [a, b, c] = size.map(|l| l * s);
             let (r, t, want) = (round * s, wall * s, volume * s * s * s);
             let [x, y, z] = corner;
@@ -664,8 +674,7 @@ fn issue_32235_shell_fully_rounded_block_far_from_origin() {
                 Ok(()) => {
                     let body = rt(&body);
                     let report = body.check(CheckLevel::All).unwrap();
-                    // the integrator's own stop; the value it gives is held to 1e-9 below
-                    let got = body.volume(1e-7).unwrap_or(f64::NAN);
+                    let got = body.volume(1e-9).unwrap();
                     if !report.is_valid() {
                         failures.push(format!("{label}: invalid: {}", report.text));
                     } else if !got.is_finite() || (got - want).abs() > 1e-9 * want {
@@ -683,6 +692,55 @@ fn issue_32235_shell_fully_rounded_block_far_from_origin() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// The 60 x 40 x 25 block of [`issue_32235_shell_fully_rounded_block_far_from_origin`], round 5
+/// wall 3, hollowed far from the origin at `(100000, -200000, 50000)`, at full size and at a
+/// hundredth: the rows that test leaves out. The volumes are its hand values,
+/// `16200 + 2151 pi` and a millionth of it, each met to 1e-9 of itself.
+///
+/// The small block's integrals are asked to 1e-7, not 1e-9: at 1e-8 they do not converge
+/// (`SM_ERR`), though the value is right. A coordinate at 2e5 is stored to 3e-11. That puts the
+/// trims of some of the cavity's rounds up to 7e-10 of a parameter past their surface, which is
+/// then kept extended by a strip 1e-5 of a parameter wide. The strip's derivatives are
+/// differences of points so rounded, off by some 4e-4 of their size, so an integral over it
+/// settles no closer. With those trims moved back onto the side the same body converges at 1e-8.
+#[test]
+fn issue_32235_shell_rounded_oblong_block_far_from_origin() {
+    use solidcore_ops::{blend, pick, shell, Blend, CheckLevel, Corners};
+    all_fixes();
+    let rt = |b: &Body| -> Body {
+        Body::from_record(&b.to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    };
+    let [x, y, z] = [100_000.0, -200_000.0, 50_000.0];
+    for (s, accuracy) in [(1.0, 1e-9), (0.01, 1e-7)] {
+        let [a, b, c] = [60.0 * s, 40.0 * s, 25.0 * s];
+        let (r, t, want) = (5.0 * s, 3.0 * s, (16200.0 + 2151.0 * PI) * s * s * s);
+        let body = make_box([x, y, z], [a, b, c]).unwrap();
+        // the middle of each edge: along x, y and z, at each corner of the other two
+        let mut middles = Vec::new();
+        for (i, j) in [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
+            middles.push([x + 0.5 * a, y + i * b, z + j * c]);
+            middles.push([x + i * a, y + 0.5 * b, z + j * c]);
+            middles.push([x + i * a, y + j * b, z + 0.5 * c]);
+        }
+        let edges = pick::edges(&body, &middles, 1e-3 * r).unwrap().unwrap();
+        blend(&body, Blend::Round, &edges, &[r; 12], &[], Corners::Filled).unwrap();
+        let body = rt(&body);
+        let order = body.own_order();
+        let hollowed = shell(&body, &order, &[], -t);
+        assert!(hollowed.is_ok(), "{a} x {b} x {c}: {hollowed:?}");
+        let body = rt(&body);
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{a} x {b} x {c}: {}", report.text);
+        let got = body.volume(accuracy).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "{a} x {b} x {c}: vol={got:.12} vs want={want:.12}"
+        );
+    }
 }
 
 /// A wall just below the chamfer's collapse leaves a narrow conical band: its radial

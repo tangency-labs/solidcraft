@@ -279,10 +279,15 @@ type TrimPoint = ([f64; 2], f64);
 /// a rounding off the pole has an arbitrary parameter there, and so has the fit's tangent from
 /// it. Far from the origin that took a corner ball's trim from `u = -0.5` at the pole through a
 /// control point at `u = 41.9`, out of a surface that ends at `u = 3.05`, where the edge is the
-/// meridian `u = 0` (solidcraft#32235). Where the line above is not proved, an end span that
-/// leaves the surface's domain takes its free parameter from the trim's own point at the end of
-/// that span ([`end_span_on_its_own_parameter`]), kept under the same proof. Otherwise, and for
-/// any trim that ends on no singular side, `uv` is returned unchanged.
+/// meridian `u = 0`, and another's from `u = 0` through a control point at `u = 0.02`, inside
+/// the surface but 2e-5 off a 0.028 arc (solidcraft#32235). Where the line above is not proved,
+/// an end span takes its free parameter from the trim's own point at the end of that span
+/// ([`end_span_on_its_own_parameter`]), kept under the same proof and only where the trim as it
+/// came is shown farther from the edge: an edge far out has a tolerance wide enough to hide such
+/// a bulge (4e-5 there), so being within it does not tell the two apart. That second try
+/// takes a side collapsed within the surface's tolerance too: the pole's stored points are a
+/// rounding apart there as well, 3e-11 at 2e5, which is no exact collapse. Otherwise, and for
+/// any trim that ends on no such side, `uv` is returned unchanged.
 ///
 /// [`trim_distance_bound`]: crate::query::curve_surface_gap::polynomial_pieces::trim_distance_bound
 ///
@@ -300,7 +305,9 @@ fn straighten_pole_ends(
 ) -> Result<Curve> {
     use crate::nurbs::math::NOW;
     use crate::surface::surface::p5::{SS_UMAX, SS_UMIN, SS_UNKNOWN, SS_VMAX, SS_VMIN};
-    let sides = u64::from(surface.get_singularities(k, false, false)?.singular);
+    let found = surface.get_singularities(k, false, false)?;
+    let exact = u64::from(found.singular);
+    let sides = exact | u64::from(found.approx_singular);
     if sides == 0 || sides & SS_UNKNOWN != 0 {
         return Ok(uv);
     }
@@ -321,17 +328,20 @@ fn straighten_pole_ends(
         1e-9 * (1.0 + u.length().abs()),
         1e-9 * (1.0 + v.length().abs()),
     ];
-    // each singular side: the parameter it fixes (0 = u, 1 = v) and its value
-    let singular: Vec<(usize, f64)> = [
-        (SS_UMIN, 0, u.min()),
-        (SS_UMAX, 0, u.max()),
-        (SS_VMIN, 1, v.min()),
-        (SS_VMAX, 1, v.max()),
-    ]
-    .into_iter()
-    .filter(|&(bit, _, _)| sides & bit != 0)
-    .map(|(_, axis, at)| (axis, at))
-    .collect();
+    // each side of a set: the parameter it fixes (0 = u, 1 = v) and its value
+    let of = |set: u64| -> Vec<(usize, f64)> {
+        [
+            (SS_UMIN, 0, u.min()),
+            (SS_UMAX, 0, u.max()),
+            (SS_VMIN, 1, v.min()),
+            (SS_VMAX, 1, v.max()),
+        ]
+        .into_iter()
+        .filter(|&(bit, _, _)| set & bit != 0)
+        .map(|(_, axis, at)| (axis, at))
+        .collect()
+    };
+    let singular = of(exact);
     let cpts = trim.control_points()?;
     // each control point's parameters and weight (1 for a non-rational trim)
     let mut points: Vec<TrimPoint> = Vec::new();
@@ -404,12 +414,12 @@ fn straighten_pole_ends(
         }
         changed = true;
     }
-    if !changed {
-        return Ok(uv);
-    }
     let rational = cpts.iter().any(|c| c.w != NOW);
     let own = uv.natural_interval();
-    let proved = |points: &[TrimPoint]| -> Result<Option<Curve>> {
+    let floor = accept / 100.0;
+    // the trim at `points`, and a bound on its distance from the edge, not refined once within
+    // `enough`
+    let measured = |points: &[TrimPoint], enough: f64| -> Result<(BSplineCurve, Option<f64>)> {
         let straightened = with_control_points(trim, points, rational)?;
         let gap = crate::query::curve_surface_gap::polynomial_pieces::trim_distance_bound(
             k,
@@ -418,31 +428,40 @@ fn straighten_pole_ends(
             &straightened,
             [own.min(), own.max()],
             surface,
-            accept / 100.0,
-            accept,
+            floor,
+            enough,
         )?;
-        Ok(gap
-            .is_some_and(|g| g <= accept)
-            .then(|| Curve::from(straightened)))
+        Ok((straightened, gap))
     };
-    if let Some(straightened) = proved(&moved)? {
-        return Ok(straightened);
+    if changed {
+        let (straightened, gap) = measured(&moved, accept)?;
+        if gap.is_some_and(|g| g <= accept) {
+            return Ok(Curve::from(straightened));
+        }
     }
     let ranges = [[u.min(), u.max()], [v.min(), v.max()]];
-    if let Some(moved) = end_span_on_its_own_parameter(trim, &points, &singular, ranges, eps)? {
-        if let Some(straightened) = proved(&moved)? {
-            return Ok(straightened);
+    if let Some(moved) = end_span_on_its_own_parameter(trim, &points, &of(sides), ranges, eps)? {
+        let (straightened, gap) = measured(&moved, floor)?;
+        if let Some(gap) = gap.filter(|&g| g <= accept) {
+            // A bound above `floor` stands over the distance by a thousandth of it or by
+            // `floor`, whichever is more, so one above twice both `gap` and `floor` is of a
+            // trim farther off than `gap`. A trim with no bound (one off the surface) gives way too.
+            let (_, as_it_came) = measured(&points, floor)?;
+            if as_it_came.is_none_or(|g| g > 2.0 * gap.max(floor)) {
+                return Ok(Curve::from(straightened));
+            }
         }
     }
     Ok(uv)
 }
 
 /// The control points `points` of `trim` with each end span that runs into a singular side
-/// (`singular`: the parameter it fixes and its value) and leaves the surface's domain
-/// (`ranges`) put at one free parameter: the one the trim itself has at the end of that span,
-/// the first point of it that is both on the curve and off the pole. The parameter towards the
-/// side is kept, so the trim runs into the pole at the speed it had. `None` where no end is
-/// such a span, or the curve has no point of its own there (the knot is not full).
+/// (`singular`: the parameter it fixes and its value) put at one free parameter: the one the
+/// trim itself has at the end of that span, the first point of it that is both on the curve and
+/// off the pole. The parameter towards the side is kept, so the trim runs into the pole at the
+/// speed it had. `None` where no end is such a span, every such span is at that parameter
+/// already, or the curve has no point of its own there (the knot is not full) or one outside the
+/// surface's domain (`ranges`).
 ///
 /// # Errors
 ///
@@ -487,15 +506,15 @@ fn end_span_on_its_own_parameter(
             return Ok(None);
         };
         let outside = |x: f64| x < lo - tol || x > hi + tol;
-        let leaves = (0..degree).any(|i| {
+        let strays = (0..degree).any(|i| {
             points
                 .get(index(i))
                 .and_then(|p| p.0.get(free))
-                .is_some_and(|&x| outside(x))
+                .is_some_and(|&x| (x - at).abs() > tol)
         });
         // only the end itself is on the side: a span whose own point is there has no parameter
         let apart = (1..=degree).all(|i| points.get(index(i)).is_some_and(|p| !on(p.0, side)));
-        if !full || !leaves || !apart || outside(at) {
+        if !full || !strays || !apart || outside(at) {
             continue;
         }
         for i in 0..degree {
@@ -8701,15 +8720,20 @@ mod tests {
         }
     }
 
-    /// A trim into a pole whose end span leaves the surface takes the parameter the trim has at
+    /// A trim into a pole whose end span strays off its edge takes the parameter the trim has at
     /// that span's end (solidcraft#32235). The patch is the flat triangle
     /// `S(u, v) = v (1 - u, u, 0)`, its side `v = 0` the pole at the origin; the edge is the
     /// meridian `u = 0`, from the pole to (1, 0, 0), so the exact trim is `(0, t)`. The trim is
     /// two cubic spans of it meeting at `t = 1/8`, the pole's end thrown to `u = -0.5` and the
     /// control point after it to `u = 40`: they go back to `u = 0`, at either end of the trim,
-    /// and nothing else moves. Three trims come back as they were: the exact one, one thrown
-    /// only inside the domain (left to the first try, whose line is not proved), and one whose
-    /// span ends off the edge (`u = 0.3`, 0.05 away at `t = 1/8`), which is not proved.
+    /// and nothing else moves. So do those of a trim thrown only inside the domain, at both
+    /// points or at the second alone. Two trims come back as they were: the exact one, and one
+    /// whose span ends off the edge (`u = 0.3`, 0.05 away at `t = 1/8`), which is not proved. So
+    /// too where the pole's two stored points are 3e-11 apart, a rounding at 2e5: a side collapsed
+    /// within the surface's tolerance and not exactly. There, where only the second try works, a
+    /// trim whose second point is 1e-6 off also stays: it is at most 4e-8 from the edge, and the
+    /// two are told apart from 1e-7 up. One 1e-4 off, 4e-6 from the edge, is put right though
+    /// that is within the 1e-5 it is held to.
     #[test]
     fn a_trim_thrown_off_the_surface_at_a_pole_takes_its_own_parameter() {
         use crate::nurbs::b_spline_surface::BSplineSurface;
@@ -8717,16 +8741,24 @@ mod tests {
         use crate::nurbs::math::{CPoint, NOW, NOZ};
         use crate::nurbs::srf_basic::Surface as Net;
         let p = |x: f64, y: f64| CPoint::new(x, y, 0.0, NOW);
-        let rows = vec![
-            vec![p(0.0, 0.0), p(1.0, 0.0)],
-            vec![p(0.0, 0.0), p(0.0, 1.0)],
-        ];
-        let ends = vec![0.0, 0.0, 1.0, 1.0];
-        let net = Net::new(rows, 1, 1, ends.clone(), ends).unwrap();
-        let surface = Surface::from(BSplineSurface::from_gw_nurb(&net));
         let k = Kernel::default();
+        let patch = |apart: f64| -> Surface {
+            let rows = vec![
+                vec![p(0.0, 0.0), p(1.0, 0.0)],
+                vec![p(0.0, apart), p(0.0, 1.0)],
+            ];
+            let ends = vec![0.0, 0.0, 1.0, 1.0];
+            let net = Net::new(rows, 1, 1, ends.clone(), ends).unwrap();
+            Surface::from(BSplineSurface::from_gw_nurb(&net))
+        };
+        let (exact, rounded) = (patch(0.0), patch(3e-11));
+        let sides = |s: &Surface| {
+            let found = s.get_singularities(&k, false, false).unwrap();
+            (found.singular != 0, found.approx_singular != 0)
+        };
+        assert_eq!((sides(&exact).0, sides(&rounded)), (true, (false, true)));
         let edge = Extent1d::from_min_max(0.0, 1.0);
-        let run = |us: [f64; 7], reversed: bool| -> Vec<[f64; 2]> {
+        let run = |surface: &Surface, us: [f64; 7], reversed: bool| -> Vec<[f64; 2]> {
             let vs = [
                 0.0,
                 1.0 / 24.0,
@@ -8749,7 +8781,7 @@ mod tests {
             let trim = Curve::from(BSplineCurve::from_nurb(trim, 2, false));
             let curve = BSplineCurve::create_line_segment(3, line[0], line[1]).unwrap();
             let out =
-                straighten_pole_ends(&k, &surface, &Curve::from(curve), &edge, trim, 1e-5).unwrap();
+                straighten_pole_ends(&k, surface, &Curve::from(curve), &edge, trim, 1e-5).unwrap();
             let points = out.b_spline_base().unwrap().control_points().unwrap();
             let mut got: Vec<[f64; 2]> = points.iter().map(|c| [c.x, c.y]).collect();
             if reversed {
@@ -8760,15 +8792,30 @@ mod tests {
             }
             got
         };
-        for reversed in [false, true] {
-            let us = |got: Vec<[f64; 2]>| got.iter().map(|g| g[0]).collect::<Vec<f64>>();
+        for (surface, reversed) in [
+            (&exact, false),
+            (&exact, true),
+            (&rounded, false),
+            (&rounded, true),
+        ] {
+            let us = |us: [f64; 7]| -> Vec<f64> {
+                run(surface, us, reversed).iter().map(|g| g[0]).collect()
+            };
             let thrown = [-0.5, 40.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-            assert_eq!(us(run(thrown, reversed)), [0.0; 7], "{reversed}");
-            assert_eq!(us(run([0.0; 7], reversed)), [0.0; 7], "{reversed}");
+            assert_eq!(us(thrown), [0.0; 7], "{reversed}");
+            assert_eq!(us([0.0; 7]), [0.0; 7], "{reversed}");
             let inside = [0.5, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0];
-            assert_eq!(us(run(inside, reversed)), inside, "{reversed}");
+            assert_eq!(us(inside), [0.0; 7], "{reversed}");
+            let bulged = [0.0, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0];
+            assert_eq!(us(bulged), [0.0; 7], "{reversed}");
             let off = [-0.5, 40.0, 0.3, 0.3, 0.0, 0.0, 0.0];
-            assert_eq!(us(run(off, reversed)), off, "{reversed}");
+            assert_eq!(us(off), off, "{reversed}");
+            if !sides(surface).0 {
+                let slight = [0.0, 1e-6, 0.0, 0.0, 0.0, 0.0, 0.0];
+                assert_eq!(us(slight), slight, "{reversed}");
+                let within = [0.0, 1e-4, 0.0, 0.0, 0.0, 0.0, 0.0];
+                assert_eq!(us(within), [0.0; 7], "{reversed}");
+            }
         }
     }
 
