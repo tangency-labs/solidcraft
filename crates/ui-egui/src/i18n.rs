@@ -230,6 +230,18 @@ fn translated_detail(locale: Locale, text: &str, id: &str) -> Option<String> {
 
 /// Recognition refusals keep face names and coordinates literal in command and timeline errors.
 fn sheet_recognition_refusal(locale: Locale, text: &str) -> Option<String> {
+    if let Some((before, detail)) = text.split_once("Material is missing from the recognised sheet at face `") {
+        for (reason, id) in [
+            ("This torus face curves in two directions and cannot be unfolded.", "diagnostic.sheet_recognize_saved_fold"),
+            ("The face is not accounted for by a panel, bend, roll or sheet edge.", "diagnostic.sheet_recognize_saved_face"),
+        ] {
+            let suffix = format!(". {reason} This saved recognition keeps its previous result.");
+            let Some((location, after)) = detail.split_once(suffix.as_str()) else { continue };
+            let Some((face, point)) = location.rsplit_once("` at ") else { continue };
+            let message = locale.format(id, &[("face", face), ("point", point)]);
+            return Some(format!("{before}{message}{after}"));
+        }
+    }
     let (before, detail) = text.split_once("Cannot recognise sheet metal: ")?;
     for (prefix, suffix, id) in [
         (
@@ -1425,6 +1437,8 @@ mod tests {
         for message in [
             "Cannot recognise sheet metal: a hem or fold follows a bend at face `F4:side` at (1.000, 2.000, 3.000). This torus face curves in two directions and cannot be unfolded. The solid is unchanged.",
             "Cannot recognise sheet metal: face `F4:side` at (1.000, 2.000, 3.000) is not accounted for by a panel, bend, roll or sheet edge. The solid is unchanged.",
+            "Material is missing from the recognised sheet at face `F4:side` at (1.000, 2.000, 3.000). This torus face curves in two directions and cannot be unfolded. This saved recognition keeps its previous result.",
+            "Material is missing from the recognised sheet at face `F4:side` at (1.000, 2.000, 3.000). The face is not accounted for by a panel, bend, roll or sheet edge. This saved recognition keeps its previous result.",
         ] {
             let wrapped = format!("sheet.recognize: {message}; another warning");
             assert_eq!(Locale::for_language("en").diagnostic(&wrapped), wrapped);

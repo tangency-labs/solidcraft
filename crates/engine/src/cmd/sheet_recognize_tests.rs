@@ -1127,6 +1127,8 @@ fn a_bend_without_a_hem_and_a_flat_hem_still_recognize() {
         assert!((volume(&mut s) - expected).abs() < 1e-5);
         run(&mut s, "sheet.recognize", json!({"body": "Part", "new_rule": "Read"}));
         assert_eq!(s.model.state().surface_sheets.len(), 1);
+        let saved = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        assert!(saved.features.iter().any(|f| matches!(f.kind, FeatureKind::SheetRecognize { .. }) && f.require_sheet_faces));
         assert!((volume(&mut s) - expected).abs() < 1e-5, "{} vs {expected}", volume(&mut s));
     }
 }
@@ -1146,4 +1148,67 @@ fn a_lofted_transition_with_planar_sides_still_recognizes() {
     run(&mut s, "sheet.recognize", json!({"body": "Transition", "new_rule": "Read"}));
     assert_eq!(s.model.state().surface_sheets.len(), 1);
     assert!((volume(&mut s) - 600.0).abs() < 1e-5);
+}
+
+/// The released 0.69.0 saved the recognised part without the toroidal fold. Opening and
+/// rebuilding must keep that result, while saying where its material is missing.
+#[test]
+fn a_sheet_recognition_saved_by_0_69_0_rebuilds_with_missing_material_warning() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-recognize-hem-on-bend-0.69.0.sc");
+    let expected = 880.0 + 159.0 * std::f64::consts::PI;
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - expected).abs() < 1e-5);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - expected).abs() < 1e-5);
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()));
+    assert!(opened.model.results.iter().filter_map(|r| r.warning.as_deref()).any(|w| w.contains("Material is missing")));
+    // A fresh evaluation proves this is the rebuilt result, rather than the saved display.
+    let mut rebuilt = Session::new(solidcraft_doc::Document::clone(&opened.doc));
+    assert!((volume(&mut rebuilt) - expected).abs() < 1e-5);
+    assert!(rebuilt.model.results.iter().all(|r| r.error.is_none()));
+    let warning = rebuilt.model.results.iter().filter_map(|r| r.warning.as_deref()).collect::<Vec<_>>().join(" ");
+    assert!(warning.contains("Material is missing") && warning.contains("at face `") && warning.contains("at ("), "{warning}");
+    assert!(warning.contains("torus") && warning.contains("cannot be unfolded"), "{warning}");
+    let feature = rebuilt.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::SheetRecognize { .. })).unwrap();
+    assert!(!feature.require_sheet_faces);
+    let id = feature.id;
+    // An unrelated edit keeps the compatibility marker; changing the recognition opts in.
+    run(&mut rebuilt, "timeline.edit", json!({"feature": id, "set": {}}));
+    assert!(!rebuilt.doc.feature(id).unwrap().require_sheet_faces);
+    run(&mut rebuilt, "sheet.manage_rules", json!({"name": "Other", "thickness": "1 mm", "bend_radius": "1 mm"}));
+    for (command, params) in [
+        ("timeline.edit", json!({"feature": id, "set": {"rule": "Other"}})),
+        ("timeline.redefine", json!({"feature": id, "command": "sheet.recognize", "params": {"body": "Part", "rule": "Other"}})),
+    ] {
+        let error = rebuilt.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("cannot be unfolded"), "{command}: {error}");
+        let location = error.split_once("at face `").unwrap().1.split_once(". This torus").unwrap().0;
+        assert!(warning.contains(location), "same face and point: {error}; {warning}");
+        assert!((volume(&mut rebuilt) - expected).abs() < 1e-5);
+        assert!(!rebuilt.doc.feature(id).unwrap().require_sheet_faces);
+    }
+}
+
+/// Skip deliberately removes a flange. This sharp L has a 60 by 100 base, 2 thick,
+/// and a 40 high flange. Recognising only the base was supported before face accounting.
+#[test]
+fn sheet_recognition_can_still_skip_a_flange() {
+    for new_rule in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 40], [0, 0], [60, 0], [60, 2], [2, 2], [2, 40]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "L", "distance": 100, "body_name": "L"}));
+        rule(&mut s, "Two", 2.0, 0.44, 2.0, 0.5);
+        let mut params = json!({"body": "L", "face": [30, 0, 50], "skip": [[0, 20, 50]]});
+        if new_rule {
+            params["new_rule"] = json!("Read");
+        }
+        run(&mut s, "sheet.recognize", params);
+        assert_eq!(s.model.state().surface_sheets.len(), 1);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        assert!(same_size(flat_size(&mut s), (60.0, 100.0), 1e-6), "{:?}", flat_size(&mut s));
+    }
 }

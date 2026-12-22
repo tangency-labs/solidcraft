@@ -1,0 +1,10 @@
+{
+  "en": {
+    "diagnostic.sheet_recognize_saved_face": "Material is missing from the recognised sheet at face `{face}` at {point}. The face is not accounted for by a panel, bend, roll or sheet edge. This saved recognition keeps its previous result.",
+    "diagnostic.sheet_recognize_saved_fold": "Material is missing from the recognised sheet at face `{face}` at {point}. This torus face curves in two directions and cannot be unfolded. This saved recognition keeps its previous result."
+  },
+  "de": {
+    "diagnostic.sheet_recognize_saved_face": "Im erkannten Blech fehlt Material an Fläche `{face}` bei {point}. Die Fläche gehört zu keinem Blechabschnitt, keiner Biegung, keiner Rolle und keiner Blechkante. Diese gespeicherte Erkennung behält ihr bisheriges Ergebnis.",
+    "diagnostic.sheet_recognize_saved_fold": "Im erkannten Blech fehlt Material an Fläche `{face}` bei {point}. Diese Torusfläche ist in zwei Richtungen gekrümmt und kann nicht abgewickelt werden. Diese gespeicherte Erkennung behält ihr bisheriges Ergebnis."
+  }
+}

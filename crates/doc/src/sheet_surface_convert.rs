@@ -1293,7 +1293,7 @@ enum Reading {
 /// one thickness is refused, naming the thicknesses found.
 pub fn measure_sheet_body(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &crate::Mat) -> Result<SheetMeasure> {
     let plain = crate::sheet_plain_threads::plain_threads(mb);
-    match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world)? {
+    match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world, true)? {
         Reading::Measured(m) => Ok(m),
         Reading::Converted(_) => err("the body was converted, not measured"),
     }
@@ -1306,7 +1306,7 @@ pub fn measure_sheet_body(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_
 pub fn recognized_gap(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], rule: ConvertRule, to_world: &crate::Mat) -> Option<f64> {
     let plain = crate::sheet_plain_threads::plain_threads(mb);
     let source = plain.as_ref().map_or(mb, |(p, _)| p);
-    match read_surfaces(source, Some(&|_| Ok(rule)), &[], SheetFaces::Sheet { face, skip }, &[], false, to_world) {
+    match read_surfaces(source, Some(&|_| Ok(rule)), &[], SheetFaces::Sheet { face, skip }, &[], false, to_world, true) {
         Ok(Reading::Converted(c)) => c.own_gap,
         _ => None,
     }
@@ -1330,7 +1330,22 @@ pub fn convert_surfaces(
     outward: bool,
     to_world: &crate::Mat,
 ) -> Result<SurfaceConversion> {
-    match read_surfaces(mb, Some(rule), bends, faces, engrave, outward, to_world)? {
+    convert_surfaces_checked(mb, rule, bends, faces, engrave, outward, to_world, true)
+}
+
+/// Saved recognition steps without the face-accounting marker retain their result and warn.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn convert_surfaces_checked(
+    mb: &ModelBody,
+    rule: &dyn Fn(Option<f64>) -> Result<ConvertRule>,
+    bends: &[Vec3],
+    faces: SheetFaces,
+    engrave: &[Vec3],
+    outward: bool,
+    to_world: &crate::Mat,
+    require_all: bool,
+) -> Result<SurfaceConversion> {
+    match read_surfaces(mb, Some(rule), bends, faces, engrave, outward, to_world, require_all)? {
         Reading::Converted(c) => Ok(*c),
         Reading::Measured(_) => err("the body was measured, not converted"),
     }
@@ -1338,6 +1353,7 @@ pub fn convert_surfaces(
 
 /// [`convert_surfaces`]; with no rule, the body measured (see [`measure_sheet_body`]) once its
 /// sheet's faces and modelled bends are read.
+#[allow(clippy::too_many_arguments)]
 fn read_surfaces(
     mb: &ModelBody,
     rule: Option<&dyn Fn(Option<f64>) -> Result<ConvertRule>>,
@@ -1346,6 +1362,7 @@ fn read_surfaces(
     engrave: &[Vec3],
     outward: bool,
     to_world: &crate::Mat,
+    require_all: bool,
 ) -> Result<Reading> {
     let at = |p: Vec3| at(crate::apply_point(to_world, p));
     let b = &mb.body;
@@ -1790,8 +1807,20 @@ fn read_surfaces(
     // side, and the outside (one face with the base's edge strips beside the wall) a rim from
     // there. A face whose face behind is the sheet's is the sheet's other side.
     let thick = |g: usize| sheet.is_some_and(|d| behind(g).is_some_and(|(e, _, back)| back && (e - d).abs() <= tol * 10.0));
+    // Index step groups and the groups met by each face once. A rim lookup must not scan
+    // every face for each edge of a perforated sheet.
+    let mut groups: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (f, &group) in one_face.iter().enumerate() {
+        groups.entry(group).or_default().insert(f);
+    }
+    let mut met_groups: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); count];
+    for &(f, g) in &meeting {
+        if let (Some(met), Some(&group)) = (met_groups.get_mut(f), one_face.get(g)) {
+            met.insert(group);
+        }
+    }
     let touches_across =
-        |g: usize, h: usize| touches(g, h) || one_face.iter().enumerate().any(|(k, &o)| k != h && Some(&o) == one_face.get(h) && touches(g, k));
+        |g: usize, h: usize| one_face.get(h).is_some_and(|group| met_groups.get(g).is_some_and(|met| met.contains(group)));
     let rim = |f: usize, g: usize| -> bool {
         let Some((_, h, _)) = behind(f) else { return false };
         touches_across(g, h) && (!thick(g) || behind(g).is_some_and(|(_, inside, _)| touches_across(f, inside)))
@@ -1965,6 +1994,7 @@ fn read_surfaces(
     // insufficient: it cannot cross an unsupported surface and used to silently lose a fold
     // following a bend (#36249). Rims need an adjacency to BOTH faces across the thickness;
     // adjacency to just one sheet face does not make an unsupported surface an edge face.
+    let mut coverage_notes = Vec::new();
     if recognizing && !surface {
         let mut skins = side.clone();
         for &f in &side {
@@ -1977,29 +2007,101 @@ fn read_surfaces(
         let mut accounted = skins.clone();
         accounted.extend(&step_faces);
         for &f in &skins {
-            for g in 0..count {
-                if recessed(f, g) || (touches_across(f, g) && rim(f, g)) {
+            let candidates: BTreeSet<usize> = around
+                .get(f)
+                .into_iter()
+                .flatten()
+                .filter_map(|g| one_face.get(*g))
+                .filter_map(|group| groups.get(group))
+                .flatten()
+                .copied()
+                .collect();
+            for g in candidates {
+                if rim(f, g) {
                     accounted.insert(g);
                 }
             }
+            for (_, opening) in openings.get(f).into_iter().flatten() {
+                if let Opening::Recess(faces) | Opening::Raised(_, faces) = opening {
+                    accounted.extend(faces);
+                }
+            }
         }
-        let missing: Vec<usize> = (0..count).filter(|f| !accounted.contains(f)).collect();
+        // Skip is intentional. Missing components only beyond a skipped skin (or its
+        // opposite) are outside the requested sheet. A component still meeting a kept
+        // skin must be checked, even if it also meets a skipped face.
+        let mut omitted = skipped.clone();
+        for &f in &skipped {
+            if let Some((_, back, true)) = behind(f) {
+                omitted.insert(back);
+            }
+        }
+        if !omitted.is_empty() {
+            // Keep the two skins connected to the starting panel without crossing a skip.
+            // A supported panel beyond a skipped flange must not pull an unsupported fold
+            // farther beyond that flange back into the accounting requirement.
+            let root = (!omitted.contains(&start)).then_some(start).or_else(|| side.iter().copied().find(|f| !omitted.contains(f)));
+            let mut kept = BTreeSet::new();
+            let mut queue: VecDeque<usize> = root.into_iter().collect();
+            if let Some((_, back, true)) = root.and_then(behind) {
+                queue.push_back(back);
+            }
+            while let Some(f) = queue.pop_front() {
+                if omitted.contains(&f) || !skins.contains(&f) || !kept.insert(f) {
+                    continue;
+                }
+                queue.extend(around.get(f).into_iter().flatten().copied());
+            }
+            omitted.extend(skins.difference(&kept).copied());
+        }
+        let mut remaining: BTreeSet<usize> = (0..count).filter(|f| !accounted.contains(f) && !omitted.contains(f)).collect();
+        let mut missing = Vec::new();
+        while let Some(root) = remaining.pop_first() {
+            let mut component = vec![root];
+            let mut queue = VecDeque::from([root]);
+            let (mut meets_skip, mut meets_kept) = (false, false);
+            while let Some(f) = queue.pop_front() {
+                for &g in around.get(f).into_iter().flatten() {
+                    meets_skip |= omitted.contains(&g);
+                    meets_kept |= skins.contains(&g) && !omitted.contains(&g);
+                    if remaining.remove(&g) {
+                        component.push(g);
+                        queue.push_back(g);
+                    }
+                }
+            }
+            if !meets_skip || meets_kept {
+                missing.extend(component);
+            }
+        }
+        missing.sort_unstable();
         // Name the doubly curved fold first, rather than a returning panel beyond it.
         let torus = missing.iter().copied().find(|f| matches!(face_surface(b, *f), Some(FaceSurface::Torus { .. })));
         if let Some(f) = torus.or_else(|| missing.first().copied()) {
             let name = face_names.get(f).cloned().unwrap_or_else(|| f.to_string());
             let point = at(face_point(&q, f).unwrap_or_default());
-            return err(if torus.is_some() {
-                format!(
-                    "Cannot recognise sheet metal: a hem or fold follows a bend at face `{name}` at {point}. \
-                     This torus face curves in two directions and cannot be unfolded. The solid is unchanged."
-                )
+            let reason = if torus.is_some() {
+                "This torus face curves in two directions and cannot be unfolded."
             } else {
-                format!(
-                    "Cannot recognise sheet metal: face `{name}` at {point} is not accounted for by a panel, bend, roll or sheet edge. \
-                     The solid is unchanged."
-                )
-            });
+                "The face is not accounted for by a panel, bend, roll or sheet edge."
+            };
+            if require_all {
+                return err(if torus.is_some() {
+                    format!(
+                        "Cannot recognise sheet metal: a hem or fold follows a bend at face `{name}` at {point}. \
+                         {reason} The solid is unchanged."
+                    )
+                } else {
+                    format!(
+                        "Cannot recognise sheet metal: face `{name}` at {point} is not accounted for by a panel, bend, roll or sheet edge. \
+                         The solid is unchanged."
+                    )
+                });
+            }
+            coverage_notes.push(format!(
+                "Material is missing from the recognised sheet at face `{name}` at {point}. {reason} \
+                 This saved recognition keeps its previous result."
+            ));
         }
     }
 
@@ -2927,6 +3029,7 @@ fn read_surfaces(
     }
     let reliefs = Reliefs::of(rule);
     let mut notes = settle(&mut model, &places, &reliefs, &|_| None, &|_| None, &|_, _| false, tol, &at, &mut Vec::new())?;
+    notes.extend(coverage_notes);
     // Where walls round an opening were cut on its corners' diagonals, say so.
     if let Some((panel, corner)) = opening_corners.first() {
         let p = places.get(*panel).map_or(Vec3::default(), |place| place.point(corner.extend(0.0)));
