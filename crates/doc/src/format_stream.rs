@@ -20,6 +20,7 @@ use crate::format::MAX_REAL;
 use crate::json_budget::{
     BorrowedKey, MAX_SMALL_VALUE_BYTES, MAX_VALUE_MEMORY_BYTES, NumberDepthSeed, check_numbers_str, from_str_bounded, from_str_bounded_typed,
 };
+use crate::profile_refs::{MAX_SIDED_CURVES, MAX_SIDED_LOOP_CURVES, MAX_SIDED_PROFILES};
 use crate::{DocError, Result};
 
 /// Keys the face-anchor walk does not enter (bulk geometry and payloads that hold no anchors).
@@ -971,6 +972,7 @@ fn validate_profile_slice(s: &str) -> Result<()> {
         && !s.contains("sided_curves")
         && !s.contains("sides")
         && !s.contains("mixed")
+        && !s.contains("drawn_material")
         && !s.contains("\\u")
     {
         return Ok(());
@@ -2927,6 +2929,13 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                         }
                     }
                 }
+                // What a feature left without `profiles` takes (#33362): the type alone, and never a
+                // pick of a mixed list, which names one profile.
+                Some("drawn_material") => {
+                    if self.1 || other_key || profiles.is_some() || associations.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
+                        return Err(fail(self.0, invalid_offset_ref()));
+                    }
+                }
                 Some("offset_boundaries") => {
                     if other_key || profiles.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
                         return Err(fail(self.0, invalid_offset_ref()));
@@ -2990,7 +2999,7 @@ fn validate_link_ids_str(s: &str) -> Result<()> {
     validate_offset_associations_str(s)
 }
 
-fn parse_sided_loop_curves(s: &str) -> Result<BTreeSet<String>> {
+fn parse_sided_loop_curves(s: &str, remaining: &mut usize) -> Result<BTreeSet<String>> {
     struct EntrySeed;
     impl<'de> DeserializeSeed<'de> for EntrySeed {
         type Value = String;
@@ -3035,7 +3044,7 @@ fn parse_sided_loop_curves(s: &str) -> Result<BTreeSet<String>> {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<BTreeSet<String>, A::Error> {
             let mut seen = BTreeSet::new();
             while let Some(curve) = seq.next_element_seed(EntrySeed)? {
-                if seen.len() >= 512 || !seen.insert(curve) {
+                if seen.len() >= MAX_SIDED_LOOP_CURVES || !seen.insert(curve) {
                     return Err(de::Error::custom("too many or duplicate sided curves"));
                 }
             }
@@ -3046,7 +3055,9 @@ fn parse_sided_loop_curves(s: &str) -> Result<BTreeSet<String>> {
         }
     }
     let mut de = serde_json::Deserializer::from_str(s);
-    de.deserialize_seq(LoopVisitor).and_then(|seen| de.end().map(|()| seen)).map_err(|_| invalid_offset_ref())
+    let seen = de.deserialize_seq(LoopVisitor).and_then(|seen| de.end().map(|()| seen)).map_err(|_| invalid_offset_ref())?;
+    *remaining = remaining.checked_sub(seen.len()).ok_or_else(invalid_offset_ref)?;
+    Ok(seen)
 }
 
 fn validate_sided_loops_str(s: &str) -> Result<()> {
@@ -3058,12 +3069,13 @@ fn validate_sided_loops_str(s: &str) -> Result<()> {
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
             let mut count = 0usize;
+            let mut remaining = MAX_SIDED_CURVES;
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
                 count = count.saturating_add(1);
-                if count > 128 {
+                if count > MAX_SIDED_PROFILES {
                     return Err(de::Error::custom("too many sided loops"));
                 }
-                parse_sided_loop_curves(raw.get()).map_err(|_| de::Error::custom("invalid sided loop"))?;
+                parse_sided_loop_curves(raw.get(), &mut remaining).map_err(|_| de::Error::custom("invalid sided loop"))?;
             }
             if count == 0 {
                 return Err(de::Error::custom("empty sided loops"));
@@ -3135,16 +3147,17 @@ fn validate_curve_sides_str(loops_s: &str, sides_s: &str) -> Result<()> {
         let mut de = serde_json::Deserializer::from_str(s);
         de.deserialize_seq(NamesVisitor(named)).and_then(|()| de.end()).map_err(|_| invalid_offset_ref())
     }
-    let loops = parse_raw_list(loops_s, 128)?;
-    let sides = parse_raw_list(sides_s, 128)?;
+    let loops = parse_raw_list(loops_s, MAX_SIDED_PROFILES)?;
+    let sides = parse_raw_list(sides_s, MAX_SIDED_PROFILES)?;
     if sides.len() != loops.len() {
         return Err(invalid_offset_ref());
     }
+    let mut remaining = MAX_SIDED_CURVES;
     for (curves_raw, loop_sides_raw) in loops.iter().zip(&sides) {
         if is_empty_array(loop_sides_raw.get()) {
             continue;
         }
-        let named = parse_sided_loop_curves(loop_sides_raw.get())?;
+        let named = parse_sided_loop_curves(loop_sides_raw.get(), &mut remaining)?;
         check_curve_names_match(curves_raw.get(), &named)?;
     }
     Ok(())
@@ -3925,6 +3938,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
                 pattern_names_in_order: w.pattern_names_in_order,
@@ -4018,6 +4032,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
                 pattern_names_in_order: w.pattern_names_in_order,
@@ -4110,6 +4125,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
                 pattern_names_in_order: w.pattern_names_in_order,

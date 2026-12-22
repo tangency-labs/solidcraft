@@ -7521,6 +7521,22 @@ fn a_detail_view_and_a_turned_view_are_kept_apart() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
+/// #33774: a detail view with no scale is twice its parent's, as an exact pair: 4:3 of a 2:3 view
+/// and 3:2 of a 3:4 one, not 1.3333333333333333:1 and 1.5:1; 2:1 of a 1:1 view as before. The
+/// text is the view's saved scale too.
+#[test]
+fn a_detail_view_doubles_its_parents_scale_as_a_pair() {
+    let (mut s, [_, _, top]) = three_views();
+    for (parent, expected) in [("2:3", "4:3"), ("3:4", "3:2"), ("1:1", "2:1")] {
+        run(&mut s, EDIT, json!({"view": ids::encode(top), "set": {"scale": parent}}));
+        let p = json!({"parent": ids::encode(top), "boundary": {"circle": {"centre": [0.0, 0.0], "radius": 10.0}}, "place": {"at": [60.0, 60.0]}});
+        let made = run(&mut s, "drawing.view.detail", p);
+        assert_eq!(made["scale"]["text"].as_str(), Some(expected), "{parent}: {made}");
+        let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        assert_eq!(saved(&s, detail).settings.scale.map(|v| v.to_string()).as_deref(), Some(expected), "{parent}");
+    }
+}
+
 /// #20733: a section the mesh projection draws (a modelled thread) shows its cut body: the bore's
 /// cut edges are drawn visible.
 #[test]

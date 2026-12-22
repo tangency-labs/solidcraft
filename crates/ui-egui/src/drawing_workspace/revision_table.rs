@@ -55,6 +55,8 @@ struct Rows<'a> {
     floors: [f32; Field::ALL.len()],
     /// The row whose Remove was pressed this frame.
     removed: Option<u64>,
+    /// A row's date picked or typed in its calendar this frame.
+    dated: Option<(u64, String)>,
 }
 
 impl GridSource for Rows<'_> {
@@ -63,11 +65,13 @@ impl GridSource for Rows<'_> {
         // The other texts are fixed at their content (weight 0: the larger of the heading and the
         // floor). Description is the one flexible column, so it takes all the width they leave.
         columns.extend(Field::ALL.iter().zip(&self.headings).zip(self.floors).map(|((field, heading), floor)| {
-            let column = match field {
-                Field::Description => GridColumn::new(field.key(), heading, 1.0, CellKind::Text).flex(),
-                _ => GridColumn::new(field.key(), heading, 0.0, CellKind::Text),
-            };
-            column.min_content_width(floor).edit_on_click()
+            match field {
+                Field::Description => GridColumn::new(field.key(), heading, 1.0, CellKind::Text).flex().min_content_width(floor).edit_on_click(),
+                // A date is text, typed (F2 or typing), pasted and filled as before; a click opens its
+                // calendar ([`GridSource::draw`]) instead of the editor.
+                Field::Date => GridColumn::new(field.key(), heading, 0.0, CellKind::Text).min_content_width(floor),
+                _ => GridColumn::new(field.key(), heading, 0.0, CellKind::Text).min_content_width(floor).edit_on_click(),
+            }
         }));
         columns.push(GridColumn::new("actions", "", 0.0, CellKind::Custom).min_content_width(ui_kit::table_row_height() * 1.2));
         columns
@@ -102,6 +106,26 @@ impl GridSource for Rows<'_> {
 
     fn draw(&mut self, ui: &mut egui::Ui, row: usize, col: usize) -> Option<egui::Response> {
         let r = *self.rows.get(row)?;
+        if field(col) == Some(Field::Date) {
+            let locale = solidcraft_ui_text::system_locale();
+            let text = r.field(Field::Date.key()).unwrap_or_default();
+            let selected = crate::revision_dialog::date_from(locale.as_deref(), text).map(crate::revision_dialog::Date::day);
+            let today = crate::revision_dialog::Date::today().day();
+            let key = format!("revision_date:{}", ids::encode(r.id));
+            let (response, picked) = ui_kit::calendar::cell(ui, text, &key, selected, today);
+            // Only the row picked in: the other rows' cells, drawn after it, leave it be.
+            if let Some(picked) = picked {
+                let text = match picked {
+                    ui_kit::calendar::Picked::Day(day) => {
+                        let date = crate::revision_dialog::Date { year: day.year, month: day.month, day: day.day };
+                        crate::revision_dialog::date_for(locale.as_deref(), date)
+                    }
+                    ui_kit::calendar::Picked::Typed(text) => text,
+                };
+                self.dated = Some((r.id, text));
+            }
+            return Some(response);
+        }
         if col != ACTIONS {
             return None;
         }
@@ -178,22 +202,18 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, table: u64) -> f32 {
             _ => heading.max(text.min(TEXT_WIDEST)),
         }
     });
-    let mut rows = Rows { record: &record, rows, headings, floors, removed: None };
+    let mut rows = Rows { record: &record, rows, headings, floors, removed: None, dated: None };
     let out = ui_kit::Grid::new(GRID).empty(tr("ui.drawing_revision_table.empty")).show(ui, &mut rows);
     let overflow = out.overflow;
     let steps = steps(&rows.rows, &out.edits);
     let removed = rows.removed;
+    let dated = rows.dated.take();
     // A cell left open by a click on Add row or a row's Remove commits in that same frame: its edit
     // runs first, as its own undo step, then the click's command.
     let edited = match &steps[..] {
         [] => Ok(()),
         // One row: its answer may warn that an issued revision's copy keeps what it read.
-        [(command, params)] => app.run(command, params.clone()).map(|reply| {
-            let warnings: Vec<&str> = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            if !warnings.is_empty() {
-                app.set_status(warnings.join("; "), false);
-            }
-        }),
+        [(command, params)] => app.run(command, params.clone()).map(|reply| show_warnings(app, &reply)),
         _ => app.run_as_one(&steps),
     };
     if let Err(error) = &edited {
@@ -202,7 +222,10 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, table: u64) -> f32 {
     // A revision record kept per sheet isn't a drawing's yet (`Drawing::check`), so a new row needs no sheet.
     let ran = edited.and_then(|()| {
         if out.add_row {
-            app.run("drawing.revision.add", json!({})).map(|_| ())
+            app.run("drawing.revision.add", json!({"set": crate::revision_dialog::new_row(app, None)})).map(|_| ())
+        } else if let Some((row, date)) = dated {
+            // Like a typed edit, its answer may warn that an issued revision's copy keeps what it read.
+            app.run("drawing.revision.edit", json!({"row": ids::encode(row), "set": {"date": date}})).map(|reply| show_warnings(app, &reply))
         } else if let Some(row) = removed {
             app.run("drawing.revision.delete", json!({"row": ids::encode(row)})).map(|_| ())
         } else {
@@ -218,4 +241,13 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, table: u64) -> f32 {
         app.set_status(notice, false);
     }
     overflow
+}
+
+/// A row edit's warnings, if it gave any, on the status line: an issued revision's copy keeps what
+/// it read.
+fn show_warnings(app: &mut SolveApp, reply: &Value) {
+    let warnings: Vec<&str> = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !warnings.is_empty() {
+        app.set_status(warnings.join("; "), false);
+    }
 }

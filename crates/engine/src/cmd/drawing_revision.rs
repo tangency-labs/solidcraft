@@ -235,7 +235,7 @@ pub(super) fn tags(record: &RevisionRecord) -> Vec<TagResult> {
 
 /// Sets what `set` gives on row `id`: a date typed in the drawing's `format` (or ISO's) as ISO, so
 /// it shows in whatever format the drawing has later (#22084); other text as typed.
-fn apply(record: &mut RevisionRecord, id: u64, set: &RowSet, format: DateFormat, cmd: &str) -> Result<()> {
+pub(super) fn apply(record: &mut RevisionRecord, id: u64, set: &RowSet, format: DateFormat, cmd: &str) -> Result<()> {
     let texts = [
         (Field::Revision, &set.revision),
         (Field::Description, &set.description),

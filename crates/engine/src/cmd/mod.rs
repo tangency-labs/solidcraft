@@ -16,6 +16,34 @@ macro_rules! sketch_target_doc {
     };
 }
 
+/// The params-doc note of the options every feature command shares (`FeatureCommon`, read by
+/// `features::add_feature`). `participants` is left out on purpose: the engine writes it itself
+/// when a feature is redefined.
+///
+/// - `feature_common_doc!()`: `name`, `body_name` and `body_names`.
+/// - `feature_common_doc!(all_bodies_touched)`: those, and `all_bodies_touched`, for a command
+///   whose contract takes it.
+/// - `feature_common_doc!(body_names)`: `body_names` alone, for a note that describes `name` and
+///   `body_name` in its own words because the command uses them differently.
+macro_rules! feature_common_doc {
+    () => {
+        concat!(
+            "; name?: string (the feature's name in the timeline; default: a numbered name such as Fillet1); ",
+            "body_name?: string (the new body's name: the first of body_names)",
+            feature_common_doc!(body_names)
+        )
+    };
+    (all_bodies_touched) => {
+        concat!(
+            feature_common_doc!(),
+            "; all_bodies_touched?: bool (the window's All. True with no targets: a Join, Cut or Intersect takes no default of the command's own, such as the body a profile's face is on or only the shown bodies, and changes every body it touches at each rebuild, hidden or not; a command with no such default works as without it)"
+        )
+    };
+    (body_names) => {
+        "; body_names?: [string] or one string (the new bodies' names, in the order the feature makes them, after body_name when that is given too; an empty entry keeps the default name; a name another body already has stays with that body, and the new body takes a default name; with the history rolled back, a name a later feature's body has is numbered: `B (2)`; bodies past the last name take numbered names, for most features after the first name: `Rib`, `Rib (2)`, `Rib (3)`…; with keep_removed, the names go to the bodies of the removed material; a feature that makes no new body ignores them). A body name has at most 128 characters and no control character (a line break, a tab)"
+    };
+}
+
 /// A command that is designed and registered (id, toolbar place, icon, params doc) but not built
 /// yet. It is disabled with the reason, so the toolbar greys it and says why, and its `run`
 /// refuses too, however it is reached. `$issue` is the GitHub issue that tracks building it.
@@ -86,6 +114,8 @@ mod drawing_template_import;
 mod drawing_ui;
 mod drawing_view;
 mod edit;
+pub use edit::convert_blend_refusal;
+mod edit_face;
 mod envelopes;
 mod export_stamp;
 mod extrude_component;
@@ -93,6 +123,7 @@ mod face;
 mod face_dxf;
 mod fastener_rationalize;
 mod features;
+pub(crate) use features::with_welded;
 mod features_more;
 mod help_text;
 mod hole_stacks;
@@ -130,6 +161,7 @@ pub(crate) use construct::picked_plane_in;
 pub use construct::picked_plane_refs;
 pub(crate) use construct::picked_point_in;
 pub use construct::picked_point_refs;
+pub use construct::point_has_other_side;
 pub(crate) use construct::stored_axis_key;
 pub use construct_auto::construct_method;
 pub use construct_auto::construct_methods;
@@ -138,9 +170,11 @@ pub use control_net::NetOverlay;
 pub use design_link::LinkProblem;
 pub use design_link::LinkState;
 pub use design_link::component_link_open_warning;
+pub use drawing_dimension::DimensionDrag;
 pub use drawing_dimension::Outline as DrawingOutline;
 pub use drawing_dimension::picked_outline as drawing_picked_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
+pub use drawing_dimension::preview_snaps as drawing_dimension_preview_snaps;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
 pub use drawing_ui::{icon as drawing_icon, pending_icon as drawing_pending_icon};
@@ -224,6 +258,7 @@ pub use gears::gear_diameters;
 pub use inspect::color_param;
 pub use join_pieces::Addition;
 pub use join_pieces::addition;
+pub use joints::FRAME_BUDGET;
 pub use joints::MAX_REACH_JOINTS;
 pub use joints::drive_preview;
 pub use joints::posed_joints;
@@ -244,7 +279,7 @@ pub use shaft_spline::SplineRefusal;
 pub use shaft_spline::shaft_spline_preview;
 pub use sketch::dimension_roles;
 pub(crate) use sketch::face::face_pick_form;
-pub(crate) use sketch::finish_model_edit;
+pub(crate) use sketch::{finish_model_edit, qualify_selected_sketch_points};
 pub use sketch_3d::extend_wire_preview;
 pub use sketch_3d::trim_wire_piece;
 pub use sketch_construction::ConstructionLine;
@@ -301,6 +336,7 @@ mod intended_contacts;
 pub(crate) mod interference;
 pub(crate) mod joints;
 mod libraries;
+mod library_copy;
 mod limit_warnings;
 mod machinability;
 mod markups;
@@ -328,6 +364,7 @@ mod open_kept_tests;
 pub(crate) mod open_saved_model;
 #[cfg(test)]
 mod open_saved_model_pass_tests;
+mod parting_draft;
 mod parts;
 mod plugin;
 #[cfg(test)]
@@ -430,6 +467,7 @@ mod sketch_construction;
 mod sketch_corner_freeform;
 mod sketch_create;
 mod sketch_group;
+mod sketch_helix;
 #[doc(hidden)]
 pub use sketch_create::AT_MUST;
 pub(crate) use sketch_create::MAX_TEXT_EDITS;
@@ -461,15 +499,18 @@ pub mod family_support {
     pub use super::sketch_store::{active as active_sketch, read as read_sketch};
 }
 mod socket_reach;
+mod solid_sweep;
 mod split_files;
 pub mod state;
 mod surface;
 mod surface_analysis;
 pub use surface_analysis::ThicknessJob;
+pub use surface_tspline::net as tspline_net;
 mod surface_boundary;
 mod surface_match;
 mod surface_morph;
 mod surface_offset_curve;
+mod surface_tspline;
 mod sweep_clearance;
 mod tab_layouts;
 mod tab_views;
@@ -479,7 +520,7 @@ mod vertex_chamfer;
 mod view_dxf;
 mod view_navigation;
 mod view_pick;
-mod weld;
+pub(crate) mod weld;
 mod weld_export;
 mod weld_import;
 mod where_used;
@@ -504,6 +545,29 @@ pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec
             let error = r.error.as_ref()?;
             worked.contains(&r.id).then(|| FailingFeature { feature: r.name.clone(), error: error.clone() })
         })
+        .collect()
+}
+
+/// The joints (mates and constraints too) the solve cannot apply now, by id: a joint whose face,
+/// edge or origin no longer exists. Empty without joints, so a design without them pays nothing.
+pub(crate) fn failing_joint_ids(s: &Session) -> BTreeSet<u64> {
+    if s.doc.assembly.joints.is_empty() {
+        return BTreeSet::new();
+    }
+    solidcraft_doc::joints::solve(&s.doc, &s.model.state()).errors.into_iter().map(|(id, ..)| id).collect()
+}
+
+/// The joints the solve cannot apply now that it could before (`before`: [`failing_joint_ids`] from
+/// before the change), with why, as `joint.solve` reports them in `errors`.
+pub(crate) fn newly_failing_joints(s: &Session, before: &BTreeSet<u64>) -> Vec<crate::schema::joints::JointProblem> {
+    if s.doc.assembly.joints.is_empty() {
+        return Vec::new();
+    }
+    let sol = solidcraft_doc::joints::solve(&s.doc, &s.model.state());
+    sol.errors
+        .into_iter()
+        .filter(|(id, ..)| !before.contains(id))
+        .map(|(joint, name, why)| crate::schema::joints::JointProblem::plain(joint, name, why))
         .collect()
 }
 
@@ -777,6 +841,7 @@ impl CommandSpec {
             label: self.label,
             tab: self.tab,
             panel: self.panel,
+            ribbon: crate::ribbon::placements(self.id),
             icon: self.icon,
             shortcut: self.shortcut,
             params: self.params,
@@ -791,9 +856,13 @@ impl CommandSpec {
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct CommandInfo {
     pub id: &'static str,
+    /// The command’s own label, not its ribbon caption.
     pub label: &'static str,
     pub tab: &'static str,
+    /// The command’s category, not its ribbon placement.
     pub panel: &'static str,
+    /// Default built-in ribbon placements; empty when absent from the ribbon.
+    pub ribbon: Vec<crate::ribbon::Placement>,
     pub icon: &'static str,
     pub shortcut: Option<&'static str>,
     pub params: &'static str,
@@ -914,22 +983,27 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(surface::COMMANDS.iter());
     v.extend(surface_match::COMMANDS.iter());
     v.extend(surface_morph::COMMANDS.iter());
+    v.extend(surface_tspline::COMMANDS.iter());
     v.extend(surface_offset_curve::COMMANDS.iter());
     v.extend(sketch_modify::COMMANDS.iter());
     v.extend(sketch_project::COMMANDS.iter());
+    v.extend(sketch_helix::COMMANDS.iter());
     v.extend(sketch_links::COMMANDS.iter());
     v.extend(features::COMMANDS.iter());
     v.extend(dogbone::COMMANDS.iter());
+    v.extend(parting_draft::COMMANDS.iter());
     v.extend(vertex_chamfer::COMMANDS.iter());
     v.extend(features_more::COMMANDS.iter());
     v.extend(family("cam"));
     v.extend(cell_grid::COMMANDS.iter());
     v.extend(living_hinge::COMMANDS.iter());
+    v.extend(solid_sweep::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
     v.extend(control_net::COMMANDS.iter());
     v.extend(net_edits::COMMANDS.iter());
+    v.extend(edit_face::COMMANDS.iter());
     v.extend(plugin::COMMANDS.iter());
     v.extend(plugin_storage::COMMANDS.iter());
     v.extend(construct::COMMANDS.iter());
@@ -1073,18 +1147,25 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
     by_id.get(id).copied().or_else(|| all_command_specs().iter().find(|c| c.id.eq_ignore_ascii_case(id)).copied())
 }
 
-/// Whether two ids use common alternative verbs in the same namespace. This only ranks
-/// suggestions; it never makes either id an execution alias for the other.
+/// Whether two ids use common alternative verbs in the same namespace (`note.create`,
+/// `note.add`), or the same verb in namespaces that both name the design file (`doc.save`,
+/// `file.save`; `file.open`, `doc.open`). This only ranks suggestions; it never makes either id
+/// an execution alias for the other.
 pub fn command_verb_alternative(id: &str, candidate: &str) -> bool {
     let Some((namespace, verb)) = id.rsplit_once('.') else { return false };
     let Some((other_namespace, other_verb)) = candidate.rsplit_once('.') else { return false };
-    if namespace.is_empty() || !namespace.eq_ignore_ascii_case(other_namespace) {
+    if namespace.is_empty() || verb.is_empty() {
+        return false;
+    }
+    let same = |words: &[&str], a: &str, b: &str| words.iter().any(|w| a.eq_ignore_ascii_case(w)) && words.iter().any(|w| b.eq_ignore_ascii_case(w));
+    if verb.eq_ignore_ascii_case(other_verb) {
+        return !namespace.eq_ignore_ascii_case(other_namespace) && same(&["doc", "document", "file"], namespace, other_namespace);
+    }
+    if !namespace.eq_ignore_ascii_case(other_namespace) {
         return false;
     }
     let groups: &[&[&str]] = &[&["add", "create", "new"], &["delete", "remove"]];
-    groups
-        .iter()
-        .any(|words| words.iter().any(|word| verb.eq_ignore_ascii_case(word)) && words.iter().any(|word| other_verb.eq_ignore_ascii_case(word)))
+    groups.iter().any(|words| same(words, verb, other_verb))
 }
 
 /// A command id as [`find_command`] reads it: without surrounding whitespace, and `None` when it

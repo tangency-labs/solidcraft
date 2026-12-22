@@ -245,11 +245,11 @@ impl MassFormat {
 }
 
 impl Kind {
-    /// The definition a new table of this kind starts with: headings on top, rows of 7 mm, each
-    /// column as wide as its text. Each heading is the built-in message named after its column
-    /// (`drawing.paper.heading.quantity`, "QTY" in English), so it prints in the drawing's language. A
-    /// parts list's last column says how many balloons point at each row, for its editor alone: it
-    /// isn't printed.
+    /// The definition a new table of this kind starts with: headings on top, rows of 7 mm; a parts
+    /// list's columns as wide as their text, a revision table's at set widths. Each heading is the
+    /// built-in message named after its column (`drawing.paper.heading.quantity`, "QTY" in English),
+    /// so it prints in the drawing's language. A parts list's last column says how many balloons
+    /// point at each row, for its editor alone: it isn't printed.
     pub fn default_table(&self) -> Table {
         let columns = match self {
             Kind::PartsList(_) => vec![
@@ -261,12 +261,14 @@ impl Kind {
                 column("mass", CellAlign::Right),
                 Column { printed: false, ..column(BALLOONED, CellAlign::Centre) },
             ],
+            // Set widths, 196 mm in all, so the table keeps its size as rows are added: room for a
+            // sentence of description, the names and dates centred under their headings.
             Kind::Revision => vec![
-                column("revision", CellAlign::Centre),
-                column("description", CellAlign::Start),
-                column("designer", CellAlign::Start),
-                column("checker", CellAlign::Start),
-                column("date", CellAlign::Left),
+                sized(column("revision", CellAlign::Centre), 12.0),
+                sized(column("description", CellAlign::Start), 100.0),
+                sized(column("designer", CellAlign::Centre), 28.0),
+                sized(column("checker", CellAlign::Centre), 28.0),
+                sized(column("date", CellAlign::Centre), 28.0),
             ],
         };
         Table {
@@ -290,6 +292,10 @@ impl Kind {
         };
         Place::Anchor { corner, offset_mm: [0.0, 0.0] }
     }
+}
+
+fn sized(column: Column, width_mm: f64) -> Column {
+    Column { width_mm: Some(width_mm), ..column }
 }
 
 fn column(key: &str, align: CellAlign) -> Column {

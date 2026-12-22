@@ -3,7 +3,7 @@ use solidcraft_engine::doc::display_units::{AlternatePlacement, AlternateUnit};
 use solidcraft_engine::doc::drawing::view::{MAX_VIEW_NAME_BYTES, SetBy, ViewKind};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
-    dimension::{DimensionKind, SecondUnit},
+    dimension::{DimensionKind, DimensionRole, DimensionTolerance, SecondUnit},
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
 };
@@ -709,6 +709,10 @@ pub(super) struct DimensionEdit {
     /// Which of the reading choices is picked: 0 projected, 1 the true model's.
     reading: usize,
     text: String,
+    /// 0 normal, 1 auxiliary (shown in parentheses), 2 exact (shown boxed).
+    role: usize,
+    /// The tolerance's choice and fields, as [`tolerance_fields`] gives them.
+    tolerance: ToleranceFields,
     /// Its first end's style and its second's, each 0 for its sheet's, else one past its place in
     /// `EndStyle::ALL`.
     ends: [usize; 2],
@@ -725,6 +729,65 @@ fn second_choice(own: Option<&SecondUnit>) -> usize {
         Some(SecondUnit::None) => 1,
         Some(SecondUnit::Unit(unit)) => SECOND_UNITS.iter().position(|(name, _)| *name == unit.unit).map_or(0, |at| at + 2),
     }
+}
+
+/// A tolerance as the dimension editor shows and takes it: the choice (0 none, 1 deviations, 2
+/// limits, 3 fit) and its two fields, the values in the drawing's units (degrees for an angle).
+#[derive(Clone, PartialEq)]
+struct ToleranceFields {
+    choice: usize,
+    first: String,
+    second: String,
+}
+
+/// `value` (model mm or radians) in the drawing's units or degrees, to six decimals at most.
+fn tolerance_shown(value: f64, angle: bool, units: &str) -> String {
+    let shown = if angle { value.to_degrees() } else { value * solidcraft_engine::doc::display_units::unit_scale(units).0 };
+    let text = format!("{shown:.6}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" { "0".into() } else { text.into() }
+}
+
+/// The editor's fields for `tolerance`.
+fn tolerance_fields(tolerance: Option<&DimensionTolerance>, angle: bool, units: &str) -> ToleranceFields {
+    let shown = |value: f64| tolerance_shown(value, angle, units);
+    let (choice, first, second) = match tolerance {
+        None => (0, String::new(), String::new()),
+        Some(DimensionTolerance::PlusMinus { plus, minus }) => (1, shown(*plus), shown(*minus)),
+        Some(DimensionTolerance::Limits { upper, lower }) => (2, shown(*upper), shown(*lower)),
+        Some(DimensionTolerance::Fit { fit }) => (3, fit.clone(), String::new()),
+    };
+    ToleranceFields { choice, first, second }
+}
+
+/// A number typed in a tolerance field, with or without `suffix`, a minus or a hyphen for below 0.
+fn tolerance_number(typed: &str, suffix: &str) -> Option<f64> {
+    let typed = typed.trim().trim_end_matches(suffix).trim().replace('\u{2212}', "-");
+    typed.parse::<f64>().ok().filter(|value| value.is_finite())
+}
+
+/// The `tolerance` `drawing.dimension.edit` takes for `fields`, in the drawing's units or degrees
+/// as typed: null for none, `None` while a field is not a number or the fit is empty.
+fn tolerance_param(fields: &ToleranceFields, suffix: &str) -> Option<Value> {
+    let pair = || Some((tolerance_number(&fields.first, suffix)?, tolerance_number(&fields.second, suffix)?));
+    Some(match fields.choice {
+        1 => {
+            let (plus, minus) = pair()?;
+            json!({"plus": plus, "minus": minus})
+        }
+        2 => {
+            let (upper, lower) = pair()?;
+            json!({"upper": upper, "lower": lower})
+        }
+        3 => {
+            let fit = fields.first.trim();
+            if fit.is_empty() {
+                return None;
+            }
+            json!({"fit": fit})
+        }
+        _ => Value::Null,
+    })
 }
 
 /// What a list calls each way dimension lines and leaders can end, in the order of `EndStyle::ALL`.
@@ -784,8 +847,9 @@ fn offset_mm(typed: &str) -> Option<f64> {
 
 /// A placed dimension's options: how far its line sits from what it measures, whether it reads
 /// the length or angle as the view shows it or as the model has it, how many decimals its number
-/// shows, and the text shown instead of the number (none: the number). Apply and OK
-/// change it through `drawing.dimension.edit`, in one undo step. Returns whether to close.
+/// shows, the text shown instead of the number (none: the number), and, but for a chain's or a
+/// set's, its role (auxiliary or exact) or its tolerance. Apply and OK change it through
+/// `drawing.dimension.edit`, in one undo step. Returns whether to close.
 pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: u64) -> bool {
     let placed = app.session.drawing("drawing.inspect").ok().and_then(|drawing| {
         let item = drawing.dimension(selected)?;
@@ -794,12 +858,20 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
             DimensionKind::Angle { .. } => 2,
             _ => 0,
         };
-        let text = item.override_text.clone().unwrap_or_default();
+        let single = !matches!(item.kind, DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. });
+        let units = app.session.doc.drawing_units(drawing);
+        let suffix = if kind == 2 { "\u{b0}" } else { solidcraft_engine::doc::display_units::unit_scale(units).1 };
+        let role = match item.role {
+            DimensionRole::Normal => 0,
+            DimensionRole::Auxiliary => 1,
+            DimensionRole::Exact => 2,
+        };
         let ends = [item.first_end, item.second_end].map(ends_choice);
         let second = (second_choice(item.alternate_unit.as_ref()), drawing.alternate_unit.as_ref().map(|unit| unit.place));
-        Some((kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), text, ends, ends_shown(&item.kind), second))
+        let shown = (kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), item.override_text.clone().unwrap_or_default());
+        Some((shown, single, suffix, role, tolerance_fields(item.tolerance.as_ref(), kind == 2, units), ends, ends_shown(&item.kind), second))
     });
-    let Some((kind, offset, decimals, reading, text, ends, ends_shown, (second, drawings_place))) = placed else {
+    let Some(((kind, offset, decimals, reading, text), single, suffix, role, tolerance, ends, ends_shown, (second, drawings_place))) = placed else {
         return super::inset(ui, |ui| ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked());
     };
     let mut edit = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected).unwrap_or_else(|| DimensionEdit {
@@ -808,6 +880,8 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         decimals,
         reading: reading.unwrap_or(0),
         text: text.clone(),
+        role,
+        tolerance: tolerance.clone(),
         ends,
         second,
     });
@@ -844,7 +918,42 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
             *picked = (*picked).min(ends_labels.len() - 1);
             ui_kit::choice_row(ui, label, id, picked, &ends_labels);
         }
-        let valid = offset_mm(&edit.offset).is_some();
+        let mut typed = true;
+        if single {
+            ui_kit::section_heading(ui, tr!("ui.drawing_panel.role_and_tolerance"));
+            let roles = [tr!("ui.drawing_panel.role_normal"), tr!("ui.drawing_panel.role_auxiliary"), tr!("ui.drawing_panel.role_exact")];
+            edit.role = edit.role.min(roles.len() - 1);
+            ui_kit::choice_row(ui, tr!("ui.drawing_panel.role"), "drawing:dimension:role", &mut edit.role, &roles);
+            if edit.role == 0 {
+                let kinds = [
+                    tr!("ui.drawing_panel.none"),
+                    tr!("ui.drawing_panel.tolerance_deviations"),
+                    tr!("ui.drawing_panel.tolerance_limits"),
+                    tr!("ui.drawing_panel.tolerance_fit"),
+                ];
+                let fields = &mut edit.tolerance;
+                fields.choice = fields.choice.min(kinds.len() - 1);
+                ui_kit::choice_row(ui, tr!("ui.drawing_panel.tolerance"), "drawing:dimension:tolerance", &mut fields.choice, &kinds);
+                match fields.choice {
+                    1 => {
+                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_plus"), &mut fields.first, suffix);
+                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_minus"), &mut fields.second, suffix);
+                    }
+                    2 => {
+                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_upper"), &mut fields.first, suffix);
+                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_lower"), &mut fields.second, suffix);
+                    }
+                    3 => {
+                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_fit"), &mut fields.first, "H7");
+                    }
+                    _ => {}
+                }
+                typed = tolerance_param(fields, suffix).is_some();
+            } else {
+                caption(ui, "ui.drawing_panel.tolerance_with_role");
+            }
+        }
+        let valid = offset_mm(&edit.offset).is_some() && typed;
         ui.separator();
         ui.horizontal(|ui| {
             let cancel = ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
@@ -882,6 +991,21 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
                 .map_or_else(|| json!("drawing"), |unit| second_unit_record(*unit, drawings_place.unwrap_or(AlternatePlacement::Brackets))),
         };
         set.insert("alternate_unit".into(), own);
+    }
+    if single {
+        if edit.role != role {
+            set.insert("role".into(), json!(["normal", "auxiliary", "exact"].get(edit.role).copied().unwrap_or("normal")));
+        }
+        // An auxiliary or exact dimension takes no tolerance, so choosing one clears it.
+        if edit.role != 0 {
+            if tolerance.choice != 0 {
+                set.insert("tolerance".into(), Value::Null);
+            }
+        } else if edit.tolerance != tolerance
+            && let Some(param) = tolerance_param(&edit.tolerance, suffix)
+        {
+            set.insert("tolerance".into(), param);
+        }
     }
     for ((key, picked), now) in ["first_end", "second_end"].into_iter().zip(edit.ends).zip(ends) {
         if picked != now {
@@ -1267,11 +1391,22 @@ pub(super) struct SheetNotice {
 }
 
 fn change_sheet(app: &mut SolveApp, sheet: u64, key: &str, value: Value) {
-    let mut params = json!({"sheet": ids::encode(sheet)});
+    let mut params = json!({});
     params[key] = value;
+    set_sheet(app, sheet, params);
+}
+
+pub(super) fn set_sheet(app: &mut SolveApp, sheet: u64, mut params: Value) -> bool {
+    params["sheet"] = json!(ids::encode(sheet));
     match app.run("drawing.sheet.set", params) {
-        Ok(reply) => note_outside(app, sheet, &reply),
-        Err(error) => app.set_status(error, true),
+        Ok(reply) => {
+            note_outside(app, sheet, &reply);
+            true
+        }
+        Err(error) => {
+            app.set_status(error, true);
+            false
+        }
     }
 }
 
@@ -1343,10 +1478,22 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     super::inset(ui, |ui| {
         ui.spacing_mut().item_spacing.y = t.space_2;
+        let owner = (app.session.uid, drawing.id, sheet.id);
+        if let Some(mut editor) = app.drawing_workspace.margins.take()
+            && editor.owner == owner
+            && let Some(border) = &sheet.border
+        {
+            sheet_notice(app, ui, &drawing, sheet);
+            // A view picked in the notice opens its own editor, which closes this panel and the margins with it.
+            if app.drawing_workspace.settings_open && !editor.show(app, ui, border) {
+                app.drawing_workspace.margins = Some(editor);
+            }
+            return;
+        }
         super::sheet_settings_actions(app, ui);
         ui_kit::settings_form(ui, t.form_label_width + t.space_24, |ui| {
             sheet_notice(app, ui, &drawing, sheet);
-            sheet_fields(app, ui, sheet);
+            sheet_fields(app, ui, sheet, owner);
             length_format_fields(app, ui, &drawing);
             tangent_edges_field(app, ui, &drawing);
             title_block_design_field(app, ui, &drawing, sheet);
@@ -1537,7 +1684,7 @@ fn sheet_scale_field(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     }
 }
 
-fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
+fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet, owner: (u64, u64, u64)) {
     let context = ui.ctx().clone();
     let name_id = ui.make_persistent_id(("sheet_settings_name", app.session.uid, sheet.id));
     let mut name = context.data(|data| data.get_temp::<String>(name_id)).unwrap_or_else(|| sheet.name.clone());
@@ -1621,6 +1768,14 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     sheet_scale_field(app, ui, sheet);
     next_sheet_section(ui, "ui.drawing_panel.border_title");
     paper_border(ui, Some(sheet.sheet), sheet.border.as_ref());
+    if let Some(border) = &sheet.border {
+        let edit = ui_kit::button(ui, tr!("ui.drawing_settings.edit_margins"), Button::Normal);
+        crate::scenario::publish_target("drawing:margins:edit", edit.rect);
+        crate::scenario::publish_rect("drawing:margins:viewport", ui.clip_rect());
+        if edit.clicked() {
+            app.drawing_workspace.margins = Some(super::margins::Editor::new(owner, border));
+        }
+    }
     let built_in = tr!("ui.drawing_panel.built_in");
     let none = tr!("ui.drawing_panel.none");
     let compact = tr!("ui.drawing_panel.compact");

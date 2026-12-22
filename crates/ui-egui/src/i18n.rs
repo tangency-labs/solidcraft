@@ -613,6 +613,10 @@ impl LocaleNames for Locale {
             "diagnostic.pattern_spacing_coordinate_range",
             "diagnostic.blend_open_rim",
             "diagnostic.thread_flat_face",
+            "diagnostic.drawing_dimension_reads_zero_horizontal",
+            "diagnostic.drawing_dimension_reads_zero_vertical",
+            "diagnostic.drawing_dimension_reads_zero_along",
+            "diagnostic.drawing_dimension_reads_zero_end_on",
         ] {
             if let Some(message) = translated_detail(self, text, id) {
                 return message;
@@ -700,6 +704,10 @@ pub fn tr_engine_error(error: &str) -> String {
         ("Boundary Fill cell points must be away from tool boundaries", "boundary_fill.error.boundary_point"),
         ("Boundary Fill needs closed solid tools; open surface and mesh tools are not supported", "boundary_fill.error.closed_tools"),
         ("Boundary Fill did not produce a closed solid cell", "boundary_fill.error.open_cell"),
+        (
+            "This geometry comes after the sketch in the timeline. Choose earlier geometry or use a later sketch.",
+            "sketch.error.geometry_later_in_timeline",
+        ),
     ] {
         if text == english {
             return tr_by_id(id).to_string();
@@ -934,6 +942,36 @@ mod tests {
             assert_eq!(Locale::for_language("en").diagnostic(&message), message);
         }
         assert_eq!(super::tr_engine_error(english), Locale::for_language("de").text(id));
+    }
+
+    /// A drawing dimension refused because it would read 0 gives its reason in the interface
+    /// language (#34609): the panel showed a Spanish lead-in followed by the engine's English. Each
+    /// reason the engine gives is the English text of its catalog message, and the Dimension tool's
+    /// panel (`tr_diagnostic`) puts the translation in its place, keeping what comes around it.
+    #[test]
+    fn a_drawing_dimension_that_reads_0_is_refused_in_the_interface_language() {
+        use super::LocaleNames;
+        use solidcraft_engine::doc::drawing::measure;
+
+        install();
+        for (engine, id) in [
+            (measure::READS_ZERO_HORIZONTAL, "diagnostic.drawing_dimension_reads_zero_horizontal"),
+            (measure::READS_ZERO_VERTICAL, "diagnostic.drawing_dimension_reads_zero_vertical"),
+            (measure::READS_ZERO_ALONG, "diagnostic.drawing_dimension_reads_zero_along"),
+            (measure::READS_ZERO_END_ON, "diagnostic.drawing_dimension_reads_zero_end_on"),
+        ] {
+            assert_eq!(Locale::for_language("en").text(id), engine, "{id}");
+            let message = format!("drawing view: {engine}");
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            for language in ["es", "de", "ja", "zh", "ko", "vi", "ar", "he"] {
+                let locale = Locale::for_language(language);
+                let translated = locale.text(id);
+                assert_ne!(engine, translated, "{language} {id}");
+                assert_eq!(locale.diagnostic(&message), format!("drawing view: {translated}"), "{language} {id}");
+            }
+            let _scope = scope("es");
+            assert_eq!(super::tr_diagnostic(engine), Locale::for_language("es").text(id));
+        }
     }
 
     #[test]
@@ -1272,6 +1310,7 @@ mod tests {
     fn save_cache_warnings_read_in_the_interface_language() {
         install();
         let messages = [
+            "Model cache not saved: a sketch is being edited; opening this design will rebuild its model.",
             "Model cache not saved: there are no evaluated bodies to cache; opening this design will rebuild its model.",
             "Model cache not saved: feature Fillet {1} has an error; opening this design will rebuild its model.",
             "Model cache saved partially: feature Fillet {1} has an error and was left out of the cache; opening this design will re-evaluate only that feature.",
@@ -1288,6 +1327,8 @@ mod tests {
             }
         }
         let zh = Locale::for_language("zh").diagnostic(messages[0]);
+        assert!(zh.contains("正在编辑草图") && zh.contains("重新构建模型"), "{zh}");
+        let zh = Locale::for_language("zh").diagnostic(messages[1]);
         assert!(zh.contains("没有可缓存的已求值实体") && zh.contains("重新构建模型"), "{zh}");
         // Right-to-left catalogs hand out display order, where the first clause in reading
         // order sits on the right. The size/limit reason must be read before the "raise the
@@ -1297,7 +1338,7 @@ mod tests {
         // Joining two display-order clauses used to put the guidance on the right, i.e. first
         // in reading order.
         for language in ["ar", "he"] {
-            let translated = Locale::for_language(language).diagnostic(messages[4]);
+            let translated = Locale::for_language(language).diagnostic(messages[5]);
             let guidance = translated.find("max-file-size").unwrap_or_else(|| panic!("{language}: no guidance anchor: {translated}"));
             let size = translated.find("12").unwrap_or_else(|| panic!("{language}: no size anchor: {translated}"));
             assert!(guidance < size, "{language}: limit clause must precede guidance in reading order: {translated}");

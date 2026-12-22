@@ -29,10 +29,14 @@ mod blend_crossing;
 mod blend_hollow;
 #[path = "../blend_overflow_first.rs"]
 mod blend_overflow_first;
+#[path = "../blend_pinched_chamfer_rail.rs"]
+mod blend_pinched_chamfer_rail;
 #[path = "../blend_room.rs"]
 mod blend_room;
 #[path = "../blend_seam_band.rs"]
 mod blend_seam_band;
+#[path = "../blend_sphere_seam_corner.rs"]
+mod blend_sphere_seam_corner;
 #[path = "../blend_surface.rs"]
 mod blend_surface;
 #[path = "../centerline.rs"]
@@ -127,8 +131,12 @@ mod measure;
 mod normal_drop;
 #[path = "../offset_history.rs"]
 mod offset_history;
+#[path = "../offset_split_step.rs"]
+mod offset_split_step;
 #[path = "../offset_surface.rs"]
 mod offset_surface;
+#[path = "../offset_turned_top_tangent_boss.rs"]
+mod offset_turned_top_tangent_boss;
 #[path = "../pick.rs"]
 mod pick;
 #[path = "../pie_slices_off_centre_arc.rs"]
@@ -147,8 +155,12 @@ mod proof_reuse;
 mod railed;
 #[path = "../rebuild_within.rs"]
 mod rebuild_within;
+#[path = "../relief.rs"]
+mod relief;
 #[path = "../rib_tip_rounds.rs"]
 mod rib_tip_rounds;
+#[path = "../round_end_across_a_smooth_run.rs"]
+mod round_end_across_a_smooth_run;
 #[path = "../round_ending_at_a_slight_bend.rs"]
 mod round_ending_at_a_slight_bend;
 #[path = "../round_on_noisy_cylinders.rs"]
@@ -157,6 +169,10 @@ mod round_on_noisy_cylinders;
 mod round_runs_out_past_its_side_edge;
 #[path = "../sheet_reverse.rs"]
 mod sheet_reverse;
+#[path = "../shell_narrow_faces.rs"]
+mod shell_narrow_faces;
+#[path = "../shell_rib_at_width.rs"]
+mod shell_rib_at_width;
 #[path = "../step_assembly_real.rs"]
 mod step_assembly_real;
 #[path = "../stitch.rs"]
@@ -183,6 +199,8 @@ mod tube_smb_round_trip;
 mod turn_over;
 #[path = "../turns_about.rs"]
 mod turns_about;
+#[path = "../variable_round_square_to_edge.rs"]
+mod variable_round_square_to_edge;
 #[path = "../wedge.rs"]
 mod wedge;
 
