@@ -26,17 +26,20 @@ use crate::plane_geom::PlaneGeom;
 use crate::vec_geom::Vec2Geom;
 use cad_values::{Plane, Vec2, Vec3};
 
+fn polyline_edges(points: &[Vec2]) -> impl Iterator<Item = (Vec2, Vec2)> + '_ {
+    points.iter().copied().zip(points.iter().copied().skip(1))
+}
+
 /// Halfway point by distance and its unit tangent, skipping repeated points.
 pub fn poly_mid(poly: &[Vec2]) -> Option<(Vec2, Vec2)> {
-    let total: f64 = poly.windows(2).map(|w| w[0].dist(w[1])).sum();
+    let total: f64 = polyline_edges(poly).map(|(a, b)| a.dist(b)).sum();
     if !total.is_finite() || total <= 0.0 {
         return None;
     }
     let half = total / 2.0;
     let mut walked = 0.0;
     let mut last = None;
-    for w in poly.windows(2) {
-        let (a, b) = (w[0], w[1]);
+    for (a, b) in polyline_edges(poly) {
         let Some(dir) = (b - a).normalized() else {
             continue;
         };
@@ -53,10 +56,10 @@ pub fn poly_mid(poly: &[Vec2]) -> Option<(Vec2, Vec2)> {
 /// The point `d` along a polyline.
 pub fn point_on_polyline(pts: &[Vec2], d: f64) -> Vec2 {
     let mut left = d.max(0.0);
-    for w in pts.windows(2) {
-        let l = w[0].dist(w[1]);
+    for (a, b) in polyline_edges(pts) {
+        let l = a.dist(b);
         if left <= l && l > 0.0 {
-            return w[0].lerp(w[1], left / l);
+            return a.lerp(b, left / l);
         }
         left -= l;
     }
@@ -66,7 +69,7 @@ pub fn point_on_polyline(pts: &[Vec2], d: f64) -> Vec2 {
 /// Positions along a wall used to check its support. Keep the same spacing
 /// for construction and for the direction of the depth handle.
 pub fn wall_samples(path: &[Vec2], width: f64, normal: bool) -> (f64, Vec<Vec2>) {
-    let len: f64 = path.windows(2).map(|w| w[0].dist(w[1])).sum();
+    let len: f64 = polyline_edges(path).map(|(a, b)| a.dist(b)).sum();
     let spacing = if normal {
         width * 0.5
     } else {
