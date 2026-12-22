@@ -1,0 +1,1 @@
+offset: a round put back by Move or Offset Faces keeps the arc wall beside its cap edge a cylinder where the round runs past the wall's end (#31632)

@@ -1,0 +1,1 @@
+blend: an arc wall continued past its end beside a rounded cap edge stays the wall's own cylinder instead of a spline patch (#31632)

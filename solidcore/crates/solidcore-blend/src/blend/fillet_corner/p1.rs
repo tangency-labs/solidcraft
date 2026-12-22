@@ -1332,30 +1332,32 @@ fn analytic_holding_patch(
     tol: f64,
 ) -> Result<Option<Surface>> {
     let mut analytic = analytic.copy_and_add_analytics(k)?;
-    // The continued net may have different parameters, but must still be a
-    // certified piece of the face's own cylinder before its domain is widened.
-    match (analytic.kind(), copy.kind()) {
+    // The continued net may have different parameters, but must still be a certified piece of
+    // the face's own cylinder before its domain is widened. One that isn't is held to the
+    // face's own domain below, like any other patch.
+    let certified = match (analytic.kind(), copy.kind()) {
         (SurfaceKind::Cone(c), SurfaceKind::BSpline(net)) if c.is_cylinder() => {
-            let Some(support) = AnalyticSupport::of(&analytic) else {
-                return Ok(None);
-            };
-            if net.recognised_analytic(k)?.is_none()
-                || !crate::surface::implicit::lies_on(net, &support.implicit())?
-            {
-                return Ok(None);
+            match AnalyticSupport::of(&analytic) {
+                Some(support) => {
+                    net.recognised_analytic(k)?.is_some()
+                        && crate::surface::implicit::lies_on(net, &support.implicit())?
+                }
+                None => false,
             }
-            let own = analytic.step_uv_domain();
-            let u = own.u_interval();
-            let v = own.v_interval();
+        }
+        _ => false,
+    };
+    if certified {
+        let own = analytic.step_uv_domain();
+        let u = own.u_interval();
+        let v = own.v_interval();
+        if u.max() - u.min() < 360.0 {
             // The seam goes opposite the middle of the face, so that neither the face nor the
             // patch beside its end crosses it once the two are one face again.
             let start = 0.5 * (u.min() + u.max()) - 180.0;
-            if u.max() - u.min() < 360.0 {
-                let domain = Extent2d::from_bounds(start, v.min(), start + 360.0, v.max());
-                analytic.adjust_step_uv_domain(k, &domain)?;
-            }
+            let domain = Extent2d::from_bounds(start, v.min(), start + 360.0, v.max());
+            analytic.adjust_step_uv_domain(k, &domain)?;
         }
-        _ => {}
     }
     let domain = copy.natural_uv_domain_with_nurb(k)?;
     let own = analytic.natural_uv_domain_with_nurb(k)?;
