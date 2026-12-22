@@ -116,7 +116,9 @@
 //!   [`SolidError::Unported`].
 //! - **`sm_IntersectGenerators`** reads `pOpt3DCurves->GetSize()` before checking the
 //!   pointer and compares offset curves it may not have set; here a missing curve list
-//!   has size 0 and unset offsets compare unequal.
+//!   has size 0 and unset offsets compare unequal. A certified isolated
+//!   tangent endpoint of the projected generators gives a single tangent
+//!   ruling over the sweeps’ overlap (#32311).
 
 use std::borrow::Cow;
 
@@ -840,6 +842,27 @@ impl SurfOfExtrusion {
             *dst = src.clone_exact();
         }
         copy
+    }
+
+    /// The generator's control points as its NURB stores them, homogeneous `[w x, w y, w z, w]`
+    /// (weight 1 for a polynomial one, `z` 0 for a planar one stored without it): the net
+    /// [`Self::make_nurb`] translates by the extrusion vector. `None` for a generator with no
+    /// NURB yet (a line before its first [`Self::make_nurb`]) or none at all. Not upstream
+    /// (#32916: whether the surface is square to its extrusion, read on the exact generator
+    /// rather than on the translated net, whose sums round).
+    pub(crate) fn generator_net(&self) -> Option<Vec<[f64; 4]>> {
+        use crate::nurbs::math::{NOW, NOZ};
+        let net = gen_base(self.gen().ok()?).ok()?.gw_nurb()?;
+        Some(
+            net.cpts()
+                .iter()
+                .map(|c| {
+                    let w = if c.w == NOW { 1.0 } else { c.w };
+                    let z = if c.z == NOZ { 0.0 } else { c.z };
+                    [c.x, c.y, z, w]
+                })
+                .collect(),
+        )
     }
 
     fn gen(&self) -> Result<&Curve> {
@@ -2078,16 +2101,33 @@ pub fn intersect_generators(
 
     // Intersect 2 genCurves along a projection of the of sExtrusionVec (Unitize status
     // ignored)
-    let unit_extrusion_vec = extrusion_vec.unitize_or_z();
-    let solutions = global_curve_solve_projected(
-        k,
+    let contact = crate::surface::bspline_coincide::extrusion::tangent_end(
         ext_gen,
-        &ext_gen_ivl,
+        extrusion_vec,
         other_gen,
-        &other_gen.natural_interval(),
+        other_vec,
         tol,
-        unit_extrusion_vec,
-    )?;
+    );
+    let solutions = if let Some([a, b]) = contact {
+        let mut sol = Solution::new();
+        sol.solution_type = SolutionType::SingleValue;
+        sol.num_variables = 2;
+        *sol.start.param_mut(0)? = a;
+        *sol.start.param_mut(1)? = b;
+        let mut only = SolutionArray::new();
+        only.add(&sol);
+        only
+    } else {
+        global_curve_solve_projected(
+            k,
+            ext_gen,
+            &ext_gen_ivl,
+            other_gen,
+            &other_gen.natural_interval(),
+            tol,
+            extrusion_vec.unitize_or_z(),
+        )?
+    };
 
     // all done - no solutions
     if solutions.is_empty() {
@@ -2206,7 +2246,9 @@ pub fn intersect_generators(
                         ep + xsect_ivl.min() * extrusion_vec,
                         ep + xsect_ivl.max() * extrusion_vec,
                     )?,
-                    if sol.solution_type == SolutionType::SingleValue {
+                    if contact.is_some() {
+                        TsectCurveType::Tangent
+                    } else if sol.solution_type == SolutionType::SingleValue {
                         TsectCurveType::Crossing
                     } else {
                         TsectCurveType::RegionBoundary
@@ -2554,6 +2596,58 @@ mod tests {
         ];
         let cur = NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
         Curve::from(BSplineCurve::from_nurb(cur, 3, false))
+    }
+
+    #[test]
+    fn tangent_extrusions_share_only_the_common_ruling() {
+        use crate::surface::bspline_coincide::extrusion::tangent_end;
+        let k = k();
+        // Sweep along X. The profiles run in opposite parameter directions
+        // and their common edge only spans the overlap of the two sweeps.
+        let profile = |x: f64, mid: f64, width: f64, height: f64, reverse: bool| {
+            let mut poles = vec![
+                CPoint::new(x, 0., 0., NOW),
+                CPoint::new(x, mid, 0., NOW),
+                CPoint::new(x, width, height, NOW),
+            ];
+            if reverse {
+                poles.reverse();
+            }
+            let net = NurbCurve::new(poles, 2, vec![2., 2., 2., 4., 4., 4.]).unwrap();
+            Curve::from(BSplineCurve::from_nurb(net, 3, false))
+        };
+        let a = profile(0., 1., 2., 4., false);
+        let b = profile(3., 0.5, 1., 1.00003, true);
+        let x = Vec3::new(1., 0., 0.);
+        let tol = 5e-6;
+        assert_eq!(tangent_end(&a, x, &b, -x, tol), Some([2., 4.]));
+        assert_eq!(tangent_end(&b, -x, &a, x, tol), Some([4., 2.]));
+        // A shorter copy and a gap below tolerance cannot certify separation.
+        for h in [1., 1.000001] {
+            let close = profile(3., 0.5, 1., h, true);
+            assert_eq!(tangent_end(&a, x, &close, -x, tol), None);
+        }
+        // (u+u², 2.25u²) is tangent to z=y² at 0 but crosses again at u=1/2.
+        let crossing = profile(3., 0.5, 2., 2.25, false);
+        assert_eq!(tangent_end(&a, x, &crossing, -x, tol), None);
+
+        let domain = Extent2d::from_bounds(2., 0., 4., 2.);
+        let a = SurfOfExtrusion::new(&k, a, Vec3::ZERO, x, domain, false).unwrap();
+        let b = SurfOfExtrusion::new(&k, b, 3. * x, -x, domain, true).unwrap();
+        for (first, second) in [(&a, &b), (&b, &a)] {
+            let r = first
+                .intersect_with_surf_of_extrusion(&k, second, Some(tol))
+                .unwrap();
+            assert!(!r.needs_more_intersections);
+            assert_eq!(r.curve_types, [TsectCurveType::Tangent]);
+            let [line] = r.curves_3d.as_slice() else {
+                panic!("expected one ruling")
+            };
+            let span = line.natural_interval();
+            let start = line.evaluate_point(&k, span.min()).unwrap();
+            let end = line.evaluate_point(&k, span.max()).unwrap();
+            assert!((start == x && end == 2. * x) || (start == 2. * x && end == x));
+        }
     }
 
     /// check-once: a face whose surface is an extrusion (a plane or cylinder fillet's round

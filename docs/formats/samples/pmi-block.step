@@ -18,7 +18,7 @@ DATA;
 #11=DIRECTION('',(1.0,0.0,0.0));
 #12=DIRECTION('',(0.0,0.0,1.0));
 #13=AXIS2_PLACEMENT_3D('',#10,#12,#11);
-#14=PRODUCT('pmi-block','pmi-block','',(#3));
+#14=PRODUCT('','pmi-block','',(#3));
 #15=PRODUCT_DEFINITION_FORMATION('','',#14);
 #16=PRODUCT_DEFINITION('design','',#15,#4);
 #17=PRODUCT_DEFINITION_SHAPE('','',#16);
