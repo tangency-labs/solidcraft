@@ -37,6 +37,14 @@
 //!
 //! Deviations: no upstream counterpart.
 
+mod arrange;
+mod certify;
+pub mod moves;
+pub mod one_sided;
+pub mod planar;
+pub mod shadow;
+pub mod traced;
+
 use crate::eval::geometry::{Curve, Frame, Surface};
 use crate::math::det;
 
@@ -97,6 +105,24 @@ pub enum Refusal {
     /// revolution screwed about an axis not parallel to its own: its characteristic is no line
     /// or circle.
     ScrewOffAxis,
+    /// The region a section sweeps in its plane: no loops put together from its boundary's curves
+    /// are shown to bound it (pieces of it meet tangentially, or are shorter than the joining
+    /// tolerance).
+    Region,
+    /// A section given in a plane whose axes are not finite unit vectors square to each other,
+    /// a corner that is not finite, or a tolerance that is not finite and positive.
+    Section,
+    /// A motion that does not keep the plane of the section it moves on itself.
+    OutOfPlane,
+    /// A path or an envelope that no curve fits within the tolerance.
+    Fit,
+    /// A section, its motion or its plane so far from the origin that rounding hides what is no
+    /// smaller than the tolerance.
+    FarFromOrigin,
+    /// The caller's stop, asked while the region a section sweeps is built.
+    Cancelled,
+    /// The region a section sweeps takes more work to build and show right than is done for one.
+    TooMuchWork,
 }
 
 impl Refusal {
@@ -117,6 +143,23 @@ impl Refusal {
             }
             Refusal::OnAxis => "swept volume: a vertex on the turn's axis is not swept yet",
             Refusal::CurveKind => "swept volume: an edge without a NURBS form",
+            Refusal::Region => {
+                "swept volume: no loops put together are shown to bound the region the section sweeps"
+            }
+            Refusal::Section => {
+                "swept volume: the section's plane needs finite unit axes square to each other, finite corners and a finite positive tolerance"
+            }
+            Refusal::OutOfPlane => "swept volume: the motion leaves the plane of the section",
+            Refusal::Fit => {
+                "swept volume: a path the section's boundary runs along does not fit within the tolerance"
+            }
+            Refusal::FarFromOrigin => {
+                "swept volume: the section or its motion is too far from the origin for its numbers to hold the tolerance"
+            }
+            Refusal::Cancelled => "swept volume: stopped by the caller",
+            Refusal::TooMuchWork => {
+                "swept volume: showing the region the section sweeps right takes more work than is done for one"
+            }
             Refusal::ScrewOffAxis => {
                 "swept volume: a cylinder, cone or torus screwed about an axis other than its own has no exact characteristic yet"
             }
@@ -228,6 +271,17 @@ impl Motion {
         }
     }
 
+    /// How much more the velocity is a step `e` from any point (it is affine in the point).
+    #[must_use]
+    pub fn velocity_change(&self, e: V) -> V {
+        match *self {
+            Motion::Slide { .. } => [0.0; 3],
+            Motion::Turn { axis, angle, .. } | Motion::Screw { axis, angle, .. } => {
+                mul(cross(axis, e), angle)
+            }
+        }
+    }
+
     /// `n · v` at `p` for the outward normal `n`: positive where the boundary leaves the solid
     /// (a front point), negative where it enters, zero on a characteristic.
     #[must_use]
@@ -258,11 +312,20 @@ impl Motion {
 
     /// The motion's end as an affine matrix in the row form a body's transform takes: rows 0-2
     /// the images of x, y and z, row 3 the move of the origin (`p' = p·A + t`).
+    ///
+    /// The rows are the directions turned, not differences of moved points: those round at the
+    /// size of the axis's distance, and a body turned by axes that far off unit and square has
+    /// circles off their own frames.
     #[must_use]
     pub fn end_matrix(&self) -> [[f64; 4]; 4] {
         let o = self.at([0.0; 3], 1.0);
         let row = |e: V| {
-            let q = sub(self.at(e, 1.0), o);
+            let q = match *self {
+                Motion::Slide { .. } => e,
+                Motion::Turn { axis, angle, .. } | Motion::Screw { axis, angle, .. } => {
+                    turn([0.0; 3], axis, angle, e)
+                }
+            };
             [q[0], q[1], q[2], 0.0]
         };
         [
@@ -1603,6 +1666,71 @@ pub struct ScrewFrame {
     pub lead: f64,
 }
 
+/// One outline piece's shadow in the half-plane: where it starts and ends.
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowEnds {
+    /// `ζ` at its first point.
+    pub first: f64,
+    /// `ζ` at its last point.
+    pub last: f64,
+    /// The corner it starts at; `None` where it comes into the reach there.
+    pub from: Option<u32>,
+    /// The corner it ends at; `None` where it leaves the reach there.
+    pub to: Option<u32>,
+}
+
+/// The shadow pieces linked into closed loops of the half-plane, each as the pieces' indices in
+/// order. A piece that ends at a corner goes on with the piece that starts at the same corner. One
+/// that leaves the reach goes on, along the reach's edge, with the piece that comes back
+/// nearest to it the way the outline runs there: the shadow of a face's boundary taken round its
+/// outward normal runs with the shadow on its right, so along the reach's edge, where the shadow
+/// lies nearer the axis, it runs towards −ζ. `None` where the pieces do not close up, a corner starts two
+/// pieces, or two pieces that leave go on with one that comes back: along the reach's edge the
+/// ends then do not take turns, and which belong together is not known.
+#[must_use]
+pub fn link_shadow_pieces(pieces: &[ShadowEnds]) -> Option<Vec<Vec<usize>>> {
+    let next_of = |i: usize| -> Option<usize> {
+        let p = pieces.get(i)?;
+        let Some(corner) = p.to else {
+            // the comeback below its end along the reach's edge, nearest it
+            return pieces
+                .iter()
+                .enumerate()
+                .filter(|(_, q)| q.from.is_none() && q.first <= p.last)
+                .max_by(|a, b| a.1.first.total_cmp(&b.1.first))
+                .map(|(j, _)| j);
+        };
+        let mut found = pieces
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| q.from == Some(corner));
+        let one = found.next().map(|(j, _)| j);
+        // a corner where two outline pieces start is not one loop's
+        found.next().is_none().then_some(one).flatten()
+    };
+    let mut used = vec![false; pieces.len()];
+    let mut loops = Vec::new();
+    for start in 0..pieces.len() {
+        if used.get(start).copied().unwrap_or(true) {
+            continue;
+        }
+        let mut lp = Vec::new();
+        let mut at = start;
+        loop {
+            if core::mem::replace(used.get_mut(at)?, true) {
+                return None;
+            }
+            lp.push(at);
+            at = next_of(at)?;
+            if at == start {
+                break;
+            }
+        }
+        loops.push(lp);
+    }
+    Some(loops)
+}
+
 impl ScrewFrame {
     /// The frame of a screw motion; `None` for a slide or a turn, or a motion that does not pass
     /// [`Motion::checked`].
@@ -1650,6 +1778,13 @@ impl ScrewFrame {
         let turns = ((near - theta) / tau).round();
         theta += turns * tau;
         Some((rho, theta, z - self.lead * theta))
+    }
+
+    /// The distance of `p` from the axis.
+    #[must_use]
+    pub fn radius(&self, p: V) -> f64 {
+        let d = sub(p, self.origin);
+        norm(sub(d, mul(self.axis, dot(d, self.axis))))
     }
 
     /// The point with screw coordinates `(ρ, θ, ζ)`.
@@ -1733,6 +1868,65 @@ impl ScrewFrame {
         Some(out)
     }
 
+    /// The lowest and highest heights along the axis of a body with faces on `surfaces`, edges
+    /// on `curves` and corners `points`, where they are known exactly: the height is linear, so
+    /// on a plane or on a cylinder or cone about the axis (no point of either is a height's
+    /// extreme inside it) it is extreme on the face's edges; on a line at its ends, and on a
+    /// circle `r · |a − (a · n) n|` either side of its centre's (`n` its axis), which bounds an
+    /// arc of it too. `None` for any other face or edge (the caller bounds the body some other
+    /// way).
+    #[must_use]
+    pub fn exact_heights(
+        &self,
+        surfaces: &[Surface],
+        curves: &[Curve],
+        points: &[V],
+    ) -> Option<[f64; 2]> {
+        let about_axis = |frame: &Frame| {
+            norm(cross(z_of(frame), self.axis)) <= 1e-12 && {
+                let d = sub(frame.origin, self.origin);
+                norm(sub(d, mul(self.axis, dot(d, self.axis)))) <= 1e-12 * (1.0 + norm(d))
+            }
+        };
+        for s in surfaces {
+            match s {
+                Surface::Plane { .. } | Surface::PlaneThrough { .. } => {}
+                Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. }
+                    if about_axis(frame) => {}
+                _ => return None,
+            }
+        }
+        let mut out = [f64::INFINITY, f64::NEG_INFINITY];
+        let mut take = |lo: f64, hi: f64| out = [out[0].min(lo), out[1].max(hi)];
+        for c in curves {
+            match c {
+                Curve::Line { .. } => {}
+                Curve::Circle { frame, radius } => {
+                    let n = z_of(frame);
+                    let off = radius * norm(sub(self.axis, mul(n, dot(self.axis, n))));
+                    let h = self.height(frame.origin);
+                    take(h - off, h + off);
+                }
+                _ => return None,
+            }
+        }
+        for p in points {
+            let h = self.height(*p);
+            take(h, h);
+        }
+        (out[0] <= out[1]).then_some(out)
+    }
+
+    /// The lowest and highest heights of a tool's part within the reach, from its shadow there:
+    /// its points' `ζ` within `zeta` and their angles within `theta` (radians, unwrapped), so
+    /// their heights `ζ + lead · θ` within these.
+    #[must_use]
+    pub fn heights_within(&self, zeta: [f64; 2], theta: [f64; 2]) -> [f64; 2] {
+        let a = self.lead * theta[0];
+        let b = self.lead * theta[1];
+        [zeta[0] + a.min(b), zeta[1] + a.max(b)]
+    }
+
     /// How far from the axis a body inside the box from `lo` to `hi` can reach: the farthest of
     /// its eight corners.
     #[must_use]
@@ -1766,11 +1960,13 @@ impl ScrewFrame {
         (span >= 0.0 && span < tau).then_some((angle + span) / tau)
     }
 
-    /// The distance an outline curve's fit may stray from its exact shadow: 1e-8 of the farthest
-    /// of `points` from the frame's origin, and at least 1e-8.
+    /// The distance an outline curve's fit may stray from its exact shadow: 2e-7 of the farthest
+    /// of `points` from the frame's origin, and at least 2e-7. A cut's volume moves by about this
+    /// times its walls' area, a few parts in ten million of it; a tighter fit only adds spans to
+    /// every wall the screw sweeps.
     #[must_use]
     pub fn shadow_tolerance(&self, points: &[V]) -> f64 {
-        1e-8 * points
+        2e-7 * points
             .iter()
             .map(|p| norm(sub(*p, self.origin)))
             .fold(1.0, f64::max)
@@ -2576,6 +2772,82 @@ mod tests {
     }
 
     use super::*;
+
+    /// A turn's or a screw's end matrix is a rotation to rounding however far its axis is, and
+    /// moves a point where the motion does.
+    #[test]
+    fn an_end_matrix_far_from_its_axis_is_a_rotation() {
+        let axis = unit([0.48, -0.6, 0.64]).unwrap();
+        for (point, axis) in [
+            ([0.0, 29.4, 0.0], [0.0, 0.0, 1.0]),
+            ([-1300.0, 2100.0, 40_000.0], axis),
+        ] {
+            for k in 1..60_u8 {
+                let angle = 0.1 * f64::from(k);
+                for motion in [
+                    Motion::Turn { point, axis, angle },
+                    Motion::Screw {
+                        point,
+                        axis,
+                        angle,
+                        rise: 7.0,
+                    },
+                ] {
+                    let m = motion.end_matrix();
+                    let rows = [0, 1, 2].map(|i| [m[i][0], m[i][1], m[i][2]]);
+                    for (i, a) in rows.iter().enumerate() {
+                        for (j, b) in rows.iter().enumerate() {
+                            let expected = if i == j { 1.0 } else { 0.0 };
+                            let off = (dot(*a, *b) - expected).abs();
+                            assert!(off <= 8.0 * f64::EPSILON, "{motion:?}: {i} {j} {off:e}");
+                        }
+                    }
+                    let p = [3.0, -5.0, 11.0];
+                    let to = motion.at(p, 1.0);
+                    for c in 0..3 {
+                        let q = m[3][c] + (0..3).map(|i| p[i] * m[i][c]).sum::<f64>();
+                        assert!(
+                            (q - to[c]).abs() <= 1e-15 * 60_000.0,
+                            "{motion:?}: {q} {to:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The outline's pieces linked by their corners and, where it leaves the reach, by turns along
+    /// the reach's edge.
+    #[test]
+    fn a_shadow_links_by_its_corners_and_its_turns_along_the_reach() {
+        let piece = |first: f64, last: f64, from: Option<u32>, to: Option<u32>| ShadowEnds {
+            first,
+            last,
+            from,
+            to,
+        };
+        let bar = [
+            piece(1.0, 1.1, None, Some(7)),
+            piece(-0.9, -1.0, None, None),
+            piece(1.1, 1.0, Some(7), None),
+        ];
+        // the second leaves with nothing below it to go on with
+        assert_eq!(link_shadow_pieces(&bar), None);
+        let bar = [
+            piece(-1.0, 0.0, None, Some(7)),
+            piece(0.0, 1.0, Some(7), None),
+        ];
+        assert_eq!(link_shadow_pieces(&bar), Some(vec![vec![0, 1]]));
+        // two that leave above one that comes back: which goes on with it is not known
+        let nested = [piece(-1.0, 2.0, None, None), piece(-2.0, 1.0, None, None)];
+        assert_eq!(link_shadow_pieces(&nested), None);
+        // corners a hair apart are told apart
+        let near = [
+            piece(0.0, 1e-9, Some(1), Some(2)),
+            piece(1e-9, 0.0, Some(3), Some(1)),
+        ];
+        assert_eq!(link_shadow_pieces(&near), None);
+    }
 
     /// A degree-1 spline from (0, 0, 0) to (0, 0, 4) between two planes turns between them as the
     /// line does (a lofted bar's edges are such splines); a spline whose middle point stands off
