@@ -7,9 +7,9 @@
 //! list holds the other places: a tool that comes to build a size between three or more needs no
 //! other form.
 
+use cad_geom::constraint::values::distinct_points;
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::Vec3Geom as _;
 
 use crate::{Expr, Position};
 
@@ -35,13 +35,19 @@ const ONE_PLACE: f64 = solidcraft_geom::LINEAR_TOL;
 
 impl SizePlaces {
     /// What a feature saves of the places a command was given: its own size, the first one's, and
-    /// the rest. One size at every place is that size alone. `None` where no place was given.
-    pub fn of_given(given: Vec<(Vec3, Expr)>) -> Option<(Expr, Option<SizePlaces>)> {
+    /// the places with the other sizes. `None` where no place was given.
+    pub fn of_given(given: Vec<(Vec3, Expr)>) -> Option<(Expr, SizePlaces)> {
         let mut given = given.into_iter();
-        let (at, first) = given.next()?;
-        let then: Vec<SizePlace> = given.map(|(at, size)| SizePlace { at: Position(at), size }).collect();
-        let varies = then.iter().any(|place| place.size != first);
-        Some((first, varies.then_some(SizePlaces { at: Position(at), then })))
+        let (at, own) = given.next()?;
+        let then = given.map(|(at, size)| SizePlace { at: Position(at), size }).collect();
+        Some((own, SizePlaces { at: Position(at), then }))
+    }
+
+    /// Whether every place has the size written at the first, `own`. A tool that takes places
+    /// anywhere can then save that size alone; one that checks where they are keeps them, so that
+    /// a place that is off is refused whatever its size.
+    pub fn all_one_size(&self, own: &Expr) -> bool {
+        self.then.iter().all(|place| place.size == *own)
     }
 
     /// Move every place by `m`, for a feature that keeps them in a frame other than the one its
@@ -75,7 +81,7 @@ impl SizePlaces {
 /// `places` says where the two go ("one at each end of the edge").
 pub fn places_problem(points: &[Vec3], places: &str) -> Option<String> {
     match points {
-        [a, b] if a.dist(*b) <= ONE_PLACE => Some(format!("both sizes are at {a}: give two different places, {places}")),
+        [a, b] if !distinct_points(*a, *b, ONE_PLACE) => Some(format!("both sizes are at {a}: give two different places, {places}")),
         [_, _] => None,
         points => Some(count_problem(points.len(), places)),
     }
@@ -98,15 +104,17 @@ mod tests {
     }
 
     /// The first place's size is the feature's own and the others follow in the order given; one
-    /// size at every place is that size alone.
+    /// size at every place keeps its places, and is told apart.
     #[test]
     fn the_first_places_size_is_the_features_own() {
         let given = |sizes: &[&str]| sizes.iter().zip([0.0, 20.0, 40.0]).map(|(size, x)| (at(x), Expr::new(*size))).collect::<Vec<_>>();
         let (own, places) = SizePlaces::of_given(given(&["1", "w", "1"])).unwrap();
-        let places = places.unwrap();
         assert_eq!((own.as_str(), places.points()), ("1", vec![at(0.0), at(20.0), at(40.0)]));
+        assert!(!places.all_one_size(&own));
         assert_eq!(places.then.iter().map(|p| p.size.as_str()).collect::<Vec<_>>(), ["w", "1"]);
-        assert_eq!(SizePlaces::of_given(given(&["5", "5"])), Some((Expr::new("5"), None)));
+        let (own, places) = SizePlaces::of_given(given(&["5", "5"])).unwrap();
+        assert!(places.all_one_size(&own));
+        assert_eq!((own.as_str(), places.points()), ("5", vec![at(0.0), at(20.0)]));
         assert_eq!(SizePlaces::of_given(Vec::new()), None);
     }
 

@@ -170,6 +170,6 @@ mod tests {
     fn saved_places_are_given_back_as_a_command_takes_them() {
         let given = json!({"sizes": [{"at": [0.0, 0.0, 0.0], "size": "1"}, {"at": [20.0, 0.0, 0.0], "size": "w"}]});
         let (own, places) = solidcraft_doc::SizePlaces::of_given(read(&given).unwrap()).unwrap();
-        assert_eq!(given_back(&own, &places.unwrap(), &|p| p, &|e| json!(e.as_str())), given);
+        assert_eq!(given_back(&own, &places, &|p| p, &|e| json!(e.as_str())), given);
     }
 }

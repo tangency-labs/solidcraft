@@ -1448,7 +1448,10 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
 /// ([`varying_size`]). Whether it stays on one side of zero over the sheet is the kernel's to check.
 fn thicken_thickness(s: &Session, p: &Value, cmd: &str) -> Result<(Expr, Option<solidcraft_doc::SizePlaces>)> {
     if let Some(Value::Object(varying)) = p.get("thickness") {
-        return varying_size(s, varying, "thickness", solidcraft_doc::VARYING_THICKNESS_PLACES, cmd);
+        // the places can be anywhere, so one size at each is one thickness, saved as one
+        let (thickness, places) = varying_size(s, varying, "thickness", solidcraft_doc::VARYING_THICKNESS_PLACES, cmd)?;
+        let varies = !places.all_one_size(&thickness);
+        return Ok((thickness, varies.then_some(places)));
     }
     let thickness = required_expr(p, "thickness", cmd, "`thickness` is required")?;
     check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
@@ -10100,6 +10103,56 @@ mod tests {
         assert!((again - 800.0).abs() < 1e-6 && varies(&s), "varying again: {again}");
         let same = redefine(&mut s, along_x(0.0, 1.0, 20.0, 1.0));
         assert!((same - 400.0).abs() < 1e-6 && !varies(&s), "1 at both ends: {same}");
+    }
+
+    /// The thickness an edit gives is read in the design's units before it is compared with the
+    /// stored one (#34045), as the command reads it. The sheet 1 to 3 mm thick (800), the design
+    /// then in inches: `1` is 1 in = 25.4 mm, a new thickness everywhere (400 · 25.4 = 10160), not
+    /// the stored 1 mm; `1 mm` leaves it varying.
+    #[test]
+    fn thicken_redefine_reads_the_thickness_in_the_designs_units() {
+        let mut s = Session::default();
+        square_sheet_20(&mut s);
+        run(&mut s, "surface.thicken", rising_1_to_3());
+        run(&mut s, "document.units", json!({"units": "in"}));
+        for (thickness, want, varies) in [(json!("1 mm"), 800.0, true), (json!("1"), 10160.0, false)] {
+            let params = json!({"bodies": ["Sheet"], "thickness": thickness, "body_name": "Wedge"});
+            run(&mut s, "timeline.redefine", json!({"feature": "Thicken", "command": "surface.thicken", "params": params}));
+            assert!((volume(&s, "Wedge") - want).abs() < 1e-6, "{thickness}: {}", volume(&s, "Wedge"));
+            assert_eq!(feature_in_file(&s, "Thicken").get("varying").is_some(), varies, "{thickness}");
+        }
+    }
+
+    /// `timeline.add` of the Thicken 1 to 3 mm thick across the sheet (#34045), onto the same sheet
+    /// in a design whose features have other ids: as `timeline.inspect` has it, and as its file has
+    /// it, with what the varying thickness was saved with, it builds the same 800 with nothing
+    /// said. One whose thickness an older build made 2 builds as that build showed, 2 everywhere
+    /// (20 · 20 · 2 = 800 too, but 2 high, not 3), and the reply says the sizes are dropped.
+    #[test]
+    fn a_varying_thickness_is_kept_or_said_to_be_dropped_by_timeline_add() {
+        let mut s = Session::default();
+        square_sheet_20(&mut s);
+        run(&mut s, "surface.thicken", rising_1_to_3());
+        let inspected = run(&mut s, "timeline.inspect", json!({"feature": "Thicken"}));
+        let in_file = feature_in_file(&s, "Thicken");
+        assert!(in_file.get("distances_saved_with").is_some(), "{in_file}");
+        let mut changed = in_file.clone();
+        changed["thickness"] = json!("2");
+        for (mut feature, high, dropped) in [(inspected, 3.0, false), (in_file, 3.0, false), (changed, 2.0, true)] {
+            let mut t = Session::default();
+            run(&mut t, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0]}));
+            square_sheet_20(&mut t);
+            // a new id and input names, as the box has taken some
+            feature["id"] = json!(0);
+            feature.as_object_mut().unwrap().remove("param_names");
+            let reply = run(&mut t, "timeline.add", json!({ "feature": feature }));
+            assert!(reply["error"].is_null(), "{reply}");
+            assert!((volume(&t, "Wedge") - 800.0).abs() < 1e-6, "{}", volume(&t, "Wedge"));
+            assert!((bbox(&t, "Wedge").max.z - high).abs() < 1e-9, "{:?}", bbox(&t, "Wedge"));
+            let said = reply["warning"].as_str().unwrap_or_default();
+            assert_eq!(said.contains("the sizes it had (1 mm, 3 mm) are dropped"), dropped, "{reply}");
+            assert_eq!(said.is_empty(), !dropped, "{reply}");
+        }
     }
 
     /// The issue's sheet in a part moved 7 mm along x, shown at x 7…27. The points are given where

@@ -5006,17 +5006,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("start_offset").or_insert_with(|| stored_length(start));
     }
     // The Thicken window has one thickness box, which shows a varying thickness's first size
-    // (#34045): an edit that leaves it at that (as stored, or as a stored length) keeps the
-    // thickness varying, as Surface Extend's does; one that changes it makes that the thickness
-    // everywhere. The stored places are in the feature's component's frame, as `frames` leaves
-    // places the edit names, so they go in as they are.
+    // (#34045): an edit that leaves it at that (`is_stored_length`) keeps the thickness varying,
+    // as Surface Extend's does; one that changes it makes that the thickness everywhere.
+    // The stored places are in the feature's component's frame, as `frames` leaves places the
+    // edit names, so they go in as they are.
     if let FeatureKind::Thicken { thickness, varying: Some(places), .. } = &old.kind
         && cid == "surface.thicken"
         && let Some(parameters) = params.as_object_mut()
-        && parameters
-            .get("thickness")
-            .and_then(|given| crate::params::expr(&json!({ "t": given }), "t"))
-            .is_some_and(|given| given == *thickness || stored_length(thickness).as_str() == Some(given.as_str()))
+        && super::varying_size::is_stored_length(s, parameters.get("thickness"), thickness)
     {
         parameters.insert("thickness".into(), crate::schema::sizes::given_back(thickness, places, &|at| at, &stored_length));
     }

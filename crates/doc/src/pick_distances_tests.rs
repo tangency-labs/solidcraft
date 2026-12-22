@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::format::{FORMAT, format_string};
-use crate::{Document, FeatureKind};
+use crate::{Document, Feature, FeatureKind};
 
 /// A Thicken of `Sheet` (made by a feature of its own, beside `Other`), 5 thick at (0, 0) and 10
 /// at (20, 0).
@@ -38,7 +38,8 @@ fn varies(d: &Document) -> bool {
     matches!(&d.features[2].kind, FeatureKind::Thicken { varying: Some(_), .. })
 }
 
-/// The file says what the varying thickness goes with, its sheet by the feature that made it; an
+/// The file says what the varying thickness goes with, its sheet by the feature that made it and
+/// by its name; an
 /// open design doesn't, and a file nothing changed opens as it was with nothing said. A Thicken
 /// with one thickness says nothing.
 #[test]
@@ -46,7 +47,7 @@ fn a_varying_thickness_is_saved_with_what_it_goes_with() {
     let d = varying();
     let file = saved(&d);
     let sheet = d.features[0].id;
-    assert_eq!(file["features"][2]["distances_saved_with"], json!({"distance": "5", "settings": {"bodies": [[sheet, 0]]}}));
+    assert_eq!(file["features"][2]["distances_saved_with"], json!({"distance": "5", "settings": {"bodies": [[sheet, 0]]}, "sheets": ["Sheet"]}));
     let opened = through_an_older_build(|_| {});
     assert_eq!(opened.features[2].kind, d.features[2].kind);
     assert!(matches!(&opened.features[2].kind, FeatureKind::Thicken { distances_saved_with: None, .. }));
@@ -113,5 +114,50 @@ fn a_varying_thickness_an_older_build_left_alone_is_kept() {
     for (what, edit) in edits {
         let opened = through_an_older_build(edit);
         assert!(varies(&opened) && opened.load_warnings.is_empty(), "{what}: {:?}", opened.load_warnings);
+    }
+}
+
+/// A Thicken given on its own (`timeline.add`) is settled against the design it goes into. As its
+/// file has it, it keeps its varying thickness there, and in another design whose `Sheet` has a
+/// maker of another id; so it does in its own with the sheet given a new name since. One an older
+/// build made 7 thick, gave another sheet or moved to another part is dropped and named; so is
+/// one whose sheet has another name in another design, which can't be told from another sheet.
+#[test]
+fn a_varying_thickness_given_on_its_own_is_checked_against_the_design_it_goes_into() {
+    let file = saved(&varying());
+    let mut its_own = varying();
+    let slab = its_own.features.pop().unwrap();
+    let mut renamed = its_own.clone();
+    renamed.features[0].body_names = vec!["Top".into()];
+    let mut another = Document::new("Another");
+    for name in ["Base", "Sheet", "Top"] {
+        let id = another.add_feature(serde_json::from_value(json!({"type": "patch"})).unwrap(), Some(name)).unwrap();
+        another.feature_mut(id).unwrap().body_names = vec![name.into()];
+    }
+    let as_saved: fn(&mut Value) = |_| {};
+    let new_name: fn(&mut Value) = |f| f["bodies"] = json!(["Top"]);
+    let cases: [(&str, &Document, fn(&mut Value), bool); 8] = [
+        ("its own design", &its_own, as_saved, true),
+        ("another design", &another, as_saved, true),
+        ("a new name", &renamed, new_name, true),
+        ("another name in another design", &another, new_name, false),
+        ("the thickness", &its_own, |f| f["thickness"] = json!("7"), false),
+        ("the thickness, another design", &another, |f| f["thickness"] = json!("7"), false),
+        ("another sheet", &its_own, |f| f["bodies"] = json!(["Other"]), false),
+        ("another part", &another, |f| f["component"] = json!(1), false),
+    ];
+    for (what, design, edit, kept) in cases {
+        let mut f = file["features"][2].clone();
+        edit(&mut f);
+        let saved_with = serde_json::from_value(f.as_object_mut().unwrap().remove("distances_saved_with").unwrap()).unwrap();
+        let mut feature: Feature = serde_json::from_value(f).unwrap();
+        let said = crate::settle_recorded(&mut feature, saved_with, design);
+        assert_eq!(said.is_none(), kept, "{what}: {said:?}");
+        assert!(said.is_none_or(|said| said.contains("the sizes it had (5 mm, 10 mm) are dropped")), "{what}");
+        let FeatureKind::Thicken { varying, distances_saved_with, .. } = &feature.kind else { panic!("{what}") };
+        assert_eq!((varying.is_some(), distances_saved_with.is_some()), (kept, false), "{what}");
+        if what == "its own design" {
+            assert_eq!(feature.kind, slab.kind);
+        }
     }
 }

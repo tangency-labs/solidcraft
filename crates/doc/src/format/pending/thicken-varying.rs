@@ -9,6 +9,7 @@
 //! With it, the feature also saves `distances_saved_with`: the thickness it goes with as
 //! `distance`, and in `settings` the sheets as `bodies` (each the id of the feature that made it
 //! and its place among that feature's bodies), `body_features`, and the feature's `component`
-//! where it isn't the root. An older build writes both back as they came, whatever it did to the
+//! where it isn't the root; and the sheets' names as `sheets`, for a feature given on its own to
+//! `timeline.add`. An older build writes both back as they came, whatever it did to the
 //! feature; where the thickness, the sheets or the component are not the same any more, this build
 //! drops them with a warning, and the sheet is `thickness` thick everywhere, as that build showed.
