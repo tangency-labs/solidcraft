@@ -6,6 +6,7 @@ use crate::EmbossFace;
 use crate::apply_point;
 use crate::sheet;
 use cad_geom::det::DetMath;
+use cad_geom::extrude::WallSection;
 use cad_geom::plane_geom::FaceOntoPlane;
 use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
@@ -294,7 +295,7 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
 /// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
 /// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
 pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, at: Option<&crate::Mat>) -> Result<Vec<Traced>> {
-    let FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, whole_curves, symmetric } = &f.kind else {
+    let FeatureKind::Rib { sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric } = &f.kind else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
     let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
@@ -307,6 +308,11 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     if !(t > 0.0) {
         return Err(DocError::Invalid("the rib thickness must be positive".into()));
     }
+    let angle = draft.as_deref().map(|e| val(vals, e, Kind::Angle)).transpose()?.unwrap_or_default();
+    if !angle.is_finite() || angle.abs() >= std::f64::consts::FRAC_PI_2 {
+        return Err(DocError::Invalid("the rib draft angle must be between −90° and 90°".into()));
+    }
+    let draft = RibDraft { angle, pull: pull.map(|d| at.map_or(d.0, |m| crate::apply_vector(m, d.0))) };
     let depth = match depth {
         Some(e) => Some(val(vals, e, Kind::Length)?)
             .filter(|d| *d > 0.0)
@@ -329,9 +335,9 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     let mut tools = Vec::new();
     for g in &groups {
         tools.push(if *normal {
-            rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves, *symmetric)?
+            rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves, *symmetric, draft)?
         } else {
-            rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric)?
+            rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric, draft)?
         });
     }
     Ok(tools)
@@ -406,21 +412,27 @@ pub(super) fn planar_normal_at(b: &Body, p: Vec3) -> Option<Vec3> {
 /// whole the way the chain goes (a spline or an ellipse arc is many segments): the first toward
 /// the second and each next one on from where the one before ends.
 fn chain_points(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec2>> {
-    let mut curves: Vec<Vec<Seg2>> = Vec::with_capacity(ids.len());
-    for id in ids {
+    sample_chain(ss, ids, None)
+}
+
+/// When requested, record the source curve and whether we walked it backwards for each chord.
+fn sample_chain(ss: &SolvedSketch, ids: &[String], mut sources: Option<&mut Vec<(usize, bool)>>) -> Result<Vec<Vec2>> {
+    let mut curves = Vec::with_capacity(ids.len());
+    for (index, id) in ids.iter().enumerate() {
         let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
         let segs = ss.sketch.segs(ci);
         if !segs.is_empty() {
-            curves.push(segs);
+            curves.push((index, segs));
         }
     }
     let ends = |segs: &[Seg2]| segs.first().map(Seg2::start).zip(segs.last().map(Seg2::end));
+    let steps = |s: &Seg2| if matches!(s, Seg2::Line { .. }) { 1 } else { 24 };
     let mut chain: Vec<Seg2> = Vec::new();
-    for (k, segs) in curves.iter().enumerate() {
+    for (k, (index, segs)) in curves.iter().enumerate() {
         let Some((start, end)) = ends(segs) else { continue };
         let back = match chain.last().map(Seg2::end) {
             Some(at) => end.dist(at) < start.dist(at),
-            None => curves.get(k + 1).and_then(|next| ends(next)).is_some_and(|(s, e)| start.dist(s) < 1e-6 || start.dist(e) < 1e-6),
+            None => curves.get(k + 1).and_then(|(_, next)| ends(next)).is_some_and(|(s, e)| start.dist(s) < 1e-6 || start.dist(e) < 1e-6),
         };
         let run: Vec<Seg2> = if back { segs.iter().rev().map(Seg2::reversed).collect() } else { segs.clone() };
         if let (Some(at), Some(first)) = (chain.last().map(Seg2::end), run.first())
@@ -428,12 +440,15 @@ fn chain_points(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec2>> {
         {
             return Err(DocError::Invalid("the rib curves are not connected end to end".into()));
         }
+        if let Some(sources) = &mut sources {
+            sources.extend(std::iter::repeat_n((*index, back), run.iter().map(steps).sum()));
+        }
         chain.extend(run);
     }
     let Some(first) = chain.first() else { return Err(DocError::Invalid("no curves".into())) };
     let mut pts = vec![first.start()];
     for s in &chain {
-        let n = if matches!(s, Seg2::Line { .. }) { 1 } else { 24 };
+        let n = steps(s);
         for k in 1..=n {
             pts.push(s.point_at(k as f64 / n as f64));
         }
@@ -489,6 +504,45 @@ fn contour_profile(ss: &SolvedSketch, ids: &[String]) -> Result<(Vec<Seg2>, Vec<
     Ok((segs, drawn))
 }
 
+/// Draft the sides of each wall before trimming it to the part and joining the other walls.
+/// Use the extrusion's face roles so neither its ends nor the supporting part can taper.
+#[derive(Clone, Copy)]
+struct RibDraft {
+    angle: f64,
+    pull: Option<Vec3>,
+}
+
+impl RibDraft {
+    fn wall(self, body: Body, profile: &crate::lineage::ProfileRoles<'_>, plane: &Plane, section: WallSection) -> Result<Traced> {
+        if self.angle == 0.0 {
+            return Ok(profile.tool(body, None));
+        }
+        let unknown = || DocError::Invalid("could not identify both sides of the rib for draft".into());
+        let roles = body.history().and_then(|h| profile.of(h)).filter(|roles| roles.len() == body.face_count()).ok_or_else(unknown)?;
+        // In plane the two caps carry the thickness. Along the normal each curve has an
+        // offset on either side. An open end also has a wall role, but is not an offset.
+        let wanted: std::collections::BTreeSet<String> = match profile.thin {
+            Some(thin) => thin.curves.iter().flat_map(|id| [format!("wall:{id}:left"), format!("wall:{id}:right")]).collect(),
+            None => ["start".into(), "end".into()].into(),
+        };
+        let mut faces = Vec::new();
+        let mut found = std::collections::BTreeSet::<&String>::new();
+        for (i, names) in roles.iter().enumerate() {
+            if names.iter().any(|name| wanted.contains(name)) {
+                faces.push(i);
+                found.extend(names);
+            }
+        }
+        if faces.len() < 2 || !wanted.iter().all(|role| found.contains(role)) {
+            return Err(unknown());
+        }
+        let (neutral, pull) =
+            section.draft_plane(plane, self.pull).ok_or_else(|| DocError::Invalid("the rib draft needs a pull direction".into()))?;
+        let drafted = kernel::draft_faces(&body, &faces, &neutral, pull, self.angle)?;
+        Ok(Traced::made(body, Some(roles)).then(drafted))
+    }
+}
+
 /// A rib wall: the band swept from the curves across the plane by `depth` (or to the body),
 /// `t` thick about the sketch plane.
 #[allow(clippy::too_many_arguments)]
@@ -502,6 +556,7 @@ fn rib_tool(
     extend: bool,
     whole_curves: bool,
     symmetric: bool,
+    draft: RibDraft,
 ) -> Result<Traced> {
     let mut pts = chain_points(ss, ids)?;
     // The curves as drawn, from where `pts` starts, before its ends are run on.
@@ -571,6 +626,11 @@ fn rib_tool(
     if flip {
         n = n * -1.0;
     }
+    let finish = |body: Body, region: &Region2| {
+        let profile = crate::lineage::ProfileRoles::swept(Some(ss), Some(region));
+        let ends = drawn.ok_or_else(|| DocError::Invalid("empty rib curve".into()))?;
+        draft.wall(body, &profile, &ss.plane, WallSection::Path { ends, direction: n, reverse: !(symmetric && flip) })
+    };
     // From each point of the curves, across the plane until the body begins (or `depth`);
     // walls that reach the body go a little into it so they merge with it, never more than
     // half through the material there, so a rib on a floor thinner than the overlap does not
@@ -656,6 +716,19 @@ fn rib_tool(
         Ok(wall)
     };
     let wall = run_side(n);
+    // Both sides, each to its own next face. A side that faces no body stays on the curves, and
+    // the wall is then the one-sided wall toward the other: built as that one is below, its side
+    // along the curves the curves themselves, not a point for every sample (which left the wall's
+    // free side as many faces as samples, #32930).
+    let back = if symmetric { Some(run_side(n * -1.0)) } else { None };
+    if let (Err(e), Some(Err(_))) = (&wall, &back) {
+        return Err(e.clone());
+    }
+    let (n, wall, back) = match (wall, back) {
+        (Err(_), Some(back)) => (n * -1.0, back, None),
+        (wall, Some(Err(_))) => (n, wall, None),
+        (wall, back) => (n, wall, back),
+    };
     // The wall's end is straight across the plane, square to the curve. Where the curve ends on a
     // wall of the part that is not square to it, that leaves a wedge of air between the rib and
     // the wall (#31260): from the end's edge, `tip` to `tip + n * h`, the points where a run on
@@ -696,21 +769,11 @@ fn rib_tool(
         let (dir0, dir1) = cad_geom::vec_geom::end_directions(&along, chord);
         (end_fill(q0, h0, dir0), end_fill(q1, h1, dir1))
     };
-    if symmetric {
-        // Both sides, each to its own next face: one band about the curves, its ends square. A
-        // side that faces no body stays on the curves, so the wall grows to the other alone.
-        let back = run_side(n * -1.0);
-        if let (Err(e), Err(_)) = (&wall, &back) {
-            return Err(e.clone());
-        }
-        let side = |w: Result<Vec<(Vec2, f64)>>, n: Vec2| -> Vec<Vec2> {
-            match w {
-                Ok(w) => w.iter().map(|(q, h)| *q + n * *h).collect(),
-                Err(_) => along.clone(),
-            }
-        };
-        let mut poly = side(wall, n);
-        poly.extend(side(back, n * -1.0).into_iter().rev());
+    if let Some(back) = back {
+        // Both sides reach a body: one band about the curves, its ends square.
+        let side = |w: Result<Vec<(Vec2, f64)>>, n: Vec2| -> Result<Vec<Vec2>> { Ok(w?.iter().map(|(q, h)| *q + n * *h).collect()) };
+        let mut poly = side(wall, n)?;
+        poly.extend(side(back, n * -1.0)?.into_iter().rev());
         let mut lp = Loop2::polygon(&poly);
         if lp.signed_area() < 0.0 {
             lp = lp.reversed();
@@ -718,7 +781,7 @@ fn rib_tool(
         let region = Region2 { outer: lp, holes: Vec::new() };
         let tools = kernel::extrude(&ss.plane, std::slice::from_ref(&region), -t / 2.0, t / 2.0)?;
         let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
-        return Ok(crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)).tool(body, None));
+        return finish(body, &region);
     }
     let wall = wall?;
     let mut along: Vec<Vec2> = wall.iter().map(|(q, _)| *q).collect();
@@ -736,7 +799,7 @@ fn rib_tool(
         };
         let tools = kernel::extrude_whole_sides(&ss.plane, std::slice::from_ref(&region), -t / 2.0, t / 2.0, &one_curve)?;
         let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
-        return Ok(crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)).tool(body, None));
+        return finish(body, &region);
     }
     let mut poly = along.clone();
     poly.extend(fills.1.iter().copied());
@@ -751,7 +814,7 @@ fn rib_tool(
     let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
     // Its two walls are the extrude's caps, `start` and `end`; its top, along the curve, the
     // curve's `side:<curve>` (#20622).
-    Ok(crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)).tool(body, None))
+    finish(body, &region)
 }
 
 /// A rib wall's outline with its side along the curves exact (#28220 audit, item 3): the
@@ -922,8 +985,10 @@ fn rib_tool_normal(
     flip: bool,
     whole_curves: bool,
     symmetric: bool,
+    draft: RibDraft,
 ) -> Result<Traced> {
-    let pts = chain_points(ss, ids)?;
+    let mut sources = Vec::new();
+    let pts = sample_chain(ss, ids, (draft.angle != 0.0).then_some(&mut sources))?;
     let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
     if !(len > 1e-9) {
         return Err(DocError::Invalid("a zero-length rib curve".into()));
@@ -1007,6 +1072,10 @@ fn rib_tool_normal(
         };
         if sign > 0.0 { (0.0, h, probes) } else { (-h, 0.0, probes) }
     };
+    let finish = |body, profile: &crate::lineage::ProfileRoles<'_>| {
+        let traced = draft.wall(body, profile, &ss.plane, WallSection::Profile { reverse: a == 0.0 })?;
+        Ok(if depth.is_none() { trim_rib_to_next_face(st, traced, &probes) } else { traced })
+    };
     let half = t / 2.0;
     // Its walls lie half the thickness beside its curves: named as a thin extrude's are, by the
     // curve and the side (#20622). Its ends are the extrude's caps.
@@ -1020,8 +1089,7 @@ fn rib_tool_normal(
         let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
         thin.owners = owners.iter().filter_map(|(seg, k)| k.map(|(k, left)| (*seg, k, left))).collect();
         let roles = crate::lineage::ProfileRoles { thin: Some(&thin), ..crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)) };
-        let traced = roles.tool(body, None);
-        return Ok(if depth.is_none() { trim_rib_to_next_face(st, traced, &probes) } else { traced });
+        return finish(body, &roles);
     }
     // The curves widened to `t`: each point offset by half the thickness along the miter of its
     // neighbours, both sides joined into one band.
@@ -1041,17 +1109,27 @@ fn rib_tool_normal(
         left.push(*p + n * (half * scale));
         right.push(*p - n * (half * scale));
     }
+    // Sampled arcs and splines produce straight chords. Their offsets cannot be matched
+    // against the original curves. Follow the band's two runs, skipping the square ends.
+    let mut owners = Vec::new();
+    if !sources.is_empty() && left.len() == pts.len() {
+        owners.extend(sources.iter().map(|&(i, back)| Some((i, !back))));
+        owners.push(None);
+        owners.extend(sources.iter().rev().map(|&(i, back)| Some((i, back))));
+        owners.push(None);
+    }
     left.extend(right.into_iter().rev());
     let mut lp = Loop2::polygon(&left);
     if lp.signed_area() < 0.0 {
         lp = lp.reversed();
+        owners.reverse();
     }
+    thin.owners = lp.segs.iter().zip(owners).filter_map(|(&s, owner)| owner.map(|(i, left)| (s, i, left))).collect();
     let region = Region2 { outer: lp, holes: Vec::new() };
     let tools = kernel::extrude(&ss.plane, std::slice::from_ref(&region), a, b)?;
     let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
     let roles = crate::lineage::ProfileRoles { thin: Some(&thin), ..crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)) };
-    let traced = roles.tool(body, None);
-    Ok(if depth.is_none() { trim_rib_to_next_face(st, traced, &probes) } else { traced })
+    finish(body, &roles)
 }
 
 /// For a normal-direction rib with default ("to the next face") depth, trim away any pieces of the
