@@ -829,10 +829,10 @@ pub fn solid_gap_at(
         }
         let placement = solidcore_ops::contact::GapPlacement::new(frame_a, frame_b, precision, cutoff)
             .map_err(|_| KernelError::Invalid("a gap needs valid placements, sufficient precision and a non-negative cutoff".into()))?;
-        if cutoff.is_finite() {
-            if placement.boxes_apart((a.exact_bounds()?, a.tolerance()), (b.exact_bounds()?, b.tolerance())).map_err(|e| failed(&e))? {
-                return Ok(BodyGap::Apart);
-            }
+        if cutoff.is_finite()
+            && placement.boxes_apart((a.exact_bounds()?, a.tolerance()), (b.exact_bounds()?, b.tolerance())).map_err(|e| failed(&e))?
+        {
+            return Ok(BodyGap::Apart);
         }
         if *remaining == 0 {
             return Ok(BodyGap::WorkLimit);
