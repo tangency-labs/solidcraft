@@ -9662,6 +9662,22 @@ mod dome_emboss {
         assert_eq!(classes, [PointClass::Inside, PointClass::Outside]);
     }
 
+    /// An emboss that takes the slab cropped under its profiles names the offset family in its saved
+    /// tag, as one that offsets the whole face does (#34218): the slab is an offset of the face's
+    /// pieces, so a build whose offset makes another evaluates the emboss again. The dome's face
+    /// reaches its pole, where it cannot be offset whole, so an emboss that builds on it took the
+    /// cropped slab.
+    #[test]
+    fn an_emboss_with_a_cropped_slab_names_the_offset_family() {
+        let mut s = dome();
+        let side = json!({"origin": [0, -60, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+        let at = nearest_on(&s, "Dome", Vec3::new(0.0, -20.0, 10.0));
+        let added = emboss_mark(&mut s, side, &[[-3.0, 8.0], [3.0, 12.0]], "Dome", at).unwrap();
+        assert!(added > 0.0, "{added}");
+        let tag = s.model.results.last().and_then(|r| r.result_tag()).unwrap_or_default();
+        assert!(tag.iter().any(|(family, _)| *family == "offset"), "{tag:?}");
+    }
+
     /// Over the pole, the dome's emboss is refused by name.
     #[test]
     fn an_emboss_over_a_dome_s_pole_is_refused_by_name() {

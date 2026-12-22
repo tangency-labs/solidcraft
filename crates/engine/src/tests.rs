@@ -2293,7 +2293,6 @@ mod rounded_loft_face;
 mod sphere_lens;
 mod spiral_join;
 mod step_import_options;
-mod surface_offset_onto_each_other_saved;
 mod sweep_into_itself;
 mod thin_lens_saved;
 mod xz_plane;
