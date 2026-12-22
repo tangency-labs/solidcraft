@@ -47,22 +47,139 @@ struct Revolve {
     opened_corner: f64,
     caps: bool,
 }
-/// Form Loft's fields. Its sections take the place of the source rows: each is a sketch of the
-/// list, whose curves are all of it unless the Form names some.
+/// Form Loft's fields. Its sections take the place of the source rows: each section is a source
+/// row of its own ([`source_row`]), a sketch of the list or a CAD body with its edges.
 struct Loft {
-    /// The sketch of each section in loft order, as an index into the list: [`UNRESOLVED`] for
-    /// one that is CAD edges or a sketch the list does not have.
-    rows: Vec<usize>,
-    /// The curves each section names, kept until its sketch is changed: none for the whole sketch.
-    curves: Vec<Vec<String>>,
-    /// Whether the rows still read the open Form's sections. Then the command is not given any
-    /// and keeps the Form's, CAD edges among them.
-    kept: bool,
+    /// The sections in loft order.
+    sections: Vec<Section>,
+    /// How many sections the open Form has: none for a new loft. While there are as many rows
+    /// and each still reads the Form's section of its place, the command is not given any and
+    /// keeps the Form's as they are saved.
+    saved: usize,
+    /// The row whose body and edges the shared pick state carries (`State::support`,
+    /// `State::support_edges`, `State::picking_support`), as the pipe's own do: the edges clicked
+    /// in the view go to it, and its edges are outlined.
+    active: Option<usize>,
     segments: String,
     layers: String,
     corner_angle: String,
     opened_corner: f64,
     caps: bool,
+}
+/// One section of a Form Loft, as a source row chooses it.
+#[derive(Clone, Debug)]
+struct Section {
+    /// 0 for a sketch, 1 for CAD edges, as the pipe's `source_kind`.
+    kind: usize,
+    /// The sketch, as an index into the list: [`UNRESOLVED`] for one the list does not have.
+    sketch: usize,
+    /// The curves of the sketch the section names, kept until its sketch is changed: none for
+    /// the whole sketch.
+    curves: Vec<String>,
+    /// The body, as an index into `State::supports`: [`UNRESOLVED`] for one it does not have.
+    support: usize,
+    /// The edges of the body, by the body's own indices.
+    edges: BTreeSet<usize>,
+    all_edges: bool,
+    /// A saved edge that the body no longer has: the edges must be picked again.
+    missing_edges: bool,
+    /// Whether the row still reads the open Form's section of its place, unchanged.
+    kept: bool,
+}
+impl Section {
+    /// A section that has nothing chosen yet: a sketch when there are any, else CAD edges, of
+    /// the body `support`.
+    fn new(sketches: &[(u64, String)], sketch: usize, support: usize) -> Self {
+        let kind = usize::from(sketches.is_empty());
+        Self { kind, sketch, curves: Vec::new(), support, edges: BTreeSet::new(), all_edges: false, missing_edges: false, kept: false }
+    }
+    /// The open Form's section `source`. Its edges are found in the model by `select_source`.
+    fn saved(sketches: &[(u64, String)], source: &PipeSource) -> Self {
+        let empty = Self { kept: true, ..Self::new(sketches, 0, 0) };
+        match source {
+            PipeSource::Sketch { sketch: id, curves } => {
+                Self { kind: 0, sketch: sketches.iter().position(|(n, _)| *n == id.0).unwrap_or(UNRESOLVED), curves: curves.clone(), ..empty }
+            }
+            PipeSource::Edges { .. } => Self { kind: 1, support: UNRESOLVED, missing_edges: true, ..empty },
+        }
+    }
+}
+impl Loft {
+    /// The active row, while it is CAD edges.
+    fn active_cad(&self) -> Option<&Section> {
+        self.active.and_then(|index| self.sections.get(index)).filter(|s| s.kind == 1)
+    }
+    /// Whether the rows are the open Form's sections, each unchanged: the command then keeps them.
+    fn kept(&self) -> bool {
+        self.saved == self.sections.len() && self.sections.iter().all(|s| s.kept)
+    }
+    /// What a change of row `index` does beyond the row: the row no longer reads the Form's
+    /// section, another sketch is taken whole, and a row of CAD edges becomes the active one.
+    /// The other rows keep what they have.
+    fn row_changed(&mut self, index: usize, changed: Changed) {
+        let Some(section) = self.sections.get_mut(index).filter(|_| changed != Changed::Nothing) else { return };
+        section.kept = false;
+        if changed == Changed::Sketch {
+            section.curves.clear();
+        }
+        if section.kind == 1 {
+            self.active = Some(index);
+        }
+    }
+    /// Add section: a last row with nothing chosen, while there are fewer than 32.
+    fn add(&mut self, sketches: &[(u64, String)]) {
+        if self.sections.len() < MAX_SECTIONS {
+            self.sections.push(Section::new(sketches, UNRESOLVED, UNRESOLVED));
+        }
+    }
+    /// Remove last, while there are more than two. The other rows keep what they have, so that
+    /// adding a row and taking it away again leaves the Form's sections as they are saved.
+    fn remove_last(&mut self) {
+        if self.sections.len() > 2 {
+            self.sections.pop();
+            self.active = self.active.filter(|&index| index < self.sections.len());
+        }
+    }
+}
+/// The labels and handles of a source row ([`source_row`]).
+struct RowText<'a> {
+    /// The label of the choice between a sketch and CAD edges.
+    source: &'a str,
+    sketch: &'a str,
+    body: &'a str,
+    pick: &'a str,
+    /// The line that counts the picked edges.
+    count: &'a dyn Fn(usize) -> String,
+    /// The line shown while the row has no source.
+    required: &'a str,
+    /// The start of each handle: `forms_pipe` gives `forms_pipe_source_kind`, `forms_pipe_sketch`,
+    /// `forms_pipe_body`, `forms_pipe_all_edges` and `forms_pipe_pick_edges`.
+    handle: &'a str,
+    /// Whether the choice between a sketch and CAD edges is always shown. Otherwise it is left
+    /// out while the other kind has nothing to choose, and the sketch or body row takes its label.
+    kind_always: bool,
+}
+/// One source row's choices, wherever they are kept.
+struct RowChoice<'a> {
+    kind: &'a mut usize,
+    sketch: &'a mut usize,
+    support: &'a mut usize,
+    edges: &'a mut BTreeSet<usize>,
+    all_edges: &'a mut bool,
+    missing_edges: &'a mut bool,
+    picking: &'a mut bool,
+    /// What a new body takes, or CAD edges newly chosen: all its edges, or none until picked.
+    all_by_default: bool,
+}
+/// What a source row changed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Changed {
+    Nothing,
+    Kind,
+    Sketch,
+    Body,
+    /// All edges was ticked or cleared, or picking began.
+    Edges,
 }
 /// An axis the panel offers for a Form Revolve.
 #[derive(Clone, Debug, PartialEq)]
@@ -171,24 +288,18 @@ impl Inputs {
                     Some(Generator::Loft(loft)) => (loft.settings.clone(), true),
                     _ => (LoftSettings::default(), false),
                 };
-                // The open Form's sections, or the first two sketches of the list for a new loft.
-                let (rows, curves) = match (kept, pipe) {
-                    (true, Some(pipe)) => pipe
-                        .sources()
-                        .map(|source| match source {
-                            PipeSource::Sketch { sketch: id, curves } => {
-                                (sketches.iter().position(|(n, _)| *n == id.0).unwrap_or(UNRESOLVED), curves.clone())
-                            }
-                            PipeSource::Edges { .. } => (UNRESOLVED, Vec::new()),
-                        })
-                        .unzip(),
-                    _ => ((0..2).map(|index| if index < sketches.len() { index } else { UNRESOLVED }).collect(), vec![Vec::new(); 2]),
+                // The open Form's sections, or for a new loft the first two sketches of the list,
+                // or without sketches the first body twice, its edges to be picked.
+                let sections: Vec<_> = match (kept, pipe) {
+                    (true, Some(pipe)) => pipe.sources().map(|source| Section::saved(&sketches, source)).collect(),
+                    _ => (0..2).map(|index| Section::new(&sketches, if index < sketches.len() { index } else { UNRESOLVED }, 0)).collect(),
                 };
                 source_kind = 0;
+                let saved = if kept { sections.len() } else { 0 };
                 Some(Generated::Loft(Loft {
-                    rows,
-                    curves,
-                    kept,
+                    active: sections.iter().position(|s| s.kind == 1),
+                    sections,
+                    saved,
                     segments: settings.segments.to_string(),
                     layers: settings.layers.to_string(),
                     corner_angle: settings.corner_angle.to_string(),
@@ -253,6 +364,12 @@ impl Inputs {
     }
     fn loft(&self) -> Option<&Loft> {
         match &self.generated {
+            Some(Generated::Loft(l)) => Some(l),
+            _ => None,
+        }
+    }
+    fn loft_mut(&mut self) -> Option<&mut Loft> {
+        match &mut self.generated {
             Some(Generated::Loft(l)) => Some(l),
             _ => None,
         }
@@ -340,16 +457,39 @@ fn closed_loops(state: &ModelState, id: u64) -> Vec<Vec<String>> {
 fn asks_for_loop(e: &Extrude) -> bool {
     !e.loops.is_empty() && (e.loops.len() > 1 || e.chosen_loop == UNRESOLVED)
 }
+/// Finds the Form's saved CAD edges in `world`: the edges of a pipe's source go to the pick state,
+/// those of each loft section to its row.
 pub(super) fn select_source(app: &SolveApp, state: &mut State, world: Option<&solidcraft_engine::doc::ModelState>) {
-    if let Some(PipeSource::Edges { body, edges }) = app.session.forms_prototype.as_ref().and_then(|f| f.pipe.as_ref()).map(|p| &p.source) {
-        state.support = state.supports.iter().position(|(name, _)| name == body.as_ref()).unwrap_or(UNRESOLVED);
+    let Some(pipe) = app.session.forms_prototype.as_ref().and_then(|f| f.pipe.as_ref()) else { return };
+    let supports = &state.supports;
+    // For CAD edges, the body of the supports and the indices of the edges: `None` unless each
+    // edge is found.
+    let find = |source: &PipeSource| {
+        let PipeSource::Edges { body, edges } = source else { return None };
+        let support = supports.iter().position(|(name, _)| name == body.as_ref()).unwrap_or(UNRESOLVED);
         let resolved = world.and_then(|world| world.body(body)).and_then(|model| {
             edges
                 .iter()
                 .map(|e| solidcraft_engine::doc::naming::locate_edge(model, &e.name, e.pick).ok().map(|hit| hit.edge))
                 .collect::<Option<BTreeSet<_>>>()
         });
-        let resolved = resolved.filter(|indices| indices.len() == edges.len());
+        Some((support, resolved.filter(|indices| indices.len() == edges.len())))
+    };
+    if let Some(l) = state.pipe.as_mut().and_then(Inputs::loft_mut) {
+        if l.saved > 0 {
+            for (section, source) in l.sections.iter_mut().zip(pipe.sources()) {
+                if let Some((support, resolved)) = find(source) {
+                    section.support = support;
+                    section.missing_edges = resolved.is_none();
+                    section.edges = resolved.unwrap_or_default();
+                }
+            }
+        }
+        mirror_active(l, &mut state.support, &mut state.support_edges, &mut state.picking_support);
+        return;
+    }
+    if let Some((support, resolved)) = find(&pipe.source) {
+        state.support = support;
         if let Some(pipe) = &mut state.pipe {
             pipe.all_edges = false;
             pipe.missing_edges = resolved.is_none();
@@ -357,22 +497,49 @@ pub(super) fn select_source(app: &SolveApp, state: &mut State, world: Option<&so
         state.support_edges = resolved.unwrap_or_default();
     }
 }
+/// Gives the pick state the body and edges of the loft row that is active, so that the view
+/// outlines its edges and adds the ones clicked to them.
+fn mirror_active(l: &Loft, support: &mut usize, edges: &mut BTreeSet<usize>, picking: &mut bool) {
+    match l.active_cad() {
+        Some(section) => {
+            *support = section.support;
+            edges.clone_from(&section.edges);
+        }
+        None => *picking = false,
+    }
+}
 pub(super) fn has_sources(state: &State) -> bool {
     state.pipe.as_ref().is_some_and(|p| !p.sketches.is_empty() || !state.supports.is_empty())
 }
+/// Whether the view takes CAD edges: of the pipe's source, or of the active loft row.
 pub(super) fn cad(state: &State) -> bool {
-    state.pipe.as_ref().is_some_and(|p| p.source_kind == 1 && p.loft().is_none())
+    state.pipe.as_ref().is_some_and(|p| p.loft().map_or(p.source_kind == 1, |l| l.active_cad().is_some()))
 }
+/// Takes the edges just clicked in the view, which the pick state has: a loft gives them to its
+/// active row.
 pub(super) fn picked(state: &mut State) {
-    if let Some(p) = &mut state.pipe {
-        p.source_changed = true;
-        p.all_edges = false;
-        p.missing_edges = false;
-        p.overrides.clear();
+    let (support, edges) = (state.support, state.support_edges.clone());
+    let Some(p) = &mut state.pipe else { return };
+    if let Some(l) = p.loft_mut() {
+        if let Some(section) = l.active.and_then(|index| l.sections.get_mut(index)) {
+            section.support = support;
+            section.edges = edges;
+            section.all_edges = false;
+            section.missing_edges = false;
+            section.kept = false;
+        }
+        return;
     }
+    p.source_changed = true;
+    p.all_edges = false;
+    p.missing_edges = false;
+    p.overrides.clear();
 }
 pub(super) fn highlight(state: &State, edge: usize) -> bool {
-    state.pipe.as_ref().is_some_and(|p| p.all_edges || state.support_edges.contains(&edge))
+    state.pipe.as_ref().is_some_and(|p| {
+        let all = p.loft().map_or(p.all_edges, |l| l.active_cad().is_some_and(|s| s.all_edges));
+        all || state.support_edges.contains(&edge)
+    })
 }
 #[cfg(test)]
 pub(super) fn set_regenerate_for_test(state: &mut State) {
@@ -402,18 +569,55 @@ pub(super) fn choose_extrude_loop_for_test(state: &mut State, index: usize) {
 #[cfg(test)]
 pub(super) fn loft_rows_for_test(state: &State) -> Vec<Option<u64>> {
     let p = state.pipe.as_ref().unwrap();
-    let Some(Generated::Loft(l)) = &p.generated else { panic!("a loft") };
-    l.rows.iter().map(|&row| p.sketches.get(row).map(|(id, _)| *id)).collect()
+    let l = p.loft().expect("a loft");
+    l.sections.iter().map(|s| p.sketches.get(s.sketch).filter(|_| s.kind == 0).map(|(id, _)| *id)).collect()
 }
-/// Gives the Form Loft section rows the sketches `ids`, as choosing them in the rows does.
+/// The body and the edges of each Form Loft section of CAD edges as the rows read it, `None` for
+/// a sketch section or one whose body the rows do not offer.
+#[cfg(test)]
+pub(super) fn loft_bodies_for_test(state: &State) -> Vec<Option<(String, Vec<usize>)>> {
+    let l = state.pipe.as_ref().unwrap().loft().expect("a loft");
+    let body = |s: &Section| state.supports.get(s.support).filter(|_| s.kind == 1).map(|(name, _)| (name.clone(), s.edges.iter().copied().collect()));
+    l.sections.iter().map(body).collect()
+}
+/// Gives the Form Loft section rows the sketches `ids`, each whole.
 #[cfg(test)]
 pub(super) fn set_loft_rows_for_test(state: &mut State, ids: &[u64]) {
     let p = state.pipe.as_mut().unwrap();
-    let rows = ids.iter().map(|id| p.sketches.iter().position(|(n, _)| n == id).unwrap()).collect();
-    let Some(Generated::Loft(l)) = &mut p.generated else { panic!("a loft") };
-    l.curves = vec![Vec::new(); ids.len()];
-    l.rows = rows;
-    l.kept = false;
+    let rows: Vec<_> = ids.iter().map(|id| p.sketches.iter().position(|(n, _)| n == id).unwrap()).collect();
+    let sketches = p.sketches.clone();
+    let l = p.loft_mut().expect("a loft");
+    l.sections = rows.into_iter().map(|row| Section { kind: 0, ..Section::new(&sketches, row, 0) }).collect();
+}
+/// Chooses sketch `id` in section row `row`, as its sketch row does.
+#[cfg(test)]
+pub(super) fn choose_loft_sketch_for_test(state: &mut State, row: usize, id: u64) {
+    let p = state.pipe.as_mut().unwrap();
+    let sketch = p.sketches.iter().position(|(n, _)| *n == id).unwrap();
+    let l = p.loft_mut().expect("a loft");
+    let section = &mut l.sections[row];
+    let changed = if section.sketch == sketch { Changed::Nothing } else { Changed::Sketch };
+    section.sketch = sketch;
+    l.row_changed(row, changed);
+}
+/// Presses Add section (`true`) or Remove last (`false`) as the buttons do.
+#[cfg(test)]
+pub(super) fn add_or_remove_loft_section_for_test(state: &mut State, add: bool) {
+    let p = state.pipe.as_mut().unwrap();
+    let sketches = p.sketches.clone();
+    let l = p.loft_mut().expect("a loft");
+    if add { l.add(&sketches) } else { l.remove_last() }
+}
+/// Turns on the Pick button of section row `row`, which is CAD edges, as pressing it does: the
+/// edges clicked in the view then go to that row ([`super::pick_support`]).
+#[cfg(test)]
+pub(super) fn begin_loft_pick_for_test(state: &mut State, row: usize) {
+    let l = state.pipe.as_mut().and_then(Inputs::loft_mut).expect("a loft");
+    assert_eq!(l.sections[row].kind, 1, "a row of CAD edges");
+    l.sections[row].all_edges = false;
+    l.row_changed(row, Changed::Edges);
+    state.picking_support = true;
+    mirror_active(l, &mut state.support, &mut state.support_edges, &mut state.picking_support);
 }
 /// Types `text` into the field `field` of Form Loft: `segments`, `layers` or `corner_angle`.
 #[cfg(test)]
@@ -493,11 +697,25 @@ pub(super) fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value,
         let mut given = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
         given["regenerate"] = json!(p.regenerate);
         // Rows that still read the Form's sections leave them to the command, which keeps them.
-        if !(l.kept || (p.was_sculpted && !p.regenerate)) {
+        // Once one changes, each is named: a sketch with the curves it names, or a body with all
+        // its edges or those picked, which for a section of the Form are its saved edges.
+        if !(l.kept() || (p.was_sculpted && !p.regenerate)) {
+            let required = || tr!(app, "forms.loft.sections_required").to_owned();
             let mut sections = Vec::new();
-            for (&row, curves) in l.rows.iter().zip(&l.curves) {
-                let (id, _) = p.sketches.get(row).ok_or_else(|| tr!(app, "forms.loft.sections_required").to_owned())?;
-                sections.push(if curves.is_empty() { json!({"sketch":id}) } else { json!({"sketch":id,"curves":curves}) });
+            for section in &l.sections {
+                sections.push(if section.kind == 0 {
+                    let (id, _) = p.sketches.get(section.sketch).ok_or_else(required)?;
+                    if section.curves.is_empty() { json!({"sketch":id}) } else { json!({"sketch":id,"curves":section.curves}) }
+                } else {
+                    let (body, _) = state.supports.get(section.support).ok_or_else(required)?;
+                    if section.all_edges {
+                        json!({"body":body})
+                    } else if section.missing_edges || section.edges.is_empty() {
+                        return Err(required());
+                    } else {
+                        json!({"body":body,"edges":section.edges})
+                    }
+                });
             }
             if sections.len() < 2 {
                 return Err(tr!(app, "forms.loft.sections_required").to_owned());
@@ -605,103 +823,61 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     }
     ui.add_enabled_ui(!p.was_sculpted || p.regenerate, |ui| {
         if let Some(Generated::Loft(l)) = &mut p.generated {
-            loft_rows(app, ui, &p.sketches, l);
+            loft_rows(app, ui, &p.sketches, state, l);
             return;
         }
-        let old = p.source_kind;
-        let options = [tr!(app, "forms.prototype.pipe_source_sketch"), tr!(app, "forms.prototype.pipe_source_edges")];
-        let r = crate::ui_kit::choice_row(ui, tr!(app, "forms.prototype.pipe_source"), "forms_pipe_source_kind", &mut p.source_kind, &options);
-        crate::scenario::publish_handle("forms_pipe_source_kind", r.rect.center());
-        if old != p.source_kind {
+        let count = |count: usize| tr!("forms.prototype.pipe_edges_count", count = &count.to_string());
+        let text = RowText {
+            source: tr!(app, "forms.prototype.pipe_source"),
+            sketch: tr!(app, "forms.prototype.pipe_sketch"),
+            body: tr!(app, "forms.prototype.pipe_body"),
+            pick: tr!(app, "forms.prototype.pipe_pick_edges"),
+            count: &count,
+            required: tr!(app, "forms.prototype.pipe_source_required"),
+            handle: "forms_pipe",
+            kind_always: true,
+        };
+        let choice = RowChoice {
+            kind: &mut p.source_kind,
+            sketch: &mut p.sketch,
+            support: &mut state.support,
+            edges: &mut state.support_edges,
+            all_edges: &mut p.all_edges,
+            missing_edges: &mut p.missing_edges,
+            picking: &mut state.picking_support,
+            all_by_default: true,
+        };
+        let changed = source_row(app, ui, &text, &p.sketches, &state.supports, choice);
+        if changed != Changed::Nothing {
             p.source_changed = true;
-            p.overrides.clear();
-            p.branch = 0;
-            p.all_edges = true;
-            p.missing_edges = false;
-            state.support_edges.clear();
-            state.picking_support = false;
+            if changed != Changed::Edges {
+                p.overrides.clear();
+                p.branch = 0;
+            }
+        }
+        if changed == Changed::Sketch {
+            p.curves.clear();
+            p.list_loops(&source_state(app));
+        }
+        if matches!(changed, Changed::Kind | Changed::Sketch) {
             p.list_axes(&source_state(app), None);
         }
-        if p.source_kind == 0 {
-            let labels: Vec<_> = p.sketches.iter().map(|(_, name)| name.as_str()).collect();
-            if labels.is_empty() {
-                ui.label(tr!(app, "forms.prototype.pipe_source_required"));
-            } else {
-                let old = p.sketch;
-                let r = crate::ui_kit::choice_row(ui, tr!(app, "forms.prototype.pipe_sketch"), "forms_pipe_sketch", &mut p.sketch, &labels);
-                crate::scenario::publish_handle("forms_pipe_sketch", r.rect.center());
-                if p.sketch == UNRESOLVED {
-                    ui.label(tr!(app, "forms.prototype.pipe_source_required"));
-                }
-                if old != p.sketch {
-                    p.curves.clear();
-                    p.overrides.clear();
-                    p.source_changed = true;
-                    p.branch = 0;
-                    p.list_loops(&source_state(app));
-                    p.list_axes(&source_state(app), None);
-                }
-                if let Some(e) = p.extrude()
-                    && asks_for_loop(e)
-                {
-                    let labels: Vec<_> = (1..=e.loops.len()).map(|i| tr!("forms.extrude.loop_index", index = &i.to_string())).collect();
-                    let mut chosen = e.chosen_loop;
-                    let r = crate::ui_kit::choice_row(
-                        ui,
-                        tr!(app, "forms.extrude.loop"),
-                        "forms_extrude_loop",
-                        &mut chosen,
-                        &labels.iter().map(String::as_str).collect::<Vec<_>>(),
-                    );
-                    crate::scenario::publish_handle("forms_extrude_loop", r.rect.center());
-                    if chosen != e.chosen_loop {
-                        p.choose_loop(chosen);
-                    }
-                }
-            }
-        } else {
-            let labels: Vec<_> = state.supports.iter().map(|(name, _)| name.as_str()).collect();
-            if labels.is_empty() {
-                ui.label(tr!(app, "forms.prototype.pipe_source_required"));
-            } else {
-                let old = state.support;
-                let r = crate::ui_kit::choice_row(ui, tr!(app, "forms.prototype.pipe_body"), "forms_pipe_body", &mut state.support, &labels);
-                crate::scenario::publish_handle("forms_pipe_body", r.rect.center());
-                if old != state.support {
-                    state.support_edges.clear();
-                    p.all_edges = true;
-                    p.missing_edges = false;
-                    p.source_changed = true;
-                    p.overrides.clear();
-                    p.branch = 0;
-                }
-                let r = crate::ui_kit::checkbox(ui, tr!(app, "forms.prototype.pipe_all_edges"), &mut p.all_edges);
-                crate::scenario::publish_handle("forms_pipe_all_edges", r.rect.center());
-                if r.changed() {
-                    p.source_changed = true;
-                    if p.all_edges {
-                        p.missing_edges = false;
-                    }
-                }
-                let r = crate::ui_kit::button(
-                    ui,
-                    tr!(app, "forms.prototype.pipe_pick_edges"),
-                    if state.picking_support { crate::ui_kit::Button::SmallSelected } else { crate::ui_kit::Button::Small },
-                );
-                crate::scenario::publish_handle("forms_pipe_pick_edges", r.rect.center());
-                if r.clicked() {
-                    state.picking_support = !state.picking_support;
-                    if state.picking_support {
-                        p.all_edges = false;
-                        p.source_changed = true;
-                    }
-                }
-                if !p.all_edges {
-                    ui.label(tr!("forms.prototype.pipe_edges_count", count = &state.support_edges.len().to_string()));
-                }
-                if state.support == UNRESOLVED || p.missing_edges {
-                    ui.label(tr!(app, "forms.prototype.pipe_source_required"));
-                }
+        if p.source_kind == 0
+            && let Some(e) = p.extrude()
+            && asks_for_loop(e)
+        {
+            let labels: Vec<_> = (1..=e.loops.len()).map(|i| tr!("forms.extrude.loop_index", index = &i.to_string())).collect();
+            let mut chosen = e.chosen_loop;
+            let r = crate::ui_kit::choice_row(
+                ui,
+                tr!(app, "forms.extrude.loop"),
+                "forms_extrude_loop",
+                &mut chosen,
+                &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+            crate::scenario::publish_handle("forms_extrude_loop", r.rect.center());
+            if chosen != e.chosen_loop {
+                p.choose_loop(chosen);
             }
         }
         if let Some(r) = p.revolve_mut() {
@@ -776,46 +952,158 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     ui.add(egui::Label::new(help).wrap());
     state.pipe = Some(p);
 }
-/// Form Loft's rows: a sketch for each section in loft order, a button that adds one while there
-/// are fewer than 32 and one that takes the last away while there are more than two, and the
-/// fields.
-fn loft_rows(app: &SolveApp, ui: &mut egui::Ui, sketches: &[(u64, String)], l: &mut Loft) {
-    let labels: Vec<_> = sketches.iter().map(|(_, name)| name.as_str()).collect();
-    if labels.is_empty() {
-        ui.label(tr!(app, "forms.prototype.pipe_source_required"));
-    }
-    for (index, row) in l.rows.iter_mut().enumerate() {
-        let old = *row;
-        let id = format!("forms_loft_section_{}", index + 1);
-        let r = crate::ui_kit::choice_row(ui, &tr!("forms.loft.section", index = &(index + 1).to_string()), &id, row, &labels);
+/// A source row: the choice between a sketch and CAD edges, then the sketch, or the body with All
+/// edges, the button that picks edges in the view and the count of those picked. It changes the
+/// row's own choices as a change asks (a new body or kind drops the edges and takes all of them
+/// or none, as `all_by_default` says); what else follows is the caller's.
+fn source_row(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    text: &RowText,
+    sketches: &[(u64, String)],
+    supports: &[(String, usize)],
+    row: RowChoice,
+) -> Changed {
+    let handle = |name: &str| format!("{}_{name}", text.handle);
+    let mut changed = Changed::Nothing;
+    let old = *row.kind;
+    let other_empty = if *row.kind == 0 { supports.is_empty() } else { sketches.is_empty() };
+    let kind_shown = text.kind_always || !other_empty;
+    if kind_shown {
+        let options = [tr!(app, "forms.prototype.pipe_source_sketch"), tr!(app, "forms.prototype.pipe_source_edges")];
+        let id = handle("source_kind");
+        let r = crate::ui_kit::choice_row(ui, text.source, &id, row.kind, &options);
         crate::scenario::publish_handle(&id, r.rect.center());
-        if old != *row {
-            if let Some(curves) = l.curves.get_mut(index) {
-                curves.clear();
+    }
+    if old != *row.kind {
+        changed = Changed::Kind;
+        *row.all_edges = row.all_by_default;
+        *row.missing_edges = false;
+        row.edges.clear();
+        *row.picking = false;
+    }
+    if *row.kind == 0 {
+        let labels: Vec<_> = sketches.iter().map(|(_, name)| name.as_str()).collect();
+        if labels.is_empty() {
+            ui.label(text.required);
+        } else {
+            let old = *row.sketch;
+            let id = handle("sketch");
+            let r = crate::ui_kit::choice_row(ui, if kind_shown { text.sketch } else { text.source }, &id, row.sketch, &labels);
+            crate::scenario::publish_handle(&id, r.rect.center());
+            if *row.sketch == UNRESOLVED {
+                ui.label(text.required);
             }
-            l.kept = false;
+            if old != *row.sketch {
+                changed = Changed::Sketch;
+            }
+        }
+        return changed;
+    }
+    let labels: Vec<_> = supports.iter().map(|(name, _)| name.as_str()).collect();
+    if labels.is_empty() {
+        ui.label(text.required);
+        return changed;
+    }
+    let old = *row.support;
+    let id = handle("body");
+    let r = crate::ui_kit::choice_row(ui, if kind_shown { text.body } else { text.source }, &id, row.support, &labels);
+    crate::scenario::publish_handle(&id, r.rect.center());
+    if old != *row.support {
+        changed = Changed::Body;
+        row.edges.clear();
+        *row.all_edges = row.all_by_default;
+        *row.missing_edges = false;
+    }
+    let r = crate::ui_kit::checkbox(ui, tr!(app, "forms.prototype.pipe_all_edges"), row.all_edges);
+    crate::scenario::publish_handle(&handle("all_edges"), r.rect.center());
+    if r.changed() {
+        if changed == Changed::Nothing {
+            changed = Changed::Edges;
+        }
+        if *row.all_edges {
+            *row.missing_edges = false;
         }
     }
-    // A row without a sketch is reported by the panel's error line, from `params`; a kept
-    // section that the rows do not offer, such as CAD edges, stays as the Form saved it.
+    let r = crate::ui_kit::button(ui, text.pick, if *row.picking { crate::ui_kit::Button::SmallSelected } else { crate::ui_kit::Button::Small });
+    crate::scenario::publish_handle(&handle("pick_edges"), r.rect.center());
+    if r.clicked() {
+        *row.picking = !*row.picking;
+        if *row.picking {
+            *row.all_edges = false;
+            if changed == Changed::Nothing {
+                changed = Changed::Edges;
+            }
+        }
+    }
+    if !*row.all_edges {
+        ui.label((text.count)(row.edges.len()));
+    }
+    if *row.support == UNRESOLVED || *row.missing_edges {
+        ui.label(text.required);
+    }
+    changed
+}
+/// Form Loft's rows: a source row for each section in loft order ([`source_row`]), a button that
+/// adds one while there are fewer than 32 and one that takes the last away while there are more
+/// than two, and the fields. The edges picked in the view go to the row whose Pick button is on.
+fn loft_rows(app: &SolveApp, ui: &mut egui::Ui, sketches: &[(u64, String)], state: &mut State, l: &mut Loft) {
+    let count = |count: usize| tr!("forms.loft.edges_count", count = &count.to_string());
+    for index in 0..l.sections.len() {
+        let number = (index + 1).to_string();
+        let source = tr!("forms.loft.section", index = &number);
+        let handle = format!("forms_loft_section_{number}");
+        let text = RowText {
+            source: &source,
+            sketch: tr!(app, "ui.sketch"),
+            body: tr!(app, "forms.loft.body"),
+            pick: tr!(app, "forms.loft.pick_edges"),
+            count: &count,
+            required: tr!(app, "forms.loft.sections_required"),
+            handle: &handle,
+            kind_always: false,
+        };
+        let was_picking = state.picking_support && l.active == Some(index);
+        let mut picking = was_picking;
+        let section = &mut l.sections[index];
+        let choice = RowChoice {
+            kind: &mut section.kind,
+            sketch: &mut section.sketch,
+            support: &mut section.support,
+            edges: &mut section.edges,
+            all_edges: &mut section.all_edges,
+            missing_edges: &mut section.missing_edges,
+            picking: &mut picking,
+            all_by_default: false,
+        };
+        let changed = source_row(app, ui, &text, sketches, &state.supports, choice);
+        let before = l.active;
+        l.row_changed(index, changed);
+        if picking != was_picking {
+            l.active = Some(index);
+            state.picking_support = picking;
+        } else if l.active != before {
+            // Another row's edges are no longer the ones being picked.
+            state.picking_support = false;
+        }
+    }
+    // A row without a source is reported by the panel's error line, from `params`; the other
+    // rows keep what they have, a section of the Form as it is saved.
     ui.horizontal(|ui| {
-        let more = l.rows.len() < MAX_SECTIONS;
+        let more = l.sections.len() < MAX_SECTIONS;
         let r = crate::ui_kit::button(ui, tr!(app, "forms.loft.add_section"), crate::ui_kit::Button::Enabled(more));
         crate::scenario::publish_handle("forms_loft_add_section", r.rect.center());
         if r.clicked() && more {
-            l.rows.push(UNRESOLVED);
-            l.curves.push(Vec::new());
-            l.kept = false;
+            l.add(sketches);
         }
-        let fewer = l.rows.len() > 2;
+        let fewer = l.sections.len() > 2;
         let r = crate::ui_kit::button(ui, tr!(app, "forms.loft.remove_section"), crate::ui_kit::Button::Enabled(fewer));
         crate::scenario::publish_handle("forms_loft_remove_section", r.rect.center());
         if r.clicked() && fewer {
-            l.rows.pop();
-            l.curves.pop();
-            l.kept = false;
+            l.remove_last();
         }
     });
+    mirror_active(l, &mut state.support, &mut state.support_edges, &mut state.picking_support);
     ui.label(tr!(app, "forms.prototype.segments"));
     crate::ui_kit::expr_row(ui, tr!(app, "forms.loft.segments"), &mut l.segments);
     crate::ui_kit::expr_row(ui, tr!(app, "forms.loft.layers"), &mut l.layers);

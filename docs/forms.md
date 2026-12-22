@@ -679,10 +679,17 @@ least far from those of the one before, summed as squares. A section drawn the
 other way round, or the list of sections in the other order, still makes a
 Form that faces outward and closes. **Close ends** closes the first and
 the last section flat in their own planes, so that the Form finishes to a
-solid. In the panel each section is a whole sketch, chosen in its row; **Add
-section** and **Remove last** change their number. The command also takes a
-list of curves or the edges of a body for each section, and a reopened panel
-keeps the Form's sections until a row is changed. Like a pipe, the cage
+solid. In the panel each section has rows of its own that choose its source
+the way Form Pipe's do: a whole sketch, or a body with **All edges** or the
+edges clicked in the view while the section's **Pick section edges in view**
+is on. The choice between a sketch and CAD edges is offered while the design
+has both. A loft opened without sketches offers the bodies, and each section
+waits for its edges. **Add section** and **Remove last** change the number of
+sections. The command also takes a list of curves for a section. A reopened
+panel keeps each of the Form's sections, its CAD edges and chosen curves
+included, until its own rows are changed: changing one section leaves the
+others as they are saved, and a section added and removed again changes
+nothing. Like a pipe, the cage
 follows all its sections until it is sculpted, and regenerating replaces the
 sculpted cage.
 
