@@ -8980,14 +8980,19 @@ impl OffsetGeometryCreation {
         // UV-space tangent intersections and when trimming both curves to `common_trim_interval`).
         let edge_tol = brep.edge_tolerance(edge)?;
         let ext_surface = surface_of(brep, ext_surf_h)?.clone_for_evaluation()?;
+        // Not upstream (#33282): the fit broken at the edge's own ends, where the extension
+        // starts and where an edge that ends on its face's side runs onto the surface's
+        // extension: a span across either was fitted only to the fit's shortest span, up to
+        // 1.2e-4 mm off there, and its end missed the vertex's offset.
         let lifted = ext_surface
-            .lift_curve_matching_parameterization(
+            .lift_curve_matching_parameterization_breaking_at(
                 k,
                 &ext_domain,
                 &Curve::from(uv_curve_extended.clone()),
                 &ext_ivl,
                 thread_corner::rail_lift_tolerance(edge_tol, shifted_rail_tolerance),
                 false,
+                &[ivl.min(), ivl.max()],
             )?
             .curve;
         let lifted_curve = lifted;
