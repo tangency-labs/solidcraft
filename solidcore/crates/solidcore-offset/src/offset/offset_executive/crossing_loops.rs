@@ -1194,7 +1194,9 @@ pub(super) type CurveSpan<'a> = (&'a Curve, &'a Extent1d, f64);
 /// passes both curves' ends, a bridge only its own two joints), where their tangents make
 /// more than the angle whose sine is `sine`. A search that fails (other than by
 /// cancellation) answers `failed`: a loop scan moves on to the next pair, while a bridge
-/// that could not be checked counts as crossing, so it is not installed (#34749 review).
+/// that could not be checked counts as crossing, so it is not installed (#34749 review). For a
+/// bridge the angle is not asked either: it may touch another edge nowhere but at a joint, and a
+/// crossing at a tenth of a degree is one as well (#35649 review).
 ///
 /// # Errors
 ///
@@ -1284,6 +1286,9 @@ pub(super) fn curves_cross(
         };
         if exempted {
             continue;
+        }
+        if failed {
+            return Ok(true);
         }
         let tangent = |c: &Curve, t: f64| -> Result<Option<Vec3>> {
             Ok(c.evaluate(kernel, t, 1, false, false)?.get(1).copied())
@@ -4237,6 +4242,39 @@ mod tests {
             crosses(&along, &[p0, p1]),
             "an edge along the whole bridge overlaps it"
         );
+    }
+
+    /// #35649 review: a bridge that crosses another edge at a shallow angle, away from their
+    /// joints, crosses it. An edge from (0, -0.05) to (10, 0.05) runs through the bridge
+    /// (0, 0) to (10, 0) at its middle, 0.57 degrees apart, under the angle (1 degree here) from
+    /// which the loop scan takes a contact for a crossing: the scan still passes it, a bridge
+    /// check no longer does. Before, both read the angle and the bridge was installed.
+    #[test]
+    fn a_bridge_that_crosses_another_edge_at_a_shallow_angle_is_not_clear() {
+        let kernel = Kernel::default();
+        let line =
+            |a: Point3, b: Point3| Curve::from(BSplineCurve::create_line_segment(3, a, b).unwrap());
+        let (p0, p1) = (Point3::new(0.0, 0.0, 0.0), Point3::new(10.0, 0.0, 0.0));
+        let bridge = line(p0, p1);
+        let bi = bridge.natural_interval();
+        let shallow = line(Point3::new(0.0, -0.05, 0.0), Point3::new(10.0, 0.05, 0.0));
+        let oi = shallow.natural_interval();
+        let tol = 1e-5;
+        let sine = crate::math::det::sin(1.0_f64.to_radians());
+        let crosses = |as_bridge: bool| {
+            curves_cross(
+                &kernel,
+                (&bridge, &bi, tol),
+                (&shallow, &oi, tol),
+                &[p0, p1],
+                tol,
+                sine,
+                as_bridge,
+            )
+            .unwrap()
+        };
+        assert!(crosses(true), "a bridge is not clear of an edge it crosses");
+        assert!(!crosses(false), "the loop scan keeps its angle");
     }
 
     /// #34749 review: a contact a few tolerances from the other edge's end, inside both curves,

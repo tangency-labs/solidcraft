@@ -4915,6 +4915,10 @@ pub fn local_extension_reach_across(
                         );
                         let mut surfaces = first.bits();
                         surfaces.extend(second.bits());
+                        // a tangent piece's bound also takes the edge's tolerance and the angle
+                        // tangency is read at (`piece` above), so they are part of what the
+                        // bound is recorded on (#35649 review)
+                        surfaces.extend([edge::tolerance(b, e)?.to_bits(), tangent_sine.to_bits()]);
                         let slack = if net_moved {
                             Slack::Attained
                         } else {
@@ -5577,6 +5581,31 @@ struct Corner {
     tolerance: f64,
 }
 
+/// (#35649 review) Where the boundary row that the nets `m` and `n` share crosses the plane `x`,
+/// near the vertex `p`: an upper bound on the crossing's distance from `p`
+/// ([`net::Net::row_meets`]), the nearest where they share more rows. `None` for nets that
+/// share no row (offsets among them, [`net::Net::shared_rows`]) or whose crossing is not
+/// proved. Pinned by `the_corner_of_two_tangent_nets_is_on_the_row_they_share`.
+///
+/// # Errors
+///
+/// A cancel.
+fn shared_row_corner(
+    m: &net::Net,
+    n: &net::Net,
+    x: Tangent,
+    p: Vec3,
+    tolerance: f64,
+) -> Result<Option<f64>> {
+    let mut nearest: Option<f64> = None;
+    for side in m.shared_rows(n, tolerance) {
+        if let Some(reach) = m.row_meets(side, x.point, x.raw, p)? {
+            nearest = Some(nearest.map_or(reach, |d| d.min(reach)));
+        }
+    }
+    Ok(nearest)
+}
+
 /// The reach and the move at a vertex of the face ([`local_extension_reach`]): where a face
 /// there moves, every face there must be of a class (`class_of`), and the meetings of the
 /// face's surface with every two others (three planes; two planes and a quadric or a net; a
@@ -5875,21 +5904,17 @@ fn corner(
                                 *on = Some(on.unwrap_or(0.0));
                             }
                         }
-                        None
+                        // the edges' meetings are each the plane's nearest on one net, while the
+                        // corner is where the row the two share crosses it, which may be farther
+                        // (a row that curves in the plane of the two, #35649 review)
+                        shared_row_corner(m, n, x, p, at.tolerance)?
                     } else {
                         let meeting = net::plane_and_nets_meet(m, n, x.point, x.raw, p)?;
                         // two nets tangent along the row they share: the row crosses the plane
                         // at the corner
-                        let meeting = if let Some(reach) = meeting {
-                            Some(reach)
-                        } else {
-                            let mut nearest: Option<f64> = None;
-                            for side in m.shared_rows(n, at.tolerance) {
-                                if let Some(reach) = m.row_meets(side, x.point, x.raw, p)? {
-                                    nearest = Some(nearest.map_or(reach, |d| d.min(reach)));
-                                }
-                            }
-                            nearest
+                        let meeting = match meeting {
+                            Some(reach) => Some(reach),
+                            None => shared_row_corner(m, n, x, p, at.tolerance)?,
                         };
                         Some(meeting.ok_or_else(refuse)?)
                     }
@@ -9025,6 +9050,124 @@ mod tests {
         assert!(reach >= row + 1e-5, "{reach:e} against {row:e}");
         assert!(reach <= row + 1e-5 + 1e-15, "{reach:e} against {row:e}");
         assert!(tangent_reach(0.1, sine, 0.0).is_some_and(|r| r >= row));
+    }
+
+    /// (#35649 review) Two kept walls tangent at a vertex and a cap that moves: the corner is on
+    /// the row the walls share, not at the cap's nearest point on either. The walls
+    /// `(u + v^2, v, 0)` (u from -1 to 0) and `(u + v^2, v, u v)` (u from 0 to 1) share the
+    /// parabola `(v^2, v, 0)` and are tangent at the origin. With the cap moved to y = -0.5 the
+    /// row meets it at (0.25, -0.5, 0), `sqrt(0.3125)` = 0.55902 from the origin, while each
+    /// wall alone meets it 0.5 away. The edges' meetings stood alone before, so the corner
+    /// counted for 0.5.
+    #[test]
+    fn the_corner_of_two_tangent_nets_is_on_the_row_they_share() {
+        let k = Kernel::default();
+        let w = NOW;
+        let point = |x: f64, y: f64, z: f64| CPoint::new(x, y, z, w);
+        // the row at `u`: x = u + v^2, y = v, z = twist u v, for v from -1 to 1
+        let row = |u: f64, twist: f64| {
+            vec![
+                point(u + 1.0, -1.0, -twist * u),
+                point(u - 1.0, 0.0, 0.0),
+                point(u + 1.0, 1.0, twist * u),
+            ]
+        };
+        let wall = |rows: Vec<Vec<CPoint>>| {
+            let patch = crate::nurbs::srf_basic::Surface::new(
+                rows,
+                1,
+                2,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let surface =
+                Surface::from(crate::nurbs::b_spline_surface::BSplineSurface::from_gw_nurb(&patch));
+            net::Net::of(&k, &surface, 0.0).unwrap().unwrap()
+        };
+        let flat = wall(vec![row(-1.0, 0.0), row(0.0, 0.0)]);
+        let twisted = wall(vec![row(0.0, 1.0), row(1.0, 1.0)]);
+        assert!(net::nets_tangent_at(&flat, &twisted, Vec3::ZERO, 1e-3).unwrap());
+        let cap = Tangent {
+            point: Vec3::new(0.0, -0.5, 0.0),
+            normal: -Vec3::Y,
+            raw: -Vec3::Y,
+        };
+        let want = sqrt(0.3125);
+        for (m, n) in [(&flat, &twisted), (&twisted, &flat)] {
+            let found = shared_row_corner(m, n, cap, Vec3::ZERO, 1e-5)
+                .unwrap()
+                .unwrap_or(f64::NAN);
+            assert!(
+                found >= want && found <= want + 1e-6,
+                "{found} against {want}"
+            );
+        }
+    }
+
+    /// (#35649 review) A cancel is answered in the scan of the edge's pieces, whose endpoint
+    /// checks take no kernel: with a token that stops at the last poll of a whole run, which is
+    /// that scan's (the edge is one piece), [`tangent_offsets`] is stopped. Two flat walls
+    /// beside a box's edge, offset by one distance: the run without a stop finds their reach.
+    /// Without the scan's own poll, the last one is inside the row's check before it.
+    #[test]
+    fn a_cancel_stops_the_scan_of_a_tangent_edges_pieces() {
+        use crate::kernel::CancelToken;
+        use crate::surface::offset_surface::OffsetSurface;
+
+        let mut k = Kernel::default();
+        let (body, _) = box_faceuses(&mut k, false);
+        let e = body.edge_list()[0];
+        let ends = [edge::start_vertex(&body, e), edge::end_vertex(&body, e)]
+            .map(|v| body.vertex(v.unwrap().unwrap()).unwrap().point);
+        let along = ends[1] - ends[0];
+        let side = if along.x.abs() < 1e-9 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        let wall = |from: f64, to: f64| {
+            let rows = [from, to].map(|s| {
+                ends.map(|p| p + side * s)
+                    .map(|p| CPoint::new(p.x, p.y, p.z, NOW))
+                    .to_vec()
+            });
+            let patch = crate::nurbs::srf_basic::Surface::new(
+                rows.to_vec(),
+                1,
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let base =
+                Surface::from(crate::nurbs::b_spline_surface::BSplineSurface::from_gw_nurb(&patch));
+            let moved = Surface::from(OffsetSurface::new(&k, 0.25, base, true, 0).unwrap());
+            net::Net::of(&k, &moved, 0.0).unwrap().unwrap()
+        };
+        let (a, c) = (wall(-1.0, 0.0), wall(0.0, 1.0));
+        let count = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(count.clone());
+        let whole = tangent_offsets(&k, &body, e, &a, &c, 1e-3).unwrap();
+        assert!(whole.is_some_and(|r| r >= 0.25), "{whole:?}");
+        let polls = count.polls().unwrap();
+        // the row's check alone, which comes before the scan
+        let before = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(before.clone());
+        let curve = edge::curve(&body, e).unwrap().unwrap();
+        let run = (
+            curve,
+            &edge::interval(&body, e).unwrap(),
+            edge::tolerance(&body, e).unwrap(),
+        );
+        assert!(net::nets_tangent_along_edge(&k, &a, &c, 1e-3, run).unwrap());
+        assert!(
+            polls > before.polls().unwrap(),
+            "the scan polls after the row's check"
+        );
+        k.set_cancel_token(CancelToken::after_polls(polls));
+        let stopped = tangent_offsets(&k, &body, e, &a, &c, 1e-3).unwrap_err();
+        assert!(stopped.is_cancelled(), "{stopped}");
     }
 
     /// (#35649 review) Near a sine of 1 the denominator `1 - sine^2` cancels: with `d = 10` and
