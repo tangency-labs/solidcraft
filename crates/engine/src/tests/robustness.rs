@@ -210,8 +210,9 @@ fn domed_plate(r: f64, h: f64, smooth: bool) -> Session {
 /// than two walls. The widest circle in a half disc of radius `r` has radius `r / 2`: at 5.5
 /// that is 2.75, so the dome holds no cavity and the hollow is the plate's own, 54 x 54 x 14. At
 /// 8 it is 4 and at 20 it is 10: that hollow would leave the wall under the dome up to 8.5
-/// thick, so the shell is refused, with a smooth tip as in 0.69.0, and with a pointed one,
-/// which 0.69.0 built too thick.
+/// thick, so the shell is refused at the dome's face: with a smooth tip as in 0.69.0, whose
+/// offset is not certified, and with a pointed one, named by its point, which 0.69.0 built too
+/// thick.
 #[test]
 fn a_shell_leaves_a_dome_solid_only_where_it_is_no_wider_than_two_walls() {
     for smooth in [true, false] {
@@ -226,7 +227,8 @@ fn a_shell_leaves_a_dome_solid_only_where_it_is_no_wider_than_two_walls() {
                 assert!((hollow - 54.0 * 54.0 * 14.0).abs() < 1e-6, "{case}: a hollow of {hollow}");
             } else {
                 let said = made.map(|v| v.to_string()).expect_err(&case).to_string();
-                assert!(said.contains("the offset is refused at face"), "{case}: {said}");
+                let names = if smooth { "the offset is refused at face".to_owned() } else { format!("comes to a sharp crease or point at (-0, 0, {h})") };
+                assert!(said.contains(&names), "{case}: {said}");
             }
         }
     }
@@ -234,16 +236,18 @@ fn a_shell_leaves_a_dome_solid_only_where_it_is_no_wider_than_two_walls() {
 
 /// `shell-low-dome-pointed-0.69.0.sc`, saved by SolidCraft 0.69.0: that plate with the pointed
 /// dome of radius 20, 5.5 high, shelled 3. 0.69.0 left the dome solid, up to 8.5 thick
-/// (32327.917 mm³). The design opens showing the part it was saved with.
+/// (32327.917 mm³). The design opens showing the part it was saved with and keeps showing it,
+/// with the shell marked by the reason it no longer builds, the dome's point.
 #[test]
 fn a_shell_saved_by_0_69_0_with_a_wide_dome_left_solid_opens_as_saved() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-low-dome-pointed-0.69.0.sc");
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path}));
     assert!((total_volume(&s) - 32327.91730631626).abs() < 1e-6, "as saved: {}", total_volume(&s));
-    let said = s.settle_recheck(true);
+    s.settle_recheck(true);
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
-    panic!("PROBE said {said:?} errors {errors:?} volume {} undo {}", total_volume(&s), s.undo.len());
+    assert!(errors.len() == 1 && errors[0].contains("sharp crease or point at (-0, 0, 5.5)"), "{errors:?}");
+    assert!((total_volume(&s) - 32327.91730631626).abs() < 1e-6, "still shown: {}", total_volume(&s));
 }
 
 /// A shell thicker than a small chamfer can survive (#17130, robustness seeds 12 and 324): a
