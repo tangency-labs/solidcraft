@@ -2099,9 +2099,10 @@ pub fn drag_start(app: &SolveApp, view: View, press: Pos2, press_sketch: Vec2, o
     let Some(d) = DRAWN_IN.with(|d| d.borrow().iter().find(|(r, t, _)| r.0 == view.0 && *t == tile).and_then(|(_, _, list)| pick(list))) else {
         return false;
     };
-    // A dimension a closed group holds moves only with Edit Group Contents, as a click on it
-    // refuses to edit it.
-    if held_by_closed_group(app, &d.id) {
+    // In the Dimension tool a dimension a closed group holds moves only with Edit Group Contents,
+    // as a click on it there refuses to edit it. With no tool active its value is dragged to a
+    // clearer spot, as on `main`: moving the text leaves the sketch as it is (#29997 review).
+    if app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) && held_by_closed_group(app, &d.id) {
         return false;
     }
     // Only the window pressed in moves or ends the drag: each window has its own button state.
@@ -4316,10 +4317,13 @@ mod tests {
         assert!(keeps_sector(&length, None, at(225.0)), "a length is not limited");
     }
 
-    /// #29997 review: a dimension a closed group holds is not dragged, as a click on it does not
-    /// edit it: it changes only with Edit Group Contents. Before, the press moved its value.
+    /// #29997 review: in the Dimension tool a dimension a closed group holds is not dragged, as a
+    /// click on it there does not edit it: it changes only with Edit Group Contents. With no tool
+    /// active its value is dragged to a clearer spot, as on `main`, since moving the text leaves
+    /// the sketch as it is. Before, the tool's press moved the value; and then a held value could
+    /// not be dragged with no tool either.
     #[test]
-    fn a_value_held_by_a_closed_group_is_not_dragged() {
+    fn a_value_held_by_a_closed_group_is_dragged_only_outside_the_dimension_tool() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
         h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0], [40, 20], [0, 20]], "closed": true})).unwrap();
@@ -4341,8 +4345,14 @@ mod tests {
             at: Vec2::ZERO,
         };
         set_drawn(view, vec![drawn]);
+        h.app.tool = crate::tools::Tool::for_command("sketch.dimension");
+        assert!(h.app.tool.is_some(), "the Dimension tool is on");
         assert!(!drag_start(&h.app, view, Pos2::new(100.0, 100.0), Vec2::ZERO, false), "{id} is held by Plate");
         assert_eq!(dragged(), None);
+        h.app.tool = None;
+        assert!(drag_start(&h.app, view, Pos2::new(100.0, 100.0), Vec2::ZERO, false), "with no tool active {id} is dragged");
+        assert_eq!(dragged(), Some(Dragged::Sketch(id.clone())));
+        drag_end();
     }
 
     /// A view change mid-drag rebases from where the pointer has already moved a sketch value
