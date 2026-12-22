@@ -29767,6 +29767,15 @@ fn count_edge_solves(n: usize) {
     PATTERN_EDGE_SOLVES.with(|c| c.set(c.get().saturating_add(n as u64)));
 }
 
+/// Whether the copied-edge check's error `e` is a stop (cancelled, or out of fuel), which goes up.
+/// Any other leaves the copy unchecked: it is blended as before the check, with a warning.
+fn check_stopped(e: &DocError) -> bool {
+    matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_)))
+        || kernel::stop_token().is_some_and(|token| token.is_cancelled())
+        || kernel::watch::cancelled()
+        || crate::progress::cancelled()
+}
+
 /// The edge of `body` nearest `point` and its distance, by the kernel's exact single-edge solves,
 /// no mesh. The kernel tries the edges nearest their exact enclosing box first and stops once the
 /// next box is farther than the best distance, so it gives what solving every edge gives, without
@@ -30440,6 +30449,7 @@ fn replay_planned(
             let found = st.blend_edges.get(&src.id).cloned().unwrap_or_else(|| crate::plain(edges));
             let mut seed_ready = false;
             let mut seed_exact = false;
+            let mut seed_unreadable = false;
             let mut seed_picks = Vec::new();
             // Preflight every placement against the input topology before any blend can
             // mutate it. Each target index is built only once for this source evaluation.
@@ -30518,33 +30528,46 @@ fn replay_planned(
                         None => (inputs.before(sources, src).unwrap_or(&*st), false),
                     };
                     seed_exact = exact;
-                    for source_pick in &found {
-                        let source_body = match blend_target(seed_state, &None, &[*source_pick]) {
-                            Ok(body) => body,
-                            Err(e) if exact => return Err(e),
-                            Err(_) => {
-                                seed_picks.push(None);
-                                continue;
-                            }
-                        };
-                        let source = &seed_state.bodies.get(source_body).ok_or_else(|| DocError::Invalid("missing blend source body".into()))?.body;
-                        let boxes = match source_boxes.entry(source_body) {
-                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                            std::collections::hash_map::Entry::Vacant(e) => e.insert(source.edge_boxes()?),
-                        };
-                        let on_edge = |sd: f64| {
-                            let size = source.size();
-                            sd <= cad_geom::vector::copied_edge_tolerance(source.tolerance(), source.tolerance(), size, (*source_pick).into())
-                        };
-                        seed_picks.push(match nearest_edge_exact(source, boxes, *source_pick)? {
-                            Some((se, sd)) if exact || on_edge(sd) => Some((source, se, sd, kernel::edge_geometry(source, &[se])?)),
-                            _ => None,
-                        });
+                    // Source edges that cannot be read leave every copy unchecked.
+                    let read = (|| -> Result<()> {
+                        for source_pick in &found {
+                            let source_body = match blend_target(seed_state, &None, &[*source_pick]) {
+                                Ok(body) => body,
+                                Err(e) if exact => return Err(e),
+                                Err(_) => {
+                                    seed_picks.push(None);
+                                    continue;
+                                }
+                            };
+                            let source =
+                                &seed_state.bodies.get(source_body).ok_or_else(|| DocError::Invalid("missing blend source body".into()))?.body;
+                            let boxes = match source_boxes.entry(source_body) {
+                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(e) => e.insert(source.edge_boxes()?),
+                            };
+                            let on_edge = |sd: f64| {
+                                let size = source.size();
+                                sd <= cad_geom::vector::copied_edge_tolerance(source.tolerance(), source.tolerance(), size, (*source_pick).into())
+                            };
+                            seed_picks.push(match nearest_edge_exact(source, boxes, *source_pick)? {
+                                Some((se, sd)) if exact || on_edge(sd) => Some((source, se, sd, kernel::edge_geometry(source, &[se])?)),
+                                _ => None,
+                            });
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = read {
+                        if check_stopped(&e) {
+                            return Err(e);
+                        }
+                        seed_unreadable = true;
                     }
                 }
-                let mut missing = false;
-                let mut unchecked = false;
-                {
+                // Only a finished check counts: after an error the copy is unchecked, whatever its
+                // other picks showed. No body changes until every copy has been checked.
+                let mut check = || -> Result<(bool, bool)> {
+                    let mut missing = false;
+                    let mut unchecked = false;
                     for (ti, idx) in &groups {
                         let target = &st.bodies.get(*ti).ok_or_else(|| DocError::Invalid("missing blend copy body".into()))?.body;
                         for i in idx {
@@ -30607,7 +30630,14 @@ fn replay_planned(
                             }
                         }
                     }
-                }
+                    Ok((missing, unchecked))
+                };
+                let checked = if seed_unreadable { Ok((false, true)) } else { check() };
+                let (missing, unchecked) = match checked {
+                    Ok(found) => found,
+                    Err(e) if check_stopped(&e) => return Err(e),
+                    Err(_) => (false, true),
+                };
                 if missing {
                     if first_missing.is_none() {
                         first_missing = moved_all.first().copied();
