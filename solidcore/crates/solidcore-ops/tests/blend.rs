@@ -8592,6 +8592,84 @@ fn a_rim_chamfer_deeper_than_a_round_notch_meets_itself_and_two_unlike_blends_do
     }
 }
 
+/// Two notches cut through the whole height part a cylinder's wall into two faces of one
+/// cylinder, and the round of radius 2 still meets itself behind each notch: it is one surface on
+/// both arcs of the rim. Where one half of the wall is a cone instead, meeting the top in the same
+/// circle, the two arcs share the top and the size but not the wall. Their rails lie 2 and
+/// `2 tan((90 - atan(1/5)) / 2)` = 1.64 inside the rim, so the rounds do not meet, and the pair is
+/// refused in either order. Each notch takes the round's own depth less over its part of the top,
+/// as in [`a_rim_round_deeper_than_a_round_notch_in_the_rim_meets_itself_behind_it`].
+#[test]
+fn a_rim_round_meets_itself_behind_a_notch_only_where_both_walls_are_one_cylinder() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let (big_r, r, c, height) = (20.0_f64, 2.0_f64, 1.5_f64, 20.0_f64);
+    // the first notch takes the walls' seams away with it, so each arc is one edge
+    let cut = |b: Body, from: f64| {
+        [big_r, -big_r].into_iter().fold(b, |b, x| {
+            let drill = make_cylinder([x, 0.0, from], c, height + 4.0 - from).unwrap();
+            boolean(b, drill, BooleanOp::Subtract).unwrap().unwrap()
+        })
+    };
+    let arcs = |b: &Body| {
+        [
+            edge_at(b, [0.0, big_r, height]),
+            edge_at(b, [0.0, -big_r, height]),
+        ]
+    };
+
+    let b = cut(make_cylinder([0.0; 3], big_r, height).unwrap(), -2.0);
+    let rim = arcs(&b);
+    assert_ne!(rim[0], rim[1], "one arc each side");
+    blend(&b, Blend::Round, &rim, &[r], &[], Corners::Filled).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "one cylinder: {report}");
+    // the midpoint rule in v, rho = R - c + v^2, as in the round's test
+    let n = 20_000;
+    let step = c.sqrt() / f64::from(n);
+    let notch = (0..n)
+        .map(|i| {
+            let v = step * (f64::from(i) + 0.5);
+            let rho = big_r - c + v * v;
+            let half = ((rho * rho + big_r * big_r - c * c) / (2.0 * rho * big_r)).acos();
+            let depth = r - (r * r - (rho - (big_r - r)).powi(2)).max(0.0).sqrt();
+            (height - depth) * rho * 2.0 * half * 2.0 * v
+        })
+        .sum::<f64>()
+        * step;
+    let centroid = big_r - r * (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI));
+    let rounded = PI * big_r * big_r * height - (4.0 - PI) * centroid * 2.0 * PI;
+    let (left, want) = (volume(&b), rounded - 2.0 * notch);
+    assert!(
+        (left - want).abs() <= 1e-4,
+        "one cylinder: {left}, not {want}"
+    );
+
+    // the cone's half stands on y > 0; the notches, 8 deep, take the ends of its step
+    let cone = make_cone([0.0; 3], big_r + 4.0, big_r, height).unwrap();
+    let side = make_box([-30.0, 0.0, -1.0], [60.0, 30.0, 30.0]).unwrap();
+    let half = boolean(cone, side, BooleanOp::Intersect).unwrap().unwrap();
+    let cylinder = make_cylinder([0.0; 3], big_r, height).unwrap();
+    let b = cut(
+        boolean(cylinder, half, BooleanOp::Union).unwrap().unwrap(),
+        12.0,
+    );
+    let before = volume(&b);
+    let [on_cone, on_cylinder] = arcs(&b);
+    assert_ne!(on_cone, on_cylinder, "one arc on each wall");
+    for rim in [[on_cone, on_cylinder], [on_cylinder, on_cone]] {
+        let b = b.copy().unwrap();
+        let made = blend(&b, Blend::Round, &rim, &[r], &[], Corners::Filled);
+        assert!(
+            matches!(made, Err(Error::NoRoom | Error::TooLarge { .. })),
+            "a cone facing a cylinder: {:?}",
+            made.err()
+        );
+        assert_eq!(volume(&b), before, "a cone facing a cylinder");
+    }
+}
+
 /// The kernel rig's fix set (SolidCraft's preset, `solidcraft_fixes.rs`), as the rig runs its
 /// entries.
 fn rig_fixes() {

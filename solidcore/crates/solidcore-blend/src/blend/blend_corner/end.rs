@@ -64,7 +64,7 @@ use crate::blend::fillet_geom::p2::{srf_srf_intersection, SrfSrfOptions};
 use crate::blend::fillet_geom::p4::set_edge_curve;
 use crate::blend::fillet_solver::p1::{FilletSolver, OffsetSurfaceSlot};
 use crate::blend::fillet_solver::p5::is_concave_edge;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{
     BlendFailure, CornerInput, CornerShape, CornerStep, FilletSetUp, SolverFailure,
 };
@@ -72,15 +72,19 @@ use crate::error::topology::TopologyFailure;
 use crate::error::{EntityRef, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::assert_array::c_general;
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::zone_tol3d;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{rad_to_deg, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, PI};
+use crate::nurbs::certificate::{on_circle, OnCircle};
 use crate::nurbs::knots::Side;
 use crate::query::brep::{BrepFaceServices, FaceCaches};
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
+use crate::surface::offset_surface::OffsetSurface;
+use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::brep_cache::CacheObject;
@@ -3347,7 +3351,7 @@ fn classify_rail_end(
         .end_cap
         .as_ref()
         .ok_or_else(|| bad_input(OP, CornerInput::EventNotSet, None))?;
-    let crate::surface::surface::p2::SurfaceKind::Plane(plane) = cap.kind() else {
+    let SurfaceKind::Plane(plane) = cap.kind() else {
         return Ok(on);
     };
     let rib = first_edge(corner)?;
@@ -3617,7 +3621,7 @@ fn cap_edge_heading(
     cap: &crate::surface::surface::Surface,
 ) -> Result<Option<Vec3>> {
     use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
-    let crate::surface::surface::p2::SurfaceKind::Plane(plane) = cap.kind() else {
+    let SurfaceKind::Plane(plane) = cap.kind() else {
         return Ok(None);
     };
     let vertex = corner_vertex(corner)?;
@@ -4745,11 +4749,15 @@ enum MissedEnd {
 /// [`facing_end`](crate::blend::fillet_geom::p1::FilletVertex::facing_end)) is this End's own
 /// round carried on past the vertex: a constant round of an arc of a circle whose rail turns
 /// about that circle's axis, facing itself (the rim of a boss, a notch cut into it) or a round
-/// on another arc of the same circle that runs on along the same face with the same two sizes,
+/// on another arc of the same circle that runs on along the same face, and on its other side
+/// along the same face or the same cylinder or cone ([`one_wall`]), with the same two sizes,
 /// each on the same side. The two are then one surface, whose rails and whose sections with the
 /// end face meet where the side edge comes nearest the rail. Any other pair (an ellipse's ends,
-/// two sizes, a chamfer of two distances turned over from one arc to the next) would leave a
-/// piece of the wall between them.
+/// two sizes, a chamfer of two distances turned over from one arc to the next, a cylinder's rim
+/// facing a cone's on one circle) would leave a piece of the wall between them.
+///
+/// Every curve taken for a circle is proved one over its whole length ([`circle_of`]); one that
+/// is not proved is `false`.
 ///
 /// The kind of section is not compared: one operation gives all its edges one kind
 /// (`solidcore-ops`' `prepare` takes one `Section`), so a round never faces a chamfer here.
@@ -4772,53 +4780,56 @@ fn facing_round_is_this_one_carried_on(
         return Ok(false);
     }
     let own = edge_of(target, fil_eu)?;
-    // the circle an edge runs on, however its curve is stored: a rim its cylinder's seam parts
-    // keeps B-spline arcs
+    let solver = solvers.solver_of_edgeuse(fil_eu)?;
+    let tol = solver.approx_tol_3d;
     let circle = |e: EdgeId| -> Result<Option<(Point3, Vec3, f64)>> {
-        let Some(curve) = edge::curve(target, e)? else {
-            return Ok(None);
-        };
-        let arc = curve.is_arc(k, 11, 1e-8)?;
-        Ok(arc.map(|(at, r, _, _)| (at.origin(), at.z_axis(), r)))
+        edge::curve(target, e)?.map_or(Ok(None), |c| circle_of(k, c, tol))
     };
     let Some((centre, axis, radius)) = circle(own)? else {
         return Ok(false);
     };
-    let solver = solvers.solver_of_edgeuse(fil_eu)?;
-    let tol = solver.approx_tol_3d;
     let rail = edge::curve(pseudo.brep(), rail_edge_at(pseudo, miss_fv)?)?.ok_or_else(nul)?;
-    let rail_ivl = rail.natural_interval();
-    let mut turns: Option<(f64, f64)> = None;
-    for i in 0..=4 {
-        let from = rail.evaluate_point(k, rail_ivl.evaluate(0.25 * f64::from(i)))? - centre;
-        let along = from.dot(axis);
-        let out = (from - axis * along).length();
-        let (along0, out0) = *turns.get_or_insert((along, out));
-        if (along - along0).abs() > tol || (out - out0).abs() > tol {
-            return Ok(false);
-        }
+    let turns = circle_of(k, rail, tol)?.is_some_and(|(c, a, r)| {
+        (c - centre).cross(axis).length() <= tol && a.cross(axis).length() * r <= tol
+    });
+    if !turns {
+        return Ok(false);
     }
     let (start, end) = edge::start_end_vertices(target, own)?;
     if start == Some(far) || end == Some(far) {
         return Ok(true);
     }
-    // each side of a blend: the face it runs along and its size there
-    let sides = |s: &FilletSolver| -> Result<[(FaceId, f64); 2]> {
-        let side = |i: usize| -> Result<(FaceId, f64)> {
+    // each side of a blend: the face it runs along and that face's surface offset by its size
+    let sides = |s: &FilletSolver| -> Result<[(FaceId, OffsetSurface); 2]> {
+        let side = |i: usize| -> Result<(FaceId, OffsetSurface)> {
             let [eu0, eu1] = s.edgeuses;
             let eu = if i == 0 { eu0 } else { eu1 }.ok_or_else(nul)?;
             let slot = s.surface(i)?.ok_or_else(nul)?;
-            Ok((face_of(target, eu)?, slot.surface.offset_distance().abs()))
+            Ok((face_of(target, eu)?, slot.surface.surface.clone()))
         };
         Ok([side(0)?, side(1)?])
     };
     let own_sides = sides(solver)?;
-    let runs_on = |other: [(FaceId, f64); 2]| {
-        let pairs = [(own_sides[0], other[0]), (own_sides[1], other[1])];
-        pairs.iter().any(|((f, _), (g, _))| f == g)
-            && pairs
-                .iter()
-                .all(|((_, r), (_, s))| (r - s).abs() <= EFF_ZERO * (1.0 + r))
+    let reach = Vec3::new(1.0, 1.0, 1.0)
+        * own_sides
+            .iter()
+            .fold(radius, |r, (_, s)| r + s.offset_distance().abs());
+    let region = Extent3d::from_points(centre - reach, centre + reach);
+    let runs_on = |other: [&(FaceId, OffsetSurface); 2]| -> Result<bool> {
+        let mut shared = false;
+        for ((f, own), (g, other)) in own_sides.iter().zip(other) {
+            let (r, s) = (own.offset_distance().abs(), other.offset_distance().abs());
+            #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+            if !((r - s).abs() <= EFF_ZERO * (1.0 + r)) {
+                return Ok(false);
+            }
+            if f == g {
+                shared = true;
+            } else if !one_wall(k, [own, other], centre, axis, &region, tol)? {
+                return Ok(false);
+            }
+        }
+        Ok(shared)
     };
     for e in vertex::edges(target, far, None)? {
         let on_it = circle(e)?.is_some_and(|(c, a, r)| {
@@ -4840,13 +4851,69 @@ fn facing_round_is_this_one_carried_on(
             let Ok(other) = solvers.solver_of_edgeuse(eu) else {
                 continue;
             };
-            let [a, b] = sides(other)?;
-            if !solvers.offset_radii_can_change(eu)? && (runs_on([a, b]) || runs_on([b, a])) {
+            let [a, b] = &sides(other)?;
+            if !solvers.offset_radii_can_change(eu)? && (runs_on([a, b])? || runs_on([b, a])?) {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// The circle `curve` runs on, as (centre, axis, radius): `None` unless it is one by definition
+/// or every point of it is proved within `tol` of one ([`on_circle`]), however it is stored (a rim
+/// its cylinder's seam parts keeps B-spline arcs). The samples of [`Curve::is_arc`] only name
+/// the circle to prove.
+///
+/// # Errors
+/// Those of the arc test and of [`on_circle`].
+fn circle_of(k: &Kernel, curve: &Curve, tol: f64) -> Result<Option<(Point3, Vec3, f64)>> {
+    let Some((at, radius, _, _)) = curve.is_arc(k, 11, tol)? else {
+        return Ok(None);
+    };
+    let (centre, axis) = (at.origin(), at.z_axis());
+    let proved = match curve.kind() {
+        CurveKind::Ellipse(e) if e.is_circle() => true,
+        _ => match curve.b_spline_base().and_then(|b| b.gw_nurb()) {
+            Some(nurb) => on_circle(k, nurb, centre, axis, radius, tol)? == OnCircle::Within,
+            None => false,
+        },
+    };
+    Ok(proved.then_some((centre, axis, radius)))
+}
+
+/// Whether the walls two blends of one rim run along are one cylinder or one cone within `tol`
+/// inside `region`
+/// ([`same_analytic_surface`](crate::surface::surface::Surface::same_analytic_surface)), each blend
+/// on the same side of it: the
+/// two offset surfaces lie both towards the rim's axis (through `centre` along `axis`) or both
+/// away from it. `false` for any other kind of wall.
+///
+/// # Errors
+/// Those of the evaluations.
+fn one_wall(
+    k: &Kernel,
+    walls: [&OffsetSurface; 2],
+    centre: Point3,
+    axis: Vec3,
+    region: &Extent3d,
+    tol: f64,
+) -> Result<bool> {
+    let [a, b] = walls.map(OffsetSurface::base_surface);
+    if !matches!(a.kind(), SurfaceKind::Cone(_))
+        || a.same_analytic_surface(b, tol, region) != Some(true)
+    {
+        return Ok(false);
+    }
+    // a cone's normal is nowhere along its axis, so one point tells the side
+    let outward = |wall: &OffsetSurface| -> Result<f64> {
+        let uv = wall.natural_uv_domain().evaluate(0.5, 0.5);
+        let at = wall.base_surface().evaluate_point(k, uv)?;
+        let from = at - centre;
+        Ok((wall.evaluate_point(k, uv)? - at).dot(from - axis * from.dot(axis)))
+    };
+    let [a, b] = walls;
+    Ok(outward(a)? * outward(b)? > 0.0)
 }
 
 /// The reason of [`MissedEnd::Refused`]: an end face whose edge misses the rail by `gap`,
