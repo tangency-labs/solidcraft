@@ -1079,10 +1079,16 @@ fn thin_lens_volume(r: f64, h: f64, overlap: f64) -> f64 {
 /// closed forms: what each gave that is not one valid solid of the right volume. The overlap is
 /// the one the operands' doubles have (`b.x - a.x`), known to a few units in the last place of
 /// the largest coordinate, which moves the lens by 3/2 of its relative size.
+///
+/// At scale 1000 the bound on the union and the difference, 1e-9 of a whole cylinder, is far
+/// over the lens, so an uncut cylinder or the two left apart would be within it: `topology`
+/// gives the faces of the right result of an order and operation, and its edges where they are
+/// settled, to tell those apart.
 fn thin_lens_failures(
     make: impl Fn([f64; 3], f64, f64) -> Body,
     scale: f64,
     at: [f64; 3],
+    topology: impl Fn(&str, BooleanOp) -> Option<(usize, Option<usize>)>,
 ) -> Vec<String> {
     let (r, h) = (5.0 * scale, 20.0 * scale);
     let far = [at[0] + (2.0 * r - 2e-5), at[1], at[2]];
@@ -1110,9 +1116,15 @@ fn thin_lens_failures(
             };
             let report = got.check(CheckLevel::All).unwrap();
             let (solids, v) = (got.solid_count().unwrap(), volume(&got));
-            if !report.is_valid() || solids != 1 || (v - want).abs() > error {
+            let [faces, edges, _] = got.counts().unwrap();
+            let shaped =
+                topology(order, op).is_none_or(|(f, e)| faces == f && e.is_none_or(|e| edges == e));
+            // Written to accept: a NaN volume fails.
+            let sized = v.is_finite() && (v - want).abs() <= error;
+            if !report.is_valid() || solids != 1 || !shaped || !sized {
                 wrong.push(format!(
-                    "{what}: {solids} solids of {v}, closed form {want}: {}",
+                    "{what}: {solids} solids of {v}, closed form {want}, {faces} faces and \
+                     {edges} edges: {}",
                     report.text
                 ));
             }
@@ -1127,6 +1139,14 @@ fn thin_lens_failures(
 /// moved to (100000, -200000, 50000) at a radius of 5000 the two proofs rounded apart, one rim
 /// was given an edge of its own and the other was not, and the boolean was refused ("another
 /// entity is already related to the other one"). One decision holds for both now.
+///
+/// Neither seam is in the lens. A wall cut there no longer goes round, so its seam, which the
+/// boolean keeps as an edge, parts it into two faces; the two caps at each end are one plane.
+/// The walls cross in two lines. Union: two faces of each wall and the two caps, 6 faces; the
+/// 2 lines, the 2 seams and, at each end, each rim's arc in two at its seam, 12 edges. Subtract:
+/// two faces of the first wall, the second's part inside the first and the two caps, 5 faces;
+/// the 2 lines, the first's seam and, at each end, the first rim's two arcs and the second's
+/// one, 9 edges.
 #[test]
 fn issue_32156_two_cylinders_overlapping_by_the_tolerance_sum() {
     all_fixes();
@@ -1136,20 +1156,41 @@ fn issue_32156_two_cylinders_overlapping_by_the_tolerance_sum() {
         (1000.0, [100_000.0, -200_000.0, 50_000.0]),
     ]
     .into_iter()
-    .flat_map(|(scale, at)| thin_lens_failures(rod, scale, at))
+    .flat_map(|(scale, at)| {
+        thin_lens_failures(rod, scale, at, |_, op| match op {
+            BooleanOp::Union => Some((6, Some(12))),
+            BooleanOp::Subtract => Some((5, Some(9))),
+            _ => None,
+        })
+    })
     .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The same pair with solidcore's seam, which for the cylinder at the origin runs through the
 /// middle of the lens, where the other wall is 2e-5 away: the seam's ends split the rims there.
+///
+/// The other cylinder's seam is on its far side. Union: the wall of the cylinder at the origin
+/// loses the part holding its seam and stays one face, the other's is two either side of its
+/// seam, and the two caps: 5 faces in either order. Subtract, the origin's less the other: its
+/// one face, the other's part inside it and the caps, 4. The other way round: two faces of the
+/// other's wall, two of the origin's part, which its seam crosses, and the caps, 6. The edges
+/// are not asserted: the end of the origin's seam is the overlap, the tolerance sum, from the
+/// other rim, and whether it splits that rim is a matter of tolerance.
 #[test]
 fn issue_32156_a_seam_through_the_middle_of_the_thin_lens() {
     all_fixes();
     let make = |base, r, h| solidcore_ops::make_cylinder(base, r, h).unwrap();
     let wrong: Vec<String> = [1.0, 1000.0]
         .into_iter()
-        .flat_map(|scale| thin_lens_failures(make, scale, [0.0; 3]))
+        .flat_map(|scale| {
+            thin_lens_failures(make, scale, [0.0; 3], |order, op| match (op, order) {
+                (BooleanOp::Union, _) => Some((5, None)),
+                (BooleanOp::Subtract, "a, b") => Some((4, None)),
+                (BooleanOp::Subtract, _) => Some((6, None)),
+                _ => None,
+            })
+        })
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
