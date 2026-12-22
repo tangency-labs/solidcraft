@@ -22,8 +22,9 @@
 
 use solidcore::blend::exact_round::{
     self as x, arc, ball_centre, corner_face, curve_points, grown, interval_has_length,
-    keep_definitions, line_parameter, overlap, plane_loops_hold, plane_pcurve, round_face,
-    same_point, surface_points, End, KeptCorner, KeptRound, PlaneEdge, Round, RoundFace, Side,
+    is_plain_conic, keep_definitions, line_parameter, overlap, plane_loops_hold, plane_pcurve,
+    round_face, ruled_points, same_point, surface_points, End, KeptCorner, KeptRound, PlaneEdge,
+    Round, RoundFace, Side,
 };
 use solidcore::eval as k;
 use solidcore::topology::brep::p3::brep_copy;
@@ -121,10 +122,21 @@ struct Ending {
     end: EndAt,
 }
 
+/// What a cylinder or cone face away from the rounds, and a circle or an ellipse on a plane
+/// face, does to the closed form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Curved {
+    /// It stops it: the rounds go to the fillet sessions, whose results saved designs hold.
+    Refused,
+    /// It is held clear of the rounds by its box: for rounds nothing else builds.
+    Boxed,
+}
+
 /// The input record as the rounds read it: each face's surface and each edge's curve in the
 /// kernel's terms, each face's outward side, each edge's uses and each vertex's edges.
 struct Input<'a> {
     rec: &'a r::Brep,
+    curved: Curved,
     surfaces: Vec<Option<k::Surface>>,
     nets: Vec<Option<k::Surface>>,
     curves: Vec<Option<k::Curve>>,
@@ -160,11 +172,17 @@ impl Input<'_> {
 /// The record with the edges `picked` (record indices) rounded with `radii` (one, or one per
 /// edge), or `None` where this construction does not cover the rounds (they are left to the
 /// fillet sessions).
-pub(crate) fn round(k: &Kernel, rec: &r::Brep, picked: &[u32], radii: &[f64]) -> Option<Rounded> {
+pub(crate) fn round(
+    k: &Kernel,
+    rec: &r::Brep,
+    picked: &[u32],
+    radii: &[f64],
+    curved: Curved,
+) -> Option<Rounded> {
     if picked.is_empty() || !(radii.len() == 1 || radii.len() == picked.len()) {
         return None;
     }
-    let input = read(rec)?;
+    let input = read(rec, curved)?;
     let (mut rounds, round_of) = picked_rounds(&input, picked, radii)?;
     let (endings, ending_at) = endings(&input, &mut rounds, &round_of, false)?;
     if !clear(&input, &rounds, &endings, &ending_at) {
@@ -242,7 +260,7 @@ pub(crate) fn full_round_shorts(
     if picked.is_empty() || !(radii.len() == 1 || radii.len() == picked.len()) {
         return None;
     }
-    let input = read(rec)?;
+    let input = read(rec, Curved::Refused)?;
     let (mut rounds, round_of) = picked_rounds(&input, picked, radii)?;
     // only the corners at the shorts' ends are read: the turns are the fillet sessions', so
     // a vertex [`round`] does not build (two rounds and a sharp edge, #30470) is theirs too
@@ -302,7 +320,7 @@ pub(crate) fn full_round_shorts(
 }
 
 /// The record read for the rounds, `None` for anything but one solid of faces.
-fn read(rec: &r::Brep) -> Option<Input<'_>> {
+fn read(rec: &r::Brep, curved: Curved) -> Option<Input<'_>> {
     let [outer, inside] = rec.regions.as_slice() else {
         return None;
     };
@@ -384,6 +402,7 @@ fn read(rec: &r::Brep) -> Option<Input<'_>> {
         .collect();
     Some(Input {
         rec,
+        curved,
         surfaces,
         nets,
         curves,
@@ -657,20 +676,25 @@ fn clear(
         if let Some(points) = surface_points(surface, None) {
             return x::bounds(&points);
         }
-        if !x::is_plane(surface) {
+        let boxed = input.curved == Curved::Boxed;
+        let mut points = if x::is_plane(surface) {
+            Vec::new()
+        } else if boxed {
+            ruled_points(surface)?
+        } else {
             return None;
-        }
-        let mut points = Vec::new();
+        };
         for l in &face.loops {
             match l {
                 Loop::Edges { edges } => {
                     for u in edges {
                         let e = input.rec.edges.get(u.edge as usize)?;
-                        points.extend(curve_points(
-                            input.curves.get(u.edge as usize)?.as_ref()?,
-                            input.forms.get(u.edge as usize)?.as_ref(),
-                            e.interval,
-                        )?);
+                        let curve = input.curves.get(u.edge as usize)?.as_ref()?;
+                        let form = input.forms.get(u.edge as usize)?.as_ref();
+                        if !boxed && is_plain_conic(curve, form) {
+                            return None;
+                        }
+                        points.extend(curve_points(curve, form, e.interval)?);
                     }
                 }
                 Loop::Vertex { vertex } => points.push(input.point(*vertex)?),
@@ -1102,7 +1126,8 @@ fn build(
             // a plane face the rounds change: its pcurves anew, its domain round its loops,
             // which must still be simple and nested as they were
             let (plane, _) = input.plane(fi)?;
-            replane(&mut face, plane, &edges, &vertices, &changed, tolerance)?;
+            let made = (edges.as_slice(), vertices.as_slice(), changed.as_slice());
+            replane(&mut face, plane, made, tolerance, input.curved)?;
         }
         face_source.push(Some(fi));
         shell.push(OrientedFace {
@@ -1387,10 +1412,9 @@ fn start_of(edges: &[r::Edge], u: &OrientedEdge) -> Option<u32> {
 fn replane(
     face: &mut r::Face,
     plane: &k::Surface,
-    edges: &[r::Edge],
-    vertices: &[r::Vertex],
-    changed: &[bool],
+    (edges, vertices, changed): (&[r::Edge], &[r::Vertex], &[bool]),
     tolerance: f64,
+    curved: Curved,
 ) -> Option<()> {
     // per use: its curve and form, interval, vertices and their points, changed, loop
     type Use = (
@@ -1415,6 +1439,9 @@ fn replane(
                 Some(n) => Some(solidcore_convert::curve(n).ok()?),
                 None => None,
             };
+            if curved == Curved::Refused && is_plain_conic(&curve, form.as_ref()) {
+                return None;
+            }
             let is_changed = changed.get(u.edge as usize).copied().unwrap_or(true);
             match plane_pcurve(plane, &curve, form.as_ref(), e.interval) {
                 Some((pcurve, points)) => {
@@ -1514,6 +1541,7 @@ pub(super) fn round_on(
     b: &Brep,
     picked: &[EdgeId],
     radii: &[f64],
+    curved: Curved,
 ) -> solidcore::Result<Option<(Brep, Vec<FaceId>)>> {
     // [`round`] covers straight edges only, and the record's curve is a line exactly where the
     // kernel's is (`record_of` in solidcore's `curve::from_parameters`): an edge on any other
@@ -1528,7 +1556,7 @@ pub(super) fn round_on(
     let Some((copy, rec, order, at)) = record_of(k, b, picked)? else {
         return Ok(None);
     };
-    let Some(rounded) = round(k, &rec, &at, radii) else {
+    let Some(rounded) = round(k, &rec, &at, radii, curved) else {
         return Ok(None);
     };
     let (mut out, made_order) = match to_kernel(k, &rounded.record, true) {

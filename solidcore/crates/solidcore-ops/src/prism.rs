@@ -911,6 +911,27 @@ pub fn extrude_planar_regions(
     )
 }
 
+/// The solid of one outline, `outer`, from `levels[0]` to `levels[1]` above `plane`, with one
+/// side face to each of its segments: a whole circle makes one cylinder face, where
+/// [`extrude_planar_regions`] reads its union back as two halves.
+///
+/// # Errors
+/// [`Error::Profile`] for an outline the kernel refuses; the kernel's error.
+pub(crate) fn extrude_outline(plane: &Plane, outer: &Loop2, levels: [f64; 2]) -> Result<Body> {
+    let region = convert::region2(&Region2 {
+        outer: outer.clone(),
+        holes: Vec::new(),
+    });
+    checked(std::iter::once(&region), EXTRUDE_TOLERANCE)?;
+    let target = convert::plane(plane);
+    run("extrude_outline", |k| {
+        let b = extrude::extrude_region(k, &target, &region, levels[0], levels[1])?;
+        Ok(Out(finish(k, b, Expect::SOLID)?))
+    })?
+    .0
+    .map(Body::new)
+}
+
 /// A uniform prism along a plane's normal, as [`prism_section`] proves it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrismSection {

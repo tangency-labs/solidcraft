@@ -126,6 +126,7 @@ pub use carry_on::{
     carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
     StepFailure,
 };
+use exact_round::Curved;
 pub use resize::{
     remove_blends, resize_blend, NotABlendWhy, RemovedBlends, ResizeRefusal, Resized,
 };
@@ -4454,7 +4455,7 @@ fn blend_impl_in(
         }
         other => other,
     };
-    match blended {
+    let blended = match blended {
         // (not upstream, solidcore#3742) a planar face's whole rim rounded with smaller rounds
         // on the walls between cylinders square to it, refused for a corner no route builds (the
         // setback corner, its setback cut off by a neighbouring mitre of the rim): the rim
@@ -4483,6 +4484,45 @@ fn blend_impl_in(
                     Err(e)
                 }
                 Ok(None) | Err(_) => Err(refused),
+            }
+        }
+        other => other,
+    };
+    match blended {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(refused)
+            if in_turn == InTurn::No
+                && kind == Blend::Round
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns) =>
+        {
+            match crate::attempts::run_opt("ops.blend.rounds_clear_of_curved", || {
+                rounds_clear_of_curved(body, order, edges, &each, options)
+            }) {
+                Ok(Some(made)) => return Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e)
+                }
+                Ok(None) | Err(_) => {}
+            }
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run_opt("ops.blend.round_through_openings", || {
+                past_opening::round_through_openings(body, order, edges, &each, options, split)
+            }) {
+                Ok(Some(made)) => Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                }),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Ok(None) | Err(_) => {
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
             }
         }
         other => other,
@@ -5905,6 +5945,114 @@ fn curved_rim_in_passes(
     }
 }
 
+/// The constant rounds of `each` on `picked`, all between planes, built on `b` in closed form
+/// ([`exact_round`]) and finished as `expect` under `contract`, with the faces they made in the
+/// kernel's log. `false`, `b` untouched, where the form does not cover them or the result does
+/// not finish.
+///
+/// # Errors
+/// A cancellation, and the kernel's failures copying or finishing the body.
+fn exact_rounds(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    each: &[f64],
+    curved: Curved,
+    (expect, contract): (Expect, Contract),
+) -> solidcore::Result<bool> {
+    let tried = crate::attempts::begin("ops.session.exact_round");
+    let exact = exact_round::round_on(k, b, picked, each, curved);
+    let tried = match &exact {
+        Ok(Some(_)) => Some(tried),
+        other => {
+            tried.end_opt(other);
+            None
+        }
+    };
+    let Some((rounded, made)) = exact? else {
+        return Ok(false);
+    };
+    let finished = finish_under(k, rounded, expect, contract);
+    if let Some(tried) = tried {
+        match &finished {
+            Ok(Ok(_)) => tried.built(),
+            Ok(Err(e)) => tried.failed(&("finish", e)),
+            Err(e) => tried.failed(e),
+        }
+    }
+    let Ok((r, _)) = finished? else {
+        return Ok(false);
+    };
+    *b = r;
+    if let Some(log) = k.blend_face_log.as_mut() {
+        log.sessions.push(
+            made.into_iter()
+                .map(|face| MadeBlendFace {
+                    face,
+                    kind: BlendFaceKind::ExactRound,
+                })
+                .collect(),
+        );
+    }
+    Ok(true)
+}
+
+/// Constant rounds between planes refused by every route above, on a part whose cylinder or
+/// cone faces (a hole, a boss, a countersink) kept them from the closed form: tried in it once
+/// more with those faces held clear of the rounds by their boxes ([`Curved::Boxed`]). Tried
+/// late, so whatever another route builds keeps its result. `body` takes the result. `None`,
+/// `body` untouched and the failure reported before put back, where the form does not cover
+/// the rounds either.
+///
+/// # Errors
+/// A cancellation, the session running out of fuel, or the body changing meanwhile.
+fn rounds_clear_of_curved(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    each: &[f64],
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    let failed = crate::session::failed_so_far();
+    let ran = with_body("blend", body, |k, b| {
+        with_made_faces(k, b, |k, b| {
+            let Some(picked) = asked_edges_on(b, order, edges) else {
+                return Ok(Err(Error::Argument));
+            };
+            let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
+            let built = exact_rounds(
+                k,
+                b,
+                &picked,
+                each,
+                Curved::Boxed,
+                (expect, options.contract),
+            )?;
+            // where the form does not apply, a refusal, so the body is put back
+            Ok(if built {
+                Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made: Vec::new(),
+                })
+            } else {
+                Err(Error::NoRoom)
+            })
+        })
+    });
+    match ran {
+        Ok(Ok(made)) => Ok(Some(made)),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile))
+        | Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile))) => {
+            Err(e)
+        }
+        Ok(Err(_)) | Err(_) => {
+            crate::session::failure_back(failed);
+            Ok(None)
+        }
+    }
+}
+
 /// [`blend_impl`] on the kernel's body: every pass, its corners and refusals, the body
 /// finished as the result. Where the first call is refused only for bands that cross past free
 /// ends of their edges, `crossing` takes those pairs, as places in `edges`
@@ -6001,42 +6149,12 @@ fn blend_on_body_inner(
     // vertices of valence 4 or more with all rounded (never a 2-round sharp-side-edge turn where
     // `Turn::Auto` differs from `Turn::Mitre`), so `Turn::Auto` is semantically identical here.
     if kind == Blend::Round && !has_swept && back.is_empty() && corners == Corners::Filled {
-        let tried = crate::attempts::begin("ops.session.exact_round");
-        let exact = exact_round::round_on(k, b, &picked, each);
-        let tried = match &exact {
-            Ok(Some(_)) => Some(tried),
-            other => {
-                tried.end_opt(other);
-                None
-            }
-        };
-        if let Some((rounded, made)) = exact? {
-            let finished = finish_under(k, rounded, expect, contract);
-            if let Some(tried) = tried {
-                match &finished {
-                    Ok(Ok(_)) => tried.built(),
-                    Ok(Err(e)) => tried.failed(&("finish", e)),
-                    Err(e) => tried.failed(e),
-                }
-            }
-            if let Ok((r, _)) = finished? {
-                *b = r;
-                if let Some(log) = k.blend_face_log.as_mut() {
-                    log.sessions.push(
-                        made.into_iter()
-                            .map(|face| MadeBlendFace {
-                                face,
-                                kind: BlendFaceKind::ExactRound,
-                            })
-                            .collect(),
-                    );
-                }
-                return Ok(Ok(Blended {
-                    dropped,
-                    holes: Vec::new(),
-                    made: Vec::new(),
-                }));
-            }
+        if exact_rounds(k, b, &picked, each, Curved::Refused, (expect, contract))? {
+            return Ok(Ok(Blended {
+                dropped,
+                holes: Vec::new(),
+                made: Vec::new(),
+            }));
         }
     }
     if allow_mixed_saddle

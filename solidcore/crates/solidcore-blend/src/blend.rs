@@ -55,6 +55,7 @@ pub mod run_out;
 pub mod seam_pieces;
 pub mod straight_wedge;
 mod tangent_seam;
+pub mod through_opening;
 pub mod touching_faces;
 pub mod wall_carried_down;
 pub mod weld_bead;

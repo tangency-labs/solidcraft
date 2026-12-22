@@ -73,3 +73,162 @@ fn a_box_corner_s_ball_is_r_in_from_each_face() {
     .unwrap();
     assert_eq!(c, [-3.0, -3.0, -3.0]);
 }
+
+/// The unchanged full circle has no rational form. Its box must suffice to certify a
+/// distant contact line, while touching even that conservative box must still refuse.
+#[test]
+fn plane_loops_hold_bounds_a_plain_circle_and_ellipse() {
+    let top = plane([0.0, 0.0, 6.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    for radii in [[1.5, 1.5], [2.0, 1.5]] {
+        let frame = Frame {
+            origin: [10.0, 4.0, 6.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let curve = if radii[0] == radii[1] {
+            Curve::Circle {
+                frame,
+                radius: radii[0],
+            }
+        } else {
+            Curve::Ellipse { frame, radii }
+        };
+        assert_eq!(loops_with_opening(&top, &curve, 2.0), Some(true));
+        // The circle's nearest point is y = 4 - 1.5 = 2.5. A contact at that point,
+        // or through the opening (r = 3), has no room in this closed-form construction.
+        assert_eq!(loops_with_opening(&top, &curve, 2.5), Some(false));
+        assert_eq!(loops_with_opening(&top, &curve, 3.0), Some(false));
+        // A changed circle without a followed rational arc is deliberately unsupported.
+        let edge = PlaneEdge {
+            curve: &curve,
+            nurbs: None,
+            interval: [0.0, std::f64::consts::TAU],
+            vertices: [4, 4],
+            points: [[10.0, 2.5, 6.0]; 2],
+            changed: true,
+            r#loop: 0,
+        };
+        assert_eq!(
+            plane_loops_hold(&top, [[0.0, 40.0], [0.0, 9.0]], &[edge], 0.0),
+            None
+        );
+    }
+}
+
+fn loops_with_opening(top: &Surface, opening: &Curve, contact: f64) -> Option<bool> {
+    let points = [
+        [0.0, contact, 6.0],
+        [40.0, contact, 6.0],
+        [40.0, 9.0, 6.0],
+        [0.0, 9.0, 6.0],
+    ];
+    let curves: Vec<_> = (0..4)
+        .map(|i| Curve::Line {
+            start: points[i],
+            end: points[(i + 1) % 4],
+        })
+        .collect();
+    let mut edges: Vec<_> = curves
+        .iter()
+        .enumerate()
+        .map(|(i, curve)| PlaneEdge {
+            curve,
+            nurbs: None,
+            interval: [0.0, 1.0],
+            vertices: [i as u32, ((i + 1) % 4) as u32],
+            points: [points[i], points[(i + 1) % 4]],
+            changed: i == 0,
+            r#loop: 0,
+        })
+        .collect();
+    edges.push(PlaneEdge {
+        curve: opening,
+        nurbs: None,
+        interval: [0.0, std::f64::consts::TAU],
+        vertices: [4, 4],
+        points: [[0.0; 3]; 2],
+        changed: false,
+        r#loop: 1,
+    });
+    plane_loops_hold(top, [[0.0, 40.0], [contact, 9.0]], &edges, 0.0)
+}
+
+#[test]
+fn plane_loops_hold_checks_full_circle_nesting() {
+    let top = plane([0.0, 0.0, 6.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    for (y, expected) in [(4.0, true), (12.0, false)] {
+        let circle = Curve::Circle {
+            frame: Frame {
+                origin: [10.0, y, 6.0],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+            },
+            radius: 1.5,
+        };
+        assert_eq!(loops_with_opening(&top, &circle, 2.0), Some(expected));
+    }
+}
+
+/// A face with no plain circle on it, its outer loop and its opening known in part by boxes,
+/// still holds: the bounds of plain circles ask nothing more of it.
+#[test]
+fn plane_loops_hold_keeps_a_boxed_outline_without_a_plain_circle() {
+    let top = plane([0.0, 0.0, 6.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let corners = [
+        [0.0, 2.0, 6.0],
+        [40.0, 2.0, 6.0],
+        [40.0, 9.0, 6.0],
+        [0.0, 9.0, 6.0],
+    ];
+    let side = |i: usize| (corners[i], corners[(i + 1) % 4]);
+    let mut curves: Vec<Curve> = (0..4)
+        .map(|i| {
+            let (start, end) = side(i);
+            if i == 1 {
+                Curve::Polyline {
+                    points: vec![start, [40.0, 5.0, 6.0], end],
+                }
+            } else {
+                Curve::Line { start, end }
+            }
+        })
+        .collect();
+    curves.push(Curve::Polyline {
+        points: vec![
+            [8.0, 3.0, 6.0],
+            [12.0, 3.0, 6.0],
+            [12.0, 5.0, 6.0],
+            [8.0, 5.0, 6.0],
+            [8.0, 3.0, 6.0],
+        ],
+    });
+    let edges: Vec<_> = curves
+        .iter()
+        .enumerate()
+        .map(|(i, curve)| {
+            let opening = i == 4;
+            let (a, b) = if opening {
+                ([8.0, 3.0, 6.0], [8.0, 3.0, 6.0])
+            } else {
+                side(i)
+            };
+            PlaneEdge {
+                curve,
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: if opening {
+                    [4, 4]
+                } else {
+                    [i as u32, ((i + 1) % 4) as u32]
+                },
+                points: [a, b],
+                changed: i == 0,
+                r#loop: usize::from(opening),
+            }
+        })
+        .collect();
+    assert_eq!(
+        plane_loops_hold(&top, [[0.0, 40.0], [2.0, 9.0]], &edges, 0.0),
+        Some(true)
+    );
+}

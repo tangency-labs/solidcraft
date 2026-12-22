@@ -1479,3 +1479,91 @@ fn a_bottom_offset_beside_a_chamfer_round_saved_by_0_69_0_opens_unchanged() {
     let got = volume(&mut opened);
     assert!((got - want).abs() < 1e-6, "{got} vs {want}");
 }
+
+/// What a 3 mm hole with its axis 4 mm from an edge and square to one of its faces takes from
+/// the material an `r` mm round of that edge removes: chord times the height taken off.
+fn hole_in_round(r: f64) -> f64 {
+    let (n, from) = (20_000, 2.5);
+    let width = (r - from).max(0.0) / f64::from(n);
+    (0..n)
+        .map(|i| {
+            let y = from + (f64::from(i) + 0.5) * width;
+            2.0 * (2.25 - (y - 4.0) * (y - 4.0)).sqrt() * (r - (r * r - (r - y) * (r - y)).sqrt()) * width
+        })
+        .sum::<f64>()
+}
+
+/// A bar 60 x 9 x 10 with a wall joined 10 mm from its end, standing 1 mm out past the bar's
+/// face, and a 3 mm hole sketched on the bar's axis and cut through it. The bar's edge is
+/// rounded up to the wall. The wall is narrower than the round, and the 3 mm round runs across
+/// the hole: both sizes were refused, as was a round hole anywhere on that face.
+#[test]
+fn a_fillet_ending_at_a_narrow_wall_builds_beside_and_across_a_hole() {
+    for r in [2.0, 3.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 9, "height": 10, "corner": [0, 0, -4], "operation": "new", "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 24, "corner": [40, -5, -12], "operation": "join"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "H"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [10, 4], "radius": 1.5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "H", "distance": 30, "direction": "symmetric", "operation": "cut"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 6]], "radius": r, "body": "P"}));
+        // 5400 + 1440 - 100 where they overlap, less the hole and the 40 mm long round
+        let want = 6740.0 - PI * 2.25 * 10.0 - 40.0 * (1.0 - PI / 4.0) * r * r + hole_in_round(r);
+        assert!(rel(volume(&mut s), want) < 1e-6, "{r} mm: {} (want {want})", volume(&mut s));
+    }
+}
+
+/// As above with a second bar 16 mm below, joined to the same wall, and one hole through both:
+/// the lower bar's hole lies on the cylinder of the hole the round crosses, and stays.
+#[test]
+fn a_fillet_across_a_hole_keeps_the_hole_in_line_with_it() {
+    for r in [2.0, 3.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 9, "height": 10, "corner": [0, 0, -4], "operation": "new", "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 9, "height": 10, "corner": [0, 0, -30], "operation": "join"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 42, "corner": [40, -5, -30], "operation": "join"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "H"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [10, 4], "radius": 1.5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "H", "distance": 80, "direction": "symmetric", "operation": "cut"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 6]], "radius": r, "body": "P"}));
+        // two bars and the wall, less 10 x 1 x 10 shared with each bar, the hole and the round
+        let want = 2.0 * 5400.0 + 2520.0 - 200.0 - PI * 2.25 * 20.0 - 40.0 * (1.0 - PI / 4.0) * r * r + hole_in_round(r);
+        assert!(rel(volume(&mut s), want) < 1e-6, "{r} mm: {} (want {want})", volume(&mut s));
+    }
+}
+
+/// A bar with a step at each end, the left one's underside level with the right one's
+/// top, a tube across the middle that covers 1 mm of the bar's top, and a hole through the
+/// left step. The two faces at one level kept the 3 mm round across the hole from building.
+#[test]
+fn a_fillet_across_a_hole_builds_where_another_step_is_level_with_its_far_side() {
+    let rounded = |hole: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 70, "width": 9, "height": 10, "corner": [15, 0, -4], "operation": "new", "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"length": 15, "width": 9, "height": 6, "corner": [0, 0, 0], "operation": "join"}));
+        run(&mut s, "solid.box", json!({"length": 12, "width": 9, "height": 4, "corner": [85, 0, -4], "operation": "join"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [50, -23.5, 1], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "T"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 25}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "T", "distance": 12, "direction": "symmetric", "operation": "join", "profiles": [{"point": [22.5, 0]}]}),
+        );
+        if hole {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "H"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [5, 4], "radius": 1.5}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "H", "distance": 30, "direction": "symmetric", "operation": "cut"}));
+        }
+        run(&mut s, "solid.fillet", json!({"edges": [[35, 0, 6]], "radius": 3, "body": "P"}));
+        volume(&mut s)
+    };
+    // the hole goes through the 6 mm step, less what the round has already taken there
+    let want = rounded(false) - PI * 2.25 * 6.0 + hole_in_round(3.0);
+    let got = rounded(true);
+    assert!(rel(got, want) < 1e-6, "{got} (want {want})");
+}
