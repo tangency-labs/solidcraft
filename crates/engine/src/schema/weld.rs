@@ -313,12 +313,13 @@ mod tests {
     #[test]
     fn an_aws_design_sizes_fillets_by_the_leg_that_keeps_their_throat() {
         use solidcraft_doc::weld_tolerance::ACCURACY;
-        // a base 8 high and a web leaning over it, its +x side 120 degrees to the base's top
-        let leaning = |s: &mut Session, extra: serde_json::Value| {
+        // a base 8 high and a web 30 high on it, its top `lean` over to -x: its +x side is 120 degrees to
+        // the base's top where that is 30 / tan 60
+        let web_on_base = |s: &mut Session, lean: f64, extra: serde_json::Value| {
             s.execute("solid.box", &json!({"length":120,"width":40,"height":8,"corner":[-60,-20,0],"operation":"new","body_name":"Base"})).unwrap();
             s.execute("sketch.create", &json!({"plane":"XZ"})).unwrap();
-            let lean = 30.0 / 3f64.sqrt();
-            let points = json!([[4.0, 8.0], [4.0 - lean, 38.0], [-8.0 - lean, 38.0], [-8.0, 8.0], [4.0, 8.0]]);
+            // (the XZ plane's second axis points down)
+            let points = json!([[4.0, -8.0], [4.0 - lean, -38.0], [-8.0 - lean, -38.0], [-8.0, -8.0], [4.0, -8.0]]);
             s.execute("sketch.line", &json!({"points":points})).unwrap();
             s.execute("sketch.finish", &json!({})).unwrap();
             s.execute("solid.extrude", &json!({"distance":40,"symmetric":true,"operation":"new","body_name":"Web"})).unwrap();
@@ -341,10 +342,11 @@ mod tests {
             assert!(w.size_by_leg && !w.size.contains_key("a"), "{:?}", w.size);
             w.size["z"]
         };
+        let over = 30.0 / 3f64.sqrt();
         let aws = json!({"standard":"aws_a2_4_2020"});
         // 120 degrees: a 5 throat takes a 10 leg, and the bead stays as it was
         let mut s = Session::default();
-        let weld = leaning(&mut s, json!({}));
+        let weld = web_on_base(&mut s, over, json!({}));
         s.execute("weld.create", &weld).unwrap();
         let before = volume(&s);
         s.execute("weld.standard", &aws).unwrap();
@@ -352,7 +354,7 @@ mod tests {
         assert!((volume(&s) - before).abs() < before * 1e-6, "{} against {before}", volume(&s));
         // the web leans the other way on its other side (60 degrees): no one leg keeps both throats
         let mut s = Session::default();
-        let weld = leaning(&mut s, json!({"both_sides":true}));
+        let weld = web_on_base(&mut s, over, json!({"both_sides":true}));
         s.execute("weld.create", &weld).unwrap();
         let doc = s.doc.clone();
         let refused = s.execute("weld.standard", &aws);
@@ -360,7 +362,7 @@ mod tests {
         assert_eq!(s.doc, doc, "every weld updates or none does");
         // a concave face 1 deep: the throat counts the dip and stays 5
         let mut s = Session::default();
-        let weld = crate::tests::tee_weld(&mut s, 0, json!({"face":"concave","size":{"a":5,"h":1}}));
+        let weld = web_on_base(&mut s, 0.0, json!({"face":"concave","size":{"a":5,"h":1}}));
         s.execute("weld.create", &weld).unwrap();
         let before = volume(&s);
         s.execute("weld.standard", &aws).unwrap();
