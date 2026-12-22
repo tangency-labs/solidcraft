@@ -1611,6 +1611,38 @@ mod tests {
         }
     }
 
+    /// A moving body in Wireframe by a style of its own draws the frame from the world, as the
+    /// whole view's Wireframe does: its outlines are worked out where the world has it. With the
+    /// bodies' styles switched off in the view it moves on the GPU again.
+    #[test]
+    fn a_moving_body_in_wireframe_alone_draws_the_frame_from_the_world() {
+        for (use_styles, on_the_gpu) in [(true, false), (false, true)] {
+            let (mut h, _, a, b) = hinged_arm();
+            let arm = crate::open_meshing::shown_world(&h.app)
+                .bodies
+                .iter()
+                .find(|b| b.mesh().bounds().max.x > 50.0)
+                .map(|b| b.name.clone())
+                .expect("the arm's body");
+            run(&mut h, "body.visual_style", json!({"body": arm, "style": "wireframe"}));
+            h.app.ui.use_body_styles = use_styles;
+            h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+                format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+                depth: None,
+                samples: 1,
+                tess: false,
+                oit: false,
+                edges: false,
+            });
+            h.frames(2);
+            press_and_move(&mut h, a, b);
+            h.frames(1);
+            let moved = !crate::viewport::joint_motions::motions(&h.app).is_empty();
+            assert_eq!(moved, on_the_gpu, "the bodies' own styles used {use_styles}: moved on the GPU {moved}");
+            release(&mut h, b);
+        }
+    }
+
     /// #6325: every part a frame moves is moved on the GPU, each by its own move, however many
     /// ways they move in: a frame that moves more occurrences moves their bodies too.
     #[test]

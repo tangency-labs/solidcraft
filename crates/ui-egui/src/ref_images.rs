@@ -132,9 +132,10 @@ fn cover(app: &SolveApp, c: &Canvas, state: &Arc<solidcraft_engine::doc::ModelSt
     })
 }
 
-/// Whether the view draws no faces (Wireframe), so no picture on a face either (#25562).
-fn faces_hidden(app: &SolveApp) -> bool {
-    app.ui.visual_style == solidcraft_engine::schema::view_navigation::VisualStyle::Wireframe.index()
+/// Whether `body` is drawn without faces (Wireframe, its own style or the view's), so no picture
+/// on a face of it either (#25562).
+fn faces_hidden(app: &SolveApp, body: &str) -> bool {
+    crate::viewport::body_style(app, body) == solidcraft_engine::schema::view_navigation::VisualStyle::Wireframe.index()
 }
 
 /// Canvas `c` is drawn at its first placement (used by unit tests for root bodies/canvases).
@@ -148,7 +149,7 @@ fn drawn(app: &SolveApp, c: &Canvas) -> bool {
     let edited = app.tree.canvas_panel.as_ref().is_some_and(|p| p.canvas == c.id);
     edited
         || match face_body(app, c) {
-            Some(body) if c.on_face() => !faces_hidden(app) && app.session.body_visible(&body),
+            Some(body) if c.on_face() => !faces_hidden(app, &body) && app.session.body_visible(&body),
             // A picture on a plane offset from a face is a reference: only an Isolate hides it.
             Some(body) => !isolated || app.session.body_visible(&body),
             None => !isolated,
@@ -187,7 +188,7 @@ fn face_body(app: &SolveApp, c: &Canvas) -> Option<String> {
 /// that hides other parts (#24879), a decal stays on placements whose body is still shown.
 ///
 /// A picture on a face is part of its body's look (#25562): it shows only the part of the face
-/// there is (`cover`), hides with its body, and is not drawn in Wireframe, which draws no faces.
+/// there is (`cover`), hides with its body, and is not drawn where its body is in Wireframe, which draws no faces.
 /// A picture on any other plane is a reference and stays. The one being edited stays in sight.
 fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canvas::CanvasCorners, Cover)> {
     use solidcraft_engine::doc::{WorldNames, apply_point, is_identity};
@@ -218,7 +219,7 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
         let face_own = face_body(app, c);
         // On the face itself, not on a plane offset from it, the picture is part of the body's look.
         let decal = face_own.is_some() && c.on_face();
-        if decal && faces_hidden(app) && !edited {
+        if decal && !edited && face_own.as_deref().is_some_and(|body| faces_hidden(app, body)) {
             continue;
         }
         // Moved off its face in the Canvas panel, the picture being edited shows whole, so the
@@ -787,6 +788,16 @@ mod codec_tests {
         assert_eq!(drawn(&h.app), ["Offset", "Reference"], "Wireframe draws no faces, so no decal");
         h.app.ui.visual_style = VisualStyle::ShadedWithEdges.index();
         assert_eq!(drawn(&h.app), ["Decal", "Offset", "Reference"]);
+
+        // The body's own style counts as the view's does, and only while the view uses it.
+        h.app.run("body.visual_style", json!({"body": body, "style": "wireframe"})).unwrap();
+        assert_eq!(drawn(&h.app), ["Offset", "Reference"], "the body alone in Wireframe draws no faces either");
+        h.app.ui.use_body_styles = false;
+        assert_eq!(drawn(&h.app), ["Decal", "Offset", "Reference"]);
+        h.app.ui.use_body_styles = true;
+        h.app.run("body.visual_style", json!({"body": body, "style": "shaded"})).unwrap();
+        h.app.ui.visual_style = VisualStyle::Wireframe.index();
+        assert_eq!(drawn(&h.app), ["Decal", "Offset", "Reference"], "a shaded body keeps its decal in a Wireframe view");
     }
 
     #[test]
