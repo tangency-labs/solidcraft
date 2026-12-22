@@ -4713,7 +4713,7 @@ fn the_designs_bend_notes_read_bend_or_included_angles() {
     assert_eq!((s.doc.to_json(), s.undo.len()), (before, undo));
     assert_eq!(run(&mut s, "sheet.bend_notes.angles", json!({"display": " Included "}))["display"], "included");
     assert_eq!(bend_notes(&mut s), ["B1 UP 122%%d R1"]);
-    assert!(std::sync::Arc::ptr_eq(&s.model.state().surface_sheets[0], &built.surface_sheets[0]), "the sheet was built again");
+    assert!(std::ptr::eq(&s.model.state().surface_sheets[0], &built.surface_sheets[0]), "the sheet was built again");
     // A rule doesn't say it, and changing one leaves it alone.
     let e = s.execute("sheet.manage_rules", &json!({"name": "Shop", "angle_display": "bend"})).map(|_| ()).unwrap_err().to_string();
     assert!(e.contains("`angle_display` is gone") && e.contains("sheet.bend_notes.angles"), "{e}");
