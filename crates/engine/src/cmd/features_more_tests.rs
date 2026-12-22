@@ -8788,6 +8788,35 @@ fn a_connector_part_way_along_a_3d_arc_is_at_its_angle() {
     assert!(!has_edge(&s, "Joined", [h, 0.0, h], corner));
 }
 
+/// A connector on a curve drawn on the sketch's plane, in a section that leaves the plane
+/// further on (#34055): A is the lines `p1`, (0,0,0) to (10,0,2), and `p2`, on to (20,0,0), drawn
+/// on the XZ plane, and a 3D line drawn in the same sketch on to (30,5,6); B is the same points at y + 20 in a
+/// 3D sketch. Joining the end of `p1` to B's third vertex halves `p1` at (5,0,1) and B's last line
+/// at (25,22.5,3). Joining the middle of `p2`, (15,0,1), to that vertex halves only B's last line.
+#[test]
+fn a_connector_on_a_planar_curve_of_a_section_that_leaves_its_plane() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "A"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, -2], [20, 0]], "ids": ["p1", "p2"]}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let on = run(&mut s, "sketch.line3d", json!({"points": [[20, 0, 0], [30, 5, 6]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create3d", json!({"name": "B"}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 20, 0], [10, 20, 2], [20, 20, 0], [30, 25, 6]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sections = json!([{"sketch": "A", "curves": ["p1", "p2", on]}, {"sketch": "B", "curves": ["w1", "w2", "w3"]}]);
+    for (name, curve, at) in [("End", "p1", 1.0), ("Middle", "p2", 0.5)] {
+        let connectors = json!([[{"curve": curve, "at": at}, {"curve": "w2", "at": 1}]]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "connectors": connectors, "body_name": name}));
+    }
+    assert!(has_edge(&s, "End", [10.0, 0.0, 2.0], [20.0, 20.0, 0.0]));
+    assert!(has_edge(&s, "End", [5.0, 0.0, 1.0], [10.0, 20.0, 2.0]));
+    assert!(has_edge(&s, "End", [20.0, 0.0, 0.0], [25.0, 22.5, 3.0]));
+    assert!(has_edge(&s, "Middle", [15.0, 0.0, 1.0], [20.0, 20.0, 0.0]));
+    assert!(has_edge(&s, "Middle", [10.0, 0.0, 2.0], [10.0, 20.0, 2.0]));
+    assert!(has_edge(&s, "Middle", [20.0, 0.0, 0.0], [25.0, 22.5, 3.0]));
+}
+
 /// What connectors on 3D sketch sections are refused with, as on planar sections: a curve the
 /// section does not have, not one point a section, and two connectors that come along the
 /// sections in opposite orders (the walls would cross).

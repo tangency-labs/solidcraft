@@ -2803,8 +2803,8 @@ fn space_loft_sections(
 /// Each of a surface loft's `connectors` as a point in space on every section (#34055), for
 /// [`kernel::loft_sheet_space_connected`]: on a section drawn in a 3D sketch, the point of its
 /// curve at the fraction `at` of that curve's parameter, in the curve's drawn direction (each
-/// span of the curve an equal share, as on a planar curve of several pieces); on a planar sketch
-/// section beside them, the point of its sketch curve as a planar loft places it.
+/// span of the curve an equal share, as on a planar curve of several pieces); on a sketch curve
+/// drawn on its plane, whether the rest of its section is or not, as a planar loft places it.
 ///
 /// # Errors
 /// A connector without one point a section or a point outside 0 to 1;
@@ -2837,16 +2837,23 @@ fn space_connector_points(
                 return Err(lost());
             }
             let raw = loft_section_sketch(doc, st, sec)?;
+            let on_plane = |ss: &SolvedSketch| {
+                let ci = ss.sketch.curve_index(id).ok_or_else(lost)?;
+                let p = super::loft_shape::on_curve(&super::loft_shape::curve_pieces(ss, ci), point.at).ok_or_else(lost)?;
+                Ok::<_, DocError>(ss.plane.to_world(p))
+            };
             let at = if section_in_space(st, sec) {
                 let mapped = path_in_frame(doc, raw, f.component)?;
-                let path =
-                    path_points(&curves_in(mapped.as_ref(), std::slice::from_ref(id)), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?.ok_or_else(lost)?;
-                kernel::space_loft_curve_point(&path, point.at)?.ok_or_else(lost)?
+                // A section in space can run on over curves drawn on its sketch's own plane.
+                if mapped.sketch.wire_index(id).is_some() {
+                    let path = path_points(&curves_in(mapped.as_ref(), std::slice::from_ref(id)), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
+                        .ok_or_else(lost)?;
+                    kernel::space_loft_curve_point(&path, point.at)?.ok_or_else(lost)?
+                } else {
+                    on_plane(mapped.as_ref())?
+                }
             } else {
-                let (ss, _) = planar_loft_section(doc, raw, f, sec)?;
-                let ci = ss.sketch.curve_index(id).ok_or_else(lost)?;
-                let p = super::loft_shape::on_curve(&super::loft_shape::curve_pieces(&ss, ci), point.at).ok_or_else(lost)?;
-                ss.plane.to_world(p)
+                on_plane(&planar_loft_section(doc, raw, f, sec)?.0)?
             };
             points.push(at);
         }
