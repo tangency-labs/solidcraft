@@ -11,6 +11,7 @@
 //! |-----------------------------------------|----------|
 //! | [`match_open_space_loft_sections`]      | (none)   |
 //! | [`space_section_point_nearest`]         | (none)   |
+//! | [`space_paired_points`]                 | (none)   |
 //!
 //! **A piece's parameter.** A [`SectionPoint`]'s fraction is of the piece's own parameter: a
 //! line's and an arc's in proportion to length (an arc's to its angle), a rational Bézier
@@ -325,6 +326,72 @@ pub fn match_open_space_loft_sections(
             .collect(),
         shown,
     })
+}
+
+/// The points a loft through open sections in space pairs with `point` on section `section`: one
+/// on every section, in loft order (`point` itself on its own), through the sections matched as
+/// [`match_open_space_loft_sections`] matches them with `connectors`. The point lies on one
+/// matched piece, and each other section's is its piece of the same place in the match at the
+/// same parameter, on the given piece it is part of. `None` for a section or a piece that is not
+/// there, or sections matched to different numbers of pieces.
+///
+/// # Errors
+/// Those of the match, and `InvalidInput` for a fraction not in [0, 1].
+pub fn space_paired_points(
+    sections: &[SpaceSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<SectionPoint>],
+    section: usize,
+    point: SectionPoint,
+    max_segments: usize,
+) -> Result<Option<Vec<SectionPoint>>> {
+    if !(0.0..=1.0).contains(&point.fraction) {
+        return Err(SolidError::InvalidInput {
+            operation: OP,
+            reason: "a loft section point is not at a fraction from 0 to 1",
+        });
+    }
+    let given = plain_sections(sections).ok_or_else(not_evaluated)?;
+    let Some(own) = given.get(section).and_then(|s| s.spans.get(point.piece)) else {
+        return Ok(None);
+    };
+    let at = own.point_at(point.fraction);
+    let (matched, _) = matched_open(&given, joins, connectors, max_segments)?;
+    let count = matched.first().map_or(0, |(spans, _, _)| spans.len());
+    if matched.iter().any(|(spans, _, _)| spans.len() != count) {
+        return Ok(None);
+    }
+    // The matched piece the point is on, of those cut from its own piece, and its place there.
+    let mut best: Option<(usize, f64, f64)> = None;
+    for (i, (span, from)) in matched
+        .get(section)
+        .into_iter()
+        .flat_map(|(spans, from, _)| spans.iter().zip(from))
+        .enumerate()
+    {
+        if from.contains(&point.piece) {
+            let (t, gap) = span.nearest(at);
+            if best.is_none_or(|b| gap < b.2) {
+                best = Some((i, t, gap));
+            }
+        }
+    }
+    let Some((i, t, _)) = best else {
+        return Ok(None);
+    };
+    Ok(given
+        .iter()
+        .zip(&matched)
+        .enumerate()
+        .map(|(k, (sec, (spans, from, _)))| {
+            if k == section {
+                return Some(point);
+            }
+            let piece = *from.get(i)?.first()?;
+            let (fraction, _) = sec.spans.get(piece)?.nearest(spans.get(i)?.point_at(t));
+            Some(SectionPoint { piece, fraction })
+        })
+        .collect())
 }
 
 /// The point of a 3D `section` nearest the point `point`: the piece, the fraction of that
@@ -662,6 +729,42 @@ mod tests {
                 .vertex,
             2
         );
+    }
+
+    /// Zig-zags A of two lines and B of three without connectors: A's last (as long as its first)
+    /// is halved at (15,0,1), so B's (20,20,0) pairs with that; every joint between runs is
+    /// shown. Half way along B's last line, (25,20,1), lies half way along A's last half, at
+    /// three quarters of its second line, (17.5,0,0.5). B drawn from its far end pairs alike.
+    #[test]
+    fn a_point_is_paired_as_the_loft_pairs_it() {
+        let a = polyline(&[v(0., 0., 0.), v(10., 0., 2.), v(20., 0., 0.)]);
+        let b = [
+            v(0., 20., 0.),
+            v(10., 20., 2.),
+            v(20., 20., 0.),
+            v(30., 20., 2.),
+        ];
+        let mut back = b;
+        back.reverse();
+        for (b, piece) in [(polyline(&b), 2), (polyline(&back), 0)] {
+            let both = [a.clone(), b];
+            let shown = match_open_space_loft_sections(&both, &[], &[], 100)
+                .unwrap()
+                .shown;
+            assert_eq!(
+                shown.iter().map(|c| c.vertex).collect::<Vec<_>>(),
+                [0, 1, 2, 3]
+            );
+            let pair = space_paired_points(&both, &[], &[], 1, point(piece, 0.5), 100)
+                .unwrap()
+                .unwrap();
+            assert_eq!((pair[0].piece, pair[1]), (1, point(piece, 0.5)), "{pair:?}");
+            assert!((pair[0].fraction - 0.75).abs() < 1e-12, "{pair:?}");
+            assert!(space_paired_points(&both, &[], &[], 1, point(7, 0.5), 100)
+                .unwrap()
+                .is_none());
+            assert!(space_paired_points(&both, &[], &[], 1, point(0, f64::NAN), 100).is_err());
+        }
     }
 
     /// Two connectors in one order on A and the other on B are refused as crossing, as on

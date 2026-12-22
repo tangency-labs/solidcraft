@@ -92,7 +92,7 @@ fn refusal(id: &str, params: &Value, dry_run: bool) -> Option<String> {
         if let Some(why) = crate::tools::dry_run_refusal(c, Some(params)) {
             return Some(format!("{why}: a dry run never writes; run the script without dry_run"));
         }
-        if let Some(group) = solidcraft_engine::plugin::command_group(c) {
+        if let Some(group) = solidcraft_engine::plugin::command_group_for(c, params) {
             return Some(format!("`{c}` reaches outside the open design ({group}), which a dry run never does: run the script without dry_run"));
         }
     }

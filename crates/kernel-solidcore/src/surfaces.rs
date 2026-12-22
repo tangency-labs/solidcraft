@@ -3346,17 +3346,18 @@ fn space_connector_gap(length: f64) -> f64 {
     1e-6 * length.max(1.0)
 }
 
-/// The open sections of a loft through 3D sketch curves as solidcore's 3D section matcher takes
-/// them, and its match with `connectors` (each a point in space on every section, in order):
-/// what [`loft_sheet_space_connected`] lofts and [`loft_space_shown`] shows.
-///
-/// # Errors
-/// As [`loft_sheet_space_connected`].
-fn space_connected_match(
-    sections: &[SpaceLoftSection],
-    joins: &[Vec<bool>],
-    connectors: &[Vec<Vec3>],
-) -> Result<(Vec<solidcore_ops::sweep::LoftSpaceSection>, solidcore_ops::sweep::LoftSpaceMatch)> {
+/// Open 3D sections and the connectors on them as solidcore's match takes them.
+struct SpaceMatchInput {
+    given: Vec<solidcore_ops::sweep::LoftSpaceSection>,
+    /// Which spans of each section go on the drawn curve of the one before.
+    flags: Vec<Vec<bool>>,
+    /// Each connector's point on each section.
+    points: Vec<Vec<solidcore_ops::sweep::LoftSectionPoint>>,
+}
+
+/// [`space_connected_match`]'s sections and connectors as solidcore takes them, and its refusals
+/// of them.
+fn space_match_input(sections: &[SpaceLoftSection], joins: &[Vec<bool>], connectors: &[Vec<Vec3>]) -> Result<SpaceMatchInput> {
     if sections.len() < 2 || sections.len() > 50 {
         return Err(invalid("a loft needs 2…50 sections"));
     }
@@ -3393,6 +3394,21 @@ fn space_connected_match(
         }
         points.push(these);
     }
+    Ok(SpaceMatchInput { given, flags, points })
+}
+
+/// The open sections of a loft through 3D sketch curves as solidcore's 3D section matcher takes
+/// them, and its match with `connectors` (each a point in space on every section, in order):
+/// what [`loft_sheet_space_connected`] lofts and [`loft_space_shown`] shows.
+///
+/// # Errors
+/// As [`loft_sheet_space_connected`].
+fn space_connected_match(
+    sections: &[SpaceLoftSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<Vec3>],
+) -> Result<(Vec<solidcore_ops::sweep::LoftSpaceSection>, solidcore_ops::sweep::LoftSpaceMatch)> {
+    let SpaceMatchInput { given, flags, points } = space_match_input(sections, joins, connectors)?;
     let matched = match solidcore_ops::sweep::match_open_space_loft_sections(&given, &flags, &points, crate::build::MAX_SEGS) {
         Ok(solidcore_ops::sweep::LoftSpaceMatched::Matched(m)) => m,
         Ok(solidcore_ops::sweep::LoftSpaceMatched::Refused(r)) => return Err(loft_shape::refusal(&r, sections.len(), false)),
@@ -3405,11 +3421,49 @@ fn space_connected_match(
     Ok((given, matched))
 }
 
+/// Each span of each section (`given`, `sections` as solidcore takes them): the piece it is part
+/// of, its place there and that piece's number of spans.
+fn space_span_places(sections: &[SpaceLoftSection], given: &[solidcore_ops::sweep::LoftSpaceSection]) -> Result<Vec<Vec<(usize, usize, usize)>>> {
+    sections
+        .iter()
+        .zip(given)
+        .map(|(sec, spans)| {
+            let pieces: Vec<usize> = match sec {
+                SpaceLoftSection::Planar { .. } => (0..spans.spans.len()).collect(),
+                SpaceLoftSection::Space(path) => crate::point_path::path_segs_by_piece(path)?.into_iter().map(|(_, k)| k).collect(),
+            };
+            Ok(pieces.chunk_by(|a, b| a == b).flat_map(|run| run.iter().enumerate().map(|(i, k)| (*k, i, run.len()))).collect())
+        })
+        .collect()
+}
+
+/// solidcore's `points`, one on every section, in space and as pieces of the sections' paths.
+fn space_loft_points(
+    points: &[solidcore_ops::sweep::LoftSectionPoint],
+    given: &[solidcore_ops::sweep::LoftSpaceSection],
+    places: &[Vec<(usize, usize, usize)>],
+) -> Result<Vec<SpaceLoftPoint>> {
+    points
+        .iter()
+        .zip(given.iter().zip(places))
+        .map(|(p, (sec, places))| {
+            let no_piece = || failed("a shown loft connector lies on no piece of its section");
+            let span = sec.spans.get(p.piece).ok_or_else(no_piece)?;
+            let (piece, i, n) = places.get(p.piece).copied().ok_or_else(no_piece)?;
+            let at = solidcore_ops::sweep::space_loft_curve_point(std::slice::from_ref(span), p.fraction)
+                .map(Vec3::from)
+                .ok_or_else(|| failed("a shown loft connector's point does not evaluate"))?;
+            Ok(SpaceLoftPoint { at, piece, fraction: (i as f64 + p.fraction) / n as f64 })
+        })
+        .collect()
+}
+
 /// The connectors a surface loft through open 3D sketch sections shows (#34055), as the loft
 /// with `connectors` (points in space, one on every section in order) pairs its sections: each
-/// given one (its place in `connectors`) and each pair of vertices the match finds by itself
-/// (`None`), with its point on every section in loft order: in space, and as the piece of the
-/// section's path (of a planar section, the segment) and the fraction of it.
+/// given one (its place in `connectors`) and each pair of vertices between the sections' ends the
+/// match finds by itself (`None`), with its point on every section in loft order: in space, and as
+/// the piece of the section's path (of a planar section, the segment) and the fraction of it. The
+/// sections' starts and ends pair as always and are left out, as [`open_shown`] leaves them out.
 ///
 /// # Errors
 /// As [`loft_sheet_space_connected`] for sections and connectors it refuses.
@@ -3419,36 +3473,40 @@ pub fn loft_space_shown(
     connectors: &[Vec<Vec3>],
 ) -> Result<Vec<(Option<usize>, Vec<SpaceLoftPoint>)>> {
     let (given, matched) = space_connected_match(sections, joins, connectors)?;
-    // Each span of each section: the piece it is part of, its place there and that piece's spans.
-    let mut places: Vec<Vec<(usize, usize, usize)>> = Vec::with_capacity(sections.len());
-    for (sec, spans) in sections.iter().zip(&given) {
-        let pieces: Vec<usize> = match sec {
-            SpaceLoftSection::Planar { .. } => (0..spans.spans.len()).collect(),
-            SpaceLoftSection::Space(path) => crate::point_path::path_segs_by_piece(path)?.into_iter().map(|(_, k)| k).collect(),
-        };
-        places.push(pieces.chunk_by(|a, b| a == b).flat_map(|run| run.iter().enumerate().map(|(i, k)| (*k, i, run.len()))).collect());
-    }
+    let places = space_span_places(sections, &given)?;
+    let ends = matched.shown.iter().map(|c| c.vertex).max().unwrap_or(0);
     matched
         .shown
         .iter()
-        .map(|c| {
-            let points = c
-                .points
-                .iter()
-                .zip(given.iter().zip(&places))
-                .map(|(p, (sec, places))| {
-                    let no_piece = || failed("a shown loft connector lies on no piece of its section");
-                    let span = sec.spans.get(p.piece).ok_or_else(no_piece)?;
-                    let (piece, i, n) = places.get(p.piece).copied().ok_or_else(no_piece)?;
-                    let at = solidcore_ops::sweep::space_loft_curve_point(std::slice::from_ref(span), p.fraction)
-                        .map(Vec3::from)
-                        .ok_or_else(|| failed("a shown loft connector's point does not evaluate"))?;
-                    Ok(SpaceLoftPoint { at, piece, fraction: (i as f64 + p.fraction) / n as f64 })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok((c.connector, points))
-        })
+        .filter(|c| c.connector.is_some() || (c.vertex != 0 && c.vertex != ends))
+        .map(|c| Ok((c.connector, space_loft_points(&c.points, &given, &places)?)))
         .collect()
+}
+
+/// The points the loft [`loft_space_shown`] shows pairs with the one at the fraction `fraction` of
+/// piece `piece` of section `section`: one on every section, as [`loft_space_shown`] gives them
+/// (solidcore's `space_loft_paired_points`). `None` where there is no such point.
+///
+/// # Errors
+/// As [`loft_space_shown`].
+pub fn loft_space_paired(
+    sections: &[SpaceLoftSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<Vec3>],
+    (section, piece, fraction): (usize, usize, f64),
+) -> Result<Option<Vec<SpaceLoftPoint>>> {
+    let SpaceMatchInput { given, flags, points } = space_match_input(sections, joins, connectors)?;
+    let places = space_span_places(sections, &given)?;
+    let spans: Vec<usize> = places.get(section).into_iter().flatten().enumerate().filter(|(_, (k, _, _))| *k == piece).map(|(i, _)| i).collect();
+    // A piece's spans take equal shares of its fraction.
+    let along = fraction.clamp(0.0, 1.0) * spans.len() as f64;
+    let i = (along.floor() as usize).min(spans.len().saturating_sub(1));
+    let Some(span) = spans.get(i) else { return Ok(None) };
+    let at = solidcore_ops::sweep::LoftSectionPoint { piece: *span, fraction: (along - i as f64).clamp(0.0, 1.0) };
+    solidcore_ops::sweep::space_loft_paired_points(&given, &flags, &points, section, at, crate::build::MAX_SEGS)
+        .map_err(|e| crate::body::ops_failure("loft pairing", e))?
+        .map(|pair| space_loft_points(&pair, &given, &places))
+        .transpose()
 }
 
 /// [`loft_sheet_space_with_rails_joined`] without rails, with `connectors` (#34055): each a point
@@ -4720,8 +4778,7 @@ mod tests {
     }
 
     /// What a tapered sheet refuses: a loop that does not close, a taper of a right angle or
-    /// more, a taper that runs a hole into the outer wall (as the solid refuses it), no distance,
-    /// and numbers that are not finite.
+    /// more, no distance, and numbers that are not finite.
     /// One cubic from (0, 0) to (30, 0), bulging up, cut into three Bézier pieces at a third and
     /// two thirds: the spans of one spline.
     fn three_spans() -> [Seg2; 3] {
@@ -4829,16 +4886,6 @@ mod tests {
         let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, 5.0), holes: vec![] };
         let one = std::slice::from_ref(&disc);
         assert!(extrude_sheet_tapered(&Plane::XY, one, &corner, 0.0, 10.0, 0.1).is_ok());
-        // A square of side 20 with a hole of radius 4 at its middle, leaning in by 30° over 10:
-        // the sides come in 5.77 and the hole grows by as much, so they meet (10 − 5.77 < 4 + 5.77).
-        let ring = Region2 {
-            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]),
-            holes: vec![Loop2::circle(Vec2::new(10.0, 10.0), 4.0)],
-        };
-        assert!(
-            extrude_sheet_tapered(&Plane::XY, std::slice::from_ref(&ring), &corner, 0.0, 10.0, -30f64.to_radians()).is_err(),
-            "the hole meets the outer wall"
-        );
         assert!(extrude_sheet_tapered(&Plane::XY, one, &corner, 0.0, 10.0, std::f64::consts::FRAC_PI_2).is_err());
         assert!(extrude_sheet_tapered(&Plane::XY, one, &corner, 0.0, 10.0, f64::NAN).is_err());
         assert!(extrude_sheet_tapered(&Plane::XY, one, &corner, 2.0, 2.0, 0.1).is_err());
@@ -4856,6 +4903,74 @@ mod tests {
         };
         let e = extrude_sheet_tapered(&Plane::XY, &[open], &corner, 0.0, 10.0, 0.1).unwrap_err();
         assert!(e.to_string().contains("closed"), "{e}");
+    }
+
+    /// A hole the taper drives through the outer wall still builds a sheet of the walls that
+    /// remain (#33460). A 20 mm square with a hole of radius 4 at its middle, asked for 10 tall
+    /// and drafted 30° inward: each wall moves d = z / √3. The hole meets a side at d = 3 and
+    /// covers the corners at d = 24 − 14√2, and the solid ends there. Up to that distance the
+    /// section is the inset square less the part of the disk still inside it, and the sheet is
+    /// that solid's walls.
+    #[test]
+    fn a_tapered_sheet_builds_when_a_hole_breaks_the_side() {
+        use std::f64::consts::PI;
+        let corner = [crate::DraftCorner::default()];
+        let ring = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]),
+            holes: vec![Loop2::circle(Vec2::new(10.0, 10.0), 4.0)],
+        };
+        let angle = 30f64.to_radians();
+        let sheet = extrude_sheet_tapered(&Plane::XY, std::slice::from_ref(&ring), &corner, 0.0, 10.0, -angle).unwrap();
+        assert!(sheet.is_surface());
+        let solid = crate::extrude_tapered(&Plane::XY, &ring, 10.0, 1.0, -angle, corner[0]).unwrap();
+        assert!(solid.validity().is_empty(), "{:?}", solid.validity());
+        let d_end = 24.0 - 14.0 * 2.0_f64.sqrt();
+        let z_end = d_end / angle.det_tan();
+        let (sheet_m, solid_m) = (measure(&sheet).unwrap(), measure(&solid).unwrap());
+        assert!((solid_m.bbox.max.z - z_end).abs() < 1e-9 && solid_m.bbox.min.z.abs() < 1e-9, "{:?}", solid_m.bbox);
+        assert!(
+            (sheet_m.bbox.max.z - z_end).abs() < 1e-9 && sheet_m.bbox.min.x.abs() < 1e-9 && (sheet_m.bbox.max.x - 20.0).abs() < 1e-9,
+            "{:?}",
+            sheet_m.bbox
+        );
+        // Area of the section and the length of its outline, against the distance d the walls move.
+        let section = |d: f64| {
+            let (half, radius) = (10.0 - d, 4.0 + d);
+            if radius <= half {
+                return (4.0 * half * half - PI * radius * radius, 8.0 * half + 2.0 * PI * radius);
+            }
+            let past = (radius * radius - half * half).max(0.0).sqrt();
+            let cap = (half / radius).clamp(-1.0, 1.0).det_acos();
+            let area = 4.0 * half * half - PI * radius * radius + 4.0 * radius * radius * cap - 4.0 * half * past;
+            // What is left of the four sides, plus the circle's arc that is still inside the square.
+            let outline = 8.0 * half - 8.0 * past + 2.0 * PI * radius - 8.0 * radius * cap;
+            (area, outline)
+        };
+        // Exact while the disk is inside the square (d from 0 to 3). From the first touch to the
+        // corners, Gauss–Legendre, 8 nodes, on 32 pieces.
+        let (area_inside, outline_inside) = (876.0 - 93.0 * PI, 204.0 + 33.0 * PI);
+        let (nodes, weights) = (
+            [0.183_434_642_495_649_8, 0.525_532_409_916_329, 0.796_666_477_413_626_7, 0.960_289_856_497_536_3],
+            [0.362_683_783_378_362, 0.313_706_645_877_887_3, 0.222_381_034_453_374_5, 0.101_228_536_290_376_3],
+        );
+        let pieces = 32.0;
+        let (area_rest, outline_rest) = (0..32).fold((0.0, 0.0), |(area, outline), k| {
+            let (d0, dd) = (3.0 + k as f64 * (d_end - 3.0) / pieces, (d_end - 3.0) / pieces);
+            let mid = d0 + 0.5 * dd;
+            let both = nodes.iter().zip(weights).fold((0.0, 0.0), |(area, outline), (x, w)| {
+                let (a0, p0) = section(mid - 0.5 * dd * x);
+                let (a1, p1) = section(mid + 0.5 * dd * x);
+                (area + w * (a0 + a1), outline + w * (p0 + p1))
+            });
+            (area + both.0 * 0.5 * dd, outline + both.1 * 0.5 * dd)
+        });
+        // dz = √3 dd and the walls lean at 30°, so a wall's area is twice the integral of its outline.
+        let want_volume = (area_inside + area_rest) / angle.det_tan();
+        let want_area = 2.0 * (outline_inside + outline_rest);
+        assert!(rel(solid_m.volume, want_volume) < 1e-8, "{} vs {want_volume}", solid_m.volume);
+        assert!(rel(sheet_m.area, want_area) < 1e-5, "{} vs {want_area}", sheet_m.area);
+        let bottom = 400.0 - 16.0 * PI;
+        assert!(rel(sheet_m.area, solid_m.area - bottom) < 1e-6, "{} vs {}", sheet_m.area, solid_m.area - bottom);
     }
 
     /// Sheets revolved about the sketch's y axis, against their analytic areas: a cylinder (and a
@@ -6161,6 +6276,31 @@ mod tests {
         assert!(rel(measure(&t).unwrap().area, 30.0) < 1e-9);
         let t = trim(&s, &crate::SplitTool::Plane(pl), Vec3::new(8.0, 5.0, 0.0)).unwrap();
         assert!(rel(measure(&t).unwrap().area, 70.0) < 1e-9);
+    }
+
+    /// A tool that misses the whole surface is `None` from the trim that asks, for callers that
+    /// go on with the surface as it is (Surface Extend's up-to cuts read the refusal's words
+    /// before, #32938), and the same refusal in the same words from the trim that does not; a
+    /// tool that cuts is the same trim from both.
+    #[test]
+    fn a_trim_tells_a_tool_that_misses_without_its_words() {
+        let r = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)]),
+            holes: vec![],
+        };
+        let s = patch_region(&Plane::XY, &r).unwrap();
+        let keep = [Vec3::new(1.0, 5.0, 0.0)];
+        let beside = crate::SplitTool::Plane(Plane::new(Vec3::new(30.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap());
+        assert!(crate::surface_trim::trim_keep_if_crossed(&s, &beside, crate::TrimKeep::Regions(&keep)).unwrap().is_none());
+        assert_eq!(
+            crate::trim_keep(&s, &beside, crate::TrimKeep::Regions(&keep)).unwrap_err(),
+            KernelError::Invalid("the tool does not cross the selected faces".into())
+        );
+        let across = crate::SplitTool::Plane(Plane::new(Vec3::new(3.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap());
+        let asked = crate::surface_trim::trim_keep_if_crossed(&s, &across, crate::TrimKeep::Regions(&keep)).unwrap().unwrap();
+        let plain = crate::trim_keep(&s, &across, crate::TrimKeep::Regions(&keep)).unwrap();
+        assert!(rel(measure(&asked).unwrap().area, 30.0) < 1e-9);
+        assert!(rel(measure(&plain).unwrap().area, 30.0) < 1e-9);
     }
 
     #[test]

@@ -820,8 +820,8 @@ const JOINT: f64 = 1e-9;
 /// with its stored `connectors` and `leave`: each section's outline, every connector the loft
 /// shows (the stored ones that resolve, and the vertex pairs its 3D section match finds by
 /// itself, [`kernel::loft_space_shown`]) and its ends, which take no angle or strength there yet.
-/// A new connector through a point (`at`) is not proposed yet: dragging a dot of one the loft
-/// found stores it. Every point comes with its place on its section, so none is searched for on
+/// `at` asks for a new connector through a point, as the match pairs it
+/// ([`kernel::loft_space_paired`]). Every point comes with its place on its section, so none is searched for on
 /// the section's curves.
 fn space_handles(
     sections: &[SpaceShown],
@@ -861,18 +861,23 @@ fn space_handles(
         }
         kept.into_iter().enumerate().map(|(i, points)| (Some(i), points)).collect()
     });
-    let connectors = shown
-        .into_iter()
-        .map(|(stored, points)| LoftHandleConnector {
-            stored: stored.and_then(|i| places.get(i).copied()),
-            places: points
-                .iter()
-                .zip(outlines.iter().zip(&outline_points))
-                .map(|(p, (s, pts))| kernel::loft_outline_place(pts, &s.lengths, p.at))
-                .collect(),
-            points: points.iter().zip(sections).map(|(p, s)| s.label(*p)).collect(),
-        })
-        .collect();
+    let connector = |stored: Option<usize>, points: Vec<kernel::SpaceLoftPoint>| LoftHandleConnector {
+        stored,
+        places: points
+            .iter()
+            .zip(outlines.iter().zip(&outline_points))
+            .map(|(p, (s, pts))| kernel::loft_outline_place(pts, &s.lengths, p.at))
+            .collect(),
+        points: points.iter().zip(sections).map(|(p, s)| s.label(*p)).collect(),
+    };
+    let connectors = shown.into_iter().map(|(stored, points)| connector(stored.and_then(|i| places.get(i).copied()), points)).collect();
+    let proposed = at.and_then(|at| match space_proposed(sections, &secs, &joins, &at_points, at) {
+        Ok(points) => Some(connector(None, points)),
+        Err(why) => {
+            problems.push(format!("a new connector: {why}"));
+            None
+        }
+    });
     // Each end's foot: the middle of the section's first curve, along the outline's direction.
     let foot = |k: usize| sections.get(k).and_then(|s| Some(s.label(s.point(0, 0.5)?)));
     let last = outlines.len().saturating_sub(1);
@@ -907,10 +912,28 @@ fn space_handles(
             side: arrows.and_then(|(_, s)| s).map(<[f64; 3]>::from),
         });
     }
-    if at.is_some() {
-        problems.push("a new connector: not supported yet on a surface loft through 3D sketch curves: drag a dot the loft shows to store one".into());
-    }
-    Ok(LoftHandles { sections: outlines, connectors, ends, proposed: None, problems })
+    Ok(LoftHandles { sections: outlines, connectors, ends, proposed, problems })
+}
+
+/// A new connector through `at` on `sections` drawn in 3D sketches (`secs` as the kernel takes
+/// them): its point on every section, as the loft with the stored `connectors` pairs that point,
+/// or why it cannot be placed.
+fn space_proposed(
+    sections: &[SpaceShown],
+    secs: &[kernel::SpaceLoftSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<Vec3>],
+    at: &LoftHandleAt,
+) -> std::result::Result<Vec<kernel::SpaceLoftPoint>, String> {
+    let k = at.section;
+    let sec = sections.get(k).ok_or_else(|| format!("the loft has no section {}", k + 1))?;
+    let missing = || format!("curve `{}` at {} is not on section {}", at.curve, at.fraction, k + 1);
+    let within = at.fraction.is_finite() && (0.0..=1.0).contains(&at.fraction);
+    let piece = sec.curves.iter().position(|(id, _)| within && *id == at.curve).ok_or_else(missing)?;
+    let along = sec.turned(piece, at.fraction).ok_or_else(missing)?.fraction;
+    kernel::loft_space_paired(secs, joins, connectors, (k, piece, along))
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("the loft's pairing cannot be read at that point of section {}", k + 1))
 }
 
 /// Stored connector `c`'s points on `sections` drawn in 3D sketches: the point of each named curve
