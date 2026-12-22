@@ -1915,3 +1915,28 @@ fn transform_face_on_a_mesh_body_is_refused_naming_convert_mesh() {
     assert!(error.contains("the picked point is not on a body face"), "{error}");
     assert_eq!(s.doc.to_json(), before);
 }
+
+/// `folded-pyramid-0.69.1.sc`, saved by the 0.69.1 release CLI: the pyramid of #33613, whose
+/// base is a 40 mm² triangle with a 10 mm² one folded over it, converted to a solid that kept both
+/// (6 faces, 9 edges). This build leaves the one base of 30 mm² (`exchange-folded-mesh-face.txt`).
+/// Opened, the saved solid is shown, the rebuild says it came out differently and keeps it, and
+/// after Undo it is the base and 4 sides on 8 edges and 5 vertices, 30 * 6 / 3 = 60 mm³ as before.
+#[test]
+fn a_folded_mesh_converted_by_0_69_1_is_rebuilt_with_one_base_face() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/folded-pyramid-0.69.1.sc");
+    let counts = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        let kernel = &m["bodies"][0]["kernel"];
+        assert!(rel(m["total"]["volume_mm3"].as_f64().unwrap(), 60.) < 1e-9, "{m}");
+        ["faces", "edges", "vertices", "shells"].map(|what| kernel[what].as_u64().unwrap())
+    };
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(counts(&mut opened), [6, 9, 5, 1], "shown as 0.69.1 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert_eq!(counts(&mut opened), [6, 9, 5, 1], "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_no_errors(&opened);
+    assert_eq!(counts(&mut opened), [5, 8, 5, 1], "one base face");
+}
