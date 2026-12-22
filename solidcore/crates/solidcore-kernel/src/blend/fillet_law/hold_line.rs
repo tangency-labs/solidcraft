@@ -350,8 +350,8 @@ impl FilletLaw {
 /// The line `pts` over the surface of `on`, carried on past each end that is where the surface ends
 /// (`cut`) and lies between the chain's ends: straight ahead in the surface's tangent plane, by
 /// `step`s, to the first point past an end of the chain. Not carried on where a ball touches no such
-/// point, where it turns back along the chain, or where none is past an end within
-/// [`MOST_CARRIED`] steps.
+/// point, where it turns back along the chain, where none is past an end within [`MOST_CARRIED`]
+/// steps, or where the line ends within [`HOLD_END_SLACK`] of the chain's end already.
 fn carried_on(
     k: &Kernel,
     on: &Side3<'_>,
@@ -377,6 +377,11 @@ fn carried_on(
             return Ok(Vec::new());
         }
         let up = at.position > from.position;
+        // near enough for the law to be carried on as it runs ([`ends`])
+        let short = if up { 1.0 - at.position } else { at.position };
+        if short <= HOLD_END_SLACK {
+            return Ok(Vec::new());
+        }
         let mut reached = at.position;
         let mut out = Vec::new();
         for i in 1..=MOST_CARRIED {
