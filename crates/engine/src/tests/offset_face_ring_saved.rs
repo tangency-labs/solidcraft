@@ -7,29 +7,54 @@ fn ring(z: f64) -> f64 {
     20.0 * PI * (16.0 * (z / 4.0).det_acos() - z * (16.0 - z * z).sqrt())
 }
 
+/// The ring of [`ring`] with its flat at z 1, made by revolving the arc.
+fn ring_with_a_flat() -> Session {
+    let half = 15f64.sqrt();
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [10.0 - half, -1], "through": [10, -4], "end": [10.0 + half, -1]}));
+    run(&mut s, "sketch.line", json!({"points": [[10.0 - half, -1], [10.0 + half, -1]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "360 deg"}));
+    s
+}
+
 /// #36429: the flat of a ring made by revolving an arc, moved out by Offset Face or Transform
 /// Face, is met by the ring's own tube, not by a cone along its end tangent, as it was from
 /// 0.65.0 to 0.69.1. The flat is at z 1, moved to `1 - d`.
 #[test]
 fn a_revolved_rings_flat_moved_out_stays_on_the_ring() {
-    let half = 15f64.sqrt();
-    let part = || {
-        let mut s = Session::default();
-        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
-        run(&mut s, "sketch.arc.three_point", json!({"start": [10.0 - half, -1], "through": [10, -4], "end": [10.0 + half, -1]}));
-        run(&mut s, "sketch.line", json!({"points": [[10.0 - half, -1], [10.0 + half, -1]]}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "360 deg"}));
-        s
-    };
     for d in [-1.0, 0.5, 1.0, 3.0] {
-        let mut offset = part();
+        let mut offset = ring_with_a_flat();
         run(&mut offset, "solid.offset_face", json!({"faces": [[10, 0, 1]], "distance": d}));
-        let mut moved = part();
+        let mut moved = ring_with_a_flat();
         run(&mut moved, "solid.transform_face", json!({"face": [10, 0, 1], "translate": [0, 0, -d]}));
         for s in [&mut offset, &mut moved] {
             assert!(s.model.results.iter().all(|r| r.error.is_none()), "{d}: {:?}", s.model.results);
             assert!(rel(volume(s), ring(1.0 - d)) < 1e-9, "{d}: {} against {}", volume(s), ring(1.0 - d));
+        }
+    }
+}
+
+/// The same flat moved again and again: after a move the ring's wall is held as a B-spline, and it
+/// goes on round its tube all the same. By 0.1 then 2.9 it came to 2659.559 (a cone from the first
+/// move's end), by 0.5 six times to 2584.549, against 2540.827.
+#[test]
+fn a_ring_moved_in_several_steps_stays_on_the_ring() {
+    for steps in [vec![0.1, 2.9], vec![1.0, 2.0], vec![0.5; 6], vec![2.0, -1.5, 2.5]] {
+        for transform in [false, true] {
+            let mut s = ring_with_a_flat();
+            let mut z = 1.0;
+            for d in &steps {
+                if transform {
+                    run(&mut s, "solid.transform_face", json!({"face": [10, 0, z], "translate": [0, 0, -d]}));
+                } else {
+                    run(&mut s, "solid.offset_face", json!({"faces": [[10, 0, z]], "distance": d}));
+                }
+                z -= d;
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{steps:?}: {:?}", s.model.results);
+                assert!(rel(volume(&mut s), ring(z)) < 1e-9, "{steps:?} at {z}: {} against {}", volume(&mut s), ring(z));
+            }
         }
     }
 }
