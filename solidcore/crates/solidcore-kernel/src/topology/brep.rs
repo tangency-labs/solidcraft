@@ -174,13 +174,85 @@ pub fn outward_solid_failure(
     valid_and_outward_failure(k, b)
 }
 
-/// As [`outward_solid_failure`], with `AssertValid`'s kink findings allowed: a curve kinked at
-/// an interior knot, or a surface G1 or C0 discontinuous across a knot, decided by their
-/// reports' typed codes ([`crate::geom::assert_array::labels::KINKS`]). A kink is a legitimate
-/// shape for a solid's face or edge: a control-point move kinks a circle's net at its joints
-/// (solidcraft#32569). Any other `AssertValid` failure, or a failed `AssertValid` with no
-/// failing report, is still [`SolidTest::Invalid`]; the other tests, and their order, are
-/// [`outward_solid_failure`]'s.
+/// One `AssertValid` finding by its label's typed code: `(type code, list index, test index)`
+/// ([`crate::geom::assert_array::labels`]) and the label's short name, for a refusal to say
+/// which check failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Finding {
+    /// The label's `(type code, list index, test index)`.
+    pub code: (i64, u64, u64),
+    /// The label's short name (`m_pName`), `"?"` for a code with no label.
+    pub name: &'static str,
+}
+
+impl Finding {
+    fn of(r: &crate::geom::assert_array::AssertReport) -> Self {
+        let name = crate::geom::assert_array::labels::label_list(r.reporting_type, r.list_index)
+            .get(usize::try_from(r.test_index).unwrap_or(usize::MAX))
+            .map_or("?", |l| l.name);
+        Finding {
+            code: (r.reporting_type, r.list_index, r.test_index),
+            name,
+        }
+    }
+}
+
+/// What the body check (`check_brep` at level 0) finds of a body, kinks allowed
+/// ([`validity_allowing_kinks`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KinkedValidity {
+    /// The pointer check failed, so `AssertValid` did not run.
+    PointersInvalid,
+    /// `AssertValid` failed with these findings that are not kinks (empty: it failed with no
+    /// failing report).
+    Invalid(Vec<Finding>),
+    /// Valid but for these kink findings (none where `AssertValid` passed).
+    Valid(Vec<Finding>),
+}
+
+/// The body check of `b` with `AssertValid`'s kink findings allowed: a curve kinked at an
+/// interior knot, or a surface G1 or C0 discontinuous across a knot, decided by their reports'
+/// typed codes ([`crate::geom::assert_array::labels::KINKS`]). A kink is a legitimate shape for
+/// a face or edge: a control-point move kinks a circle's net at its joints (solidcraft#32569),
+/// and a net given with a crease has one (solidcraft#32924). Any other `AssertValid` failure, or
+/// a failed `AssertValid` with no failing report, is [`KinkedValidity::Invalid`]. The one
+/// implementation of the rule, for a solid ([`solid_allowing_kinks_failure`]) and a sheet alike.
+///
+/// # Errors
+///
+/// The check's.
+pub fn validity_allowing_kinks(
+    k: &mut crate::kernel::Kernel,
+    b: &mut crate::topology::Brep,
+) -> crate::Result<KinkedValidity> {
+    let c = validation::check_brep(k, b, validation::CheckLevel::Level0)?;
+    // `AssertValid` does not run (`None`) where a pointer report failed
+    if !c.pointers.is_passed() || c.assert_valid.is_none() {
+        return Ok(KinkedValidity::PointersInvalid);
+    }
+    let failing: Vec<&crate::geom::assert_array::AssertReport> = c
+        .reports
+        .reports()
+        .iter()
+        .filter(|r| !r.ok && !r.is_warning())
+        .collect();
+    let (kinks, others): (Vec<_>, Vec<_>) = failing.into_iter().partition(|r| r.is_kink());
+    let kinks: Vec<Finding> = kinks.into_iter().map(Finding::of).collect();
+    if c.assert_valid == Some(true) {
+        return Ok(KinkedValidity::Valid(kinks));
+    }
+    if kinks.is_empty() || !others.is_empty() {
+        return Ok(KinkedValidity::Invalid(
+            others.into_iter().map(Finding::of).collect(),
+        ));
+    }
+    Ok(KinkedValidity::Valid(kinks))
+}
+
+/// As [`outward_solid_failure`], with `AssertValid`'s kink findings allowed
+/// ([`validity_allowing_kinks`]). Any other `AssertValid` failure, or a failed `AssertValid`
+/// with no failing report, is still [`SolidTest::Invalid`]; the other tests, and their order,
+/// are [`outward_solid_failure`]'s.
 ///
 /// # Errors
 ///
@@ -192,23 +264,10 @@ pub fn solid_allowing_kinks_failure(
     if !is_manifold_solid(b)? {
         return Ok(Some(SolidTest::NotManifold));
     }
-    let c = validation::check_brep(k, b, validation::CheckLevel::Level0)?;
-    // `AssertValid` does not run (`None`) where a pointer report failed
-    if !c.pointers.is_passed() || c.assert_valid.is_none() {
-        return Ok(Some(SolidTest::PointersInvalid));
-    }
-    if c.assert_valid != Some(true) {
-        let mut failing = c
-            .reports
-            .reports()
-            .iter()
-            .filter(|r| !r.ok && !r.is_warning())
-            .peekable();
-        let only_kinks = failing.peek().is_some()
-            && failing.all(crate::geom::assert_array::AssertReport::is_kink);
-        if !only_kinks {
-            return Ok(Some(SolidTest::Invalid));
-        }
+    match validity_allowing_kinks(k, b)? {
+        KinkedValidity::PointersInvalid => return Ok(Some(SolidTest::PointersInvalid)),
+        KinkedValidity::Invalid(_) => return Ok(Some(SolidTest::Invalid)),
+        KinkedValidity::Valid(_) => {}
     }
     crate::mass::integrator::properties::no_unsure_region(b)?;
     Ok(match crate::mass::enclosure::volume_sign(k, b)? {
