@@ -414,7 +414,14 @@ impl Recovery<'_> {
                 "split rollover geometry is not in its solver's list",
             ));
         };
-        geoms.insert(pos + 1, new_geom);
+        let mut updated = Vec::new();
+        for (i, g) in std::mem::take(geoms).into_iter().enumerate() {
+            updated.push(g);
+            if i == pos {
+                updated.push(new_geom);
+            }
+        }
+        *geoms = updated;
         Ok(())
     }
 
