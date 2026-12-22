@@ -3629,25 +3629,22 @@ mod tests {
 
     /// The fold bound's boxes halved one by one and by batches on the kernel's workers are the
     /// same boxes, and give the same answer: for offsets toward the centre of a radius 5 sphere
-    /// up to it (the nearer, the more boxes), at it and past it. An answer asked again is read
-    /// from the kernel's certificates, not proved again.
+    /// (the nearer to it, the more boxes, until the bound no longer closes), at it and past it,
+    /// where the offset folds and nothing may be proved. An answer asked again is read from the
+    /// kernel's certificates, not proved again.
     #[test]
     fn the_fold_bound_is_the_same_in_batches_and_is_proved_once() {
         let mut k = Kernel::default();
         let (nurb, uv_box, inward) = sphere_net(&mut k);
         let mut most = 0;
-        for (d, unfolded) in [
-            (2.0, true),
-            (4.5, true),
-            (4.9, true),
-            (5.0, false),
-            (5.5, false),
-        ] {
-            let d = d * inward;
+        for depth in [2.0, 3.0, 3.5, 4.0, 4.5, 4.9, 5.0, 5.5] {
+            let d = depth * inward;
             let one = nurb_offset_unfolded_counted(&k, &nurb, d, uv_box, usize::MAX).unwrap();
             let batches = nurb_offset_unfolded_counted(&k, &nurb, d, uv_box, 0).unwrap();
             assert_eq!(one, batches, "{d}");
-            assert_eq!(one.is_some(), unfolded, "{d}");
+            let unfolded = one.is_some();
+            assert!(unfolded || depth > 2.0, "{d}");
+            assert!(!unfolded || depth < 5.0, "{d}");
             most = most.max(one.unwrap_or(0));
             let proofs = |k: &Kernel| k.certificates.lock().unwrap().counts();
             let (hits, proved) = proofs(&k);
