@@ -1283,10 +1283,13 @@ mod tests {
             let len = det::sqrt(1.0 + slope * slope);
             for swap in [false, true] {
                 for (a0, a1) in [(0.0, 90.0), (30.0, 60.0), (10.0, 200.0)] {
+                    // which of the two uses faces away from the axis: read along the axis, where
+                    // the two senses' angles differ, and the same from every other direction
+                    let mut outward_first = None;
                     for d in [
+                        Vec3::Z,
                         Vec3::X,
                         Vec3::Y,
-                        Vec3::Z,
                         Vec3::new(0.6, 0.0, 0.8),
                         Vec3::new(0.0, -0.6, 0.8),
                     ] {
@@ -1317,8 +1320,11 @@ mod tests {
                         }
                         let lo = angles.iter().copied().fold(PI, f64::min);
                         let hi = angles.iter().copied().fold(0.0, f64::max);
-                        let [out, inward] =
+                        let [one, other] =
                             arc_sheet_intervals(&mut k, Surface::from(cone), d, 0.01);
+                        let first = *outward_first
+                            .get_or_insert((one[0] - lo).abs() < (other[0] - lo).abs());
+                        let (out, inward) = if first { (one, other) } else { (other, one) };
                         for (got, want) in [(out, [lo, hi]), (inward, [PI - hi, PI - lo])] {
                             assert!(
                                 (got[0] - want[0]).abs() < 1e-7 && (got[1] - want[1]).abs() < 1e-7,
