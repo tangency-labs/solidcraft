@@ -2583,6 +2583,10 @@ fn an_override_row_copes_its_own_butt() {
 #[test]
 fn a_corner_ticked_back_to_the_frames_coped_follows_the_frame() {
     let (mut h, _) = overrides_dialog("butt");
+    // Taller than `tall_harness`: below the Section Source rows, Corner 1's Coped box sits under the
+    // bottom bar of a 1400 px window, where a click doesn't reach it.
+    h.call("ui.resize", json!({"width": 1600, "height": 1800}));
+    h.frames(2);
     let ([x, y], _) = frame_coped(&h);
     let corner = |h: &crate::scenario::Harness| {
         let [_, card] = h.widget("Corner 1").unwrap();
