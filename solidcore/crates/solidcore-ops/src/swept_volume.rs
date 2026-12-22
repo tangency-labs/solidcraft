@@ -1301,7 +1301,8 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
 /// A prism whose ends are square to `up` (two parallel flat ends, flat sides along their
 /// normal) sweeps its section's region, extruded between its ends, as under
 /// [`swept_volume_moved`]: the region's loops built from its corners' paths and its edges'
-/// envelopes, fitted to a ten-millionth of the motion's size.
+/// envelopes, fitted to a ten-millionth of the motion's size. A very thin, shallow slit in that
+/// region may be closed up without a refusal or any other sign, as there.
 ///
 /// # Errors
 /// - [`Error::Unsupported`] with the reason: a body other than such a prism, a curve that is not
