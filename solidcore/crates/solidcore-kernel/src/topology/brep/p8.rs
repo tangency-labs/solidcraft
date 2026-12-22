@@ -27,7 +27,8 @@
 //!   [`p7::make_face_with_curves`].
 //! - **Exact natural trims (WR-722).** Faces made on a surface's parameter rectangle
 //!   keep its given iso-line pcurves as their trims where the sides' 3D curves are the
-//!   surface's own iso curves ([`natural_sides_are_exact`]); upstream drops them and projects
+//!   surface's own iso curves ([`natural_sides_are_exact`]) and lift onto it
+//!   ([`natural_sides_lift`]); upstream drops them and projects
 //!   each edge's curve again, a fit. Reprojecting a closed section at a collapsed horn
 //!   rail can choose a different singular parameter. On a net kept for a definition each edge
 //!   covers its trim's proved distance, the net's own bound included
@@ -75,6 +76,7 @@
 //!   runs over input arrays, B-rep lists or the solutions of a finite intersection, whose
 //!   splits are bounded by the solutions found.
 
+use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
@@ -316,6 +318,16 @@ fn create_face_in_region_from_surface_impl(
             uv_curves.push(Curve::from(spline));
         }
 
+        // Not upstream (WR-722): the natural iso-line pcurves are the edge uses' trims
+        // (`pbOptCrvOnSurf` set), where upstream drops them and projects each edge's
+        // curve again later, a fit that can choose another singular parameter. A side whose
+        // 3D curve is itself a fit has no exact trim to keep, and one that does not lift
+        // cannot be matched to its edge: such a face takes upstream's way.
+        let on_a_definition = surface.procedural_definition().is_some();
+        let keep = (natural_sides_are_exact(&surface)
+            && (!on_a_definition || natural_sides_lift(k, &surface, &uv_curves)?))
+        .then_some(true);
+
         // the old algorithm (sbUseOldAlgorithm is a constexpr TRUE)
         let n = natural.curves_3d.len();
         let input = FaceCurvesInput {
@@ -325,12 +337,6 @@ fn create_face_in_region_from_surface_impl(
             orientations: natural.orients,
             loop_points: Vec::new(),
         };
-        // Not upstream (WR-722): the natural iso-line pcurves are the edge uses' trims
-        // (`pbOptCrvOnSurf` set), where upstream drops them and projects each edge's
-        // curve again later, a fit that can choose another singular parameter. A side whose
-        // 3D curve is itself a fit has no exact trim to keep, so it takes upstream's way.
-        let keep = natural_sides_are_exact(&surface).then_some(true);
-        let on_a_definition = surface.procedural_definition().is_some();
         let made = if strict_vertex_tol {
             p7::make_face_with_curves_strict(
                 k,
@@ -388,6 +394,25 @@ fn natural_sides_are_exact(surface: &Surface) -> bool {
             | SurfaceKind::Step(_)
             | SurfaceKind::SrfInVolume(_)
     )
+}
+
+/// Whether each of `sides`, the natural sides' UV curves on a net kept for a definition, lifts
+/// to a point and a tangent at its middle, where a trim is matched to its edge
+/// ([`face2::find_best_uv_curve`]). A definition need not have a section along a side: a round
+/// can run out there.
+fn natural_sides_lift(k: &Kernel, surface: &Surface, sides: &[Curve]) -> Result<bool> {
+    for side in sides {
+        let (uv, on) = (
+            side.clone_for_evaluation()?,
+            surface.clone_for_evaluation()?,
+        );
+        let lifted = CrvOnSurf::new(k, uv, on, None, 0)
+            .and_then(|c| c.evaluate(k, c.natural_interval().evaluate(0.5), 1, true, true));
+        if ignored(lifted)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The one of `lo` and `hi` nearer to `x`.
