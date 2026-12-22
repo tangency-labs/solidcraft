@@ -4703,6 +4703,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved sheets made from surfaces predating a cut keeping the left of two equal halves of a
         // lone panel rebuild once, with the features after them (the chain includes `prev`).
         "sheet-equal-halves-31750".hash(&mut h);
+        // Saved sheets predating a hole or notch drawn under a bend being cut on through the bend
+        // (#20684) rebuild once, with the features after them: sheet kinds have no kernel result
+        // number to say so.
+        "sheet-cut-under-bend-20684".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Face(_)), .. })
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
@@ -17836,7 +17840,11 @@ fn resolve_edges(
             .collect()
     };
     // An edge whose distance cannot be measured is not near.
-    let dist = |p, e| kernel::edge_distance(b, e, p).ok().flatten().unwrap_or(f64::INFINITY);
+    let dist = |p, e| {
+        #[cfg(test)]
+        cost_tests::count(|c| c.pick_edge_measures += 1);
+        kernel::edge_distance(b, e, p).ok().flatten().unwrap_or(f64::INFINITY)
+    };
     let (mut out, mut moved, mut lost) = (Vec::new(), 0usize, 0usize);
     for (k, &p) in pts.iter().enumerate() {
         if candidates(p, tight).into_iter().any(|e| dist(p, e) <= tight) {

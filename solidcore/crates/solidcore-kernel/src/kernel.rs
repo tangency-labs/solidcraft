@@ -256,7 +256,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 87;
+const COUNTERS: usize = 91;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -340,6 +340,10 @@ pub struct WorkCounters {
     band_face_solves: Cell<u64>,
     band_edge_solves: Cell<u64>,
     band_pairs_sampled: Cell<u64>,
+    tangent_rollover_tests: Cell<u64>,
+    fillet_record_visits: Cell<u64>,
+    rollover_edge_visits: Cell<u64>,
+    meeting_target_reads: Cell<u64>,
     shells: Cell<u64>,
     booleans: Cell<u64>,
     cylinder_rings: Cell<u64>,
@@ -891,6 +895,36 @@ impl WorkCounters {
         self.band_pairs_sampled.get()
     }
 
+    /// Edges asked whether the faces beside them meet tangentially, for a blend's rail to
+    /// roll over them (`blend::fillet_solver::test_manifold_tangent_rollover`). Not the
+    /// fork's (#6478).
+    #[must_use]
+    pub fn tangent_rollover_tests(&self) -> u64 {
+        self.tangent_rollover_tests.get()
+    }
+
+    /// Records a blend's face shrinks and solver faces visited to give every object of the
+    /// fillet body a notification record before their edits (`seed_records`). Not the fork's
+    /// (#6478).
+    #[must_use]
+    pub fn fillet_record_visits(&self) -> u64 {
+        self.fillet_record_visits.get()
+    }
+
+    /// Edges of the faces beside a blend's rounds that its roll-over pass listed to find the
+    /// smooth edges a rail may roll over. Not the fork's (#6478).
+    #[must_use]
+    pub fn rollover_edge_visits(&self) -> u64 {
+        self.rollover_edge_visits.get()
+    }
+
+    /// Asked vertices a shell's meeting walk read to know whether every one is joined to its
+    /// start (`topology_traverser::shell_meeting_walk`). Not the fork's (#6478).
+    #[must_use]
+    pub fn meeting_target_reads(&self) -> u64 {
+        self.meeting_target_reads.get()
+    }
+
     /// Shells made of a whole body (`offset::offset_executive::p2::shell_brep_simple`), built
     /// or refused: an inward shell refused for a thin feature makes one more for each step
     /// that takes features off (`offset::thin_features`), each as costly as the first. Not
@@ -1154,6 +1188,10 @@ impl WorkCounters {
         self.band_face_solves.set(0);
         self.band_edge_solves.set(0);
         self.band_pairs_sampled.set(0);
+        self.tangent_rollover_tests.set(0);
+        self.fillet_record_visits.set(0);
+        self.rollover_edge_visits.set(0);
+        self.meeting_target_reads.set(0);
         self.shells.set(0);
         self.booleans.set(0);
         self.cylinder_rings.set(0);
@@ -1238,6 +1276,33 @@ impl WorkCounters {
     pub fn add_band_pair_sampled(&self) {
         self.band_pairs_sampled
             .set(self.band_pairs_sampled.get().saturating_add(1));
+    }
+
+    /// Counts one edge asked whether a rail may roll over it.
+    pub fn add_tangent_rollover_test(&self) {
+        self.tangent_rollover_tests
+            .set(self.tangent_rollover_tests.get().saturating_add(1));
+    }
+
+    /// Counts `visits` records a blend's seeding before an edit visited.
+    pub fn add_fillet_record_visits(&self, visits: u64) {
+        self.fillet_record_visits
+            .set(self.fillet_record_visits.get().saturating_add(visits));
+    }
+
+    /// Counts `edges` listed by a blend's roll-over pass.
+    pub fn add_rollover_edge_visits(&self, edges: u64) {
+        self.rollover_edge_visits
+            .set(self.rollover_edge_visits.get().saturating_add(edges));
+    }
+
+    /// Counts `reads` of asked vertices by a meeting walk.
+    pub(crate) fn add_meeting_target_reads(&self, reads: usize) {
+        self.meeting_target_reads.set(
+            self.meeting_target_reads
+                .get()
+                .saturating_add(u64::try_from(reads).unwrap_or(u64::MAX)),
+        );
     }
 
     /// Counts one shell of a whole body.
@@ -1601,6 +1666,10 @@ impl WorkCounters {
             band_face_solves,
             band_edge_solves,
             band_pairs_sampled,
+            tangent_rollover_tests,
+            fillet_record_visits,
+            rollover_edge_visits,
+            meeting_target_reads,
             shells,
             booleans,
             cylinder_rings,
@@ -1690,6 +1759,10 @@ impl WorkCounters {
             band_face_solves,
             band_edge_solves,
             band_pairs_sampled,
+            tangent_rollover_tests,
+            fillet_record_visits,
+            rollover_edge_visits,
+            meeting_target_reads,
             shells,
             booleans,
             cylinder_rings,
