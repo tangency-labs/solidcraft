@@ -4465,7 +4465,8 @@ pub enum FeatureKind {
     /// of a body (`tool`, its surface extended), or sketch curves swept onto it (`curves`). A sheet
     /// keeps the connected region of `keep`; a plane or face keeps its side, and a solid every
     /// region on `keep`'s side of it, inside or outside. With `keep_more`,
-    /// it keeps the regions (pieces that hang together once cut) those points pick instead.
+    /// it keeps the regions (pieces that hang together once cut) those points pick instead
+    /// (`keep` again there where a list of one point picks a region of a cut by a whole body).
     /// With `with`, a mutual trim: `body` and `with` (either or both of several faces) cut each
     /// other, each by the other's surface extended where the other is one face or lies on one
     /// surface, else by the other's whole sheet as it is; `with` keeps what its `keep_with`

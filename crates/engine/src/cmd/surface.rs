@@ -1572,7 +1572,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let Some((&keep, more)) = picks.split_first() else {
         return Err(bad(cmd, "`keep` must be [x, y, z] on the side to keep (or a list of points on the regions to keep)"));
     };
-    let keep_more = more.to_vec();
+    let mut keep_more = more.to_vec();
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
     let xy = || PlaneRef::Origin { name: "XY".into() };
     if let Some(w) = p.get("with").filter(|v| !v.is_null()) {
@@ -1650,6 +1650,12 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
                 None => {
                     if tb == body {
                         return Err(bad(cmd, "the cutting body must be another body"));
+                    }
+                    // By a solid one point keeps its side and a list the regions its points pick
+                    // (#34048). The feature tells them apart by `keep_more`, so a list of one
+                    // point is saved with its point again, which picks the same region.
+                    if keep_more.is_empty() && p.get("keep").and_then(vec3).is_none() {
+                        keep_more.push(keep);
                     }
                     (xy(), None, Some(BodyName(tb)), None)
                 }
@@ -10754,26 +10760,32 @@ mod tests {
     /// #34048: a solid trims a sheet to its inside or its outside. The cube's walls cut the sheet
     /// along the square (0..20)²: a point inside the cube keeps the 20 × 20 = 400 inside it, one
     /// outside keeps the 1600 − 400 = 1200 around it, and a list keeps the pieces it picks (both:
-    /// all 1600, in two faces). The cube is left a solid of 8000 mm³. The trim follows the
+    /// all 1600, in two faces). A point above the cube, (10, 10, 21), is outside it and keeps the
+    /// 1200, but in a list of one it picks the piece nearest it: the square, 11 below it, where the
+    /// piece around it is √(10² + 11²) away. The cube is left a solid of 8000 mm³. The trim follows the
     /// cube: at L = 25 the inside is 25 × 20 = 500. It saves, reopens and undoes as any trim.
     #[test]
     fn trim_by_a_solid_keeps_its_inside_or_outside() {
         let mut s = Session::default();
         sheet_through_a_cube(&mut s);
         s.param_check = crate::schema::ParamCheck::Strict;
-        for (keep, want, faces) in
-            [(json!([10, 10, 10]), 400.0, 1), (json!([-5, -5, 10]), 1200.0, 1), (json!([[-5, -5, 10], [10, 10, 10]]), 1600.0, 2)]
-        {
+        for (keep, want, faces) in [
+            (json!([10, 10, 10]), 400.0, 1),
+            (json!([-5, -5, 10]), 1200.0, 1),
+            (json!([[-5, -5, 10], [10, 10, 10]]), 1600.0, 2),
+            (json!([10, 10, 21]), 1200.0, 1),
+            (json!([[10, 10, 21]]), 400.0, 1),
+        ] {
             run(&mut s, "surface.trim", json!({"body": "Sheet", "tool": {"body": "Cube"}, "keep": keep}));
             assert!((area(&s, "Sheet") - want).abs() < want * 1e-9, "{keep}: {}, not {want}", area(&s, "Sheet"));
             assert_eq!(s.model.state().body("Sheet").unwrap().body.face_count(), faces, "{keep}");
             assert!((volume(&s, "Cube") - 8000.0).abs() < 1e-6, "{keep}: the cube is as it was");
+            let again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((area(&again, "Sheet") - want).abs() < want * 1e-9, "{keep}: reopened: {}", area(&again, "Sheet"));
             run(&mut s, "edit.undo", json!({}));
             assert!((area(&s, "Sheet") - 1600.0).abs() < 1e-9, "{keep}: undone");
         }
         run(&mut s, "surface.trim", json!({"body": "Sheet", "tool": {"body": "Cube"}, "keep": [10, 10, 10]}));
-        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-        assert!((area(&cold, "Sheet") - 400.0).abs() < 1e-9, "reopened: {}", area(&cold, "Sheet"));
         run(&mut s, "parameters.change", json!({"name": "L", "expression": "25 mm"}));
         assert!((area(&s, "Sheet") - 500.0).abs() < 1e-9, "L = 25: {}", area(&s, "Sheet"));
     }

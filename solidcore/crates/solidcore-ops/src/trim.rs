@@ -459,6 +459,11 @@ pub fn trim_sheet(body: &Body, sheet: &Body, points: &[[f64; 3]]) -> Result<Body
 /// - the kernel's errors (a point in a region it is unsure is material: [`Error::UnsureRegion`]).
 pub fn trim_sheet_by_solid(body: &Body, solid: &Body, keep: SolidKeep<'_>) -> Result<Body> {
     region_picks_ok(keep.points())?;
+    if std::ptr::eq(body, solid) {
+        return Err(Error::Argument);
+    }
+    // One copy cuts and tells the sides, so an edit of `solid` meanwhile can't part the two.
+    let solid = &solid.copy()?;
     // The operands are checked here, before a point is classified: against a cutter that is no
     // solid a side would mean nothing.
     let (cut, order, region, tolerance) =
