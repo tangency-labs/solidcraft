@@ -24,7 +24,7 @@ use std::sync::LazyLock;
 
 use crate::SolveApp;
 use crate::drawing_sheet_page::{active_sheet, select_sheet};
-use crate::ui_kit::{self, BackingTooltipExt as _, Button};
+use crate::ui_kit::{self, BackingTooltipExt as _, Button, parse_number};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tool {
@@ -772,9 +772,14 @@ fn reading_choice(kind: &DimensionKind) -> Option<usize> {
     })
 }
 
+/// A resolution typed for the sheet's pictures: a number a sheet may have.
+fn picture_dpi(typed: &str) -> Option<f64> {
+    parse_number(typed).filter(|value| (MIN_DPI..=MAX_DPI).contains(value))
+}
+
 /// A length typed in the Offset field: a number of millimetres, with or without its unit.
 fn offset_mm(typed: &str) -> Option<f64> {
-    typed.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|value| value.is_finite())
+    parse_number(typed.trim().trim_end_matches("mm"))
 }
 
 /// A placed dimension's options: how far its line sits from what it measures, whether it reads
@@ -1113,7 +1118,7 @@ impl PaperChoice {
         let size = if let Some(size) = self.size {
             SheetSize::Standard(size)
         } else {
-            SheetSize::Custom { sides_mm: [self.short.trim().parse().ok()?, self.long.trim().parse().ok()?] }
+            SheetSize::Custom { sides_mm: [parse_number(&self.short)?, parse_number(&self.long)?] }
         };
         let orientation = if self.orientation == 0 { Orientation::Landscape } else { Orientation::Portrait };
         let paper = Paper { size, orientation };
@@ -1604,8 +1609,7 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
         settings_note(ui, "ui.drawing_settings.picture_help");
     });
     if enter || response.lost_focus() {
-        if let Ok(value) = dpi.parse::<f64>()
-            && (MIN_DPI..=MAX_DPI).contains(&value)
+        if let Some(value) = picture_dpi(&dpi)
             && value != sheet.dpi
         {
             change_sheet(app, sheet.id, "dpi", json!(value));
@@ -1685,4 +1689,15 @@ fn clip_to_bytes(text: &mut String, most: usize) {
         let end = (0..=most).rev().find(|&at| text.is_char_boundary(at)).unwrap_or_default();
         text.truncate(end);
     }
+}
+
+/// What each number field here reads `typed` as, for `typed_number_tests`.
+#[cfg(test)]
+pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
+    let paper = PaperChoice { size: None, orientation: 0, short: typed.into(), long: typed.into() }.selected();
+    let [short, long] = match paper.map(|paper| paper.size) {
+        Some(SheetSize::Custom { sides_mm: [short, long] }) => [Some(short), Some(long)],
+        _ => [None, None],
+    };
+    vec![("offset", offset_mm(typed)), ("sheet's short side", short), ("sheet's long side", long), ("picture resolution", picture_dpi(typed))]
 }

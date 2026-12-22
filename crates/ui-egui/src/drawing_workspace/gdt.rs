@@ -151,13 +151,19 @@ impl Draft {
         .or_else(|| self.refused.clone())
     }
 
-    /// The frame the fields make, in `standard`: or why they make none yet.
-    pub(crate) fn frame(&self, standard: Standard) -> Result<gdt::Frame, String> {
-        let value: f64 = self.tolerance.trim().parse().map_err(|_| tr!("ui.drawing_gdt.tolerance_number").to_owned())?;
+    /// The tolerance and the projected height as typed, none for an empty height.
+    fn numbers(&self) -> Result<(f64, Option<f64>), String> {
+        let value = ui_kit::parse_number(&self.tolerance).ok_or_else(|| tr!("ui.drawing_gdt.tolerance_number").to_owned())?;
         let projected = match self.projected.trim() {
             "" => None,
-            text => Some(text.parse::<f64>().map_err(|_| tr!("ui.drawing_gdt.projected_number").to_owned())?),
+            text => Some(ui_kit::parse_number(text).ok_or_else(|| tr!("ui.drawing_gdt.projected_number").to_owned())?),
         };
+        Ok((value, projected))
+    }
+
+    /// The frame the fields make, in `standard`: or why they make none yet.
+    pub(crate) fn frame(&self, standard: Standard) -> Result<gdt::Frame, String> {
+        let (value, projected) = self.numbers()?;
         let datums = self
             .datums
             .iter()
@@ -982,6 +988,14 @@ fn commit(app: &mut SolveApp, standard: Standard) -> bool {
             false
         }
     }
+}
+
+/// What each number field here reads `typed` as, for `typed_number_tests`.
+#[cfg(test)]
+pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
+    let draft = Draft { tolerance: typed.into(), projected: typed.into(), ..Draft::new(Kind::Frame) };
+    let read = draft.numbers().ok();
+    vec![("tolerance", read.map(|(value, _)| value)), ("projected height", read.and_then(|(_, height)| height))]
 }
 
 #[cfg(test)]

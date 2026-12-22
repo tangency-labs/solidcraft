@@ -103,8 +103,7 @@ impl Draft {
 /// reads its size with it too.
 pub(super) fn millimetres(text: &str) -> Result<f64, String> {
     let text = text.trim();
-    let number = text.strip_suffix("mm").unwrap_or(text).trim();
-    number.parse::<f64>().ok().filter(|value| value.is_finite()).ok_or_else(|| tr!("ui.drawing_parts_list.number").to_owned())
+    ui_kit::parse_number(text.strip_suffix("mm").unwrap_or(text)).ok_or_else(|| tr!("ui.drawing_parts_list.number").to_owned())
 }
 
 /// The Parts List tool's own card ([`drawing_parts_list_tool_panel`]). While placing, it says how
@@ -240,4 +239,10 @@ fn paint_mark(painter: &egui::Painter, at: egui::Pos2, corner: Corner, snapped: 
     if snapped {
         painter.circle_filled(at, t.space_4, t.accent);
     }
+}
+
+/// What each number field here reads `typed` as, for `typed_number_tests`.
+#[cfg(test)]
+pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
+    vec![("text height", millimetres(typed).ok())]
 }

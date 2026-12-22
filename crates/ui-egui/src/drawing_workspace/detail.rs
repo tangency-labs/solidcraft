@@ -22,7 +22,7 @@ use solidcraft_theme::Tokens;
 use super::panels::Tool;
 use crate::SolveApp;
 use crate::drawing_sheet_page::OnScreen;
-use crate::ui_kit::Action;
+use crate::ui_kit::{Action, parse_number};
 
 /// What the tool has so far, kept while it is in hand.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -239,8 +239,8 @@ impl RegionRows {
     /// The region as typed; none while a number doesn't read or the region isn't one
     /// ([`DetailBoundary::geometry`], the rule `drawing.view.edit` keeps).
     fn boundary(&self) -> Option<DetailBoundary> {
-        let number = |text: &str| text.trim().parse::<f64>().ok().filter(|v| v.is_finite());
-        let [x, y, a, b] = [number(&self.centre[0])?, number(&self.centre[1])?, number(&self.size[0])?, number(&self.size[1])?];
+        let [x, y] = [parse_number(&self.centre[0])?, parse_number(&self.centre[1])?];
+        let [a, b] = [parse_number(&self.size[0])?, parse_number(&self.size[1])?];
         let typed = if self.circle {
             DetailBoundary::Circle { centre: [x, y], radius: a }
         } else {
@@ -290,6 +290,21 @@ impl DetailEdit {
         }
         answer
     }
+}
+
+/// What each number field here reads `typed` as, for `typed_number_tests`.
+#[cfg(test)]
+pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
+    let region = |circle| RegionRows { circle, centre: [typed.into(), typed.into()], size: [typed.into(), typed.into()] }.boundary();
+    let mut read = match region(true) {
+        Some(DetailBoundary::Circle { centre: [x, y], radius }) => vec![("centre X", Some(x)), ("centre Y", Some(y)), ("radius", Some(radius))],
+        _ => vec![("circle", None)],
+    };
+    read.push(match region(false) {
+        Some(DetailBoundary::Rectangle { min, max }) => ("height", Some(max[1] - min[1])),
+        _ => ("height", None),
+    });
+    read
 }
 
 #[cfg(test)]

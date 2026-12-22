@@ -1880,6 +1880,8 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 
 #[cfg(test)]
+mod typed_number_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::scenario::Harness;

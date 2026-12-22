@@ -47,8 +47,7 @@ const STYLES: [VisualStyle; 2] = [VisualStyle::Visible, VisualStyle::VisibleHidd
 /// `0..360°` in steps of `0.01°` via [`kept_turn`].
 pub(super) fn parse_angle_deg(typed: &str) -> Option<f64> {
     let stripped = typed.trim().trim_end_matches('°').trim().trim_end_matches("deg").trim();
-    let value = stripped.parse::<f64>().ok().filter(|v| v.is_finite())?;
-    Some(kept_turn(value))
+    ui_kit::parse_number(stripped).map(kept_turn)
 }
 
 /// Format a normalized angle (`0..360°`, `0.01°` precision) without trailing decimal zeros.
@@ -495,6 +494,12 @@ pub(crate) fn on_sheet(
     }
     app.drawing_workspace.placement = Some(placement);
     true
+}
+
+/// What each number field here reads `typed` as, for `typed_number_tests`.
+#[cfg(test)]
+pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
+    vec![("angle", parse_angle_deg(typed))]
 }
 
 #[cfg(test)]
