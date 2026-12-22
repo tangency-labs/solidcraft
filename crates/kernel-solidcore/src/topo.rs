@@ -941,13 +941,47 @@ fn exact_cylinder(b: &Body, faces: &Faces<'_>, face: usize) -> Option<CylinderFa
     Some(CylinderFace { axis_point: origin, axis, radius, start, end, internal })
 }
 
-/// Face `face` of a body as a cylinder: the axis and radius of its own surface, and its extent
-/// along the axis and side read from `mesh` (the body's tessellation, whose faces are the
-/// body's). `None` when the face is not part of a cylinder, or has no triangles.
-pub fn cylinder_face(b: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace> {
-    let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface(b, face)? else { return None };
-    let c = cylinder_extent(mesh, u32::try_from(face).ok()?, axis, origin, radius);
-    (c.start.is_finite() && c.end.is_finite()).then_some(c)
+/// Face `face` as a cylinder in its surface frame. The boundary curves give the axial extent
+/// and the face sense gives the side. If subdivision reaches its budget, the extent is the
+/// range of the boundary points evaluated so far. Returns `None` for a non-cylinder or an
+/// unreadable boundary.
+pub fn cylinder_face(b: &Body, face: usize) -> Option<CylinderFace> {
+    if b.is_mesh() || crate::watch::cancelled() {
+        return None;
+    }
+    // The kernel holding the body names the face's surface: any other surface is the answer, and
+    // the record is not read for it.
+    let named = b.held_face_surface(face);
+    if named.is_some_and(|s| !matches!(s, solidcraft_kernel_api::HeldSurface::Cylinder { .. })) {
+        return None;
+    }
+    let from_held = || {
+        let held = b.held_body()?;
+        let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::FaceSurface::from_held(named?)? else { return None };
+        let internal = !b.face_sense(face)?;
+        let tolerance = crate::guard("held cylinder tolerance", || Ok(held.tolerance())).ok().flatten()?;
+        let extent = b.held_query()?.cylinder_axial_extent(face, tolerance)?;
+        Some((origin, axis, radius, internal, extent.range))
+    };
+    let (axis_point, axis, radius, internal, [start, end]) = from_held().or_else(|| {
+        if crate::watch::cancelled() {
+            return None;
+        }
+        // The exported B-rep uses the body's canonical face index as well.
+        let record = b.record();
+        let Surf::Cylinder { o, a, r, convex } = surf_of(record, face)? else { return None };
+        let axis = a.unit()?;
+        let extent = solidcore_ops::query::Query::new(record).cylinder_axial_extent(face, record.tolerance)?;
+        Some((o, axis, r, !convex, extent.range))
+    })?;
+    (start.is_finite() && end.is_finite() && start < end && !crate::watch::cancelled()).then_some(CylinderFace {
+        axis_point,
+        axis,
+        radius,
+        start,
+        end,
+        internal,
+    })
 }
 
 /// Where a thread on `cyl`, the cylinder `b` has at `p` ([`cylinder_face_at`]), starts: round the
@@ -1127,26 +1161,4 @@ pub fn cylinder_end_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
         }
     }
     best.map(|(_, c)| c).filter(|_| !crate::watch::cancelled())
-}
-
-/// The extent along its axis of a cylindrical face of a tessellated body, and its side as the
-/// mesh's normals have it.
-fn cylinder_extent(mesh: &Mesh, face: u32, axis: UnitVec3, ap: Vec3, r: f64) -> CylinderFace {
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    let mut inward = 0.0;
-    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
-        if *f != face {
-            continue;
-        }
-        for k in t {
-            let (Some(q), Some(n)) = (mesh.positions.get(*k as usize), mesh.normals.get(*k as usize)) else { continue };
-            let s = (*q - ap).dot(axis);
-            lo = lo.min(s);
-            hi = hi.max(s);
-            let radial = *q - ap - axis * s;
-            inward += n.dot(radial);
-        }
-    }
-    CylinderFace { axis_point: ap, axis, radius: r, start: lo, end: hi, internal: inward < 0.0 }
 }

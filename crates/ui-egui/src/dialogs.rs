@@ -113,6 +113,9 @@ pub(crate) fn body_name_slot(kind: &Kind) -> Option<bool> {
         | Kind::Revolve { operation, .. }
         | Kind::Loft { operation, .. }
         | Kind::Sweep { operation, .. }
+        | Kind::Pipe { operation, .. }
+        | Kind::BoundaryFill { operation, .. }
+        | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. })
         | Kind::Primitive { operation, .. } => *operation,
         _ => return None,
     };
@@ -165,23 +168,51 @@ fn apply_keep_removed(d: &Dialog, cmds: &mut [(String, Value)]) {
     }
 }
 
+/// The names of an edited feature's bodies after the first, the one the Body Name row shows: each
+/// as it was asked for, else the one it has. One too long to ask for was made by numbering a long
+/// name, and is left to be made again.
+fn other_body_names(names: &[String], requests: &[String]) -> Vec<String> {
+    let name = |(i, name): (usize, &String)| {
+        let name = requests.get(i).filter(|request| !request.is_empty()).unwrap_or(name);
+        if name.chars().count() > MAX_BODY_NAME { String::new() } else { name.clone() }
+    };
+    solidcraft_engine::doc::Feature::requests(&names.iter().enumerate().skip(1).map(name).collect::<Vec<_>>())
+}
+
 /// Send the typed body name as `body_name` when the operation is New Body, or a Cut that keeps
 /// the material it removes (#29393), and no stale one (from a feature opened for editing, then
 /// switched to Join or Cut) otherwise. Every command the dialog made loses any copied name, and
 /// only the first, the one that makes the body, gets the typed one. An edit's
-/// `timeline.redefine` holds the feature's parameters under `params`.
-fn apply_body_name(d: &Dialog, cmds: &mut [(String, Value)]) {
+/// `timeline.redefine` holds the feature's parameters under `params`. It sends no name when
+/// the row still shows the one the body has, so the feature keeps all its names and the ones it
+/// asked for; a changed one takes the [`other_body_names`] along, which it would otherwise
+/// replace (#29701).
+fn apply_body_name(app: &SolveApp, d: &Dialog, cmds: &mut [(String, Value)]) {
     let Some(new_body) = body_name_slot(&d.kind) else { return };
     let name = typed_body_name(d).filter(|_| new_body || keeps_removed(d));
+    let edited = d.editing.and_then(|(id, _)| app.session.doc.feature(id));
+    let (names, requests) = match edited {
+        Some(f) if keeps_removed(d) => (f.kept_names.as_slice(), f.requested_kept_names.as_slice()),
+        Some(f) => (f.body_names.as_slice(), f.requested_body_names.as_slice()),
+        None => Default::default(),
+    };
+    let name = name.filter(|name| names.first().is_none_or(|shown| shown.trim() != *name));
+    let others = other_body_names(names, requests);
     for (i, (cmd, params)) in cmds.iter_mut().enumerate() {
         let target = if cmd == "timeline.redefine" { params.get_mut("params") } else { Some(params) };
         let Some(map) = target.and_then(Value::as_object_mut) else { continue };
         map.remove("body_name");
         if let (0, Some(name)) = (i, name) {
             map.insert("body_name".into(), json!(name));
+            if !others.is_empty() {
+                map.insert("body_names".into(), json!(others));
+            }
         }
     }
 }
+
+/// The longest body name a command takes, in characters.
+const MAX_BODY_NAME: usize = 128;
 
 /// A pipe's section: a solid rod or a hollow tube, which has a wall (#18344).
 pub(crate) const PIPE_TYPES: [&str; 2] = ["Solid", "Hollow"];
@@ -4379,7 +4410,7 @@ const VERTEX_TOLERANCE: f64 = 1e-6;
 /// A picked face's edges but its seams and its smooth joins with a round, which leave nothing to
 /// fillet. The Fillet dialog asks at every frame, so which edges are smooth is remembered with the
 /// body ([`solidcraft_engine::doc::ModelBody::smooth_edges`]).
-fn face_round_edges(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Vec<usize> {
+pub(crate) fn face_round_edges(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Vec<usize> {
     let m = b.mesh();
     let edges: Vec<usize> = m
         .face_edges(u32::try_from(face).unwrap_or(u32::MAX))
@@ -5561,13 +5592,15 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
     if d.editing.is_none() && !mirror && ty == 0 {
         crate::pattern_components::offer_row(d, host, s);
     }
-    // Placements that are not a component's first one are placed once, with no timeline feature.
+    // Placements in a subassembly, or placed by another pattern, are placed once, with no
+    // timeline feature; so are any but components' first placements (sent by component) when a
+    // component placed moved or turned is active. Two placements of one component give one (#34451).
     if components
         && !mirror
         && ty == 2
         && let Some(inp) = d.inputs.first()
         && !inp.items.is_empty()
-        && !placements_are_first_of_their_components(s, &inp.items)
+        && placements_are_placed_once(s, &inp.items)
     {
         host.show([crate::tool_form::Field::hint("component_once_note", tr!("pattern.components_placed_once"))]);
     }
@@ -8809,10 +8842,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     cancel |= !keep;
-    // A Mirror whose preview has not set its operation yet sets it now (#17377).
-    if ok && !cancel {
-        crate::preview::decide_mirror_operation(app, &mut d);
-    }
+    // A Mirror whose preview has not set its operation yet sets it now (#17377). When that
+    // changes what the Operation row showed, the window stays open showing it, with a note, and
+    // the next OK applies it: OK never applies an operation the row did not show (#34433).
+    let ok = ok && (cancel || !crate::preview::decide_mirror_operation(app, &mut d));
     // A window still choosing its operation applies once its check is in (#6901).
     let ok = crate::op_auto::hold_ok(&mut d, ok, &mut apply_again, cancel);
     if ok && !cancel && app.applying.is_none() {
@@ -10349,6 +10382,65 @@ const KEPT_MARGINS: &str = "kept_margins";
 /// An edited fillet's own radius per edge, as `for_feature` keeps it in the dialog.
 const KEPT_EDGE_RADII: &str = "kept_edge_radii";
 
+/// An edited Variable or Spline fillet's saved start when it is at neither end of the first edge
+/// (the command takes a point near any end), as `for_feature` keeps it in the dialog: where the
+/// body is shown, with the picks it belongs to (#34073).
+const KEPT_START: &str = "kept_start";
+
+/// The picks a kept start belongs to, as `for_feature` filled them.
+fn kept_start_picks(picks: &[Sel]) -> Value {
+    let key = picks.iter().filter_map(|x| match x {
+        Sel::Edge { body, index, .. } => Some(json!(["edge", body, index])),
+        Sel::Face { body, index, .. } => Some(json!(["face", body, index])),
+        _ => None,
+    });
+    Value::Array(key.collect())
+}
+
+/// An edited fillet's saved start, while the picks are the ones it was saved with; `None` once
+/// they are changed (the start is then an end of the first edge, as for a new fillet) (#34073).
+fn kept_start(d: &Dialog) -> Option<Vec3> {
+    let kept = d.extra.get(KEPT_START)?;
+    if kept.get("picks")? != &kept_start_picks(&d.picked_edges) {
+        return None;
+    }
+    let p = kept.get("start")?.as_array()?;
+    Some(Vec3::new(p.first()?.as_f64()?, p.get(1)?.as_f64()?, p.get(2)?.as_f64()?))
+}
+
+/// Where a Variable or Spline fillet starts, from the first edge's ends `(first, last)` and Swap
+/// Ends: the first end, or the last swapped. An edited fillet's kept start goes back unchanged,
+/// and swapped it is the end farther from it, so Swap Ends turns the round about even when an
+/// earlier edit moved the edge's ends away from the start (#34073). The command and the spline
+/// handles both ask here, so they agree.
+pub(crate) fn fillet_start(d: &Dialog, ends: Option<(Vec3, Vec3)>) -> Option<Vec3> {
+    let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
+    match (kept_start(d), ends) {
+        (Some(kept), Some((a, b))) if swap => Some(if kept.dist(a) > kept.dist(b) { a } else { b }),
+        (Some(kept), _) => Some(kept),
+        (None, Some((a, b))) => Some(if swap { b } else { a }),
+        (None, None) => None,
+    }
+}
+
+/// The ends of the edge a Variable or Spline fillet starts on: the first picked edge, or with
+/// faces alone the first edge the first face rounds (#34073).
+fn first_edge_ends(st: &solidcraft_engine::doc::ModelState, picks: &[Sel]) -> Option<(Vec3, Vec3)> {
+    let ends_of = |body: &str, index: usize| st.body(body).and_then(|b| b.mesh().edges.get(index).and_then(|e| Some((*e.first()?, *e.last()?))));
+    picks
+        .iter()
+        .find_map(|x| match x {
+            Sel::Edge { body, index, .. } => ends_of(body, *index),
+            _ => None,
+        })
+        .or_else(|| {
+            picks.iter().find_map(|x| match x {
+                Sel::Face { body, index, .. } => st.body(body).and_then(|b| face_round_edges(b, *index).into_iter().find_map(|e| ends_of(body, e))),
+                _ => None,
+            })
+        })
+}
+
 /// The `edge_radii` an edited fillet keeps with the picked `edges`: each edge its own, a newly
 /// picked one the window's radius. `None` once the Radius field is changed (one radius for all),
 /// with another type or smooth corners, or with Tangent Chain.
@@ -10974,9 +11066,11 @@ fn pattern_to_world(s: &Session, f: &mut solidcraft_engine::doc::Feature) {
     }
 }
 
-/// The feature dialog's current operation name for a reviewed issue draft.
+/// The feature dialog's operation name in English, as a reviewed issue draft and `ui.inspect` name
+/// it. A title kept as a message id (the plane Dimension tool's `ui.model_gdt.dimension_title`)
+/// reads as its words, never as the id (#35651).
 pub(crate) fn report_title(d: &Dialog) -> String {
-    title_of(d).to_string()
+    solidcraft_ui_text::Locale::for_language("en").label(title_of(d)).to_string()
 }
 
 fn ink_scale_factor(app: &SolveApp, factor: &str) -> Result<f64, &'static str> {
@@ -11014,7 +11108,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
     crate::length_input::extra(&mut normalized.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
     let mut cmds = dialog_commands_for(app, &normalized, preview)?;
     apply_keep_removed(d, &mut cmds);
-    apply_body_name(d, &mut cmds);
+    apply_body_name(app, d, &mut cmds);
     crate::dialogs_new_component::apply(app, d, &mut cmds)?;
     for (command, params) in &mut cmds {
         crate::sketch_tools::projection_policy(app, command, params);
@@ -11708,15 +11802,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
                 if matches!(style, Some("variable" | "spline")) {
                     // The start radius goes at one end of the first edge (Swap Ends: the other).
-                    let ends = sels(d, 0).iter().find_map(|x| match x {
-                        Sel::Edge { body, index, .. } => {
-                            st.body(body).and_then(|b| b.mesh().edges.get(*index).and_then(|e| Some((*e.first()?, *e.last()?))))
-                        }
-                        _ => None,
-                    });
-                    let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
-                    if let Some((a, b)) = ends {
-                        p["start"] = pt(if swap { b } else { a });
+                    // With faces alone picked, the first edge the first face rounds; an edited one's
+                    // saved start elsewhere stays until the picks change (#34073).
+                    if let Some(start) = fillet_start(d, first_edge_ends(&st, sels(d, 0))) {
+                        p["start"] = pt(start);
                     }
                     let mids = mid_points(&d.extra);
                     if style == Some("variable") && !mids.is_empty() {
@@ -12540,6 +12629,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 common["designation"] = json!(designation.trim());
             }
             crate::dialogs_thread::put_params(&mut common, length, options, &d.inputs);
+            // A class is a class of a size: without a designation the command refuses one. The dialog keeps it
+            // while the Designation box is empty, so a size typed again finds it (#35314).
+            if common.get("designation").is_none()
+                && let Some(params) = common.as_object_mut()
+            {
+                params.remove("class");
+            }
             if common.get("tip").is_some() && options.tip != crate::dialogs_thread::sent_tip(options, &app.session.doc) {
                 common["tip"] = json!(crate::dialogs_thread::sent_tip(options, &app.session.doc));
             }
@@ -13125,7 +13221,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if matches!(d.kind, Kind::Fillet { chamfer: true, .. }) && k == "corner" {
                 continue;
             }
-            if matches!(d.kind, Kind::Fillet { .. }) && k == KEPT_EDGE_RADII {
+            if matches!(d.kind, Kind::Fillet { .. }) && (k == KEPT_EDGE_RADII || k == KEPT_START) {
                 continue;
             }
             if k == KEPT_MARGINS {
@@ -13290,6 +13386,39 @@ fn placements_are_first_of_their_components(s: &Session, objects: &[Sel]) -> boo
         seen.push(o.component);
     }
     !seen.is_empty()
+}
+
+/// Whether a new pattern of the picked objects places them once, as free placements with no
+/// timeline feature (the Pattern window says so): they are neither components' first placements,
+/// sent by component, nor placements the engine keeps a pattern of.
+pub(crate) fn placements_are_placed_once(s: &Session, objects: &[Sel]) -> bool {
+    !placements_are_first_of_their_components(s, objects) && !placements_are_kept_as_a_pattern(s, objects)
+}
+
+/// Whether a new pattern of the picked objects, sent as placements, is kept as a timeline feature,
+/// as the engine's `root_placements` decides: every pick is a placement at the root, none a copy a
+/// pattern places, and no component placed moved or turned is active. Two placements of one
+/// component are, and so is a component's later placement.
+fn placements_are_kept_as_a_pattern(s: &Session, objects: &[Sel]) -> bool {
+    if s.active_component != 0 && !solidcraft_engine::doc::is_identity(&s.active_component_frame()) {
+        return false;
+    }
+    let copies: std::collections::HashSet<u64> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FeatureKind::Pattern { occurrences, .. } => Some(occurrences.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    !objects.is_empty()
+        && objects.iter().all(|x| {
+            let Sel::Occurrence { path } = x else { return false };
+            let [id] = path.as_slice() else { return false };
+            s.doc.occurrences.iter().any(|o| o.id == *id && o.parent == 0) && !copies.contains(id)
+        })
 }
 
 fn pattern_reference_params(app: &SolveApp, d: &Dialog, p: &mut Value, direction: usize, count: &str) -> Result<bool, String> {
@@ -15074,7 +15203,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                             *flip = *swapped;
                         }
                     }
-                    FilletStyle::Variable { start, .. } | FilletStyle::Spline { start, .. } => {
+                    FilletStyle::Variable { .. } | FilletStyle::Spline { .. } => {
                         match style {
                             FilletStyle::Variable { radius2, mid, smooth, .. } => {
                                 d.extra.insert("type".into(), json!("variable"));
@@ -15089,15 +15218,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                             }
                             FilletStyle::Constant | FilletStyle::Chord | FilletStyle::Curvature | FilletStyle::TwoDistance { .. } => {}
                         }
-                        // The start was the first edge's last point: ends swapped.
-                        let first_end = edges.first().and_then(|p| edge_pick(0, p.0)).and_then(|x| match x {
-                            Sel::Edge { body, index, .. } => crate::open_meshing::session_world(s)
-                                .body(&body)
-                                .and_then(|b| b.mesh().edges.get(index).and_then(|e| e.last().copied())),
-                            _ => None,
-                        });
-                        let swapped = first_end.is_some_and(|e| e.dist(start.0) < 1e-6);
-                        d.extra.insert("swap_ends".into(), json!(swapped));
+                        // Swap Ends and the start are filled in below, once the faces are picked.
                     }
                 }
             }
@@ -15166,6 +15287,26 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         d.picked_edges.push(sel.clone());
                         input.items.push(sel);
                     }
+                }
+            }
+            // Variable and Spline: the start was at an end of the first edge (with faces alone, the
+            // first edge the first face rounds), at its last point with the ends swapped. The saved
+            // start is in the body's own frame and the edge where the body is shown, so it is
+            // placed first (a moved part). A start at neither end (a command's, near a corner) is
+            // kept and sent back unchanged until the picks change; with Swap Ends on, the edge's end
+            // farther from it goes instead (`fillet_start`, #34073).
+            if let FeatureKind::Fillet { style: FilletStyle::Variable { start, .. } | FilletStyle::Spline { start, .. }, .. } = &f.kind {
+                let frames = stored_frames(s);
+                let shown_on = d.picked_edges.iter().find_map(|e| match e {
+                    Sel::Edge { body, .. } | Sel::Face { body, .. } => Some(body.clone()),
+                    _ => None,
+                });
+                let shown = shown_on.as_deref().map_or(start.0, |b| stored_on(&frames, b, start.0));
+                let ends = first_edge_ends(&crate::open_meshing::session_world(s), sels(&d, 0));
+                let swapped = ends.is_some_and(|(_, last)| last.dist(shown) < 1e-6);
+                d.extra.insert("swap_ends".into(), json!(swapped));
+                if !swapped && ends.is_none_or(|(first, _)| first.dist(shown) >= 1e-6) {
+                    d.extra.insert(KEPT_START.into(), json!({"start": pt3(shown), "picks": kept_start_picks(&d.picked_edges)}));
                 }
             }
             d.chain_applied = false;
@@ -15919,9 +16060,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 };
                 copied.iter().enumerate().map(|(k, name)| Sel::Body { name: world(k, name) }).collect()
             };
-            // Each component as the placement the pattern copies it from.
-            let component_sels: Vec<Sel> =
-                components.iter().filter_map(|id| s.doc.pattern_seed(*id, seeds).map(|o| Sel::Occurrence { path: vec![o.id] })).collect();
+            // Each component as the placement the pattern copies it from (each of a component's,
+            // when it copies two of them, #34451).
+            let component_sels: Vec<Sel> = (0..components.len())
+                .filter_map(|listing| s.doc.pattern_seed_at(components, seeds, listing).map(|o| Sel::Occurrence { path: vec![o.id] }))
+                .collect();
             let mut d = match pattern {
                 PatternKind::Rectangular {
                     dir1,

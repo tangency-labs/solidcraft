@@ -2921,9 +2921,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         super::features::stable_profiles(s, &mut nf.kind, false)?;
     }
-    if nf.kind.constructor_profile_sketch() != f.kind.constructor_profile_sketch() {
+    if !nf.kind.same_frame_inputs(&f.kind) {
         s.flush_deferred_edits();
-        nf.profile_frame = super::features::cross_component_profile_frame_for(s, nf.component, &nf.kind);
+        let st = s.model.state_before(id);
+        nf.profile_frame = solidcraft_doc::fill_frame_after_edit(&s.placed_document(), &st, &f, &nf.kind)
+            .unwrap_or_else(|| super::features::cross_component_profile_frame_for(s, nf.component, &nf.kind, &st));
     }
     // A body Pattern's copy names move with the bodies they copy (#12114). Names the edit gives
     // are in the order the copies are made, as they always were: they are read that way, not
@@ -2971,6 +2973,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             s.flush_deferred_edits();
             nf.face_names = solidcraft_doc::face_point_names(&s.doc, &s.model.state_before(id), &nf.kind, nf.component)?;
             nf.plain_face_names = false;
+            nf.piece_face_names = false;
         }
     }
     // Hole edits refuse out-of-range drill tip angles (#9088), matching `solid.hole` while leaving
@@ -5110,6 +5113,17 @@ fn keep_rails_leaning_for_the_same_loft(before: &Feature, after: &mut Feature) -
     }
 }
 
+/// A loft saved before its sections were spaced by points on them (`measured_spacing`, #33625)
+/// keeps the spacing it was made with, whatever a redefine changes, its sections and rails too, so
+/// an edit moves only what it changes. Making the loft again gives it the new spacing.
+pub(super) fn keep_loft_spacing(before: &FeatureKind, after: &mut FeatureKind) {
+    match (before, after) {
+        (FeatureKind::Loft { measured_spacing: was, .. }, FeatureKind::Loft { measured_spacing, .. })
+        | (FeatureKind::SurfaceLoft { measured_spacing: was, .. }, FeatureKind::SurfaceLoft { measured_spacing, .. }) => *measured_spacing = *was,
+        _ => {}
+    }
+}
+
 /// What an edit that `dropped` that mark says of the loft `id`: its walls follow the rails now.
 /// Nothing where its rails were taken away: with fewer than three it never leant.
 fn moved_onto_its_rails(s: &Session, id: u64, dropped: bool) -> Option<String> {
@@ -5948,13 +5962,36 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
     // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
-    // each old seed whose component stays in the new list.
-    if let (FeatureKind::Pattern { seeds, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) = (&old.kind, &mut new.kind)
+    // each old seed whose component stays in the new list. A component it copied from two of its
+    // placements (#34451) is named once, and stays listed once for each of them.
+    if let (FeatureKind::Pattern { seeds, components: before, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) =
+        (&old.kind, &mut new.kind)
         && copied_from.is_empty()
         && !seeds.is_empty()
         && trial.doc.is_component_pattern(made)
     {
         copied_from.extend(seeds.iter().copied().filter(|seed| trial.doc.occurrences.iter().any(|o| o.id == *seed && after.contains(&o.component))));
+        if solidcraft_doc::Document::lists_a_component_twice(before) {
+            // How many times each named component is listed: as often as before for one named once
+            // that was listed more than once (each of its placements still copied), else as named.
+            let listings = |component: u64| {
+                let times = before.iter().filter(|c| **c == component).count();
+                let named = after.iter().filter(|c| **c == component).count();
+                let placed =
+                    copied_from.iter().filter(|seed| trial.doc.occurrences.iter().any(|o| o.id == **seed && o.component == component)).count();
+                if named == 1 && times > 1 { times.min(placed).max(1) } else { named }
+            };
+            // The listings kept stay in their old order, so the copies of each keep their block
+            // (and their ids and joints) through an edit of the spacing or count; a component newly
+            // named follows them.
+            let mut listed: Vec<u64> = Vec::with_capacity(before.len().max(after.len()));
+            for &component in before.iter().chain(after.iter()) {
+                if after.contains(&component) && listed.iter().filter(|c| **c == component).count() < listings(component) {
+                    listed.push(component);
+                }
+            }
+            *after = listed;
+        }
     }
     // The trial turned to the reference to see that the revolve builds. The feature keeps the
     // reference as it is stored, and its point.
@@ -6091,6 +6128,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     keep_scale_thread_records(&old, &mut new);
     let on_its_rails = keep_rails_leaning_for_the_same_loft(&old, &mut new);
+    keep_loft_spacing(&old.kind, &mut new.kind);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     let resized = keep_saved_radii_for_the_same_round(s, &old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
@@ -6240,8 +6278,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some((names, _)) = cap_names {
             slot.body_names = names;
         }
-        if old.kind.constructor_profile_sketch() != new.kind.constructor_profile_sketch() {
-            slot.profile_frame = new.profile_frame;
+        if !old.kind.same_frame_inputs(&new.kind) {
+            slot.profile_frame =
+                solidcraft_doc::fill_frame_after_edit(&s.placed_document(), &s.model.state_before(id), &old, &new.kind).unwrap_or(new.profile_frame);
         }
         // A frame member names its members by their lines and pairs from now on (pinned above).
         if matches!(new.kind, FeatureKind::FrameMember { .. }) {
@@ -6271,6 +6310,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         slot.edge_names = new.edge_names;
         slot.face_names = new.face_names;
         slot.plain_face_names = new.plain_face_names;
+        slot.piece_face_names = new.piece_face_names;
         slot.param_names = param_names;
         if params.get("participants").is_some() || targets_are_participants {
             slot.participants = new.participants;

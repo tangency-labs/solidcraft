@@ -716,6 +716,19 @@ fn rib_tool(
         Ok(wall)
     };
     let wall = run_side(n);
+    // Both sides, each to its own next face. A side that faces no body stays on the curves, and
+    // the wall is then the one-sided wall toward the other: built as that one is below, its side
+    // along the curves the curves themselves, not a point for every sample (which left the wall's
+    // free side as many faces as samples, #32930).
+    let back = if symmetric { Some(run_side(n * -1.0)) } else { None };
+    if let (Err(e), Some(Err(_))) = (&wall, &back) {
+        return Err(e.clone());
+    }
+    let (n, wall, back) = match (wall, back) {
+        (Err(_), Some(back)) => (n * -1.0, back, None),
+        (wall, Some(Err(_))) => (n, wall, None),
+        (wall, back) => (n, wall, back),
+    };
     // The wall's end is straight across the plane, square to the curve. Where the curve ends on a
     // wall of the part that is not square to it, that leaves a wedge of air between the rib and
     // the wall (#31260): from the end's edge, `tip` to `tip + n * h`, the points where a run on
@@ -756,21 +769,11 @@ fn rib_tool(
         let (dir0, dir1) = cad_geom::vec_geom::end_directions(&along, chord);
         (end_fill(q0, h0, dir0), end_fill(q1, h1, dir1))
     };
-    if symmetric {
-        // Both sides, each to its own next face: one band about the curves, its ends square. A
-        // side that faces no body stays on the curves, so the wall grows to the other alone.
-        let back = run_side(n * -1.0);
-        if let (Err(e), Err(_)) = (&wall, &back) {
-            return Err(e.clone());
-        }
-        let side = |w: Result<Vec<(Vec2, f64)>>, n: Vec2| -> Vec<Vec2> {
-            match w {
-                Ok(w) => w.iter().map(|(q, h)| *q + n * *h).collect(),
-                Err(_) => along.clone(),
-            }
-        };
-        let mut poly = side(wall, n);
-        poly.extend(side(back, n * -1.0).into_iter().rev());
+    if let Some(back) = back {
+        // Both sides reach a body: one band about the curves, its ends square.
+        let side = |w: Result<Vec<(Vec2, f64)>>, n: Vec2| -> Result<Vec<Vec2>> { Ok(w?.iter().map(|(q, h)| *q + n * *h).collect()) };
+        let mut poly = side(wall, n)?;
+        poly.extend(side(back, n * -1.0)?.into_iter().rev());
         let mut lp = Loop2::polygon(&poly);
         if lp.signed_area() < 0.0 {
             lp = lp.reversed();

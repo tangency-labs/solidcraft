@@ -736,6 +736,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             leave: _,
             continuity: _,
             rails_leaning: _,
+            measured_spacing: _,
         } => {
             no_attachments(f)
                 && target_features.is_empty()
@@ -1475,6 +1476,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         edge_names,
         face_names,
         plain_face_names,
+        piece_face_names,
         participants,
         touching,
         keep_removed,
@@ -1506,6 +1508,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *edge_names == b.edge_names
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
+        && *piece_face_names == b.piece_face_names
         && *participants == b.participants
         && *touching == b.touching
         && *keep_removed == b.keep_removed

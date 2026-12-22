@@ -446,6 +446,50 @@ mod tests {
         assert!(crate::pull_side::faces_on_pull_plane(&holed, &none).is_err());
     }
 
+    /// Whether a face's normals turn past an angle, through the adapter (#35612): the loft of
+    /// #35612's issue, between ellipses 30 × 20 at x = 0 and 20 × 12 at x = 100 (each four
+    /// quarter conics, as a sketch's ellipse goes to the loft), pulled along +y. Its side (one
+    /// freeform face round the whole body) faces back against the pull on its −y half, so a
+    /// point past a quarter turn and 0.01° is found there; its flat end caps, square to the pull,
+    /// are read from their own (tight) range of normals: nowhere past it. A face the body doesn't
+    /// have and an angle past a half turn are refused.
+    #[test]
+    fn normals_past_an_angle_reach_the_interface_with_a_point_of_the_face() {
+        use solidcore_record::{Loop2, Plane, Seg2, Vec2};
+        use solidcraft_kernel_api::pull_side::{NormalsPast, Pull, Shape};
+        let ellipse = |a: f64, b: f64| {
+            let w = std::f64::consts::FRAC_1_SQRT_2;
+            let at = |sx: f64, sy: f64| Vec2::new(sx * a, sy * b);
+            let quarters = [
+                ((1.0, 0.0), (1.0, 1.0), (0.0, 1.0)),
+                ((0.0, 1.0), (-1.0, 1.0), (-1.0, 0.0)),
+                ((-1.0, 0.0), (-1.0, -1.0), (0.0, -1.0)),
+                ((0.0, -1.0), (1.0, -1.0), (1.0, 0.0)),
+            ];
+            Loop2 { segs: quarters.iter().map(|&(s, k, e)| Seg2::Conic { a: at(s.0, s.1), apex: at(k.0, k.1), b: at(e.0, e.1), w }).collect() }
+        };
+        let station = |x: f64| Plane { origin: Vec3::new(x, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        let body = crate::loft(&[(station(0.0), ellipse(30.0, 20.0)), (station(100.0), ellipse(20.0, 12.0))]).unwrap();
+        let pull = Pull { origin: Vec3::ZERO, direction: Vec3::Y, on_plane: 1e-9 };
+        let facts = crate::pull_side::pull_side_facts(&body, &pull).unwrap();
+        let faces: Vec<usize> = (0..facts.len()).collect();
+        let hundredth = 0.01 * std::f64::consts::PI / 180.0;
+        let past = crate::pull_side::normals_past(&body, &faces, &pull, std::f64::consts::FRAC_PI_2 + hundredth).unwrap();
+        assert_eq!(past.len(), facts.len());
+        for (f, p) in facts.iter().zip(&past) {
+            match f.shape {
+                Shape::Other => {
+                    let NormalsPast::Somewhere { point } = p else { panic!("the side: {p:?}") };
+                    assert!(point.y < 0.0 && (0.0..=100.0).contains(&point.x), "{point:?}");
+                }
+                _ => assert_eq!(*p, NormalsPast::Nowhere, "{f:?}"),
+            }
+        }
+        assert!(facts.iter().any(|f| f.shape == Shape::Other), "{facts:?}");
+        assert!(crate::pull_side::normals_past(&body, &[facts.len()], &pull, 1.0).is_err());
+        assert!(crate::pull_side::normals_past(&body, &faces, &pull, 4.0).is_err());
+    }
+
     /// A body's exact box is measured once and its clones share it; a moved copy is a new body
     /// and measures its own.
     #[test]
