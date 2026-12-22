@@ -2901,10 +2901,11 @@ fn closed_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool
                 }
                 // The projected loop is a chain as a planar section's is.
                 crate::checks::chains(std::slice::from_ref(&f.segs), "loft")?;
-                // With joins, pieces of one drawn 3D sketch curve (not a polyline's) run on as one
-                // curve, round the seam too.
-                let of: Vec<usize> = f.of.iter().map(|g| drawn(*g)).collect();
-                flat.extend(drawn_runs(&of, path).into_iter().map(|r| joins.is_some() && r));
+                // With joins, pieces of one drawn 3D sketch curve run on as one curve, round the
+                // seam too.
+                let n = f.segs.len();
+                let curve_of = |i: usize| f.of.get(i).map(|g| drawn(*g));
+                flat.extend((0..n).map(|i| joins.is_some() && n > 1 && curve_of(i).is_some() && curve_of(i) == curve_of((i + n - 1) % n)));
                 loops.push((f.frame, solidcore_record::Loop2 { segs: f.segs.clone() }));
                 framed.push(Some(f));
             }

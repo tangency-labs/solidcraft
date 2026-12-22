@@ -401,3 +401,29 @@ fn a_3d_arc_loop_patched_by_0_64_0_says_it_came_out_differently() {
     let (rebuilt, edges) = patched(&mut opened);
     assert!((rebuilt - disc).abs() < 1e-9 && edges == 2, "{rebuilt}, {edges} edges");
 }
+
+/// `loft-ring-on-mesh-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the four sides of
+/// a 20 × 20 square projected onto a mesh plate's top, so each is a linked 3D curve known only as
+/// points (a mesh has no exact curve), lofted as a closed ring to a square sketched 30 above. It
+/// has a wall for each side drawn, four planes of 20 × 30. Opened now, the recheck finds the same
+/// (from the review of #33026: a wall for each stretch between points came out differently).
+#[test]
+fn a_closed_loft_through_curves_known_only_as_points_saved_by_0_69_0_comes_out_the_same() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-ring-on-mesh-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({ "path": path }));
+    let walls = |s: &mut Session, body: &str| {
+        let m = run(s, "inspect.measure", json!({ "bodies": [body] }));
+        near(m["bodies"][0]["area_mm2"].as_f64().unwrap(), 2400.0, body);
+        body_faces(s, body)
+    };
+    assert_eq!(walls(&mut opened, "Body1"), (4, 4), "as 0.69.0 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert_eq!(walls(&mut opened, "Body1"), (4, 4), "rechecked");
+    // The same loft made here has the same walls.
+    let sections = json!([{ "sketch": "Ring", "curves": ["w1", "w2", "w3", "w4"] }, { "sketch": "Top" }]);
+    run(&mut opened, "surface.loft", json!({ "sections": sections, "body_name": "Again" }));
+    assert_eq!(walls(&mut opened, "Again"), (4, 4), "built here");
+}
