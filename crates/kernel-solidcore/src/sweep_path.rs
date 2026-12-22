@@ -303,7 +303,7 @@ fn railed_stations(pts: &[Vec3], tangents: &[Vec3], mitre: &[Option<(Vec3, f64)>
                     hits.push(q);
                     continue;
                 }
-                let tail = i.checked_sub(1).and_then(|h| level_tail(rail, *cursor, *last_hits.get(r)?, pts, tangents, h));
+                let tail = i.checked_sub(1).and_then(|h| level_tail(rail, *cursor, *last_hits.get(r)?, pts, tangents, &run, h));
                 let Some(tail) = tail else {
                     let done = 100.0 * i as f64 / pts.len().saturating_sub(1).max(1) as f64;
                     return Err(KernelError::Invalid(format!(
@@ -359,15 +359,19 @@ fn railed_stations(pts: &[Vec3], tangents: &[Vec3], mitre: &[Option<(Vec3, f64)>
 
 /// The rest of a rail that runs out between the planes of stations `h` and `h + 1` when it ends
 /// level with the path's end (#34925): from where it met station `h`'s plane (`hit`, at `cursor`)
-/// to its last point, which the later stations share out by their length along the path, so the
-/// path's end takes the rail's end. A rail drawn beside the path to end where the path ends meets
-/// the plane square to the path's end only when the path ends square to the line between them
-/// (a copy of the path moved sideways does not), so its end counts as level with the path's when
-/// it lies past station `h`'s plane and short of the end's by less than tan 30 deg of its
-/// distance beside the path's end. A rail stopping farther short, or turning back, has no tail.
-fn level_tail(rail: &[Vec3], cursor: (usize, f64), hit: Vec3, pts: &[Vec3], tangents: &[Vec3], h: usize) -> Option<Vec<Vec3>> {
+/// to its last point, which the later stations share out by their length along the path (`run`),
+/// so the path's end takes the rail's end. A rail drawn beside a bending path to end where the
+/// path ends meets the plane square to the path's end only when the path ends square to the line
+/// between them (a copy of the path moved sideways does not), so its end counts as level when
+/// [`cad_geom::polyline::rail_end_levels`] says so: between the planes through the path's end
+/// square to its end and to its start, near the end plane, and with no more of the path left
+/// than about twice its shortfall. A rail stopping short beside a straight path, lost partway
+/// along, or turning back, has no tail.
+fn level_tail(rail: &[Vec3], cursor: (usize, f64), hit: Vec3, pts: &[Vec3], tangents: &[Vec3], run: &[f64], h: usize) -> Option<Vec<Vec3>> {
     let (p, t) = (*pts.get(h)?, *tangents.get(h)?);
-    if !cad_geom::polyline::rail_end_levels(*rail.last()?, p, t, *pts.last()?, *tangents.last()?)? {
+    let ends = (*pts.last()?, *tangents.last()?, *tangents.first()?);
+    let (at, next, len) = (*run.get(h)?, *run.get(h + 1)?, *run.last()?);
+    if !cad_geom::polyline::rail_end_levels(*rail.last()?, p, t, ends, len - at, next - at)? {
         return None;
     }
     let mut tail = vec![hit];

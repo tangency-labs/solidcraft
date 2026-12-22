@@ -177,6 +177,34 @@ fn a_rail_ending_level_with_a_bending_path_is_followed_to_its_end() {
     assert!(e.contains("guide rail"), "{e}");
 }
 
+/// A rail lost partway along a bending path is refused, not stretched over the rest of it
+/// (#34925 review): the circle `C` swept up 30, round a bend of radius 5 and 30 across, with a
+/// rail 10 beside it, (10, 0) up to (10, 25) and across to (35, 25), which ends level with the
+/// path's end but leaves the path about a third of the way along. And a rail beside a straight
+/// path that stops 5 short of its end is refused too.
+#[test]
+fn a_rail_lost_partway_or_short_beside_a_straight_path_is_refused() {
+    let mut s = setup();
+    let (sin45, cos45) = 45f64.to_radians().det_sin_cos();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Turn"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -30]], "ids": ["rise"]}));
+    run(
+        &mut s,
+        "sketch.arc.three_point",
+        json!({"start": [0, -30], "through": [5.0 - 5.0 * cos45, -30.0 - 5.0 * sin45], "end": [5, -35], "id": "turn"}),
+    );
+    run(&mut s, "sketch.line", json!({"points": [[5, -35], [35, -35]], "ids": ["run"]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, -25]], "ids": ["r1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -25], [35, -25]], "ids": ["r2"]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, -35]], "ids": ["short"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let turn = json!({"path_sketch": "Turn", "path": ["rise", "turn", "run"], "rails": [{"sketch": "Turn", "curves": ["r1", "r2"]}]});
+    let e = sweep(&mut s, "Lost", turn).unwrap_err();
+    assert!(e.contains("guide rail"), "{e}");
+    let e = sweep(&mut s, "Short", json!({"rails": [{"sketch": "Turn", "curves": ["short"]}]})).unwrap_err();
+    assert!(e.contains("guide rail"), "{e}");
+}
+
 /// A sweep's rail takes its pieces from two sketches too (#15267), as a loft's does: the rail
 /// `in` drawn as a lower half in `InLow` (to x = 7.5 halfway up) and an upper half in `InHigh`
 /// sweeps the same frustum, π · 40 / 3 · (10² + 10 · 5 + 5²).
