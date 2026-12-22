@@ -4170,7 +4170,12 @@ fn the_extend_window_keeps_a_law_extensions_corners_and_direction() {
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(last_extend(&h), made);
     }
-    h.app.run("edit.undo", json!({})).unwrap();
+    // The unchanged OK was a step of its own: undone, then the extension, so that the edge is the
+    // sheet's boundary again.
+    for _ in 0..2 {
+        h.app.run("edit.undo", json!({})).unwrap();
+    }
+    assert!((sheet_measure(&h).area - 100.0).abs() < 1e-9, "the square again: {}", sheet_measure(&h).area);
 
     h.app.run("surface.extend", law(json!({"corners":"round","angle":"30 deg"}))).unwrap();
     h.frames(4);

@@ -6207,7 +6207,7 @@ mod tests {
         square_sheet(&mut s);
         run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[10, 5, 0]], "mode": "law", "distance": 5, "direction": [0, 0, 1]}));
         assert!((own_area_and_box(&s, "Sheet").1.max.z - 5.0).abs() < 1e-9);
-        match s.doc.features.last_mut().map(|f| &mut f.kind) {
+        match s.doc_mut().features.last_mut().map(|f| &mut f.kind) {
             Some(FeatureKind::SurfaceExtend { angle, .. }) => *angle = Some("30 deg".into()),
             k => panic!("{k:?}"),
         }
