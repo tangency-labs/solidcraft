@@ -223,6 +223,7 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         role: None,
         choose_diameter: false,
         fit_sheet: false,
+        clear_face_ends: false,
     };
     let (dimension, read) = placed(&mut s, &mut record, ADD, new).unwrap().unwrap_or_else(|e| panic!("{}", e.error()));
     assert!(!before.contains(&dimension.id) && read.is_some_and(|r| r.status == Status::Ok));
@@ -1855,6 +1856,32 @@ fn a_revolved_arcs_round_reads_its_radius_on_a_side_view() {
     assert_eq!(round["record"]["kind"]["torus"]["face"]["body"], "Turned", "{round}");
 }
 
+/// #34092: a barrel turned from a profile whose side is an arc of radius 50 through (20, 0) and
+/// (17.69696, ±15), its centre 30 past the axis: the side is a lemon-shaped piece of a torus whose
+/// tube is wider than its ring. The front view reads its widest diameter, 40 at z = 0, as its
+/// overall width and between the side's tangents picked on either side, saved against the side
+/// face by name; its height still reads 30 between its flat ends. A view that leans to the axis
+/// isn't square to the torus, so its tangents there aren't asked.
+#[test]
+fn a_barrels_widest_diameter_reads_between_its_curved_sides_tangents() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -15], [17.69696, -15]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [17.69696, -15], "through": [20, 0], "end": [17.69696, 15]}));
+    run(&mut s, "sketch.line", json!({"points": [[17.69696, 15], [0, 15], [0, -15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Barrel"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let width = add(&mut s, view, json!({"overall": {"body": "Barrel"}}));
+    reads(&width, 40.0, "40.00");
+    let saved = &width["record"]["kind"]["faces"];
+    assert!(saved["a"]["body"] == "Barrel" && saved["a"]["name"] == saved["b"]["name"] && saved["direction"] == "horizontal", "{saved}");
+    let picked = add(&mut s, view, json!({"faces": {"a": [-20, 0, 0], "b": [20, 0, 0], "direction": "horizontal"}}));
+    reads(&picked, 40.0, "40.00");
+    assert_eq!(picked["record"]["kind"], width["record"]["kind"]);
+    reads(&add(&mut s, view, json!({"overall": {"body": "Barrel", "direction": "vertical"}})), 30.0, "30.00");
+}
+
 /// A round cut away on one side: the Ø40 disc with its top rim rounded 2.5, then everything left
 /// of its axis above the round's start (z 7.5) cut off. The tube's circle on the left has no
 /// torus on it any more, though its middle still lies on the body, at the disc's side: the
@@ -2078,6 +2105,138 @@ fn a_dimension_that_cant_be_measured_gives_its_last_good_value() {
     let mut fresh = Session::new((*s.doc).clone());
     run(&mut fresh, "drawing.open", json!({"drawing": ids::encode(drawing)}));
     assert!(run(&mut fresh, INSPECT, json!({"dimension": added["dimension"]})).get("last_good").is_none());
+}
+
+/// The public #24224 plate and boss, with the boss at the given x and a front view centred on (200, 150).
+fn unequal_width_faces(scale: &str, boss_x: f64) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":80, "width":50, "height":8, "body_name":"Plate"}));
+    run(&mut s, "solid.cylinder", json!({"diameter":24, "height":14, "base":[boss_x,25,8], "operation":"join", "targets":["Plate"]}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let mut drawing = (**s.drawing("test").unwrap()).clone();
+    Arc::make_mut(drawing.views.iter_mut().find(|v| v.id == view).unwrap()).settings.scale = Some(scale.parse().unwrap());
+    s.doc_mut().put_drawing(Arc::new(drawing));
+    (s, view)
+}
+
+fn dimension_line_at_x(reply: &Value, x: f64) {
+    let lines = layout_lines(reply, "dimension_lines");
+    assert!(!lines.is_empty() && lines.iter().flatten().all(|p| (p.x - x).abs() < 1e-6), "line at {x}: {reply}");
+}
+
+#[test]
+fn new_face_dimensions_clear_the_farther_end_on_either_side() {
+    for (scale, factor) in [("1:1", 1.0), ("2:1", 2.0)] {
+        let (mut s, view) = unequal_width_faces(scale, 40.0);
+        let kind = |z: i32, reverse: bool| {
+            let (a, b) = (json!([5, 5, z]), json!([40, 25, 22]));
+            let (a, b) = if reverse { (b, a) } else { (a, b) };
+            json!({"faces":{"a":a, "b":b}})
+        };
+        // Sharing the boss face must not put either line inside the plate. Separating colliding
+        // texts is a different layout decision; this correction does not stagger the lines.
+        for z in [0, 8] {
+            let added = add(&mut s, view, kind(z, false));
+            let value = (22 - z) as f64;
+            reads(&added, value, &format!("{value:.2}"));
+            dimension_line_at_x(&added, 200.0 - 40.0 * factor - 10.0);
+        }
+        for offset in [10.0, 20.0, -10.0, -20.0, 0.0, -0.0] {
+            for reverse in [false, true] {
+                let reply = run(&mut s, ADD, json!({"view":ids::encode(view), "kind":kind(8, reverse), "offset_mm":offset}));
+                let left = offset >= 0.0;
+                let x = 200.0 + if left { -40.0 * factor } else { 40.0 * factor } - offset;
+                dimension_line_at_x(&reply, x);
+                let extensions = layout_lines(&reply, "extension_lines");
+                assert!(
+                    extensions.iter().all(|line| {
+                        let (a, b) = (line.first().unwrap(), line.last().unwrap());
+                        if left { b.x < a.x } else { b.x > a.x }
+                    }),
+                    "extension lines run outward: {reply}"
+                );
+            }
+        }
+        let equal = add(&mut s, view, json!({"faces":{"a":[5,5,0], "b":[5,5,8]}}));
+        reads(&equal, 8.0, "8.00");
+        dimension_line_at_x(&equal, 200.0 - 40.0 * factor - 10.0);
+        assert_eq!(equal["record"]["offset_mm"], json!(10.0), "equal ends need no conversion");
+        let overall = add(&mut s, view, json!({"overall":{"body":"Plate", "direction":"vertical"}}));
+        reads(&overall, 22.0, "22.00");
+        assert!(overall["record"]["kind"]["faces"].is_object());
+        dimension_line_at_x(&overall, 200.0 - 40.0 * factor - 10.0);
+    }
+}
+
+#[test]
+fn face_offset_clearance_leaves_saved_and_dragged_placements_alone() {
+    let (mut s, view) = unequal_width_faces("2:1", 40.0);
+    let kind = json!({"faces":{"a":[5,5,8], "b":[40,25,22]}});
+    let request = json!({"view":ids::encode(view), "kind":kind.clone()});
+    let drawing = s.drawing("test").unwrap().id;
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let mut dry = request.clone();
+    dry["dry_run"] = json!(true);
+    let preview = run(&mut s, ADD, dry);
+    dimension_line_at_x(&preview, 110.0);
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+    let automatic = run(&mut s, ADD, request.clone());
+    dimension_line_at_x(&automatic, 110.0);
+    assert_eq!(automatic["record"]["offset_mm"], preview["record"]["offset_mm"]);
+
+    // A saved midpoint offset retains its old placement, including a line inside the plate.
+    let old = run(&mut s, ADD, request.clone());
+    edit(&mut s, &old["dimension"], json!({"offset_mm":10.0}));
+    let old = run(&mut s, INSPECT, json!({"dimension":old["dimension"]}));
+    let old_x = layout_lines(&old, "dimension_lines")[0][0].x;
+    assert!((old_x - 138.0).abs() < 0.1, "legacy midpoint placement: {old}");
+    let mut explicit = request.clone();
+    explicit["line_through_mm"] = json!([100.0, 150.0]);
+    let explicit = run(&mut s, ADD, explicit);
+    dimension_line_at_x(&explicit, 100.0);
+    let mut text = request;
+    text["text_to_mm"] = json!([100.0, 160.0]);
+    let text = run(&mut s, ADD, text);
+    let centre = layout_boxes(&text)[0].iter().copied().fold(Vec2::ZERO, |a, b| a + b) * 0.25;
+    assert!(centre.dist(Vec2::new(100.0, 160.0)) < 1e-6, "{text}");
+    let mut moved = Vec::new();
+    for x in [102.0, 298.0] {
+        let added = add(&mut s, view, kind.clone());
+        edit(&mut s, &added["dimension"], json!({"line_through_mm":[x, 150]}));
+        let current = run(&mut s, INSPECT, json!({"dimension":added["dimension"]}));
+        reads(&current, 14.0, "14.00");
+        dimension_line_at_x(&current, x);
+        moved.push(current);
+    }
+
+    let mut opened = reopened(&mut s, drawing, "unequal-face-placements.sc");
+    for saved in [automatic, old, explicit, text].into_iter().chain(moved) {
+        let now = run(&mut opened, INSPECT, json!({"dimension":saved["dimension"]}));
+        for field in ["kind", "offset_mm", "text"] {
+            assert_eq!(now["record"][field], saved["record"][field], "{field}");
+        }
+        for key in ["dimension_lines", "extension_lines"] {
+            assert_eq!(layout_lines(&now, key), layout_lines(&saved, key), "{key}");
+        }
+    }
+}
+
+/// When only the opposite side fits, its own farther end must determine the saved offset.
+#[test]
+fn an_overall_face_dimension_keeps_its_clearance_when_the_sheet_chooses_the_other_side() {
+    let (mut s, view) = unequal_width_faces("2:1", 30.0);
+    let room = s.drawing("test").unwrap().sheets[0].drawing_space().unwrap();
+    let centre_x = room.min.x + 84.0;
+    run(&mut s, "drawing.view.edit", json!({"view":ids::encode(view),"set":{"place":{"at":[centre_x,150.0]}}}));
+    let overall_kind = json!({"overall":{"body":"Plate","direction":"vertical"}});
+    let asked_left = run(&mut s, ADD, json!({"view":ids::encode(view),"kind":overall_kind.clone(),"offset_mm":10.0}));
+    dimension_line_at_x(&asked_left, centre_x - 90.0);
+    let automatic = add(&mut s, view, overall_kind);
+    reads(&automatic, 22.0, "22.00");
+    dimension_line_at_x(&automatic, centre_x + 90.0);
+    let left = asked_left["record"]["offset_mm"].as_f64().unwrap();
+    let right = automatic["record"]["offset_mm"].as_f64().unwrap();
+    assert!(right < -left, "the farther end is farther from the midpoint on the right: {left}, {right}");
 }
 
 /// Two flat faces the view sees edge-on: the box's ends read 80 across it and 80 along the view, each
@@ -2412,6 +2571,216 @@ fn an_overall_size_of_a_round_body_is_its_diameter() {
     let width = add(&mut s, view, json!({"overall": {"body": "Box"}}));
     reads(&width, 80.0, "80.00");
     assert!(width["record"]["kind"].get("faces").is_some(), "{width}");
+}
+
+/// #28247: a ring of outer radius `R` = 50 and inner radius 40, 10 high along Z from the origin,
+/// called Ring, and a drawing of it, open, with its top view at 1:1. The top view sees both rims
+/// face on, so no corner marks the points on their left and right: the session and the view's id.
+fn ring_from_the_top() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "R", "expression": "50", "unit": "mm"}));
+    run(&mut s, "solid.cylinder", json!({"radius": "R", "height": 10, "body_name": "Ring"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 40, "height": 12, "base": [0, 0, -1], "operation": "cut", "targets": ["Ring"]}));
+    drawn_from(s, NamedView::Top)
+}
+
+/// A horizontal or vertical dimension across a ring seen face on ends at its rims' outermost
+/// points (#28247): from x = -50 to 50 the outer rim reads 2 x 50 = 100, from -40 to 40 the inner
+/// rim reads 2 x 40 = 80, and from y = -50 to 50 vertically 100 again; a baseline set from x = -50
+/// reads 90 to the inner rim and 100 to the outer, a chain across both rims 10, 80 and 10, and an
+/// ordinate set from x = -50 reads 10 and 100. A point picked where no corner is saves its rim's
+/// edge by name, as the outermost point that lies least far (`low`) or farthest (`high`) along the
+/// dimension. After the design is saved and opened again the same record reads the same, and with
+/// `R` changed to 60 while the drawing is closed, the outer ones read 2 x 60 = 120.
+#[test]
+fn a_dimension_across_a_ring_seen_face_on_ends_at_its_rims_outermost_points() {
+    let (mut s, top) = ring_from_the_top();
+    let across =
+        |s: &mut Session, a: [f64; 3], b: [f64; 3], direction: &str| add(s, top, json!({"linear": {"a": a, "b": b, "direction": direction}}));
+    let outer = across(&mut s, [-50.0, 0.0, 10.0], [50.0, 0.0, 10.0], "horizontal");
+    reads(&outer, 100.0, "100.00");
+    assert_eq!(outer["exact"], json!(true), "{outer}");
+    let a = &outer["record"]["kind"]["linear"]["a"];
+    assert_eq!((a["extreme"].clone(), a["edges"].as_array().map(Vec::len)), (json!("low"), Some(1)), "{outer}");
+    let inner = across(&mut s, [-40.0, 0.0, 10.0], [40.0, 0.0, 10.0], "horizontal");
+    reads(&inner, 80.0, "80.00");
+    let upright = across(&mut s, [0.0, -50.0, 10.0], [0.0, 50.0, 10.0], "vertical");
+    reads(&upright, 100.0, "100.00");
+    let kind = &upright["record"]["kind"]["linear"];
+    assert_eq!([kind["a"]["extreme"].clone(), kind["b"]["extreme"].clone()], [json!("low"), json!("high")], "{upright}");
+    assert_eq!(kind["a"]["edges"], kind["b"]["edges"], "one rim at both ends: {upright}");
+    // A baseline set from the outer rim's left: to the inner rim's right 50 + 40 = 90, to the outer's 100.
+    let set = add(&mut s, top, json!({"baseline": {"origin": [-50, 0, 10], "targets": [[40, 0, 10], [50, 0, 10]], "direction": "horizontal"}}));
+    let read = set["members"].as_array().cloned().unwrap_or_default();
+    let read: Vec<_> = read.iter().map(|m| m["text"].as_str().unwrap_or("").to_string()).collect();
+    assert_eq!(read, ["90.00", "100.00"], "{set}");
+    assert_eq!(set["record"]["kind"]["baseline"]["origin"]["extreme"], json!("low"), "{set}");
+    let texts = |reply: &Value| -> Vec<String> {
+        reply["members"].as_array().cloned().unwrap_or_default().iter().map(|m| m["text"].as_str().unwrap_or("").to_string()).collect()
+    };
+    // A chain across both rims reads 50 - 40 = 10, 2 x 40 = 80 and 10 again; an ordinate set from
+    // the outer rim's left reads 10 to the inner rim's left and 100 to the outer's right.
+    let points = json!([[-50, 0, 10], [-40, 0, 10], [40, 0, 10], [50, 0, 10]]);
+    let chain = add(&mut s, top, json!({"chain": {"points": points, "direction": "horizontal"}}));
+    assert_eq!(texts(&chain), ["10.00", "80.00", "10.00"], "{chain}");
+    let ordinate = add(&mut s, top, json!({"ordinate": {"origin": [-50, 0, 10], "targets": [[-40, 0, 10], [50, 0, 10]], "direction": "horizontal"}}));
+    assert_eq!(texts(&ordinate), ["10.00", "100.00"], "{ordinate}");
+
+    let drawing = s.drawing("test").unwrap().id;
+    let mut opened = reopened(&mut s, drawing, "ring-across.sc");
+    for (added, value, text) in [(&outer, 100.0, "100.00"), (&inner, 80.0, "80.00"), (&upright, 100.0, "100.00")] {
+        let read = run(&mut opened, INSPECT, json!({"dimension": added["dimension"]}));
+        reads(&read, value, text);
+        assert_eq!(read["record"]["kind"], added["record"]["kind"], "{read}");
+    }
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "R", "expression": "60"}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    for (added, value, text) in [(&outer, 120.0, "120.00"), (&upright, 120.0, "120.00"), (&inner, 80.0, "80.00")] {
+        let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+        reads(&read, value, text);
+        assert_eq!(read["record"]["kind"], added["record"]["kind"], "the rims' reference moved: {read}");
+    }
+}
+
+/// A dimension to a ring's outermost points keeps the direction it was added with (#28247): another
+/// direction would measure to other points, so editing it is refused and the drawing stays as it
+/// was, while the same direction is kept. A set's new target where no corner is can be a rim's
+/// outermost point along the set's direction, as add names it: from the outer rim's left, the inner
+/// rim's left reads 50 - 40 = 10.
+#[test]
+fn a_dimension_to_a_rims_outermost_point_keeps_its_direction() {
+    let (mut s, top) = ring_from_the_top();
+    let outer = add(&mut s, top, json!({"linear": {"a": [-50, 0, 10], "b": [50, 0, 10], "direction": "horizontal"}}));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    for direction in [json!("vertical"), json!("aligned"), json!({"along": [1, 1]})] {
+        let edit = json!({"dimension": outer["dimension"], "set": {"direction": direction}});
+        let e = s.execute(EDIT, &edit).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {edit}"));
+        assert!(e.contains("measures along the direction it was added with"), "{direction}: {e}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+    s.execute(EDIT, &json!({"dimension": outer["dimension"], "set": {"direction": "horizontal", "offset_mm": 20}})).unwrap();
+    reads(&run(&mut s, INSPECT, json!({"dimension": outer["dimension"]})), 100.0, "100.00");
+
+    let set = add(&mut s, top, json!({"baseline": {"origin": [-50, 0, 10], "targets": [[40, 0, 10], [50, 0, 10]], "direction": "horizontal"}}));
+    s.execute(EDIT, &json!({"dimension": set["dimension"], "set": {"targets": {"add": [[-40, 0, 10]]}}})).unwrap();
+    let read = run(&mut s, INSPECT, json!({"dimension": set["dimension"]}));
+    let texts: Vec<_> =
+        read["members"].as_array().cloned().unwrap_or_default().iter().map(|m| m["text"].as_str().unwrap_or("").to_string()).collect();
+    assert_eq!(texts, ["90.00", "100.00", "10.00"], "{read}");
+    assert_eq!(read["record"]["kind"]["baseline"]["targets"][2]["extreme"], json!("low"), "{read}");
+}
+
+/// When the rim no longer reaches its outermost point the dimension says so (#28247): a ring's
+/// outer rim saved at its left, x = -50, then a 15 x 10 notch cut through the ring's left side
+/// from x = -60 to -45, so the rim stops short of x = -50. The dimension reads as unmeasurable.
+#[test]
+fn a_dimension_to_a_rims_outermost_point_says_when_the_rim_no_longer_reaches_it() {
+    let (mut s, top) = ring_from_the_top();
+    let outer = add(&mut s, top, json!({"linear": {"a": [-50, 0, 10], "b": [50, 0, 10], "direction": "horizontal"}}));
+    reads(&outer, 100.0, "100.00");
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    run(&mut s, "drawing.close", json!({}));
+    let notch = json!({"length": 15, "width": 10, "height": 14, "corner": [-60, -5, -2], "operation": "cut", "targets": ["Ring"]});
+    run(&mut s, "solid.box", notch);
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let read = run(&mut s, INSPECT, json!({"dimension": outer["dimension"]}));
+    assert_eq!(read["status"].as_str(), Some("unmeasurable"), "{read}");
+    assert!(read["why"].as_str().is_some_and(|why| why.contains("doesn't reach its circle's outermost point")), "{read}");
+}
+
+/// A rim another body's rim lies on is the one the view draws (#25952, #28247): a 2 mm lid of
+/// radius 50 on the ring, a separate body, has its lower rim on the ring's outer one. While both
+/// are drawn, the point on them is refused; with the lid hidden, the ring's rim is measured, 100.
+/// A hidden 10 x 40 x 2 bar on the ring's left has its straight lower edge through the rim's
+/// outermost point, along y at x = -50 and z = 10: it never keeps the drawn rim from being found.
+#[test]
+fn a_rim_another_bodys_rim_lies_on_is_the_one_the_view_draws() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 10, "body_name": "Ring"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 40, "height": 12, "base": [0, 0, -1], "operation": "cut", "targets": ["Ring"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 2, "base": [0, 0, 10], "operation": "new", "body_name": "Lid"}));
+    let bar = json!({"length": 10, "width": 40, "height": 2, "corner": [-60, -20, 10], "operation": "new", "body_name": "Bar"});
+    run(&mut s, "solid.box", bar);
+    let (mut s, top) = drawn_from(s, NamedView::Top);
+    let v = ids::encode(top);
+    let across = json!({"view": v, "kind": {"linear": {"a": [-50, 0, 10], "b": [50, 0, 10], "direction": "horizontal"}}});
+    refused(&mut s, across.clone());
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"hide_bodies": [{"path": [], "body": "Lid"}, {"path": [], "body": "Bar"}]}}));
+    let added = run(&mut s, ADD, across);
+    reads(&added, 100.0, "100.00");
+    let a = &added["record"]["kind"]["linear"]["a"];
+    assert_eq!((a["body"].as_str(), a["extreme"].as_str()), (Some("Ring"), Some("low")), "{added}");
+}
+
+/// A ring placed through a part turned a quarter turn about x (#28247): its axis runs along y, so
+/// the front view sees it face on. Its rim at the part's z = 0 lies at y = 0 whichever way it
+/// turned. Measured on the paper across, from x = -50 to 50, and up, from z = -50 to 50, the outer
+/// rim reads 100 both ways, its ends the least and the farthest along each direction, saved
+/// through the part's occurrence.
+#[test]
+fn a_rims_outermost_point_is_found_through_a_turned_part() {
+    let mut s = Session::default();
+    let ring = run(&mut s, "component.create", json!({"name": "Ring"}))["occurrence"].clone();
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 10, "body_name": "Ring", "operation": "new"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 40, "height": 12, "base": [0, 0, -1], "operation": "cut", "targets": ["Ring"]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": ring, "axis": [1, 0, 0], "angle": "90 deg", "origin": [0, 0, 0], "space": "world", "move_grounded": true}),
+    );
+    let (mut s, front) = drawn_from_the_front(s);
+    let at = |p: [f64; 3]| json!({"point": p, "path": [ring]});
+    let across = add(&mut s, front, json!({"linear": {"a": at([-50.0, 0.0, 0.0]), "b": at([50.0, 0.0, 0.0]), "direction": "horizontal"}}));
+    reads(&across, 100.0, "100.00");
+    assert_eq!(across["record"]["kind"]["linear"]["a"]["extreme"], json!("low"), "{across}");
+    let up = add(&mut s, front, json!({"linear": {"a": at([0.0, 0.0, -50.0]), "b": at([0.0, 0.0, 50.0]), "direction": "vertical"}}));
+    reads(&up, 100.0, "100.00");
+    let kind = &up["record"]["kind"]["linear"];
+    let mut ends = [kind["a"]["extreme"].as_str(), kind["b"]["extreme"].as_str()];
+    ends.sort_unstable();
+    assert_eq!(ends, [Some("high"), Some("low")], "{up}");
+    assert_eq!(kind["a"]["path"], json!([ring]), "{up}");
+}
+
+/// A point on a ring's rim is its outermost point only along the dimension's own direction
+/// (#28247): measured aligned there is none, so the corner's refusal stands, and so it does for a
+/// point on the rim that isn't the outermost one horizontally (x = 30, y = 40 on the outer rim).
+/// A point off every edge is no corner either.
+#[test]
+fn a_point_on_a_rim_is_its_outermost_point_only_along_the_dimensions_direction() {
+    let (mut s, top) = ring_from_the_top();
+    let v = ids::encode(top);
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let linear = |a: Value, b: Value, direction: &str| json!({"view": v, "kind": {"linear": {"a": a, "b": b, "direction": direction}}});
+    let cases = [
+        (linear(json!([-50, 0, 10]), json!([0, 50, 10]), "aligned"), "no corner at [-50, 0, 10]"),
+        (linear(json!([30, 40, 10]), json!([-50, 0, 10]), "horizontal"), "no corner at [30, 40, 10]"),
+        (linear(json!([-45, 0, 10]), json!([-50, 0, 10]), "horizontal"), "no corner at [-45, 0, 10]"),
+    ];
+    for (p, why) in cases {
+        let e = refused(&mut s, p.clone());
+        assert!(e.contains(why), "{p}: {e}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// A bar 80 long with round ends of radius 6 and no flat end face (a 68 x 12 x 5 box from x = 6,
+/// joined to cylinders of radius 6 about x = 6 and x = 74), seen from the top: its overall length
+/// reads between its ends' outermost points, 6 + 68 + 6 = 80 (#28247).
+#[test]
+fn a_bars_length_over_its_round_ends_reads_between_their_outermost_points() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 68, "width": 12, "height": 5, "corner": [6, -6, 0], "body_name": "Bar"}));
+    for x in [6, 74] {
+        run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 5, "base": [x, 0, 0], "operation": "join", "targets": ["Bar"]}));
+    }
+    let (mut s, top) = drawn_from(s, NamedView::Top);
+    let length = add(&mut s, top, json!({"linear": {"a": [0, 0, 5], "b": [80, 0, 5], "direction": "horizontal"}}));
+    reads(&length, 80.0, "80.00");
+    let kind = &length["record"]["kind"]["linear"];
+    assert_eq!([kind["a"]["extreme"].clone(), kind["b"]["extreme"].clone()], [json!("low"), json!("high")], "{length}");
 }
 
 /// A shaft or sphere of radius 20 with the side past x = 12 cut away is 32 mm wide in the front
@@ -3027,6 +3396,7 @@ fn each_slot_reaches_its_own_reference() {
             edges: vec![format!("corner {name}")],
             centre: false,
             end_of_first: None,
+            extreme: None,
             path: Vec::new(),
         })
     };
@@ -4218,6 +4588,28 @@ fn a_half_way_inch_dimension_rounds_as_its_tolerance_does() {
     reads(&run(&mut s, ADD, json!({"view": view_id, "kind": kind, "decimals": 2})), 34.925, "1.38");
     let toleranced = json!({"view": view_id, "kind": kind, "decimals": 2, "tolerance": {"plus": 0.005, "minus": 0.005}});
     reads(&run(&mut s, ADD, toleranced), 34.925, "1.38 ±0.005");
+}
+
+#[test]
+fn a_decimal_override_uses_the_drafting_profiles_decimal_marker() {
+    use solidcraft_doc::display_units::DecimalMarker;
+    use solidcraft_doc::drafting_profile::DraftingProfile;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 34.925, "width": 10, "height": 10, "body_name": "Box"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let mut drawing = (**s.drawing("test").unwrap()).clone();
+    let mut profile = DraftingProfile::default();
+    profile.number.marker = DecimalMarker::Comma;
+    drawing.drafting_profile = Some(profile);
+    s.doc_mut().put_drawing(Arc::new(drawing));
+    run(&mut s, "drawing.set", json!({"units": "in", "length_format": "fractional_inch"}));
+
+    let view = ids::encode(view);
+    let kind = json!({"length": {"edge": [17.4625, 0, 10]}});
+    reads(&run(&mut s, ADD, json!({"view": view, "kind": kind, "decimals": 2})), 34.925, "1 3/8");
+    let decimal = json!({"view": view, "kind": kind, "decimals": 2, "length_format": "decimal"});
+    reads(&run(&mut s, ADD, decimal), 34.925, "1,38");
 }
 
 /// In a deferred drawing the layout reads the model as it is now, as `value` and `text` do, while the
@@ -5878,6 +6270,26 @@ fn a_dimension_alone_snaps_to_the_part_offset_and_its_middle() {
     assert!((xy(&snaps["text_mm"]).dot(unit) - along).abs() < 1e-9, "{snaps}");
     assert_eq!(snaps["lines_mm"].as_array().map(Vec::len), Some(1), "{snaps}");
     assert_eq!(snaps["extensions_mm"].as_array().map(Vec::len), Some(2), "{snaps}");
+}
+
+/// In a drawing with a dimension spacing of its own, the part offset is that spacing, where a new
+/// dimension is placed: a dimension dragged there stands that far from the part, and one still being
+/// placed is offered the same place. Set back to the default it is 10 mm again (#35993).
+#[test]
+fn a_dragged_dimension_snaps_to_the_drawings_own_spacing() {
+    let (mut s, view) = front_view();
+    let id = top_edge(&mut s, view, 23.0);
+    let kind = json!({"linear": {"a": [0, 0, 30], "b": [80, 0, 30], "direction": "horizontal"}});
+    let params = json!({"view": ids::encode(view), "kind": kind, "offset_mm": 30});
+    for spacing in [14.0, 10.0] {
+        s.execute(SPACING, &json!({"offset_mm": spacing})).unwrap();
+        let snaps = snaps_of(&mut s, &id);
+        let at = snap_point(&snaps, "part_offset", None);
+        let placing = preview_snaps(&s, &params).unwrap();
+        assert!((snap_point(&placing, "part_offset", None) - at).len() < 1e-9, "{spacing}: {placing}");
+        let offset = offset_dragged_to(&mut s, &id, at);
+        assert!((offset - spacing).abs() < 1e-9, "{spacing}: snapped {offset}: {snaps}");
+    }
 }
 
 /// A drag the sheet shows where it goes hasn't moved its dimension: asked with the way so far
@@ -7693,10 +8105,13 @@ fn a_section_dimensions_to_where_its_cut_crosses_a_round_edge() {
     assert_eq!(in_detail["status"], json!("ok"), "{in_detail}");
     assert!((in_detail["value"].as_f64().unwrap() - 4.0).abs() < 1e-9, "{in_detail}");
 
-    // A point where no edge crosses the cut is still no corner, and a view that isn't a section
-    // has no cut to cross.
+    // A point where no edge crosses the cut is still no corner. A view that isn't a section has no
+    // cut to cross: there the same points are the rims' outermost points to the right (#28247).
     assert!(refused(&mut s, linear(&section, [40.0, 0.0, 0.0], [15.0, 0.0, 0.0], "horizontal")).contains("no corner at"));
-    assert!(refused(&mut s, linear(&top, [30.0, 0.0, 0.0], [15.0, 0.0, 0.0], "horizontal")).contains("no corner at"));
+    let rims = run(&mut s, ADD, linear(&top, [30.0, 0.0, 0.0], [15.0, 0.0, 0.0], "horizontal"));
+    let rim = &rims["record"]["kind"]["linear"]["a"];
+    assert!(rim.get("crossing").is_none() && rim["extreme"] == json!("high"), "{rims}");
+    assert!((rims["value"].as_f64().unwrap() - 15.0).abs() < 1e-9, "{rims}");
 }
 
 /// A dimension to where a section's cut crosses a round edge follows the model: the tube's wall
