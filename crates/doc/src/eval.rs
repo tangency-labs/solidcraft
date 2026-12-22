@@ -40029,7 +40029,10 @@ mod chain_tests {
                 assert!(reversed.is_err());
             } else {
                 let reversed = reversed.unwrap();
-                assert_eq!(reversed.knots, [0.0, 0.0, 0.125, 0.6, 0.8, 1.0, 1.0]);
+                assert_eq!(reversed.knots[..4], [0.0, 0.0, 0.125, 0.6]);
+                // Projecting x=8 from the far end can round one ulp below 0.8.
+                assert!((reversed.knots[4] - 0.8).abs() <= f64::EPSILON);
+                assert_eq!(reversed.knots[5..], [1.0, 1.0]);
                 assert_eq!(reversed.radii, [1.0, 3.0, 2.0, 4.0, 1.0]);
             }
         }
