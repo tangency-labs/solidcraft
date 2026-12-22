@@ -226,9 +226,9 @@ impl Renderer {
         // No submission index: a lost device must not turn a stale submission into a panic.
         // Software adapters can take seconds on their first draw. Keep the wait bounded;
         // a timeout remains an inconclusive check and preserves the selected sample count.
-        device
-            .poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(10)) })
-            .map_err(|e| GpuError::Render(format!("anti-aliasing check wait: {e}")))?;
+        // A loss first noticed here makes wgpu panic instead of returning an error.
+        let wait = wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(10)) };
+        wait_for_probe(lost, || device.poll(wait).map(drop).map_err(|e| e.to_string()))?;
         // Another thread polling the same device can pick up this map's callback and run it a moment
         // after our poll returns, so wait for it (bounded) instead of expecting it to be there already.
         rx.recv_timeout(std::time::Duration::from_secs(10))
@@ -242,5 +242,31 @@ impl Renderer {
                 red > 80 && red > green.saturating_add(40) && blue > 20
             })
         }))
+    }
+}
+
+/// Runs `poll`, the check's wait. wgpu returns only a timeout as an error and panics for a lost
+/// device: that panic ends the check with [`GpuError::DeviceLost`].
+fn wait_for_probe(lost: &crate::DeviceLost, poll: impl FnOnce() -> std::result::Result<(), String>) -> Result<()> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(poll)) {
+        Ok(polled) => polled.map_err(|e| GpuError::Render(format!("anti-aliasing check wait: {e}"))),
+        Err(_) if lost.is_lost() => Err(GpuError::DeviceLost),
+        Err(_) => Err(GpuError::Render("anti-aliasing check wait panicked".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// wgpu's panic for a lost device met while waiting ends the check instead of the app (#35617).
+    #[test]
+    fn a_wait_that_panics_on_a_lost_device_returns_device_lost() {
+        let lost = crate::DeviceLost::default();
+        let panicking = || panic!("Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost\n");
+        assert!(matches!(wait_for_probe(&lost, panicking), Err(GpuError::Render(_))));
+        lost.mark("test: device lost");
+        assert!(matches!(wait_for_probe(&lost, panicking), Err(GpuError::DeviceLost)));
+        assert!(wait_for_probe(&lost, || Ok(())).is_ok());
     }
 }
