@@ -1063,9 +1063,10 @@ fn gap_overlap(
             sight.cast = true;
             // Reject pairs separated by solid material (e.g. a rib between two grooves), and do
             // not treat an untested surface whose box reaches the segment as clear air.
+            // Certified enclosures may exclude unreadable faces outside this finite segment.
             #[cfg(test)]
             probe::ray();
-            let (hits, untested) = query.ray_known(on_a, a.normal, ACCEPT, grid.thickness);
+            let (hits, untested) = query.ray_known_in_segment(on_a, a.normal, ACCEPT, grid.thickness);
             let blocked = hits.iter().any(|(dist, face, _)| *face != a.face && *face != b.face && *dist > ACCEPT && *dist < grid.thickness - ACCEPT);
             if blocked {
                 continue;
@@ -1109,7 +1110,7 @@ impl Ahead {
     fn of(query: &Query, a: &Slab, on_a: Vec3, reach: f64) -> Ahead {
         #[cfg(test)]
         probe::ray();
-        let (hits, untested) = query.ray_known(on_a, a.normal, ACCEPT, reach);
+        let (hits, untested) = query.ray_known_in_segment(on_a, a.normal, ACCEPT, reach);
         let met = || hits.iter().filter(|(dist, face, _)| *face != a.face && *dist > ACCEPT);
         let first = met().map(|(dist, face, _)| (*dist, *face)).min_by(|x, y| x.0.total_cmp(&y.0));
         let other = first.map_or(f64::INFINITY, |(_, f)| met().filter(|h| h.1 != f).map(|h| h.0).fold(f64::INFINITY, f64::min));

@@ -1079,6 +1079,46 @@ fn the_command_list_matches_its_schema() {
     assert!(run(&mut warn, "engine.commands", json!({"lst": 1})).is_array());
 }
 
+#[test]
+fn command_list_reports_default_ribbon_placements() {
+    let list = run(&mut Session::default(), "engine.commands", json!({}));
+    let entries = list.as_array().unwrap();
+    let entry = |id: &str| entries.iter().find(|c| c["id"] == id).unwrap();
+    assert!(entry("sketch.create")["ribbon"].as_array().unwrap().contains(&json!({
+        "tab": "Model", "group": "Sketch", "label": "New Sketch", "in_menu": false
+    })));
+    assert_eq!(entry("sketch.create")["label"], "Create Sketch");
+    assert!(entry("parameters.change")["ribbon"].as_array().unwrap().iter().any(|p| p["group"] == "Configure"));
+    assert_eq!(entry("sketch.solve")["ribbon"], json!([]));
+}
+
+#[test]
+fn every_default_ribbon_button_is_in_the_command_list() {
+    let list = run(&mut Session::default(), "engine.commands", json!({}));
+    let specs = crate::command_specs();
+    for section in crate::ribbon::SECTIONS {
+        let (commands, promoted) = crate::ribbon::layout(section.tab, section.panel, &specs).unwrap();
+        for command in commands.iter().take(promoted) {
+            let entry = list.as_array().unwrap().iter().find(|c| c["id"] == command.id).unwrap();
+            let placements = entry["ribbon"].as_array().unwrap();
+            assert!(
+                placements.iter().any(|p| {
+                    p["tab"].as_str().unwrap().eq_ignore_ascii_case(match section.tab {
+                        "DRAWING PARTS" => "Parts & Tables",
+                        tab => tab.strip_prefix("DRAWING ").unwrap_or(tab),
+                    }) && p["group"].as_str().unwrap().eq_ignore_ascii_case(section.panel)
+                        && p["label"] == crate::ribbon::ribbon_button_label(command)
+                        && p["in_menu"] == false
+                }),
+                "{} in {}/{}: {placements:?}",
+                command.id,
+                section.tab,
+                section.panel
+            );
+        }
+    }
+}
+
 /// A misspelt key runs in Warn and is reported, with a reply that still matches its schema.
 #[test]
 fn a_misspelt_key_is_reported_in_warn() {
@@ -1261,6 +1301,36 @@ fn classify_points_honours_tolerance_trim_and_face_selection() {
     // The top plane extends over the hole; its trimmed face does not.
     assert!(s.execute(id, &json!({"body":"Block", "points":[[6,5,5]], "face":[2,2,10]})).is_err());
     assert!(s.execute(id, &json!({"body":"Block", "points":[[2,2,10]], "face":[5,5,10]})).is_err());
+}
+
+/// Both sides of the boundary use the sum of the point and face tolerances (#32803).
+/// Here each is 1e-5 mm. Keep a little clear of the cutoff on curved faces where
+/// adding a tiny displacement to a large radius can round either way.
+#[cfg(feature = "solidcore")]
+#[test]
+fn classify_points_counts_both_tolerances_at_a_plane_bore_and_ball() {
+    for scale in [1.0, 1000.0] {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+        run(&mut s, "solid.box", json!({"length":60.*scale, "width":40.*scale, "height":25.*scale, "body_name":"Block"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius":8.*scale, "height":25.*scale, "base":[30.*scale,20.*scale,0], "operation":"cut", "targets":["Block"]}),
+        );
+        run(&mut s, "solid.sphere", json!({"radius":20.*scale, "center":[0,0,0], "operation":"new", "body_name":"Ball"}));
+
+        // Positive distances point out of the material, towards the axis for the bore.
+        let mut check = |body: &str, points: [[f64; 3]; 4]| {
+            let r = run(&mut s, "inspect.classify_points", json!({"body":body, "points":points}));
+            for (i, expected) in ["inside", "on", "on", "outside"].into_iter().enumerate() {
+                assert_eq!(r["results"][i]["class"], expected, "{body} at {:?}: {r}", points[i]);
+            }
+        };
+        check("Block", [-2.1e-5, -2e-5, 2e-5, 2.1e-5].map(|d| [-d, 20. * scale, 12.5 * scale]));
+        let offsets = [-2.1e-5, -1.9e-5, 1.9e-5, 2.1e-5];
+        check("Block", offsets.map(|d| [38. * scale - d, 20. * scale, 12.5 * scale]));
+        check("Ball", offsets.map(|d| [12. * scale + 0.6 * d, 16. * scale + 0.8 * d, 0.]));
+    }
 }
 
 #[cfg(feature = "solidcore")]
