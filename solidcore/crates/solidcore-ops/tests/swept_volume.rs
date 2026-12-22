@@ -867,7 +867,11 @@ fn what_a_curve_cannot_carry_yet_is_refused_by_name() {
         start: [0.0; 3],
         end: [10.0, 0.0, -1.0],
     };
-    let r = swept_volume_along_curve(&drum, &[ramp]);
+    let back = Curve::Line {
+        start: [10.0, 0.0, -1.0],
+        end: [20.0, 0.0, -2.0],
+    };
+    let r = swept_volume_along_curve(&drum, &[ramp, back]);
     assert!(
         matches!(r, Err(Error::Unsupported(why)) if why.contains("ramp")),
         "{r:?}"
@@ -2099,5 +2103,159 @@ fn a_lofted_creased_bar_slid_is_its_envelope() {
                 .is_valid(),
             "slid {by:?}"
         );
+    }
+}
+
+/// A torus carried along one line is a tool with a bore, though it is one face and a point inside
+/// that face can lie on its outer half. Its volume is that of the points on each line along the
+/// path: the torus's own stretch of it, the path's length `L` once, and of a gap (the hole's) no
+/// more than `L`.
+///
+/// - In the torus's plane, `L` no less than `2R`: nothing of the hole is left, so each height z
+///   fills the stadium of the disc of radius `R + w`, `w = √(r² - z²)`, and
+///   `V = 4RrL + πr²L + π(2R²r + πRr² + 4r³/3)`; the area is `dV/dr` (the boundary moves out by
+///   the change of r everywhere).
+/// - In its plane, shorter: the stadium less the hole's disc met by itself moved by `L`, a lens of
+///   `2ρ² acos(L/2ρ) - (L/2)√(4ρ² - L²)`, `ρ = R - w`; integrated over z (Gauss, 400 points; the
+///   closed form above is met to 1e-13).
+/// - Along its axis: the ring `4πRr` times `L`, and the torus `2π²Rr²`.
+/// - Aslant: a midpoint sum over 1600 by 1600 lines along the path, which agrees with the one of
+///   800 by 800 to 3e-5.
+#[test]
+fn a_torus_carried_along_a_line_keeps_its_holes_track() {
+    let whole = |big: f64, r: f64, l: f64| {
+        (
+            4.0 * big * r * l
+                + PI * r * r * l
+                + PI * (2.0 * big * big * r + PI * big * r * r + 4.0 / 3.0 * r * r * r),
+            4.0 * big * l
+                + 2.0 * PI * r * l
+                + PI * (2.0 * big * big + 2.0 * PI * big * r + 4.0 * r * r),
+        )
+    };
+    let along = |big: f64, r: f64, by: [f64; 3]| {
+        let ring = make_torus([0.0; 3], big, r).unwrap();
+        // a path drawn away from the tool: only its direction and length count
+        let start = [5.0, -2.0, 1.0];
+        let end = [0, 1, 2].map(|i| start[i] + by[i]);
+        let body = swept_volume_along_curve(&ring, &[Curve::Line { start, end }])
+            .map_err(|e| format!("{e}"))?;
+        let report = body.check(solidcore_ops::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "torus {big} / {r} by {by:?}: not valid");
+        Ok::<_, String>(body)
+    };
+    for (big, r, by, l) in [
+        (3.0, 1.0, [9.0, 0.0, 0.0], 9.0),
+        (3.0, 1.0, [0.0, -9.0, 0.0], 9.0),
+        (3.0, 1.0, [-5.4, 7.2, 0.0], 9.0),
+        (1.862, 0.514, [3.84, 0.0, 0.0], 3.84),
+    ] {
+        let (volume, area) = whole(big, r, l);
+        matches(
+            &format!("torus {big} / {r} by {by:?}"),
+            &along(big, r, by).unwrap(),
+            volume,
+            area,
+        );
+    }
+    // the last five are refused by name today, and must be right if they build
+    let (mut wrong, mut refused) = (Vec::new(), 0);
+    for (big, r, by, volume, within) in [
+        (3.0, 1.0, [2.5, 0.0, 0.0], 117.962_854_036_691_8, 1e-6),
+        (3.0, 1.0, [-1.5, 2.0, 0.0], 117.962_854_036_691_8, 1e-6),
+        (3.0, 1.0, [5.0, 0.0, 0.0], 165.925_114_690_665_9, 1e-6),
+        (40.0, 15.0, [60.0, 0.0, 0.0], 439_048.525_831_718_9, 1e-6),
+        (3.0, 1.0, [0.0, 0.0, 4.0], 48.0 * PI + 6.0 * PI * PI, 1e-6),
+        (3.0, 1.0, [0.0, 0.0, -0.5], 6.0 * PI + 6.0 * PI * PI, 1e-6),
+        (10.0, 1.0, [0.5, 0.0, 0.0], 237.389_825_574_840_1, 1e-6),
+        (0.2, 0.05, [0.0, 0.3, 0.0], 0.032_143_766_879_548_44, 1e-6),
+        (3.0, 1.0, [2.0, 0.0, 1.0], 122.421_9, 1e-4),
+        (3.0, 1.0, [6.0, 0.0, 3.0], 248.664, 1e-4),
+        (3.0, 1.0, [1.0, 0.0, 4.0], 212.348, 1e-4),
+    ] {
+        let v = match along(big, r, by) {
+            Ok(body) => body.volume(1e-10).unwrap(),
+            Err(e) if e.contains("bore") || e.contains("ramp") => {
+                refused += 1;
+                continue;
+            }
+            Err(e) => {
+                wrong.push(format!("{big} / {r} by {by:?}: {e}"));
+                continue;
+            }
+        };
+        if (v - volume).abs() > within * volume {
+            wrong.push(format!("{big} / {r} by {by:?}: {v}, expected {volume}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(refused <= 5, "{refused} refused");
+}
+
+/// Convex tools carried along one line, level and aslant: the tool's own volume and its
+/// silhouette along the path times the path's length.
+///
+/// - A drum of radius 1 and height 2: `2π`; across, `2 · 2` a unit; for each unit of fall, `π`.
+/// - A cone of radius 2 and height 3 on its base: `4π`; across, the triangle `6`; straight down, `4π`.
+/// - A vase whose side is the parabola `ρ = (3 - z²)/2` from z = -1 to 1: `3.6π`; across, `16/3`.
+#[test]
+fn convex_tools_carried_along_a_line() {
+    let drum = make_cylinder([0.0; 3], 1.0, 2.0).unwrap();
+    let cone = upright_revolution(0.0, &[[0.0, 0.0], [2.0, 0.0], [0.0, 3.0]]);
+    let vase = revolve(
+        &[
+            Curve::Line {
+                start: [0.0, 0.0, -1.0],
+                end: [1.0, 0.0, -1.0],
+            },
+            Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [1.0, 0.0, -1.0, 1.0],
+                    [2.0, 0.0, 0.0, 1.0],
+                    [1.0, 0.0, 1.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            },
+            Curve::Line {
+                start: [1.0, 0.0, 1.0],
+                end: [0.0, 0.0, 1.0],
+            },
+            Curve::Line {
+                start: [0.0, 0.0, 1.0],
+                end: [0.0, 0.0, -1.0],
+            },
+        ],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        TAU,
+        true,
+    )
+    .unwrap();
+    for (name, tool, by, volume) in [
+        ("drum", &drum, [3.0, 4.0, 0.0], 2.0 * PI + 20.0),
+        ("drum", &drum, [0.3, 0.4, 0.0], 2.0 * PI + 2.0),
+        ("drum", &drum, [0.0, 0.0, 5.0], 7.0 * PI),
+        ("drum", &drum, [10.0, 0.0, -1.0], 3.0 * PI + 40.0),
+        ("cone", &cone, [3.0, 4.0, 0.0], 4.0 * PI + 30.0),
+        ("cone", &cone, [0.0, 0.0, -5.0], 24.0 * PI),
+        ("vase", &vase, [3.0, 4.0, 0.0], 3.6 * PI + 80.0 / 3.0),
+    ] {
+        let path = Curve::Line {
+            start: [0.0; 3],
+            end: by,
+        };
+        match swept_volume_along_curve(tool, &[path]) {
+            Ok(swept) => {
+                let v = swept.volume(1e-10).unwrap();
+                assert!(
+                    (v - volume).abs() <= 1e-6 * volume,
+                    "{name} by {by:?}: {v} (closed form {volume})"
+                );
+            }
+            // no characteristic for a free-form side yet
+            Err(Error::Unsupported(why)) if name == "vase" => println!("vase: {why}"),
+            Err(e) => panic!("{name} by {by:?}: {e}"),
+        }
     }
 }

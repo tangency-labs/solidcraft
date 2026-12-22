@@ -1122,6 +1122,30 @@ pub fn swept_volume_along(body: &Body, path: &[PathPiece]) -> Result<Body> {
     crate::boolean::union_all(swept)
 }
 
+/// Whether `e` stops the work (a cancel, spent fuel) and must pass up whatever else was tried.
+fn stops(e: &Error) -> bool {
+    matches!(e, Error::Cancelled | Error::OutOfFuel { .. })
+}
+
+/// Whether every face of `record` bounds material on one side and none on the other: a solid,
+/// with no sheet hanging from it or beside it.
+fn encloses(record: &Record) -> bool {
+    let mut sides = vec![0_usize; record.faces.len()];
+    for region in record.regions.iter().skip(1).filter(|r| !r.void) {
+        for &shell in &region.shells {
+            let Some(Shell::Faces { faces, .. }) = record.shells.get(shell as usize) else {
+                return false;
+            };
+            for of in faces {
+                if let Some(n) = sides.get_mut(of.face as usize) {
+                    *n = n.saturating_add(1);
+                }
+            }
+        }
+    }
+    !sides.is_empty() && sides.iter().all(|&n| n == 1)
+}
+
 /// The ball a body is, if it is one: a solid (one bounded region of material) whose every face
 /// is on one sphere (the same centre and radius in the record), as its `(centre, radius)`.
 fn ball_of(record: &Record) -> Option<([f64; 3], f64)> {
@@ -1187,9 +1211,12 @@ fn matrix(affine: &crate::sweep::Affine) -> [[f64; 4]; 4] {
 ///
 /// The pieces are united on their shared faces ([`crate::boolean::union_all`]).
 ///
+/// A path of one line is a slide, so any other solid is swept along it as [`swept_volume`]
+/// slides it.
+///
 /// # Errors
-/// - [`Error::Unsupported`] with the reason: a body that is neither (another solid along a curve
-///   needs its envelope, not built yet); a solid of revolution along a path that leaves the
+/// - [`Error::Unsupported`] with the reason, along any other path: a body that is neither
+///   (another solid along a curve needs its envelope, not built yet); a solid of revolution along a path that leaves the
 ///   plane square to its axis (a ramp) or a section with a free-form edge; a path that bends
 ///   tighter than the tool (its tube folds through itself: the kernel's sweep refuses it);
 /// - [`Error::Argument`] for an empty path or a path whose start gives no tangent;
@@ -1197,6 +1224,31 @@ fn matrix(affine: &crate::sweep::Affine) -> [[f64; 4]; 4] {
 ///   [`crate::sweep::curve_sweep`], [`crate::sweep::revolve`], [`crate::split::split_body`], the
 ///   bodies' transforms and [`crate::boolean::union_all`].
 pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body> {
+    match along_curve_at_once(body, path) {
+        Err(e @ Error::Unsupported(_)) => match along_one_line(body, path) {
+            Err(stop) if stops(&stop) => Err(stop),
+            Ok(Some(swept)) => Ok(swept),
+            Ok(None) | Err(_) => Err(e),
+        },
+        swept => swept,
+    }
+}
+
+/// [`swept_volume_along_curve`] of a solid along a path of one line, as the slide it is; `None`
+/// for any other path or body.
+fn along_one_line(body: &Body, path: &[crate::sweep::Curve]) -> Result<Option<Body>> {
+    let &[crate::sweep::Curve::Line { start, end }] = path else {
+        return Ok(None);
+    };
+    if !encloses(&body.to_record()?.0) {
+        return Ok(None);
+    }
+    let by = kernel::slide_onto(start, end);
+    swept_volume(body, &Motion::Slide { by }).map(Some)
+}
+
+/// [`swept_volume_along_curve`] by the path's own sweeps, for a ball or a solid of revolution.
+fn along_curve_at_once(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body> {
     let (record, _) = body.to_record()?;
     let (start, tangent) = path_start(path)?;
     if let Some((centre, radius)) = ball_of(&record) {
@@ -1425,8 +1477,10 @@ fn upright_along(
                 "swept volume along a curve: a face of the tool has no normal inside it to judge",
             ));
         };
+        let carrier = face.nurbs.as_ref().map(surface_of).transpose()?;
         if !kernel::faces_off_axis(
             &surface_of(&face.surface)?,
+            carrier.as_ref(),
             face.domain,
             *at,
             normal.value,
