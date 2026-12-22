@@ -372,6 +372,11 @@ pub(crate) fn is_read_only_command(command: &str) -> bool {
         )
 }
 
+/// Whether `command` with `params` only reads the design it runs on.
+pub(crate) fn only_reads(command: &str, params: &Value) -> bool {
+    is_read_only_command(command) && !crate::agent_chat::gate::resolve(command).is_some_and(|id| colours_faces(id, params))
+}
+
 /// Whether a control request only reads design/app state without mutating the target document.
 pub(crate) fn is_read_only_call(method: &str, params: &Value) -> bool {
     match method {
@@ -2547,7 +2552,7 @@ impl SolveApp {
                     }
                     // A Dedicated assistant may have locked this tab while the plugin ran: its
                     // commands are refused here as any other write is.
-                    if let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main) {
+                    if let Some(error) = crate::agent_chat::admit_background_request(&bg.lock_info, slot, &job.req, from_main) {
                         let _ = job.req.reply.send(json!({"ok": false, "error": error}));
                         continue;
                     }
@@ -2654,7 +2659,7 @@ impl SolveApp {
                         let _ = job.req.reply.send(json!({"ok": false, "error": reason}));
                         continue;
                     }
-                    if let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main) {
+                    if let Some(error) = crate::agent_chat::admit_background_request(&bg.lock_info, slot, &job.req, from_main) {
                         let _ = job.req.reply.send(json!({"ok": false, "error": error}));
                         continue;
                     }
@@ -2831,7 +2836,7 @@ impl SolveApp {
                         .and_then(|c| c.active_turn())
                         .is_some_and(|t| req.chat_turn.as_ref().is_some_and(|rt| Arc::ptr_eq(&t, rt)));
                     if !is_read_only_call(&req.method, &req.params)
-                        && let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main)
+                        && let Some(error) = crate::agent_chat::admit_background_request(&bg.lock_info, slot, &req, from_main)
                     {
                         let _ = req.reply.send(json!({"ok": false, "error": error}));
                         continue;

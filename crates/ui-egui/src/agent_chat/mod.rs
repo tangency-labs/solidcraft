@@ -27,6 +27,7 @@ pub mod attach;
 pub mod backend;
 pub(crate) mod bridge;
 pub mod context;
+mod dedicated_writes;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod discover;
 mod entity_links;
@@ -59,6 +60,9 @@ use context::Context;
 
 use crate::{ControlRequest, SolveApp};
 use backend::{ChatBackend, Event, PermissionOption, PromptPart, ToolStatus};
+pub(crate) use dedicated_writes::{
+    BackgroundLocks, DedicatedWrites, admit_background_request, background_lock_info, is_worked_on_by_another_dedicated,
+};
 use solidcraft_ui_text::tr_by_id;
 
 pub(crate) const HOLE_REVIEW_COMMAND: &str = hole_review::COMMAND;
@@ -3100,10 +3104,8 @@ pub(crate) fn check_dedicated_path_write(app: &SolveApp, owner_tab: u64, path: &
     if !sub.contains_path(path) {
         return Some(dedicated_confinement_refusal("component.edit_in_place"));
     }
-    if let Some(owners) = ctx.shared_owners_for_path(path) {
-        return Some(dedicated_shared_write_refusal(Some(path), &owners));
-    }
-    None
+    let turn = dedicated_chat_for_owner(app, owner_tab).and_then(AgentChat::active_turn);
+    dedicated_writes::admit_path_write(&ctx, turn.as_ref(), path)
 }
 
 /// Spawn a dedicated assistant for the active tab alongside the shared Main assistant (#25499).
@@ -3111,32 +3113,15 @@ pub(crate) fn open_dedicated_chat(app: &mut SolveApp, ctx: Option<&egui::Context
     if !app.preferences.agent_shared_session || app.docs.active_dedicated_chat || !shown(app) {
         return;
     }
-    let active_tab = app.docs.current_tab();
+    // The write lock names tabs by number: the shown one needs its own even when it was not asked for yet.
+    let active_tab = app.docs.active_tab();
     if dedicated_count(app) > 0 {
+        // An assembly and a design it links may each have one: a linked design is reserved by the
+        // assistant that writes it, not by the assembly.
         let lock_ctx = LockContext::from_app(app, active_tab, &app.session, None);
-        let subtrees = lock_ctx.subtrees();
-        if let Some(path) = app.session.path.as_deref()
-            && let Some(existing) = subtrees.iter().find(|s| s.contains_path(path))
-        {
+        if let Some(owner) = dedicated_writes::writer_of_tab(&lock_ctx, active_tab, app.session.path.as_deref()) {
             app.set_status(
-                format!(
-                    "Cannot open a dedicated assistant on this tab because it is already inside dedicated assistant \"{}\"’s linked subtree",
-                    existing.owner_name
-                ),
-                true,
-            );
-            return;
-        }
-        let direct_links: Vec<String> = session_design_links(&app.session).into_iter().map(|(_, p)| p).collect();
-        let own_descendants = collect_linked_descendants(app.session.path.as_deref(), &direct_links, &lock_ctx.open_tabs);
-        if let Some(existing) =
-            subtrees.iter().find(|s| s.owner_path.as_deref().is_some_and(|op| own_descendants.iter().any(|dp| crate::documents::same_path(dp, op))))
-        {
-            app.set_status(
-                format!(
-                    "Cannot open a dedicated assistant on this tab because its linked subtree already contains dedicated assistant \"{}\"",
-                    existing.owner_name
-                ),
+                format!("Cannot open a dedicated assistant on this tab while dedicated assistant \"{owner}\" is writing the same design"),
                 true,
             );
             return;
@@ -5108,75 +5093,56 @@ pub(crate) fn dedicated_write_lock_refusal(tab_name: Option<&str>) -> String {
     }
 }
 
-pub(crate) fn dedicated_shared_write_refusal(part_name: Option<&str>, owners: &[String]) -> String {
-    let owners_list = owners.join(", ");
-    match part_name {
-        Some(name) if !name.is_empty() && !owners_list.is_empty() => format!(
-            "{} \"{name}\" is write-locked due to shared ownership across multiple dedicated subtrees ({owners_list}); close all but one dedicated assistant before modifying it",
-            solidcraft_control::NOT_RUN
-        ),
-        Some(name) if !name.is_empty() => format!(
-            "{} \"{name}\" is write-locked due to shared ownership across multiple dedicated subtrees; close all but one dedicated assistant before modifying it",
-            solidcraft_control::NOT_RUN
-        ),
-        _ => format!(
-            "{} this design is write-locked due to shared ownership across multiple dedicated subtrees; close all but one dedicated assistant before modifying it",
-            solidcraft_control::NOT_RUN
-        ),
-    }
+/// `target_label`, which `owner_name`'s dedicated assistant owns or links, is not Main's to write.
+fn dedicated_write_lock_target_refusal(target_label: &str, owner_name: &str) -> String {
+    format!(
+        "{} \"{target_label}\" is write-locked by the dedicated assistant on tab \"{owner_name}\"; close the dedicated assistant on that tab before modifying it from Main",
+        solidcraft_control::NOT_RUN
+    )
 }
 
+/// The tabs and files Main may not write: every design a dedicated assistant owns or links, with
+/// the name of that assistant's tab.
 #[derive(Default)]
 pub(crate) struct BackgroundLockInfo {
     pub(crate) locked_tabs: HashMap<u64, String>,
     pub(crate) locked_keys: HashMap<std::path::PathBuf, String>,
-    pub(crate) shared_keys: HashMap<std::path::PathBuf, Vec<String>>,
 }
 
-pub(crate) fn background_lock_info(app: &SolveApp) -> BackgroundLockInfo {
-    if !app.preferences.agent_shared_session || dedicated_count(app) == 0 {
-        return BackgroundLockInfo::default();
-    }
-    let active_tab = app.docs.current_tab();
-    let ctx = LockContext::from_app(app, active_tab, &app.session, None);
+fn build_background_lock_info(subtrees: &[DedicatedSubtree]) -> BackgroundLockInfo {
     let mut info = BackgroundLockInfo::default();
-    let mut owners_by_key: HashMap<std::path::PathBuf, Vec<String>> = HashMap::new();
-    for sub in ctx.subtrees() {
+    // A design with an assistant of its own is locked in that one's name first.
+    for sub in subtrees {
+        info.locked_tabs.insert(sub.owner_tab, sub.owner_name.clone());
+        if let Some(key) = &sub.owner_key {
+            info.locked_keys.insert(key.clone(), sub.owner_name.clone());
+        }
+    }
+    for sub in subtrees {
         for &tab in &sub.member_tabs {
             info.locked_tabs.entry(tab).or_insert_with(|| sub.owner_name.clone());
         }
-        for key in sub.owner_key.iter().chain(sub.descendant_keys.iter()) {
+        for key in &sub.descendant_keys {
             info.locked_keys.entry(key.clone()).or_insert_with(|| sub.owner_name.clone());
-            owners_by_key.entry(key.clone()).or_default().push(sub.owner_name.clone());
-        }
-    }
-    for (key, owners) in owners_by_key {
-        if owners.len() >= 2 {
-            info.shared_keys.insert(key, owners);
         }
     }
     info
 }
 
-pub(crate) fn check_background_slot_lock(info: &BackgroundLockInfo, slot: &crate::documents::DocSlot, from_main: bool) -> Option<String> {
-    if from_main {
-        if slot.dedicated_chat {
-            return Some(dedicated_write_lock_refusal(Some(&slot.session.doc.name)));
-        }
-        if let Some(owner) = info.locked_tabs.get(&slot.tab) {
-            return Some(dedicated_write_lock_refusal(Some(owner)));
-        }
-        if let Some(path) = slot.session.path.as_deref()
-            && let Some(owner) = info.locked_keys.get(&path_identity_key(path, Some(path)))
-        {
-            return Some(dedicated_write_lock_refusal(Some(owner)));
-        }
-    } else if let Some(path) = slot.session.path.as_deref()
-        && let Some(owners) = info.shared_keys.get(&path_identity_key(path, Some(path)))
-    {
-        return Some(dedicated_shared_write_refusal(Some(&slot.session.doc.name), owners));
+/// Why Main (`from_main`) may not write the tab behind held by `slot`. What the dedicated
+/// assistants may write is [`admit_background_request`]'s to say.
+pub(crate) fn check_background_slot_lock(locks: &BackgroundLocks, slot: &crate::documents::DocSlot, from_main: bool) -> Option<String> {
+    if !from_main {
+        return None;
     }
-    None
+    if slot.dedicated_chat {
+        return Some(dedicated_write_lock_refusal(Some(&slot.session.doc.name)));
+    }
+    if let Some(owner) = locks.main.locked_tabs.get(&slot.tab) {
+        return Some(dedicated_write_lock_refusal(Some(owner)));
+    }
+    let path = slot.session.path.as_deref()?;
+    locks.main.locked_keys.get(&path_identity_key(path, Some(path))).map(|owner| dedicated_write_lock_refusal(Some(owner)))
 }
 
 fn collapse_lexical_path(p: &std::path::Path) -> std::path::PathBuf {
@@ -5264,11 +5230,6 @@ impl PathIdentityCache {
         self.keys.insert((path.to_owned(), context.map(str::to_owned)), resolved.clone());
         resolved
     }
-}
-
-fn collect_linked_descendants(root_path: Option<&str>, direct_links: &[String], open_tabs: &[OpenTabRef]) -> Vec<String> {
-    let mut cache = PathIdentityCache::new();
-    collect_linked_descendants_with_cache(root_path, direct_links, open_tabs, &mut cache).0
 }
 
 fn collect_linked_descendants_with_cache(
@@ -5427,12 +5388,19 @@ struct LockContext {
     dedicated_owner_tab: Option<u64>,
     own_edit_in_place_assembly: Option<String>,
     shared_session: bool,
-    open_tabs: Vec<OpenTabRef>,
+    tabs: std::rc::Rc<LockTabs>,
+    /// The linked designs dedicated assistants reserved by writing them.
+    writes: DedicatedWrites,
+}
+
+/// The open tabs, and the designs each dedicated assistant owns and links among them and on disk.
+struct LockTabs {
+    open: Vec<OpenTabRef>,
     subtrees: std::cell::OnceCell<Vec<DedicatedSubtree>>,
 }
 
-impl LockContext {
-    fn from_app(app: &SolveApp, own_tab: u64, own_session: &solidcraft_engine::Session, dedicated_owner_tab: Option<u64>) -> Self {
+impl LockTabs {
+    fn of(app: &SolveApp) -> std::rc::Rc<Self> {
         let active_tab = app.docs.current_tab();
         let mut open_tabs = Vec::with_capacity(app.docs.count());
         open_tabs.push(OpenTabRef {
@@ -5453,6 +5421,17 @@ impl LockContext {
                 links: session_design_links(&slot.session),
             });
         }
+        std::rc::Rc::new(Self { open: open_tabs, subtrees: std::cell::OnceCell::new() })
+    }
+
+    fn subtrees(&self) -> &[DedicatedSubtree] {
+        self.subtrees.get_or_init(|| if self.open.iter().any(|t| t.has_dedicated) { build_dedicated_subtrees(&self.open) } else { Vec::new() })
+    }
+}
+
+impl LockContext {
+    fn from_app(app: &SolveApp, own_tab: u64, own_session: &solidcraft_engine::Session, dedicated_owner_tab: Option<u64>) -> Self {
+        let active_tab = app.docs.current_tab();
         let own_edit_in_place_assembly = if own_tab == active_tab {
             app.edit_in_place.active.as_ref().map(|c| c.assembly.clone())
         } else {
@@ -5465,34 +5444,42 @@ impl LockContext {
             dedicated_owner_tab,
             own_edit_in_place_assembly,
             shared_session: app.preferences.agent_shared_session,
-            open_tabs,
-            subtrees: std::cell::OnceCell::new(),
+            tabs: LockTabs::of(app),
+            writes: app.docs.dedicated_writes.clone(),
         }
     }
 
+    fn open_tabs(&self) -> &[OpenTabRef] {
+        &self.tabs.open
+    }
+
     fn subtrees(&self) -> &[DedicatedSubtree] {
-        self.subtrees.get_or_init(
-            || {
-                if self.open_tabs.iter().any(|t| t.has_dedicated) { build_dedicated_subtrees(&self.open_tabs) } else { Vec::new() }
-            },
-        )
+        self.tabs.subtrees()
     }
 
     fn subtree_for_owner(&self, owner_tab: u64) -> Option<&DedicatedSubtree> {
         self.subtrees().iter().find(|s| s.owner_tab == owner_tab)
     }
 
+    /// The dedicated assistants that own or link the design at `path`, its own one first.
     fn owners_for_path(&self, path: &str) -> Vec<&DedicatedSubtree> {
-        self.subtrees().iter().filter(|s| s.contains_path(path)).collect()
+        let mut owners: Vec<_> = self.subtrees().iter().filter(|s| s.contains_path(path)).collect();
+        if owners.len() > 1 {
+            owners.sort_by_key(|s| !s.owner_path.as_deref().is_some_and(|p| crate::documents::same_path(p, path)));
+        }
+        owners
     }
 
+    /// The dedicated assistants that own or link the design of `tab`, its own one first.
     fn owners_for_tab(&self, tab: u64) -> Vec<&DedicatedSubtree> {
-        self.subtrees().iter().filter(|s| s.contains_tab(tab)).collect()
+        let mut owners: Vec<_> = self.subtrees().iter().filter(|s| s.contains_tab(tab)).collect();
+        owners.sort_by_key(|s| s.owner_tab != tab);
+        owners
     }
 
     fn owners_for_key(&self, key: &str) -> Vec<&DedicatedSubtree> {
         let mut out: Vec<&DedicatedSubtree> = Vec::new();
-        for tab in &self.open_tabs {
+        for tab in self.open_tabs() {
             if Self::matches_tab(tab, key) {
                 for sub in self.owners_for_tab(tab.tab) {
                     if !out.iter().any(|existing| existing.owner_tab == sub.owner_tab) {
@@ -5509,16 +5496,6 @@ impl LockContext {
         out
     }
 
-    fn shared_owners_for_path(&self, path: &str) -> Option<Vec<String>> {
-        let owners = self.owners_for_path(path);
-        (owners.len() >= 2).then(|| owners.into_iter().map(|s| s.owner_name.clone()).collect())
-    }
-
-    fn shared_owners_for_tab(&self, tab: u64) -> Option<Vec<String>> {
-        let owners = self.owners_for_tab(tab);
-        (owners.len() >= 2).then(|| owners.into_iter().map(|s| s.owner_name.clone()).collect())
-    }
-
     fn matches_tab(tab: &OpenTabRef, key: &str) -> bool {
         tab.document_id == key
             || (tab.tab != 0 && tab.tab.to_string() == key)
@@ -5530,14 +5507,13 @@ impl LockContext {
 fn collect_doc_keys(v: &Value, out: &mut Vec<String>) {
     let Some(obj) = v.as_object() else { return };
     for k in ["document", "document_id"] {
-        if let Some(val) = obj.get(k) {
-            if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                out.push(s.to_string());
-            } else if let Some(n) = val.as_u64() {
-                out.push(n.to_string());
-            }
-        }
+        out.extend(obj.get(k).and_then(doc_key_value));
     }
+}
+
+/// The open design `v` names: a document id, tab id, path or title.
+fn doc_key_value(v: &Value) -> Option<String> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string()))
 }
 
 fn request_doc_keys(req: &ControlRequest) -> Vec<String> {
@@ -5589,8 +5565,14 @@ fn check_dedicated_confinement(
     req: &ControlRequest,
 ) -> Option<String> {
     let owner_tab = ctx.dedicated_owner_tab.unwrap_or(ctx.own_tab);
+    let turn = req.chat_turn.as_ref();
     let sub = ctx.subtree_for_owner(owner_tab);
-    let base_path = working_session.path.as_deref().or_else(|| sub.and_then(|s| s.owner_path.as_deref()));
+    // The design the request runs on: the tab its `document` names, else this context's own.
+    let other = ctx.other_tab_of(req);
+    let run_on_tab = other.map_or(ctx.own_tab, |t| t.tab);
+    let run_on_path = other.map_or(working_session.path.as_deref(), |t| t.path.as_deref());
+    let run_on_links = || other.map_or_else(|| session_design_links(working_session), |t| t.links.clone());
+    let base_path = run_on_path.or_else(|| sub.and_then(|s| s.owner_path.as_deref()));
     let tab_in_subtree = |tab_id: u64| -> bool { if let Some(sub) = sub { sub.contains_tab(tab_id) } else { tab_id == ctx.own_tab } };
     let path_in_subtree = |path: &str| -> bool {
         let resolved = resolve_link_path(base_path, path);
@@ -5606,14 +5588,12 @@ fn check_dedicated_confinement(
     }
 
     for key in request_doc_keys(req) {
-        let matched = ctx.open_tabs.iter().find(|t| LockContext::matches_tab(t, &key));
-        if !matched.is_some_and(|t| tab_in_subtree(t.tab)) {
+        if !ctx.tab_named(&key).is_some_and(|t| tab_in_subtree(t.tab)) {
             return Some(dedicated_confinement_refusal(&req.method));
         }
     }
 
     let cmds = command_pairs(&req.method, &req.params);
-    let mut only_nav_or_read = true;
     for (raw_cmd, cmd_params) in &cmds {
         let lower = raw_cmd.trim().to_ascii_lowercase();
         let resolved = gate::resolve(raw_cmd).unwrap_or(lower.as_str());
@@ -5635,7 +5615,7 @@ fn check_dedicated_confinement(
             else {
                 return Some(dedicated_confinement_refusal("document.activate"));
             };
-            let matched = ctx.open_tabs.iter().find(|t| LockContext::matches_tab(t, doc_key));
+            let matched = ctx.open_tabs().iter().find(|t| LockContext::matches_tab(t, doc_key));
             if !matched.is_some_and(|t| tab_in_subtree(t.tab)) {
                 return Some(dedicated_confinement_refusal("document.activate"));
             }
@@ -5643,9 +5623,9 @@ fn check_dedicated_confinement(
         }
         if resolved == "document.close" {
             let target = if let Some(id) = cmd_params.get("document_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                ctx.open_tabs.iter().find(|t| t.document_id == id)
+                ctx.open_tabs().iter().find(|t| t.document_id == id)
             } else {
-                ctx.open_tabs.iter().find(|t| t.tab == ctx.own_tab)
+                ctx.open_tabs().iter().find(|t| t.tab == run_on_tab)
             };
             let Some(target) = target else {
                 return Some(dedicated_confinement_refusal("document.close"));
@@ -5653,6 +5633,10 @@ fn check_dedicated_confinement(
             let is_owner = target.tab == owner_tab || sub.is_some_and(|s| target.document_id == s.owner_document_id);
             if is_owner || !tab_in_subtree(target.tab) || !opened_tabs.contains(&target.tab) {
                 return Some(dedicated_confinement_refusal("document.close"));
+            }
+            // Closing a tab closes the assistant it was given since, and the work another one left there.
+            if let Some(refusal) = ctx.write_refusal(turn, &dedicated_writes::WriteTarget::open_tab(target)) {
+                return Some(refusal);
             }
             continue;
         }
@@ -5664,19 +5648,14 @@ fn check_dedicated_confinement(
             }
             continue;
         }
-        only_nav_or_read = false;
         if resolved == "component.edit_in_place" {
             let comp = cmd_params.get("component").and_then(Value::as_u64);
-            let links = session_design_links(working_session);
             let mut matched_any = false;
-            for (c, file) in links {
+            for (c, file) in run_on_links() {
                 if comp.is_none_or(|wanted| wanted == c) {
                     matched_any = true;
                     if !path_in_subtree(&file) {
                         return Some(dedicated_confinement_refusal("component.edit_in_place"));
-                    }
-                    if let Some(owners) = ctx.shared_owners_for_path(&file) {
-                        return Some(dedicated_shared_write_refusal(Some(&file), &owners));
                     }
                 }
             }
@@ -5690,7 +5669,7 @@ fn check_dedicated_confinement(
             } else if let Some(arr) = cmd_params.get("components").and_then(Value::as_array) {
                 wanted = Some(arr.iter().filter_map(Value::as_u64).collect());
             }
-            for (c, file) in session_design_links(working_session) {
+            for (c, file) in run_on_links() {
                 if wanted.as_ref().is_none_or(|w| w.contains(&c)) && !path_in_subtree(&file) {
                     return Some(dedicated_confinement_refusal("component.update_links"));
                 }
@@ -5705,14 +5684,11 @@ fn check_dedicated_confinement(
             }
             let writes = !matches!(cmd_params.get("dry_run"), None | Some(Value::Null) | Some(Value::Bool(true)));
             if writes {
-                if let Some(owners) = ctx.shared_owners_for_path(&resolved_p) {
-                    return Some(dedicated_shared_write_refusal(Some(&resolved_p), &owners));
-                }
                 if sub.is_some_and(|s| s.owner_path.as_deref().is_some_and(|op| crate::documents::same_path(op, &resolved_p))) {
                     return Some(dedicated_confinement_refusal("assembly.propagate"));
                 }
                 if let Some(root) = cmd_params.get("root").and_then(Value::as_str)
-                    && ctx.open_tabs.iter().any(|t| !tab_in_subtree(t.tab) && t.path.as_deref().is_some_and(|tp| path_is_within_root(tp, root)))
+                    && ctx.open_tabs().iter().any(|t| !tab_in_subtree(t.tab) && t.path.as_deref().is_some_and(|tp| path_is_within_root(tp, root)))
                 {
                     return Some(dedicated_confinement_refusal("assembly.propagate"));
                 }
@@ -5729,13 +5705,10 @@ fn check_dedicated_confinement(
             }
             for p in paths {
                 let resolved_p = resolve_link_path(base_path, &p);
-                if let Some(owners) = ctx.shared_owners_for_path(&resolved_p) {
-                    return Some(dedicated_shared_write_refusal(Some(&resolved_p), &owners));
-                }
                 let is_design_target =
                     matches!(resolved, "file.save" | "file.save_as" | "file.move" | "file.trash" | "component.relink" | "component.extract")
                         || solidcraft_engine::io::is_design_path(&resolved_p)
-                        || ctx.open_tabs.iter().any(|t| t.path.as_deref().is_some_and(|tp| crate::documents::same_path(tp, &resolved_p)));
+                        || ctx.open_tabs().iter().any(|t| t.path.as_deref().is_some_and(|tp| crate::documents::same_path(tp, &resolved_p)));
                 if is_design_target && !path_in_subtree(&resolved_p) {
                     return Some(dedicated_confinement_refusal(resolved));
                 }
@@ -5743,21 +5716,7 @@ fn check_dedicated_confinement(
         }
     }
 
-    if !crate::control_job::is_read_only_call(&req.method, &req.params)
-        && !(matches!(req.method.as_str(), "engine.execute" | "command") && only_nav_or_read)
-    {
-        if let Some(owners) = ctx.shared_owners_for_tab(ctx.own_tab) {
-            return Some(dedicated_shared_write_refusal(Some(&ctx.own_name), &owners));
-        }
-        for key in request_doc_keys(req) {
-            if let Some(t) = ctx.open_tabs.iter().find(|t| LockContext::matches_tab(t, &key))
-                && let Some(owners) = ctx.shared_owners_for_tab(t.tab)
-            {
-                return Some(dedicated_shared_write_refusal(Some(&t.name), &owners));
-            }
-        }
-    }
-    None
+    dedicated_writes::write_targets(ctx, working_session, req).iter().find_map(|target| ctx.write_refusal(turn, target))
 }
 
 fn path_is_within_root(candidate: &str, root: &str) -> bool {
@@ -5791,11 +5750,20 @@ fn check_main_write_lock(ctx: &LockContext, chat: &AgentChat, session: &mut soli
     if !ctx.shared_session || chat.dedicated {
         return None;
     }
+    check_main_subtree_lock(ctx, chat, session, req).or_else(|| dedicated_writes::unnamed_files_refusal(ctx, Some(&*session), req)).or_else(|| {
+        // A design an assistant wrote stays its own until saved, also once its assembly links it no more.
+        let targets = if ctx.writes.any() { dedicated_writes::write_targets(ctx, session, req) } else { Vec::new() };
+        targets.iter().find_map(|target| ctx.write_refusal(None, target))
+    })
+}
+
+/// Why Main may not write what `req` writes: a dedicated assistant owns or links it.
+fn check_main_subtree_lock(ctx: &LockContext, chat: &AgentChat, session: &mut solidcraft_engine::Session, req: &ControlRequest) -> Option<String> {
     let subtrees = ctx.subtrees();
     if subtrees.is_empty() {
         return None;
     }
-    let read_only = crate::control_job::is_read_only_call(&req.method, &req.params);
+    let read_only = dedicated_writes::request_only_looks(req);
     let cmds = command_pairs(&req.method, &req.params);
     let is_doc_activate =
         matches!(req.method.as_str(), "engine.execute" | "command") && cmds.len() == 1 && gate::resolve(cmds[0].0) == Some("document.activate");
@@ -5883,7 +5851,7 @@ fn check_main_write_lock(ctx: &LockContext, chat: &AgentChat, session: &mut soli
             && let Some(obj) = cmd_params.as_object()
         {
             let mut paths = Vec::new();
-            for k in ["path", "paths", "file", "files", "target_path", "output_path"] {
+            for k in dedicated_writes::written_path_keys(resolved) {
                 if let Some(v) = obj.get(k) {
                     collect_path_strings(v, &mut paths);
                 }
@@ -5915,18 +5883,31 @@ pub(crate) fn refuse_dedicated_locked_request(app: &mut SolveApp, req: &ControlR
         return check_main_write_lock(&ctx, main, session, req);
     }
     if let Some(owner_tab) = dedicated_owner_tab_for_turn(app, Some(req_turn)) {
-        let working_tab = dedicated_working_tab(app, owner_tab).unwrap_or(owner_tab);
+        // The tab the request runs on: the one it names, else the shown one it was dispatched to. A
+        // request that brings a design up runs from the window, whatever tab it shows: it counts from
+        // the tab the assistant works on.
+        let from_window = requires_foreground_in_shared_session(req, true);
+        let run_on = match crate::documents::resolve_request_tab(app, req) {
+            Ok(crate::documents::RequestTab::Background(tab)) => tab,
+            _ if from_window => dedicated_working_tab(app, owner_tab).unwrap_or(owner_tab),
+            _ => active_tab,
+        };
         let opened_tabs = dedicated_chat_for_owner(app, owner_tab).map(|c| c.opened_tabs.clone()).unwrap_or_default();
-        let working_session =
-            if working_tab == active_tab { &app.session } else { app.docs.slot_for_tab(working_tab).map(|s| &s.session).unwrap_or(&app.session) };
-        let ctx = LockContext::from_app(app, working_tab, working_session, Some(owner_tab));
-        return check_dedicated_confinement(&ctx, working_session, &opened_tabs, req);
+        let run_on_session =
+            if run_on == active_tab { &app.session } else { app.docs.slot_for_tab(run_on).map(|s| &s.session).unwrap_or(&app.session) };
+        let ctx = LockContext::from_app(app, run_on, run_on_session, Some(owner_tab));
+        let refusal = check_dedicated_confinement(&ctx, run_on_session, &opened_tabs, req);
+        if refusal.is_none() {
+            ctx.reserve(req_turn, dedicated_writes::write_targets(&ctx, run_on_session, req));
+        }
+        return refusal;
     }
     None
 }
 
 /// The requests the agent's tools sent through the chat's endpoint: each one passes the gate.
 fn pump_tools(app: &mut SolveApp) {
+    dedicated_writes::settle(app);
     let active_tab = app.docs.current_tab();
     if app.preferences.agent_shared_session {
         if app.agent_chat.dedicated {

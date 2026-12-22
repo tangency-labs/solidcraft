@@ -401,6 +401,8 @@ pub struct Documents {
     /// Recently active tab ids, oldest first and current last, so `document.close` returns to
     /// the previously active tab instead of jumping to a neighbour.
     recent_tabs: Vec<u64>,
+    /// The linked designs dedicated assistants reserved by writing them (#25499).
+    pub(crate) dedicated_writes: crate::agent_chat::DedicatedWrites,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -681,6 +683,12 @@ impl Documents {
         let chat = self.active_tab_dedicated_chat.as_deref_mut()?;
         let slot = self.slots.iter_mut().flatten().find(|slot| slot.tab == tab)?;
         Some((chat, slot))
+    }
+
+    /// The number of the tab at strip `index`, `None` for a tab not numbered yet.
+    pub(crate) fn tab_id_at(&self, index: usize) -> Option<u64> {
+        let tab = if index == self.active { self.active_tab } else { self.slot(index)?.tab };
+        (tab != 0).then_some(tab)
     }
 
     /// Tab strip index of `tab`, whether shown or in the background.
@@ -2881,10 +2889,17 @@ pub(crate) fn linked_hierarchy_reserved(
             continue;
         }
         let name = tab_name(app, sessions[idx]);
-        if sessions[idx].active_sketch.is_some() {
+        // Another Dedicated assistant's sketch, dialog or Edit in Place is in the design it writes:
+        // it does not hold the designs linked to that one, except the assembly it edits from.
+        let elsewhere =
+            std::cell::LazyCell::new(|| crate::agent_chat::is_worked_on_by_another_dedicated(app, req_turn, app.docs.tab_id_at(idx).unwrap_or(0)));
+        if sessions[idx].active_sketch.is_some() && !*elsewhere {
             return Some(format!("Linked design \"{name}\" has an active sketch; finish it before modifying linked designs."));
         }
-        if eip_of(idx).is_some() || (idx == app.docs.active && app.edit_in_place.refreshing()) {
+        let edited_in_place = eip_of(idx).is_some_and(|context| {
+            !*elsewhere || sessions[target_idx].path.as_deref().is_some_and(|assembly| same_path(&context.assembly, assembly))
+        });
+        if edited_in_place || (idx == app.docs.active && app.edit_in_place.refreshing()) {
             return Some(format!(
                 "Linked design \"{name}\" is currently reserved by Edit in Place; finish Edit in Place before modifying linked designs."
             ));
@@ -2894,7 +2909,7 @@ pub(crate) fn linked_hierarchy_reserved(
         } else {
             app.docs.slot(idx).is_some_and(|s| s.work.is_working() || s.pending_feature_edit.is_some())
         };
-        if modal_busy {
+        if modal_busy && !*elsewhere {
             return Some(format!("Linked design \"{name}\" has an active edit or dialog; finish it before modifying linked designs."));
         }
         let peer_tab = if idx == app.docs.active { app.docs.current_tab() } else { app.docs.slot(idx).map_or(0, |s| s.tab) };
@@ -2908,7 +2923,7 @@ pub(crate) fn linked_hierarchy_reserved(
                         && !matches!((req_turn, s.agent_chat.active_turn().as_ref()), (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b)))
             });
         // In shared-session mode (#26674), a Dedicated assistant enforces exclusive subtree
-        // write-locking (`check_main_write_lock` / `check_background_slot_lock`) and strict
+        // write-locking (`check_main_write_lock` / `admit_background_request`) and strict
         // subtree confinement (`check_dedicated_confinement`), so Main and locked Dedicated turns
         // operate on enforced disjoint write sets and may compute in parallel across CPU cores.
         // Per-tab mode (`!agent_shared_session`) has no subtree write lock, so it keeps the
@@ -4480,7 +4495,7 @@ pub fn open_sessions(app: &SolveApp) -> Vec<&Session> {
 
 /// Closing tab `i` asks to save first: it has changes, and is not a STEP, IGES or mesh file
 /// opened and only looked at (#15111), whose file still holds all of it.
-fn dirty(app: &SolveApp, i: usize) -> bool {
+pub(crate) fn dirty(app: &SolveApp, i: usize) -> bool {
     let asks = |s: &Session| s.is_dirty() && !s.unchanged_import();
     if i == app.docs.active || app.docs.slots.is_empty() {
         return asks(&app.session);

@@ -132,6 +132,13 @@ impl ChatJobs {
             || self.held.iter().any(|r| r.chat_turn.is_some())
     }
 
+    /// Whether this tab has any queued or in-flight request belonging to `turn`.
+    pub(crate) fn has_turn_work(&self, turn: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
+        self.job.as_ref().is_some_and(|job| job.belongs_to_turn(turn))
+            || self.answering.iter().any(|job| job.belongs_to_turn(turn))
+            || self.held.iter().any(|r| r.chat_turn.as_ref().is_some_and(|t| std::sync::Arc::ptr_eq(t, turn)))
+    }
+
     /// The agent chat call still on this tab, as a refusal names it: the running one's label, else
     /// the command (or method) of the first one waiting. `None` exactly when [`Self::has_chat_work`] is false.
     pub(crate) fn chat_work_label(&self) -> Option<String> {

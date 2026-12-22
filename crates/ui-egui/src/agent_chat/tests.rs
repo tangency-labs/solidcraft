@@ -12238,157 +12238,528 @@ fn dedicated_assistant_subtree_write_locks_descendants_against_main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// If a linked component `V` is a descendant of two active dedicated subtrees `S1` and `S2`,
-/// writes to `V` are refused for BOTH `S1` and `S2` (while read-only inspection and `doc.open`
-/// stay allowed, and closing `S2` lifts the conflict for `S1`) (#25499).
+/// A design saved in `dir` as `name`: a box, and the designs at `links`.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn dedicated_assistant_shared_descendant_is_write_refused_for_both_owners() {
-    let dir = std::env::temp_dir().join(format!("solidcraft-dedicated-shared-part-{}", std::process::id()));
+fn saved_design(dir: &std::path::Path, name: &str, links: &[&str]) -> solidcraft_engine::Session {
+    let mut s = solidcraft_engine::Session::default();
+    s.doc_mut().name = name.into();
+    s.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    for link in links {
+        s.execute("component.insert_design", &json!({"path": dir.join(format!("{link}.solidcraft"))})).unwrap();
+    }
+    s.execute("file.save_as", &json!({"path": dir.join(format!("{name}.solidcraft"))})).unwrap();
+    s
+}
+
+/// Show the tab at `index`, give it a dedicated assistant and start its turn.
+#[cfg(not(target_arch = "wasm32"))]
+fn give_dedicated(app: &mut SolveApp, ctx: &egui::Context, index: usize) -> (Script, Sender<ControlRequest>, u64) {
+    crate::documents::switch(app, index);
+    open_dedicated_chat(app, None);
+    assert!(app.docs.active_dedicated_chat, "the tab at {index} takes a dedicated assistant");
+    let script = Script::default();
+    app.agent_chat.backend = Some(Box::new(script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    send(app, ctx, "work on this tab".into());
+    (script, tx, app.docs.current_tab())
+}
+
+/// A new folder and an app where tab 1 is `shared_part`, and tabs 2 and 3 are `asm_one` and
+/// `asm_two`, which both link it.
+#[cfg(not(target_arch = "wasm32"))]
+fn part_shared_by_two_assemblies(tag: &str) -> (std::path::PathBuf, SolveApp, egui::Context, String) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let shared_path = dir.join("shared_bracket.solidcraft");
-    let s1_path = dir.join("sub_s1.solidcraft");
-    let s2_path = dir.join("sub_s2.solidcraft");
-
-    let mut shared_sess = solidcraft_engine::Session::default();
-    shared_sess.doc_mut().name = "SharedBracket".into();
-    shared_sess.execute("solid.box", &boxed(0.0)["params"]).unwrap();
-    shared_sess.execute("file.save_as", &json!({"path": shared_path})).unwrap();
-    let shared_id = shared_sess.document_id.clone();
-
     let (mut app, _main_script, ctx) = app_with_script();
     app.preferences.ai_permissions = agents::Mode::All;
     app.preferences.agent_shared_session = true;
+    app.preferences.update_changed_links = false;
+    let part = saved_design(&dir, "shared_part", &[]);
+    let part_id = part.document_id.clone();
+    let assemblies = ["asm_one", "asm_two"].map(|name| saved_design(&dir, name, &["shared_part"]));
+    crate::documents::open_tab(&mut app, part).unwrap();
+    for assembly in assemblies {
+        crate::documents::open_tab(&mut app, assembly).unwrap();
+    }
+    (dir, app, ctx, part_id)
+}
 
-    let mut s1 = solidcraft_engine::Session::default();
-    s1.doc_mut().name = "Sub1".into();
-    s1.execute("component.insert_design", &json!({"path": shared_path})).unwrap();
-    let s1_comp_v = *s1.doc.links.keys().next().expect("shared link in S1");
-    s1.execute("file.save_as", &json!({"path": s1_path})).unwrap();
+/// A box added to the design `document` names.
+#[cfg(not(target_arch = "wasm32"))]
+fn box_in(document: &str, x: f64) -> Value {
+    let mut request = boxed(x);
+    request["document"] = json!(document);
+    request
+}
 
-    let mut s2 = solidcraft_engine::Session::default();
-    s2.doc_mut().name = "Sub2".into();
-    s2.execute("component.insert_design", &json!({"path": shared_path})).unwrap();
-    let s2_comp_v = *s2.doc.links.keys().next().expect("shared link in S2");
-    s2.execute("file.save_as", &json!({"path": s2_path})).unwrap();
+/// A dedicated assistant on a part reserves that part, not the assembly that links it: another
+/// dedicated assistant on the assembly writes there meanwhile, a sketch open in the part or not,
+/// and neither writes the other's design.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_on_a_linked_part_leaves_its_assembly_free_for_another_dedicated() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-dedicated-parent-free-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.update_changed_links = false;
+    let part = saved_design(&dir, "part_a", &[]);
+    let assembly = saved_design(&dir, "parent_asm", &["part_a"]);
+    let (part_id, assembly_id) = (part.document_id.clone(), assembly.document_id.clone());
+    crate::documents::open_tab(&mut app, part).unwrap();
+    crate::documents::open_tab(&mut app, assembly).unwrap();
+    let (_part_script, part_tx, part_tab) = give_dedicated(&mut app, &ctx, 1);
+    let (_asm_script, asm_tx, _) = give_dedicated(&mut app, &ctx, 2);
+    assert_eq!(dedicated_count(&app), 2);
 
-    // Tab 1 = S1 (dedicated), Tab 2 = S2 (dedicated), Tab 3 = SharedBracket (open).
-    crate::documents::open_tab(&mut app, s1).unwrap();
-    open_dedicated_chat(&mut app, None);
-    let ded1_script = Script::default();
-    app.agent_chat.backend = Some(Box::new(ded1_script.clone()));
-    app.agent_chat.state = Some(State::Ready);
-    let (ded1_tx, ded1_rx) = channel();
-    app.agent_chat.tools_rx = Some(ded1_rx);
+    let in_part = pump_and_drain_reply(&mut app, &ctx, &ask(&part_tx, "engine.execute", boxed(20.0)));
+    assert_eq!(in_part["ok"], true, "{in_part}");
+    let in_assembly = pump_and_drain_reply(&mut app, &ctx, &ask(&asm_tx, "engine.execute", boxed(40.0)));
+    assert_eq!(in_assembly["ok"], true, "the assembly is not reserved by its part's assistant: {in_assembly}");
 
-    crate::documents::open_tab(&mut app, s2).unwrap();
-    open_dedicated_chat(&mut app, None);
-    let ded2_script = Script::default();
-    app.agent_chat.backend = Some(Box::new(ded2_script.clone()));
-    app.agent_chat.state = Some(State::Ready);
-    let (ded2_tx, ded2_rx) = channel();
-    app.agent_chat.tools_rx = Some(ded2_rx);
+    app.docs.slot_for_tab_mut(part_tab).unwrap().session.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    let beside_a_sketch = pump_and_drain_reply(&mut app, &ctx, &ask(&asm_tx, "engine.execute", boxed(60.0)));
+    assert_eq!(beside_a_sketch["ok"], true, "the other assistant's sketch stays in its own part: {beside_a_sketch}");
+    app.docs.slot_for_tab_mut(part_tab).unwrap().session.execute("sketch.finish", &json!({})).unwrap();
 
-    crate::documents::open_tab(&mut app, shared_sess).unwrap();
-
-    // Start turns on S1 and S2; check S2 first while S2 is on Tab 2.
-    crate::documents::switch(&mut app, 2);
-    send(&mut app, &ctx, "try shared part in S2".into());
-    let s2_eip =
-        ask(&ded2_tx, "engine.execute", json!({"command": "component.edit_in_place", "params": {"component": s2_comp_v}, "allow_paths": [&dir]}));
-    let s2_eip_res = pump_and_drain_reply(&mut app, &ctx, &s2_eip);
-    assert_eq!(s2_eip_res["ok"], false, "S2 must not edit_in_place shared part V: {s2_eip_res}");
-    assert!(s2_eip_res["error"].as_str().is_some_and(|e| e.contains("shared ownership")), "{s2_eip_res}");
-
-    let s2_cross =
-        ask(&ded2_tx, "engine.execute", json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "document_id": shared_id}}));
-    let s2_cross_res = pump_and_drain_reply(&mut app, &ctx, &s2_cross);
-    assert_eq!(s2_cross_res["ok"], false, "S2 must not cross-write shared part V: {s2_cross_res}");
-    assert!(s2_cross_res["error"].as_str().is_some_and(|e| e.contains("shared ownership")), "{s2_cross_res}");
-
-    let s2_read = ask(&ded2_tx, "document.inspect", json!({"document_id": shared_id}));
-    assert_eq!(pump_and_drain_reply(&mut app, &ctx, &s2_read)["ok"], true, "read-only inspect of shared V must stay allowed");
-    let s2_open =
-        ask(&ded2_tx, "engine.execute", json!({"command": "doc.open", "params": {"path": shared_path, "new_tab": true}, "allow_paths": [&dir]}));
-    assert_eq!(pump_and_drain_reply(&mut app, &ctx, &s2_open)["ok"], true, "read doc.open of shared V must stay allowed");
-
-    // Check S1 while on Tab 1: S1 is also write-refused on shared part V, while S1 owns S1 itself!
-    crate::documents::switch(&mut app, 1);
-    send(&mut app, &ctx, "try shared part in S1".into());
-    let s1_eip =
-        ask(&ded1_tx, "engine.execute", json!({"command": "component.edit_in_place", "params": {"component": s1_comp_v}, "allow_paths": [&dir]}));
-    let s1_eip_res = pump_and_drain_reply(&mut app, &ctx, &s1_eip);
-    assert_eq!(s1_eip_res["ok"], false, "S1 must not edit_in_place shared part V: {s1_eip_res}");
-    assert!(s1_eip_res["error"].as_str().is_some_and(|e| e.contains("shared ownership")), "{s1_eip_res}");
-
-    let s1_own = ask(&ded1_tx, "engine.execute", boxed(12.0));
-    assert_eq!(pump_and_drain_reply(&mut app, &ctx, &s1_own)["ok"], true, "S1 must still write its own root S1");
-
-    // Closing S2's dedicated assistant resolves shared contention so S1 can write V.
-    crate::documents::switch(&mut app, 2);
-    close_dedicated_chat(&mut app);
-    crate::documents::switch(&mut app, 1);
-    let s1_after =
-        ask(&ded1_tx, "engine.execute", json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "document_id": shared_id}}));
-    assert_eq!(pump_and_drain_reply(&mut app, &ctx, &s1_after)["ok"], true, "S1 must regain write access to V once S2 closes");
-
-    ended(&ded1_script, "");
-    poll(&mut app, &ctx);
+    let down = pump_and_drain_reply(&mut app, &ctx, &ask(&asm_tx, "engine.execute", box_in(&part_id, 80.0)));
+    assert_eq!(down["ok"], false, "the part belongs to its own assistant: {down}");
+    assert!(down["error"].as_str().is_some_and(|e| e.contains("owns that design") && e.contains("part_a")), "{down}");
+    let read = pump_and_drain_reply(&mut app, &ctx, &ask(&asm_tx, "document.inspect", json!({"document": part_id})));
+    assert_eq!(read["ok"], true, "reading it stays allowed: {read}");
+    let up = pump_and_drain_reply(&mut app, &ctx, &ask(&part_tx, "engine.execute", box_in(&assembly_id, 80.0)));
+    assert_eq!(up["ok"], false, "the part's assistant stays confined to its part: {up}");
+    assert!(up["error"].as_str().is_some_and(|e| e.contains("confined")), "{up}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Clicking `+ Dedicated` is cleanly refused when the active tab already lies inside another
-/// active dedicated assistant's subtree OR when the active tab's linked subtree already contains
-/// another dedicated tab (#25499).
+/// A part two dedicated assistants link is read by both and written by the first that does so. The
+/// other is refused by name until the writer's turn has ended and the part is saved.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn dedicated_assistant_refuses_nested_subtree_dedication() {
-    let dir = std::env::temp_dir().join(format!("solidcraft-dedicated-nested-refuse-{}", std::process::id()));
+fn dedicated_part_linked_twice_is_read_by_both_and_reserved_by_its_first_writer() {
+    let (dir, mut app, ctx, part_id) = part_shared_by_two_assemblies("dedicated-first-writer");
+    let (one_script, one_tx, one_tab) = give_dedicated(&mut app, &ctx, 2);
+    let (_two_script, two_tx, two_tab) = give_dedicated(&mut app, &ctx, 3);
+
+    for tx in [&one_tx, &two_tx] {
+        let inspected = pump_and_drain_reply(&mut app, &ctx, &ask(tx, "document.inspect", json!({"document": part_id})));
+        assert_eq!(inspected["ok"], true, "{inspected}");
+        // What a screenshot of a design behind sends first: turn its view.
+        let turned = pump_and_drain_reply(&mut app, &ctx, &ask(tx, "ui.view", json!({"document": part_id, "view": "top"})));
+        assert_eq!(turned["ok"], true, "{turned}");
+    }
+    assert!(app.docs.dedicated_writes.owners().is_empty(), "reading reserves nothing");
+
+    let first = pump_and_drain_reply(&mut app, &ctx, &ask(&one_tx, "engine.execute", box_in(&part_id, 40.0)));
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(app.docs.dedicated_writes.owners(), [one_tab]);
+
+    let component = *app.session.doc.links.keys().next().expect("the assembly's link");
+    for request in [box_in(&part_id, 80.0), json!({"command": "component.edit_in_place", "params": {"component": component}, "allow_paths": [&dir]})]
+    {
+        let refused = pump_and_drain_reply(&mut app, &ctx, &ask(&two_tx, "engine.execute", request));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(refused["error"].as_str().is_some_and(|e| e.contains("is being written") && e.contains("asm_one")), "{refused}");
+    }
+    let turned = pump_and_drain_reply(&mut app, &ctx, &ask(&two_tx, "ui.view", json!({"document": part_id, "view": "top"})));
+    assert_eq!(turned["ok"], true, "a reserved part can still be shown: {turned}");
+    let own = pump_and_drain_reply(&mut app, &ctx, &ask(&two_tx, "engine.execute", boxed(80.0)));
+    assert_eq!(own["ok"], true, "the other assembly stays writable: {own}");
+
+    ended(&one_script, "");
+    poll(&mut app, &ctx);
+    let unsaved = pump_and_drain_reply(&mut app, &ctx, &ask(&two_tx, "engine.execute", box_in(&part_id, 80.0)));
+    assert_eq!(unsaved["ok"], false, "unsaved changes keep it reserved after the turn: {unsaved}");
+    app.docs.slot_mut(1).unwrap().session.execute("file.save", &json!({})).unwrap();
+    let second = pump_and_drain_reply(&mut app, &ctx, &ask(&two_tx, "engine.execute", box_in(&part_id, 80.0)));
+    assert_eq!(second["ok"], true, "saved, it is free for the other: {second}");
+    assert_eq!(app.docs.dedicated_writes.owners(), [two_tab]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two dedicated assistants that write the same linked part at the same moment: one does, the other
+/// is refused, and gets the part once the first is closed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn two_dedicated_never_write_the_same_file_together() {
+    let (dir, mut app, ctx, part_id) = part_shared_by_two_assemblies("dedicated-together");
+    let (_one_script, one_tx, one_tab) = give_dedicated(&mut app, &ctx, 2);
+    let (_two_script, two_tx, _) = give_dedicated(&mut app, &ctx, 3);
+    let features = app.docs.slot(1).unwrap().session.doc.features.len();
+
+    let one = ask(&one_tx, "engine.execute", box_in(&part_id, 40.0));
+    let two = ask(&two_tx, "engine.execute", box_in(&part_id, 80.0));
+    let replies = [pump_and_drain_reply(&mut app, &ctx, &one), pump_and_drain_reply(&mut app, &ctx, &two)];
+    let refused: Vec<_> = replies.iter().filter(|r| r["ok"] == false).collect();
+    assert_eq!(refused.len(), 1, "exactly one writes: {replies:?}");
+    assert!(refused[0]["error"].as_str().is_some_and(|e| e.contains("is being written")), "{replies:?}");
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), features + 1);
+
+    let one_wrote = replies[0]["ok"] == true;
+    assert_eq!(app.docs.dedicated_writes.owners() == [one_tab], one_wrote);
+    crate::documents::switch(&mut app, if one_wrote { 2 } else { 3 });
+    close_dedicated_chat(&mut app);
+    let other_tx = if one_wrote { &two_tx } else { &one_tx };
+    let after = pump_and_drain_reply(&mut app, &ctx, &ask(other_tx, "engine.execute", box_in(&part_id, 120.0)));
+    assert_eq!(after["ok"], true, "closing the writer frees the part: {after}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reservation outlives the turn that made it until the part is saved, and keeps Main out of the
+/// unsaved part also once the assembly links it no more. Copying the part only reads it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_reservation_ends_once_saved_and_lasts_through_a_broken_link() {
+    let (dir, mut app, ctx, part_id) = part_shared_by_two_assemblies("dedicated-broken-link");
+    let part_tab = app.docs.slot(1).unwrap().tab;
+    let (one_script, one_tx, one_tab) = give_dedicated(&mut app, &ctx, 2);
+    let (two_script, two_tx, _) = give_dedicated(&mut app, &ctx, 3);
+    let wrote = pump_and_drain_reply(&mut app, &ctx, &ask(&one_tx, "engine.execute", box_in(&part_id, 40.0)));
+    assert_eq!(wrote["ok"], true, "{wrote}");
+    let copy = json!({"command": "file.copy", "allow_paths": [&dir],
+        "params": {"path": dir.join("shared_part.solidcraft"), "destination": dir.join("copied_part.solidcraft")}});
+    let copied = pump_and_drain_reply(&mut app, &ctx, &ask(&two_tx, "engine.execute", copy));
+    assert_eq!(copied["ok"], true, "a copy reads the reserved part: {copied}");
+
+    // The copy is the other assistant's until its turn ends.
+    ended(&two_script, "");
+    ended(&one_script, "");
+    poll(&mut app, &ctx);
+    assert_eq!(app.docs.dedicated_writes.owners(), [one_tab], "the unsaved part stays reserved after the turn");
+    app.docs.slot_for_tab_mut(part_tab).unwrap().session.execute("file.save", &json!({})).unwrap();
+    poll(&mut app, &ctx);
+    assert!(app.docs.dedicated_writes.owners().is_empty(), "saved, it is free");
+
+    let index = app.docs.tab_index(one_tab).unwrap();
+    crate::documents::switch(&mut app, index);
+    send(&mut app, &ctx, "write it again".into());
+    let wrote = pump_and_drain_reply(&mut app, &ctx, &ask(&one_tx, "engine.execute", box_in(&part_id, 80.0)));
+    assert_eq!(wrote["ok"], true, "{wrote}");
+    for asm in ["asm_one", "asm_two"] {
+        let index = (0..app.docs.count()).find(|&i| crate::documents::open_sessions(&app)[i].doc.name == asm).unwrap();
+        crate::documents::switch(&mut app, index);
+        std::sync::Arc::make_mut(&mut app.session.doc).links.clear();
+    }
+    crate::documents::switch(&mut app, 0);
+    send(&mut app, &ctx, "main".into());
+    let (mut write, _reply) = ControlRequest::new("engine.execute", boxed(120.0));
+    write.chat_turn = main_chat(&app).active_turn();
+    assert!(write.chat_turn.is_some());
+    let locks = background_lock_info(&app);
+    let slot = app.docs.slot_for_tab(part_tab).unwrap();
+    let refused = admit_background_request(&locks, slot, &write, true);
+    assert!(refused.as_deref().is_some_and(|e| e.contains("is being written") && e.contains("asm_one")), "{refused:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Splitting an assembly into part files, or saving one part, without naming the files writes them
+/// beside it under the components' names: another assistant's part of that name is not written over.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_part_files_named_after_components_leave_another_assistants_part_alone() {
+    let (dir, mut app, ctx, _) = part_shared_by_two_assemblies("dedicated-part-files");
+    let mut plate = solidcraft_engine::Session::default();
+    plate.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    plate.execute("file.save_as", &json!({"path": dir.join("Plate.scprt")})).unwrap();
+    crate::documents::open_tab(&mut app, plate).unwrap();
+    let (_plate_script, _plate_tx, _) = give_dedicated(&mut app, &ctx, 4);
+    let (_script, tx, _) = give_dedicated(&mut app, &ctx, 2);
+    app.session.execute("component.create", &json!({"name": "Plate"})).unwrap();
+    for command in [
+        json!({"command": "component.split_all", "params": {"overwrite": true}, "allow_paths": [&dir]}),
+        json!({"command": "component.save_part", "params": {"component": "Plate"}, "allow_paths": [&dir]}),
+    ] {
+        let refused = pump_and_drain_reply(&mut app, &ctx, &ask(&tx, "engine.execute", command));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(refused["error"].as_str().is_some_and(|e| e.contains("owns that design") && e.contains("Plate")), "{refused}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An app whose shown tab is Main's design `rig`, with two components named `Plate` and one named
+/// `Rib`, in a folder that holds the part files `parts`, each open with a dedicated assistant of its
+/// own that `rig` does not link. Main's turn runs on `rig`.
+#[cfg(not(target_arch = "wasm32"))]
+fn main_beside_dedicated_parts(tag: &str, parts: &[&str]) -> (std::path::PathBuf, SolveApp, egui::Context, Sender<ControlRequest>) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let child_path = dir.join("child.solidcraft");
-    let sub_asm_path = dir.join("sub_asm.solidcraft");
-    let master_path = dir.join("master.solidcraft");
-
-    let mut child_sess = solidcraft_engine::Session::default();
-    child_sess.doc_mut().name = "Child".into();
-    child_sess.execute("solid.box", &boxed(0.0)["params"]).unwrap();
-    child_sess.execute("file.save_as", &json!({"path": child_path})).unwrap();
-
-    let (mut app, _main_script, _ctx) = app_with_script();
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.home.open = false;
+    app.preferences.ai_permissions = agents::Mode::All;
     app.preferences.agent_shared_session = true;
-
-    let mut sub_asm = solidcraft_engine::Session::default();
-    sub_asm.doc_mut().name = "SubAsm".into();
-    sub_asm.execute("component.insert_design", &json!({"path": child_path})).unwrap();
-    sub_asm.execute("file.save_as", &json!({"path": sub_asm_path})).unwrap();
-
-    app.session.doc_mut().name = "MasterAsm".into();
-    app.run("component.insert_design", json!({"path": sub_asm_path})).unwrap();
-    app.run("file.save_as", json!({"path": master_path})).unwrap();
-
-    // Tab 0 = MasterAsm, Tab 1 = SubAsm (dedicated), Tab 2 = Child.
-    crate::documents::open_tab(&mut app, sub_asm).unwrap();
-    open_dedicated_chat(&mut app, None);
-    assert!(app.docs.active_dedicated_chat);
-
-    crate::documents::open_tab(&mut app, child_sess).unwrap();
-    app.status = None;
-    open_dedicated_chat(&mut app, None);
-    assert!(!app.docs.active_dedicated_chat, "child inside S's subtree must not allow a second dedicated assistant");
-    assert_eq!(app.docs.active, 2);
-    assert!(app.status.as_ref().is_some_and(|(_, _, is_err)| *is_err), "expected error status when dedicating nested child");
-
+    app.preferences.update_changed_links = false;
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    for (name, x) in [("Plate", 0.0), ("Plate", 40.0), ("Rib", 80.0)] {
+        app.session.execute("component.activate", &json!({"component": 0})).unwrap();
+        let made = app.session.execute("component.create", &json!({"name": name})).unwrap()["component"].as_u64().unwrap();
+        app.session.execute("solid.box", &boxed(x)["params"]).unwrap();
+        app.session.doc_mut().components.iter_mut().find(|c| c.id == made).unwrap().name = name.into();
+    }
+    app.session.execute("component.activate", &json!({"component": 0})).unwrap();
+    app.session.execute("file.save_as", &json!({"path": dir.join("rig.solidcraft")})).unwrap();
+    for (i, name) in parts.iter().enumerate() {
+        let mut part = solidcraft_engine::Session::default();
+        part.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+        part.execute("file.save_as", &json!({"path": dir.join(name)})).unwrap();
+        crate::documents::open_tab(&mut app, part).unwrap();
+        give_dedicated(&mut app, &ctx, i + 1);
+    }
     crate::documents::switch(&mut app, 0);
+    send(&mut app, &ctx, "main".into());
+    assert!(main_chat(&app).has_active_turn());
+    (dir, app, ctx, tx)
+}
+
+/// Main's `command` is refused with the name of the assistant that holds `part`, before a file of the
+/// folder is written, replaced or added.
+#[cfg(not(target_arch = "wasm32"))]
+fn main_writes_no_file(
+    dir: &std::path::Path,
+    app: &mut SolveApp,
+    ctx: &egui::Context,
+    tx: &Sender<ControlRequest>,
+    method: &str,
+    call: Value,
+    part: &str,
+) {
+    let files = || {
+        let mut files: Vec<_> =
+            std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.is_file()).map(|p| (std::fs::read(&p).unwrap(), p)).collect();
+        files.sort_by(|a, b| a.1.cmp(&b.1));
+        files
+    };
+    let before = files();
+    let refused = pump_and_drain_reply(app, ctx, &ask(tx, method, call.clone()));
+    assert_eq!(refused["ok"], false, "{call}: {refused}");
+    let error = refused["error"].as_str().unwrap_or_default();
+    assert!(error.contains("dedicated assistant") && error.contains(part), "{call}: {error}");
+    assert!(files() == before, "{call} wrote a file");
+}
+
+/// `component.split_all` with `overwrite` names its part files after the components: Main's writes over
+/// no part a dedicated assistant holds, alone or in a batch. Once that assistant is closed, the lock no longer stops it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn main_split_all_overwrites_no_part_of_a_dedicated() {
+    let (dir, mut app, ctx, tx) = main_beside_dedicated_parts("main-split-all", &["Rib.scprt"]);
+    let split = json!({"command": "component.split_all", "params": {"overwrite": true}, "allow_paths": [&dir]});
+    main_writes_no_file(&dir, &mut app, &ctx, &tx, "engine.execute", split.clone(), "Rib");
+    let batch = json!({"commands": [{"command": "component.create", "params": {"name": "Other"}}, split], "allow_paths": [&dir]});
+    main_writes_no_file(&dir, &mut app, &ctx, &tx, "engine.batch", batch, "Rib");
+
+    crate::documents::switch(&mut app, 1);
+    close_dedicated_chat(&mut app);
+    crate::documents::switch(&mut app, 0);
+    let done = pump_and_drain_reply(&mut app, &ctx, &ask(&tx, "engine.execute", split));
+    assert!(!done["error"].as_str().unwrap_or_default().contains("dedicated assistant"), "no assistant holds the part any more: {done}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The second of two components of one name goes to a `(2)` file: that one is not written over either.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn main_split_all_overwrites_no_numbered_part_of_a_dedicated() {
+    let (dir, mut app, ctx, tx) = main_beside_dedicated_parts("main-split-numbered", &["Plate (2).scprt"]);
+    let split = json!({"command": "component.split_all", "params": {"overwrite": true}, "allow_paths": [&dir]});
+    main_writes_no_file(&dir, &mut app, &ctx, &tx, "engine.execute", split, "Plate (2)");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A STEP file split into design files names them after its products, which only reading it tells:
+/// with `overwrite` it is refused in a folder where a dedicated assistant holds a design.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn main_split_step_overwrites_no_part_of_a_dedicated() {
+    let (dir, mut app, ctx, tx) = main_beside_dedicated_parts("main-split-step", &["Rib.scprt"]);
+    let below = dir.join("steps");
+    std::fs::create_dir_all(&below).unwrap();
+    for folder in [&dir, &below] {
+        std::fs::write(folder.join("rig.step"), b"not read").unwrap();
+    }
+    for params in [
+        json!({"path": dir.join("rig.step"), "split_to_files": true, "overwrite": true}),
+        json!({"path": below.join("rig.step"), "split_to_files": true, "split_folder": dir, "overwrite": true}),
+    ] {
+        let call = json!({"command": "file.insert_step", "params": params, "allow_paths": [&dir]});
+        main_writes_no_file(&dir, &mut app, &ctx, &tx, "engine.execute", call, "Rib");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `component.save_part`, whose file is named after the component, given or not.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn main_save_part_overwrites_no_part_of_a_dedicated() {
+    let (dir, mut app, ctx, tx) = main_beside_dedicated_parts("main-save-part", &["Rib.scprt"]);
+    for params in [json!({"component": "Rib"}), json!({"component": "Rib", "path": dir.join("Rib.scprt")})] {
+        let call = json!({"command": "component.save_part", "params": params, "allow_paths": [&dir]});
+        main_writes_no_file(&dir, &mut app, &ctx, &tx, "engine.execute", call, "Rib");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `component.extract` to a dedicated assistant's part.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn main_extract_overwrites_no_part_of_a_dedicated() {
+    let (dir, mut app, ctx, tx) = main_beside_dedicated_parts("main-extract", &["Rib.scprt"]);
+    let call = json!({"command": "component.extract", "params": {"component": "Rib", "path": dir.join("Rib.scprt")}, "allow_paths": [&dir]});
+    main_writes_no_file(&dir, &mut app, &ctx, &tx, "engine.execute", call, "Rib");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `file.copy` onto a dedicated assistant's part.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn main_copy_overwrites_no_part_of_a_dedicated() {
+    let (dir, mut app, ctx, tx) = main_beside_dedicated_parts("main-copy", &["Rib.scprt"]);
+    let params = json!({"path": dir.join("rig.solidcraft"), "destination": dir.join("Rib.scprt")});
+    let call = json!({"command": "file.copy", "params": params, "allow_paths": [&dir]});
+    main_writes_no_file(&dir, &mut app, &ctx, &tx, "engine.execute", call, "Rib");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `file.save_as` with `overwrite` onto a dedicated assistant's part.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn main_save_as_overwrites_no_part_of_a_dedicated() {
+    let (dir, mut app, ctx, tx) = main_beside_dedicated_parts("main-save-as", &["Rib.scprt"]);
+    let call = json!({"command": "file.save_as", "params": {"path": dir.join("Rib.scprt"), "overwrite": true}, "allow_paths": [&dir]});
+    main_writes_no_file(&dir, &mut app, &ctx, &tx, "engine.execute", call, "Rib");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A part one assistant changes and saves comes into the assembly another assistant owns, once that
+/// assembly is shown: the parent is free, not cut off.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_assembly_takes_the_part_another_assistant_saved() {
+    let (dir, mut app, ctx, part_id) = part_shared_by_two_assemblies("dedicated-parent-updates");
+    app.preferences.update_changed_links = true;
+    let (_asm_script, _asm_tx, _) = give_dedicated(&mut app, &ctx, 3);
+    let bodies = app.session.model.state().bodies.len();
+    let (_part_script, part_tx, _) = give_dedicated(&mut app, &ctx, 1);
+    for request in [box_in(&part_id, 40.0), json!({"document": part_id, "command": "file.save", "params": {}, "allow_paths": [&dir]})] {
+        let done = pump_and_drain_reply(&mut app, &ctx, &ask(&part_tx, "engine.execute", request));
+        assert_eq!(done["ok"], true, "{done}");
+    }
+    crate::documents::switch(&mut app, 3);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while app.session.model.state().bodies.len() == bodies {
+        poll(&mut app, &ctx);
+        app.drain_control(&ctx);
+        app.now += 1.0;
+        crate::file_load::tick(&mut app, &ctx);
+        app.poll_control_jobs(&ctx);
+        assert!(std::time::Instant::now() < deadline, "the assembly did not take the saved part");
+        std::thread::yield_now();
+    }
+    assert_eq!(app.session.model.state().bodies.len(), bodies + 1);
+    assert_eq!(dedicated_count(&app), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The design a request names decides, not the one shown: with a part another assistant reserved in
+/// front, `component.update_links` on the assistant's own assembly runs, and a write that names
+/// nothing, and so lands on that part, is refused.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_refusal_is_about_the_named_design_not_the_shown_one() {
+    let (dir, mut app, ctx, part_id) = part_shared_by_two_assemblies("dedicated-named-design");
+    let part_tab = app.docs.slot(1).unwrap().tab;
+    let one_id = app.docs.slot(2).unwrap().session.document_id.clone();
+    let (_one_script, one_tx, one_tab) = give_dedicated(&mut app, &ctx, 2);
+    let (_two_script, two_tx, two_tab) = give_dedicated(&mut app, &ctx, 3);
+    let reserved = pump_and_drain_reply(&mut app, &ctx, &ask(&two_tx, "engine.execute", box_in(&part_id, 40.0)));
+    assert_eq!(reserved["ok"], true, "{reserved}");
+    assert_eq!(app.docs.dedicated_writes.owners(), [two_tab]);
+
+    set_dedicated_working_tab(&mut app, one_tab, part_tab);
+    let part_index = app.docs.tab_index(part_tab).unwrap();
+    crate::documents::switch(&mut app, part_index);
+    assert_eq!(dedicated_working_tab(&app, one_tab), Some(part_tab));
+    let update = json!({"document": one_id, "command": "component.update_links", "params": {}, "allow_paths": [&dir]});
+    let updated = pump_and_drain_reply(&mut app, &ctx, &ask(&one_tx, "engine.execute", update));
+    assert_eq!(updated["ok"], true, "the shown part does not hold the named assembly: {updated}");
+    let unnamed = pump_and_drain_reply(&mut app, &ctx, &ask(&one_tx, "engine.execute", boxed(80.0)));
+    assert_eq!(unnamed["ok"], false, "{unnamed}");
+    assert!(unnamed["error"].as_str().is_some_and(|e| e.contains("shared_part") && e.contains("asm_two")), "{unnamed}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What another assistant wrote in a shared part while this turn only read it stays a step of its
+/// own: it is never merged into, or undone with, what this turn writes there afterwards.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_turn_keeps_what_another_wrote_in_a_shared_part_out_of_its_undo_step() {
+    let (dir, mut app, ctx, part_id) = part_shared_by_two_assemblies("dedicated-foreign-undo");
+    let part_tab = app.docs.slot(1).unwrap().tab;
+    let (one_script, one_tx, _) = give_dedicated(&mut app, &ctx, 2);
+    let (two_script, two_tx, two_tab) = give_dedicated(&mut app, &ctx, 3);
+    set_dedicated_working_tab(&mut app, two_tab, part_tab);
+
+    let wrote = pump_and_drain_reply(&mut app, &ctx, &ask(&one_tx, "engine.execute", box_in(&part_id, 40.0)));
+    assert_eq!(wrote["ok"], true, "{wrote}");
+    ended(&one_script, "");
+    poll(&mut app, &ctx);
+    let part = &mut app.docs.slot_for_tab_mut(part_tab).unwrap().session;
+    part.execute("file.save", &json!({})).unwrap();
+    let steps = part.undo.len();
+
+    for x in [80.0, 120.0] {
+        let wrote = pump_and_drain_reply(&mut app, &ctx, &ask(&two_tx, "engine.execute", boxed(x)));
+        assert_eq!(wrote["ok"], true, "{wrote}");
+    }
+    ended(&two_script, "");
+    poll(&mut app, &ctx);
+    assert_eq!(app.docs.slot_for_tab(part_tab).unwrap().session.undo.len(), steps + 1, "its two edits are one step after the other's");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A tab takes a dedicated assistant whether a design it links, or an assembly that links it, has
+/// one; only while another one is writing its design is it refused (#25499).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_assistant_opens_above_and_below_another_unless_that_one_writes_the_design() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-dedicated-nested-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    let child = saved_design(&dir, "child", &[]);
+    let child_id = child.document_id.clone();
+    let sub_asm = saved_design(&dir, "sub_asm", &["child"]);
+    let master = saved_design(&dir, "master_asm", &["sub_asm"]);
+    for design in [master, sub_asm, child] {
+        crate::documents::open_tab(&mut app, design).unwrap();
+    }
+    // Tab 1 = master_asm, tab 2 = sub_asm (dedicated), tab 3 = child.
+    let (_script, tx, _) = give_dedicated(&mut app, &ctx, 2);
+    for other in [1, 3] {
+        crate::documents::switch(&mut app, other);
+        open_dedicated_chat(&mut app, None);
+        assert!(app.docs.active_dedicated_chat, "tab {other}");
+        assert_eq!(dedicated_count(&app), 2);
+        close_dedicated_chat(&mut app);
+    }
+
+    crate::documents::switch(&mut app, 2);
+    let wrote = pump_and_drain_reply(&mut app, &ctx, &ask(&tx, "engine.execute", box_in(&child_id, 40.0)));
+    assert_eq!(wrote["ok"], true, "{wrote}");
+    crate::documents::switch(&mut app, 3);
     app.status = None;
     open_dedicated_chat(&mut app, None);
-    assert!(!app.docs.active_dedicated_chat, "parent MasterAsm containing dedicated SubAsm must not allow dedicating");
-    assert_eq!(app.docs.active, 0);
-    assert!(!app.docs.slot(2).unwrap().dedicated_chat);
-    assert!(app.docs.slot(1).unwrap().dedicated_chat);
-    assert!(app.status.as_ref().is_some_and(|(_, _, is_err)| *is_err), "expected error status when dedicating enclosing parent");
-
+    assert!(!app.docs.active_dedicated_chat);
+    assert!(app.status.as_ref().is_some_and(|(_, _, is_err)| *is_err), "the refusal is shown");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -14066,7 +14437,8 @@ fn foreground_plugin_run_respects_linked_hierarchy_reservation_before_apply() {
 }
 
 /// `background_lock_info` indexes owner/descendant keys directly from `DedicatedSubtree` without
-/// pairwise path canonicalization and detects shared paths across Dedicated owners (#4851549720).
+/// pairwise path canonicalization: Main is kept out of each, and a part two Dedicated owners link
+/// is held for neither until one writes it (#4851549720).
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn background_lock_info_uses_cached_keys_for_locked_and_shared_paths() {
@@ -14117,8 +14489,12 @@ fn background_lock_info_uses_cached_keys_for_locked_and_shared_paths() {
     let excl_slot = app.docs.slot_for_tab(excl_tab).unwrap();
     let shared_slot = app.docs.slot_for_tab(shared_tab).unwrap();
     assert!(check_background_slot_lock(&info, excl_slot, true).is_some_and(|e| e.contains("Asm1")));
-    assert!(check_background_slot_lock(&info, excl_slot, false).is_none());
-    assert!(check_background_slot_lock(&info, shared_slot, false).is_some_and(|e| e.contains("shared ownership")));
+    assert!(check_background_slot_lock(&info, shared_slot, true).is_some_and(|e| e.contains("Asm1")));
+    let (write, _reply) = ControlRequest::new("engine.execute", boxed(0.0));
+    for slot in [excl_slot, shared_slot] {
+        assert!(admit_background_request(&info, slot, &write, true).is_some_and(|e| e.contains("write-locked")));
+        assert!(admit_background_request(&info, slot, &write, false).is_none());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
