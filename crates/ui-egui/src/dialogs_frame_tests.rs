@@ -2765,6 +2765,11 @@ fn several_corners_are_set_at_once() {
     let m = member(h.app.dialog.as_mut().unwrap());
     set_corners(m, &picks, None, None, Some(false));
     assert!(m.overrides.iter().all(|o| o.coped.is_none()), "the frame's: {:?}", m.overrides.iter().map(|o| o.coped).collect::<Vec<_>>());
+    // A mitre can't be coped, so it saves no Coped; the butt beside it does.
+    set_corners(m, &picks[..1], Some(corner_type("mitre")), None, None);
+    set_corners(m, &picks, None, None, Some(true));
+    let coped = |m: &Member, pick: &Sel| m.overrides.iter().find(|o| o.pick == *pick).unwrap().coped;
+    assert_eq!((coped(m, &picks[0]), coped(m, &picks[1])), (None, Some(true)), "the mitre, then the butt");
     // One corner alone has only its own rows.
     let d = h.app.dialog.as_mut().unwrap();
     d.inputs[2].items.truncate(1);

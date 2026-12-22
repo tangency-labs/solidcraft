@@ -1254,9 +1254,10 @@ fn corners_together(
 }
 
 /// Give each of the corners `picks` type `corner`, gap `gap` (empty: the frame's) and Coped `coped`, each when given.
-/// A Coped equal to the frame's is the frame's: those corners follow it.
+/// A Coped equal to the frame's is the frame's: those corners follow it. Only a corner whose type can be coped (a butt,
+/// or Auto's) takes it, as its own tick does.
 fn set_corners(m: &mut Member, picks: &[Sel], corner: Option<usize>, gap: Option<&str>, coped: Option<bool>) {
-    let frame = m.coped;
+    let (frame, frame_coped) = (m.corner, m.coped);
     for o in m.overrides.iter_mut().filter(|o| picks.contains(&o.pick)) {
         if let Some(c) = corner {
             o.corner = c;
@@ -1264,8 +1265,8 @@ fn set_corners(m: &mut Member, picks: &[Sel], corner: Option<usize>, gap: Option
         if let Some(g) = gap {
             o.gap = g.to_string();
         }
-        if let Some(c) = coped {
-            o.coped = (c != frame).then_some(c);
+        if let Some(c) = coped.filter(|_| frame != NONE && override_flips(override_type(o.corner, frame))) {
+            o.coped = (c != frame_coped).then_some(c);
         }
     }
 }
