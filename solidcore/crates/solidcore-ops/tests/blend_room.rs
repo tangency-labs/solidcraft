@@ -3223,6 +3223,7 @@ fn a_strip_with_something_on_it_is_still_refused() {
     ] {
         let before = b.volume(1e-12).unwrap();
         for (kind, size) in [(Blend::Chamfer, 3.0), (Blend::Round, 6.0)] {
+            let b = b.copy().unwrap();
             let edges = [edge_at(&b, [3.0, 20.0, z]), edge_at(&b, [0.0, 17.0, z])];
             let made = blend(&b, kind, &edges, &[size; 2], &[], Corners::Filled);
             if what == "notch" && kind == Blend::Chamfer {
