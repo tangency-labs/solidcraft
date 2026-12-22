@@ -1910,6 +1910,57 @@ fn midpoint_rejects_wrong_picks_without_changing_the_sketch() {
     }
 }
 
+/// MidPoint given another sketch's line by its bare id, while a 3D sketch is edited (#29512): the
+/// refusal says the id is not in that sketch and gives the reference that names the line. It names
+/// a sketch only when exactly one has the id, and the command never picks the sketch itself.
+#[test]
+fn midpoint_refusal_says_how_to_name_a_line_of_another_sketch() {
+    let cmd = "sketch.constraint.midpoint";
+    let design = |names: &[&str]| {
+        let mut s = Session::default();
+        for name in names {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": *name}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 20], [40, 20]], "ids": ["guide"], "infer": false}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "sketch.create3d", json!({"name": "Spatial"}));
+        run(&mut s, "sketch.point", json!({"point": [7, 9], "id": "p", "connect": false}));
+        s
+    };
+    let refused = |s: &mut Session, params: &Value| {
+        let before = s.doc.to_json();
+        let e = s.execute(cmd, params).unwrap_err().to_string();
+        assert_eq!(s.doc.to_json(), before, "{params}: a refusal changes nothing");
+        assert!(e.contains("unknown sketch point or curve `guide`: it is not in the sketch being edited"), "{params}: {e}");
+        e
+    };
+    let forms = [json!({"a": "p", "b": "guide"}), json!({"a": "guide", "b": "p"}), json!({"point": "p", "line": "guide"})];
+
+    for params in &forms {
+        let mut s = design(&["Reference"]);
+        let owner = s.doc.features.iter().find(|f| f.name == "Reference").unwrap().id;
+        let e = refused(&mut s, params);
+        assert!(e.contains("`Reference`"), "{e}");
+        // The reference in the message is what the command takes.
+        let given: Value = serde_json::from_str(&e[e.find('{').unwrap()..=e.rfind('}').unwrap()]).unwrap();
+        assert_eq!(given, json!({"sketch": owner, "curve": "guide"}), "{e}");
+        run(&mut s, cmd, json!({"a": "p", "b": given}));
+        let sk = sketch(&s);
+        let p = sk.point(sk.resolve_point("p").unwrap()).unwrap();
+        assert!(p.dist(Vec2::new(20.0, 20.0)) < 1e-6, "{p:?} should be the middle of the other sketch's line");
+    }
+
+    // Two sketches have the id, or none does: no sketch is named, and the form still is.
+    let cases: [&[&str]; 2] = [&["Reference", "Other"], &[]];
+    for names in cases {
+        for params in &forms {
+            let e = refused(&mut design(names), params);
+            assert!(!e.contains("`Reference`") && !e.contains("`Other`"), "{e}");
+            assert!(e.contains("\"sketch\"") && e.contains("\"curve\""), "{e}");
+        }
+    }
+}
+
 /// A two-curve constraint picked on one curve twice is refused, leaving the sketch and the undo
 /// history as they were. Parallel, collinear, equal or concentric with itself always held (a
 /// constraint that did nothing); perpendicular or tangent to itself never could, and the refusal
