@@ -382,6 +382,7 @@ fn minimum_radius_compares_mesh_and_exact_face_distances() {
                 corner_normals: corner_normals.into(),
                 fan_diagonals: Default::default(),
                 color: None,
+                placement: None,
             }],
         },
         Some("Imported mesh"),
