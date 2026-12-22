@@ -1652,7 +1652,8 @@ fn regions_sharing_an_arc_whose_tangent_end_is_split_merge_without_a_slit() {
 /// outlines.
 fn text_sketch(text: &str, at: Vec2, height: f64) -> Sketch {
     let mut sk = Sketch::new();
-    let source = LinkSource::Text { text: text.into(), at, height, angle: 0.0, font: None, style: Default::default(), exprs: Default::default() };
+    let source =
+        LinkSource::Text { text: text.into(), at, height, angle: 0.0, font: None, color: None, style: Default::default(), exprs: Default::default() };
     sk.add_link(LinkKind::Text, source, &text_geometry(text, at, height, 0.0).unwrap()).unwrap();
     sk
 }

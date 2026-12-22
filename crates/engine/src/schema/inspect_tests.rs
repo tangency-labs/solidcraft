@@ -1079,6 +1079,46 @@ fn the_command_list_matches_its_schema() {
     assert!(run(&mut warn, "engine.commands", json!({"lst": 1})).is_array());
 }
 
+#[test]
+fn command_list_reports_default_ribbon_placements() {
+    let list = run(&mut Session::default(), "engine.commands", json!({}));
+    let entries = list.as_array().unwrap();
+    let entry = |id: &str| entries.iter().find(|c| c["id"] == id).unwrap();
+    assert!(entry("sketch.create")["ribbon"].as_array().unwrap().contains(&json!({
+        "tab": "Model", "group": "Sketch", "label": "New Sketch", "in_menu": false
+    })));
+    assert_eq!(entry("sketch.create")["label"], "Create Sketch");
+    assert!(entry("parameters.change")["ribbon"].as_array().unwrap().iter().any(|p| p["group"] == "Configure"));
+    assert_eq!(entry("sketch.solve")["ribbon"], json!([]));
+}
+
+#[test]
+fn every_default_ribbon_button_is_in_the_command_list() {
+    let list = run(&mut Session::default(), "engine.commands", json!({}));
+    let specs = crate::command_specs();
+    for section in crate::ribbon::SECTIONS {
+        let (commands, promoted) = crate::ribbon::layout(section.tab, section.panel, &specs).unwrap();
+        for command in commands.iter().take(promoted) {
+            let entry = list.as_array().unwrap().iter().find(|c| c["id"] == command.id).unwrap();
+            let placements = entry["ribbon"].as_array().unwrap();
+            assert!(
+                placements.iter().any(|p| {
+                    p["tab"].as_str().unwrap().eq_ignore_ascii_case(match section.tab {
+                        "DRAWING PARTS" => "Parts & Tables",
+                        tab => tab.strip_prefix("DRAWING ").unwrap_or(tab),
+                    }) && p["group"].as_str().unwrap().eq_ignore_ascii_case(section.panel)
+                        && p["label"] == crate::ribbon::ribbon_button_label(command)
+                        && p["in_menu"] == false
+                }),
+                "{} in {}/{}: {placements:?}",
+                command.id,
+                section.tab,
+                section.panel
+            );
+        }
+    }
+}
+
 /// A misspelt key runs in Warn and is reported, with a reply that still matches its schema.
 #[test]
 fn a_misspelt_key_is_reported_in_warn() {
