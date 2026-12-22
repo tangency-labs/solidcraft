@@ -19494,7 +19494,7 @@ mod tests {
         let mut curves = GpuScene::default();
         isocurves(&mut curves, &app);
         assert!(!curves.lines.is_empty());
-        for line in curves.lines.chunks_exact(32) {
+        for line in curves.lines.as_chunks::<32>().0 {
             let slot = crate::gpu::PaletteIndex(u32::from_le_bytes(line[24..28].try_into().unwrap()));
             assert_eq!(curves.palette.clip_skip(slot), 1);
         }

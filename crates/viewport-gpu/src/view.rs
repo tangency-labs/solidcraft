@@ -8528,7 +8528,7 @@ mod tests {
         img.add_body_region(vec![tri, tri], 65535, 2);
         img.add_body_region(vec![tri], 0, 1);
         let bytes = super::image_vertices(&img);
-        let words = bytes.chunks_exact(super::IMG_SIZE).map(|v| u32::from_le_bytes(v[24..].try_into().unwrap())).collect::<Vec<_>>();
+        let words = bytes.as_chunks::<{ super::IMG_SIZE }>().0.iter().map(|v| u32::from_le_bytes(v[24..].try_into().unwrap())).collect::<Vec<_>>();
         assert_eq!(words, [[9; 3], [0x2ffff; 3], [0x2ffff; 3], [0x10000; 3]].concat());
     }
 
