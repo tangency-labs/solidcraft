@@ -134,14 +134,40 @@ fn try_rounds_read(body: &Body) -> Result<Option<Body>> {
     if read.is_empty() {
         return Ok(None);
     }
+    let mut tori = Vec::new();
     for (i, torus, form) in read {
         let face = record.faces.get_mut(i).ok_or(Error::Exception)?;
         (face.surface, face.nurbs) = match torus {
-            Some(torus) => (torus, Some(form)),
+            Some(torus) => {
+                tori.push(i);
+                (torus, Some(form))
+            }
             None => (form, None),
         };
     }
-    Body::from_record_bare(&record, false, &[]).map(|(read, _)| Some(read))
+    let (read, _) = Body::from_record_bare(&record, false, &[])?;
+    // a torus is kept only where its axis runs the way the form turns: the others are turned over
+    let is_torus = |f: &&Face| matches!(f.surface, Surface::Torus { .. });
+    let (kept, _) = read.to_record()?;
+    let lost: Vec<usize> = tori
+        .into_iter()
+        .filter(|&i| kept.faces.get(i).filter(is_torus).is_none())
+        .collect();
+    if lost.is_empty() {
+        return Ok(Some(read));
+    }
+    for i in lost {
+        if let Some(Surface::Torus { frame, .. }) = record.faces.get_mut(i).map(|f| &mut f.surface)
+        {
+            frame.y_axis = frame.y_axis.map(|y| -y);
+        }
+    }
+    let (over, _) = Body::from_record_bare(&record, false, &[])?;
+    let count = |r: &Record| r.faces.iter().filter(is_torus).count();
+    if count(&over.to_record()?.0) < count(&kept) {
+        return Ok(Some(read));
+    }
+    Ok(Some(over))
 }
 
 /// The record's torus of these numbers, its longitude measured from any direction square to the
