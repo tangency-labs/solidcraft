@@ -192,29 +192,31 @@ pub(super) fn eval_at(c: &NCurve, t: f64) -> Option<Vec3> {
 }
 
 /// The parameter of the point of `c` nearest `p` and its distance: the nearest of nine points
-/// on each knot span, refined by a golden-section search beside it.
+/// on each knot span, refined by a golden-section search between the points either side of it
+/// (which may be on spans of very different widths).
 pub(super) fn nearest_on_curve(c: &NCurve, p: Vec3) -> Option<(f64, f64)> {
     let gap = |t: f64| eval_at(c, t).map_or(f64::INFINITY, |q| (q - p).length());
     let mut breaks: Vec<f64> = c.knots().to_vec();
     breaks.dedup();
-    let mut best: Option<(f64, f64, f64)> = None;
+    let mut samples = vec![*breaks.first()?];
     for pair in breaks.windows(2) {
         let &[a, b] = pair else { continue };
-        if !(b > a) {
-            continue;
-        }
-        let step = (b - a) / 8.0;
-        for i in 0..=8 {
-            let t = a + step * f64::from(i);
-            let d = gap(t);
-            if best.is_none_or(|x| d < x.1) {
-                best = Some((t, d, step));
-            }
+        if b > a {
+            let step = (b - a) / 8.0;
+            samples.extend((1..8).map(|i| a + step * f64::from(i)));
+            samples.push(b);
         }
     }
-    let (t, _, step) = best?;
-    let (first, last) = (*breaks.first()?, *breaks.last()?);
-    let (mut lo, mut hi) = ((t - step).max(first), (t + step).min(last));
+    let mut best: Option<(usize, f64)> = None;
+    for (i, t) in samples.iter().enumerate() {
+        let d = gap(*t);
+        if best.is_none_or(|b| d < b.1) {
+            best = Some((i, d));
+        }
+    }
+    let (i, _) = best?;
+    let at = |i: usize| samples.get(i).or(samples.last()).copied();
+    let (mut lo, mut hi) = (at(i.saturating_sub(1))?, at(i + 1)?);
     let g = 0.5 * (5f64.sqrt() - 1.0);
     for _ in 0..80 {
         let (x, y) = (hi - g * (hi - lo), lo + g * (hi - lo));
@@ -332,4 +334,35 @@ pub fn paired_points(
         }
     }
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line of 20 along x whose knots leave a very short span at its middle, as a tangent joint
+    /// can: the point at 10.4 is on the wide span after it, though the sample nearest it is the
+    /// short span's end. It is found there, at its share of that span.
+    #[test]
+    fn the_nearest_point_beside_a_very_short_span_is_found_on_the_wide_one() {
+        let run = runs::SectionCurve {
+            degree: 1,
+            knots: vec![0.0, 0.0, 0.5, 0.500_001, 1.0, 1.0],
+            points: [0.0, 10.0, 10.00001, 20.0]
+                .iter()
+                .map(|x| [*x, 0.0, 0.0, 1.0])
+                .collect(),
+        };
+        let c = run_curve(&run).unwrap();
+        for (x, t) in [
+            (10.4, 0.500_001 + 0.499_999 * (0.39999 / 9.99999)),
+            (9.6, 0.48),
+        ] {
+            let (at, gap) = nearest_on_curve(&c, Vec3::new(x, 0.0, 0.0)).unwrap();
+            assert!(
+                gap < 1e-9 && (at - t).abs() < 1e-9,
+                "{at} for {t}, {gap} off"
+            );
+        }
+    }
 }
