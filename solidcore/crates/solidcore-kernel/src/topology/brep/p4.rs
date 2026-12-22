@@ -2013,10 +2013,12 @@ fn do_stitching(
 /// topology of `faces` when given; `None` entries are skipped) within
 /// `xsect_tol_3d`, with spine edges allowed when `allow_spine_edges`.
 ///
-/// Not upstream: each edge the stitch joined covers its UV trims when it ends
-/// ([`eu3::cover_joined_trims`]). The stitch itself covers only the faces without a trim
-/// ([`eu3::cover_joined_faces`]), and [`crate::topology::brep::p5::stitch_and_orient`], whose
-/// orientation rewrites the trims, covers them after it; here no orientation follows.
+/// Not upstream: when it ends, each edge the stitch joined is raised to the proved distance of
+/// its UV trims, where that is enclosed, within the B-rep check's limit and its tube reaches
+/// nothing the edge does not bound ([`eu3::cover_joined_trims`]; any other edge keeps its
+/// tolerance, for the check to see). The stitch itself covers only the faces without a trim
+/// ([`eu3::cover_joined_faces`]). A caller that orients the faces afterwards keeps the cover:
+/// reversing a surface mirrors its trims, which moves no point of their images.
 ///
 /// # Errors
 ///
@@ -2075,7 +2077,7 @@ pub(crate) fn stitch_faces_exact_sweep(
 
 /// Sew at an explicitly requested gap limit. Unlike construction stitching, entity
 /// tolerances do not widen the distance at which vertices and edges can be paired. Each edge
-/// it joined covers its UV trims when it ends, as in [`stitch_faces`].
+/// it joined is raised to its UV trims as in [`stitch_faces`].
 ///
 /// # Errors
 /// Those of [`stitch_faces`].
