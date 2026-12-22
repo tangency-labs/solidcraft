@@ -169,10 +169,10 @@ fn a_corner_on_the_spheres_pole_rounds_as_one_on_its_equator() {
 }
 
 /// Fewer than three of the edges at the pole rounded: no patch there, and the seam is turned off
-/// the box's next corner, without which these are refused ("not a closed solid", as in 0.69.0).
+/// the box's next corner, without which all but the two arcs are refused, as in 0.69.0.
 #[test]
 fn rounds_that_only_end_at_the_spheres_pole_build_as_on_its_equator() {
-    let [arc, other_arc, upright] = AT_CORNER;
+    let [arc, other_arc, _] = AT_CORNER;
     let next_arc = [20.0, 8.0, (50.0_f64 * 50.0 - 464.0).sqrt()];
     let next_upright = [20.0, 0.0, 60.0];
     for r in [2.0, 4.0, 6.0] {
@@ -181,7 +181,7 @@ fn rounds_that_only_end_at_the_spheres_pole_build_as_on_its_equator() {
             (vec![arc, next_arc], Some(534796.874)),
             (vec![arc, next_arc, next_upright], Some(534695.644)),
             (vec![arc, other_arc], None),
-            (vec![arc, upright], None),
+            (vec![arc, next_upright], Some(534672.991)),
         ] {
             let v = same_at_pole_and_equator(&picks, r);
             if let (Some(want), true) = (at_4, r == 4.0) {
