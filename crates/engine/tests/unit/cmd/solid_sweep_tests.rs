@@ -14,6 +14,11 @@ fn volume_of(s: &Session, name: &str) -> f64 {
     solidcraft_kernel::measure(&b.body).unwrap().volume
 }
 
+/// How far apart two points are.
+fn apart(a: cad_values::Vec3, b: cad_values::Vec3) -> f64 {
+    (a.x - b.x).hypot(a.y - b.y).hypot(a.z - b.z)
+}
+
 /// A 60 x 40 x 10 plate, `Plate`, its top face at z = 10.
 fn plate() -> Session {
     let mut s = crate::session();
@@ -275,7 +280,7 @@ fn a_sweep_in_a_turned_component_redefines_from_world_directions() {
             }
         }
         let after = (middle(&s, "Slid"), middle(&s, "Turned"));
-        assert!((after.0 - before.0).len() < 1e-6 && (after.1 - before.1).len() < 1e-6, "{active:?}: {before:?} {after:?}");
+        assert!(apart(after.0, before.0) < 1e-6 && apart(after.1, before.1) < 1e-6, "{active:?}: {before:?} {after:?}");
         // The component's x is the world's y: -X is saved as (0, 1, 0), which in the world is +Y.
         let (id, mut params) = made.into_iter().next().unwrap();
         params["direction"] = json!([0, 1, 0]);
@@ -309,7 +314,7 @@ fn a_redefine_with_the_saved_numbers_is_read_in_the_world() {
         let solidcraft_doc::FeatureKind::SolidSweep { axis, origin, .. } = &s.doc.feature(id).unwrap().kind else { panic!("no solid sweep") };
         let saved = if name == "Slid" { solidcraft_doc::literal_dir(axis).unwrap() } else { cad_values::Vec3::X * origin[0].trim().parse().unwrap() };
         let want = cad_values::Vec3::X * if name == "Slid" { 1.0 } else { 10.0 };
-        assert!((saved - want).len() < 1e-9, "{name}: saved {axis:?} {origin:?}");
+        assert!(apart(saved, want) < 1e-9, "{name}: saved {axis:?} {origin:?}");
         run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.solid_sweep", "params": edit}));
         run(&mut s, "solid.solid_sweep", new);
         let world = s.world_state().unwrap();
@@ -318,6 +323,6 @@ fn a_redefine_with_the_saved_numbers_is_read_in_the_world() {
             solidcraft_kernel::measure(&b.body).unwrap().centroid
         };
         let (edited, made) = (middle(name), middle(&format!("{name} new")));
-        assert!((edited - made).len() < 1e-6, "{name}: {edited:?}, a new one {made:?}");
+        assert!(apart(edited, made) < 1e-6, "{name}: {edited:?}, a new one {made:?}");
     }
 }
