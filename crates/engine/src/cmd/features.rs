@@ -5796,7 +5796,9 @@ fn pattern_sources(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<solidcraft_
     }
     let bodies = string_list(cmd, p, "bodies")?;
     if bodies.is_empty() {
-        return Ok((source_features(s, p, cmd)?, empty()));
+        let features = source_features(s, p, cmd)?;
+        construction_pattern_alone(s, p, &features, cmd)?;
+        return Ok((features, empty()));
     }
     let resolved = placed_bodies(s, bodies, cmd)?;
     let st = s.model.state();
@@ -5804,6 +5806,23 @@ fn pattern_sources(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<solidcraft_
         return Err(bad(cmd, format!("no body `{b}`")));
     }
     Ok((Vec::new(), resolved))
+}
+
+/// Construction geometry is copied on its own (#26900): with nothing else, its copies not joined,
+/// named by their source, and every one of them made.
+fn construction_pattern_alone(s: &Session, p: &Value, features: &[solidcraft_doc::FeatureId], cmd: &str) -> Result<()> {
+    let construction = features.iter().filter(|id| s.doc.feature(id.0).is_some_and(|f| f.kind.is_construction())).count();
+    if construction == 0 {
+        return Ok(());
+    }
+    if construction < features.len() {
+        return Err(bad(cmd, "construction geometry is copied on its own: make another pattern for the features"));
+    }
+    let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+    if let Some(key) = ["join", "body_names", "body_name_template", "skip", "skip_members"].into_iter().find(|key| given(key)) {
+        return Err(bad(cmd, format!("`{key}` is for bodies: a pattern of construction geometry makes construction geometry")));
+    }
+    Ok(())
 }
 
 fn picks_faces(p: &Value) -> bool {
@@ -7100,6 +7119,10 @@ pub(super) fn plane_param_named(s: &Session, v: Option<&Value>, cmd: &str, key: 
     let plane_named = |r: &str| s.doc.find_one_feature_in(r, Some(s.active_component), is_plane);
     let construction = |r: &str| match plane_named(r) {
         Ok(Some(f)) => Ok(PlaneRef::Construction { feature: f.id.into(), placement: None }),
+        // A pattern's copy of a construction plane, by its name or id (#26900).
+        Ok(None) if let Some(id) = super::construct::copy_named(s, r, |g| matches!(g, solidcraft_doc::construct::ConstructGeom::Plane(_))) => {
+            Ok(PlaneRef::Construction { feature: id.into(), placement: None })
+        }
         Ok(None) => match s.doc.find_feature(r) {
             Some(f) => Err(bad(cmd, format!("`{key}`: `{}` is not a construction plane (a plane is {WANT})", f.name))),
             None => Err(bad(cmd, format!("`{key}`: no plane `{r}` (a plane is {WANT})"))),

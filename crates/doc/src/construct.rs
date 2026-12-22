@@ -417,10 +417,36 @@ fn construct<'a>(ctx: &Ctx<'a>, id: crate::FeatureId) -> Result<&'a ConstructGeo
         .ok_or_else(|| DocError::Unknown(format!("construction `{}` (it must come earlier in the timeline)", ctx.doc.feature_label(id.0))))
 }
 
-/// The component of the construction feature `feature`, whose frame its geometry is in. A deleted
-/// feature reads as the reading feature's component.
+/// The component of the construction feature `feature`, whose frame its geometry is in. A copy is
+/// in its pattern's. A deleted feature reads as the reading feature's component.
 fn construct_owner(ctx: &Ctx, feature: u64) -> u64 {
-    ctx.doc.feature(feature).map_or(ctx.component, |f| f.component)
+    ctx.doc.feature(made_by(feature)).map_or(ctx.component, |f| f.component)
+}
+
+/// Copies of construction geometry a pattern makes (#26900) are construction geometry of their own
+/// without a feature: each is known by an id this bit marks, out of reach of feature ids, which
+/// holds the pattern's id, which of its sources it copies and the instance (2 and up; the source is
+/// the first). So a copy keeps its id when the pattern's count changes, and a reference to it is
+/// one to the pattern.
+const COPY: u64 = 1 << 62;
+/// The most copies of each source, and the most sources, a pattern's copy ids hold.
+pub const MAX_COPIES: usize = (1 << 12) - 1;
+
+/// The id of instance `instance` (2 and up) of source `source` of pattern `pattern`.
+pub fn copy_id(pattern: u64, source: usize, instance: usize) -> Option<u64> {
+    (pattern < 1 << 38 && source <= MAX_COPIES && (2..=MAX_COPIES).contains(&instance))
+        .then_some(COPY | pattern << 24 | (source as u64) << 12 | instance as u64)
+}
+
+/// The pattern, source and instance of copy `id`; `None` for any other id.
+pub fn copy_of(id: u64) -> Option<(u64, usize, usize)> {
+    let instance = (id & 0xfff) as usize;
+    (id >> 62 == 1 && instance >= 2).then_some(((id >> 24) & ((1 << 38) - 1), ((id >> 12) & 0xfff) as usize, instance))
+}
+
+/// The feature that makes the construction geometry `id`: its pattern for a copy, else itself.
+pub fn made_by(id: u64) -> u64 {
+    copy_of(id).map_or(id, |(pattern, ..)| pattern)
 }
 
 /// The body and face a face reference picks, as the model is now.

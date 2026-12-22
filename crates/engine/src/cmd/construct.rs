@@ -362,6 +362,9 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
                 // Kept by its id (#28953): an id or a name finds the axis here, once.
                 match construction_feature(s, a, "construction axis", cmd)? {
                     Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => GeoRef::Axis { feature: f.id.into() },
+                    None if let Some(id) = copy_named(s, a, |g| matches!(g, solidcraft_doc::construct::ConstructGeom::Axis { .. })) => {
+                        GeoRef::Axis { feature: id.into() }
+                    }
                     // A component origin axis: saved as its datum, so it follows the placement.
                     _ => match crate::origins::datum(a).filter(|d| matches!(d.item, DatumItem::X | DatumItem::Y | DatumItem::Z)) {
                         Some(datum) => GeoRef::Datum { datum },
@@ -373,6 +376,9 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
         Ok(GeoForm::ConstructPoint(n)) => {
             match construction_feature(s, n, "construction point", cmd)? {
                 Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => GeoRef::ConstructPoint { feature: f.id.into() },
+                None if let Some(id) = copy_named(s, n, |g| matches!(g, solidcraft_doc::construct::ConstructGeom::Point(_))) => {
+                    GeoRef::ConstructPoint { feature: id.into() }
+                }
                 // A component origin's O point: its datum, so it follows the placement.
                 _ => match crate::origins::datum(n).filter(|d| d.item == DatumItem::O) {
                     Some(datum) => GeoRef::Datum { datum },
@@ -415,6 +421,14 @@ pub(crate) fn construction_feature<'a>(s: &'a Session, key: &str, what: &str, cm
         let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         bad(cmd, format!("several construction features are called `{key}` (ids {ids}): give the {what}'s id"))
     })
+}
+
+/// A pattern's copy of construction geometry (#26900) that `kind` takes, by its name ("Plane1 (2)")
+/// or its id. It has no feature, so [`construction_feature`] does not find it.
+pub(crate) fn copy_named(s: &Session, key: &str, kind: impl Fn(&solidcraft_doc::construct::ConstructGeom) -> bool) -> Option<u64> {
+    let st = s.model.state();
+    let mut found = st.construct.iter().filter(|c| solidcraft_doc::construct::copy_of(c.feature).is_some() && kind(&c.geom));
+    found.find(|c| c.name == key || c.feature.to_string() == key).map(|c| c.feature)
 }
 
 fn t_param(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Expr> {

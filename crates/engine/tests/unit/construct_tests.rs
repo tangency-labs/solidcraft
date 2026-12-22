@@ -3391,3 +3391,72 @@ fn reverse_must_be_true_or_false() {
         assert_eq!(*s.doc, before);
     }
 }
+
+/// #26900: Pattern on Path copies construction planes and points, as Fusion's Construction Geometry
+/// object type does. Each copy is construction geometry of its own, named after its source and
+/// instance ("T (2)"), that a sketch can stand on; the copies and what stands on them follow the
+/// pattern when its spacing changes.
+#[test]
+fn pattern_on_path_copies_construction_geometry_that_can_be_sketched_on() {
+    let mut s = Session::default();
+    let quarter = std::f64::consts::PI * 5.0;
+    run(&mut s, "parameters.add", json!({"name": "step", "expression": format!("{quarter} mm")}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 40, "body_name": "Post"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [10, 0, 20]}, "name": "T"}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [10, 0, 30]}, "name": "P"}));
+    let params =
+        json!({"features": ["T", "P"], "path_body": "Post", "path_edges": [[0, 10, 40]], "count": 4, "spacing": "step", "orientation": "path"});
+    run(&mut s, "solid.pattern.path", params);
+    let round = |p: Vec3, z: f64| ((p.x * p.x + p.y * p.y).sqrt() - 10.0).abs() < 1e-6 && (p.z - z).abs() < 1e-6;
+    let mut seen = vec![plane(&s, "T").origin];
+    for k in 2..=4 {
+        let (t, p) = (plane(&s, &format!("T ({k})")), point(&s, &format!("P ({k})")));
+        assert!(round(t.origin, 20.0) && parallel(t.normal(), Vec3::new(t.origin.x, t.origin.y, 0.0)), "T ({k}) touches the side: {t:?}");
+        assert!(round(p, 30.0), "P ({k}) is on the side: {p:?}");
+        assert!(seen.iter().all(|q| q.dist(t.origin) > 1.0), "T ({k}) is a copy of its own: {t:?}");
+        seen.push(t.origin);
+    }
+    assert!(near(plane(&s, "T").origin, Vec3::new(10.0, 0.0, 20.0)), "the source stays");
+    let sk = run(&mut s, "sketch.create", json!({"plane": "T (2)"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let on = |s: &Session| s.world_state().unwrap().sketch(sk).unwrap().plane.origin;
+    let was = plane(&s, "T (2)").origin;
+    assert!(near(on(&s), was), "the sketch stands on the copy: {:?}", on(&s));
+    run(&mut s, "parameters.change", json!({"name": "step", "expression": format!("{} mm", quarter / 2.0)}));
+    let now = plane(&s, "T (2)").origin;
+    assert!(now.dist(was) > 1.0 && round(now, 20.0), "the copy follows the spacing: {now:?}");
+    assert!(near(on(&s), now), "the sketch follows the copy: {:?}", on(&s));
+}
+
+/// #26900: construction geometry is copied on its own. A pattern of it and of a solid feature, or
+/// one asked to join its copies, is refused and adds nothing.
+#[test]
+fn a_pattern_of_construction_geometry_takes_nothing_else() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 40, "body_name": "Post"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [10, 0, 20]}, "name": "T"}));
+    let path = json!({"path_body": "Post", "path_edges": [[0, 10, 40]], "count": 3, "spacing": 10});
+    let count = s.doc.features.len();
+    for (extra, why) in [(json!({"features": ["T", "Cylinder1"]}), "with a solid feature"), (json!({"features": ["T"], "join": true}), "joined")] {
+        let mut params = path.clone();
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let e = s.execute("solid.pattern.path", &params).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("construction geometry"), "{why}: {e}");
+    }
+    assert_eq!(s.doc.features.len(), count, "nothing is added");
+}
+
+/// #26900: a circular pattern copies construction geometry too, about its axis.
+#[test]
+fn a_circular_pattern_copies_a_construction_point_round_its_axis() {
+    let mut s = Session::default();
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [10, 0, 5]}, "name": "P"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["P"], "axis": "Z", "count": 3, "angle": "360 deg"}));
+    let (c, d) = (120.0_f64.to_radians().det_cos() * 10.0, 120.0_f64.to_radians().det_sin() * 10.0);
+    assert!(
+        near(point(&s, "P (2)"), Vec3::new(c, d, 5.0)) && near(point(&s, "P (3)"), Vec3::new(c, -d, 5.0)),
+        "{:?} {:?}",
+        point(&s, "P (2)"),
+        point(&s, "P (3)")
+    );
+}

@@ -9881,6 +9881,13 @@ impl Document {
     /// How an error names the feature `id` a reference keeps: its name, or the name it had when
     /// it was deleted (#28953), or the bare id when neither is known.
     pub fn feature_label(&self, id: u64) -> String {
+        // A pattern's copy of construction geometry: its source's name and its instance (#26900).
+        if let Some((pattern, source, instance)) = crate::construct::copy_of(id)
+            && let Some(FeatureKind::Pattern { features, .. }) = self.feature(pattern).map(|f| &f.kind)
+            && let Some(source) = features.get(source)
+        {
+            return format!("{} ({instance})", self.feature_label(source.0));
+        }
         match self.feature(id) {
             Some(f) => f.name.clone(),
             None => self.deleted_feature_names.get(&id).cloned().unwrap_or_else(|| format!("#{id}")),

@@ -6347,6 +6347,23 @@ fn construct_digest(
         });
         // A sketch's links to construction geometry carry plain feature ids (#28953).
         json_construction_ids(&json, &mut ids);
+        // A pattern's copy of construction geometry (#26900): as it came out, else its pattern.
+        for &copy in ids.iter().filter(|&&id| crate::construct::copy_of(id).is_some()) {
+            if !seen.insert(copy) {
+                continue;
+            }
+            named = true;
+            copy.hash(&mut h);
+            match st.map(|st| st.construct.iter().filter(|x| x.feature == copy).collect::<Vec<_>>()).filter(|v| !v.is_empty()) {
+                Some(done) => serde_json::to_string(&done).unwrap_or_default().hash(&mut h),
+                None => {
+                    if let Some(pattern) = doc.feature(crate::construct::made_by(copy)) {
+                        fingerprint(doc, 0, pattern, vals, false, &digests.texts_only()).hash(&mut h);
+                        todo.push(pattern);
+                    }
+                }
+            }
+        }
         for c in constructions
             .iter()
             .filter_map(|&idx| doc.features.get(idx))
@@ -28941,6 +28958,58 @@ fn pattern_total_extent(
     Ok(resolved)
 }
 
+/// Whether a pattern copies construction geometry (#26900): every one of `features` is a
+/// construction plane, axis or point. One that copies it with anything else is refused.
+fn construction_sources(doc: &Document, features: &[FeatureId]) -> Result<bool> {
+    let construction = |id: &FeatureId| doc.feature(id.0).is_some_and(|g| g.kind.is_construction());
+    match features.iter().filter(|id| construction(id)).count() {
+        0 => Ok(false),
+        n if n == features.len() => Ok(true),
+        _ => Err(DocError::Invalid("a pattern copies construction geometry on its own: make another pattern for the features".into())),
+    }
+}
+
+/// Where a pattern of construction geometry sits: its first source's origin, axis origin or point.
+fn construction_seed(st: &ModelState, features: &[FeatureId]) -> Option<Vec3> {
+    let first = features.first()?;
+    st.construct.iter().find(|c| c.feature == first.0).map(|c| match &c.geom {
+        crate::construct::ConstructGeom::Plane(p) => p.origin,
+        crate::construct::ConstructGeom::Axis { origin, .. } => *origin,
+        crate::construct::ConstructGeom::Point(p) => *p,
+    })
+}
+
+/// Pattern `f` of construction geometry (#26900): each copy of each of `features` is construction
+/// geometry of its own, known by its copy id ([`crate::construct::copy_id`]) and named after its
+/// source and instance, "Plane1 (2)". The sources are of the pattern's own component.
+fn pattern_constructions(doc: &Document, vals: &BTreeMap<String, Value>, st: &mut ModelState, f: &Feature, features: &[FeatureId]) -> Result<()> {
+    let mats = own_copies(doc, vals, st, f)?;
+    if mats.len() >= crate::construct::MAX_COPIES || features.len() > crate::construct::MAX_COPIES {
+        return Err(DocError::Invalid(format!("a pattern makes at most {} copies of construction geometry", crate::construct::MAX_COPIES - 1)));
+    }
+    let mut copies = Vec::with_capacity(mats.len() * features.len());
+    for (k, id) in features.iter().enumerate() {
+        if doc.feature(id.0).is_some_and(|g| g.component != f.component) {
+            return Err(DocError::Invalid(format!(
+                "`{}` is in another component: a pattern copies construction geometry of its own",
+                doc.feature_label(id.0)
+            )));
+        }
+        let source = st
+            .construct
+            .iter()
+            .find(|c| c.feature == id.0)
+            .ok_or_else(|| DocError::Unknown(format!("construction `{}` (it must come earlier in the timeline)", doc.feature_label(id.0))))?;
+        for (i, m) in mats.iter().enumerate() {
+            let feature = crate::construct::copy_id(f.id, k, i + 2).ok_or_else(|| DocError::Invalid("the pattern's id is out of range".into()))?;
+            let name = format!("{} ({})", source.name, i + 2);
+            copies.push(crate::construct::Construct { feature, name, geom: source.geom.placed(m), bodies: Vec::new() });
+        }
+    }
+    st.construct.extend(copies);
+    Ok(())
+}
+
 /// The transforms of a pattern's or mirror's own copies, in its component's frame.
 fn own_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Mat>> {
     match &f.kind {
@@ -28948,6 +29017,8 @@ fn own_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f
             let seed = components.first().and_then(|id| occurrence_origin(doc, f.component, *id, seeds)).or_else(|| {
                 (components.is_empty() && doc.is_component_pattern(f.id)).then(|| chained_pattern_seed_origin(doc, f.component, features)).flatten()
             });
+            // Construction geometry is measured along a path from where it sits.
+            let seed = seed.or_else(|| construction_sources(doc, features).unwrap_or(false).then(|| construction_seed(st, features)).flatten());
             let copier = doc.feature_index(f.id);
             source_pattern_transforms(doc, vals, st, f.component, pattern, PatternSources { features, bodies, placements, seed, copier })
         }
@@ -36024,6 +36095,9 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::Pattern { features, pattern, bodies, placements, join, body_name_template, body_name_start, faces, faces_body, .. } => {
+            if construction_sources(doc, features)? {
+                return pattern_constructions(doc, vals, st, f, features);
+            }
             let is_comp_pattern = doc.validate_component_pattern(f.id)?;
             if body_name_template.is_some() && (is_comp_pattern || *join) {
                 return Err(DocError::Invalid("body_name_template requires separate body copies (join: false)".into()));

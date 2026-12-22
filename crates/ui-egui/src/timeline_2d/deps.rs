@@ -636,8 +636,9 @@ fn creates_body(f: &Feature) -> bool {
 /// Recursively collects prerequisites from a `PlaneRef`.
 fn collect_plane_prereqs(plane: &PlaneRef, prereqs: &mut BTreeSet<u64>, name_to_id: &HashMap<&str, u64>, body_producers: &HashMap<String, u64>) {
     match plane {
+        // A pattern's copy of a plane comes with its pattern (#26900).
         PlaneRef::Construction { feature, .. } => {
-            prereqs.insert(feature.0);
+            prereqs.insert(solidcraft_engine::doc::construct::made_by(feature.0));
         }
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => {
             collect_plane_prereqs(base, prereqs, name_to_id, body_producers);
@@ -682,7 +683,7 @@ fn collect_geo_prereqs(geo: &GeoRef, prereqs: &mut BTreeSet<u64>, name_to_id: &H
             prereqs.insert(*sketch);
         }
         GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } => {
-            prereqs.insert(feature.0);
+            prereqs.insert(solidcraft_engine::doc::construct::made_by(feature.0));
         }
         GeoRef::Face { name: Some(name), .. } | GeoRef::Edge { name: Some(name), .. } => {
             if let Some(creator) = solidcraft_engine::doc::persistent_name::made_by(name) {

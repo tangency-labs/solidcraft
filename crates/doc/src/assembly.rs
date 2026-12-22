@@ -292,8 +292,10 @@ pub fn capture_sketch_plane_placement(doc: &Document, plane: &mut PlaneRef, auth
     for _ in 0..=64 {
         match current {
             PlaneRef::Construction { feature, placement } => {
-                let source = doc.feature(feature.0).ok_or_else(|| DocError::Unknown(format!("construction plane {feature}")))?;
-                if !matches!(source.kind, FeatureKind::ConstructionPlane { .. }) {
+                // A pattern's copy of a plane (#26900) is in its pattern's component.
+                let made = crate::construct::made_by(feature.0);
+                let source = doc.feature(made).ok_or_else(|| DocError::Unknown(format!("construction plane {feature}")))?;
+                if made == feature.0 && !matches!(source.kind, FeatureKind::ConstructionPlane { .. }) {
                     return Err(DocError::Invalid(format!("feature {feature} is not a construction plane")));
                 }
                 if author == 0 || source.component == author {
