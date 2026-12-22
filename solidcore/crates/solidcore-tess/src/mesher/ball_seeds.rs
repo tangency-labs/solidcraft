@@ -12,6 +12,7 @@
 
 use solidcore::Vec3;
 use solidcore::eval::plan::EvalSurface;
+use solidcore::math::det;
 
 use crate::vec::VecExt as _;
 
@@ -56,9 +57,78 @@ impl Ball {
     }
 }
 
-/// The ball `s` is a part of over `bbox`, `None` where it is none: the centre each sampled normal
-/// points to is one point, a radius from every sample.
-pub(super) fn ball(s: &EvalSurface, bbox: [(f64, f64); 2]) -> Option<Ball> {
+/// Most points a face is measured at to tell a ball: past them it is taken for none, and seeded
+/// like any other face.
+const MOST_MEASURED: usize = 40_000;
+
+/// How much farther than at [`stations`] a surface of even weights can be off a ball between them:
+/// the Lebesgue constant of Chebyshev interpolation, `1 + 2/π ln n`, once for each parameter, at
+/// the most points a piece is measured at (51 for degree 25).
+const BETWEEN: f64 = 12.3;
+
+/// The largest of a surface's weights over its smallest, `None` where one is not positive.
+fn weights(s: &EvalSurface) -> Option<f64> {
+    let ctrl = match s {
+        EvalSurface::Plane { .. } => return None,
+        EvalSurface::Nurbs { ctrl, .. } => ctrl,
+        EvalSurface::Revolved { profile, .. } => &profile.ctrl,
+    };
+    let (low, high) = ctrl.iter().fold((f64::INFINITY, 0.0f64), |(low, high), h| (low.min(h[3]), high.max(h[3])));
+    (low > 0.0 && high.is_finite()).then(|| high / low)
+}
+
+/// Where along each parameter to measure `s` over `bbox` so that no part of it can leave a ball
+/// unseen, `None` for a plane. A spline is one rational piece between two knots, of some degree
+/// `p`: its squared distance from a point, less the radius squared and times its weight squared, is
+/// a polynomial of degree `2p` there, which is zero everywhere if it is at `2p + 1` points. The
+/// angle of a turned profile gives the same in the angle's sine and cosine: five points, in each
+/// quarter turn. The points are Chebyshev's, so that what is small at them stays small between.
+fn stations(s: &EvalSurface, bbox: [(f64, f64); 2]) -> Option<[Vec<f64>; 2]> {
+    let period = super::uv::domain(s).period;
+    let along = |d: usize, knots: &[f64], degree: usize| {
+        let &(from, to) = bbox.get(d)?;
+        // The knots inside the face, those of the turns either side of a closed surface's too.
+        let turns = period.get(d).copied().flatten().map_or_else(|| vec![0.0], |p| vec![-p, 0.0, p]);
+        let mut cuts = vec![from, to];
+        cuts.extend(turns.iter().flat_map(|t| knots.iter().map(move |k| k + t)).filter(|k| *k > from && *k < to));
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        measured(&cuts, 2 * degree + 1)
+    };
+    let angle = |d: usize| {
+        let &(from, to) = bbox.get(d)?;
+        let quarters = ((to - from) / std::f64::consts::FRAC_PI_2).ceil().max(1.0);
+        if !(quarters < MOST_MEASURED as f64) {
+            return None;
+        }
+        let cuts: Vec<f64> = (0..=quarters as usize).map(|k| from + (to - from) * k as f64 / quarters).collect();
+        measured(&cuts, 5)
+    };
+    match s {
+        EvalSurface::Plane { .. } => None,
+        EvalSurface::Nurbs { knots: [ku, kv], degree: [pu, pv], .. } => Some([along(0, ku, *pu)?, along(1, kv, *pv)?]),
+        EvalSurface::Revolved { profile, swap: false, .. } => Some([along(0, &profile.knots, profile.degree)?, angle(1)?]),
+        EvalSurface::Revolved { profile, swap: true, .. } => Some([angle(0)?, along(1, &profile.knots, profile.degree)?]),
+    }
+}
+
+/// `n` Chebyshev points between each two of `cuts`; `None` past [`MOST_MEASURED`].
+fn measured(cuts: &[f64], n: usize) -> Option<Vec<f64>> {
+    if cuts.len().saturating_mul(n) > MOST_MEASURED {
+        return None;
+    }
+    let part = |k: usize| 0.5 - 0.5 * det::cos(std::f64::consts::PI * (k as f64 + 0.5) / n as f64);
+    Some(cuts.iter().zip(cuts.iter().skip(1)).flat_map(|(a, b)| (0..n).map(move |k| a + (b - a) * part(k))).collect())
+}
+
+/// The ball `s` is a part of over `bbox`, `None` where it is none, or is not proved one: the centre
+/// each of a few sampled normals points to is one point, and every piece of the surface is a radius
+/// from it. A surface that leaves the ball anywhere is none, however small a part of it does: its
+/// triangles there would be measured from the wrong surface and never come near it. What is
+/// measured at the [`stations`] bounds what lies between them: `w² (|S - c|² - r²)` is at most
+/// [`BETWEEN`] times its largest value there, so the surface is off the ball by at most that times
+/// the square of its weights' ratio. That must be next to nothing beside the chord `tol`.
+pub(super) fn ball(s: &EvalSurface, bbox: [(f64, f64); 2], tol: f64) -> Option<Ball> {
     const GRID: usize = 5;
     let mut samples: Vec<(Vec3, Vec3)> = Vec::new();
     for i in 0..GRID {
@@ -78,7 +148,17 @@ pub(super) fn ball(s: &EvalSurface, bbox: [(f64, f64); 2]) -> Option<Ball> {
     let r = (q - p).dot(m - n) / (turn * turn);
     let centre = p - n * r;
     let near = 1e-7 * r.abs();
-    (r.is_finite() && r != 0.0 && samples.iter().all(|(p, n)| (*p - *n * r).dist(centre) <= near)).then_some(Ball { centre, radius: r.abs() })
+    if !(r.is_finite() && r != 0.0 && samples.iter().all(|(p, n)| (*p - *n * r).dist(centre) <= near)) {
+        return None;
+    }
+    let ball = Ball { centre, radius: r.abs() };
+    let [us, vs] = stations(s, bbox)?;
+    if us.len().saturating_mul(vs.len()) > MOST_MEASURED {
+        return None;
+    }
+    let most = near.min(0.02 * tol / (BETWEEN * det::powi(weights(s)?, 2)));
+    let on = |u: f64, v: f64| s.derivs(u, v).map(crate::vec::k3).is_some_and(|(p, _, _)| ball.off(p) <= most);
+    us.iter().all(|u| vs.iter().all(|v| on(*u, *v))).then_some(ball)
 }
 
 /// `n` steps of equal weight along `[from, to]`, `weight` a parameter's (mm, or sides, per unit):

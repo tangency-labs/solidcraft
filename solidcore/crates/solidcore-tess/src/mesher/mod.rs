@@ -4128,7 +4128,7 @@ fn plan_face(
             })
             .collect();
         let round = match (shape.size_at, rules.turn) {
-            (None, None) => ball_seeds::ball(s, bbox).and_then(|ball| {
+            (None, None) => ball_seeds::ball(s, bbox, tol).and_then(|ball| {
                 ball_seeds::seeds(s, &ball, bbox, h, tol, &mpolys, &pos, &rings).map(|seeds| (ball, seeds))
             }),
             _ => None,
