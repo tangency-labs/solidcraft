@@ -1653,8 +1653,9 @@ impl SurfaceIntersector<'_> {
     /// about half way to the touch, from however near: every step halves what is left, and
     /// the trace ends short of its end by more than the tolerance. So the full step is tried
     /// too, from its guess clamped into the domains, and is taken when it gets further by more
-    /// than the tolerance and passes the same tests. A curve that does leave the domain has no
-    /// such point.
+    /// than the tolerance, passes the same tests and reaches the touch: a knot line, or a side
+    /// other than the one that cut it. Elsewhere the curve may have left over that side and come
+    /// back, and the step would run past the part outside.
     ///
     /// Only on surfaces with `C0` knot lines, whose stops leave the short steps that run into
     /// this; every other trace keeps its steps.
@@ -1679,15 +1680,41 @@ impl SurfaceIntersector<'_> {
             return Ok(res);
         };
         let surfaces = [SrfIndex::First, SrfIndex::Second];
+        // the first side the tangent line leaves over: its surface, and whether it bounds u
+        let from = self.point(prev)?;
+        let mut cut: Option<(f64, SrfIndex, bool)> = None;
+        for s in surfaces {
+            let (p, d, domain) = (from.uv_pos(s), from.uv_deriv(s), at(&self.uv_domains, s));
+            for (x, dx, lo, hi, is_u) in [
+                (p.x, d.x, domain.u_min(), domain.u_max(), true),
+                (p.y, d.y, domain.v_min(), domain.v_max(), false),
+            ] {
+                let reached = (if dx > 0.0 { hi - x } else { lo - x }) / dx;
+                if dx != 0.0 && cut.is_none_or(|(first, ..)| reached < first) {
+                    cut = Some((reached, s, is_u));
+                }
+            }
+        }
+        let Some((_, cut_srf, cut_u)) = cut else {
+            return Ok(res);
+        };
         let full = ignored(self.next_point_for_step(k, prev, step_size, next, false))?;
         if let Some(mut full) = full {
             let far = self.point(next)?;
             let uv_tol = self.trace_uv_tolerances();
+            let on_other_side = surfaces.into_iter().any(|s| {
+                let (uv, domain, tol) = (far.uv_pos(s), at(&self.uv_domains, s), *at(&uv_tol, s));
+                let on = |x: f64, lo: f64, hi: f64| (x - lo).abs() <= tol || (hi - x).abs() <= tol;
+                let other = |is_u: bool| s != cut_srf || is_u != cut_u;
+                (other(true) && on(uv.x, domain.u_min(), domain.u_max()))
+                    || (other(false) && on(uv.y, domain.v_min(), domain.v_max()))
+            });
             let inside = surfaces
                 .into_iter()
                 .all(|s| at(&self.uv_domains, s).contains_point(far.uv_pos(s), *at(&uv_tol, s)));
             if full.found_good_point
                 && inside
+                && (on_other_side || Self::on_knot_line(lines, far))
                 && far.curve_parameter > reached + self.this_approx_tol_3d
             {
                 full.clipped |= surfaces.into_iter().any(|s| far.is_on_domain_side(s));
