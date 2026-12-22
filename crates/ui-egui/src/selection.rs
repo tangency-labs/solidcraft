@@ -179,6 +179,10 @@ pub struct SelInput {
     /// that control draws it right under itself, not the pick list at the top of the dialog
     /// ([`crate::dialogs::PickSlots`]).
     pub follows_control: bool,
+    /// Points are taken as vertices only: a component's origin, which an input with snap points
+    /// otherwise takes as a construction point, is not taken. A plugin's `vertex` field, whose
+    /// plugin receives a vertex or nothing.
+    pub vertices_only: bool,
 }
 
 impl SelInput {
@@ -197,6 +201,7 @@ impl SelInput {
             chain_written: Vec::new(),
             other_sketches: false,
             follows_control: false,
+            vertices_only: false,
         }
     }
 
@@ -278,7 +283,9 @@ impl SelInput {
                 Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature })
             }
             Hit::ConstructionPoint { name, feature }
-                if solidcraft_engine::origins::item(name).is_some_and(|(_, item)| item == "O") && a & (ORIGIN | SNAP_POINTS) != 0 =>
+                if solidcraft_engine::origins::item(name).is_some_and(|(_, item)| item == "O")
+                    && a & (ORIGIN | SNAP_POINTS) != 0
+                    && !self.vertices_only =>
             {
                 Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature })
             }

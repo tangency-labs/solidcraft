@@ -222,6 +222,31 @@ fn edit_form_accepts_approximate_pick_coordinates_without_substituting_indices()
 }
 
 #[test]
+fn edit_form_takes_vertex_picks_on_a_body_that_exists() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":20,"width":10,"height":5,"body_name":"Plate"})).unwrap();
+    let schema = json!({"type":"object","properties":{
+        "corners":{"type":"array","items":{"type":"object"},"x-solidcraft-selection":{"version":1,"accept":["vertex"]}},
+        "faces":{"type":"array","items":{"type":"object"},"x-solidcraft-selection":{"version":1,"accept":["face"]}}
+    }});
+    // A corner and a snap point off the body (a hole's centre is not on it): both name the body.
+    let corners = json!([{"type":"vertex","body":"Plate","point":[0,0,0]},{"type":"vertex","body":"Plate","point":[10,5,2.5]}]);
+    let before = s.doc.clone();
+    assert!(form_errors(&s, &schema, &json!({"corners": corners})).is_empty(), "points clicked on the body are taken in order");
+    let gone = json!([{"type":"vertex","body":"Gone","point":[0,0,0]}]);
+    assert!(matches!(form_errors(&s, &schema, &json!({"corners": gone})).get("corners"), Some(crate::schema::plugin::FormFieldError::MissingPick)));
+    // A point on no body (the origin, a sketch line's middle) is its world point alone.
+    let loose = json!([{"type":"vertex","body":"","point":[0,0,0]},{"type":"vertex","body":"","point":[5,0,0]}]);
+    assert!(form_errors(&s, &schema, &json!({"corners": loose})).is_empty(), "points on no body are taken");
+    let wrong_kind = json!([{"type":"vertex","body":"Plate","point":[0,0,0]}]);
+    assert!(
+        matches!(form_errors(&s, &schema, &json!({"faces": wrong_kind})).get("faces"), Some(crate::schema::plugin::FormFieldError::MissingPick)),
+        "a face field does not take a vertex"
+    );
+    assert_eq!(s.doc, before, "validation does not change the design");
+}
+
+#[test]
 fn deferred_forms_are_scoped_to_interactive_plugin_entries_and_rollback() {
     let mut host = SolidCraftHost {
         user_data: None,
@@ -1149,7 +1174,9 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
         ("parameters.change", None),
         ("file.save", Some("file")),
         ("file.export_step", Some("file")),
-        ("sketch.insert_dxf", Some("file")),
+        ("sketch.insert_dxf", None),
+        ("sketch.insert_svg", None),
+        ("sketch.insert_airfoil", None),
         ("canvas.insert", Some("file")),
         ("library.export", Some("file")),
         ("library.places.add", Some("app")),
@@ -1174,6 +1201,70 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
     assert!(refused.contains("needs \"file\" in runtime.permissions.command_groups"), "{refused}");
     m["runtime"]["permissions"] = json!({"command_groups":["file"]});
     assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_ok());
+}
+
+/// #34836: `sketch.insert_*` with inline `text` and no file `path` is an in-memory operation and
+/// needs no `file` permission; passing a `path` still requires `file`.
+#[test]
+fn sketch_insert_inline_text_needs_no_file_permission_but_path_does() {
+    let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n";
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><line x1="0" y1="0" x2="10" y2="0"/></svg>"#;
+    let airfoil = "Six\n1 0.002\n0.5 0.06\n0.1 0.04\n0 0\n0.1 -0.03\n0.5 -0.04\n1 -0.002\n";
+
+    for cmd in ["sketch.insert_dxf", "sketch.insert_svg", "sketch.insert_airfoil"] {
+        assert_eq!(command_group(cmd), None, "{cmd}");
+        assert_eq!(command_group_for(cmd, &json!({"text": "data"})), None, "{cmd} inline text");
+        assert_eq!(command_group_for(cmd, &json!({"text": "data", "path": null})), None, "{cmd} null path");
+        assert_eq!(command_group_for(cmd, &json!({"path": "a.dxf"})), Some("file"), "{cmd} path");
+        assert_eq!(command_group_for(cmd, &json!({"text": "data", "path": "a.dxf"})), Some("file"), "{cmd} text+path");
+        assert_eq!(command_group_for(cmd, &json!({})), Some("file"), "{cmd} missing text");
+    }
+
+    let mut m = manifest();
+    m["runtime"]["commands"] = json!(["sketch.insert_dxf", "sketch.insert_svg", "sketch.insert_airfoil"]);
+    assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_ok());
+
+    let mut session = Session::default();
+    let sketch = session.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let mut host = SolidCraftHost {
+        input_folders: Vec::new(),
+        session,
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::new(),
+        file_folders: Vec::new(),
+        file_read_folders: Vec::new(),
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    host.begin_transaction().unwrap();
+    host.run_command("sketch.insert_dxf", &json!({"text": dxf, "sketch": sketch})).unwrap();
+    host.run_command("sketch.insert_svg", &json!({"text": svg, "sketch": sketch})).unwrap();
+    #[cfg(feature = "solidcore")]
+    host.run_command("sketch.insert_airfoil", &json!({"text": airfoil, "chord": 50, "sketch": sketch})).unwrap();
+    #[cfg(not(feature = "solidcore"))]
+    assert!(
+        !matches!(
+            host.run_command("sketch.insert_airfoil", &json!({"text": airfoil, "chord": 50, "sketch": sketch})),
+            Err(HostError::PermissionDenied { .. })
+        ),
+        "inline airfoil text should not be blocked by permission check"
+    );
+    for (cmd, params) in [
+        ("sketch.insert_dxf", json!({"path": "a.dxf", "sketch": sketch})),
+        ("sketch.insert_dxf", json!({"text": dxf, "path": "a.dxf", "sketch": sketch})),
+        ("sketch.insert_svg", json!({"path": "a.svg", "sketch": sketch})),
+        ("sketch.insert_airfoil", json!({"path": "a.dat", "chord": 50, "sketch": sketch})),
+    ] {
+        let err = host.run_command(cmd, &params).unwrap_err();
+        assert!(matches!(&err, HostError::PermissionDenied { permission } if permission.contains("`file`")), "{cmd}: {err}");
+    }
+    host.commit_transaction().unwrap();
 }
 
 #[test]
@@ -4477,6 +4568,63 @@ mod native {
         assert_eq!((s.document_id.as_str(), s.path.as_deref(), s.doc.features.len()), (id_before.as_str(), Some(file.as_str()), 1));
     }
 
+    /// #34836: a plugin calling `sketch.insert_dxf` with inline `text` needs no `file` permission;
+    /// calling it with `path` is refused unless `file` is requested and granted.
+    #[test]
+    fn plugin_can_insert_inline_dxf_without_file_permission_but_not_from_path() {
+        let dxf = r#"0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n"#;
+        let command = "sketch.insert_dxf";
+        let build_plugin = |f: &Fixture, args_json: &str| {
+            let call =
+                format!("      i32.const 2048 i32.const {} i32.const 3072 i32.const {} i32.const 0 call $run\n", command.len(), args_json.len());
+            let escaped = args_json.replace('\\', "\\5c").replace('"', "\\22");
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", &call)
+                .replace("\"file.export\"", &format!("\"{command}\")\n    (data (i32.const 3072) \"{escaped}\""));
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            let mut m = manifest();
+            m["runtime"]["commands"] = json!([command]);
+            std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        };
+
+        // Inline text without `file` permission succeeds on an existing sketch.
+        let f = Fixture::new("call $box");
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let inline_args = format!(r#"{{"text":"{dxf}","sketch":{sketch}}}"#);
+        build_plugin(&f, &inline_args);
+        let reply = f.run(&mut s).unwrap();
+        assert_eq!(reply["result"]["sketch"], json!(sketch), "{reply}");
+        assert_eq!(reply["result"]["curves"], json!(1), "{reply}");
+
+        // Live preview (`dry_run`) clears `grants.command_groups`; inline text still succeeds even
+        // when the manifest requests `file` for normal runs.
+        let mut preview_manifest = manifest();
+        preview_manifest["runtime"]["commands"] = json!([command]);
+        preview_manifest["runtime"]["permissions"] = json!({"command_groups": ["file"]});
+        std::fs::write(f.0.join("sample/plugin.json"), preview_manifest.to_string()).unwrap();
+        let mut preview = s.scratch();
+        preview.plugin_state.preview = true;
+        preview.plugin_state.grants.insert(
+            "sample".into(),
+            Grants { package_hash: Some(read_package(&f.path()).unwrap().approval), command_groups: BTreeSet::new(), ..Default::default() },
+        );
+        let preview_reply = f.run(&mut preview).unwrap();
+        assert_eq!(preview_reply["result"]["sketch"], json!(sketch), "{preview_reply}");
+        assert_eq!(preview_reply["result"]["curves"], json!(1), "{preview_reply}");
+
+        // Reading from `path` (alone or combined with `text`) without `file` permission is refused.
+        for args in [format!(r#"{{"path":"part.dxf","sketch":{sketch}}}"#), format!(r#"{{"text":"{dxf}","path":"part.dxf","sketch":{sketch}}}"#)] {
+            let f_path = Fixture::new("call $box");
+            build_plugin(&f_path, &args);
+            let error = f_path.run(&mut s).unwrap_err();
+            assert!(
+                matches!(error.host_error(), Some(HostError::PermissionDenied { permission }) if permission.contains("`file`")),
+                "{args}: {error}"
+            );
+        }
+    }
+
     /// `plugin.check` finds what Install and a call would refuse, with a fix for each, and runs
     /// no plugin code: the fixture's component would trap if it ran.
     #[test]
@@ -6172,6 +6320,48 @@ mod importers {
         assert_eq!(s.execute("component.links", &json!({})).unwrap()["links"][0]["changed"], true);
         s.execute("component.update_links", &json!({"component": comp})).unwrap();
         assert!((total_volume(&mut s) - 3000.0).abs() < 1e-6);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A nested importer link inside a linked subassembly follows the same consent rule, judged
+    /// against the open design's folder rather than the subassembly's: outside the open design's
+    /// folder and not yet allowed, Update Links does not hash it or warn about it; once its
+    /// folder is allowed, Update Links reports that the subassembly holds older bodies of it.
+    #[test]
+    fn a_nested_importers_file_outside_the_open_designs_folder_waits_for_its_folder_to_be_allowed() {
+        let (mut sub, root) = installed("consent-nested", &[("smp", &["smp"], false)]);
+        let file = put(&root, "bracket.smp", &sized_design(10.0));
+        sub.execute("component.insert_design", &json!({"path": file})).unwrap();
+        let sub_dir = root.join("sub");
+        let host_dir = root.join("host");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let sub_path = sub_dir.join("sub.sc");
+        sub.execute("file.save", &json!({"path": sub_path})).unwrap();
+
+        let mut host = Session { path: Some(host_dir.join("host.sc").to_string_lossy().into_owned()), ..Session::default() };
+        host.execute("component.insert_design", &json!({"path": sub_path})).unwrap();
+        // As a design opened later: this session did not name the nested importer file.
+        host.plugin_state.linked_files.clear();
+        // Modify the nested importer file after the subassembly was saved.
+        std::fs::write(&file, sized_design(30.0)).unwrap();
+
+        let refused = host.execute("component.update_links", &json!({})).unwrap();
+        let warnings: Vec<&str> = refused["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        assert!(
+            !warnings.iter().any(|w| w.contains("holds older bodies")),
+            "unconsented nested importer link must not be hashed or warned about: {refused}"
+        );
+
+        // Once the open design allows the importer's folder, Update Links detects the stale file.
+        host.plugin_state.link_folders.push(root.join("files"));
+        let allowed = host.execute("component.update_links", &json!({})).unwrap();
+        let warnings: Vec<&str> = allowed["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        assert!(
+            warnings.iter().any(|w| w.contains("holds older bodies") && w.contains("bracket.smp")),
+            "allowed nested importer link must be reported stale: {allowed}"
+        );
+
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -3967,6 +3967,16 @@ impl<'target> FilletSession<'target> {
         self.objects.roll_over_ends = ends;
     }
 
+    /// Not upstream: the session builds the pieces of edges split where their ball's contact
+    /// crosses a tangent seam ([`crate::blend::contact_crossings`]). Only then do its solvers
+    /// take the roll-over's and corners' handling of a piece's end on that seam
+    /// ([`crate::blend::fillet_solver::p1::FilletSolver::seam_split`]); every other session
+    /// rolls over and builds corners as before. Off by default. Set it before
+    /// [`Self::create_corners`], which rolls the rounds over.
+    pub fn set_seam_split(&mut self, on: bool) {
+        self.executive.seam_split = on;
+    }
+
     /// Not the fork's (owner 2026-12-06: overflow builds): whether a concave blend (one that
     /// adds material) whose rail runs off its face across convex rims is trimmed by the
     /// planar walls beyond them (keep-surface overflow) instead of refused as a concave
@@ -4510,7 +4520,15 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 if !exact {
                     use crate::blend::blend_corner::section_mitre;
                     if let Some(pair) = section_mitre::section_pair(k, pseudo, e)? {
-                        section_mitre::section_mitre_curve(k, target, pseudo, corner, e, pair)?;
+                        // a G2 pair keeps its trace, as on main, wherever the section mitre
+                        // is not made (not proved, or any other failure but a cancel: pseudo
+                        // is written only once the mitre is made)
+                        let g2 = pair.order() == 2;
+                        match section_mitre::section_mitre_curve(k, target, pseudo, corner, e, pair)
+                        {
+                            Err(err) if g2 && !err.is_cancelled() => {}
+                            made => made?,
+                        }
                     }
                 }
             }
@@ -4734,6 +4752,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 executive.options.global_merge = true;
             }
         }
+        corner.place_run_into_end_face(target, pseudo)?;
         let mut context = SessionCornerEdgeContext {
             k: &mut *k,
             target,
@@ -6480,7 +6499,13 @@ impl FaceShrinkAccess<FilletObject> for SessionObjects<'_> {
             .intermediate
             .as_mut()
             .ok_or_else(|| invalid("intermediate body is not allocated"))?;
-        crate::topology::brep::p3::seed_records(&mut self.notification_records, body, &key_of);
+        crate::topology::brep::p3::seed_records_since(
+            &mut self.notification_records,
+            body,
+            &key_of,
+        );
+        k.work_counters
+            .add_fillet_record_visits(self.notification_records.take_visits());
         crate::topology::brep::p3::with_lent_context(k, |k, context| {
             let mut env = crate::topology::edge::NotifyEnv {
                 records: &mut self.notification_records,
@@ -7403,7 +7428,13 @@ impl SessionObjects<'_> {
             .notify_serial()
             .ok_or_else(|| invalid("intermediate body has no kernel identity"))?;
         let key_of = |entity| crate::topology::brep::p3::topology_ref(serial, entity);
-        crate::topology::brep::p3::seed_records(&mut self.notification_records, body, &key_of);
+        crate::topology::brep::p3::seed_records_since(
+            &mut self.notification_records,
+            body,
+            &key_of,
+        );
+        k.work_counters
+            .add_fillet_record_visits(self.notification_records.take_visits());
         crate::topology::brep::p3::with_lent_context(k, |k, context| {
             let mut env = crate::topology::edge::NotifyEnv {
                 records: &mut self.notification_records,
