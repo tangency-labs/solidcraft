@@ -542,3 +542,53 @@ fn a_neighbour_never_met_is_refused_as_before() {
     let e = on.edge(&k, &b, 0.0, 0.0);
     never(extend_trim_on_surface(&mut k, &b, f, e, 1.0, how));
 }
+
+/// The cone's circle of radius 18 with a piece 2 long running straight on from one of its ends, as
+/// an extension of the side beside it leaves: unrolled, where the circle has the radius
+/// R = 18 sqrt 5, the tangent there, whose point `t` along is `sqrt(R^2 + t^2)` from the apex at
+/// the angle `atan(t / R)`. That piece is no rounded corner but the rest of the side. Ending the
+/// moved circle square there would leave it behind as a step, so it is refused, as it was, whether
+/// the circle curves into the sheet or out of it, and at either end.
+#[test]
+fn a_side_that_runs_straight_on_is_refused_not_stepped() {
+    let mut k = Kernel::default();
+    let r = 18.0 * 5f64.sqrt();
+    for up in [1.0, -1.0] {
+        let on = cone(&k, up);
+        for left in [false, true] {
+            let end = if left { -1.0 } else { 1.0 };
+            // from the circle's end on
+            let past = move |t: f64| {
+                let h = up * (r - det::hypot(r, t));
+                [end * (7.0 + r * det::atan(t / r)), h]
+            };
+            let tip = past(2.0);
+            let mut edge = circle(18.0, 4.0, -7.0, 7.0);
+            if up < 0.0 {
+                // `s` runs the other way round the cone here
+                let whole = edge.natural_interval();
+                edge.reverse_parameterization(&k, &whole).expect("reversed");
+            }
+            let mut outline = vec![edge];
+            if left {
+                outline.push(on.line([7.0, 0.0], [7.0, 4.0]));
+                outline.push(on.line([7.0, 4.0], [tip[0], 4.0]));
+                outline.push(on.line([tip[0], 4.0], tip));
+                outline.push(on.curve(move |t| past(2.0 * (1.0 - t))));
+            } else {
+                outline.push(on.curve(move |t| past(2.0 * t)));
+                outline.push(on.line(tip, [tip[0], 4.0]));
+                outline.push(on.line([tip[0], 4.0], [-7.0, 4.0]));
+                outline.push(on.line([-7.0, 4.0], [-7.0, 0.0]));
+            }
+            let (b, f) = on.face(&mut k, outline);
+            let e = on.edge(&k, &b, 0.0, 0.0);
+            match extend_trim_on_surface(&mut k, &b, f, e, 2.0, Continuity::Natural) {
+                Err(SolidError::Unsupported { reason, .. }) => {
+                    assert!(reason.contains("never meets"), "{up} {left}: {reason}");
+                }
+                other => panic!("{up} {left}: {:?}", other.map(|_| ())),
+            }
+        }
+    }
+}

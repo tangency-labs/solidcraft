@@ -27,7 +27,9 @@
 //!   (module `ends`): one that leaves outward is still carried; one that runs
 //!   along the edge (a rounded corner) is kept, the moved edge ending at its own end, joined to
 //!   the corner by the geodesic square to the edge; one that heads outward itself (an inside
-//!   corner) is cut back to where the moved edge meets it.
+//!   corner) is cut back to where the moved edge meets it. One that runs straight on from the
+//!   edge is no corner but the rest of the same side (the piece an earlier extension carried it
+//!   on by): refused, as the edge moved alone would leave it behind as a step.
 //! - The surface is continued past each side of its parameter box the grown trim's new curves
 //!   cross, as `how` says, by the kernel's one entry for that ([`Surface::extended_sides`]: a
 //!   side the surface closes across or that is a point is left, a cone, sphere or torus is
@@ -215,8 +217,8 @@ fn overran(e: GeodesicError) -> SolidError {
 /// - `Unsupported`: a plane, a vertex loop, an outer loop of fewer than three edges, an edge the
 ///   outer loop runs along twice (a seam), a face whose outer loop does not run round it
 ///   counter-clockwise about its normal, a picked edge with a corner within it, a neighbour
-///   that leaves outward and never meets the moved edge within [`REACH`] times the distance (at
-///   a shallow angle), such neighbours that meet the moved edge the wrong way round, a grown trim
+///   that runs straight on from the picked edge, or that leaves outward and never meets the moved
+///   edge within [`REACH`] times the distance (at a shallow angle), such neighbours that meet the moved edge the wrong way round, a grown trim
 ///   that the kernel's check refuses; a moved edge proved farther than the body's tolerance
 ///   from the surface;
 /// - `NotConverged`: the offset or a geodesic not within a tenth of the body's tolerance;
@@ -793,10 +795,13 @@ fn settled(
 ) -> Result<Corner> {
     let straight = is_straight(&c.neighbour.curve, tol)?;
     let runs = ends::runs(k, c.carried.dot(c.out), c.met, || {
-        Ok(!straight && rises(k, s, dom, c, bend, tol)?)
+        Ok(!straight && strays(k, s, dom, c, bend.max(0.0), tol)? == Some(true))
     })?;
     match runs {
         Runs::Outward => met.ok_or_else(never),
+        // it runs straight on from the edge: no rounded corner, but the rest of the side (what an
+        // earlier extension carried it on by), which would be left behind
+        Runs::Along if straight || strays(k, s, dom, c, 0.0, tol)?.is_none() => Err(never()),
         // square to the edge from the corner to the moved edge's own end
         Runs::Along => Ok(Corner {
             point: tip.end,
@@ -814,21 +819,26 @@ fn never() -> SolidError {
     unsupported("a neighbouring edge carried along its tangent never meets the moved edge")
 }
 
-/// Whether the neighbour of corner `c`, which runs along the picked edge there, curves outward
-/// across the surface: followed from the corner, it first strays to the outward side of both the
-/// edge's tangent geodesic and the edge continued at its own curvature `bend` there. How far it
-/// strays, `h`, is its geodesic curvature less theirs integrated twice along it (`h'' = kg - K h`,
-/// the surface's own curvature `K` moving it by less than the tolerance's share while `h` is that
-/// small), and counts past the tolerance and the kernel's angle tolerance: the edges are often
-/// fits, whose curvature is only near. Read at [`ends::steps_of`]'s steps.
-fn rises(
+/// The side the neighbour of corner `c`, which runs along the picked edge there, strays to across
+/// the surface from a curve that leaves the corner with it, bending outward by the geodesic
+/// curvature `past` (0: the geodesic along the edge's tangent): outward (`true`) or inward,
+/// whichever it is the first time, or `None` where it runs along that curve to its other end. How
+/// far it strays, `h`, is its geodesic curvature less `past` integrated twice along it
+/// (`h'' = kg - K h`, the surface's own curvature `K` moving it by less than the tolerance's share
+/// while `h` is that small), and counts past the tolerance and the kernel's angle tolerance: the
+/// edges are often fits, whose curvature is only near. Read at [`ends::steps_of`]'s steps.
+///
+/// It curves outward where it strays outward from both the edge's tangent geodesic and the edge
+/// continued at its own curvature `bend` there: from the one of them farther out,
+/// `past = max(bend, 0)`.
+fn strays(
     k: &Kernel,
     s: &Surface,
     dom: &Extent2d,
     c: &ends::Corner<'_>,
-    bend: f64,
+    past: f64,
     tol: f64,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     let curve = &c.neighbour.curve;
     // the unit direction across the neighbour in the surface at `t`, one way all along it
     let across = |t: f64, from_left: bool| -> Result<(Vec3, f64)> {
@@ -848,7 +858,6 @@ fn rises(
     } else {
         1.0
     };
-    let past = bend.max(0.0);
     let (mut height, mut slope, mut run) = (0.0_f64, 0.0_f64, 0.0_f64);
     for step in ends::steps_of(k, c)?.windows(2) {
         let &[from, to] = step else { continue };
@@ -866,10 +875,10 @@ fn rises(
         slope += 0.5 * length * (k0 + k1);
         run += length;
         if height.abs() > tol.max(flat * run) {
-            return Ok(height > 0.0);
+            return Ok(Some(height > 0.0));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// The moved edge ending on the neighbour of corner `c`, which heads outward itself: where the
