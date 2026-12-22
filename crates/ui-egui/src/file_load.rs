@@ -450,7 +450,7 @@ struct Staged {
 const STAGED_THUMBNAIL_TRIANGLES: usize = 1_000_000;
 
 /// How long a frame spends on a staged STEP import.
-const STAGED_FRAME_MS: f64 = 30.0;
+pub(crate) const STAGED_FRAME_MS: f64 = 30.0;
 
 /// Whether the design a board was picked for is no longer the one being worked in. The browser has
 /// no queue for an insert that waits, so a board picked in another design is refused there, and
