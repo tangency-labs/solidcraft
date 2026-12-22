@@ -91,7 +91,7 @@ impl Solid<'_> {
             }
         }
         let edges = self.edges.iter().zip(&formed.edges).map(|(a, f)| Edge {
-            nurbs: f.nurbs.clone(),
+            nurbs: f.nurbs.clone().map(Into::into),
             curve: f.label.clone(),
             interval: f.interval,
             vertices: a.vertices,
@@ -163,8 +163,8 @@ impl Solid<'_> {
                 // its label's (the circle's angles) is what the face forms are measured on.
                 _ => FormedEdge {
                     label: a.curve.clone(),
-                    label_interval: solidcore_ops::label::curve_interval(&a.curve, a.nurbs.as_ref(), a.interval).unwrap_or(a.interval),
-                    nurbs: a.nurbs.clone(),
+                    label_interval: solidcore_ops::label::curve_interval(&a.curve, a.nurbs.as_deref(), a.interval).unwrap_or(a.interval),
+                    nurbs: a.nurbs.as_deref().cloned(),
                     interval: a.interval,
                 },
             });
@@ -200,7 +200,7 @@ impl Solid<'_> {
                             interval: fe.interval,
                             forward: u.forward,
                             tolerance: e.tolerance,
-                            given: u.given.as_ref(),
+                            given: u.given.as_deref(),
                         })
                     })
                     .collect::<Result<Vec<_>>>()
@@ -226,15 +226,15 @@ impl Solid<'_> {
                 .map_err(|e| invalid(format!("face {i}: {e}")))?
                 .ok_or_else(|| invalid(format!("face {i}: its boundary is not on its surface")))?;
             let (n, d) = form::surface(&f.surface, extent).ok_or_else(|| invalid(format!("face {i}: more than one turn")))?;
-            (Some(n), Some(d))
+            (Some(n.into()), Some(d))
         } else {
             (f.nurbs.clone(), f.domain)
         };
-        let on = nurbs.as_ref().unwrap_or(&f.surface);
+        let on = nurbs.as_deref().unwrap_or(&f.surface);
         let pcurves = pcurves_within(on, &uses, self.tolerance, kept).map_err(|e| invalid(format!("face {i}: {e}")))?;
         let domain = domain_of(on, &pcurves, kept).ok_or_else(|| invalid(format!("face {i}: no parameter box")))?;
         let mut edge_loops = loops.iter().zip(&pcurves).map(|(l, pc)| Loop::Edges {
-            edges: l.iter().zip(pc).map(|(u, pcurve)| OrientedEdge { edge: u.edge, forward: u.forward, pcurve: pcurve.clone() }).collect(),
+            edges: l.iter().zip(pc).map(|(u, pcurve)| OrientedEdge { edge: u.edge, forward: u.forward, pcurve: pcurve.clone().into() }).collect(),
         });
         let mut stored = Vec::new();
         for &(position, vertex) in self.vertex_loops().get(&i).into_iter().flatten() {

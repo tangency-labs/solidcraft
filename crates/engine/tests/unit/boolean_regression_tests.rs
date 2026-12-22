@@ -6504,3 +6504,42 @@ fn feature_body_selection_split_tool_body_features() {
     let loaded = solidcraft_doc::format::read(&saved).unwrap();
     assert_eq!(loaded.feature(feat_only_id).unwrap().kind.feature_body_ids(), vec![solidcraft_doc::FeatureId(pat_id)]);
 }
+
+/// A cut's result holds the geometry it left alone together with the body it cut (#28872), so no
+/// later step may change that body: the one an undo brings back is the one there was, to the bit.
+#[cfg(feature = "solidcore")]
+#[test]
+fn undo_after_a_cut_brings_back_the_body_there_was() {
+    let mut s = crate::session();
+    let hole = |i: usize| json!({"diameter": 4, "height": 20, "base": [10.0 + 10.0 * i as f64, 10, -5], "operation": "cut", "targets": ["Plate"]});
+    s.execute("solid.box", &json!({"length": 60, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
+    for i in 0..3 {
+        s.execute("solid.cylinder", &hole(i)).unwrap();
+    }
+    let plate = |s: &Session| s.model.state().body("Plate").unwrap().body.clone();
+    let saved = |body: &solidcraft_kernel::Body| serde_json::to_string(body.record()).unwrap();
+    let held = plate(&s);
+    let before = saved(&held);
+    // Another cut, then a move and a cut across the plate's end, each on a body that shares with the last.
+    let steps = [
+        ("solid.cylinder", hole(3)),
+        ("solid.move", json!({"bodies": ["Plate"], "translate": [1, 2, 3]})),
+        ("solid.box", json!({"length": 10, "width": 40, "height": 40, "corner": [55, -10, -10], "operation": "cut", "targets": ["Plate"]})),
+    ];
+    let mut after = Vec::new();
+    for (command, params) in &steps {
+        s.execute(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        assert_ne!(saved(&plate(&s)), before, "{command} changes the plate");
+        assert_eq!(saved(&held), before, "{command} changed the body of an older step");
+        after.push(saved(&plate(&s)));
+    }
+    for want in after.iter().rev().skip(1).chain([&before]) {
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(&saved(&plate(&s)), want);
+    }
+    for want in &after {
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(&saved(&plate(&s)), want);
+    }
+    assert_eq!(saved(&held), before);
+}

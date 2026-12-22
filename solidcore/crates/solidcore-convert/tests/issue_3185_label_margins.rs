@@ -85,7 +85,7 @@ fn label_and_form(
 ) {
     let r = body(case, id);
     let f = &r.faces[face];
-    let nurbs = solidcore_convert::surface(f.nurbs.as_ref().unwrap()).unwrap();
+    let nurbs = solidcore_convert::surface(f.nurbs.as_deref().unwrap()).unwrap();
     let (s, _) = from_parameters(k, &nurbs, f.domain).unwrap();
     let SurfaceKind::BSpline(form) = s.kind() else {
         panic!("{case} {id} {face}: the form is not a B-spline")

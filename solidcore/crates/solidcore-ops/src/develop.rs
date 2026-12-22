@@ -913,7 +913,7 @@ fn sheet_record(folded: kfold::FoldedFace, tolerance: f64) -> Result<Brep> {
             oes.push(OrientedEdge {
                 edge,
                 forward,
-                pcurve: placeholder(),
+                pcurve: placeholder().into(),
             });
         }
         face_loops.push(Loop::Edges { edges: oes });
@@ -929,14 +929,18 @@ fn sheet_record(folded: kfold::FoldedFace, tolerance: f64) -> Result<Brep> {
     let frames: Vec<solidcore::eval::Frame> = form::frame_of(&ks).into_iter().collect();
     let (n, d) = form::surface(&ks, face.domain)
         .ok_or(Error::Unsupported("no NURBS form over the folded face"))?;
-    face.nurbs = Some(solidcore_convert::record_surface(n).map_err(invalid)?);
+    face.nurbs = Some(
+        solidcore_convert::record_surface(n)
+            .map_err(invalid)?
+            .into(),
+    );
     face.domain = d;
     for e in &mut edges {
         let curve = solidcore_convert::curve(&e.curve).map_err(invalid)?;
         if let Some((label, _, Some((n, iv)))) = form::edge(&curve, e.interval, &frames, tolerance)
         {
             e.curve = solidcore_convert::record_curve(label).map_err(invalid)?;
-            e.nurbs = Some(solidcore_convert::record_curve(n).map_err(invalid)?);
+            e.nurbs = Some(solidcore_convert::record_curve(n).map_err(invalid)?.into());
             e.interval = iv;
         }
     }
@@ -966,7 +970,7 @@ fn sheet_record(folded: kfold::FoldedFace, tolerance: f64) -> Result<Brep> {
     for (l, row) in face.loops.iter_mut().zip(fitted) {
         if let Loop::Edges { edges: oes } = l {
             for (u, pc) in oes.iter_mut().zip(row) {
-                u.pcurve = pc;
+                u.pcurve = pc.into();
             }
         }
     }

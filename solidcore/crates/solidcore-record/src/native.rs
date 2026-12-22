@@ -403,7 +403,8 @@ mod tests {
                         pcurve: Curve2::Spline {
                             knots: vec![0., 0., 1., 1.],
                             points: vec![[0., 0.], [1., 1.]],
-                        },
+                        }
+                        .into(),
                     })
                     .collect(),
             }],

@@ -108,7 +108,7 @@ fn contact_on_wall(skin: &Body, face: usize, base: &Body, wall: usize, tolerance
     for (boundary, pcurves) in flat.loops.iter_mut().zip(pcurves) {
         let b::Loop::Edges { edges } = boundary else { return Err(invalid("a coincident face has a vertex loop")) };
         for (use_, pcurve) in edges.iter_mut().zip(pcurves) {
-            use_.pcurve = pcurve.ok_or_else(|| invalid("a coincident boundary has no exact planar projection"))?;
+            use_.pcurve = pcurve.ok_or_else(|| invalid("a coincident boundary has no exact planar projection"))?.into();
         }
     }
     let canonical = parts.canonical()?;

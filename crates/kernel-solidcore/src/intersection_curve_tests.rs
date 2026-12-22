@@ -43,7 +43,7 @@ fn triangle_with_first_edge(traced: Curve) -> b::Brep {
         .map(|k| b::OrientedEdge {
             edge: k as u32,
             forward: true,
-            pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv[k], uv[(k + 1) % 3]] },
+            pcurve: (Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv[k], uv[(k + 1) % 3]] }).into(),
         })
         .collect();
     let face = b::Face { nurbs: None, surface: plane(0.5), domain: [[0.0, 1.0], [0.0, 1.0]], loops: vec![b::Loop::Edges { edges: uses }] };

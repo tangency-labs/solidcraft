@@ -168,7 +168,7 @@ fn record(sides: &[Side], stretches: &[Vec<Station>], closed: bool) -> Result<Br
                 (to * n + i, false, across(high)),
                 (rail_at(i), false, up(0.0)),
             ];
-            let uses = uses.into_iter().map(|(e, forward, pcurve)| Ok(OrientedEdge { edge: index(e)?, forward, pcurve }));
+            let uses = uses.into_iter().map(|(e, forward, pcurve)| Ok(OrientedEdge { edge: index(e)?, forward, pcurve: pcurve.into() }));
             faces.push(Face {
                 surface: side.wall(along),
                 nurbs: None,
@@ -191,7 +191,7 @@ fn record(sides: &[Side], stretches: &[Vec<Station>], closed: bool) -> Result<Br
             let uses = sides
                 .iter()
                 .enumerate()
-                .map(|(i, side)| Ok(OrientedEdge { edge: index(r * n + i)?, forward: true, pcurve: side.flat(station.size) }));
+                .map(|(i, side)| Ok(OrientedEdge { edge: index(r * n + i)?, forward: true, pcurve: side.flat(station.size).into() }));
             faces.push(Face {
                 surface: Surface::Plane { origin: station.origin.into(), u_axis: station.x.into(), v_axis: station.y.into() },
                 nurbs: None,

@@ -29,7 +29,7 @@ pub fn surface_natural(s: &Surface) -> [Natural; 2] {
 /// angles) ([`curve_interval`] of its parts). `None` where its NURBS can't be evaluated.
 #[must_use]
 pub fn edge_curve_interval(edge: &Edge) -> Option<[f64; 2]> {
-    curve_interval(&edge.curve, edge.nurbs.as_ref(), edge.interval)
+    curve_interval(&edge.curve, edge.nurbs.as_deref(), edge.interval)
 }
 
 /// An edge's interval on its `curve`, given by its parts: its `curve`, its NURBS form and its
@@ -58,7 +58,7 @@ pub fn form_turns(face: &Face) -> Option<bool> {
     let surface = solidcore_convert::surface(&face.surface).ok()?;
     let nurbs = face
         .nurbs
-        .as_ref()
+        .as_deref()
         .map(solidcore_convert::surface)
         .transpose()
         .ok()?;

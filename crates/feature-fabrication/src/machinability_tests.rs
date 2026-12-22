@@ -35,7 +35,11 @@ fn arc(origin: [f64; 3], radius: f64, interval: [f64; 2]) -> Edge {
 
 /// The face's use of `edge`: the pcurve is never read here.
 fn used(edge: usize, forward: bool) -> OrientedEdge {
-    OrientedEdge { edge: edge as u32, forward, pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.0, 1.0]] } }
+    OrientedEdge {
+        edge: edge as u32,
+        forward,
+        pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.0, 1.0]] }.into(),
+    }
 }
 
 /// A face on `surface` with one loop of `uses`.
@@ -231,7 +235,7 @@ impl Soup {
             .map(|i| OrientedEdge {
                 edge: (first + i) as u32,
                 forward: true,
-                pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv[i], uv[(i + 1) % 4]] },
+                pcurve: (Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv[i], uv[(i + 1) % 4]] }).into(),
             })
             .collect();
         self.faces.push(face(surface, [[0.0, du], [0.0, dv]], uses));

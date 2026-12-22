@@ -364,7 +364,7 @@ fn read(rec: &r::Brep) -> Option<Input<'_>> {
         .iter()
         .map(|f| {
             f.nurbs
-                .as_ref()
+                .as_deref()
                 .and_then(|n| solidcore_convert::surface(n).ok())
         })
         .collect();
@@ -378,7 +378,7 @@ fn read(rec: &r::Brep) -> Option<Input<'_>> {
         .iter()
         .map(|e| {
             e.nurbs
-                .as_ref()
+                .as_deref()
                 .and_then(|n| solidcore_convert::curve(n).ok())
         })
         .collect();
@@ -952,7 +952,7 @@ fn build(
             *arc_edge.get_mut(ri)?.get_mut(which)? = u32::try_from(edges.len()).ok()?;
             edges.push(r::Edge {
                 curve: rc(circle)?,
-                nurbs: Some(rc(form)?),
+                nurbs: Some(rc(form)?.into()),
                 interval: [0.0, 1.0],
                 vertices: [s0, s1],
                 tolerance: tol,
@@ -1081,7 +1081,7 @@ fn build(
                         with_arcs.push(OrientedEdge {
                             edge: a,
                             forward,
-                            pcurve: placeholder(),
+                            pcurve: placeholder().into(),
                         });
                     }
                     if !left.is_empty() {
@@ -1129,28 +1129,28 @@ fn build(
             OrientedEdge {
                 edge: a0,
                 forward: true,
-                pcurve: arc0,
+                pcurve: arc0.into(),
             },
             OrientedEdge {
                 edge: k_at1,
                 forward: true,
-                pcurve: l_at1,
+                pcurve: l_at1.into(),
             },
             OrientedEdge {
                 edge: a1,
                 forward: true,
-                pcurve: arc1,
+                pcurve: arc1.into(),
             },
             OrientedEdge {
                 edge: k_at0,
                 forward: false,
-                pcurve: l_at0,
+                pcurve: l_at0.into(),
             },
         ];
         let fi = u32::try_from(faces.len()).ok()?;
         faces.push(r::Face {
             surface: record_surface(rf.label).ok()?,
-            nurbs: Some(record_surface(rf.net).ok()?),
+            nurbs: Some(record_surface(rf.net).ok()?.into()),
             domain: rf.domain,
             loops: vec![Loop::Edges { edges: uses }],
         });
@@ -1241,7 +1241,7 @@ fn build(
             diagonal.push(u32::try_from(edges.len()).ok()?);
             edges.push(r::Edge {
                 curve: rc(circle)?,
-                nurbs: Some(rc(form)?),
+                nurbs: Some(rc(form)?.into()),
                 interval: [0.0, 1.0],
                 vertices: [c0, ci],
                 tolerance: made_tolerance,
@@ -1345,17 +1345,17 @@ fn corner_patches(
     }
     let mut uses = Vec::with_capacity(walk.len());
     for &(edge, forward) in &walk {
-        let form = solidcore_convert::curve(edges.get(edge as usize)?.nurbs.as_ref()?).ok()?;
+        let form = solidcore_convert::curve(edges.get(edge as usize)?.nurbs.as_deref()?).ok()?;
         uses.push(OrientedEdge {
             edge,
             forward,
-            pcurve: record_curve2(patch.pcurve(&form)?),
+            pcurve: record_curve2(patch.pcurve(&form)?).into(),
         });
     }
     let fi = u32::try_from(faces.len()).ok()?;
     faces.push(r::Face {
         surface: record_surface(patch.label.clone()).ok()?,
-        nurbs: Some(record_surface(patch.net.clone()).ok()?),
+        nurbs: Some(record_surface(patch.net.clone()).ok()?.into()),
         domain: patch.domain,
         loops: vec![Loop::Edges { edges: uses }],
     });
@@ -1411,7 +1411,7 @@ fn replane(
         for u in uses {
             let e = edges.get(u.edge as usize)?;
             let curve = solidcore_convert::curve(&e.curve).ok()?;
-            let form = match &e.nurbs {
+            let form = match e.nurbs.as_deref() {
                 Some(n) => Some(solidcore_convert::curve(n).ok()?),
                 None => None,
             };
@@ -1419,7 +1419,7 @@ fn replane(
             match plane_pcurve(plane, &curve, form.as_ref(), e.interval) {
                 Some((pcurve, points)) => {
                     if is_changed {
-                        u.pcurve = record_curve2(pcurve);
+                        u.pcurve = record_curve2(pcurve).into();
                     }
                     domain = grown(domain, &points);
                 }

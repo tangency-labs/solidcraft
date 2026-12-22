@@ -142,6 +142,7 @@ mod smlib {
             (r, None)
         };
         let (body, or) = body_from_smlib_ordered(&r)?;
+        let body = body.sharing_geometry_with(&[a, b]);
         let history = match (oa, ob, or) {
             (Some(oa), Some(ob), Some(or)) => r.history().map_err(|e| failed("history", e))?.history(&[oa, ob], &or).map(Some).unwrap_or_else(|e| {
                 log::debug!(target: "smlib", "boolean history: {e}");
@@ -204,6 +205,7 @@ mod smlib {
         let r = solidcraft_smlib::Brep::union_all_tagged(&operand_refs).map_err(|e| failed("operation", e))?;
         let step = crate::validation::step();
         let (body, or) = body_from_smlib_ordered(&r)?;
+        let body = body.sharing_geometry_with(bodies);
         let history = match (orders, or) {
             (Some(orders), Some(or)) => r.history().map_err(|e| failed("history", e))?.history(&orders, &or).map(Some).unwrap_or_else(|e| {
                 log::debug!(target: "smlib", "union history: {e}");

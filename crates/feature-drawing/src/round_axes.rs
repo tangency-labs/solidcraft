@@ -215,7 +215,7 @@ impl Seen<'_> {
 /// is known: three, at its quarters, on its own parameter (the angle); or the control points of the
 /// NURBS form it is held on, which lie within the arc's sector.
 fn inside_arc(edge: &Edge, centre: Vec3, x: Vec3, y: Vec3) -> Vec<Vec3> {
-    if let Some(form) = &edge.nurbs {
+    if let Some(form) = edge.nurbs.as_deref() {
         return hull(form);
     }
     let [t0, t1] = edge.interval;

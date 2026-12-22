@@ -343,7 +343,7 @@ mod native_tests {
         let records: Vec<b::Edge> = edges
             .iter()
             .map(|e| b::Edge {
-                nurbs: e.nurbs.clone(),
+                nurbs: e.nurbs.clone().map(Into::into),
                 curve: e.curve.clone(),
                 interval: e.interval,
                 vertices: e.vertices,
@@ -353,7 +353,7 @@ mod native_tests {
             .collect();
         let lookup = |e: u32| {
             let edge = records.get(e as usize)?;
-            Some(EdgeGeometry { curve: edge.nurbs.as_ref().unwrap_or(&edge.curve), interval: edge.interval, tolerance: edge.tolerance })
+            Some(EdgeGeometry { curve: edge.nurbs.as_deref().unwrap_or(&edge.curve), interval: edge.interval, tolerance: edge.tolerance })
         };
         let given = face.given.first().map(std::slice::from_ref).unwrap_or(&[]);
         let curves = pcurves(face.nurbs.as_ref().unwrap_or(&face.surface), face.domain, &[Loop::Edges(outer.clone())], given, lookup, tolerance)?;
@@ -391,7 +391,7 @@ mod native_tests {
                 .iter()
                 .map(|e| Edge {
                     curve: e.curve.clone(),
-                    nurbs: e.nurbs.clone(),
+                    nurbs: e.nurbs.clone().map(b::Shared::into_inner),
                     interval: e.interval,
                     vertices: e.vertices,
                     reversed: false,
@@ -414,12 +414,20 @@ mod native_tests {
                         .loops
                         .iter()
                         .map(|l| match l {
-                            b::Loop::Edges { edges } => edges.iter().map(|u| with_given.then(|| u.pcurve.clone())).collect(),
+                            b::Loop::Edges { edges } => edges.iter().map(|u| with_given.then(|| (*u.pcurve).clone())).collect(),
                             b::Loop::Vertex { .. } => Vec::new(),
                         })
                         .collect();
                     let records = loops.iter().map(|_| Vec::new()).collect();
-                    let face = Face { nurbs: rf.nurbs.clone(), surface: rf.surface.clone(), domain: rf.domain, agrees: true, loops, records, given };
+                    let face = Face {
+                        nurbs: rf.nurbs.clone().map(b::Shared::into_inner),
+                        surface: rf.surface.clone(),
+                        domain: rf.domain,
+                        agrees: true,
+                        loops,
+                        records,
+                        given,
+                    };
                     let now = outer_area(&face, &edges, record.tolerance).unwrap_or_else(|e| panic!("{name}: face {f}: {e}"));
                     let before = outer_area_copying_every_edge(&face, &edges, record.tolerance).unwrap();
                     assert_eq!(now.to_bits(), before.to_bits(), "{name}: face {f}, trims given {with_given}: {now} != {before}");

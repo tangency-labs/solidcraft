@@ -384,7 +384,7 @@ mod tests {
 
     /// The point of `face` at the fractions `s`, `t` of its domain.
     fn at(face: &Face, s: f64, t: f64) -> [f64; 3] {
-        let surface = face.nurbs.as_ref().unwrap_or(&face.surface);
+        let surface = face.nurbs.as_deref().unwrap_or(&face.surface);
         let eval = SurfaceEval::new(&solidcore_convert::surface(surface).unwrap()).unwrap();
         let [[u0, u1], [v0, v1]] = face.domain;
         let p = eval

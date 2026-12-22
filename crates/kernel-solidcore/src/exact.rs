@@ -83,7 +83,7 @@ pub fn exact_of(record: &Brep) -> Result<ExactBody> {
         let turns = if f.nurbs.is_some() && !net { solidcore_ops::label::form_turns(f) } else { Some(false) };
         let on_net = net || turns.is_none();
         let turned = turns.unwrap_or(false);
-        let surface = match (&f.surface, &f.nurbs) {
+        let surface = match (&f.surface, f.nurbs.as_deref()) {
             (_, Some(net)) if on_net => net.clone(),
             // The rest of the faces on a form of their own are given as what they are; a
             // screw-swept wall (docs/design/screw-surface-record.md) joins the nets above.
@@ -102,7 +102,7 @@ pub fn exact_of(record: &Brep) -> Result<ExactBody> {
                             edge: u.edge,
                             forward: u.forward != turned,
                             // A pcurve over an edge's NURBS form is not one over its curve.
-                            pcurve: (pcurves && record.edges.get(u.edge as usize).is_some_and(|e| e.nurbs.is_none())).then(|| u.pcurve.clone()),
+                            pcurve: (pcurves && record.edges.get(u.edge as usize).is_some_and(|e| e.nurbs.is_none())).then(|| (*u.pcurve).clone()),
                         })
                         .collect();
                     if turned {

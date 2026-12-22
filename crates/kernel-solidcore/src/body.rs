@@ -1213,6 +1213,20 @@ impl Body {
         Ok(Body::made(Body::bare(solid_record(record)?, None).with_unchecked_faces(fast)))
     }
 
+    /// This body, just made from `operands`, holding the geometry it kept from them once with
+    /// them ([`Brep::share_geometry_with`]): each step of a feature chain then costs what it
+    /// changed, not the whole body again. Only ready records are read, so none is made for this.
+    pub(crate) fn sharing_geometry_with(mut self, operands: &[&Body]) -> Body {
+        if let RecordCell::Ready(record) = &mut self.record
+            && let Some(record) = std::sync::Arc::get_mut(record)
+        {
+            let ready = |b: &&Body| matches!(b.record, RecordCell::Ready(_));
+            let sources: Vec<&Brep> = operands.iter().copied().filter(ready).map(|b| &**b.kernel_record()).collect();
+            record.share_geometry_with(&sources);
+        }
+        self
+    }
+
     /// A body solidcore made, as the build keeps it: itself, or held by the loopback kernel
     /// when a build with it asks for it ([`crate::loopback`]).
     #[cfg(feature = "backend-loopback")]
@@ -1564,7 +1578,11 @@ impl Body {
             .map(|l| match l {
                 Loop::Edges { edges } => edges
                     .iter()
-                    .map(|e| solidcraft_kernel_api::body_values::UsePcurve { edge: e.edge, forward: e.forward, pcurve: e.pcurve.clone() })
+                    .map(|e| solidcraft_kernel_api::body_values::UsePcurve {
+                        edge: e.edge,
+                        forward: e.forward,
+                        pcurve: e.pcurve.clone().into_inner(),
+                    })
                     .collect(),
                 Loop::Vertex { .. } => Vec::new(),
             })
@@ -1611,7 +1629,11 @@ impl Body {
         match self.held_item_answer("face exact", face, crate::topology::Numbering::face_id, |b, id| b.face_exact(id)) {
             Err(()) => None,
             Ok(Some(exact)) => Some(exact),
-            Ok(None) => self.record().faces.get(face).map(|f| solidcraft_kernel_api::FaceExact { surface: f.surface.clone(), form: f.nurbs.clone() }),
+            Ok(None) => self
+                .record()
+                .faces
+                .get(face)
+                .map(|f| solidcraft_kernel_api::FaceExact { surface: f.surface.clone(), form: f.nurbs.as_deref().cloned() }),
         }
     }
 
@@ -1719,7 +1741,7 @@ impl Body {
             regions: Vec::new(),
             shells: Vec::new(),
             faces,
-            edges: vec![brep::Edge { curve, nurbs: form, interval, vertices: ends, tolerance, uses }],
+            edges: vec![brep::Edge { curve, nurbs: form.map(Into::into), interval, vertices: ends, tolerance, uses }],
             vertices,
         })
     }
@@ -6455,13 +6477,13 @@ impl EdgeCurve {
 
 /// Record edge `e`'s curve exactly, in the exchange form.
 fn edge_exact_of(e: &brep::Edge) -> solidcraft_kernel_api::EdgeExact {
-    solidcraft_kernel_api::EdgeExact { curve: e.curve.clone(), form: e.nurbs.clone(), interval: e.interval }
+    solidcraft_kernel_api::EdgeExact { curve: e.curve.clone(), form: e.nurbs.as_deref().cloned(), interval: e.interval }
 }
 
 /// An edge on `exact`'s curve alone (no vertices, no uses), for reading points along it.
 fn edge_of_exact(exact: solidcraft_kernel_api::EdgeExact) -> brep::Edge {
     let solidcraft_kernel_api::EdgeExact { curve, form, interval } = exact;
-    brep::Edge { curve, nurbs: form, interval, vertices: [0, 0], tolerance: 0.0, uses: Vec::new() }
+    brep::Edge { curve, nurbs: form.map(Into::into), interval, vertices: [0, 0], tolerance: 0.0, uses: Vec::new() }
 }
 
 /// The kind of record edge `e`, by its curve's label ([`EdgeCurveKind`]).

@@ -229,7 +229,7 @@ fn a_variable_rounds_definition_is_within_its_bound_of_its_net() {
         // the same face as its net alone: its NURBS, in the same (u, v)
         let mut bare = record.clone();
         let f = &mut bare.faces[face];
-        f.surface = f.nurbs.take().unwrap();
+        f.surface = f.nurbs.take().unwrap().into_inner();
         let net = FaceSurface::of(&bare, face).unwrap();
         assert_eq!(*net.exact(), Exact::Nurbs);
         assert_eq!(net.domain(), s.domain());

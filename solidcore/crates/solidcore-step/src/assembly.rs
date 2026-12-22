@@ -1685,7 +1685,7 @@ impl<'t> Assembly<'t> {
             let edge = self.edges.get(e as usize).ok_or("edge reference")?;
             edge_origin.push(edge.origin);
             let (nurbs, interval) = match &edge.form {
-                Some((c, i)) => (Some(c.clone()), *i),
+                Some((c, i)) => (Some(c.clone().into()), *i),
                 None => (None, edge.interval),
             };
             edges.push(Edge {
@@ -1722,7 +1722,7 @@ impl<'t> Assembly<'t> {
                         let curves = fitted.get(l).copied().flatten().ok_or("pcurves")?;
                         let mut out = Vec::with_capacity(es.len());
                         for (&(e, forward), c) in es.iter().zip(curves) {
-                            out.push(OrientedEdge { edge: emap(e)?, forward, pcurve: c.clone() });
+                            out.push(OrientedEdge { edge: emap(e)?, forward, pcurve: c.clone().into() });
                         }
                         loops.push(Loop::Edges { edges: out });
                     }
@@ -1732,7 +1732,7 @@ impl<'t> Assembly<'t> {
             }
             let domain = *domains.get(f as usize).ok_or("face reference")?;
             let nurbs = face_forms.get(f as usize).cloned().flatten();
-            faces.push(Face { nurbs, surface: face.surface.clone(), domain, loops });
+            faces.push(Face { nurbs: nurbs.map(Into::into), surface: face.surface.clone(), domain, loops });
         }
         let mut out_shells = Vec::with_capacity(shells.len());
         for s in &shells {
@@ -1758,7 +1758,7 @@ impl<'t> Assembly<'t> {
                         return Err("radial loop reference");
                     };
                     let oriented = edges.get(u.position as usize).ok_or("radial edge use reference")?;
-                    Ok((face.parameters(), &oriented.pcurve, oriented.forward))
+                    Ok((face.parameters(), &*oriented.pcurve, oriented.forward))
                 })
                 .collect::<Result<Vec<_>, &str>>()?;
             let order = crate::kernel::radial_order(edge.parameters(), edge.interval, &radial_faces)?;
@@ -3492,7 +3492,7 @@ fn seat_seam_trims(brep: &mut Brep) -> usize {
                 .loops
                 .iter()
                 .filter_map(|l| match l {
-                    Loop::Edges { edges } => Some(edges.iter().map(|u| u.pcurve.clone()).collect()),
+                    Loop::Edges { edges } => Some(edges.iter().map(|u| (*u.pcurve).clone()).collect()),
                     Loop::Vertex { .. } => None,
                 })
                 .collect();
@@ -3571,7 +3571,7 @@ fn start_patches_off_faces(brep: &mut Brep) -> usize {
                 .loops
                 .iter()
                 .filter_map(|l| match l {
-                    Loop::Edges { edges } => Some(edges.iter().map(|u| u.pcurve.clone()).collect()),
+                    Loop::Edges { edges } => Some(edges.iter().map(|u| (*u.pcurve).clone()).collect()),
                     Loop::Vertex { .. } => None,
                 })
                 .collect();

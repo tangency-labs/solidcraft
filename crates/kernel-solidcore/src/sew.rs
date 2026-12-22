@@ -1592,7 +1592,7 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
     let mut labels: Vec<(b::Curve, [f64; 2])> = Vec::with_capacity(edges.len());
     let mut forms: Vec<Option<(b::Curve, [f64; 2])>> = Vec::with_capacity(edges.len());
     for ((e, frames), given) in edges.iter().zip(&frames_of).zip(&given_on) {
-        if let Some(form) = &e.nurbs {
+        if let Some(form) = e.nurbs.as_ref() {
             let on_label = solidcore_ops::label::curve_interval(&e.curve, Some(form), e.interval)
                 .ok_or_else(|| fail("an edge's NURBS form does not evaluate".into()))?;
             labels.push((e.curve.clone(), on_label));
@@ -1776,21 +1776,22 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
     for (f, ((face, ls), (pc, domain))) in faces.iter().zip(&loops).zip(pcs.iter().zip(&domains)).enumerate() {
         let mut record_loops = Vec::with_capacity(ls.len());
         for (l, c) in ls.iter().zip(pc) {
-            let oriented = l.iter().zip(c).map(|(&(edge, forward, _), pcurve)| b::OrientedEdge { edge, forward, pcurve: pcurve.clone() }).collect();
+            let oriented =
+                l.iter().zip(c).map(|(&(edge, forward, _), pcurve)| b::OrientedEdge { edge, forward, pcurve: pcurve.clone().into() }).collect();
             record_loops.push(b::Loop::Edges { edges: oriented });
         }
         if record_loops.is_empty() {
             return Err(fail(format!("face {f} has no loop")));
         }
         let nurbs = face_forms.get(f).cloned().flatten();
-        record_faces.push(b::Face { nurbs, surface: face.surface.clone(), domain: *domain, loops: record_loops });
+        record_faces.push(b::Face { nurbs: nurbs.map(Into::into), surface: face.surface.clone(), domain: *domain, loops: record_loops });
     }
     let record_edges = edges
         .iter()
         .zip(forms.iter().zip(&labels))
         .map(|(e, (form, (label, label_interval)))| {
             let (nurbs, interval) = match form {
-                Some((c, i)) => (Some(c.clone()), *i),
+                Some((c, i)) => (Some(c.clone().into()), *i),
                 None => (None, *label_interval),
             };
             b::Edge { nurbs, curve: label.clone(), interval, vertices: e.vertices, tolerance: tol, uses: Vec::new() }

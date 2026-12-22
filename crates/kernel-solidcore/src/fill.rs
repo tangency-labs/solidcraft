@@ -1012,7 +1012,7 @@ fn patch_body(
             })?),
             Pcurves::Computed => None,
         };
-        edges.push(PartEdge { curve: edge.curve.clone(), nurbs: edge.nurbs.clone(), interval: edge.interval, vertices: ends });
+        edges.push(PartEdge { curve: edge.curve.clone(), nurbs: edge.nurbs.as_deref().cloned(), interval: edge.interval, vertices: ends });
         uses.push(PartUse { edge: k as u32, forward, given });
     }
     // The face's normal: the surface's natural one, or for a sheet the way its face pointed (the
@@ -1096,7 +1096,12 @@ fn quilt_body(body: &Body, record: &b::Brep, chain: &[Piece], fill: &IsoFill, to
                             let id = index(edges.len())?;
                             // The edge itself: the interval and the pcurve's parameter are on its
                             // NURBS form (a conic's), which it keeps.
-                            edges.push(PartEdge { curve: edge.curve.clone(), nurbs: edge.nurbs.clone(), interval: [lo, hi], vertices: ends });
+                            edges.push(PartEdge {
+                                curve: edge.curve.clone(),
+                                nurbs: edge.nurbs.as_deref().cloned(),
+                                interval: [lo, hi],
+                                vertices: ends,
+                            });
                             origin.push(Some(e));
                             piece_of.insert(key, id);
                             id

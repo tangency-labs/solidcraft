@@ -1646,7 +1646,7 @@ fn outline(body: &Body, face: usize) -> Result<Option<Vec<Curve>>> {
     let mut out = Vec::new();
     for used in edges {
         let Some(edge) = record.edges.get(used.edge as usize) else { return Ok(None) };
-        out.extend(profiles::curve_pieces(edge.nurbs.as_ref().unwrap_or(&edge.curve), edge.interval)?);
+        out.extend(profiles::curve_pieces(edge.nurbs.as_deref().unwrap_or(&edge.curve), edge.interval)?);
     }
     Ok(Some(out))
 }

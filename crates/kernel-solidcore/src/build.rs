@@ -1261,7 +1261,7 @@ pub fn planar_face_record(plane: &Plane, r: &Region2) -> Result<solidcore_record
         .iter()
         .zip(pcurves)
         .map(|(ids, pcs)| rec::Loop::Edges {
-            edges: ids.iter().zip(pcs).map(|(&edge, pcurve)| rec::OrientedEdge { edge, forward: true, pcurve }).collect(),
+            edges: ids.iter().zip(pcs).map(|(&edge, pcurve)| rec::OrientedEdge { edge, forward: true, pcurve: pcurve.into() }).collect(),
         })
         .collect();
     let pad = tolerance * 10.0;

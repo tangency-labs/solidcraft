@@ -507,7 +507,7 @@ fn unfixable_edge_gap(brep: &Brep, shortest: f64) -> Option<(f64, f64)> {
         return None;
     }
     let edge = brep.edges.get(widest_idx)?;
-    let curve = edge.nurbs.as_ref().unwrap_or(&edge.curve);
+    let curve = edge.nurbs.as_deref().unwrap_or(&edge.curve);
     let ce = CurveEval::new(curve).ok()?;
     let [t0, t1] = edge.interval;
     let mut max_gap = 0.0f64;

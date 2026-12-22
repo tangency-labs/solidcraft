@@ -441,7 +441,7 @@ fn offsets(body: &Body) -> Vec<(solidcore_record::brep::blend::OffsetDefinitionR
         .iter()
         .filter_map(|f| match (&f.surface, &f.nurbs) {
             (Surface::Blend { definition }, Some(net)) => match definition.as_ref() {
-                BlendDefinition::Offset(o) => Some(((**o).clone(), net.clone())),
+                BlendDefinition::Offset(o) => Some(((**o).clone(), (**net).clone())),
                 _ => None,
             },
             _ => None,

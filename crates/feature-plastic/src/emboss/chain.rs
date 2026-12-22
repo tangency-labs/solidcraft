@@ -137,7 +137,7 @@ impl<'a> Chain<'a> {
         let eb = asm.edge(cb.clone(), ib, ba, bb)?;
         let et = asm.edge(ct, it, ta, tb)?;
         let up = f.normal * self.depth;
-        let line = |a: [f64; 2], b: [f64; 2]| Some(Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![a, b] });
+        let line = |a: [f64; 2], b: [f64; 2]| Some(Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![a, b] }.into());
         let ruled_uses = || {
             vec![
                 AUse { edge: eb, forward: true, given: line([0.0, 0.0], [1.0, 0.0]) },
@@ -313,7 +313,7 @@ impl<'a> Chain<'a> {
                                     holes: holes.iter().map(|h| Loop2 { segs: h.iter().map(|(_, s, _)| *s).collect() }).collect(),
                                 };
                                 let (n, d) = wall.cap_form(&region, self.rr)?;
-                                (Some(n), Some(d))
+                                (Some(n.into()), Some(d))
                             } else {
                                 (None, None)
                             };

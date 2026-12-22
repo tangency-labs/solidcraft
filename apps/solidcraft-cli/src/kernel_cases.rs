@@ -1017,7 +1017,7 @@ fn check_case_in(
             // A blend's or a sweep's net is its NURBS form: the spline check reads its degrees there.
             let net = match &f.surface {
                 solidcraft_engine::kernel::api::record::brep::Surface::Blend { .. }
-                | solidcraft_engine::kernel::api::record::brep::Surface::Sweep { .. } => f.nurbs.as_ref(),
+                | solidcraft_engine::kernel::api::record::brep::Surface::Sweep { .. } => f.nurbs.as_deref(),
                 _ => None,
             };
             spline_faces.extend(spline_shape(net.unwrap_or(&f.surface)));
