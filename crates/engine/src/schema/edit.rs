@@ -649,6 +649,12 @@ pub struct TimelineUseRebuiltParams {
 pub struct TimelineUseRebuiltResult {
     /// The bodies shown as rebuilt now.
     pub bodies: Vec<String>,
+    /// Saved bodies taken away with them, since the design no longer builds these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_longer_built: Vec<String>,
+    /// Bodies that are still kept as they were saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub still_saved: Vec<String>,
     /// The features that kept them as they were saved, deleted, by id.
     pub deleted: Vec<u64>,
     /// Later features that worked before and fail now. Absent when there are none.

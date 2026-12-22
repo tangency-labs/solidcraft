@@ -10357,10 +10357,14 @@ Shape { geometry Box { size 2 2 2 } }",
         opened.execute("doc.open", &json!({"path": path})).unwrap();
         assert!(close(&volumes(&opened), &volumes(&other)), "shown as saved");
         opened.execute("timeline.suppress", &json!({"feature": fillet, "suppressed": true})).unwrap();
-        // Edited meanwhile: rebuilt as it is now, said where it differs, nothing kept as saved.
+        // Edited meanwhile: rebuilt as it is now, with the body that came out differently kept as
+        // saved in a step of its own (an edit never takes a saved body away by itself).
         let _ = opened.settle_recheck(true);
         assert!(!opened.rechecking());
-        assert_eq!(opened.doc.features.len(), 2, "nothing kept over an edit");
+        assert_eq!(opened.doc.features.len(), 4, "the saved Block is kept over the edit");
+        assert!(close(&volumes(&opened), &volumes(&other)), "{:?}", volumes(&opened));
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!(opened.doc.features.len() == 2 && opened.doc.features[1].suppressed, "the rebuilt one, with the edit");
         opened.execute("edit.undo", &json!({})).unwrap();
         assert!(!opened.doc.features[1].suppressed);
         assert!(close(&volumes(&opened), &volumes(&s)), "undo evaluates with this build: {:?}", volumes(&opened));
