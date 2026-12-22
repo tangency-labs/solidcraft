@@ -303,6 +303,39 @@ fn a_removed_pattern_copy_is_not_replaced_by_a_copy_given_its_name() {
     assert_eq!(s.selection, [Sel::Body { name: "Base (3)".into() }]);
 }
 
+/// A saved feature or construction plane whose feature is deleted: applying skips it and reports
+/// it, rather than counting a selection of something that is not in the design.
+#[test]
+fn a_deleted_feature_is_skipped_not_selected() {
+    let mut s = crate::session();
+    parts(&mut s);
+    let made_by = s.world_state().unwrap().body("Board").unwrap().feature;
+    let items = json!([{"type": "feature", "id": made_by}, {"type": "body", "name": "Board"}]);
+    run(&mut s, "named_selection.save", json!({"name": "Both", "items": items}));
+    let applied = run(&mut s, "named_selection.apply", json!({"selection": "Both"}));
+    assert_eq!((applied["selected"].as_u64(), applied["skipped"].as_u64()), (Some(2), Some(0)), "{applied}");
+    run(&mut s, "timeline.delete", json!({"feature": made_by.to_string()}));
+    let applied = run(&mut s, "named_selection.apply", json!({"selection": "Both"}));
+    assert_eq!((applied["selected"].as_u64(), applied["skipped"].as_u64()), (Some(0), Some(2)), "{applied} {:?}", s.selection);
+}
+
+/// Applying a selection whose items are all gone leaves nothing selected, also in the Select All scope:
+/// the whole-body scope that command sets does not stay in force behind a reply of 0 selected.
+#[test]
+fn applying_a_selection_of_gone_items_ends_the_select_all_scope() {
+    let mut s = crate::session();
+    parts(&mut s);
+    let made_by = s.world_state().unwrap().body("Board").unwrap().feature;
+    run(&mut s, "named_selection.save", json!({"name": "Gone soon", "items": [{"type": "feature", "id": made_by}]}));
+    run(&mut s, "timeline.delete", json!({"feature": made_by.to_string()}));
+    // The scope Select All sets on a design too large to list its bodies.
+    s.selection_all_bodies = true;
+    assert!(s.all_bodies_selected());
+    let applied = run(&mut s, "named_selection.apply", json!({"selection": "Gone soon"}));
+    assert_eq!((applied["selected"].as_u64(), applied["skipped"].as_u64()), (Some(0), Some(1)), "{applied}");
+    assert!(!s.all_bodies_selected() && !s.has_selection());
+}
+
 /// A selection can be saved only from items `named_selection.apply` can select again.
 #[test]
 fn a_selection_is_saved_only_from_items_that_can_be_selected() {
