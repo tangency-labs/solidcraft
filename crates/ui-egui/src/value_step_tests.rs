@@ -382,6 +382,35 @@ fn value_field_arrows_step_the_number_on_a_click() {
     }
 }
 
+/// Pointing at a value field shows its arrows and moves nothing: every part of the dialog stands
+/// where it stood with the pointer away.
+#[test]
+fn the_arrows_move_nothing_in_the_dialog() {
+    let mut h = edge_flange(true);
+    h.step(&json!({"click": {"handle": "dialog:section:Advanced"}})).unwrap();
+    h.frames_after_preview(2);
+    h.step(&json!({"click": {"handle": "dialog:Bend Radius"}})).unwrap();
+    h.step(&json!({"text": "2 mm"})).unwrap();
+    h.frames_after_preview(2);
+    h.ctx.memory_mut(|m| m.stop_text_input());
+    let up = json!({"handle": "dialog:Bend Radius up"});
+    let parts = |h: &mut Harness| {
+        h.frames_at_rest(0.5, 0.016);
+        solidcraft_ui_registry::rects("dialog:")
+    };
+    h.step(&json!({"move": [5.0, 5.0]})).unwrap();
+    let away = parts(&mut h);
+    assert!(h.at(&up).is_err(), "no arrows with the pointer away");
+    assert!(away.len() > 10, "the dialog's parts are published: {}", away.len());
+    h.step(&json!({"move": {"handle": "dialog:Bend Radius"}})).unwrap();
+    let over = parts(&mut h);
+    assert!(h.at(&up).is_ok(), "the arrows show under the pointer");
+    for (name, before) in &away {
+        let now = over.iter().find(|(n, _)| n == name).map(|(_, r)| *r);
+        assert_eq!(now, Some(*before), "{name}");
+    }
+}
+
 /// #6477 review: a click on an arrow with modifiers that give Up and Down no step (Ctrl here)
 /// leaves the value, as Ctrl+Up does, where it used to step by one; a plain click on the same
 /// arrow after it still steps, so the arrow was reached.

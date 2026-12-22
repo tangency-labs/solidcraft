@@ -155,11 +155,11 @@ pub(crate) fn arrows(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String
     };
     let row = crate::ui_kit::row_label(ui).to_owned();
     let now = text.as_str();
-    let new = ui
-        .push_id(resp.id, |ui| {
-            crate::ui_kit::pointer_step_arrows(ui, resp.rect, width, &row, step, |delta| tenths.and_then(|t| stepped(now, delta.saturating_mul(t))))
-        })
-        .inner;
+    // A child that takes no room in the row, so the dialog keeps its layout as they come and go.
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt(resp.id).max_rect(resp.rect));
+    let new = crate::ui_kit::pointer_step_arrows(&mut child, resp.rect, width, &row, step, |delta| {
+        tenths.and_then(|t| stepped(now, delta.saturating_mul(t)))
+    });
     let Some(new) = new else {
         return false;
     };
