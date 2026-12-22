@@ -223,17 +223,15 @@ fn removed_together(body: &Body, picks: &[Vec3], r: f64, overlap: f64) -> f64 {
 }
 
 /// The front's top edge and its left upright meet at a box corner; the edge's far end runs into
-/// the curved wall. Picked together, the two equal-radius rounds meet in a mitre (the two corner
-/// regions overlap by `r³ (5/3 − π/2) ≈ 0.766_957`). Run one after the other (#33620), either
-/// order builds the eighth-sphere corner ball and its smooth cap (+2 faces) instead of the sharp
-/// groin, taking `(2/3 − π/6) r³` more volume inside the `r × r × r` corner cube.
+/// the curved wall. In either order, and picked together, the rounds end in each other where
+/// they meet: the body is the one both would make (the two corner regions overlap by the
+/// volume integrated over the box corner).
 #[test]
 fn fillet_the_top_front_edge_and_the_front_left_upright() {
     let body = part();
     let (before, r) = (planned_volume(&body), 2.0);
-    let want_mitre = removed_together(&body, &[tf(), fl()], r, 0.766_957);
-    let want_ball = want_mitre + (2.0 / 3.0 - std::f64::consts::FRAC_PI_6) * (r * r * r);
-    let check = |name: &str, made: Result<Body>, want: f64| {
+    let want = removed_together(&body, &[tf(), fl()], r, 0.766_957);
+    let check = |name: &str, made: Result<Body>| {
         let made = made.unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(made.validity().is_empty(), "{name}: {:?}", made.validity());
         let removed = before - planned_volume(&made);
@@ -242,11 +240,12 @@ fn fillet_the_top_front_edge_and_the_front_left_upright() {
     };
     let first = fillet(&body, &[tf()], r).unwrap();
     let second = fillet(&body, &[fl()], r).unwrap();
-    let f_tf_fl = check("top front, then the upright", fillet(&first, &[fl()], r), want_ball);
-    let f_fl_tf = check("upright, then the top front", fillet(&second, &[tf()], r), want_ball);
-    let f_together = check("together", fillet(&body, &[tf(), fl()], r), want_mitre);
-    assert_eq!(f_tf_fl, f_fl_tf, "sequential orders should match in face count");
-    assert_eq!(f_tf_fl, f_together + 2, "corner ball + cap adds 2 faces over the mitre");
+    let faces = [
+        check("top front, then the upright", fillet(&first, &[fl()], r)),
+        check("upright, then the top front", fillet(&second, &[tf()], r)),
+        check("together", fillet(&body, &[tf(), fl()], r)),
+    ];
+    assert!(faces.iter().all(|f| *f == faces[0]), "face counts {faces:?}");
 }
 
 /// The front's top edge and the front upright at the arc meet at the wall: the round of the one

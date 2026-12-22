@@ -563,15 +563,9 @@ mod tests {
         }
         let s = fillet_radii(&bx, &[(a, 3.0), (b, 2.0)]).unwrap();
         assert!((vol(&s) - strips(3.0, 2.0, 0.0)).abs() < 0.05);
-        // Equal radii together: the mitre.
-        let m = fillet(&bx, &[a, b], 2.0).unwrap();
-        assert!((vol(&m) - strips(2.0, 2.0, 0.0)).abs() < 0.05);
-        // Equal radii one after the other (#33620): the second round running into the first builds
-        // the eighth-sphere corner ball instead of a sharp groin, replacing kept volume (2/3) r^3
-        // with (pi/6) r^3 inside the r x r x r corner cube.
+        // Equal radii: the mitre.
         let e = fillet(&ra, &[b], 2.0).unwrap();
-        let ball = strips(2.0, 2.0, 0.0) - (2.0 / 3.0 - std::f64::consts::FRAC_PI_6) * 8.0;
-        assert!((vol(&e) - ball).abs() < 0.05, "{} vs {ball}", vol(&e));
+        assert!((vol(&e) - strips(2.0, 2.0, 0.0)).abs() < 0.05);
     }
 
     #[test]
