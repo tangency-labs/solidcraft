@@ -767,6 +767,8 @@ pub struct SurfaceIntersector<'s> {
     /// `ComputeSingularityPoint` that `ComputePointValues` calls is that class's
     /// override, not the basic `SM_ERR` one.
     pub(crate) advanced: bool,
+    /// Cached interior `C0` knot lines for both surfaces and the domains they were built for.
+    pub(crate) knot_lines: Option<([Extent2d; 2], [KnotLines; 2])>,
 }
 
 fn bad_id() -> SolidError {
@@ -986,6 +988,7 @@ impl<'s> SurfaceIntersector<'s> {
             through_points: Vec::new(),
             deferred_touching: Vec::new(),
             advanced: false,
+            knot_lines: None,
         })
     }
 
@@ -1635,6 +1638,85 @@ impl<'s> SurfaceIntersector<'s> {
             }
         }
         Ok(self.span_images_certified(k, a, b, step_size))
+    }
+
+    /// Not upstream (solidcraft#34578): whether the cubic Hermite span from `a` to `b`
+    /// stays inside both surface domains and within `this_approx_tol_3d` of both surfaces
+    /// (independent of the marcher's step-angle heuristic), returning the maximum sampled
+    /// curve/surface deviation when it passes.
+    pub(super) fn span_within_tolerance(
+        &self,
+        k: &Kernel,
+        a: &TsectPnt,
+        b: &TsectPnt,
+    ) -> Result<Option<f64>> {
+        let step_size = b.curve_parameter - a.curve_parameter;
+        if !step_size.is_finite() || step_size <= 0.0 {
+            return Ok(None);
+        }
+        let uv_crv0 = HermiteCurve::from_2d(
+            a.uv_pos(SrfIndex::First),
+            a.uv_deriv(SrfIndex::First) * step_size,
+            b.uv_pos(SrfIndex::First),
+            b.uv_deriv(SrfIndex::First) * step_size,
+            2,
+        );
+        let uv_crv1 = HermiteCurve::from_2d(
+            a.uv_pos(SrfIndex::Second),
+            a.uv_deriv(SrfIndex::Second) * step_size,
+            b.uv_pos(SrfIndex::Second),
+            b.uv_deriv(SrfIndex::Second) * step_size,
+            2,
+        );
+        // Check that neither UV Hermite span excursions outside its domain before sampling.
+        for (uv_crv, domain) in [
+            (&uv_crv0, &self.uv_domains[0]),
+            (&uv_crv1, &self.uv_domains[1]),
+        ] {
+            let mut bounds = Extent3d::new();
+            uv_crv.calculate_bounding_box(Some(&mut bounds), None, None)?;
+            let lo = Point2::new(bounds.min_at(0), bounds.min_at(1));
+            let hi = Point2::new(bounds.max_at(0), bounds.max_at(1));
+            let uv_tol = EFF_ZERO * (1.0 + domain.max_dimension());
+            if !domain.contains_point(lo, uv_tol) || !domain.contains_point(hi, uv_tol) {
+                return Ok(None);
+            }
+        }
+        let crv_3d = HermiteCurve::new(
+            a.crv_pos(),
+            a.crv_deriv() * step_size,
+            b.crv_pos(),
+            b.crv_deriv() * step_size,
+            3,
+        );
+        let tol_sq = self.this_approx_tol_3d * self.this_approx_tol_3d;
+        let samples = 9usize;
+        let mut max_dist_sq = 0.0_f64;
+        for i in 1..=samples {
+            let param = i as f64 / (samples as f64 + 1.0);
+            let uv3d0 = uv_crv0.evaluate_point(param);
+            let uv3d1 = uv_crv1.evaluate_point(param);
+            let uv0 = self.uv_domains[0].clamp_point(Point2::new(uv3d0.x, uv3d0.y));
+            let uv1 = self.uv_domains[1].clamp_point(Point2::new(uv3d1.x, uv3d1.y));
+            let pnt0 = self.surfaces[0].evaluate_point(k, uv0)?;
+            let pnt1 = self.surfaces[1].evaluate_point(k, uv1)?;
+            let crv_pnt = crv_3d.evaluate_point(param);
+            let dist_sq = max3(
+                pnt0.distance_squared(pnt1),
+                pnt0.distance_squared(crv_pnt),
+                pnt1.distance_squared(crv_pnt),
+            );
+            if !dist_sq.is_finite() || dist_sq > tol_sq {
+                return Ok(None);
+            }
+            if dist_sq > max_dist_sq {
+                max_dist_sq = dist_sq;
+            }
+        }
+        if !self.span_images_certified(k, a, b, step_size) {
+            return Ok(None);
+        }
+        Ok(Some(sqrt(max_dist_sq)))
     }
 
     /// Not upstream (#16669): whether, on each surface that is an analytic sphere, the UV

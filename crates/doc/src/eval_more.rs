@@ -6,6 +6,7 @@ use crate::EmbossFace;
 use crate::apply_point;
 use crate::sheet;
 use cad_geom::det::DetMath;
+use cad_geom::extrude::WallSection;
 use cad_geom::plane_geom::FaceOntoPlane;
 use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
@@ -294,7 +295,7 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
 /// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
 /// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
 pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, at: Option<&crate::Mat>) -> Result<Vec<Traced>> {
-    let FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, whole_curves, symmetric } = &f.kind else {
+    let FeatureKind::Rib { sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric } = &f.kind else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
     let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
@@ -307,6 +308,11 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     if !(t > 0.0) {
         return Err(DocError::Invalid("the rib thickness must be positive".into()));
     }
+    let angle = draft.as_deref().map(|e| val(vals, e, Kind::Angle)).transpose()?.unwrap_or_default();
+    if !angle.is_finite() || angle.abs() >= std::f64::consts::FRAC_PI_2 {
+        return Err(DocError::Invalid("the rib draft angle must be between −90° and 90°".into()));
+    }
+    let draft = RibDraft { angle, pull: pull.map(|d| at.map_or(d.0, |m| crate::apply_vector(m, d.0))) };
     let depth = match depth {
         Some(e) => Some(val(vals, e, Kind::Length)?)
             .filter(|d| *d > 0.0)
@@ -329,9 +335,9 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     let mut tools = Vec::new();
     for g in &groups {
         tools.push(if *normal {
-            rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves, *symmetric)?
+            rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves, *symmetric, draft)?
         } else {
-            rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric)?
+            rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric, draft)?
         });
     }
     Ok(tools)
@@ -406,21 +412,27 @@ pub(super) fn planar_normal_at(b: &Body, p: Vec3) -> Option<Vec3> {
 /// whole the way the chain goes (a spline or an ellipse arc is many segments): the first toward
 /// the second and each next one on from where the one before ends.
 fn chain_points(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec2>> {
-    let mut curves: Vec<Vec<Seg2>> = Vec::with_capacity(ids.len());
-    for id in ids {
+    sample_chain(ss, ids, None)
+}
+
+/// When requested, record the source curve and whether we walked it backwards for each chord.
+fn sample_chain(ss: &SolvedSketch, ids: &[String], mut sources: Option<&mut Vec<(usize, bool)>>) -> Result<Vec<Vec2>> {
+    let mut curves = Vec::with_capacity(ids.len());
+    for (index, id) in ids.iter().enumerate() {
         let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
         let segs = ss.sketch.segs(ci);
         if !segs.is_empty() {
-            curves.push(segs);
+            curves.push((index, segs));
         }
     }
     let ends = |segs: &[Seg2]| segs.first().map(Seg2::start).zip(segs.last().map(Seg2::end));
+    let steps = |s: &Seg2| if matches!(s, Seg2::Line { .. }) { 1 } else { 24 };
     let mut chain: Vec<Seg2> = Vec::new();
-    for (k, segs) in curves.iter().enumerate() {
+    for (k, (index, segs)) in curves.iter().enumerate() {
         let Some((start, end)) = ends(segs) else { continue };
         let back = match chain.last().map(Seg2::end) {
             Some(at) => end.dist(at) < start.dist(at),
-            None => curves.get(k + 1).and_then(|next| ends(next)).is_some_and(|(s, e)| start.dist(s) < 1e-6 || start.dist(e) < 1e-6),
+            None => curves.get(k + 1).and_then(|(_, next)| ends(next)).is_some_and(|(s, e)| start.dist(s) < 1e-6 || start.dist(e) < 1e-6),
         };
         let run: Vec<Seg2> = if back { segs.iter().rev().map(Seg2::reversed).collect() } else { segs.clone() };
         if let (Some(at), Some(first)) = (chain.last().map(Seg2::end), run.first())
@@ -428,12 +440,15 @@ fn chain_points(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec2>> {
         {
             return Err(DocError::Invalid("the rib curves are not connected end to end".into()));
         }
+        if let Some(sources) = &mut sources {
+            sources.extend(std::iter::repeat_n((*index, back), run.iter().map(steps).sum()));
+        }
         chain.extend(run);
     }
     let Some(first) = chain.first() else { return Err(DocError::Invalid("no curves".into())) };
     let mut pts = vec![first.start()];
     for s in &chain {
-        let n = if matches!(s, Seg2::Line { .. }) { 1 } else { 24 };
+        let n = steps(s);
         for k in 1..=n {
             pts.push(s.point_at(k as f64 / n as f64));
         }
@@ -489,6 +504,45 @@ fn contour_profile(ss: &SolvedSketch, ids: &[String]) -> Result<(Vec<Seg2>, Vec<
     Ok((segs, drawn))
 }
 
+/// Draft the sides of each wall before trimming it to the part and joining the other walls.
+/// Use the extrusion's face roles so neither its ends nor the supporting part can taper.
+#[derive(Clone, Copy)]
+struct RibDraft {
+    angle: f64,
+    pull: Option<Vec3>,
+}
+
+impl RibDraft {
+    fn wall(self, body: Body, profile: &crate::lineage::ProfileRoles<'_>, plane: &Plane, section: WallSection) -> Result<Traced> {
+        if self.angle == 0.0 {
+            return Ok(profile.tool(body, None));
+        }
+        let unknown = || DocError::Invalid("could not identify both sides of the rib for draft".into());
+        let roles = body.history().and_then(|h| profile.of(h)).filter(|roles| roles.len() == body.face_count()).ok_or_else(unknown)?;
+        // In plane the two caps carry the thickness. Along the normal each curve has an
+        // offset on either side. An open end also has a wall role, but is not an offset.
+        let wanted: std::collections::BTreeSet<String> = match profile.thin {
+            Some(thin) => thin.curves.iter().flat_map(|id| [format!("wall:{id}:left"), format!("wall:{id}:right")]).collect(),
+            None => ["start".into(), "end".into()].into(),
+        };
+        let mut faces = Vec::new();
+        let mut found = std::collections::BTreeSet::<&String>::new();
+        for (i, names) in roles.iter().enumerate() {
+            if names.iter().any(|name| wanted.contains(name)) {
+                faces.push(i);
+                found.extend(names);
+            }
+        }
+        if faces.len() < 2 || !wanted.iter().all(|role| found.contains(role)) {
+            return Err(unknown());
+        }
+        let (neutral, pull) =
+            section.draft_plane(plane, self.pull).ok_or_else(|| DocError::Invalid("the rib draft needs a pull direction".into()))?;
+        let drafted = kernel::draft_faces(&body, &faces, &neutral, pull, self.angle)?;
+        Ok(Traced::made(body, Some(roles)).then(drafted))
+    }
+}
+
 /// A rib wall: the band swept from the curves across the plane by `depth` (or to the body),
 /// `t` thick about the sketch plane.
 #[allow(clippy::too_many_arguments)]
@@ -502,6 +556,7 @@ fn rib_tool(
     extend: bool,
     whole_curves: bool,
     symmetric: bool,
+    draft: RibDraft,
 ) -> Result<Traced> {
     let mut pts = chain_points(ss, ids)?;
     // The curves as drawn, from where `pts` starts, before its ends are run on.
@@ -571,6 +626,11 @@ fn rib_tool(
     if flip {
         n = n * -1.0;
     }
+    let finish = |body: Body, region: &Region2| {
+        let profile = crate::lineage::ProfileRoles::swept(Some(ss), Some(region));
+        let ends = drawn.ok_or_else(|| DocError::Invalid("empty rib curve".into()))?;
+        draft.wall(body, &profile, &ss.plane, WallSection::Path { ends, direction: n, reverse: !(symmetric && flip) })
+    };
     // From each point of the curves, across the plane until the body begins (or `depth`);
     // walls that reach the body go a little into it so they merge with it, never more than
     // half through the material there, so a rib on a floor thinner than the overlap does not
@@ -718,7 +778,7 @@ fn rib_tool(
         let region = Region2 { outer: lp, holes: Vec::new() };
         let tools = kernel::extrude(&ss.plane, std::slice::from_ref(&region), -t / 2.0, t / 2.0)?;
         let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
-        return Ok(crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)).tool(body, None));
+        return finish(body, &region);
     }
     let wall = wall?;
     let mut along: Vec<Vec2> = wall.iter().map(|(q, _)| *q).collect();
@@ -736,7 +796,7 @@ fn rib_tool(
         };
         let tools = kernel::extrude_whole_sides(&ss.plane, std::slice::from_ref(&region), -t / 2.0, t / 2.0, &one_curve)?;
         let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
-        return Ok(crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)).tool(body, None));
+        return finish(body, &region);
     }
     let mut poly = along.clone();
     poly.extend(fills.1.iter().copied());
@@ -751,7 +811,7 @@ fn rib_tool(
     let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
     // Its two walls are the extrude's caps, `start` and `end`; its top, along the curve, the
     // curve's `side:<curve>` (#20622).
-    Ok(crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)).tool(body, None))
+    finish(body, &region)
 }
 
 /// A rib wall's outline with its side along the curves exact (#28220 audit, item 3): the
@@ -922,8 +982,10 @@ fn rib_tool_normal(
     flip: bool,
     whole_curves: bool,
     symmetric: bool,
+    draft: RibDraft,
 ) -> Result<Traced> {
-    let pts = chain_points(ss, ids)?;
+    let mut sources = Vec::new();
+    let pts = sample_chain(ss, ids, (draft.angle != 0.0).then_some(&mut sources))?;
     let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
     if !(len > 1e-9) {
         return Err(DocError::Invalid("a zero-length rib curve".into()));
@@ -1007,6 +1069,10 @@ fn rib_tool_normal(
         };
         if sign > 0.0 { (0.0, h, probes) } else { (-h, 0.0, probes) }
     };
+    let finish = |body, profile: &crate::lineage::ProfileRoles<'_>| {
+        let traced = draft.wall(body, profile, &ss.plane, WallSection::Profile { reverse: a == 0.0 })?;
+        Ok(if depth.is_none() { trim_rib_to_next_face(st, traced, &probes) } else { traced })
+    };
     let half = t / 2.0;
     // Its walls lie half the thickness beside its curves: named as a thin extrude's are, by the
     // curve and the side (#20622). Its ends are the extrude's caps.
@@ -1020,8 +1086,7 @@ fn rib_tool_normal(
         let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
         thin.owners = owners.iter().filter_map(|(seg, k)| k.map(|(k, left)| (*seg, k, left))).collect();
         let roles = crate::lineage::ProfileRoles { thin: Some(&thin), ..crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)) };
-        let traced = roles.tool(body, None);
-        return Ok(if depth.is_none() { trim_rib_to_next_face(st, traced, &probes) } else { traced });
+        return finish(body, &roles);
     }
     // The curves widened to `t`: each point offset by half the thickness along the miter of its
     // neighbours, both sides joined into one band.
@@ -1041,17 +1106,27 @@ fn rib_tool_normal(
         left.push(*p + n * (half * scale));
         right.push(*p - n * (half * scale));
     }
+    // Sampled arcs and splines produce straight chords. Their offsets cannot be matched
+    // against the original curves. Follow the band's two runs, skipping the square ends.
+    let mut owners = Vec::new();
+    if !sources.is_empty() && left.len() == pts.len() {
+        owners.extend(sources.iter().map(|&(i, back)| Some((i, !back))));
+        owners.push(None);
+        owners.extend(sources.iter().rev().map(|&(i, back)| Some((i, back))));
+        owners.push(None);
+    }
     left.extend(right.into_iter().rev());
     let mut lp = Loop2::polygon(&left);
     if lp.signed_area() < 0.0 {
         lp = lp.reversed();
+        owners.reverse();
     }
+    thin.owners = lp.segs.iter().zip(owners).filter_map(|(&s, owner)| owner.map(|(i, left)| (s, i, left))).collect();
     let region = Region2 { outer: lp, holes: Vec::new() };
     let tools = kernel::extrude(&ss.plane, std::slice::from_ref(&region), a, b)?;
     let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
     let roles = crate::lineage::ProfileRoles { thin: Some(&thin), ..crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)) };
-    let traced = roles.tool(body, None);
-    Ok(if depth.is_none() { trim_rib_to_next_face(st, traced, &probes) } else { traced })
+    finish(body, &roles)
 }
 
 /// For a normal-direction rib with default ("to the next face") depth, trim away any pieces of the
@@ -1525,19 +1600,28 @@ fn surface_flange_sheet(doc: &Document, st: &ModelState, body: &Option<crate::Bo
 /// that does not tile the edge (a design file's: the command refuses it) is refused, naming the
 /// segment, as is a segment's angle outside 0…180° or a height below `least` for its angle (the
 /// least height the feature's bend takes); a list of such narrow stretches only is the whole edge.
+///
+/// With each run comes the relief its last segment asks for at the junction after the run (see
+/// [`SegmentRun`]): read here, where the segment's index is known, so every refusal names the
+/// segment the caller wrote. `rule` is the rule's relief width and depth, which a relief that
+/// names none of its own takes.
 fn segment_runs(
     k: usize,
     e: &crate::FlangeEdge,
     vals: &BTreeMap<String, Value>,
     (height, angle, flip): (f64, f64, bool),
     least: &dyn Fn(f64) -> f64,
-) -> Result<Vec<(f64, f64, f64, f64, bool)>> {
+    rule: (f64, f64),
+) -> Result<Vec<SegmentRun>> {
     use crate::sheet::{SEGMENT_JOIN_EPS, WHOLE_EDGE};
     let (edge_height, edge_angle) = (height, angle);
     if e.segments.is_empty() {
-        return Ok(vec![(WHOLE_EDGE.0, WHOLE_EDGE.1, edge_height, edge_angle, flip)]);
+        return Ok(vec![SegmentRun { span: (WHOLE_EDGE.0, WHOLE_EDGE.1, edge_height, edge_angle, flip), relief: None }]);
     }
-    let mut runs: Vec<(f64, f64, f64, f64, bool)> = Vec::new();
+    let mut runs: Vec<SegmentRun> = Vec::new();
+    // The segment whose relief would relieve the junction at the far end of the last run, if any:
+    // a junction the next stretch merges across has none, and says so.
+    let mut pending: Option<usize> = None;
     // The end of the edge the runs made so far cover. A run starts here, never before it, so the
     // runs are sorted, contiguous and non-overlapping by construction.
     let mut covered = WHOLE_EDGE.0;
@@ -1577,6 +1661,46 @@ fn segment_runs(
         if !(height >= at_least - 1e-9) {
             return Err(DocError::Invalid(format!("edges[{k}].segments[{j}]: the flange height must be at least {at_least:.3} mm for this bend")));
         }
+        // The relief this segment asks for at the junction after it.
+        let asked = match &seg.relief {
+            None => None,
+            Some(r) => {
+                let shape = sheet::JunctionShape::parse(&r.shape).ok_or_else(|| {
+                    if r.shape.trim().eq_ignore_ascii_case("round") {
+                        // A round is a closed hole: on its own it leaves material joining the two
+                        // stretches out to the far edge, so the part still cannot fold.
+                        DocError::Invalid(format!(
+                            "edges[{k}].segments[{j}].relief.shape: a round relief is a closed hole and does not part the junction; use obround with a depth of half its width"
+                        ))
+                    } else {
+                        DocError::Invalid(format!("edges[{k}].segments[{j}].relief.shape must be straight, rectangular, obround, tear or notch"))
+                    }
+                })?;
+                let width = match &r.width {
+                    Some(x) => val(vals, x, Kind::Length)?,
+                    None => rule.0,
+                };
+                let depth = match &r.depth {
+                    Some(x) => val(vals, x, Kind::Length)?,
+                    None => rule.1,
+                };
+                if !(width >= sheet::MIN_BEND_RELIEF) {
+                    return Err(DocError::Invalid(format!(
+                        "edges[{k}].segments[{j}].relief.width {width:.3} mm is below {} mm",
+                        sheet::MIN_BEND_RELIEF
+                    )));
+                }
+                if !(depth >= 0.0) {
+                    return Err(DocError::Invalid(format!("edges[{k}].segments[{j}].relief.depth must be at least 0")));
+                }
+                if j + 1 == e.segments.len() {
+                    return Err(DocError::Invalid(format!(
+                        "edges[{k}].segments[{j}].relief: the last segment of an edge has no junction after it (put the relief on the segment that ends at the junction)"
+                    )));
+                }
+                Some((sheet::JunctionRelief { shape, width, depth }, j))
+            }
+        };
         let side = seg.flip.unwrap_or(flip);
         // A junction the command accepts is shut here, whether the two stretches match or not:
         // the stretch starts where the edge is covered, so no gap or overlap of the junction
@@ -1588,24 +1712,43 @@ fn segment_runs(
             // No bend of its own: narrower than the junction tolerance, or ending behind the
             // covered end. The run before it takes it, its end moving on to the stretch's end but
             // never back, so the edge stays covered; one taken before any run is covered by the
-            // run that follows, which starts at the edge's start.
+            // run that follows, which starts at the edge's start. A stretch absorbed into the run
+            // before it makes no junction of its own, and the run it joins now ends past the one
+            // a relief was asked for: either way a relief there has nothing to cut.
+            if let Some(p) = pending {
+                return Err(junction_merged_error(k, p, j));
+            }
+            if asked.is_some() {
+                return Err(junction_merged_error(k, j, j + 1));
+            }
             covered = covered.max(seg.to);
             if let Some(last) = runs.last_mut() {
-                last.1 = covered;
+                last.span.1 = covered;
             }
             continue;
         }
-        let same_bend = runs.last().is_some_and(|last| (last.2 - height).abs() < 1e-12 && (last.3 - angle).abs() < 1e-12 && last.4 == side);
+        let same_bend =
+            runs.last().is_some_and(|last| (last.span.2 - height).abs() < 1e-12 && (last.span.3 - angle).abs() < 1e-12 && last.span.4 == side);
         if same_bend {
-            // The same bend carries on: the junction closes, and the run takes the stretch's end.
+            // The same bend carries on: the junction closes and the run takes the stretch's end.
+            // A relief written on the stretch that ends there has no junction left to relieve.
+            if let Some(p) = pending {
+                return Err(junction_merged_error(k, p, j));
+            }
             if let Some(last) = runs.last_mut() {
-                last.1 = seg.to;
+                last.span.1 = seg.to;
             }
         } else {
             // Another bend starts where the run before it ends; the first starts at the edge's
             // start however far the stretches taken before it have covered.
             let start = if runs.is_empty() { WHOLE_EDGE.0 } else { start };
-            runs.push((start, seg.to, height, angle, side));
+            runs.push(SegmentRun { span: (start, seg.to, height, angle, side), relief: None });
+        }
+        // The run's far end is this segment's: its relief, if it has one, is the one that relieves
+        // the junction there.
+        pending = asked.map(|(_, j)| j);
+        if let Some(last) = runs.last_mut() {
+            last.relief = asked;
         }
         covered = seg.to;
     }
@@ -1618,15 +1761,34 @@ fn segment_runs(
     if runs.is_empty() {
         // A stored list of narrow stretches only (`sheet.flange` cannot write one): the edge
         // still builds whole, as the feature's own bend.
-        runs.push((WHOLE_EDGE.0, WHOLE_EDGE.1, edge_height, edge_angle, flip));
+        runs.push(SegmentRun { span: (WHOLE_EDGE.0, WHOLE_EDGE.1, edge_height, edge_angle, flip), relief: None });
     }
     // A last `to` within the junction tolerance of the edge's end is its end.
     if let Some(last) = runs.last_mut()
-        && (last.1 - WHOLE_EDGE.1).abs() <= SEGMENT_JOIN_EPS
+        && (last.span.1 - WHOLE_EDGE.1).abs() <= SEGMENT_JOIN_EPS
     {
-        last.1 = WHOLE_EDGE.1;
+        last.span.1 = WHOLE_EDGE.1;
     }
     Ok(runs)
+}
+
+/// One stretch an edge flange bends (see [`segment_runs`]): its span, `(from, to, height, angle,
+/// flip)` as `SurfaceSheet::flanges_on` takes it, and the relief its last segment asks for at the
+/// junction after it, with that segment's index.
+struct SegmentRun {
+    span: (f64, f64, f64, f64, bool),
+    relief: Option<(sheet::JunctionRelief, usize)>,
+}
+
+/// Why a relief has no junction after the segment that asks for one: the two stretches are one
+/// bend, so the build closes the junction and there is nothing to relieve.
+fn junction_merged_error(k: usize, p: usize, j: usize) -> DocError {
+    DocError::Invalid(format!(
+        "edges[{k}].segments[{p}].relief: segments {} and {} are one bend (same angle, height and side), so there is no junction after segment {}",
+        p + 1,
+        j + 1,
+        p + 1
+    ))
 }
 
 /// Why a feature found no sheet made from surfaces to work on: the named body is no sheet metal
@@ -2216,7 +2378,7 @@ pub(super) fn sheet_eval(
                     Some(x) => val(vals, x, Kind::Angle)?,
                     None => a,
                 };
-                runs_of.push(segment_runs(k, e, vals, (height, angle, *flip), &least)?);
+                runs_of.push(segment_runs(k, e, vals, (height, angle, *flip), &least, (rv.relief_width, rv.relief_depth))?);
             }
             // Every edge is found on the sheet as it was before any of them. An edge that a cut
             // across a joint left inside a panel is first made one of the panel's outline (#25042),
@@ -2311,7 +2473,7 @@ pub(super) fn sheet_eval(
             // in at), their flanges laid flat would run into each other: a slit along the corner's
             // bisector parts them first, deeper than any of their bends' tangent lines lie inside
             // their edges (see `SurfaceSheet::slit_inside_corners`).
-            let steepest = picks.iter().flat_map(|(_, runs)| runs.iter().map(|run| run.3)).fold(0.0, f64::max);
+            let steepest = picks.iter().flat_map(|(_, runs)| runs.iter().map(|run| run.span.3)).fold(0.0, f64::max);
             let depth = solidcraft_feature_sheet_metal::flat::inside_corner_depth(rr, t, steepest, offset);
             // How much further out than the sheet unfolded about its sharp each flange lies flat:
             // its bend's allowance less the setbacks either side of the sharp, the bend's outside
@@ -2349,7 +2511,8 @@ pub(super) fn sheet_eval(
             let spread = picks
                 .iter()
                 .flat_map(|(edge, runs)| {
-                    runs.iter().map(move |&(_, _, _, angle, flip)| {
+                    runs.iter().map(move |run| {
+                        let (_, _, _, angle, flip) = run.span;
                         let toward = edge.far_face != flip;
                         let setback = if toward { rr + t } else { rr } * (angle / 2.0).det_tan();
                         angle * (rr + k_at(angle).unwrap_or(k) * t) - 2.0 * setback
@@ -2360,19 +2523,24 @@ pub(super) fn sheet_eval(
             let slit = sk.slit_inside_corners(&picked, depth, spread)?;
             // A profile's flange: its panel, and where its profile lies in the panel's chart.
             let mut profile_panel = None;
+            // The relief each junction between a split edge's runs asks for: the pair of bends
+            // there as `SurfaceSheet::junctions` has it (the later run's bend, then the earlier's),
+            // the relief, and how the caller wrote it: its edge, and the segment before it.
+            let mut asked: Vec<([usize; 2], sheet::JunctionRelief, usize, usize)> = Vec::new();
             for (k, (edge, runs)) in picks.into_iter().enumerate() {
+                let spans: Vec<_> = runs.iter().map(|r| r.span).collect();
                 let edge = slit.get(k).copied().unwrap_or(edge);
                 // One bend for each run: a split edge's butt where its runs meet. A profile's
                 // flange is one bend on the stretch its bottom line runs along, at the edge's
                 // angle and to its side.
                 let ends = own_ends.get(k).copied().unwrap_or(ends);
-                let (joints, sides) = match (&outline, runs.first()) {
+                let (joints, sides) = match (&outline, spans.first()) {
                     (Some((plane, region)), Some(&(_, _, _, angle, side))) => {
                         let (j, chart) = sk.profile_flange_on(edge, plane, region, angle, rr, position, side).map_err(named(k))?;
                         profile_panel = sk.sheet.joints.get(j).map(|joint| (joint.b.panel, chart));
                         (vec![j], Vec::new())
                     }
-                    _ => sk.flanges_on(edge, &runs, rr, position, offset, ends, from).map_err(named(k))?,
+                    _ => sk.flanges_on(edge, &spans, rr, position, offset, ends, from).map_err(named(k))?,
                 };
                 if own_k.is_some() {
                     for &joint in &joints {
@@ -2389,6 +2557,11 @@ pub(super) fn sheet_eval(
                 }
                 if let Some(shape) = own_bend {
                     sk.bend_reliefs.extend(joints.iter().map(|&joint| (joint, shape)));
+                }
+                for (r, run) in runs.iter().enumerate() {
+                    if let (Some((relief, j)), Some(&earlier), Some(&later)) = (run.relief, joints.get(r), joints.get(r + 1)) {
+                        asked.push(([later, earlier], relief, k, j));
+                    }
                 }
                 made.push(joints);
             }
@@ -2410,6 +2583,31 @@ pub(super) fn sheet_eval(
             sk.clear_of_neighbours(&made)?;
             // The cuts those edges were left by don't take the flanges on them.
             sk.give_back_cuts(&before, &took)?;
+            // The reliefs are cut once every bend is where it stands: a notch crosses the bends'
+            // zones and both stretches' panels. A feature may not leave the blank in more pieces
+            // than it found it, whatever its reliefs and the junctions it leaves unrelieved
+            // combine to (a tear can meet an unrelieved junction's own cut from the other side).
+            let parted = !asked.is_empty() || (!sk.junction_tears.is_empty() && sk.junctions.len() > before.junctions.len());
+            let pieces = if parted { before.flat_pieces()? } else { 0 };
+            for &(joints, relief, k, j) in &asked {
+                let named = format!("edges[{k}].segments[{j}].relief");
+                sk.relieve_junction(joints, &relief, &named, j)?;
+                if relief.shape != sheet::JunctionShape::Notch && sk.flat_pieces()? > pieces {
+                    return Err(DocError::Invalid(if relief.shape == sheet::JunctionShape::Tear {
+                        format!(
+                            "{named}: a depth of {:.3} mm runs the tear from one edge of the blank to another, together with the junction cuts already there; it would part the blank",
+                            relief.depth
+                        )
+                    } else {
+                        format!("{named} would cut the sheet apart; reduce its depth")
+                    }));
+                }
+            }
+            if parted && sk.flat_pieces()? > pieces {
+                return Err(DocError::Invalid(
+                    "the junction cuts part the blank: a tear reaches an edge that another junction's cut already reaches; reduce a depth".into(),
+                ));
+            }
             tag_panels(&mut sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], offset.abs()));
             // The profile's holes are its panel's: their walls are named after the profile's
             // curves, as a cut's are (see `SurfaceSheet::name_hole`), under the flange and the key
