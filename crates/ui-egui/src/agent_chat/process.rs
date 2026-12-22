@@ -35,6 +35,13 @@ pub(super) fn take_cleanups() -> Vec<std::thread::JoinHandle<()>> {
     std::mem::take(&mut *cleanups)
 }
 
+/// Keep `cleanup` for quit to wait on.
+pub(super) fn keep_cleanup(cleanup: std::thread::JoinHandle<()>) {
+    let mut cleanups = CLEANUPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cleanups.retain(|cleanup| !cleanup.is_finished());
+    cleanups.push(cleanup);
+}
+
 /// Quitting must also finish cleanups started by chats that were already disconnected.
 pub(super) fn finish_cleanups() {
     for cleanup in take_cleanups() {
@@ -71,9 +78,7 @@ impl ProcessHandle {
         if wait {
             end_tree(child);
         } else if let Some(cleanup) = end_tree_on_a_thread(child) {
-            let mut cleanups = CLEANUPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            cleanups.retain(|cleanup| !cleanup.is_finished());
-            cleanups.push(cleanup);
+            keep_cleanup(cleanup);
         }
     }
     /// Begin ending the process tree on a worker thread and return its join handle when a child
@@ -294,17 +299,18 @@ impl Drop for AgentProcess {
 
 #[cfg(test)]
 #[cfg(unix)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn alive(pid: u32) -> bool {
-        // `kill -0` checks that the process exists without touching it. A zombie still counts
-        // on Linux, so /proc's state is checked there too.
+    /// Whether `pid` still runs. A process that has ended keeps its id until its parent has waited
+    /// for it: on Linux /proc then shows it as a zombie (`Z`) and, while it is being removed, as
+    /// dead (`X`). Neither runs.
+    pub(in crate::agent_chat) fn alive(pid: u32) -> bool {
         #[cfg(target_os = "linux")]
         if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            return !stat.rsplit(')').next().is_some_and(|s| s.trim_start().starts_with('Z'));
+            return !stat.rsplit(')').next().is_some_and(|s| s.trim_start().starts_with(['Z', 'X']));
         }
-        Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+        i32::try_from(pid).is_ok_and(|pid| nix::sys::signal::kill(Pid::from_raw(pid), None).is_ok())
     }
 
     /// Start a fake agent that leaves helpers behind, read the helpers' ids from it, end it.
