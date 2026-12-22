@@ -116,6 +116,8 @@ pub enum Loop {
 /// A face of a [`Record`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Face {
+    /// Certified distance from the parameter net to the definition; absent if unknown.
+    pub deviation: Option<f64>,
     /// The surface the face's parameters are on: its NURBS form where it has one (`None` where it
     /// could not be read).
     pub parameters: Option<Surface>,
@@ -497,6 +499,30 @@ impl Query {
         accept: f64,
         reach: f64,
     ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        self.ray_known_with_enclosure(o, d, accept, reach, |_| None)
+    }
+
+    /// Partial ray answer for a local wall segment. Unreadable definitions are
+    /// excluded only by their certified parameter-net enclosure.
+    #[must_use]
+    pub fn ray_known_in_segment(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        self.ray_known_with_enclosure(o, d, accept, reach, |f| self.face_box(f))
+    }
+
+    fn ray_known_with_enclosure(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+        enclosure: impl Fn(usize) -> Option<(Vec3, Vec3)>,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         let Some(d) = d.normalized() else {
             return (Vec::new(), None);
         };
@@ -508,7 +534,10 @@ impl Query {
         let mut untested = None;
         for (f, face) in self.record.faces.iter().enumerate() {
             let Some(surface) = face.surface.as_ref() else {
-                untested = untested.or(Some(f));
+                if enclosure(f).is_none_or(|(lo, hi)| ray_reaches_box(o, d, lo, hi, accept, reach))
+                {
+                    untested = untested.or(Some(f));
+                }
                 continue;
             };
             let Some(met) = ray_surface(surface, o, d) else {
@@ -1283,6 +1312,45 @@ impl Query {
         Some(within_tolerance)
     }
 
+    /// A parameter net's convex hull, widened by its certified deviation, encloses
+    /// the definition only when the face's domain
+    /// is contained in the net's domain. This remains useful when its exact surface
+    /// kind is unavailable: failure to intersect that kind is local to this box.
+    fn face_box(&self, f: usize) -> Option<(Vec3, Vec3)> {
+        let face = self.record.faces.get(f)?;
+        let deviation = face.deviation?;
+        if !(deviation.is_finite() && deviation >= 0.0) {
+            return None;
+        }
+        let net = self.surfaces.get(f)?.as_ref()?;
+        let within = net
+            .domain()
+            .range
+            .iter()
+            .zip(&face.domain)
+            .all(|(r, [lo, hi])| match r {
+                None => true,
+                Some((a, b)) => *lo >= *a && *hi <= *b,
+            });
+        if !within {
+            return None;
+        }
+        let (lo, hi) = enclosing_box(face.parameters.as_ref()?)?;
+        // Flat nets do not certify a spatial enclosure: retain uncertainty.
+        if lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z {
+            return None;
+        }
+        let padding = Vec3::new(deviation, deviation, deviation);
+        let (lo, hi) = (lo - padding, hi + padding);
+        (lo.x.is_finite()
+            && lo.y.is_finite()
+            && lo.z.is_finite()
+            && hi.x.is_finite()
+            && hi.y.is_finite()
+            && hi.z.is_finite())
+        .then_some((lo, hi))
+    }
+
     /// Whether `uv` lies inside face `f`, decided on its pcurves themselves by the even–odd rule
     /// over all its edge loops. Each loop is the planar loop of its pcurves' Bézier pieces
     /// ([`planar`]), which the kernel says holds a point or not exactly, or refuses
@@ -1544,13 +1612,24 @@ pub fn bezier_spans(knots: &[f64], ctrl: &[[f64; 4]], [a, b]: [f64; 2]) -> Optio
         .then_some(out)
 }
 
-/// A Bézier piece split at its middle (de Casteljau): its two halves.
-pub(crate) fn halves(c: &[Hom]) -> (Vec<Hom>, Vec<Hom>) {
+/// A Bézier piece split at its middle (de Casteljau): its two halves. Each of the degree's levels
+/// halves two coordinates and adds them. The sum rounds once; a half is exact but where it
+/// underflows ([`HALVING_UNDERFLOW`]). Halving before adding keeps the mean of finite
+/// coordinates finite.
+pub fn halves<const N: usize>(c: &[[f64; N]]) -> (Vec<[f64; N]>, Vec<[f64; N]>) {
     split_at(c, 0.5)
 }
 
-/// Split homogeneous Bernstein controls at a parameter on the unit interval.
-pub(crate) fn split_at(c: &[Hom], fraction: f64) -> (Vec<Hom>, Vec<Hom>) {
+/// What one level of [`halves`] can put a coordinate off by where halving underflows, beside
+/// its sum's rounding: each of the two halves loses at most half the smallest positive number,
+/// and a sum that small is exact. A bound on a halved piece adds this once a level.
+pub const HALVING_UNDERFLOW: f64 = f64::from_bits(1);
+
+/// Split Bernstein controls of `N` coordinates at a parameter on the unit interval.
+pub(crate) fn split_at<const N: usize>(
+    c: &[[f64; N]],
+    fraction: f64,
+) -> (Vec<[f64; N]>, Vec<[f64; N]>) {
     let mut q = c.to_vec();
     let (mut left, mut right) = (Vec::new(), Vec::new());
     while let (Some(&first), Some(&last)) = (q.first(), q.last()) {
@@ -1560,12 +1639,11 @@ pub(crate) fn split_at(c: &[Hom], fraction: f64) -> (Vec<Hom>, Vec<Hom>) {
             .iter()
             .zip(q.iter().skip(1))
             .map(|(a, b)| {
-                [
-                    a[0] * (1.0 - fraction) + b[0] * fraction,
-                    a[1] * (1.0 - fraction) + b[1] * fraction,
-                    a[2] * (1.0 - fraction) + b[2] * fraction,
-                    a[3] * (1.0 - fraction) + b[3] * fraction,
-                ]
+                let mut between = *a;
+                for (m, b) in between.iter_mut().zip(b) {
+                    *m = *m * (1.0 - fraction) + b * fraction;
+                }
+                between
             })
             .collect();
     }
@@ -2478,6 +2556,118 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_face_only_affects_rays_that_reach_its_parameter_net() {
+        // The unknown patch is in [10,11] x [0,1] with z in [1,2]. It cannot block
+        // the wall segment at x=0, but must remain unknown at x=10.5.
+        let q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                deviation: Some(0.0),
+                parameters: Some(Surface::Spline {
+                    u_knots: vec![0., 0., 1., 1.],
+                    v_knots: vec![0., 0., 1., 1.],
+                    points: vec![
+                        vec![[10., 0., 1.], [10., 1., 1.]],
+                        vec![[11., 0., 2.], [11., 1., 2.]],
+                    ],
+                }),
+                surface: None,
+                domain: [[0., 1.], [0., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        });
+        // An unreadable definition remains unknown to the general query, even
+        // when its net is distant. Only the segment query uses that certificate.
+        assert_eq!(
+            q.ray_known(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 4.),
+            (Vec::new(), Some(0))
+        );
+        assert_eq!(q.ray(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 4.), Err(0));
+        assert_eq!(
+            q.ray_known_in_segment(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 4.),
+            (Vec::new(), None)
+        );
+        assert_eq!(
+            q.ray_known_in_segment(Vec3::new(10.5, 0.5, 0.), Vec3::Z, 1e-9, 4.),
+            (Vec::new(), Some(0))
+        );
+        assert_eq!(
+            q.ray_known_in_segment(Vec3::new(10.5, 0.5, 0.), Vec3::Z, 1e-9, 0.5),
+            (Vec::new(), None)
+        );
+    }
+
+    #[test]
+    fn a_faces_deviation_keeps_rays_outside_its_bare_net_untested() {
+        let q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                deviation: Some(0.0),
+                parameters: Some(Surface::Spline {
+                    u_knots: vec![0., 0., 1., 1.],
+                    v_knots: vec![0., 0., 1., 1.],
+                    points: vec![
+                        vec![[10., 0., 1.], [10., 1., 1.]],
+                        vec![[11., 0., 2.], [11., 1., 2.]],
+                    ],
+                }),
+                surface: None,
+                domain: [[0., 1.], [0., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        });
+        // x=9.5 misses [10,11], but lies inside its deviation-1 enclosure.
+        for (deviation, untested) in [
+            (Some(1.0), Some(0)),
+            (Some(0.0), None),
+            (None, Some(0)),
+            (Some(-1.0), Some(0)),
+            (Some(f64::NAN), Some(0)),
+            (Some(f64::INFINITY), Some(0)),
+        ] {
+            let mut record = q.record.clone();
+            record.faces[0].deviation = deviation;
+            let q = Query::new(record);
+            assert_eq!(
+                q.ray_known_in_segment(Vec3::new(9.5, 0.5, 0.), Vec3::Z, 1e-9, 4.),
+                (Vec::new(), untested),
+                "{deviation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_flat_parameter_net_does_not_prune_a_named_surface() {
+        // This plane's patch is [10,11] x [0,1] at z=1. Its zero z
+        // extent must not certify exclusion of the separately named support.
+        let q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                deviation: Some(0.0),
+                parameters: Some(Surface::Spline {
+                    u_knots: vec![0., 0., 1., 1.],
+                    v_knots: vec![0., 0., 1., 1.],
+                    points: vec![
+                        vec![[10., 0., 1.], [10., 1., 1.]],
+                        vec![[11., 0., 1.], [11., 1., 1.]],
+                    ],
+                }),
+                surface: Some(Surface::Plane {
+                    origin: [0., 0., 1.],
+                    u_axis: [1., 0., 0.],
+                    v_axis: [0., 1., 0.],
+                }),
+                domain: [[0., 1.], [0., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        });
+        assert_eq!(q.face_box(0), None);
+    }
+
+    #[test]
     fn a_ray_meeting_a_faces_plane_off_its_net_misses_it() {
         // A face on the plane z = 1 whose parameter net covers only x = 2 to 3 (y = 0 to 1): the
         // ray up from x = 0 meets the plane, but off the net, so off the face: a definite miss,
@@ -2498,6 +2688,7 @@ mod tests {
         let q = Query::new(Record {
             edges: Vec::new(),
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(net),
                 surface: Some(plane),
                 domain: [[0., 1.], [0., 1.]],
@@ -2537,6 +2728,7 @@ mod tests {
         let q = Query::new(Record {
             edges: Vec::new(),
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(net),
                 surface: Some(plane),
                 domain: [[0., 1.], [0., 1.]],
@@ -2569,6 +2761,7 @@ mod tests {
         let q = Query::new(Record {
             edges: Vec::new(),
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(ball.clone()),
                 surface: Some(ball),
                 domain: [
@@ -2596,6 +2789,7 @@ mod tests {
         let open = Query::new(Record {
             edges: Vec::new(),
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(plane.clone()),
                 surface: Some(plane),
                 domain: [[-1., 1.], [-1., 1.]],
@@ -2627,6 +2821,7 @@ mod tests {
                 faces: vec![0],
             }],
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(plane.clone()),
                 surface: Some(plane),
                 domain: [[-1., 1.], [-1., 1.]],
@@ -2660,6 +2855,7 @@ mod tests {
         let q = Query::new(Record {
             edges: Vec::new(),
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: None,
                 surface: Some(plane),
                 domain: [[-1., 1.], [-1., 1.]],
@@ -2783,6 +2979,7 @@ mod tests {
         let standard = Query::new(Record {
             edges: vec![seam.clone()],
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(cyl.clone()),
                 surface: Some(cyl.clone()),
                 domain: [[0., std::f64::consts::TAU], [0., 4.]],
@@ -2808,6 +3005,7 @@ mod tests {
         let swapped = Query::new(Record {
             edges: vec![seam.clone()],
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(cyl.clone()),
                 surface: Some(cyl.clone()),
                 domain: [[0., 4.], [0., std::f64::consts::TAU]],
@@ -2840,6 +3038,7 @@ mod tests {
         let nurbs_q = Query::new(Record {
             edges: Vec::new(),
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(nurbs_height_in_u),
                 surface: Some(cyl.clone()),
                 domain: [[0., 1.], [0., 1.]],
@@ -2858,6 +3057,7 @@ mod tests {
         let plane_q = Query::new(Record {
             edges: Vec::new(),
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(plane.clone()),
                 surface: Some(plane),
                 domain: [[0., 1.], [0., 1.]],
@@ -2918,6 +3118,7 @@ mod tests {
             let q = Query::new(Record {
                 edges: vec![bottom.clone(), top],
                 faces: vec![Face {
+                    deviation: Some(0.0),
                     parameters: Some(cyl.clone()),
                     surface: Some(cyl.clone()),
                     domain: [[0., 220.], [0., std::f64::consts::TAU]],
@@ -2968,6 +3169,7 @@ mod tests {
         let q_nurbs = Query::new(Record {
             edges: vec![bottom, nurbs_top],
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(cyl.clone()),
                 surface: Some(cyl),
                 domain: [[0., 220.], [0., std::f64::consts::TAU]],
@@ -3041,6 +3243,7 @@ mod tests {
         let q = Query::new(Record {
             edges: vec![bottom.clone(), capped_top],
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(cyl.clone()),
                 surface: Some(cyl.clone()),
                 domain: [[0., 12.], [0., std::f64::consts::TAU]],
@@ -3076,6 +3279,7 @@ mod tests {
                 },
             ],
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(cyl.clone()),
                 surface: Some(cyl),
                 domain: [[0., 10.], [0., std::f64::consts::TAU]],

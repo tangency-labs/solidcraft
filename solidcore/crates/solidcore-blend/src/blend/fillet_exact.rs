@@ -151,8 +151,15 @@ fn bending_toward_ball(
     };
     let m = su.cross(sv);
     let dl = m.length();
-    // (a NaN length is a pole too)
-    if dl.is_nan() || dl <= EFF_ZERO * su.length() * sv.length() || dl <= 0.0 {
+    // (a NaN length is a pole too) (T-7758) so is a point where one partial vanishes against
+    // the other, as on a boundary that collapses to a point (the end of a chamfer that pinches
+    // out where its faces meet tangentially): there `|Su x Sv|` is about `|Su| |Sv|` however
+    // small `Sv` is, so the test against their product alone misses it, and the curvatures
+    // read from the rounding noise of `Sv` (about 1e14 here) name a face far narrower than the
+    // ball
+    let (lu, lv) = (su.length(), sv.length());
+    let scale = lu.max(lv);
+    if dl.is_nan() || dl <= EFF_ZERO * lu * lv || dl <= EFF_ZERO * scale * scale || dl <= 0.0 {
         return Ok(None);
     }
     let n = m * ((if off < 0.0 { -1.0 } else { 1.0 }) / dl);
@@ -1738,14 +1745,19 @@ fn foot_on(line: ([f64; 2], [f64; 2]), m: [f64; 2]) -> [f64; 2] {
 /// edge's is `R_e`, so its ends are `C_e |r_i| / R_e` apart for the edge's chord `C_e`.
 /// The rail whose ends come within the resolution (two of the solver's approximation
 /// tolerances, `2 tol`: its two end vertices would be one) without closing to a point
-/// cannot be represented: it is reported with the size that builds. The spine point is
-/// where the faces' offsets by the ball meet in that half-plane, and the rail point its
-/// foot on the face, in closed form; each moves linearly with the ball's radius `t`, so
+/// cannot be represented: it is reported with the size that builds, unless the part's own
+/// tolerance makes its ends one vertex and the round puts it on the axis (below). The spine
+/// point is where the faces' offsets by the ball meet in that half-plane, and the rail
+/// point its foot on the face, in closed form; each moves linearly with the ball's
+/// radius `t`, so
 /// `r_i(t) = R_e + t (r_i - R_e) / d` for the solver's radius `d`, and the rail closes
 /// to a point at `t0 = -R_e / g` (`g` that slope) and leaves the resolution at
 /// `r_i(t) = 2 tol R_e / C_e`. A rail at a point to rounding (`|r_i| <= EFF_ZERO (1 +
 /// R_e)`: the ball's centre on the axis, a chamfer as wide as the round it runs round)
-/// is not refused: it builds as the cone's apex. A rail on the far side of the axis from
+/// is not refused: it builds as the cone's apex. Nor is the rail of a round of circular
+/// section whose ends the part's own tolerance `t_p` makes one vertex (`C_e |r_i| / R_e <=
+/// 2 t_p`) and which the generator puts on the axis (`|r_i| < tol`): it builds as that point,
+/// the ball's pole (#31946). A rail on the far side of the axis from
 /// the edge (`r_i < 0`: the ball's section runs through the axis, a chamfer wider than the
 /// round it runs round) is no blend of the edge whatever its length: it is reported
 /// `past_axis`, with `t0` as its fit, the largest size that keeps the rail on the edge's
@@ -1790,7 +1802,12 @@ pub fn rail_below_resolution(
         .clone();
     let ivl = edge::interval(b, e)?;
     let tol = b.tolerance();
-    let resolution = 2.0 * ops.solver().approx_tol_3d;
+    let approx = ops.solver().approx_tol_3d;
+    let resolution = 2.0 * approx;
+    let circular = ops.solver().chamfer.is_none()
+        && ops.solver().fsg.as_ref().is_some_and(|fsg| {
+            fsg.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
+        });
     let start = curve.evaluate_point(k, ivl.min())?;
     let mid = curve.evaluate_point(k, ivl.evaluate(0.5))?;
     let end = curve.evaluate_point(k, ivl.max())?;
@@ -1871,6 +1888,10 @@ pub fn rail_below_resolution(
         let chord = edge_chord * r.abs() / edge_radius;
         let past_axis = r < 0.0;
         if r.abs() <= point_zero || (!past_axis && chord > resolution) {
+            continue;
+        }
+        // (#31946) one vertex to the part, and put on the axis by the generator
+        if circular && !past_axis && chord <= 2.0 * tol && r < approx {
             continue;
         }
         let slope = (r - edge_radius) / d;
@@ -2192,8 +2213,8 @@ fn keep_circle_chord(
     };
     let s = ops.solver();
     let chamfer = match s.chamfer {
-        Some(c) if c.constant_setback().is_some() => {
-            // A station-wise equal-setback chamfer solves its rolling radius at the feet's
+        Some(c) if c.station_setbacks().is_some() => {
+            // A station-wise chamfer (equal setbacks or two) solves its offsets at the feet's
             // own tangent-plane wedge, which on curved supports differs from the edge's
             // reference wedge stored on `c`. Re-evaluate `c.size` at the circle's constant
             // feet wedge and verify the solved offsets match it within tolerance.
@@ -2298,11 +2319,17 @@ fn exact_fillet_geom_of_class(
     };
     let conic = generator_type(ops) == Some(FilletSurfaceGeneratorType::Conic);
     if conic {
-        // Setbacks along the faces and along their section rays coincide when
-        // both supports are straight in the section plane: two planes on a line, and on a circle
-        // a plane with a cylinder or a cone around the circle's axis (#15243).
+        // Setbacks along the faces and along their section rays coincide when both supports
+        // are straight in the section plane: two planes on a line, and on a circle a plane
+        // with a cylinder or a cone around the circle's axis (#15243). On a circle a sphere
+        // about a point of the axis bends in the section (its meridian), but its section is
+        // still exact all along the edge: where the preparation's offsets are those whose feet
+        // are the sizes asked along its curve (`chamfer_section`, `chamfer_on_curves`), the
+        // conic from rail to rail, tangent to each face at its foot, is the one asked there
+        // too. Offsets read on the straight section (a chain that keeps its straight sections)
+        // would make another conic: those keep the gate as it was.
         let supports = blend.faces.map(|face| face.kind);
-        let supported = matches!(
+        let straight = matches!(
             (blend.spine, supports),
             (BlendSpine::Line, [QuadricKind::Plane, QuadricKind::Plane])
                 | (
@@ -2316,6 +2343,20 @@ fn exact_fillet_geom_of_class(
                     ]
                 )
         );
+        let on_a_turn = |kind: QuadricKind| {
+            matches!(
+                kind,
+                QuadricKind::Plane
+                    | QuadricKind::Cylinder
+                    | QuadricKind::Cone
+                    | QuadricKind::Sphere
+            )
+        };
+        let on_curves = blend.spine == BlendSpine::Circle
+            && supports.contains(&QuadricKind::Sphere)
+            && supports.iter().all(|&kind| on_a_turn(kind))
+            && ops.solver().chamfer_on_curves;
+        let supported = straight || on_curves;
         if !supported {
             return Ok(false);
         }
@@ -3477,5 +3518,78 @@ mod tests {
             ..foot
         };
         assert!(fixed_centre(&touching, &ring, near, tol).is_none());
+    }
+
+    /// T-7758: a biquadratic patch whose boundary `u = 0` collapses to one point, as a chamfer
+    /// between two cylinders pinches out where they meet tangentially, its net there off that
+    /// point by rounding noise (1e-15). On that boundary `Sv` is that noise, `|Su x Sv|` is
+    /// about `|Su| |Sv|`, and the second derivatives against so small a first fundamental form
+    /// read curvatures of about 1e14: a face 1e-14 wide, which named a 1 mm round refused as
+    /// limited to 0 mm. The boundary is a pole: no bending is read there. Inside the patch
+    /// the bending reads as before, of the patch's own size (its net spans 10 with a bulge of
+    /// 2 to 4, so its curvatures are well under 1).
+    #[test]
+    fn a_collapsed_boundary_reads_no_bending() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let noise = 1e-15;
+        let row = |i: usize| -> Vec<CPoint> {
+            (0..3_i32)
+                .map(|j| {
+                    let jf = f64::from(j);
+                    match i {
+                        0 => CPoint::new(0.0, noise * jf, noise * jf * jf, NOW),
+                        1 => CPoint::new(5.0, -5.0 + 5.0 * jf, if j == 1 { 3.0 } else { 1.0 }, NOW),
+                        _ => CPoint::new(
+                            10.0,
+                            -10.0 + 10.0 * jf,
+                            if j == 1 { 4.0 } else { 0.0 },
+                            NOW,
+                        ),
+                    }
+                })
+                .collect()
+        };
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let s = Surface::from(BSplineSurface::from_nurb(
+            crate::nurbs::srf_basic::Surface::new(
+                vec![row(0), row(1), row(2)],
+                2,
+                2,
+                knots.clone(),
+                knots,
+            )
+            .unwrap(),
+            false,
+        ));
+        let at = Point2::new(0.0, 0.5);
+        // the old pole test alone (against |Su| |Sv|) does not see the pole here
+        let flags = EvaluateFlags {
+            u_side: Side::Left,
+            v_side: Side::Left,
+            only_upper_half: true,
+            non_zero_tangents: false,
+        };
+        let d = s.evaluate(&k, at, 1, 1, flags).unwrap();
+        let (su, sv) = (d[1][0], d[0][1]);
+        assert!(sv.length() < 1e-13 && su.length() > 1.0, "{su:?} {sv:?}");
+        assert!(su.cross(sv).length() > EFF_ZERO * su.length() * sv.length());
+        for off in [1.0, -1.0] {
+            assert!(
+                bending_toward_ball(&k, &s, at, off).unwrap().is_none(),
+                "{off}"
+            );
+            let inside = bending_toward_ball(&k, &s, Point2::new(0.5, 0.5), off)
+                .unwrap()
+                .expect("the bending reads inside the patch");
+            assert!(
+                inside.k_max.abs() < 1.0 && inside.k_min.abs() < 1.0,
+                "{} {}",
+                inside.k_max,
+                inside.k_min
+            );
+        }
     }
 }
