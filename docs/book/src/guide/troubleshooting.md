@@ -110,6 +110,8 @@ a design with hundreds of bodies.
   Edits of earlier features don't change a body kept this way, even ones you made before the
   rebuild ended, and SolidCraft says so. To see them, click **Use Rebuilt Body** in the message,
   or right-click the feature named after the body (**Body1 Saved Model**) in the History.
+  A sheet metal body kept this way has no flat pattern, DXF or bend table until you do: they
+  would be the rebuilt body's.
   If it can't keep a body's saved shape, it shows that body as rebuilt and warns you.
   When it can't work from the saved model, it shows it view only until the rebuild is done.
   If there is no saved model it can read, you have to wait for the rebuild.

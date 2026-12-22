@@ -1297,7 +1297,7 @@ fn a_plate_turned_up_on_its_edge_has_the_same_reference_surface_however_it_was_t
 /// turned 270 degrees about x, recognized with the default 2.5 mm rule and flanged 20 mm on a long
 /// edge. 0.62.0 read it from its face at y = 0, so its sheet is y = 0 to 2.5. Now it is read as the
 /// same plate turned -90 degrees: y = -0.5 to 2. Opened, the design says the plate came out
-/// differently and shows it as its surfaces build it now.
+/// differently and keeps it as saved; Undo shows the rebuilt one.
 #[test]
 fn a_flanged_turned_plate_saved_by_0_62_0_says_it_came_out_differently() {
     let dir = tempfile::tempdir().unwrap();
@@ -1311,6 +1311,8 @@ fn a_flanged_turned_plate_saved_by_0_62_0_says_it_came_out_differently() {
         let got = run(s, "inspect.classify_points", json!({"body": "Plate", "points": [[50, y, -30]]}));
         got["results"][0]["class"].as_str().unwrap_or_default().to_string()
     };
+    assert_eq!((at(&mut s, 2.25), at(&mut s, -0.25)), ("inside".into(), "outside".into()), "kept as it was saved");
+    run(&mut s, "edit.undo", json!({}));
     assert_eq!((at(&mut s, 2.25), at(&mut s, -0.25)), ("outside".into(), "inside".into()), "rebuilt");
 }
 

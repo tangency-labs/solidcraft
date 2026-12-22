@@ -92,51 +92,6 @@ fn a_thinned_model_another_build_saved_is_never_kept_as_this_builds() {
     assert_eq!(volumes(&scripted), volumes(&s), "this build's model, not the other build's");
 }
 
-/// A sheet metal body is its surfaces, so one that came out differently is shown as they build it now, in
-/// a window and in a script, with the flat of the shape shown. No saved copy is put in front of it, whose
-/// flat pattern, DXF and bend table were the rebuilt sheet's and not its own. The file is 0.67.1's flanged
-/// plate (`sheet_surface_cut_tests.rs`), whose flange now goes on another edge.
-#[test]
-fn a_sheet_that_came_out_differently_is_shown_as_its_surfaces_build_it() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-flange-cut-across-bend-near-end-0.67.1.sc");
-    let mut window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    window.execute("doc.open", &json!({"path": path})).unwrap();
-    let (saved, features) = (volumes(&window), window.doc.features.len());
-    let said = window.settle_recheck(true).join(" ");
-    let mut script = Session::default();
-    let reply = script.execute("doc.open", &json!({"path": path})).unwrap();
-    for (s, said) in [(&mut window, said), (&mut script, reply["warnings"].to_string())] {
-        assert!(said.contains("Plate came out differently") && said.contains("shown as its surfaces build it now"), "{said}");
-        assert_eq!(s.doc.features.len(), features, "nothing is kept as saved");
-        assert!(s.undo.is_empty() && !s.document_differs(), "opening changes nothing in the design");
-        assert!((volumes(s)[0].1 - saved[0].1).abs() > 1.0, "shown as rebuilt");
-        let state = s.model.state();
-        let sheet = state.surface_sheets.iter().find(|sheet| sheet.body == "Plate").expect("still sheet metal");
-        assert!(sheet.flat_matches_body().is_ok());
-        assert!(s.execute("sheet.flat_pattern", &json!({"body": "Plate"})).is_ok());
-    }
-    // The script's rebuild is not kept as what the file holds: until the design is saved, each open says so.
-    crate::wait_for_kept_designs();
-    let again = Session::default().execute("doc.open", &json!({"path": path})).unwrap();
-    assert!(again["warnings"].to_string().contains("Plate came out differently"), "{again}");
-}
-
-/// A sheet goes with its body: a body made under the name of a removed sheet is a plain body, so its flat
-/// pattern is refused. A design an older version opened holds a sheet's saved shape so, after a Remove.
-#[test]
-fn a_body_under_a_removed_sheets_name_has_not_its_flat() {
-    let mut s = Session::default();
-    s.execute("sketch.create", &json!({"plane": "XY", "name": "Base"})).unwrap();
-    s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [40, 20]})).unwrap();
-    s.execute("sketch.finish", &json!({})).unwrap();
-    s.execute("sheet.flange", &json!({"sketch": "Base", "body_name": "Plate"})).unwrap();
-    s.execute("sheet.flat_pattern", &json!({"body": "Plate"})).unwrap();
-    s.execute("solid.remove", &json!({"bodies": ["Plate"]})).unwrap();
-    s.execute("solid.box", &json!({"body_name": "Plate", "length": 10, "width": 20, "height": 30})).unwrap();
-    let e = s.execute("sheet.flat_pattern", &json!({"body": "Plate"})).unwrap_err().to_string();
-    assert!(e.contains("not a sheet metal body"), "{e}");
-}
-
 /// A design opened as another build's saved model and rebuilt on another kernel (Preferences'
 /// Kernel) is built anew there, and its rebuild beside the window starts again on that kernel:
 /// the one that ran on the kernel before never brings its model or the saved one back over it.

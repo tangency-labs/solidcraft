@@ -14869,8 +14869,8 @@ fn a_round_hole_drawn_where_a_flanges_bend_runs_is_cut_on_through_the_bend() {
 /// result numbers are this build's and its fingerprint matches. 0.66.0's numbers are older, so its
 /// sheet is rebuilt; the same file with its results numbered as this build numbers them (a build
 /// after 0.66.0 and before the slot was cut on) is rebuilt only by the sheet kinds'
-/// `"sheet-cut-under-bend-20684"` salt. Either way the body came out differently, which is said, and
-/// it is shown as its surfaces build it now, the bend cut under the slot.
+/// `"sheet-cut-under-bend-20684"` salt. Either way the body came out differently, so the saved one
+/// is kept and said; Undo shows the cut bend.
 #[test]
 fn a_slot_under_a_bend_saved_by_0_66_0_says_it_came_out_differently() {
     use std::io::{Read as _, Write as _};
@@ -14907,9 +14907,10 @@ fn a_slot_under_a_bend_saved_by_0_66_0_says_it_came_out_differently() {
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
         assert_eq!(s.model.recomputed, 0, "{file:?} shown as saved at once");
-        assert!((volume(&mut s) - saved).abs() < 0.01, "{file:?} shown as saved at first: {}", volume(&mut s));
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("came out differently") && said.contains("shown as its surfaces build it now"), "{file:?}: {said:?}");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{file:?}: {said:?}");
+        assert!((volume(&mut s) - saved).abs() < 0.01, "{file:?} kept as saved: {}", volume(&mut s));
+        run(&mut s, "edit.undo", json!({}));
         assert!((volume(&mut s) - (saved - cut)).abs() < 0.01, "{file:?} rebuilt, the bend cut under the slot: {}", volume(&mut s));
     }
 }
@@ -15250,8 +15251,8 @@ fn a_hem_beside_a_contour_flanges_bend_stops_where_the_bend_starts() {
 /// ends (the left wall's at one, the back wall's at both).
 /// A window shows the saved bodies at once and evaluates again only the features whose
 /// fingerprints changed (a script's open evaluates them all). The rebuild beside it says the body
-/// came out differently and shows it as its surfaces build it now, each hem ending where the bend
-/// starts.
+/// came out differently and keeps it as saved, and Undo shows the rebuilt one, each hem ending
+/// where the bend starts.
 fn opens_hems_saved_past_a_bend(fixture: &str) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
     let fresh = volume(&mut contour_u_with_hems(&json!([[-398.5, -159.25, 400], [0, -348.5, 400]])));
@@ -15261,7 +15262,9 @@ fn opens_hems_saved_past_a_bend(fixture: &str) {
     // 90 mm of hem at 23.8 mm³ a mm is 2142 mm³, less what the two share where they cross.
     assert!((2000.0..2142.0).contains(&(saved - fresh)), "shown as saved at first: {} mm³ more than rebuilt", saved - fresh);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("shown as its surfaces build it now"), "{said:?}");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
     assert!(rel(volume(&mut s), fresh) < 1e-9, "rebuilt: {} mm³, not {fresh}", volume(&mut s));
     assert_hem_ends(&s, &[("left", -320.0), ("back", -370.0)], "rebuilt");
 }
@@ -15438,10 +15441,10 @@ fn a_rules_bare_lengths_are_in_the_designs_unit() {
     assert!((v - 100.0 * 60.0 * 1.27).abs() < 1e-3, "a 100 x 60 mm sheet 1.27 mm thick, not {v} mm³");
 }
 
-/// #31196: a design 0.62.0 saved with an outward return reaching the wall beside says it came out
-/// differently and opens as its surfaces build it now, the gap off that wall.
+/// #31196: a design 0.62.0 saved with an outward return reaching the wall beside opens as it was
+/// saved and says it came out differently; Undo shows the rebuilt one, the gap off that wall.
 #[test]
-fn a_saved_outward_return_opens_with_its_gap_and_says_it_came_out_differently() {
+fn a_saved_outward_return_opens_as_saved_and_says_it_rebuilds_differently() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("outward-return.sc");
     std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-outward-return-0.62.0.sc")).unwrap();
@@ -15453,6 +15456,8 @@ fn a_saved_outward_return_opens_with_its_gap_and_says_it_came_out_differently() 
         let got = run(s, "inspect.classify_points", json!({"body": "Body1", "points": [[2.2, -5, 24]]}));
         got["results"][0]["class"].as_str().unwrap_or_default().to_string()
     };
+    assert_eq!(in_return(&mut s), "inside", "kept as it was saved");
+    run(&mut s, "edit.undo", json!({}));
     assert_eq!(in_return(&mut s), "outside", "rebuilt, it keeps the gap");
 }
 
@@ -15819,8 +15824,8 @@ fn outside_edge_flange_on_mitred_flange_far_edge_leaves_one_solid() {
 /// triangular prism around `(1.25, -29.6, -34.17)`). Opening it as saved — and with its cached
 /// results retagged at this build's kernel result numbers, where only the `SheetFlange`
 /// `"sheet-mitred-flange-overhang-34871"` fingerprint salt triggers a rebuild — shows the saved
-/// two-shell body at once, then reports that the part came out differently and shows it as its
-/// surfaces build it: one solid (`82490.965 mm³`, `7.8125 mm³` less) without the loose prism.
+/// two-shell body, reports that the part came out differently, and `edit.undo` switches to the
+/// rebuilt single-shell solid (`82490.965 mm³`, `7.8125 mm³` less) without the loose prism.
 #[test]
 fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() {
     use std::io::{Read as _, Write as _};
@@ -15867,7 +15872,10 @@ fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() 
         assert_eq!(s.model.state().bodies[0].body.shell_count(), 2, "{file:?} saved as 2 shells");
         assert_eq!(loose_class(&mut s), "inside", "{file:?} saved loose prism present");
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("came out differently") && said.contains("as its surfaces build it now"), "{file:?}: {said:?}");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{file:?}: {said:?}");
+        assert!((volume(&mut s) - saved).abs() < 0.01, "{file:?} kept as saved: {}", volume(&mut s));
+        assert_eq!(s.model.state().bodies[0].body.shell_count(), 2, "{file:?} kept as 2 shells");
+        run(&mut s, "edit.undo", json!({}));
         let rebuilt = volume(&mut s);
         assert_eq!(s.model.state().bodies[0].body.shell_count(), 1, "{file:?} rebuilt as 1 shell");
         assert_eq!(loose_class(&mut s), "outside", "{file:?} rebuilt loose prism removed");

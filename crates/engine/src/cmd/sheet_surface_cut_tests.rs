@@ -202,7 +202,7 @@ fn an_edge_flange_on_an_edge_a_flat_cut_across_a_bend_leaves_is_refused_where_it
 /// (`solidcraft-cli run`, headless) from [`cut_across_the_wall`] with a 15 high edge flange
 /// inside, `Lip`, picked at (199, 80): that release built it on the base's end at x = 200, 80
 /// long. Opened now, the design is shown as saved at first, the rebuild beside the window says the
-/// plate came out differently and shows it as its surfaces build it now, the flange on the cut's edge
+/// plate came out differently and keeps it as saved, and Undo shows the flange on the cut's edge
 /// (#25042). A file another release saved is evaluated again whatever its fingerprints
 /// (`native_cache.rs` `standing`); the edge flange's own salt, for a model kept by fingerprint, is
 /// checked in `crates/doc` (`eval_cost_tests.rs`).
@@ -218,8 +218,93 @@ fn an_edge_flange_picked_near_the_end_of_a_cut_edge_saved_by_0_67_1_says_it_came
     let saved = exact_volume(&opened);
     assert!((saved - rebuilt).abs() > 1.0, "shown as 0.67.1 saved it at first: {saved} mm³, rebuilt {rebuilt} mm³");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Plate came out differently") && said.contains("shown as its surfaces build it now"), "{said}");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((exact_volume(&opened) - saved).abs() < 1e-6, "kept as saved: {}", exact_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
     flanged_on_the_cut_edge(&mut opened, v0, c0);
+}
+
+/// That plate, kept as 0.67.1 saved it, is the saved body: the sheet it lies on builds another. Its flat
+/// pattern, DXF, bend table and flat view on a drawing are refused, and so is a new flange, each naming Use
+/// Rebuilt Body; a new cut is cut from the saved plate. Once the rebuilt plate is used, the cut is in it and all of them work.
+#[test]
+fn a_sheet_kept_as_saved_has_no_flat_pattern_until_the_rebuilt_one_is_used() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-flange-cut-across-bend-near-end-0.67.1.sc");
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = session();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = exact_volume(&s);
+    let flats = [
+        ("sheet.flat_pattern", json!({"body": "Plate"})),
+        ("sheet.export_dxf", json!({"body": "Plate", "path": dir.path().join("plate.dxf")})),
+        ("sheet.export_bend_table", json!({"body": "Plate", "path": dir.path().join("plate.csv")})),
+    ];
+    let flange = json!({"edges": [[100, 0, 0]], "height": 12, "position": "inside", "name": "Front"});
+    // The top of the saved flange, which the rebuilt plate has elsewhere.
+    let on_the_saved_flange = json!({"edges": [[198, 40, 15]], "height": 12, "position": "inside"});
+    let refused = |s: &mut Session, id: &str, p: &serde_json::Value| {
+        let e = s.execute(id, p).unwrap_err().to_string();
+        assert!(e.contains("`Plate` is shown as it was saved") && e.contains("Use Rebuilt Body"), "{id}: {e}");
+    };
+    for (id, p) in &flats {
+        refused(&mut s, id, p);
+    }
+    let mut drawing = session();
+    run(&mut drawing, "doc.open", json!({"path": path}));
+    run(&mut drawing, "drawing.create", json!({}));
+    refused(&mut drawing, "drawing.view.flat", &json!({"sheet": "Sheet 1", "body": "Plate"}));
+    let features = s.doc.features.len();
+    refused(&mut s, "sheet.flange", &flange);
+    refused(&mut s, "sheet.flange", &on_the_saved_flange);
+    assert_eq!((s.doc.features.len(), exact_volume(&s)), (features, saved), "a refused flange leaves the design as it was");
+
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Window"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 20], "p1": [30, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Window", "through_all": true, "direction": "symmetric", "operation": "cut"}));
+    assert!((exact_volume(&s) - (saved - 100.0 * T)).abs() < 1e-6, "cut from the saved plate: {}", exact_volume(&s));
+    refused(&mut s, "sheet.flat_pattern", &flats[0].1);
+
+    // The body is renamed: its flat pattern is refused under its new name, and comes back with it.
+    run(&mut s, "body.rename", json!({"body": "Plate", "name": "Cover"}));
+    let e = s.execute("sheet.flat_pattern", &json!({"body": "Cover"})).unwrap_err().to_string();
+    assert!(e.contains("`Cover` is shown as it was saved"), "{e}");
+    run(&mut s, "edit.undo", json!({}));
+
+    let reply = run(&mut s, "timeline.use_rebuilt", json!({}));
+    assert!(reply.get("failing").is_none(), "{reply}");
+    let rebuilt = exact_volume(&s);
+    assert!((rebuilt - saved).abs() > 1000.0, "the rebuilt plate, cut: {rebuilt} mm³, saved {saved} mm³");
+    for (id, p) in &flats {
+        run(&mut s, id, p.clone());
+    }
+    run(&mut s, "sheet.flange", flange);
+}
+
+/// `sheet-kept-as-saved-then-cut-0.69.1.sc` and `…-then-flange-0.69.1.sc` were saved by the released
+/// SolidCraft 0.69.1 (`solidcraft-cli run`): it opened the plate above, kept it as saved, and then cut a
+/// 10 x 10 window through it, or bent a 12 high flange along y = 0. That release did either to the rebuilt
+/// plate, and the design was saved with it, no word said. Opened now, both show what was saved. The cut is
+/// made in the kept plate, so the design says it came out differently and keeps the saved one; the flange is
+/// still built on the rebuilt plate, whose flat pattern it has, and says the kept shape is lost.
+#[test]
+fn designs_0_69_1_saved_with_a_cut_or_a_flange_after_a_kept_sheet_open_as_saved() {
+    for (then, warned) in [("cut", false), ("flange", true)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/sheet-kept-as-saved-then-{then}-0.69.1.sc"));
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let saved = exact_volume(&s);
+        let said = s.settle_recheck(true).join(" ");
+        assert!((exact_volume(&s) - saved).abs() < 1e-6, "{then}: {} mm³, saved {saved} mm³", exact_volume(&s));
+        assert_eq!(said.contains("Plate came out differently"), !warned, "{then}: {said}");
+        let lost = s.model.results.iter().filter_map(|r| r.warning.as_deref()).any(|w| w.contains("the shape it was saved with is not kept"));
+        assert_eq!(lost, warned, "{then}");
+        assert_eq!(s.execute("sheet.flat_pattern", &json!({"body": "Plate"})).is_ok(), warned, "{then}");
+        // Either way the rebuilt plate is what the design was saved with.
+        run(&mut s, "timeline.use_rebuilt", json!({}));
+        assert!((exact_volume(&s) - saved).abs() < 1e-6, "{then}: {} mm³, saved {saved} mm³", exact_volume(&s));
+        run(&mut s, "sheet.flat_pattern", json!({"body": "Plate"}));
+    }
 }
 
 /// A vertical base carries a web with two parallel flanges bent down from it. A triangle below
@@ -2538,8 +2623,7 @@ fn a_blind_hole_whose_floor_fills_its_rim_is_a_pocket_of_the_flat() {
 /// `sheet-slot-equal-halves-0.62.0.sc` was saved by SolidCraft 0.62.0: a 20 x 10 x 1 panel read
 /// with `sheet.recognize`, a 0.2 mm slot cut down its middle, then a flange on the edge at x = 20.
 /// 0.62.0 kept the right half as the panel. The left half is kept now, so the flange's edge is on a
-/// loose piece. Opened, the design says it came out differently and shows the rebuilt sheet, with the
-/// flange's failure on its feature.
+/// loose piece. Opened, the design says it came out differently and keeps what was saved.
 #[test]
 fn a_saved_flange_on_the_half_no_longer_kept_says_it_came_out_differently() {
     let dir = tempfile::tempdir().unwrap();
@@ -2549,6 +2633,8 @@ fn a_saved_flange_on_the_half_no_longer_kept_says_it_came_out_differently() {
     let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
     assert!(opened.to_string().contains("came out differently"), "{opened}");
     let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or_default();
+    assert!((volume(&mut s) - 231.562).abs() < 0.01, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
     assert!(volume(&mut s) < 199.0, "rebuilt, the flange has no edge: {}", volume(&mut s));
     assert!(s.model.results.iter().any(|r| r.error.is_some()), "and says so");
 }
