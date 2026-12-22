@@ -668,14 +668,23 @@ fn distance_up(p: Point3, q: Point3) -> f64 {
     p.distance(q) * (1.0 + gamma(5)) + gamma(5) * size
 }
 
+#[derive(Clone, Copy)]
+enum Projection {
+    Interior,
+    AtTrim,
+    ToPlanarTrim,
+}
+
 /// The closest point of `fp`'s surface to `x`, kept when its face classifies it decisively
-/// inside; `None` for a solve that fails or a point off the face.
+/// inside. For a planar gap witness, an off-face projection can move to the nearest trim
+/// edge. The distance normal to the plane is constant along its trim, so minimising the
+/// distance to `x` there also finds the nearest point to the projection.
 fn closest_on(
     k: &Kernel,
     b: &mut Brep,
     fp: &FacePieces,
     x: Point3,
-    allow_edges: bool,
+    projection: Projection,
 ) -> Result<Option<(Point3, Point2)>> {
     let c = match surface_closest_point(k, &fp.surface, x) {
         Ok(c) => c,
@@ -685,7 +694,17 @@ fn closest_on(
     let Some(&uv) = c.uvs.first() else {
         return Ok(None);
     };
-    Ok(on_face(k, b, fp, uv, allow_edges)?.map(|p| (p, uv)))
+    let on = on_face(k, b, fp, uv, !matches!(projection, Projection::Interior))?;
+    let p = if on.is_none()
+        && matches!(projection, Projection::ToPlanarTrim)
+        && matches!(fp.surface.kind(), SurfaceKind::Plane(_))
+    {
+        k.check_cancelled(OP)?;
+        nearest_edge_point(k, b, fp.face, x)?
+    } else {
+        on
+    };
+    Ok(p.map(|p| (p, uv)))
 }
 
 /// The bracket between `a` and `b` (as [`Prepared`]), refined until `stop` says done or the
@@ -698,6 +717,7 @@ fn bracket(
     pb: &Prepared,
     seed: f64,
     limit: usize,
+    projection: Projection,
     stop: &dyn Fn(f64, f64) -> bool,
 ) -> Result<(f64, f64, Option<[Point3; 2]>, bool)> {
     let mut heap = BinaryHeap::new();
@@ -746,6 +766,7 @@ fn bracket(
                 (&mut *b, fb, &pair.b.1),
                 &mut upper,
                 &mut witness,
+                projection,
             )?;
         }
         if stop(0.0, upper) {
@@ -801,6 +822,7 @@ fn bracket(
                 (&mut *b, fb, y),
                 &mut upper,
                 &mut witness,
+                projection,
             )?;
         }
         // split the larger piece
@@ -844,6 +866,7 @@ fn witness_from(
     (b, fb, y): (&mut Brep, &FacePieces, &Piece),
     upper: &mut f64,
     witness: &mut Option<[Point3; 2]>,
+    projection: Projection,
 ) -> Result<()> {
     let (_, ua) = x.centre();
     let (_, ub) = y.centre();
@@ -851,12 +874,12 @@ fn witness_from(
     let mut pb_pt = on_face(k, b, fb, Point2::new(ub[0], ub[1]), true)?;
     for _ in 0..PROJECTIONS {
         if let Some(p) = pa_pt {
-            if let Some((q, _)) = closest_on(k, b, fb, p, true)? {
+            if let Some((q, _)) = closest_on(k, b, fb, p, projection)? {
                 pb_pt = Some(q);
             }
         }
         if let Some(q) = pb_pt {
-            if let Some((p, _)) = closest_on(k, a, fa, q, true)? {
+            if let Some((p, _)) = closest_on(k, a, fa, q, projection)? {
                 pa_pt = Some(p);
             }
         }
@@ -998,7 +1021,17 @@ pub fn meets_prepared(
     }
     let pb = Prepared::new(k, b, pa.origin)?;
     let stop = |lower: f64, upper: f64| upper <= tol || lower > tol;
-    let (lower, upper, witness, done) = bracket(k, a, pa, b, &pb, tol, MAX_CONTACT_PAIRS, &stop)?;
+    let (lower, upper, witness, done) = bracket(
+        k,
+        a,
+        pa,
+        b,
+        &pb,
+        tol,
+        MAX_CONTACT_PAIRS,
+        Projection::AtTrim,
+        &stop,
+    )?;
     let verdict = if upper <= tol {
         Verdict::Yes
     } else if !done {
@@ -1051,8 +1084,17 @@ pub fn boundary_distance(k: &Kernel, a: &mut Brep, b: &mut Brep, width: f64) -> 
     let pa = Prepared::new(k, a, origin)?;
     let pb = Prepared::new(k, b, origin)?;
     let stop = |lower: f64, upper: f64| upper - lower <= width * upper.max(1.0);
-    let (lower, upper, witness, done) =
-        bracket(k, a, &pa, b, &pb, f64::INFINITY, MAX_PAIRS, &stop)?;
+    let (lower, upper, witness, done) = bracket(
+        k,
+        a,
+        &pa,
+        b,
+        &pb,
+        f64::INFINITY,
+        MAX_PAIRS,
+        Projection::AtTrim,
+        &stop,
+    )?;
     Ok(Contact {
         verdict: if done {
             Verdict::Yes
@@ -1115,7 +1157,17 @@ pub fn solid_gap(
     let stop = |lower: f64, upper: f64| {
         lower > cutoff || (upper.is_finite() && upper <= limit && round_up(upper - lower) <= width)
     };
-    let (lower, upper, witness, done) = bracket(k, a, &pa, b, &pb, limit, MAX_PAIRS, &stop)?;
+    let (lower, upper, witness, done) = bracket(
+        k,
+        a,
+        &pa,
+        b,
+        &pb,
+        limit,
+        MAX_PAIRS,
+        Projection::ToPlanarTrim,
+        &stop,
+    )?;
     if lower > 0.0
         && boxes_apart(
             (a_box.0.to_array(), a_box.1.to_array()),
@@ -1670,7 +1722,7 @@ fn signed_depth_at(
             continue;
         }
         *tested += 1;
-        if let Some((near, _)) = closest_on(k, target, face, point, false)? {
+        if let Some((near, _)) = closest_on(k, target, face, point, Projection::Interior)? {
             upper = upper.min(depth_distance_up(point, near));
         }
     }
@@ -3230,9 +3282,17 @@ mod tests {
         let pb = Prepared::new(&k, &b, origin).unwrap();
         // The two x intervals end at 10 and start at 10.005; y and z overlap.
         // Their least boundary distance is therefore 10.005 - 10 = 0.005 mm.
-        let (lower, _, _, done) = bracket(&k, &mut a, &pa, &mut b, &pb, 0.00346, 999, &|lo, _| {
-            lo > 0.00346
-        })
+        let (lower, _, _, done) = bracket(
+            &k,
+            &mut a,
+            &pa,
+            &mut b,
+            &pb,
+            0.00346,
+            999,
+            Projection::AtTrim,
+            &|lo, _| lo > 0.00346,
+        )
         .unwrap();
         assert!(done, "the pair limit was reached");
         assert!((lower - 0.005).abs() < 1e-9, "lower={lower}");
