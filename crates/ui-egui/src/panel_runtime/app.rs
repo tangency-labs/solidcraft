@@ -651,7 +651,7 @@ impl AppPanelRuntime {
                 }
                 let title = self.runtime.instance_presentation(active)?.title;
                 let preferred = window_size(section.size, (min, max));
-                let Some(builder) = desktop.builder(ctx, &host, active, title, preferred, (min, max)) else { return Ok(()) };
+                let Some(builder) = desktop.builder(&host, active, title, preferred, (min, max)) else { return Ok(()) };
                 let Some(viewport) = desktop.viewport_id(&host) else { return Ok(()) };
                 let action = match desktop.ready(ctx, &host, &builder) {
                     Ok(false) => return Ok(()),

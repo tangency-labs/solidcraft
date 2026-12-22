@@ -332,8 +332,6 @@ pub struct ViewportBuilder {
     pub maximize_button: Option<bool>,
 
     pub window_level: Option<WindowLevel>,
-    /// The viewport whose native window should own this window in the WGPU backend.
-    pub native_owner: Option<ViewportId>,
 
     pub mouse_passthrough: Option<bool>,
 
@@ -526,13 +524,6 @@ impl ViewportBuilder {
     #[inline]
     pub fn with_taskbar(mut self, show: bool) -> Self {
         self.taskbar = Some(show);
-        self
-    }
-
-    /// Set this viewport's owner in the native WGPU backend.
-    #[inline]
-    pub fn with_native_owner(mut self, owner: ViewportId) -> Self {
-        self.native_owner = Some(owner);
         self
     }
 
@@ -754,7 +745,6 @@ impl ViewportBuilder {
             minimize_button: new_minimize_button,
             maximize_button: new_maximize_button,
             window_level: new_window_level,
-            native_owner: new_native_owner,
             mouse_passthrough: new_mouse_passthrough,
             taskbar: new_taskbar,
             window_type: new_window_type,
@@ -930,11 +920,6 @@ impl ViewportBuilder {
 
         if new_taskbar.is_some() && self.taskbar != new_taskbar {
             self.taskbar = new_taskbar;
-            recreate_window = true;
-        }
-
-        if new_native_owner.is_some() && self.native_owner != new_native_owner {
-            self.native_owner = new_native_owner;
             recreate_window = true;
         }
 
@@ -1169,9 +1154,6 @@ pub enum ViewportCommand {
     /// Show window decorations, i.e. the chrome around the content
     /// with the title bar, close buttons, resize handles, etc.
     Decorations(bool),
-
-    /// SolidCraft, macOS only: hide or show the traffic lights of an open window (no effect elsewhere).
-    TitlebarButtonsHidden(bool),
 
     /// Set window to be always-on-top, always-on-bottom, or neither.
     WindowLevel(WindowLevel),

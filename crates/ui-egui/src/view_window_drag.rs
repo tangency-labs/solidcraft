@@ -800,8 +800,8 @@ fn native_preview_scale(ctx: &Context) -> Option<f32> {
     })
 }
 
-fn native_preview_builder(position: Pos2, size: egui::Vec2, visible: bool, owner: egui::ViewportId) -> egui::ViewportBuilder {
-    crate::window_chrome::popout_viewport(egui::ViewportBuilder::default(), owner)
+fn native_preview_builder(position: Pos2, size: egui::Vec2, visible: bool) -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
         .with_title("SolidCraft")
         .with_decorations(false)
         .with_resizable(false)
@@ -824,7 +824,9 @@ pub(crate) fn show_native_preview(app: &SolveApp, ctx: &Context) {
     let position = (window.outline.min.to_vec2() / pixels_per_point).to_pos2();
     let size = window.outline.size() / pixels_per_point;
     let ready = native_scale.is_some();
-    let builder = native_preview_builder(position, size, ready, drag.viewport);
+    let builder = native_preview_builder(position, size, ready);
+    // Above the window the drag came from, whichever one shows it.
+    crate::window_chrome::set_window_owner(ctx, id, drag.viewport);
     if !ready {
         // Negotiate the native surface in a hidden deferred viewport first. Keep
         // the source-window preview if the integration cannot make this window.
@@ -1209,10 +1211,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_view_drag_preview_uses_its_owner_for_stacking() {
-        let owner = egui::ViewportId::from_hash_of("drag owner");
-        let builder = native_preview_builder(Pos2::ZERO, vec2(320.0, 240.0), true, owner);
-        assert_eq!(builder.native_owner, Some(owner));
+    fn native_view_drag_preview_is_stacked_by_its_owner_alone() {
+        let builder = native_preview_builder(Pos2::ZERO, vec2(320.0, 240.0), true);
         assert_eq!(builder.window_level, None);
         assert_eq!(builder.active, Some(false));
     }

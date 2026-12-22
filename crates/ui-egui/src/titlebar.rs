@@ -92,8 +92,8 @@ mod tests {
             };
             if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
                 v.maximized = Some(self.maximized);
-                v.native_window = self.window;
             }
+            solidcraft_window_gpu::native::set_window(&self.ctx, ViewportId::ROOT, self.window);
             // As the desktop app's raw-input hook does first.
             crate::window_chrome::release_press_taken_by_os(&self.ctx, &mut input);
             let (app, full) = (&mut self.app, self.full);

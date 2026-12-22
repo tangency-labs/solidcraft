@@ -1877,7 +1877,7 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
         let level = if window.options.keep_on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
         let chrome = crate::window_chrome::viewport("SolidCraft", solidcraft_engine::io::APP_ID, custom);
         let mut builder =
-            crate::window_chrome::popout_viewport(chrome, ctx.viewport_id()).with_min_inner_size([640.0, 420.0]).with_window_level(level);
+            chrome.with_min_inner_size([640.0, 420.0]).with_window_level(level);
         if cfg!(target_os = "macos") {
             builder = builder.with_titlebar_buttons_shown(!custom);
         }
@@ -2024,7 +2024,7 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
             let hide_lights = traffic_lights_hidden(cfg!(target_os = "macos"), options.top_bar, if chrome.edge { chrome.bar_fraction } else { 1.0 });
             if hide_lights != host.buttons_hidden {
                 host.buttons_hidden = hide_lights;
-                ui.ctx().send_viewport_cmd(ViewportCommand::TitlebarButtonsHidden(hide_lights));
+                crate::window_chrome::hide_traffic_lights(ui.ctx(), hide_lights);
             }
             host.panels.load(&window.panel_layout);
             host.panels.swap(app);

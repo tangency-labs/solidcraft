@@ -5,14 +5,14 @@
 //! than the main one (a pop-out) presenting without waiting for vsync, so it can't halve the main
 //! window's frame rate (#9118), and the blur behind panels, which composes the frame itself
 //! (#8876). [`painter::Painter`] is egui-wgpu 0.37's painter with those (and two small fixes, its
-//! docs list them), and [`runner`] runs the windows on it. The app chooses this runner only when
-//! asked to; eframe stays the default.
+//! docs list them), and [`runner`] runs the windows on it, in every graphics mode of the desktop app.
 
 pub use egui_wgpu;
 pub use egui_wgpu::wgpu;
 #[cfg(not(target_arch = "wasm32"))]
 pub use egui_winit;
 
+pub mod native;
 pub mod painter;
 pub mod recovery;
 #[cfg(not(target_arch = "wasm32"))]

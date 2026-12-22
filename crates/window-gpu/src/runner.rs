@@ -252,6 +252,8 @@ struct Viewport {
     /// A deferred viewport's UI (`None` for the main window and immediate viewports).
     ui_cb: Option<Arc<DeferredViewportUiCallback>>,
     window: Option<Arc<Window>>,
+    /// The viewport whose window owned `window` when it opened ([`crate::native::set_owner`]).
+    owner: Option<ViewportId>,
     state: Option<egui_winit::State>,
     pending_delta: egui::epaint::textures::TexturesDelta,
     /// When the window asked to be painted next, if it did.
@@ -299,6 +301,7 @@ impl Viewport {
             actions: Vec::new(),
             ui_cb,
             window: None,
+            owner: None,
             state: None,
             pending_delta: Default::default(),
             repaint_at: Some(Instant::now()),
@@ -322,6 +325,45 @@ impl Viewport {
     fn paints_itself(&self) -> bool {
         self.window.as_ref().is_some_and(|window| paints_without_redraw_request(window.is_visible(), window.is_minimized()))
     }
+}
+
+/// `egui_winit::create_window` for a window with an `owner`, which egui's builder can't name.
+fn create_window(
+    ctx: &egui::Context,
+    event_loop: &ActiveEventLoop,
+    builder: &ViewportBuilder,
+    owner: Option<Arc<Window>>,
+) -> Result<Window, winit::error::OsError> {
+    let attributes = egui_winit::create_winit_window_attributes(ctx, builder.clone());
+    let mut attributes = egui_winit::apply_monitor_to_window_attributes(attributes, builder, event_loop);
+    if let Some(owner) = owner {
+        attributes = attributes.with_owned_by(owner);
+    }
+    let window = event_loop.create_window(attributes)?;
+    egui_winit::apply_viewport_builder_to_window(ctx, &window, builder);
+    Ok(window)
+}
+
+/// The window's handle as [`crate::native::window`] gives it: the `HWND` on Windows.
+fn native_handle(window: &Window) -> Option<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        if let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|handle| handle.as_raw()) {
+            return Some(handle.hwnd.get() as u64);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
+    None
+}
+
+/// The traffic lights of an open macOS window.
+fn hide_title_bar_buttons(window: &Window, hidden: bool) {
+    #[cfg(target_os = "macos")]
+    winit::platform::macos::WindowExtMacOS::set_titlebar_buttons_hidden(window, hidden);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, hidden);
 }
 
 /// Which of the `pending` viewports opens its window next: the first whose owner's window
@@ -354,9 +396,11 @@ impl Shared {
         let mut pending: Vec<ViewportId> = self.viewports.iter().filter(|(_, v)| v.window.is_none()).map(|(id, _)| *id).collect();
         pending.sort_by_key(|id| *id != ViewportId::ROOT);
         while !pending.is_empty() {
-            let owner_of = |id: ViewportId| self.viewports.get(&id).and_then(|v| v.builder.native_owner).filter(|owner| *owner != id);
+            // A pop-out stays above the window it was opened from and is minimised with it (#20963).
+            let owner_of = |id: ViewportId| crate::native::owner(&self.ctx, id, self.viewports.get(&id)?.ids.parent);
             let id = pending.remove(next_to_open(&pending, owner_of));
-            let owner = owner_of(id).and_then(|owner| self.viewports.get(&owner)?.window.clone());
+            let owner_id = owner_of(id);
+            let owner = owner_id.and_then(|owner| self.viewports.get(&owner)?.window.clone());
             let Some(viewport) = self.viewports.get_mut(&id) else { continue };
             let restore = if id == ViewportId::ROOT { self.restore.take() } else { None };
             if let Some(mut settings) = restore {
@@ -378,7 +422,7 @@ impl Shared {
             // Hidden until its first frame is painted (`show_after_paint`) unless it asked to stay hidden.
             let shows = viewport.builder.visible.unwrap_or(true);
             let hidden = viewport.builder.clone().with_visible(false);
-            let window = match egui_winit::create_window_with_owner(&self.ctx, event_loop, &hidden, owner.as_ref()) {
+            let window = match create_window(&self.ctx, event_loop, &hidden, owner) {
                 Ok(window) => Arc::new(window),
                 Err(error) if id == ViewportId::ROOT => return Err(error.into()),
                 Err(error) => {
@@ -426,6 +470,7 @@ impl Shared {
             viewport.show_after_paint = shows;
             self.by_window.insert(window.id(), id);
             viewport.window = Some(window);
+            viewport.owner = owner_id;
             viewport.state = Some(state);
             viewport.ask_repaint(Instant::now());
         }
@@ -519,6 +564,7 @@ impl Shared {
         let viewport = self.viewports.get_mut(&id)?;
         let window = viewport.window.clone()?;
         egui_winit::update_viewport_info(&mut viewport.info, &self.ctx, &window, false);
+        crate::native::set_window(&self.ctx, id, native_handle(&window));
         let state = viewport.state.as_mut()?;
         let mut input = state.take_egui_input(&window);
         input.viewports = infos;
@@ -539,6 +585,9 @@ impl Shared {
                 match event_loop {
                     Some(event_loop) => state.handle_platform_output_with_event_loop(&window, event_loop, platform_output),
                     None => state.handle_platform_output(&window, platform_output),
+                }
+                if let Some(hidden) = crate::native::take_title_bar_buttons(&self.ctx, id) {
+                    hide_title_bar_buttons(&window, hidden);
                 }
                 let clipped = self.ctx.tessellate(shapes, pixels_per_point);
                 let mut screenshots = Vec::new();
@@ -594,6 +643,7 @@ impl Shared {
         // A pass only lists the viewports it showed; the main window always stays.
         let gone: Vec<ViewportId> = self.viewports.keys().copied().filter(|id| *id != ViewportId::ROOT && !shown.contains(id)).collect();
         for id in gone {
+            crate::native::forget(&self.ctx, id);
             if let Some(window) = self.viewports.remove(&id).and_then(|v| v.window) {
                 self.by_window.remove(&window.id());
             }
@@ -622,7 +672,9 @@ impl Shared {
                 viewport.ids.parent = ids.parent;
                 viewport.ui_cb = ui_cb;
                 let (commands, recreate) = viewport.builder.patch(builder);
-                if recreate {
+                // A window keeps the owner it was made with.
+                let owner = crate::native::owner(&self.ctx, ids.this, ids.parent);
+                if recreate || (viewport.window.is_some() && viewport.owner != owner) {
                     if let Some(window) = viewport.window.take() {
                         self.by_window.remove(&window.id());
                     }

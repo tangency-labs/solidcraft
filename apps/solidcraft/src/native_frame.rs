@@ -208,7 +208,7 @@ fn hook(window: u64) {
     attach(window as usize as HWND);
 }
 
-/// The window as the UI names it (`egui::ViewportInfo::native_window`).
+/// The window as the UI names it (`solidcraft_window_gpu::native::window`).
 fn window_id(hwnd: HWND) -> u64 {
     hwnd as usize as u64
 }

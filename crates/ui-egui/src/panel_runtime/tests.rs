@@ -16147,12 +16147,11 @@ fn desktop_panel_windows_reserve_ids_only_after_commit_and_fit_the_current_monit
     let ctx = egui::Context::default();
     let min = Size { width: 200.0, height: 100.0 };
     let max = Size { width: 900.0, height: 900.0 };
-    let builder = adapter.builder(&ctx, &host, &instance, "Panel".into(), max, (min, max)).unwrap();
+    let builder = adapter.builder(&host, &instance, "Panel".into(), max, (min, max)).unwrap();
     let size = builder.inner_size.unwrap();
     let origin = builder.position.unwrap();
     assert!(monitor.contains_rect(egui::Rect::from_min_size((origin.to_vec2() * 2.0).to_pos2(), size * 2.0)));
     assert_eq!(builder.min_inner_size, Some(egui::vec2(min.width, min.height)));
-    assert_eq!(builder.native_owner, Some(egui::ViewportId::ROOT));
 
     adapter.commit(&[HostEffect::ReleaseNative { host: host.clone() }]);
     assert!(adapter.viewport_id(&host).is_none());
@@ -16422,14 +16421,14 @@ fn a_dropped_window_opens_at_the_shown_place_kept_on_its_monitor() {
     adapter.prepare(&create).unwrap();
     adapter.commit(&create);
     adapter.place(&ctx, &instance, shown);
-    let builder = adapter.builder(&ctx, &host, &instance, "Panel".into(), preferred, bounds).unwrap();
+    let builder = adapter.builder(&host, &instance, "Panel".into(), preferred, bounds).unwrap();
     assert_eq!(builder.position, Some(shown.min));
     assert_eq!(builder.inner_size, Some(egui::vec2(360.0, 440.0)));
     // Past the monitor's edge: shown and opened at the same kept-on-screen place.
     let edge = adapter.landing(&ctx, &instance, egui::pos2(900.0, 700.0), preferred, bounds).unwrap();
     assert!(edge.max.x <= 1000.0 && edge.max.y <= 800.0, "{edge:?}");
     adapter.place(&ctx, &instance, edge);
-    let builder = adapter.builder(&ctx, &host, &instance, "Panel".into(), preferred, bounds).unwrap();
+    let builder = adapter.builder(&host, &instance, "Panel".into(), preferred, bounds).unwrap();
     assert_eq!(builder.position, Some(edge.min));
 
     // The drag shows the window itself at the landing, passed through and above
@@ -16475,14 +16474,8 @@ fn a_dropped_window_opens_at_the_shown_place_kept_on_its_monitor() {
     assert_eq!(adapter.adopt(&opened, &other), Some(dropped));
     assert_eq!(adapter.viewport_id(&opened), Some(dropped));
     adapter.place(&ctx, &other, landing);
-    let shown_owner = window.native_owner;
-    let window = adapter.builder(&ctx, &opened, &other, "Other".into(), preferred, bounds).unwrap();
+    let window = adapter.builder(&opened, &other, "Other".into(), preferred, bounds).unwrap();
     assert_eq!((window.mouse_passthrough, window.window_level), (Some(false), Some(egui::WindowLevel::Normal)));
-    // A window keeps the owner it was created with. On macOS the drag's window has the panel
-    // window's owner, so it stays the panel's window on release, in front. Elsewhere it has
-    // none, as before.
-    let drag_owner = cfg!(target_os = "macos").then(|| ctx.viewport_id());
-    assert_eq!((shown_owner, window.native_owner), (drag_owner, Some(ctx.viewport_id())));
     assert_eq!((window.position, window.inner_size), (Some(landing.min), Some(content)));
     assert_ne!(adapter.drop_window(&ctx, &other, "Other".into(), landing).0, dropped, "the next drag shows a new window");
     // The window's content has its card's size, with the window's row of actions

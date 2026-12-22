@@ -49,9 +49,20 @@ use solidcraft_theme::Tokens;
 pub mod caption;
 pub mod native_menu;
 
-/// Associate a native pop-out with the SolidCraft viewport that opened it.
-pub fn popout_viewport(builder: ViewportBuilder, owner: egui::ViewportId) -> ViewportBuilder {
-    builder.with_native_owner(owner)
+/// Name the viewport whose window `viewport`'s stays above, when it isn't the one showing it.
+pub fn set_window_owner(ctx: &egui::Context, viewport: egui::ViewportId, owner: egui::ViewportId) {
+    #[cfg(not(target_arch = "wasm32"))]
+    solidcraft_window_gpu::native::set_owner(ctx, viewport, owner);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (ctx, viewport, owner);
+}
+
+/// Hide or show the traffic lights of the current viewport's window (macOS; nothing elsewhere).
+pub fn hide_traffic_lights(ctx: &egui::Context, hidden: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    solidcraft_window_gpu::native::hide_title_bar_buttons(ctx, hidden);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (ctx, hidden);
 }
 
 /// One caption button: as wide as the native Windows ones.
@@ -684,9 +695,20 @@ pub fn resize_zones(ui: &mut Ui) {
 // every window: at the end of each pass it publishes the bar that pass laid out, and at the start
 // of each pass it gives the UI what the system kept for itself since the window's last one.
 
-/// The native window the current viewport is shown in, where the integration tells (Windows).
+/// The native window `viewport` is shown in, where the window runner tells (Windows).
+fn native_window_of(ctx: &egui::Context, viewport: egui::ViewportId) -> Option<u64> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return solidcraft_window_gpu::native::window(ctx, viewport);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (ctx, viewport);
+        None
+    }
+}
+
+/// The native window the current viewport is shown in.
 fn native_window(ctx: &egui::Context) -> Option<u64> {
-    ctx.input(|i| i.viewport().native_window)
+    native_window_of(ctx, ctx.viewport_id())
 }
 
 /// The current viewport's native window when the system answers for it: its title bar and frame
@@ -730,7 +752,7 @@ impl egui::Plugin for SystemCaption {
     // Raw input, before the pass: what the system kept for itself goes in as the input the UI
     // would otherwise have had.
     fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        let Some(window) = input.viewports.get(&input.viewport_id).and_then(|v| v.native_window) else { return };
+        let Some(window) = native_window_of(ctx, input.viewport_id) else { return };
         if let Some(reported) = caption::take_reported(window) {
             give_reported(ctx, input, &reported);
         }
@@ -918,17 +940,16 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
         let pop_out = ViewportId::from_hash_of("pop-out view with a caption");
         // One frame of both windows: whether each saw a press.
+        solidcraft_window_gpu::native::set_window(&ctx, ViewportId::ROOT, Some(main_window));
+        solidcraft_window_gpu::native::set_window(&ctx, pop_out, Some(pop_out_window));
         let frame = || {
-            let mut input = RawInput { screen_rect: Some(screen), ..Default::default() };
-            if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
-                v.native_window = Some(main_window);
-            }
+            let input = RawInput { screen_rect: Some(screen), ..Default::default() };
             let (mut main, mut other) = (false, false);
             ctx.run_ui(input, |ui| {
                 drag_area(ui, bar);
                 main = ui.input(|i| i.pointer.any_pressed());
                 let mut child = RawInput { viewport_id: pop_out, screen_rect: Some(screen), ..Default::default() };
-                let info = egui::ViewportInfo { parent: Some(ViewportId::ROOT), native_window: Some(pop_out_window), ..Default::default() };
+                let info = egui::ViewportInfo { parent: Some(ViewportId::ROOT), ..Default::default() };
                 child.viewports.insert(pop_out, info);
                 ui.ctx()
                     .run_ui(child, |ui| {
@@ -988,8 +1009,8 @@ mod tests {
             };
             if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
                 v.maximized = Some(self.maximized);
-                v.native_window = self.window;
             }
+            solidcraft_window_gpu::native::set_window(&self.ctx, ViewportId::ROOT, self.window);
             let (bar, rect) = (self.bar, self.rect());
             let (mut content, mut action, mut pressed) = (None, None, false);
             let mut out = self.ctx.run_ui(input, |ui| {
@@ -1171,19 +1192,15 @@ mod tests {
         let bar = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, BAR));
         let pop_out_bar = Rect::from_min_size(Pos2::ZERO, vec2(480.0, BAR));
         let pop_out = ViewportId::from_hash_of("pop-out view");
-        let main_input = || {
-            let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))), ..Default::default() };
-            if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
-                v.native_window = Some(main_window);
-            }
-            input
-        };
+        solidcraft_window_gpu::native::set_window(&ctx, ViewportId::ROOT, Some(main_window));
+        solidcraft_window_gpu::native::set_window(&ctx, pop_out, Some(pop_out_window));
+        let main_input = || RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))), ..Default::default() };
         let (mut main, mut other) = (None, None);
         ctx.run_ui(main_input(), |ui| {
             drag_area(ui, bar);
             let mut child =
                 RawInput { viewport_id: pop_out, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 320.0))), ..Default::default() };
-            let info = egui::ViewportInfo { parent: Some(ViewportId::ROOT), native_window: Some(pop_out_window), ..Default::default() };
+            let info = egui::ViewportInfo { parent: Some(ViewportId::ROOT), ..Default::default() };
             child.viewports.insert(pop_out, info);
             ui.ctx()
                 .run_ui(child, |ui| {
@@ -1325,11 +1342,9 @@ mod tests {
         let ctx = crate::test_support::context();
         install(&ctx);
         let bar = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, BAR));
+        solidcraft_window_gpu::native::set_window(&ctx, ViewportId::ROOT, Some(window));
         let frame = |menu: bool| {
-            let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))), ..Default::default() };
-            if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
-                v.native_window = Some(window);
-            }
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))), ..Default::default() };
             ctx.run_ui(input, |ui| {
                 // The view fills the window and takes clicks and drags.
                 ui.interact(ui.max_rect(), Id::unique("view"), Sense::click_and_drag());
@@ -1356,13 +1371,11 @@ mod tests {
     fn a_window_the_system_answers_for_lays_out_no_resize_zones() {
         let window = WINDOWS + 40;
         let ctx = crate::test_support::context();
+        solidcraft_window_gpu::native::set_window(&ctx, ViewportId::ROOT, Some(window));
         let zones_laid_out = || {
             // Two passes: a response is read from the pass before as well.
             for _ in 0..2 {
-                let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))), ..Default::default() };
-                if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
-                    v.native_window = Some(window);
-                }
+                let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))), ..Default::default() };
                 ctx.run_ui(input, resize_zones).drop_without_applying_deltas();
             }
             ctx.read_response(Id::unique(("titlebar-resize", 0usize))).is_some()

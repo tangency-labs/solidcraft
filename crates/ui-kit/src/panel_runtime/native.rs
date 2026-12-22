@@ -108,7 +108,6 @@ impl DesktopNativeAdapter {
 
     pub fn builder(
         &self,
-        ctx: &egui::Context,
         host: &HostId,
         instance: &InstanceId,
         title: String,
@@ -127,7 +126,7 @@ impl DesktopNativeAdapter {
         let min = egui::vec2(min.width, min.height);
         let max = egui::vec2(max.width, max.height);
         // The window a drag showed becomes an ordinary window again here.
-        let builder = crate::window_chrome::popout_viewport(egui::ViewportBuilder::default(), ctx.viewport_id())
+        let builder = egui::ViewportBuilder::default()
             .with_title(title)
             .with_min_inner_size(min)
             .with_max_inner_size(max)
@@ -276,12 +275,9 @@ impl DesktopNativeAdapter {
             }
         };
         state.drop = Some((instance.clone(), viewport));
-        let builder = egui::ViewportBuilder::default();
-        // macOS: the drag's window has the panel window's owner from the start, so it stays the
-        // panel's window on release (a window keeps the owner it was created with). Without it
-        // the panel got a new window on release there, which opened behind the other windows.
-        let builder = if cfg!(target_os = "macos") { crate::window_chrome::popout_viewport(builder, ctx.viewport_id()) } else { builder };
-        let builder = builder
+        // The runner gives the drag's window the owner a panel's window has, so it stays the panel's
+        // window on release, in front (a window keeps the owner it was created with).
+        let builder = egui::ViewportBuilder::default()
             .with_title(title)
             .with_position(outer.min)
             .with_inner_size(outer.size() - state.decoration(instance))

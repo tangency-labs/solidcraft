@@ -80,12 +80,6 @@ SolidCraft changes to egui and eframe:
   hit test the next pass would start with, run between passes against the last pass's widgets
   (`begin_pass` and it share `prev_pass_hits`); `WidgetHits` is exported for it. Test:
   `widget_hits_at_matches_the_next_pass`.
-- `crates/egui/src/viewport.rs`, `crates/egui-winit/src/lib.rs`, `winit/src/platform/macos.rs`,
-  `winit/src/platform_impl/macos/window_delegate.rs`: `ViewportCommand::TitlebarButtonsHidden(bool)`
-  hides or shows the traffic lights of an open macOS window (winit's `with_titlebar_buttons_hidden`
-  only worked at creation, and changing it by recreating the window loses the native frame). No
-  effect on other systems.
-
 - `crates/egui/src/data/input/pointer_button.rs`, `crates/egui-winit/src/lib.rs`,
   `crates/eframe/src/web/input.rs`: mice with more than five buttons. `PointerButton` has
   `Extra3` to `Extra13` (buttons 6 to 16; `NUM_POINTER_BUTTONS` is 16), `PointerButton::ALL`,
@@ -93,20 +87,6 @@ SolidCraft changes to egui and eframe:
   each platform's code (`other_button_number`) and the web runner its `button` 5 and up, where
   upstream drops them. Tests: `buttons_are_numbered_in_order` (egui) and
   `further_mouse_buttons_reach_egui_by_number` (egui-winit).
-- `crates/egui/src/data/input/viewport_info.rs`, `crates/egui-winit/src/lib.rs`
-  (`update_viewport_info`): `ViewportInfo::native_window`, the handle of the native window a
-  viewport is shown in (the `HWND` on Windows, `None` elsewhere). Windows asks a window what is
-  under the pointer by that handle, and a window's title bar is laid out by its viewport: with
-  the handle each window, the main one and every pop-out, publishes its own bar for one window
-  procedure to answer from (`crates/ui-kit/src/window_chrome/caption.rs`, #13996).
-- `crates/egui/src/viewport.rs`, `crates/egui-winit/src/lib.rs`: `ViewportBuilder::native_owner` /
-  `with_native_owner(ViewportId)` names the viewport whose native window owns this one, and
-  egui-winit's `create_window_with_owner` creates the window with that live owner (winit's
-  `WindowAttributes::with_owned_by`, below). Our window runner (`crates/window-gpu`)
-  opens an owner's window before those it owns, and a changed owner recreates the window. SolidCraft's pop-out
-  panels and views name the main window, so on Windows they stay above it and minimise with it
-  (#20963, `crates/ui-kit/src/window_chrome.rs`). egui has no way to name an owner window.
-
 - `crates/egui/src/widgets/text_edit/{builder.rs,mod.rs}`, `crates/egui/src/widgets/mod.rs`,
   `crates/egui/src/atomics/container_atom.rs`, `crates/egui/src/lib.rs`: a vertically centred
   `TextEdit` lifts its single row of text so the middle of a capital's ink lands in the middle of
@@ -259,6 +239,10 @@ SolidCraft changes:
   Ctrl/Shift/Alt from another application otherwise saw stale `GetKeyState == 0` until the
   modifier was released and pressed again (#20352). Test:
   `effective_modifiers_tracks_unfocused_and_inherited_keys` (Windows).
+- `src/platform/macos.rs`, `src/platform_impl/macos/window_delegate.rs`:
+  `WindowExtMacOS::set_titlebar_buttons_hidden` hides or shows the traffic lights of an open window
+  (`with_titlebar_buttons_hidden` only worked at creation, and changing it by recreating the window
+  loses the native frame). Asked for through `crates/window-gpu` (`native::hide_title_bar_buttons`).
 - `src/window.rs` (`WindowAttributes::with_owned_by`), `src/platform_impl/windows/window.rs`,
   `linux/x11/window.rs`, `linux/wayland/window/mod.rs`, `macos/window_delegate.rs`, `macos/window.rs`:
   a top-level window can name a live owner (#20252). Windows gives it a Win32 owner, X11 a
