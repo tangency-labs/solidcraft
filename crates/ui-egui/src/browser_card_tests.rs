@@ -1382,6 +1382,70 @@ fn alt_click_on_the_bodies_folders_eye_shows_or_hides_every_body() {
     assert!(h.app.session.folder_hidden("c0/bodies") && h.app.session.visibility.hidden_bodies.is_empty());
 }
 
+/// Alt-click on the Canvases folder's eye shows every canvas in it, and hides them all when all of
+/// them show; the folder's menu, opened by a right-click, names the same action (#29121).
+#[test]
+fn alt_click_on_the_canvases_folders_eye_shows_or_hides_every_canvas() {
+    use crate::context_menu::{self, Target};
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(400u32.to_be_bytes());
+    png.extend(200u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let path = crate::scenario::image_file(&png);
+    for (name, plane) in [("Plan", "XY"), ("Elevation", "XZ")] {
+        h.app.run("canvas.insert", json!({"path":path.clone(),"plane":plane,"width":80,"name":name})).unwrap();
+    }
+    h.app.run("canvas.edit", json!({"canvas":"Elevation","visible":false})).unwrap();
+    h.app.run("browser.visibility", json!({"items":["Three"],"visible":false})).unwrap();
+    h.settle();
+    let item = |h: &Harness| folder_items(&h.app, 0, "canvases", "c0").into_iter().find(|i| i.id == "ui.canvasesFolderVisible");
+    let label = |h: &Harness| item(h).map(|i| i.label.to_string()).unwrap_or_default();
+    let all = |h: &Harness| h.app.session.doc.canvases.iter().map(|c| c.visible).collect::<Vec<_>>();
+    assert_eq!(all(&h), [true, false]);
+
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"handle":"eye:Canvases"},"alt":true})).unwrap();
+    h.settle();
+    assert_eq!(all(&h), [true, true], "one is hidden, so the click shows them all");
+    assert!(!h.app.session.folder_hidden("c0/canvases"));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    assert_eq!(label(&h), "Hide All Canvases");
+
+    h.step(&json!({"click":{"handle":"eye:Canvases"},"alt":true})).unwrap();
+    h.settle();
+    assert_eq!(all(&h), [false, false], "all shows, so the same click hides them all");
+    assert!(h.app.session.folder_hidden("c0/canvases"));
+    assert!(body_hidden(&h, "Three") && !body_hidden(&h, "One"), "bodies keep their state");
+    assert_eq!(label(&h), "Show All Canvases");
+
+    // The menu entry shows them again, the hidden folder included.
+    let show = item(&h).expect("the folder's menu has the entry");
+    assert!(show.tip.as_deref().is_some_and(|t| t.contains("Alt-click")));
+    context_menu::run_item(&mut h.app, &show, egui::Pos2::ZERO);
+    assert_eq!(all(&h), [true, true]);
+    assert!(!h.app.session.folder_hidden("c0/canvases"));
+
+    // A plain click still hides the folder alone, and then the menu offers to show them all.
+    h.settle();
+    h.step(&json!({"click":{"handle":"eye:Canvases"}})).unwrap();
+    h.settle();
+    assert!(h.app.session.folder_hidden("c0/canvases"));
+    assert_eq!((label(&h), all(&h)), ("Show All Canvases".to_string(), vec![true, true]));
+
+    // A right-click on the folder's row opens that menu.
+    h.step(&json!({"click":{"handle":"row:Canvases"},"button":"right"})).unwrap();
+    h.settle();
+    let folder = Target::Folder { component: 0, folder: "canvases".into(), scope: "c0".into() };
+    assert!(h.app.viewport.context_menu.is_some(), "the folder's menu opens");
+    assert_eq!(h.app.menu.target, folder);
+    assert_eq!(context_menu::check_target(&h.app, &folder), Ok(()));
+    // Without a canvas there is no such folder.
+    h.app.session.doc_mut().canvases.clear();
+    assert!(context_menu::check_target(&h.app, &folder).is_err());
+}
+
 /// In a placed copy of a component, Alt-click on the Bodies folder's eye (and its menu entry)
 /// goes by that copy's bodies (`KB (K:2)`): hiding or showing the copy's Bodies folder leaves the
 /// first placement's bodies alone (#29120).
