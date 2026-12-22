@@ -9226,6 +9226,61 @@ mod glass_tests {
         assert_eq!(edited.palette, u64::from(MATERIAL_TEXEL_ROWS * PALETTE_WIDTH * 16), "one row of materials (its texel rows): {edited:?}");
     }
 
+    /// A PBR face takes its own material whatever row of the palette its entry is in: past the
+    /// first row (2048 entries) it is drawn as it is in the first, as built triangles and as a
+    /// placement of shared ones, and not as the entry in the same column of the first row.
+    #[test]
+    fn a_material_past_the_palettes_first_row_is_the_entry_s_own() {
+        let p = [[-20.0_f32, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]];
+        let mesh = cad_mesh::Mesh {
+            positions: p.map(|[x, y, z]| Vec3::new(f64::from(x), f64::from(y), f64::from(z))).to_vec(),
+            normals: vec![Vec3::new(0.0, 0.0, 1.0); 3],
+            triangles: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            ..Default::default()
+        };
+        let tris = Arc::new(SharedTris::new(&mesh));
+        let finish = |base: [f32; 3]| Material { base, metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, ..Default::default() };
+        let (blue, red) = (finish([0.05, 0.1, 0.8]), finish([0.8, 0.05, 0.05]));
+        // Entry `at` is blue and every other one red.
+        let scene = |at: u32, placed: bool| {
+            let entries = 2 * PALETTE_WIDTH as usize;
+            let mut materials = vec![red; entries];
+            materials[at as usize] = blue;
+            let mut sc = GpuScene {
+                palette: Arc::new(Palette::with_stable(vec![[128, 128, 128, 255]; entries]).with_materials(materials)),
+                ..GpuScene::default()
+            };
+            if placed {
+                let mut inst = InstancedMesh {
+                    key: 1,
+                    tris: tris.clone(),
+                    instances: Vec::new(),
+                    look: InstanceLook::Pbr,
+                    levels: Vec::new(),
+                    closed: true,
+                    edges: None,
+                };
+                inst.place([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], PaletteIndex(at));
+                sc.instanced = vec![inst];
+            } else {
+                let mut b = BlockBuilder::default();
+                b.triangle(p, [[0.0, 0.0, 1.0]; 3], PaletteIndex(at), TriClass::Pbr);
+                sc.blocks = vec![SceneBlock { key: 3, bytes: b.freeze() }];
+            }
+            sc
+        };
+        for placed in [false, true] {
+            let Some(first) = middle_pixel(scene(5, placed), false) else {
+                eprintln!("skipping: no GPU adapter");
+                return;
+            };
+            assert!(first[2] > first[0].saturating_add(60), "placed {placed}: blue in the first row: {first:?}");
+            let past = middle_pixel(scene(PALETTE_WIDTH + 5, placed), false);
+            assert_eq!(past, Some(first), "placed {placed}: and past it");
+        }
+    }
+
     /// #20870: what a section's crossing count, fill and cap draw of a block
     /// ([`BlockBytes::closed`]) is every opaque and see-through triangle of its closed bodies,
     /// so a see-through body's cut is capped and a body with faces of both kinds still closes;
