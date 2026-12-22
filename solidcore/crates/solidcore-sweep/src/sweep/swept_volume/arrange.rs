@@ -273,19 +273,30 @@ fn crossings(a: &[P2; 4], b: &[P2; 4], eps: f64) -> Vec<(f64, f64)> {
 }
 
 /// Whether `q` lies in the region: the largest signed distance into the polygon of `q` carried
-/// back by the motion, over its fractions, is positive.
-fn inside(flat: &Flat<'_>, polygon: &[P2], q: P2, samples: usize) -> bool {
+/// back by the motion, over its fractions, is positive. `samples` are fractions from 0 to 1 in
+/// order, the peaks among them refined: a sample no less than those beside it, so that many
+/// close together (where the motion turns quickly) do not crowd out a lower one far from any.
+fn inside(flat: &Flat<'_>, polygon: &[P2], q: P2, samples: &[f64]) -> bool {
+    let depths: Vec<f64> = samples
+        .iter()
+        .map(|&t| signed_depth(polygon, flat.back(q, t)))
+        .collect();
     let depth = |t: f64| signed_depth(polygon, flat.back(q, t));
-    #[allow(clippy::cast_precision_loss)]
-    let at = |k: usize| k as f64 / samples as f64;
-    let mut best: Vec<(f64, usize)> = (0..=samples).map(|k| (depth(at(k)), k)).collect();
-    if best.iter().any(|&(d, _)| d > 0.0) {
+    if depths.iter().any(|&d| d > 0.0) {
         return true;
     }
+    let at = |k: usize| samples.get(k).copied().unwrap_or(1.0);
+    let beside = |k: usize| depths.get(k).copied().unwrap_or(f64::NEG_INFINITY);
+    let mut best: Vec<(f64, usize)> = depths
+        .iter()
+        .enumerate()
+        .filter(|&(k, &d)| d >= beside(k + 1) && (k == 0 || d >= beside(k - 1)))
+        .map(|(k, &d)| (d, k))
+        .collect();
     best.sort_by(|x, y| y.0.total_cmp(&x.0));
     let r = 0.618_033_988_749_894_9;
     for &(_, k) in best.iter().take(REFINED) {
-        let (mut lo, mut hi) = (at(k.saturating_sub(1)), at((k + 1).min(samples)));
+        let (mut lo, mut hi) = (at(k.saturating_sub(1)), at(k + 1));
         let (mut x1, mut x2) = (hi - r * (hi - lo), lo + r * (hi - lo));
         let (mut f1, mut f2) = (depth(x1), depth(x2));
         for _ in 0..GOLDEN {
@@ -350,12 +361,13 @@ fn signed_depth(polygon: &[P2], p: P2) -> f64 {
 /// where it crosses another (or itself), each piece kept, inside on its left, where the region
 /// lies on one side of it only; the pieces chained end to end. Outer loops run
 /// counter-clockwise, holes clockwise. `size` scales the tolerances: `eps` for crossings and
-/// joins, `offset` for the points either side of a piece.
+/// joins, `offset` for the points either side of a piece; `grid` the fractions the motion is cut
+/// at ([`super::moves::Rigid::intervals`]).
 pub(super) fn loops(
     flat: &Flat<'_>,
     polygon: &[P2],
     curves: &[Vec<Seg>],
-    intervals: usize,
+    grid: &[f64],
     eps: f64,
     offset: f64,
 ) -> Option<Vec<Vec<Seg>>> {
@@ -422,7 +434,17 @@ pub(super) fn loops(
             }
         }
     }
-    let samples = LEAST_SAMPLES.max(intervals.saturating_mul(SAMPLES_PER_INTERVAL));
+    // every interval sampled alike, however short
+    let mut each = SAMPLES_PER_INTERVAL;
+    while grid.len().saturating_sub(1).max(1).saturating_mul(each) < LEAST_SAMPLES {
+        each += 1;
+    }
+    let mut samples = vec![0.0];
+    for w in grid.windows(2) {
+        let (&a, &b) = (w.first()?, w.get(1)?);
+        #[allow(clippy::cast_precision_loss)] // small counts
+        samples.extend((1..=each).map(|k| a + (b - a) * (k as f64 / each as f64)));
+    }
     // the pieces kept, inside on their left
     let mut kept: Vec<[P2; 4]> = Vec::new();
     // the pieces not kept, for bridging a loop's gap below
@@ -464,8 +486,8 @@ pub(super) fn loops(
                 let left = [m[0] - d[1] / l * h, m[1] + d[0] / l * h];
                 let right = [m[0] + d[1] / l * h, m[1] - d[0] / l * h];
                 let verdict = (
-                    inside(flat, polygon, left, samples),
-                    inside(flat, polygon, right, samples),
+                    inside(flat, polygon, left, &samples),
+                    inside(flat, polygon, right, &samples),
                 );
                 match votes.iter_mut().find(|(v, _)| *v == verdict) {
                     Some((_, n)) => *n += 1,
