@@ -267,6 +267,60 @@ fn an_overflow_into_a_wider_drum_builds_at_its_named_size() {
     assert_one_sound_solid(&mut k, &mut b, want, bound / want);
 }
 
+/// The slab of [`slab_into_a_drum`] joined to a drum of radius `drum` about (40, 1.5).
+fn slab_into_a_drum_of(k: &mut Kernel, drum: f64) -> Brep {
+    let slab = create_box(k, Point3::ZERO, 40.0, 3.0, 10.0).unwrap();
+    let c = create_cylinder(k, Point3::new(40.0, 1.5, 0.0), drum, 10.0).unwrap();
+    boolean_union(k, slab, c).unwrap()
+}
+
+/// [`slab_into_a_drum_volume`] for a drum of radius `drum`: the slab, plus the drum's disc
+/// less the part over the slab, 10 high, less the round's corner section from `x = 0` to the
+/// drum, which begins at `40 - sqrt(drum^2 - (y - 1.5)^2)`.
+fn slab_into_a_drum_of_volume(drum: f64, r: f64) -> f64 {
+    let n = 4000;
+    let at = |y: f64| 40.0 - (drum * drum - (y - 1.5) * (y - 1.5)).sqrt();
+    let over_the_slab = simpson(|y| 40.0 - at(y), 0.0, 3.0, n);
+    let removed = simpson(
+        |y| (r - (r * r - (r - y) * (r - y)).max(0.0).sqrt()) * at(y),
+        0.0,
+        r,
+        n,
+    );
+    10.0 * (120.0 + drum * drum * PI - over_the_slab) - removed
+}
+
+/// #10843: from a round of about 5.9 on (the drum of radius 4), and at 8 against a drum of
+/// radius 6, the corner where the round meets the drum fails before the overflow's trim
+/// ("Fillet Corner Error: Vertex Computation Failure"), which was refused with no size. The
+/// round's rail leaves the strip 3 wide at the cliff, so the refusal names where it stays on
+/// its faces, 3 less the fit margin, the size the overflow's refusals below name (the test
+/// above). Fails on the old call, which kept the corner's failure: "not refused with a size".
+#[test]
+fn an_overflow_into_a_wider_drum_whose_corner_fails_names_where_the_round_stays_on_its_faces() {
+    for (drum, r) in [(4.0, 5.9), (4.0, 6.0), (4.0, 8.0), (6.0, 8.0)] {
+        let mut k = kernel();
+        let mut b = slab_into_a_drum_of(&mut k, drum);
+        let want = 3.0 - margin(&k, &b, FRONT_TOP);
+        let got = blend(&mut k, &mut b, &[FRONT_TOP], r, 1);
+        assert_refused(got, NoRoomReason::RailLeavesFace, want);
+    }
+}
+
+/// The named size builds against the drum of radius 6 too: one sound solid of the
+/// closed-form volume, within the fillet's tolerance over the round's section along the
+/// slab, as [`an_overflow_into_a_wider_drum_builds_at_its_named_size`] for radius 4.
+#[test]
+fn an_overflow_into_a_drum_of_radius_6_builds_at_its_named_size() {
+    let mut k = kernel();
+    let mut b = slab_into_a_drum_of(&mut k, 6.0);
+    let fit = 3.0 - margin(&k, &b, FRONT_TOP);
+    blend(&mut k, &mut b, &[FRONT_TOP], fit, 1).unwrap();
+    let want = slab_into_a_drum_of_volume(6.0, fit);
+    let bound = 40.0 * 4.0e-5 * (1.0 - PI / 4.0) * fit * fit;
+    assert_one_sound_solid(&mut k, &mut b, want, bound / want);
+}
+
 // ---- a polygon face taken whole -------------------------------------------------------
 
 /// The four top edges of the box `w x h x 10` (`w >= h`).

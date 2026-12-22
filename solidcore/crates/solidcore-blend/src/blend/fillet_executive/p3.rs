@@ -4348,6 +4348,18 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     /// failed, so no corner that builds is refused; any other failure, or one where every
     /// round meeting the corner lies within that size, stays the corner's failure.
     ///
+    /// Not the fork's (#10843): a corner whose edges could not be computed ("Fillet Corner
+    /// Error: Vertex Computation Failure", [`Self::calculate_corner_edges`]) is refused the
+    /// same way, and there a round bounded at a cliff is sized too. Its edges are computed
+    /// after this pass built its rounds, the overflow's construction included, and behind the
+    /// classification and overflow-first stops ([`Self::refuse_blends_larger_than_faces`]),
+    /// so no later pass builds that round in place of this one. A round of the front top edge
+    /// of a slab 3 wide running into a drum of radius 4 is the case: past 3 the overflow
+    /// refuses naming 3 less the margin, and from about 5.9 its corner fails first, until now
+    /// with no size. Pinned by `issue_2401_refusal_sizes`'s
+    /// `an_overflow_into_a_wider_drum_whose_corner_fails_names_where_the_round_stays_on_its_faces`:
+    /// without it, those radii are refused with no size.
+    ///
     /// # Errors
     /// The refusal, or `failed`; those of the sizing.
     fn refuse_corner_past_its_fit(
@@ -4356,9 +4368,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         access: &mut impl BrepCreationAccess<O>,
         failed: SolidError,
     ) -> Result<()> {
+        // (#10843) the corner's edges, computed once this pass built its rounds
+        let edges = self.error.comment == "Fillet Corner Error: Vertex Computation Failure";
         if failed.is_cancelled()
             || self.error.code != 3 // SM_FILERR_VERTEX_PROBLEM
-            || self.error.comment != "Fillet Corner Error: Unable to Compute Geometry"
+            || !(edges || self.error.comment == "Fillet Corner Error: Unable to Compute Geometry")
         {
             return Err(failed);
         }
@@ -4393,16 +4407,20 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             };
             // only a bound at a smooth edge of the face: past a cliff the overflow's
             // construction builds the round (on the face continued, trimmed at the cliff's
-            // far face), which another pass may take; that is not this refusal's to decide
+            // far face), which another pass may take; that is not this refusal's to decide.
+            // At the corner's edges this pass has built it already (#10843)
             let Some(FaceFit {
                 size: limit,
                 kind: FitKind::Radius,
-                smooth_bound: true,
+                smooth_bound,
                 ..
             }) = access.creation_largest_size_on_its_faces(k, solver, None)?
             else {
                 continue;
             };
+            if !(smooth_bound || edges) {
+                continue;
+            }
             // a ball: both offsets its radius; within the edge's tolerance of the bound, the
             // blend is at it, not past it; a NaN radius or bound refuses nothing
             let radius = smos_max(d0.abs(), d1.abs());
@@ -5676,7 +5694,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             self.refuse_face_consuming_blends(k, access)?;
             self.refuse_overlapping_bands(k, access)?;
             self.ease_set_back_sections(k, access)?;
-            self.calculate_corner_edges(k, access)?;
+            if let Err(failed) = self.calculate_corner_edges(k, access) {
+                return self.refuse_corner_past_its_fit(k, access, failed);
+            }
             self.refuse_end_short_of_its_face(k, access)?;
             if let Err(failed) = self.trim_solver_rails(k, access) {
                 return self.refuse_corner_past_its_face(k, access, failed);
