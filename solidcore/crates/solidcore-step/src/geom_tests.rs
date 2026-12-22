@@ -631,6 +631,66 @@ fn exported_spline_curves_close_at_the_model_tolerance() {
     assert_eq!(written_flags_at(&near, 0.0), ".F.,.U.");
 }
 
+/// The `closed_curve` and `self_intersect` a record pcurve is written with, its (u, v) unchanged.
+fn pcurve_flags(c: &solidcore_record::brep::Curve2) -> String {
+    let mut w = Writer::new();
+    let curve = crate::write::topology::pcurve(c, crate::write::topology::Map::IDENTITY).unwrap_or_else(|e| panic!("{e}"));
+    GeomWriter::new(&mut w).curve(&curve);
+    let text = w.data();
+    let after = text.split(".UNSPECIFIED.,").nth(1).unwrap_or_else(|| panic!("{text}"));
+    after.get(..7).unwrap_or_else(|| panic!("{text}")).to_string()
+}
+
+/// The arc of `turn` radians on the circle of `radius` about `centre` as a quadratic rational
+/// pcurve: `spans` equal arcs, each `cos(half its angle)` in its middle weight, its middle point at
+/// `radius / cos(half its angle)`. Every point is computed from its angle, so a full turn's last
+/// point misses its first by the rounding of `sin 2π`.
+fn arc_pcurve(centre: [f64; 2], radius: f64, turn: f64) -> solidcore_record::brep::Curve2 {
+    let spans = 4;
+    let half = turn / f64::from(2 * spans);
+    let homogeneous = (0..=2 * spans)
+        .map(|i| {
+            let (a, w) = (half * f64::from(i), if i % 2 == 1 { det::cos(half) } else { 1.0 });
+            let r = radius / w;
+            [(centre[0] + r * det::cos(a)) * w, (centre[1] + r * det::sin(a)) * w, w]
+        })
+        .collect();
+    let mut knots = vec![0.0; 3];
+    for i in 1..spans {
+        knots.extend([f64::from(i) / f64::from(spans); 2]);
+    }
+    knots.extend([1.0; 3]);
+    solidcore_record::brep::Curve2::RationalSpline { knots, homogeneous }
+}
+
+/// #36250: a full circle's pcurve is closed although its ends differ by the rounding of the points
+/// themselves, at any size and place; an arc short of a full turn by far more than that is open.
+#[test]
+fn a_full_circle_s_pcurve_is_written_closed_and_an_arc_open() {
+    use solidcore_record::brep::Curve2;
+    // The rim of `tests/step-conformance/cylinder.step`: from (10, 0) to (10, -2.449e-15).
+    let Curve2::RationalSpline { homogeneous, .. } = arc_pcurve([0.0; 2], 10.0, 2.0 * PI) else { panic!("rational") };
+    let (first, last) = (homogeneous[0], homogeneous[8]);
+    assert!(first != last && (first[1] - last[1]).abs() < 1e-14, "{first:?} {last:?}");
+    for (centre, radius) in [([0.0, 0.0], 10.0), ([0.0, 0.0], 1e-3), ([0.0, 0.0], 1e4), ([1e3, -2e3], 1e-2), ([1e3, -2e3], 50.0)] {
+        assert_eq!(pcurve_flags(&arc_pcurve(centre, radius, 2.0 * PI)), ".T.,.U.", "full circle {centre:?} {radius}");
+        // Short by 1e-5 rad: the ends are 1e-5 of the radius apart.
+        assert_eq!(pcurve_flags(&arc_pcurve(centre, radius, 2.0 * PI - 1e-5)), ".F.,.U.", "open arc {centre:?} {radius}");
+    }
+}
+
+/// A pcurve that goes somewhere is open however short it is beside its distance from the origin:
+/// its ends are its own range apart. The seam-to-seam line of a full turn is open too.
+#[test]
+fn a_short_pcurve_far_from_the_origin_is_written_open() {
+    use solidcore_record::brep::Curve2;
+    let line = |a: [f64; 2], b: [f64; 2]| Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![a, b] };
+    // 1e-10 long at 1000: within 1e-12 of its coordinates, but all of its own range.
+    assert_eq!(pcurve_flags(&line([1000.0, 0.0], [1000.0 + 1e-10, 0.0])), ".F.,.F.");
+    assert_eq!(pcurve_flags(&line([0.0, 0.0], [1e-13, 0.0])), ".F.,.F.");
+    assert_eq!(pcurve_flags(&line([0.0, 5.0], [2.0 * PI, 5.0])), ".F.,.F.");
+}
+
 #[test]
 fn topology_curve_normalizes_minor_major_ellipse() {
     use solidcore_record::brep::{Curve as BCurve, Frame, Surface as BSurface};

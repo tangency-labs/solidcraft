@@ -374,17 +374,43 @@ pub fn as_form(face: &Face, tolerance: f64) -> bool {
             || singular_torus(&face.surface, tolerance))
 }
 
+/// How far apart a pcurve's two ends may be and still be one point, for its `closed_curve`. The
+/// model tolerance is a 3D distance, nothing in (u, v), so this comes from the control points
+/// alone, the smaller of:
+/// - [`PCURVE_ROUNDING`] of the largest coordinate: the rounding of points made at that size (a
+///   full circle's last point, computed by a sine of a full turn, misses its first by about 1e-15
+///   of it);
+/// - [`PCURVE_GAP`] of the longer side of the control points' box, the curve's own range: a curve
+///   short beside its distance from the origin is not closed by that distance.
+fn pcurve_tolerance(points: &[P3]) -> f64 {
+    let (mut size, mut range) = (0.0_f64, 0.0_f64);
+    for axis in 0..3 {
+        let (lo, hi) = points.iter().filter_map(|p| p.get(axis)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
+        size = size.max(lo.abs()).max(hi.abs());
+        range = range.max(hi - lo);
+    }
+    (PCURVE_ROUNDING * size).min(PCURVE_GAP * range)
+}
+
+/// See [`pcurve_tolerance`].
+const PCURVE_ROUNDING: f64 = 1e-12;
+/// See [`pcurve_tolerance`].
+const PCURVE_GAP: f64 = 1e-6;
+
 /// A record pcurve in the STEP surface's parameters: its control points through `map` (an affine
-/// map, exact on a B-spline and on a NURBS's de-homogenised control points).
+/// map, exact on a B-spline and on a NURBS's de-homogenised control points). Its `closed_curve` is
+/// decided at [`pcurve_tolerance`].
 pub fn pcurve(c: &Curve2, map: Map) -> R<Curve> {
     let lift = |p: [f64; 2]| {
         let [u, v] = map.apply(p);
         [u, v, 0.0]
     };
     match c {
-        // A model tolerance is a 3D distance, nothing in (u, v): a pcurve's `closed_curve` is
-        // decided at none (tolerance 0: its ends one point, to their rounding).
-        Curve2::Spline { knots, points } => bspline_curve(knots, points.iter().map(|p| lift(*p)).collect(), None, 0.0),
+        Curve2::Spline { knots, points } => {
+            let points: Vec<P3> = points.iter().map(|p| lift(*p)).collect();
+            let tolerance = pcurve_tolerance(&points);
+            bspline_curve(knots, points, None, tolerance)
+        }
         Curve2::RationalSpline { knots, homogeneous } => {
             let mut points = Vec::with_capacity(homogeneous.len());
             let mut weights = Vec::with_capacity(homogeneous.len());
@@ -396,7 +422,8 @@ pub fn pcurve(c: &Curve2, map: Map) -> R<Curve> {
                 points.push(lift([h[0] / w, h[1] / w]));
                 weights.push(w);
             }
-            bspline_curve(knots, points, Some(weights), 0.0)
+            let tolerance = pcurve_tolerance(&points);
+            bspline_curve(knots, points, Some(weights), tolerance)
         }
     }
 }
