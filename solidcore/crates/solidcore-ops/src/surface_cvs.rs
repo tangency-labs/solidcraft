@@ -54,6 +54,7 @@ use solidcore::surface::side::BoxSide;
 
 mod edit;
 mod field;
+pub mod relief;
 pub use edit::{
     edit_faces, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport, FaceEdited, FaceRebuild,
     NetShape, EDIT_MAX_SAMPLES,
@@ -664,12 +665,14 @@ fn sided_loop(face: &Face) -> Result<Vec<(&OrientedEdge, Boundary)>> {
 /// the face's order (the kernel's `editable_sheet`): each use takes the side of the sheet's use at
 /// its place in the loop. Any other face's sheet is on the face's own surface's parameters
 /// (its exact NURBS form, or the spline itself), so each use keeps its own side ([`sided_loop`]).
+/// A patch of a cylinder ([`cylinder_patch`]) is as a planar face: on parameters of its own,
+/// its edges in the face's order.
 ///
 /// # Errors
 /// As [`sided_loop`]; [`Error::Unsupported`] for a planar face whose loop and its sheet's differ
 /// in length.
 fn sheet_sided_loop<'a>(face: &'a Face, sheet: &Face) -> Result<Vec<(&'a OrientedEdge, Boundary)>> {
-    if !planar(face) {
+    if !planar(face) && !cylinder_patch(face) {
         return sided_loop(face);
     }
     let [Loop::Edges { edges }] = face.loops.as_slice() else {
@@ -1174,6 +1177,16 @@ fn follow_and_splice(
         ));
     }
     splice(body, &edits, false)
+}
+
+/// Whether `f` is a patch of a cylinder: four different edges round it. The whole wall of a cylinder,
+/// the only face of one that is its surface's whole box, has its seam twice.
+fn cylinder_patch(f: &Face) -> bool {
+    let [Loop::Edges { edges }] = f.loops.as_slice() else {
+        return false;
+    };
+    let different: std::collections::BTreeSet<_> = edges.iter().map(|e| e.edge).collect();
+    matches!(f.surface, Surface::Cylinder { .. }) && edges.len() == 4 && different.len() == 4
 }
 
 /// Whether `f` lies on a plane as the record holds it (no separate NURBS form).
