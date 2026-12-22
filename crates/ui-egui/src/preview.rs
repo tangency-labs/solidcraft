@@ -1231,6 +1231,10 @@ fn rounds_edges(command: &str) -> bool {
 /// Keep the preview in step with the open dialog: start a computation when its inputs changed,
 /// take finished results. Called once per frame.
 pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
+    // Form mode shows its cage as the preview scene (`forms_prototype::view_scene`).
+    if crate::forms_prototype::open(app) {
+        return;
+    }
     crate::control_joint_drive::expire(app);
     if app.dialog.as_ref().and_then(crate::dialogs::transform_face::pivot_input).is_some() {
         // Pick on the unchanged model, even while a previous drag's scratch job is in flight.

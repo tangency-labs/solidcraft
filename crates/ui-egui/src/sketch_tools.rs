@@ -1726,7 +1726,7 @@ pub fn hint(id: &str) -> Option<String> {
             "sketch.constrainer" => "Constrain: click one or two entities; right-click to apply",
             "sketch.constraint.polygon" => "Polygon: click the lines of a closed chain; right-click to apply",
             "sketch.centerline" => "Centerline: click lines",
-            "sketch.project_to_surface" => "Project to surface: click curves of other sketches, right-click, then click the face",
+            "sketch.project_to_surface" => tr!("sketch.hint.project_to_surface"),
             "sketch.intersection_curve" => "Intersection curve: click two faces or curves of other sketches",
             "sketch.spun_profile" => "Spun profile: click the body, then the axis line",
             _ => return None,
@@ -2321,24 +2321,78 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                     tool.picks.clear();
                 }
             }
-            _ => {
-                // sketch.project_to_surface: curves of other sketches, then (after a right-click) a face.
-                let staged = tool.picks.last().is_some_and(|x| x == "|");
-                if staged {
-                    if let Some(r) = hits.iter().find_map(|h| model_ref(app, h)).filter(|r| r.get("face").is_some()) {
-                        let curves: Vec<Value> = tool.picks.iter().filter(|x| *x != "|").filter_map(|x| serde_json::from_str(x).ok()).collect();
-                        let mut params = json!({"curves": curves, "face": r["face"], "body": r["body"]});
-                        if surface_along_curves() {
-                            params["direction"] = json!("curve");
-                        }
-                        let _ = app.run(cmd, params);
-                        tool.picks.clear();
-                    }
-                } else if let Some(r) = hits.iter().find_map(|h| model_ref(app, h)).filter(|r| r.get("curve").is_some()) {
-                    tool.picks.push(r.to_string());
-                }
-            }
+            _ => project_to_surface_click(app, tool, &hits),
         },
+    }
+}
+
+/// A click with Project to Surface. A curve of another sketch is picked (clicked again, it is
+/// dropped); once curves are picked, a click on a face projects them onto it straight away. A
+/// curve under the cursor comes before the face, unless the right-click that once had to come
+/// between the curves and the face was given: then the face comes first, so a face can be
+/// clicked where a curve of another sketch lies over it. A face clicked before any curve says
+/// what to click first. A projection that is
+/// refused keeps the curves, so another face can be tried; one that left curves out (they miss
+/// the face) says which.
+fn project_to_surface_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit]) {
+    let cmd = "sketch.project_to_surface";
+    let staged = tool.picks.last().is_some_and(|x| x == "|");
+    let refs: Vec<Value> = hits.iter().filter_map(|h| model_ref(app, h)).collect();
+    let face = refs.iter().find(|r| r.get("face").is_some());
+    if let Some(r) = refs.iter().find(|r| r.get("curve").is_some()).filter(|_| !(staged && face.is_some())) {
+        tool.picks.retain(|x| x != "|");
+        let key = r.to_string();
+        if let Some(i) = tool.picks.iter().position(|x| *x == key) {
+            tool.picks.remove(i);
+        } else {
+            tool.picks.push(key);
+        }
+        app.set_tool_hint(project_to_surface_hint(app, tool));
+        return;
+    }
+    let Some(r) = face else { return };
+    tool.picks.retain(|x| x != "|");
+    if tool.picks.is_empty() {
+        app.set_status(tr!(app, "sketch.hint.project_to_surface.curves_first").to_string(), true);
+        return;
+    }
+    let curves: Vec<Value> = tool.picks.iter().filter_map(|x| serde_json::from_str(x).ok()).collect();
+    let mut params = json!({"curves": curves, "face": r["face"], "body": r["body"]});
+    if surface_along_curves() {
+        params["direction"] = json!("curve");
+    }
+    match app.run(cmd, params) {
+        Ok(v) => {
+            tool.picks.clear();
+            let left_out: Vec<&str> = v
+                .get("skipped")
+                .and_then(Value::as_array)
+                .map(|s| s.iter().filter_map(|c| c.get("curve").and_then(Value::as_str)).collect())
+                .unwrap_or_default();
+            if left_out.is_empty() {
+                app.set_tool_hint(project_to_surface_hint(app, tool));
+            } else {
+                let landed = v.get("links").and_then(Value::as_array).map_or(0, Vec::len).to_string();
+                let count = left_out.len().to_string();
+                let curves = left_out.join(", ");
+                // Curve ids are names, so the text is shown as built.
+                app.set_localized_status(
+                    tr!(app, "sketch.hint.project_to_surface.left_out", landed = &landed, count = &count, curves = &curves).to_string(),
+                    true,
+                );
+            }
+        }
+        Err(e) => app.set_status(e, true),
+    }
+}
+
+/// What Project to Surface asks for next: curves, or with curves picked, the face (or more).
+fn project_to_surface_hint(app: &SolveApp, tool: &Tool) -> String {
+    if tool.picks.is_empty() {
+        tr!(app, "sketch.hint.project_to_surface").to_string()
+    } else {
+        let count = tool.picks.len().to_string();
+        tr!(app, "sketch.hint.project_to_surface.face", count = &count).to_string()
     }
 }
 
@@ -4601,5 +4655,49 @@ mod project_surface_tests {
         h.step(&json!({"key": "Escape"})).unwrap();
         h.frames(2);
         assert!(crate::scenario::handle_at("sketch_palette:project_surface:along_sketch").is_none(), "the choice goes with the tool");
+    }
+
+    /// Project to Surface without the right-click: with curves of another sketch picked, a click
+    /// on the face projects them at once. A rectangle wider than the cylinder lands its two level
+    /// sides; its upright sides miss the wall, and the status line names them. A face clicked
+    /// before any curve projects nothing and says to pick curves first.
+    #[test]
+    fn a_click_on_the_face_projects_the_picked_curves_and_names_those_that_miss() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 0], "diameter": 40})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 50})).unwrap();
+        // On XZ the sketch's y runs along world -Z: the rectangle is x -30..30, z 10..30, at y = 40.
+        let src = h.app.run("sketch.create", json!({"plane": "XZ", "offset": 40})).unwrap()["sketch"].as_u64().unwrap();
+        h.app
+            .run("sketch.line", json!({"points": [[-30, -10], [30, -10], [30, -30], [-30, -30]], "closed": true, "ids": ["l0", "l1", "l2", "l3"]}))
+            .unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XZ", "offset": 60})).unwrap();
+        super::set_surface_along_curves(false);
+        h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
+        h.settle();
+
+        h.step(&json!({"click": {"world": [0, 20, 20]}})).unwrap();
+        h.settle();
+        let (said, _, error) = h.app.status.clone().unwrap();
+        assert!(error && said.contains("first"), "{said}");
+        let wires = |h: &crate::scenario::Harness| {
+            let state = crate::open_meshing::session_world(&h.app.session);
+            state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.wires.len()
+        };
+        assert_eq!(wires(&h), 0);
+
+        for curve in ["l0", "l1", "l2", "l3"] {
+            let pick = json!({"sketch": src, "curve": curve}).to_string();
+            h.app.tool.as_mut().unwrap().picks.push(pick);
+        }
+        h.step(&json!({"click": {"world": [0, 20, 20]}})).unwrap();
+        h.settle();
+        assert_eq!(wires(&h), 2, "the two level sides on the near half of the wall");
+        let (said, _, _) = h.app.status.clone().unwrap();
+        assert!(said.contains("l1") && said.contains("l3") && !said.contains("l0"), "{said}");
+        assert!(h.app.tool.as_ref().unwrap().picks.is_empty(), "the picks start over");
     }
 }
