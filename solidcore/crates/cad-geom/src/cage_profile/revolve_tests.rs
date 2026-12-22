@@ -635,7 +635,7 @@ fn a_turn_is_refused_for_what_is_wrong_with_the_settings_the_axis_or_the_profile
         &|t| t.segments = MAX_SEGMENTS + 1,
         &|t| t.around = 0,
         &|t| t.around = MAX_AROUND + 1,
-        // Once round takes three steps at the least; half way round takes one.
+        // Once round takes three steps at the least; short of half way round takes one.
         &|t| t.around = 2,
         &|t| t.corner_angle = 0.5,
         &|t| t.corner_angle = 181.0,
@@ -643,7 +643,7 @@ fn a_turn_is_refused_for_what_is_wrong_with_the_settings_the_axis_or_the_profile
     for change in out_of_range {
         assert_eq!(with(change), Err(Refused::Settings));
     }
-    assert_eq!(with(&|t| (t.angle, t.around) = (180.0, 1)), Ok(0));
+    assert_eq!(with(&|t| (t.angle, t.around) = (179.0, 1)), Ok(0));
     assert_eq!(with(&|t| t.angle = -0.001), Ok(0));
     // A closed profile takes three segments at the least.
     assert_eq!(
@@ -1126,6 +1126,70 @@ fn rings_closer_together_than_two_points_may_be_are_refused() {
     let wide = [vec![m(2.0, 0.0), m(2.0, 20.0)]];
     let kept = turn(&wide, &about_z(0.001, 4, 256)).map(|built| poles(&built));
     assert_eq!(kept, Ok(0));
+}
+
+#[test]
+fn a_step_of_a_half_turn_or_more_around_the_axis_is_refused() {
+    // The rectangle in four segments, one to a side, with closed ends. With one step around
+    // the axis it is a prism between its two end planes, of six quads. Seen along the axis the
+    // prism stands on the figure with the corners (10, 0), (20, 0) and those two turned by
+    // the angle, whose area is (400 - 100) / 2 times the sine of the angle, and it is 20 high:
+    // 3000 for a quarter turn, and 3000 sin 179 = 52.357 just short of a half turn.
+    let paths = rectangle();
+    let built = |angle: f64, around: usize, symmetric: bool| {
+        let mut request = about_z(angle, 4, around);
+        request.symmetric = symmetric;
+        let cage = turn(&paths, &request)?;
+        assert_eq!(open_edges(&cage), 0);
+        Ok((cage.faces.len(), volume(&cage)))
+    };
+    let (faces, quarter) = built(90.0, 1, false).unwrap();
+    assert_eq!(faces, 6);
+    assert!((quarter - 3000.0).abs() < 1e-8, "{quarter}");
+    let (_, flat) = built(179.0, 1, false).unwrap();
+    assert!((flat - 52.357).abs() < 1e-3, "{flat}");
+    // Half way round, the two rings lie across the axis from each other and the prism has no
+    // volume. Further round, the straight way from one ring to the next is the short way,
+    // against the turn: three quarters round, the prism would be the quarter's with its faces
+    // inward, of volume -3000. Whichever way it turns and wherever it starts, and as near a
+    // half turn as an angle is told from one.
+    for angle in [180.0, 270.0, -270.0, 359.0, 180.0 - 1e-12] {
+        for symmetric in [false, true] {
+            let refused = built(angle, 1, symmetric);
+            assert_eq!(refused, Err(Refused::WideStep), "{angle} {symmetric}");
+        }
+    }
+    // Two steps of 135 degrees take it three quarters round, in ten quads. Seen along the
+    // axis, a row of controls is p0, c and p2 times its radius: p at 0, 135 and 270 degrees on
+    // the unit circle, and c the control between two held ends whose curve passes through p1,
+    // (6 p1 - p0 - p2) / 4. The area between the rows of radius 10 and 20 is 150 times
+    // p0 x c + c x p2 = (12 sin 135 - 2 sin 270) / 4 = 2.621320: a volume of 7863.961.
+    for symmetric in [false, true] {
+        let (faces, three_quarters) = built(270.0, 2, symmetric).unwrap();
+        assert_eq!(faces, 10);
+        assert!((three_quarters - 7863.961).abs() < 1e-3, "{three_quarters}");
+    }
+    // Two steps of 179.5 degrees still turn the right way: (12 sin 179.5 - 2 sin 359) / 4 =
+    // 0.034906, a volume of 104.717.
+    let (_, sliver) = built(359.0, 2, false).unwrap();
+    assert!((sliver - 104.717).abs() < 1e-3, "{sliver}");
+    // A sheet is refused as a solid is: the line at radius 10 without closed ends.
+    let line = [vec![m(10.0, 0.0), m(10.0, 20.0)]];
+    let sheet = |angle: f64, around: usize| {
+        turn(&line, &about_z(angle, 2, around)).map(|cage| cage.faces.len())
+    };
+    assert_eq!(sheet(270.0, 1), Err(Refused::WideStep));
+    assert_eq!(sheet(270.0, 2), Ok(4));
+    // A profile on the axis takes two segments for each started quarter by itself, so one
+    // asked for three quarters of a turn makes six: seven rings of the seven stations between
+    // the rims of the half circle in eight segments, and at each pole the pole and a quad to
+    // each of three wedges.
+    let ball = turn(&[half_circle(64)], &about_z(270.0, 8, 1)).unwrap();
+    assert_eq!(poles(&ball), 2);
+    assert_eq!(
+        (ball.points.len(), ball.faces.len()),
+        (7 * 7 + 2, 6 * 6 + 2 * 3)
+    );
 }
 
 #[test]

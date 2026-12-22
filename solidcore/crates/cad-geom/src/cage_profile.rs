@@ -44,7 +44,7 @@ mod sweep_tests;
 #[cfg(test)]
 mod tests;
 
-pub use loft::{Loft, LoftRefused, MAX_SECTIONS, lofted};
+pub use loft::{Loft, LoftRefused, MAX_SECTIONS, largest_extent, lofted};
 pub use revolve::{
     LEAN_PER_CELL, MAX_AROUND, MIN_ANGLE, TIP_RINGS, TipCells, Turn, on_axis, reach_from_axis,
     revolved,
@@ -66,6 +66,9 @@ pub const REACH: f64 = 100_000.0;
 const REPEAT: f64 = 1e-10;
 /// The most pairs of sides whose distance is measured to see whether a chain meets itself.
 const MEETING_BUDGET: usize = 10_000_000;
+/// The most pairs of sides that are passed to find those whose distance is measured: as many
+/// as one chain of the most source points has, so that one chain alone never has more.
+const PASSING_BUDGET: usize = MAX_SOURCE_POINTS * (MAX_SOURCE_POINTS - 1) / 2;
 /// How often a span is halved at the most to bring it close to its chords.
 const HALVINGS: u8 = 30;
 
@@ -395,7 +398,8 @@ pub enum Refused {
     /// Two parts of the chain cross or touch.
     MeetsItself,
     /// More pairs of the chain's sides lie close together than are measured to see whether
-    /// it meets itself.
+    /// it meets itself, or the sections of one loft together have more pairs of sides beside
+    /// one another than are passed to find those.
     Tangled,
     /// The profile's sharp corners divide it into more parts than it has segments: the number
     /// of parts, which is that of the corners of a closed profile.
@@ -426,6 +430,9 @@ pub enum Refused {
     TwoPoles,
     /// With closed ends on a partial turn: a side of the closed profile lies on the axis.
     PoleCaps,
+    /// A step of the turn around the axis is a half turn or more: its two rings lie across the
+    /// axis from each other, or nearer the other way round.
+    WideStep,
     /// The controls near the axis did not settle.
     Settle,
     /// The turn or the sweep takes more quads than it may have: how many it takes.
@@ -480,7 +487,8 @@ pub fn extruded(
         corner_angle,
         caps,
     } = *extrusion;
-    let (source, turns, normal) = outlined(closed_chain(paths)?, paths, toward, &mut 0)?;
+    let mut search = Search::default();
+    let (source, turns, normal) = outlined(closed_chain(paths)?, paths, toward, &mut search)?;
     let segments = segments + usize::from(caps && segments % 2 == 1);
     let section = Section::new(&source, &turns, true, corner_angle.to_radians(), segments)?;
     let start = if symmetric { -0.5 * distance } else { 0.0 };
@@ -534,16 +542,16 @@ fn closed_chain(paths: &[Path]) -> Result<Chain, Refused> {
 
 /// The closed `chain` of `paths` as a profile: running anticlockwise about the unit normal of
 /// its plane, with its turns, and that normal ([`flat`]). A chain that meets itself is none;
-/// `measured` counts the distances measured to see that ([`meets_itself`]).
+/// `search` counts the work of seeing that ([`meets_itself`]).
 fn outlined(
     chain: Chain,
     paths: &[Path],
     toward: Option<Vec3>,
-    measured: &mut usize,
+    search: &mut Search,
 ) -> Result<(Vec<Vec3>, Vec<f64>, Vec3), Refused> {
     let (source, turns, normal) = flat(chain.points, chain.turns, toward)?;
     let tolerance = paths.iter().map(|path| path.tolerance).fold(0.0, f64::max);
-    if meets_itself(&source, true, normal, tolerance, measured)? {
+    if meets_itself(&source, true, normal, tolerance, search)? {
         return Err(Refused::MeetsItself);
     }
     Ok((source, turns, normal))
@@ -649,6 +657,16 @@ fn joined(paths: &[Path]) -> Result<Chain, Refused> {
     })
 }
 
+/// The work of seeing whether chains meet themselves ([`meets_itself`]), counted on from one
+/// chain to the next of those that share it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Search {
+    /// The pairs of sides that were passed: at most [`PASSING_BUDGET`].
+    passed: usize,
+    /// The distances that were measured: at most [`MEETING_BUDGET`].
+    measured: usize,
+}
+
 /// The vector area of the closed chain `points`; `None` when it is far below the square of the
 /// chain's length, as that of a chain that only goes out and back.
 fn enclosed(points: &[Vec3]) -> Option<Vec3> {
@@ -697,14 +715,16 @@ fn flat(
 /// their curves, two curves that touch have chords up to twice that apart, wherever the samples
 /// fall: such sides touch too, unless the chain between them is thin ([`thin`]), where its
 /// chords are up to three times as far apart. The sides
-/// are swept in the order in which they start along one direction of the plane, and only two
-/// whose boxes meet are measured, at most [`MEETING_BUDGET`] pairs, counted on from `measured`.
+/// are swept in the order in which they start along one direction of the plane. Two that lie
+/// beside one another along it are passed, at most [`PASSING_BUDGET`] pairs, and only two
+/// whose boxes meet are measured, at most [`MEETING_BUDGET`] pairs, both counted on from
+/// `search`.
 fn meets_itself(
     source: &[Vec3],
     closed: bool,
     normal: Vec3,
     tolerance: f64,
-    measured: &mut usize,
+    search: &mut Search,
 ) -> Result<bool, Refused> {
     let Some(&origin) = source.first() else {
         return Ok(false);
@@ -770,6 +790,10 @@ fn meets_itself(
             if c.x.min(d.x) > right {
                 break;
             }
+            search.passed += 1;
+            if search.passed > PASSING_BUDGET {
+                return Err(Refused::Tangled);
+            }
             let apart = index.abs_diff(other);
             let neighbours = apart == 1 || apart + 1 == count;
             let beside =
@@ -777,8 +801,8 @@ fn meets_itself(
             if neighbours || !beside {
                 continue;
             }
-            *measured += 1;
-            if *measured > MEETING_BUDGET {
+            search.measured += 1;
+            if search.measured > MEETING_BUDGET {
                 return Err(Refused::Tangled);
             }
             let distance = crate::profile::segment_distance(a, b, c, d);
@@ -790,9 +814,10 @@ fn meets_itself(
             }
             // Either way round a closed chain from one to the other.
             let (first, second) = (index.min(other), index.max(other));
+            let measured = &mut search.measured;
             let tip = thin(&around, first, second, 3.0 * reach, measured)
                 || (closed && thin(&around, second, first + count, 3.0 * reach, measured));
-            if *measured > MEETING_BUDGET {
+            if search.measured > MEETING_BUDGET {
                 return Err(Refused::Tangled);
             }
             if !tip {

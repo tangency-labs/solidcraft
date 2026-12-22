@@ -310,6 +310,329 @@ fn each_end_is_closed_flat_in_its_own_plane() {
 }
 
 #[test]
+fn a_loft_that_turns_back_at_a_section_is_refused_and_one_that_turns_is_not() {
+    let refused = |sections: &[Vec<Vec<Vec3>>], loft: &Loft| through(sections, loft).unwrap_err();
+    // Equal squares at heights 0, 10 and 5. The natural spline through 0, 10 and 5 with knots
+    // 10 and 5 apart bends by m at the second: 2 (10 + 5) m = 6 (-5 / 5 - 10 / 10), m = -0.4.
+    // It arrives there with 10 / 10 + 10 (2 x -0.4) / 6 = -1/3, downward, at a section that
+    // faces upward: from the first towards the third.
+    let back = [square(10.0, 0.0), square(10.0, 10.0), square(10.0, 5.0)];
+    for loft in [loft(4, 2, false), loft(8, 6, true)] {
+        assert_eq!(refused(&back, &loft), LoftRefused::Backward(1));
+    }
+    // The third below the first, at -5: 2 (10 + 15) m = 6 (-15 / 15 - 10 / 10), m = -0.24, and
+    // 1 + 10 (2 x -0.24) / 6 = 0.2, upward at a section that faces downward.
+    let beyond = [square(10.0, 0.0), square(10.0, 10.0), square(10.0, -5.0)];
+    assert_eq!(
+        refused(&beyond, &loft(4, 2, false)),
+        LoftRefused::Backward(1)
+    );
+    // In the order in which the loft passes them the same sections are lofted.
+    let in_order = [square(10.0, 0.0), square(10.0, 5.0), square(10.0, 10.0)];
+    assert!(through(&in_order, &loft(4, 2, false)).is_ok());
+    // A tube bent through a half circle of radius 30 in the XZ plane: five square sections,
+    // each square to the circle, 45 degrees apart. The loft turns at every one of them, back
+    // at none, and comes down beside where it went up.
+    let bent: Vec<_> = [0.0f64, 45.0, 90.0, 135.0, 180.0]
+        .iter()
+        .map(|degrees| {
+            let (sin, cos) = det::sin_cos(degrees.to_radians());
+            let (centre, out) = (v(30.0 - 30.0 * cos, 0.0, 30.0 * sin), v(cos, 0.0, -sin));
+            let across = v(0.0, 5.0, 0.0);
+            sides(&[
+                centre - out * 5.0 - across,
+                centre + out * 5.0 - across,
+                centre + out * 5.0 + across,
+                centre - out * 5.0 + across,
+            ])
+        })
+        .collect();
+    let cage = through(&bent, &loft(8, 8, true)).unwrap();
+    assert_eq!(open_edges(&cage), 0);
+}
+
+#[test]
+fn the_loft_runs_through_a_section_along_the_spline_through_the_middles() {
+    let middles = |points: &[Vec3]| -> Vec<(Vec3, f64)> {
+        points.iter().map(|&point| (point, 0.0)).collect()
+    };
+    // Heights 0, 10 and 5, far from the origin: the spline bends by m at the second,
+    // 2 (10 + 5) m = 6 (-5 / 5 - 10 / 10), m = -0.4, and arrives there with
+    // 10 / 10 + 10 (2 x -0.4) / 6 = -1/3.
+    let far = v(90_000.0, -90_000.0, 0.0);
+    let back = middles(&[far, far + v(0.0, 0.0, 10.0), far + v(0.0, 0.0, 5.0)]);
+    let headings = loft::headings(&back, &[10.0, 5.0]);
+    assert_eq!(headings.len(), 1);
+    assert!(near(headings[0], v(0.0, 0.0, -1.0 / 3.0)), "{headings:?}");
+    // Up 10, across 10 and down 10, with the unit ways a, b and c of the three gaps:
+    // 40 m1 + 10 m2 = 6 (b - a) and 10 m1 + 40 m2 = 6 (c - b), so 150 m1 =
+    // 30 b - 24 a - 6 c = (30, 0, -18). The spline arrives at the second middle with
+    // a + 10 (2 m1) / 6 = (2/3, 0, 0.6), and by symmetry at the third with (2/3, 0, -0.6).
+    let arch = middles(&[
+        v(0.0, 0.0, 0.0),
+        v(0.0, 0.0, 10.0),
+        v(10.0, 0.0, 10.0),
+        v(10.0, 0.0, 0.0),
+    ]);
+    let headings = loft::headings(&arch, &[10.0, 10.0, 10.0]);
+    assert_eq!(headings.len(), 2);
+    assert!(near(headings[0], v(2.0 / 3.0, 0.0, 0.6)), "{headings:?}");
+    assert!(near(headings[1], v(2.0 / 3.0, 0.0, -0.6)), "{headings:?}");
+    // Two sections have no section between them.
+    assert!(loft::headings(&arch[..2], &[10.0]).is_empty());
+}
+
+#[test]
+fn a_loft_that_folds_through_itself_between_two_sections_is_refused() {
+    let refused = |sections: &[Vec<Vec<Vec3>>], loft: &Loft| through(sections, loft).unwrap_err();
+    // Circles about the Z axis at heights 0, 10, 20 and 30.
+    let circles = |radii: [f64; 4]| {
+        let ring = |(at, radius): (u32, f64)| circle(radius, 10.0 * f64::from(at), 0.0);
+        (0..).zip(radii).map(ring).collect::<Vec<_>>()
+    };
+    // The natural spline through the radii 10, r, r and 10 with knots 10 apart bends by m at
+    // both middle ones: 40 m + 10 m = 6 (0 - (r - 10) / 10), m = 0.012 (10 - r). Half way
+    // between them it is r - 100 m / 8 = 1.15 r - 1.5. For r = 6 that is 5.4: a waist. Six
+    // segments along the loft put a ring there, through whose stations the surface passes.
+    let waist = through(&circles([10.0, 6.0, 6.0, 10.0]), &loft(8, 6, false)).unwrap();
+    let on = limit_points(&waist);
+    assert!(near(on[3 * 8], v(5.4, 0.0, 15.0)), "{:?}", on[3 * 8]);
+    // For r = 1.4 it is 0.11, and for r = 1.2 it is -0.12: the loft has narrowed to nothing
+    // and come out inside out, with as many segments along it as one likes. r = 1 is -0.35.
+    for layers in [3, 6, 16] {
+        let build = |r: f64| through(&circles([10.0, r, r, 10.0]), &loft(8, layers, false));
+        assert!(build(1.4).is_ok(), "{layers}");
+        assert_eq!(build(1.2).unwrap_err(), LoftRefused::Folded(1), "{layers}");
+        assert_eq!(build(1.0).unwrap_err(), LoftRefused::Folded(1), "{layers}");
+    }
+    // Drawn from 20 and from 40 degrees on, the middle circles start a little off the first
+    // one's start (each within 1.5 degrees of the place nearest to the one before), so that no
+    // two columns lie exactly against each other where a ring has come out inside out.
+    let turned = [
+        circle(10.0, 0.0, 0.0),
+        circle(1.0, 10.0, 20.0),
+        circle(1.0, 20.0, 40.0),
+        circle(10.0, 30.0, 0.0),
+    ];
+    for layers in [3, 6, 16] {
+        assert_eq!(
+            refused(&turned, &loft(8, layers, false)),
+            LoftRefused::Folded(1),
+            "{layers}"
+        );
+    }
+    // A section half way between the narrow ones holds the loft open.
+    let held = [
+        circle(10.0, 0.0, 0.0),
+        circle(1.0, 10.0, 0.0),
+        circle(1.0, 15.0, 0.0),
+        circle(1.0, 20.0, 0.0),
+        circle(10.0, 30.0, 0.0),
+    ];
+    assert!(through(&held, &loft(8, 4, false)).is_ok());
+    // Beside an end. The spline through the radii 1, 1 and R bends by m = 6 (R - 1) / 10 / 40
+    // at the second and not at the first: between them it is 1 + 100 m (t^3 - t) / 6 =
+    // 1 + (R - 1) (t^3 - t) / 4, least at t = 1 / sqrt 3, where t^3 - t = -0.3849:
+    // 1 - 0.981 = 0.019 for R = 11.2 and 1 - 1.155 = -0.155 for R = 13.
+    let flared = |radius: f64| {
+        [
+            circle(1.0, 0.0, 0.0),
+            circle(1.0, 10.0, 0.0),
+            circle(radius, 20.0, 0.0),
+        ]
+    };
+    for layers in [2, 16] {
+        assert!(through(&flared(11.2), &loft(8, layers, false)).is_ok());
+        assert_eq!(
+            refused(&flared(13.0), &loft(8, layers, false)),
+            LoftRefused::Folded(0)
+        );
+        // The same from the wide end: the fold lies beside the last section.
+        let narrowing = |radius: f64| {
+            [
+                circle(radius, 0.0, 0.0),
+                circle(1.0, 10.0, 0.0),
+                circle(1.0, 20.0, 0.0),
+            ]
+        };
+        assert!(through(&narrowing(11.2), &loft(8, layers, false)).is_ok());
+        assert_eq!(
+            refused(&narrowing(13.0), &loft(8, layers, false)),
+            LoftRefused::Folded(1)
+        );
+    }
+    // Ellipses 10 by 10, a by 10, a by 10 and 10 by 10: only their width along x narrows, to
+    // 1.15 a - 1.5 half way between the middle ones. For a = 1 the two long walls pass through
+    // each other there, though no side of a ring turns over; for a = 3 they stay 3.9 apart.
+    let ellipse = |a: f64, z: f64| {
+        let point = |step: u32| {
+            let (sin, cos) = det::sin_cos((f64::from(step % 256) * 360.0 / 256.0).to_radians());
+            v(a * cos, 10.0 * sin, z)
+        };
+        vec![(0..=256).map(point).collect::<Vec<_>>()]
+    };
+    let pinched = |a: f64| {
+        [
+            ellipse(10.0, 0.0),
+            ellipse(a, 10.0),
+            ellipse(a, 20.0),
+            ellipse(10.0, 30.0),
+        ]
+    };
+    assert!(through(&pinched(3.0), &loft(16, 6, false)).is_ok());
+    assert_eq!(
+        refused(&pinched(1.0), &loft(16, 6, false)),
+        LoftRefused::Folded(1)
+    );
+    // An arch of four level squares, up 10, across 10 and down 10: the second faces upward and
+    // the third downward, so their sides along x point against each other, and half way
+    // between them the loft is flat.
+    let level = |x: f64, z: f64| {
+        sides(&[
+            v(x - 2.0, -2.0, z),
+            v(x + 2.0, -2.0, z),
+            v(x + 2.0, 2.0, z),
+            v(x - 2.0, 2.0, z),
+        ])
+    };
+    let arch = [
+        level(0.0, 0.0),
+        level(0.0, 10.0),
+        level(10.0, 10.0),
+        level(10.0, 0.0),
+    ];
+    assert_eq!(refused(&arch, &loft(8, 9, false)), LoftRefused::Folded(1));
+}
+
+#[test]
+fn a_fold_that_lies_on_a_ring_of_the_cage_is_found() {
+    // Two columns over five rings from one section to the next. The first stays on the Z axis,
+    // and the controls of the second lie 6, 3, w, 3 and 6 from it along X. On the middle ring
+    // the two curves lie (3 + 4 w + 3) / 6 apart: nothing for w = -1.5, and 1/3 for w = -1.
+    // They are nearest exactly there, where the spans to either side end, so that no span
+    // comes nearer between its ends: with w = -1.5 the span before has the slope
+    // -3.75 - 1.5 t + 5.25 t^2, which is nothing at t = 1 and -5/7, and the one after
+    // 9 t - 5.25 t^2, nothing at t = 0 and 12/7.
+    let columns = |middle: f64| {
+        let rings = [6.0, 3.0, middle, 3.0, 6.0]
+            .into_iter()
+            .zip([0.0, 1.0, 2.0, 3.0, 4.0]);
+        rings
+            .flat_map(|(way, z)| [v(0.0, 0.0, z), v(way, 0.0, z)])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(loft::folds(&columns(-1.5), 2, &[4]), Some(0));
+    assert_eq!(loft::folds(&columns(-1.0), 2, &[4]), None);
+}
+
+#[test]
+fn lofts_that_taper_narrow_and_twist_without_folding_are_lofted() {
+    // A wing panel: the NACA 2412 section, 41 points a side at cosine spacing with its
+    // thickness set off straight up and down and a sharp tail, on planes across Y. The chord
+    // runs from 200 to 120 over 400, and on over three and four sections down to a tip of 20.
+    let foil = |chord: f64, y: f64| {
+        let thick = |x: f64| {
+            let (x2, x3, x4) = (x * x, x * x * x, x * x * x * x);
+            0.6 * (0.2969 * x.sqrt() - 0.126 * x - 0.3516 * x2 + 0.2843 * x3 - 0.1036 * x4)
+        };
+        let camber = |x: f64| {
+            if x < 0.4 {
+                0.02 / 0.16 * (0.8 * x - x * x)
+            } else {
+                0.02 / 0.36 * (0.2 + 0.8 * x - x * x)
+            }
+        };
+        let at = |step: u32| 0.5 * (1.0 - det::sin_cos(f64::from(step).to_radians() * 4.5).1);
+        let upper = (0..=40).rev().map(at).map(|x| (x, camber(x) + thick(x)));
+        let lower = (1..=40).map(at).map(|x| (x, camber(x) - thick(x)));
+        let points = upper.chain(lower).map(|(x, z)| v(chord * x, y, chord * z));
+        vec![points.collect::<Vec<_>>()]
+    };
+    let wings = [
+        vec![foil(200.0, 0.0), foil(120.0, 400.0)],
+        vec![foil(200.0, 0.0), foil(150.0, 300.0), foil(60.0, 400.0)],
+        vec![
+            foil(200.0, 0.0),
+            foil(190.0, 200.0),
+            foil(100.0, 380.0),
+            foil(20.0, 400.0),
+        ],
+    ];
+    for wing in &wings {
+        for count in [16, 32] {
+            let cage = through(wing, &loft(count, count, true)).unwrap();
+            assert_eq!(open_edges(&cage), 0);
+        }
+    }
+    // A fuselage of six formers 96 apart: a circle of radius 20, an ellipse 60 by 70, rounded
+    // rectangles 70 by 80 and 66 by 74 with corners of radius 20, an ellipse 40 by 50 and a
+    // circle of radius 8. The spline through their half widths 20, 30, 35, 33, 20 and 8 stays
+    // between 8 and 36.
+    let ellipse = |a: f64, b: f64, z: f64| {
+        let point = |step: u32| {
+            let (sin, cos) = det::sin_cos((f64::from(step % 256) * 360.0 / 256.0).to_radians());
+            v(a * cos, b * sin, z)
+        };
+        vec![(0..=256).map(point).collect::<Vec<_>>()]
+    };
+    let rounded = |width: f64, height: f64, z: f64| {
+        let (x, y) = (0.5 * width - 20.0, 0.5 * height - 20.0);
+        let corners = [(x, y, 0.0), (-x, y, 90.0), (-x, -y, 180.0), (x, -y, 270.0)];
+        let mut points = Vec::new();
+        for (x, y, from) in corners {
+            for step in 0..=32 {
+                let angle: f64 = from + f64::from(step) * 90.0 / 32.0;
+                let (sin, cos) = det::sin_cos(angle.to_radians());
+                points.push(v(x + 20.0 * cos, y + 20.0 * sin, z));
+            }
+        }
+        points.extend(points.first().copied());
+        vec![points]
+    };
+    let formers = [
+        ellipse(20.0, 20.0, 0.0),
+        ellipse(30.0, 35.0, 96.0),
+        rounded(70.0, 80.0, 192.0),
+        rounded(66.0, 74.0, 288.0),
+        ellipse(20.0, 25.0, 384.0),
+        ellipse(8.0, 8.0, 480.0),
+    ];
+    for (around, along) in [(16, 5), (16, 16), (32, 32)] {
+        let cage = through(&formers, &loft(around, along, true)).unwrap();
+        assert_eq!(open_edges(&cage), 0);
+    }
+    // Squares of side 10, each turned 40 degrees on from the one before: every corner pairs
+    // with the nearest, and no two columns turn over.
+    let turned = |degrees: f64, z: f64| {
+        let (sin, cos) = det::sin_cos(degrees.to_radians());
+        let (u, w) = (v(5.0 * cos, 5.0 * sin, 0.0), v(-5.0 * sin, 5.0 * cos, 0.0));
+        let centre = v(0.0, 0.0, z);
+        sides(&[
+            centre - u - w,
+            centre + u - w,
+            centre + u + w,
+            centre - u + w,
+        ])
+    };
+    let twisted = [
+        turned(0.0, 0.0),
+        turned(40.0, 10.0),
+        turned(80.0, 20.0),
+        turned(120.0, 30.0),
+    ];
+    assert!(through(&twisted, &loft(8, 12, true)).is_ok());
+}
+
+#[test]
+fn the_largest_extent_of_points_is_along_the_axis_they_reach_furthest_along() {
+    // From 0 to 3 along x, from -4 to 6 along y and from 0 to 2 along z.
+    let points = [v(0.0, 0.0, 0.0), v(3.0, -4.0, 1.0), v(1.0, 6.0, 2.0)];
+    assert!((largest_extent(&points) - 10.0).abs() < 1e-12);
+    assert!(largest_extent(&[]).abs() < 1e-300);
+    assert!(largest_extent(&points[..1]).abs() < 1e-300);
+}
+
+#[test]
 fn what_cannot_be_lofted_is_refused_with_its_reason() {
     let refused = |sections: &[Vec<Vec<Vec3>>], loft: &Loft| through(sections, loft).unwrap_err();
     let two = [square(40.0, 0.0), square(20.0, 30.0)];

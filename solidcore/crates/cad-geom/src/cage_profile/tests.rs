@@ -1082,6 +1082,34 @@ fn a_profile_with_too_many_sides_close_together_is_refused_and_not_searched() {
 }
 
 #[test]
+fn the_sides_passed_beside_one_another_are_counted_on_from_one_chain_to_the_next() {
+    // About +Z the sides are swept along Y. A comb of 100 sides between y = 0 and y = 1, each
+    // 0.001 mm further along x than the last, returns through (1, 40) and (-1, 40). Its 100
+    // sides and the two that leave and reach it all start at y = 0 and lie beside one another
+    // along Y: 102 * 101 / 2 = 5151 pairs. The side at y = 40 lies beside those two: 5153.
+    // No box meets another but its neighbours', so no distance is measured.
+    let mut comb: Vec<Vec3> = (0..=100)
+        .map(|step| p(f64::from(step) * 1e-3, f64::from(step % 2)))
+        .collect();
+    comb.extend([p(1.0, 40.0), p(-1.0, 40.0)]);
+    let searched = |passed: usize| {
+        let mut search = Search {
+            passed,
+            measured: 0,
+        };
+        let meets = meets_itself(&comb, true, Vec3::Z, 0.0, &mut search);
+        (meets, search.passed, search.measured)
+    };
+    assert_eq!(searched(0), (Ok(false), 5153, 0));
+    // One chain of the most source points has 32768 * 32767 / 2 pairs of sides, and as many
+    // are passed: chains that share a search, as the sections of a loft do, are refused past
+    // that.
+    assert_eq!(PASSING_BUDGET, 536_854_528);
+    assert_eq!(searched(536_854_528 - 5153), (Ok(false), 536_854_528, 0));
+    assert_eq!(searched(536_854_528 - 5152).0, Err(Refused::Tangled));
+}
+
+#[test]
 fn an_arc_turning_by_a_negative_angle_leaves_and_arrives_the_way_it_runs() {
     use crate::path::PathSpan;
     // A line from (0, 0) to (10, 0), then the half circle of radius 5 about (10, -5) down to

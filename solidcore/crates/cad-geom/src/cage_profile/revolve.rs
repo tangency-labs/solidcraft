@@ -27,8 +27,8 @@
 //! short and how fast is the caller's choice ([`TipCells`]), which goes with the tolerance it
 //! finishes the cage to.
 use super::{
-    Chain, JOIN_TOLERANCE, MAX_SEGMENTS, Path, ProfileCage, REACH, Refused, Section, enclosed,
-    joined, length, limit, meets_itself, stack,
+    Chain, JOIN_TOLERANCE, MAX_SEGMENTS, Path, ProfileCage, REACH, Refused, Search, Section,
+    enclosed, joined, length, limit, meets_itself, stack,
 };
 use crate::det;
 use crate::path::rotate_about;
@@ -126,7 +126,9 @@ pub struct Turn {
     pub segments: usize,
     /// Segments around the axis, 1 to [`MAX_AROUND`], and at least 3 for a full turn. A profile
     /// that meets the axis takes a multiple of two for each started quarter of the turn, 8 for
-    /// a full turn: the next one up, or the last one within [`MAX_AROUND`].
+    /// a full turn: the next one up, or the last one within [`MAX_AROUND`]. Each of the
+    /// segments it then has spans less than a half turn, so a profile off the axis takes at
+    /// least 2 from a half turn up.
     pub around: usize,
     /// The change of direction, in degrees from 1 to 180, above which the profile has a sharp
     /// corner, and above which a profile that leaves the axis makes a pointed tip with its
@@ -179,6 +181,15 @@ impl Turn {
             around -= unit;
         }
         (wedges, around, around / unit)
+    }
+
+    /// Whether each of `around` equal steps of the turn is less than a half turn. Between two
+    /// rings a half turn apart the cage passes through the axis; further apart, its straight
+    /// way from one to the next is the short way round, against the turn, and its faces point
+    /// inward. A step within 1e-9 degrees of a half turn counts as one, as [`Self::full`] counts
+    /// a turn within 1e-9 degrees of 360 as full.
+    fn steps_forward(&self, around: usize) -> bool {
+        self.angle.abs() / (around as f64) < 180.0 - 1e-9
     }
 }
 
@@ -769,7 +780,8 @@ pub fn revolved(paths: &[Path], toward: Option<Vec3>, turn: &Turn) -> Result<Pro
     let outline = drawn.as_deref().unwrap_or(&profile.chain);
     let normal = profile.side.cross(axis.direction);
     let tolerance = paths.iter().map(|path| path.tolerance).fold(0.0, f64::max);
-    if meets_itself(outline, drawn.is_some(), normal, tolerance, &mut 0)? {
+    let mut search = Search::default();
+    if meets_itself(outline, drawn.is_some(), normal, tolerance, &mut search)? {
         return Err(Refused::MeetsItself);
     }
     oriented(&mut profile, axis)?;
@@ -801,6 +813,9 @@ pub fn revolved(paths: &[Path], toward: Option<Vec3>, turn: &Turn) -> Result<Pro
     } else {
         (0, turn.around, 0)
     };
+    if !turn.steps_forward(around) {
+        return Err(Refused::WideStep);
+    }
     // A pole stays where it is at a pointed tip, and on the edge of a sheet, which would
     // otherwise round it off. The profile leaves a pole the way its curve does there: along
     // its first chord only where no smooth piece ends on the pole.

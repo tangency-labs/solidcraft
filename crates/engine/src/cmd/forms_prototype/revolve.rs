@@ -846,6 +846,12 @@ mod tests {
             request.as_object_mut().unwrap().extend(wrong.as_object().unwrap().clone());
             assert!(refused(&mut s, request).contains("0.001 to 360 degrees either way"));
         }
+        // One segment around the axis for three quarters of a turn of the line beside it.
+        let wide = refused(&mut s, json!({"sketch":sketch,"curves":["far"],"axis":"axis","angle":270,"around":1}));
+        assert!(
+            wide.contains("each segment around the axis must span less than a half turn") && wide.contains("use more segments around the axis"),
+            "{wide}"
+        );
         // Two segments between two ends on the axis; closed ends on a part of a turn of the half disc.
         assert!(refused(&mut s, with(json!({"axis":"axis","segments":2}))).contains("needs at least 3 segments"));
         let half_disc = json!({"sketch":sketch,"curves":["arc","axis"],"axis":"axis","angle":180});

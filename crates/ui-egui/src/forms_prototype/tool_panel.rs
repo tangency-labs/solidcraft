@@ -1116,24 +1116,7 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
     if input.primary_pressed
         && let Some((_, source, face, edge)) = hit.filter(|(_, _, _, edge)| !state.mode.curve_source() || edge.is_some())
     {
-        if state.mode.curve_source() {
-            pipe_panel::picked(&mut state);
-        }
-        if state.support != source {
-            state.support_edges.clear();
-        }
-        state.support = source;
-        if state.match_wire {
-            if let Some(edge) = edge
-                && !state.support_edges.insert(edge)
-            {
-                state.support_edges.remove(&edge);
-            }
-        } else {
-            state.support_face = face;
-            state.support_edges.clear();
-            state.picking_support = false;
-        }
+        pick_support(&mut state, source, face, edge);
     }
     let chosen = state.supports.get(state.support).map(|(name, _)| name);
     for (i, entry) in entries.iter().enumerate() {
@@ -1156,6 +1139,28 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
         }
     }
     app.forms_prototype.tool_panel = Some(state);
+}
+/// Takes a click on face `face` of support `source`, near its edge `edge` when there is one: the
+/// edge is added to the picked ones or taken away from them, or the face is the support's.
+fn pick_support(state: &mut State, source: usize, face: usize, edge: Option<usize>) {
+    if state.support != source {
+        state.support_edges.clear();
+    }
+    state.support = source;
+    if state.match_wire {
+        if let Some(edge) = edge
+            && !state.support_edges.insert(edge)
+        {
+            state.support_edges.remove(&edge);
+        }
+    } else {
+        state.support_face = face;
+        state.support_edges.clear();
+        state.picking_support = false;
+    }
+    if state.mode.curve_source() {
+        pipe_panel::picked(state);
+    }
 }
 fn outline(ui: &egui::Ui, proj: &Proj, curve: &[Vec3], hover: bool) {
     for pair in curve.windows(2) {
@@ -2343,6 +2348,132 @@ mod tests {
         assert_eq!(params(&app, &state).unwrap()["loft"]["sections"].as_array().unwrap().len(), 3);
         app.forms_prototype.tool_panel = Some(state);
         cancel(&mut app);
+    }
+    /// A 20 mm cube "Support" from (-10, -10, 0) to (10, 10, 20), and the edges of its mesh
+    /// around its bottom and around its top, found by where they lie.
+    fn loft_cube(app: &mut SolveApp) -> (Vec<usize>, Vec<usize>) {
+        let request = json!({"corner":[-10,-10,0],"length":20,"width":20,"height":20,"body_name":"Support","operation":"new"});
+        app.session.execute("solid.box", &request).unwrap();
+        let mesh = app.session.model.state().body("Support").unwrap().mesh();
+        let at = |z: f64| -> Vec<usize> {
+            mesh.edges.iter().enumerate().filter(|(_, e)| e.iter().all(|p| (p.z - z).abs() < 1e-9)).map(|(i, _)| i).collect()
+        };
+        let (bottom, top) = (at(0.0), at(20.0));
+        assert_eq!((bottom.len(), top.len()), (4, 4));
+        (bottom, top)
+    }
+    #[test]
+    fn loft_rows_offer_the_bodies_without_sketches_and_take_the_edges_picked_for_each_row() {
+        use solidcraft_engine::doc::forms::{Generator, PipeSource};
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let (bottom, top) = loft_cube(&mut app);
+        app.start("form.loft");
+        assert!(app.dialog.is_none());
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        assert!(state.mode == Mode::Loft);
+        // Without sketches both rows are CAD edges of the one body, with none picked yet.
+        assert_eq!(pipe_panel::loft_rows_for_test(&state), [None, None]);
+        let support = Some(("Support".to_owned(), Vec::new()));
+        assert_eq!(pipe_panel::loft_bodies_for_test(&state), [support.clone(), support]);
+        assert!(pipe_panel::cad(&state), "the view takes edges for the first row");
+        assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.loft.sections_required"));
+        // The bottom edges clicked for the first row, the top ones for the second: each row keeps
+        // its own, and the view outlines those of the row being picked.
+        pipe_panel::begin_loft_pick_for_test(&mut state, 0);
+        for &edge in &bottom {
+            pick_support(&mut state, 0, 0, Some(edge));
+        }
+        pipe_panel::begin_loft_pick_for_test(&mut state, 1);
+        assert!(state.support_edges.is_empty(), "the second row has no edges yet");
+        for &edge in &top {
+            pick_support(&mut state, 0, 0, Some(edge));
+        }
+        assert!(top.iter().all(|&edge| pipe_panel::highlight(&state, edge)));
+        assert!(!pipe_panel::highlight(&state, bottom[0]));
+        let rows = pipe_panel::loft_bodies_for_test(&state);
+        assert_eq!(rows, [Some(("Support".to_owned(), bottom.clone())), Some(("Support".to_owned(), top.clone()))]);
+        // A second click takes an edge away again.
+        pick_support(&mut state, 0, 0, Some(top[0]));
+        assert_eq!(pipe_panel::loft_bodies_for_test(&state)[1].as_ref().unwrap().1, top[1..]);
+        pick_support(&mut state, 0, 0, Some(top[0]));
+        let given = params(&app, &state).unwrap();
+        let expected = json!([{"body":"Support","edges":bottom},{"body":"Support","edges":top}]);
+        assert_eq!(given["loft"]["sections"], expected);
+        app.forms_prototype.tool_panel = Some(state);
+        // The engine takes them: a loft of two squares 20 mm apart, of 17 rings of 16 controls
+        // and a closed end of 3 by 3 controls inside at each end, as two sketch squares make.
+        let form = preview(&mut app, given);
+        assert!(app.forms_prototype.tool_panel.as_ref().unwrap().error.is_none());
+        let pipe = form.pipe.as_ref().unwrap();
+        assert!(matches!(&pipe.source, PipeSource::Edges { body, edges } if body.as_ref() == "Support" && edges.len() == 4));
+        let Some(Generator::Loft(loft)) = &pipe.generator else { panic!("a loft") };
+        assert!(matches!(&loft.sections[..], [PipeSource::Edges { edges, .. }] if edges.len() == 4));
+        assert_eq!((form.cage.points.len(), form.cage.faces.len()), (17 * 16 + 2 * 9, 16 * 16 + 2 * 16));
+        cancel(&mut app);
+    }
+    #[test]
+    fn loft_rows_keep_every_other_saved_section_when_one_row_changes_or_a_row_comes_and_goes() {
+        use solidcraft_engine::doc::forms::{Generator, PipeSource};
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let (bottom, _) = loft_cube(&mut app);
+        let mut square = |name: &str, offset: f64, half: f64, extra: bool| {
+            let sketch =
+                app.session.execute("sketch.create", &json!({"plane":"XY","offset":offset,"name":name})).unwrap()["sketch"].as_u64().unwrap();
+            let sides = app.session.execute("sketch.rectangle.two_point", &json!({"p0":[-half,-half],"p1":[half,half]})).unwrap()["curves"].clone();
+            if extra {
+                app.session.execute("sketch.line", &json!({"points":[[20,20],[30,20]]})).unwrap();
+            }
+            app.session.execute("sketch.finish", &json!({})).unwrap();
+            (sketch, sides)
+        };
+        // "Top" holds a line beside its square, which its section leaves out by naming the sides.
+        let (top, sides) = square("Top", 30.0, 8.0, true);
+        let (higher, _) = square("Higher", 45.0, 6.0, false);
+        let (other, _) = square("Other", 50.0, 4.0, false);
+        let sections = json!([{"body":"Support","edges":bottom},{"sketch":top,"curves":sides},{"sketch":higher}]);
+        app.session.execute("form.loft", &json!({"sections":sections})).unwrap();
+        let saved = app.session.forms_prototype.as_ref().unwrap().definition();
+        let sources =
+            |form: &solidcraft_engine::forms_prototype::Form| -> Vec<PipeSource> { form.pipe.as_ref().unwrap().sources().cloned().collect() };
+        let saved_sources: Vec<PipeSource> = saved.pipe.as_ref().unwrap().sources().cloned().collect();
+        assert!(matches!(saved_sources[0], PipeSource::Edges { .. }));
+
+        // Reopened, the rows read the CAD edges, the chosen curves and the sketch, and send none.
+        start(&mut app, Mode::Loft);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        assert_eq!(pipe_panel::loft_rows_for_test(&state), [None, Some(top), Some(higher)]);
+        assert_eq!(pipe_panel::loft_bodies_for_test(&state), [Some(("Support".to_owned(), bottom.clone())), None, None]);
+        let given = params(&app, &state).unwrap();
+        assert!(given["loft"].get("sections").is_none(), "{given}");
+        // Add section, then Remove last: the rows are the Form's again and still send none.
+        pipe_panel::add_or_remove_loft_section_for_test(&mut state, true);
+        assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.loft.sections_required"));
+        pipe_panel::add_or_remove_loft_section_for_test(&mut state, false);
+        let given = params(&app, &state).unwrap();
+        assert!(given["loft"].get("sections").is_none(), "{given}");
+        app.forms_prototype.tool_panel = Some(state);
+        let form = preview(&mut app, given);
+        assert_eq!(sources(&form), saved_sources);
+        // Only the last row changes: the CAD edges and the chosen curves of the others are sent
+        // as they are saved.
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        pipe_panel::choose_loft_sketch_for_test(&mut state, 2, other);
+        let given = params(&app, &state).unwrap();
+        let expected = json!([{"body":"Support","edges":bottom},{"sketch":top,"curves":sides},{"sketch":other}]);
+        assert_eq!(given["loft"]["sections"], expected);
+        // The same after a row came and went.
+        pipe_panel::add_or_remove_loft_section_for_test(&mut state, true);
+        pipe_panel::add_or_remove_loft_section_for_test(&mut state, false);
+        assert_eq!(params(&app, &state).unwrap()["loft"]["sections"], expected);
+        app.forms_prototype.tool_panel = Some(state);
+        let form = preview(&mut app, given);
+        assert!(app.forms_prototype.tool_panel.as_ref().unwrap().error.is_none());
+        let made = sources(&form);
+        assert_eq!(made[..2], saved_sources[..2]);
+        assert!(matches!(&made[2], PipeSource::Sketch { sketch, .. } if sketch.0 == other));
+        assert!(matches!(form.pipe.as_ref().unwrap().generator, Some(Generator::Loft(_))));
+        cancel(&mut app);
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), saved);
     }
     #[test]
     fn pipe_panel_requires_reselection_for_missing_saved_sketches_and_edges() {

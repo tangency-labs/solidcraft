@@ -25,8 +25,8 @@
 //! of each column of rings are then solved along the path the way the profile is solved along
 //! itself, so every vertex of the cage has its point on the surface on a carried station.
 use super::{
-    Chain, JOIN_TOLERANCE, MAX_SEGMENTS, Path, ProfileCage, Refused, Section, Stations, chord,
-    crowded, flat, joined, meets_itself, stack, turn,
+    Chain, JOIN_TOLERANCE, MAX_SEGMENTS, Path, ProfileCage, Refused, Search, Section, Stations,
+    chord, crowded, flat, joined, meets_itself, stack, turn,
 };
 use crate::det;
 use crate::frame::{FramesRefused, minimal_frames, transport};
@@ -619,7 +619,7 @@ pub fn swept(profile: &[Path], path: &[Path], sweep: &Sweep) -> Result<ProfileCa
         .iter()
         .map(|path| path.tolerance)
         .fold(0.0, f64::max);
-    if meets_itself(&chain, closed, normal, tolerance, &mut 0)? {
+    if meets_itself(&chain, closed, normal, tolerance, &mut Search::default())? {
         return Err(Refused::MeetsItself);
     }
     let capped = closed && !looped && sweep.caps;
