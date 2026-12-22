@@ -322,6 +322,7 @@ fn schema_3_holds_aerospace_design_values() {
         (property(bearing("bearing_ultimate_strength", 1.5), None, None), "bearing_ultimate_strength"),
         (property(bearing("bearing_yield_strength", 2.), None, None), "bearing_yield_strength"),
         (property(json!({"kind":"compression_modulus","pa":7e10}), None, None), "compression_modulus"),
+        (property(json!({"kind":"shear_modulus","pa":2.7e10}), None, None), "shear_modulus"),
         (property(tensile(), Some("long_transverse"), None), "a grain direction"),
         (property(tensile(), Some("short_transverse"), None), "a grain direction"),
         (form, "a product form"),
@@ -393,6 +394,33 @@ fn schema_3_holds_aerospace_design_values() {
     let mut unknown = property(tensile(), None, None);
     unknown["conditions"] = json!({"product_form":"foam"});
     assert!(ok(vec![unknown]).unwrap_err().contains("unknown variant"), "a later build's form reads as newer");
+}
+
+/// Thick plate prints up to 37 values. A schema 2 reader refuses a card past 32, so one with more
+/// is schema 3 even when it holds nothing else that is new.
+#[test]
+fn a_card_with_more_than_32_properties_is_schema_3() {
+    // Schema 2 values only: one strength by direction and basis, each label once.
+    let directions = ["axis1", "axis2", "axis3", "longitudinal", "radial", "tangential", "xy", "xz", "z"];
+    let bases = ["minimum", "typical", "nominal", "characteristic", "a_basis", "b_basis", "maximum"];
+    let values = |n: usize| -> Vec<Value> {
+        directions
+            .iter()
+            .flat_map(|d| bases.iter().map(|b| property(tensile(), Some(d), Some(b))))
+            .chain([property(tensile(), None, None)])
+            .chain([property(tensile(), None, Some("typical"))])
+            .take(n)
+            .collect()
+    };
+    assert_eq!(values(65).len(), 65);
+    assert_eq!(validate_card(&card_of(2, values(32))).unwrap().schema_version, 2);
+    assert!(refusal(&card_of(3, values(32))).contains("fits schema_version 2"));
+    for n in [33, 64] {
+        let message = refusal(&card_of(2, values(n)));
+        assert!(message.contains("more than 32 properties") && message.contains("schema_version 3"), "{n}: {message}");
+        assert_eq!(validate_card(&card_of(3, values(n))).unwrap().schema_version, 3, "{n}");
+    }
+    assert!(validate_card(&card_of(3, values(65))).is_err(), "64 is the most");
 }
 
 fn with(value: &Value, field: &str, x: Value) -> Value {

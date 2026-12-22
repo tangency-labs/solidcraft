@@ -5,7 +5,7 @@
     "schema_version": 3,
     "designation": "Ti-6Al-4V annealed sheet, up to 0.1875 in. (MIL-HDBK-5J)",
     "family": "metal",
-    "description": "Titanium alloy Ti-6Al-4V, annealed sheet up to 0.1875 in. thick, to AMS 4911 or AMS-T-9046 composition AB-1.\nThe strengths are the handbook's room-temperature design values, each in the grain direction it names. Section 9.1.6 defines the bases: at least 99 % (A-basis) or 90 % (B-basis) of material equals or exceeds the value, with 95 % confidence, and S-basis is the specification minimum. By section 9.1.6 (7), the elastic constants and the density are typical values. The handbook prints US units: each value is converted exactly, and its state gives the printed number.\nMIL-HDBK-5J was the last edition of this handbook. The FAA's MMPDS handbook replaced it in 2004, and some design values have changed since, so check a design against the current specification. The thermal values are curves against temperature in the handbook, and are left off.\nThe bearing values are for a dry pin (section 1.4.7.1). The elongation is 8 % for sheet 0.025 to 0.062 in. thick and 10 % from 0.063 in.; the card holds the 8 % with its thickness range. The table marks the A-basis bearing yield value at e/D = 1.5 with a footnote about tensile strength rather than the dry-pin one; the value is kept as printed. The printed shear modulus G of 6.2 x 10^3 ksi is left off: the card's elasticity is E with Poisson's ratio, which give 6.11 x 10^3 ksi.",
+    "description": "Titanium alloy Ti-6Al-4V, annealed sheet up to 0.1875 in. thick, to AMS 4911 or AMS-T-9046 composition AB-1.\nThe strengths are the handbook's room-temperature design values, each in the grain direction it names. Section 9.1.6 defines the bases: at least 99 % (A-basis) or 90 % (B-basis) of material equals or exceeds the value, with 95 % confidence, and S-basis is the specification minimum. By section 9.1.6 (7), the elastic constants and the density are typical values. The handbook prints US units: each value is converted exactly, and its state gives the printed number.\nMIL-HDBK-5J was the last edition of this handbook. The FAA's MMPDS handbook replaced it in 2004, and some design values have changed since, so check a design against the current specification. The thermal values are curves against temperature in the handbook, and are left off.\nThe bearing values are for a dry pin (section 1.4.7.1). The elongation is 8 % for sheet 0.025 to 0.062 in. thick and 10 % from 0.063 in.; the card holds the 8 % with its thickness range. The table marks the A-basis bearing yield value at e/D = 1.5 with a footnote about tensile strength rather than the dry-pin one; the value is kept as printed.",
     "designations": [
       "Ti-6Al-4V",
       "AMS 4911",
@@ -460,6 +460,22 @@
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
           "state": "Table 5.4.1.0(b), page 5-53, Ec row; printed 16.4 x 10^3 ksi",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "shear_modulus",
+          "pa": 42747495217.6438
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, G row; printed 6.2 x 10^3 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
         },

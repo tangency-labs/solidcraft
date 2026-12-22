@@ -5,7 +5,7 @@
     "schema_version": 3,
     "designation": "2024-T3 sheet, 0.010 to 0.128 in. (MIL-HDBK-5J)",
     "family": "metal",
-    "description": "Aluminium-copper alloy 2024 in temper T3, bare (not clad) sheet 0.010 to 0.128 in. thick, to AMS 4037 or AMS-QQ-A-250/4.\nThe strengths are the handbook's room-temperature design values, each in the grain direction it names. Section 9.1.6 defines the bases: at least 99 % (A-basis) or 90 % (B-basis) of material equals or exceeds the value, with 95 % confidence, and S-basis is the specification minimum. By section 9.1.6 (7), the elastic constants and the density are typical values. The handbook prints US units: each value is converted exactly, and its state gives the printed number.\nMIL-HDBK-5J was the last edition of this handbook. The FAA's MMPDS handbook replaced it in 2004, and some design values have changed since, so check a design against the current specification. The thermal values are curves against temperature in the handbook, and are left off.\nThe bearing values are for a dry pin (section 1.4.7.1). The table sends the elongation to Table 3.2.3.0(c), so it is left off. The printed shear modulus G of 4 x 10^3 ksi is left off: the card's elasticity is E with Poisson's ratio, which give 3.95 x 10^3 ksi.",
+    "description": "Aluminium-copper alloy 2024 in temper T3, bare (not clad) sheet 0.010 to 0.128 in. thick, to AMS 4037 or AMS-QQ-A-250/4.\nThe strengths are the handbook's room-temperature design values, each in the grain direction it names. Section 9.1.6 defines the bases: at least 99 % (A-basis) or 90 % (B-basis) of material equals or exceeds the value, with 95 % confidence, and S-basis is the specification minimum. By section 9.1.6 (7), the elastic constants and the density are typical values. The handbook prints US units: each value is converted exactly, and its state gives the printed number.\nMIL-HDBK-5J was the last edition of this handbook. The FAA's MMPDS handbook replaced it in 2004, and some design values have changed since, so check a design against the current specification. The thermal values are curves against temperature in the handbook, and are left off.\nThe bearing values are for a dry pin (section 1.4.7.1). The table sends the elongation to Table 3.2.3.0(c), so it is left off.",
     "designations": [
       "2024-T3",
       "AMS 4037",
@@ -447,6 +447,23 @@
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
           "state": "Table 3.2.3.0(b1), page 3-71, Ec row; printed 10.7 x 10^3 ksi",
+          "product_form": "sheet",
+          "thickness_min_m": 0.000254,
+          "thickness_max_m": 0.0032512
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "shear_modulus",
+          "pa": 27579029172.6734
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 3.2.3.0(b1), page 3-71, G row; printed 4 x 10^3 ksi",
           "product_form": "sheet",
           "thickness_min_m": 0.000254,
           "thickness_max_m": 0.0032512

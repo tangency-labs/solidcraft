@@ -8,6 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{DocError, Result};
 
+/// The most properties a card holds. Thick plate needs more than 32: strengths in three grain
+/// directions at two bases, bearing values at two edge distances, and the physical properties.
+const MAX_PROPERTIES: usize = 64;
+/// The most a schema 1 or 2 reader takes, so a card with more is schema 3.
+const MAX_PROPERTIES_BEFORE_VERSION_3: usize = 32;
+
 /// Everything a schema 2 card adds is optional and left out when empty, so a schema 1 card
 /// saves the same bytes as before schema 2 existed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -214,6 +220,8 @@ pub enum MaterialAxes {
 /// - `BearingUltimateStrength` and `BearingYieldStrength`: a pin bearing on the edge of a hole (Fbru,
 ///   Fbry), at the ratio of the hole centre's distance from the edge to the hole's diameter (e/D).
 /// - `CompressionModulus`: Young's modulus in compression (Ec), when it differs from the tensile one.
+/// - `ShearModulus`: a measured or printed shear modulus (G). An isotropic `Elasticity` stays the
+///   complete stiffness: its own G follows from E and Poisson's ratio, and may differ a little.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PropertyData {
@@ -237,6 +245,7 @@ pub enum PropertyData {
     BearingUltimateStrength { pa: f64, edge_distance_ratio: f64 },
     BearingYieldStrength { pa: f64, edge_distance_ratio: f64 },
     CompressionModulus { pa: f64 },
+    ShearModulus { pa: f64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -388,6 +397,7 @@ impl PropertyData {
             Self::BearingUltimateStrength { .. } => "bearing_ultimate_strength",
             Self::BearingYieldStrength { .. } => "bearing_yield_strength",
             Self::CompressionModulus { .. } => "compression_modulus",
+            Self::ShearModulus { .. } => "shear_modulus",
         }
     }
     /// A kind card schema 2 doesn't have.
@@ -398,6 +408,7 @@ impl PropertyData {
                 | Self::BearingUltimateStrength { .. }
                 | Self::BearingYieldStrength { .. }
                 | Self::CompressionModulus { .. }
+                | Self::ShearModulus { .. }
         )
     }
     /// A kind card schema 1 doesn't have.
@@ -442,7 +453,8 @@ impl PropertyData {
             | Self::FlexuralModulus { pa }
             | Self::TensileModulus { pa }
             | Self::CompressiveYieldStrength { pa }
-            | Self::CompressionModulus { pa } => positive(*pa, 1e15, self.kind())?,
+            | Self::CompressionModulus { pa }
+            | Self::ShearModulus { pa } => positive(*pa, 1e15, self.kind())?,
             Self::BearingUltimateStrength { pa, edge_distance_ratio } | Self::BearingYieldStrength { pa, edge_distance_ratio } => {
                 positive(*pa, 1e15, self.kind())?;
                 positive(*edge_distance_ratio, 100., "edge_distance_ratio")?;
@@ -512,6 +524,9 @@ impl MaterialCard {
 
     /// The first thing the card holds that schema 2 can't.
     fn version_3_use(&self) -> Option<&'static str> {
+        if self.properties.len() > MAX_PROPERTIES_BEFORE_VERSION_3 {
+            return Some("more than 32 properties");
+        }
         self.properties.iter().find_map(|property| {
             let c = &property.conditions;
             if property.data.since_version_3() {
@@ -568,8 +583,8 @@ impl MaterialCard {
             return Err(invalid(format!("material card fits schema_version {needed}: use schema_version {needed}")));
         }
         text(&self.designation, 256, "designation")?;
-        if self.sources.len() > 32 || self.properties.len() > 32 {
-            return Err(invalid("material card exceeds 32 sources or 32 properties"));
+        if self.sources.len() > 32 || self.properties.len() > MAX_PROPERTIES {
+            return Err(invalid(format!("material card exceeds 32 sources or {MAX_PROPERTIES} properties")));
         }
         if let Some(description) = &self.description {
             prose(description, 4096, "description")?;
@@ -712,8 +727,8 @@ pub fn admit_card(value: &Value) -> Result<MaterialCard> {
                 bytes += s.len();
             }
             Value::Array(a) => {
-                if a.len() > 32 {
-                    return Err(invalid("material card array exceeds 32 entries"));
+                if a.len() > MAX_PROPERTIES {
+                    return Err(invalid(format!("material card array exceeds {MAX_PROPERTIES} entries")));
                 }
                 pending.extend(a.iter().map(|v| (v, depth + 1)));
             }

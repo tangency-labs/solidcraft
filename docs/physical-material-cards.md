@@ -244,13 +244,13 @@ Conditions may add:
 | `product_form` | The form the value holds for: `sheet`, `plate`, `bar` (with rod and rolled shapes), `wire`, `tube`, `extrusion`, `forging`, `hand_forging` or `casting`. |
 | `thickness_min_m`, `thickness_max_m` | The thickness range the value holds for, in metres: above 0, at most 10 m, the least first. Either may be left out when the source gives only one end. |
 
-Schema 3 adds four property kinds:
+Schema 3 adds five property kinds:
 
 | `data.kind` | Explicit fields | Admission range |
 |---|---|---|
 | `compressive_yield_strength` | `pa` | above 0, at most 1e15 Pa |
 | `bearing_ultimate_strength`, `bearing_yield_strength` | `pa`, `edge_distance_ratio` | above 0, at most 1e15 Pa; ratio above 0, at most 100 |
-| `compression_modulus` | `pa` | above 0, at most 1e15 Pa |
+| `compression_modulus`, `shear_modulus` | `pa` | above 0, at most 1e15 Pa |
 
 `compressive_yield_strength` is the 0.2 % offset yield in compression;
 `compressive_strength` stays the ultimate. A bearing value is the strength of a
@@ -259,7 +259,13 @@ to the hole's diameter (e/D). Its label names that ratio, such as
 `bearing_yield_strength:e_d_1.5:a_basis`, so the values at e/D = 1.5 and 2.0
 repeat without a clash. `compression_modulus` is Young's modulus in compression
 when a source gives it apart from the tensile one; `elasticity` stays the complete
-stiffness. The four kinds take a direction and repeat like the other strengths.
+stiffness. `shear_modulus` is a shear modulus G that a source gives beside E and
+Poisson's ratio. It is kept as printed; an isotropic `elasticity` keeps its own G,
+E / (2 (1 + ν)), which can differ by a few percent. The five kinds take a direction and repeat like the other strengths.
+
+A schema 3 card holds up to 64 properties: thick plate has strengths in three grain
+directions, each with an A- and a B-basis value. Schemas 1 and 2 hold up to 32, so a
+card with more is schema 3.
 
 Schema 3 needs the `material-card-v3` pending format change, and the last release
 treats it as it treats schema 2.
@@ -269,15 +275,15 @@ only its citation and the printed number: the handbook table, page, row and colu
 then the number before its exact conversion to SI. The product form, thickness range
 and basis it holds for are in their own fields, never repeated in `state`. A, B and S basis map to `a_basis`, `b_basis` and `minimum`; the handbook's
 elastic constants and densities are typical values. The handbook's thermal curves
-and its shear modulus G are left off. MIL-HDBK-5J is no longer current: MMPDS
+are left off. MIL-HDBK-5J is no longer current: MMPDS
 replaced it in 2004, so a design checks these values against the current
 specification.
 
 ## Admission limits
 
-Before cloning/deserializing JSON: at most 2,048 nodes, depth 12, 32 array entries
-or object fields and a 256 KiB conservative accounting budget (32 bytes per node
-plus string/key bytes). The typed record allows 32 sources and 32 properties;
+Before cloning/deserializing JSON: at most 2,048 nodes, depth 12, 64 array entries,
+32 object fields and a 256 KiB conservative accounting budget (32 bytes per node
+plus string/key bytes). The typed record allows 32 sources and 64 properties (32 in schemas 1 and 2);
 duplicate source IDs, repeats that schemas 2 and 3 do not allow and unknown fields are
 rejected.
 

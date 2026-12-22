@@ -1039,6 +1039,9 @@ fn the_mil_hdbk_5j_cards_keep_the_handbooks_rules() {
         _ => None,
     });
     assert!(e.is_some_and(|(e, nu)| close(e, 16.0e3 * KSI) && nu == 0.31), "{e:?}");
+    // Table 5.4.1.0(b) prints G beside E and Poisson's ratio, which imply 6.11 x 10^3 ksi.
+    let g = ti.properties.iter().find_map(|p| if let PropertyData::ShearModulus { pa } = p.data { Some(pa) } else { None });
+    assert!(g.is_some_and(|g| close(g, 6.2e3 * KSI)), "{g:?}");
     // The elongation holds for the thinner sheet only: the handbook gives 10 % from 0.063 in.
     let elongation = ti.properties.iter().find(|p| matches!(p.data, PropertyData::ElongationBreak { .. })).unwrap();
     assert!(close(elongation.conditions.thickness_max_m.unwrap(), 0.062 * 0.0254));

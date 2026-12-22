@@ -320,7 +320,8 @@ impl PropertyDraft {
             | PropertyData::CompressiveYieldStrength { pa }
             | PropertyData::BearingUltimateStrength { pa, .. }
             | PropertyData::BearingYieldStrength { pa, .. }
-            | PropertyData::CompressionModulus { pa } => (vec![*pa], false, MaterialAxes::Material123),
+            | PropertyData::CompressionModulus { pa }
+            | PropertyData::ShearModulus { pa } => (vec![*pa], false, MaterialAxes::Material123),
             PropertyData::ElongationBreak { ratio: value } | PropertyData::Hardness { value, .. } | PropertyData::HeatDeflection { k: value, .. } => {
                 (vec![*value], false, MaterialAxes::Material123)
             }

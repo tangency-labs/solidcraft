@@ -283,6 +283,7 @@ fn data_rows(rows: &mut Vec<Report>, data: &PropertyData) {
         PropertyData::FlexuralModulus { pa } | PropertyData::TensileModulus { pa } | PropertyData::CompressionModulus { pa } => {
             numbers(rows, "E", &[*pa], "Pa");
         }
+        PropertyData::ShearModulus { pa } => numbers(rows, "G", &[*pa], "Pa"),
         PropertyData::BearingUltimateStrength { pa, edge_distance_ratio } | PropertyData::BearingYieldStrength { pa, edge_distance_ratio } => {
             numbers(rows, "σ", &[*pa], "Pa");
             value(rows, "e/D", Some(edge_distance_ratio.to_string()), "");
