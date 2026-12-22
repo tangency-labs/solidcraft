@@ -14428,11 +14428,7 @@ fn a_variable_closed_sphere_rim_saved_by_0_69_0_says_it_came_out_differently() {
     let rounded = |r: f64| {
         let b = 15.0 - r;
         let a = (400.0 - 20.0 * r).sqrt();
-        let f = |t: f64| {
-            2.0 * r * (25.0 - r) * t
-                - b * t * t
-                - a * (t * (r * r - t * t).max(0.0).sqrt() + r * r * (t / r).det_asin())
-        };
+        let f = |t: f64| 2.0 * r * (25.0 - r) * t - b * t * t - a * (t * (r * r - t * t).max(0.0).sqrt() + r * r * (t / r).det_asin());
         PI * (56000.0 / 3.0 - f(r) + f(b * r / (25.0 - r)))
     };
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-fillet-closed-sphere-rim-0.69.0.sc");
