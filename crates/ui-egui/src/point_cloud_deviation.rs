@@ -101,7 +101,7 @@ impl Stamp {
 
     /// Whether `now` measures the same thing.
     fn same(&self, now: &Stamp) -> bool {
-        let body = |s: &Stamp| s.state.body(&s.body).map(|b| std::ptr::from_ref(b.body.record()));
+        let same_body = || self.state.body(&self.body).zip(now.state.body(&now.body)).is_some_and(|(a, b)| a.body.same_shape(&b.body));
         self.cloud == now.cloud
             && Arc::ptr_eq(&self.points, &now.points)
             && self.len == now.len
@@ -110,7 +110,7 @@ impl Stamp {
             && self.units == now.units
             && self.body == now.body
             && self.tolerance == now.tolerance
-            && (Arc::ptr_eq(&self.state, &now.state) || body(self).is_some_and(|b| body(now) == Some(b)))
+            && (Arc::ptr_eq(&self.state, &now.state) || same_body())
     }
 }
 
