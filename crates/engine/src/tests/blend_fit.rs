@@ -1511,3 +1511,138 @@ fn uneven_curvature_rounds_saved_by_0_69_0_are_said_and_rebuild_even() {
     assert!((rebuilt[0] - rebuilt[1]).abs() < 1e-6 * rebuilt[1], "mirror images: {rebuilt:?}");
     assert!((rebuilt[0] - saved[0]).abs() < 1e-3, "the even one was right: {rebuilt:?}");
 }
+
+/// The volume a round of radius `radius` takes off the convex chain of #20018's stand-in
+/// (`a_round_past_a_short_edge_of_its_chain_is_built`), from exact geometry alone.
+///
+/// Growing the radius by dr moves the ball's centre by c' in its normal plane, and its contacts
+/// stay on the two faces (outward unit normals n1, n2, an angle 2h apart), so c'.n1 = c'.n2 = -1
+/// and c' = -m / cos h, m the unit bisector. The round's point c + r n, at the angle a from m,
+/// moves in by cos a / cos h - 1. The round's area element is r (1 - r k.n) da ds, ds along the
+/// centre's path and k that path's curvature vector, so over a in [-h, h]
+///
+///   dV/dr = integral of [2 r (tan h - h) - r^2 (k.m) (h / cos h - sin h)] ds.
+///
+/// The centre's path is the outline moved in by r (side wall, 25 mm round, chamfer face,
+/// 6 mm round, front wall), at the height of the top moved down by r (flat, 20 mm round, bevel).
+/// Both integrals are Gauss's, the path's between its breaks, where it is smooth.
+fn chain_round_volume(radius: f64) -> f64 {
+    const PANELS: u32 = 16;
+    // the integral of `f` over [a, b]: each panel by Gauss's three points, all inside the panel
+    fn integral(a: f64, b: f64, f: &dyn Fn(f64) -> f64) -> f64 {
+        let half = (b - a) / f64::from(2 * PANELS);
+        let reach = half * 0.6_f64.sqrt();
+        (0..PANELS)
+            .map(|i| {
+                let middle = a + half * f64::from(2 * i + 1);
+                half * (5.0 * f(middle - reach) + 8.0 * f(middle) + 5.0 * f(middle + reach)) / 9.0
+            })
+            .sum()
+    }
+    fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+    // the chamfer face's normal from the side wall's, and the bevel's from the top's
+    let chamfer = 7.0_f64.det_atan2(11.0);
+    let bevel = 3.0_f64.det_atan2(8.0);
+    // where the 20 mm round leaves the top, the 25 mm one the side wall, the 6 mm one the front
+    let top_end = 62.0 - 20.0 * (bevel / 2.0).det_tan();
+    let side_end = 59.0 - 25.0 * (chamfer / 2.0).det_tan();
+    let front_end = 33.0 - 6.0 * ((PI / 2.0 - chamfer) / 2.0).det_tan();
+    let rate = |r: f64| {
+        // the integrand at the outline's point `p`, `d` and `dd` its derivatives, `angle` its normal's
+        let at = |p: [f64; 2], d: [f64; 2], dd: [f64; 2], angle: f64| {
+            let q = p[1] - top_end;
+            let reach = 20.0 - r;
+            let (slope, bend, n2) = if q <= 0.0 {
+                (0.0, 0.0, [0.0, 0.0, 1.0])
+            } else if q < reach * bevel.det_sin() {
+                let z = (reach * reach - q * q).sqrt();
+                (-q / z, -reach * reach / (z * z * z), [0.0, q / reach, z / reach])
+            } else {
+                (-bevel.det_tan(), 0.0, [0.0, bevel.det_sin(), bevel.det_cos()])
+            };
+            let first = [d[0], d[1], slope * d[1]];
+            let second = [dd[0], dd[1], bend * d[1] * d[1] + slope * dd[1]];
+            let speed = dot(first, first).sqrt();
+            let along = dot(second, first) / (speed * speed);
+            let n1 = [angle.det_cos(), angle.det_sin(), 0.0];
+            let half = dot(n1, n2).det_acos() / 2.0;
+            let k_m: f64 = (0..3).map(|i| (second[i] - along * first[i]) * (n1[i] + n2[i])).sum::<f64>() / (speed * speed * 2.0 * half.det_cos());
+            speed * (2.0 * r * (half.det_tan() - half) - r * r * k_m * (half / half.det_cos() - half.det_sin()))
+        };
+        let breaks = [top_end, top_end + (20.0 - r) * bevel.det_sin()];
+        // a straight run from `from` at the normal's `angle`, `length` long
+        let line = |from: [f64; 2], angle: f64, length: f64| {
+            let d = [-angle.det_sin(), angle.det_cos()];
+            let mut cuts = vec![0.0, length];
+            cuts.extend(breaks.iter().map(|y| (y - from[1]) / d[1]).filter(|u| *u > 0.0 && *u < length));
+            cuts.sort_by(f64::total_cmp);
+            let f = |u: f64| at([from[0] + u * d[0], from[1] + u * d[1]], d, [0.0; 2], angle);
+            cuts.windows(2).map(|w| integral(w[0], w[1], &f)).sum::<f64>()
+        };
+        // a round of the outline about `centre`, its normal turning from `a` to `b`
+        let arc = |centre: [f64; 2], reach: f64, a: f64, b: f64| {
+            let mut cuts = vec![a, b];
+            cuts.extend(breaks.iter().map(|y| (y - centre[1]) / reach).filter(|s| s.abs() < 1.0).map(|s| s.det_asin()).filter(|u| *u > a && *u < b));
+            cuts.sort_by(f64::total_cmp);
+            let f = |u: f64| {
+                let (c, s) = (reach * u.det_cos(), reach * u.det_sin());
+                at([centre[0] + c, centre[1] + s], [-s, c], [-c, -s], u)
+            };
+            cuts.windows(2).map(|w| integral(w[0], w[1], &f)).sum::<f64>()
+        };
+        let on = |centre: [f64; 2], reach: f64| [centre[0] + reach * chamfer.det_cos(), centre[1] + reach * chamfer.det_sin()];
+        let (side, front) = ([40.0 - 25.0, side_end], [front_end, 64.0]);
+        let (from, to) = (on(side, 25.0 - r), on(front, 6.0 - r));
+        line([40.0 - r, 0.0], 0.0, side_end)
+            + arc(side, 25.0 - r, 0.0, chamfer)
+            + line(from, chamfer, (to[0] - from[0]).det_hypot(to[1] - from[1]))
+            + arc(front, 6.0 - r, chamfer, PI / 2.0)
+            + line([front_end, 70.0 - r], PI / 2.0, front_end)
+    };
+    integral(0.0, radius, &rate)
+}
+
+/// #20018: a plate with a 7 x 11 mm chamfered corner, an 8 x 3 mm bevel along its front, a 20 mm
+/// round between the bevel and the top, and 6 and 25 mm rounds at the chamfer's two sides,
+/// rounded along the smooth chain of its top edges. The chamfer face meets the 20 mm round along
+/// a short edge, from y = 65.1419 to 65.3958.
+///
+/// The ball of 2 mm fits there: rolling along that edge it touches the chamfer face from the
+/// face's start, y = 65.1419, to 65.3958 + 2 (0.5369 - 0.3511) = 65.767 (the y of the chamfer's
+/// and of the bevel's normal), and the face runs on to 67.221. In the sections square to the edge
+/// at its own points, though, the ball touches the chamfer's plane 0.21 mm behind for each mm of
+/// radius, so above 1.199 mm before the face starts in every one of them. The round was then taken
+/// to roll on the 25 mm round beside the face and refused as larger than its faces.
+#[test]
+fn a_round_past_a_short_edge_of_its_chain_is_built() {
+    let plate = |radius: Option<f64>| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 59], [33, 70], [0, 70]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 25, "operation": "new", "body_name": "Plate"}));
+        let bevel = json!({"body": "Plate", "edges": [[16.5, 70, 25]], "type": "two_distances", "distance": 8, "distance2": 3});
+        run(&mut s, "solid.chamfer", bevel);
+        for (edge, r) in [([5, 62, 25], 20.0), ([33, 70, 5], 6.0), ([40, 59, 5], 25.0)] {
+            run(&mut s, "solid.fillet", json!({"body": "Plate", "edges": [edge], "radius": r}));
+        }
+        if let Some(r) = radius {
+            run(&mut s, "solid.fillet", json!({"body": "Plate", "edges": [[40, 10, 25]], "radius": r}));
+        }
+        {
+            let state = s.model.state();
+            let body = &state.body("Plate").unwrap().body;
+            assert_eq!(body.shell_count(), 1, "{radius:?}");
+            assert!(body.validity().is_empty(), "{radius:?}: {:?}", body.validity());
+        }
+        volume(&mut s)
+    };
+    let sharp = plate(None);
+    // below and above the 1.199 mm where the refusal began
+    for radius in [1.0, 2.0] {
+        let (removed, expected) = (sharp - plate(Some(radius)), chain_round_volume(radius));
+        assert!((removed - expected).abs() < 1e-6, "{radius}: {removed} != {expected}");
+    }
+}
