@@ -6946,7 +6946,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 return;
             }
             rect
-        } else if matches!(d.kind, Kind::ImageRelief { mesh: false, .. }) && error.contains(solidcraft_engine_app::doc::image_relief::OR_MESH) {
+        } else if matches!(d.kind, Kind::ImageRelief { mesh: false, .. }) && error.contains(solidcraft_engine::doc::image_relief::OR_MESH) {
             // What a spline does not make: why, and the one click that makes the relief as a mesh.
             let mut as_mesh = false;
             let rect = render_region(
