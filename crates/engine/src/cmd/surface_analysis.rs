@@ -3285,6 +3285,7 @@ mod tests {
             thickest: None,
             below_min: 0,
             above_max: None,
+            thin_places: Vec::new(),
         };
         assert!(thickness_incomplete(&[body("Box", 0, None, None)], &[], &[]).is_empty());
         let said = thickness_incomplete(&[body("Box", 0, None, None), body("Cone", 1, None, None)], &[], &[]);
