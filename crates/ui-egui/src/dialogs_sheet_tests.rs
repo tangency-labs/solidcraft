@@ -1526,8 +1526,10 @@ fn split_flange_keeps_its_bindings_when_the_panel_narrows() {
     assert_eq!(expected[0].1["params"]["edges"][0]["height"], "24 mm");
     let rect = |name| crate::scenario::rect_of(name).unwrap_or_else(|| panic!("missing {name}"));
     let mut previous_focus = None;
-    let [(from, to), (narrow_from, narrow_to)] = [(1280, "regular"), (240, "compact")].map(|(width, name)| {
-        h.call("ui.resize", json!({"width":width,"height":720}));
+    // Narrow, the card lies along the view's bottom, from the view's middle down to History: 900
+    // points give its body room for the rim's edge down to the segment's end (267 for 247 points).
+    let [(from, to), (narrow_from, narrow_to)] = [(1280, 720, "regular"), (240, 900, "compact")].map(|(width, height, name)| {
+        h.call("ui.resize", json!({"width":width,"height":height}));
         h.frames(5);
         if previous_focus.is_some() {
             assert_eq!(h.ctx.memory(|m| m.focused()), previous_focus, "resizing keeps the active endpoint");
