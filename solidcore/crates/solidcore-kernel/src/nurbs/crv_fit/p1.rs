@@ -69,9 +69,9 @@ use crate::nurbs::fit_arrays::{
     add, alloc, at, at_mut, banded, basis, copy_knots, curve, hi, idx, mget, mset, out_of_range,
     put, sg, Block,
 };
-use crate::nurbs::geom::{dist_cpt_cpt_homo, dist_pt_pt};
+use crate::nurbs::geom::{dist_cpt_cpt, dist_cpt_cpt_homo, dist_pt_pt};
 use crate::nurbs::knots::{KnotVector, Side};
-use crate::nurbs::math::{blend_pt, translate_sum2_pts, CPoint, RealMatrix};
+use crate::nurbs::math::{blend_pt, translate_sum2_pts, CPoint, RealMatrix, NOW};
 
 mod sealed {
     pub trait Sealed {}
@@ -84,7 +84,8 @@ mod sealed {
 pub trait FitPoint: Copy + sealed::Sealed {
     /// `NL_ZERO` / `NL_CZERO`.
     const ZERO: Self;
-    /// Distance used for parametrisation (`N_DistPtPt` / `N_DistCptCptHomo`).
+    /// Distance used for parametrisation: Euclidean between the represented points so chord-length
+    /// and centripetal parameters stay invariant under rigid motions and weight rescaling.
     fn dist(self, other: Self) -> f64;
     /// Control point holding this datum (`N_PtToCPt` / `N_CopyCPt`).
     fn to_cpoint(self) -> CPoint;
@@ -128,7 +129,14 @@ impl FitPoint for Vec3 {
 impl FitPoint for CPoint {
     const ZERO: Self = CPoint::ZERO;
     fn dist(self, other: Self) -> f64 {
-        dist_cpt_cpt_homo(self, other)
+        // Measure Euclidean distance between the represented 3D points so rational curves with
+        // varying weights produce translation-invariant parameters; fall back to homogeneous
+        // distance only for degenerate zero-weight inputs.
+        if (self.w == NOW || self.w != 0.0) && (other.w == NOW || other.w != 0.0) {
+            dist_cpt_cpt(self, other)
+        } else {
+            dist_cpt_cpt_homo(self, other)
+        }
     }
     fn to_cpoint(self) -> CPoint {
         self
@@ -1265,5 +1273,56 @@ mod tests {
         assert!(approx_knots(&a, &u, &knt, big, big).is_err());
         let cm = RealMatrix::new(4, 4, MatrixType::Full, 0).unwrap();
         assert!(derivs_matrix(&a, big, &knt, a[0], a[1], &cm).is_err());
+    }
+
+    /// Chord-length and centripetal parameters of rational `CPoint`s must be invariant under
+    /// rigid translations and positive weight rescaling, and stay finite on degenerate w = 0
+    /// points (#33625).
+    #[test]
+    fn issue_33625_cpoint_param_values_are_translation_and_weight_invariant() {
+        let euclid = [
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(2.0, 2.0, 10.0),
+            Vec3::new(6.0, 0.0, 16.0),
+        ];
+        let weights = [1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0];
+        let make_cpts = |shift: Vec3, scale_w: f64| -> Vec<CPoint> {
+            euclid
+                .iter()
+                .zip(weights)
+                .map(|(&p, w)| {
+                    let q = p + shift;
+                    let sw = w * scale_w;
+                    CPoint::new(q.x * sw, q.y * sw, q.z * sw, sw)
+                })
+                .collect()
+        };
+        for method in [ParamMethod::ChordLength, ParamMethod::Centripetal] {
+            let want = param_values(&euclid, method).unwrap();
+            for (shift, scale_w) in [
+                (Vec3::ZERO, 1.0),
+                (Vec3::new(0.0, 0.0, 60.0), 1.0),
+                (Vec3::new(0.0, 0.0, -16.0), 1.0),
+                (Vec3::new(500.0, -300.0, 1000.0), 1.0),
+                (Vec3::new(0.0, 0.0, 1000.0), 3.5),
+            ] {
+                let got = param_values(&make_cpts(shift, scale_w), method).unwrap();
+                assert_eq!(got.len(), want.len());
+                for (g, w) in got.iter().zip(&want) {
+                    assert!(
+                        (g - w).abs() < 1e-12,
+                        "method={method:?} shift={shift:?} scale_w={scale_w}: got {got:?} vs want {want:?}"
+                    );
+                }
+            }
+        }
+        // Degenerate zero-weight inputs must not produce NaN or infinity.
+        let degen = [
+            CPoint::new(0.0, 0.0, 0.0, 0.0),
+            CPoint::new(1.0, 0.0, 0.0, 0.0),
+            CPoint::new(3.0, 0.0, 0.0, 0.0),
+        ];
+        let u = param_values(&degen, ParamMethod::ChordLength).unwrap();
+        assert!(u.iter().all(|v| v.is_finite()), "{u:?}");
     }
 }

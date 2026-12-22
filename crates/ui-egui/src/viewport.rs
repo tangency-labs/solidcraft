@@ -468,6 +468,10 @@ pub struct ViewportState {
     /// Each body's resolved look, kept while its geometry and the design's appearance state are
     /// the same: a theme or visibility rebuild does not resolve every face again.
     appearance: std::sync::Mutex<AppearanceCache>,
+    /// Every appearance resolved for this view, wherever from ([`resolve_appearance`]): the cache
+    /// tests count with it, so a resolve outside the cache is seen too.
+    #[cfg(test)]
+    appearance_resolves: std::sync::atomic::AtomicU32,
     pub nav: Option<NavMode>,
     /// The preset's navigation for the left-button drag under way (Alias: Shift+Alt), taken
     /// when the button went down, so the drag neither selects nor moves sketch geometry.
@@ -639,6 +643,9 @@ pub struct ViewportState {
     /// Set when a mouse orbit drag starts: whether the `roll_key` was held, so the drag rolls the
     /// view about the line of sight until it ends (#22691). None between drags.
     pub(crate) orbit_roll: Option<bool>,
+    /// Each frame of a mouse orbit drag: whether the `level_key` is held now, so a free orbit
+    /// turns about the world's up axis and keeps the horizon level while it is (#29141).
+    pub(crate) orbit_level: bool,
     pub build_ms: f64,
     /// Adaptive supersampling (#1288) and ambient occlusion while moving (#7165): the view drawn
     /// last (its view-projection and pixels) and since when it has held still (app time, s).
@@ -2649,9 +2656,6 @@ struct AppearanceCache {
     /// Each body's appearance key, reused while the document and its geometry are unchanged.
     keys: std::collections::HashMap<String, u64>,
     bodies: std::collections::HashMap<String, (u64, std::sync::Arc<ResolvedAppearance>)>,
-    /// Bodies actually resolved (the test asserts an unrelated edit resolves only its body).
-    #[cfg(test)]
-    resolved: u32,
 }
 
 /// A hash per body of the face appearances that name it, in design order (a later assignment
@@ -2751,8 +2755,8 @@ fn look_key(
 /// the bodies it moves, so they keep their look while they move.
 pub(crate) fn body_face_rgba(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> ([u8; 4], Vec<[u8; 4]>) {
     let preview_doc = crate::dialogs_motion::preview_doc(app);
-    let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
-    let resolved = resolve_appearance(app, doc, b);
+    let doc = preview_doc.as_ref().unwrap_or(&app.session.doc);
+    let resolved = cached_appearance(app, doc, b);
     let base = resolved.component.or(resolved.body).unwrap_or(Tokens::get().body);
     let faces = (0..b.body.face_count())
         .map(|f| c4(resolved.face_looks.get(&f).map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]))))
@@ -2760,7 +2764,43 @@ pub(crate) fn body_face_rgba(app: &SolveApp, b: &solidcraft_engine::doc::ModelBo
     (c4(base), faces)
 }
 
+/// [`resolve_appearance`] shared through [`ViewportState::appearance`], so hover and highlight
+/// passes reuse the looks the model scene already resolved instead of re-evaluating face
+/// appearances on the window thread.
+fn cached_appearance(
+    app: &SolveApp,
+    doc: &std::sync::Arc<solidcraft_engine::doc::Document>,
+    b: &solidcraft_engine::doc::ModelBody,
+) -> std::sync::Arc<ResolvedAppearance> {
+    let doc_id = std::sync::Arc::as_ptr(doc) as usize;
+    let colored = Colouring::of(&app.session);
+    let display = app.display_opacity(&b.name);
+    let identity = {
+        let mut appearance = app.viewport.appearance.lock().unwrap_or_else(|e| e.into_inner());
+        if appearance.doc != Some((doc_id, colored)) {
+            appearance.doc = Some((doc_id, colored));
+            appearance.faces = face_appearance_hashes(doc);
+            appearance.keys.clear();
+        }
+        let identity = at_display_key(body_appearance_key(doc, b, &appearance.faces, colored), display);
+        if let Some((key, resolved)) = appearance.bodies.get(&b.name)
+            && *key == identity
+        {
+            return resolved.clone();
+        }
+        identity
+    };
+    let resolved = std::sync::Arc::new(resolve_appearance(app, doc, b));
+    let mut appearance = app.viewport.appearance.lock().unwrap_or_else(|e| e.into_inner());
+    if appearance.doc == Some((doc_id, colored)) {
+        appearance.bodies.insert(b.name.clone(), (identity, resolved.clone()));
+    }
+    resolved
+}
+
 fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::ModelBody) -> ResolvedAppearance {
+    #[cfg(test)]
+    app.viewport.appearance_resolves.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let s = &app.session;
     if s.surface_types {
         // Surface Types: every face in its kind's colour, drawn solid; a plane keeps the theme's
@@ -2823,8 +2863,8 @@ fn face_classes(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bo
         return vec![crate::gpu::TriClass::Glass; b.body.face_count()];
     }
     let preview_doc = crate::dialogs_motion::preview_doc(app);
-    let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
-    let resolved = resolve_appearance(app, doc, b);
+    let doc = preview_doc.as_ref().unwrap_or(&app.session.doc);
+    let resolved = cached_appearance(app, doc, b);
     (0..b.body.face_count())
         .map(|f| {
             let opacity = resolved.face_looks.get(&f).map_or(resolved.opacity, |l| l.opacity);
@@ -4524,62 +4564,81 @@ fn body_scene(
     let mut arena = app.viewport.palette.lock().unwrap_or_else(|e| e.into_inner());
     arena.sync(shown_names.iter().copied());
     // Resolve looks once per body and appearance state: a theme, visibility or LOD rebuild does
-    // not scan the whole design's face appearances again.
-    let mut appearance = app.viewport.appearance.lock().unwrap_or_else(|e| e.into_inner());
+    // not scan the whole design's face appearances again. Drop the lock before building meshes so
+    // helpers such as `shown_mesh` can read `app.viewport.appearance` too.
     let preview_doc = crate::dialogs_motion::preview_doc(app);
     let scene_doc = preview_doc.as_deref().unwrap_or(&s.doc);
     let doc = std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&s.doc)) as usize;
     let colored = Colouring::of(s);
-    if appearance.doc != Some((doc, colored)) {
-        appearance.doc = Some((doc, colored));
-        appearance.faces = face_appearance_hashes(scene_doc);
-        // A design or colouring edit can key any body differently; the resolved looks whose
-        // key comes back unchanged are still reused.
-        appearance.keys.clear();
-    }
-    // Each body's appearance key, whether it is faded, and its slots, allocated before the
-    // scene's palette is copied so its stable prefix covers them (the colours are written in the
-    // loop below, into both the arena and the scene's palette). Copies of a part placed
-    // more than once that look the same share its slots: a slot per face of every placement
-    // filled the palette (`MAX_PALETTE`) at a hundred placements of a large assembly, and the
-    // rest were drawn in one grey, without edges.
-    let mut copy_keys: std::collections::HashMap<(usize, u64, bool), String> = std::collections::HashMap::new();
-    let keyed: Vec<_> = shown
-        .iter()
-        .map(|b| {
-            // A disabled placement's bodies are drawn see-through, as faded ones are.
-            let faded = body_faded(app, b, &active_bodies) || isolate_ghost(app, &b.name).is_some() || app.session.body_disabled(&b.name);
-            let display = app.display_opacity(&b.name);
-            // (the Weld panel's preview changes colour with no edit of the design)
-            let identity = match appearance.keys.get(&b.name).copied().filter(|_| !crate::dialogs_weld::is_preview(app, &b.name)) {
-                Some(key) => key,
-                None => {
-                    let key = body_appearance_key(scene_doc, b, &appearance.faces, colored);
-                    appearance.keys.insert(b.name.clone(), key);
-                    key
-                }
-            };
-            let identity = at_display_key(identity, display);
-            let copy = b
-                .placed_definition()
-                // A copy drawn finer than the others (zoomed in on) is drawn from its own plan, in
-                // its face slots: shared, they would name no motion, and a joint drag would leave it.
-                .filter(|_| repeated_copy(app, b) && refined(app, b).is_none())
-                .map(|definition| (definition, at_display_key(look_key(scene_doc, b, &appearance.faces, colored), display)));
-            let slots = match copy {
-                Some((definition, look)) => {
-                    let key = copy_keys.entry((definition, look, faded)).or_insert_with(|| format!("\u{0}placed {definition:x} {look:x} {faded}"));
-                    arena.shared(&b.name, key, b.body.face_count())
-                }
-                None => arena.body(&b.name, b.body.face_count()),
-            };
-            // A mesh body set to show its triangle edges (`body.triangle_edges`) takes a slot of
-            // its own for them; no other body takes one.
-            let triangle_edge = if b.body.is_mesh() && s.doc.triangle_edge_bodies.contains(&b.name) { arena.triangle_edge(&b.name) } else { None };
-            (faded, identity, slots, copy, triangle_edge)
-        })
-        .collect();
-    drop(copy_keys);
+    let keyed: Vec<_> = {
+        let mut appearance = app.viewport.appearance.lock().unwrap_or_else(|e| e.into_inner());
+        if appearance.doc != Some((doc, colored)) {
+            appearance.doc = Some((doc, colored));
+            appearance.faces = face_appearance_hashes(scene_doc);
+            // A design or colouring edit can key any body differently; the resolved looks whose
+            // key comes back unchanged are still reused.
+            appearance.keys.clear();
+        }
+        // Each body's appearance key, whether it is faded, and its slots, allocated before the
+        // scene's palette is copied so its stable prefix covers them (the colours are written in the
+        // loop below, into both the arena and the scene's palette). Copies of a part placed
+        // more than once that look the same share its slots: a slot per face of every placement
+        // filled the palette (`MAX_PALETTE`) at a hundred placements of a large assembly, and the
+        // rest were drawn in one grey, without edges.
+        let mut copy_keys: std::collections::HashMap<(usize, u64, bool), String> = std::collections::HashMap::new();
+        let keyed: Vec<_> = shown
+            .iter()
+            .map(|b| {
+                // A disabled placement's bodies are drawn see-through, as faded ones are.
+                let faded = body_faded(app, b, &active_bodies) || isolate_ghost(app, &b.name).is_some() || app.session.body_disabled(&b.name);
+                let display = app.display_opacity(&b.name);
+                // (the Weld panel's preview changes colour with no edit of the design)
+                let identity = match appearance.keys.get(&b.name).copied().filter(|_| !crate::dialogs_weld::is_preview(app, &b.name)) {
+                    Some(key) => key,
+                    None => {
+                        let key = body_appearance_key(scene_doc, b, &appearance.faces, colored);
+                        appearance.keys.insert(b.name.clone(), key);
+                        key
+                    }
+                };
+                let identity = at_display_key(identity, display);
+                let copy = b
+                    .placed_definition()
+                    // A copy drawn finer than the others (zoomed in on) is drawn from its own plan, in
+                    // its face slots: shared, they would name no motion, and a joint drag would leave it.
+                    .filter(|_| repeated_copy(app, b) && refined(app, b).is_none())
+                    .map(|definition| (definition, at_display_key(look_key(scene_doc, b, &appearance.faces, colored), display)));
+                let slots = match copy {
+                    Some((definition, look)) => {
+                        let key =
+                            copy_keys.entry((definition, look, faded)).or_insert_with(|| format!("\u{0}placed {definition:x} {look:x} {faded}"));
+                        arena.shared(&b.name, key, b.body.face_count())
+                    }
+                    None => arena.body(&b.name, b.body.face_count()),
+                };
+                // A mesh body set to show its triangle edges (`body.triangle_edges`) takes a slot of
+                // its own for them; no other body takes one.
+                let triangle_edge =
+                    if b.body.is_mesh() && s.doc.triangle_edge_bodies.contains(&b.name) { arena.triangle_edge(&b.name) } else { None };
+                let resolved = match appearance.bodies.get(&b.name) {
+                    Some((key, resolved)) if *key == identity => resolved.clone(),
+                    _ => {
+                        let resolved = std::sync::Arc::new(resolve_appearance(app, scene_doc, b));
+                        appearance.bodies.insert(b.name.clone(), (identity, resolved.clone()));
+                        resolved
+                    }
+                };
+                (faded, slots, copy, triangle_edge, resolved)
+            })
+            .collect();
+        // Every shown body has its entries, so only a larger map holds bodies no longer shown.
+        if appearance.bodies.len() > shown_names.len() || appearance.keys.len() > shown_names.len() {
+            let names: std::collections::HashSet<&str> = shown_names.iter().copied().collect();
+            appearance.bodies.retain(|name, _| names.contains(name.as_str()));
+            appearance.keys.retain(|name, _| names.contains(name.as_str()));
+        }
+        keyed
+    };
     // Each repeated part's faces as its copies in one look draw them, worked out for the first
     // copy: the copies share the part's slots ([`CopyLook`]), so the rest would write the same.
     let mut copy_looks: std::collections::HashMap<(usize, u64, bool, crate::gpu::PaletteIndex, u32), CopyLook> = std::collections::HashMap::new();
@@ -4601,22 +4660,10 @@ fn body_scene(
     sc.defer_block_edges = shaded && edges && !hidden_edges && !markers && instances.edges.is_none();
     let mut thread_budget = solidcraft_engine::cosmetic_threads::Budget::default();
     let bead_looks = if app.preferences.process_textures && shaded { s.weld_bead_looks() } else { Default::default() };
-    for (b, (faded, identity, slots, copy, triangle_edge)) in shown.into_iter().zip(keyed) {
+    for (b, (faded, slots, copy, triangle_edge, resolved)) in shown.into_iter().zip(keyed) {
         // What an Isolate hid, shown as its edges: faint edges, no faces, never from a plan or an
         // instance (whose faces those draw).
         let wire = wire_ghost(app, b);
-        let resolved = match appearance.bodies.get(&b.name) {
-            Some((key, resolved)) if *key == identity => resolved.clone(),
-            _ => {
-                let resolved = std::sync::Arc::new(resolve_appearance(app, scene_doc, b));
-                appearance.bodies.insert(b.name.clone(), (identity, resolved.clone()));
-                #[cfg(test)]
-                {
-                    appearance.resolved = appearance.resolved.saturating_add(1);
-                }
-                resolved
-            }
-        };
         let display = resolved.display;
         let ghost_edge = || {
             let [r, g, b, _] = edge_col;
@@ -4888,12 +4935,6 @@ fn body_scene(
         if whole {
             published.push(run);
         }
-    }
-    // Every shown body has its entries, so only a larger map holds bodies no longer shown.
-    if appearance.bodies.len() > shown_names.len() || appearance.keys.len() > shown_names.len() {
-        let names: std::collections::HashSet<&str> = shown_names.iter().copied().collect();
-        appearance.bodies.retain(|name, _| names.contains(name.as_str()));
-        appearance.keys.retain(|name, _| names.contains(name.as_str()));
     }
     (sc.instanced, sc.instance_rows) = instances.finish(app, whole);
     if whole && let Ok(mut m) = app.viewport.edge_placements.lock() {
@@ -10251,6 +10292,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     // Shift lights one letter of a text, not the whole text.
     crate::sketch_text::one_letter().hash(&mut h);
     app.viewport.hover_plane.hash(&mut h);
+    app.hovered_sketch_plane.hash(&mut h);
     app.viewport.hover_origin.hash(&mut h);
     // The hovered joint lights the geometry it uses (#27919).
     crate::joint_references::hovered_joint(app).hash(&mut h);
@@ -11022,6 +11064,17 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 *base
             };
             quad(&mut sc, q, fill, if selected { t.sel_edge } else { t.origin_plane_edge }, through);
+        }
+        // Draw the solved plane itself, including offsets and component placement.
+        // Like a hidden Origin hover it never enters the pick lists or saved visibility.
+        if let Some((uid, id)) = app.hovered_sketch_plane
+            && uid == app.session.uid
+            && app.session.active_sketch == Some(id)
+            && let Some(ss) = st.sketch(id)
+        {
+            let plane = ss.plane;
+            let (_, corners) = component_origin_quad("", &plane, origin_plane_size_at(app, plane.origin));
+            quad(&mut sc, &corners, t.origin_plane_hover, t.origin_plane_edge, true);
         }
         // The Origin item whose Browser row is under the pointer (#15658): a drawn one lights up
         // below; a hidden one is drawn lit for the hover only, and stays out of the pick lists.
@@ -11937,19 +11990,21 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     && own.is_some_and(|slots| hover_face_instances.add(app, b, slots.face(*index)));
                 if draw_fill && !reused {
                     let lit = shown(b);
-                    // Otherwise it is lit in the colour the model draws it in: its own look, else the
-                    // component's colour when colouring by component, else the body's.
-                    let preview_doc = crate::dialogs_motion::preview_doc(app);
-                    let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
-                    let resolved = resolve_appearance(app, doc, b);
-                    let base = resolved.component.or(resolved.body).unwrap_or(Tokens::get().body);
-                    for &f in patch.iter().filter(|f| !face_selected(**f)) {
-                        match own {
-                            Some(slots) => {
+                    match own {
+                        Some(slots) => {
+                            for &f in patch.iter().filter(|f| !face_selected(**f)) {
                                 let slot = slots.face(f);
                                 mesh_faces(&lit, |t| t as usize == f, |p, n| feedback.hover_face_tri(p, n, slot));
                             }
-                            None => {
+                        }
+                        None => {
+                            // Otherwise it is lit in the colour the model draws it in: its own look, else the
+                            // component's colour when colouring by component, else the body's.
+                            let preview_doc = crate::dialogs_motion::preview_doc(app);
+                            let doc = preview_doc.as_ref().unwrap_or(&app.session.doc);
+                            let resolved = cached_appearance(app, doc, b);
+                            let base = resolved.component.or(resolved.body).unwrap_or(Tokens::get().body);
+                            for &f in patch.iter().filter(|f| !face_selected(**f)) {
                                 let c = resolved.face_looks.get(&f).map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]));
                                 face_tris(
                                     &mut feedback,
@@ -12469,7 +12524,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         drag_layer::follow(app)
     };
     refresh_layout(app, ui.ctx());
-    let resp = ui.interact(rect, ui.scope_id().with("viewport"), Sense::click_and_drag());
+    // Form mode edits its cage in this view, as a sketch is edited here: the Form's transform
+    // gizmo takes its drag before the view's camera does, and the view's picks are the cage's.
+    let form = crate::forms_prototype::open(app).then(|| crate::forms_prototype::view_pre(app, ui, rect));
+    // In Form mode the view takes clicks but no drags: a drag on the cage or its gizmo is the Form's.
+    let sense = if form.is_some() { Sense::click() } else { Sense::click_and_drag() };
+    let resp = ui.interact(rect, ui.scope_id().with("viewport"), sense);
     let design_dragged = egui::DragAndDrop::has_payload_of_type::<crate::parts_library::Dragged>(ui.ctx());
     let flat = crate::dialogs_sheet::flat_active(app);
     if !flat {
@@ -12609,6 +12669,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // empty `hits` means empty space only where it ran (`picked`).
     let picked = hover.filter(|_| {
         !brush_pointer
+            && form.is_none()
             && inside
             && app.viewport.boxsel.is_none()
             && !sketch_dragging(app)
@@ -12719,6 +12780,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         rotating,
         app.tool.is_none()
             && app.dialog.is_none()
+            && form.is_none()
             && !joint_handle_pointer
             && ui.is_enabled()
             && !held
@@ -12744,6 +12806,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     app.viewport.quiet_motion = still.then(|| QuietMotion::record(app, ui, &resp, rect, axes, proj)).flatten();
     // A part dragged in from the parts library: where it lands, and the insert on release.
     let drop_at = crate::parts_library::view_drop(app, ui, rect, &proj);
+    // The Form's cage goes in this frame's preview scene.
+    if form.is_some() {
+        crate::forms_prototype::view_scene(app, &proj);
+    }
     // The picture may run past the view's own rectangle (the focused view of a tiled window).
     let paint = app.viewport.bleed.take().unwrap_or(rect);
     let layer = ui.layer_id();
@@ -12921,6 +12987,17 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 
     // ---- interaction ----
+    // Form mode: the cage takes the pointer, as it did in the Form's own view. The design's
+    // picking, selection and menus wait for Finish or Cancel: the rest of this view's input sees
+    // no pointer, while its overlays, notices and readouts draw as in a sketch.
+    let (resp, hover, inside, primary_down, secondary_down) = if let Some(pre) = form {
+        let input =
+            CameraInput { hover, scroll, mods, middle, secondary_down, primary_down, primary_pressed, inside, axes, pinch, pan, primary_nav, mode };
+        crate::forms_prototype::view_post(app, ui, &proj, &input, pre);
+        (ui.interact(Rect::NOTHING, ui.scope_id().with("form_mode_inert"), Sense::hover()), None, false, false, false)
+    } else {
+        (resp, hover, inside, primary_down, secondary_down)
+    };
     if ui.input(|i| i.pointer.primary_pressed()) {
         app.viewport.menu_press = app.viewport.context_menu.is_some() && app.tool.as_ref().and_then(crate::sketch_dims::radial_box).is_some();
     }
@@ -14090,6 +14167,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // Captured handle motion is handled below, including the release frame.
             } else if crate::joint_drag::active(app) {
                 crate::joint_drag::to(app, &proj, p);
+                // A frame that stopped short of the pointer on its contact checks: the next goes on
+                // at once, with the pointer where it is.
+                if crate::joint_drag::behind(app) {
+                    ui.ctx().request_repaint();
+                }
                 // The rest of the frame (its overlays) reads the world shown: from the drag's
                 // first frame on, the one it began on, not the frame's placed again.
                 joint_motions::follow(app);

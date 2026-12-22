@@ -830,7 +830,11 @@ fn call_with_copy(
         }
         "untrim_face" => {
             let holes = p.get("holes").ok_or_else(|| bad("holes"))?;
-            let outer = p["outer"].as_bool().ok_or_else(|| bad("outer"))?;
+            // `true` / `false`, or `"full"` (#34053)
+            let outer = match &p["outer"] {
+                Value::String(full) if full == "full" => solidcore_ops::untrim::Outer::Full,
+                o => o.as_bool().ok_or_else(|| bad("outer"))?.into(),
+            };
             let in_place = p["in_place"].as_bool().ok_or_else(|| bad("in_place"))?;
             let pick = p.get("face").ok_or_else(|| bad("face"))?;
             let mut s = first()?;
@@ -1579,7 +1583,27 @@ fn run_case_with_records(
         let record: Record = serde_json::from_value(recs[name].clone())
             .map_err(|x| Stop::Fail(format!("{name}: record: {x}")))?;
         let trusted = how["trusted"].as_bool().unwrap_or(true);
-        match Body::from_record(&record, trusted) {
+        // `unchecked`: the record faces (sorted indices) built with "Certify geometry" off,
+        // read as SolidCraft reads them ([`Body::from_record_unchecked`])
+        let unchecked = match how.get("unchecked") {
+            None => None,
+            Some(v) => Some(
+                v.as_array()
+                    .and_then(|a| {
+                        a.iter()
+                            .map(|i| i.as_u64().and_then(|i| usize::try_from(i).ok()))
+                            .collect::<Option<Vec<usize>>>()
+                    })
+                    .ok_or_else(|| {
+                        Stop::Fail(format!("{name}: unchecked must be record face indices"))
+                    })?,
+            ),
+        };
+        let made = match &unchecked {
+            Some(faces) => Body::from_record_unchecked(&record, trusted, faces),
+            None => Body::from_record(&record, trusted),
+        };
+        match made {
             Ok((b, order)) => {
                 bodies.insert(
                     name.clone(),
@@ -1746,7 +1770,14 @@ fn run_case_with_records(
         expected.get("volume_increase_over"),
         expected.get("volume_increase_upper_mm3"),
     ) {
-        (None, None) => {}
+        (None, None) => {
+            if expected.get("volume_increase_lower_mm3").is_some() {
+                return Err(Stop::Fail(
+                    "volume_increase_lower_mm3 needs volume_increase_over and volume_increase_upper_mm3"
+                        .into(),
+                ));
+            }
+        }
         (Some(Value::String(baseline_name)), Some(Value::Number(upper))) => {
             let upper = upper.as_f64().ok_or_else(|| {
                 Stop::Fail("volume_increase_upper_mm3 must be finite and positive".into())
@@ -1756,6 +1787,21 @@ fn run_case_with_records(
                     "volume_increase_upper_mm3 must be finite and positive".into(),
                 ));
             }
+            // an optional lower bound, derived as the upper one is: the increase must reach it
+            let lower = match expected.get("volume_increase_lower_mm3") {
+                None => None,
+                Some(v) => match v.as_f64() {
+                    Some(lower) if lower.is_finite() && lower >= 0.0 && lower <= upper => {
+                        Some(lower)
+                    }
+                    _ => {
+                        return Err(Stop::Fail(
+                            "volume_increase_lower_mm3 must be finite, not negative and at most the upper bound"
+                                .into(),
+                        ))
+                    }
+                },
+            };
             let baseline = bodies
                 .get(baseline_name)
                 .ok_or_else(|| Stop::Fail(format!("no volume baseline body {baseline_name}")))?;
@@ -1770,6 +1816,10 @@ fn run_case_with_records(
                         diffs.push(format!(
                         "volume increase {increase} over {baseline_name} must be positive and at most {upper} mm³"
                     ));
+                    } else if let Some(lower) = lower.filter(|&lower| increase < lower) {
+                        diffs.push(format!(
+                            "volume increase {increase} over {baseline_name} must be at least {lower} mm³"
+                        ));
                     }
                 }
                 None => diffs.push("volume increase not measured".into()),
@@ -2296,6 +2346,28 @@ fn relative_volume_expectation_requires_a_positive_bounded_increase() {
     assert!(
         matches!(run(&e), Err(Stop::Fail(why)) if why.contains("volume increase 100") && why.contains("at most 99"))
     );
+
+    // the box grows by 100 mm³: a lower bound at or under it passes, one above it fails, and one
+    // above the upper bound or negative is refused as a malformed case
+    e["expected"]["volume_increase_upper_mm3"] = serde_json::json!(100.0);
+    e["expected"]["volume_increase_lower_mm3"] = serde_json::json!(99.0);
+    assert!(run(&e).unwrap().is_none());
+    e["expected"]["volume_increase_lower_mm3"] = serde_json::json!(100.0);
+    assert!(run(&e).unwrap().is_none());
+    e["expected"]["volume_increase_upper_mm3"] = serde_json::json!(102.0);
+    e["expected"]["volume_increase_lower_mm3"] = serde_json::json!(101.0);
+    assert!(
+        matches!(run(&e), Err(Stop::Fail(why)) if why.contains("volume increase 100") && why.contains("at least 101"))
+    );
+    e["expected"]["volume_increase_lower_mm3"] = serde_json::json!(103.0);
+    assert!(matches!(run(&e), Err(Stop::Fail(why)) if why.contains("at most the upper bound")));
+    e["expected"]["volume_increase_lower_mm3"] = serde_json::json!(-1.0);
+    assert!(matches!(run(&e), Err(Stop::Fail(why)) if why.contains("not negative")));
+    e["expected"]
+        .as_object_mut()
+        .unwrap()
+        .remove("volume_increase_lower_mm3");
+    e["expected"]["volume_increase_upper_mm3"] = serde_json::json!(100.0);
 
     e["result"] = serde_json::json!([{"made": "baseline"}]);
     assert!(
