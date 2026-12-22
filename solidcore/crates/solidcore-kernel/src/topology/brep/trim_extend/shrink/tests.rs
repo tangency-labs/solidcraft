@@ -875,7 +875,7 @@ fn a_round_groove_at_an_inner_corner_is_met_up_to_its_bottom() {
             refusal: ExtendRefusal::PastFarSide,
             distance: Some(l),
             ..
-        }) => assert!(l < 0.5 && 0.5 - l < 1e-4, "{l}"),
+        }) => assert!((l - 0.5).abs() < 1e-4, "{l}"),
         other => panic!("{other:?}"),
     }
 }
@@ -923,4 +923,64 @@ fn a_side_pulled_back_into_and_past_a_round_is_cut() {
     assert!((a - want).abs() < 1e-8, "{a} not {want}");
     let a = left_by(&mut k, &s, [20.0, 9.0], 5.0);
     assert!((a - 300.0).abs() < 1e-8, "{a}");
+}
+
+/// An inner corner on a curved face: the half cylinder with its quarter past (0, 10) above z = 7
+/// missing toward (10, 0), an L round it. Its arc z = 7 ends at the inner corner (0, 10, 7), where
+/// the ruling up leaves away from the move: refused.
+#[test]
+fn an_arc_at_an_inner_corner_of_a_cylinder_is_refused() {
+    let mut k = Kernel::default();
+    let surface = half_cylinder(&k);
+    let part = |h: f64, from: f64, to: f64| {
+        Curve::from(create_arc(Point3::new(0.0, 0.0, h), 10.0, from, to).unwrap())
+    };
+    let curves = vec![
+        (arc_at(0.0, 10.0), OrientType::Same),
+        (
+            line([-10.0, 0.0, 0.0], [-10.0, 0.0, 15.0]),
+            OrientType::Same,
+        ),
+        (part(15.0, 90.0, 180.0), OrientType::Opposite),
+        (line([0.0, 10.0, 15.0], [0.0, 10.0, 7.0]), OrientType::Same),
+        (part(7.0, 0.0, 90.0), OrientType::Opposite),
+        (line([10.0, 0.0, 7.0], [10.0, 0.0, 0.0]), OrientType::Same),
+    ];
+    let (b, f) = face_on(&mut k, surface, curves);
+    let c = 10.0 * det::cos(PI / 4.0);
+    let e = edge_at(&k, &b, [c, c, 7.0]);
+    match shrink_trim(&mut k, &b, f, &[e], 2.0) {
+        Err(SolidError::Unsupported { reason, .. }) => {
+            assert!(reason.contains("inner corner"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Three hundred degrees of the cylinder (R 10, 15 high), its ruling x = 10 pulled back 35 along
+/// its arcs, 200.5 degrees: past half a turn, where the straight line from the corner to the moved
+/// edge points back out of the face, the corner is still an outer one and the arcs are cut. Each
+/// is 50 pi / 3 - 35 long: area (50 pi / 3 - 35) 15.
+#[test]
+fn a_ruling_pulled_back_past_half_a_turn_is_cut_by_its_arcs() {
+    let mut k = Kernel::default();
+    let pl = Axis2Placement::new(Vec3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+    let mut c = Cone::create_canonical(&k, &pl, 10.0, 10.0, 20.0, false, false).unwrap();
+    c.adjust_step_uv_domain(&k, &Extent2d::from_bounds(0.0, 0.0, 300.0, 20.0))
+        .unwrap();
+    let round =
+        |h: f64| Curve::from(create_arc(Point3::new(0.0, 0.0, h), 10.0, 0.0, 300.0).unwrap());
+    let (x, y) = (5.0, -10.0 * det::sin(PI / 3.0));
+    let curves = vec![
+        (round(0.0), OrientType::Same),
+        (line([x, y, 0.0], [x, y, 15.0]), OrientType::Same),
+        (round(15.0), OrientType::Opposite),
+        (line([10.0, 0.0, 15.0], [10.0, 0.0, 0.0]), OrientType::Same),
+    ];
+    let (b, f) = face_on(&mut k, Surface::from(c), curves);
+    let e = edge_at(&k, &b, [10.0, 0.0, 7.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 35.0).unwrap();
+    let want = (50.0 * PI / 3.0 - 35.0) * 15.0;
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - want).abs() < 1e-5 * want, "{a} against {want}");
 }

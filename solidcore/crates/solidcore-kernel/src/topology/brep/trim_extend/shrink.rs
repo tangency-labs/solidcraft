@@ -399,7 +399,7 @@ const PIECES_PER_SPAN: usize = 4;
 /// ([`side_met`]).
 enum Met {
     /// The edge at this place of the walk's loop, cut there.
-    Cut(usize, Cut),
+    Cut(usize, Box<Cut>),
     /// The corner before the edge at this place, which leaves it away from the move: an inner one.
     Inner(usize),
 }
@@ -514,25 +514,25 @@ fn turns_back(k: &Kernel, u: &Use, w: Point3, step: Vec3, tol: f64) -> Result<bo
 
 /// What the moved edge `moved`, whose end `end` (its parameter `end_t`) the picked edge's vertex
 /// `v` moved to, meets walking round the loop from the picked edge, `round` (the edge after it
-/// first), `before` it or after. Each corner the walk reaches is judged as the picked edge's own
-/// is: an edge that leaves it away from the move is an inner corner's ([`leaves_against`]); one
-/// the moved edge meets is cut there; one passed (shorter than the distance: a chamfer, a round at
-/// the corner, a groove's side) goes. `None` where it meets none, or passes an edge that itself
-/// turns back (a groove's round bottom: a far side, which the edge can be pulled back up to).
-/// `carry` makes the piece the moved edge is carried on by.
+/// first), `before` it or after. `step` is the unit direction the edge leaves `v` along in the
+/// surface: far round a curved face the chord to its end points elsewhere. Each corner the walk
+/// reaches is judged as the picked edge's own is: an edge that leaves it away from the move is an
+/// inner corner's ([`leaves_against`]); one the moved edge meets is cut there; one passed (shorter
+/// than the distance: a chamfer, a round at the corner, a groove's side) goes. `None` where it
+/// meets none, or passes an edge that itself turns back (a groove's round bottom: a far side,
+/// which the edge can be pulled back up to). `carry` makes the piece the moved edge is carried on
+/// by. A corner past a short edge is read by the chord to the moved edge ([`way_to`]), so past
+/// half a turn of a curved face it can be misread.
 fn side_met(
     k: &Kernel,
     round: &[Use],
     before: bool,
-    v: Point3,
+    (v, step): (Point3, Vec3),
     moved: &Curve,
     (end, end_t): (Point3, f64),
     carry: impl Fn() -> Result<Curve>,
     tol: f64,
 ) -> Result<Option<Met>> {
-    let step = (end - v)
-        .unitize()
-        .map_err(|_| unsupported("an edge whose end does not move"))?;
     let mut carried: Option<Curve> = None;
     let walk: Vec<(usize, &Use)> = if before {
         round.iter().enumerate().rev().collect()
@@ -557,7 +557,7 @@ fn side_met(
         }
         let found = cut(k, u, before, moved, (end, end_t), &mut carried, &carry, tol)?;
         if let Some(c) = found {
-            return Ok(Some(Met::Cut(i, c)));
+            return Ok(Some(Met::Cut(i, Box::new(c))));
         }
         let far = if before { u.start(k)? } else { u.end(k)? };
         if let Some(step) = way_to(k, moved, carried.as_ref(), far, tol)? {
@@ -791,11 +791,16 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
         // each side cut on the first edge the moved edge meets, walking round the loop away
         // from the picked edge: its neighbour, or past a neighbour shorter than the distance (a
         // chamfer or a round at the corner) the edge beyond, the edges passed dropped
+        // the way each end of the edge leaves its corner: into the face, square to the edge
+        let inward = |v: Point3, at_end: bool| -> Result<Vec3> {
+            let to_left = normal_at(k, &surf, &dom, v)?.cross(picked.direction(k, at_end)?);
+            Ok(if left { to_left } else { -to_left })
+        };
         let first = side_met(
             k,
             &round,
             true,
-            v0,
+            (v0, inward(v0, false)?),
             &moved,
             (m0, mt0),
             || carry(m0, away0),
@@ -805,7 +810,7 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
             k,
             &round,
             false,
-            v1,
+            (v1, inward(v1, true)?),
             &moved,
             (m1, mt1),
             || carry(m1, away1),
@@ -818,9 +823,10 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
         };
         let (Met::Cut(i0, c0), Met::Cut(i1, c1)) = (first, last) else {
             return Err(unsupported(
-                "it ends at an inner corner, where the next edge leaves away from the move and would have to be lengthened to meet the moved edge",
+                "it ends at or passes an inner corner, where an edge leaves away from the move and would have to be lengthened to meet the moved edge",
             ));
         };
+        let (c0, c1) = (*c0, *c1);
         let (Some(before), Some(after)) = (round.get(i0).cloned(), round.get(i1).cloned()) else {
             return Err(SolidError::invalid_input(OP, "the edges cut"));
         };
