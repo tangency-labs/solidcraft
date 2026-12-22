@@ -422,6 +422,18 @@ fn four_corner_rails_make_a_frustum_and_are_an_edit() {
     let m = measure(&s, "Frustum");
     assert!((m.volume - want).abs() < 1e-3 * want, "volume {} vs {want}", m.volume);
     assert!((m.bbox.min.x - 500.0).abs() < 1e-6 && (m.bbox.max.x - 510.0).abs() < 1e-6 && (m.bbox.min.z + 20.0).abs() < 1e-6, "{:?}", m.bbox);
+
+    // A solid loft an older version left leaning (`rails_leaning`) stays so through a redefine that
+    // gives its shape the same inputs, and is on its rails, with a word about it, after one that doesn't.
+    let leaning = |s: &Session| matches!(s.doc.find_feature("Railed").unwrap().kind, FeatureKind::Loft { rails_leaning: true, .. });
+    run(&mut s, "timeline.edit", json!({"feature": "Railed", "set": {"rails_leaning": true}}));
+    for (body, count, stays) in [("Frustum", 4, true), ("Renamed", 4, true), ("Renamed", 3, false)] {
+        let params =
+            json!({"sections": [{"sketch": "Big"}, {"sketch": "Small"}], "operation": "new", "body_name": body, "rails": rails(&ids[..count])});
+        let said = run(&mut s, "timeline.redefine", json!({"feature": "Railed", "command": "solid.loft", "params": params}));
+        assert_eq!(leaning(&s), stays, "{body} along {count} rails");
+        assert_eq!(said["note"].as_str().is_some_and(|n| n.contains("guide rails")), !stays, "{said}");
+    }
     let seventeen: Vec<String> = ids.iter().cycle().take(17).cloned().collect();
     assert!(s.execute("timeline.edit", &json!({"feature": "Railed", "set": {"rails": stored(&seventeen)}})).is_err());
 }
@@ -746,7 +758,8 @@ fn a_half_nose_lofted_along_rails_joins_its_mirror_image_on_x_0() {
 /// it) and made 2126.425270 mm2 of it.
 ///
 /// Opened now it is marked `rails_leaning` and keeps that shape, rebuilt too, without a word about
-/// a loft that came out differently. A redefine makes it anew, on its rails, and so is a new loft.
+/// a loft that came out differently. A redefine that changes none of its inputs keeps it too; one
+/// that does makes it anew, on its rails, and says so. A new loft is on its rails.
 #[test]
 fn a_loft_along_three_rails_saved_by_0_69_0_keeps_its_shape_until_it_is_edited() {
     let leaning = |s: &Session| match s.doc.find_feature("Loft").unwrap().kind {
@@ -788,7 +801,21 @@ fn a_loft_along_three_rails_saved_by_0_69_0_keeps_its_shape_until_it_is_edited()
     let fresh = run(&mut s, "inspect.measure", json!({"bodies": ["Fresh"]}))["bodies"][0]["area_mm2"].as_f64().unwrap();
     assert!((fresh - flat).abs() < 1e-6 * flat, "a new loft's walls are flat: {fresh}, wanted {flat}");
     assert!((area(&mut s) - saved).abs() < 1e-6 * saved, "the saved loft beside it is left alone");
-    run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": params("Skin")}));
-    assert!(!leaning(&s), "an edit makes it anew");
+    // An edit that leaves what it is made from as it was keeps its shape, and says nothing.
+    let same = run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": params("Skin")}));
+    assert!(leaning(&s), "the same loft again");
+    assert!(same.get("note").is_none(), "{same}");
+    assert!((area(&mut s) - saved).abs() < 1e-6 * saved, "edited without a change: {}", area(&mut s));
+    let mut named = params("Skin");
+    named["name"] = json!("Loft");
+    named["stays_surface"] = json!(false);
+    run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": named}));
+    assert!((area(&mut s) - saved).abs() < 1e-6 * saved, "nor does what it is kept as: {}", area(&mut s));
+    // The rails in another order are a changed input: made anew, and it says so.
+    let mut turned = params("Skin");
+    turned["rails"] = json!([rail("w2"), rail("w1"), rail("w3")]);
+    let moved = run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": turned}));
+    assert!(!leaning(&s), "a changed input makes it anew");
+    assert!(moved["note"].as_str().is_some_and(|n| n.contains("guide rails")), "{moved}");
     assert!((area(&mut s) - flat).abs() < 1e-6 * flat, "edited, its walls are flat: {}, wanted {flat}", area(&mut s));
 }
