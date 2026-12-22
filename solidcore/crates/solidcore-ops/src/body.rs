@@ -2628,7 +2628,8 @@ mod tests {
                     vec![
                         ([3.0, 4.0, 20.0], down, vec![10.0, 20.0]),
                         ([5.0, 5.0, 5.0], along, vec![5.0]),
-                        ([10.0, 4.0, 20.0], down, vec![10.0, 10.0, 20.0, 20.0]),
+                        // down the side x = 10: a stretch along a face is no hit
+                        ([10.0, 4.0, 20.0], down, vec![10.0, 20.0]),
                         ([50.0, 50.0, 20.0], down, vec![]),
                     ],
                     vec![
