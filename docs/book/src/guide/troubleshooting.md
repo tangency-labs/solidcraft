@@ -112,6 +112,10 @@ a design with hundreds of bodies.
   If there is no saved model it can read, you have to wait for the rebuild.
 - **`solidcraft-cli` and scripts wait for the rebuild.** Save the design with the new version
   before you use it in a script.
+- **A body that comes out differently** when this version rebuilds it is kept as it was saved, by two
+  features at the end of the history (**Remove Body1** and **Body1 Saved Model**). Edits of earlier
+  features don't change it, and SolidCraft says so when you make one. To see them, click **Use Rebuilt
+  Body** in that message, or right-click **Body1 Saved Model** in the History.
 - **A signed design** doesn't open from a saved model: SolidCraft rebuilds it from its history.
 
 ## Reset the settings
