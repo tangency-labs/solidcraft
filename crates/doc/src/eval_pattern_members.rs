@@ -55,7 +55,7 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
         FeatureKind::Move { copy: true, .. } | FeatureKind::FrameMember { .. } => {
             Ok(st.bodies.iter().filter(|body| body.feature == src.id).map(|body| Some(body_key(&body.name, &[]))).collect())
         }
-        FeatureKind::Rib { .. } => Ok(vec![None; more::rib_tools(vals, st, src, None)?.len()]),
+        FeatureKind::Rib { .. } => Ok(vec![None; more::rib_tools(doc, vals, st, src, None)?.len()]),
         _ => {
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
             let tools = feature_tools_with_constructor(

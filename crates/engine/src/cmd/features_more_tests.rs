@@ -586,6 +586,140 @@ fn rib_to_the_next_face_fills_the_corner() {
     assert!(rel(volume(&mut s), 7500.0 + 400.0) < 1e-6);
 }
 
+/// A plate ending at Z=0, with runs along X on the datum Z=10.
+fn inclined_rib_plate() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5,"body_name":"Base"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":10,"name":"R"}));
+    for (id, y) in [("l1", 10), ("l2", 20), ("miss", 35)] {
+        run(&mut s, "sketch.line", json!({"points":[[10,y],[30,y]],"ids":[id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+#[test]
+fn inclined_rib_and_web_keep_the_datum_and_hit_the_plate_7_5_mm_along_y() {
+    for (cmd, ids, dir, flip, count) in
+        [("solid.rib", json!(["l1"]), json!([0, 3, -4]), false, 1), ("solid.web", json!(["l1", "l2"]), json!([0, -6e-18, 8e-18]), true, 2)]
+    {
+        let mut s = inclined_rib_plate();
+        run(&mut s, cmd, json!({"sketch":"R","curves":ids,"thickness":"2 mm","direction":"custom","growth":dir,"flip":flip}));
+        let check = |s: &mut Session| {
+            let st = s.model.state();
+            assert_eq!(st.bodies.len(), 1);
+            let body = &st.body("Base").unwrap().body;
+            assert!(body.validity().is_empty(), "{:?}", body.validity());
+            // A 20 × 2 strip translated 12.5 mm. At constant Z the two sides are
+            // 2 / 0.8 = 2.5 mm apart, with the same slope all the way to the plate.
+            for i in 1..=count {
+                let y = f64::from(i) * 10.;
+                let on = |y, z| body.face_within(Vec3::new(20., y, z), 1e-6).unwrap().is_some();
+                assert!(on(y, 10.));
+                for z in [1., 5., 8.] {
+                    let mid = y + 7.5 - 0.75 * z;
+                    assert!(on(mid - 1.25, z) && on(mid + 1.25, z), "{cmd} at Z={z}");
+                }
+                assert_eq!(body.classify_point(Vec3::new(20., y + 7.5, 0.)).unwrap(), solidcraft_kernel::PointClass::Inside);
+            }
+            assert!(rel(volume(s), 8000. + 20. * 2. * 12.5 * f64::from(count)) < 1e-6);
+        };
+        check(&mut s);
+        check(&mut Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(rel(volume(&mut s), 8000.) < 1e-6);
+    }
+}
+
+#[test]
+fn inclined_rib_follows_an_edited_axis_and_a_saved_edge() {
+    use solidcraft_doc::{FeatureKind, ObjectRef, RibGrowth, construct::GeoRef};
+    let mut s = inclined_rib_plate();
+    let axis = |dy| json!({"name":"Lean","a":{"point":[0,0,10]},"b":{"point":[0,dy,6]}});
+    run(&mut s, "construct.axis.two_points", axis(3));
+    let p = json!({"sketch":"R","curves":["l1"],"thickness":2,"direction":"custom","growth":{"axis":"Lean"}});
+    run(&mut s, "solid.rib", p.clone());
+    assert!(rel(volume(&mut s), 8500.) < 1e-6);
+    run(&mut s, "timeline.rename", json!({"feature":"Lean","name":"Slope"}));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut s, "timeline.redefine", json!({"feature":"Slope","command":"construct.axis.two_points","params":axis(0)}));
+    assert!(rel(volume(&mut s), 8400.) < 1e-6);
+
+    let mut s = inclined_rib_plate();
+    let mut edge = p;
+    edge["growth"] = json!({"edge":[0,0,-2.5]});
+    edge["flip"] = json!(true);
+    run(&mut s, "solid.web", edge);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(matches!(
+        &reopened.doc.features.last().unwrap().kind,
+        FeatureKind::Rib { growth: Some(RibGrowth::Reference { line: ObjectRef(GeoRef::Edge { name: Some(_), .. }) }), .. }
+    ));
+    assert!(rel(volume(&mut reopened), 8400.) < 1e-6);
+    // The old point still lies on an edge. A lost name must not rebind there.
+    let mut broken = reopened.doc.as_ref().clone();
+    let id = broken.features.last().unwrap().id;
+    let FeatureKind::Rib { growth: Some(RibGrowth::Reference { line: ObjectRef(GeoRef::Edge { name, .. }) }), .. } =
+        &mut broken.feature_mut(id).unwrap().kind
+    else {
+        panic!("saved edge")
+    };
+    *name = Some("missing edge".into());
+    let lost = Session::new(broken);
+    let result = lost.model.results.iter().find(|r| r.id == id).unwrap();
+    assert!(result.error.as_deref().is_some_and(|e| e.contains("reselect the rib direction")), "{:?}", result.error);
+    let base = solidcraft_kernel::measure(&lost.model.state().body("Base").unwrap().body).unwrap().volume;
+    assert!(rel(base, 8000.) < 1e-6);
+}
+
+#[test]
+fn inclined_rib_mirror_reflects_the_growth_vector_and_keeps_it_unitless() {
+    let mut s = inclined_rib_plate();
+    run(&mut s, "document.units", json!({"units":"cm"}));
+    run(&mut s, "solid.rib", json!({"name":"Lean","sketch":"R","curves":["l1"],"thickness":"0.2 cm","direction":"custom","growth":[0,3,-4]}));
+    run(&mut s, "solid.mirror", json!({"features":["Lean"],"plane":{"origin":[0,20,0],"normal":[0,1,0]}}));
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1);
+    let b = &st.body("Base").unwrap().body;
+    for y in [17.5, 22.5] {
+        assert_eq!(b.classify_point(Vec3::new(20., y, 0.)).unwrap(), solidcraft_kernel::PointClass::Inside);
+    }
+    assert!(rel(volume(&mut s), 9000.) < 1e-6);
+}
+
+#[test]
+fn inclined_rib_checks_every_wall_and_never_substitutes_a_missing_direction() {
+    let mut s = inclined_rib_plate();
+    let before = s.doc.features.len();
+    for (ids, growth) in [
+        (json!(["l1", "miss"]), json!([0, 3, -4])),
+        (json!(["l1"]), json!([0, 3, 4])),
+        (json!(["l1"]), json!([1, 0, 0])),
+        (json!(["l1"]), json!([0, 0, 0])),
+        (json!(["l1"]), json!([0, 3])),
+        (json!(["l1"]), json!([0, 3, "4 mm"])),
+        (json!(["l1"]), json!({"axis":"Gone"})),
+        (json!(["l1"]), json!({"type":"edge","at":[0,0,-2.5],"name":"gone"})),
+        (json!(["l1"]), Value::Null),
+    ] {
+        let p = json!({"sketch":"R","curves":ids,"thickness":2,"direction":"custom","growth":growth});
+        assert!(s.execute("solid.web", &p).is_err(), "{p}");
+        assert_eq!(s.doc.features.len(), before);
+    }
+    // Retain a component along the run, including at the first face.
+    run(&mut s, "solid.rib", json!({"sketch":"R","curves":["l1"],"thickness":2,"direction":"custom","growth":[2,0,-4]}));
+    let st = s.model.state();
+    let b = &st.body("Base").unwrap().body;
+    assert!(b.face_within(Vec3::new(12.5, 10., 5.), 1e-6).unwrap().is_some());
+    assert!(b.face_within(Vec3::new(32.5, 10., 5.), 1e-6).unwrap().is_some());
+
+    // A circular edge can supply a revolve axis, but is not a straight growth line.
+    let mut s = inclined_rib_plate();
+    run(&mut s, "solid.cylinder", json!({"radius":5,"height":3,"base":[60,0,0]}));
+    let p = json!({"sketch":"R","curves":["l1"],"thickness":2,"direction":"custom","growth":{"edge":[60,5,3]},"flip":true});
+    assert!(s.execute("solid.rib", &p).is_err());
+}
+
 /// A rib's or a web's depth, or an Align's turn, given as no number or expression (a number past
 /// 1e9, `true`, a list) is refused naming it, never read as left out: before, a rib with
 /// `depth: 1e10` was built to the next face and an Align with `angle: true` moved without a turn,

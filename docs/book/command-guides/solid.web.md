@@ -11,11 +11,17 @@ Add a grid of thin walls from several open sketch lines at once, each filled out
 | Choice in the dialog | Meaning | Example or reason to choose it |
 | --- | --- | --- |
 | Curves | The open sketch lines, one wall per line. | Two crossing lines over a pocket. |
-| Direction | In plane: each wall fills within the sketch plane, Thickness across the plane. Normal: each wall grows along the sketch's normal, Thickness across its line. | Normal for walls standing in a pocket. |
+| Direction | **In plane** fills in the sketch plane. **Normal** grows along its normal. **Axis or edge** and **Vector** set a common direction for straight lines. | Normal for walls standing in a pocket. |
 | Thickness | How thick each wall is. It starts at 2 mm. | 0.080 in for the ribs of a lightened pocket. |
 | Depth | How far each wall fills from the sketch. Empty means to the next face of the part. | Leave it empty to run the walls down to the floor. |
 | Flip | Fill toward the other side of the sketch. | Turn it on if the preview grows away from the part. |
 | Extend ends (In plane only) | Off: each wall ends where its line ends. On: each line's open ends run on to the next face of the part, so a wall can reach the side even when its line stops short of it. A thin side can be skipped, so check the preview. It isn't shown when Direction is Normal. | Turn it on for In plane walls that meet a curved side. |
+
+#### Inclined walls
+
+Choose **Axis or edge** and select an axis, a straight edge or a sketch line. The wall follows that reference through edits. Choose **Vector** to enter unitless X, Y and Z components instead. Check the preview and use **Flip** to reverse the direction. Thickness is measured perpendicular to the wall. A fixed Depth measures travel along the chosen direction.
+
+Each straight line grows in the same direction. Leave Depth empty to stop each wall at its first support. If any wall misses the part, Web identifies the line. Adjust the direction or remove that line from the selection.
 
 #### Try it: divide a tray into four
 

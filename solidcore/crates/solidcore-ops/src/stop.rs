@@ -24,18 +24,18 @@ use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::{
     edgeuse_binormal_away_from, unit_direction, vertex_match_tolerance,
 };
-use solidcore::query::tangent_edge::{side_along, SideAlong};
+use solidcore::query::tangent_edge::{SideAlong, side_along};
 use solidcore::topology::edgeuse::p1 as eu1;
-use solidcore::topology::{edge, face, EdgeId};
+use solidcore::topology::{EdgeId, edge, face};
 use solidcore::{EntityRef, Point3, Vec3};
 use solidcore_record::brep::Brep as Record;
 
 use crate::body::Body;
-use crate::boolean::{boolean, imprint, imprint_edges, intersect_copies, union_all, BooleanOp};
+use crate::boolean::{BooleanOp, boolean, imprint, imprint_edges, intersect_copies, union_all};
 use crate::measure::{box_max_distance_to_point, points_meet};
 use crate::order::{self, Order};
 use crate::pick::{self, Miss};
-use crate::provenance::{self, Carrier, Provenance, FIRST_ID};
+use crate::provenance::{self, Carrier, FIRST_ID, Provenance};
 use crate::session::with_body;
 use crate::trim::remove_faces;
 use crate::{Error, Result};
@@ -822,16 +822,14 @@ fn runs_on_past(
     })?
 }
 
-/// How far a face's outward normal may be off the extrude's direction, or square to it, and
-/// still count as square or along (radians): a prism's cap is a plane whose normal the kernel
-/// gives to rounding.
-const CAP_ANGLE: f64 = 1e-7;
-
-/// The least normal angle a face may have and still face back along the extrude (a start cap).
-const START_CAP_ANGLE: f64 = std::f64::consts::PI - CAP_ANGLE;
+/// A prism's side runs along the travel, even when its caps are oblique. Require
+/// the whole normal interval to face forward or backward beyond rounding before
+/// calling a face a cap.
+const SIDE_ANGLE_TOLERANCE: f64 = 1e-7;
+const FAR_CAP_ANGLE: f64 = std::f64::consts::FRAC_PI_2 - SIDE_ANGLE_TOLERANCE;
 
 /// The largest normal angle a face may have and still turn the extrude back, not let it past.
-const BLOCKING_ANGLE: f64 = std::f64::consts::FRAC_PI_2 + CAP_ANGLE;
+const BLOCKING_ANGLE: f64 = std::f64::consts::FRAC_PI_2 + SIDE_ANGLE_TOLERANCE;
 
 /// What a face of a To Next prism ([`extrude_to_next`]) stands for through the booleans: the
 /// record faces of the prism it is a piece of, whether one of them is the start or the far cap,
@@ -931,14 +929,15 @@ pub enum ToNext {
     Mixed,
 }
 
-/// A solid extrude To Next: the straight prism `prism` (record order `order`, run along
+/// A solid extrude To Next: the prism `prism` (record order `order`, run along
 /// `along` from its start cap past every body) cut where each part of it first meets the
 /// material of `bodies` (solids, each with its record order). Each line of the prism along
 /// `along` keeps what lies before the first face of a body it crosses; where the profile starts
 /// inside the bodies' material it keeps what lies before the face it leaves by instead.
 ///
 /// The prism's caps are told by the kernel's proved normal angle with `along`: the start cap
-/// faces against it, the far cap with it. The bodies are united, the prism less them (the
+/// faces against it, the far cap with it. The caps may be oblique to the travel,
+/// while every side must run parallel to it. The bodies are united, the prism less them (the
 /// profile in air) and the prism within them (the profile inside) are the kernel's booleans,
 /// and of each the lumps holding a piece of the start cap are kept. Every face of a kept lump
 /// that is a piece of a body must face away from the start all over (the kernel's proved
@@ -975,8 +974,8 @@ pub fn extrude_to_next(
             Carrier::Face(i),
             Origin {
                 prism: BTreeSet::from([i]),
-                start: angle.is_some_and(|[lo, _]| lo >= START_CAP_ANGLE),
-                far: angle.is_some_and(|[_, hi]| hi <= CAP_ANGLE),
+                start: angle.is_some_and(|[lo, _]| lo > BLOCKING_ANGLE),
+                far: angle.is_some_and(|[_, hi]| hi < FAR_CAP_ANGLE),
                 ..Origin::default()
             },
         ));
@@ -1143,7 +1142,7 @@ fn starting(body: Body) -> Result<Option<Kept>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sweep::{extrude, Curve, DraftCorner};
+    use crate::sweep::{Curve, DraftCorner, extrude};
     use crate::{make_box, make_cone, make_cylinder, session};
 
     fn all_fixes() {
@@ -1211,9 +1210,11 @@ mod tests {
         }
         // A body out of the way cuts nothing.
         let aside = make_box([40.0, 40.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
-        assert!(stop_at_bodies(&wall, &order, &[&aside], &starts, up)
-            .unwrap()
-            .is_none());
+        assert!(
+            stop_at_bodies(&wall, &order, &[&aside], &starts, up)
+                .unwrap()
+                .is_none()
+        );
         // A block over the left half only, from z = 20 to 22, under a sheet across at z = 30:
         // the piece beside the block runs on over it up to z = 30. That is refused, never kept.
         let half = make_box([-1.0, -1.0, 20.0], [6.0, 2.0, 2.0]).unwrap();
@@ -1397,9 +1398,11 @@ mod tests {
         let half = folded(&[[-20.0, 10.0], [0.0, 20.0]], 20.0);
         let aside = folded(&[[40.0, 10.0], [60.0, 20.0]], 20.0);
         for body in [&half, &aside] {
-            assert!(stop_extension(&long, &order, &short, &inside, body)
-                .unwrap()
-                .is_none());
+            assert!(
+                stop_extension(&long, &order, &short, &inside, body)
+                    .unwrap()
+                    .is_none()
+            );
         }
         // A roof through the ring itself.
         let low = folded(&[[-20.0, 1.0], [20.0, 1.0]], 20.0);
@@ -1441,9 +1444,11 @@ mod tests {
         assert!((area - want).abs() < 1e-6 * want, "{area} vs {want}");
         assert!((b.bounds().unwrap().1[0] - 30.0).abs() < 1e-6);
         let part = make_box([30.0, 0.0, -5.0], [10.0, 5.0, 10.0]).unwrap();
-        assert!(stop_extension(&long, &order, &short, &inside, &part)
-            .unwrap()
-            .is_none());
+        assert!(
+            stop_extension(&long, &order, &short, &inside, &part)
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// An edge through corners of the surface is the far end where nothing plainly far meets it:
@@ -1525,9 +1530,11 @@ mod tests {
         let faces = |m: &[MetFirst]| m.iter().map(|m| m.face).collect::<Vec<_>>();
         let stop = make_box([30.0, 5.0, -2.0], [4.0, 6.0, 4.0]).unwrap();
         let (_, stop_order) = stop.to_record().unwrap();
-        assert!(stop_extension(&long, &order, &short, &inside, &stop)
-            .unwrap()
-            .is_none());
+        assert!(
+            stop_extension(&long, &order, &short, &inside, &stop)
+                .unwrap()
+                .is_none()
+        );
         let near = stop
             .face_at(&stop_order, [30.0, 8.0, 0.0], 1e-6)
             .unwrap()
@@ -1624,6 +1631,35 @@ mod tests {
         let (b, _) = Body::from_record(&n.record, true).unwrap();
         assert_eq!(n.from.len(), n.record.faces.len());
         (b.volume(1e-9).unwrap(), n.hit, n.inside)
+    }
+
+    /// Extruding a parallelogram across the wall thickness produces a prism
+    /// whose start and end are oblique to its growth. At y = 10 the run from
+    /// x = 0..20 has shifted 7.5 mm. Only the shifted span fits the support.
+    #[test]
+    fn a_prism_to_next_can_start_at_an_oblique_cap() {
+        all_fixes();
+        let a = [0.0; 3];
+        let b = [20.0, 0.0, 0.0];
+        let c = [50.0, 40.0, 0.0];
+        let d = [30.0, 40.0, 0.0];
+        let profile =
+            [(a, b), (b, c), (c, d), (d, a)].map(|(start, end)| Curve::Line { start, end });
+        let wall = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            2.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let stop = make_box([7.0, 10.0, -1.0], [24.0, 4.0, 4.0]).unwrap();
+        let (volume, hit, inside) = kept(next_of(&wall, &[&stop], [0.6, 0.8, 0.0]));
+        assert!(
+            (volume - 20.0 * 10.0 * 2.0).abs() < 1e-6 && hit == [0] && !inside,
+            "{volume} {hit:?}"
+        );
     }
 
     /// A 10 x 10 column from z = 0 run up To Next ends on the first face it meets: the volumes

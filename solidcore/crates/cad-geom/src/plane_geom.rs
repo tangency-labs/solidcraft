@@ -1,10 +1,53 @@
 //! The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
 //! from it.
 
-use cad_values::{Plane, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 
 use crate::aabb2::Aabb2;
 use crate::vec_geom::Vec3Geom;
+
+/// A straight segment translated in a given direction, with thickness measured
+/// perpendicular to the plane swept out by the segment.
+pub struct DirectedWall {
+    /// The plane of the wall, with the original segment on its x axis.
+    pub plane: Plane,
+    /// A plane normal to the travel, through the trailing end of the segment.
+    /// A travel beyond all supports measured from here clears them at both ends.
+    pub start: Plane,
+    end: Vec2,
+    step: Vec2,
+}
+
+impl DirectedWall {
+    /// Reject a missing direction or one parallel to the segment. Near parallel
+    /// travel cannot be distinguished reliably from a side of the resulting prism.
+    pub fn new([a, b]: [Vec3; 2], direction: Vec3, flip: bool) -> Option<Self> {
+        let along = direction.normalized()?;
+        let along = if flip { -along } else { along };
+        let plane = Plane::new(a, b - a, along)?;
+        let step = plane.dir_to_local(along);
+        if !step.y.is_finite() || step.y <= 1e-7 {
+            return None;
+        }
+        let start = Plane::from_normal(if step.x < 0.0 { b } else { a }, along)?;
+        Some(Self {
+            plane,
+            start,
+            end: Vec2::new((b - a).len(), 0.0),
+            step,
+        })
+    }
+
+    /// The wall's mid-section. Travel is measured along the specified direction,
+    /// retaining even its component along the run.
+    pub fn region(&self, travel: f64) -> Region2 {
+        let offset = self.step * travel;
+        Region2 {
+            outer: Loop2::polygon(&[Vec2::ZERO, self.end, self.end + offset, offset]),
+            holes: Vec::new(),
+        }
+    }
+}
 
 /// The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
 /// from it.

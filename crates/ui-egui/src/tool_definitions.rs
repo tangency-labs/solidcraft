@@ -39,17 +39,33 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::Rib { thickness, depth, flip, normal, extend, symmetric, .. } => {
-            let mut options = vec![Field::toggle("flip", "Flip", flip), Field::toggle("symmetric", "ui.symmetric", symmetric)];
-            if !*normal {
+        Kind::Rib { thickness, depth, flip, direction, vector, extend, symmetric, .. } => {
+            let mut options = vec![Field::toggle("flip", "Flip", flip)];
+            if *direction < 2 {
+                options.push(Field::toggle("symmetric", "ui.symmetric", symmetric));
+            }
+            if *direction == 0 {
                 options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
             }
-            vec![
-                Field::binary("direction", "Direction", normal, ["In plane", "Normal"]),
+            let by_vector = *direction == 3;
+            let mut fields = vec![
+                Field::choice("direction", "Direction", direction, &["In plane", "Normal", "ui.rib_direction_axis", "ui.rib_direction_vector"])
+                    .reveals(&["Axis"]),
+            ];
+            if by_vector {
+                let [x, y, z] = vector;
+                fields.extend([
+                    Field::expr("growth_x", "X", x, "").with_quantity(Quantity::Unitless),
+                    Field::expr("growth_y", "Y", y, "").with_quantity(Quantity::Unitless),
+                    Field::expr("growth_z", "Z", z, "").with_quantity(Quantity::Unitless),
+                ]);
+            }
+            fields.extend([
                 Field::positive("thickness", "Thickness", thickness, ""),
                 Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face")),
                 Field::section("feature_options", "Options", true, options),
-            ]
+            ]);
+            fields
         }
         Kind::Emboss { depth, deboss, offset_x, offset_y, angle } => vec![
             Field::expr("depth", "Depth", depth, ""),

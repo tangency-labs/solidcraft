@@ -26559,7 +26559,7 @@ fn pattern_seed_center(
             } else if matches!(src.kind, FeatureKind::Rib { .. }) {
                 // A rib is built against the bodies its sketch's frame shows, as its copies are.
                 let shown = targets_as_shown(st, src, &["*".to_string()])?;
-                for tool in more::rib_tools(vals, &shown, src, None)? {
+                for tool in more::rib_tools(doc, vals, &shown, src, None)? {
                     seed = seed.union(&tool.body.exact_bounds()?);
                 }
             } else {
@@ -29540,7 +29540,7 @@ fn pattern_tool_positions(
             .map(|body| Ok((Some(pattern_members::body_key(&body.name, &[])), pattern_markers::tool_positions(doc, st, src, &body.body)?)))
             .collect(),
         FeatureKind::Rib { .. } => {
-            let tools = more::rib_tools(vals, st, src, None)?;
+            let tools = more::rib_tools(doc, vals, st, src, None)?;
             tools.iter().map(|tool| Ok((None, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
         }
         _ => {
@@ -30787,7 +30787,7 @@ fn replay_planned(
             let shown = targets_as_shown(st, src, &["*".to_string()])?;
             for placement in placements {
                 let m = transform(placement)?;
-                for t in more::rib_tools(vals, &shown, src, Some(&m))? {
+                for t in more::rib_tools(doc, vals, &shown, src, Some(&m))? {
                     // Each copy's faces are named as the rib's, with the instance.
                     copies.push(Traced { lineage: t.lineage.map(|l| l.copied(src.id, placement.instance)), body: t.body, recipe: None });
                 }
