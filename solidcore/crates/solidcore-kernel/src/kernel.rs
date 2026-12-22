@@ -256,7 +256,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 86;
+const COUNTERS: usize = 87;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -360,6 +360,7 @@ pub struct WorkCounters {
     boundary_solve_cache_copies: Cell<u64>,
     derived_cache_tree_builds: Cell<u64>,
     face_trim_domains: Cell<u64>,
+    flat_wall_snapshots: Cell<u64>,
     heal_candidate_snapshots: Cell<u64>,
     heal_candidate_checks: Cell<u64>,
 }
@@ -1062,6 +1063,14 @@ impl WorkCounters {
         self.face_trim_domains.get()
     }
 
+    /// Snapshots of a skin's B-rep that its pass making flat walls planes took
+    /// (`flat_walls_as_planes`, #32999): one for the pass when every flat wall is replaced, so
+    /// this grows with the skins made, not with their walls. Not the fork's.
+    #[must_use]
+    pub fn flat_wall_snapshots(&self) -> u64 {
+        self.flat_wall_snapshots.get()
+    }
+
     /// Copies of a whole B-rep that the partial-coincidence heal took to try a candidate edit
     /// and roll it back if refused (`heal::partial_coincidence`'s rollback guard). A candidate
     /// its certification refuses takes none (#32995): with one copy each, the heal grew with
@@ -1165,6 +1174,7 @@ impl WorkCounters {
         self.boundary_solve_cache_copies.set(0);
         self.derived_cache_tree_builds.set(0);
         self.face_trim_domains.set(0);
+        self.flat_wall_snapshots.set(0);
         self.heal_candidate_snapshots.set(0);
         self.heal_candidate_checks.set(0);
     }
@@ -1487,6 +1497,12 @@ impl WorkCounters {
             .set(self.face_trim_domains.get().saturating_add(1));
     }
 
+    /// Counts one snapshot a pass making a skin's flat walls planes took.
+    pub fn add_flat_wall_snapshot(&self) {
+        self.flat_wall_snapshots
+            .set(self.flat_wall_snapshots.get().saturating_add(1));
+    }
+
     /// Counts one copy of a B-rep taken to try a partial-coincidence heal candidate.
     pub(crate) fn add_heal_candidate_snapshot(&self) {
         self.heal_candidate_snapshots
@@ -1605,6 +1621,7 @@ impl WorkCounters {
             boundary_solve_cache_copies,
             derived_cache_tree_builds,
             face_trim_domains,
+            flat_wall_snapshots,
             heal_candidate_snapshots,
             heal_candidate_checks,
         } = self;
@@ -1693,6 +1710,7 @@ impl WorkCounters {
             boundary_solve_cache_copies,
             derived_cache_tree_builds,
             face_trim_domains,
+            flat_wall_snapshots,
             heal_candidate_snapshots,
             heal_candidate_checks,
         ]
