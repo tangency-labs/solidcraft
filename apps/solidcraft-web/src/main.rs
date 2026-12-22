@@ -8,6 +8,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(target_arch = "wasm32")]
+mod ahead_worker;
+#[cfg(target_arch = "wasm32")]
 mod api;
 #[cfg(any(target_arch = "wasm32", test))]
 mod channel;
@@ -66,6 +68,12 @@ fn browser_switches_tabs(key: &str, ctrl: bool) -> bool {
 #[cfg(any(target_arch = "wasm32", test))]
 fn browser_owns_key(key: &str, ctrl: bool) -> bool {
     browser_switches_tabs(key, ctrl) || key == "F11"
+}
+
+/// An input event that only moves the pointer: it changes no setting (`store_prefs`).
+#[cfg(any(target_arch = "wasm32", test))]
+fn pointer_motion_only(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_) | egui::Event::PointerGone)
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -247,6 +255,11 @@ fn next_leave_marker(markers: &[Option<LeaveMarker>], owner: &str) -> Option<(us
 #[derive(Default, Debug)]
 struct PrefsWriter {
     written: Option<String>,
+    /// The next frame saves too, whatever its input: the frame after one with input, or after a
+    /// save that changed the settings. Some settings are recorded a frame after the input that
+    /// changed them (recent colours are shared at the start of the next frame), and that frame
+    /// may have only pointer motion.
+    trailing: bool,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -258,7 +271,26 @@ impl PrefsWriter {
             return None;
         }
         self.written = Some(prefs.clone());
+        self.trailing = true;
         Some(prefs)
+    }
+
+    /// Whether this frame compares the settings with those written (`store_prefs`): a frame with
+    /// input does, and so does the one after it or after a changed save ([`Self::trailing`]). A
+    /// frame with nothing but pointer motion otherwise doesn't: writing the settings out to
+    /// compare them took about a tenth of every frame while the pointer moved over the window.
+    fn due(&mut self, motion_only: bool) -> bool {
+        let trailing = std::mem::take(&mut self.trailing);
+        if motion_only {
+            return trailing;
+        }
+        self.trailing = true;
+        true
+    }
+
+    /// The browser's storage refused the settings: write them again at the next chance.
+    fn refused(&mut self) {
+        *self = Self { written: None, trailing: true };
     }
 
     /// The settings the tab holds after loading another tab's: the tab doesn't write them back.
@@ -527,6 +559,7 @@ mod web {
         full_url: Option<String>,
         api: Api,
         form_check_worker: Rc<crate::form_check_worker::FormCheckWorker>,
+        ahead_worker: Rc<crate::ahead_worker::AheadWorker>,
         files: Rc<Files>,
         /// When the last autosave attempt was made (seconds).
         autosaved_at: f64,
@@ -619,10 +652,13 @@ mod web {
         }
 
         /// A settings change goes to the browser's storage in the frame it is made, and from
-        /// there to the other open tabs (#8644). Input is what changes settings, so a frame
-        /// without any is skipped; eframe's own save still catches anything else.
+        /// there to the other open tabs (#8644). Input is what changes settings, so a frame with
+        /// none, or with only pointer motion, is skipped unless it follows one with input or a
+        /// changed save ([`crate::PrefsWriter::due`]): a setting recorded a frame late is saved in
+        /// that frame. eframe's own save still catches anything else.
         fn store_prefs(&mut self, ctx: &egui::Context) {
-            if !self.launch.persists() || ctx.input(|i| i.events.is_empty()) {
+            let motion_only = ctx.input(|i| i.events.iter().all(crate::pointer_motion_only));
+            if !self.launch.persists() || !self.prefs_writer.due(motion_only) {
                 return;
             }
             let Some(prefs) = self.persisted_prefs(Self::stored_prefs) else { return };
@@ -630,7 +666,7 @@ mod web {
             let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &prefs));
             if !matches!(stored, Some(Ok(()))) {
                 log::warn!("settings: the browser's storage did not take them; they are saved again later");
-                self.prefs_writer = crate::PrefsWriter::default();
+                self.prefs_writer.refused();
             }
         }
 
@@ -771,6 +807,8 @@ mod web {
             if self.files.ready.get() && !self.recents_synced {
                 self.recents_synced = true;
                 self.sync_recents();
+                // The start page may have drawn before the storage loaded, and kept "missing".
+                self.app.home.recheck_recent();
             }
             if !self.files.ready.get() || !self.files.incoming.borrow().is_empty() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1575,6 +1613,7 @@ mod web {
             self.fetch_drawing_fonts(ctx);
             self.app.logic(ctx);
             self.form_check_worker.poll(ctx);
+            self.ahead_worker.poll();
             self.api.poll();
             self.space_mouse.logic(&mut self.app, ctx);
             self.files_tick(ctx);
@@ -1758,6 +1797,7 @@ mod web {
                     options,
                     Box::new(move |cc| {
                         solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
+                        solidcraft_ui_egui::revision_dialog::set_local_offset_source(crate::browser_zone_offset);
                         solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
                         let files = Rc::new(Files::default());
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
@@ -1835,9 +1875,11 @@ mod web {
                         solidcraft_ui_egui::gpu::install_cpu_picture_renderer();
                         let (sender, receiver) = std::sync::mpsc::channel();
                         let form_check_worker = Rc::new(crate::form_check_worker::FormCheckWorker::default());
+                        let ahead_worker = Rc::new(crate::ahead_worker::AheadWorker::new(&cc.egui_ctx));
                         let mut app = SolveApp::new(Session::default(), services)
                             .with_control(receiver)
-                            .with_browser_form_check(form_check_worker.clone());
+                            .with_browser_form_check(form_check_worker.clone())
+                            .with_browser_ahead(ahead_worker.clone());
                         app.embedded = launch.embed;
                         app.embed_editor = launch.editor;
                         // Listening before reading: settings another tab writes from now on are
@@ -1898,6 +1940,7 @@ mod web {
                             full_url,
                             api,
                             form_check_worker,
+                            ahead_worker,
                             files,
                             autosaved_at: f64::NEG_INFINITY,
                             autosaved: None,
@@ -1982,6 +2025,51 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The frames that compare the settings: those with input, the frame after each, and every
+    /// frame after a save that changed them; not a run of pointer motion. A setting recorded a
+    /// frame after the click that made it (as recent colours are) is still saved in that frame,
+    /// with only pointer motion in it.
+    #[test]
+    fn a_setting_recorded_a_frame_late_is_saved_on_the_next_motion_frame() {
+        let mut writer = PrefsWriter::default();
+        let mut stored = Vec::new();
+        // Each frame: whether it had only pointer motion, and the settings as the app holds them.
+        let frames = [(true, "a"), (false, "a"), (true, "b"), (true, "b"), (true, "b"), (true, "c"), (false, "c"), (true, "c")];
+        let mut compared = Vec::new();
+        for (motion_only, prefs) in frames {
+            let due = writer.due(motion_only);
+            compared.push(due);
+            if due && let Some(written) = writer.take(prefs.to_string()) {
+                stored.push(written);
+            }
+        }
+        // The first frame is motion only and nothing went before it; the click (frame 2) writes
+        // "a"; frame 3 follows it and writes the late "b"; frame 4 follows that changed save and
+        // finds nothing new; frame 5 is skipped. "c", changed with nothing but motion and no
+        // input since, waits for the next frame with input (frame 7), as eframe's save would.
+        assert_eq!(compared, [false, true, true, true, false, false, true, true]);
+        assert_eq!(stored, ["a", "b", "c"]);
+        // A refused write is tried again in the next frame, motion or not.
+        writer.refused();
+        assert!(writer.due(true));
+        assert_eq!(writer.take("c".to_string()).as_deref(), Some("c"));
+    }
+
+    /// Only a frame with nothing but pointer motion (or the pointer leaving) counts as one; a
+    /// button, a key or a zoom doesn't, also among motion in the same frame.
+    #[test]
+    fn only_pointer_motion_skips_the_settings_save() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, Vec2};
+        let motion = [Event::PointerMoved(Pos2::new(1.0, 2.0)), Event::MouseMoved(Vec2::new(3.0, 4.0)), Event::PointerGone];
+        assert!(motion.iter().all(pointer_motion_only));
+        let press = Event::PointerButton { pos: Pos2::ZERO, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+        assert!(!pointer_motion_only(&press), "a drag's release saves");
+        assert!(!pointer_motion_only(&Event::Text("a".into())));
+        assert!(!pointer_motion_only(&Event::Zoom(1.1)));
+        let frame = [Event::PointerMoved(Pos2::ZERO), press];
+        assert!(!frame.iter().all(pointer_motion_only), "motion with a release in the same frame saves");
+    }
 
     #[test]
     fn link_query_decodes_once_and_embed_disables_persistence() {
@@ -2245,4 +2333,13 @@ mod tests {
             assert!(here.join(from).is_file(), "{served}: no {from}");
         }
     }
+}
+
+/// Seconds east of UTC now, from the browser's clock (`Date.getTimezoneOffset` gives minutes west):
+/// the date a new drawing revision gets is the user's own date.
+#[cfg(target_arch = "wasm32")]
+fn browser_zone_offset(_now: i64) -> Option<i64> {
+    let minutes_west = js_sys::Date::new_0().get_timezone_offset();
+    // A real zone is within a day of UTC; anything else is not an offset (the range makes the cast exact).
+    (minutes_west.is_finite() && minutes_west.abs() <= 1440.0).then(|| -(minutes_west.round() as i64) * 60)
 }

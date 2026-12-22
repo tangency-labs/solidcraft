@@ -626,13 +626,15 @@ fn revolved_spline_shell_distinguishes_wall_pole_from_cap() {
 /// 4π/3 · (4³ − 3³) = 154.98524…, 4718.98524….
 #[test]
 fn shell_keeps_a_closed_cavity_of_the_body_empty() {
-    // No errors, one body, valid: it has more shells than one (the cavity's walls).
+    // Each disconnected material region becomes a valid body; cavity voids stay empty.
     let valid = |s: &Session| {
         let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
         assert!(errors.is_empty(), "{errors:?}");
         let st = s.model.state();
-        assert_eq!(st.bodies.len(), 1, "one body");
-        assert!(st.bodies[0].body.validity().is_empty(), "{:?}", st.bodies[0].body.validity());
+        for body in &st.bodies {
+            assert!(body.body.validity().is_empty(), "{:?}", body.body.validity());
+            assert_eq!(body.body.material_region_count(), 1);
+        }
     };
     let block = |s: &mut Session| {
         run(s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 20, "operation": "new", "body_name": "Part"}))
@@ -644,6 +646,7 @@ fn shell_keeps_a_closed_cavity_of_the_body_empty() {
         run(&mut s, "solid.box", json!({"corner": [-15, -15, 5], "length": 30, "width": 30, "height": 10, "operation": "cut", "targets": ["Part"]}));
         run(&mut s, "solid.shell", json!({"faces": faces, "thickness": wall}));
         valid(&s);
+        assert_eq!(s.model.state().bodies.len(), if wall < 3.0 { 2 } else { 1 });
         let got = volume(&s);
         assert!((got - want).abs() < 1e-6 * want, "wall {wall}, open {faces}: shell volume {got}, want {want}");
         // The middle of the old cavity is empty.
@@ -672,7 +675,15 @@ fn shell_keeps_a_closed_cavity_of_the_body_empty() {
         (0.0, solidcraft_kernel::PointClass::Inside),
     ] {
         let state = s.model.state();
-        let class = state.bodies[0].body.classify_point(cad_values::Vec3::new(x, 0.0, 10.0)).unwrap();
+        let class = if state
+            .bodies
+            .iter()
+            .any(|b| b.body.classify_point(cad_values::Vec3::new(x, 0.0, 10.0)).unwrap() == solidcraft_kernel::PointClass::Inside)
+        {
+            solidcraft_kernel::PointClass::Inside
+        } else {
+            solidcraft_kernel::PointClass::Outside
+        };
         assert_eq!(class, want, "x {x}");
     }
 
@@ -701,9 +712,11 @@ fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
     assert!(near(saved, 18296.0), "shown as 0.64.0 saved it at first: {saved}");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("Part came out differently"), "{said}");
+    assert_eq!(opened.model.state().bodies.len(), 1, "only the saved whole remains");
     let kept = volume(&opened);
     assert!(near(kept, 18296.0), "kept as saved: {kept}");
     run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(opened.model.state().bodies.len(), 2, "outer wall and disconnected cavity skin");
     let rebuilt = volume(&opened);
     assert!(near(rebuilt, 9296.0), "{rebuilt}");
 }
