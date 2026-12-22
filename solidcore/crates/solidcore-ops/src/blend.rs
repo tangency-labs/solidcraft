@@ -9540,15 +9540,43 @@ pub fn fillet_variable_chain_from(
     knots: &[f64],
     radii: &[f64],
 ) -> Result<()> {
-    fillet_variable_chain_from_section(
-        body,
-        edges,
-        start,
-        degree,
-        knots,
-        radii,
-        RoundSection::RollingBall,
-    )
+    let round = |members: &[usize]| {
+        fillet_variable_chain_from_section(
+            body,
+            members,
+            start,
+            degree,
+            knots,
+            radii,
+            RoundSection::RollingBall,
+        )
+    };
+    if degree != 1 || radii.len() < 3 || edges.len() < 3 {
+        return round(edges);
+    }
+
+    // At a change of slope exactly on a tangent join, tracing the end
+    // member first can leave an invalid seam. After rollback, try once
+    // from the member with neighbours on both sides of the run. Only
+    // the solver order changes. The path, start and law stay the same.
+    let edits = body.edits_now();
+    let refusal = match round(edges) {
+        Err(e) if e.not_solid_test().is_some() || matches!(e, Error::NotSolid) => e,
+        result => return result,
+    };
+    let spans = fillet_chain_spans(body, &body.own_order(), edges, start)?;
+    let Some(lead) = spans.iter().find(|span| {
+        let [a, b] = span.interval;
+        a > 0.0 && b < 1.0 && (knots.contains(&a) || knots.contains(&b))
+    }) else {
+        return Err(refusal);
+    };
+    if lead.index == 0 {
+        return Err(refusal);
+    }
+    let mut members = edges.to_vec();
+    members.rotate_left(lead.index);
+    crate::body::expecting_unchanged(body, edits, || round(&members))
 }
 
 /// [`fillet_variable_chain_from`] building the round `section` ([`RoundSection`]) along the
