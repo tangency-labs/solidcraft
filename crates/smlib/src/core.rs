@@ -136,9 +136,9 @@ static POOL: Mutex<Pool<Kernel>> = Mutex::new(Pool { idle: Vec::new(), running: 
 static SHARED_MEMOS: Mutex<Option<solidcore_ops::session::SharedMemos>> = Mutex::new(None);
 
 /// Names this crate's fixes ([`fixes`]) to solidcore-ops' session, once: the kernels of its
-/// calls then run with the fixes this crate's own kernels run with ([`fresh`]). Without it
-/// solidcore-ops runs with every fix off, so a call the app makes through solidcore-ops (a
-/// measure, a planar boolean) ran on another kernel behaviour than the modelling beside it.
+/// calls then run with the fixes this crate's own kernels run with ([`fresh`]). A call the app
+/// makes through solidcore-ops before this runs with them too: the workspace builds
+/// solidcore-ops with its feature `all-fixes`.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
