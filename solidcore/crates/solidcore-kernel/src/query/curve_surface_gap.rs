@@ -4991,6 +4991,12 @@ fn bilinear_net(net: &Nurbs) -> Option<([V3<Ivl>; 3], f64)> {
 /// composes (its work grows with the square of it).
 const COMPOSED_MAX_DEGREE: usize = 32;
 
+/// Not upstream (#36256): [`COMPOSED_MAX_DEGREE`] for [`trim_same_parameter_gap_bound_near`],
+/// whose pairs are bisected at far more work where no composed bound answers: a cubic trim on a
+/// fitted surface of degree 6 by 10 composes to degree 51. No product goes past it: it is the
+/// largest degree whose binomials are all exact as an `f64` ([`BINOMIALS`]).
+const NEAR_MAX_DEGREE: usize = 56;
+
 /// Not upstream (#22930): the third case of [`structured_trim_gap_bound_as`], a bound at equal
 /// parameters, `max |C(s) - S(W(s))|` over `range` (with `ψ` the identity, also one of the
 /// trim image gap), for a curve and a trim that are chains of rational Bézier segments over
@@ -5142,7 +5148,8 @@ type BreakpointPair = [Vec<f64>; 2];
 
 /// The structure [`composed_trim_gap_bound`] asks of its data: the curve's breakpoints and
 /// the trim's, sharing endpoints or both covering `[lo, hi]`, and the net's distinct knots in
-/// `u` and `v`, or `None` where it does not apply. With `any_spline` (#17740) a curve or a
+/// `u` and `v`, or `None` where it does not apply. With `any_spline` (#17740:
+/// [`trim_same_parameter_gap_bound_near`], up to [`NEAR_MAX_DEGREE`]) a curve or a
 /// trim that is not a chain of Bézier segments is taken too ([`clamped`], [`bezier_segment`]
 /// works out its segments), and both must cover `[lo, hi]`; so is a net that is not a chain of
 /// Bézier patches in `u` or `v` (#36256: a fitted spline surface, [`net_patch`] works out its
@@ -5157,7 +5164,12 @@ fn composed_inputs(
     let degree =
         wn.p.checked_mul(net.p.checked_add(net.q)?)?
             .checked_add(cn.p)?;
-    if degree > COMPOSED_MAX_DEGREE || !(lo.is_finite() && hi.is_finite() && lo < hi) {
+    let most = if any_spline {
+        NEAR_MAX_DEGREE
+    } else {
+        COMPOSED_MAX_DEGREE
+    };
+    if degree > most || !(lo.is_finite() && hi.is_finite() && lo < hi) {
         return None;
     }
     if cn.pw.len() != 4 * cn.n
@@ -5462,6 +5474,12 @@ const COMPOSED_MAX_CUTS: usize = 16;
 /// bisection refuses one past a share of its net.
 const COMPOSED_CUT_PAST: f64 = 1.0e-10;
 
+/// Not upstream (#36256): [`COMPOSED_CUT_PAST`] at a knot inside the net where the ratio is
+/// refined: a share of 1e-10 of a quarter turn 10 mm in radius moves the bound by some 1e-8,
+/// half the zone of a 1e-7 mm tolerance. A piece cut at a knot passes it by a few roundings of
+/// the knot, well within this share of the span.
+const NEAR_CUT_PAST: f64 = 1.0e-13;
+
 /// [`composed_segment_bound`] on one piece of a segment: the curve's homogeneous points `cw`
 /// and the trim's `tw` (enclosures of the exact points), cut where the trim crosses a knot
 /// line of the net while `cuts` lasts, each part bounded and the larger bound kept.
@@ -5479,7 +5497,7 @@ fn composed_piece_bound(
     shown: &mut f64,
 ) -> Option<f64> {
     if *cuts > 0 {
-        if let Some(s) = knot_crossing(&tw, knots) {
+        if let Some(s) = knot_crossing(&tw, knots, refine.is_some()) {
             *cuts -= 1;
             let (c0, c1) = split_bezier(cw, s);
             let (t0, t1) = split_bezier(&tw, s);
@@ -5609,18 +5627,20 @@ fn composed_piece_bound(
 /// Not upstream (#17740): a bound on `max |G(σ)| / D(σ)` over `σ` in `[0, 1]`, for the
 /// polynomials `G` (three coordinates) and `D` in Bernstein form (enclosed coefficients, `D`
 /// positive), refined where [`composed_piece_bound`]'s bound `max_m |G_m| / min_m D_m` is
-/// loose. The bound of a part of `[0, 1]` is that ratio over the part's coefficients (de
-/// Casteljau at the part's middle, [`split_bezier`], each coefficient a convex combination of
-/// the ones before, enclosed); the part with the largest bound is cut in two until that bound
+/// loose. The bound of a part of `[0, 1]` is `L = max_m (|G_m| / D_m)` over the part's
+/// coefficients (de Casteljau at the part's middle, [`split_bezier`], each coefficient a convex
+/// combination of the ones before, enclosed); the part with the largest bound is cut in two until that bound
 /// is at most `refine.target`, or, once the largest value at an end of a part is past the
 /// target (the end coefficients are the polynomials' values there: `|G_0| / D_0` is the ratio
 /// at the part's start, a lower bound on its largest value), within `refine.floor` of that
 /// value, or `refine.pieces` parts are made. `shown` is that largest value: it starts at what
 /// the caller has seen of the ratio elsewhere on the range it bounds, and is raised to what
 /// the parts' ends show here. The answer is the largest bound of the parts, so
-/// it holds over `[0, 1]` whichever stop ends it: the Bernstein basis of each part is
-/// non-negative with sum 1 over that part, so there `|G| <= max_m |G_m|` and
-/// `D >= min_m D_m`. A coefficient's bound closes on the polynomial's range with the square of
+/// it holds over `[0, 1]` whichever stop ends it: the Bernstein basis `B_m` of each part is
+/// non-negative over that part, so there `|G| <= Σ |G_m| B_m <= L Σ D_m B_m = L D` (#36256: a
+/// gap that stays the same while the weights change along the part, as along an arc, is met at
+/// once, where the largest `|G_m|` over the least `D_m` is above it by the weights' spread).
+/// A coefficient's bound closes on the polynomial's range with the square of
 /// the part's length, so a few cuts bring the bound to the largest gap where the bound over
 /// `[0, 1]` overshoots it many times. A part whose `D` coefficients do not all show positive
 /// is cut like any other (its bound is infinite); `None` if one is left at the end or a bound
@@ -5640,20 +5660,20 @@ fn refined_ratio_bound(
         .collect::<Option<_>>()?;
     // (a part's bound, and the larger of the ratios at its two ends)
     let measure = |c: &[[Ivl; 4]]| -> Option<(f64, f64)> {
-        let least = c.iter().map(|x| x[3].lo).fold(f64::INFINITY, f64::min);
-        let mut most = 0.0_f64;
+        let mut upper = 0.0_f64;
         for x in c {
-            most = most.max(norm_upper(V3 {
+            let size = norm_upper(V3 {
                 x: x[0],
                 y: x[1],
                 z: x[2],
-            })?);
+            })?;
+            let d = x[3].lo;
+            upper = upper.max(if d > 0.0 && d.is_finite() {
+                (Ivl::from(size) / Ivl::from(d)).hi
+            } else {
+                f64::INFINITY
+            });
         }
-        let upper = if least > 0.0 && least.is_finite() {
-            (Ivl::from(most) / Ivl::from(least)).hi
-        } else {
-            f64::INFINITY
-        };
         let mut lower = 0.0_f64;
         for x in [c.first()?, c.last()?] {
             let d = x[3].hi;
@@ -5741,12 +5761,13 @@ fn past_end_slack(tw: &[[Ivl; 3]], net: &Nurbs, [ku, kv]: &[Vec<f64>; 2]) -> Opt
 
 /// Not upstream: for [`composed_piece_bound`], the parameter in `(0, 1)` at which to cut a
 /// trim piece (homogeneous `(U, V, Ω)` points `tw`) whose hull passes the span of the net's
-/// distinct knots `knots` it mostly lies in by more than [`COMPOSED_CUT_PAST`] of that span,
+/// distinct knots `knots` it mostly lies in by more than [`COMPOSED_CUT_PAST`] of that span
+/// (with `near`, at a knot inside the net, [`NEAR_CUT_PAST`]),
 /// in `u` first, then in `v`: where the piece's coordinate meets the knot it passes, found by
 /// bisection on the points' midpoints, or the middle where its ends do not straddle the knot.
 /// Any cut is sound (each part is bounded as it is); this one leaves the parts on either side
 /// of the knot. `None` where the hull passes no knot by that much.
-fn knot_crossing(tw: &[[Ivl; 3]], knots: &[Vec<f64>; 2]) -> Option<f64> {
+fn knot_crossing(tw: &[[Ivl; 3]], knots: &[Vec<f64>; 2], near: bool) -> Option<f64> {
     for (c, k) in knots.iter().enumerate() {
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
         for t in tw {
@@ -5764,10 +5785,17 @@ fn knot_crossing(tw: &[[Ivl; 3]], knots: &[Vec<f64>; 2]) -> Option<f64> {
             .partition_point(|&x| x <= middle)
             .saturating_sub(1);
         let (ka, kb) = (*k.get(a)?, *k.get(a + 1)?);
-        let slack = COMPOSED_CUT_PAST * (kb - ka);
-        let knot = if lo < ka - slack {
+        let slack = |inside: bool| {
+            let share = if near && inside {
+                NEAR_CUT_PAST
+            } else {
+                COMPOSED_CUT_PAST
+            };
+            share * (kb - ka)
+        };
+        let knot = if lo < ka - slack(a > 0) {
             ka
-        } else if hi > kb + slack {
+        } else if hi > kb + slack(a + 1 < spans) {
             kb
         } else {
             continue;
@@ -5998,11 +6026,12 @@ fn patch_speeds(
     (lu.is_finite() && lv.is_finite()).then_some((lu, lv))
 }
 
-/// Pascal's triangle up to [`COMPOSED_MAX_DEGREE`] (0 past each row's end), made once. Each
+/// Pascal's triangle up to [`NEAR_MAX_DEGREE`] (0 past each row's end), made once. Each
 /// `C(n, k)` is the product `Π_{i=1..k} (n - k + i) / i` in integers: after `i` factors it is
 /// `C(n - k + i, i)`, so each division is exact, and the largest value before one,
-/// `i C(n - k + i, i)`, is at most `32 C(32, 16)`, far below `2^53` (each is exact as an `f64`).
-static BINOMIALS: std::sync::LazyLock<[[f64; COMPOSED_MAX_DEGREE + 1]; COMPOSED_MAX_DEGREE + 1]> =
+/// `i C(n - k + i, i)`, is at most `56 C(56, 28)`, far below `2^64`. The largest entry,
+/// `C(56, 28) = 7648690600760440`, is below `2^53`, so each is exact as an `f64`.
+static BINOMIALS: std::sync::LazyLock<[[f64; NEAR_MAX_DEGREE + 1]; NEAR_MAX_DEGREE + 1]> =
     std::sync::LazyLock::new(|| {
         core::array::from_fn(|n| {
             core::array::from_fn(|k| {
@@ -6014,7 +6043,7 @@ static BINOMIALS: std::sync::LazyLock<[[f64; COMPOSED_MAX_DEGREE + 1]; COMPOSED_
         })
     });
 
-/// `C(n, k)`, exactly; `None` past [`COMPOSED_MAX_DEGREE`] or for `k > n`.
+/// `C(n, k)`, exactly; `None` past [`NEAR_MAX_DEGREE`] or for `k > n`.
 fn binomial(n: usize, k: usize) -> Option<f64> {
     if k > n {
         return None;
@@ -6027,7 +6056,7 @@ fn binomial(n: usize, k: usize) -> Option<f64> {
 pub(super) fn bernstein_product(x: &[Ivl], y: &[Ivl]) -> Option<Vec<Ivl>> {
     let (a, b) = (x.len().checked_sub(1)?, y.len().checked_sub(1)?);
     let degree = a.checked_add(b)?;
-    if degree > COMPOSED_MAX_DEGREE {
+    if degree > NEAR_MAX_DEGREE {
         return None;
     }
     let mut out = vec![Ivl::from(0.0); degree + 1];
@@ -8609,6 +8638,9 @@ pub fn trim_same_parameter_gap_bound_near(
                         if let Some(bound) = net_bound_on_surface(composed.bound, pair.c_slack, off)
                         {
                             let shown = Ivl::from(composed.shown) - slack;
+                            if shown.lo > over {
+                                return Ok(Some(f64::INFINITY));
+                            }
                             let closed =
                                 shown.lo > enough && (Ivl::from(bound) - shown).hi <= floor;
                             if bound <= enough || closed {
@@ -14455,44 +14487,45 @@ mod tests {
         assert!(sampled <= g && g <= enough, "{g:e} for {sampled:e}");
     }
 
-    /// A bicubic patch about 70 by 60 mm, waved by 2 mm, with simple interior knots both ways
-    /// (as a STEP file's fitted spline surface has), a cubic trim across it with simple knots
+    /// A patch of degrees `p` by `q` about 70 by 60 mm, waved by 2 mm, with simple interior
+    /// knots both ways (as a STEP file's fitted spline surface has), a cubic trim across it with simple knots
     /// of its own, and a cubic edge curve over the same range near the trim's image, `lift` off
     /// it along `z` more at one control point: each edge point is the surface's at the trim's
     /// Greville parameters.
-    fn wavy_patch(lift: f64) -> (Kernel, Surface, Curve, Curve, [f64; 2]) {
+    fn wavy_patch(lift: f64, [p, q]: [usize; 2]) -> (Kernel, Surface, Curve, Curve, [f64; 2]) {
         use crate::nurbs::b_spline_surface::BSplineSurface;
         use crate::nurbs::srf_basic::Surface as NurbSurface;
         let k = Kernel::default();
-        let clamped_knots = |lo: f64, inner: &[f64], hi: f64| {
-            let mut u = vec![lo; 4];
+        let clamped_knots = |lo: f64, inner: &[f64], hi: f64, p: usize| {
+            let mut u = vec![lo; p + 1];
             u.extend_from_slice(inner);
-            u.extend([hi; 4]);
+            u.extend(vec![hi; p + 1]);
             u
         };
-        let greville = |u: &[f64], i: usize| (u[i + 1] + u[i + 2] + u[i + 3]) / 3.0;
-        let u = clamped_knots(0.0, &[1.0, 2.5, 4.0, 5.0], 7.0);
-        let v = clamped_knots(0.0, &[2.0, 3.0, 4.5], 6.0);
-        let net = (0..u.len() - 4)
+        let greville =
+            |u: &[f64], i: usize, p: usize| u[i + 1..=i + p].iter().sum::<f64>() / p as f64;
+        let u = clamped_knots(0.0, &[1.0, 2.5, 4.0, 5.0], 7.0, p);
+        let v = clamped_knots(0.0, &[2.0, 3.0, 4.5], 6.0, q);
+        let net = (0..u.len() - p - 1)
             .map(|i| {
-                (0..v.len() - 4)
+                (0..v.len() - q - 1)
                     .map(|j| {
-                        let (x, y) = (10.0 * greville(&u, i), 10.0 * greville(&v, j));
+                        let (x, y) = (10.0 * greville(&u, i, p), 10.0 * greville(&v, j, q));
                         let z = if (i + j) % 2 == 0 { 2.0 } else { -2.0 };
                         CPoint::new(x, y, z, 1.0)
                     })
                     .collect()
             })
             .collect();
-        let s = NurbSurface::new(net, 3, 3, u, v).unwrap();
+        let s = NurbSurface::new(net, p, q, u, v).unwrap();
         let s = Surface::from(BSplineSurface::from_nurb(s, false));
         let range = [0.0, 1.0];
         let inner: Vec<f64> = (1..40).map(|i| f64::from(i) / 40.0).collect();
-        let t = clamped_knots(0.0, &inner, 1.0);
+        let t = clamped_knots(0.0, &inner, 1.0, 3);
         let n = t.len() - 4;
         let uv: Vec<Point2> = (0..n)
             .map(|i| {
-                let g = greville(&t, i);
+                let g = greville(&t, i, 3);
                 Point2::new(0.5 + 6.0 * g, 0.75 + 4.5 * g * g)
             })
             .collect();
@@ -14517,11 +14550,12 @@ mod tests {
     /// #36256: an edge on a spline surface whose net has interior knots, neither a chain of
     /// Bézier patches, is bounded by [`trim_same_parameter_gap_bound_near`] without bisecting
     /// it, for a cutoff above its gap (the bound at most that cutoff) and for one below it (the
-    /// bound within `floor` of the gap); never under the gap sampled at equal parameters.
+    /// bound within `floor` of the gap); never under the gap sampled at equal parameters. On a
+    /// patch of degrees 6 by 10 too, where the pair composes to degree 51.
     #[test]
     fn an_edge_on_a_spline_surface_with_interior_knots_is_bounded_without_bisecting_it() {
-        for lift in [0.0, 0.05] {
-            let (k, s, edge, trim, range) = wavy_patch(lift);
+        for (lift, degrees) in [(0.0, [3, 3]), (0.05, [3, 3]), (0.05, [6, 10])] {
+            let (k, s, edge, trim, range) = wavy_patch(lift, degrees);
             let (_, _, net) = trim_data(&k, &s, &edge, &trim, range);
             assert!(!bezier_chain(&net.u, net.p, net.nu) && !bezier_chain(&net.v, net.q, net.nv));
             let sampled = sampled_same_parameter_gap(&k, &s, &edge, &trim, range);
@@ -14607,6 +14641,11 @@ mod tests {
             before,
             "bisected: {g:e} for {gap:e}"
         );
+        // (a gap shown past `over` is infinite, as the bisection answers it)
+        let cut = [0.25 * gap, 0.5 * gap];
+        let past = trim_same_parameter_gap_bound_near(&k, &s, &curve, &trim, range, floor, cut);
+        assert_eq!(past.unwrap(), Some(f64::INFINITY));
+        assert_eq!(k.work_counters.same_parameter_bisections(), before);
         // (the parameters' rounding, a few ulp of 50 mm, under the gap of 5e-4 mm)
         assert!(
             gap - 1e-12 <= g && g <= gap + floor + 1e-12,
@@ -14904,6 +14943,75 @@ mod tests {
         assert!((4.0 / 9.0..=0.45).contains(&cut), "{cut}");
         let two = refined_ratio_bound(&g, &d, refine(2), &mut 0.0).unwrap();
         assert!((0.5..=0.5 + 1e-12).contains(&two), "{two}");
+        // (#36256: `G = 0.4 D` with `D`'s coefficients `1, 1/4, 1`, a gap the same all along a
+        // piece whose weights change: its bound is 0.4 uncut, where the largest `|G_m|` over
+        // the least `D_m` is 1.6)
+        let d = [1.0, 0.25, 1.0];
+        let zero = vec![Ivl::from(0.0); 3];
+        let g = [
+            d.iter().map(|x| Ivl::from(0.4 * x)).collect(),
+            zero.clone(),
+            zero,
+        ];
+        let level = refined_ratio_bound(&g, &d.map(Ivl::from), refine(1), &mut 0.0).unwrap();
+        assert!((0.4..=0.4 + 1e-12).contains(&level), "{level}");
+    }
+
+    /// #36256: a trim that runs past a knot inside its net by 1e-11 of the span, on a flat net
+    /// 1 m long of two spans, its edge the trim's image: refined, the piece is cut at the knot and
+    /// its bound is that of a hull a rounding past it, where scaling the piece into the span
+    /// counts the net's speed times the overrun.
+    #[test]
+    fn a_trim_a_hair_past_a_knot_is_cut_there_where_the_bound_is_refined() {
+        let k = Kernel::default();
+        let pw = [0.0, 1000.0, 2000.0]
+            .iter()
+            .flat_map(|&x| [[x, 0.0, 0.0, 1.0], [x, 10.0, 0.0, 1.0]])
+            .flatten()
+            .collect();
+        let net = Nurbs {
+            p: 1,
+            q: 1,
+            nu: 3,
+            nv: 2,
+            u: vec![0.0, 0.0, 1.0, 2.0, 2.0],
+            v: vec![0.0, 0.0, 1.0, 1.0],
+            pw,
+        };
+        let end = 1.0 + 1e-11;
+        let trim = segment([[0.5, 0.5, 0.0, 1.0], [end, 0.5, 0.0, 1.0]]);
+        let curve = segment([[500.0, 5.0, 0.0, 1.0], [1000.0 * end, 5.0, 0.0, 1.0]]);
+        let bound = |refine| {
+            composed_trim_gap_bound_with(&k, &curve, &trim, &net, [0.0, 1.0], refine)
+                .unwrap()
+                .unwrap()
+                .bound
+        };
+        let refine = Refine {
+            target: 0.0,
+            floor: 0.0,
+            pieces: 4,
+        };
+        let (scaled, cut) = (bound(None), bound(Some(refine)));
+        assert!(scaled >= 1e-8, "{scaled:e}");
+        // (the net's speed bound, 2000 mm, times half [`FIT_MARGIN`] of the span, and roundings)
+        assert!(cut <= 2e-9, "{cut:e}");
+    }
+
+    /// #36256: every binomial up to [`NEAR_MAX_DEGREE`] is exact as an `f64`: Pascal's rule
+    /// holds in integers, and the largest is below `2^53`.
+    #[test]
+    fn binomials_are_exact_up_to_the_near_degree() {
+        let at = |n: usize, k: usize| binomial(n, k).unwrap() as u64;
+        for n in 1..=NEAR_MAX_DEGREE {
+            assert_eq!((at(n, 0), at(n, n)), (1, 1));
+            for k in 1..n {
+                assert_eq!(at(n, k), at(n - 1, k - 1) + at(n - 1, k), "{n} {k}");
+                assert!(at(n, k) < 1 << 53);
+            }
+        }
+        assert_eq!(at(56, 28), 7_648_690_600_760_440);
+        assert_eq!(binomial(NEAR_MAX_DEGREE + 1, 1), None);
     }
 
     /// The trim of degree 1 from `(u0, v)` to `(u1, v)` over `[0, 1]`.
