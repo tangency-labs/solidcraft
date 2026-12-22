@@ -10293,21 +10293,39 @@ fn press_pull_after_an_in_place_move_keeps_the_rotated_hole() {
     check(&s);
 }
 
-/// A return can have room in the flat while the other return lies in
-/// its path when folded. Pulling through that wall changes neither part.
+/// A pull across the gap between returns fits in the flat but hits the other
+/// return when folded. Keep the solid Join and warn that its flat is stale.
 #[test]
-fn press_pull_stops_at_an_opposing_return() {
+fn press_pull_into_an_opposing_return_keeps_the_solid_join() {
     let mut s = u_channel_with_returns("inside", "inside", false);
-    let before = flat(&mut s);
+    let before = s.model.state().surface_sheets[0].shown().regions;
     let initial = volume(&mut s);
     let (_, tip, _) = flat_face_points(&s)
         .into_iter()
         .find(|(_, point, normal)| normal.y > 0.9999 && (10.0..21.0).contains(&point.y))
         .expect("the end of the first return faces the second");
-    let error = s.execute("solid.press_pull", &json!({"face":[tip.x,tip.y,tip.z],"distance":8})).unwrap_err();
-    assert!(error.to_string().contains("overlap"), "{error}");
-    assert!((volume(&mut s) - initial).abs() < 1e-6);
-    assert_eq!(flat(&mut s)["outline"], before["outline"]);
+    let gap = [tip.x, 21.0, tip.z];
+    assert!(!contains(&s, gap));
+    run(&mut s, "solid.press_pull", json!({"face":[tip.x,tip.y,tip.z],"distance":8}));
+    let check = |s: &mut Session| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let warning = s.model.results.last().unwrap().warning.as_deref().unwrap_or_default();
+        assert!(warning.contains("can't include this change"), "{warning}");
+        assert!(volume(s) > initial && contains(s, gap));
+        assert_eq!(s.model.state().surface_sheets[0].shown().regions, before);
+        for export in flat_exports(s) {
+            let error = export.expect_err("the flat omits material added by the Join");
+            assert!(error.contains("would not match the part"), "{error}");
+        }
+    };
+    check(&mut s);
+
+    // A saved Join with the old key must still build when the feature is replayed.
+    let mut cache = s.model.saved(&s.doc).unwrap();
+    cache.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = json!("0000000000000000");
+    let mut reopened = Session::opened((*s.doc).clone(), Some(&cache));
+    assert!(reopened.model.last_recomputed > 0);
+    check(&mut reopened);
 }
 
 /// Every flat face of a sheet takes an attached sketch (#495): its panels, the rims along the

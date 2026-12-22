@@ -3419,11 +3419,11 @@ pub(super) fn surface_sheet_join(
             };
             if let Some((mut grown, added)) = sk.join_rims(&panels, &local, (lo, hi), &regions)? {
                 let prev = std::mem::take(&mut grown.parts);
-                let solid = grown.build()?;
+                // A saved Join may have built as an ordinary solid with a flat-pattern warning.
+                // Keep that path available until the entire strip is verified on the rebuilt sheet.
+                let Ok(solid) = grown.build() else { return Ok(Vec::new()) };
                 if !cad_geom::profile::area_change_matches(&sk.regions, &grown.regions, added, 1e-6) {
-                    return Err(DocError::Invalid(
-                        "Press Pull cannot add the full strip to the blank. Check for overlap with a bend, cut or another panel.".into(),
-                    ));
+                    return Ok(Vec::new());
                 }
                 let name = grown.body.clone();
                 install_surface_sheet(st, i, grown, solid, &prev)?;

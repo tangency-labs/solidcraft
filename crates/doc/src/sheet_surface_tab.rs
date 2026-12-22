@@ -41,7 +41,8 @@ impl SurfaceSheet {
     /// Resolve all selected faces before changing any panel. A tall face on
     /// another flange can share a support plane, but not the same free edge.
     /// Return the staged sheet and expected blank area increase for the caller
-    /// to check during its single rebuild.
+    /// to check during its single rebuild. If the sheet cannot take the
+    /// whole extension, leave the original sheet for the ordinary Join.
     pub(crate) fn join_rims(
         &self,
         panels: &[(usize, Rigid3, Region2)],
@@ -58,13 +59,9 @@ impl SurfaceSheet {
                 solidcraft_feature_sheet_metal::route::rim_strip(face, plane, span, frame, self.thickness, own).map(|strip| (*p, strip))
             });
             let Some((p, (strip, area))) = matches.next() else { return Ok(None) };
-            if matches.next().is_some() {
-                return err("Press Pull found more than one matching sheet edge. Select one free end face.");
-            }
-            // Check the generated vertices in the panel's chart. A distance
-            // within range can still put the far edge outside it.
-            if !profile_in_range(&strip) {
-                return err("Press Pull exceeds the sheet coordinate limit of 10,000,000 mm. Shorten the extension.");
+            // The panel chart can run out of range even for a valid extrusion distance.
+            if matches.next().is_some() || !profile_in_range(&strip) {
+                return Ok(None);
             }
             let (profiles, total) = strips.entry(p).or_default();
             profiles.push(strip);
@@ -79,10 +76,12 @@ impl SurfaceSheet {
         let mut added = 0.0;
         for (p, (strip, area)) in strips {
             added += area;
-            out.tab_on(p, &strip).map_err(|e| DocError::Invalid(format!("Press Pull cannot extend this sheet edge: {e}")))?;
+            if out.tab_on(p, &strip).is_err() {
+                return Ok(None);
+            }
         }
         if out.sheet.cuts != self.sheet.cuts {
-            return err("Press Pull would fill a cut across a bend. Shorten the extension.");
+            return Ok(None);
         }
         out.unfolded = self.unfolded;
         Ok(Some((out, added)))

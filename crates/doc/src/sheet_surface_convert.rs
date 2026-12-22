@@ -6265,8 +6265,7 @@ mod tests {
         let mut duplicate = panels[0].clone();
         duplicate.0 += 1;
         for candidates in [[panels[0].clone(), duplicate.clone()], [duplicate, panels[0].clone()]] {
-            let error = sheet.join_rims(&candidates, &plane, (0.0, 3.0), std::slice::from_ref(&full)).unwrap_err();
-            assert!(error.to_string().contains("more than one matching sheet edge"), "{error}");
+            assert!(sheet.join_rims(&candidates, &plane, (0.0, 3.0), std::slice::from_ref(&full)).unwrap().is_none());
         }
     }
 
@@ -6280,8 +6279,8 @@ mod tests {
         let refusal = |plane: &cad_values::Plane, distance| {
             sheet.join_rims(&panels, plane, (0.0, distance), std::slice::from_ref(&wall)).unwrap_err().to_string()
         };
-        // The edge reaches the limit at x = 20 + distance.
-        assert!(refusal(&plane, 9_999_980.0).contains("coordinate limit"));
+        // The edge reaches the panel limit at x = 20 + distance. The ordinary Join still gets to try.
+        assert!(sheet.join_rims(&panels, &plane, (0.0, 9_999_980.0), std::slice::from_ref(&wall)).unwrap().is_none());
         for invalid in [f64::INFINITY, f64::NAN] {
             assert!(refusal(&plane, invalid).contains("finite"));
             let mut invalid_plane = plane;
