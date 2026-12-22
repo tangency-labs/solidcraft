@@ -7984,6 +7984,10 @@ pub struct Document {
     /// it saves.
     #[serde(default, skip_serializing_if = "Visibility::is_empty")]
     pub visibility: Visibility,
+    /// Kept at the top level so older builds preserve these paths even when an edit removes
+    /// the last setting they know about and they omit the whole visibility record.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub hidden_sketch_copies: std::collections::BTreeMap<u64, std::collections::BTreeSet<Vec<u64>>>,
     /// The order its welds are made in, set by the user (#24180 W55): weld ids, first made first.
     /// Welds not in it have no place in the sequence. Empty: none set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -8403,6 +8407,19 @@ impl Default for Document {
 }
 
 impl Document {
+    /// Move the saved view into the session, where the sketch eyes and paths travel together.
+    pub fn take_visibility(&mut self) -> Visibility {
+        let mut view = std::mem::take(&mut self.visibility);
+        view.hidden_sketch_copies.append(&mut self.hidden_sketch_copies);
+        view
+    }
+
+    /// Store the view in the design for saving. See [`Self::hidden_sketch_copies`].
+    pub fn set_visibility(&mut self, mut view: Visibility) {
+        self.hidden_sketch_copies = std::mem::take(&mut view.hidden_sketch_copies);
+        self.visibility = view;
+    }
+
     /// The next shared identity, including auxiliary lists written by older versions or
     /// populated programmatically. Reading it does not reserve an id (used by joint previews).
     pub fn next_item_id(&self) -> Result<u64> {
@@ -8577,6 +8594,7 @@ impl Document {
             weld_execution_class: None,
             bend_notes: Vec::new(),
             visibility: Visibility::default(),
+            hidden_sketch_copies: Default::default(),
             weld_sequence: Vec::new(),
             drawings: Vec::new(),
             plugin_data: Default::default(),
@@ -9061,6 +9079,7 @@ impl Document {
             weld_symbol_look,
             bend_notes,
             visibility,
+            hidden_sketch_copies,
             weld_sequence,
             drawings,
             plugin_data,
@@ -9078,6 +9097,7 @@ impl Document {
             && (leave(DesignPart::Browser)
                 || (*browser_groups == other.browser_groups && *browser_order == other.browser_order && *next_id == other.next_id))
             && *visibility == other.visibility
+            && *hidden_sketch_copies == other.hidden_sketch_copies
             && *view_frame == other.view_frame
             && *home_view == other.home_view
             && *named_views == other.named_views

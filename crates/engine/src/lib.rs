@@ -2659,7 +2659,7 @@ impl Session {
         // A design's font files are checked like its other paths before it is evaluated.
         solidcraft_io::vfs::install_checks();
         // The session keeps what is hidden (an undo step of its own); the design file carries it.
-        let visibility = std::mem::take(&mut doc.visibility);
+        let visibility = doc.take_visibility();
         // Likewise the choice to save without linked bodies: the session keeps it.
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         let mut doc = Arc::new(doc);
@@ -2698,7 +2698,7 @@ impl Session {
             return Err(Box::new(doc));
         }
         solidcraft_io::vfs::install_checks();
-        let visibility = std::mem::take(&mut doc.visibility);
+        let visibility = doc.take_visibility();
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         let doc = Arc::new(doc);
         let model = solidcraft_doc::Model::adopt_from_another_build(&doc, saved)
@@ -2709,7 +2709,7 @@ impl Session {
             Some(model) => Ok(Session { linked_bodies, ..Self::with_model(doc, visibility, model) }),
             None => {
                 let mut doc = Arc::try_unwrap(doc).unwrap_or_else(|doc| (*doc).clone());
-                doc.visibility = visibility;
+                doc.set_visibility(visibility);
                 doc.linked_bodies_left_out = !linked_bodies;
                 Err(Box::new(doc))
             }
@@ -2748,7 +2748,7 @@ impl Session {
             return None;
         }
         solidcraft_io::vfs::install_checks();
-        let visibility = std::mem::take(&mut doc.visibility);
+        let visibility = doc.take_visibility();
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         let doc = Arc::new(doc);
         let model = model(&doc)?;
@@ -8612,7 +8612,7 @@ pub(crate) fn as_saved<'a>(doc: &'a Document, visibility: &Visibility, dimension
     }
     let mut copy = doc.clone();
     if !visibility.is_empty() {
-        copy.visibility = visibility.clone();
+        copy.set_visibility(visibility.clone());
     }
     copy.keep_last_good(dimension_values);
     std::borrow::Cow::Owned(copy)

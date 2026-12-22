@@ -9988,6 +9988,14 @@ mod tests {
         assert!(!crate::view::sketch_shown_at(&s, rect, &[parent, child]));
         let swapped = s.visibility.clone();
         assert_eq!(result["visibility"], json!(swapped));
+        // A build that knows only the shared eyes may omit the last visibility setting
+        // on save. It keeps unknown top-level fields, so the hidden rectangle must survive.
+        let mut file: serde_json::Value = serde_json::from_str(&s.design().to_json()).unwrap();
+        assert_eq!(file["hidden_sketch_copies"], json!(swapped.hidden_sketch_copies));
+        assert!(file["visibility"].get("hidden_sketch_copies").is_none());
+        file.as_object_mut().unwrap().remove("visibility");
+        let kept = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+        assert_eq!(shown(&kept, rect), [false, true]);
         let mut opened = reopen(&s);
         assert_eq!(opened.visibility, swapped);
         assert_eq!(shown(&opened, rect), [false, true]);
