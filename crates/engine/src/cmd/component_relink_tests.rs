@@ -5665,7 +5665,7 @@ fn relinking_to_a_design_without_the_named_point_says_so_and_fails_what_reads_it
     let list = run(&mut s, "parameters.list", json!({}));
     let row = list["parameters"].as_array().unwrap().iter().find(|p| p["name"] == "carriage_z").cloned().unwrap_or_default();
     assert!(row["error"].as_str().is_some_and(|e| e.contains("the design linked as `head` has no named point or datum `mount`")), "{row}");
-    }
+}
 
 /// A STEP or IGES file given to Insert Design is not read as a design, whose reader answered
 /// only "HDR resource admission: expected value at line 1 column 1": the refusal names
