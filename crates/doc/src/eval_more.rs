@@ -2091,12 +2091,11 @@ pub(super) fn sheet_eval(
     warning: &mut Option<String>,
 ) -> Result<()> {
     let over = |s: &crate::SurfaceSheet| s.notes.iter().find(|n| n.starts_with(crate::LIES_OVER_ITSELF)).cloned();
-    let before: Vec<Option<String>> = st.surface_sheets.iter().map(over).collect();
+    // By what they say, where and how much, as a feature may reorder the sheets.
+    let before: Vec<String> = st.surface_sheets.iter().filter_map(over).collect();
     sheet_feature(doc, vals, f, st, warning)?;
-    for (i, sheet) in st.surface_sheets.iter().enumerate() {
-        if let Some(note) = over(sheet).filter(|n| before.get(i).and_then(Option::as_ref) != Some(n)) {
-            append_warning(warning, note);
-        }
+    for note in st.surface_sheets.iter().filter_map(over).filter(|n| !before.contains(n)) {
+        append_warning(warning, note);
     }
     Ok(())
 }

@@ -5425,7 +5425,9 @@ impl SurfaceSheet {
         // A flat that lies over itself is built as asked where it can be, with a note; where the
         // solid's faces can't be joined for it, the note is why.
         let over = over.map(|over| {
-            let place = over.near.and_then(|(q, panel)| {
+            // On a flat panel; a rolled one's frame doesn't say where its flat's points are.
+            let flat_panel = |p: usize| self.sheet.panels.get(p).is_some_and(|x| x.surface == Surface::Plane);
+            let place = over.near.filter(|(_, panel)| flat_panel(*panel)).and_then(|(q, panel)| {
                 let (flat, frame) = (dev.placements.get(panel).copied().flatten()?, frames.get(panel).copied().flatten()?);
                 Some(format!(" near {}", at(frame.point(flat.inverse().point(q).extend(0.0)))))
             });
