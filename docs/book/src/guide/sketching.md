@@ -592,19 +592,23 @@ kind of spline as a path or a rail.
 
 **3D Sketch**, in the menu of the Model tab's Sketch panel, starts such a sketch in one step: it
 asks for no plane, turns 3D Sketch on and starts 3D Line, and the view stays as it is. The sketch
-rests on the XY origin plane of the active component, so a click in empty space lands there. To
-leave that plane, press Tab for another one (see 3D Line below), snap to a vertex, edge or face of
-the model or to a point already drawn in 3D, or finish the line, click one of its points and drag
-the X, Y or Z arrow.
+rests on the XY origin plane of the active component. With a 3D tool, a click in empty space lands
+on the XY, YZ or ZX plane that faces the view, through the last point placed: turn the view to a
+side to draw on that side. The label beside the cursor names the plane. (A sketch on a plane you
+picked, with 3D Sketch turned on afterwards, keeps that plane for such clicks.) To land elsewhere,
+press Tab in 3D Line for another plane (see below), snap to a vertex, edge or face of the model or
+to a point already drawn in 3D, or finish the line, click one of its points and drag the X, Y or Z
+arrow.
 
 **3D Line** draws in a plane. A click that snaps to nothing lands on that plane, at any angle,
-as a line does in a flat sketch. The plane starts parallel to the sketch plane and passes
-through the last point you clicked, or through the sketch origin before the first. Press Tab to
+as a line does in a flat sketch. In a sketch started with 3D Sketch it is the plane facing the
+view, as above, until you press Tab; on a plane you picked it starts parallel to that plane. It
+passes through the last point you clicked, or through the sketch origin before the first. Press Tab to
 step it through XY, YZ and ZX: draw the segments that lie in one plane, press Tab where the path
 turns into the next, and carry on. They are the active component's planes, so in a component you
 turned they turn with it. The status bar and a label beside the cursor name the plane.
-It stays as it is after each point and while you orbit, pan or zoom, until you press Tab again
-or start the tool again. In a flat sketch, and in every other tool, Tab does what it did before.
+Once you have pressed Tab the plane stays as it is after each point and while you orbit, pan or
+zoom, until you press Tab again or start the tool again. In a flat sketch, and in every other tool, Tab does what it did before.
 
 **Fillet** rounds the corner where two 3D lines share an end point, for the bends of a tube or
 pipe path: pick the two lines and give the radius. Both lines are shortened and a 3D arc in
