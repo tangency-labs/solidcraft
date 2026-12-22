@@ -7006,6 +7006,40 @@ fn freeform_advice_names_the_feature_to_build_draft_into() {
     assert_eq!(advice(vec![face(3, Some("Sweep")), face(6, None)]), many);
 }
 
+/// A refused group's rows name each face by its feature and kind, numbering a feature's kind only
+/// where the group holds more than one, in the group's order, interleaved with other features and
+/// kinds; faces of an unknown feature are numbered together. A group of thousands is named too.
+#[test]
+fn refused_rows_number_a_feature_s_repeated_kind_in_the_group_s_order() {
+    use solidcraft_engine::doc::{RefusedFace, RefusedKind};
+    crate::i18n::install();
+    let face = |face: usize, feature: Option<&str>, kind| RefusedFace { face, feature: feature.map(str::to_string), kind, name: format!("F{face}") };
+    let faces = [
+        face(1, Some("Housing"), RefusedKind::Round),
+        face(2, Some("Bore"), RefusedKind::HoleWall),
+        face(3, Some("Housing"), RefusedKind::Round),
+        face(4, Some("Housing"), RefusedKind::Wall),
+        face(5, None, RefusedKind::Round),
+        face(6, None, RefusedKind::Round),
+        face(7, Some("Housing"), RefusedKind::Round),
+    ];
+    assert_eq!(
+        crate::dialogs::refused_row_names(&faces),
+        [
+            "Housing · round 1",
+            "Bore · hole wall",
+            "Housing · round 2",
+            "Housing · wall",
+            "an earlier feature · round 1",
+            "an earlier feature · round 2",
+            "Housing · round 3",
+        ]
+    );
+    let many: Vec<RefusedFace> = (0..5000).map(|i| face(i, Some("Knurl"), RefusedKind::Face)).collect();
+    let names = crate::dialogs::refused_row_names(&many);
+    assert_eq!((names[0].as_str(), names[4999].as_str()), ("Knurl · face 1", "Knurl · face 5000"));
+}
+
 /// Parting Draft's advice names the features to move it before, as the agreed design shows it
 /// ("move Parting Draft before Fillet1 and Fillet2 in the History"), or to draw square, says a
 /// full round can't follow yet, gives the hole group's and the undercuts' plain advice, and tells

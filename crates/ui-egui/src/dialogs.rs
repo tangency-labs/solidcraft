@@ -7221,22 +7221,14 @@ fn refused_list(app: &SolveApp, error: &str) -> Option<RefusedList> {
         .iter()
         .enumerate()
         .map(|(g, group)| {
-            let label =
-                |f: &solidcraft_engine::doc::RefusedFace| f.feature.clone().unwrap_or_else(|| tr!("refused_faces.earlier_feature").to_string());
-            let rows = group
-                .faces
-                .iter()
+            let rows = refused_row_names(&group.faces)
+                .into_iter()
                 .enumerate()
-                .map(|(i, f)| {
-                    let same = |o: &&solidcraft_engine::doc::RefusedFace| label(o) == label(f) && o.kind == f.kind;
-                    let count = group.faces.iter().filter(same).count();
-                    let nth = group.faces.iter().take(i + 1).filter(same).count();
-                    let kind = solidcraft_ui_text::tr_by_id(refused_kind_id(f.kind));
-                    let kind = if count > 1 { format!("{kind} {nth}") } else { kind.to_string() };
+                .map(|(i, name)| {
                     solidcraft_ui_intent::form::Readout {
                         key: format!("{g}:{i}"),
                         // one label, "HoleA · hole wall": the feature that made it and its kind
-                        name: format!("{} · {kind}", label(f)),
+                        name,
                         value: String::new(),
                         secondary: None,
                         copy_text: String::new(),
@@ -7258,6 +7250,36 @@ fn refused_list(app: &SolveApp, error: &str) -> Option<RefusedList> {
         })
         .collect();
     Some(RefusedList { body: refused.body.clone(), head: refused_head(&refused.head, refused.groups.iter().map(|g| g.faces.len()).sum()), groups })
+}
+
+/// Each of a group's refused `faces` as its row names it: the feature that made it and its kind
+/// ("HoleA · hole wall"), numbered where the group holds more than one of that feature's kind
+/// ("TopRound · round 2"). Each pair is counted once, before the rows are named: a group of a
+/// thousand faces is named in one pass, not by scanning it again for every row each frame.
+pub(crate) fn refused_row_names(faces: &[solidcraft_engine::doc::RefusedFace]) -> Vec<String> {
+    let earlier = tr!("refused_faces.earlier_feature").to_string();
+    let labels: Vec<&str> = faces.iter().map(|f| f.feature.as_deref().unwrap_or(&earlier)).collect();
+    // (total, named so far) for each feature and kind
+    let mut counts: std::collections::HashMap<(&str, std::mem::Discriminant<solidcraft_engine::doc::RefusedKind>), (usize, usize)> =
+        std::collections::HashMap::new();
+    for (label, f) in labels.iter().zip(faces) {
+        counts.entry((label, std::mem::discriminant(&f.kind))).or_default().0 += 1;
+    }
+    labels
+        .iter()
+        .zip(faces)
+        .map(|(label, f)| {
+            let kind = solidcraft_ui_text::tr_by_id(refused_kind_id(f.kind));
+            let kind = match counts.get_mut(&(*label, std::mem::discriminant(&f.kind))) {
+                Some((total, nth)) if *total > 1 => {
+                    *nth += 1;
+                    format!("{kind} {nth}")
+                }
+                _ => kind.to_string(),
+            };
+            format!("{label} · {kind}")
+        })
+        .collect()
 }
 
 /// The short line above a refusal's list, in the prototype's words: "Can't draft one face at
