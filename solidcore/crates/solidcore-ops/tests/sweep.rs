@@ -6387,6 +6387,42 @@ fn open_arc_and_circle_extrude_walls_follow_tangent_cross_sweep_direction() {
     }
 }
 
+/// #31048. The tangents at the join point in different directions for both a right
+/// angle and a turn of atan(1/10). The same corner can be inside one degree-one spline.
+#[test]
+fn a_sweep_turning_with_a_bent_linear_path_is_refused_by_name() {
+    rig_fixes();
+    let join = [10.0, 0.0, 0.0];
+    let right = [line([0.0; 3], join), line(join, [10.0, 10.0, 0.0])];
+    let shallow = [line([0.0; 3], join), line(join, [20.0, 1.0, 0.0])];
+    let spline = [Curve::Nurbs {
+        degree: 1,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 1.0],
+            [10.0, 10.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+    }];
+    let straight = [line([0.0; 3], join), line(join, [20.0, 0.0, 0.0])];
+    for frame in [SweepFrame::Follow, SweepFrame::Upright(Z)] {
+        sweep_placed(&rod(), &straight, frame, true).unwrap();
+    }
+    for path in [&right[..], &shallow[..], &spline[..]] {
+        for frame in [SweepFrame::Follow, SweepFrame::Upright(Z)] {
+            let e = sweep_placed(&rod(), path, frame, true).unwrap_err();
+            assert!(!e.is_generic_kernel_failure(), "{frame:?} {path:?}: {e:?}");
+            assert!(
+                matches!(e, Error::Refused { reason, .. } if reason.contains("straight path")),
+                "{frame:?} {path:?}: {e}"
+            );
+            let code = solidcore_ops::session::take_failure_code().unwrap();
+            assert_eq!(code.call, "sweep");
+            assert_ne!(code.kind, solidcore_ops::FailureCode::OPS);
+        }
+    }
+}
+
 /// #31048: the calls of the issue reach ops with the kernel's refusal still on them, so each is
 /// refused by name and not as a bare status.
 #[test]

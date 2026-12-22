@@ -2179,6 +2179,13 @@ pub enum FeatureKind {
         /// change of curvature.
         #[serde(default = "loft_plain_continuity", skip_serializing_if = "loft_continuity_is_plain")]
         continuity: [Continuity; 2],
+        /// Along three or more guide rails the walls lean beside a section that is not square to
+        /// the loft, as designs saved before that was mended built them, so their result stays as
+        /// it was (`format/pending/loft-rails-leaning.rs`). Off for a new loft, and after
+        /// a redefine that changes what its shape is made from (its sections, rails, ends or
+        /// connectors): the loft then meets every section and follows every rail.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rails_leaning: bool,
     },
     /// Sweep profiles along a chain of sketch curves, or along a chain of a body's edges.
     Sweep {
@@ -4159,6 +4166,13 @@ pub enum FeatureKind {
         /// lofted exactly whatever it says (#32025).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_sections: bool,
+        /// Along three or more guide rails the walls lean beside a section that is not square to
+        /// the loft, as designs saved before that was mended built them, so their result stays as
+        /// it was (`format/pending/loft-rails-leaning.rs`). Off for a new loft, and after
+        /// a redefine that changes what its shape is made from (its sections, rails, ends or
+        /// connectors): the loft then meets every section and follows every rail.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rails_leaning: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
@@ -8472,6 +8486,18 @@ impl Document {
         Ok(id)
     }
 
+    /// Reserve `count` consecutive identities in the saved counter and return the first.
+    /// Equivalent to calling [`Self::allocate_id`] `count` times without rescanning existing items.
+    pub fn allocate_ids(&mut self, count: usize) -> Result<u64> {
+        let first = self.next_item_id()?;
+        if count == 0 {
+            return Ok(first);
+        }
+        let n = u64::try_from(count).map_err(|_| DocError::Invalid("too many items in the design".into()))?;
+        self.next_id = first.checked_add(n).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        Ok(first)
+    }
+
     pub fn new(name: &str) -> Self {
         Document {
             load_warnings: Vec::new(),
@@ -8888,6 +8914,8 @@ impl Document {
             }
         }
         expected.rename_body_keys(&old, &new);
+        // The first edit after an undo raises the id counter past every id given out: not a change to a body.
+        expected.next_id = self.next_id;
         // The canvases the rename pointed at the new name ([`Document::rename_canvas_body`]).
         for (c, now) in expected.canvases.iter_mut().zip(&self.canvases) {
             if c.plane != now.plane && crate::clipboard::renamed_face_plane(&c.plane, &old, &new).as_ref() == Some(&now.plane) {

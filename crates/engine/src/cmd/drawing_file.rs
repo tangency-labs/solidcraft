@@ -247,6 +247,11 @@ pub(crate) fn write_all<'a>(s: &'a Session, design: &str) -> Result<Written<'a>>
         if let Err(e) = write_one(s, id, design, file, &mut written) {
             return Err(EngineError::Other(format!("{e}{}", written.put_back())));
         }
+        // This drawing is complete. A portal replacement cannot be interrupted, but
+        // the next drawing and the design's own file can still be stopped.
+        if let Some(progress) = solidcraft_doc::progress::current() {
+            progress.next_save();
+        }
     }
     Ok(written)
 }
