@@ -1,0 +1,13 @@
+{
+  "en": {
+    "diagnostic.edge_between_faces": "edge where {first} meets {second}",
+    "diagnostic.edge_deleted_source": "edge from a deleted feature",
+    "diagnostic.edge_face_base": "base face of {feature}",
+    "diagnostic.edge_face_bottom": "bottom face of {feature}",
+    "diagnostic.edge_face_end": "end face of {feature}",
+    "diagnostic.edge_face_side": "side face of {feature}",
+    "diagnostic.edge_face_start": "start face of {feature}",
+    "diagnostic.edge_face_top": "top face of {feature}",
+    "diagnostic.edge_made_by": "edge made by {features}"
+  }
+}

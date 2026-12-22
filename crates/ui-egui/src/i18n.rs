@@ -526,7 +526,33 @@ impl LocaleNames for Locale {
             return message;
         }
         if let Some((feature, reference)) = solidcraft_engine::doc::reselect_parts(text) {
-            return tr!(self, "diagnostic.reselect_reference", feature = &self.given_name(feature), reference = reference);
+            let face = |text: &str| -> Option<String> {
+                let (role, feature) = text.split_once(" face of ")?;
+                let key = match role {
+                    "top" => "diagnostic.edge_face_top",
+                    "bottom" => "diagnostic.edge_face_bottom",
+                    "start" => "diagnostic.edge_face_start",
+                    "end" => "diagnostic.edge_face_end",
+                    "base" => "diagnostic.edge_face_base",
+                    "side" => "diagnostic.edge_face_side",
+                    _ => return None,
+                };
+                Some(self.format(key, &[("feature", &self.given_name(feature))]))
+            };
+            let described = reference
+                .strip_prefix("edge where ")
+                .and_then(|text| {
+                    let (first, second) = text.split_once(" meets ")?;
+                    Some(tr!(self, "diagnostic.edge_between_faces", first = &face(first)?, second = &face(second)?))
+                })
+                .or_else(|| reference.strip_prefix("edge made by ").map(|features| tr!(self, "diagnostic.edge_made_by", features = features)))
+                .or_else(|| (reference == "edge from a deleted feature").then(|| tr!(self, "diagnostic.edge_deleted_source").to_string()));
+            return tr!(
+                self,
+                "diagnostic.reselect_reference",
+                feature = &self.given_name(feature),
+                reference = described.as_deref().unwrap_or(reference)
+            );
         }
         if let Some(lost) = solidcraft_engine::doc::lost_projection_parts(text) {
             let feature = self.given_name(lost.feature);
