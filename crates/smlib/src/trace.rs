@@ -336,6 +336,37 @@ mod tests {
     }
 
     #[test]
+    fn smooth_operations_trace_refusals_with_order_and_picks() {
+        let block = Brep::make_box([0.0; 3], [10.0; 3]).unwrap();
+        let run = Run::new();
+        run.within(|| {
+            assert!(
+                block.fillet_smooth_law(Some(&[1]), &[], 0.1, [0.; 3], 1, &[0., 0., 0.5, 1., 1.], &[1., 0., 1.], crate::SmoothOrder::G3).is_err()
+            );
+            assert!(block.fillet_smooth_distances(&[[5., 0., 0.]], 0.1, [-1., 2.], true, crate::SmoothOrder::G4).is_err());
+        });
+        let events = run.take();
+        let failed = |name| {
+            events
+                .iter()
+                .find_map(|e| match e {
+                    Event::Call { op, inputs, params, outputs: Err(_), .. } if *op == name && inputs == &[block.id] => Some(params),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let law = failed("fillet_smooth_law");
+        assert_eq!(law["order"], 3);
+        assert_eq!(law["edges"]["picked"][0]["index"], 1);
+        assert_eq!(law["radii"], json!([1., 0., 1.]));
+        let distances = failed("fillet_smooth_distances");
+        assert_eq!(distances["order"], 4);
+        assert!(distances["edges"]["picked"][0]["index"].is_u64());
+        assert_eq!(distances["distances"], json!([-1., 2.]));
+        assert_eq!(distances["flip"], true);
+    }
+
+    #[test]
     fn transform_face_records_the_resolved_pick_and_motion() {
         let block = Brep::make_box([0.0; 3], [10.0; 3]).unwrap();
         let index = block.face_points().unwrap().iter().position(|p| p[2] == 10.0).unwrap();

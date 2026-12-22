@@ -781,7 +781,12 @@ impl Brep {
         radii: &[f64],
         order: crate::SmoothOrder,
     ) -> Result<Brep> {
-        core::blend::fillet_smooth_law(self.core(), indices, points, tolerance, start, degree, knots, radii, order).map(Brep::made_core)
+        let r = core::blend::fillet_smooth_law(self.core(), indices, points, tolerance, start, degree, knots, radii, order).map(Brep::made_core);
+        trace::made("fillet_smooth_law", &[self], &r, || {
+            let edges = indices.map_or_else(|| trace::picks(self, PickKind::Edge, points, tolerance), traced_edge_indices);
+            json!({"edges": edges, "start": start, "degree": degree, "knots": knots, "radii": radii, "order": order as u32})
+        });
+        r
     }
 
     /// Use the given face setbacks for the contacts of a smooth section.
@@ -793,7 +798,14 @@ impl Brep {
         flip: bool,
         order: crate::SmoothOrder,
     ) -> Result<Brep> {
-        core::blend::fillet_two_distances(self.core(), edges, tolerance, distances, flip, Some(order)).map(Brep::made_core)
+        let r = core::blend::fillet_two_distances(self.core(), edges, tolerance, distances, flip, Some(order)).map(Brep::made_core);
+        trace::made(
+            "fillet_smooth_distances",
+            &[self],
+            &r,
+            || json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "distances": distances, "flip": flip, "order": order as u32}),
+        );
+        r
     }
 
     /// Round the nearest edges with a tangent conic between two face setbacks.

@@ -3252,6 +3252,45 @@ fn a_round_runs_through_lines_and_arcs_just_off_tangent() {
     }
 }
 
+/// On the square boss the round is h = r - sqrt(r² - (r - x)²) high at distance
+/// x from the wall. Its perimeter there is 80 + 8x. Integrating their product
+/// gives the added volume below. The chord of each right-angle round is r sqrt 2.
+#[test]
+fn a_chord_round_goes_round_the_foot_of_a_square_boss() {
+    all_fixes();
+    for r in [0.2, 0.5, 1.0, 2.0, 2.5, 5.0] {
+        let b = built(|k| {
+            let plate = create_box(k, Vec3::new(-30., -30., 0.), 60., 60., 10.)?;
+            let boss = create_box(k, Vec3::new(-10., -10., 10.), 20., 20., 10.)?;
+            boolean_union(k, plate, boss)
+        });
+        let before = b.volume(1e-10).unwrap();
+        assert!((before - 40_000.0).abs() < 1e-6, "{before}");
+        let (order, edges) = loop_edges(
+            &b,
+            [[-10., -10.], [10., -10.], [10., 10.], [-10., 10.]],
+            10.,
+        );
+        blend_ordered(
+            &b,
+            &order,
+            Blend::Chord,
+            &edges,
+            &[r * 2f64.sqrt()],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        )
+        .unwrap();
+        let added = b.volume(1e-10).unwrap() - before;
+        let want = (1.0 - PI / 4.0) * r * r * 80.0 + 8.0 * (5.0 / 6.0 - PI / 4.0) * r * r * r;
+        assert!(
+            (added - want).abs() < 1e-4 * want,
+            "radius {r}: {added} against {want}"
+        );
+    }
+}
+
 /// A 40 x 30 x 10 plate with a 10 x 10 x 5 boss on it (x 15..25, y 10..20), the boss's four
 /// base edges rounded r 1: at each upright boss edge two concave rounds turn round the sharp
 /// convex edge. Each base edge gains the spandrel A = (1 - pi/4) r^2 along its 10, and each
@@ -33239,6 +33278,21 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
     assert_eq!(r, Err(Error::Cancelled));
     assert_eq!(token.polls(), Some(m + 1), "polled after the cancel");
     assert_eq!(volume(&b), before, "cancelled, yet changed");
+}
+
+#[test]
+fn smooth_two_distance_fit_names_the_scale_at_the_limiting_face() {
+    use solidcore_ops::blend::{fillet_two_distances_with_order, SmoothOrder};
+    all_fixes();
+    let b = make_box([0.; 3], [20., 10., 5.]).unwrap();
+    let edge = edge_at(&b, [10., 0., 5.]);
+    // The front rail reaches the bottom at half the requested 10 mm setback.
+    let result =
+        fillet_two_distances_with_order(&b, &[edge], [2., 10.], false, Some(SmoothOrder::G3));
+    assert!(
+        matches!(result, Err(Error::TooLarge {size, kind: FitKind::Scale, ..}) if size > 0.49 && size < 0.5),
+        "{result:?}"
+    );
 }
 
 #[test]
