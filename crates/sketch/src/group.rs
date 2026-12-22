@@ -1762,6 +1762,12 @@ impl Sketch {
                 let curves: HashSet<&str> = b.curves.iter().map(String::as_str).collect();
                 let points: HashSet<&str> = b.points.iter().map(|(id, _)| id.as_str()).collect();
                 for link in links {
+                    if let Some(LinkSource::Text { style, .. }) = self.link(link).map(|l| &l.source)
+                        && let Some(path) = style.path.as_deref()
+                        && (!curves.contains(path) || self.curve_index(path).is_none())
+                    {
+                        return Err(SketchError::Invalid(format!("group `{}` does not contain path `{path}` of text `{link}`", b.id)));
+                    }
                     if !outlines.get(link).is_some_and(|ids| ids.iter().all(|id| curves.contains(id)))
                         || !linked_points.get(link).is_some_and(|ids| ids.iter().all(|id| points.contains(id)))
                     {
