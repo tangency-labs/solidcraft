@@ -7653,15 +7653,23 @@ impl Session {
             // none is hashed.
             let (mut counted, mut keys) = (Vec::new(), Vec::new());
             import_payload_keys(&self.doc, &mut counted);
+            // The design read last: a step that holds it again (steps that share one design, as
+            // those that only show or hide do) is not read again. Its keys are the ones counted.
+            let mut read_last = Arc::as_ptr(&self.doc);
             let mut retained_bytes = 0usize;
             for (offset_from_end, step) in remaining.iter().rev().enumerate() {
                 let kept_from_newest = offset_from_end + 1;
-                import_payload_keys(&step.doc, &mut keys);
-                let added = if keys == counted {
+                let added = if std::ptr::eq(Arc::as_ptr(&step.doc), read_last) {
                     0
                 } else {
-                    std::mem::swap(&mut keys, &mut counted);
-                    collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_records)
+                    read_last = Arc::as_ptr(&step.doc);
+                    import_payload_keys(&step.doc, &mut keys);
+                    if keys == counted {
+                        0
+                    } else {
+                        std::mem::swap(&mut keys, &mut counted);
+                        collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_records)
+                    }
                 };
                 if kept_from_newest > min_steps && added > 0 && retained_bytes.saturating_add(added) > max_superseded_bytes {
                     evict += remaining.len() - offset_from_end;
