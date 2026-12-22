@@ -1160,7 +1160,7 @@ fn issue_32156_two_cylinders_overlapping_by_the_tolerance_sum() {
         thin_lens_failures(rod, scale, at, |_, op| match op {
             BooleanOp::Union => Some((6, Some(12))),
             BooleanOp::Subtract => Some((5, Some(9))),
-            _ => None,
+            BooleanOp::Intersect => None,
         })
     })
     .collect();
