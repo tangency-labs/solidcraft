@@ -466,6 +466,11 @@ In scripts, both `solid.fillet` and `surface.fillet` accept `continuity` values
 `"type": "chord", "radius": 4, "continuity": "g3"`. Older commands using
 `"type": "curvature"` still give a constant-radius G2 fillet.
 
+Keep the native design when moving between versions. An older script exporter
+can omit an unfamiliar continuity setting even if the native file preserves it.
+Regenerate the script from the original design in a version that supports its
+fillet settings.
+
 You can use **Curvature (G2)** on straight edges and on curved edges. For example,
 round the edge between two spline faces of a loft, or the closed rim of an extruded
 periodic spline. A closed rim has no end faces. To check the joins, run

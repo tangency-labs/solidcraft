@@ -41,6 +41,8 @@ fn fillet_continuity_keeps_legacy_commands_and_normalizes_edits() {
     }
     run(&mut s, "solid.fillet", json!({"edges":[[5,0,10]],"radius":1,"type":"curvature","turn":"swept","continuity":null}));
     run(&mut s, "solid.fillet", json!({"edges":[[5,10,10]],"radius":1,"name":"Tangent"}));
+    let invalid = json!({"feature":"Tangent","set":{"style":{"type":"curvature"},"continuity":"g1"}});
+    assert!(s.execute("timeline.edit", &invalid).unwrap_err().to_string().contains("at least G2"));
     run(&mut s, "timeline.edit", json!({"feature":"Tangent","set":{"continuity":"g1"}}));
     assert!(matches!(s.doc.features.last().unwrap().kind, solidcraft_doc::FeatureKind::Fillet { continuity: None, .. }));
 }

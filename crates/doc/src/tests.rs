@@ -5189,6 +5189,18 @@ fn fillet_continuity_round_trips_and_is_absent_on_older_fillets() {
             let kind: FeatureKind = serde_json::from_value(saved.clone()).unwrap();
             assert_eq!(serde_json::to_value(kind).unwrap()["continuity"], order);
         }
+        saved["id"] = json!(1);
+        saved["name"] = json!("Round");
+        saved["continuity"] = json!("g1");
+        let tangent: crate::Feature = serde_json::from_value(saved.clone()).unwrap();
+        assert!(serde_json::to_value(tangent).unwrap().get("continuity").is_none());
+        if saved["type"] == "fillet" {
+            saved["style"] = json!({"type":"curvature"});
+        } else {
+            saved["section"] = json!("curvature");
+        }
+        let error = serde_json::from_value::<crate::Feature>(saved.clone()).unwrap_err();
+        assert!(error.to_string().contains("at least G2"), "{error}");
         saved["continuity"] = json!("g5");
         assert!(serde_json::from_value::<FeatureKind>(saved).is_err());
     }
