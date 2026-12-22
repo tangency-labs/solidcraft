@@ -5934,6 +5934,7 @@ mod tests {
     /// of the wrong length or an entry that isn't a length is refused, and so are two faces that
     /// meet smoothly at different distances, by name. A redefine with one distance, the window's
     /// (the first, unchanged), keeps the list; a new one moves every face by it.
+    #[cfg(feature = "solidcore")]
     #[test]
     fn offset_surface_takes_a_distance_per_face() {
         let l = |s: &mut Session| {
