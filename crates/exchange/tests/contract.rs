@@ -21,6 +21,18 @@ fn face_names(s: &Snapshot) -> BTreeSet<FaceName> {
 }
 
 #[test]
+fn snapshot_requires_all_feature_fields_even_if_the_feature_builds() {
+    let mut file: serde_json::Value = serde_json::from_slice(&bytes(&box_doc("20 mm"))).unwrap();
+    file["format_pending"] = serde_json::json!(["future-section"]);
+    file["future_metadata"] = serde_json::json!(true);
+    let design = |v: &serde_json::Value| open(&serde_json::to_vec(v).unwrap()).unwrap();
+    design(&file).snapshot(&Options::default()).unwrap();
+    file["features"][0]["future_section"] = serde_json::json!("smoother");
+    let e = design(&file).snapshot(&Options::default()).unwrap_err();
+    assert!(matches!(e, Error::NotSupported(ref why) if why.contains("feature fields")), "{e}");
+}
+
+#[test]
 fn a_box_is_six_named_outward_planes_closed_with_its_volume() {
     let s = snap(&box_doc("20 mm"));
     assert_eq!((s.schema, s.design.as_str()), (1, "block"));

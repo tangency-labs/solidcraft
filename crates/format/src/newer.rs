@@ -133,6 +133,12 @@ impl NewerFile {
         !self.parts.is_empty()
     }
 
+    /// Whether typed reading dropped fields inside a top-level record or list.
+    /// Unlike the human-readable warnings, this is independent of the reporting limit.
+    pub fn has_unread_fields_in(&self, key: &str) -> bool {
+        matches!(&self.kept, Some(Kept::Fields(fields)) if fields.contains_key(key))
+    }
+
     /// Give `found` every string anything kept back holds, at any depth (a blob's name in a
     /// container is one). One walk answers for every name at once.
     pub fn strings(&self, found: &mut impl FnMut(&str)) {

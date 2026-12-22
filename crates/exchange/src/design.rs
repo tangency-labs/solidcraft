@@ -42,6 +42,9 @@ impl Design {
     /// [`Snapshot`]. The design itself is left as it is. Fails, naming them, when timeline
     /// features fail.
     pub fn snapshot(&self, options: &Options) -> Result<Snapshot> {
+        if self.doc.newer_file.as_ref().is_some_and(|file| file.has_unread_fields_in("features")) {
+            return Err(Error::NotSupported("this version could not read all feature fields. Update SolidCraft before taking a snapshot".into()));
+        }
         let tolerance = checked_tolerance(options.tolerance)?;
         let allowed = options.failures_allowed;
         let mut doc = self.with_overrides(&options.overrides)?;
