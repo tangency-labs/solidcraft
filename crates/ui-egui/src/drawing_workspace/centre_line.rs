@@ -100,7 +100,7 @@ pub(crate) fn on_sheet(
                 if line.ends.is_some() && !line.is_part_of_cylinder() {
                     click_axis(app, &mut draft, (sheet, view), line);
                 } else {
-                    app.set_status(tr("ui.drawing_centre_line_tool.part_round").to_owned(), true);
+                    app.set_status(tr!("ui.drawing_centre_line_tool.part_round").to_owned(), true);
                 }
             }
             Ok(Some(_)) => app.set_status(tr("ui.drawing_centre_line_tool.not_round").to_owned(), true),
@@ -363,7 +363,7 @@ fn result_line(draft: &Draft) -> String {
     }
     let Some(picks) = &draft.picks else { return tr!("ui.drawing_centre_line_tool.none").to_owned() };
     if picks.axis.is_some() {
-        return tr("ui.drawing_centre_line_tool.axis").to_owned();
+        return tr!("ui.drawing_centre_line_tool.axis").to_owned();
     }
     let circle = picks.removes.iter().any(|(remove, _)| *remove == REMOVE_CIRCLE);
     let key = match (circle, picks.holes.len()) {
