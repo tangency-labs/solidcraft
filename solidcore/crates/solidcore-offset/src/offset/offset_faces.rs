@@ -123,7 +123,7 @@ use crate::blend::feature_executive::{
     RebuildBrepType,
 };
 use crate::blend::fillet_executive::p1::is_radius_supported;
-use crate::blend::fillet_executive::session::FilletSession;
+use crate::blend::fillet_executive::session::{FilletSession, BOUNDARY_OVERFLOW_SIZED};
 use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_removal::ring::RingFilletRemoval;
 use crate::blend::fillet_removal::FilletRemoval;
@@ -3619,7 +3619,7 @@ impl OffsetFacesExecutive {
             if e.is_unported_or_cancelled() {
                 return Err(e);
             }
-            if code == FilletErrorType::NoRoom as i32 {
+            if put_back_has_no_room(code, &comment) {
                 return Err(self.refuse_after(
                     OffsetFacesRefusal::NoRoom,
                     "a blend that follows a moved face no longer fits",
@@ -5500,6 +5500,17 @@ fn round_reaches(
     Ok(false)
 }
 
+/// Whether the fillet's refusal `code` with `comment`, met while a face move puts its blends
+/// back, is a refusal for want of room ([`OffsetFacesRefusal::NoRoom`], a bare `NoRoom` to the
+/// caller) rather than a blend not put back, whose explanation the caller keeps. The crease
+/// trim's sized boundary overflow ([`BOUNDARY_OVERFLOW_SIZED`]) is a `NoRoom` since #10843
+/// only so a fillet can name the size that builds; here the blend keeps its own size, so it
+/// stays a blend not put back, with its explanation, as before (#36093 review). Pinned by
+/// `the_sized_boundary_overflow_keeps_its_explanation_in_a_face_move`.
+fn put_back_has_no_room(code: i32, comment: &str) -> bool {
+    code == FilletErrorType::NoRoom as i32 && comment != BOUNDARY_OVERFLOW_SIZED
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -5511,6 +5522,25 @@ mod tests {
     use crate::math::{Point3, Vec3};
     use crate::primitive::api_primitives::{create_box, create_cylinder};
     use crate::topology::vertex;
+
+    /// (#36093 review) A face move's put-back keeps the explanation of the crease trim's sized
+    /// boundary overflow: that refusal is a blend not put back, with its words, while every
+    /// other `NoRoom` of the fillet stays a refusal for want of room, as on main. Before the
+    /// review the overflow, a `NoRoom` since #10843, became a bare `NoRoom` and lost its words.
+    #[test]
+    fn the_sized_boundary_overflow_keeps_its_explanation_in_a_face_move() {
+        let no_room = FilletErrorType::NoRoom as i32;
+        assert!(!put_back_has_no_room(no_room, BOUNDARY_OVERFLOW_SIZED));
+        assert!(put_back_has_no_room(
+            no_room,
+            "Fillet Error: a blend past its faces would leave a strip of the body along an edge thinner than the part resolves: a smaller blend keeps it",
+        ));
+        assert!(put_back_has_no_room(no_room, ""));
+        assert!(!put_back_has_no_room(
+            FilletErrorType::BadMerge as i32,
+            BOUNDARY_OVERFLOW_SIZED
+        ));
+    }
 
     /// The codes of `e`'s mark (empty without one).
     fn codes(b: &Brep, e: EntityRef) -> Vec<i64> {

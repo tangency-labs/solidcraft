@@ -125,6 +125,13 @@ mod trace_reach;
 mod trim_at_creases;
 mod two_offsets;
 
+/// (#10843) The comment of the crease trim's refusal of an overflow on the body's boundary away
+/// from its creases, sized by the rounds it comes from (`FilletErrorType::NoRoom`,
+/// `NoRoomReason::RailLeavesFace`). A face move's put-back of its blends reads it: the blend it
+/// puts back keeps its own size, so the size names nothing there, and the refusal keeps the
+/// explanation it gave before it was sized (`offset_faces`'s `put_back_has_no_room`).
+pub const BOUNDARY_OVERFLOW_SIZED: &str = "Fillet Error: a blend past its faces lies on the body's boundary away from its creases: a blend whose rails stay on its faces builds";
+
 thread_local! {
     /// [`with_open_chains_one_offset`] is running on this thread.
     static OPEN_CHAINS_ONE_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

@@ -2974,7 +2974,7 @@ impl FilletSession<'_> {
                         return refuse_no_room(
                             note,
                             NoRoomReason::RailLeavesFace,
-                            "Fillet Error: a blend past its faces lies on the body's boundary away from its creases: a blend whose rails stay on its faces builds",
+                            super::BOUNDARY_OVERFLOW_SIZED,
                         );
                     }
                     return refuse(
