@@ -1540,7 +1540,8 @@ impl JsonSchema for ProfilesParam {
                             "type": "object",
                             "properties": {
                                 "type": {"enum": ["sided_curves"]},
-                                "loops": {"type": "array", "minItems": 1, "maxItems": 128, "items": {
+                                "loops": {"description": "At most 65,536 curve entries across all loops.",
+                                    "type": "array", "minItems": 1, "maxItems": solidcraft_doc::MAX_SIDED_PROFILES, "items": {
                                     "type": "array", "minItems": 1, "maxItems": 512, "items": {
                                         "type": "object",
                                         "properties": {"curve": {"type": "string"}, "side": {"enum": ["inside", "outside", "left", "right", "both"]}},
