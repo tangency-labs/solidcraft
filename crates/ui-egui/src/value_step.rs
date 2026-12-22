@@ -46,6 +46,10 @@ fn stepping(ctx: &egui::Context) -> Stepping {
     ctx.data(|d| d.get_temp(settings_id()).unwrap_or_default())
 }
 
+pub(crate) fn focused_only(ctx: &egui::Context) -> bool {
+    stepping(ctx) == Stepping::FocusedOnly
+}
+
 /// Keep a floating field under the pointer only while the wheel can step it.
 pub(crate) fn holds_box(ctx: &egui::Context, id: egui::Id) -> bool {
     stepping(ctx).accepts_wheel(focused_field(ctx) == Some(id))
@@ -66,7 +70,7 @@ fn wheel_targets_id() -> egui::Id {
     egui::Id::unique("value_step_wheel_targets")
 }
 
-fn note_wheel_target(ctx: &egui::Context, id: egui::Id, rect: egui::Rect) {
+pub(crate) fn note_wheel_target(ctx: &egui::Context, id: egui::Id, rect: egui::Rect) {
     let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|d| {
         let targets = d.get_temp_mut_or_default::<WheelTargets>(wheel_targets_id());

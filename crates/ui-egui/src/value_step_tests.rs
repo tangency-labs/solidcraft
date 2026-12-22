@@ -676,15 +676,17 @@ fn focused_only_leaves_unfocused_fields_to_the_panel_and_drops_partial_notches()
 #[test]
 fn focused_only_steps_the_canvas_field_after_a_click() {
     let mut h = edge_flange(true);
-    h.call("ui.prefs", json!({"wheel_focused_only":true}));
+    h.call("ui.prefs", json!({"wheel_focused_only":true, "smooth_wheel_zoom":false}));
     let id = egui::Id::unique("sc_canvas_value");
     h.ctx.memory_mut(|m| m.surrender_focus(id));
     h.frames(3);
     let at = h.ctx.read_response(id).unwrap().rect.center();
     assert!(!covers_wheel_target(&h.ctx, at));
+    let before = h.app.cam;
     h.call("ui.scroll", json!({"x":at.x,"y":at.y,"delta":40.0}));
     h.frames(4);
     assert_eq!(flange(&h).1, "10 mm");
+    assert!(h.app.cam.distance < before.distance, "the wheel over the inactive field zooms the view");
     let at = h.ctx.read_response(id).unwrap().rect.center();
     h.step(&json!({"click":[at.x,at.y]})).unwrap();
     h.frames(3);
