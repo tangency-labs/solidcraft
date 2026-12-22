@@ -3215,7 +3215,81 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             for (fixed, faces) in [(incoming, stored), (stored, incoming)] {
                 let [first, second] = fixed;
                 let [opposite_first, opposite_second] = faces;
-                for (fixed, opposite) in [(first, opposite_second), (second, opposite_first)] {
+                for (fixed, peer, opposite) in [
+                    (first, second, opposite_second),
+                    (second, first, opposite_first),
+                ] {
+                    // A native line/plane intersection has a fixed position, even
+                    // when its tolerance capture region reaches another crossing.
+                    // Bound the distance to that exact intersection from the residual
+                    // on its defining plane, divided by the crossing sine. Comparing
+                    // this bound with a foreign plane keeps real short edges (#29806).
+                    if fixed.are_parameters_set()
+                        && fixed.point_class() == PointClassType::Edge
+                        && peer.point_class() == PointClassType::Face
+                    {
+                        let line = fixed
+                            .object()
+                            .and_then(|e| geometry.edge_curve(e).flatten())
+                            .and_then(|c| geometry.curve(c));
+                        let plane = |pc: &PointClassification<O>| {
+                            pc.face()
+                                .or_else(|| pc.face_object())
+                                .and_then(|f| geometry.face_surface(f).flatten())
+                                .and_then(|s| geometry.surface(s))
+                                .and_then(AnalyticSupport::of)
+                        };
+                        if let (
+                            Some(curve),
+                            Some(AnalyticSupport::Plane {
+                                placement: defining,
+                                ..
+                            }),
+                            Some(AnalyticSupport::Plane {
+                                placement: foreign, ..
+                            }),
+                        ) = (line, plane(peer), plane(opposite))
+                        {
+                            if let CurveKind::Line(line) = curve.kind() {
+                                let point = line.evaluate_point(fixed.t_param());
+                                if let Some(error) = line.point_error(fixed.t_param()) {
+                                    let residual = |placement: &crate::geom::axis2_placement::Axis2Placement| {
+                                        let normal = placement.z_axis();
+                                        let delta = point - placement.origin();
+                                        let round = crate::nurbs::math::gamma(8)
+                                            * (point.length() + placement.origin().length() + delta.length())
+                                            * normal.length();
+                                        (delta.dot(normal).abs(), round, normal)
+                                    };
+                                    let (distance, round, normal) = residual(&defining);
+                                    let direction = line.line_vector();
+                                    let denominator = direction.dot(normal).abs()
+                                        - crate::nurbs::math::gamma(8)
+                                            * direction.length()
+                                            * normal.length();
+                                    let (foreign_distance, foreign_round, foreign_normal) =
+                                        residual(&foreign);
+                                    // Three coordinate errors give a Euclidean bound
+                                    // <= 2*error. The residual bounds include dot and
+                                    // subtraction rounding; a non-positive denominator
+                                    // abstains for a parallel or unresolved crossing.
+                                    let correction =
+                                        (distance + round + 2.0 * error * normal.length())
+                                            * direction.length()
+                                            / denominator;
+                                    let bound = foreign_round
+                                        + (correction + 2.0 * error) * foreign_normal.length();
+                                    if denominator > 0.0
+                                        && bound.is_finite()
+                                        && foreign_distance
+                                            > bound * (1.0 + crate::nurbs::math::gamma(8))
+                                    {
+                                        return Ok(true);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let Some(vertex) = fixed.vertex_object() else {
                         continue;
                     };
