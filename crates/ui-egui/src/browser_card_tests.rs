@@ -2832,6 +2832,12 @@ fn component_rows_carry_the_identification_colour() {
     let [r, g, b] = h.app.session.doc.component_identification_color(component);
     assert_eq!(bar(&h), Some(Color32::from_rgb(r, g, b)), "Component Colors marks every component");
     assert_eq!(component_colour_bar(&h.app, 0), None, "still not the design row");
+    // Colour-tab descendants reuse the component's active identification colour (#27671).
+    h.app.preferences.browser_color_tabs = true;
+    let mut cache = cache::Cache::default();
+    cache.prepare(&h.app);
+    assert_eq!(component_tab_color(&h.app, &cache, component), Some(Color32::from_rgb(r, g, b)), "descendant colour tab matches Component Colors");
+    h.app.preferences.browser_color_tabs = false;
     h.app.run("inspect.colored_components", json!({"enabled": false})).unwrap();
     assert_eq!(bar(&h), None);
     // A colour of its own marks the row whatever the switch says, so the mark follows the colour.
@@ -3536,6 +3542,72 @@ fn a_body_named_with_a_sketchs_id_hides_from_its_own_eye() {
     h.step(&json!({"click":{"handle":format!("eye:{sketch_name}")}})).unwrap();
     assert_eq!(h.app.session.visibility.hidden_sketches, [sketch]);
     assert!(h.app.session.visibility.hidden_bodies.is_empty(), "the body is not what the sketch's eye hid");
+}
+
+/// #28059: component groups (`folder: "components"`) render in the Browser, accept dragged
+/// sibling placements, support right-click Group Selected & Isolate, and toggle visibility.
+#[test]
+fn component_groups_render_drag_hide_and_group_selected() {
+    let mut h = Harness::new();
+    let make = |h: &mut Harness, name: &str, x: f64| -> u64 {
+        let occ = h.app.run("component.create", json!({"name": name})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": format!("{name}_Body")})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        occ
+    };
+    let a = make(&mut h, "BoltA", 0.0);
+    let b = make(&mut h, "BoltB", 20.0);
+    let c = make(&mut h, "Bracket", 40.0);
+    h.settle();
+
+    // Selecting two sibling placements offers Group Selected on their context menu.
+    h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [a]}, {"type": "occurrence", "path": [b]}]})).unwrap();
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Occurrence { path: vec![a] });
+    let group_sel = menu.iter().find(|i| i.id == "ui.groupSelected").expect("Group Selected on multi-selected placements");
+    assert_eq!(group_sel.params.as_ref().and_then(|p| p.get("folder")), Some(&json!("components")));
+    crate::context_menu::run_item(&mut h.app, group_sel, egui::Pos2::ZERO);
+    h.settle();
+
+    let gid = h.app.session.doc.browser_groups.iter().find(|g| g.folder == "components").expect("component group created").id;
+    assert!(handle_at(&format!("row:group:{gid}")).is_some(), "component group row is drawn in the Browser");
+
+    // Dragging sibling placement `c` onto the component group moves it inside.
+    let from = handle_at(&format!("row:occurrence:{c}")).unwrap();
+    let to = handle_at(&format!("row:group:{gid}")).unwrap();
+    assert_eq!(h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": to.x, "y1": to.y, "steps": 12}))["ok"], true);
+    h.settle();
+    assert!(h.app.session.doc.browser_group(gid).unwrap().has_item(&c.to_string()), "dragged placement moved into component group");
+
+    // Context menu on the component group offers Isolate (on its placements) and Show/Hide.
+    let gmenu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Group { id: gid, scope: "c0".into() });
+    let iso = gmenu.iter().find(|i| i.id == "ui.isolateOccurrence").expect("component group menu offers Isolate");
+    // Isolating a multi-placement group replaces Isolate with Exit Isolation alone when reopened.
+    let extra = make(&mut h, "Frame", 60.0);
+    h.settle();
+    crate::context_menu::run_item(&mut h.app, iso, egui::Pos2::ZERO);
+    assert!(!h.app.session.body_visible("Frame_Body") && h.app.session.body_visible("BoltA_Body") && h.app.session.body_visible("Bracket_Body"));
+    let after = crate::context_menu::items(&h.app, &crate::context_menu::Target::Group { id: gid, scope: "c0".into() });
+    assert!(!after.iter().any(|i| i.id == "ui.isolateOccurrence"), "no redundant Isolate after isolating a multi-placement group");
+    let uniso = after.iter().find(|i| i.id == "ui.unisolate").expect("Exit Isolation replaces Isolate");
+    crate::context_menu::run_item(&mut h.app, uniso, egui::Pos2::ZERO);
+    assert!(h.app.session.body_visible("Frame_Body") && h.app.session.occurrence_visible(&[extra]));
+
+    // Searching a component group with only an empty placement keeps Hide others disabled.
+    let empty = h.app.run("component.create", json!({"name": "EmptyComp"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("browser.group", json!({"folder": "components", "name": "EmptyGroup", "items": [empty.to_string()]})).unwrap();
+    h.app.tree.search.show();
+    h.app.tree.search.text = "EmptyGroup".into();
+    h.settle();
+    assert!(!h.app.tree.search.hits().expect("search hits").shows_bodies(&h.app.session), "empty component group disables Hide others");
+    h.app.tree.search.clear();
+    h.settle();
+
+    // Hiding the component group hides all three placements' bodies without altering hidden_occurrences.
+    crate::browser::toggle_folder(&mut h.app, &format!("c0/g{gid}"));
+    assert!(!h.app.session.body_visible("BoltA_Body") && !h.app.session.body_visible("BoltB_Body") && !h.app.session.body_visible("Bracket_Body"));
+    crate::browser::toggle_folder(&mut h.app, &format!("c0/g{gid}"));
+    assert!(h.app.session.body_visible("BoltA_Body") && h.app.session.body_visible("Bracket_Body"));
 }
 
 /// #26898: the Exploded Views folder lists the design's exploded views under an Assembled row. A

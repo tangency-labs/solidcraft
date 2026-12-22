@@ -210,6 +210,30 @@ fn right_clicking_a_glyph_opens_the_joints_menu() {
     assert!(h.app.viewport.context_menu.is_some());
 }
 
+/// #31636: the pick, the paint and the quiet-motion check ask for the glyph plan in one frame,
+/// with the same view and joints. It is made once and handed out again: frames hovering a glyph
+/// with nothing changing make no new plan, and a zoom or a pick, which change it, make one.
+#[test]
+fn a_still_hover_makes_the_glyph_plan_once() {
+    let made = || crate::dialogs_assembly::GLYPH_PLANS_MADE.with(std::cell::Cell::get);
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    let plan = plan_at(&mut h, 120.0);
+    h.frame_with(vec![egui::Event::PointerMoved(glyph(&plan, hinge).centre)]);
+    h.frames(2);
+    let before = made();
+    h.frames(10);
+    assert_eq!(made(), before, "ten still hover frames plan the glyphs again");
+    plan_at(&mut h, 200.0);
+    assert!(made() > before, "a zoom changes the plan");
+    let before = made();
+    h.app.tree.picked_joints = vec![hinge];
+    h.frames(1);
+    assert!(made() > before, "a pick changes the plan");
+    let rect = h.app.viewport.rect.expect("the viewport was laid out");
+    assert!(glyph(&joint_glyph_plan(&h.app, &crate::viewport::projection(&h.app, rect)), hinge).picked);
+}
+
 /// #31636: the grid the plan fades piled-up glyphs with gives the answer of the rule as written
 /// (each glyph against every one placed before it), for glyphs spread out, piled up, of mixed
 /// reach, picked ones among them, and far off the screen.

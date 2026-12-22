@@ -552,7 +552,10 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::SurfaceTspline { .. } => "surface_tspline",
         FeatureKind::SurfaceMatch { .. } => "continuity",
         FeatureKind::SurfaceFair { .. } => "surface_fair",
-        FeatureKind::SurfaceRebuild { .. } | FeatureKind::SurfaceInsertKnot { .. } | FeatureKind::SurfaceRemoveKnots { .. } => "surface_fair",
+        FeatureKind::SurfaceRebuild { .. }
+        | FeatureKind::SurfaceInsertKnot { .. }
+        | FeatureKind::SurfaceRemoveKnots { .. }
+        | FeatureKind::SurfaceFromNet { .. } => "surface_fair",
         FeatureKind::EditFace { .. } => "surface_fair",
         FeatureKind::SurfaceMorph { .. } => "surface_morph",
         FeatureKind::Revolve { .. } => "revolve",
@@ -2519,7 +2522,7 @@ mod tests {
             ("two_edges", PointDef::TwoEdges { a: point(), b: point() }),
             ("three_planes", PointDef::ThreePlanes { a: point(), b: point(), c: point() }),
             ("center", PointDef::Center { of: point() }),
-            ("edge_plane", PointDef::EdgeAndPlane { edge: point(), plane: point() }),
+            ("edge_plane", PointDef::EdgeAndPlane { edge: point(), plane: point(), other_side: false }),
             ("along_path", PointDef::AlongPath { path: point(), t: "0.5".into(), chain: false }),
             ("average", PointDef::Average { points: vec![point(), point()] }),
         ] {
@@ -2560,6 +2563,10 @@ mod tests {
                 "surface.rebuild",
                 json!({"type":"surface_rebuild", "body":"A", "faces":[[0,0,0]], "degree":{"u":3,"v":3}, "spans":{"u":4,"v":4}, "tolerance":"0.01"}),
             ),
+            (
+                "surface.from_net",
+                json!({"type":"surface_from_net", "net":{"degree":{"u":1,"v":1}, "control_points":[[[0,0,0],[0,1,0]],[[1,0,0],[1,1,0]]]}}),
+            ),
             ("solid.rib", json!({"type":"rib", "sketch":0, "curves":[], "thickness":"2"})),
             ("solid.web", json!({"type":"rib", "sketch":0, "curves":[], "thickness":"2", "web":true})),
             ("solid.finger_joint", json!({"type":"finger_joint", "bodies":["A","B"], "count":3, "clearance":"0"})),
@@ -2575,6 +2582,8 @@ mod tests {
     fn a_path_pattern_keeps_its_path_icon_in_history() {
         use solidcraft_engine::doc::{FeatureKind, PatternKind};
         let feature = FeatureKind::Pattern {
+            faces: Vec::new(),
+            faces_body: None,
             body_name_template: None,
             body_name_start: None,
             features: Vec::new(),
@@ -3774,6 +3783,10 @@ mod tests {
                 h.app.run("solid.hole", json!({"position": [10, 10, 10], "diameter": 6, "depth": "10 mm", "name": "Hole"})).unwrap()["feature"]
                     .as_u64()
                     .unwrap();
+            // Exact names of the cut can already be resolved when its evaluation is cached.
+            // An in-place Move keeps its naming history instead of detaching it for the cache,
+            // so the hover meets a genuinely unnamed body while the hole stays the face's maker.
+            h.app.run("solid.move", json!({"bodies": ["Plate"], "translate": [1, 0, 0]})).unwrap();
             (h, hole)
         };
         // The hole's face, found on a second plate, so nobody asks the first one for its names.

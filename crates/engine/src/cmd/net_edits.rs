@@ -1,6 +1,14 @@
-//! Control-net edits: Rebuild Surface (`surface.rebuild`), the B-spline faces of one body refitted
-//! to a degree and a number of spans along u and v (`kernel::nets::edit_nets`). The body keeps its
-//! name, its faces, edges and their names; the edit is one feature and one undo step.
+//! Control-net features: Rebuild Surface (`surface.rebuild`), the B-spline faces of one body
+//! refitted to a degree and a number of spans along u and v, Insert Knot (`surface.insert_knot`)
+//! and Remove Knots (`surface.remove_knots`), knots put into or taken out of one face's net (each
+//! `kernel::nets::edit_nets`), the body keeping its name, its faces, edges and their names; and
+//! Surface from Net (`surface.from_net`), a new sheet of one face on a B-spline surface given as
+//! data (`kernel::nets::sheet_from_net`). Each is one feature and one undo step.
+//!
+//! Surface from Net takes `model.control_net`'s reply as it prints (`net`), so a face's net read
+//! out can be given back. The handler reads and cross-checks the net and keeps it as given: the
+//! kernel makes the record spline (clamping by knot insertion, weighted products), and the reply reads back
+//! what was built.
 //!
 //! The feature's own evaluation is the one edit: a refusal is the feature's error, which leaves the
 //! design as it was and says why (the kernel's message and its stable code), and the reply carries
@@ -12,19 +20,22 @@
 //! component is active. Which body a point picks is decided where the bodies are shown, among the
 //! shown ones, as Control Net Analysis decides it.
 
+use std::sync::Arc;
+
 use serde_json::Value;
-use solidcraft_doc::{BodyName, FacePick, FeatureKind, KnotDirection, NetContinuity, NetCounts, NetKnot};
+use solidcraft_doc::{BodyName, FacePick, FeatureKind, KnotDirection, NetContinuity, NetCounts, NetData, NetKnot, NetKnots};
 use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
-use super::features::{add_feature, built_length, in_design_units};
+use super::features::{add_feature, add_feature_local, built_length, in_design_units};
 use crate::kernel::nets::NetShape;
 use crate::params::{bad, expr, expr_problem};
-use crate::schema::control_net::{Uv, body_name};
+use crate::schema::control_net::{NetFrame, NetSurface, Uv, body_name};
 use crate::schema::net_edits::{
-    BODY, CONTINUITY, DEGREE, DIRECTION, FACE, FACES, InsertKnotParams, KNOTS, KnotAlong, MAX_DEGREE, MAX_POINTS, RebuildContinuity, RebuildFace,
-    RebuildParams, RebuildResult, RebuiltEdge, RebuiltFace, RebuiltNet, RemoveKnotsParams, SPANS, TIMES, TOLERANCE, VALUE, counts_fit, knot_along,
-    knot_times, knot_value, net_continuity, net_counts, net_knots, rebuild_face, rebuild_faces, tolerance_in_range,
+    BODY, CONTINUITY, DEGREE, DIRECTION, FACE, FACES, FromNetParams, FromNetResult, InsertKnotParams, KNOTS, KnotAlong, MAX_DEGREE, MAX_POINTS,
+    NetCreaseReply, RebuildContinuity, RebuildFace, RebuildParams, RebuildResult, RebuiltEdge, RebuiltFace, RebuiltNet, RemoveKnotsParams, SPANS,
+    TIMES, TOLERANCE, VALUE, counts_fit, given_net, knot_along, knot_times, knot_value, net_continuity, net_counts, net_knots, rebuild_face,
+    rebuild_faces, tolerance_in_range,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -41,18 +52,44 @@ macro_rules! edit_reply_words {
          angle_after_deg}]"
     };
 }
+const FROM_NET_CONTRACT: TypedContract<FromNetParams> = TypedContract::new();
 
-pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("surface.rebuild", "Rebuild Surface", crate::checked!("surface.rebuild", rebuild))
-    .begins_edit()
-    .icon("surface_fair")
-    .contract(&REBUILD_CONTRACT)
-    .output(output_schema_for::<RebuildResult>)
-    .params(
-        "faces: [[x,y,z] a point on a face | {\"name\": face name from model.faces}] (1…4096, all on one body); \
+pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("surface.from_net", "Surface from Net", crate::checked!("surface.from_net", from_net))
+        .begins_edit()
+        .icon("surface_fair")
+        .contract(&FROM_NET_CONTRACT)
+        .output(output_schema_for::<FromNetResult>)
+        .params(concat!(
+            "net: model.control_net's reply as it prints, or {control_points: [[[x,y,z], …], …] (control_points[i][j] the point of u \
+             index i and v index j, mm; at most 65536 in all and 16384 along u or v), degree: {u, v} (1…16), knots?: {u: […], v: […]} \
+             (count + degree + 1 each; left out: clamped uniform), distinct_knots?: {u: [{value, multiplicity}], v: […]}, \
+             weights?: [[w, …], …] (laid out as the points: a rational surface), frame?: world (default) | component}",
+            feature_common_doc!(),
+            ". Makes a sheet body of one face on that surface over its whole parameter box: a polynomial net's \
+             points and knots, as stored in the active component's frame, are the face's bit for bit, a rational one's stored as x·w (one rounding each); unclamped knots are clamped first by knot insertion, no refit \
+             (clamped_input). The sheet faces ∂S/∂u × ∂S/∂v. A crease (an interior knot repeated degree times) is allowed and \
+             reported. The net is data, not expressions: it does not follow parameters. Refused with a code: too_many_points, \
+             count, degree, knot_count, knots, empty_domain, point (not finite or past 1e9 mm), weight, ragged, knots_too_close, \
+             split_knot, knots_disagree (knots and distinct_knots, count or surface not agreeing with the net), net (a field \
+             no net has, or of the wrong type), degenerate, internal_pole, invalid_sheet (the body check, which also refuses a \
+             net that doubles back on itself). → the feature's result, plus body, face_name, surface, degree {u,v}, count {u,v}, \
+             knots {u,v}, clamped_input {u,v}, closed {u,v}, poles [u_min|u_max|v_min|v_max], creases [{direction, value, \
+             multiplicity}], kink_findings, faces, edges, vertices, area_mm2, frame",
+        )),
+    CommandSpec::new("surface.rebuild", "Rebuild Surface", crate::checked!("surface.rebuild", rebuild))
+        .begins_edit()
+        .icon("surface_fair")
+        .contract(&REBUILD_CONTRACT)
+        .output(output_schema_for::<RebuildResult>)
+        .params(concat!(
+            "faces: [[x,y,z] a point on a face | {\"name\": face name from model.faces}] (1…4096, all on one body); \
          body?: name (narrows the picks to its faces); degree: {u, v} (1…16 each); spans: {u, v} (at least 1 each, \
          spans plus degree at most 4096 each way); tolerance: a length, a bare number in the design's unit (0 < t <= 100 mm; \
          inspect.control_net_check's presets: print 0.2 mm, machine 0.05 mm); continuity?: keep (default: an edge that was \
-         tangent or curvature continuous stays so) | g0 (position only); name?. Refits each picked untrimmed B-spline \
+         tangent or curvature continuous stays so) | g0 (position only)",
+        feature_common_doc!(),
+        ". Refits each picked untrimmed B-spline \
          face to the degree and spans asked for, keeping the body's faces and edges, and refuses where the kernel \
          cannot certify the refit within the tolerance (code past_tolerance), a neighbour that is not rebuilt \
          cannot keep the edge (held_edge), the face is trimmed or no spline (trimmed, not_spline). A face on \
@@ -60,7 +97,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("surface.rebuild", "Reb
          count {u,v}}, after {…}, bound_mm, area_mm2_before, area_mm2_after}] and edges [{edge, kind: \
          free|seam|inner|followed|held, moved_at_most_mm, angle_after_deg (largest normal angle after across its two \
          uses, a closed face's seam included; null for a free edge)}]",
-    ),
+        )),
     CommandSpec::new("surface.insert_knot", "Insert Knot", crate::checked!("surface.insert_knot", insert_knot_edit))
         .begins_edit()
         .icon("surface_fair")
@@ -69,7 +106,9 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("surface.rebuild", "Reb
         .params(concat!(
             "face: [x,y,z] a point on the face | {\"name\": face name}; body?: name; direction: u | v (the knot vector, as \
              model.control_net reads its knots); value: a number on the face's own parameters, strictly inside its knots; \
-             times?: 1…16 (default 1; the knot's multiplicity after at most the degree that way); name?. Inserts the knot \
+             times?: 1…16 (default 1; the knot's multiplicity after at most the degree that way)",
+            feature_common_doc!(),
+            ". Inserts the knot \
              into the untrimmed B-spline face's net (Boehm's insertion): the same surface on more control points, so the \
              face moves by rounding only (bound_mm, certified within the body's tolerance) and every edge is held. Refused \
              for a value at or past the ends, past the degree (argument), a rational face (rational), trimmed or no spline. ",
@@ -84,7 +123,9 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("surface.rebuild", "Reb
             "face: [x,y,z] a point on the face | {\"name\": face name}; body?: name; tolerance: a length, a bare number in \
              the design's unit (0 < t <= 100 mm); knots?: [{direction: u | v, value, times?: 1…16}] (1…64; absent: every \
              knot removable within the tolerance, the removable_knots inspect.control_net_check reports); continuity?: \
-             keep (default) | g0; name?. Removes knots from the untrimmed B-spline face's net, keeping the body's faces and \
+             keep (default) | g0",
+            feature_common_doc!(),
+            ". Removes knots from the untrimmed B-spline face's net, keeping the body's faces and \
              edges, and refuses where none is removable (none_removable), the kernel cannot certify the face within the \
              tolerance (past_tolerance, with the bound it reached), a knot is not one of the face's (argument), a \
              neighbour cannot keep the edge (held_edge) or the face is rational (rational). ",
@@ -348,6 +389,74 @@ fn remove_knots_edit(s: &mut Session, p: &Value) -> Result<Value> {
         },
     };
     add_knot_edit(s, cmd, p, model_name, kind)
+}
+
+/// `surface.from_net`: a new sheet of one face on the net given. The net is kept as given (in the
+/// active component's frame: a `world` net is taken into it as any new feature's geometry is, a
+/// `component` net is already there); the feature's own evaluation is the one sheet made, and
+/// the reply reads back what was built.
+fn from_net(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "surface.from_net";
+    let net = given_net(p.get("net")).map_err(|why| bad(cmd, why.to_string()))?;
+    let data = NetData {
+        degree: NetCounts { u: net.degree.u, v: net.degree.v },
+        knots: net.knots.clone().map(|[u, v]| NetKnots { u, v }),
+        control_points: net.control_points.iter().map(|row| row.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect()).collect(),
+        weights: net.weights.clone(),
+    };
+    let kind = FeatureKind::SurfaceFromNet { net: Arc::new(data) };
+    let mut out = match net.frame {
+        NetFrame::World => add_feature(s, p, kind)?,
+        NetFrame::Component => add_feature_local(s, p, kind)?,
+    };
+    let id = out.get("feature").and_then(Value::as_u64);
+    let sheet = id
+        .and_then(|id| s.model.result(id).and_then(|res| res.state.net_sheet_report(id)).cloned())
+        .ok_or_else(|| bad(cmd, "the sheet made no report"))?;
+    let name = out
+        .get("created_bodies")
+        .and_then(Value::as_array)
+        .and_then(|b| b.first())
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| bad(cmd, "the sheet made no body"))?;
+    let after = s.model.state();
+    let made = after.body(&name).ok_or_else(|| bad(cmd, format!("no body `{name}` after the sheet")))?;
+    let face_name = solidcraft_doc::naming::face_names(made).first().filter(|n| !n.is_empty()).cloned();
+    let creases = sheet
+        .creases
+        .iter()
+        .map(|c| NetCreaseReply { direction: if c.direction == 0 { "u" } else { "v" }.to_owned(), value: c.value, multiplicity: c.multiplicity })
+        .collect::<Vec<_>>();
+    let json = |v: serde_json::Result<Value>| v.map_err(|e| EngineError::Other(e.to_string()));
+    let area = super::measure_exact::face_area(&made.body, 0);
+    if let Some(o) = out.as_object_mut() {
+        o.insert("body".into(), Value::String(name.clone()));
+        o.insert("face_name".into(), json(serde_json::to_value(face_name))?);
+        let surface = if sheet.rational { NetSurface::RationalSpline } else { NetSurface::Spline };
+        o.insert("surface".into(), json(serde_json::to_value(surface))?);
+        o.insert("degree".into(), json(serde_json::to_value(Uv::from(sheet.degree)))?);
+        o.insert("count".into(), json(serde_json::to_value(Uv::from(sheet.count)))?);
+        o.insert("knots".into(), json(serde_json::to_value(Uv::from(sheet.knots.clone())))?);
+        o.insert("clamped_input".into(), json(serde_json::to_value(Uv::from(sheet.clamped_input)))?);
+        o.insert("closed".into(), json(serde_json::to_value(Uv::from(sheet.closed)))?);
+        o.insert("poles".into(), json(serde_json::to_value(sheet.poles.iter().map(|side| side.code()).collect::<Vec<_>>()))?);
+        o.insert("creases".into(), json(serde_json::to_value(creases))?);
+        o.insert("kink_findings".into(), Value::from(sheet.kink_findings));
+        o.insert("faces".into(), Value::from(1u64));
+        o.insert("edges".into(), Value::from(sheet.edges));
+        o.insert("vertices".into(), Value::from(sheet.vertices));
+        o.insert("area_mm2".into(), json(serde_json::to_value(area))?);
+        o.insert("frame".into(), json(serde_json::to_value(net.frame))?);
+        // What the net's description of its face says to tell the user, after the call's own.
+        if !net.warnings.is_empty() {
+            let list = o.entry("param_warnings").or_insert_with(|| Value::Array(Vec::new()));
+            if let Value::Array(list) = list {
+                list.extend(net.warnings.iter().cloned().map(Value::String));
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

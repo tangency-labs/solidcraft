@@ -2667,3 +2667,27 @@ fn a_parameter_line_uses_the_end_span_and_leaves_an_interior_knot_to_its_caller(
     }
     assert!(s.spline_line_derivatives([0.0, 0.0], [1.0, -1.0]).is_none());
 }
+
+/// A point off a surface along its normal has its foot where it left it; one moved sideways as
+/// well (by 0.5, far past the 1e-9 reach) has not, so a projection clamped onto a boundary is
+/// told from a true foot. Read on a cylinder at a general (u, v): the normal there is
+/// ∂S/∂u × ∂S/∂v, and a step along ∂S/∂u made unit lies in the tangent plane.
+#[test]
+fn a_foot_is_where_the_point_lies_off_the_surface_along_its_normal() {
+    let cylinder = SurfaceEval::new(&Surface::Cylinder {
+        frame: a_frame(),
+        radius: 2.0,
+    })
+    .unwrap();
+    let uv = [0.7, 1.3];
+    let (q, su, sv) = cylinder.derivs(uv[0], uv[1]).unwrap();
+    let n = su.cross(sv);
+    let n = n * (1.0 / n.length());
+    let t = su * (1.0 / su.length());
+    assert_eq!(cylinder.is_foot(uv, q + n * 3.0, 1e-9), Some(true));
+    assert_eq!(cylinder.is_foot(uv, q - n * 0.5, 1e-9), Some(true));
+    assert_eq!(
+        cylinder.is_foot(uv, q + n * 3.0 + t * 0.5, 1e-9),
+        Some(false)
+    );
+}
