@@ -105,6 +105,6 @@
     "ui.drawing_section.step_side": "Клацніть з того боку лінії, де буде розміщено вид перерізу.",
     "ui.drawing_section.step_start": "Клацніть на виді або поруч із ним там, де починається лінія розрізу.",
     "ui.drawing_section.step_turn": "Клацніть, де лінія розрізу повертає. Shift утримує її горизонтально або вертикально.",
-    "ui.drawing_section.title": "Переріз"
+    "ui.drawing_section.title": "Вид у розрізі"
   }
 }
