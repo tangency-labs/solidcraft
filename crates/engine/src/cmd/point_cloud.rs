@@ -692,6 +692,23 @@ mod tests {
     }
 
     #[test]
+    fn a_trim_box_far_from_zero_is_as_tight_as_near_it() {
+        // The points are kept as single-precision offsets from the first one: 0 and 10 exactly.
+        // A box ending 1 mm past the first point leaves out the second, 9 mm past its side, as the
+        // same scan near zero does; the room for rounding is not taken from the 1e8 mm out.
+        let d = dir("trim-far");
+        for at in [0.0, 1e8] {
+            let path = d.join(format!("two-{at}.xyz"));
+            std::fs::write(&path, format!("{} 0 0\n{} 0 0\n", at, at + 10.0)).unwrap();
+            let mut s = Session::default();
+            let id = s.execute("pointcloud.insert", &json!({"path": path})).unwrap()["cloud"].as_u64().unwrap();
+            s.execute("pointcloud.edit", &json!({"cloud": id, "trim": [[at, -1, -1], [at + 1.0, 1, 1]]})).unwrap();
+            assert_eq!(kept(&s), [0], "at {at}");
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn a_saved_scan_with_properties_edges_and_faces_opens_again() {
         // The file's normals and other numbers, an edge and a face (#14572): a design file keeps
         // the points apart from them, so they were checked against no points and it didn't open.

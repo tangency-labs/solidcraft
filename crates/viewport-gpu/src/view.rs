@@ -9991,7 +9991,8 @@ mod glass_tests {
             ..Default::default()
         };
         cloud_cell(&mut segments, &bead);
-        let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters: Default::default(), point_size: 20.0, trim: None };
+        let style =
+            CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters: Default::default(), point_size: 20.0, trim: None, anchor: [0.0; 3] };
         let empty = Arc::new(Vec::new());
         frame.clouds.push(GpuCloud { id: 1, version: 1, dots: Arc::new(dots), segments: Arc::new(segments), triangles: empty, style });
         let has = |img: &[u8], f: &dyn Fn(&[u8; 4]) -> bool| img.as_chunks::<4>().0.iter().any(f);
@@ -10055,7 +10056,7 @@ mod glass_tests {
             cloud_cell(&mut segments, &bead);
             let mut filters: [CloudFilter; 4] = Default::default();
             filters[0] = CloudFilter::Values { offset: 0, mask };
-            let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters, point_size: 1.0, trim: None };
+            let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters, point_size: 1.0, trim: None, anchor: [0.0; 3] };
             let empty = Arc::new(Vec::new());
             frame.clouds.push(GpuCloud { id: 1, version, dots: empty.clone(), segments: Arc::new(segments), triangles: empty, style });
             let img = render_frame(&mut renderer, &device, &queue, &frame, true);
@@ -10088,7 +10089,8 @@ mod glass_tests {
         let mut draw = |version: u64, segments: Vec<u8>, triangles: Vec<u8>| {
             let mut frame = test_frame(GpuScene::default(), 1.0);
             frame.view_proj = view_proj;
-            let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters: Default::default(), point_size: 1.0, trim: None };
+            let style =
+                CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters: Default::default(), point_size: 1.0, trim: None, anchor: [0.0; 3] };
             let dots = Arc::new(Vec::new());
             frame.clouds.push(GpuCloud { id: 1, version, dots, segments: Arc::new(segments), triangles: Arc::new(triangles), style });
             render_frame(&mut renderer, &device, &queue, &frame, true)

@@ -14184,7 +14184,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::shell::covered(app, a)
             && !axes.contains(a)
         {
-            let _ = crate::cloud_trim::drag_start(app, &proj, a);
+            let _ = crate::cloud_trim::drag_start(app, &proj, a, ui.ctx().viewport_id());
         }
         if resp.drag_started_by(egui::PointerButton::Primary)
             // Physical Ctrl on macOS is not the primary click-selection modifier, but must
@@ -14199,7 +14199,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::joint_handles::start_drag(app, &proj, a)
             && !crate::feature_dims::drag_start(app, &proj, a)
             && !crate::plane_resize::drag_start(app, &proj, a)
-            && !crate::cloud_trim::drag_start(app, &proj, a)
+            && !crate::cloud_trim::drag_start(app, &proj, a, ui.ctx().viewport_id())
             && !crate::occurrence_drag::start(app, &proj, a)
             && !crate::joint_drag::start(app, &proj, a)
             && !crate::occurrence_drag::refuse(app, &proj, a)
@@ -14216,7 +14216,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         {
             crate::plane_resize::drag_to(&proj, p, mods.shift);
         }
-        if crate::cloud_trim::dragging()
+        if crate::cloud_trim::dragging_in(app, ui.ctx().viewport_id())
             && resp.dragged_by(egui::PointerButton::Primary)
             && let Some(p) = drag_at
         {
@@ -14300,7 +14300,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         crate::plane_resize::drag_end(app);
     }
-    if crate::cloud_trim::dragging() && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
+    if crate::cloud_trim::dragging_in(app, ui.ctx().viewport_id()) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         // As for a plane's handle: a release in the frame of the last move lands where it was let go.
         let released = ui.input(|i| {
             i.events.iter().rev().find_map(|e| match e {
@@ -14311,7 +14311,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         if let Some(p) = released.filter(|p| p.is_finite()) {
             crate::cloud_trim::drag_to(&proj, p, ui.input(|i| i.modifiers.shift));
         }
-        crate::cloud_trim::drag_end(app);
+        crate::cloud_trim::drag_end(app, ui.ctx().viewport_id());
     }
     if crate::feature_dims::dragging() && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         // As for a plane's handle: a release in the frame of the last move lands where it was let go.

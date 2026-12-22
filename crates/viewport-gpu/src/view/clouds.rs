@@ -38,6 +38,10 @@ pub struct CloudStyle {
     /// coordinates, in which the box runs from -1 to 1 on each axis: only what it maps into the
     /// box is shown. `None`: the whole cloud.
     pub trim: Option<[[f32; 4]; 3]>,
+    /// The design point the cloud's records are given from (mm): each point in them is its offset
+    /// from here, taken in double precision before it was rounded, and the shaders add it back
+    /// to draw it. The trim box's rows map those offsets. Zero: records in design coordinates.
+    pub anchor: [f32; 3],
 }
 
 /// Filters the GPU applies at once.
@@ -128,8 +132,8 @@ fn bead_indices() -> Vec<u16> {
 }
 
 /// The uniform a cloud's style is written to, bytes: the colouring, a `vec4` per filter, then
-/// the trim box's three rows (all zero: no box).
-const STYLE_SIZE: u64 = 16 + 16 * FILTERS as u64 + 48;
+/// the trim box's three rows (all zero: no box), then the anchor the records are given from.
+const STYLE_SIZE: u64 = 16 + 16 * FILTERS as u64 + 48 + 16;
 
 fn style_bytes(s: &CloudStyle) -> [u8; STYLE_SIZE as usize] {
     let mode = match s.mode {
@@ -147,6 +151,7 @@ fn style_bytes(s: &CloudStyle) -> [u8; STYLE_SIZE as usize] {
         });
     }
     words.extend(s.trim.unwrap_or_default().iter().flatten().map(|v| v.to_bits()));
+    words.extend(s.anchor.iter().map(|v| v.to_bits()).chain([0]));
     let mut out = [0u8; STYLE_SIZE as usize];
     for (o, w) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
         *o = w.to_le_bytes();

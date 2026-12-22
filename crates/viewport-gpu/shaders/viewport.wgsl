@@ -1662,7 +1662,8 @@ fn fs_ink_no_depth(i: InkOut) -> @location(0) vec4<f32> {
 struct Cloud {
     style: vec4<f32>,               // x: colour (0 own, 1 ramp, 2 palette), y: dot size (px), z, w: ramp range
     filters: array<vec4<f32>, 4>,   // x: kind (0 off, 1 range y…z, 2 whole values y + i for the bits i of w)
-    trim: array<vec4<f32>, 3>,      // the trim box: rows mapping a design point to the box's -1…1 (all zero: none)
+    trim: array<vec4<f32>, 3>,      // the trim box: rows mapping a record's point to the box's -1…1 (all zero: none)
+    anchor: vec4<f32>,              // xyz: the design point the records' points are offsets from, added back to draw them
 };
 @group(1) @binding(3) var<uniform> cloud: Cloud;
 
@@ -1690,12 +1691,20 @@ struct COut {
     @location(4) rgb: vec3<f32>,
     @location(5) at: vec2<f32>,    // a dot's place on its disc
     @location(6) @interpolate(flat) has: u32,
+    @location(7) rel: vec3<f32>,   // the point as the records give it, from the anchor: the trim box cuts it
 };
 
+/// Clip space of the point `p` as the records give it: its offset from the cloud's anchor.
+fn cloud_clip(p: vec3<f32>) -> vec4<f32> {
+    return u.vp * vec4<f32>(p + cloud.anchor.xyz, 1.0);
+}
+
+/// `wp`: the point as the records give it, an offset from the cloud's anchor.
 fn cloud_out(i: CIn, w: vec3<f32>, wp: vec3<f32>, pos: vec4<f32>, n: vec3<f32>) -> COut {
     var o: COut;
     o.pos = pos;
-    o.wp = wp;
+    o.wp = wp + cloud.anchor.xyz;
+    o.rel = wp;
     o.n = n;
     o.v = dot(w, i.v);
     o.f = vec4<f32>(dot(w, i.f0), dot(w, i.f1), dot(w, i.f2), dot(w, i.f3));
@@ -1715,7 +1724,7 @@ fn vs_cloud_dot(@builtin(vertex_index) vi: u32, i: CIn) -> COut {
     var ys = array<f32, 6>(-1.0, -1.0, 1.0, -1.0, 1.0, 1.0);
     let at = vec2<f32>(xs[vi], ys[vi]);
     let size = max(cloud.style.y, 1.0);
-    let centre = u.vp * vec4<f32>(i.a, 1.0);
+    let centre = cloud_clip(i.a);
     var pos = vec4<f32>(centre.xy + at * size / u.screen.xy * centre.w, centre.z, centre.w);
     if (behind(centre)) { pos = vec4<f32>(0.0, 0.0, 0.0, -1.0); }
     var o = cloud_out(i, vec3<f32>(1.0, 0.0, 0.0), i.a, pos, vec3<f32>(0.0));
@@ -1790,8 +1799,8 @@ fn in_front(a: vec4<f32>, b: vec4<f32>) -> vec2<f32> {
 fn vs_cloud_segment(@builtin(vertex_index) vi: u32, i: CIn) -> COut {
     // Corner `vi % 10` of the cross-section at the start (`vi < 10`) or the end; the index
     // buffer joins them into the bead's sides.
-    let pa = u.vp * vec4<f32>(i.a, 1.0);
-    let pb = u.vp * vec4<f32>(i.b, 1.0);
+    let pa = cloud_clip(i.a);
+    let pb = cloud_clip(i.b);
     let part = in_front(pa, pb);
     if (filtered_out(i) || part.x > part.y) {
         return cloud_out(i, vec3<f32>(1.0, 0.0, 0.0), i.a, vec4<f32>(0.0, 0.0, 0.0, -1.0), vec3<f32>(0.0));
@@ -1818,8 +1827,8 @@ fn vs_cloud_segment(@builtin(vertex_index) vi: u32, i: CIn) -> COut {
         }
     }
     let wp = axis + across_dir * (c.x * stretch) + f[2] * c.y;
-    let ca = u.vp * vec4<f32>(axis, 1.0);
-    let cw = u.vp * vec4<f32>(wp, 1.0);
+    let ca = cloud_clip(axis);
+    let cw = cloud_clip(wp);
     let half = u.screen.xy * 0.5;
     var pos = cw;
     // At least a pixel and a half across: a bead seen from afar, or a line without size. A corner
@@ -1849,7 +1858,7 @@ fn vs_cloud_triangle(@builtin(vertex_index) vi: u32, i: CIn) -> COut {
     var n = cross(i.b - i.a, i.c - i.a);
     if (length(n) > 0.0) { n = normalize(n); }
     // The true clip-space corner, even behind the eye: the rasteriser clips a triangle exactly.
-    return cloud_out(i, w, wp, u.vp * vec4<f32>(wp, 1.0), n);
+    return cloud_out(i, w, wp, cloud_clip(wp), n);
 }
 
 fn cloud_ramp(t: f32) -> vec3<f32> {
@@ -1872,7 +1881,8 @@ fn cloud_palette(v: f32) -> vec3<f32> {
 }
 
 
-/// Whether the design point `p` lies outside the cloud's trim box.
+/// Whether the point `p`, as the records give it (from the cloud's anchor), lies outside the
+/// cloud's trim box.
 fn cloud_trimmed(p: vec3<f32>) -> bool {
     if (dot(cloud.trim[0].xyz, cloud.trim[0].xyz) == 0.0) { return false; }
     for (var k = 0u; k < 3u; k++) {
@@ -1883,7 +1893,7 @@ fn cloud_trimmed(p: vec3<f32>) -> bool {
 
 @fragment
 fn fs_cloud(o: COut) -> @location(0) vec4<f32> {
-    var out = clipped(o.wp) || dot(o.at, o.at) > 1.0 || cloud_trimmed(o.wp);
+    var out = clipped(o.wp) || dot(o.at, o.at) > 1.0 || cloud_trimmed(o.rel);
     for (var k = 0u; k < 4u; k++) {
         out = out || (((o.has >> k) & 1u) != 0u && !cloud_keeps(cloud.filters[k], o.f[k]));
     }
