@@ -62,6 +62,22 @@ or writes `--save`, `--out` or `--json-out`, even with `--allow-errors`.
 This applies to a positional input file or `--in`. Imports inside scripts keep
 their normal behavior.
 
+## A design another version saved
+
+A design file keeps the model it was saved with. When another version of SolidCraft saved it, `run`,
+`eval` and the other commands that read a design rebuild it, and go on with the rebuilt bodies. (The
+app, and a `doc.open` step in a script, keep a body as it was saved when its rebuild differs.) When a
+body came out differently, stderr has a line for it: what differs, both volumes when they are not
+the same, and that the rebuilt body is used.
+
+```text
+part.sc: warning: L came out differently when this version of SolidCraft rebuilt the design (…; volume 337166.154 mm³ saved, 337190.318 mm³ rebuilt): the rebuilt body is used
+```
+
+The JSON report of `run` and `eval` has the same lines in `rebuilt_differently`, a list that is there
+only when something differs. `run --results` without `--timings` prints a plain list of results,
+which has no room for it: read stderr there. The exit status stays the same.
+
 ## A step that fails
 
 A script stops at its first step that fails, and `solidcraft-cli run` exits with 1 without

@@ -531,6 +531,34 @@ fn hardware_differing(saved: &ModelState, rebuilt: &ModelState, doc: &Document, 
     said
 }
 
+impl Session {
+    /// What came out differently in this design as this build rebuilt it, against `saved`, the
+    /// model another build saved in its file, for a caller that goes on with the rebuild (the
+    /// command line's `--in`), where `doc.open` keeps the saved bodies ([`keep_saved_model`]). To
+    /// be asked before anything changes the design. One line for each body and each sheet's
+    /// press-in hardware; none when everything matches, or when `saved` was saved while its
+    /// checks ran ([`SavedModel::is_unchecked`]), which no rebuild is compared with.
+    pub fn rebuilt_differently(&self, saved: &SavedModel) -> Vec<String> {
+        if saved.is_unchecked() {
+            return Vec::new();
+        }
+        let Ok(saved) = saved.final_state() else { return Vec::new() };
+        let rebuilt = self.model.state();
+        let changes = differing(&saved, &rebuilt);
+        let bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
+        let hardware = hardware_differing(&saved, &rebuilt, &self.doc, &bodies);
+        let line = |(body, why, still_built): &(&ModelBody, Option<String>, bool)| {
+            format!(
+                "{} came out differently when this version of SolidCraft rebuilt the design ({}): {}",
+                body.name,
+                why.as_deref().unwrap_or_default(),
+                if *still_built { "the rebuilt body is used" } else { "the design is used without it" }
+            )
+        };
+        changes.iter().map(line).chain(hardware).collect()
+    }
+}
+
 /// Whether `kept` leaves out the state of an Import feature of `doc`, which adopting it would
 /// evaluate again.
 fn evaluates_an_import_again(doc: &Document, kept: &SavedModel) -> bool {
