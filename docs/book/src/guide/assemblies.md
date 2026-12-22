@@ -132,7 +132,7 @@ planes work as in Align from the model. It is one undo step, made with `occurren
 rims, too.
 
 **Move a jointed part.** Select a face or a single assembly part, then choose **Assemble →
-Move**, **Move/Copy**, or right-click the selected face and choose **Move**: the Move/Copy panel
+Move**, **Move/Copy**, or right-click the selected face and choose **Move/Copy**: the panel
 opens on the part, the same as on a part no joint holds. Under **Constrained by joint** it names
 the joint that holds the part, which then moves only along that joint's free axes; a coordinate a
 parameter expression controls stays locked. To swing or slide a jointed part by hand, drag it in
@@ -157,7 +157,7 @@ units. Rotation uses 10° steps near the ring; pull the pointer outside the dash
 use 0.1° steps. Crossing the guide changes precision without jumping to another angle.
 Change both step sizes under **Preferences → Tools → Assembly Move**. Each drag is one
 undo step; Escape while dragging restores its starting pose. **Done** (or Escape when idle)
-closes the handles. Turn the setting off again to go back to the Move/Copy panel.
+closes the handles. The next Move opens the panel again.
 
 **Place a part from parameters.** `occurrence.move` takes its `translate` as numbers or as length
 expressions over the design's parameters (`"translate": ["0 mm", "tube_front_y", 0]`), as
