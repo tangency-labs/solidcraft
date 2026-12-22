@@ -4183,7 +4183,7 @@ fn runs_one_way(uv: &Curve, swap_uv: bool) -> bool {
     match uv.kind() {
         CurveKind::Line(_) => true,
         CurveKind::BSpline(spline) => convex_native_net(spline).is_some_and(|net| {
-            let mut at = net.cpts().iter().map(|p| if swap_uv { p.x } else { p.y });
+            let at = net.cpts().iter().map(|p| if swap_uv { p.x } else { p.y });
             at.clone().is_sorted() || at.is_sorted_by(|a, b| a >= b)
         }),
         _ => false,
