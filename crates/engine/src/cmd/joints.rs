@@ -4828,10 +4828,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         if let Some(k) = kind {
             clear_incompatible_study_keys(&mut trial, id, was_kind, k);
         }
-        let changed = reexpressed(&trial, &st);
-        set_reexpressed(&mut trial, changed);
-        let changed = recoupled(&trial, &st);
-        set_recoupled(&mut trial, changed);
+        reexpress_doc(&mut trial, &st);
         let trial_sol = joints::solve_holding_with_analysis(&trial, &st, &BTreeMap::new(), joints::Analysis::Placement);
         if let Some((_, _, why)) = trial_sol.errors.iter().find(|(jid, ..)| *jid == id) {
             return Err(bad(cmd, why.clone()));
