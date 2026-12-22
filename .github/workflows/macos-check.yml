@@ -22,53 +22,16 @@ on:
 permissions:
   contents: read
 
-# A push replaces the pull request's running check. A label other than approved-for-ci starts a run
-# that does nothing, in a group of its own, so it never cancels one.
+# A push replaces the pull request's running check; on the same commit a second run waits for the
+# first. A label other than approved-for-ci starts a run that does nothing, in a group of its own.
 concurrency:
   group: macos-check-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'approved-for-ci' && format('-ignored-{0}', github.run_id) || '' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
 
 jobs:
-  select:
-    name: Select macOS check
+  # The jobs are in a file of their own because of their names on the commit: a run that does nothing
+  # adds a skipped "macOS", and the real results are "macOS / ...", which it therefore never replaces.
+  macos:
+    name: macOS
     if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'approved-for-ci') && (github.event.action != 'labeled' || github.event.label.name == 'approved-for-ci'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      macos: ${{ steps.diff.outputs.macos }}
-    steps:
-      # A pull request's merge commit and its parents: the first is the base branch.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - name: Does the change name macOS?
-        id: diff
-        run: |
-          macos=false
-          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
-            macos=true
-          else
-            scripts/ci/names_macos.sh HEAD^1 HEAD && macos=true
-          fi
-          echo "macos=$macos" | tee -a "$GITHUB_OUTPUT"
-
-  check:
-    name: macOS compile check
-    needs: select
-    if: needs.select.outputs.macos == 'true'
-    runs-on: macos-15
-    timeout-minutes: 60
-    env:
-      CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/merge-main
-      - uses: dtolnay/rust-toolchain@1.99.1
-        with:
-          components: clippy
-      - name: Clippy for macOS
-        run: cargo clippy --workspace --profile ci --locked -- -D warnings
+    uses: ./.github/workflows/macos-check-jobs.yml
