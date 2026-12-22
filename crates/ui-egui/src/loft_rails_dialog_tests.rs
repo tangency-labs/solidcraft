@@ -1084,8 +1084,8 @@ fn reversing_an_edited_loft_keeps_its_whole_sketches() {
     }
 }
 
-/// Reverse Order keeps a loft's shape when its ends differ (#34781): the continuity set for an end, and the crown an
-/// edited Surface Loft keeps without showing it, go with their section. Circles of radius 10 at z = 0, tangent, and of
+/// Reverse Order keeps a loft's shape when its ends differ (#34781), and a second one gives the loft back as it was: the
+/// continuity set for an end, and the crown an edited Surface Loft keeps without showing it, go with their section. Circles of radius 10 at z = 0, tangent, and of
 /// radius 5 at z = 40.
 #[test]
 fn reversing_a_loft_with_two_different_ends_keeps_its_shape() {
@@ -1110,13 +1110,21 @@ fn reversing_a_loft_with_two_different_ends_keeps_its_shape() {
             FeatureKind::SurfaceLoft { continuity, crown, .. } => (*continuity, *crown),
             other => panic!("{other:?}"),
         };
-        let (before, ([first, last], [start, end])) = (size(&mut h), ends(&h));
-        edit(&mut h, "Loft");
-        click(&mut h, "dialog:loft:sections:reverse");
-        ok(&mut h);
-        assert_eq!(ends(&h), ([last, first], [end, start]), "{command} {crown:?}");
-        let after = size(&mut h);
-        assert!(before.iter().zip(&after).all(|(b, a)| (b - a).abs() <= 1e-6 * b.abs()), "{command} {crown:?}: {before:?} became {after:?}");
+        let kind = |h: &Harness| h.app.session.doc.find_feature("Loft").unwrap().kind.clone();
+        let (start, before) = (kind(&h), size(&mut h));
+        let (continuity, crowns) = ends(&h);
+        for turned in [true, false] {
+            edit(&mut h, "Loft");
+            click(&mut h, "dialog:loft:sections:reverse");
+            ok(&mut h);
+            let after = size(&mut h);
+            assert!(before.iter().zip(&after).all(|(b, a)| (b - a).abs() <= 1e-6 * b.abs()), "{command} {crown:?}: {before:?} became {after:?}");
+            if turned {
+                assert_eq!(ends(&h), ([continuity[1], continuity[0]], [crowns[1], crowns[0]]), "{command} {crown:?}");
+            } else {
+                assert_eq!(kind(&h), start, "{command} {crown:?}");
+            }
+        }
     }
 }
 
