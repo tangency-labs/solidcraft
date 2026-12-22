@@ -3074,6 +3074,30 @@ fn placed_bodies_taken_as_before_keep_their_measure() {
     assert_eq!(counted(|| assert_eq!(again.bodies[0].measure().unwrap().centroid, centroid)).measures, 0);
 }
 
+/// #35999: a closed surface body (a closed shell marked as a sheet) moved by a placement or into
+/// a feature's frame is still a sheet, placed afresh and taken as before.
+#[test]
+fn placed_and_framed_closed_sheets_stay_sheets() {
+    let mut doc = Document::new("placed sheet");
+    let component = doc.add_component(Some("Part"), 0).unwrap();
+    doc.body_components.insert("Can".into(), component);
+    let moved = rigid(Vec3::new(40.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    doc.occurrences[0].transform = moved;
+    let mut state = ModelState::default();
+    let mut can = ModelBody::new("Can".into(), kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap(), 1);
+    can.sheet = true;
+    assert!(can.is_closed_sheet());
+    state.bodies.push(can.clone());
+    let mut cache = PlacedBodies::default();
+    for _ in 0..2 {
+        let world = world_state_reusing(&doc, &state, &mut cache).unwrap();
+        let placed = world.bodies.iter().find(|b| b.source_name.as_deref() == Some("Can")).unwrap();
+        assert!(placed.sheet && placed.is_closed_sheet() && !placed.is_closed());
+    }
+    let framed = state.body_in_frame(&can, &moved).unwrap();
+    assert!(framed.sheet && framed.is_closed_sheet());
+}
+
 /// #7961 review: a placed body taken as before keeps the whole edges' table a hover made, so the
 /// next hover after the world is rebuilt (another active component) reads it instead of working
 /// the body's faces out again.

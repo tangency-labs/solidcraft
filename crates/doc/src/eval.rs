@@ -38605,6 +38605,8 @@ pub(crate) fn targets_as_shown<'a>(st: &'a ModelState, f: &Feature, targets: &[S
         let mut moved = ModelBody::new(b.name.clone(), kernel::transform_matrix(&b.body, back)?, b.feature);
         moved.component = b.component;
         moved.transferred = b.transferred;
+        // Moved where it is shown, a closed surface stays a surface (#35999).
+        moved.sheet = b.sheet;
         moved.repair_issue = b.repair_issue.clone();
         moved.names = crate::naming::NameCell::same(b);
         if let Some(slot) = shown.bodies.get_mut(i) {
@@ -39168,6 +39170,8 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     moved.held_plan = placed.held_plan.clone();
     moved.component = b.component;
     moved.transferred = b.transferred;
+    // Moving a body keeps what it is: a closed surface stays a surface (#35999).
+    moved.sheet = b.sheet;
     moved.source_name = b.source_name.clone();
     moved.source_transform = crate::mat_mul(m, &b.source_transform).into();
     moved.support_frame = b.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(m, s)));
@@ -39365,6 +39369,8 @@ fn world_state_placed(
             placed.support_frame = b.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(&bm, s)));
             placed.component = comp;
             placed.transferred = b.transferred;
+            // A placed copy is what its definition is: a closed surface stays a surface (#35999).
+            placed.sheet = b.sheet;
             placed.imported = b.imported.clone();
             placed.repair_issue = b.repair_issue.clone();
             // Placement preserves topology: face ownership remains that of the
