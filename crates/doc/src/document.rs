@@ -4993,6 +4993,14 @@ pub enum ExtendTo {
     /// each face continued until it reaches the other's surface, both cut where they meet and
     /// sewn there (saved as `"each_other"`; natural, tangent or curvature).
     EachOther,
+    /// A point (#34040): the plane through it square to the direction the extension leaves the
+    /// picked edge nearest it in, so the new edge passes through it. Kept in the sheet's frame, as
+    /// a plane given by its place is.
+    Point(Position),
+    /// A vertex of a body (#34040), picked by a point at it and found again as the body is now,
+    /// where it is shown from the sheet (its point kept in that body's frame, as a face's is); then
+    /// as [`ExtendTo::Point`].
+    Vertex(VertexAt),
 }
 
 /// How a fillet's size is given.
@@ -5125,6 +5133,13 @@ impl SplitSheet {
 /// A face picked by a point on it, on a named body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct FaceAt {
+    pub body: BodyName,
+    pub point: Position,
+}
+
+/// A vertex picked by a point at it, on a named body (the vertex nearest the point).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct VertexAt {
     pub body: BodyName,
     pub point: Position,
 }

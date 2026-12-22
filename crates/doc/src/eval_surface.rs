@@ -631,6 +631,34 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let tool = kernel::SplitTool::Face { body: &shown.body, face };
                     kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
                 }
+                // Up to a point or a vertex (#34040): the plane through it square to the direction
+                // the extension leaves the edge in, then the up-to path, as up to that plane.
+                Some(crate::ExtendTo::Point(p)) => {
+                    // A point given by its place is kept in the sheet's frame, as such a plane is.
+                    let point = match into_sheet {
+                        Some(m) => crate::apply_point(&m, p.0),
+                        None => p.0,
+                    };
+                    let tool = kernel::SplitTool::Plane(kernel::up_to_point_plane(sheet, &edges, point, mode, angle)?);
+                    kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
+                }
+                Some(crate::ExtendTo::Vertex(t)) => {
+                    // The vertex is found on the target where it is shown from the sheet, its point
+                    // taken there from the target's own frame, as a face target's is.
+                    let (own, shown, placed) = target(&t.body)?;
+                    let point = match saved_in(&own)? {
+                        Some(m) => crate::apply_point(&m, t.point.0),
+                        None => t.point.0,
+                    };
+                    let point = match placed {
+                        Some(m) => crate::apply_point(&m, point),
+                        None => point,
+                    };
+                    // The vertex nearest its point, wherever it has gone, as a vertex reference is.
+                    let vertex = kernel::nearest_vertex(&shown.body, point)?;
+                    let tool = kernel::SplitTool::Plane(kernel::up_to_point_plane(sheet, &edges, vertex, mode, angle)?);
+                    kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
+                }
             };
             // Never silent: a tangent extension that bends with the surface says so.
             for said in notes.iter().filter_map(tangent_bends) {

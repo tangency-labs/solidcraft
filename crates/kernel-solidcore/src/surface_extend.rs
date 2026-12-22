@@ -118,6 +118,9 @@ const PICK_SAMPLES: usize = 32;
 
 pub use solidcraft_kernel_api::op_values::{ExtendMode, ExtendNote};
 
+mod point;
+pub use point::{nearest_vertex, up_to_point_plane, vertex_near};
+
 /// The largest law-extension angle (radians, either way) short of a right angle: at 90° the
 /// strip would stand along the surface's normal, no longer an extension of it
 /// ([`solidcore_ops::ruled_strip::ANGLE_LIMIT`]).

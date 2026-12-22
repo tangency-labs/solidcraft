@@ -5226,7 +5226,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let FeatureKind::SurfaceExtend { extend_target: true, .. } = &old.kind
         && cid == "surface.extend"
         && let Some(parameters) = params.as_object_mut()
-        && parameters.get("up_to").is_some_and(|u| u.get("body").is_some() && u.get("point").is_none_or(Value::is_null))
+        && parameters
+            .get("up_to")
+            .is_some_and(|u| u.get("body").is_some() && ["point", "vertex"].iter().all(|k| u.get(*k).is_none_or(Value::is_null)))
     {
         parameters.entry("extend_target").or_insert_with(|| json!(true));
     }
