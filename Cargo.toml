@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.68.0"
+version = "0.69.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.98"
@@ -36,6 +36,8 @@ solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit", default-featur
 solidcraft-feature-fabrication = { path = "crates/feature-fabrication", default-features = false }
 solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline", default-features = false }
 solidcraft-feature-weld = { path = "crates/feature-weld", default-features = false }
+# the curved-face weld bead builder (feature-weld's fillets on planes and cylinders)
+solidcraft-weld-curved = { path = "crates/weld-curved", default-features = false }
 solidcraft-feature-plastic = { path = "crates/feature-plastic", default-features = false }
 solidcraft-feature-cam = { path = "crates/feature-cam" }
 solidcraft-feature-forms = { path = "crates/feature-forms", default-features = false }

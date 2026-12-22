@@ -2497,6 +2497,41 @@ fn a_fillet_just_past_a_side_names_the_largest_radius() {
     }
 }
 
+/// A radius refused for a square 25.4 mm (1 in) on a side, in a design of `units`: by a rounded rectangle on a copy of
+/// it, or by a fillet of its corner.
+fn radius_refused(units: &str, rounded: bool, radius: &str) -> String {
+    let mut s = Session::default();
+    s.doc_mut().units = units.into();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let square = json!({"p0": ["0 mm", "0 mm"], "p1": ["25.4 mm", "25.4 mm"]});
+    let l = ids(&run(&mut s, "sketch.rectangle.two_point", square)["curves"]);
+    let corner = shared_corner(&sketch(&s), &l[0], &l[1]);
+    let (id, params) = if rounded {
+        ("sketch.rectangle.rounded", json!({"p0": ["0 mm", "30 mm"], "p1": ["25.4 mm", "55.4 mm"], "radius": radius}))
+    } else {
+        ("sketch.fillet", json!({"points": [corner], "radius": radius}))
+    };
+    s.execute(id, &params).expect_err("a radius past the side is refused").to_string()
+}
+
+/// A rounded rectangle refuses a radius past half its shorter side in the design's length unit: half of 25.4 mm is
+/// 12.7 mm in a millimetre design and 0.5 in in an inch design.
+#[test]
+fn a_rounded_rectangles_refused_radius_names_half_its_side_in_the_designs_unit() {
+    let (mm, inch) = (radius_refused("mm", true, "13 mm"), radius_refused("in", true, "13 mm"));
+    assert!(mm.contains("(12.700 mm)"), "{mm}");
+    assert!(inch.contains("(0.5 in)") && !inch.contains("mm"), "{inch}");
+}
+
+/// A fillet refuses a radius too large for its corner in the design's length unit: 25.5 mm needs 25.5 mm of each line,
+/// which an inch design says as 1.00393701 in, of a largest radius of 25.4 mm, which it says as 1 in.
+#[test]
+fn a_fillets_refused_radius_names_the_lengths_in_the_designs_unit() {
+    let (mm, inch) = (radius_refused("mm", false, "25.5 mm"), radius_refused("in", false, "25.5 mm"));
+    assert!(mm.contains("needs 25.500 mm of each line") && mm.contains("largest radius is 25.4 mm"), "{mm}");
+    assert!(inch.contains("needs 1.00393701 in of each line") && inch.contains("largest radius is 1 in") && !inch.contains("mm"), "{inch}");
+}
+
 /// A rectangle drawn as four separate lines (each its own points, the corners held by
 /// coincident constraints) offsets as one closed shape, every side the same way. Its lines used
 /// to be offset one by one, each to the left of the way it was drawn: both horizontals moved up
@@ -11823,6 +11858,37 @@ fn only_missing_glyphs_path_text_and_whitespace_font_warn_once_through_roundtrip
     let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     let reopened_warn = reopened.model.result(sketch_id).and_then(|res| res.warning.as_deref()).unwrap_or_default();
     assert_eq!(reopened_warn, warn);
+}
+
+/// A size the commands cannot take for being too large is refused as too large. A circle's
+/// `radius` of 1e12 said "`radius` must be a number", a slot's `width` the same, and an offset's
+/// `distance` said "must be a length expression"; each one was a number.
+#[test]
+fn a_size_too_large_for_a_sketch_command_is_refused_as_too_large_not_as_no_number() {
+    let mut s = new_sketch();
+    let c = run(&mut s, "sketch.circle.center", json!({"center": [5, 5], "radius": 2}));
+    let c1 = ids(&c["curves"])[0].clone();
+    let n = sketch(&s).curves.len();
+    let range = "must be a number between -1e9 and 1e9";
+    let cases = [
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 1e12}), format!("`radius` {range}")),
+        ("sketch.circle.center", json!({"center": [0, 0], "diameter": 1e12}), format!("`diameter` {range}")),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": "1e9"}), "radius must be less than 1e8".to_string()),
+        ("sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 1e12, "sides": 6}), format!("`radius` {range}")),
+        ("sketch.slot.overall", json!({"p0": [0, 0], "p1": [20, 0], "width": 1e12}), format!("`width` {range}")),
+        ("sketch.slot.overall", json!({"p0": [0, 0], "p1": [20, 0], "width": "1e12"}), "`width` must be less than 1e9".to_string()),
+        ("sketch.offset", json!({"curves": [c1], "distance": 1e12}), format!("`distance` {range}")),
+        // What is no number is still said not to be one, and a size that is too small is still not positive.
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": true}), "`radius` must be a number".to_string()),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 0}), "radius must be positive".to_string()),
+        ("sketch.slot.overall", json!({"p0": [0, 0], "p1": [20, 0], "width": -1}), "`width` must be positive".to_string()),
+        ("sketch.offset", json!({"curves": [c1], "distance": true}), "`distance` must be a length expression".to_string()),
+    ];
+    for (cmd, p, want) in cases {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.ends_with(&want), "{cmd} {p}: {e}");
+        assert_eq!(sketch(&s).curves.len(), n, "{cmd} {p}");
+    }
 }
 
 #[test]

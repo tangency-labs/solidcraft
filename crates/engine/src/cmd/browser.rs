@@ -47,6 +47,7 @@ const SHOW_HIDDEN_AT_CONTRACT: TypedContract<ShowHiddenAtParams> = TypedContract
 const OPACITY_CONTRACT: TypedContract<BrowserOpacityParams> = TypedContract::new();
 const TOGGLE_CONTRACT: TypedContract<crate::schema::browser::BrowserToggleParams> = TypedContract::new();
 const ISOLATE_CONTRACT: TypedContract<crate::schema::browser::BrowserIsolateParams> = TypedContract::new();
+const SWAP_CONTRACT: TypedContract<crate::schema::browser::BrowserSwapParams> = TypedContract::new();
 const ENABLE_CONTRACT: TypedContract<OccurrenceEnableParams> = TypedContract::new();
 const FOLD_CONTRACT: TypedContract<BrowserFoldParams> = TypedContract::new();
 const REDEFINE_SKETCH_CONTRACT: TypedContract<RedefineSketchParams> = TypedContract::new();
@@ -90,7 +91,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("folder")
         .contract(&GROUP_CONTRACT)
         .output(output_schema_for::<BrowserGroupMade>)
-        .params("folder?: bodies|sketches|construction; component?: id (default 0); parent?: group id (the new group nests in it, taking its component and folder; at most 8 levels); name?; items?: [keys] (they leave other groups)"),
+        .params("folder?: bodies|sketches|construction|welds|weld_symbols|components (welds and weld_symbols: items are weld ids, component 0); component?: id (default 0); parent?: group id (the new group nests in it, taking its component and folder; at most 8 levels); name?; items?: [keys] (they leave other groups; for `components`, the ids of the components placed in it)"),
     CommandSpec::new("browser.ungroup", "Ungroup", crate::checked!("browser.ungroup", ungroup))
         .icon("folder")
         .contract(&UNGROUP_CONTRACT)
@@ -196,10 +197,16 @@ pub static COMMANDS: &[CommandSpec] = &[
          or joints?: [joint id or name | joint origin name | {origin: name}] (glyphs only. A joint takes precedence over a joint origin of the same name); \
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
          or folder?: bodies|sketches|construction|origin|joints|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
-         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
+         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups, Bodies folders or Sketches folders only, such as c0/g7, c0/bodies or o:4/sketches: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
-         or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). Saved with the design and undone like any other change (the camera is not). \
+         or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). \
+         A sketch a feature uses is not drawn: the sketch of solid.extrude, solid.revolve, solid.cell_grid, solid.living_hinge, sheet.tab or sheet.bead, \
+         of solid.hole at sketch points (not single:true), of sheet.flange as a base or contour flange or as its profile, or of sheet.perforate's outline. \
+         A hidden component, Sketches folder or group hides every sketch in it, used or not. \
+         Otherwise the sketch just before the history marker is drawn anyway, unless it was hidden with items. \
+         Showing a used sketch with items keeps it drawn until it is hidden. \
+         Saved with the design and undone like any other change (the camera is not). \
          → changed: how many hide or show settings really changed (a body, placement, sketch, construction or origin item, joint, joint origin, folder or group already as asked is not counted; not given by an isolate); hidden_by_folder?: [{body, folder}] (bodies asked to show that a hidden browser folder or group still hides; show it with tree_folders)",
     ),
     CommandSpec::new("browser.opacity", "Opacity", crate::checked!("browser.opacity", opacity))
@@ -237,6 +244,24 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
         .params("(no parameters) as browser.visibility with visible:true and unisolate:true: puts back what the isolates hid; with nothing isolated it is an error and shows nothing"),
+    CommandSpec::new("browser.show_all", "Show All", crate::checked!("browser.show_all", show_all))
+        .icon("eye")
+        .key("Ctrl+Shift+U")
+        .contract(&TOGGLE_CONTRACT)
+        .output(output_schema_for::<BrowserVisibilityResult>)
+        .params("(no parameters) as browser.visibility with folder:\"all\" and visible:true: as the menus' Show All: every body, placement, sketch, construction item, joint, folder and group shows, and no Isolate is in effect; origin items hidden one by one show, while the Origin folder keeps its own eye; one undo step"),
+    CommandSpec::new("browser.swap_visibility", "Swap Shown and Hidden", crate::checked!("browser.swap_visibility", swap_visibility))
+        .icon("eye")
+        .key("Ctrl+Shift+B")
+        .contract(&SWAP_CONTRACT)
+        .output(output_schema_for::<BrowserVisibilityResult>)
+        .params(
+        "origin_shown?: bool (whether the design's Origin folder shows while the design keeps no choice of its own: the app's Origin \
+         preference; default true). Everything Show All would show (bodies, placements, sketches and their copies on other placements, \
+         construction geometry, origin items, joints) is hidden if it shows now and shown if it is hidden, in one undo step; what \
+         shows is judged with its folders and placements. Ends any Isolate. Run again with nothing changed in between, it puts \
+         back the view exactly as it was",
+    ),
     CommandSpec::new("browser.toggle_planes", "Show/Hide Planes", crate::checked!("browser.toggle_planes", toggle_planes))
         .icon("eye")
         .contract(&TOGGLE_CONTRACT)
@@ -300,13 +325,27 @@ pub static COMMANDS: &[CommandSpec] = &[
     ),
 ];
 
-const FOLDERS: [&str; 3] = ["bodies", "sketches", "construction"];
+const FOLDERS: [&str; 5] = ["bodies", "sketches", "construction", "welds", "weld_symbols"];
+const GROUP_FOLDERS: [&str; 6] = ["bodies", "sketches", "construction", "welds", "weld_symbols", "components"];
 
 fn folder_of(p: &Value, cmd: &str) -> Result<String> {
     match str_(p, "folder") {
-        Some(f) if FOLDERS.contains(&f) => Ok(f.to_string()),
-        _ => Err(bad(cmd, "`folder` must be bodies, sketches or construction")),
+        Some(f) if GROUP_FOLDERS.contains(&f) => Ok(f.to_string()),
+        _ => Err(bad(cmd, "`folder` must be bodies, sketches, construction, welds, weld_symbols or components")),
     }
+}
+
+fn check_component_items(s: &Session, component: u64, items: &[BrowserEntry], cmd: &str) -> Result<()> {
+    for e in items {
+        if let BrowserEntry::Item(k) = e {
+            let placed =
+                k.parse::<u64>().ok().is_some_and(|o| o.to_string() == *k && s.doc.occurrences.iter().any(|x| x.id == o && x.parent == component));
+            if !placed {
+                return Err(bad(cmd, "the `components` folder takes the ids of the components placed in it"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `, not 1.5` for a number given, nothing for any other kind of value (a text may be long).
@@ -424,8 +463,13 @@ fn take_out(d: &mut solidcraft_doc::Document, component: u64, folder: &str, gone
 /// Refuse a key that names nothing in a component's folder: stored, it would show nowhere while
 /// the command reports success (#28547). A key the folder's lists already hold stays movable.
 fn known_items(s: &Session, component: u64, folder: &str, items: &[BrowserEntry], cmd: &str) -> Result<()> {
+    if folder == "components" {
+        return check_component_items(s, component, items, cmd);
+    }
     let mut known: std::collections::HashSet<String> = match folder {
         "bodies" => s.model.state().bodies.iter().filter(|b| s.doc.model_body_component(b) == component).map(|b| b.name.clone()).collect(),
+        // the design's welds, by id: they belong to no component
+        "welds" | "weld_symbols" => s.doc.welds.iter().filter(|_| component == 0).map(|w| w.id.to_string()).collect(),
         _ => s
             .doc
             .features
@@ -544,6 +588,9 @@ fn move_items(s: &mut Session, p: &Value) -> Result<Value> {
     if items.is_empty() {
         return Err(bad(cmd, "`items` must list item keys or group ids"));
     }
+    if folder == "components" {
+        check_component_items(s, component, &items, cmd)?;
+    }
     let to = optional_group(s, p, "group", cmd)?;
     if let Some(g) = to
         && !s.doc.browser_groups.iter().any(|x| x.id == g && x.component == component && x.folder == folder)
@@ -605,7 +652,10 @@ fn order(s: &mut Session, p: &Value) -> Result<Value> {
         match e {
             // Sub-components, by placement id, all of them placed in this component.
             BrowserEntry::Item(k) if components => {
-                let placed = k.parse::<u64>().ok().is_some_and(|o| s.doc.occurrences.iter().any(|x| x.id == o && x.parent == component));
+                let placed = k
+                    .parse::<u64>()
+                    .ok()
+                    .is_some_and(|o| o.to_string() == *k && s.doc.occurrences.iter().any(|x| x.id == o && x.parent == component));
                 if !placed {
                     return Err(bad(cmd, "the `components` folder is ordered by the ids of the components placed in it"));
                 }
@@ -613,7 +663,7 @@ fn order(s: &mut Session, p: &Value) -> Result<Value> {
             BrowserEntry::Item(_) => {}
             BrowserEntry::Group(id) => match s.doc.browser_group(*id) {
                 None => return Err(no_group(cmd, *id)),
-                Some(g) if components || g.component != component || g.folder != folder || g.parent.is_some() => {
+                Some(g) if g.component != component || g.folder != folder || g.parent.is_some() => {
                     return Err(bad(cmd, format!("group {id} is not a top-level group of this folder")));
                 }
                 Some(_) => {}
@@ -640,6 +690,8 @@ enum Shown {
     Origin(String),
     /// An assembly joint's glyph, by joint id.
     Joint(u64),
+    /// A component placement, by occurrence path.
+    Occurrence(Vec<u64>),
     /// The triad of a named joint origin.
     JointOrigin(String),
     /// A saved cable route's centreline, by route id.
@@ -820,7 +872,12 @@ pub(crate) fn tree_folder_key(k: &str) -> bool {
     let component = parts.next().and_then(|c| c.strip_prefix('c')).is_some_and(|id| id.parse::<u64>().is_ok());
     if component && parts.next() == Some("annotations") {
         let kind = parts.next();
-        return k.len() <= 2048 && parts.next().is_none() && kind.is_none_or(|kind| ANNOTATION_KINDS.contains(&kind));
+        // or one weld's symbol in it (W87): c0/annotations/welds/<weld id>
+        let one = match parts.next() {
+            None => true,
+            Some(id) => kind == Some("welds") && id.parse::<u64>().is_ok() && parts.next().is_none(),
+        };
+        return k.len() <= 2048 && one && kind.is_none_or(|kind| ANNOTATION_KINDS.contains(&kind));
     }
     let Some((scope, last)) = k.rsplit_once('/') else { return false };
     let scope_ok =
@@ -897,8 +954,29 @@ fn isolate_bodies(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     )
 }
 
-/// The tree keys of the Bodies folders and groups (with the groups they are in) that hold the
-/// bodies named `world` in some placement.
+/// Tree keys of every `"components"` browser group (and its ancestor groups) holding any
+/// occurrence along `path`.
+fn component_groups_holding_path(s: &Session, path: &[u64], keys: &mut BTreeSet<String>) {
+    if s.visibility.hidden_folders.is_empty() || !s.doc.browser_groups.iter().any(|g| g.folder == "components") {
+        return;
+    }
+    for (depth, &occ_id) in path.iter().enumerate() {
+        let Some(parent_comp) = s.doc.occurrences.iter().find(|o| o.id == occ_id).map(|o| o.parent) else { continue };
+        let Some(parent_path) = path.get(..depth) else { continue };
+        let scope = Session::folder_scope(parent_path);
+        let item = occ_id.to_string();
+        for g in s.doc.browser_groups.iter().filter(|g| g.component == parent_comp && g.folder == "components" && g.has_item(&item)) {
+            for id in
+                std::iter::successors(Some(g.id), |id| s.doc.browser_group(*id).and_then(|g| g.parent)).take(solidcraft_doc::MAX_GROUP_NESTING + 1)
+            {
+                keys.insert(format!("{scope}/g{id}"));
+            }
+        }
+    }
+}
+
+/// The tree keys of the Bodies folders and groups (and any component groups along the placement's
+/// path, with the groups they are in) that hold the bodies named `world` in some placement.
 fn folders_holding(s: &Session, world: &[String]) -> std::collections::BTreeSet<String> {
     let mut keys = std::collections::BTreeSet::new();
     if s.visibility.hidden_folders.is_empty() {
@@ -922,6 +1000,7 @@ fn folders_holding(s: &Session, world: &[String]) -> std::collections::BTreeSet<
                     keys.insert(format!("{scope}/g{id}"));
                 }
             }
+            component_groups_holding_path(s, &path, &mut keys);
         }
     }
     keys
@@ -1018,6 +1097,204 @@ fn unisolate_all(s: &mut Session, _p: &Value) -> Result<Value> {
         return Err(bad("browser.unisolate", "nothing is isolated"));
     }
     visibility(s, &json!({"visible": true, "unisolate": true}))
+}
+
+/// `browser.show_all`: Show All, for its key.
+fn show_all(s: &mut Session, _p: &Value) -> Result<Value> {
+    visibility(s, &json!({"folder": "all", "visible": true}))
+}
+
+/// The view before a `browser.swap_visibility` and the one it left, with the design it was
+/// worked out on, so that a second swap with nothing changed in between puts back the first
+/// exactly: its hidden folders, placements and Isolate, which a swap works out again item by item.
+#[derive(Debug)]
+pub(crate) struct SwapMemory {
+    doc: std::sync::Arc<solidcraft_doc::Document>,
+    before: solidcraft_doc::Visibility,
+    after: solidcraft_doc::Visibility,
+    /// The sketches open for editing then: a swap leaves an open sketch as it is, so opening or
+    /// closing one in between makes the next swap work the view out again.
+    open: [Option<u64>; 2],
+}
+
+/// Something a swap shows or hides, at the placement it is drawn at (empty for the design).
+enum Swapped {
+    Body(String),
+    Sketch(u64),
+    Construction(String),
+}
+
+/// `browser.swap_visibility`: Swap Shown and Hidden. Everything Show All covers ends in the
+/// other state from the one it is seen in now: a body in a hidden placement or folder counts as
+/// hidden, so it is shown. The new view hides a placement whole where everything drawn in it is
+/// to be hidden, and items one by one elsewhere; the only folders it hides are a placement's
+/// Sketches folder, for sketch copies there to hide while another copy of the sketch shows.
+fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "browser.swap_visibility";
+    let origin_preference = match p.get("origin_shown") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(shown)) => *shown,
+        Some(_) => return Err(bad(cmd, "`origin_shown` must be true or false")),
+    };
+    if let Some(memory) = s.swap_memory.take()
+        && memory.after == s.visibility
+        && memory.open == [s.active_sketch, s.feature_edit_sketch]
+        && (std::sync::Arc::ptr_eq(&memory.doc, &s.doc) || *memory.doc == *s.doc)
+    {
+        let SwapMemory { before, .. } = *memory;
+        s.visibility = before;
+        s.refresh_display();
+        let visibility = VisibilityState::from(&s.visibility);
+        return reply(
+            cmd,
+            BrowserVisibilityResult {
+                visible: true,
+                changed: None,
+                isolated: None,
+                hidden_by_folder: Vec::new(),
+                visibility,
+                param_warnings: Vec::new(),
+            },
+        );
+    }
+    let before = s.visibility.clone();
+
+    // What shows now, each at the placement it is drawn at, worked out in full before anything
+    // changes. A part placed more than once shows its sketches on every copy, each by its own
+    // placement's eye.
+    let st = s.model.state();
+    let mut drawn: Vec<(Swapped, Vec<u64>, bool)> = s
+        .doc
+        .body_frames_with_source(&st)
+        .into_iter()
+        .map(|(name, _, _, path, _)| {
+            let shown = s.body_visible(&name);
+            (Swapped::Body(name), path, shown)
+        })
+        .collect();
+    let world = s.world_state()?;
+    // The sketch being edited is drawn whatever its eye says, so it keeps its state.
+    let open = [s.active_sketch, s.feature_edit_sketch];
+    for id in st.sketches.iter().map(|x| x.feature).filter(|id| !open.contains(&Some(*id))) {
+        let component = s.doc.feature(id).map_or(0, |f| f.component);
+        let path = if component == 0 { Vec::new() } else { s.feature_path(component) };
+        drawn.push((Swapped::Sketch(id), path, crate::view::sketch_shown(s, id)));
+        for copy in world.sketch_copies.get(&id).into_iter().flat_map(|copies| copies.iter()) {
+            drawn.push((Swapped::Sketch(id), copy.path.clone(), crate::view::sketch_shown_at(s, id, &copy.path)));
+        }
+    }
+    for f in s.doc.features.iter().filter(|f| f.kind.is_construction()) {
+        let path = if f.component == 0 { Vec::new() } else { s.feature_path(f.component) };
+        drawn.push((Swapped::Construction(f.name.clone()), path, s.construction_visible(&f.name)));
+    }
+    // The design's Origin folder: its own eye once the design keeps one, else the app's Origin
+    // preference, as the caller gives it.
+    let origin_folder = s.visibility.origin_hidden.map_or(origin_preference, |hidden| !hidden) && !s.folder_hidden("c0/origin");
+    // A construction feature named like an Origin item shares its hidden entry and wins it, as
+    // `construction_visible` reads it, so that item is left to the feature.
+    let construction_named = |n: &str| s.doc.features.iter().any(|f| f.kind.is_construction() && f.name == n);
+    let origin: Vec<(String, bool)> = crate::origins::ITEMS
+        .iter()
+        .filter(|n| !construction_named(n))
+        .map(|n| (n.to_string(), origin_folder && !s.visibility.hidden_origin.iter().any(|h| h == n)))
+        .collect();
+    let joints: Vec<(u64, bool)> = s.doc.assembly.joints.iter().map(|j| (j.id, s.joint_drawn(j.id))).collect();
+
+    // Each placement: does it draw anything, and does everything drawn in it show now? One pass
+    // over the items and their paths' prefixes, not one over the items for each placement.
+    let mut inside: std::collections::HashMap<&[u64], bool> = std::collections::HashMap::new();
+    for (_, path, shown) in &drawn {
+        for depth in 1..=path.len() {
+            let all_shown = inside.entry(&path[..depth]).or_insert(true);
+            *all_shown &= *shown;
+        }
+    }
+    // The outermost placements to hide whole: each draws something and all of it shows now.
+    let mut placements: Vec<Vec<u64>> = s.doc.placements().into_iter().map(|(_, path, _)| path).filter(|path| !path.is_empty()).collect();
+    placements.sort_by_key(Vec::len);
+    placements.dedup();
+    let mut hidden: HashSet<Vec<u64>> = HashSet::new();
+    let mut hidden_occurrences: Vec<Vec<u64>> = Vec::new();
+    let covered = |hidden: &HashSet<Vec<u64>>, path: &[u64]| (1..=path.len()).any(|depth| hidden.contains(&path[..depth]));
+    for path in placements {
+        if inside.get(path.as_slice()).copied() == Some(true) && !covered(&hidden, &path) {
+            hidden.insert(path.clone());
+            hidden_occurrences.push(path);
+        }
+    }
+
+    // Everything else one by one. A sketch has one eye for all its copies: it shows if any copy
+    // is to show (a copy to hide then needs its hidden placement).
+    let mut hidden_bodies: Vec<String> = Vec::new();
+    let mut sketch_shows: BTreeMap<u64, bool> = BTreeMap::new();
+    let (mut to_hide, mut to_show): (Vec<Shown>, Vec<Shown>) = (Vec::new(), Vec::new());
+    for (item, path, shown) in &drawn {
+        match item {
+            Swapped::Body(name) if *shown && !covered(&hidden, path) => hidden_bodies.push(name.clone()),
+            Swapped::Body(_) => {}
+            Swapped::Sketch(id) => *sketch_shows.entry(*id).or_insert(false) |= !shown,
+            Swapped::Construction(name) => (if *shown { &mut to_hide } else { &mut to_show }).push(Shown::Origin(name.clone())),
+        }
+    }
+    for (id, show) in &sketch_shows {
+        (if *show { &mut to_show } else { &mut to_hide }).push(Shown::Sketch(*id));
+    }
+    // A copy to hide whose sketch stays shown for another copy, at a placement not hidden whole:
+    // that placement's own Sketches folder hides it, where every sketch copy there is to hide.
+    // Where a placement holds sketch copies to hide beside ones to show, no setting hides one
+    // sketch at one placement only (the view has no per-placement sketch eye), so those copies
+    // stay shown: the swap shows too much there rather than hiding what should show.
+    let mut sketches_at: BTreeMap<&[u64], (bool, bool)> = BTreeMap::new();
+    for (item, path, shown) in &drawn {
+        if let Swapped::Sketch(id) = item
+            && !path.is_empty()
+            && !covered(&hidden, path)
+        {
+            let (all_shown, eye_stays) = sketches_at.entry(path.as_slice()).or_insert((true, false));
+            *all_shown &= *shown;
+            *eye_stays |= sketch_shows.get(id).copied().unwrap_or(false);
+        }
+    }
+    let sketch_folders: Vec<String> = sketches_at
+        .into_iter()
+        .filter(|(_, (all_shown, eye_stays))| *all_shown && *eye_stays)
+        .map(|(path, _)| format!("{}/sketches", Session::folder_scope(path)))
+        .collect();
+    for (name, shown) in &origin {
+        (if *shown { &mut to_hide } else { &mut to_show }).push(Shown::Origin(name.clone()));
+    }
+    for (id, shown) in &joints {
+        (if *shown { &mut to_hide } else { &mut to_show }).push(Shown::Joint(*id));
+    }
+    let show_origin = origin.iter().any(|(_, shown)| !shown);
+
+    let v = &mut s.visibility;
+    v.hidden_folders = sketch_folders;
+    v.before_isolate = None;
+    v.hidden_occurrences = hidden_occurrences;
+    v.hidden_bodies = hidden_bodies;
+    // The Origin folder opens when its items are to show, closed by its own eye or the
+    // preference; hiding them leaves the folder as it is.
+    if show_origin && !origin_folder {
+        v.origin_hidden = Some(false);
+    }
+    set_items_visible(s, &to_hide, false);
+    set_items_visible(s, &to_show, true);
+    s.refresh_display();
+    let changed = OwnStates::of(&before).changed(&s.visibility);
+    s.swap_memory = Some(Box::new(SwapMemory { doc: s.doc.clone(), before, after: s.visibility.clone(), open }));
+    let visibility = VisibilityState::from(&s.visibility);
+    reply(
+        cmd,
+        BrowserVisibilityResult {
+            visible: true,
+            changed: Some(changed),
+            isolated: None,
+            hidden_by_folder: Vec::new(),
+            visibility,
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 fn unisolate(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
@@ -1193,10 +1470,15 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
             }
+            let mut shown_folders = BTreeSet::new();
+            for path in &paths {
+                component_groups_holding_path(s, path, &mut shown_folders);
+            }
             let mut root_bodies: Vec<String> =
                 s.model.state().bodies.iter().filter(|b| s.doc.model_body_component(b) == 0).map(|b| b.name.clone()).collect();
             root_bodies.extend(ancestor_bodies);
             remember_before_isolate(s);
+            s.visibility.hidden_folders.retain(|k| !shown_folders.contains(k));
             s.visibility.hidden_occurrences = hidden;
             s.visibility.hidden_bodies = root_bodies;
             s.refresh_display();
@@ -1317,7 +1599,13 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             s.visibility.hidden_weld_symbols.clear();
             s.visibility.before_isolate = None;
         } else {
-            let groups: Vec<String> = s.doc.browser_groups.iter().filter(|g| g.folder == f).map(|g| format!("/g{}", g.id)).collect();
+            let groups: Vec<String> = s
+                .doc
+                .browser_groups
+                .iter()
+                .filter(|g| g.folder == f || (f == "bodies" && g.folder == "components"))
+                .map(|g| format!("/g{}", g.id))
+                .collect();
             let own = format!("/{f}");
             s.visibility.hidden_folders.retain(|k| !k.ends_with(&own) && !groups.iter().any(|g| k.ends_with(g.as_str())));
         }
@@ -1470,6 +1758,13 @@ fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
                     v.hidden_routes.push(*id);
                 }
             }
+            Shown::Occurrence(path) => {
+                if visible {
+                    v.hidden_occurrences.retain(|p| p != path);
+                } else if !v.hidden_occurrences.contains(path) {
+                    v.hidden_occurrences.push(path.clone());
+                }
+            }
         }
     }
 }
@@ -1612,6 +1907,11 @@ fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String
                         .ok()
                         .filter(|id| s.doc.feature(*id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })))
                         .map(Shown::Sketch),
+                    "components" => item.parse::<u64>().ok().and_then(|occ_id| {
+                        let mut child_path = path.clone();
+                        child_path.push(occ_id);
+                        s.occurrence_placement(&child_path).is_ok().then_some(Shown::Occurrence(child_path))
+                    }),
                     _ => item
                         .parse::<u64>()
                         .ok()
@@ -1911,6 +2211,7 @@ fn folder_has_items(s: &Session, component: u64, folder: &str) -> bool {
             "bodies" => s.model.state().bodies.iter().any(|b| s.doc.model_body_component(b) == component),
             "sketches" => s.doc.features.iter().any(|f| f.component == component && matches!(f.kind, FeatureKind::Sketch { .. })),
             "construction" => s.doc.features.iter().any(|f| f.component == component && f.kind.is_construction()),
+            // the Welds folder and the weld symbols fold under their own keys (`welds`, the Annotations folder's)
             _ => false,
         }
 }
@@ -1972,11 +2273,21 @@ fn collect_folder_keys(s: &Session, prefix: &str, component: u64, folder: &str, 
     }
 }
 
-fn collect_group_keys(s: &Session, prefix: &str, component: u64, id: ObjectId, path: Option<&[u64]>, mode: FoldMode, keys: &mut FoldKeys) {
+fn collect_group_keys(
+    s: &Session,
+    prefix: &str,
+    component: u64,
+    id: ObjectId,
+    path: Option<&[u64]>,
+    mode: FoldMode,
+    keys: &mut FoldKeys,
+    cmd: &str,
+) -> Result<()> {
     let visible_only = mode == FoldMode::ExpandVisible;
     let placement_visible = !visible_only || path.is_none_or(|p| s.occurrence_visible(p));
     let folder_visible = !visible_only || s.doc.browser_group(id).is_some_and(|g| !s.folder_hidden(&format!("{prefix}/{}", g.folder)));
     let mut sketch_ids = BTreeSet::new();
+    let mut occurrence_ids = BTreeSet::new();
     for g in s.doc.browser_groups.iter().filter(|g| g.component == component && s.doc.group_within(g.id, id)) {
         let key = format!("{prefix}/g{}", g.id);
         if placement_visible && folder_visible && (!visible_only || group_visible(s, prefix, g.id)) {
@@ -1988,6 +2299,12 @@ fn collect_group_keys(s: &Session, prefix: &str, component: u64, id: ObjectId, p
             for key in g.item_keys() {
                 if let Ok(fid) = key.parse::<u64>() {
                     sketch_ids.insert(fid);
+                }
+            }
+        } else if g.folder == "components" {
+            for key in g.item_keys() {
+                if let Ok(oid) = key.parse::<u64>() {
+                    occurrence_ids.insert(oid);
                 }
             }
         }
@@ -2007,6 +2324,27 @@ fn collect_group_keys(s: &Session, prefix: &str, component: u64, id: ObjectId, p
             }
         }
     }
+    if !occurrence_ids.is_empty() {
+        let base_path: Option<Vec<u64>> = if prefix == "c0" {
+            Some(Vec::new())
+        } else {
+            prefix.strip_prefix("o:").and_then(|ids| ids.split('/').map(|id| id.parse::<u64>().ok()).collect())
+        };
+        if let Some(base) = base_path {
+            for oid in occurrence_ids {
+                if base.contains(&oid) || base.len() >= 64 {
+                    continue;
+                }
+                let mut child = Vec::with_capacity(base.len() + 1);
+                child.extend_from_slice(&base);
+                child.push(oid);
+                if s.occurrence_placement(&child).is_ok() {
+                    walk_fold(s, &child, false, mode, keys, cmd)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn has_native_features(s: &Session, component: u64) -> bool {
@@ -2208,7 +2546,7 @@ fn fold_tree(s: &mut Session, p: &Value, mode: FoldMode, cmd: &str) -> Result<Va
         FoldScope::Folder { prefix, component, folder, path } => {
             collect_folder_keys(s, prefix, *component, folder, path.as_deref(), mode, &mut keys);
         }
-        FoldScope::Group { prefix, component, id, path } => collect_group_keys(s, prefix, *component, *id, path.as_deref(), mode, &mut keys),
+        FoldScope::Group { prefix, component, id, path } => collect_group_keys(s, prefix, *component, *id, path.as_deref(), mode, &mut keys, cmd)?,
     }
     let open = mode != FoldMode::CollapseAll;
     if !open {
@@ -3921,6 +4259,7 @@ fn redefine_after(s: &mut Session, id: u64, plane: u64, p: &Value, cmd: &str) ->
     let mut out = redefine_in_place(&mut moved, id, p, cmd)?;
     s.doc = moved.doc;
     s.pending_moves = moved.pending_moves;
+    s.exploded = moved.exploded;
     let note = format!("{sketch} moved after {plane_name} in the timeline, because {later}");
     out.note = Some(match out.note.take() {
         Some(frame) => format!("{note}; {frame}"),
@@ -4025,6 +4364,8 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
     trial.refresh();
     s.doc = trial.doc;
     s.pending_moves = trial.pending_moves;
+    // The trial's joint solve moves a shown view's placements with the parts (`joints.rs`).
+    s.exploded = trial.exploded;
     s.pending_move_records = trial.pending_move_records;
 
     let attachment = s.doc.feature(id).and_then(|feature| match &feature.kind {
@@ -4124,6 +4465,51 @@ mod tests {
             run(&mut s, "edit.redo", json!({}));
             assert!(!s.construction_visible("Mid") && !s.construction_visible("Deck"), "{kind}");
         }
+    }
+
+    /// A deleted construction's hide goes with it: the next one takes its default name and
+    /// starts shown. Undo brings the deleted one back hidden.
+    #[test]
+    fn a_new_construction_does_not_take_a_deleted_constructions_hide() {
+        for (kind, params) in
+            [("construct.plane.offset", json!({"base": "XY", "offset": 2})), ("construct.axis.two_planes", json!({"a": "XZ", "b": "YZ"}))]
+        {
+            for delete in ["timeline.delete", "component.delete"] {
+                let mut s = Session::default();
+                let component = run(&mut s, "component.create", json!({"name": "K"}))["component"].clone();
+                let old = run(&mut s, kind, params.clone())["feature"].as_u64().unwrap();
+                let name = s.doc.feature(old).unwrap().name.clone();
+                run(&mut s, "browser.visibility", json!({"items": [name], "visible": false}));
+                match delete {
+                    "component.delete" => run(&mut s, delete, json!({"component": component})),
+                    _ => run(&mut s, delete, json!({"feature": old})),
+                };
+                run(&mut s, "component.activate", json!({"component": 0}));
+                let new = run(&mut s, kind, params.clone())["feature"].as_u64().unwrap();
+                assert_eq!(s.doc.feature(new).unwrap().name, name, "{kind} {delete}: the new one takes the freed name");
+                assert!(s.construction_visible(&name), "{kind} {delete}: {:?}", s.visibility.hidden_origin);
+                while s.doc.feature(old).is_none() {
+                    run(&mut s, "edit.undo", json!({}));
+                }
+                assert!(!s.construction_visible(&name), "{kind} {delete}: undo gives the deleted one back hidden");
+            }
+        }
+    }
+
+    /// A component's origin item is hidden under its own key (`o:<placement>/origin/X`), which
+    /// no delete frees: deleting a construction that was given that name leaves the hide in place.
+    #[test]
+    fn deleting_a_construction_named_like_an_origin_key_keeps_that_keys_hide() {
+        let mut s = Session::default();
+        let placed = run(&mut s, "component.create", json!({"name": "P"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let key = format!("o:{placed}/origin/X");
+        let axis = run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ"}))["feature"].as_u64().unwrap();
+        run(&mut s, "timeline.rename", json!({"feature": axis, "name": key}));
+        s.visibility.hidden_origin.push(key.clone());
+        run(&mut s, "timeline.delete", json!({"feature": axis}));
+        assert!(s.doc.feature(axis).is_none());
+        assert_eq!(s.visibility.hidden_origin, [key], "the placement's own X axis stays hidden");
     }
 
     fn names(s: &Session) -> Vec<String> {
@@ -8753,6 +9139,7 @@ mod tests {
             assert_eq!(p["bodies"], json!(1), "{checked}");
             let looked = ["proved", "checked", "unchecked"].iter().map(|k| p[k].as_u64().unwrap()).sum::<u64>();
             assert_eq!(looked as usize, marked(&off), "each unchecked face is proved or reported: {checked}");
+            assert_eq!(checked["crossings"], json!([]), "no two faces of the round body cross: {checked}");
             let mut on = Session::default();
             run(&mut on, "document.certify_geometry", json!({"on": true}));
             build(&mut on);
@@ -8761,6 +9148,167 @@ mod tests {
             let (a, b) = (volume(&mut off), volume(&mut on));
             assert!((a - b).abs() < 1e-6 * a, "the same round either way: {a} vs {b}");
         });
+    }
+
+    /// #28059: `browser.group`, `browser.move`, `browser.order`, `browser.visibility`,
+    /// `browser.expand_all`/`collapse_all`, and `browser.ungroup` support `folder: "components"`
+    /// without altering occurrence paths, joints, or `assembly.bom`.
+    #[test]
+    fn component_groups_nest_order_visibility_isolate_and_bom() {
+        let mut s = Session::default();
+        let make_part = |s: &mut Session, name: &str, x: f64| -> (u64, u64) {
+            let made = run(s, "component.create", json!({"name": name}));
+            let comp = made["component"].as_u64().unwrap();
+            let occ = made["occurrence"].as_u64().unwrap();
+            run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": format!("{name}_Body")}));
+            run(s, "component.activate", json!({"component": 0}));
+            (comp, occ)
+        };
+        let (_pc, p) = make_part(&mut s, "ScrewA", 0.0);
+        let (_qc, q) = make_part(&mut s, "ScrewB", 20.0);
+        let (_rc, r) = make_part(&mut s, "Bracket", 40.0);
+        let bom_before = run(&mut s, "assembly.bom", json!({}))["rows"].clone();
+
+        // Refuses unknown, non-child, or non-canonical occurrence ids without mutating the document.
+        refused(&mut s, "browser.group", json!({"folder": "components", "items": ["999999"]}));
+        refused(&mut s, "browser.group", json!({"folder": "components", "items": [format!("0{p}")]}));
+        refused(&mut s, "browser.group", json!({"folder": "components", "items": [format!("+{p}")]}));
+        refused(&mut s, "browser.move", json!({"folder": "components", "items": [format!("0{p}")]}));
+        refused(&mut s, "browser.order", json!({"folder": "components", "order": [format!("0{p}")]}));
+
+        let hw = ObjectId::from_json(&run(&mut s, "browser.group", json!({"folder": "components", "name": "Hardware"}))["group"]).unwrap();
+        let fast = ObjectId::from_json(
+            &run(&mut s, "browser.group", json!({"parent": hw, "name": "Fasteners", "items": [p.to_string(), q.to_string()]}))["group"],
+        )
+        .unwrap();
+        assert_eq!(s.doc.browser_group(fast).unwrap().folder, "components");
+        assert_eq!(s.doc.browser_group(fast).unwrap().parent, Some(hw));
+        assert_eq!(run(&mut s, "assembly.bom", json!({}))["rows"], bom_before, "grouping components does not change BOM");
+
+        // Ordering top-level `components` accepts top-level component groups alongside placements.
+        run(&mut s, "browser.order", json!({"folder": "components", "order": [r.to_string(), hw]}));
+        assert_eq!(s.doc.ordered_entries(0, "components", None), [BrowserEntry::item(&r.to_string()), BrowserEntry::Group(hw)]);
+
+        // Move `r` into `Hardware`, then back out.
+        run(&mut s, "browser.move", json!({"folder": "components", "items": [r.to_string()], "group": hw}));
+        assert!(s.doc.browser_group(hw).unwrap().has_item(&r.to_string()));
+        run(&mut s, "browser.move", json!({"folder": "components", "items": [r.to_string()]}));
+        assert!(!s.doc.browser_group(hw).unwrap().has_item(&r.to_string()));
+
+        // Hiding the Hardware group hides `p` and `q` (and their bodies) without touching `hidden_occurrences`.
+        let hw_key = format!("c0/g{hw}");
+        let fast_key = format!("c0/g{fast}");
+        run(&mut s, "browser.visibility", json!({"tree_folders": [hw_key.clone()], "visible": false}));
+        assert!(s.visibility.hidden_occurrences.is_empty());
+        assert!(!s.occurrence_visible(&[p]) && !s.occurrence_visible(&[q]) && s.occurrence_visible(&[r]));
+        assert!(!s.body_visible("ScrewA_Body") && !s.body_visible("ScrewB_Body") && s.body_visible("Bracket_Body"));
+
+        // Isolating a body inside the hidden component group reveals the group chain, and Unisolate restores it.
+        run(&mut s, "browser.visibility", json!({"items": ["ScrewA_Body"], "visible": true, "isolate": true}));
+        assert!(s.body_visible("ScrewA_Body") && !s.body_visible("ScrewB_Body") && !s.body_visible("Bracket_Body"));
+        run(&mut s, "browser.visibility", json!({"visible": true, "unisolate": true}));
+        assert!(!s.body_visible("ScrewA_Body") && s.body_visible("Bracket_Body"));
+
+        // Isolating a placement inside the hidden component group also reveals it.
+        run(&mut s, "browser.visibility", json!({"paths": [[p]], "visible": true, "isolate": true}));
+        assert!(s.occurrence_visible(&[p]) && s.body_visible("ScrewA_Body") && !s.occurrence_visible(&[q]) && !s.occurrence_visible(&[r]));
+        run(&mut s, "browser.visibility", json!({"visible": true, "unisolate": true}));
+        assert!(!s.occurrence_visible(&[p]) && s.occurrence_visible(&[r]));
+
+        // Show All Bodies (`folder: "bodies"`) clears hidden component groups too.
+        run(&mut s, "browser.visibility", json!({"folder": "bodies", "visible": true}));
+        assert!(s.occurrence_visible(&[p]) && s.body_visible("ScrewA_Body"));
+
+        // `contents: true` hides the group, nested subgroup, and all occurrences inside in one step.
+        run(&mut s, "browser.visibility", json!({"tree_folders": [hw_key.clone()], "contents": true, "visible": false}));
+        assert!(s.folder_hidden(&hw_key) && s.folder_hidden(&fast_key));
+        assert!(s.occurrence_hidden(&[p]) && s.occurrence_hidden(&[q]) && !s.occurrence_hidden(&[r]));
+        run(&mut s, "browser.visibility", json!({"tree_folders": [hw_key.clone()], "contents": true, "visible": true}));
+        assert!(!s.folder_hidden(&hw_key) && !s.folder_hidden(&fast_key) && !s.occurrence_hidden(&[p]) && !s.occurrence_hidden(&[q]));
+
+        // Expand/collapse on a component group includes nested subgroups and child placements.
+        let exp = run(&mut s, "browser.expand_all", json!({"group": hw}));
+        let open_keys = strs(&exp, "open_by_default");
+        assert!(open_keys.contains(&hw_key) && open_keys.contains(&fast_key), "{open_keys:?}");
+        assert!(open_keys.contains(&format!("o:{p}")) && open_keys.contains(&format!("o:{q}")), "{open_keys:?}");
+
+        // Save/reload round-trip preserves component groups and order.
+        let saved = s.doc.to_json();
+        let reloaded = solidcraft_doc::Document::from_json(&saved).unwrap();
+        assert_eq!(reloaded.browser_groups, s.doc.browser_groups);
+        assert_eq!(reloaded.browser_order, s.doc.browser_order);
+
+        // Ungroup lifts placements into the parent group without re-evaluating the model.
+        let evals = s.evaluations;
+        run(&mut s, "browser.ungroup", json!({"group": fast}));
+        assert_eq!(s.evaluations, evals, "ungrouping components does not evaluate the model");
+        assert!(s.doc.browser_group(hw).unwrap().has_item(&p.to_string()));
+        assert!(s.doc.browser_group(hw).unwrap().has_item(&q.to_string()));
+    }
+
+    /// #28059: a component group inside a sub-assembly placed twice hides only under the placement
+    /// whose row was hidden. C holds placements x and y and is placed as c1 and c2; x is grouped in C.
+    #[test]
+    fn a_component_group_in_a_sub_assembly_placed_twice_hides_per_placement() {
+        let mut s = Session::default();
+        let made = run(&mut s, "component.create", json!({"name": "C"}));
+        let (c, c1) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+        let x = run(&mut s, "component.create", json!({"name": "X", "parent": c}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "XB"}));
+        let y = run(&mut s, "component.create", json!({"name": "Y", "parent": c}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "YB"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let c2 = run(&mut s, "occurrence.copy", json!({"occurrence": c1, "translate": [0, 50, 0]}))["occurrence"].as_u64().unwrap();
+        let g =
+            ObjectId::from_json(&run(&mut s, "browser.group", json!({"folder": "components", "component": c, "items": [x.to_string()]}))["group"])
+                .unwrap();
+        let key = format!("o:{c1}/g{g}");
+        let shown = |s: &Session| [[c1, x], [c2, x], [c1, y], [c2, y]].map(|p| s.occurrence_visible(&p));
+
+        // The group's eye under c1 hides x there only; no placement's own eye changes.
+        run(&mut s, "browser.visibility", json!({"tree_folders": [key.clone()], "visible": false}));
+        assert_eq!(shown(&s), [false, true, true, true]);
+        assert!(s.visibility.hidden_occurrences.is_empty(), "{:?}", s.visibility.hidden_occurrences);
+        run(&mut s, "browser.visibility", json!({"tree_folders": [key.clone()], "visible": true}));
+        assert_eq!(shown(&s), [true; 4]);
+
+        // Alt-click contents (`contents: true`) hides [c1, x] itself, and nothing else.
+        run(&mut s, "browser.visibility", json!({"tree_folders": [key.clone()], "contents": true, "visible": false}));
+        assert_eq!(shown(&s), [false, true, true, true]);
+        assert_eq!(s.visibility.hidden_occurrences, [vec![c1, x]]);
+        run(&mut s, "browser.visibility", json!({"tree_folders": [key], "contents": true, "visible": true}));
+        assert_eq!(shown(&s), [true; 4]);
+        assert!(s.visibility.hidden_occurrences.is_empty(), "{:?}", s.visibility.hidden_occurrences);
+    }
+
+    /// A check on request finds a body two of whose faces cross, which the check after each
+    /// feature does not look for: the loft of a 20-edge comb outline to a circle (kernel case
+    /// sweeps/2570, #34009) folds its side faces through each other on the +x side, from about
+    /// z 22.6 to 28.2, where a mesh of the body shows its triangles crossing and the mirror
+    /// side shows none. The loft builds, and the check on request names the body and a point of the
+    /// fold.
+    #[test]
+    fn a_check_on_request_finds_the_comb_loft_whose_faces_cross() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.0, 0.0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Comb"}));
+        run(
+            &mut s,
+            "sketch.line",
+            json!({"points": [[-18, 0], [18, 0], [18, 16], [14, 16], [14, 6], [10, 6], [10, 16], [6, 16], [6, 6], [2, 6], [2, 16], [-2, 16], [-2, 6], [-6, 6], [-6, 16], [-10, 16], [-10, 6], [-14, 6], [-14, 16], [-18, 16]], "infer": false, "closed": true}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.0, 40.0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Round"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 8], "radius": 10}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Comb"}, {"sketch": "Round"}], "operation": "new"}));
+        let checked = run(&mut s, "diagnostics.validation", json!({"prove": true}));
+        let crossings = checked["crossings"].as_array().unwrap();
+        assert_eq!(crossings.len(), 1, "{checked}");
+        let at: Vec<f64> = crossings[0]["at"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        // in the fold: x 10 to 12, y 4.5 to 6, z 22 to 29 (a mesh of the body has its triangles
+        // crossing from about (11.25, 5.06, 22.87) up to (10.61, 5.20, 27.91), and none at the
+        // mirror points; which edge is met first depends on the body's edge order)
+        assert!((10.0..12.0).contains(&at[0]) && (4.5..6.0).contains(&at[1]) && (22.0..29.0).contains(&at[2]), "{checked}");
     }
 
     /// The round of a straight spline-sided extrusion's open top edge is built in closed form on
@@ -8800,6 +9348,183 @@ mod tests {
             let (a, b) = (volume(&mut off), volume(&mut on));
             assert!((a - b).abs() < 1e-9 * a, "the same round either way: {a} vs {b}");
         });
+    }
+
+    /// Which bodies show, by world name, sorted.
+    fn shown_bodies(s: &Session) -> Vec<String> {
+        let mut shown: Vec<String> = s.world_state().unwrap().bodies.iter().filter(|b| s.body_visible(&b.name)).map(|b| b.name.clone()).collect();
+        shown.sort();
+        shown
+    }
+
+    /// Swap Shown and Hidden: what shows is hidden and what is hidden shows, bodies, sketches and
+    /// origin items alike, in one undo step; swapped again it is the view it was, exactly.
+    #[test]
+    fn swap_visibility_flips_everything_and_back() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Spare"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sketch = s.model.state().sketches[0].feature;
+        run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": false}));
+        run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/sketches"], "visible": false}));
+        assert!(!crate::view::sketch_shown(&s, sketch));
+        let start = s.visibility.clone();
+        let undo = s.undo.len();
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert_eq!(shown_bodies(&s), ["A"]);
+        assert!(crate::view::sketch_shown(&s, sketch), "the sketch its folder hid shows");
+        assert!(s.visibility.hidden_folders.is_empty(), "the swap hides no folder");
+        assert!(
+            crate::origins::ITEMS.iter().all(|o| !s.construction_visible(o) || s.visibility.hidden_origin.iter().any(|h| h == o)),
+            "the origin is hidden"
+        );
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert_eq!(s.visibility, start, "swapped back, the view is exactly as it was, its hidden folder too");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(shown_bodies(&s), ["A"], "undo goes back to the swapped view");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility, start);
+        // Changed in between, a swap works the view out again: still the other way round.
+        run(&mut s, "browser.swap_visibility", json!({}));
+        run(&mut s, "browser.visibility", json!({"items": ["B"], "visible": true}));
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert!(shown_bodies(&s).is_empty(), "A and B both showed, so both are hidden");
+        assert!(!crate::view::sketch_shown(&s, sketch));
+        // And with nothing hidden, everything is.
+        run(&mut s, "browser.show_all", json!({}));
+        assert_eq!(shown_bodies(&s), ["A", "B"]);
+    }
+
+    /// A placement hidden whole comes back whole, the rest is hidden by placement where it can be,
+    /// and a swap ends an Isolate.
+    #[test]
+    fn swap_visibility_hides_whole_placements_and_ends_isolate() {
+        let (mut s, first, second) = placed_twice();
+        run(&mut s, "browser.visibility", json!({"paths": [first.clone()], "visible": false}));
+        assert_eq!(shown_bodies(&s), [COPY, "Root"]);
+        let start = s.visibility.clone();
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert_eq!(shown_bodies(&s), ["KB"]);
+        assert_eq!(s.visibility.hidden_occurrences, [second], "the copy's placement is hidden whole");
+        assert_eq!(s.visibility.hidden_bodies, ["Root"]);
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert_eq!(s.visibility, start);
+        // An Isolate ends: Exit Isolation has nothing left to put back.
+        run(&mut s, "browser.visibility", json!({"items": ["Root"], "visible": true, "isolate": true}));
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert!(s.visibility.before_isolate.is_none());
+        assert_eq!(shown_bodies(&s), ["KB", COPY]);
+        assert_eq!(s.visibility.hidden_occurrences, Vec::<Vec<u64>>::new());
+        assert!(s.execute("browser.unisolate", &json!({})).is_err(), "nothing is isolated");
+    }
+
+    /// A swap after the design changed works the view out again rather than putting back the
+    /// one from before the first swap: a body added since, which shows, is hidden.
+    #[test]
+    fn swap_visibility_after_a_design_change_hides_the_new_body() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": true, "isolate": true}));
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert_eq!(shown_bodies(&s), ["B"]);
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0], "body_name": "C"}));
+        assert_eq!(shown_bodies(&s), ["B", "C"]);
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert_eq!(shown_bodies(&s), ["A"], "C showed, so it is hidden; no stale Isolate comes back");
+        assert!(s.visibility.before_isolate.is_none());
+    }
+
+    /// A part placed twice shows its sketch on each copy by that copy's own eye: each copy flips.
+    #[test]
+    fn swap_visibility_flips_each_copy_of_a_sketch() {
+        let mut s = Session::default();
+        let own = run(&mut s, "component.create", json!({"name": "Sketch Part"}))["occurrence"].as_u64().unwrap();
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let copy = run(&mut s, "occurrence.copy", json!({"occurrence": own, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+        assert!(s.world_state().unwrap().sketch_copies.get(&sketch).is_some_and(|c| c.iter().any(|c| c.path == [copy])));
+        run(&mut s, "browser.visibility", json!({"paths": [[own]], "visible": false}));
+        assert!(!crate::view::sketch_shown(&s, sketch) && crate::view::sketch_shown_at(&s, sketch, &[copy]));
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert!(crate::view::sketch_shown(&s, sketch), "the hidden copy shows");
+        assert!(!crate::view::sketch_shown_at(&s, sketch, &[copy]), "the shown copy is hidden");
+    }
+
+    /// With the Origin hidden by the app's preference (no choice kept in the design), the Origin
+    /// counts as hidden, so a swap shows it.
+    #[test]
+    fn swap_visibility_shows_an_origin_the_preference_hides() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        assert!(s.visibility.origin_hidden.is_none());
+        run(&mut s, "browser.swap_visibility", json!({"origin_shown": false}));
+        assert_eq!(s.visibility.origin_hidden, Some(false), "the folder opens");
+        assert!(crate::origins::ITEMS.iter().all(|o| !s.visibility.hidden_origin.iter().any(|h| h == o)), "and its items show");
+        assert!(s.execute("browser.swap_visibility", &json!({"origin_shown": 1})).is_err());
+    }
+
+    /// Opening a sketch between two swaps changes neither the design nor the view, but a swap
+    /// leaves an open sketch as it is: the second swap works the view out again instead of
+    /// putting back the first view's eye on the open sketch.
+    #[test]
+    fn swap_visibility_after_opening_a_sketch_leaves_it_alone() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.line", json!({"points": [[20, 0], [30, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert!(crate::view::sketch_shown(&s, sketch));
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert!(s.visibility.hidden_sketches.contains(&sketch), "the shown sketch is hidden");
+        run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert!(s.visibility.hidden_sketches.contains(&sketch), "the open sketch keeps its hidden eye");
+        assert_eq!(shown_bodies(&s), ["A", "B"], "the rest swaps back");
+    }
+
+    /// A construction plane may be named like an Origin item, with which it shares its hidden
+    /// entry; the plane wins it, so a swap hides the shown plane whatever the Origin does.
+    #[test]
+    fn swap_visibility_hides_a_plane_named_like_an_origin_item() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "O"}));
+        assert!(s.construction_visible("O"));
+        run(&mut s, "browser.swap_visibility", json!({"origin_shown": false}));
+        assert!(!s.construction_visible("O"), "the plane is hidden");
+        assert!(s.visibility.hidden_origin.iter().all(|h| h != "XY"), "the hidden Origin shows");
+    }
+
+    /// A part with a body and a sketch, placed twice: in the first the body is hidden and the
+    /// sketch shows, the second is hidden whole. A swap shows both bodies and the second copy of
+    /// the sketch, and hides the first copy, though the sketch has one eye for both.
+    #[test]
+    fn swap_visibility_flips_sketch_copies_beside_bodies() {
+        let mut s = Session::default();
+        let own = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "P"}));
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.line", json!({"points": [[20, 0], [30, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let copy = run(&mut s, "occurrence.copy", json!({"occurrence": own, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+        let bodies = shown_bodies(&s);
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        let first_body = s.occurrence_bodies(&[own], true).unwrap()[0].clone();
+        run(&mut s, "browser.visibility", json!({"items": [first_body.clone()], "visible": false}));
+        run(&mut s, "browser.visibility", json!({"paths": [[copy]], "visible": false}));
+        assert!(shown_bodies(&s).is_empty());
+        assert!(crate::view::sketch_shown(&s, sketch) && !crate::view::sketch_shown_at(&s, sketch, &[copy]));
+        let before = s.visibility.clone();
+        let r = run(&mut s, "browser.swap_visibility", json!({}));
+        assert_eq!(shown_bodies(&s), bodies, "both bodies show");
+        assert!(!crate::view::sketch_shown(&s, sketch), "the copy that showed is hidden");
+        assert!(crate::view::sketch_shown_at(&s, sketch, &[copy]), "the hidden copy shows");
+        assert_eq!(r["changed"].as_u64(), Some(crate::cmd::browser::OwnStates::of(&before).changed(&s.visibility) as u64), "{r}");
     }
 
     #[test]
