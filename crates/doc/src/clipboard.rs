@@ -553,6 +553,8 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
 /// Whether a paste that moves its copies takes a plane along: one given by its place (an origin
 /// plane too, which a moved paste makes explicit), or found on features `ids` and `bodies` that go
 /// along. A plane on what the paste leaves behind, or on the origin's own axes and planes, stays.
+/// One found partly on those and partly on a copy counts as staying: it moves only in part (through
+/// a copied point, along its normal alone), so the paste's whole move is not its own.
 fn plane_goes_along(plane: &PlaneRef, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> bool {
     // The first check bounds the nesting for the second.
     check_plane_copied(plane, ids, bodies, 0).is_ok() && !plane_stays(plane)
