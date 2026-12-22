@@ -3785,20 +3785,22 @@ fn a_letter_the_kernel_takes_as_drawn_gets_no_corners() {
     }
 }
 
-/// At 5 mm the kernel refuses M as drawn. The diagonal that hooks back past the foot of the
-/// letter crosses the foot's own line there, so a pointed corner leaves a second, loose piece in
-/// the crossing; the letter is still one body.
+/// At 3 and 5 mm the kernel refuses M as drawn. The diagonal dips past the foot of the letter and
+/// hooks back across the foot's own line, with its tightest spot past the crossing: a corner
+/// there leaves the crossing in, so the cut has to start before it. The letter is one body.
 #[test]
 fn a_letter_with_a_hook_past_its_foot_extrudes_as_one_body() {
-    let mut s = new_sketch();
-    run(&mut s, "sketch.text", json!({"text": "M", "at": [0, 0], "height": 5, "font": tight_font()}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"distance": 3, "operation": "new"}));
-    let got = faces_and_volumes(&s);
-    assert_eq!(got.len(), 1, "{got:?}");
-    // the corners stay within a five-hundredth of the height, 0.01 mm, of a few short stretches
-    let want = tight_volume(TIGHT_M, 5.0);
-    assert!((got[0].1 - want).abs() < 1e-3 * want, "{got:?} (want {want})");
+    for height in [3.0, 5.0] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.text", json!({"text": "M", "at": [0, 0], "height": height, "font": tight_font()}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 3, "operation": "new"}));
+        let got = faces_and_volumes(&s);
+        assert_eq!(got.len(), 1, "{height}: {got:?}");
+        // the corners stay within a five-hundredth of the height of a few short stretches
+        let want = tight_volume(TIGHT_M, height);
+        assert!((got[0].1 - want).abs() < 1e-3 * want, "{height}: {got:?} (want {want})");
+    }
 }
 
 /// `text-tight-curves-0.69.0.sc` was saved by SolidCraft 0.69.0 from a 5 mm J and a 19.05 mm M of

@@ -1150,8 +1150,8 @@ pub(crate) fn lay_text_with_missing_in(
                 let mut loops = outline(origin, rise);
                 // Asked of the glyph at the sketch's origin, so every copy of a letter gets the
                 // same answer and it is worked out once.
-                if let Some(corner) = text_corners::corner_for(&outline(Vec2::ZERO, 0.0), noise, height)?
-                    && let Some(cut) = text_corners::cut(&loops, noise, corner)
+                if let Some(how) = text_corners::corner_for(&outline(Vec2::ZERO, 0.0), noise, height)?
+                    && let Some(cut) = text_corners::cut(&loops, noise, how)
                 {
                     loops = cut;
                 }
@@ -1612,7 +1612,7 @@ mod tests {
         for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".chars() {
             let loops = metrics.outline(metrics.face.glyph_index(letter).unwrap());
             for corner in [TextCorner::Pointed, TextCorner::Flat] {
-                assert_eq!(text_corners::cut(&loops, metrics.cap * GLYPH_NOISE_FRACTION, corner), None, "{letter}");
+                assert_eq!(text_corners::cut(&loops, metrics.cap * GLYPH_NOISE_FRACTION, text_corners::Cut::shortest(corner)), None, "{letter}");
             }
         }
     }
@@ -1633,8 +1633,8 @@ mod tests {
             ob.line(Vec2::ZERO);
             ob.finish();
             let corner = text_corners::corner_for(&ob.loops, ob.noise, 12.0 * scale).unwrap();
-            assert_eq!(corner, Some(TextCorner::Pointed));
-            let segs = text_corners::cut(&ob.loops, ob.noise, TextCorner::Pointed).unwrap().remove(0);
+            assert_eq!(corner, Some(text_corners::Cut::shortest(TextCorner::Pointed)));
+            let segs = text_corners::cut(&ob.loops, ob.noise, corner.unwrap()).unwrap().remove(0);
             assert_eq!(segs.iter().filter(|s| matches!(s, Seg2::Line { .. })).count(), 3);
             let region = solidcraft_kernel::api::record::Region2 { outer: solidcraft_kernel::api::record::Loop2 { segs }, holes: vec![] };
             let body = solidcraft_kernel::extrude_planar_regions(&solidcraft_kernel::api::record::Plane::XY, &[region], 0.0, 19.05).unwrap();
@@ -1662,7 +1662,7 @@ mod tests {
         }
         ob.finish();
         for corner in [TextCorner::Pointed, TextCorner::Flat] {
-            assert_eq!(text_corners::cut(&ob.loops, ob.noise, corner), None, "nothing is replaced");
+            assert_eq!(text_corners::cut(&ob.loops, ob.noise, text_corners::Cut::shortest(corner)), None, "nothing is replaced");
         }
         assert_eq!(ob.loops[0].len(), 5);
         assert_eq!(ob.loops[0][0], Seg2::Cubic { p0: points[0], p1: points[1], p2: points[2], p3: points[3] });

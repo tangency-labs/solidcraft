@@ -14,9 +14,35 @@ use crate::link::{LinkGeom, LinkKind, LinkSource};
 use crate::model::{Result, Sketch, SketchError};
 use crate::profiles::{ENDPOINT_JOIN_TOL, find_profiles, without_text_counters};
 
-/// The ends of every piece of a cut curve lie farther apart than this, so the profile search
+/// The ends of every piece of a cut curve lie farther apart than this at least, so the profile search
 /// never joins them: twice the distance it joins at, as a placed letter's points are rounded.
 const APART: f64 = 2.0 * ENDPOINT_JOIN_TOL;
+
+/// How a letter's too tight curves are cut.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Cut {
+    pub(crate) corner: TextCorner,
+    /// The least distance between the ends of a stretch that is cut out, [`APART`] or more.
+    apart: f64,
+}
+
+impl Cut {
+    /// The shortest cut.
+    pub(crate) const fn shortest(corner: TextCorner) -> Self {
+        Self { corner, apart: APART }
+    }
+
+    /// The cuts to try, the least change first: each kind at the shortest length, then at four
+    /// times that, for as long as the cut can stay within `noise` of the letter. A curve that
+    /// hooks back across the line after it has its tight stretch past the crossing, so only a
+    /// cut that starts before the crossing takes the crossing away.
+    fn all(noise: f64) -> impl Iterator<Item = Self> {
+        std::iter::successors(Some(APART), |apart| Some(apart * 4.0))
+            .take_while(move |apart| *apart == APART || *apart <= noise)
+            .take(12)
+            .flat_map(|apart| [TextCorner::Pointed, TextCorner::Flat].map(|corner| Self { corner, apart }))
+    }
+}
 
 /// The answers of [`corner_for`] kept: a text is laid out again on every change, and a letter is
 /// the same wherever it stands. More letters than this start the store again.
@@ -24,7 +50,7 @@ const KEPT: usize = 4096;
 
 /// The outline `loops` of one glyph with its too tight curves cut to corners that stay within
 /// `noise` of them; `None` where no curve is cut.
-pub(crate) fn cut(loops: &[Vec<Seg2>], noise: f64, corner: TextCorner) -> Option<Vec<Vec<Seg2>>> {
+pub(crate) fn cut(loops: &[Vec<Seg2>], noise: f64, how: Cut) -> Option<Vec<Vec<Seg2>>> {
     let mut any = false;
     let mut out = Vec::with_capacity(loops.len());
     for (index, contour) in loops.iter().enumerate() {
@@ -37,7 +63,7 @@ pub(crate) fn cut(loops: &[Vec<Seg2>], noise: f64, corner: TextCorner) -> Option
             let pieces = if let Seg2::Cubic { p0, p1, p2, p3 } = *segment {
                 let beside = [at, (at + 1) % count, (at + count - 1) % count];
                 others.push(contour.iter().enumerate().filter(|(i, _)| !beside.contains(i)).map(|(_, s)| *s).collect());
-                let pieces = solidcraft_geom::cubic_cleanup_corners([p0, p1, p2, p3], noise, APART, &others, corner);
+                let pieces = solidcraft_geom::cubic_cleanup_corners([p0, p1, p2, p3], noise, how.apart, &others, how.corner);
                 others.pop();
                 pieces
             } else {
@@ -62,8 +88,8 @@ pub(crate) fn cut(loops: &[Vec<Seg2>], noise: f64, corner: TextCorner) -> Option
 ///
 /// # Errors
 /// [`SketchError::Invalid`] when the work was stopped: a stop says nothing about the glyph.
-pub(crate) fn corner_for(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Result<Option<TextCorner>> {
-    static ANSWERS: OnceLock<Mutex<HashMap<Vec<u64>, Option<TextCorner>>>> = OnceLock::new();
+pub(crate) fn corner_for(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Result<Option<Cut>> {
+    static ANSWERS: OnceLock<Mutex<HashMap<Vec<u64>, Option<Cut>>>> = OnceLock::new();
     let answers = ANSWERS.get_or_init(Mutex::default);
     if !loops.iter().flatten().any(|s| matches!(s, Seg2::Cubic { .. })) {
         return Ok(None);
@@ -82,17 +108,17 @@ pub(crate) fn corner_for(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Result
     Ok(answer)
 }
 
-fn find_corner(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Result<Option<TextCorner>> {
-    let cuts = [TextCorner::Pointed, TextCorner::Flat].map(|corner| (corner, cut(loops, noise, corner)));
-    if cuts.iter().all(|(_, cut)| cut.is_none()) || bodies(loops, height)?.is_some() {
+fn find_corner(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Result<Option<Cut>> {
+    let cuttable = [TextCorner::Pointed, TextCorner::Flat].iter().any(|corner| cut(loops, noise, Cut::shortest(*corner)).is_some());
+    if !cuttable || bodies(loops, height)?.is_some() {
         return Ok(None);
     }
     let parts = parts(loops);
-    for (corner, cut) in cuts {
-        if let Some(cut) = cut
+    for how in Cut::all(noise) {
+        if let Some(cut) = cut(loops, noise, how)
             && bodies(&cut, height)? == Some(parts)
         {
-            return Ok(Some(corner));
+            return Ok(Some(how));
         }
     }
     Ok(None)
