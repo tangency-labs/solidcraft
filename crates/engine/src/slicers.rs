@@ -249,6 +249,15 @@ const TARGETS: &[Target] = &[
         formats: Target::WITH_STEP,
         ..Target::SLICER
     },
+    // Snapmaker Orca is an OrcaSlicer fork and takes what it takes.
+    Target {
+        id: "snapmaker",
+        name: "Snapmaker Orca",
+        keys: &["snapmakerorca"],
+        exes: &["snapmaker-orca", "Snapmaker_Orca", "snapmaker-orca.exe"],
+        formats: Target::WITH_STEP,
+        ..Target::SLICER
+    },
     // The resin slicers read STL.
     Target {
         id: "chitubox",
@@ -1659,6 +1668,46 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Snapmaker Orca, an OrcaSlicer fork, as its own installers lay it out: the desktop entry it
+    /// ships (also the Flatpak's, renamed), its macOS bundle, and its Windows folder. It is listed as
+    /// itself, never as OrcaSlicer, and takes STEP as OrcaSlicer does.
+    #[test]
+    fn finds_snapmaker_orca_as_itself() {
+        let root = scratch("snapmaker-orca");
+        let data = root.join("share");
+        std::fs::create_dir_all(data.join("applications")).unwrap();
+        let entry = |file: &str, exec: &str| {
+            let body = format!("[Desktop Entry]\nType=Application\nName=Snapmaker Orca\nExec={exec}\nMimeType=model/stl;model/3mf;\n");
+            std::fs::write(data.join("applications").join(file), body).unwrap()
+        };
+        entry("Snapmaker_Orca.desktop", "snapmaker-orca %U");
+        entry("io.github.Snapmaker.Snapmaker_Orca.desktop", "flatpak run io.github.Snapmaker.Snapmaker_Orca %U");
+        let apps = root.join("Applications");
+        std::fs::create_dir_all(apps.join("Snapmaker Orca.app")).unwrap();
+        let prog = root.join("Program Files");
+        std::fs::create_dir_all(prog.join("Snapmaker_Orca")).unwrap();
+        std::fs::write(prog.join("Snapmaker_Orca/snapmaker-orca.exe"), b"x").unwrap();
+        std::fs::create_dir_all(prog.join("OrcaSlicer")).unwrap();
+        std::fs::write(prog.join("OrcaSlicer/orca-slicer.exe"), b"x").unwrap();
+        let env = Env { data_dirs: vec![data], app_dirs: vec![apps.clone()], install_dirs: vec![prog.clone()], ..Env::default() };
+        let found = detect_in(&env);
+        let ids: Vec<&str> = found.iter().map(|f| f.base_id()).collect();
+        assert_eq!(ids, ["orca", "snapmaker", "snapmaker", "snapmaker", "snapmaker"], "{found:?}");
+        assert!(found.iter().filter(|f| f.base_id() == "snapmaker").all(|f| f.name.starts_with("Snapmaker Orca")), "{found:?}");
+        let commands: Vec<&[String]> = found.iter().filter(|f| f.base_id() == "snapmaker").map(|f| f.command.as_slice()).collect();
+        assert!(commands.contains(&&["snapmaker-orca".to_string()][..]), "{commands:?}");
+        assert!(commands.iter().any(|c| c.first().is_some_and(|p| p == "flatpak")), "{commands:?}");
+        assert!(commands.contains(&&["open".to_string(), "-a".into(), apps.join("Snapmaker Orca.app").to_string_lossy().into_owned()][..]));
+        assert!(commands.contains(&&[prog.join("Snapmaker_Orca").join("snapmaker-orca.exe").to_string_lossy().into_owned()][..]));
+        let snapmaker = found.iter().find(|f| f.base_id() == "snapmaker").unwrap();
+        assert_eq!(snapmaker.target().default_format, "3mf");
+        assert!(snapmaker.target().accepts("step"));
+        // By id and by name, without saying which install.
+        assert_eq!(resolve_in(found.clone(), &[], "snapmaker").map(|s| s.base_id().to_string()), Some("snapmaker".into()));
+        assert_eq!(resolve_in(found, &[], "Snapmaker Orca").map(|s| s.base_id().to_string()), Some("snapmaker".into()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn finds_mac_bundles_and_windows_folders() {
         let root = scratch("mac-win");
@@ -1691,6 +1740,7 @@ mod tests {
         for (dir, exe) in [
             ("LycheeSlicer", "LycheeSlicer.exe"),
             ("QIDIStudio", "qidi-studio.exe"),
+            ("Snapmaker_Orca", "snapmaker-orca.exe"),
             ("CHITUBOX Pro", "CHITUBOX Pro.exe"),
             ("CBD/CHITUBOX_Basic", "CHITUBOX_Basic.exe"),
             ("CreatBot/CreatWare", "CreatWare-slicer.exe"),
@@ -1705,10 +1755,11 @@ mod tests {
         let found = detect_in(&Env { install_dirs: vec![prog.clone()], ..Env::default() });
         let mut ids: Vec<&str> = found.iter().map(|f| f.base_id()).collect();
         ids.sort_unstable();
-        assert_eq!(ids, ["chitubox", "chitubox", "creatware", "lychee", "qidi"], "{found:?}");
+        assert_eq!(ids, ["chitubox", "chitubox", "creatware", "lychee", "qidi", "snapmaker"], "{found:?}");
         let exe_of = |id: &str| found.iter().filter(|f| f.base_id() == id).map(|f| f.command[0].clone()).collect::<Vec<_>>();
         assert_eq!(exe_of("lychee"), [prog.join("LycheeSlicer").join("LycheeSlicer.exe").to_string_lossy()]);
         assert_eq!(exe_of("qidi"), [prog.join("QIDIStudio").join("qidi-studio.exe").to_string_lossy()]);
+        assert_eq!(exe_of("snapmaker"), [prog.join("Snapmaker_Orca").join("snapmaker-orca.exe").to_string_lossy()]);
         assert_eq!(exe_of("creatware"), [prog.join("CreatBot").join("CreatWare").join("CreatWare-slicer.exe").to_string_lossy()]);
         assert_eq!(exe_of("chitubox").len(), 2);
         // The resin slicers take STL.

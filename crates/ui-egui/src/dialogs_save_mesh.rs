@@ -1983,7 +1983,7 @@ mod tests {
             let e = entries(&[id]);
             offered_formats(e.first().map(|e| e.slicer.target())).into_iter().map(|f| f.1).collect::<Vec<_>>()
         };
-        for id in ["orca", "bambu", "prusa", "superslicer", "qidi"] {
+        for id in ["orca", "bambu", "prusa", "superslicer", "qidi", "snapmaker"] {
             assert_eq!(names(id), ["stl", "3mf", "3mf-tagged", "step"], "{id}");
         }
         assert_eq!(names("cura"), ["stl", "3mf", "3mf-tagged"]);
