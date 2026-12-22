@@ -32,6 +32,7 @@ appearance.assign                 appearance only: colours and textures
 appearance.chain                  appearance only: colours and textures
 appearance.copy                   appearance only: colours and textures
 appearance.favorite               appearance only: colours and textures
+appearance.identification_color   display only: body and feature identification colours, crates/engine/src/view_display_tests.rs
 appearance.library                appearance only: colours and textures
 appearance.list                   appearance only: colours and textures
 appearance.paint                  appearance only: colours and textures

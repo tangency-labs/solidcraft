@@ -90,6 +90,7 @@ impl Document {
         self.materials.retain(|name, _| !gone.contains(name));
         self.file_materials.retain(|name, _| !gone.contains(name));
         self.appearances.bodies.retain(|name, _| !gone.contains(name));
+        self.appearances.identification.bodies.retain(|name, _| !gone.contains(name));
         self.appearances.faces.retain(|face| !gone.contains(&face.body));
         self.collision_shapes.retain(|name, _| !gone.contains(name));
         self.edgeless_bodies.retain(|name| !gone.contains(name));
@@ -166,6 +167,7 @@ impl Document {
         let components: Vec<u64> =
             self.components.iter().map(|c| c.id).filter(|c| tree.contains(c) && !kept.contains(c) && !(keep_root && roots.contains(c))).collect();
         let removed_components: BTreeSet<u64> = components.iter().copied().collect();
+        self.appearances.identification.assemblies.retain(|id, _| !removed_components.contains(id));
         // What the removal reaches into: the components that go and, when they stay, the roots.
         let mut inside: BTreeSet<u64> = removed_components.clone();
         if keep_root {

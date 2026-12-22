@@ -81,7 +81,7 @@ first and last point are apart, and a line then closes the profile.
 How a body, face or component looks on screen and in renders.
 
 An appearance sets colour and surface finish only. It has no effect on mass or strength. Compare
-*material* and *display opacity*.
+*material*, *display opacity* and *identification colour*.
 
 - **In SolidCraft:** `appearance.assign`, `appearance.library`, `appearance.list`; the
   `appearances` design-file key.
@@ -581,6 +581,16 @@ features are computed.
 - **Elsewhere:** folder, group.
 - **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
   *sketch group*.
+
+### identification colour
+
+A colour that distinguishes a feature, body or component in the modelling view.
+
+The design saves the colour separately from the *appearance* and *material*. Renders and
+exports ignore it.
+
+- **In SolidCraft:** **Identification Color** (`appearance.identification_color`) assigns the colour.
+  **Component Colors** (`inspect.colored_components`) shows or hides it in the view.
 
 ### interleaved grooves
 

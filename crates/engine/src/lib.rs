@@ -5410,6 +5410,12 @@ impl Session {
                     self.doc_mut().appearances.bodies.insert(copy.clone(), look);
                     changed = true;
                 }
+                if self.doc.identification_body(&copy).is_none()
+                    && let Some(tint) = self.doc.identification_body(&source)
+                {
+                    self.doc_mut().appearances.identification.bodies.insert(copy.clone(), tint);
+                    changed = true;
+                }
                 if !self.doc.edgeless_bodies.contains(&copy) && self.doc.edgeless_bodies.contains(&source) {
                     self.doc_mut().edgeless_bodies.insert(copy.clone());
                     changed = true;

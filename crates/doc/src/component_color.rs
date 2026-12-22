@@ -1,6 +1,40 @@
 //! Identification colours, independent of materials and appearances.
 
-use crate::Document;
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Document, ModelBody};
+
+/// A uniform tint covers more specific choices without deleting them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Tint {
+    pub color: [u8; 3],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uniform: bool,
+}
+
+/// Saved choices for Component Colors. Only a modelling view reads these.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentificationColors {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bodies: BTreeMap<String, Tint>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub features: BTreeMap<u64, [u8; 3]>,
+    /// Components whose own identification colour extends to their children, and whether
+    /// it is uniform. Older component colours still apply only to directly owned bodies.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub assemblies: BTreeMap<u64, bool>,
+    /// The design root has no component record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<Tint>,
+}
+
+impl IdentificationColors {
+    pub fn is_empty(&self) -> bool {
+        self.root.is_none() && self.bodies.is_empty() && self.features.is_empty() && self.assemblies.is_empty()
+    }
+}
 
 /// Automatic colours select this palette in creation order; cycling uses the same order. It lives
 /// in `solidcraft-color` so the view's other identification colours (Surface Types) share it.
@@ -22,6 +56,95 @@ impl Document {
             || automatic_color(0),
             |(position, c)| c.identification_color.unwrap_or_else(|| automatic_color(c.identification_color_index.unwrap_or(position as u64))),
         )
+    }
+
+    pub fn identification_body(&self, name: &str) -> Option<Tint> {
+        self.appearances.identification.bodies.get(name).copied()
+    }
+
+    pub fn identification_feature(&self, id: u64) -> Option<Tint> {
+        self.appearances.identification.features.get(&id).map(|&color| Tint { color, uniform: false })
+    }
+
+    pub fn identification_component(&self, id: u64) -> Option<Tint> {
+        let colors = &self.appearances.identification;
+        if id == 0 {
+            return colors.root;
+        }
+        let color = self.components.iter().find(|c| c.id == id)?.identification_color?;
+        Some(Tint { color, uniform: colors.assemblies.get(&id) == Some(&true) })
+    }
+
+    /// The nearest explicit colour wins unless an ancestor requests a uniform colour.
+    /// A component definition shares the choice across all its placements.
+    pub fn identification_tint(&self, body: &ModelBody) -> Tint {
+        let colors = &self.appearances.identification;
+        let mut tint = self.identification_body(body.definition_name());
+        if colors.assemblies.is_empty() && colors.root.is_none() {
+            return tint.unwrap_or_else(|| Tint { color: self.component_identification_color(body.component), uniform: false });
+        }
+        let mut id = body.component;
+        // Bound the walk even for a damaged component tree.
+        for _ in 0..self.components.len().min(1000) {
+            if id == 0 {
+                break;
+            }
+            let Some(component) = self.components.iter().find(|c| c.id == id) else { break };
+            let scope = colors.assemblies.get(&id);
+            let uniform = scope == Some(&true);
+            if let Some(color) = component.identification_color
+                && (uniform || (tint.is_none() && (id == body.component || scope.is_some())))
+            {
+                tint = Some(Tint { color, uniform });
+            }
+            if colors.assemblies.is_empty() {
+                break;
+            }
+            id = component.parent;
+        }
+        if let Some(root) = colors.root
+            && (root.uniform || tint.is_none())
+        {
+            return root;
+        }
+        tint.unwrap_or_else(|| Tint { color: self.component_identification_color(body.component), uniform: false })
+    }
+
+    /// Follow the exact maker of each B-rep face through trims and splits. A pattern or
+    /// mirror can colour its copies explicitly, otherwise they keep their source colour.
+    pub fn identification_faces(&self, body: &ModelBody) -> Vec<(usize, [u8; 3])> {
+        let features = &self.appearances.identification.features;
+        if features.is_empty() || body.body.is_mesh() || self.identification_tint(body).uniform {
+            return Vec::new();
+        }
+        let names = crate::naming::names(body);
+        names
+            .faces
+            .iter()
+            .enumerate()
+            .filter_map(|(index, name)| {
+                if !names.verified(index) {
+                    return None;
+                }
+                let color = |name: &str| {
+                    if name.contains("@F")
+                        && let Ok(parsed) = crate::persistent_name::FaceName::parse(name)
+                        && let Some(id) = parsed.feature()
+                        && let Some(color) = features.get(&id.0)
+                    {
+                        return Some(*color);
+                    }
+                    features.get(&crate::persistent_name::made_by(name)?).copied()
+                };
+                let tint = color(name)?;
+                // A merged face may span several machining steps. Never apply one
+                // step's colour across another step's unmarked or differently marked area.
+                if names.info.get(index)?.aliases.iter().any(|alias| color(alias) != Some(tint)) {
+                    return None;
+                }
+                Some((index, tint))
+            })
+            .collect()
     }
 
     /// Fill older records in stored order and repair stale counters without changing saved indices.
