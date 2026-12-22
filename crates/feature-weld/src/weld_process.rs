@@ -58,7 +58,7 @@ pub fn runs_across(face_mm: f64) -> f64 {
 }
 
 /// How fast the looks grow past [`SINGLE_PASS_FACE_MM`]: between not at all (fine lines lost on a
-/// wide bead) and in step with it (ripples as long as a hand is wide). As in `viewport.wgsl`.
+/// wide bead) and in step with it (ripples as long as a hand is wide). As in `bead_texture` (crates/viewport-gpu).
 const WIDE_GROWTH: f64 = 0.75;
 
 /// How much a look grows on a bead face `face_mm` across (Q233: every look scales with the weld;
@@ -285,8 +285,8 @@ impl Look {
         self
     }
 
-    /// The look on a bead face `face_mm` across (a tack's `length_mm` long), as the twelve numbers the viewport's shader
-    /// reads (`strip_look` in `viewport.wgsl`): the pattern's kind and its own seven, then the
+    /// The look on a bead face `face_mm` across (a tack's `length_mm` long), as the twelve numbers the viewport bakes
+    /// its texture from (`bead_texture` in crates/viewport-gpu): the pattern's kind and its own seven, then the
     /// grain's and the swells' relief, the gloss, and half the face's width. Temper bands are the
     /// seven, sRGB packed as `0xRRGGBB` at even steps from the middle to the toe; on a bead in a
     /// colour of the user's own (`own`, W68) they tint that colour, which the middle keeps.
