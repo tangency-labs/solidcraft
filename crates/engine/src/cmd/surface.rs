@@ -2197,7 +2197,15 @@ mod tests {
                 let state = s.model.state();
                 let occupied = state.surface_fillet_positions(f.id).unwrap();
                 assert_eq!(occupied.len(), 3);
-                assert!(occupied[0] < occupied[1] && occupied[1] < occupied[2]);
+                // The joined parameter matches speeds at the joins. The rational
+                // quarter circle has endpoint speed R sqrt(2), so the three
+                // spans have widths proportional to 20, 10 sqrt(2) and 10.
+                // Recover the abscissae independently of the fitted contacts.
+                let width = 30.0 + 10.0 * 2f64.sqrt();
+                let total = 30.0 + 5.0 * std::f64::consts::PI;
+                assert_eq!(occupied[0], 0.2);
+                assert!(((1.0 - occupied[1]) * width - (total - distance)).abs() < 1e-10);
+                assert!(((1.0 - occupied[2]) * width - (20.0 - guide)).abs() < 1e-10);
                 let body = &state.body("L").unwrap().body;
                 assert!(body.is_surface() && body.shell_count() == 1);
                 let y = 10. + distance - 20. - 5. * std::f64::consts::PI;
@@ -2207,7 +2215,10 @@ mod tests {
                     let miss = (0..body.edge_count())
                         .filter_map(|i| solidcraft_kernel::edge_distance(body, i, target).unwrap())
                         .fold(f64::INFINITY, f64::min);
-                    assert!(miss < 1e-5, "{order}: {target:?} missed by {miss} mm");
+                    // G1 stores a fitted trace. Require the contact within
+                    // the body's coincidence tolerance on this sheet.
+                    let tol = if order == "g1" { body.tolerance() } else { 1e-5 };
+                    assert!(miss < tol, "{order}: {target:?} missed by {miss} mm");
                 }
             };
             check(&s, 38., 17.);
