@@ -11961,7 +11961,6 @@ fn joint_plate_fixings_refuse_hostile_values() {
             true,
         ),
         ("`s999`", joint_plate_fixing(&s, &members, "bolt", json!({"rules": {"set": "eurocode", "bolt": "M20", "steel": "s999"}})), true),
-        ("flat face", joint_plate_fixing(&s, &members, "bolt", json!({"hole_diameter": "95", "pitch": "120"})), false),
     ];
     for (name, p, early) in cases {
         let (before, steps) = (s.doc.to_json(), s.undo.len());

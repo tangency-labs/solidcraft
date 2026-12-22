@@ -984,12 +984,14 @@ fn joint_plate_a_bolt_wider_than_a_flat_leaves_that_member_bare() {
     ];
     let holes =
         serde_json::json!({"reach": "200", "lines": "one", "hole_diameter": "30", "edge_distance": "40", "pitch": "90", "end_clearance": "40"});
-    let (_, model, id) = joint_design(&members, &["chord", "brace"], holes);
+    let (doc, model, id) = joint_design(&members, &["chord", "brace"], holes);
     let bodies = joint_plate_bodies(&model, id);
     let plate = bodies.iter().find(|b| b.0 == "Joint plate").unwrap_or_else(|| panic!("{bodies:?}"));
     assert!((plate.1 - 478_794.0).abs() <= 1.0, "{bodies:?}");
-    let warning = warning_of(&model, id);
-    assert!(warning.contains("No holes fit on brace") && !warning.contains("No holes fit on chord"), "{warning}");
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let bare: Vec<_> = checks.iter().filter(|c| c.text.starts_with("No holes fit on ")).map(|c| c.text.as_str()).collect();
+    assert!(bare.len() == 1 && bare[0].starts_with("No holes fit on brace:"), "{checks:?}");
 }
 
 #[test]
