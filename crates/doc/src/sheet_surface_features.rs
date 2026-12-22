@@ -4076,6 +4076,50 @@ impl SurfaceSheet {
         [back(a, b), back(b, a)]
     }
 
+    /// Diagnostic only: a hem and an edge flange sharing a panel, with at least one
+    /// made by the current feature. Contour bends retain their separate stopping rule;
+    /// folds already give their flat panels tangent boundaries. No geometry is changed.
+    pub(crate) fn hem_bend_overruns_since(&self, first: usize) -> Result<Vec<(Vec3, f64)>> {
+        use cad_geom::sheet_crossing::{anchor_ends, bend_end_overruns, chart_surface_point};
+        let mut found = Vec::new();
+        for (h, hem) in self.sheet.joints.iter().enumerate() {
+            let JointKind::Bend(hb) = &hem.kind else { continue };
+            if hb.angle != std::f64::consts::PI || self.bend_feature(h).is_none() {
+                continue;
+            }
+            for (k, joint) in self.sheet.joints.iter().enumerate() {
+                let JointKind::Bend(bend) = &joint.kind else { continue };
+                if (h < first && k < first) || bend.angle == std::f64::consts::PI || self.bend_feature(k).is_none() {
+                    continue;
+                }
+                for (anchor, inward) in [(&joint.a, 1.0), (&joint.b, -1.0)] {
+                    if anchor.panel != hem.a.panel {
+                        continue;
+                    }
+                    let ends = anchor_ends(hem.a.origin, hem.a.dir, hb.length);
+                    let over = bend_end_overruns(
+                        ends,
+                        anchor.origin,
+                        anchor.dir,
+                        bend.length,
+                        inward,
+                        bend.setback(self.sheet.thickness),
+                        1e-6,
+                    );
+                    for (point, distance) in ends.into_iter().zip(over) {
+                        if distance > 1e-6 {
+                            let places = self.folded_places()?;
+                            if let Some(place) = places.get(hem.a.panel).copied().flatten() {
+                                found.push((place.point(chart_surface_point(point)), distance));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// [`SurfaceSheet::add_hem`] on an edge already found.
     pub fn add_hem_on(&mut self, edge: FreeEdge, corners: [bool; 2], length: f64, gap: f64, flip: bool) -> Result<usize> {
         let (a, b, d) = straight(&edge)?;

@@ -1,0 +1,5 @@
+{
+  "en": {
+    "sheet.hem_past_bend": "the hem on the edge at ({x}, {y}, {z}) runs {distance} mm past the tangent line of the bend beside it: notch the sheet there, or shorten the hem"
+  }
+}
