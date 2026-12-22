@@ -40,16 +40,14 @@ use crate::boolean::topology_intersector::p1::Relations;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::geom::extent1d::Extent1d;
-use crate::mass::integrator::properties::region_material;
 use crate::math::Point3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
+use crate::query::faces_continue::outward_orientation;
 use crate::query::same_surface::{same_surface, Analytic};
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::edgeuse::p1 as eu;
-use crate::topology::face::p2::{face_side_regions, faceuses};
 use crate::topology::topology_traverser::face_edges;
-use crate::topology::{edge, Brep, EdgeId, FaceId, RegionId, VertexId};
+use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
 /// Certified surface coincidence of two analytic faces (planes via [`same_surface`], quadrics via
 /// `same_analytic_surface`). Unlike [`crate::boolean::merge::p1::faces_coincide`], returns `false`
@@ -97,25 +95,6 @@ pub(crate) fn same_analytic_faces_coincide(
         }
         _ => Ok(sa.same_analytic_surface(sb, tol, &region) == Some(true)),
     }
-}
-
-/// Outward orientation of `f` relative to its underlying surface, matching
-/// `query::faces_continue::outward_orientation`.
-fn outward_orientation(b: &Brep, f: FaceId) -> Result<Option<OrientType>> {
-    let (Some(x), Some(y)) = faceuses(b, f)? else {
-        return Ok(None);
-    };
-    let material = |r: Option<RegionId>| match r {
-        Some(r) => region_material(b, r),
-        None => Ok(false),
-    };
-    let [rx, ry] = face_side_regions(b, f)?;
-    let out = match (material(rx)?, material(ry)?) {
-        (true, false) => y,
-        (false, _) => x,
-        (true, true) => return Ok(None),
-    };
-    eu::faceuse_orientation(b, out).map(Some)
 }
 
 /// Whether `fa` and `fb` in one B-rep are distinct back-to-back slit faces: coincident planar

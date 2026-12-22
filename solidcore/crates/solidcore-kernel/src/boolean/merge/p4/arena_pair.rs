@@ -1074,121 +1074,6 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         })
     }
 
-    fn supports_topo_point_3d_classify(&self) -> bool {
-        true
-    }
-
-    fn topo_point_3d_classify(
-        &mut self,
-        k: &Kernel,
-        target: H,
-        point: Point3,
-        tolerance: f64,
-    ) -> crate::Result<Option<PointClassification<H>>> {
-        let operand = target.b;
-        let b = self.brep_m(target)?;
-        match target.kind {
-            K_FACE => {
-                let mut pe = PointClassification::new(tolerance);
-                pe.set_src_zone_tol_3d(tolerance);
-                crate::query::face::p1::point_3d_classify(
-                    k,
-                    b,
-                    fid(target),
-                    point,
-                    tolerance,
-                    true,
-                    &mut pe,
-                    crate::query::face::p1::Point3dClassifyOptions::default(),
-                )?;
-                if !matches!(
-                    pe.point_class(),
-                    PointClassType::Vertex | PointClassType::Edge | PointClassType::Face
-                ) || pe.object().is_none()
-                {
-                    return Ok(None);
-                }
-                let mapped = pe.map_objects(&mut |e| {
-                    Self::entity_h(operand, e)
-                        .ok_or_else(|| invalid("classification object without a handle"))
-                })?;
-                Ok(Some(mapped))
-            }
-            K_EDGE => {
-                let e = eid(target);
-                let edge_tol = crate::topology::edge::tolerance(b, e)?;
-                for v in crate::query::edge::edge_vertices(b, e)? {
-                    let vrec = b.vertex(v)?;
-                    let vtol = tolerance + vrec.tolerance;
-                    let dist = point.distance(vrec.point);
-                    if dist <= vtol {
-                        let mut pc = PointClassification::new(tolerance);
-                        pc.set_src_zone_tol_3d(tolerance);
-                        pc.set_class_object(
-                            PointClassType::Vertex,
-                            Self::entity_h(operand, EntityRef::Vertex(v)),
-                        );
-                        pc.set_gap_3d(dist);
-                        return Ok(Some(pc));
-                    }
-                }
-                if let Some(cp) = crate::query::edge::closest_point(k, b, e, point)? {
-                    if cp.distance <= tolerance + edge_tol {
-                        let mut pc = PointClassification::new(tolerance);
-                        pc.set_src_zone_tol_3d(tolerance);
-                        pc.set_class_object(PointClassType::Edge, Some(target));
-                        pc.set_t_param(cp.parameter, false);
-                        pc.set_gap_3d(cp.distance);
-                        return Ok(Some(pc));
-                    }
-                }
-                Ok(None)
-            }
-            K_VERTEX => {
-                let v = vid(target);
-                let vrec = b.vertex(v)?;
-                let dist = point.distance(vrec.point);
-                if dist <= tolerance + vrec.tolerance {
-                    let mut pc = PointClassification::new(tolerance);
-                    pc.set_src_zone_tol_3d(tolerance);
-                    pc.set_class_object(PointClassType::Vertex, Some(target));
-                    pc.set_gap_3d(dist);
-                    return Ok(Some(pc));
-                }
-                Ok(None)
-            }
-            _ => Ok(None),
-        }
-    }
-
-    fn are_back_to_back_faces(&self, k: &Kernel, a: H, b: H) -> crate::Result<bool> {
-        if a.kind != K_FACE || b.kind != K_FACE || a.b != b.b {
-            return Ok(false);
-        }
-        crate::boolean::merge::coincident_edges::faces_back_to_back_coincident(
-            k,
-            self.brep_r(a)?,
-            fid(a),
-            fid(b),
-        )
-    }
-
-    fn entity_borders_back_to_back_face(&self, k: &Kernel, obj: H) -> crate::Result<bool> {
-        let b = self.brep_r(obj)?;
-        let incident = match obj.kind {
-            K_FACE => vec![fid(obj)],
-            K_EDGE => ed::faces(b, eid(obj), None)?,
-            K_VERTEX => vx::faces(b, vid(obj))?,
-            _ => return Ok(false),
-        };
-        for f in incident {
-            if crate::boolean::merge::coincident_edges::face_has_back_to_back_sibling(k, b, f)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     fn source_point_3d_classify(
         &mut self,
         k: &Kernel,
@@ -1198,19 +1083,50 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         tolerance: f64,
     ) -> crate::Result<Option<PointClassification<H>>> {
         use crate::topology::proto_topology::p1::proto::are_connected;
-        // Only an object of another shell: on the source's own shell the whole B-rep's
-        // classification is upstream's and stays.
+        // Reclassify on the source when the whole B-rep's classification landed on another
+        // shell, or on a back-to-back slit face (or an edge/vertex bordering one) on the same
+        // shell (#33496). Otherwise the whole B-rep's classification is upstream's and stays.
         let Some(found) = found else {
             return Ok(None);
         };
         if found.b == topo.b {
             let found_shells = self.topo_shells(found)?;
             let topo_shells = self.topo_shells(topo)?;
-            if found_shells.is_empty()
+            let same_shell = found_shells.is_empty()
                 || topo_shells.is_empty()
-                || topo_shells.iter().any(|s| found_shells.contains(s))
-            {
-                return Ok(None);
+                || topo_shells.iter().any(|s| found_shells.contains(s));
+            if same_shell {
+                let b = self.brep_r(found)?;
+                let slit_sibling = match found.kind {
+                    K_FACE => topo.kind == K_FACE
+                        && crate::boolean::merge::coincident_edges::faces_back_to_back_coincident(
+                            k,
+                            b,
+                            fid(topo),
+                            fid(found),
+                        )?,
+                    K_EDGE | K_VERTEX => {
+                        let incident = if found.kind == K_EDGE {
+                            ed::faces(b, eid(found), None)?
+                        } else {
+                            vx::faces(b, vid(found))?
+                        };
+                        let mut borders_slit = false;
+                        for f in incident {
+                            if crate::boolean::merge::coincident_edges::face_has_back_to_back_sibling(
+                                k, b, f,
+                            )? {
+                                borders_slit = true;
+                                break;
+                            }
+                        }
+                        borders_slit
+                    }
+                    _ => false,
+                };
+                if !slit_sibling {
+                    return Ok(None);
+                }
             }
         }
         let faces = match topo.kind {
@@ -2524,26 +2440,6 @@ impl MergeIntervalBrep<H> for ArenaPair<'_> {
 impl IntersectorBrepP3<H> for ArenaPair<'_> {
     fn surface_face(&self, surface: H) -> crate::Result<Option<H>> {
         TopologyObjects::surface_face(self, surface)
-    }
-
-    fn edge_borders_opposite_coincident_face(
-        &self,
-        k: &Kernel,
-        edge: H,
-        target_face: H,
-    ) -> crate::Result<bool> {
-        if edge.kind != K_EDGE || target_face.kind != K_FACE || edge.b != target_face.b {
-            return Ok(false);
-        }
-        let b = self.brep_r(edge)?;
-        let tf = fid(target_face);
-        for mf in ed::faces(b, eid(edge), None)? {
-            if crate::boolean::merge::coincident_edges::faces_back_to_back_coincident(k, b, mf, tf)?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     fn edge_is_manifold(&self, edge: H) -> crate::Result<bool> {

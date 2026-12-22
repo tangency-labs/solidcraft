@@ -15839,14 +15839,13 @@ fn issue_33496_cut_along_tear_relief_slit() {
     // Full-depth cuts: 1 um inside cut (control), exact tear-slit line, and 1 um into flange.
     // Exact [F, E, V] counts derived from the 12-face planar tear plate (direct, round_tripped):
     // - cut_x = -0.001: all 12 faces survive + 2 cut walls (y=0, x=-0.001), +4 corner vertices -> [14, 32, 20].
-    // - cut_x =  0.0:   direct keeps the two coplanar x=0 faces separate and keeps the 2 tool-edge
-    //   imprint vertices at (0, -10, -1.5) and (0, -10, -3.5) -> [12, 28, 18]; round_tripped merges
-    //   the two coplanar x=0 faces (dropping the (0,-8,-2..0) seam) and drops the 2 collinear
-    //   imprint vertices -> [11, 25, 16].
+    // - cut_x =  0.0:   merges the two coplanar x=0 faces (11 faces, dropping the (0,-8,-2..0)
+    //   seam); direct drops the 2 collinear y=-10 imprint vertices -> [11, 25, 16], while
+    //   round_tripped retains them at (0, -10, -1.5) and (0, -10, -3.5) -> [11, 27, 18].
     // - cut_x = +0.001: 12 faces + flange step wall (y=-10), +4 step vertices -> [13, 31, 20].
     for &(cut_x, want_vol, want_direct, want_rt) in &[
         (-0.001, 1240.02, [14, 32, 20], [14, 32, 20]),
-        (0.0, 1240.0, [12, 28, 18], [11, 25, 16]),
+        (0.0, 1240.0, [11, 25, 16], [11, 27, 18]),
         (0.001, 1239.98, [13, 31, 20], [13, 31, 20]),
     ] {
         for &(mode, use_rt, want_counts) in &[
@@ -15936,13 +15935,8 @@ fn issue_33496_cut_along_tear_relief_slit() {
         let rep = res.check(CheckLevel::All).unwrap();
         assert!(rep.is_valid(), "{label}: result invalid: {}", rep.text);
         assert_eq!(res.solid_count().unwrap(), 1, "{label}: solid count");
-        // The x = 0 face is split at y = -8 (the tear-slit tip) into the tab wall and plate cut:
-        // a 6-face box with one split face has [6+1, 12+3, 8+2] = [7, 15, 10] (F - E + V = 2).
-        assert_eq!(
-            res.counts().unwrap(),
-            [7, 15, 10],
-            "{label}: split-side box topology"
-        );
+        // Exact 20 x 10 x 2 rectangular block: [6, 12, 8] (F - E + V = 2).
+        assert_eq!(res.counts().unwrap(), [6, 12, 8], "{label}: box topology");
         let got = volume(&res);
         assert!(
             near(got, 400.0),
@@ -16083,6 +16077,162 @@ fn issue_33496_cut_along_tear_relief_slit() {
                     "{label}: vertex {idx} ({x}, {y}, {z}) off exact planes/cylinders"
                 );
             }
+        }
+    }
+
+    // Overhanging through-cuts and 1 mm partial cut on the exact curved tear plate (#33496 review):
+    // Build the bend and straight flange as separate solids before unioning into the base plate,
+    // matching `sheet.flange` (20 faces: bend end cap split into inner/outer faces at y=-39 plus
+    // separate straight flange end cap below z=-3).
+    // - y in [-45, -29], depth 20 -> removes 50 * 10 * 2 = 1000 mm^3 -> 85913.27412 mm^3
+    // - y in [-40, -20], depth 10 -> removes 50 * 19 * 2 = 1900 mm^3 -> 85013.27412 mm^3
+    // - y in [-39, -29], depth 1  -> removes 50 * 10 * 1 =  500 mm^3 -> 86413.27412 mm^3
+    let make_sheet_flange_tear_plate = || {
+        // Build the exact 20-face `sheet.flange` tear plate (split into two bend sectors along
+        // the radial line at theta = atan2(0.507185, 0.861837) through the bend centre
+        // (-200, -38, -3), plus separate straight flange leg below z = -3).
+        let raw_base = make_box([-250.0, -39.0, -2.0], [500.0, 78.0, 2.0]).unwrap();
+        let bend_slot = make_box([-200.0, -39.0, -2.0], [400.0, 1.0, 2.0]).unwrap();
+        let base = boolean(raw_base, bend_slot, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let theta = 0.507_185_f64.atan2(0.861_837_f64);
+        let (st, ct) = (theta.sin(), theta.cos());
+        let p_out_mid = [-200.0, -38.0 - 3.0 * st, -3.0 + 3.0 * ct];
+        let p_in_mid = [-200.0, -38.0 - st, -3.0 + ct];
+        let bend_a_profile = [
+            Curve::Arc {
+                center: [-200.0, -38.0, -3.0],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 0.0, 1.0],
+                radius: 3.0,
+                start: 0.0,
+                end: theta,
+            },
+            Curve::Line {
+                start: p_out_mid,
+                end: p_in_mid,
+            },
+            Curve::Arc {
+                center: [-200.0, -38.0, -3.0],
+                axis: [-1.0, 0.0, 0.0],
+                reference: [0.0, -1.0, 0.0],
+                radius: 1.0,
+                start: PI / 2.0 - theta,
+                end: PI / 2.0,
+            },
+            Curve::Line {
+                start: [-200.0, -38.0, -2.0],
+                end: [-200.0, -38.0, 0.0],
+            },
+        ];
+        let bend_b_profile = [
+            Curve::Arc {
+                center: [-200.0, -38.0, -3.0],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 0.0, 1.0],
+                radius: 3.0,
+                start: theta,
+                end: PI / 2.0,
+            },
+            Curve::Line {
+                start: [-200.0, -41.0, -3.0],
+                end: [-200.0, -39.0, -3.0],
+            },
+            Curve::Arc {
+                center: [-200.0, -38.0, -3.0],
+                axis: [-1.0, 0.0, 0.0],
+                reference: [0.0, -1.0, 0.0],
+                radius: 1.0,
+                start: 0.0,
+                end: PI / 2.0 - theta,
+            },
+            Curve::Line {
+                start: p_in_mid,
+                end: p_out_mid,
+            },
+        ];
+        let bend_a = extrude(
+            &bend_a_profile,
+            [1.0, 0.0, 0.0],
+            400.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let bend_b = extrude(
+            &bend_b_profile,
+            [1.0, 0.0, 0.0],
+            400.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let leg = make_box([-200.0, -41.0, -12.0], [400.0, 2.0, 9.0]).unwrap();
+        let p1 = boolean(base, bend_a, BooleanOp::Union).unwrap().unwrap();
+        let p2 = boolean(p1, bend_b, BooleanOp::Union).unwrap().unwrap();
+        let plate = boolean(p2, leg, BooleanOp::Union).unwrap().unwrap();
+        let rep = plate.check(CheckLevel::All).unwrap();
+        assert!(
+            rep.is_valid(),
+            "sheet-flange tear plate invalid: {}",
+            rep.text
+        );
+        plate
+    };
+    for &(label_case, y0, y1, depth, want_vol) in &[
+        ("overhang_y45_d20", -45.0, -29.0, 20.0, v_total - 1000.0),
+        ("overhang_y40_y20_d10", -40.0, -20.0, 10.0, v_total - 1900.0),
+        ("partial_d1", -39.0, -29.0, 1.0, v_total - 500.0),
+    ] {
+        for &(mode, use_rt) in &[("direct", false), ("round_tripped", true)] {
+            let label = format!("sheet_flange {mode} {label_case}");
+            let plate = make_sheet_flange_tear_plate();
+            let notch_profile = [
+                Curve::Line {
+                    start: [-250.0, y1, 0.0],
+                    end: [-200.0, y1, 0.0],
+                },
+                Curve::Line {
+                    start: [-200.0, y1, 0.0],
+                    end: [-200.0, y0, 0.0],
+                },
+                Curve::Line {
+                    start: [-200.0, y0, 0.0],
+                    end: [-250.0, y0, 0.0],
+                },
+                Curve::Line {
+                    start: [-250.0, y0, 0.0],
+                    end: [-250.0, y1, 0.0],
+                },
+            ];
+            let tool = extrude(
+                &notch_profile,
+                [0.0, 0.0, -1.0],
+                depth,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            let (plate, tool) = if use_rt {
+                (round_tripped(&plate), round_tripped(&tool))
+            } else {
+                (plate, tool)
+            };
+            let res = boolean(plate, tool, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("{label}: boolean failed: {e:?}"))
+                .unwrap_or_else(|| panic!("{label}: boolean returned empty"));
+            let rep = res.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "{label}: result invalid: {}", rep.text);
+            assert_eq!(res.solid_count().unwrap(), 1, "{label}: solid count");
+            let got = volume(&res);
+            assert!(
+                (got - want_vol).abs() < 1e-4,
+                "{label}: volume {got:.6} != expected {want_vol:.6}"
+            );
         }
     }
 }

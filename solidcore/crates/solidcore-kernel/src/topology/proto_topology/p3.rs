@@ -896,52 +896,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // (statuses ignored upstream, a failed classification keeping its cleared state;
         // passed on as the fork does, bcc6f01)
         let tol_3d = zone_tol3d(k, tol);
-        let (src1, src2) = {
-            let d = self
-                .edge_def(ed)
-                .ok_or(dangling("edge definition is deleted"))?;
-            (d.src_topo(1), d.src_topo(2))
-        };
         let mut pc1 = geometry.brep_point_3d_classify(k, brep1, crv_pt, tol_3d, true)?;
-        if geometry.supports_topo_point_3d_classify() {
-            if let Some(src) = src1 {
-                let needs_local = match (pc1.point_class(), pc1.object()) {
-                    (PointClassType::Vertex | PointClassType::Edge, Some(obj)) => {
-                        !are_connected(&*geometry, Some(src), Some(obj))?
-                            && geometry.entity_borders_back_to_back_face(k, obj)?
-                    }
-                    (PointClassType::Face, Some(obj)) => {
-                        geometry.are_back_to_back_faces(k, src, obj)?
-                    }
-                    _ => false,
-                };
-                if needs_local {
-                    if let Some(local) = geometry.topo_point_3d_classify(k, src, crv_pt, tol_3d)? {
-                        pc1 = local;
-                    }
-                }
-            }
-        }
         let mut pc2 = geometry.brep_point_3d_classify(k, brep2, crv_pt, tol_3d, true)?;
-        if geometry.supports_topo_point_3d_classify() {
-            if let Some(src) = src2 {
-                let needs_local = match (pc2.point_class(), pc2.object()) {
-                    (PointClassType::Vertex | PointClassType::Edge, Some(obj)) => {
-                        !are_connected(&*geometry, Some(src), Some(obj))?
-                            && geometry.entity_borders_back_to_back_face(k, obj)?
-                    }
-                    (PointClassType::Face, Some(obj)) => {
-                        geometry.are_back_to_back_faces(k, src, obj)?
-                    }
-                    _ => false,
-                };
-                if needs_local {
-                    if let Some(local) = geometry.topo_point_3d_classify(k, src, crv_pt, tol_3d)? {
-                        pc2 = local;
-                    }
-                }
-            }
-        }
         // Not upstream (#34101): the whole B-rep's lowest dimensional object at the point
         // may belong to another shell touching the definition's own face or edge there
         // (two solids of a union touching along a line). A vertex definition on it is not

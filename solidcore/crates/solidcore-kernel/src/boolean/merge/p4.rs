@@ -978,6 +978,83 @@ fn face_boundary_points(k: &Kernel, b: &Brep, f: FaceId) -> Result<Vec<Vec3>> {
     Ok(points)
 }
 
+/// Not upstream (#33496): whether every boundary point of slit face `sf` in `sb` lies on at
+/// least one face of `pb` that is coincident with `sf` and shares the outward orientation of
+/// `ppf` (not back-to-back with it). When a back-to-back slit sibling's edges already split the
+/// partner face `ppf` into multiple coplanar pieces, `fix_face_coincidence` leaves `sf` unpaired;
+/// if `sf` is still completely covered by those same-oriented partner pieces, the coincident
+/// classification at `(pf, of)` applies to `sf` directly instead of falling through to a boundary
+/// ray cast.
+fn covered_by_coincident_partner_faces(
+    kernels: &BooleanKernels<'_>,
+    primary: &Brep,
+    pf: FaceId,
+    other: &Brep,
+    of: FaceId,
+    reverse: bool,
+) -> Result<bool> {
+    use crate::boolean::merge::coincident_edges::{
+        faces_back_to_back_coincident, same_analytic_faces_coincide,
+    };
+    use crate::intersect::point_class::PointClassification;
+    use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
+
+    let (sk, sb, sf, pk, pb, ppf) = if reverse {
+        (kernels.other(), other, of, &*kernels.primary, primary, pf)
+    } else {
+        (&*kernels.primary, primary, pf, kernels.other(), other, of)
+    };
+    let mut cands = Vec::new();
+    for &cand in pb.face_list() {
+        if same_analytic_faces_coincide(sk, sb, sf, pb, cand)?
+            && !faces_back_to_back_coincident(pk, pb, ppf, cand)?
+        {
+            cands.push(cand);
+        }
+    }
+    if cands.is_empty() {
+        return Ok(false);
+    }
+    let points = face_boundary_points(sk, sb, sf)?;
+    if points.is_empty() {
+        return Ok(false);
+    }
+    let sf_tol = face::tolerance(sb, sf)?;
+    let mut scratch = pb.clone_sharing_surface_caches();
+    for &point in &points {
+        let mut covered = false;
+        for &cand in &cands {
+            let tol = sf_tol.max(face::tolerance(pb, cand)?);
+            let mut pc = PointClassification::new(tol);
+            match point_3d_classify(
+                pk,
+                &mut scratch,
+                cand,
+                point,
+                tol,
+                false,
+                &mut pc,
+                Point3dClassifyOptions::default(),
+            ) {
+                Ok(()) => {}
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => continue,
+            }
+            if matches!(
+                pc.point_class(),
+                PointClassType::Face | PointClassType::Edge | PointClassType::Vertex
+            ) {
+                covered = true;
+                break;
+            }
+        }
+        if !covered {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Not upstream (#17118): whether the source face of a tangent patch (`of` when `reverse`, `pf`
 /// otherwise) is a copy of part of its partner face: it lies within the tolerance of the
 /// partner's surface everywhere, which is proved only for a face on a cylinder or cone against
@@ -1834,21 +1911,27 @@ fn classify_edge_faces(
                     });
                     continue;
                 }
-                let partner_has_other_coincident_mate = if reverse {
-                    intersector.face_mate(pf).is_some_and(|prev| prev != of)
+                let partner_needs_slit_coincidence = matches!(
+                    operation,
+                    BooleanOperation::Union
+                        | BooleanOperation::Difference
+                        | BooleanOperation::Intersection
+                ) && if reverse {
+                    intersector.face_mate(pf) != Some(of)
+                        && crate::boolean::merge::coincident_edges::face_has_back_to_back_sibling(
+                            kernels.other(),
+                            other,
+                            of,
+                        )?
                 } else {
-                    intersector
-                        .other_face_mate(of)
-                        .is_some_and(|prev| prev != pf)
+                    intersector.other_face_mate(of) != Some(pf)
+                        && crate::boolean::merge::coincident_edges::face_has_back_to_back_sibling(
+                            kernels.primary,
+                            primary,
+                            pf,
+                        )?
                 };
-                if partner_has_other_coincident_mate
-                    && matches!(
-                        operation,
-                        BooleanOperation::Union
-                            | BooleanOperation::Difference
-                            | BooleanOperation::Intersection
-                    )
-                {
+                if partner_needs_slit_coincidence {
                     let (compatible, other_compatible, modified) = intersector
                         .fix_face_coincidence(kernels, primary, other, attributes, pf, of)?;
                     if modified {
@@ -1896,6 +1979,50 @@ fn classify_edge_faces(
                                     faces.keep.push(pf_m);
                                 } else {
                                     faces.delete.push(pf_m);
+                                }
+                            }
+                        }
+                    }
+                    let still_unmarked = if reverse {
+                        !state
+                            .other_marks
+                            .is_marked(kernels.other(), Entity::Face(of), marks.1)
+                    } else {
+                        !state
+                            .primary_marks
+                            .is_marked(kernels.primary, Entity::Face(pf), marks.0)
+                    };
+                    if still_unmarked
+                        && covered_by_coincident_partner_faces(
+                            kernels, primary, pf, other, of, reverse,
+                        )?
+                    {
+                        if reverse {
+                            state
+                                .other_marks
+                                .mark(kernels.other(), Entity::Face(of), marks.1);
+                            if faces.keep.contains(&pf) {
+                                faces.other_delete.push(of);
+                            } else if let Some(keep) =
+                                coincident_keep(operation, same_side, non_solid, slice_same)
+                            {
+                                if keep {
+                                    faces.other_keep.push(of);
+                                } else {
+                                    faces.other_delete.push(of);
+                                }
+                            }
+                        } else {
+                            state
+                                .primary_marks
+                                .mark(kernels.primary, Entity::Face(pf), marks.0);
+                            if let Some(keep) =
+                                coincident_keep(operation, same_side, non_solid, slice_same)
+                            {
+                                if keep {
+                                    faces.keep.push(pf);
+                                } else {
+                                    faces.delete.push(pf);
                                 }
                             }
                         }

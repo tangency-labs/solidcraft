@@ -137,20 +137,6 @@ pub trait IntersectorBrepP3<O>: IntersectorBrepP2<O> + MergeIntervalBrep<O> {
     ///
     /// Those of the lookup.
     fn surface_face(&self, surface: O) -> Result<Option<O>>;
-    /// Whether `edge` borders a face distinct from `target_face` on the same surface with
-    /// opposite outward orientation (two back-to-back faces across a zero-width slit).
-    ///
-    /// # Errors
-    ///
-    /// Those of the topology and surface checks.
-    fn edge_borders_opposite_coincident_face(
-        &self,
-        _k: &Kernel,
-        _edge: O,
-        _target_face: O,
-    ) -> Result<bool> {
-        Ok(false)
-    }
     /// `smsurf_GetSurfaceCache(pSurface)` of a face's surface, the cache
     /// `SmSurfaceDropCurve::DoTrace` traces on: the face's trimmed cache, made on its
     /// B-rep (`query::face::p2::face_surface_cache`). `None` (the default) is an
@@ -883,7 +869,6 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                     // when neither edge has been deleted
                     if !contains(&squeezed.deleted_edges, &e1)
                         && !contains(&squeezed.deleted_edges, &e2)
-                        && !self.mate_stands_beside(k, &*brep, e1, e2)?
                     {
                         // create the Edge/Edge mate relationship
                         if let Err(relate_error) =
@@ -1918,13 +1903,17 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                     let edges_b = brep.face_edges(b_face_match)?;
 
                     // when edge counts are the same - note if any edges don't have a match
-                    // (including an unmated edge standing beside an edge mated to the partner
-                    // face across a zero-width slit)
-                    if edges_o.len() == edges_b.len()
-                        && self.face_edges_match_beside(k, brep, &edges_b, &edges_o)?
-                    {
-                        add_unique(&mut out.faces, b_face_match);
-                        add_unique(&mut out.other_faces, o_face_match);
+                    if edges_o.len() == edges_b.len() {
+                        let all_edges_match = edges_b.iter().all(|&be| {
+                            self.other_mate(Some(be))
+                                .is_some_and(|eo| contains(&edges_o, &eo))
+                        });
+
+                        // when all edges match - add the face pair to the coincident list
+                        if all_edges_match {
+                            add_unique(&mut out.faces, b_face_match);
+                            add_unique(&mut out.other_faces, o_face_match);
+                        }
                     }
                 }
 
@@ -1935,68 +1924,6 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
 
         // all done
         Ok(out)
-    }
-
-    /// Whether every edge of `edges_b` matches an edge of `edges_o` (and vice versa), either
-    /// directly via the edge relation map or through a coincident sibling edge standing beside it
-    /// across a zero-width slit.
-    fn face_edges_match_beside(
-        &self,
-        k: &Kernel,
-        brep: &impl IntersectorBrepP3<O>,
-        edges_b: &[O],
-        edges_o: &[O],
-    ) -> Result<bool> {
-        for &be in edges_b {
-            if !self.edge_matches_partner(k, brep, be, edges_o, true)? {
-                return Ok(false);
-            }
-        }
-        for &eo in edges_o {
-            if !self.edge_matches_partner(k, brep, eo, edges_b, false)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Whether `edge` matches some edge in `partner_edges`, directly or via a coincident sibling.
-    fn edge_matches_partner(
-        &self,
-        k: &Kernel,
-        brep: &impl IntersectorBrepP3<O>,
-        edge: O,
-        partner_edges: &[O],
-        from_primary: bool,
-    ) -> Result<bool> {
-        let own_mate = if from_primary {
-            self.other_mate(Some(edge))
-        } else {
-            self.brep_mate(Some(edge))
-        };
-        if let Some(m) = own_mate {
-            if contains(partner_edges, &m) {
-                return Ok(true);
-            }
-            for &pe in partner_edges {
-                if Self::edges_coincide(k, brep, m, pe)? {
-                    return Ok(true);
-                }
-            }
-        }
-        for &pe in partner_edges {
-            let partner_mate = if from_primary {
-                self.brep_mate(Some(pe))
-            } else {
-                self.other_mate(Some(pe))
-            };
-            if let Some(m) = partner_mate {
-                if Self::edges_coincide(k, brep, m, edge)? {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
     }
 
     /// `pSurface->GetFace()` where upstream then uses the face unchecked.
@@ -2041,34 +1968,14 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             brep.face_edges(this_face_of(b_face, o_face).ok_or(dangling("no face"))?)?;
         let num_edges = edges.len();
         for ii in 0..num_edges {
-            // skip edges already mated to an edge of the target face (or beside one)
+            // skip edges already mated to the other side
             let edge = *edges.get(ii).ok_or(dangling("edge index past the list"))?;
-            let target_face = match side {
-                Side::Brep => o_face,
-                Side::Other => b_face,
-            }
-            .ok_or(dangling("no face"))?;
             let mate = match side {
                 Side::Brep => self.other_mate(Some(edge)),
                 Side::Other => self.brep_mate(Some(edge)),
             };
-            if let Some(m) = mate {
-                if !brep.edge_borders_opposite_coincident_face(k, m, target_face)? {
-                    continue;
-                }
-                let target_edges = brep.face_edges(target_face)?;
-                let mut present = contains(&target_edges, &m);
-                if !present {
-                    for &te in &target_edges {
-                        if Self::edges_coincide(k, brep, m, te)? {
-                            present = true;
-                            break;
-                        }
-                    }
-                }
-                if present {
-                    continue;
-                }
+            if mate.is_some() {
+                continue;
             }
 
             // Get the edge's curve and bounding box
@@ -2094,6 +2001,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             }
 
             // pick a tolerance
+            let target_face = match side {
+                Side::Brep => o_face,
+                Side::Other => b_face,
+            }
+            .ok_or(dangling("no face"))?;
             let mut tol = tol_of(brep, target_face)? + tol_of(brep, edge)?;
             tol = max2(tol, self.this_approx_tol_3d);
 

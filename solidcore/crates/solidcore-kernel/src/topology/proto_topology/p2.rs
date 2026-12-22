@@ -467,28 +467,6 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
         tolerance: f64,
         boundary_intersections: bool,
     ) -> Result<PointClassification<O>>;
-    /// Whether this owner implements [`ProtoBrep::topo_point_3d_classify`] for single-entity
-    /// fallback across zero-width slits.
-    fn supports_topo_point_3d_classify(&self) -> bool {
-        false
-    }
-    /// Classifies `point` directly against a single topology entity `target` (vertex, edge, or
-    /// face), used when whole-B-rep classification lands on a disconnected sheet across a
-    /// zero-width slit or self-contact. Returns `Ok(None)` when the owner has no single-entity
-    /// classifier or `point` does not lie on `target`.
-    ///
-    /// # Errors
-    ///
-    /// Those of the single-entity point classification.
-    fn topo_point_3d_classify(
-        &mut self,
-        _k: &Kernel,
-        _target: O,
-        _point: Point3,
-        _tolerance: f64,
-    ) -> Result<Option<PointClassification<O>>> {
-        Ok(None)
-    }
     /// Not upstream (#34101): `point` classified on the face or edge `topo` alone: the
     /// face, one of its edges or vertices, or the edge or one of its ends. Read by
     /// [`ProtoTopologyManager::edge_definition_split`] when the whole B-rep's
@@ -510,24 +488,6 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
         _tolerance: f64,
     ) -> Result<Option<PointClassification<O>>> {
         Ok(None)
-    }
-    /// Whether `a` and `b` are distinct back-to-back faces on the same surface with opposite
-    /// outward orientation (across a zero-width slit).
-    ///
-    /// # Errors
-    ///
-    /// Those of the surface coincidence and orientation checks.
-    fn are_back_to_back_faces(&self, _k: &Kernel, _a: O, _b: O) -> Result<bool> {
-        Ok(false)
-    }
-    /// Whether `obj` (a vertex, edge, or face) lies on or borders a face that has a distinct
-    /// back-to-back coincident planar sibling face in the same B-rep.
-    ///
-    /// # Errors
-    ///
-    /// Those of the topology walk and surface coincidence checks.
-    fn entity_borders_back_to_back_face(&self, _k: &Kernel, _obj: O) -> Result<bool> {
-        Ok(false)
     }
     /// `pBrep->MakeEdgeInFace(pFace, pStartVtx, pEndVtx, pCurve, pTempUV, ivl, eOrient,
     /// dTol, rpNewEdge, rpNewLoop, rpNewFace)` of `SmEdgeDefinition::Imprint` on the
