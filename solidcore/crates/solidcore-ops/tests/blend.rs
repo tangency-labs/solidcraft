@@ -31223,6 +31223,61 @@ mod pinched_floor {
         assert!(rel(v, 3_044.572_788) < 1e-7, "{v}");
     }
 
+    /// tangency-labs/solidcraft#33623: chamfering the top rims, left end arc, and post foot of a
+    /// rounded bar with a flush end post must not depend on where the post cylinder's seam lies
+    /// (`+x`, `+y`, `-x`, `-y`).
+    #[test]
+    fn issue_33623_post_foot_and_rim_chamfer_invariant_to_seam_angle() {
+        use solidcore_ops::boolean::union_all;
+        all_fixes();
+
+        let run = |angle_deg: f64| -> f64 {
+            let box_part = make_box([-25.0, -10.0, 0.0], [50.0, 20.0, 10.0]).unwrap();
+            let left = make_cylinder([-25.0, 0.0, 0.0], 10.0, 10.0).unwrap();
+            let right = make_cylinder([25.0, 0.0, 0.0], 10.0, 10.0).unwrap();
+            let post = make_cylinder([0.0, 0.0, 0.0], 10.0, 20.0).unwrap();
+            let (s, c) = angle_deg.to_radians().sin_cos();
+            post.transform(&[
+                [c, s, 0.0, 0.0],
+                [-s, c, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [25.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+            let bar = union_all(vec![box_part, left, right]).unwrap();
+            let b = union_all(vec![bar, post]).unwrap();
+            let edges = [
+                edge_at(&b, [0.0, -10.0, 10.0]),
+                edge_at(&b, [0.0, 10.0, 10.0]),
+                edge_at(&b, [-35.0, 0.0, 10.0]),
+                edge_at(&b, [15.0, 0.0, 10.0]),
+            ];
+            blend(&b, Blend::Chamfer, &edges, &[1.0], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("angle={angle_deg} failed: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "angle={angle_deg}: invalid body: {}",
+                report.text
+            );
+            assert_eq!(b.solid_count().unwrap(), 1, "angle={angle_deg}: 1 solid");
+            volume(&b)
+        };
+
+        let reference = run(0.0);
+        assert!(
+            (reference - 16230.653924441).abs() < 1e-4,
+            "angle=0: volume {reference:.9} differs from expected 16230.653924441"
+        );
+        for angle in [90.0, 180.0, -90.0] {
+            let got = run(angle);
+            assert!(
+                (got - reference).abs() < 1e-4,
+                "angle={angle}: volume {got:.9} differs from 0-deg reference {reference:.9}"
+            );
+        }
+    }
+
     /// tangency-labs/solidcraft#34105: rounding all three edges meeting at a top corner of a
     /// `10 x 10 x 3` block must succeed past the block thickness (`r = 3.5, 4, 5`) as well as
     /// below it (`r = 2, 2.9`), with the two top cylinders and corner sphere patch clipped at
