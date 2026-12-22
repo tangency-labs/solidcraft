@@ -34,7 +34,7 @@
     "ui.drawing_break.vertical": "رأسي"
   },
   "de": {
-    "help.drawing.view.break": "Wählen Sie zwei parallele Bruchlinien über eine Ansicht, um sie zu verkürzen. Wählen Sie ein weiteres Paar für eine weitere Unterbrechung. Stellen Sie Winkel, Verkürzungsrichtung und Papierabstand in den Optionen ein. Fertig beendet das Werkzeug.",
+    "help.drawing.view.break": "Wählen Sie zwei parallele Bruchlinien über eine Ansicht, um sie zu verkürzen. Wählen Sie ein weiteres Paar für eine weitere Unterbrechung. Stellen Sie Winkel, Verkürzungsrichtung und Papierabstand in den Optionen ein. „Fertigstellen“ beendet das Werkzeug.",
     "ui.drawing_break.angle": "Winkel der Bruchlinien für alle Unterbrechungen",
     "ui.drawing_break.axis": "Verkürzungsrichtung",
     "ui.drawing_break.clear": "Alle Unterbrechungen entfernen",
