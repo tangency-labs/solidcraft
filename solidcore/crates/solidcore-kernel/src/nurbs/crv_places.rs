@@ -52,13 +52,19 @@ impl Curve {
             let (Some(&a), Some(&b)) = (piece.knots().first(), piece.knots().last()) else {
                 continue;
             };
-            if piece.cpts().iter().any(|c| c.w.is_nan() || c.w <= 0.0) {
+            // A plain curve's points carry no weight: all ones, so its boxes are read as a
+            // rational one's are.
+            let mut net = piece.cpts().to_vec();
+            if !self.is_rational() {
+                net.iter_mut().for_each(|c| c.w = 1.0);
+            }
+            if net.iter().any(|c| c.w.is_nan() || c.w <= 0.0) {
                 return Err(SolidError::invalid_input(
                     OP,
                     "a weight that is not positive",
                 ));
             }
-            parts.push((piece.cpts().to_vec(), a, b));
+            parts.push((net, a, b));
         }
         let mut stretches: Vec<(f64, f64)> = Vec::new();
         let mut looked = 0usize;
@@ -203,6 +209,25 @@ mod tests {
             matches!(both[..], [a, b] if (a - 0.2).abs() < 1e-4 && (b - 0.8).abs() < 1e-4),
             "{both:?}"
         );
+    }
+
+    /// A quarter circle of radius 1 as a rational quadratic: its middle is met at 1/2, the
+    /// middle of its control triangle's hypotenuse is not on it.
+    #[test]
+    fn a_rational_curve_is_met_where_it_runs() {
+        let w = 0.5f64.sqrt();
+        let net = vec![
+            CPoint::new(1.0, 0.0, 0.0, 1.0),
+            CPoint::new(w, w, 0.0, w),
+            CPoint::new(0.0, 1.0, 0.0, 1.0),
+        ];
+        let c = Curve::new(net, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let on = c.places_near(Vec3::new(w, w, 0.0), 1e-7).unwrap();
+        assert!(matches!(on[..], [t] if (t - 0.5).abs() < 1e-9), "{on:?}");
+        assert!(c
+            .places_near(Vec3::new(0.5, 0.5, 0.0), 1e-3)
+            .unwrap()
+            .is_empty());
     }
 
     /// Input that has no answer is refused, never a panic.
