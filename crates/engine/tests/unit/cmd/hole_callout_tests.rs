@@ -467,6 +467,20 @@ fn a_through_holes_word_with_no_catalogs_keeps_durch_and_the_english() {
     assert_eq!(lines(&callout(&mut s, "H")), ["Ø6.60 DURCH"]);
 }
 
+/// A through hole's callout is in the words of the drawing it is read for: six holes on a German
+/// drawing end in DURCH, a regional tag's too, and on an English one in THRU, and the word changes
+/// with the drawing's language (#22084). The same with catalogs installed or without.
+#[test]
+fn words_follow_the_content_language() {
+    let mut s = crate::session();
+    let ids = flange_with_points(&mut s);
+    run(&mut s, "drawing.create", json!({"language": "de"}));
+    for (language, line) in [("de", "6× Ø9.00 DURCH"), ("en-GB", "6× Ø9.00 THRU"), ("de-DE", "6× Ø9.00 DURCH"), ("en", "6× Ø9.00 THRU")] {
+        run(&mut s, "drawing.set", json!({"language": language}));
+        assert_eq!(lines(&callout_with(&mut s, "Holes", Some(&ids[0]), json!({}))), [line], "{language}");
+    }
+}
+
 /// A drawing whose profile writes a decimal comma writes its callouts' numbers with one, as its
 /// dimensions (#22084); a call with no drawing open, or a point drawing, keeps the point.
 #[test]
