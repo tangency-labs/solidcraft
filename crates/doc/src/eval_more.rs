@@ -1302,11 +1302,12 @@ fn edge_picks(f: &Feature, mb: &ModelBody, picks: &[crate::Position], warning: &
 /// The free edge of a sheet made from surfaces that a feature's pick finds: the free edge where
 /// the edge of its body its saved name (the model's, `<face A>|<face B>`, see
 /// [`crate::sheet::sheet_edge_names`]) names lies now, however the sheet changed; without a name,
-/// the edge at the picked point. A name that no longer finds a free edge fails the feature,
+/// the edge at the picked point. A name that finds none is that of an edge a corner's step split,
+/// or of a piece of one that is whole again (see [`free_edge_piece`]); else the feature fails,
 /// asking for the edge to be picked again. `st` holds the sheet's body as the pick found it.
 fn surface_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&String>, p: Vec3) -> Result<crate::sheet_surface_features::FreeEdge> {
     match name.filter(|n| !n.is_empty()) {
-        Some(n) => named_free_edge(st, sk, n, p).ok_or_else(|| DocError::reselect(n.as_str())),
+        Some(n) => named_free_edge(st, sk, n, p).or_else(|| free_edge_piece(st, sk, n, p)).ok_or_else(|| DocError::reselect(n.as_str())),
         None => sk.free_edge_at(p)?.ok_or_else(|| DocError::Invalid("pick a free edge of the sheet".into())),
     }
 }
@@ -1333,6 +1334,29 @@ fn named_edge_at(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Ve
     let on_it = solidcraft_kernel::edge_distance(&body.body, hit.edge, hit.point).ok().flatten().is_some_and(|d| d <= reach);
     let mid = on_it.then(|| solidcraft_kernel::edge_middle(&body.body, hit.edge).ok().flatten()).flatten();
     Some((mid, hit.point))
+}
+
+/// The free edge of sheet `sk` between the two faces the edge name `name` names, whatever piece of
+/// them it was, that lies nearest `near`. A flange taller than its neighbour steps out past it
+/// (#19758), so an edge saved whole is several edges, of which the ones beside the neighbour lie on
+/// a rip and are not free; without the neighbour a piece is the whole edge again. The step moves
+/// the edge by the gap, so the saved point need not lie on it.
+fn free_edge_piece(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<crate::sheet_surface_features::FreeEdge> {
+    let body = st.body(&sk.body)?;
+    let whole = crate::naming::strip_edge_piece(name);
+    let mut best: Option<(f64, crate::sheet_surface_features::FreeEdge)> = None;
+    for (i, own) in crate::naming::edge_names(body).iter().enumerate() {
+        if crate::naming::strip_edge_piece(own) != whole {
+            continue;
+        }
+        let Some(away) = solidcraft_kernel::edge_distance(&body.body, i, near).ok().flatten() else { continue };
+        let middle = solidcraft_kernel::edge_middle(&body.body, i).ok().flatten();
+        let Some(edge) = middle.and_then(|mid| sk.free_edge_at(mid).ok().flatten()) else { continue };
+        if best.as_ref().is_none_or(|(d, _)| away < *d) {
+            best = Some((away, edge));
+        }
+    }
+    best.map(|(_, edge)| edge)
 }
 
 /// Rebuild a sheet body's solid from its model.
@@ -1531,7 +1555,8 @@ fn sheet_within_component(doc: &Document, st: &ModelState, s: &crate::SurfaceShe
 
 /// The sheet made from surfaces (#6748) a feature on its edge at `pick` works on: the named
 /// body's; else the one the edge's saved `name` finds an edge on (wherever the sheet has moved
-/// it since the pick, see [`surface_edge_pick`]); else the one with a free edge at the pick.
+/// it since the pick, see [`surface_edge_pick`]); else the one with a free edge at the pick; else
+/// the one with a piece of the named edge (see [`free_edge_piece`]).
 /// Without an explicit body, only sheets owned by `owner` (exact component first, then any
 /// subcomponent within `owner`) participate: sibling or parent components are never picked (#25467).
 fn surface_sheet_at(
@@ -1563,6 +1588,11 @@ fn surface_sheet_at(
         .iter()
         .position(|s| exact(s) && !matches!(s.free_edge_at(p), Ok(None)))
         .or_else(|| st.surface_sheets.iter().position(|s| within(s) && !matches!(s.free_edge_at(p), Ok(None))))
+        .or_else(|| {
+            let n = name.filter(|n| !n.is_empty())?;
+            let has = |s: &crate::SurfaceSheet| free_edge_piece(st, s, n, p).is_some();
+            st.surface_sheets.iter().position(|s| exact(s) && has(s)).or_else(|| st.surface_sheets.iter().position(|s| within(s) && has(s)))
+        })
 }
 
 /// The salt an edge flange on a sheet with a cut across a joint adds to its fingerprint (see
