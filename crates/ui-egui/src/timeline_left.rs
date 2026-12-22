@@ -385,7 +385,8 @@ pub(crate) fn run_selection_item(app: &mut SolveApp, item: &crate::ui_kit::Item)
             }
         }
         "ui.history.removeFromFolder" => {
-            let _ = app.run("timeline.move_to_group", p.clone());
+            // Out of the middle of a folder, this rebuilds the features that move.
+            let _ = app.run_heavy("timeline.move_to_group", p.clone());
         }
         "ui.history.rollFolderBack" => {
             // The last feature the folders and the folders nested in them hold, which is the last
@@ -1094,7 +1095,8 @@ fn feature_row(app: &mut SolveApp, ui: &mut egui::Ui, rows: &mut Rows, index: us
     let reference = matches!(row_kind, RowKind::Reference { .. });
     let listed =
         (row_kind == RowKind::Own).then(|| plan.row_at(index)).flatten().map(|row| row.listed.as_slice()).filter(|listed| !listed.is_empty());
-    // Its patterns and projections fold under a sketch.
+    // Its patterns and groups fold under a sketch, and its projections with the panel's
+    // "Show sketch contents" on (off by default, T-7454).
     let has_patterns = !reference && matches!(kind, TimelineKind::Sketch) && table.has_patterns.get(index).copied().unwrap_or(false);
     // One fold per row: a feature's listed sketches, or a sketch's patterns.
     let fold = match listed {
@@ -1147,7 +1149,9 @@ fn feature_row(app: &mut SolveApp, ui: &mut egui::Ui, rows: &mut Rows, index: us
     if names && has_patterns && fold_open {
         let depth = group_id.map_or(1, |group| table.depth_of(group) + 2) + usize::from(row_kind == RowKind::Nested);
         crate::sketch_pattern_tree::rows(app, ui, id, depth, "timeline", None, false);
-        crate::sketch_link_tree::rows(app, ui, id, depth, "timeline", false);
+        if app.preferences.history_sketch_contents {
+            crate::sketch_link_tree::rows(app, ui, id, depth, "timeline", false);
+        }
         crate::sketch_group_tree::rows(app, ui, id, depth, "timeline", None, false);
     }
     if let Some(listed) = listed.filter(|_| names && fold_open) {
@@ -2653,7 +2657,7 @@ mod tests {
                 sketch && table.has_patterns[index],
                 sketch
                     && (crate::sketch_pattern_tree::has_patterns(app, feature.0)
-                        || crate::sketch_link_tree::has_links(app, feature.0)
+                        || (app.preferences.history_sketch_contents && crate::sketch_link_tree::has_links(app, feature.0))
                         || crate::sketch_group_tree::has_groups(app, feature.0))
             );
         }
