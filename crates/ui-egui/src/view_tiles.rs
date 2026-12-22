@@ -111,7 +111,7 @@ pub(crate) fn show_selection_preview(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let (_, ground) = layout_bounds(app, ctx.content_rect());
-    let title = solidcraft_ui_text::tr("cmd.tab.view.preview_selection");
+    let title = tr!(app, "cmd.tab.view.preview_selection");
     let closed = crate::ui_kit::Window::new(egui::Id::unique("selection_preview"), "inspect", title)
         .placed(egui::Align2::RIGHT_TOP, ground.right_top() + vec2(-MARGIN, MARGIN))
         .show_body(ctx, |ui| preview.draw(app, ui));
