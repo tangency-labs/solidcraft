@@ -1955,7 +1955,14 @@ fn wall_outlines(
             .map(|(plane, edge)| {
                 let project = |p| frame.basis().to_local(plane.to_world(p));
                 let seg = frame.seg_to_paper(&edge.mapped(project, ArcMap::rigid(project)));
-                Item::Stroke { path: vec![seg], closed: false, width_mm: visible_width, pattern: None }
+                let path = if crate::drawing_view::paper_arc_fits(&seg) {
+                    vec![seg]
+                } else {
+                    let mut chords = Vec::new();
+                    crate::drawing_view::flatten_paper_arc(seg, request.chord_mm, &mut chords);
+                    chords
+                };
+                Item::Stroke { path, closed: false, width_mm: visible_width, pattern: None }
             })
             .collect());
     }
@@ -2811,9 +2818,9 @@ pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, i
     let beside = match d.resolve_view(id) {
         Ok(view) if !wanted.is_empty() => {
             let frame = crate::drawing_view::view_frame(&view, &placed.extents.model, Vec2::ZERO, CMD).ok();
-            // An ordinate set keeps clear of the view's lines, as on the sheet: read only for one.
-            let ordinate = |a: &Annotation| matches!(a, Annotation::Dimension(r) if matches!(r.kind, DimensionKind::Ordinate { .. }));
-            let lines = if wanted.iter().any(ordinate) { view_shape_now(s, d, id) } else { None };
+            // The view's lines, as on the sheet: read only for a dimension laid out from them.
+            let reads = |a: &Annotation| matches!(a, Annotation::Dimension(r) if crate::drawing_dimension_paper::reads_view_lines(&r.kind));
+            let lines = if wanted.iter().any(reads) { view_shape_now(s, d, id) } else { None };
             let shape = |_| ShapeNow::shape(lines.as_ref());
             let drawn = draw_dimensions(s, Some(sessions), d, &wanted, |_| Some((frame?, view.line_group.value)), shape, false);
             drawn.iter().filter_map(|one| Some(group_bounds(one.group.as_deref()?, &one.fonts))).collect()

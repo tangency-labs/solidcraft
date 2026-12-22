@@ -1428,7 +1428,9 @@ fn collapsed_face_radius(
 
 /// Not upstream (WR-346): the extended offset's refusal of collapsed face `face`, whose
 /// offset by `distance` is no surface and which the offset cannot close across:
-/// [`OffsetFailure::Collapses`] with the radius [`collapsed_face_radius`] reports.
+/// [`OffsetFailure::Collapses`] with the radius [`collapsed_face_radius`] reports, or
+/// (solidcore#3772) for a plane, which has no radius to report,
+/// [`OffsetFailure::NarrowerThanWall`].
 fn collapses(
     kernel: &Kernel,
     original: &Brep,
@@ -1436,6 +1438,18 @@ fn collapses(
     distance: f64,
     displacement: Option<f64>,
 ) -> SolidError {
+    let planar = original
+        .face(face)
+        .ok()
+        .and_then(|f| f.surface.as_ref())
+        .is_some_and(|s| matches!(s.kind(), crate::surface::surface::SurfaceKind::Plane(_)));
+    if planar {
+        return Failure::new(
+            OP_EXTENDED,
+            OffsetFailure::NarrowerThanWall { face, distance },
+        )
+        .into_error();
+    }
     let radius = collapsed_face_radius(kernel, original, face, distance, displacement);
     Failure::new(
         OP_EXTENDED,
@@ -1728,6 +1742,12 @@ pub fn offset_brep(
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<Brep> {
     let mut executive = configured_executive(original, options);
+    // (not upstream) a runaway fit's offset is built to a coarser tolerance, which its result
+    // states ([`super::p1::runaway_fit_tolerance`]); any other keeps the body's
+    let runaway = super::p1::runaway_fit_tolerance(kernel, original, options.distance, &[])?;
+    if let Some(coarse) = runaway {
+        executive.set_approximation_tol_3d(coarse);
+    }
     // before `collapse_offset_status`, which would make the refusal a generic failure
     executive.check_resolvable(OP_OFFSET, original)?;
     // (not upstream) the source's own attributes go to the caller's stores, as
@@ -1772,6 +1792,15 @@ pub fn offset_brep(
             }
             return Err(Failure::new(OP_OFFSET, OffsetFailure::Unsound { what }).into_error());
         }
+    }
+    // (not upstream) a runaway fit's result states the coarser tolerance on the body and every
+    // face, also where its offset faces stay exact (a sheet's implicit offsets): such a face is
+    // fitted again when it is written to a record, to a quarter of its tolerance, and at the
+    // body's own that fit is the runaway one, and its net too finely split to prove tangent
+    // continuous at a joint
+    if let Some(coarse) = runaway.filter(|&coarse| result.tolerance() < coarse) {
+        result.set_tolerance(coarse);
+        crate::topology::face::p3::raise_faces_to_body_tolerance(&mut result)?;
     }
     // (not upstream) the attributes the notifications left on the result's objects
     attributes::finish_attributes(&mut result, original_key, notifications)?;
@@ -1931,6 +1960,22 @@ impl OffsetExecutive {
                 None => &mut *original,
             };
             let mut shell = run_shell_offset(kernel, source, options, faces, notifications)?;
+            // (not upstream, solidcore#3762) a sharp inward shell that is no manifold solid
+            // where a neck narrower than two walls joins two heads (the neck's faces' insets
+            // run back over the heads' faces): the cavity is made again from the body with
+            // the neck cut out (`consumed::bridge_cut`), the wall keeping the neck solid
+            if options.offset.distance < 0.0
+                && options.offset.extend_convex_edges
+                && input_is_manifold
+                && bp1::num_faces(&shell) > 0
+                && !brep_is_manifold_solid(&shell)?
+            {
+                if let Some(again) =
+                    shell_cutting_necks(kernel, source, options, faces, notifications)?
+                {
+                    shell = again;
+                }
+            }
             // Not upstream (WR-454, #380; tangency-labs/smlib@fbe43bb): an inset of a solid
             // whose offset leaves nothing has no cavity to take away (the difference would
             // hand the input back unhollowed). Its non-empty non-manifold case is the shell
@@ -1952,10 +1997,12 @@ impl OffsetExecutive {
             if !brep_is_manifold_solid(&shell)? && !options.create_offset_solid {
                 return Ok(shell);
             }
+            // (a runaway fit's shell states its coarser tolerance: its nets are fitted to it)
+            let fit_tolerance = tolerance.max(shell.tolerance());
             OffsetExecutive::replace_implicit_offsets(
                 kernel,
                 &mut shell,
-                tolerance,
+                fit_tolerance,
                 &mut NotificationStores {
                     records: &mut *notifications.records,
                     attributes: &mut *notifications.attributes,
@@ -2841,6 +2888,7 @@ impl OffsetExecutive {
                 let status = super::cancel::coincident_opposites(
                     self,
                     kernel,
+                    original,
                     &mut temporary,
                     notifications,
                 );
@@ -5479,6 +5527,71 @@ pub(super) fn configured_shell_executive(
     executive
 }
 
+/// Not upstream (solidcore#3762): the sharp inset of the solid `b` (`options` an inward
+/// offset with its convex edges extended) made from `b` with every neck narrower than two
+/// insets cut out ([`super::consumed::bridge_cut`]): each head's inset, the neck holding
+/// none. `None` where `options` is no sharp inset or `b` has no such neck. For a caller
+/// whose plain inset of `b` was refused.
+///
+/// # Errors
+///
+/// Those of the cut and of the offset of what is left.
+pub fn inset_cutting_necks(
+    kernel: &mut Kernel,
+    b: &Brep,
+    options: OffsetOptions,
+) -> Result<Option<Brep>> {
+    if !(options.distance < 0.0 && options.extend_convex_edges) {
+        return Ok(None);
+    }
+    let t = -options.distance;
+    // keeping the faces' definitions: every face the inset keeps is offset by its own
+    // definition (a round by its radius), as the plain inset offsets `b` itself
+    let mut source = b.clone_standing_for_self_keeping_definitions()?;
+    let mut cut_any = false;
+    for _ in 0..b.face_list().len() {
+        let Some(cut) = super::consumed::bridge_cut(kernel, &source, &[], t)? else {
+            break;
+        };
+        source = cut;
+        cut_any = true;
+    }
+    if !cut_any {
+        return Ok(None);
+    }
+    offset_brep_simple(kernel, &mut source, options).map(Some)
+}
+
+/// Not upstream (solidcore#3762): the cavity of the sharp inward shell of `original` made
+/// from `original` with its necks narrower than two walls cut out
+/// ([`super::consumed::regularize_with`]), the openings `faces` found again on their planes;
+/// `None` where it has no such neck or that offset fails too (the caller keeps its own).
+fn shell_cutting_necks(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<Option<Brep>> {
+    let t = -options.offset.distance;
+    let mut attributed = original.clone_standing_for_self_keeping_definitions()?;
+    attributes::write_back_attributes(
+        &mut attributed,
+        notifications.original_key_of,
+        notifications.attributes,
+    )?;
+    let Some((mut source, open)) =
+        super::consumed::regularize_with(kernel, &attributed, faces, t, true)?
+    else {
+        return Ok(None);
+    };
+    match super::isolated::shell_offset(kernel, &mut source, options, &open, false, notifications) {
+        Ok(made) if brep_is_manifold_solid(&made)? => Ok(Some(made)),
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Ok(None),
+    }
+}
+
 fn run_shell_offset(
     kernel: &mut Kernel,
     original: &mut Brep,
@@ -5520,6 +5633,13 @@ fn run_shell_offset(
     };
     let Some((mut source, open, triangles)) = regularized else {
         let mut executive = configured_shell_executive(original, options, faces);
+        // (not upstream) a runaway fit's offset is built to a coarser tolerance, which its
+        // result states ([`super::p1::runaway_fit_tolerance`]); any other keeps the body's
+        if let Some(coarse) =
+            super::p1::runaway_fit_tolerance(kernel, original, options.offset.distance, faces)?
+        {
+            executive.set_approximation_tol_3d(coarse);
+        }
         executive.use_creator_tangency_tol(kernel);
         return executive.do_solid_offset(
             kernel,

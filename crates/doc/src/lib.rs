@@ -53,6 +53,7 @@ pub mod face_anchor;
 mod feature_geometry;
 mod feature_refs;
 mod flush_join;
+pub use face_anchor::After;
 pub use face_anchor::FaceAnchor;
 pub use face_anchor::FaceAttachmentStatus;
 pub use face_anchor::feature_face_anchor_bodies;
@@ -84,6 +85,7 @@ pub mod joints;
 pub mod json_budget;
 pub mod json_layout;
 pub mod kernel_stamp;
+pub mod library_origin;
 mod lineage;
 pub mod markup_image;
 mod mesh_reconstruct;
@@ -156,6 +158,7 @@ mod sheet_surface_cuts;
 mod sheet_surface_features;
 mod sheet_surface_fold;
 mod sheet_surface_jog;
+mod sheet_surface_junction;
 mod sheet_surface_perforation;
 mod sheet_surface_profile;
 mod sheet_surface_shadow;
@@ -188,16 +191,18 @@ mod symmetric_thicken_skin_names;
 pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
+pub mod tspline_surface;
 pub mod weld_beads;
 pub mod weld_follow;
 // The weld builders live in solidcraft-feature-weld; doc keeps the paths they always had.
 pub use solidcraft_feature_weld::{
-    weld, weld_build, weld_edge, weld_fillet, weld_fillet_apart, weld_flare, weld_float, weld_fusion, weld_groove, weld_groove_bent,
+    weld, weld_build, weld_contact, weld_edge, weld_fillet, weld_fillet_apart, weld_flare, weld_float, weld_fusion, weld_groove, weld_groove_bent,
     weld_groove_revolved, weld_joints, weld_passes, weld_plug, weld_process, weld_projection, weld_seam, weld_spot, weld_stake, weld_stud,
-    weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack, weld_tolerance,
+    weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack, weld_tolerance, weld_touch,
 };
 pub mod weld_import;
 pub mod weld_import_place;
+pub mod weld_path;
 
 pub use assembly::BomType;
 pub use assembly::ExpressedAt;
@@ -299,8 +304,6 @@ pub use eval::loft_shape::{
 pub use eval::lost_blend_picks;
 pub use eval::map_wire;
 pub use eval::mesh_content_digest;
-#[doc(hidden)]
-pub use eval::mirror_torus_salt;
 pub use eval::object_height;
 pub use eval::on_a_face_exactly;
 pub use eval::pattern_instance_markers;
@@ -346,6 +349,8 @@ pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
 pub use eval::{BlendPick, blend_picks};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
+#[doc(hidden)]
+pub use eval::{edge_flange_cut_salt, mirror_torus_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size};
 pub use eval::{installation_now, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};

@@ -36,6 +36,7 @@ mod graphics;
 #[path = "ground_shadow_settings_tests.rs"]
 mod ground_shadow_tests;
 mod interface;
+pub(crate) mod level_key;
 mod mouse3d;
 mod navbar;
 pub(crate) mod navigation;
@@ -860,6 +861,39 @@ impl NavigatorStyle {
         match self {
             Self::Axes => "Signed axes",
             Self::Custom => "Custom",
+        }
+    }
+}
+
+/// Which corner of the 3D viewport displays the view navigator (#28233).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavigatorPosition {
+    TopLeft,
+    /// The default corner, as before. Also what a value this version doesn't know reads as (`lenient`).
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl NavigatorPosition {
+    pub const ALL: [Self; 4] = [Self::TopLeft, Self::TopRight, Self::BottomLeft, Self::BottomRight];
+
+    pub fn is_left(self) -> bool {
+        matches!(self, Self::TopLeft | Self::BottomLeft)
+    }
+
+    pub fn is_top(self) -> bool {
+        matches!(self, Self::TopLeft | Self::TopRight)
+    }
+
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::TopLeft => "navbar.custom.anchor.top_left",
+            Self::TopRight => "navbar.custom.anchor.top_right",
+            Self::BottomLeft => "navbar.custom.anchor.bottom_left",
+            Self::BottomRight => "navbar.custom.anchor.bottom_right",
         }
     }
 }
@@ -1722,6 +1756,9 @@ macro_rules! preference_settings {
         ui_kit::checkbox($ui, solidcraft_ui_text::tr_label($label), &mut $app.preferences.$field)
             $(.backing_on_hover_text(solidcraft_ui_text::tr_label($help)))?
     };
+    (@control $app:ident, $ui:ident, $field:ident, check_label_help($label:literal, $help:literal)) => {
+        ui_kit::checkbox($ui, solidcraft_ui_text::tr_label($label), &mut $app.preferences.$field).backing_on_hover_text(tr!($app, $help))
+    };
     (@control $app:ident, $ui:ident, $field:ident, check_tr($label:literal)) => {
         ui_kit::checkbox($ui, tr!($label), &mut $app.preferences.$field)
     };
@@ -2135,6 +2172,13 @@ impl Snapshot {
         // Library places change through their commands, not the dialog: Cancel keeps them too.
         let library_places = std::mem::take(&mut app.preferences.library_places);
         let my_library_folder = std::mem::take(&mut app.preferences.my_library_folder);
+        // Saved thread sizes are saved from the Thread and Hole dialogs, not this one: Cancel
+        // keeps a size saved while it was open.
+        let thread_sizes = std::mem::take(&mut app.preferences.thread_sizes);
+        // The Drawn name Add Drawing Revision remembers is written outside the dialog: Cancel keeps it.
+        let revision_drawn_last = std::mem::take(&mut app.preferences.revision_drawn_last);
+        let library_favorites = std::mem::take(&mut app.preferences.library_favorites);
+        let library_recent = std::mem::take(&mut app.preferences.library_recent);
         app.preferences = self.prefs;
         app.policy.chosen = self.policy_chosen;
         app.policy.untouched = self.policy_untouched;
@@ -2143,6 +2187,10 @@ impl Snapshot {
         app.preferences.view_window_setups = view_window_setups;
         app.preferences.library_places = library_places;
         app.preferences.my_library_folder = my_library_folder;
+        app.preferences.thread_sizes = thread_sizes;
+        app.preferences.revision_drawn_last = revision_drawn_last;
+        app.preferences.library_favorites = library_favorites;
+        app.preferences.library_recent = library_recent;
         app.plugin_themes.signature = None;
         crate::plugins::sync_policy(app);
         self.panel_visibility.restore(app);
@@ -2222,6 +2270,10 @@ impl Snapshot {
             held.view_window_setups.clone_from(&app.preferences.view_window_setups);
             held.library_places.clone_from(&app.preferences.library_places);
             held.my_library_folder.clone_from(&app.preferences.my_library_folder);
+            held.thread_sizes.clone_from(&app.preferences.thread_sizes);
+            held.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
+            held.library_favorites.clone_from(&app.preferences.library_favorites);
+            held.library_recent.clone_from(&app.preferences.library_recent);
             held == app.preferences
         };
         same_prefs
@@ -2265,6 +2317,10 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.view_window_setups.clone_from(&app.preferences.view_window_setups);
     prefs.library_places.clone_from(&app.preferences.library_places);
     prefs.my_library_folder.clone_from(&app.preferences.my_library_folder);
+    prefs.thread_sizes.clone_from(&app.preferences.thread_sizes);
+    prefs.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
+    prefs.library_favorites.clone_from(&app.preferences.library_favorites);
+    prefs.library_recent.clone_from(&app.preferences.library_recent);
     let mut shortcut_box = app.sbox.prefs();
     if let Some(o) = shortcut_box.as_object_mut() {
         o.insert("pinned".into(), serde_json::json!(s.favourites));
@@ -2362,7 +2418,7 @@ fn follow_row(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(FOLLOW_AVAILABLE, |ui| {
             let mut on = !path.is_empty();
-            let check = ui_kit::checkbox(ui, tr!(app, "prefs.theme_follow"), &mut on);
+            let check = ui_kit::checkbox(ui, tr!(app, "prefs.theme_follow"), &mut on).backing_on_hover_text(tr!(app, "prefs.theme_follow_note"));
             crate::scenario::publish_target("prefs:theme_follow_toggle", check.rect);
             if check.changed() {
                 if on {
@@ -2537,15 +2593,18 @@ pub fn desktop_prefers_dark(appearance: Option<u32>, gnome: Option<&str>, gtk_th
     (appearance.is_some() || gnome.is_some() || theme.is_some()).then_some(false)
 }
 
-/// The display quality this window's views are drawn at this frame: what its last [`apply`] set
-/// (the process-wide level before the first).
+/// The display quality this window's views are drawn at this frame: what its last [`apply`] set,
+/// or this window's own preference before the first [`apply`] (never the process-wide level, which
+/// another window in the process may have set).
 pub(crate) fn drawn_quality(app: &SolveApp) -> solidcraft_engine::doc::display_quality::DisplayQuality {
     // Reuse the ready reference buffers during the progressive preview. A
     // separate quality plan would tessellate each part again on the UI thread.
     if crate::file_load::browser_preview(app) {
         return solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
     }
-    app.prefs_window.drawn_quality.unwrap_or_else(solidcraft_engine::doc::display_quality::current)
+    app.prefs_window
+        .drawn_quality
+        .unwrap_or_else(|| solidcraft_engine::doc::display_quality::DisplayQuality::parse(&app.preferences.display_quality).unwrap_or_default())
 }
 
 /// Settings that follow the preferences every frame: the theme when it follows the system, and
@@ -3166,7 +3225,8 @@ const WINDOWS_SMOOTH_WINDOW_DRAG_UNAVAILABLE: &str =
 /// so a script or MCP client written for an older version keeps working and the other settings in
 /// the same request still apply. A saved file's removed keys are read past like any unknown one.
 /// - `cosmetic_threads`: cosmetic thread markings are always shown (owner, 2026-12-14).
-pub(crate) const RETIRED_PREFERENCES: &[&str] = &["cosmetic_threads"];
+/// - `forms_compact_editor`: Form mode has one layout, the shared environment card (owner, 2026-12-15).
+pub(crate) const RETIRED_PREFERENCES: &[&str] = &["cosmetic_threads", "forms_compact_editor"];
 
 fn refuse_unavailable_preferences(p: &serde_json::Value, available: bool) -> Result<(), String> {
     if !available && p.get("windows_smooth_window_drag").is_some() {
@@ -3510,8 +3570,11 @@ fn space_mouse_section(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// A device's own app on this computer driving the view (the navigation bridge): on or off, its
 /// port, and whether an app is connected. Part of the 3D mouse Advanced section.
 fn nav_bridge(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let (label, tip, port) =
-        (tr!(app, "ui.nav_bridge").to_owned(), tr!(app, "ui.nav_bridge_tip").to_owned(), tr!(app, "ui.nav_bridge_port").to_owned());
+    let (label, tip, port) = (
+        tr!(app, "ui.nav_bridge").to_owned(),
+        format!("{} {}", tr!(app, "ui.nav_bridge_tip"), tr!(app, "ui.nav_bridge_tip_state")),
+        tr!(app, "ui.nav_bridge_port").to_owned(),
+    );
     let status = match (&app.space_mouse.bridge, app.preferences.nav_bridge_enabled) {
         (_, false) => None,
         (Some(name), true) => Some((format!("{} · {name}", tr!(app, "ui.nav_bridge_connected")), false)),
@@ -4047,6 +4110,9 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
     };
     let export = rest.remove("theme_export").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut new = prepare_preferences(app, &staged, followed_theme(&staged, &follow), &serde_json::Value::Object(rest.clone()))?;
+    if let Some(key) = rest.get("level_key") {
+        level_key::check_request(app, &new, &json!({ "level_key": key }))?;
+    }
     if let Some(hex) = &legacy_accent {
         fold_legacy_accent(&mut new, hex, app.prefs_window.system_theme_dark.unwrap_or(app.ui.dark));
     }
@@ -4186,6 +4252,19 @@ fn places_that_read<'de, D: serde::Deserializer<'de>>(saved: D) -> Result<Vec<so
             }
         })
         .take(MAX_PLACES)
+        .collect())
+}
+
+/// A list of strings as preferences hold it: an item of another type (a newer version's, or a hand
+/// edit) is left out alone, so the others are kept. `migrate` checks each string.
+fn strings_that_read<'de, D: serde::Deserializer<'de>, C: FromIterator<String>>(saved: D) -> Result<C, D::Error> {
+    let saved = Vec::<serde_json::Value>::deserialize(saved)?;
+    Ok(saved
+        .into_iter()
+        .filter_map(|item| match item {
+            serde_json::Value::String(text) => Some(text),
+            _ => None,
+        })
         .collect())
 }
 
@@ -4962,6 +5041,11 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     let valid_resource = |(kind, id): &(String, String)| !kind.is_empty() && kind.len() <= 64 && !id.is_empty() && id.len() <= 4096;
     p.render_library_favorites = p.render_library_favorites.into_iter().filter(valid_resource).take(256).collect();
     p.render_library_recent = p.render_library_recent.into_iter().filter(valid_resource).take(32).collect();
+    {
+        use solidcraft_engine::io::library::{MAX_FAVORITES, MAX_RECENT, Picks};
+        p.library_favorites = p.library_favorites.into_iter().filter(|id| Picks::keeps(id)).take(MAX_FAVORITES).collect();
+        p.library_recent = p.library_recent.into_iter().filter(|id| Picks::keeps(id)).take(MAX_RECENT).collect();
+    }
     if !p.joint_rotation_coarse.is_finite() || !(0.001..=180.0).contains(&p.joint_rotation_coarse) {
         p.joint_rotation_coarse = 10.0;
     }
@@ -5279,6 +5363,19 @@ fn prepare_preferences(
             }
         }
     }
+    // The picks asked for, read strictly as the places are: a saved file's reader (`strings_that_read`,
+    // `migrate`) leaves out a row that is no entry id and cuts a long list; a request is refused instead.
+    {
+        use solidcraft_engine::io::library::{MAX_FAVORITES, MAX_RECENT, Picks};
+        for (key, cap) in [("library_favorites", MAX_FAVORITES), ("library_recent", MAX_RECENT)] {
+            let Some(value) = p.get(key) else { continue };
+            let rows =
+                value.as_array().filter(|rows| rows.len() <= cap).ok_or_else(|| format!("`{key}` must be an array of at most {cap} entry ids"))?;
+            if let Some(i) = rows.iter().position(|row| !row.as_str().is_some_and(Picks::keeps)) {
+                return Err(format!("`{key}[{i}]` must be a library entry id, `<library id>/<entry id>`"));
+            }
+        }
+    }
     // Saved preferences read an unknown mode as the default; asked for here, it is an error.
     if let Some(v) = p.get("color_vision")
         && v.as_str().and_then(solidcraft_theme::ColorVision::from_id).is_none()
@@ -5593,6 +5690,11 @@ fn prepare_preferences(
     // Roll key does nothing (`decide_orbit_roll`), and Preferences greys the clash out.
     if FreeOrbitKey::parse(&new.roll_key).is_none() {
         return Err("`roll_key` must be none, alt or ctrl".into());
+    }
+    // Likewise a key something else has is allowed here: that one wins and the Keep level key does
+    // nothing (`level_key::active`). A request that names the key is refused (`check_request`).
+    if level_key::LevelKey::parse(&new.level_key).is_none() {
+        return Err("`level_key` must be none, alt, ctrl or the name of a key, such as K, 7 or Space".into());
     }
     if MiddleDoubleClick::parse(&new.middle_double_click).is_none() {
         return Err("`middle_double_click` must be home, fit or off".into());
@@ -5996,15 +6098,6 @@ mod tests {
     }
 
     #[test]
-    fn compact_form_editor_is_opt_in_and_resets_with_design() {
-        assert!(!super::Prefs::default().forms_compact_editor);
-        let mut prefs = serde_json::from_value::<super::Prefs>(serde_json::json!({"forms_compact_editor":true})).unwrap();
-        assert!(prefs.forms_compact_editor);
-        assert_eq!(serde_json::to_value(&prefs).unwrap()["forms_compact_editor"], true);
-        super::reset_preferences(&mut prefs, super::PAGE_DESIGN);
-        assert!(!prefs.forms_compact_editor);
-    }
-    #[test]
     fn form_drag_feedback_defaults_on_preserves_legacy_and_resets_with_design() {
         assert!(super::Prefs::default().forms_drag_feedback);
         let mut prefs = serde_json::from_value::<super::Prefs>(serde_json::json!({"forms_drag_feedback":false})).unwrap();
@@ -6061,6 +6154,8 @@ mod tests {
             ("surface_extrude_symmetric_per_side", json!(true)),
             ("cosmetic_threads", json!(false)),
             ("cosmetic_threads", json!(true)),
+            ("forms_compact_editor", json!(false)),
+            ("forms_compact_editor", json!(true)),
         ] {
             let saved = json!({"length_decimals": 4, removed: value});
             let p = serde_json::from_value::<super::Prefs>(saved.clone()).unwrap();
@@ -6068,6 +6163,40 @@ mod tests {
             assert_eq!(super::lenient(&saved).length_decimals, 4, "{removed}");
             assert!(serde_json::to_value(&p).unwrap().get(removed).is_none(), "{removed} is not written back");
         }
+    }
+
+    #[test]
+    fn navigator_position_defaults_persists_validates_and_resets() {
+        assert_eq!(Prefs::default().navigator_position, NavigatorPosition::TopRight);
+        assert_eq!(serde_json::from_value::<Prefs>(json!({})).unwrap().navigator_position, NavigatorPosition::TopRight);
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
+        for (id, value) in [
+            ("top_left", NavigatorPosition::TopLeft),
+            ("bottom_left", NavigatorPosition::BottomLeft),
+            ("bottom_right", NavigatorPosition::BottomRight),
+            ("top_right", NavigatorPosition::TopRight),
+        ] {
+            let reply = control(&mut app, &json!({"navigator_position": id})).unwrap();
+            assert_eq!(reply["navigator_position"], id);
+            assert_eq!(app.preferences.navigator_position, value);
+            let saved = serde_json::to_value(&app.preferences).unwrap();
+            assert_eq!(saved["navigator_position"], id);
+            assert_eq!(lenient(&saved).navigator_position, value);
+            let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            restored.load_prefs(&app.prefs());
+            assert_eq!(restored.preferences.navigator_position, value);
+        }
+        for invalid in [json!("center"), json!("upper_left"), json!(1), json!(true)] {
+            assert!(control(&mut app, &json!({"navigator_position": invalid})).is_err());
+            assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
+            assert_eq!(lenient(&json!({"navigator_position": invalid})).navigator_position, NavigatorPosition::TopRight);
+        }
+        app.load_prefs(&json!({"preferences": {"navigator_position": "future_corner"}}).to_string());
+        assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
+        app.preferences.navigator_position = NavigatorPosition::BottomLeft;
+        defaults(&mut app, PAGE_NAVIGATION);
+        assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
     }
 
     #[test]
@@ -6281,6 +6410,21 @@ mod tests {
             h.call("ui.prefs", json!({"button": button}));
             assert_eq!(h.app.preferences.library_open, button == "ok");
         }
+    }
+
+    /// The Drawn name Add Drawing Revision remembers is written outside Preferences: one written
+    /// while Preferences is open stays when it is cancelled, and a save while it is open writes it.
+    #[test]
+    fn cancel_keeps_the_drawn_name_remembered_while_preferences_is_open() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        h.app.preferences.revision_drawn_last = "R. Brown".into();
+        let held = super::held_overlay(&h.app).expect("Preferences is open");
+        assert_eq!(held["preferences"]["revision_drawn_last"], json!("R. Brown"), "a save while it is open writes the name");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.revision_drawn_last, "R. Brown");
     }
 
     #[test]
@@ -6537,6 +6681,8 @@ mod tests {
             ("browser_rows_start_closed", "prefs.browser_rows_start_closed"),
             ("browser_eye_left", "prefs.browser_eye_left"),
             ("browser_body_features", "prefs.browser_body_features"),
+            ("browser_indent_guides", "prefs.browser_indent_guides"),
+            ("browser_color_tabs", "prefs.browser_color_tabs"),
             ("history_folder_kind_icon", "prefs.history_folder_kind_icon"),
             ("history_steps_component", "prefs.history_steps_component"),
             ("history_last_stops_at_component", "prefs.history_last_stops_at_component"),
@@ -6621,7 +6767,14 @@ mod tests {
                 "history_last_stops_at_component",
                 "feature_menus_act_on_selection",
             ],
-            &["browser_components_open", "browser_rows_start_closed", "browser_eye_left", "browser_body_features"],
+            &[
+                "browser_components_open",
+                "browser_rows_start_closed",
+                "browser_eye_left",
+                "browser_body_features",
+                "browser_indent_guides",
+                "browser_color_tabs",
+            ],
             &[
                 "sketch_tab_always",
                 "persistent_ribbon_pressed",
@@ -8752,6 +8905,7 @@ mod tests {
             ("viewport_theme", json!("light"), PAGE_APPEARANCE),
             ("viewport_background", json!([255, 255, 255]), PAGE_APPEARANCE),
             ("viewport_background_bottom", json!([0, 0, 0]), PAGE_APPEARANCE),
+            ("weld_bead_colour", json!([245, 203, 45]), PAGE_APPEARANCE),
             ("viewport_background_middle", json!([0, 0, 0]), PAGE_APPEARANCE),
             ("view_confirm_corner", json!(true), PAGE_LAYOUT),
             ("status_bar", json!(true), PAGE_LAYOUT),
@@ -8765,6 +8919,8 @@ mod tests {
             ("browser_hide_features_folder", json!(true), PAGE_LAYOUT),
             ("browser_hide_sketches_folder", json!(true), PAGE_LAYOUT),
             ("browser_history_without_folder", json!(true), PAGE_LAYOUT),
+            ("browser_indent_guides", json!(true), PAGE_LAYOUT),
+            ("browser_color_tabs", json!(true), PAGE_LAYOUT),
             ("quick_measure", json!(true), PAGE_GRAPHICS),
             ("origin_plane_names", json!("top_front_right"), PAGE_DESIGN),
             ("origin_plane_scale", json!(2.0), PAGE_DESIGN),
@@ -9324,6 +9480,49 @@ mod tests {
         let built_in_row = solidcraft_engine::io::library::PlaceRow { place: solidcraft_engine::io::library::Place::BuiltIn, read_only: true };
         app.preferences.library_places.push(built_in_row);
         super::set(&mut app, &json!({"length_decimals": 3})).unwrap();
+    }
+
+    /// The starred and recent library entries are saved and read back and survive every page reset.
+    /// A row that is no entry id (empty, no `/`, upper case, over 64 bytes a part, not a string) is
+    /// dropped alone, and each list is cut at its cap on load; `ui.prefs` refuses such a list instead.
+    #[test]
+    fn library_picks_survive_a_save_page_resets_and_a_row_that_is_no_entry_id() {
+        use serde_json::json;
+        use solidcraft_engine::io::library::{MAX_FAVORITES, MAX_RECENT};
+        let long = format!("user.shop/{}", "a".repeat(200));
+        let saved = json!({
+            "length_decimals": 4,
+            "library_favorites": ["user.shop/material-steel", "", "material-steel", "User.Shop/material-steel", long, 5, null],
+            "library_recent": ["user.shop/appearance-blue", 7, "user.shop/material-steel"],
+        });
+        let p = super::lenient(&saved);
+        assert_eq!(p.length_decimals, 4);
+        assert_eq!(p.library_favorites.iter().map(String::as_str).collect::<Vec<_>>(), ["user.shop/material-steel"]);
+        assert_eq!(p.library_recent, ["user.shop/appearance-blue", "user.shop/material-steel"], "the order is kept");
+        let many = |n: usize| (0..n).map(|i| format!("user.shop/material-{i}")).collect::<Vec<_>>();
+        let p = super::lenient(&json!({"library_favorites": many(MAX_FAVORITES + 1), "library_recent": many(MAX_RECENT + 1)}));
+        assert_eq!((p.library_favorites.len(), p.library_recent.len()), (MAX_FAVORITES, MAX_RECENT));
+        assert_eq!(p.library_recent.front().map(String::as_str), Some("user.shop/material-0"), "the newest are kept");
+
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        super::set(&mut app, &json!({"library_favorites": ["user.shop/material-steel"], "library_recent": ["user.shop/appearance-blue"]})).unwrap();
+        for (asked, why) in [
+            (json!({"library_favorites": ["user.shop/material-iron", "material-iron"]}), "`library_favorites[1]`"),
+            (json!({"library_recent": [7]}), "`library_recent[0]`"),
+            (json!({"library_recent": many(MAX_RECENT + 1)}), "at most"),
+        ] {
+            let err = super::set(&mut app, &asked).unwrap_err();
+            assert!(err.contains(why), "{why}: {err}");
+        }
+        assert_eq!(app.preferences.library_favorites.iter().map(String::as_str).collect::<Vec<_>>(), ["user.shop/material-steel"], "nothing changed");
+        for page in 0..super::PAGES.len() {
+            super::reset_preferences(&mut app.preferences, page);
+        }
+        let saved = app.prefs();
+        let mut other = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        other.load_prefs(&saved);
+        assert_eq!(other.preferences.library_favorites.iter().map(String::as_str).collect::<Vec<_>>(), ["user.shop/material-steel"]);
+        assert_eq!(other.preferences.library_recent, ["user.shop/appearance-blue"]);
     }
 
     /// My Library is the `libraries` folder in SolidCraft's data folder, or none without one.
@@ -13689,6 +13888,59 @@ mod tests {
         assert_eq!(h.app.preferences.history_sketches, HistorySketches::UnderFeature);
     }
 
+    /// Only a vertical History lists sketches under their features. Picking Under their feature
+    /// while the History is only at the bottom also shows the History in the Browser, so the
+    /// choice has a visible result; Cancel takes both back. A History already at the left stays.
+    #[test]
+    fn under_their_feature_with_the_history_at_the_bottom_shows_the_history_in_the_browser() {
+        let mut h = crate::scenario::Harness::new();
+        assert!(!crate::panel_runtime::history_at_side(&h.app) && !h.app.preferences.history_in_browser, "the History starts at the bottom");
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        let row = h.app.tr_by_id("prefs.history_sketches").to_string();
+        let under = h.app.tr_by_id("prefs.history_sketches_under_feature").to_string();
+        let handle = format!("dialog:{row}:{under}");
+        super::reveal_preference(&mut h, &handle);
+        let at = crate::scenario::handle_at(&handle).unwrap();
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert_eq!(h.app.preferences.history_sketches, HistorySketches::UnderFeature);
+        assert!(h.app.preferences.history_in_browser, "the History moves into the Browser, where sketches nest");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.history_sketches, HistorySketches::InOrder);
+        assert!(!h.app.preferences.history_in_browser, "Cancel takes both choices back");
+
+        let reply = h.call("ui.prefs", json!({"history_sketches": "under_feature"}));
+        assert_eq!(reply["result"]["history_sketches"], "under_feature");
+        assert!(!h.app.preferences.history_in_browser, "a programmatic call sets only the setting it names");
+        h.call("ui.prefs", json!({"history_sketches": "in_order"}));
+
+        h.app.run("view.browser", json!({"visible": false})).unwrap();
+        h.frames(2);
+        assert!(!crate::browser::panel_open(&h.app));
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        super::reveal_preference(&mut h, &handle);
+        let at = crate::scenario::handle_at(&handle).unwrap();
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert!(h.app.preferences.history_in_browser);
+        assert!(crate::browser::panel_open(&h.app), "a closed Browser opens, so the History stays in view");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert!(!h.app.preferences.history_in_browser);
+        assert!(!crate::browser::panel_open(&h.app), "Cancel closes the Browser again");
+        h.app.run("view.browser", json!({"visible": true})).unwrap();
+        h.frames(2);
+
+        h.app.run("view.history_layout", json!({"dock": "left"})).unwrap();
+        h.frames(2);
+        assert!(crate::panel_runtime::history_at_side(&h.app));
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        super::reveal_preference(&mut h, &handle);
+        let at = crate::scenario::handle_at(&handle).unwrap();
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert_eq!(h.app.preferences.history_sketches, HistorySketches::UnderFeature);
+        assert!(!h.app.preferences.history_in_browser, "a History at the left already nests sketches");
+        assert!(crate::panel_runtime::history_at_side(&h.app));
+        h.call("ui.prefs", json!({"button": "cancel"}));
+    }
+
     #[test]
     fn dialog_buttons_default_bottom_and_follow_preferences_transactions() {
         use crate::ui_kit::DialogButtons;
@@ -14613,6 +14865,23 @@ mod tests {
     // pinned the removed setting's default-off value, its checkbox and its Cancel/Apply/Defaults
     // round-trip. That the markings show with no setting is pinned in viewport.rs
     // (`cosmetic_threads_mark_internal_and_external_threads_with_no_setting_…`).
+    /// Form mode has one layout, the shared environment card (owner, 2026-12-15): the Compact Form
+    /// editor setting is gone. A request still sending it is accepted, the key ignored and the
+    /// rest of the request applied; a saved file with it loads.
+    #[test]
+    fn forms_compact_editor_setting_is_gone_and_old_requests_still_work() {
+        assert!(serde_json::to_value(Prefs::default()).unwrap().get("forms_compact_editor").is_none());
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.load_prefs(&json!({"preferences": {"forms_compact_editor": false, "theme": "light"}}).to_string());
+        assert_eq!(app.preferences.theme, "light", "a saved file with the old key loads");
+        let written: serde_json::Value = serde_json::from_str(&app.prefs()).unwrap();
+        assert!(written["preferences"].get("forms_compact_editor").is_none(), "it is not written back");
+        let mut h = crate::scenario::Harness::new();
+        let reply = h.call("ui.prefs", json!({"forms_compact_editor":true, "sketch_tab_always":true}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(h.app.preferences.sketch_tab_always, "the other settings in the request still apply");
+        assert_eq!(reply["result"]["ignored"], json!(["forms_compact_editor"]), "{reply}");
+    }
     #[test]
     fn cosmetic_threads_setting_is_gone_and_old_files_and_requests_still_work() {
         assert!(serde_json::to_value(Prefs::default()).unwrap().get("cosmetic_threads").is_none());
@@ -16795,6 +17064,139 @@ mod settings_search_tests {
                 let target = crate::scenario::rect_of(handle).unwrap();
                 assert!(page.contains_rect(target), "{query} reveals the real control: page={page:?}, target={target:?}");
             }
+        }
+    }
+
+    /// The settings of each Preferences page that have no help yet: `(page, row or control name)`.
+    /// A checkbox is never listed. The list only shrinks: give a row its help (`settings_row_help`,
+    /// or a tooltip on its control) and take it out (#32429).
+    const ROWS_WITHOUT_HELP: &[(usize, &str)] = &[
+        (0, "Interface language"),
+        (0, "On startup"),
+        (0, "Profile name"),
+        (1, "(no name)"),
+        (1, "Accent"),
+        (1, "Click to edit color"),
+        (1, "Font"),
+        (1, "Hover edge width"),
+        (1, "Interface scale"),
+        (3, "Field of view"),
+        (3, "Ground shadow style"),
+        (3, "Joint symbols"),
+        (3, "Visual style"),
+        (4, "Angle decimals"),
+        (4, "Length decimals"),
+        (4, "Mass decimals"),
+        (4, "Origin plane size"),
+        (4, "Sheet color"),
+        (4, "Sheets section"),
+        (4, "Template for new assembly drawings"),
+        (4, "Template for new part drawings"),
+        (4, "True size calibration"),
+        (4, "Weld symbol standard"),
+        (6, "Constraint glyph size"),
+        (6, "Dimension color"),
+        (6, "Dimension text size"),
+        (6, "Largest sketch"),
+        (7, "(no name)"),
+        (7, "Far-axis step"),
+        (8, "Animation speed"),
+        (8, "Arcball sensitivity"),
+        (8, "Home and Fit size"),
+        (8, "Left drag"),
+        (8, "Middle drag"),
+        (8, "Mouse wheel zoom speed"),
+        (8, "Right drag"),
+        (8, "Side button (back) drag"),
+        (8, "Side button (forward) drag"),
+        (9, "Axis 1"),
+        (9, "Axis 2"),
+        (9, "Axis 3"),
+        (9, "Axis 4"),
+        (9, "Axis 5"),
+        (9, "Axis 6"),
+        (9, "Overall speed"),
+        (9, "Port"),
+        (9, "Position"),
+        (10, "Slot 1"),
+        (10, "Slot 2"),
+        (10, "Slot 3"),
+        (10, "Slot 4"),
+        (10, "Slot 5"),
+        (10, "Slot 6"),
+        (10, "Slot 7"),
+        (11, "Ctrl + modifiers"),
+        (11, "Filter commands or keys"),
+        (11, "SolidCraft (default)"),
+        (12, "Changes per message"),
+        (12, "Speed"),
+        (13, "Max plugin fuel"),
+        (13, "Max plugin guest time (ms)"),
+        (13, "Max plugin host calls"),
+        (13, "Max plugin memory (MiB)"),
+        (13, "Search plugins"),
+    ];
+
+    /// Every setting on every Preferences page has help: a tooltip on its control, or the help
+    /// icon beside its row's label. Two Design checkboxes had none in v0.64.0, and a new setting
+    /// could be added without one (#32429).
+    #[test]
+    fn every_preferences_setting_has_a_tooltip() {
+        use egui::accesskit::Role;
+        let mut missing = std::collections::BTreeSet::new();
+        for page in crate::prefs::PAGE_GENERAL..=crate::prefs::PAGE_PRIVACY {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", serde_json::json!({"width":1600,"height":9000}));
+            h.app.preferences.language = "en".into();
+            // The plugin limits are folded away by default: unfolded, their fields are read too.
+            h.app.preferences.plugin_limits_expanded = true;
+            crate::prefs::open_at(&mut h.app, page);
+            h.frames(6);
+            let body = crate::scenario::rect_of("prefs:page_body").unwrap();
+            let helped: Vec<String> =
+                solidcraft_ui_registry::rects("dialog:row_help:").into_iter().map(|(name, _)| name["dialog:row_help:".len()..].to_owned()).collect();
+            let rows = solidcraft_ui_registry::rects("dialog:row:");
+            let tree = h.output.accesskit_update.as_ref().unwrap();
+            let mut settings = 0;
+            for (_, node) in &tree.nodes {
+                let role = node.role();
+                if !matches!(
+                    role,
+                    Role::CheckBox | Role::Slider | Role::ComboBox | Role::SpinButton | Role::TextInput | Role::RadioButton | Role::ColorWell
+                ) {
+                    continue;
+                }
+                let Some(bounds) = node.bounds() else { continue };
+                let centre = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+                // The page's own controls: below the search field, inside the page's column.
+                if centre.y < body.top() || !body.x_range().contains(centre.x) {
+                    continue;
+                }
+                settings += 1;
+                let row =
+                    rows.iter().find(|(_, rect)| rect.contains(centre)).map(|(name, _)| &name["dialog:row:".len()..]).filter(|name| !name.is_empty());
+                if node.description().is_some() || row.is_some_and(|row| helped.iter().any(|name| name == row)) {
+                    continue;
+                }
+                let name = match (role, row) {
+                    (Role::CheckBox, _) | (_, None) => node.label().unwrap_or("(no name)"),
+                    (_, Some(row)) => row,
+                };
+                assert!(role != Role::CheckBox || node.label().is_none(), "page {page}: the checkbox \"{name}\" has no tooltip");
+                missing.insert((page, name.to_owned()));
+            }
+            // A build without usage statistics has only a note on the Privacy page.
+            let none_expected = page == crate::prefs::PAGE_PRIVACY && !cfg!(feature = "usage-stats");
+            assert!(settings > 0 || none_expected, "page {page} drew no settings");
+        }
+        let listed: std::collections::BTreeSet<(usize, String)> = ROWS_WITHOUT_HELP.iter().map(|(page, name)| (*page, (*name).to_owned())).collect();
+        let new: Vec<_> = missing.difference(&listed).collect();
+        assert!(new.is_empty(), "these settings have no tooltip and no help icon (page, name): {new:?}");
+        // What a page shows can differ between systems, so the list is held to the truth on one.
+        if cfg!(target_os = "linux") {
+            let stale: Vec<_> = listed.difference(&missing).collect();
+            assert!(stale.is_empty(), "these have help now; take them out of ROWS_WITHOUT_HELP: {stale:?}");
         }
     }
 

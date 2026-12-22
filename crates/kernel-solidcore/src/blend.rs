@@ -237,6 +237,18 @@ pub fn fillet_overflow_scope(overflow: FilletOverflow) -> solidcraft_smlib::Over
     })
 }
 
+pub use solidcraft_kernel_api::ChamferCorner;
+
+/// Every equal chamfer this thread makes closes a corner where every edge meeting it is
+/// chamfered as `corner` says until the returned scope is dropped (with none held,
+/// [`ChamferCorner::Mitre`], as chamfers were built before the choice, #14244).
+pub fn chamfer_corner_scope(corner: ChamferCorner) -> solidcraft_smlib::ChamferCornerScope {
+    solidcraft_smlib::chamfer_corner_scope(match corner {
+        ChamferCorner::Mitre => solidcraft_smlib::ChamferCorner::Mitre,
+        ChamferCorner::Facet => solidcraft_smlib::ChamferCorner::Facet,
+    })
+}
+
 /// Every chamfer this thread makes until the returned scope is dropped is made as chamfers saved
 /// before their sizes were measured exactly were built, where `as_before`: a knife edge (two
 /// faces tangent along it, folded back on each other) by the ball, the chord between the

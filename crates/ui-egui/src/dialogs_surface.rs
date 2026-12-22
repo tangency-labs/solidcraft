@@ -46,16 +46,19 @@ crate::dialog_descriptor::dialog_descriptors! {
         // other (Each Other, #31078), no distance either. An extension back to the surface's own
         // bounds shows as Distance (its `up_to` kept as stored).
         // `mode`: how the surface goes on past its edges: 0 natural (the default, not sent), 1
-        // tangent (G1), 2 curvature (G2), as the Continuity row shows them, or 3 a law extension
-        // (Type: Law), which leaves the edges at `angle` to the surface (#22415). The angle is
-        // sent with a law extension only: the command refuses it with any other mode.
+        // tangent (G1, flat), 2 curvature (G2), as the Continuity row shows them, 3 a law
+        // extension (Type: Angle), which leaves the edges at `angle` to the surface (#22415), or 4
+        // a perpendicular one (Type: Perpendicular): a law extension at a right angle, toward the
+        // side the face's normal points to, or the other side with `flip`. The angle is sent with
+        // a law extension only: the command refuses it with any other mode.
         Extend("surface.extend", "EXTEND", [("Edges", EDGES, true)],
             FeatureKind::SurfaceExtend { distance, up_to, mode, angle, .. }) {
             distance: String = "10 mm".into() => distance.to_string(),
             to_object: bool = false => matches!(up_to, Some(ExtendTo::Plane(_) | ExtendTo::Face(_) | ExtendTo::Body(_))),
             each_other: bool = false => matches!(up_to, Some(ExtendTo::EachOther)),
-            mode: usize = 0 => extend_mode_index(*mode),
+            mode: usize = 0 => extend_mode_index(*mode, angle.as_ref().map(ToString::to_string).as_deref()),
             angle: String = EXTEND_ANGLE.into() => angle.as_ref().map_or_else(|| EXTEND_ANGLE.to_string(), ToString::to_string),
+            flip: bool = false => angle.as_ref().is_some_and(|a| a.to_string().trim() == EXTEND_RIGHT_ANGLES[1]),
         } => {
             let mut p = if *to_object || *each_other { json!({}) } else { json!({"distance": distance}) };
             if let Some(word) = EXTEND_MODES.get(*mode).filter(|_| *mode > 0) {
@@ -63,6 +66,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             }
             if *mode == EXTEND_LAW {
                 p["angle"] = json!(angle);
+            } else if *mode == EXTEND_PERPENDICULAR {
+                p["mode"] = json!("law");
+                p["angle"] = json!(EXTEND_RIGHT_ANGLES[usize::from(*flip)]);
             }
             p
         };
@@ -148,6 +154,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Sweep(crate::dialogs_sweep::SweepOpts),
             /// A curve at a distance along a face, into the sketch being edited (#22414).
             OffsetCurve(crate::dialogs_offset_curve::OffsetCurveOpts),
+            /// A helix wound on a cylindrical or conical face, into the sketch being edited.
+            Helix(crate::dialogs_helix::HelixOpts),
             /// The solid's proposed wall pairs, the limit and the options (#11439).
             Midsurface(crate::dialogs_midsurface::MidOpts),
             /// `rail_fit`: how the guide rails reshape the sections (an index into the sweep dialog's
@@ -201,10 +209,13 @@ crate::dialog_descriptor::dialog_descriptors! {
                 face_normal: bool,
             },
             /// `holes`: an index into [`UNTRIM_HOLES`].
+            /// `full`: the feature's full outer boundary (`outer: "full"`), kept through an edit
+            /// while `outer` stays on; the dialog has no control for it.
             Untrim {
                 holes: usize,
                 outer: bool,
                 in_place: bool,
+                full: bool,
             },
             /// `direction`: the stored sweep direction of the sketch's curves, one no pick stands
             /// for (Edit Feature); `keep_direction`: it is used while no direction is picked
@@ -224,6 +235,7 @@ impl Surf {
             Surf::Revolve { .. } => "SURFACE REVOLVE",
             Surf::Sweep(_) => "SURFACE SWEEP",
             Surf::OffsetCurve(_) => "OFFSET CURVE",
+            Surf::Helix(_) => "cmd.sketch.helix",
             Surf::Midsurface(_) => "MIDSURFACE",
             Surf::Loft { .. } => "SURFACE LOFT",
             Surf::Blend { .. } => "BLEND SURFACE",
@@ -481,13 +493,20 @@ pub(crate) fn extend_dropped_by_distance(v: &Value) -> bool {
 }
 
 /// Extend's `mode` words by the dialog's index: natural, then tangent (G1) and curvature (G2), the
-/// Continuity row's levels, then law, which the Type row's Law chooses.
+/// Continuity row's levels, then law, which the Type row's Angle chooses. Perpendicular
+/// ([`EXTEND_PERPENDICULAR`]) is sent as law at a right angle.
 const EXTEND_MODES: [&str; 4] = ["natural", "tangent", "curvature", "law"];
 pub(crate) const EXTEND_LAW: usize = 3;
+/// The dialog's index for a perpendicular extension: a law extension at a right angle.
+pub(crate) const EXTEND_PERPENDICULAR: usize = 4;
 
-/// Extend's Type row: the surface goes on (as the Continuity row says), or a strip leaves the
-/// edges at an angle (law, #22415).
-const EXTEND_TYPES: [&str; 2] = ["ui.extend_continue", "ui.extend_law"];
+/// A perpendicular extension's angle: toward the side the face's normal points to, or (Flip) the
+/// other side.
+const EXTEND_RIGHT_ANGLES: [&str; 2] = ["90 deg", "-90 deg"];
+
+/// Extend's Type row: the surface goes on (as the Continuity row says), a strip stands square
+/// to the surface along the edges, or a strip leaves the edges at an angle (law, #22415).
+const EXTEND_TYPES: [&str; 3] = ["ui.extend_continue", "ui.extend_perpendicular", "ui.angle"];
 
 /// A law extension's angle when none is given: tangent to the surface, the command's default.
 const EXTEND_ANGLE: &str = "0 deg";
@@ -498,13 +517,15 @@ fn extend_levels(saved: Option<usize>) -> Levels {
     offered_keeping(Construction::Extend, saved)
 }
 
-/// A stored extension's mode as an index into [`EXTEND_MODES`].
-fn extend_mode_index(mode: solidcraft_engine::doc::ExtendMode) -> usize {
+/// A stored extension's mode as an index into [`EXTEND_MODES`]: a law extension at the right
+/// angle the dialog writes (`angle`) is [`EXTEND_PERPENDICULAR`].
+fn extend_mode_index(mode: solidcraft_engine::doc::ExtendMode, angle: Option<&str>) -> usize {
     use solidcraft_engine::doc::ExtendMode;
     match mode {
         ExtendMode::Natural => 0,
         ExtendMode::Tangent => 1,
         ExtendMode::Curvature => 2,
+        ExtendMode::Law if angle.is_some_and(|a| EXTEND_RIGHT_ANGLES.contains(&a.trim())) => EXTEND_PERPENDICULAR,
         ExtendMode::Law => EXTEND_LAW,
     }
 }
@@ -562,6 +583,7 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
             vec![SelInput::new("Curves", CURVES | EDGES, true).chains(), SelInput::new("Cross curves", CURVES | EDGES, true).chains()]
         }
         Surf::OffsetCurve(_) => crate::dialogs_offset_curve::inputs(),
+        Surf::Helix(_) => crate::dialogs_helix::inputs(),
         Surf::Midsurface(_) => crate::dialogs_midsurface::inputs(),
         Surf::Patch { .. } => {
             vec![
@@ -619,6 +641,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "surface.offset_curve" => {
             Surf::OffsetCurve(crate::dialogs_offset_curve::OffsetCurveOpts::new(crate::dialogs::length_default(&app.session, "5")))
         }
+        "sketch.helix" => Surf::Helix(crate::dialogs_helix::HelixOpts::new(crate::dialogs::length_default(&app.session, "5"))),
         "surface.midsurface" => Surf::Midsurface(crate::dialogs_midsurface::MidOpts::default()),
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
         "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, join: false, curves: Vec::new() },
@@ -630,7 +653,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             Surf::Ruled { distance: crate::dialogs::length_default(&app.session, "10"), mode: 0, angle: "5 deg".into(), flip: false, round: false }
         }
         "surface.trim" => Surf::Trim { extend: false, stitch: false, direction: None, face_normal: false },
-        "surface.untrim" => Surf::Untrim { holes: 0, outer: false, in_place: false },
+        "surface.untrim" => Surf::Untrim { holes: 0, outer: false, in_place: false, full: false },
         "solid.split_face" => Surf::SplitFace { direction: None, keep_direction: false },
         _ => Surf::simple_start(id)?.0,
     };
@@ -708,7 +731,7 @@ pub(crate) fn rows(
                 [Field::choice("th_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[crate::dialogs::targets::TARGETS])],
             );
         }
-        Surf::Extend { distance, to_object, each_other, mode, angle } => {
+        Surf::Extend { distance, to_object, each_other, mode, angle, flip } => {
             let mut extent = if *each_other { 2 } else { usize::from(*to_object) };
             render(host, [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS).reveals(&[EXTEND_TO])]);
             *to_object = extent == 1;
@@ -718,15 +741,23 @@ pub(crate) fn rows(
             if extent == 0 {
                 enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
             }
-            // Type: the surface goes on, as the Continuity row says, or a law strip leaves the edges
-            // at the Angle. Each shows its own row.
-            let mut kind = usize::from(*mode == EXTEND_LAW);
+            // Type: the surface goes on, as the Continuity row says, a strip stands square to the
+            // surface (Flip: on the other side), or a law strip leaves the edges at the Angle. Each
+            // shows its own row.
+            let mut kind = match *mode {
+                EXTEND_PERPENDICULAR => 1,
+                EXTEND_LAW => 2,
+                _ => 0,
+            };
             render(host, [Field::choice("sx_type", "Type", &mut kind, &EXTEND_TYPES).with_help(tr!("ui.extend_type_tip"))]);
             if kind == 1 {
+                *mode = EXTEND_PERPENDICULAR;
+                render(host, [Field::toggle("sx_flip", "Flip", flip)]);
+            } else if kind == 2 {
                 *mode = EXTEND_LAW;
                 enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
             } else {
-                if *mode == EXTEND_LAW {
+                if *mode >= EXTEND_LAW {
                     *mode = 0;
                 }
                 // The shared continuity picker, with Natural (the surface itself) first.
@@ -817,7 +848,7 @@ pub(crate) fn rows(
                 }
             }
         }
-        Surf::Untrim { holes, outer, in_place } => {
+        Surf::Untrim { holes, outer, in_place, .. } => {
             enter |= render(host, [Field::choice("ut_holes", "Holes", holes, &UNTRIM_HOLES)]);
             render(
                 host,
@@ -861,19 +892,22 @@ pub(crate) fn rows(
             render(host, [Field::choice("bo_op", "Operation", &mut op, &BOUNDARY_OPS)]);
             *join = op == 1;
         }
-        Surf::Trim { extend, stitch, .. } => {
-            render(
-                host,
-                [Field::section(
-                    "trim_options",
-                    "Options",
-                    true,
-                    vec![Field::toggle("extend", "Extend to meet", extend), Field::toggle("stitch", "Stitch the kept pieces", stitch)],
-                )],
-            );
+        Surf::Trim { extend, stitch, face_normal, .. } => {
+            let mut options = vec![Field::toggle("extend", "Extend to meet", extend), Field::toggle("stitch", "Stitch the kept pieces", stitch)];
+            // Only sketch curves are projected; the row shows while some are picked as the
+            // tool, or while a saved trim already projects along the normal (Edit Feature).
+            let curves_picked = inputs.get(1).is_some_and(|t| t.items.iter().any(|x| matches!(x, Sel::SketchCurve { .. })));
+            if curves_picked || *face_normal {
+                options.push(
+                    Field::toggle("face_normal", "ui.trim_face_normal", face_normal)
+                        .with_help(solidcraft_ui_text::tr_by_id("ui.trim_face_normal_tip")),
+                );
+            }
+            render(host, [Field::section("trim_options", "Options", true, options)]);
         }
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
         Surf::OffsetCurve(o) => enter |= crate::dialogs_offset_curve::rows(host, o),
+        Surf::Helix(o) => enter |= crate::dialogs_helix::rows(host, o, inputs, active, drafts),
         Surf::Loft { rail_fit, continuity } => {
             crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
             loft_continuity_rows(host, "sl", continuity);
@@ -1736,8 +1770,25 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             ]);
             if let Some(other) = items(inputs, 3).body_names().into_iter().next() {
                 need_trim(4, msg!("ui.trim_select_other_keep"))?;
-                p.insert("with".into(), json!(other));
-                p.insert("keep_with".into(), points(4).ok_or_else(|| tr!(app, "ui.trim_select_other_keep").to_string())?);
+                let keep_with = points(4).ok_or_else(|| tr!(app, "ui.trim_select_other_keep").to_string())?;
+                // The further surfaces of a trim of three or more, as the feature had them (a
+                // surface now picked as the first other, or as the trimmed one, is not named twice).
+                let more: Vec<(&Value, &Value)> =
+                    match (extra.get("with_more").and_then(Value::as_array), extra.get("keep_with_more").and_then(Value::as_array)) {
+                        (Some(names), Some(keeps)) => {
+                            names.iter().zip(keeps).filter(|(n, _)| n.as_str().is_some_and(|n| n != other && n != body)).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                if more.is_empty() {
+                    p.insert("with".into(), json!(other));
+                    p.insert("keep_with".into(), keep_with);
+                } else {
+                    let names: Vec<Value> = std::iter::once(json!(other)).chain(more.iter().map(|(n, _)| (*n).clone())).collect();
+                    let keeps: Vec<Value> = std::iter::once(keep_with).chain(more.iter().map(|(_, k)| (*k).clone())).collect();
+                    p.insert("with".into(), json!(names));
+                    p.insert("keep_with".into(), json!(keeps));
+                }
                 if *extend {
                     p.insert("extend".into(), json!(true));
                 }
@@ -1779,7 +1830,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             ("surface.trim", Value::Object(p))
         }
-        Surf::Untrim { holes, outer, in_place } => {
+        Surf::Untrim { holes, outer, in_place, full } => {
             need(0, "the face to untrim")?;
             let (body, point) = items(inputs, 0)
                 .first()
@@ -1798,7 +1849,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 _ => p["holes"] = json!([]),
             }
             if *outer {
-                p["outer"] = json!(true);
+                p["outer"] = if *full { json!("full") } else { json!(true) };
             }
             if *in_place {
                 p["in_place"] = json!(true);
@@ -1806,6 +1857,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             ("surface.untrim", p)
         }
         Surf::OffsetCurve(o) => crate::dialogs_offset_curve::command(app, o, inputs)?,
+        Surf::Helix(o) => crate::dialogs_helix::command(app, o, inputs)?,
         Surf::Midsurface(o) => crate::dialogs_midsurface::command(o, inputs)?,
         Surf::SplitFace { direction, keep_direction } => {
             if extra.contains_key(SPLIT_MISSING_TARGET) {
@@ -2368,8 +2420,56 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceTrim { body, plane, tool, tool_body, keep, keep_more, curves, with, keep_with, stitch, extend } => {
-            let faces = |pts: &mut dyn Iterator<Item = &Position>| -> Vec<Sel> { pts.filter_map(|p| crate::dialogs::face_sel(s, p.0)).collect() };
+        FeatureKind::SurfaceTrim {
+            body,
+            plane,
+            tool,
+            tool_body,
+            keep,
+            keep_more,
+            curves,
+            with,
+            keep_with,
+            with_more,
+            keep_with_more,
+            stitch,
+            extend,
+        } => {
+            // The frame the trimmed sheet is shown in, with the moves not captured yet: Surface
+            // Trim saves its fixed plane and its points to keep in the sheet's own frame (#32940),
+            // and `surface.trim` takes what the dialog sends back out of this frame again.
+            let sheet_frame = || {
+                let frames = s.placed_document().body_frames_with_source(&s.model.state());
+                let sheet = frames.iter().find(|(world, ..)| world == body).or_else(|| frames.iter().find(|(_, source, ..)| source == body));
+                sheet.map_or(*frame, |(.., m)| *m)
+            };
+            // The points to keep, of the trimmed sheet and of a mutual trim's other sheets, are
+            // saved in the trimmed sheet's frame: they are looked up where that frame shows them,
+            // a move not captured yet included. Placed by each body's saved frame instead, a point
+            // on a sheet a pending move took off its own plane would miss it.
+            let shown_faces = |pts: &mut dyn Iterator<Item = &Position>| -> Vec<Sel> {
+                let placed = sheet_frame();
+                pts.filter_map(|p| crate::dialogs::face_sel_shown(s, solidcraft_engine::doc::apply_point(&placed, p.0))).collect()
+            };
+            // A trim of three or more surfaces (#34049): the dialog shows the first other surface;
+            // the rest, with what to keep of each, are kept and sent back with it, where they are
+            // shown, as the first other surface's points are.
+            if with.is_some() && !with_more.is_empty() {
+                kept.insert("with_more".into(), json!(with_more.iter().map(ToString::to_string).collect::<Vec<_>>()));
+                let placed = sheet_frame();
+                let shown = |p: &Position| {
+                    let q = solidcraft_engine::doc::apply_point(&placed, p.0);
+                    json!([q.x, q.y, q.z])
+                };
+                let keeps: Vec<Value> = keep_with_more
+                    .iter()
+                    .map(|k| match k.as_slice() {
+                        [one] => shown(one),
+                        many => json!(many.iter().map(shown).collect::<Vec<_>>()),
+                    })
+                    .collect();
+                kept.insert("keep_with_more".into(), json!(keeps));
+            }
             let tools: Vec<Sel> = match (with, curves) {
                 (Some(_), _) => Vec::new(),
                 (None, Some(c)) if c.curves.is_empty() => {
@@ -2394,11 +2494,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                             // even when a different component owns the trim (#32940). The frame
                             // is the one the sheet is shown in, with the moves not captured yet,
                             // as `surface.trim` takes the plane back out of it.
-                            let frames = s.placed_document().body_frames_with_source(&s.model.state());
-                            let sheet =
-                                frames.iter().find(|(world, ..)| world == body).or_else(|| frames.iter().find(|(_, source, ..)| source == body));
-                            let placed = sheet.map_or(frame, |(.., m)| m);
-                            kept.insert("plane".into(), crate::dialogs::fixed_plane_value(placed, plane));
+                            kept.insert("plane".into(), crate::dialogs::fixed_plane_value(&sheet_frame(), plane));
                             Vec::new()
                         }
                         _ => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
@@ -2415,20 +2511,20 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 vec![
                     vec![Sel::Body { name: body.to_string() }],
                     tools,
-                    faces(&mut std::iter::once(keep).chain(keep_more)),
+                    shown_faces(&mut std::iter::once(keep).chain(keep_more)),
                     with.iter().map(|n| Sel::Body { name: n.to_string() }).collect(),
-                    faces(&mut keep_with.iter()),
+                    shown_faces(&mut keep_with.iter()),
                 ],
             )
         }
-        FeatureKind::SurfaceUntrim { face, holes, outer, in_place, .. } => {
+        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, .. } => {
             let (index, picked) = match holes {
                 None => (0, Vec::new()),
                 Some(points) if points.is_empty() => (2, Vec::new()),
                 Some(points) => (1, points.iter().filter_map(edge).collect()),
             };
             (
-                Surf::Untrim { holes: index, outer: *outer, in_place: *in_place },
+                Surf::Untrim { holes: index, outer: *outer, in_place: *in_place, full: *full },
                 vec![crate::dialogs::saved_face_sel(s, Some(face.body.as_ref()), face.point.0).into_iter().collect(), picked],
             )
         }
@@ -2619,6 +2715,20 @@ mod tests {
         assert_eq!(offered_keeping(Construction::Extend, None), Levels::new(1, 2), "Tangent and Curvature beside Natural");
         assert_eq!(offered_keeping(Construction::LoftEnds, None), Levels::new(0, 3), "a loft's ends, Position to Curvature change");
         assert_eq!(offered_keeping(Construction::LoftEnds, Some(4)), Levels::new(0, 4));
+    }
+
+    /// A saved law extension at the right angle the window writes reopens as Perpendicular, either
+    /// side; any other angle (or a parameter) reopens as Angle.
+    #[test]
+    fn a_law_extension_at_a_right_angle_reopens_as_perpendicular() {
+        use solidcraft_engine::doc::ExtendMode;
+        for a in ["90 deg", " -90 deg "] {
+            assert_eq!(extend_mode_index(ExtendMode::Law, Some(a)), EXTEND_PERPENDICULAR, "{a}");
+        }
+        for a in [None, Some("30 deg"), Some("A"), Some("89 deg")] {
+            assert_eq!(extend_mode_index(ExtendMode::Law, a), EXTEND_LAW, "{a:?}");
+        }
+        assert_eq!(extend_mode_index(ExtendMode::Tangent, Some("90 deg")), 1);
     }
 
     #[test]
