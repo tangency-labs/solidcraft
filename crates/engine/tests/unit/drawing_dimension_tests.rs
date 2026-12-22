@@ -173,6 +173,7 @@ impl Fixture {
             length_format: None,
             first_end: None,
             second_end: None,
+            extension_from_point: false,
         })]);
         self.d.validate().unwrap();
         id
