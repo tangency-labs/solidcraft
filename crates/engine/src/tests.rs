@@ -2295,6 +2295,7 @@ mod nudge_slivers;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
+mod patch_plate_plug_saved;
 mod path_scope;
 mod patterned_cut_saved;
 mod pleat_join;
