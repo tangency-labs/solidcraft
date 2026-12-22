@@ -316,9 +316,11 @@ pub fn capture_sketch_plane_placement(doc: &Document, plane: &mut PlaneRef, auth
                 *placement = Some(captured);
                 return Ok(());
             }
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
-                current = base
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Flipped { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. } => current = base,
             _ => return Ok(()),
         }
     }
@@ -346,9 +348,11 @@ pub fn reframe_plane_placements(plane: &mut PlaneRef, author: &Mat, source: impl
                 }
                 return Ok(());
             }
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
-                current = base
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Flipped { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. } => current = base,
             _ => return Ok(()),
         }
     }
@@ -634,6 +638,10 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
             *at = apply_point(m, *at);
         }
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => map_plane_ref(m, base),
+        PlaneRef::Attached { base, attachment } => {
+            map_plane_ref(m, base);
+            attachment.transform_geometry(m);
+        }
         PlaneRef::ThroughPoint { base, point } => {
             map_plane_ref(m, base);
             map_geo_ref(m, point);
@@ -669,6 +677,15 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
             for r in p.refs_mut() {
                 map_geo_ref(m, r);
             }
+        }
+    }
+}
+
+impl crate::construct::PlaneAttachment {
+    /// Reframe the picks independently of a support already expressed in the author's component.
+    pub fn transform_geometry(&mut self, m: &Mat) {
+        for g in self.refs_mut() {
+            map_geo_ref(m, g);
         }
     }
 }

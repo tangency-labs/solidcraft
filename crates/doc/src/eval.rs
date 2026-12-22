@@ -7658,6 +7658,7 @@ fn fixed_plane(plane: &PlaneRef) -> bool {
         // is read too, as `plane_reads_geometry` says.
         PlaneRef::AtAngle { line: Some(_), .. } | PlaneRef::AtAngle { pivot: Some(_), .. } => false,
         PlaneRef::Offset { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => fixed_plane(base),
+        PlaneRef::Attached { base, attachment } => attachment.refs().next().is_none() && fixed_plane(base),
         _ => false,
     }
 }
@@ -9232,6 +9233,12 @@ fn plane_datum_paths(p: &PlaneRef, out: &mut Vec<Vec<u64>>) {
                 geo_datum_paths(g, out);
             }
         }
+        PlaneRef::Attached { base, attachment } => {
+            plane_datum_paths(base, out);
+            for point in attachment.refs() {
+                geo_datum_paths(point, out);
+            }
+        }
         PlaneRef::ThroughPoint { base, point } => {
             plane_datum_paths(base, out);
             geo_datum_paths(point, out);
@@ -9285,6 +9292,12 @@ fn plane_construction_owners(doc: &Document, comp: u64, p: &PlaneRef, out: &mut 
             }
             if let Some(g) = pivot {
                 geo_construction_owners(doc, comp, g, out);
+            }
+        }
+        PlaneRef::Attached { base, attachment } => {
+            plane_construction_owners(doc, comp, base, out);
+            for point in attachment.refs() {
+                geo_construction_owners(doc, comp, point, out);
             }
         }
         PlaneRef::ThroughPoint { base, point } => {
@@ -9389,13 +9402,14 @@ fn gusset_placements_digest(
 }
 
 /// Whether the outer wrappers of `plane` (outside an inner `PlaneRef::Face`) read model geometry
-/// from the framed state (`ThroughPoint`, `AtAngle` with a line or pivot). Plain `Face`, `Offset`,
+/// from the framed state (`Attached` with picks, `ThroughPoint`, `AtAngle` with a line or pivot). Plain `Face`, `Offset`,
 /// `Flipped`, and plain `AtAngle` resolve solely from the anchored face.
 pub(crate) fn plane_outer_reads_geometry(plane: &PlaneRef) -> bool {
     match plane {
         PlaneRef::Face { .. } => false,
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => plane_outer_reads_geometry(base),
         PlaneRef::AtAngle { base, line, pivot, .. } => line.is_some() || pivot.is_some() || plane_outer_reads_geometry(base),
+        PlaneRef::Attached { base, attachment } => attachment.refs().next().is_some() || plane_outer_reads_geometry(base),
         PlaneRef::ThroughPoint { .. } => true,
         _ => plane_reads_geometry(plane),
     }
@@ -35501,11 +35515,14 @@ fn eval_feature_kind(
             // On a body face: follow the face as it is now, as a sketch on that face does.
             let pl = match crate::face_anchor::plane_face_anchor(plane) {
                 Some(anchor) => {
-                    let fst = if plane_outer_reads_geometry(plane) {
+                    let mut fst = if plane_outer_reads_geometry(plane) {
                         crate::state_in_face_anchor_frame(doc, st, anchor, f.component)?
                     } else {
                         crate::anchor_frame::state_for_face_anchor_only(doc, st, anchor, f.component)?
                     };
+                    if matches!(plane, PlaneRef::Attached { .. }) {
+                        plane.frame_attachment(doc, &mut fst, f.component, &anchor.author_frame(doc, f.component)?)?;
+                    }
                     let (pl, note) = doc.resolve_attached_plane_noted(vals, plane, f.component, st, &fst)?;
                     if let Some(note) = note {
                         append_warning(warning, note);
@@ -35526,7 +35543,10 @@ fn eval_feature_kind(
                 // Picks on bodies of other (moved) components are where those bodies are shown.
                 None => {
                     let framed = construction_planes_in_frame(doc, st, f.component, plane)?;
-                    let cst = construction_state(doc, st, f.component)?;
+                    let mut cst = construction_state(doc, st, f.component)?;
+                    if f.component != 0 && matches!(plane, PlaneRef::Attached { .. }) {
+                        plane.frame_attachment(doc, &mut cst, f.component, &doc.component_transform(f.component))?;
+                    }
                     let pl = doc.resolve_plane_in(vals, &framed, 0, f.component, Some(&cst))?;
                     if let Some(note) = crate::construct::whole_again_note(&cst, &framed) {
                         append_warning(warning, note);
@@ -37588,12 +37608,19 @@ fn eval_sketch(
     };
     // A further placement a link (or 3D wire constraint) reads is placed in its frame too (#9957).
     let named = sketch.linked_bodies();
-    let fst = match anchor.map(|anchor| anchor.author_frame(doc, f.component)) {
+    let mut fst = match anchor.map(|anchor| anchor.author_frame(doc, f.component)) {
         _ if named.is_empty() => fst,
         Some(Ok(frame)) => with_placed_copies(doc, st, fst, &frame, &named),
         Some(Err(_)) => fst,
         None => with_placed_copies(doc, st, fst, &doc.component_transform(f.component), &named),
     };
+    if matches!(plane, PlaneRef::Attached { .. }) {
+        let frame = match anchor {
+            Some(anchor) => anchor.author_frame(doc, f.component)?,
+            None => doc.component_transform(f.component),
+        };
+        plane.frame_attachment(doc, &mut fst, f.component, &frame)?;
+    }
     let (plane, face_warning) = match (anchor, plane) {
         (Some(_), plane) => doc.resolve_attached_plane_noted(vals, plane, f.component, st, &fst)?,
         // A flat face of a sheet by an older sheet name for it.
@@ -38073,6 +38100,7 @@ fn plane_is_fixed(plane: &PlaneRef) -> bool {
         PlaneRef::Origin { .. } | PlaneRef::Custom { .. } | PlaneRef::Placed { .. } => true,
         PlaneRef::AtAngle { line: Some(_), .. } | PlaneRef::AtAngle { pivot: Some(_), .. } => false,
         PlaneRef::Offset { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => plane_is_fixed(base),
+        PlaneRef::Attached { base, attachment } => attachment.refs().next().is_none() && plane_is_fixed(base),
         _ => false,
     }
 }
@@ -38084,6 +38112,7 @@ fn plane_reads_geometry(plane: &PlaneRef) -> bool {
         PlaneRef::Origin { .. } | PlaneRef::Custom { .. } | PlaneRef::Datum { .. } | PlaneRef::Placed { .. } | PlaneRef::Construction { .. } => false,
         PlaneRef::AtAngle { line: Some(_), .. } | PlaneRef::AtAngle { pivot: Some(_), .. } => true,
         PlaneRef::Offset { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => plane_reads_geometry(base),
+        PlaneRef::Attached { base, attachment } => attachment.refs().next().is_some() || plane_reads_geometry(base),
         PlaneRef::ThroughPoint { .. }
         | PlaneRef::Midplane { .. }
         | PlaneRef::TwoEdges { .. }
@@ -39123,9 +39152,11 @@ pub(crate) fn construction_planes_in_frame<'a>(
     fn foreign(doc: &Document, comp: u64, plane: &PlaneRef) -> bool {
         match plane {
             PlaneRef::Construction { feature, placement } => placement.is_none() && owner_of(doc, feature.0).is_some_and(|owner| owner != comp),
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
-                foreign(doc, comp, base)
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Flipped { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. } => foreign(doc, comp, base),
             _ => false,
         }
     }
@@ -39146,9 +39177,11 @@ pub(crate) fn construction_planes_in_frame<'a>(
                     *plane = PlaneRef::Custom { plane: placed_plane(&m, pl)? };
                 }
             }
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
-                map(doc, st, comp, base)?
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Flipped { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. } => map(doc, st, comp, base)?,
             _ => {}
         }
         Ok(())

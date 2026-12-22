@@ -642,6 +642,12 @@ fn collect_plane_prereqs(plane: &PlaneRef, prereqs: &mut BTreeSet<u64>, name_to_
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => {
             collect_plane_prereqs(base, prereqs, name_to_id, body_producers);
         }
+        PlaneRef::Attached { base, attachment } => {
+            collect_plane_prereqs(base, prereqs, name_to_id, body_producers);
+            for point in attachment.refs() {
+                collect_geo_prereqs(point, prereqs, name_to_id, body_producers);
+            }
+        }
         PlaneRef::ThroughPoint { base, point } => {
             collect_plane_prereqs(base, prereqs, name_to_id, body_producers);
             collect_geo_prereqs(point, prereqs, name_to_id, body_producers);

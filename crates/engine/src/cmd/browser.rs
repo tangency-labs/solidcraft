@@ -87,7 +87,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane")
         .contract(&REDEFINE_SKETCH_CONTRACT)
         .output(output_schema_for::<RedefineSketchResult>)
-        .params("sketch: id or name; plane: as sketch.create; flip?: bool | \"x\" | \"y\" as sketch.create (not on a face; default: when the new plane faces the other way, it is turned so the sketch keeps facing the way it did and stays upright, and the reply's `flip` says about which axis; false keeps the new plane's own side); frame?: as sketch.create; author_path?: exact owner occurrence ids; explicitly rebinds or freezes the plane while preserving geometry and dimension names; a construction plane later in the timeline that the sketch can't use where it is moves the sketch to just after that plane in the same step (note says so), refused with why when the plane uses the sketch or the move breaks a feature"),
+        .params("sketch: id or name; plane: as sketch.create; attachment?: as sketch.create (omitted keeps it, null clears it); flip?: bool | \"x\" | \"y\" as sketch.create (not on a face; default: when the new plane faces the other way, it is turned so the sketch keeps facing the way it did and stays upright, and the reply's `flip` says about which axis; false keeps the new plane's own side); frame?: as sketch.create; author_path?: exact owner occurrence ids; explicitly rebinds or freezes the plane while preserving geometry and dimension names; a construction plane later in the timeline that the sketch can't use where it is moves the sketch to just after that plane in the same step (note says so), refused with why when the plane uses the sketch or the move breaks a feature"),
     CommandSpec::new("browser.group", "New Group", crate::checked!("browser.group", group))
         .icon("folder")
         .contract(&GROUP_CONTRACT)
@@ -4370,6 +4370,13 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
     };
     if let Some(about_y) = flipped {
         plane = PlaneRef::Flipped { base: Box::new(plane), about_y };
+    }
+    if p.get("attachment").is_none()
+        && let FeatureKind::Sketch { plane: PlaneRef::Attached { attachment, .. }, .. } = &feature.kind
+    {
+        plane = PlaneRef::Attached { base: Box::new(plane), attachment: attachment.clone() };
+    } else {
+        super::construct::attach(&trial, p, cmd, &mut plane)?;
     }
     if let Some(anchor) = old_anchor
         && super::sketch::face::anchor(&plane)

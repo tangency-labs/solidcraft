@@ -32,6 +32,13 @@ fn plane_paths(p: &mut PlaneRef, f: &mut impl FnMut(&mut Vec<u64>), depth: usize
             true
         }
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => plane_paths(base, f, depth),
+        PlaneRef::Attached { base, attachment } => {
+            let mut ok = plane_paths(base, f, depth);
+            for g in attachment.refs_mut() {
+                ok &= geo_paths(g, f, depth);
+            }
+            ok
+        }
         PlaneRef::ThroughPoint { base, point } => plane_paths(base, f, depth) & geo_paths(point, f, depth),
         PlaneRef::AtAngle { base, line, pivot, .. } => {
             let mut fine = plane_paths(base, f, depth);

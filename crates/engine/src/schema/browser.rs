@@ -2203,6 +2203,9 @@ impl JsonSchema for AuthorPath {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = sketch_and_plane_required)]
 pub struct RedefineSketchParams {
+    /// Optional local origin, axis alignment, offsets and rotations on the support.
+    #[serde(default)]
+    pub attachment: Option<super::construct::AttachmentParams>,
     // Optional in the type and required in the schema (`sketch_and_plane_required`): left out,
     // the handler refuses it with its own message.
     /// The sketch to move, by feature id or name.

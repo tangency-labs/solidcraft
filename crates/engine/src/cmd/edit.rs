@@ -5764,6 +5764,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    // A support edit keeps the local frame unless the caller explicitly replaces or clears it.
+    if params.get("attachment").is_none()
+        && let (
+            FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::Attached { attachment, .. } },
+            FeatureKind::ConstructionPlane { plane },
+        ) = (&old.kind, &mut new.kind)
+    {
+        *plane = solidcraft_doc::PlaneRef::Attached { base: Box::new(plane.clone()), attachment: attachment.clone() };
+    }
     // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
     // each old seed whose component stays in the new list.
     if let (FeatureKind::Pattern { seeds, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) = (&old.kind, &mut new.kind)

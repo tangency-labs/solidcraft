@@ -363,6 +363,9 @@ impl JsonSchema for InsidePlane {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CreateKeys {
+    /// Optional local origin, axis alignment, offsets and rotations on the support.
+    #[serde(default)]
+    pub attachment: Option<super::construct::AttachmentParams>,
     /// Open Model view to edit in; defaults to the focused or most recent Model view.
     #[serde(default)]
     #[schemars(range(min = 1, max = 9007199254740992_u64))]

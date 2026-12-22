@@ -14,9 +14,11 @@ use crate::{Result, Session};
 fn face_mut(mut plane: &mut PlaneRef) -> Option<&mut PlaneRef> {
     for _ in 0..64 {
         match plane {
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
-                plane = base
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Flipped { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. } => plane = base,
             PlaneRef::Face { .. } => return Some(plane),
             _ => return None,
         }
@@ -76,6 +78,7 @@ fn part_of(s: &Session, owner: u64, plane: &PlaneRef) -> std::result::Result<u64
             PlaneRef::Offset { base: inner, .. }
             | PlaneRef::Flipped { base: inner, .. }
             | PlaneRef::AtAngle { base: inner, .. }
+            | PlaneRef::Attached { base: inner, .. }
             | PlaneRef::ThroughPoint { base: inner, .. } => base = inner,
             _ => break,
         }

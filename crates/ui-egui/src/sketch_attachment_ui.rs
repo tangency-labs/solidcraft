@@ -170,6 +170,7 @@ fn current_plane(app: &SolveApp, sketch: u64) -> Vec<Sel> {
             PlaneRef::Offset { base: b, .. }
             | PlaneRef::Flipped { base: b, .. }
             | PlaneRef::AtAngle { base: b, .. }
+            | PlaneRef::Attached { base: b, .. }
             | PlaneRef::ThroughPoint { base: b, .. } => base = b.as_ref(),
             _ => break,
         }
