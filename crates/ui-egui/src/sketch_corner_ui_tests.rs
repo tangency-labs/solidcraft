@@ -710,6 +710,40 @@ fn fillet_window_rounds_the_corner_between_two_picked_lines() {
     assert_eq!(sk.curves.iter().filter(|c| matches!(c.kind, CurveKind::Arc { .. })).count(), 1, "{:?}", h.app.status);
 }
 
+/// #35963: a radius that needs the whole of a 5 mm wall removes the wall, and the status line names
+/// it and what was held on it, with an Undo button. A radius that leaves a part of it says nothing.
+#[test]
+fn fillet_window_says_which_line_its_radius_used_up() {
+    for (radius, used_up) in [("4.9 mm", false), ("5 mm", true)] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[30,0]],"ids":["floor"]})).unwrap();
+        h.app.run("sketch.line", json!({"points":["floor.end",[30,5]],"ids":["wall"]})).unwrap();
+        h.app.run("sketch.point", json!({"point":"on:wall:30,2"})).unwrap();
+        h.settle();
+        h.step(&json!({"start":"sketch.fillet"})).unwrap();
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[0].items = vec![curve_sel("floor"), curve_sel("wall")];
+            let mut k = corner_mod(false, 0, false);
+            if let crate::sketch_modify_ui::Mod::Corner { size, .. } = &mut k {
+                *size = radius.into();
+            }
+            d.kind = crate::dialogs::Kind::SketchModify(k);
+        }
+        h.frames(2);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+        assert_eq!(sketch_curves(&h).iter().any(|(id, _)| id == "wall"), !used_up, "{radius}");
+        assert_eq!(h.app.status_undo, used_up, "{radius}: {:?}", h.app.status);
+        if used_up {
+            let (msg, _, error) = h.app.status.clone().expect("the fillet says what it removed");
+            assert!(!error && msg.contains("line wall") && msg.contains("Coincident"), "{msg}");
+        }
+    }
+}
+
 /// #1824 (review): the Chamfer window takes a corner's two lines the same way.
 #[test]
 fn chamfer_window_cuts_the_corner_between_two_picked_lines() {
