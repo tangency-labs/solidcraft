@@ -2065,6 +2065,7 @@ fn a_round_wider_than_a_low_step_keeps_its_foot_or_rolls_past_it_onto_the_floor(
 /// of the wall that is the circular segment `A(p) = p^2 acos(d / p) - d sqrt(p^2 - d^2)`, nothing
 /// once `p <= d`, from `H = sqrt(r^2 - (r - (rho - d))^2)` on. So `r A(rho)` less the integral of
 /// `A(p(h))` over 0 to `H`: the midpoint rule in `t`, `h = H sin(t)`, on 20000 points.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
 fn boss_round_taken(d: f64, rho: f64, r: f64) -> f64 {
     let segment = |p: f64| {
         if p <= d {
@@ -2109,6 +2110,7 @@ fn roll_past() -> BlendOptions {
 /// goes and the round's comes (8 faces, as before), and it takes off [`boss_round_taken`]. The
 /// same turned in space.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
 fn an_arc_round_wider_than_the_face_beside_it_takes_a_boss_top_and_ends_on_the_wall() {
     all_fixes();
     let third = 1.0 / 3.0;
@@ -2174,6 +2176,7 @@ fn an_arc_round_wider_than_the_face_beside_it_takes_a_boss_top_and_ends_on_the_w
 /// with a ball as wide as the boss, which has no circle to run round: refused, the part left as it
 /// was.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
 fn an_arc_round_wider_than_the_face_beside_it_and_as_wide_as_the_boss_is_still_refused() {
     all_fixes();
     let boss = make_cylinder([0.0; 3], 10.0, 12.0).unwrap();
@@ -2212,6 +2215,7 @@ fn an_arc_round_wider_than_the_face_beside_it_and_as_wide_as_the_boss_is_still_r
 /// `A = R + r` it takes `pi` times the integral over `u` from `r - s` to `r` of
 /// `A^2 - R^2 + r^2 - u^2 - 2 A sqrt(r^2 - u^2)`.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
 fn a_bore_round_wider_than_the_face_beside_it_ends_on_the_bore_floor() {
     all_fixes();
     let (bore, s) = (10.0_f64, 0.5_f64);
