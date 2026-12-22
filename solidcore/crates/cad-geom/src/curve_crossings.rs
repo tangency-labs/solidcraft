@@ -118,6 +118,12 @@ pub fn joined_smoothly(a: &Seg2, b: &Seg2, tol: f64, angle: f64) -> bool {
     })
 }
 
+/// Whether all of `a`, looked at in eighths, lies within `tol` of `b`.
+#[must_use]
+pub fn runs_within(a: &Seg2, b: &Seg2, tol: f64) -> bool {
+    (0..=8).all(|i| b.distance_to(a.point_at(f64::from(i) / 8.0)) <= tol)
+}
+
 /// What [`meeting`] finds of two segments.
 enum Meeting {
     /// The point both pass through.
@@ -308,6 +314,18 @@ mod tests {
         let at = curve_crossings(&flat, &line, 100.0).unwrap();
         assert_eq!(at.len(), 1);
         assert!(at[0].x.abs() < 100.0, "{at:?}");
+    }
+
+    /// y = 4e-6 x (2 - x) / 2 rises 2e-6 above the chord it shares its ends with.
+    #[test]
+    fn a_curve_runs_within_its_chord_only_where_it_stays_that_near() {
+        let flat = parabola(0.0, 2.0, [0.0, 4e-6, 0.0]);
+        let chord = Seg2::Line {
+            a: Vec2::ZERO,
+            b: Vec2::new(2.0, 0.0),
+        };
+        assert!(runs_within(&flat, &chord, 3e-6));
+        assert!(!runs_within(&flat, &chord, 1e-6));
     }
 
     /// A line and an arc that starts where it ends, along it, are joined smoothly; turned by

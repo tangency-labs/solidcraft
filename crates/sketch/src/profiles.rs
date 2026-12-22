@@ -7,7 +7,7 @@
 //! the innermost loop containing it, so a circle inside a rectangle gives two profiles: the
 //! rectangle with a hole, and the disc.
 
-use cad_geom::curve_crossings::{control_box, curve_crossings, joined_smoothly};
+use cad_geom::curve_crossings::{control_box, curve_crossings, joined_smoothly, runs_within};
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
@@ -156,12 +156,13 @@ fn same_circle(c: Vec2, r: f64, c2: Vec2, r2: f64, tol: f64) -> bool {
 /// lie exactly on each other. Kept both, they would bound a sliver of no area, and the
 /// round-off in their directions would make the turns at their ends disagree, so the regions on
 /// both sides would be lost (#635). Each piece left out is given as the kept piece it lies on, so
-/// the curve it belongs to still bounds the regions beside it (#20503).
-fn without_overlaps(edges: &[Edge], tol: f64) -> Vec<Option<usize>> {
+/// the curve it belongs to still bounds the regions beside it (#20503). `shared` says which other
+/// two pieces between the same nodes run along one path.
+fn without_overlaps(edges: &[Edge], tol: f64, shared: impl Fn(&Edge, &Edge) -> bool) -> Vec<Option<usize>> {
     // Between the same nodes, two pieces of lines run along one path, and so do two pieces of
     // arcs or circles on one circle through the same middle (not the two halves of a circle). A
-    // line and an arc never do, nor does a sampled piece of a free-form curve: a chord and its
-    // curve bound a region, however thin.
+    // line and an arc never do. A sampled piece of a free-form curve does only where `shared`
+    // says so: a chord and its curve bound a region, however thin.
     let same_path = |a: &Edge, b: &Edge| match (a.seg, b.seg) {
         _ if !(a.analytic && b.analytic) => false,
         (Seg2::Line { .. }, Seg2::Line { .. }) => true,
@@ -176,7 +177,7 @@ fn without_overlaps(edges: &[Edge], tol: f64) -> Vec<Option<usize>> {
         .enumerate()
         .map(|(i, e)| {
             let between = kept.entry((e.u.min(e.v), e.u.max(e.v))).or_default();
-            let twin = between.iter().copied().find(|k| edges.get(*k).is_some_and(|f| same_path(f, e)));
+            let twin = between.iter().copied().find(|k| edges.get(*k).is_some_and(|f| same_path(f, e) || shared(f, e)));
             if twin.is_none() {
                 between.push(i);
             }
@@ -379,7 +380,8 @@ enum Cut {
     /// An end lying on the curve, or a crossing: one cut with any other a few tolerances away.
     Firm,
     /// A crossing next to another curve's end that lies on only one of the two, or an exact chord's
-    /// crossing on a full circle: one cut only with a cut within the tolerance of it.
+    /// crossing on a full circle, or the point where a free-form curve and a line cross on the
+    /// curves themselves: one cut only with a cut within the tolerance of it.
     Apart,
 }
 
@@ -2334,6 +2336,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     // Past this many shapes the crossings below are not looked for.
     let crossings = shapes.len() <= MAX_EDGES;
     incomplete |= !crossings;
+    let crossing_index = CurveEndIndex::new(&crossing_points, tol);
     // Split parameters per shape: end points of other curves on it, and crossings.
     let mut ends: Vec<Vec2> = Vec::new();
     // For the ends of lines and arcs: the corner each was joined into ([`merge_nearby_endpoints`])
@@ -2453,7 +2456,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 && let Some(t) = sh.param_on(*p, tol)
                 && let Some(cu) = cuts.get_mut(i)
             {
-                cu.push((t, Cut::Firm));
+                // Two curves a few micrometres apart cross a line at two points nearer each other
+                // than cuts are merged at: each curve goes on from its own.
+                cu.push((t, if crossing_index.contains(*p) { Cut::Apart } else { Cut::Firm }));
             }
         }
     }
@@ -2862,7 +2867,20 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     });
     let n = nodes.len();
     // One edge where pieces overlap, then prune dangling edges.
-    let twins = without_overlaps(&edges, tol);
+    // Two curves that cross run along each other next to the crossing, and where one also ends on
+    // the other within the tolerance, the two can stay that near all the way between: pieces of
+    // them between the same two nodes are one path. Kept both, their directions at the node the
+    // end made do not tell which side of each other they are on further along, and the walk
+    // round a region beside them leaves it (#31446).
+    let shared = |a: &Edge, b: &Edge| {
+        let key = |e: &Edge| e.tag.map_or((e.curve, 0), |(ci, k, _, _)| (ci, k));
+        let course = |e: &Edge| match e.tag {
+            Some((ci, k, _, _)) => exact.get(&ci).and_then(|ex| ex.get(k)).and_then(|ex| exact_between(ex, e.seg.start(), e.seg.end(), tol)),
+            None => Some(e.seg),
+        };
+        crossed.between(key(a), key(b)).is_some_and(|at| !at.is_empty()) && course(a).zip(course(b)).is_some_and(|(x, y)| runs_within(&x, &y, tol))
+    };
+    let twins = without_overlaps(&edges, tol, shared);
     let mut alive: Vec<bool> = twins.iter().map(Option::is_none).collect();
     // The curves of the pieces left out on each kept piece (a side drawn on a projected edge).
     let mut also: Vec<Vec<String>> = vec![Vec::new(); edges.len()];
@@ -2927,7 +2945,6 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         }
         courses.get(h).and_then(|c| *c.get_or_init(|| course_of(h)))
     };
-    let crossing_index = CurveEndIndex::new(&crossing_points, tol);
     let curve_end_index = if alive.iter().any(|&a| a) { CurveEndIndex::new(&curve_ends, tol) } else { CurveEndIndex::new(&[], tol) };
     let mut pass = 0;
     let kept = loops.len();
