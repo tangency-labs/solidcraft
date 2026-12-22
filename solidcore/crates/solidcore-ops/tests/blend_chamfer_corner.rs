@@ -1875,7 +1875,7 @@ fn an_octahedron_s_edges_chamfered_one_at_a_time_cut_their_half_spaces() {
 /// of the octahedron alone, and nothing of what was joined. The parts are not convex: a post on the
 /// lower tip, one on the tip at y = -10, and an arm past a gap that stands on the chamfered edge's
 /// line, held by a bridge below it. A post on the chamfer's own band is refused, the body as it
-/// was: the cut would leave it floating.
+/// was.
 #[test]
 fn a_chamfer_cut_as_its_half_space_leaves_what_it_does_not_reach() {
     use solidcore_ops::boolean::boolean;
