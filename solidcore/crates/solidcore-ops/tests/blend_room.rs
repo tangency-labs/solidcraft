@@ -2483,21 +2483,20 @@ fn a_round_swallowing_a_split_strip_stops_at_the_picked_spans() {
     }
 }
 
-/// A single cut spanning opposite picks would also take both unpicked
-/// spans. The strip planner must leave those edges to the executives.
+/// One cut over opposite picks would also take both unpicked spans, and no
+/// cut can take one pick without the other's strip. The round is refused
+/// and the solid kept.
 #[test]
-fn a_strip_with_opposite_spans_picked_has_no_single_prism() {
-    use solidcore::blend::run_out::{plan_past_swallowed_edges, RunOutKind};
+fn a_strip_with_opposite_spans_picked_is_refused_whole() {
     all_fixes();
     let b = split_strip();
-    let (k, mut shape) = kernel_copy(&b);
-    let mut edges = [[0.2, 20., 5.], [0., 19.8, 15.]].map(|at| shape.edge_list()[edge_at(&b, at)]);
+    let before = b.volume(1e-12).unwrap();
+    let mut edges = [edge_at(&b, [0.2, 20., 5.]), edge_at(&b, [0., 19.8, 15.])];
     for _ in 0..2 {
-        assert!(
-            plan_past_swallowed_edges(&k, &mut shape, &edges, RunOutKind::Round, &[1., 1.])
-                .unwrap()
-                .is_none()
-        );
+        let refused = blend(&b, Blend::Round, &edges, &[1., 1.], &[], Corners::Filled);
+        assert!(matches!(refused, Err(Error::NoRoom)), "{refused:?}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(b.volume(1e-12).unwrap(), before);
         edges.reverse();
     }
 }

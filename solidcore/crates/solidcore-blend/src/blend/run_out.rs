@@ -147,6 +147,9 @@ pub struct RunOut {
     /// For a concave edge, the stops with the edges of loose solids on the
     /// line counted too, where they differ ([`RunOut::short_of_loose`]).
     loose_stops: Option<[Option<Stop>; 2]>,
+    /// The picks this one prism carries, along x × y from the origin. Stopped
+    /// short of either end it would leave part of a pick sharp.
+    picks: [f64; 2],
     /// Whether a preceding pick can carry the same section through to this edge.
     pub shared: bool,
     /// A point within the section at the edge's middle, halfway from the edge to the blend's
@@ -453,9 +456,7 @@ pub fn plan_past_swallowed_edges(
                 one_prism([w, other], [section, d], apart, tolerance).then_some(*other)
             })
             .collect();
-        if !bound_run(k, b, &group, w, p)? {
-            return Ok(None);
-        }
+        bound_run(k, b, &group, w, p)?;
         p.cut_together = true;
     }
     // Two rounds of one radius and nothing else roll off the strip onto
@@ -469,9 +470,8 @@ pub fn plan_past_swallowed_edges(
                 {
                     // The corner can itself continue as a straight edge.
                     // Its line starts at the prism's origin and has a's length.
-                    if !bound_run(k, b, &[*a], a, &mut p)? || !p.limit_to_strip([a, c], [pa, pc]) {
-                        return Ok(None);
-                    }
+                    bound_run(k, b, &[*a], a, &mut p)?;
+                    p.limit_to_strip([a, c], [pa, pc]);
                     return Ok(Some(vec![p]));
                 }
             }
@@ -810,9 +810,7 @@ pub fn plan_past_narrow_side(
         }
     }
     for (p, w) in plans.iter_mut().zip(&wedges) {
-        if !bound_run(k, b, &wedges, w, p)? {
-            return Ok(None);
-        }
+        bound_run(k, b, &wedges, w, p)?;
     }
     Ok(Some(plans))
 }
@@ -1202,9 +1200,7 @@ fn plan_ending(
         }
     }
     for (p, w) in plans.iter_mut().zip(&wedges) {
-        if !bound_run(k, b, &wedges, w, p)? {
-            return Ok(None);
-        }
+        bound_run(k, b, &wedges, w, p)?;
     }
     Ok(Some(plans))
 }
@@ -1342,26 +1338,25 @@ struct RunEnds {
 }
 
 impl RunEnds {
-    // At a virtual corner an unpicked edge may begin before the longer
-    // pick ends. No prism can take the pick and leave that overlap sharp.
-    fn keep(&mut self, p: &RunOut, length: f64, [a, z]: [f64; 2]) -> bool {
-        if z > p.tolerance && a < length - p.tolerance {
-            return false;
-        }
+    fn keep(&mut self, p: &RunOut, length: f64, [a, z]: [f64; 2]) {
+        // At a virtual corner an unpicked edge may begin before the longer
+        // pick ends. A cut that reaches it cannot take the pick and leave
+        // the overlap sharp: stopped there, it no longer covers the pick
+        // ([`RunOut::covers_picks`]).
+        let overlaps = z > p.tolerance && a < length - p.tolerance;
         if z <= p.tolerance && z > self.before {
             self.before = z;
             self.stops[0] = Some(Stop {
                 end: 0.,
                 range: [p.from, z],
             });
-        } else if a >= length - p.tolerance && a < self.after {
+        } else if (overlaps || a >= length - p.tolerance) && a < self.after {
             self.after = a;
             self.stops[1] = Some(Stop {
-                end: length,
+                end: if overlaps { a } else { length },
                 range: [a, p.to],
             });
         }
-        true
     }
 
     /// Extend the cut to every pick between those spans.
@@ -1383,14 +1378,13 @@ impl RunEnds {
 /// A bore or rib can split one straight edge into several. Find the first
 /// unpicked span on either side, then all picks between them. Those picks
 /// carry one section ([`one_prism`]), in either direction and any pick order.
-/// `false` where an unpicked span overlaps the pick.
 fn bound_run(
     k: &Kernel,
     b: &Brep,
     wedges: &[StraightWedge],
     w: &StraightWedge,
     p: &mut RunOut,
-) -> Result<bool> {
+) -> Result<()> {
     let length = (w.end - w.start).length();
     let along = p.x.cross(p.y);
     let own = material(b, w.edge)?;
@@ -1417,14 +1411,10 @@ fn bound_run(
             if wedges.iter().any(|q| q.edge == e) {
                 continue;
             }
-            if !ends.keep(p, length, span) {
-                return Ok(false);
-            }
+            ends.keep(p, length, span);
         }
         if let Some(other) = short.as_mut() {
-            if !other.keep(p, length, span) {
-                short = None;
-            }
+            other.keep(p, length, span);
         }
     }
     let mut earlier = true;
@@ -1446,7 +1436,7 @@ fn bound_run(
     }
     p.stops = ends.stops;
     p.loose_stops = short.map(|s| s.stops).filter(|stops| *stops != p.stops);
-    Ok(true)
+    Ok(())
 }
 
 impl RunOut {
@@ -1465,10 +1455,9 @@ impl RunOut {
     }
 
     /// The two picks on a strip need not run in the same direction. Put
-    /// their limits in the frame of the corner's prism. Where stopping
-    /// at one pick would leave part of the other sharp, one prism cannot
-    /// carry both.
-    fn limit_to_strip(&mut self, edges: [&StraightWedge; 2], runs: [&Self; 2]) -> bool {
+    /// their limits in the frame of the corner's prism. It has to carry
+    /// both ([`RunOut::covers_picks`]).
+    fn limit_to_strip(&mut self, edges: [&StraightWedge; 2], runs: [&Self; 2]) {
         let along = self.x.cross(self.y);
         let at = |p: Point3| (p - self.origin).dot(along);
         self.strip_stops = Some(runs.map(|run| {
@@ -1481,14 +1470,20 @@ impl RunOut {
             }
             line
         }));
-        self.protected_lines().all(|line| {
-            let [before, after] = line.stops;
-            edges.iter().all(|w| {
-                let (a, z) = (at(w.start), at(w.end));
-                before.is_none_or(|stop| stop.end <= a.min(z) + self.tolerance)
-                    && after.is_none_or(|stop| stop.end >= a.max(z) - self.tolerance)
-            })
-        })
+        let ends = edges.map(|w| [at(w.start), at(w.end)]);
+        let [from, to] = &mut self.picks;
+        for t in ends.into_iter().flatten() {
+            (*from, *to) = (from.min(t), to.max(t));
+        }
+    }
+
+    /// Whether the prism over `[from, to]` takes every pick it is for. Which
+    /// stops limit it depends on what the picked piece reaches
+    /// ([`RunLimits::extent_for`]), so only the caller can tell.
+    #[must_use]
+    pub fn covers_picks(&self, [from, to]: [f64; 2]) -> bool {
+        let [a, z] = self.picks;
+        from <= a + self.tolerance && to >= z - self.tolerance
     }
 
     /// Whether a straight edge could be lost to this run.
@@ -1800,6 +1795,7 @@ fn one(w: &StraightWedge, kind: RunOutKind, d: f64, size: f64, tolerance: f64) -
         stops: [None, None],
         strip_stops: None,
         loose_stops: None,
+        picks: [0., length],
         shared: false,
         inside: mid + bisector * (face_at / 2.0),
         face_point: mid + bisector * face_at,

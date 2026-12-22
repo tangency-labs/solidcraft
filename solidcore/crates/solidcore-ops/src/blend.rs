@@ -7779,7 +7779,7 @@ fn blend_running_out(
     };
     let mut built = None;
     // The next run is last. A fill that would weld a loose solid is put
-    // back once, stopped short of it.
+    // back once, stopped short of it where it reaches that solid's edge.
     let mut runs = plans;
     runs.reverse();
     while let Some(run) = runs.pop() {
@@ -7832,6 +7832,11 @@ fn blend_running_out(
                 Ok(false)
             })?;
             if ends != [p.from, p.to] {
+                // One prism cannot stop at a pick's end and round a longer
+                // one beside it.
+                if !p.covers_picks(ends) {
+                    return Ok(None);
+                }
                 [prism.from, prism.to] = ends;
                 let Some(limited) =
                     crate::boolean::boolean(within, prism.body(p)?, crate::BooleanOp::Intersect)?

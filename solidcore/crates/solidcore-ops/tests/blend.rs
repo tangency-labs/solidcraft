@@ -7186,6 +7186,36 @@ fn a_loose_copy_does_not_change_a_round_swallowing_a_strip() {
     }
 }
 
+/// The same strip in one 50 mm part, its corner slotted through from z = 20
+/// to 30. The strip runs on past the slot, out of the round's reach.
+#[test]
+fn a_strip_past_a_slot_does_not_refuse_the_round() {
+    use solidcore_ops::{boolean::boolean, BooleanOp::Subtract, PointClass::Inside};
+    all_fixes();
+    let p = [(0., 0.), (20., 0.), (20., 20.), (0.2, 20.), (0., 19.8)];
+    let sides: Vec<_> = (0..5).map(|i| segment(p[i], p[(i + 1) % 5])).collect();
+    let mut b = swept(&sides, 50.);
+    for (at, size) in [
+        ([0.16, 19.91, 19.5], [0.3, 0.2, 1.]),
+        ([-1., 15., 20.], [6., 6., 10.]),
+    ] {
+        b = boolean(b, make_box(at, size).unwrap(), Subtract)
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(b.solid_count().unwrap(), 1);
+    let before = volume(&b);
+    let picks = [[0.2, 20., 5.], [0., 19.8, 5.]].map(|at| edge_at(&b, at));
+    blend(&b, Blend::Round, &picks, &[1.], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let want = 20. * (1. - PI / 4. - 0.02) - 0.0131;
+    let cut = before - volume(&b);
+    assert!((cut - want).abs() < 1e-6, "{cut} for {want}");
+    // the far strip stays sharp
+    let far = b.classify_point([0.11, 19.89, 40.]).unwrap();
+    assert_eq!(far, Inside);
+}
+
 /// The picks end at y = 17.624 and 22.376. A through fill runs on to the
 /// bore's wall, at 17.862 and 22.138 on the line probed. An arm from 17.7 is
 /// in its way, so each round ends with its pick. An arm from 18.5 is not.
@@ -7299,7 +7329,9 @@ fn a_round_swallowing_a_strip_keeps_a_corner_starting_beside_it() {
                 Inside,
                 "t {t} reverse {reverse} {made:?}"
             );
-            assert!(plans.is_none_or(|p| p.iter().all(|p| p.has_stops())));
+            assert!(
+                plans.is_none_or(|p| p.iter().all(solidcore::blend::run_out::RunOut::has_stops))
+            );
             if t == 0. {
                 made.unwrap();
             }
