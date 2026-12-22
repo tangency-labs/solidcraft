@@ -5804,8 +5804,18 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => None,
     };
     if let Some(c) = only.iter().flatten().find(|c| !s.doc.links.contains_key(c)) {
-        let name = s.doc.components.iter().find(|x| x.id == *c).map_or_else(|| c.to_string(), |x| x.name.clone());
-        return Err(bad(cmd, format!("{name}: that component is not linked to a design")));
+        let name = |id: u64| s.doc.components.iter().find(|x| x.id == id).map_or_else(|| id.to_string(), |x| x.name.clone());
+        // A part a linked subassembly keeps comes in through that subassembly's link only.
+        if let Some(top) = s.doc.link_keeping_component(*c) {
+            let (part, top) = (name(*c), name(top));
+            return Err(bad(
+                cmd,
+                format!(
+                    "{part} is a component of the linked subassembly {top}: update {top} instead. Update Links reads {top}'s saved design, so a change to {part} comes in once that design has it (through its own Update Links if {part} is linked there) and is saved"
+                ),
+            ));
+        }
+        return Err(bad(cmd, format!("{}: that component is not linked to a design", name(*c))));
     }
     // A batch goes on past a source it cannot read: that link keeps its bodies and is named in
     // `failed`, so the others still come in as one step (#9743).
