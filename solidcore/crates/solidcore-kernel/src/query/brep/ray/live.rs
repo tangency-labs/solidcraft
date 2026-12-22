@@ -96,8 +96,11 @@ pub fn solve_mutable_brep_point_kept(
     let solved =
         TopologySolver::brep_point_solve(k, &objects, Some(CacheObject::Brep), point, options);
     let caches = objects.into_face_caches();
+    // (#6478) `built_faces` walks a `BTreeMap` in key order, so `built_before` is sorted: a
+    // binary search, where a scan of it per face made every ray fire quadratic in the faces
+    // with a tree (a plate with many holes, solved once per blend section).
     let built = built_faces(&caches)
-        .filter(|f| !built_before.contains(f))
+        .filter(|f| built_before.binary_search(f).is_err())
         .count();
     kept.put(&key, caches, built);
     solved

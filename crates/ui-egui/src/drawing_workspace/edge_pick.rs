@@ -20,8 +20,8 @@ use solidcraft_theme::Tokens;
 use crate::{SolveApp, drawing_sheet_page::OnScreen};
 
 /// How far the pointer moves on paper, in screen points, before what is under it is looked up again
-/// (and the Dimension tool's preview laid out again).
-pub(super) const RELAYOUT_PX: f64 = 1.0;
+/// (and the Dimension tool's preview, or a dragged dimension, laid out again).
+pub(crate) const RELAYOUT_PX: f64 = 1.0;
 
 /// What a click would pick where the pointer is, looked up once for each place the pointer rests:
 /// it is shaded before the click, as a sketch shades the curve under the pointer.

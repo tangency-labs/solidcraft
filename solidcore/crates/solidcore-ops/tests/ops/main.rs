@@ -155,6 +155,8 @@ mod proof_reuse;
 mod railed;
 #[path = "../rebuild_within.rs"]
 mod rebuild_within;
+#[path = "../relief.rs"]
+mod relief;
 #[path = "../rib_tip_rounds.rs"]
 mod rib_tip_rounds;
 #[path = "../round_end_across_a_smooth_run.rs"]

@@ -299,6 +299,56 @@ fn sketches_with_later_bodies() -> (Harness, Vec<u64>) {
     (h, sketches)
 }
 
+#[test]
+fn palette_plane_finish_waits_behind_another_job_and_opens_the_picker() {
+    let (mut h, sketches) = sketches_with_later_bodies();
+    let sketch = sketches[0];
+    h.app.edit_sketch(sketch);
+    let owner = (h.app.session.uid, sketch);
+    let (job, _hold) = crate::deferred::Deferred::held("parameters.change");
+    let first = job.serial;
+    h.app.deferred = Some(job);
+    h.app.leave_sketch("sketch.finish", Some(owner));
+    assert_eq!(h.app.deferred_queue[0].0, "sketch.finish");
+    assert!(h.app.tree.redefine.is_none());
+
+    // Cancelling the job ahead of Finish must keep the queued plane request.
+    crate::operations::cancel(&mut h.app, &format!("history:{first}")).unwrap();
+    until_settled(&mut h);
+    assert!(h.app.session.active_sketch.is_none());
+    assert_eq!(h.app.tree.redefine, Some(sketch));
+    assert!(h.app.redefine_after_finish.is_none());
+}
+
+#[test]
+fn palette_plane_finish_does_not_survive_cancellation() {
+    for (queued, toast) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut h, sketches) = sketches_with_later_bodies();
+        let sketch = sketches[0];
+        h.app.edit_sketch(sketch);
+        let owner = (h.app.session.uid, sketch);
+        let (job, _hold) = crate::deferred::Deferred::held("parameters.change");
+        if queued {
+            h.app.deferred = Some(job);
+        }
+        h.app.leave_sketch("sketch.finish", Some(owner));
+        let serial = h.app.redefine_after_finish.unwrap().0;
+        assert!(h.app.heavy_waiting(serial));
+        if toast {
+            h.app.cancel_computing();
+        } else {
+            crate::operations::cancel(&mut h.app, &format!("history:{serial}")).unwrap();
+        }
+        assert!(h.app.redefine_after_finish.is_none());
+        assert_eq!(h.app.session.active_sketch, Some(sketch));
+        h.app.cancel_computing();
+        h.app.finish_sketch();
+        until_settled(&mut h);
+        assert!(h.app.session.active_sketch.is_none());
+        assert!(h.app.tree.redefine.is_none(), "an ordinary Finish must leave the picker closed");
+    }
+}
+
 /// #5435: switching editors must not leave a background restore from the first sketch that
 /// moves the second editor's marker, or make Finish restore to the first sketch's rollback.
 #[test]

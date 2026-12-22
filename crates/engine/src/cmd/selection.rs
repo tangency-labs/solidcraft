@@ -387,8 +387,10 @@ fn surface(s: Option<solidcraft_kernel::FaceSurface>, planar: Option<Vec3>) -> V
         Some(F::Cylinder { origin, axis, radius }) => json!({"type": "cylinder", "origin": origin, "axis": axis, "radius": radius}),
         Some(F::Cone { apex, axis, half_angle }) => json!({"type": "cone", "apex": apex, "axis": axis, "half_angle_deg": half_angle.to_degrees()}),
         Some(F::Sphere { center, radius }) => json!({"type": "sphere", "center": center, "radius": radius}),
+        // A lemon's ring radius is negative in the kernel (#34092); as in inspect and measure, the
+        // reply's is more than 0, its tube then wider than its ring.
         Some(F::Torus { center, axis, major, minor }) => {
-            json!({"type": "torus", "center": center, "axis": axis, "major_radius": major, "minor_radius": minor})
+            json!({"type": "torus", "center": center, "axis": axis, "major_radius": major.abs(), "minor_radius": minor})
         }
         None => match planar {
             Some(n) => json!({"type": "plane", "normal": n}),

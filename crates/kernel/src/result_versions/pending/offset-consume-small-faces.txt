@@ -1,0 +1,1 @@
+offset: solidcore-blend gains the consume plan (blend-consume-small-faces); the offset put-back shares the crate

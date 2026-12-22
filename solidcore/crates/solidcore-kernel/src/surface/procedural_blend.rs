@@ -1706,6 +1706,11 @@ impl ProceduralBlend {
         answers
     }
 
+    /// The net when it answers the current [`NetScope`] (counted as an evaluation).
+    pub(crate) fn net_if_answers(&self, k: &Kernel) -> Option<&BSplineSurface> {
+        self.evaluated_by_net(k).then_some(&self.net)
+    }
+
     /// Not upstream (#29960): the domain [`ProceduralBlend::evaluate`] clamps `uv` into:
     /// the net's ([`BSplineSurface::evaluation_domain`]) where the net answers the
     /// [`NetScope`], else the definition's ([`ProceduralBlend::definition_evaluation_domain`]).

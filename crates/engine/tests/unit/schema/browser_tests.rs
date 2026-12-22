@@ -193,7 +193,7 @@ fn browser_strict_keeps_todays_errors() {
         ("body.rename", json!({"bodies": ["Box", 5], "name": "X"})),
         ("body.rename", json!({"bodies": "Box", "name": "X"})),
         ("browser.group", json!({})),
-        ("browser.group", json!({"folder": "components"})),
+        ("browser.group", json!({"folder": "origin"})),
         ("browser.group", json!({"folder": null})),
         ("browser.group", json!({"folder": "bodies", "parent": "x"})),
         ("browser.group", json!({"folder": "bodies", "name": long})),
@@ -623,7 +623,13 @@ fn the_check_reads_each_key_as_the_handler_does() {
     assert_eq!(issues("view.apply", json!({"camera": cam(json!({"roll": "x"}))})), ["camera `roll` must be a finite number in radians"]);
     assert_eq!(issues("view.apply", json!({"camera": cam(json!({"pitch": 2}))})), ["camera `pitch` must be within ±π/2 radians (±90°)"]);
     assert_eq!(issues("view.apply", json!({"camera": cam(json!({"distance": 0}))})), ["the camera must be finite with a positive distance"]);
-    assert_eq!(issues("view.apply", json!({"camera": cam(json!({"fov": -1}))})), ["the camera must be finite with a positive distance"]);
+    for fov in [-1.0, std::f64::consts::PI, 4.0] {
+        assert_eq!(
+            issues("view.apply", json!({"camera": cam(json!({ "fov": fov }))})),
+            ["camera `fov` must be a number from 0 up to, but not including, π radians (0 is orthographic)"],
+            "fov {fov}"
+        );
+    }
     assert!(issues("view.apply", json!({"camera": {"yaw": 1}}))[0].starts_with("bad camera: missing field `target`"));
     // Neither: the handler's own message (the type leaves it to the handler).
     assert_eq!(issues("view.apply", json!({})), none);

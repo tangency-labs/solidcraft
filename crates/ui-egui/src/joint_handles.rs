@@ -922,7 +922,8 @@ mod tests {
         h.frames(2);
         let item =
             crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport).into_iter().find(|i| i.id == "occurrence.move").unwrap();
-        assert_eq!(item.label, "Move");
+        // Named as the panel it opens for a part without joints, and as in the Browser (#33258).
+        assert_eq!(item.label, "Move/Copy");
         crate::context_menu::run_item(&mut h.app, &item, Pos2::ZERO);
         h.frames(3);
         assert!(visible(&h.app));

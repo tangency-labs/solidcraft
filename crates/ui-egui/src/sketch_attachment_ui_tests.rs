@@ -1059,3 +1059,30 @@ fn redefine_panel_lights_the_plane_a_sketch_is_built_on() {
     h.step(&json!({"widget":"Use XZ plane"})).unwrap();
     assert!(highlighted(&h.app).is_empty(), "a chosen plane ends the light");
 }
+
+#[test]
+fn palette_plane_previews_without_changing_visibility_and_asks_before_finishing() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    let id = h.app.run("sketch.create", json!({"plane":"XY","offset":"7 mm"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]})).unwrap();
+    h.frames(4);
+    let field = "sketch_palette:plane";
+    h.step(&json!({"move":{"handle":field}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.hovered_sketch_plane, Some((h.app.session.uid, id)));
+    assert!(!h.app.origin_shown());
+    crate::test_support::click(&mut h, field);
+    crate::test_support::click(&mut h, "dialog:cancel");
+    assert_eq!(h.app.session.active_sketch, Some(id));
+    assert!(h.app.tree.redefine.is_none());
+    crate::test_support::click(&mut h, field);
+    crate::test_support::click(&mut h, "dialog:ok");
+    h.settle();
+    assert_eq!(h.app.session.active_sketch, None);
+    assert_eq!(h.app.tree.redefine, Some(id));
+    h.step(&json!({"widget":"Use XZ plane"})).unwrap();
+    crate::test_support::click(&mut h, "dialog:cancel");
+    assert!(matches!(h.app.session.doc.feature(id).unwrap().kind, FeatureKind::Sketch { plane: PlaneRef::Offset { .. }, .. }));
+}

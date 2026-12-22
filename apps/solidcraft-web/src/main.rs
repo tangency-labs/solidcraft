@@ -41,6 +41,8 @@ mod pointer_stream;
 mod space_mouse;
 #[cfg(target_arch = "wasm32")]
 mod tickets;
+#[cfg(any(target_arch = "wasm32", test))]
+mod unnamed_keys;
 #[cfg(all(target_arch = "wasm32", feature = "usage-stats"))]
 mod usage;
 #[cfg(target_arch = "wasm32")]
@@ -1928,6 +1930,7 @@ mod web {
                         let pointer_stream = crate::pointer_stream::install(&window, &mouse_canvas, &cc.egui_ctx);
                         crate::pen_detection::install(&mut app, &window, &cc.egui_ctx);
                         let wheel_samples = crate::wheel_samples::install(&window);
+                        crate::unnamed_keys::install(&window);
                         let api = Api::install(sender, cc.egui_ctx.clone()).map_err(|e| format!("SolidCraft browser API: {e:?}"))?;
                         let font_language = app.preferences.language.clone();
                         let linked = crate::linked::Download::start(launch.open.as_deref(), &cc.egui_ctx);

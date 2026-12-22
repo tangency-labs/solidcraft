@@ -346,16 +346,21 @@ fn narrow_gaps_cover_boss_channels_and_ignore_rib_separated_grooves() {
     assert!((widths[0] - 3.0).abs() < 1e-6 && (widths[1] - 4.0).abs() < 1e-6, "{widths:?}");
     assert_eq!(r["tool_rationalization"]["required_tools_mm"], json!([6.0]), "{r}");
 
-    // An untested blend surface whose enclosing box cannot rule out a candidate gap segment is
-    // never treated as clear air: no unproven gap is reported and narrow_gaps_checked is false.
+    // An untested blend surface only leaves the gap segments its enclosing box could reach
+    // unknown (#24333). The R1 round on the cylinder's top edge lies in x 83..97, y 38..52,
+    // z 19..20, and the 4 mm groove's segment runs along y at x = 60, z = 9, so the box rules
+    // the round out and the groove is a proven narrow_gap. A box a segment can reach still
+    // leaves it unknown: solidcore-kernel's
+    // `an_unreadable_face_only_affects_rays_that_reach_its_parameter_net` covers that case.
     let mut s = crate::session();
     plate(&mut s, 120.0, 60.0, 12.0);
     run(&mut s, "solid.box", json!({"length": 122, "width": 4, "height": 7, "corner": [-1, 10, 6], "operation": "cut"}));
     run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 8, "base": [90, 45, 12], "operation": "join"}));
     run(&mut s, "solid.fillet", json!({"edges": [[93.535534, 48.535534, 20]], "radius": 1}));
     let r = run(&mut s, "inspect.machinability", json!({"body": "Plate", "tool_diameters_mm": [6, 12]}));
-    assert_eq!(found(&r, "narrow_gap"), 0, "{r}");
-    assert_eq!(r["narrow_gaps_checked"], false, "{r}");
+    assert_eq!(found(&r, "narrow_gap"), 1, "{r}");
+    let width = r["issues"].as_array().unwrap().iter().find(|i| i["kind"] == "narrow_gap").and_then(|i| i["measured_mm"].as_f64());
+    assert!(width.is_some_and(|w| (w - 4.0).abs() < 1e-6), "{r}");
 }
 
 /// The surface kinds of the faces the reply names as not judged, sorted.

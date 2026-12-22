@@ -146,8 +146,8 @@ use crate::blend::fillet_corner::p2::{
     no_rail_curve, no_surface, patch_miss,
 };
 use crate::blend::fillet_corner::p3::{
-    CornerEnv, CornerPatchEnv, ExecutiveErrorObject, FilletCorner, FilletCornerKind,
-    FilletExecutiveData,
+    CornerEnv, CornerFilletBrep, CornerPatchEnv, ExecutiveErrorObject, FilletCorner,
+    FilletCornerKind, FilletExecutiveData,
 };
 use crate::blend::fillet_corner::topology::{
     corner_input, no_original_face, set_up, shape_not_built,
@@ -179,6 +179,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::line_closest_point;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::matrix::Matrix;
+use crate::geom::object::ObjectRef;
 use crate::geom::vector2d::Point2;
 use crate::intersect::point_class::PointClassType;
 use crate::intersect::surface_intersector::p1::{IntersectionPointType, SrfIndex, TsectPnt};
@@ -191,11 +192,12 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::brep::{BrepFaceServices, FaceCaches};
+use crate::surface::implicit::AnalyticSupport;
 use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::corner::CornerDefinition;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p7::{make_face_with_curves, FaceCurvesInput};
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
@@ -1261,6 +1263,152 @@ fn end_face_not_made(cause: SolidError) -> SolidError {
     .into_error()
 }
 
+/// The analytic surface (plane, cylinder, cone, sphere or torus) the face `face` carries, if
+/// any: what [`end_patch_surface`] reads an End's patch on its extension as.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a face not in `target`.
+fn analytic_surface_of_face(target: &Brep, face: FaceId) -> Result<Option<Surface>> {
+    Ok(target
+        .face(face)?
+        .surface
+        .as_ref()
+        .filter(|s| AnalyticSupport::of(s).is_some())
+        .cloned())
+}
+
+/// The points [`end_patch_surface`] takes along each boundary curve of an End's patch, less one.
+const END_PATCH_SAMPLES: usize = 8;
+
+/// Not upstream (tangency-labs/scx#79, SolidCraft ticket 7253): the surface of an End's patch,
+/// `copy`, the copy of its face's surface or of that surface extended, the patch bounded by
+/// `boundary`, the corner's edges' curves. An analytic face is extended by its own NURBS net
+/// continued (`surface::extend::analytic`), a B-spline on the analytic whose added spans are
+/// not the analytic's own parametrisation (a cone face that is part of a turn, continued round
+/// its axis), so [`Surface::copy_and_add_analytics`] recognises no cone in it, and the patch, a
+/// piece of the face's own cone, became a spline face beside it. Where the face's own analytic
+/// surface `analytic`, over its own domain, holds every point of the boundary (sampled) within
+/// `tol`, the corner's 3D tolerance, the patch lies on the face itself and is built on that
+/// analytic, which takes the patch's edges' 3D curves as the copy does. A patch past the face
+/// (on its continuation) keeps the copy: widened over it, the analytic would make the patch a
+/// piece of the face's own surface beyond the face, which the merge after it does not settle.
+/// Anything else is `copy` as it came.
+///
+/// # Errors
+///
+/// A cancelled or unported step of the search ([`settle_end_patch`]); any other error of it
+/// leaves the copy.
+fn end_patch_surface(
+    k: &Kernel,
+    analytic: Option<Surface>,
+    copy: Surface,
+    boundary: &[Curve],
+    tol: f64,
+) -> Result<Surface> {
+    let (Some(analytic), SurfaceKind::BSpline(_)) = (analytic, copy.kind()) else {
+        return Ok(copy);
+    };
+    let held = analytic_holding_patch(k, &analytic, &copy, boundary, tol);
+    // a cancel the search met stops the blend, whatever the search made of it
+    k.check_cancelled(OP_END_PATCH)?;
+    settle_end_patch(held, copy)
+}
+
+/// The face's analytic `analytic`, a copy of it free of the face, where its own domain holds
+/// every sampled point of `boundary` within `tol`, each also within `tol` of `copy`; `None`
+/// where a point is not held ([`end_patch_surface`]).
+///
+/// # Errors
+///
+/// Those of the copy, the domains, the evaluations and the drops.
+fn analytic_holding_patch(
+    k: &Kernel,
+    analytic: &Surface,
+    copy: &Surface,
+    boundary: &[Curve],
+    tol: f64,
+) -> Result<Option<Surface>> {
+    let analytic = analytic.copy_and_add_analytics(k)?;
+    let domain = copy.natural_uv_domain_with_nurb(k)?;
+    let own = analytic.natural_uv_domain_with_nurb(k)?;
+    let opts = DropPointOptions::default();
+    for curve in boundary {
+        let ivl = curve.natural_interval();
+        for i in 0..=END_PATCH_SAMPLES {
+            let p = curve.evaluate_point(k, ivl.evaluate(i as f64 / END_PATCH_SAMPLES as f64))?;
+            let on_copy = copy.drop_point::<NoObject>(k, p, &domain, &opts)?;
+            let on_face = analytic.drop_point::<NoObject>(k, p, &own, &opts)?;
+            if !(on_copy.success && on_copy.gap <= tol && on_face.success && on_face.gap <= tol) {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(analytic))
+}
+
+/// The End patch's surface from what [`analytic_holding_patch`] found, `held`: the analytic it
+/// found, else `copy` (main's spline copy), also where it failed, so the analytic path never
+/// turns a patch that builds into a refusal; a cancelled or unported search stops the blend.
+///
+/// # Errors
+///
+/// `held`'s error when it is a cancellation or an unported step.
+fn settle_end_patch(held: Result<Option<Surface>>, copy: Surface) -> Result<Surface> {
+    match held {
+        Ok(Some(analytic)) => Ok(analytic),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Ok(None) | Err(_) => Ok(copy),
+    }
+}
+
+/// A key for each entity of the scratch B-rep [`FilletCorner::end_patch_builds_on`] tries a face
+/// on: its kind and index, in the callers' key range (one kind per million keys).
+fn scratch_key_of(entity: EntityRef) -> ObjectRef {
+    let (kind, index) = match entity {
+        EntityRef::Face(f) => (1, f.index()),
+        EntityRef::Edge(e) => (2, e.index()),
+        EntityRef::Edgeuse(e) => (3, e.index()),
+        EntityRef::Vertex(v) => (4, v.index()),
+        EntityRef::Vertexuse(v) => (5, v.index()),
+        EntityRef::Loop(l) => (6, l.index()),
+        EntityRef::Loopuse(l) => (7, l.index()),
+        EntityRef::Faceuse(f) => (8, f.index()),
+        EntityRef::Shell(s) => (9, s.index()),
+        EntityRef::Region(r) => (10, r.index()),
+        EntityRef::Brep(_) => (11, 0),
+    };
+    ObjectRef {
+        type_code: 0,
+        key: crate::geom::attribute::ObjectKey(kind * 1_000_000 + u64::from(index)),
+    }
+}
+
+/// Not upstream (tangency-labs/scx#79): the surface an End's patch is built on, of `copy`, the
+/// copy of its face's (extended) surface main builds it on, and `on_face`, what
+/// [`end_patch_surface`] made of it. Where that is not `copy` itself (the face's own analytic),
+/// it is taken only where `builds` says the patch's face builds on it (a trial on a scratch
+/// B-rep, [`FilletCorner::end_patch_builds_on`]); a face that does not build there is built on
+/// `copy`, as main builds it, so the analytic never turns a patch that builds into a refusal.
+///
+/// # Errors
+///
+/// Those of `builds` that stop the blend (cancelled or unported).
+fn end_patch_choice(
+    copy: Surface,
+    on_face: Surface,
+    builds: impl FnOnce(&Surface) -> Result<bool>,
+) -> Result<Surface> {
+    if matches!(on_face.kind(), SurfaceKind::BSpline(_)) {
+        return Ok(on_face);
+    }
+    match builds(&on_face) {
+        Ok(true) => Ok(on_face),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Ok(false) | Err(_) => Ok(copy),
+    }
+}
+
 /// Not upstream (#2488): an End's patch keeps its
 /// definition ([`CornerDefinition::end`]): its support face's surface `support` (the face's
 /// or its extension) and the patch's boundary, the corner's edges' curves; re-certified at
@@ -1277,7 +1425,16 @@ fn keep_end_definition(
     support: &Surface,
     net: &mut Surface,
 ) -> Result<()> {
-    let mut boundary = Vec::with_capacity(edges.len());
+    keep_end_definition_of(k, &edge_curves(pseudo, edges)?, support, net)
+}
+
+/// The curves of `edges`, an End's patch's boundary.
+///
+/// # Errors
+///
+/// [`SolidError::invalid_input`] for an edge without a curve.
+fn edge_curves(pseudo: &Brep, edges: &[EdgeId]) -> Result<Vec<Curve>> {
+    let mut boundary = Vec::new();
     for &e in edges {
         let curve = pseudo
             .edge(e)?
@@ -1286,7 +1443,7 @@ fn keep_end_definition(
             .ok_or_else(|| SolidError::invalid_input(OP_END_PATCH, NULL_DEREF))?;
         boundary.push(curve.clone());
     }
-    keep_end_definition_of(k, &boundary, support, net)
+    Ok(boundary)
 }
 
 /// [`keep_end_definition`] of a patch bounded by `curves` (not upstream, #10876: a part of a
@@ -2072,6 +2229,7 @@ impl FilletCorner {
     /// [`CornerInput::EdgeWithoutCurve`] (`SM_ERR_NULL_POINTER`) for a processed edge
     /// without curve; those of the squeeze.
     pub fn calc_corner_edge_geom(&mut self, env: &mut CornerEnv<'_>) -> Result<()> {
+        self.place_run_into_end_face(env.target, env.pseudo)?;
         if self.drop_end_rib_for_global_merge(env.k, env.target, env.pseudo)? {
             env.exec.do_global_merge = true;
         }
@@ -2513,7 +2671,14 @@ impl FilletCorner {
 
             // Add a copy of this surface to the FilletCorner->m_vSurfaces array
             // Copy pSurface, when possible as an analytic surface
-            let mut new_surface = surface.copy_and_add_analytics(env.k)?;
+            let analytic = analytic_surface_of_face(env.target, face)?;
+            let boundary = edge_curves(env.pseudo.brep(), &self.edges)?;
+            let copy = surface.copy_and_add_analytics(env.k)?;
+            let on_face =
+                end_patch_surface(env.k, analytic, copy.clone(), &boundary, self.approx_tol_3d)?;
+            let mut new_surface = end_patch_choice(copy, on_face, |s| {
+                env.with_patch_env(|env| self.end_patch_builds_on(env, s))
+            })?;
             keep_end_definition(
                 env.k,
                 env.pseudo.brep(),
@@ -2555,6 +2720,73 @@ impl FilletCorner {
 
         // all done
         Ok(())
+    }
+
+    /// Not upstream (tangency-labs/scx#79): whether this End's patch face builds on `surface`
+    /// ([`FilletCorner::make_face_brep_with`]), tried on a scratch B-rep, with a kernel of its
+    /// own, so that a face that does not build leaves nothing behind (the face builder keeps
+    /// what it made before it failed). The corner's surfaces and faces are as they were after. False without a fillet
+    /// B-rep, where no face is built on any surface.
+    ///
+    /// # Errors
+    ///
+    /// A cancelled or unported face build (the trial kernel takes this kernel's cancel
+    /// token); any other failure is `false`.
+    pub(crate) fn end_patch_builds_on(
+        &mut self,
+        env: &mut CornerPatchEnv<'_, '_>,
+        surface: &Surface,
+    ) -> Result<bool> {
+        if env.fillet.is_none() {
+            return Ok(false);
+        }
+        let key_of: &dyn Fn(EntityRef) -> ObjectRef = &scratch_key_of;
+        let Ok(mut brep) = Brep::new_with_infinite_region() else {
+            return Ok(false);
+        };
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = crate::geom::attribute::AttributeStore::default();
+        let mut scratch = CornerFilletBrep {
+            brep: &mut brep,
+            notify: edge::NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: None,
+                key_of,
+            },
+        };
+        let mut note = |_: &FilletCorner| {};
+        // a kernel of its own: this one's context is lent to the edit the patch is part of
+        let mut scratch_k = Kernel {
+            tolerances: env.k.tolerances,
+            seed: env.k.seed,
+            memoize_curve_caches: env.k.memoize_curve_caches,
+            certify_geometry: env.k.certify_geometry,
+            fixes: env.k.fixes,
+            cancel: env.k.cancel.clone(),
+            ..Kernel::default()
+        };
+        let mut trial = CornerPatchEnv {
+            k: &mut scratch_k,
+            target: env.target,
+            pseudo: &mut *env.pseudo,
+            solvers: env.solvers,
+            fillet: Some(&mut scratch),
+            note_face_error: &mut note,
+        };
+        let (surfaces, faces) = (self.surfaces.len(), self.surface_faces.len());
+        self.surfaces.push(surface.clone());
+        let made = self.make_face_brep_with(&mut trial);
+        self.surfaces.truncate(surfaces);
+        self.surface_faces.truncate(faces);
+        // a cancel the trial met, whatever its failure says of it, stops the blend: the face
+        // builder may report it as a face not made, never a reason to build on the copy
+        env.k.check_cancelled(OP_END_PATCH)?;
+        match made {
+            Ok(()) => Ok(true),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(false),
+        }
     }
 
     /// [`FilletCorner::create_end_patch`] against any [`CornerPatchEnv`]:
@@ -2619,7 +2851,13 @@ impl FilletCorner {
             };
 
             // Copy pSurface, when possible as an analytic surface
-            let mut new_surface = surface.copy_and_add_analytics(env.k)?;
+            let analytic = analytic_surface_of_face(env.target, face)?;
+            let boundary = edge_curves(env.pseudo.brep(), &self.edges)?;
+            let copy = surface.copy_and_add_analytics(env.k)?;
+            let on_face =
+                end_patch_surface(env.k, analytic, copy.clone(), &boundary, self.approx_tol_3d)?;
+            let mut new_surface =
+                end_patch_choice(copy, on_face, |s| self.end_patch_builds_on(env, s))?;
             keep_end_definition(
                 env.k,
                 env.pseudo.brep(),
@@ -2944,22 +3182,48 @@ impl FilletCorner {
                 break;
             }
         }
+        // Not upstream (#34108): W is the corner's vertex, where a side edge ends (a notch
+        // between two end faces): the cap is split there, the side edge whole on W's one side
+        if cut.is_none() {
+            for (i, &e) in loop_edges.iter().enumerate() {
+                if env.pseudo.fillet_edge(e)?.edge_type == FilletEdgeType::FilletXSideFace {
+                    continue;
+                }
+                let Some(end) = edge::end_vertex(env.pseudo.brep(), e)? else {
+                    continue;
+                };
+                if env.pseudo.vertex_point(end)?.distance(cap.seam_point) <= tol {
+                    let c = curve_of(e)?;
+                    let t_end = c.natural_interval().max();
+                    cut = Some((i, c, t_end));
+                    break;
+                }
+            }
+        }
         // the seam does not meet the cap's side edges
         let (cut_at, cut_curve, t_w) =
             cut.ok_or_else(|| patch_miss(OP, CornerPatchMiss::SeamPointOffSideEdges))?;
         let ivl = cut_curve.natural_interval();
+        let at_end = t_w >= ivl.max();
         let mut head = cut_curve.copy(env.k)?;
-        head.trim(
-            env.k,
-            &mut Extent1d::from_min_max(ivl.min(), t_w),
-            TrimMode::Notify,
-        )?;
-        let mut tail = cut_curve;
-        tail.trim(
-            env.k,
-            &mut Extent1d::from_min_max(t_w, ivl.max()),
-            TrimMode::Notify,
-        )?;
+        if !at_end {
+            head.trim(
+                env.k,
+                &mut Extent1d::from_min_max(ivl.min(), t_w),
+                TrimMode::Notify,
+            )?;
+        }
+        let tail = if at_end {
+            None
+        } else {
+            let mut tail = cut_curve;
+            tail.trim(
+                env.k,
+                &mut Extent1d::from_min_max(t_w, ivl.max()),
+                TrimMode::Notify,
+            )?;
+            Some(tail)
+        };
         let s_point = env.pseudo.vertex_point(cap.split_vertex)?;
         let w_point = head.evaluate_point(env.k, head.natural_interval().max())?;
         // first part: S, the edges up to the cut, the head, then W back to S; second: S to W,
@@ -2989,7 +3253,8 @@ impl FilletCorner {
         };
         first.push(head.copy(env.k)?);
         first.push(seam_side(w_point, s_point)?);
-        let mut second: Vec<Curve> = vec![seam_side(s_point, w_point)?, tail];
+        let mut second: Vec<Curve> = vec![seam_side(s_point, w_point)?];
+        second.extend(tail);
         second.extend(rest);
         let first_on_end = first_faces.contains(&cap.end_face);
         let (end_part, wall_part) = if first_on_end {
@@ -3536,10 +3801,13 @@ impl FilletCorner {
             };
             let mapped = record.fillet_brep_edges();
             for &edge in &mapped {
-                let mut curve = context.capture_managed_curve(edge)?;
+                // Inserting the rails and side cuts can already have consumed
+                // this edge. Check the live attribute before looking up its curve,
+                // as the geometry insertion does.
                 if !context.has_attribute_edge(edge)? {
                     continue;
                 }
+                let mut curve = context.capture_managed_curve(edge)?;
                 let faces = context.managed_edge_faces(edge)?;
                 let [managed_face] = faces.as_slice() else {
                     continue;
@@ -3571,7 +3839,7 @@ pub trait CornerInsertionContext {
     /// # Errors
     /// Missing actual insertion context.
     fn begin_corner(&mut self) -> Result<()>;
-    /// Capture the managed edge's current curve before attribute filtering.
+    /// Capture the surviving managed edge's current curve.
     /// # Errors
     /// Missing actual edge or curve authority.
     fn capture_managed_curve(&mut self, edge: EdgeId) -> Result<Option<Self::CurveBinding>>;
@@ -3877,6 +4145,155 @@ pub enum EndRibDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// tangency-labs/scx#79, krev: an End's patch is built on its face's analytic only where
+    /// its face builds there; a face that does not build on it (forced here) is built on the
+    /// spline copy main builds it on, never refused for it. A copy that is already the
+    /// spline's is not tried; a cancelled trial stops the blend.
+    #[test]
+    fn an_end_patch_that_does_not_build_on_its_face_s_analytic_takes_the_spline_copy() {
+        use crate::math::Vec2;
+        let k = Kernel::default();
+        let mut plane = Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-1.0, -1.0, 2.0, 2.0),
+        );
+        plane.make_nurb().unwrap();
+        let plane = Surface::from(plane);
+        let spline = Surface::from(
+            crate::blend::fillet_section::station::as_b_spline(&k, &plane)
+                .unwrap()
+                .unwrap()
+                .into_owned(),
+        );
+        assert!(matches!(spline.kind(), SurfaceKind::BSpline(_)));
+        let is_plane = |s: &Surface| matches!(s.kind(), SurfaceKind::Plane(_));
+        let failed = || SolidError::invalid_input("test", "the face does not build");
+        // builds on the analytic: the analytic
+        let got = end_patch_choice(spline.clone(), plane.clone(), |_| Ok(true)).unwrap();
+        assert!(is_plane(&got));
+        // forced not to build, or to fail building: the copy
+        let got = end_patch_choice(spline.clone(), plane.clone(), |_| Ok(false)).unwrap();
+        assert!(!is_plane(&got));
+        let got = end_patch_choice(spline.clone(), plane.clone(), |_| Err(failed())).unwrap();
+        assert!(!is_plane(&got));
+        // the copy itself: no trial
+        let got = end_patch_choice(spline.clone(), spline.clone(), |_| {
+            panic!("no trial of the copy")
+        })
+        .unwrap();
+        assert!(!is_plane(&got));
+        // a cancelled trial stops the blend
+        let stopped = end_patch_choice(spline, plane, |_| Err(SolidError::cancelled("test")));
+        assert!(stopped.is_err_and(|e| e.is_unported_or_cancelled()));
+    }
+
+    /// rev-51: a cancel met in the trial of an End's patch on its face's analytic stops the
+    /// blend with `Cancelled`, whatever the trial's face builder reports (here the corner has no
+    /// edges, so the face is not made at all): never `false`, which would build the patch on
+    /// the spline copy. Uncancelled, the same failed trial is `false`. The corner's surfaces are
+    /// as they were after either.
+    #[test]
+    fn a_cancel_met_in_the_end_patch_trial_is_a_cancel() {
+        use crate::blend::fillet_corner::p3::IndexedSolvers;
+        use crate::geom::attribute::AttributeStore;
+        use crate::topology::topology::NotifyRecords;
+        let plane = {
+            let mut p = Plane::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                crate::math::Vec2::new(1.0, 1.0),
+                &Extent2d::from_bounds(-1.0, -1.0, 2.0, 2.0),
+            );
+            p.make_nurb().unwrap();
+            Surface::from(p)
+        };
+        let trial = |cancelled: bool| {
+            let token = crate::kernel::CancelToken::new();
+            if cancelled {
+                token.cancel();
+            }
+            let mut k = Kernel {
+                cancel: Some(token),
+                ..Kernel::default()
+            };
+            let target = Brep::new_with_infinite_region().unwrap();
+            let mut pseudo = FilletBrep::new();
+            let mut fillet = Brep::new_with_infinite_region().unwrap();
+            let (mut records, mut attributes) = (NotifyRecords::new(), AttributeStore::default());
+            let mut made = CornerFilletBrep {
+                brep: &mut fillet,
+                notify: edge::NotifyEnv {
+                    records: &mut records,
+                    attributes: &mut attributes,
+                    context: None,
+                    key_of: &scratch_key_of,
+                },
+            };
+            let mut note = |_: &FilletCorner| {};
+            let solvers: Vec<FilletSolver> = Vec::new();
+            let store = IndexedSolvers(&solvers);
+            let mut env = CornerPatchEnv {
+                k: &mut k,
+                target: &target,
+                pseudo: &mut pseudo,
+                solvers: &store,
+                fillet: Some(&mut made),
+                note_face_error: &mut note,
+            };
+            let mut corner =
+                FilletCorner::new(FilletCornerKind::NByOne, None, None, None, 1e-3, 0.1);
+            let got = corner.end_patch_builds_on(&mut env, &plane);
+            assert!(corner.surfaces.is_empty() && corner.surface_faces.is_empty());
+            got
+        };
+        assert!(
+            matches!(trial(true), Err(SolidError::Cancelled { .. })),
+            "{:?}",
+            trial(true)
+        );
+        assert!(matches!(trial(false), Ok(false)), "{:?}", trial(false));
+    }
+
+    /// rev-51 (CodeRabbit): the search for the face's analytic under an End's patch stops the
+    /// blend when it is cancelled, never builds the patch on the copy for it; any other failure
+    /// of the search leaves main's spline copy, and a patch the analytic does not hold too.
+    #[test]
+    fn a_cancelled_search_for_the_end_patch_s_analytic_stops_the_blend() {
+        let k = Kernel::default();
+        let mut plane = Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            crate::math::Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-1.0, -1.0, 2.0, 2.0),
+        );
+        plane.make_nurb().unwrap();
+        let plane = Surface::from(plane);
+        let spline = Surface::from(
+            crate::blend::fillet_section::station::as_b_spline(&k, &plane)
+                .unwrap()
+                .unwrap()
+                .into_owned(),
+        );
+        let is_plane = |s: &Surface| matches!(s.kind(), SurfaceKind::Plane(_));
+        let stopped = settle_end_patch(Err(SolidError::cancelled("test")), spline.clone());
+        assert!(stopped.is_err_and(|e| e.is_unported_or_cancelled()));
+        let failed = SolidError::invalid_input("test", "the drop failed");
+        assert!(!is_plane(
+            &settle_end_patch(Err(failed), spline.clone()).unwrap()
+        ));
+        assert!(!is_plane(
+            &settle_end_patch(Ok(None), spline.clone()).unwrap()
+        ));
+        assert!(is_plane(
+            &settle_end_patch(Ok(Some(plane)), spline).unwrap()
+        ));
+    }
 
     #[test]
     fn edge_failure_retains_completed_prefix_and_reads_live_merge_flag() {

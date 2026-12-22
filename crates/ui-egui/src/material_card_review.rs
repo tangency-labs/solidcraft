@@ -237,6 +237,13 @@ fn property_section(card: &MaterialCard, property: &Property) -> Report {
     if let Some(method) = &c.method {
         value(&mut rows, "method", Some(method.clone()), "");
     }
+    if let Some(form) = c.product_form {
+        value(&mut rows, "product_form", Some(schema_id(&form)), "");
+    }
+    if c.thickness_min_m.is_some() || c.thickness_max_m.is_some() {
+        value(&mut rows, "thickness_min_m", c.thickness_min_m.map(|v| v.to_string()), "m");
+        value(&mut rows, "thickness_max_m", c.thickness_max_m.map(|v| v.to_string()), "m");
+    }
     rows.push(Report::line("source", tr!("ui.material_review.source")));
     if let Some(source) = card.sources.iter().find(|s| s.id == property.source_id) {
         rows.push(Report::line("source_title", &source.title));
@@ -270,8 +277,17 @@ fn data_rows(rows: &mut Vec<Report>, data: &PropertyData) {
         PropertyData::ThermalExpansion { per_k, .. } => numbers(rows, "α1, α2, α3", per_k, "K⁻¹"),
         PropertyData::SpecificHeat { j_kg_k } => numbers(rows, "c", &[*j_kg_k], "J/(kg·K)"),
         PropertyData::ElongationBreak { ratio } => numbers(rows, "A", &[*ratio], "1"),
-        PropertyData::ProofStress { pa } | PropertyData::FlexuralStrength { pa } => numbers(rows, "σ", &[*pa], "Pa"),
-        PropertyData::FlexuralModulus { pa } | PropertyData::TensileModulus { pa } => numbers(rows, "E", &[*pa], "Pa"),
+        PropertyData::ProofStress { pa } | PropertyData::FlexuralStrength { pa } | PropertyData::CompressiveYieldStrength { pa } => {
+            numbers(rows, "σ", &[*pa], "Pa");
+        }
+        PropertyData::FlexuralModulus { pa } | PropertyData::TensileModulus { pa } | PropertyData::CompressionModulus { pa } => {
+            numbers(rows, "E", &[*pa], "Pa");
+        }
+        PropertyData::ShearModulus { pa } => numbers(rows, "G", &[*pa], "Pa"),
+        PropertyData::BearingUltimateStrength { pa, edge_distance_ratio } | PropertyData::BearingYieldStrength { pa, edge_distance_ratio } => {
+            numbers(rows, "σ", &[*pa], "Pa");
+            value(rows, "e/D", Some(edge_distance_ratio.to_string()), "");
+        }
         PropertyData::Hardness { scale, value: number } => value(rows, &schema_id(scale), Some(number.to_string()), ""),
         PropertyData::HeatDeflection { k, load_pa } => {
             numbers(rows, "T", &[*k], "K");

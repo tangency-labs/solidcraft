@@ -89,6 +89,31 @@ fn ok_computes_off_the_window_thread_saying_so_then_applies() {
 }
 
 #[test]
+fn pipe_keeps_its_path_while_ok_computes() {
+    let mut h = Harness::new();
+    let mut sketch = || {
+        let id = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[0,40]],"ids":["path"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        id
+    };
+    let (first, second) = (sketch(), sketch());
+    h.app.start("solid.pipe");
+    assert!(crate::browser::pick_sketch_into_dialog(&mut h.app, first));
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    h.app.viewport.hover =
+        Some(crate::viewport::Hit::SketchCurve { sketch: first, id: "path".into(), straight: true, point: cad_values::Vec3::ZERO, ink_frame: None });
+    assert!(!crate::sketch_modify_ui::double_click_entities(&mut h.app));
+    assert!(!crate::browser::pick_sketch_into_dialog(&mut h.app, second));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [crate::selection::curve_pick("path", first, None)]);
+    finish.send(prepared).ok().unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.model.state().bodies.len(), 1);
+}
+
+#[test]
 fn cancel_while_computing_applies_nothing() {
     let mut h = square_on_a_block();
     let prepared = result(&h);

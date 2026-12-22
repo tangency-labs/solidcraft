@@ -65,6 +65,8 @@ pub struct EdgeHit {
 /// A body's edge names and face names, worked out once for every edge name looked up on it.
 pub(crate) struct BodyEdges {
     pub(crate) mesh: Arc<Mesh>,
+    // Exact incidence for B-reps; mesh bodies retain their saved mesh-edge convention.
+    edge_faces: Vec<Vec<usize>>,
     edges: Arc<naming::EdgeNameIndex>,
     faces: Arc<Names>,
 }
@@ -80,7 +82,14 @@ pub(crate) enum EdgeMatch {
 
 impl BodyEdges {
     pub(crate) fn new(b: &ModelBody) -> BodyEdges {
-        BodyEdges { mesh: b.mesh(), edges: naming::edge_name_index(b), faces: naming::names(b) }
+        let mesh = b.mesh();
+        let edge_faces = if b.body.is_mesh() {
+            mesh.edge_faces.iter().map(|fs| fs.iter().map(|f| *f as usize).collect()).collect()
+        } else {
+            let topology = b.body.topology();
+            (0..topology.edge_count()).map(|e| topology.edge_faces(e)).collect()
+        };
+        BodyEdges { mesh, edge_faces, edges: naming::edge_name_index(b), faces: naming::names(b) }
     }
 
     /// Edge `i`'s persistent name.
@@ -91,7 +100,7 @@ impl BodyEdges {
     /// Whether edge `i`'s name follows exact history: the faces it separates do, and it isn't one
     /// of several edges between them, numbered by where they lie.
     pub(crate) fn verified(&self, i: usize) -> bool {
-        self.mesh.edge_faces.get(i).is_some_and(|fs| fs.iter().all(|f| self.faces.verified(*f as usize)))
+        self.edge_faces.get(i).is_some_and(|fs| fs.iter().all(|f| self.faces.verified(*f)))
             && self.edges.names.get(i).is_some_and(|n| strip_edge_number(n).len() == n.len())
     }
 
@@ -106,9 +115,9 @@ impl BodyEdges {
         let wanted = strip_edge_number(name);
         let read = WantedEdge::read(wanted);
         let mut best: Option<(Match, Vec<usize>)> = None;
-        for (i, fs) in self.mesh.edge_faces.iter().enumerate() {
+        for (i, fs) in self.edge_faces.iter().enumerate() {
             let [fa, fb] = fs.as_slice() else { continue };
-            let Some(level) = read.matches(&self.faces, *fa as usize, *fb as usize) else { continue };
+            let Some(level) = read.matches(&self.faces, *fa, *fb) else { continue };
             keep_best(&mut best, level, i);
         }
         let (level, cands) = best?;
@@ -2675,6 +2684,37 @@ pub fn coplanar_level_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceH
     (held.len() > 1 && held.iter().all(|(_, other)| solidcraft_kernel::planar::same_plane(plane, other))).then_some(*first)
 }
 
+/// For a plane read from a face whose name several bodies' faces carry, saved without its body
+/// (before #33219): the first of those faces, when every one is flat, all lie on one plane and
+/// all face the same way, so each of them gives the same plane. The halves of a split box share
+/// their side faces so; their cut faces face each other and are not told apart. The hit's point
+/// is the saved point `p`, which need not lie on the face. `None` for fewer than two such faces.
+pub(crate) fn same_plane_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() || name.is_empty() || legacy_name(name).is_some() {
+        return None;
+    }
+    let mut first: Option<(FaceHit, _)> = None;
+    let mut several = false;
+    for (body, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
+        let names = naming::names(b);
+        for face in (0..names.faces.len()).filter(|&f| crate::history_names::matches(&names, f, name).is_some_and(exactly)) {
+            let plane = b.body.planar_face(face)?;
+            match &first {
+                None => first = Some((FaceHit { body, face, point: p, verified: names.verified(face), on_point: false }, plane)),
+                Some((_, one)) => {
+                    let normal = |plane| solidcraft_kernel::planar::plane_normal(plane).into();
+                    if !solidcraft_kernel::planar::same_plane(one, &plane) || !solidcraft_kernel::points::same_direction(normal(one), normal(&plane))
+                    {
+                        return None;
+                    }
+                    several = true;
+                }
+            }
+        }
+    }
+    first.filter(|_| several).map(|(hit, _)| hit)
+}
+
 /// For a surface-level reference saved under a numbered piece (`stem#k`, `stem#[…]#k`: only its
 /// number told it from pieces nothing else told apart): the one face of that stem the saved point
 /// `p` lies on. An edit can leave the face whole again, or split it otherwise, so the number ranks
@@ -2728,7 +2768,9 @@ pub fn merged_surface_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceH
             if !names.verified(face) || !matches!(crate::history_names::matches(&names, face, name), Some(crate::history_names::Match::Alias)) {
                 continue;
             }
-            solidcraft_kernel::face_surface(&b.body, face)?;
+            // A lemon (a turned barrel's side, #34092) is not found here, as before it was read as
+            // a torus.
+            solidcraft_kernel::face_surface(&b.body, face).filter(|s| !s.is_lemon())?;
             let Some((_, point)) = on_face(b, face, p) else { continue };
             if found.is_some() {
                 return None;
@@ -2771,7 +2813,8 @@ pub fn whole_again_surface_face(st: &ModelState, name: &str, p: Vec3) -> Option<
     }
     let (body, face, verified) = found?;
     let b = st.bodies.get(body)?;
-    let surface = solidcraft_kernel::face_surface(&b.body, face)?;
+    // A lemon (a turned barrel's side, #34092) is not found here, as before it was read as a torus.
+    let surface = solidcraft_kernel::face_surface(&b.body, face).filter(|s| !s.is_lemon())?;
     let (foot, _) = solidcraft_kernel::datum::surface_foot_and_normal(surface, p).ok()?;
     let (face, point) = on_face(b, face, foot)?;
     Some(FaceHit { body, face, point, verified, on_point: false })
@@ -3241,6 +3284,12 @@ pub fn face_has_name(b: &ModelBody, index: usize, name: &str) -> bool {
 fn body_has_exact_face_named(b: &ModelBody, name: &str) -> bool {
     let names = naming::names(b);
     (0..names.faces.len()).any(|i| crate::history_names::matches(&names, i, name).is_some_and(exactly))
+}
+
+/// Whether several solid bodies have a face the stored name matches directly, as the halves of a
+/// split do: only the saved point or the saved body tells those faces apart.
+pub(crate) fn several_bodies_have_face(st: &ModelState, name: &str) -> bool {
+    legacy_name(name).is_none() && st.bodies.iter().filter(|b| !b.body.is_mesh() && body_has_exact_face_named(b, name)).nth(1).is_some()
 }
 
 /// Whether some face of a body is exactly the face a stored name names (see [`face_has_name`]).
@@ -4215,6 +4264,35 @@ mod tests {
         assert_eq!(naming::names(&body).faces[hit.face], "F1:side#[F5:side:l1]");
         for p in [Some(Vec3::new(10., 3., 4.)), Some(Vec3::new(-10., 0., 0.)), None] {
             assert!(locate("F1:side", p).is_none(), "no piece or two pieces still ask: {p:?}");
+        }
+    }
+
+    #[test]
+    fn body_edges_match_exact_incidence_independently_of_reference_mesh() {
+        use crate::history_names::FaceInfo;
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
+        let mut body = ModelBody::new("Block".into(), solid, 1);
+        let mut faces = Names::default();
+        faces.faces = Arc::new((0..6).map(|f| format!("F1:face:{f}")).collect());
+        faces.info = (0..6).map(|_| FaceInfo { verified: true, ..FaceInfo::default() }).collect();
+        body.names = NameCell::saved(Arc::new(faces), None);
+        let mut named = BodyEdges::new(&body);
+        // A box has 12 edges, each the intersection of exactly two of its six planes.
+        // A reference tessellation omitting edge samples (and thus mesh incidence) must
+        // still resolve all 12 exact edges, with the same names and verified status.
+        // The old implementation loses all fallback matches after this mesh change.
+        Arc::make_mut(&mut named.mesh).edge_faces.clear();
+        assert_eq!(named.edge_faces.len(), 12);
+        for edge in 0..12 {
+            let fs = body.body.topology().edge_faces(edge);
+            assert_eq!(fs.len(), 2);
+            let mut parts = fs.iter().map(|f| format!("F1:face:{f}")).collect::<Vec<_>>();
+            parts.sort();
+            assert_eq!(named.name(edge), Some(parts.join("|").as_str()));
+            assert!(named.verified(edge));
+            // Reverse the order to bypass the direct name index and exercise incidence.
+            parts.reverse();
+            assert!(matches!(named.matching(&parts.join("|")), Some(EdgeMatch::Edge(i)) if i == edge));
         }
     }
 

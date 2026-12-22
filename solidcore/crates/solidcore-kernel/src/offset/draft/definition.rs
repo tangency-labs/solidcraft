@@ -821,7 +821,9 @@ pub fn wall_of(
 /// surface is linear across, so the distance is the larger of the two rows', each a row of
 /// `net` against its offset section ([`offset_bound`] of the row swept along the wall's
 /// straight direction, against the wall's net offset by the row's distance), plus the
-/// rounding of continuing the source to the wall. Infinite where a row is not certified.
+/// rounding of continuing the source to the wall. Infinite where a row is not certified. A
+/// rational net (the turned offsets of a circle's arc, #28777 review) is linear across where the
+/// two points of each of its rows carry one weight, which it must.
 ///
 /// # Errors
 ///
@@ -829,7 +831,9 @@ pub fn wall_of(
 pub fn wall_distance(k: &Kernel, wall: &Wall, net: &Nurb) -> Result<f64> {
     let shape = |why| SolidError::invalid_input(OP, why);
     let (pg, qg) = net.degrees();
-    if qg != 1 || net.m() != 1 || net.v_knots() != wall.net.v_knots() || net.is_rational() {
+    let one_weight = |row: &[CPoint]| matches!(row, [a, b] if a.w == b.w);
+    if qg != 1 || net.m() != 1 || net.v_knots() != wall.net.v_knots() || !net.rows().all(one_weight)
+    {
         return Err(shape("a drafted wall's net is ruled between two rows"));
     }
     let (Some(&a0), Some(&b0)) = (wall.net.row(0)?.first(), wall.net.row(0)?.get(1)) else {
@@ -844,7 +848,8 @@ pub fn wall_distance(k: &Kernel, wall: &Wall, net: &Nurb) -> Result<f64> {
                 .get(column)
                 .ok_or_else(|| shape("a drafted wall's net is ruled between two rows"))?;
             // the row stands at its own end of the wall: swept to the other end
-            let s = if column == 0 { 1.0 } else { -1.0 };
+            let w = if c.w == NOW { 1.0 } else { c.w };
+            let s = if column == 0 { w } else { -w };
             let other = CPoint {
                 x: c.x + s * along.x,
                 y: c.y + s * along.y,

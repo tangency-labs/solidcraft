@@ -128,6 +128,14 @@ pub fn insert_knot_with(
     {
         return Err(SegmentError::Input("knots must be finite and not decrease"));
     }
+    // Every insertion factor divides by a difference of two knots: a vector whose whole span
+    // overflows (knots near ±f64::MAX) would make one infinite and its factor 0, a wrong
+    // curve with finite points. Its span finite, every difference of two of its knots is.
+    if let (Some(first), Some(last)) = (knots.first(), knots.last()) {
+        if !(last - first).is_finite() {
+            return Err(SegmentError::Input("knots must span a range a float holds"));
+        }
+    }
     let k = crate::find_span(knots, p, n, u).ok_or(SegmentError::Knot(u))?;
     let kn = |i: usize| knots.get(i).copied().unwrap_or(0.0);
     let pt = |i: usize| ctrl.get(i).copied().unwrap_or([0.0; 4]);

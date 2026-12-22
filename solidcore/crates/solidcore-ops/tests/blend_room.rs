@@ -2057,3 +2057,474 @@ fn a_round_wider_than_a_low_step_keeps_its_foot_or_rolls_past_it_onto_the_floor(
         }
     }
 }
+
+/// #36291: a 0.4 x 0.4 pin on a step 0.2 high, 0.5 to 0.9 from the step's top edge, inside the
+/// strip a round of 1 rolled past the step's foot takes off, and a 0.5 x 2 block on a step 0.5
+/// high, 0.75 to 1.25 from the edge, inside the strip a chamfer of 2 keeping the foot takes off.
+/// Both were left hanging in the air, a second solid. What stands there keeps the material
+/// under it: the part stays one solid, less what the blend takes off a bare step but for the
+/// column under the footprint, the pin's in the middle of the step or flush with its end. At
+/// `u` past where it leaves the top (1 from the edge) the round has dropped
+/// `1 - sqrt(1 - u^2)`, less than the step's height under all of the pin (`u` from 0.1 to 0.5);
+/// at `x` from the edge the chamfer has dropped `h (1 - x / d)`. A pocket 0.1 deep beside the
+/// pin, as far from the edge, is cut through as before: of its 0.4 x 0.4 only what the round
+/// takes under the pocket's floor goes, the drop less 0.1 where that is over 0 (from
+/// `u = sqrt(0.19)`). A peg on the step's side wall alone loses all that holds it to the round
+/// and comes loose, two pieces: the pin beside it stays joined all the same. (The round's tool,
+/// which closes through the air past the side wall, takes a nick of the peg's foot too.) A pin
+/// 0.2 to 0.6 from the edge at its middle stands over the point the blend's piece is found by:
+/// `u` from 0.4 to 0.8, the drop the step's whole height from 0.6. A block 0.4 to 0.9 from the
+/// edge there, under the chamfer, keeps `2 int 0.5 (1 - x / 2) = 0.3375`.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+#[test]
+fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
+    all_fixes();
+    // the area under a circle of radius 1 from its top's height: the integral of the drop
+    let dropped = |u: f64| u - 0.5 * (u * (1.0 - u * u).sqrt() + u.asin());
+    let step = |h: f64| {
+        prism(
+            &[
+                (0.0, 0.0),
+                (20.0, 0.0),
+                (20.0, 10.0),
+                (10.0, 10.0),
+                (10.0, 10.0 + h),
+                (0.0, 10.0 + h),
+            ],
+            20.0,
+        )
+    };
+    let block = |x: (f64, f64), y: (f64, f64), z: (f64, f64)| {
+        let line = |a: (f64, f64), b: (f64, f64)| sweep::Curve::Line {
+            start: [a.0, a.1, z.0],
+            end: [b.0, b.1, z.0],
+        };
+        let ring = [(x.0, y.0), (x.1, y.0), (x.1, y.1), (x.0, y.1)];
+        let sides: Vec<_> = (0..4).map(|i| line(ring[i], ring[(i + 1) % 4])).collect();
+        sweep::extrude(
+            &sides,
+            [0.0, 0.0, 1.0],
+            z.1 - z.0,
+            0.0,
+            sweep::DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let joined = |a: Body, b: Body, op| boolean::boolean(a, b, op).unwrap().unwrap();
+    let union = BooleanOp::Union;
+    let round = step_round_taken(1.0, 0.2, false) * 20.0;
+    let pin_column = 0.4 * (dropped(0.5) - dropped(0.1));
+    let u = 0.19_f64.sqrt();
+    let under_pocket = 0.4 * ((dropped(0.5) - dropped(u)) - 0.1 * (0.5 - u));
+    let pocket_strip = 0.4 * (dropped(0.5) - dropped(0.1));
+    let middle_column = 0.4 * (dropped(0.6) - dropped(0.4) + 0.2 * 0.2);
+    // out from the foot by 0.1 at 45 degrees, `out` across and up, then on to 0.2 at 45 degrees
+    // from the edge: how far past the side wall the round's tool runs, over the peg's height
+    let out = 0.1 * std::f64::consts::FRAC_1_SQRT_2;
+    let (low, high) = (0.05, 0.15);
+    let slope = out / (0.2 + out);
+    let peg_nick = 0.5 * (out * out - low * low)
+        + out * (high - out)
+        + 0.5 * slope * (high - out) * (high - out);
+    for (label, kind, h, size, overflow, stands, pocket, solids, want_taken) in [
+        (
+            "pin, round",
+            Blend::Round,
+            0.2,
+            1.0,
+            EdgeOverflow::RollPast,
+            ((9.1, 9.5), (5.0, 5.4)),
+            false,
+            1,
+            round - pin_column,
+        ),
+        (
+            "pin flush with the end, round",
+            Blend::Round,
+            0.2,
+            1.0,
+            EdgeOverflow::RollPast,
+            ((9.1, 9.5), (0.0, 0.4)),
+            false,
+            1,
+            round - pin_column,
+        ),
+        (
+            "pin and pocket, round",
+            Blend::Round,
+            0.2,
+            1.0,
+            EdgeOverflow::RollPast,
+            ((9.1, 9.5), (5.0, 5.4)),
+            true,
+            1,
+            round - pin_column - pocket_strip + under_pocket,
+        ),
+        (
+            "pin, and a peg nothing holds, round",
+            Blend::Round,
+            0.2,
+            1.0,
+            EdgeOverflow::RollPast,
+            ((9.1, 9.5), (5.0, 5.4)),
+            false,
+            2,
+            round - pin_column + peg_nick,
+        ),
+        (
+            "pin at the middle of the edge, round",
+            Blend::Round,
+            0.2,
+            1.0,
+            EdgeOverflow::RollPast,
+            ((9.4, 9.8), (9.8, 10.2)),
+            false,
+            1,
+            round - middle_column,
+        ),
+        (
+            "block at the middle of the edge, chamfer",
+            Blend::Chamfer,
+            0.5,
+            2.0,
+            EdgeOverflow::KeepEdges,
+            ((9.1, 9.6), (9.0, 11.0)),
+            false,
+            1,
+            20.0 * 0.5 * 2.0 * 0.5 - 0.3375,
+        ),
+        (
+            "block, chamfer",
+            Blend::Chamfer,
+            0.5,
+            2.0,
+            EdgeOverflow::KeepEdges,
+            ((8.75, 9.25), (5.0, 7.0)),
+            false,
+            1,
+            20.0 * 0.5 * 2.0 * 0.5 - 0.25,
+        ),
+    ] {
+        let top = 10.0 + h;
+        // (the section is in xy, extruded along z: what stands is along y from the step's top)
+        let mut b = joined(
+            step(h),
+            block(stands.0, (top - 0.05, top + 3.0), stands.1),
+            union,
+        );
+        if pocket {
+            b = joined(
+                b,
+                block((9.1, 9.5), (top - 0.1, top + 1.0), (12.0, 12.4)),
+                BooleanOp::Subtract,
+            );
+        }
+        if solids == 2 {
+            // on the step's side wall alone, clear of the floor and the top
+            b = joined(b, block((9.9, 10.5), (10.05, 10.15), (14.0, 15.0)), union);
+        }
+        let before = b.volume(1e-12).unwrap();
+        let e = edge_at(&b, [10.0, top, 10.0]);
+        let options = BlendOptions {
+            edge_overflow: overflow,
+            ..BlendOptions::default()
+        };
+        blend_with(&b, kind, &[e], &[size], &[], Corners::Filled, options)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        assert_eq!(b.solid_count().unwrap(), solids, "{label}");
+        let taken = before - b.volume(1e-12).unwrap();
+        assert!(
+            (taken - want_taken).abs() < 1e-8 * before,
+            "{label}: took {taken}, not {want_taken}"
+        );
+    }
+}
+
+/// The section a round (or with `chamfer`, a chamfer) of size `r` on both edges of a 45 degree
+/// strip takes off, the strip cut `c` back along both sides of the corner of a top (y = 20) and
+/// a front (x = 0), the bands into the strip together wider than it.
+///
+/// - The round's ball rolls off the strip onto the top and the front: it is the round of their
+///   corner, as if the strip were not there, `(1 - pi/4) r^2` off the square corner, less the
+///   strip's triangle `c^2 / 2` already gone. Its ball, centre `(r, 20 - r)`, stays clear of the
+///   strip (`(2 r - c) / sqrt 2 >= r` for `r >= c / (2 - sqrt 2)`, which is where the bands meet).
+/// - The chamfers meet each other in a crease, what their two prisms take off together: the
+///   polygon of the part's outline from the first chamfer's contact on the top `(c + r, 20)` to
+///   the strip's edges and on down the front to the second's `(0, 20 - c - r)`, and back along
+///   the second chamfer to where the chamfers' lines cross and along the first, its area by the
+///   shoelace formula. Each chamfer's other contact lies `r` along the strip from its edge.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn strip_blends_taken(c: f64, r: f64, chamfer: bool) -> f64 {
+    if !chamfer {
+        return (1.0 - std::f64::consts::FRAC_PI_4) * r * r - 0.5 * c * c;
+    }
+    let line = |p: (f64, f64), q: (f64, f64)| p.0 * q.1 - q.0 * p.1;
+    let (e1, e2) = ((c, 20.0), (0.0, 20.0 - c));
+    let s = std::f64::consts::FRAC_1_SQRT_2 * r;
+    let (t1, u1) = ((c + r, 20.0), (c - s, 20.0 - s));
+    let (t2, u2) = ((0.0, 20.0 - c - r), (s, 20.0 - c + s));
+    // the chamfers' lines t1-u1 and t2-u2 crossing
+    let (dx1, dy1, dx2, dy2) = (u1.0 - t1.0, u1.1 - t1.1, u2.0 - t2.0, u2.1 - t2.1);
+    let den = dx1 * dy2 - dy1 * dx2;
+    let t = ((t2.0 - t1.0) * dy2 - (t2.1 - t1.1) * dx2) / den;
+    let x = (t1.0 + dx1 * t, t1.1 + dy1 * t);
+    let ring = [t1, e1, e2, t2, x];
+    let twice: f64 = (0..5).map(|i| line(ring[i], ring[(i + 1) % 5])).sum();
+    0.5 * twice.abs()
+}
+
+/// Both edges of a narrow strip blended wider than it is (a 20 cube's corner cut `c` at 45
+/// degrees, both the strip's edges rounded or chamfered `r`): the two bands together cover the
+/// strip, and it is swallowed. Refused before: the chamfers as their bands overlap (naming
+/// `c / sqrt 2`), the rounds failing to sew. The rounds' ball rolls off the strip onto the top
+/// and the front, one round of their corner: the strip and its two edges go and the round and
+/// its two rails come, the strip's ends on the end faces becoming the round's (7 faces, 15
+/// edges, 10 vertices, as before). The chamfers meet each other in a crease: the strip goes and
+/// the two chamfers come (8 faces); the strip's two edges go and each chamfer's edge on its other
+/// face and the crease come, and each end face gets the two chamfers' ends for the strip's one
+/// (18 edges); the strip's 4 vertices go and the 6 ends of those three edges come (12
+/// vertices). The volume taken is [`strip_blends_taken`] along the 20.
+#[test]
+fn both_edges_of_a_strip_blended_wider_than_it_swallow_it() {
+    all_fixes();
+    for (c, r) in [(0.2, 1.0), (0.5, 2.0)] {
+        for (kind, counts) in [(Blend::Round, [7, 15, 10]), (Blend::Chamfer, [8, 18, 12])] {
+            let b = prism(
+                &[
+                    (0.0, 0.0),
+                    (20.0, 0.0),
+                    (20.0, 20.0),
+                    (c, 20.0),
+                    (0.0, 20.0 - c),
+                ],
+                20.0,
+            );
+            let before = b.volume(1e-12).unwrap();
+            let edges = [
+                edge_at(&b, [c, 20.0, 10.0]),
+                edge_at(&b, [0.0, 20.0 - c, 10.0]),
+            ];
+            let label = format!("{kind:?} {r} on a strip cut {c}");
+            blend(&b, kind, &edges, &[r, r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            assert_eq!(b.counts().unwrap(), counts, "{label}");
+            let want = before - 20.0 * strip_blends_taken(c, r, kind == Blend::Chamfer);
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "{label}: volume {got} vs {want}"
+            );
+        }
+    }
+}
+
+/// Both vertical edges of a box's 15 wide end rounded 10 (SolidCraft #4782, the rig's
+/// `4782-fillet-two-end-verticals-past-a-full-round`): their bands into the end overlap (twice
+/// 10 is more than 15), but the faces beyond it, the box's sides, are parallel, so no corner lies past the end
+/// for a ball to roll onto and nothing is swallowed. Past the full round (7.5, half the width)
+/// the rounds are the executives' to refuse, as on main, naming the full round's radius, which
+/// builds.
+#[test]
+fn both_edges_of_a_box_end_past_its_full_round_are_still_refused() {
+    all_fixes();
+    let b = make_box([0.0, 0.0, 0.0], [80.0, 15.0, 20.0]).unwrap();
+    let edges = [
+        edge_at(&b, [80.0, 0.0, 10.0]),
+        edge_at(&b, [80.0, 15.0, 10.0]),
+    ];
+    let refused = blend(
+        &b,
+        Blend::Round,
+        &edges,
+        &[10.0, 10.0],
+        &[],
+        Corners::Filled,
+    );
+    let Err(Error::TooLarge { size, .. }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(size > 7.4 && size <= 7.5, "{size}");
+    blend(
+        &b,
+        Blend::Round,
+        &edges,
+        &[size, size],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// brep-bench `fillet/round-swallowing-a-tiny-face`: a 10 x 10 x 5 block whose x = 10, y = 10
+/// upright edge is broken by a 45 degree flat 0.0001 back along each side, the flat's two edges
+/// rounded 1 together. The flat is swallowed and the ball rolls onto the block's sides: one
+/// quarter cylinder about (9, 9), as on the block whose edge is not broken. Volume
+/// `5 (100 - (1 - pi/4))` = 498.9269908169872 (the flat's triangle, 5e-9 x 5, is within what the
+/// round takes off); the block's 7 faces less the flat plus the round (7), 15 edges, 10 vertices.
+#[test]
+fn a_round_of_a_tiny_flat_s_edges_swallows_it() {
+    all_fixes();
+    let b = prism(
+        &[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 9.9999),
+            (9.9999, 10.0),
+            (0.0, 10.0),
+        ],
+        5.0,
+    );
+    let edges = [
+        edge_at(&b, [10.0, 9.9999, 2.5]),
+        edge_at(&b, [9.9999, 10.0, 2.5]),
+    ];
+    blend(&b, Blend::Round, &edges, &[1.0, 1.0], &[], Corners::Filled).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    assert_eq!(b.counts().unwrap(), [7, 15, 10]);
+    let want = 5.0 * (100.0 - (1.0 - std::f64::consts::FRAC_PI_4));
+    let got = b.volume(1e-12).unwrap();
+    assert!((got - want).abs() < 1e-9 * want, "volume {got} vs {want}");
+}
+
+/// A 20 cube's top front and right edges and its front-right upright edge, that upright edge cut
+/// `c` back along both sides by a vertical face, rounded `r` all five (the top's three, the cut's
+/// two uprights): the corner of three rounds the executives refused (the corner not built, or
+/// the bands overlapping). The ball rolls off the cut face onto the front and the right: the cut
+/// is swallowed, and the part is the cube's corner rounded as if it were not there, the rounds
+/// of the three edges meeting in a ball. Each round takes `(1 - pi/4) r^2` per length over the
+/// `l - r` outside the corner's cube, the corner's cube `r^3` less its ball's eighth
+/// `(pi/6) r^3`, and the cut's prism `c^2 l / 2` was gone already; its ball, `r` in from both
+/// faces, is clear of the cut for `r >= c / (2 - sqrt 2)`. The cube's 6 faces, the three rounds
+/// and the ball (10); its 12 edges less the three rounded, each round's two rails and its arc on
+/// the face it ends on, and the ball's three edges with the rounds (21); its 8 vertices less the
+/// corner and the rounded edges' far ends, the rails' ends (13).
+#[test]
+fn a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge() {
+    all_fixes();
+    let l = 20.0;
+    for (c, r) in [(0.2, 1.0), (0.5, 2.0)] {
+        let b = prism(&[(0.0, 0.0), (l - c, 0.0), (l, c), (l, l), (0.0, l)], l);
+        let before = b.volume(1e-12).unwrap();
+        let edges = [
+            edge_at(&b, [0.5 * l, 0.0, l]),
+            edge_at(&b, [l - 0.5 * c, 0.5 * c, l]),
+            edge_at(&b, [l, 0.5 * l, l]),
+            edge_at(&b, [l - c, 0.0, 0.5 * l]),
+            edge_at(&b, [l, c, 0.5 * l]),
+        ];
+        let label = format!("r {r} on a cut of {c}");
+        blend(&b, Blend::Round, &edges, &[r; 5], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        let got = b.volume(1e-12).unwrap();
+        let pi = std::f64::consts::PI;
+        let taken = 3.0 * (1.0 - pi / 4.0) * r * r * (l - r) + r * r * r * (1.0 - pi / 6.0)
+            - 0.5 * c * c * l;
+        let want = before - taken;
+        assert_eq!(b.counts().unwrap(), [10, 21, 13], "{label}");
+        assert!(
+            (got - want).abs() < 1e-9 * want,
+            "{label}: volume {got} vs {want}"
+        );
+    }
+}
+
+/// The corner of [`a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge`] with a cut too
+/// wide for the rounds to swallow (c = 1, r = 1): the corner's ball, `r` in from both faces, would
+/// reach the cut (`(2 r - c) / sqrt 2 < r` for `r < c / (2 - sqrt 2) = 1.707`), and the uprights'
+/// bands into the cut, `r tan(22.5 deg) = 0.414` each, leave a strip of its `sqrt 2` width. So the
+/// cut is not taken out: whatever the executives make of the corner (they build it here, as on
+/// main), the cut's face is still there at its middle, and the result is not the cube corner's
+/// round of the swallowing case.
+#[test]
+fn a_corner_of_rounds_does_not_swallow_a_cut_its_ball_would_reach() {
+    all_fixes();
+    let (l, c, r) = (20.0, 1.0, 1.0);
+    let b = prism(&[(0.0, 0.0), (l - c, 0.0), (l, c), (l, l), (0.0, l)], l);
+    let before = b.volume(1e-12).unwrap();
+    let edges = [
+        edge_at(&b, [0.5 * l, 0.0, l]),
+        edge_at(&b, [l - 0.5 * c, 0.5 * c, l]),
+        edge_at(&b, [l, 0.5 * l, l]),
+        edge_at(&b, [l - c, 0.0, 0.5 * l]),
+        edge_at(&b, [l, c, 0.5 * l]),
+    ];
+    if blend(&b, Blend::Round, &edges, &[r; 5], &[], Corners::Filled).is_ok() {
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let middle = [l - 0.5 * c, 0.5 * c, 0.5 * l];
+        assert_eq!(b.classify_point(middle).unwrap(), PointClass::OnBoundary);
+        let pi = std::f64::consts::PI;
+        let swallowed =
+            l * l * l - 3.0 * (1.0 - pi / 4.0) * r * r * (l - r) - r * r * r * (1.0 - pi / 6.0);
+        let got = b.volume(1e-12).unwrap();
+        assert!((got - swallowed).abs() > 1e-6 * got, "{got}");
+    } else {
+        assert!((b.volume(1e-12).unwrap() - before).abs() < 1e-9 * before);
+    }
+}
+
+/// A chamfer of a low step's top edge wider than the step is high, both ways a blend wider than
+/// its wall is asked to go. Keeping edges, it runs from its distance `d` back on the step's top to
+/// the step's foot: the side face is swallowed, the triangle of the edge, that contact and the
+/// foot is taken off, `d h / 2` per length, and the chamfer meets the floor along the foot (8
+/// faces, 18 edges, 12 vertices, as before). Rolled past, it is main's (`docs/generic-blend.md`
+/// section 3.4, #27668): the step's side carried on under it, `d^2 / 2` per length taken, the
+/// block beyond keeping a shelf at the floor's height (9 faces, 21 edges, 14 vertices).
+#[test]
+fn a_chamfer_wider_than_a_low_step_keeps_its_foot_or_keeps_main_s_shelf_rolled_past() {
+    all_fixes();
+    for (h, d) in [(0.2, 1.0), (0.5, 2.0)] {
+        for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+            let b = prism(
+                &[
+                    (0.0, 0.0),
+                    (20.0, 0.0),
+                    (20.0, 10.0),
+                    (10.0, 10.0),
+                    (10.0, 10.0 + h),
+                    (0.0, 10.0 + h),
+                ],
+                20.0,
+            );
+            let before = b.volume(1e-12).unwrap();
+            let e = edge_at(&b, [10.0, 10.0 + h, 10.0]);
+            let label = format!("h {h} d {d} {overflow:?}");
+            let options = BlendOptions {
+                edge_overflow: overflow,
+                ..BlendOptions::default()
+            };
+            blend_with(
+                &b,
+                Blend::Chamfer,
+                &[e],
+                &[d],
+                &[],
+                Corners::Filled,
+                options,
+            )
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            let (counts, taken) = if overflow == EdgeOverflow::KeepEdges {
+                ([8, 18, 12], 0.5 * d * h)
+            } else {
+                ([9, 21, 14], 0.5 * d * d)
+            };
+            assert_eq!(b.counts().unwrap(), counts, "{label}");
+            let want = before - 20.0 * taken;
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "{label}: volume {got} vs {want}"
+            );
+        }
+    }
+}

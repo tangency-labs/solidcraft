@@ -1122,9 +1122,11 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
                 _ => true,
             },
             WeldType::Tack => key == "l" || (key == "e" && p.tack_mode == 0) || (key == "n" && p.tack_mode == 1),
+            // a spot's count belongs to a row along a picked edge, which this panel cannot pick yet
+            WeldType::Spot => key != "n",
             // one smooth layer has no row width
             WeldType::Surfacing => key != "w" || p.surfacing_rows,
-            WeldType::Seam | WeldType::Plug | WeldType::Stud | WeldType::Spot | WeldType::Edge => true,
+            WeldType::Seam | WeldType::Plug | WeldType::Stud | WeldType::Edge => true,
         };
         if visible && solidcraft_engine::doc::weld::size_keys(weld_type).contains(&key) && !value.trim().is_empty() {
             size.insert(key.into(), json!(value));
@@ -1851,7 +1853,7 @@ fn make_all(app: &mut SolveApp, d: &mut Dialog, keep_open: bool) -> bool {
         row.1 = state.panel.clone();
     }
     let rows = state.mixed.rows.clone();
-    let (start_doc, start) = (app.session.doc.clone(), crate::agent_chat::UndoMark::of(&app.session.undo));
+    let (start_doc, start) = (app.session.doc.clone(), crate::undo_merge::UndoMark::of(&app.session.undo));
     let mut made = Vec::new();
     let mut failed = None;
     for (k, row) in rows.iter().enumerate() {
@@ -1869,7 +1871,7 @@ fn make_all(app: &mut SolveApp, d: &mut Dialog, keep_open: bool) -> bool {
     }
     if made.len() > 1 {
         let label = app.session.undo.last().map(|s| s.label.clone()).unwrap_or_default();
-        crate::agent_chat::merge_undo(&mut app.session.undo, &start_doc, &start, &label);
+        crate::undo_merge::merge_undo(&mut app.session.undo, &start_doc, &start, &label);
     }
     let Kind::Weld(state) = &mut d.kind else { return false };
     for id in &made {
@@ -2162,6 +2164,22 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                     let part = told.words.iter().find(|(n, _)| *n == "part").map(|(_, w)| w.as_str())?;
                     let text = tr!(app, "ui.weld.notice.hole_under_toe", part = part);
                     Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.hole_under_toe", text: Some(text), action: None })
+                }
+                code @ ("row_end_gap" | "row_inset" | "row_spacing") => {
+                    let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
+                    let (value, passes) = (format!("{:.1}", value("value")?), format!("{:.1}", value("passes")?));
+                    let (message, text) = match code {
+                        "row_end_gap" => {
+                            ("ui.weld.notice.row_end_gap", tr!(app, "ui.weld.notice.row_end_gap", value = &value, passes = &passes, source = source))
+                        }
+                        "row_inset" => {
+                            ("ui.weld.notice.row_inset", tr!(app, "ui.weld.notice.row_inset", value = &value, passes = &passes, source = source))
+                        }
+                        _ => {
+                            ("ui.weld.notice.row_spacing", tr!(app, "ui.weld.notice.row_spacing", value = &value, passes = &passes, source = source))
+                        }
+                    };
+                    Some(WeldNotice { kind: NoticeKind::Warn, message, text: Some(text), action: None })
                 }
                 "joints_lost" => {
                     let why = told.words.iter().find(|(n, _)| *n == "why").map(|(_, w)| w.as_str())?;

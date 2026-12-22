@@ -14,7 +14,8 @@ Update a selection with missing faces or resolve conflicting names before export
 For the same operation in a script, pass `"named_selections": true` to `file.export_step`.
 With `bodies`, only faces on those bodies participate. An explicit `face_names` entry for the
 same face must agree with the selection name. Face names require a flat export. Combining
-`"named_selections": true` with `"structure": "products"` fails before writing the file.
+`"named_selections": true` with `"structure": "products"` or `"component"` fails before writing
+the file.
 
 ## Name individual faces
 

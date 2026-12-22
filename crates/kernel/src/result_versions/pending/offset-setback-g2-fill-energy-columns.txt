@@ -1,0 +1,1 @@
+offset: a Move or Offset Faces put-back whose reblend fills a G2 setback corner takes its energy columns from the nets' linear map, as a fillet does (moves at rounding, ~1e-12)

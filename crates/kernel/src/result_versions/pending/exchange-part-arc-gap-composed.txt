@@ -1,0 +1,1 @@
+exchange: an imported edge on part of its arc has its gap bounded by the composed part-arc bound instead of bisecting it, so STEP and CADIR import edge tolerances can differ in a narrow band where that bound now proves a gap at or below enough that the old within test over-raised (#17740)

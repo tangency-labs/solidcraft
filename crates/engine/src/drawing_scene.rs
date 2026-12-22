@@ -882,7 +882,7 @@ const PAST_PAPER_MM: f64 = 1e5;
 /// drawing and where a view is held ([`crate::drawing_view::Room`]). On a sheet with no border the space
 /// is the paper. None when the sheet or its room can't be read.
 fn off_room(d: &Drawing, sheet: u64, centre: Vec2) -> Option<Vec<Aabb2>> {
-    let room = crate::drawing_view::Room::on(crate::drawing_view::sheet(d, sheet, "drawing.scene").ok()?, "drawing.scene").ok()?;
+    let room = crate::drawing_view::Room::on(crate::drawing_view::paper(d, sheet, "drawing.scene").ok()?.as_ref(), "drawing.scene").ok()?;
     let (lo, hi, far) = (room.space.min - centre, room.space.max - centre, PAST_PAPER_MM);
     let mut out = vec![
         Aabb2 { min: Vec2::new(lo.x - far, lo.y - far), max: Vec2::new(lo.x, hi.y + far) },
@@ -993,7 +993,8 @@ fn built_sheet(
     lent_prepared: &mut Option<Box<PreparedBodies>>,
     lent_sections: &mut SectionCaches,
 ) -> Result<BuiltSheet> {
-    let record = sheet_of(drawing, sheet)?;
+    let resolved = resolve_paper(drawing, sheet)?;
+    let record = resolved.as_ref();
     let on = views_on(s, drawing, sheet)?;
     // The views kept are of the design as it places its parts, with no move pending.
     let cache = Some(&s.drawing_scenes).filter(|cache| kept && s.pending_moves.is_empty() && cache.drawing == Some(drawing.id));
@@ -1331,6 +1332,19 @@ pub(crate) fn update(s: &mut Session) {
 /// read again: what was picked on the sheet before it changed may no longer be what it shows.
 pub fn drawn_serial(s: &Session) -> u64 {
     s.drawing_scenes.serial
+}
+
+/// Keeps in `s` the views `read` drew, a [`Session::scratch_as_shown`] copy of it that has since
+/// read the drawing open (`drawing.check`): the next read of an unchanged view draws nothing.
+/// Nothing when `s` has moved on from what the copy was made of.
+pub(crate) fn take_read(s: &mut Session, read: Session) {
+    if read.open_drawing != s.open_drawing || read.revision != s.revision {
+        return;
+    }
+    forget_closed(s);
+    let (Ok(d), Ok(state)) = (s.drawing(CMD).cloned(), s.world_state()) else { return };
+    catch_up(s, &d, read.drawing_scenes.views.keys().copied(), &state);
+    s.drawing_scenes.take_views(read.drawing_scenes, &state);
 }
 
 /// `d`, the drawing open, is deferred and the model has moved on from its last [`update`].
@@ -2818,9 +2832,9 @@ pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, i
     let beside = match d.resolve_view(id) {
         Ok(view) if !wanted.is_empty() => {
             let frame = crate::drawing_view::view_frame(&view, &placed.extents.model, Vec2::ZERO, CMD).ok();
-            // An ordinate set keeps clear of the view's lines, as on the sheet: read only for one.
-            let ordinate = |a: &Annotation| matches!(a, Annotation::Dimension(r) if matches!(r.kind, DimensionKind::Ordinate { .. }));
-            let lines = if wanted.iter().any(ordinate) { view_shape_now(s, d, id) } else { None };
+            // The view's lines, as on the sheet: read only for a dimension laid out from them.
+            let reads = |a: &Annotation| matches!(a, Annotation::Dimension(r) if crate::drawing_dimension_paper::reads_view_lines(&r.kind));
+            let lines = if wanted.iter().any(reads) { view_shape_now(s, d, id) } else { None };
             let shape = |_| ShapeNow::shape(lines.as_ref());
             let drawn = draw_dimensions(s, Some(sessions), d, &wanted, |_| Some((frame?, view.line_group.value)), shape, false);
             drawn.iter().filter_map(|one| Some(group_bounds(one.group.as_deref()?, &one.fonts))).collect()
@@ -3607,6 +3621,10 @@ fn sheet_tables(s: &Session, d: &Drawing, record: &Sheet, lettering: &Lettering,
 }
 
 /// Sheet `sheet` of `d`.
+fn resolve_paper(d: &Drawing, id: u64) -> Result<std::borrow::Cow<'_, Sheet>> {
+    d.resolved_sheet(sheet_of(d, id)?).map_err(|error| bad(CMD, error.to_string()))
+}
+
 fn sheet_of(d: &Drawing, sheet: u64) -> Result<&Sheet> {
     d.sheets.iter().map(|s| &**s).find(|s| s.id == sheet).ok_or_else(|| bad(CMD, format!("the drawing has no sheet {}", ids::encode(sheet))))
 }
@@ -4264,8 +4282,33 @@ impl Cache {
             updated: source.updated.clone(),
             serial: source.serial,
             kept: self.kept.copy_of(open),
+            // The inputs the sketches and fills above were solved from, so the copy compares the same
+            // `Arc`s and does not call an unchanged one out of date.
+            source: source.source.clone(),
+            context: source.context.clone(),
             ..Cache::default()
         }
+    }
+
+    /// Takes from `read`, the cache of a copy that read the drawing beside the window, each view it
+    /// drew of `state` that this cache doesn't hold as it draws now, with that view's dimensions and
+    /// notes, numbered again from this cache's serial.
+    fn take_views(&mut self, read: Cache, state: &Arc<ModelState>) {
+        for (id, mut entry) in read.views {
+            if !Arc::ptr_eq(&entry.state, state) || self.fresh(id, state, &entry.view) {
+                continue;
+            }
+            let was = entry.serial;
+            self.serial = self.serial.wrapping_add(1);
+            let view_serial = self.serial;
+            entry.serial = view_serial;
+            entry.pixels = self.views.remove(&id).map(|held| held.pixels).unwrap_or_default();
+            self.views.insert(id, entry);
+            for (record, held) in read.dimensions.iter().filter(|(_, held)| held.view_serial == was && held.record.view() == id) {
+                self.dimensions.insert(*record, DimensionEntry { view_serial, serial: view_serial, ..held.clone() });
+            }
+        }
+        self.keep_within(SHEET_KEPT_BYTES);
     }
 
     /// Drawing `drawing`'s entries kept when it closed, back as its views' and dimensions', numbered
@@ -4374,7 +4417,7 @@ impl Cache {
         // Only the views' ids and centres are read, so each is taken with its own choices alone.
         let on: Vec<(u64, DrawnView, Vec2)> =
             resolved_on(d, last.sheet).ok()?.into_iter().map(|(id, view, centre)| (id, DrawnView::own(view), centre)).collect();
-        (self.inputs(d, sheet_of(d, last.sheet).ok()?, &on) == last.inputs).then_some(last.answer.views.as_slice())
+        (self.inputs(d, resolve_paper(d, last.sheet).ok()?.as_ref(), &on) == last.inputs).then_some(last.answer.views.as_slice())
     }
 
     fn fresh_sketch(&self, id: u64, source: &Arc<SourceInputs>, context: &Arc<SketchContext>) -> bool {
@@ -4584,13 +4627,14 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
     {
         return Ok(last.answer.clone());
     }
+    let resolved = resolve_paper(&d, sheet)?;
+    let record = resolved.as_ref();
     // The title block's cells, the sheet's notes, its views' labels and its tables are read and set again only for another
     // sheet, drawing, design, model or lettering (a name or a mass can change them), not for each view drawn.
     let (cells, text, notes, labels, tables, pending) = match last {
         Some(last) => (last.cells.clone(), last.text.clone(), last.notes.clone(), last.labels.clone(), last.tables.clone(), false),
         None => {
             let cells = cell_texts(s, &d, sheet);
-            let record = sheet_of(&d, sheet)?;
             let (text, block_pending) = block_text(record, &lettering, &cells, false)?;
             let (notes, notes_pending) = sheet_texts(s, &d, sheet, &lettering, false);
             let (labels, labels_pending) = view_labels(&d, d.views.iter().map(|v| &**v).filter(|v| labels_on(&d, v, sheet)), &lettering, false);
@@ -4600,7 +4644,6 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
         }
     };
     let doc = s.doc.clone();
-    let record = sheet_of(&d, sheet)?;
     s.drawing_scenes.sheet = Some(sheet);
     catch_up(s, &d, on.iter().map(|(id, ..)| *id), &state);
     let cache = &mut s.drawing_scenes;

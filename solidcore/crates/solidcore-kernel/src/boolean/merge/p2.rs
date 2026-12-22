@@ -921,10 +921,39 @@ pub fn make_faceuse_attempt_with(
                     | SolidError::InvalidInput { .. }
                     | SolidError::PortInvariant { .. }),
                 ) => return Err(e),
-                // the failed search is the cause
-                Err(e) => Err(Failure::new(OP_FACEUSE, BooleanFailure::NoRadialEdgeUse)
-                    .caused_by(e)
-                    .into_error()),
+                // A missing sector at a common screw-wall edge can reach face
+                // construction even after classification at another edge. Name
+                // that refusal here; contacts with a sector never take this path.
+                Err(e) => {
+                    if matches!(
+                        &e,
+                        SolidError::Failed(failure)
+                            if matches!(
+                                failure.reason,
+                                crate::error::Reason::Topology(
+                                    crate::error::topology::TopologyFailure::NoRadialSectorBetween
+                                )
+                            )
+                    ) && relations.edges.primary(other_edge).is_some()
+                        && !relations.copied_edges.contains(&brep_edge)
+                    {
+                        for partner_use in edge::edgeuses(brep, brep_edge, None, None)? {
+                            if let Some(partner_face) = eu::face(brep, partner_use)? {
+                                crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
+                                    ctx.kernel(),
+                                    brep,
+                                    partner_face,
+                                    other,
+                                    face_to_make,
+                                    brep.tolerance().max(other.tolerance()),
+                                )?;
+                            }
+                        }
+                    }
+                    Err(Failure::new(OP_FACEUSE, BooleanFailure::NoRadialEdgeUse)
+                        .caused_by(e)
+                        .into_error())
+                }
             };
             // add the classified radial sector's Edgeuse to the sFaceEdgeuses list
             face_edgeuses.push(found?);

@@ -670,9 +670,38 @@ fn check_arguments_gives_strict_suggestions_for_common_mismatches() {
     let e = check_arguments(&defs, "timeline_export_script", &json!({})).unwrap_err();
     assert!(e.contains("\"command\": \"timeline.export_script\""), "{e}");
 
-    // Misspelled real MCP tools suggest the closest tool instead of turning `_` into a fake command id.
+    // Misspelled real MCP tools suggest the closest tool (case-insensitively) instead of turning `_` into a fake command id.
     let e = check_arguments(&defs, "list_command", &json!({})).unwrap_err();
     assert!(e.contains("did you mean `list_commands`") && !e.contains("list.command"), "{e}");
+    let e = check_arguments(&defs, "LIST_COMMANDS", &json!({})).unwrap_err();
+    assert!(e.contains("did you mean `list_commands`"), "{e}");
+
+    // Short 4-char tools require edit distance <= 1 so unrelated words don't get false-positive suggestions.
+    let short_defs = vec![
+        tool("open", "Open", "Open", object(json!({}), &[]), Effect::ReadOnly),
+        tool("save", "Save", "Save", object(json!({}), &[]), Effect::Files),
+        tool("undo", "Undo", "Undo", object(json!({}), &[]), Effect::Edits),
+        tool("redo", "Redo", "Redo", object(json!({}), &[]), Effect::Edits),
+    ];
+    for unrelated in ["move", "read", "info", "op", "some_tool"] {
+        let e = check_arguments(&short_defs, unrelated, &json!({})).unwrap_err();
+        assert_eq!(e, format!("unknown tool `{unrelated}`"), "{e}");
+    }
+    assert!(check_arguments(&short_defs, "sav", &json!({})).unwrap_err().contains("did you mean `save`"));
+
+    // Core-tools listing (call_command without execute) recommends only call_command; all-tools listing recommends execute.
+    let core_defs = vec![tool("call_command", "Call", "Call", object(json!({"id": string("id")}), &["id"]), Effect::Files)];
+    let e = check_arguments(&core_defs, "timeline.edit", &json!({})).unwrap_err();
+    assert!(e.contains("call_command") && !e.contains("execute"), "{e}");
+    let all_defs = vec![tool("execute", "Execute", "Execute", object(json!({"command": string("cmd")}), &["command"]), Effect::Files)];
+    let e = check_arguments(&all_defs, "timeline.edit", &json!({})).unwrap_err();
+    assert!(e.contains("execute") && !e.contains("call_command"), "{e}");
+
+    // End-to-end through Server::handle (`tools/call`) so unknown tools still receive the full listing for closest_tool.
+    let mut s = Server::new(info(), Echo::default());
+    let r = reply(&mut s, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "echoo", "arguments": {}}})).unwrap();
+    let msg = r["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("did you mean `echo`"), "{msg}");
 
     let e = check_arguments(&defs, "describe_command", &json!({"command": "solid.box"})).unwrap_err();
     assert!(e.contains("missing required argument `id`") && e.contains("not `command`"), "{e}");

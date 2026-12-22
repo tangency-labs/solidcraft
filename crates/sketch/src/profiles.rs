@@ -92,6 +92,12 @@ impl Profile {
         Some((self.complete_outer.clone()?, self.complete_holes.clone()?))
     }
 
+    /// The whole source curves of the outer loop alone, certified as in
+    /// [`Self::whole_curve_boundaries`], whether or not the holes are whole.
+    pub fn whole_outer_curves(&self) -> Option<&[String]> {
+        self.complete_outer.as_deref()
+    }
+
     /// Whether `p` is in the profile: what `region.contains(p)` answers, from the loops sampled
     /// once. A point clearly outside the outer loop's box ([`hull_box`]) is answered without
     /// sampling anything, so the profiles away from the cursor cost a box test.

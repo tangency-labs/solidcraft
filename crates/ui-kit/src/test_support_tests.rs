@@ -158,9 +158,10 @@ pub fn raster(
                         }
                     }
                     if let Some(texture) = textures.get(&mesh.texture_id) {
-                        let tx = (uv.x * texture.size[0] as f32).floor().max(0.0) as usize;
-                        let ty = (uv.y * texture.size[1] as f32).floor().max(0.0) as usize;
-                        let texel = texture.pixels[ty.min(texture.size[1] - 1) * texture.size[0] + tx.min(texture.size[0] - 1)];
+                        let tx = (uv.x * texture.resolution()[0] as f32).floor().max(0.0) as usize;
+                        let ty = (uv.y * texture.resolution()[1] as f32).floor().max(0.0) as usize;
+                        let texel =
+                            texture.pixels()[ty.min(texture.resolution()[1] - 1) * texture.resolution()[0] + tx.min(texture.resolution()[0] - 1)];
                         for (dest, channel) in color.iter_mut().zip(texel.to_array()) {
                             *dest *= f32::from(channel) / 255.0;
                         }
@@ -210,7 +211,8 @@ pub fn textures_update(textures: &mut HashMap<egui::TextureId, egui::ColorImage>
                 let existing = textures.get_mut(id).expect("partial texture has a base");
                 for row in 0..image.height() {
                     let offset = (y + row) * existing.width() + x;
-                    existing.pixels[offset..offset + image.width()].copy_from_slice(&image.pixels[row * image.width()..(row + 1) * image.width()]);
+                    existing.pixels_mut()[offset..offset + image.width()]
+                        .copy_from_slice(&image.pixels()[row * image.width()..(row + 1) * image.width()]);
                 }
             } else {
                 textures.insert(*id, image.as_ref().clone());

@@ -224,6 +224,18 @@ fn a_held_sheets_sketch_and_fill_are_out_of_date_by_their_kinds() {
     run(&mut s, "drawing.set", json!({"updates": "deferred"}));
     run(&mut s, "drawing.update", json!({}));
     assert!(of_kind(&checked(&mut s, json!({})), "out_of_date").is_empty());
+    // The check beside the window runs on a copy: it too finds an unchanged sketch and fill up to date.
+    let beside = checked(&mut s.scratch_as_shown(), json!({}));
+    assert!(of_kind(&beside, "out_of_date").is_empty(), "{beside}");
+    // Once the drawing has been closed for a model change and opened again, the copy still answers as
+    // the window does.
+    with_the_model(&mut s, |s| {
+        run(s, "body.rename", json!({"body": "Plate", "name": "Base plate"}));
+    });
+    let window = checked(&mut s, json!({}));
+    let beside = checked(&mut s.scratch_as_shown(), json!({}));
+    assert!(of_kind(&window, "out_of_date").contains(&named("view", &json!(ids::encode(view)))), "{window}");
+    assert_eq!(of_kind(&beside, "out_of_date"), of_kind(&window, "out_of_date"), "{beside}");
     with_the_model(&mut s, |s| {
         run(s, "solid.box", json!({"length": 20, "width": 20, "height": 40, "corner": [40, 60, 0], "body_name": "Tower", "operation": "new"}));
     });
@@ -1447,4 +1459,39 @@ fn a_note_is_checked_where_its_alignment_puts_it() {
     run(&mut s, "drawing.note.edit", json!({"note": note, "set": {"align": "left", "at": [560, 60]}}));
     let reply = checked(&mut s, json!({}));
     assert_eq!(of_kind(&reply, "outside_sheet"), [named("note", &note)], "{reply}");
+}
+
+/// A check made on a copy beside the window hands back what it drew: the next one draws nothing,
+/// a changed view is the only one drawn again, and a new dimension draws none. The counts are of
+/// views drawn on this thread; the copy's answer is the session's own.
+#[test]
+fn a_check_on_a_copy_draws_only_the_views_that_changed() {
+    use crate::drawing_scene::built_views;
+    let (mut s, _) = plate();
+    let (sheet, front) = drawn(&mut s);
+    // A second view of its own, so rescaling the first leaves it as it was.
+    run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": "1:1", "position_mm": [300, 200]}));
+    s.drawing_scenes = Default::default();
+    // The check the window makes: on a copy, whose drawn views the session then keeps.
+    let beside = |s: &mut Session| {
+        let mut copy = s.scratch_as_shown();
+        built_views::take();
+        let reply = checked(&mut copy, json!({}));
+        let drawn = built_views::take();
+        s.take_drawing_read(copy);
+        (reply, drawn)
+    };
+    let (first, drawn_first) = beside(&mut s);
+    assert_eq!(drawn_first, 2, "{first}");
+    let (again, drawn_again) = beside(&mut s);
+    assert_eq!((drawn_again, &again), (0, &first), "an unchanged drawing draws nothing");
+    built_views::take();
+    assert_eq!(checked(&mut s, json!({})), first);
+    assert_eq!(built_views::take(), 0, "nor does the session's own check");
+
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:2"}}));
+    assert_eq!(beside(&mut s).1, 1, "only the view rescaled");
+
+    length(&mut s, front, [50.0, 0.0, 0.0]);
+    assert_eq!(beside(&mut s).1, 0, "a dimension draws no view");
 }

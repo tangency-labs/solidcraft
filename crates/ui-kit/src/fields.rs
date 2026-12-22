@@ -539,6 +539,21 @@ pub fn text_field(ui: &mut Ui, value: &mut String, hint: &str) -> (bool, bool) {
     (enter, changed)
 }
 
+/// A date's text field with a month calendar ([`crate::calendar`]) that opens under it when it is
+/// clicked: the date can be typed or picked. `selected` is the date the text reads, if any; the
+/// calendar opens on its month, or on `today`'s. Returns the day picked this frame, for the caller to
+/// write as its dates are written. Tokens: `same as field`; the calendar's.
+pub fn date_field(
+    ui: &mut Ui,
+    value: &mut String,
+    key: &str,
+    selected: Option<crate::calendar::Day>,
+    today: crate::calendar::Day,
+) -> Option<crate::calendar::Day> {
+    let (_, _, response) = editor(ui, value, "", false);
+    crate::calendar::popup(ui, &response, key, selected, today)
+}
+
 /// Plain single-line field that also accepts horizontal wheel and trackpad input.
 /// Returns (Enter, changed). Tokens: `same as field`.
 pub fn scrollable_text_field(ui: &mut Ui, value: &mut String, hint: &str) -> (bool, bool) {

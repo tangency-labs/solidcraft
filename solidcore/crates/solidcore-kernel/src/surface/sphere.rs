@@ -150,7 +150,7 @@ use crate::geom::geom_utility::p2::{
 };
 use crate::geom::tol::{are_same, are_same_to_tol, is_zero};
 use crate::geom::vector2d::Point2;
-use crate::geom::vector3d::{asin, sqrt, Point3, Vec3};
+use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{
@@ -2978,9 +2978,13 @@ impl Sphere {
         let d_y = vec.dot(y_axis);
         let d_z = vec.dot(z_axis);
 
+        // Not upstream (solidcraft#32271): the latitude from the height against the distance
+        // from the axis, not `asin(d_z / radius)`. Within sqrt(radius ulp(radius)) of a pole
+        // (1.35e-4 at radius 1e4) the height rounds to the radius, so `asin` gave the pole
+        // itself; off the poles the two agree to a few ulps.
         // Get Spherical Coordinates (degrees)
         let d_u = det::atan2(d_y, d_x) * 180.0 / PI; //  dU range:[-180 to 180]
-        let d_v = asin(d_z / self.radius) * 180.0 / PI; //  dV range:[-90 to 90]
+        let d_v = det::atan2(d_z, det::hypot(d_x, d_y)) * 180.0 / PI; //  dV range:[-90 to 90]
 
         // set output
         let mut uv = Point2::new(d_u, d_v);
@@ -3812,6 +3816,66 @@ mod tests {
         assert_eq!(pole.location, LocationType::Pole);
     }
 
+    /// solidcraft#32271: a point a hair from a pole of a large sphere inverts to its own place,
+    /// not the pole. Within sqrt(r ulp(r)) of a pole (1.35e-4 at r = 1e4) its height rounds to
+    /// the radius, and the latitude `asin(height / r)` was 90 degrees: the point was put on the
+    /// pole, its inversion `LocationType::Pole`, its parameters evaluating 6e-13 from the pole.
+    /// The points are 0.6 g and 0.8 g off the axis, so their longitude is no seam's.
+    #[test]
+    fn a_point_a_hair_from_a_pole_of_a_large_sphere_inverts_off_the_pole() {
+        let k = Kernel::default();
+        let r = 1e4;
+        let s = canonical(&k, r);
+        let o = frame().origin();
+        for g in [2e-5, 1e-4, 2e-4, 1e-3] {
+            for side in [1.0, -1.0] {
+                let p = o + Vec3::new(0.6 * g, 0.8 * g, side * sqrt(r * r - g * g));
+                let inv = s.step_inversion(&s.base.anal_uv_domain, p, 1e-5, None);
+                assert_eq!(
+                    inv.location,
+                    LocationType::Interior,
+                    "g {g}, side {side}: {inv:?}"
+                );
+                let back = s.evaluate_step_point(inv.uv).expect("eval");
+                assert!(
+                    back.distance(p) < 1e-9,
+                    "g {g}, side {side}: {back:?} for {p:?}"
+                );
+            }
+        }
+    }
+
+    /// solidcraft#32271: off the poles the latitude by `atan2` is the one `asin` gave, within
+    /// four of its epsilons (4 to 8 ulps). Measured with python's libm over 20000 points a band
+    /// at radius 2, 10 and 1e4: at most 4 ulps up to 60 degrees of latitude, and 8 to 11 from 75
+    /// to 85, where `asin` is the less exact of the two. The longitude is taken as before.
+    #[test]
+    fn the_latitude_off_the_poles_is_the_one_asin_gave() {
+        use crate::geom::vector3d::asin;
+        let k = Kernel::default();
+        let o = frame().origin();
+        for r in [2.0, 1e4] {
+            let s = canonical(&k, r);
+            for lat in [0.0, 1e-9, 0.5, 10.0, 30.0, 45.0, 60.0, -1e-9, -30.0, -60.0] {
+                for lon in [10.0, 90.0, 190.0, 300.0] {
+                    let p = s.evaluate_step_point(Point2::new(lon, lat)).expect("eval");
+                    let inv = s.step_inversion(&s.base.anal_uv_domain, p, 1e-9, None);
+                    // the latitude as it was taken before: the same vector scaled to the
+                    // radius (the frame's z axis is the world's), through `asin`
+                    let mut vec = p - o;
+                    vec *= r / vec.length();
+                    let was = asin(vec.z / r) * 180.0 / PI;
+                    let bound = 4.0 * f64::EPSILON * was.abs().max(f64::MIN_POSITIVE);
+                    assert!(
+                        (inv.uv.y - was).abs() <= bound,
+                        "r {r} ({lon}, {lat}): {} where asin gave {was}",
+                        inv.uv.y
+                    );
+                }
+            }
+        }
+    }
+
     /// fork dfc7cb6 (`SmSphere::CreateTrimmedCircleSegments` and the other intersection
     /// callers, `if(!SmSurface::STEPInversionAnswered(eInv)) { SER(eInv) ; }`): the
     /// centre of a sphere no larger than the tolerance does not answer, and the failure
@@ -3956,6 +4020,80 @@ mod tests {
                 "{center:?} r={radius}: {failed:?}"
             );
         }
+    }
+
+    /// #33610: a unit sphere at the origin against the plane z = 0 bounded to x in [1, 5],
+    /// y in [-5, 5]. The sphere's section is the unit circle in z = 0, which meets the
+    /// bounded plane only where it touches the side x = 1, at (1, 0, 0): one touch point,
+    /// in either order and for the sphere's analytic and NURB forms.
+    #[test]
+    fn sphere_grazing_a_bounded_plane_side_keeps_the_touch_point() {
+        let k = Kernel::default();
+        let sphere = Sphere::new(
+            &k,
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent2d::from_bounds(0.0, -90.0, 360.0, 90.0),
+            1.0,
+            SphereOptions::default(),
+        )
+        .expect("sphere");
+        let analytic = Surface::from(sphere.copy());
+        let nurb = match analytic.kind_with_nurb(&k).expect("made nurb") {
+            SurfaceKind::Sphere(s) => {
+                BSplineSurface::from_gw_nurb(s.base().base().gw_nurb().expect("nurb"))
+            }
+            _ => panic!("not a sphere"),
+        };
+        let plane_domain = Extent2d::from_bounds(1.0, -5.0, 5.0, 5.0);
+        let plane = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            crate::geom::vector2d::Vec2::new(1.0, 1.0),
+            &plane_domain,
+        ));
+        let want = Point3::new(1.0, 0.0, 0.0);
+        let tol = 1e-6;
+        let mut wrong = Vec::new();
+        for (form, sphere) in [("analytic", analytic), ("nurb", Surface::from(nurb))] {
+            let sphere_domain = sphere.natural_uv_domain_with_nurb(&k).expect("domain");
+            for swapped in [false, true] {
+                let (a, da, b, db) = if swapped {
+                    (&plane, &plane_domain, &sphere, &sphere_domain)
+                } else {
+                    (&sphere, &sphere_domain, &plane, &plane_domain)
+                };
+                let (x, status) = a.global_surface_intersect_with_partial(
+                    &k,
+                    da,
+                    b,
+                    db,
+                    [true, true],
+                    Some(crate::geom::tol::approx_tol3d(&k, tol)),
+                    None,
+                );
+                let what = format!("{form} swapped {swapped}");
+                if let Err(e) = status {
+                    wrong.push(format!("{what}: {e:?}"));
+                    continue;
+                }
+                if x.curves_3d.len() != 1 {
+                    wrong.push(format!("{what}: {} curves", x.curves_3d.len()));
+                }
+                for curve in &x.curves_3d {
+                    let ivl = curve.natural_interval();
+                    for t in [ivl.min(), ivl.mid(), ivl.max()] {
+                        let p = curve.evaluate_point(&k, t).expect("point");
+                        if p.distance(want) >= 10.0 * tol {
+                            wrong.push(format!("{what}: a curve through {p:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A sphere far from the origin, offset there and then moved, keeps its STEP V interval

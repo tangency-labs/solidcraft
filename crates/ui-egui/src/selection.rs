@@ -179,6 +179,10 @@ pub struct SelInput {
     /// that control draws it right under itself, not the pick list at the top of the dialog
     /// ([`crate::dialogs::PickSlots`]).
     pub follows_control: bool,
+    /// Points are taken as vertices only: a component's origin, which an input with snap points
+    /// otherwise takes as a construction point, is not taken. A plugin's `vertex` field, whose
+    /// plugin receives a vertex or nothing.
+    pub vertices_only: bool,
 }
 
 impl SelInput {
@@ -197,6 +201,7 @@ impl SelInput {
             chain_written: Vec::new(),
             other_sketches: false,
             follows_control: false,
+            vertices_only: false,
         }
     }
 
@@ -278,7 +283,9 @@ impl SelInput {
                 Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature })
             }
             Hit::ConstructionPoint { name, feature }
-                if solidcraft_engine::origins::item(name).is_some_and(|(_, item)| item == "O") && a & (ORIGIN | SNAP_POINTS) != 0 =>
+                if solidcraft_engine::origins::item(name).is_some_and(|(_, item)| item == "O")
+                    && a & (ORIGIN | SNAP_POINTS) != 0
+                    && !self.vertices_only =>
             {
                 Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature })
             }
@@ -349,6 +356,15 @@ pub(crate) fn same_pick(places: bool, a: &Sel, b: &Sel) -> bool {
 /// point or a construction point.
 pub(crate) fn is_point(sel: &Sel) -> bool {
     matches!(sel, Sel::Vertex { .. } | Sel::SketchPoint { .. } | Sel::ConstructionPoint { .. })
+}
+
+/// Only visible curve geometry belongs in a path. A 3D point and a brush stroke are also
+/// stored as wires. Included curves follow the sketch's Show Projected and link visibility.
+pub(crate) fn path_wire(sk: &solidcraft_engine::sketch::Sketch, w: &solidcraft_engine::sketch::Wire) -> bool {
+    w.pts.len() >= 2
+        && w.ink_diameter.is_none()
+        && (!w.fit.is_empty() || !sk.view.hide_projected)
+        && !w.link.as_deref().and_then(|id| sk.link(id)).is_some_and(|link| link.hidden)
 }
 
 /// A sketch curve as a dialog's pick. A curve of another sketch than the `active` one names its

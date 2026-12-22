@@ -311,6 +311,22 @@ mod tests {
         assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
     }
 
+    /// Surface Extend up to a body that grows its target ([`crate::extend_surface_growing_target`])
+    /// is of the offset family too: the crate root's own function marks it, not the adapter's
+    /// re-export, which marked none. A refused extension (no edge picked) marks it all the same.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_surface_extension_growing_its_target_marks_the_offset_family() {
+        use solidcraft_kernel_api::record::Vec3;
+        let sheet = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let target = crate::box_solid(Vec3::new(3.0, 0.0, 0.0), Vec3::new(4.0, 1.0, 1.0)).unwrap();
+        let _ = take_used();
+        let opts =
+            crate::ExtendOptions { mode: crate::ExtendMode::Natural, limit: crate::ExtendLimit::UpToBody(&target), neighbours: false, angle: 0.0 };
+        let _ = crate::extend_surface_growing_target(&sheet, &[], &opts);
+        assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
+    }
+
     #[test]
     fn a_tag_holds_only_with_this_builds_numbers() {
         let _ = take_used();
@@ -343,6 +359,14 @@ mod tests {
         let _ = take_used();
         let (keep_floor, keep_wall) = (TrimKeep::Side(Vec3::new(5.0, 5.0, 0.0)), TrimKeep::Side(Vec3::new(0.0, 5.0, 5.0)));
         crate::mutual_trim(&floor, &wall, keep_floor, keep_wall, false).unwrap();
+        assert!(take_used().has(Family::Split));
+        // A wall that stops 3 short of the floor (z = 3…10), extended up to it to meet: the
+        // extension up to the other surface is the trim's, of the split family, so a change to
+        // how far it extends (one `split-` file) evaluates a saved trim again.
+        let short = rect(&Plane::YZ, 0.0, 3.0, 10.0, 10.0);
+        assert!(crate::mutual_trim(&floor, &short, keep_floor, keep_wall, false).is_err());
+        let _ = take_used();
+        crate::mutual_trim(&floor, &short, keep_floor, keep_wall, true).unwrap();
         assert!(take_used().has(Family::Split));
     }
 }

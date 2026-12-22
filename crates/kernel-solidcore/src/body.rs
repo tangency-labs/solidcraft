@@ -3529,7 +3529,7 @@ impl Body {
 
     /// Identity of the bounds cell that would be measured if [`Body::conservative_bounds`] ran
     /// now, or `None` when bounds are already available without calling SMLib.
-    pub(crate) fn cold_bounds_key(&self) -> Option<usize> {
+    pub fn cold_bounds_key(&self) -> Option<usize> {
         if self.is_mesh() || self.bounds.lock().ok().is_some_and(|g| g.is_some()) {
             return None;
         }
@@ -3566,7 +3566,7 @@ impl Body {
     /// Bounds guaranteed to contain every point of `self`, paired with whether they are exact
     /// (`true`: [`Body::exact_bounds`]; `false`: the template's exact tight box rigidly rotated
     /// into place, a conservative enclosing box that avoids re-measuring SMLib bounds per copy).
-    pub(crate) fn conservative_bounds(&self) -> Result<(Aabb3, bool)> {
+    pub fn conservative_bounds(&self) -> Result<(Aabb3, bool)> {
         if let Some(held) = self.held_bounds() {
             return Ok((held, true));
         }

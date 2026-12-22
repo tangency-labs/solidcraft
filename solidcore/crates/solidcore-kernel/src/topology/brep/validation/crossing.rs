@@ -102,7 +102,7 @@ fn solid_faces(b: &Brep) -> Result<Vec<FaceId>> {
 }
 
 /// The plane of face `f`'s surface when it is a plane: a point on it and its unit normal.
-fn face_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
+pub(crate) fn face_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
     let Some(surface) = fp2::surface(b, f)? else {
         return Ok(None);
     };
@@ -156,7 +156,7 @@ fn edge_facts(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<EdgeFacts>> {
 /// # Errors
 ///
 /// A cancellation.
-fn face_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
+pub(crate) fn face_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
     let loose = match crate::query::face::p1::calculate_bounding_box(k, b, f, false) {
         Ok(x) if !x.has_negative_volume() => x,
         Err(e) if e.is_cancelled() => return Err(e),

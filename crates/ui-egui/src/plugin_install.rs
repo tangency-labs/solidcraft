@@ -22,6 +22,7 @@ pub(crate) struct State {
 }
 
 pub(crate) struct Ask {
+    details: bool,
     pub(crate) path: String,
     /// `plugin.install`'s dry-run reply.
     pub(crate) plugin: Value,
@@ -152,7 +153,7 @@ pub(crate) fn described(app: &mut SolveApp, path: String, plugin: Value) {
     // every folder on its worker, including a stored folder that has since disappeared.
     app.plugin_install.generation = app.plugin_install.generation.wrapping_add(1);
     let source = plugin.get("source").and_then(Value::as_str).map(str::to_owned);
-    app.plugin_install.ask = Some(Ask { path, plugin, grants, update, source });
+    app.plugin_install.ask = Some(Ask { details: false, path, plugin, grants, update, source });
 }
 
 fn browse_folder(app: &mut SolveApp, name: String) {
@@ -442,9 +443,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     plugin.get("entry_points").cloned().and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
                 if !entries.is_empty() {
                     ui_kit::text(ui, tr!("prefs.plugin_entries"), ui_kit::Text::Report("plugin_entries", false));
+                    ui_kit::checkbox(ui, tr!("plugin_install.entry_details"), &mut ask.details);
                 }
                 for entry in &entries {
-                    ui_kit::text(ui, &entry.name, ui_kit::Text::Hint("plugin_entry"));
+                    ui_kit::text(ui, entry.title.as_deref().unwrap_or(&entry.name), ui_kit::Text::Hint("plugin_entry"));
+                    if let Some(description) = &entry.description {
+                        ui_kit::text(ui, description, ui_kit::Text::Hint("plugin_entry_description"));
+                    }
+                    if ask.details {
+                        ui_kit::text(ui, &entry.name, ui_kit::Text::Hint("plugin_entry_id"));
+                    }
                     for slot in &entry.slots {
                         let (key, name) = match slot {
                             solidcraft_engine::plugin::UiSlot::Menu { name, .. } => {
@@ -563,6 +571,43 @@ mod tests {
         assert!(lines.iter().any(|line| line.contains("Review")));
         assert!(lines.iter().any(|line| line == tr!("ui.plugin_workspace.hooks")));
         assert!(permission_lines(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn install_review_uses_entry_titles_and_reveals_ids_in_details() {
+        let mut h = crate::scenario::Harness::new();
+        described(
+            &mut h.app,
+            "test.zip".into(),
+            json!({
+                "name":"Tools", "version":"1", "entry_points":[
+                    {"name":"internal-start", "title":"Start a guided part", "description":"Choose the first face"},
+                    "legacy-command"
+                ]
+            }),
+        );
+        let ctx = crate::fonts::test_context();
+        for details in [false, true] {
+            h.app.plugin_install.ask.as_mut().unwrap().details = details;
+            for frame in 0..6 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+                        time: Some((frame + if details { 6 } else { 0 }) as f64 / 60.0),
+                        ..Default::default()
+                    },
+                    |ui| ui_kit::scope(ui, |ui| show(&mut h.app, ui.ctx())),
+                );
+                output.textures_delta.clear();
+                if frame == 5 {
+                    let text = crate::test_support::text_shapes(&output).map(|shape| shape.galley.text().to_owned()).collect::<Vec<_>>().join("\n");
+                    assert!(text.contains("Start a guided part"), "{text}");
+                    assert!(text.contains("Choose the first face"), "{text}");
+                    assert!(text.contains("legacy-command"), "{text}");
+                    assert_eq!(text.contains("internal-start"), details, "{text}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -699,7 +744,8 @@ mod tests {
 
         // The actual confirmation draws the replacement text above the permissions.
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        app.plugin_install.ask = Some(Ask { path: "unused.zip".into(), plugin: newer, grants: Default::default(), update: false, source: None });
+        app.plugin_install.ask =
+            Some(Ask { details: false, path: "unused.zip".into(), plugin: newer, grants: Default::default(), update: false, source: None });
         let ctx = crate::fonts::test_context();
         for frame in 0..3 {
             let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(820.0, 680.0));

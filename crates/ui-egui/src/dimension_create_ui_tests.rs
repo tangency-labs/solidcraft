@@ -261,6 +261,68 @@ fn a_driven_dimension_is_named_from_its_right_click_menu() {
     crate::dim_view::cancel();
 }
 
+/// #35213: a value typed where a driven dimension's name is asked for (`38`, to set its size) was
+/// refused as "not a valid parameter name". The prompt says that the dimension only measures and
+/// which command makes it take a value; it stays open, and a name typed next is taken.
+#[test]
+fn a_value_typed_as_a_driven_dimensions_name_says_how_the_dimension_takes_one() {
+    use crate::context_menu::{Target, items, run_item};
+    let mut h = line([20., 0.]);
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})).unwrap();
+    let driven = r["created"]["dimensions"][0].as_str().expect("the driven dimension's id").to_owned();
+    let sketch = h.app.session.active_sketch.expect("the sketch being edited");
+    let name_of =
+        |h: &Harness| h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == driven).and_then(|c| c.driven_param.clone());
+    let told = |value: &str| {
+        format!(
+            "`{value}` is a value, not a name. A driven dimension only measures. To give it a value, first use Toggle Driven Dimension in its right-click menu."
+        )
+    };
+    h.settle();
+    // From the dimension's right-click menu.
+    h.app.session.selection = vec![solidcraft_engine::Sel::SketchConstraint { id: driven.clone() }];
+    let menu = items(&h.app, &Target::Viewport);
+    let item = menu.iter().find(|i| i.id == "ui.nameDimension").expect("an unnamed driven dimension offers Name Dimension");
+    run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+    h.frames(5);
+    for value in ["38", "38 mm", "12.5"] {
+        type_value(&mut h, value);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        assert!(h.widget(&told(value)).is_some(), "{value}: the prompt says what to do instead");
+        assert_eq!(name_of(&h), None, "{value}: nothing is named");
+    }
+    // Text that is no value keeps the reason it had.
+    type_value(&mut h, "2nd");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert!(h.widget(&told("2nd")).is_none());
+    assert!(h.widget("Name the driven dimension").is_some(), "a refused name keeps the prompt");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    // From a click on the dimension while another value is typed.
+    h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l2"],"value":12,"text_at":[6,-16]})).unwrap();
+    let param =
+        h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find_map(|c| c.param.clone()).expect("the driving dimension's parameter");
+    h.settle();
+    crate::dim_view::edit_param(&h.app, &param);
+    h.frames(5);
+    type_value(&mut h, "2 * ");
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    h.frames(40);
+    type_value(&mut h, "38");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert!(h.widget(&told("38")).is_some(), "the same prompt says the same");
+    assert_eq!(name_of(&h), None);
+    type_value(&mut h, "span");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(name_of(&h).as_deref(), Some("span"), "a name typed next is taken: {:?}", h.app.status);
+    crate::dim_view::cancel();
+}
+
 /// A new dimension's value keeps what was typed when a driven dimension is named from it: the
 /// naming changes the design the draft was made on, and the draft was dropped with its value.
 /// Esc in the prompt goes back to the value and names nothing.

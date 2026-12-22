@@ -22,6 +22,11 @@ pub enum KernelError {
     /// far from the body. Callers word it for their command and the design's unit.
     #[error("the plane is out of range")]
     HalfSpaceOutOfRange,
+    /// A revolve's profile lies on both sides of the axis: it reaches `past` mm past it, on the
+    /// side it reaches less far, near the point `near` of the profile's plane. A caller that knows
+    /// the design's unit words it with [`crossing_words`].
+    #[error("invalid input: {}", crossing_words_in_mm(*.past, *.near))]
+    ProfileCrossesAxis { past: f64, near: [f64; 2] },
     #[error("the operation failed: {0}")]
     Failed(String),
     /// The contact query could not prove whether the bodies meet. Carries the query's bounds in words.
@@ -100,6 +105,22 @@ pub fn strip_words(section: usize, curve: usize, column: bool) -> String {
         format!("curve {} of sections {} and {}", curve.saturating_add(1), section.saturating_add(1), section.saturating_add(2))
     };
     format!("not supported yet: a loft strip with no area: {which} lies on one straight line")
+}
+
+/// The words of [`KernelError::ProfileCrossesAxis`] after "invalid input: ", each length written by
+/// `show`: a length in mm as its number and its unit. A distance too small to show in six decimals
+/// of a millimetre is said to be under the least one that does, not 0.
+pub fn crossing_words(past: f64, near: [f64; 2], show: &dyn Fn(f64) -> (String, String)) -> String {
+    const LEAST: f64 = 1e-6;
+    let (under, shown) = if past < LEAST { ("under ", LEAST) } else { ("", past) };
+    let (length, unit) = show(shown);
+    let [x, y] = near.map(|v| show(if v.abs() < LEAST / 2.0 { 0.0 } else { v }).0);
+    format!("the profile crosses the revolve axis: it reaches {under}{length} {unit} past it, near ({x}, {y})")
+}
+
+/// [`crossing_words`] in millimetres.
+fn crossing_words_in_mm(past: f64, near: [f64; 2]) -> String {
+    crossing_words(past, near, &|v| (trimmed_mm(v), "mm".to_string()))
 }
 
 /// An order the kernels do not build (`Continuity::built_by`) is invalid input.
@@ -212,6 +233,7 @@ impl From<KernelError> for BackendError {
         match e {
             KernelError::Invalid(m) => BackendError::Invalid(m),
             e @ KernelError::HalfSpaceOutOfRange => BackendError::Invalid(e.to_string()),
+            KernelError::ProfileCrossesAxis { past, near } => BackendError::Invalid(crossing_words_in_mm(past, near)),
             // The same words the record check gave before this had its own variant.
             KernelError::CoordinateCeiling => BackendError::Invalid(solidcore_record::brep::Invalid(BREP_COORDINATE_CEILING).to_string()),
             KernelError::TooLarge(why) => {
@@ -279,6 +301,9 @@ mod tests {
         let words = |e: KernelError| e.to_string();
         assert_eq!(words(KernelError::Invalid("an open profile".into())), "invalid input: an open profile");
         assert_eq!(words(KernelError::CoordinateCeiling), "invalid input: portable B-rep: non-finite or excessive coordinate");
+        let crossing = KernelError::ProfileCrossesAxis { past: 3.0, near: [-3.0, 0.0] };
+        assert_eq!(words(crossing.clone()), "invalid input: the profile crosses the revolve axis: it reaches 3 mm past it, near (-3, 0)");
+        assert_eq!(words(BackendError::from(crossing.clone()).into()), words(crossing));
         assert_eq!(words(KernelError::Failed("no section".into())), "the operation failed: no section");
         assert_eq!(words(KernelError::Stopped("walls: cancelled".into())), "the operation failed: walls: cancelled");
         let wrapper = KernelError::Wrapper { call: "SMLib chamfer: operation".into(), error: call.clone(), note: "; try a smaller size".into() };

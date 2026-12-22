@@ -385,7 +385,8 @@ pub(crate) fn run_selection_item(app: &mut SolveApp, item: &crate::ui_kit::Item)
             }
         }
         "ui.history.removeFromFolder" => {
-            let _ = app.run("timeline.move_to_group", p.clone());
+            // Out of the middle of a folder, this rebuilds the features that move.
+            let _ = app.run_heavy("timeline.move_to_group", p.clone());
         }
         "ui.history.rollFolderBack" => {
             // The last feature the folders and the folders nested in them hold, which is the last

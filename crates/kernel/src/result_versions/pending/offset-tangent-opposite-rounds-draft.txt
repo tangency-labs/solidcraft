@@ -1,0 +1,1 @@
+offset: bound the neighboring reach of equal-absolute-slope cones so tangent rounds of opposite curvature can draft together (#25713)

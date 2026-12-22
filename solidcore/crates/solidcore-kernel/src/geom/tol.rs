@@ -548,7 +548,14 @@ pub fn contact_tol_3d(k: &Kernel) -> f64 {
 /// tolerance by more than that is past it at every site.
 #[must_use]
 pub fn within_contact_tol(distance: f64, contact: f64, size: f64) -> bool {
-    distance <= contact + rounding_of_copies(size)
+    distance <= contact_reach(contact, size)
+}
+
+/// The greatest length [`within_contact_tol`] takes to be within `contact`: for a test that
+/// takes a tolerance instead of a length.
+#[must_use]
+pub fn contact_reach(contact: f64, size: f64) -> f64 {
+    contact + rounding_of_copies(size)
 }
 
 /// How far a distance read off two copies of the same geometry can stand past the true

@@ -53,9 +53,10 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // names) is one more portable Sketch preference; 122 -> 124 because browser_indent_guides and
     // browser_color_tabs (#27671) are two more portable Layout preferences.
     // 124 -> 125 because navigator_position (#28233) is one more portable Navigation preference.
+    // 125 -> 126 because the Keep level key (level_key, #29141) is one more portable Navigation preference.
     assert_eq!(
         keys.len(),
-        125,
+        126,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -858,6 +859,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "keyboard_profile",
         "language",
         "layout",
+        "level_key",
         "line_drag_draws_one",
         "line_hover_tangent_arc",
         "live_panel_drag_preview",
@@ -967,7 +969,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: one more portable key, sketch_state_marks ((-) and (+) before sketch names).
     // Test change: two more portable keys, browser_indent_guides and browser_color_tabs (#27671).
     // Test change: one more portable key, navigator_position (which corner of the viewport shows the view navigator, #28233).
-    assert_eq!(expected.len(), 125);
+    // Test change: one more portable key, level_key.
+    assert_eq!(expected.len(), 126);
     assert_eq!(actual, expected);
 }
 

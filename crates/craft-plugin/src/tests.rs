@@ -2822,3 +2822,42 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
         ]
     );
 }
+
+#[test]
+fn entry_review_metadata_is_optional_bounded_and_round_trips() {
+    let mut value = manifest();
+    let legacy = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+    assert!(legacy.title.is_none());
+    assert!(legacy.description.is_none());
+    for (field, cap) in [("title", 80), ("description", 240)] {
+        value["runtime"]["entries"] = json!([{"name":"make"}]);
+        value["runtime"]["entries"][0][field] = json!("é".repeat(cap));
+        let entry = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+        let encoded = serde_json::to_value(&entry).unwrap();
+        assert_eq!(encoded[field], "é".repeat(cap));
+        let decoded: Entry = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.title, entry.title);
+        assert_eq!(decoded.description, entry.description);
+        for bad in ["a".repeat(cap + 1), "bad\u{0000}text".into(), "bad\ntext".into()] {
+            value["runtime"]["entries"][0][field] = json!(bad);
+            assert!(parse(&value).is_err(), "{field}");
+        }
+    }
+    value["runtime"]["entries"] = json!([{"name":"make","title":"  Make a part  ","description":" Summary "}]);
+    let entry = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+    assert_eq!(entry.title.as_deref(), Some("Make a part"));
+    assert_eq!(entry.description.as_deref(), Some("Summary"));
+    value["runtime"]["entries"][0]["title"] = json!("   ");
+    assert!(parse(&value).is_err());
+    // Only invisible characters: the review would show a blank label instead of the id.
+    for invisible in ["\u{200B}", "\u{200D}\u{FEFF}", "\u{00AD}\u{2060}", "\u{3164}"] {
+        value["runtime"]["entries"][0]["title"] = json!(invisible);
+        assert!(parse(&value).is_err(), "{invisible:?} has no visible text");
+    }
+    value["runtime"]["entries"][0]["title"] = json!("\u{200B}Make");
+    assert!(parse(&value).is_ok(), "an invisible character beside visible text is kept");
+    let schema = schemars::schema_for!(Manifest).to_value();
+    let declared = &schema["$defs"]["DeclaredEntry"]["properties"];
+    assert!(declared.get("title").is_some());
+    assert!(declared.get("description").is_some());
+}

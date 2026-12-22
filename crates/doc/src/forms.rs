@@ -27,7 +27,7 @@ pub use association::{MatchRequest, Matching, NamedEdge, SupportRef, match_openi
 pub(crate) use capping::cap;
 pub use collapse::{PreparedBoundaryCollapse, author_boundary_collapse, prepare_boundary_collapse};
 pub use edge_curve::{EdgeCurve, edge_curves};
-pub use pipe::{Pipe, PipeSource};
+pub use pipe::{Generator, Pipe, PipeSource};
 pub use placement::Placement;
 pub(crate) use planar_wall::build as build_planar_wall;
 pub use planar_wall::can_build_planar_wall;
@@ -866,6 +866,7 @@ mod tests {
             source: PipeSource::from_edges(&state.bodies[0], &edges).unwrap(),
             settings: PipeSettings { diameter: 2.0, ..Default::default() },
             follow_path: true,
+            generator: None,
         };
         let original = pipe.rebuild(&state).unwrap();
         let keys: Vec<_> = original.segments.iter().map(|s| s.key.clone()).collect();
@@ -899,6 +900,7 @@ mod tests {
             source: PipeSource::from_sketch(&solved, &[]).unwrap(),
             settings: PipeSettings { diameter: 2.0, ..Default::default() },
             follow_path: true,
+            generator: None,
         };
         state.sketches.push(std::sync::Arc::new(solved));
         let first = pipe.rebuild(&state).unwrap();
@@ -908,6 +910,113 @@ mod tests {
         solved.sketch.points[b].pos.x = 35.0;
         let second = pipe.recompute(&first.cage, &state).unwrap();
         assert!(second.points.iter().any(|p| p.x > 34.9));
+    }
+    #[test]
+    fn an_extrude_generator_follows_its_sketch_profile_and_saves_no_pipe_settings() {
+        use serde_json::json;
+        use solidcraft_feature_forms::{pipe_network::PipeSettings, profile_extrusion::ExtrudeSettings};
+        use solidcraft_kernel::api::{Plane, Vec2};
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        sketch.add_circle(Vec2::new(5.0, 0.0), 10.0, None, Some("rim")).unwrap();
+        let report = solidcraft_sketch::solve(&mut sketch);
+        let solved = crate::SolvedSketch {
+            feature: 7,
+            name: "Profile".into(),
+            plane: Plane::XY,
+            sketch,
+            report,
+            profiles: Vec::new(),
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+        };
+        let settings = ExtrudeSettings { distance: -4.0, segments: 16, layers: 2, ..Default::default() };
+        let pipe = Pipe {
+            source: PipeSource::from_sketch(&solved, &[]).unwrap(),
+            settings: PipeSettings::default(),
+            follow_path: true,
+            generator: Some(Generator::Extrude(settings.clone())),
+        };
+        let mut state = crate::ModelState::default();
+        state.sketches.push(std::sync::Arc::new(solved));
+        let built = pipe.rebuild(&state).unwrap();
+        // Three rings of 16 and two caps of 4 by 4 quads with 3 by 3 controls inside; a
+        // generator has no pipe segments.
+        assert_eq!((built.cage.points.len(), built.cage.faces.len()), (3 * 16 + 2 * 9, 2 * 16 + 2 * 16));
+        assert!(built.segments.is_empty());
+        // A negative distance goes against the sketch plane's normal: from z = 0 to z = -4.
+        let reach = |cage: &Cage, of: fn(&crate::kernel::api::Vec3) -> f64| {
+            cage.points.iter().map(of).fold([f64::MAX, f64::MIN], |[low, high], value| [low.min(value), high.max(value)])
+        };
+        assert_eq!(reach(&built.cage, |p| p.z), [-4.0, 0.0]);
+        // The ring's controls lie outside the circle they round off to: 10 * 6 / (4 + 2 cos 22.5 degrees) = 10.26 mm from the centre.
+        let [low, high] = reach(&built.cage, |p| p.x);
+        assert!((low + 5.26).abs() < 0.01 && (high - 15.26).abs() < 0.01, "{low} {high}");
+        // The cage follows the sketch until it is sculpted.
+        let solved = std::sync::Arc::make_mut(&mut state.sketches[0]);
+        let solidcraft_sketch::CurveKind::Circle { r, .. } = &mut solved.sketch.curves[0].kind else { panic!("circle") };
+        *r = 20.0;
+        let wider = pipe.recompute(&built.cage, &state).unwrap();
+        let [low, high] = reach(&wider, |p| p.x);
+        assert!((low + 15.52).abs() < 0.01 && (high - 25.52).abs() < 0.01, "{low} {high}");
+        let mut frozen = pipe.clone();
+        frozen.follow_path = false;
+        assert_eq!(frozen.recompute(&built.cage, &state).unwrap(), built.cage);
+        // A triangle drawn clockwise about the sketch plane's normal still goes along that normal.
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        for (id, [from, to]) in [("a", [[0.0, 0.0], [0.0, 40.0]]), ("b", [[0.0, 40.0], [30.0, 0.0]]), ("c", [[30.0, 0.0], [0.0, 0.0]])] {
+            sketch.add_line(Vec2::new(from[0], from[1]), Vec2::new(to[0], to[1]), None, None, Some(id)).unwrap();
+        }
+        let report = solidcraft_sketch::solve(&mut sketch);
+        let solved = crate::SolvedSketch {
+            feature: 8,
+            name: "Triangle".into(),
+            plane: Plane::XY,
+            sketch,
+            report,
+            profiles: Vec::new(),
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+        };
+        let triangle = Pipe {
+            source: PipeSource::from_sketch(&solved, &[]).unwrap(),
+            generator: Some(Generator::Extrude(ExtrudeSettings { distance: 5.0, segments: 6, caps: false, ..Default::default() })),
+            ..pipe.clone()
+        };
+        state.sketches.push(std::sync::Arc::new(solved));
+        assert_eq!(reach(&triangle.rebuild(&state).unwrap().cage, |p| p.z), [0.0, 5.0]);
+        // The generator is saved beside the source, without the pipe settings it does not read.
+        let saved = serde_json::to_value(&pipe).unwrap();
+        let expected = json!({
+            "source": {"kind": "sketch", "sketch": 7, "curves": ["rim"]},
+            "follow_path": true,
+            "generator": {"extrude": {"distance": -4.0, "symmetric": false, "segments": 16, "layers": 2, "corner_angle": 30.0, "caps": true}}
+        });
+        assert_eq!(saved, expected);
+        assert_eq!(serde_json::from_value::<Pipe>(saved).unwrap(), pipe);
+        // A pipe saves what it always did, and a design saved before generators reads as a pipe.
+        let round = Pipe { generator: None, settings: PipeSettings { diameter: 2.0, ..Default::default() }, ..pipe.clone() };
+        let saved = serde_json::to_value(&round).unwrap();
+        let expected = json!({
+            "source": {"kind": "sketch", "sketch": 7, "curves": ["rim"]},
+            "settings": {"diameter": 2.0, "section_density": 1, "path_samples": 3, "overrides": {}},
+            "follow_path": true
+        });
+        assert_eq!(saved, expected);
+        assert_eq!(serde_json::from_value::<Pipe>(saved).unwrap(), round);
+        // Only a generator may leave the pipe settings out: a pipe's record without them is not read,
+        // and neither is one with a key that is not a pipe's. A generator's record may still have them.
+        let source = json!({"kind": "sketch", "sketch": 7, "curves": ["rim"]});
+        let bare = serde_json::from_value::<Pipe>(json!({"source": source, "follow_path": true}));
+        assert!(bare.unwrap_err().to_string().contains("missing field `settings`"));
+        let extra = serde_json::from_value::<Pipe>(json!({"source": source, "settings": {}, "follow_path": true, "spacing": 1}));
+        assert!(extra.unwrap_err().to_string().contains("unknown field `spacing`"));
+        let both = json!({"source": source, "settings": {"diameter": 2.0}, "follow_path": true, "generator": {"extrude": {"distance": -4.0}}});
+        assert_eq!(serde_json::from_value::<Pipe>(both).unwrap(), Pipe { settings: round.settings.clone(), ..pipe.clone() });
+        // Settings out of range are refused before anything is built, and an unknown generator is not read.
+        let wrong = Pipe { generator: Some(Generator::Extrude(ExtrudeSettings { segments: 2, ..settings })), ..pipe.clone() };
+        assert!(wrong.validate().unwrap_err().to_string().contains("3 to 256 segments"));
+        let unknown = json!({"source": {"kind": "sketch", "sketch": 7, "curves": ["rim"]}, "follow_path": true, "generator": {"revolve": {}}});
+        assert!(serde_json::from_value::<Pipe>(unknown).is_err());
     }
     #[test]
     fn network_pipe_build_covers_the_prepared_chains_once_in_requested_order() {

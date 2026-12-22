@@ -203,6 +203,18 @@ pub(super) fn sketch_of<'a>(
     st.sketches.iter().rev().map(|ss| &**ss).find(|ss| has(&ss.sketch))
 }
 
+/// Why a point named in a given sketch (`<sketch id>:<point id>`) isn't there: that sketch is
+/// missing or has no point of that id. A point of the same id in another sketch never stands in.
+fn missing_point(st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<String> {
+    let Sel::SketchPoint { id } = sel else { return None };
+    let (sketch, point) = Sel::point_sketch(id)?;
+    match st.sketch(sketch) {
+        None => Some(format!("no sketch {sketch}")),
+        Some(ss) if ss.sketch.point_index(point).is_none() => Some(format!("sketch {sketch} has no point `{point}`")),
+        Some(_) => None,
+    }
+}
+
 /// The kind of a picked sketch curve that Measure doesn't read (the picks it does read are line,
 /// circle and arc), so the refusal can name it.
 fn unmeasured_curve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<&'static str> {
@@ -1115,9 +1127,10 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     let world = s.world_state()?;
     let mut described = Vec::new();
     for x in &sels {
-        described.push(describe(s, &world, x).ok_or_else(|| match unmeasured_curve(s, &world, x) {
-            Some(kind) => bad(cmd, format!("a sketch {kind} can't be measured yet: Measure reads sketch lines, circles and arcs (#30971)")),
-            None => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
+        described.push(describe(s, &world, x).ok_or_else(|| match (missing_point(&world, x), unmeasured_curve(s, &world, x)) {
+            (Some(why), _) => bad(cmd, why),
+            (None, Some(kind)) => bad(cmd, format!("a sketch {kind} can't be measured yet: Measure reads sketch lines, circles and arcs (#30971)")),
+            (None, None) => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
         })?);
     }
     let mut out =

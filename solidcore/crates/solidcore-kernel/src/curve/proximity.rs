@@ -375,7 +375,9 @@ fn spline_breaks_observed(
         });
         charge_optional(Some(work), cost)?;
     }
-    let (unique, _) = c.knots(None)?;
+    let nurb = c.nurb_ref()?;
+    let knt = nurb.knot_vector()?;
+    let raw = knt.knots();
     let mut logical = 0;
     let mut out = if work.is_some() {
         let mut values = Vec::new();
@@ -385,15 +387,46 @@ fn spline_breaks_observed(
     } else {
         vec![a]
     };
-    // Iterator order and cut values remain the existing ones.
-    let inside = unique.into_iter().filter(|&t| t > a && t < b);
-    if work.is_some() {
-        for t in inside {
-            crate::curve::curve::p2::proof_vec_capacity(work, &mut out, &mut logical, 1, 8, OP)?;
-            out.push(t);
+    if crate::curve::length_bound::raw_knots_exact(raw) {
+        let mut prev: Option<f64> = None;
+        for &t in raw {
+            if prev == Some(t) {
+                continue;
+            }
+            prev = Some(t);
+            if t > a && t < b {
+                if work.is_some() {
+                    crate::curve::curve::p2::proof_vec_capacity(
+                        work,
+                        &mut out,
+                        &mut logical,
+                        1,
+                        8,
+                        OP,
+                    )?;
+                }
+                out.push(t);
+            }
         }
     } else {
-        out.extend(inside);
+        let (unique, _) = c.knots(None)?;
+        // Iterator order and cut values remain the existing ones.
+        let inside = unique.into_iter().filter(|&t| t > a && t < b);
+        if work.is_some() {
+            for t in inside {
+                crate::curve::curve::p2::proof_vec_capacity(
+                    work,
+                    &mut out,
+                    &mut logical,
+                    1,
+                    8,
+                    OP,
+                )?;
+                out.push(t);
+            }
+        } else {
+            out.extend(inside);
+        }
     }
     crate::curve::curve::p2::proof_vec_capacity(work, &mut out, &mut logical, 1, 8, OP)?;
     out.push(b);
@@ -429,6 +462,32 @@ fn spline_piece_connected(c: &BSplineCurve, a: f64, b: f64) -> Result<bool> {
         start += run.len();
     }
     Ok(true)
+}
+
+/// Builds a [`Tube`] from its hull control points and rounding bound.
+fn tube_from_hull(pts: &[Vec3], rounding: f64) -> Option<Tube> {
+    let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else {
+        return None;
+    };
+    let reach = pts
+        .iter()
+        .fold(0.0_f64, |m, &p| m.max(segment_distance(p, first, last)));
+    let rho = reach + 2.0 * 3.0_f64.sqrt() * rounding;
+    rho.is_finite().then_some(Tube {
+        a: first,
+        b: last,
+        rho,
+    })
+}
+
+/// Converts a [`Tube`] into its enclosing ball `(centre, radius)` (bit-identical to
+/// [`Curve::piece_ball`]).
+fn ball_from_tube(tube: Tube) -> Option<(Vec3, f64)> {
+    let centre = (tube.a + tube.b) * 0.5;
+    let half = 0.5 * (tube.b - tube.a).length();
+    let size = tube.a.length() + tube.b.length();
+    let radius = (half + tube.rho + gamma(4) * size) * (1.0 + gamma(4));
+    radius.is_finite().then_some((centre, radius))
 }
 
 impl Form<'_> {
@@ -468,6 +527,24 @@ impl Form<'_> {
                 }))
             }
             Form::Spline(c) => {
+                if work.is_none() && a < b {
+                    if let Ok(nurb) = c.nurb_ref() {
+                        if let Ok(knt) = nurb.knot_vector() {
+                            let raw = knt.knots();
+                            if crate::curve::length_bound::raw_knots_exact(raw)
+                                && !raw.iter().any(|&t| t > a && t < b)
+                            {
+                                if !spline_piece_connected(c, a, b)? {
+                                    return Ok(None);
+                                }
+                                let Some(span) = soft(Span::of(c, 0.5 * (a + b)))? else {
+                                    return Ok(None);
+                                };
+                                return Ok(span.hull_with(a, b, tube_from_hull).flatten());
+                            }
+                        }
+                    }
+                }
                 if let Some(work) = work {
                     let cost = proof_spline_counts(c)
                         .and_then(|(k, _, _)| k.checked_mul(4)?.checked_add(1));
@@ -511,19 +588,169 @@ impl Form<'_> {
                     points.extend(pts);
                     rounding = rounding.max(e);
                 }
-                let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+                if points.is_empty() {
+                    return Ok(None);
+                }
+                charge_optional(work, u64::try_from(points.len()).ok())?;
+                Ok(tube_from_hull(&points, rounding))
+            }
+        }
+    }
+}
+
+/// Compact per-span load state for [`PieceBallPrep`]; loaded [`Span`] evaluators live in a
+/// separate pool so unloaded spans do not reserve inline evaluator arrays.
+#[derive(Clone, Copy)]
+enum SpanState {
+    Unloaded,
+    Invalid,
+    Ready(usize),
+}
+
+enum PieceBallPrepInner<'c> {
+    Line {
+        line: &'c crate::curve::line::Line,
+        bounds: Option<(f64, f64)>,
+    },
+    Spline {
+        curve: &'c BSplineCurve,
+        intervals: Vec<(f64, f64)>,
+        states: Vec<SpanState>,
+        loaded: Vec<Span>,
+    },
+}
+
+/// Pre-hoisted per-knot-span evaluator for repeated [`Curve::piece_ball`] queries over
+/// sub-intervals of a single curve (such as `surface::normal_cone::least_crossing_sine`).
+///
+/// Builds each knot span's [`Span`] and runs [`spline_piece_connected`] lazily at most once
+/// per span instead of re-extracting knots and control points on every bisected sub-piece,
+/// while returning bit-for-bit identical `(centre, radius)` balls to [`Curve::piece_ball`].
+pub(crate) struct PieceBallPrep<'c>(PieceBallPrepInner<'c>);
+
+impl<'c> PieceBallPrep<'c> {
+    /// Prepares `curve` over `[a, b]`, returning `None` wherever [`Curve::hull_breaks`] would.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's cancellation.
+    pub(crate) fn of(curve: &'c Curve, a: f64, b: f64) -> Result<Option<Self>> {
+        if !(a.is_finite() && b.is_finite() && a <= b) {
+            return Ok(None);
+        }
+        let Some(f) = form(curve) else {
+            return Ok(None);
+        };
+        match f {
+            Form::Line(line) => Ok(Some(Self(PieceBallPrepInner::Line {
+                line,
+                bounds: (a < b).then_some((a, b)),
+            }))),
+            Form::Spline(c) => {
+                let Some(cuts) = soft(spline_breaks_observed(c, a, b, None))? else {
                     return Ok(None);
                 };
-                charge_optional(work, u64::try_from(points.len()).ok())?;
-                let reach = points
-                    .iter()
-                    .fold(0.0_f64, |m, &p| m.max(segment_distance(p, first, last)));
-                let rho = reach + 2.0 * sqrt3 * rounding;
-                Ok(rho.is_finite().then_some(Tube {
-                    a: first,
-                    b: last,
-                    rho,
-                }))
+                let mut intervals = Vec::new();
+                let mut states = Vec::new();
+                for w in cuts.windows(2) {
+                    if let [x, y] = *w {
+                        if x < y {
+                            intervals.push((x, y));
+                            states.push(SpanState::Unloaded);
+                        }
+                    }
+                }
+                Ok(Some(Self(PieceBallPrepInner::Spline {
+                    curve: c,
+                    intervals,
+                    states,
+                    loaded: Vec::new(),
+                })))
+            }
+        }
+    }
+
+    /// Initial non-empty knot-span pieces `(x, y, span_idx)` in the exact order of
+    /// [`Curve::hull_breaks`].
+    pub(crate) fn initial_pieces(&self) -> Vec<(f64, f64, usize)> {
+        match &self.0 {
+            PieceBallPrepInner::Line { bounds, .. } => {
+                bounds.iter().map(|&(x, y)| (x, y, 0)).collect()
+            }
+            PieceBallPrepInner::Spline { intervals, .. } => intervals
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, y))| (x, y, i))
+                .collect(),
+        }
+    }
+
+    /// Evaluates [`Curve::piece_ball`] on `[x, y]` within knot span `span_idx` (zero heap
+    /// allocations for `p <= 7` once the span is loaded).
+    ///
+    /// # Errors
+    ///
+    /// The kernel's cancellation.
+    pub(crate) fn piece_ball(
+        &mut self,
+        span_idx: usize,
+        x: f64,
+        y: f64,
+    ) -> Result<Option<(Vec3, f64)>> {
+        if !(x.is_finite() && y.is_finite() && x <= y) {
+            return Ok(None);
+        }
+        match &mut self.0 {
+            PieceBallPrepInner::Line { line, .. } => {
+                let Some(tube) = soft(Form::Line(line).tube(x, y))?.flatten() else {
+                    return Ok(None);
+                };
+                Ok(ball_from_tube(tube))
+            }
+            PieceBallPrepInner::Spline {
+                curve,
+                intervals,
+                states,
+                loaded,
+            } => {
+                if x >= y {
+                    let Some(tube) = soft(Form::Spline(curve).tube(x, y))?.flatten() else {
+                        return Ok(None);
+                    };
+                    return Ok(ball_from_tube(tube));
+                }
+                let Some(&(span_a, span_b)) = intervals.get(span_idx) else {
+                    return Ok(None);
+                };
+                let Some(state) = states.get_mut(span_idx) else {
+                    return Ok(None);
+                };
+                let loaded_idx = match *state {
+                    SpanState::Unloaded => {
+                        if !spline_piece_connected(curve, span_a, span_b)? {
+                            *state = SpanState::Invalid;
+                            return Ok(None);
+                        }
+                        if let Some(span) = soft(Span::of(curve, 0.5 * (span_a + span_b)))? {
+                            let idx = loaded.len();
+                            loaded.push(span);
+                            *state = SpanState::Ready(idx);
+                            idx
+                        } else {
+                            *state = SpanState::Invalid;
+                            return Ok(None);
+                        }
+                    }
+                    SpanState::Invalid => return Ok(None),
+                    SpanState::Ready(idx) => idx,
+                };
+                let Some(span) = loaded.get(loaded_idx) else {
+                    return Ok(None);
+                };
+                Ok(span
+                    .hull_with(x, y, tube_from_hull)
+                    .flatten()
+                    .and_then(ball_from_tube))
             }
         }
     }
@@ -774,11 +1001,7 @@ impl Curve {
         let Some(tube) = soft(form.tube(a, b))?.flatten() else {
             return Ok(None);
         };
-        let centre = (tube.a + tube.b) * 0.5;
-        let half = 0.5 * (tube.b - tube.a).length();
-        let size = tube.a.length() + tube.b.length();
-        let radius = (half + tube.rho + gamma(4) * size) * (1.0 + gamma(4));
-        Ok(radius.is_finite().then_some((centre, radius)))
+        Ok(ball_from_tube(tube))
     }
 
     /// Not upstream (#19680): a segment and a radius that enclose the piece of this curve
@@ -2559,5 +2782,111 @@ mod tests {
                 "observing a real flag spends no geometry fuel"
             );
         }
+    }
+
+    #[test]
+    fn piece_ball_prep_matches_curve_piece_ball_bit_for_bit() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::nurbs::math::CPoint;
+
+        // 1. Rational circle (Ellipse): 4 quadratic spans, subdivide 4 levels deep.
+        let k = Kernel::default();
+        let circle = Curve::from(
+            Ellipse::new_circle(
+                &k,
+                Point3::new(1.5, -2.5, 3.0),
+                Vec3::new(3.0, 4.0, 0.0).unitize().unwrap(),
+                Vec3::new(-4.0, 3.0, 0.0).unitize().unwrap(),
+                Extent1d::from_min_max(0.0, 360.0),
+                2.5,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        // 2. Cubic polynomial B-spline with multiple spans.
+        let cubic = Curve::from(
+            BSplineCurve::from_data(
+                3,
+                3,
+                8,
+                5,
+                &[
+                    CPoint::new(0.0, 0.0, 0.0, 1.0),
+                    CPoint::new(1.0, 2.0, 0.5, 1.0),
+                    CPoint::new(2.0, -1.0, 1.0, 1.0),
+                    CPoint::new(3.0, 1.5, -0.5, 1.0),
+                    CPoint::new(4.0, 0.0, 0.25, 1.0),
+                    CPoint::new(5.0, 2.0, 1.5, 1.0),
+                ],
+                &[0.0, 0.0, 0.0, 0.0, 0.3, 0.7, 1.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        // 3. Bounded Line.
+        let line = Curve::from(Line::from_points(
+            Point3::new(-1.0, 2.0, 3.0),
+            Point3::new(4.0, -5.0, 6.0),
+            3,
+        ));
+
+        for curve in [&circle, &cubic, &line] {
+            let ivl = curve.natural_interval();
+            let mut prep = PieceBallPrep::of(curve, ivl.min(), ivl.max())
+                .unwrap()
+                .expect("prep succeeds");
+            let mut stack = prep.initial_pieces();
+            assert!(!stack.is_empty());
+            let mut checked = 0usize;
+            while let Some((x, y, idx)) = stack.pop() {
+                let fast = prep.piece_ball(idx, x, y).unwrap();
+                let ref_ball = curve.piece_ball(x, y).unwrap();
+                match (fast, ref_ball) {
+                    (Some((fc, fr)), Some((rc, rr))) => {
+                        assert_eq!(fc.x.to_bits(), rc.x.to_bits());
+                        assert_eq!(fc.y.to_bits(), rc.y.to_bits());
+                        assert_eq!(fc.z.to_bits(), rc.z.to_bits());
+                        assert_eq!(fr.to_bits(), rr.to_bits());
+                    }
+                    (None, None) => {}
+                    other => panic!("mismatch on [{x}, {y}]: {other:?}"),
+                }
+                checked += 1;
+                if y - x > 0.125 * (ivl.max() - ivl.min()) {
+                    let mid = 0.5 * (x + y);
+                    stack.push((mid, y, idx));
+                    stack.push((x, mid, idx));
+                }
+            }
+            assert!(checked >= 4);
+        }
+
+        // 4. Disconnected C^{-1} spline (full-multiplicity interior knot with jump): both return None.
+        let jump = Curve::from(
+            BSplineCurve::from_data(
+                3,
+                1,
+                5,
+                3,
+                &[
+                    CPoint::new(0.0, 0.0, 0.0, 1.0),
+                    CPoint::new(1.0, 0.0, 0.0, 1.0),
+                    CPoint::new(2.0, 1.0, 0.0, 1.0),
+                    CPoint::new(3.0, 1.0, 0.0, 1.0),
+                ],
+                &[0.0, 0.0, 0.5, 0.5, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let mut prep = PieceBallPrep::of(&jump, 0.0, 1.0).unwrap().unwrap();
+        for (x, y, idx) in prep.initial_pieces() {
+            assert_eq!(
+                prep.piece_ball(idx, x, y).unwrap(),
+                jump.piece_ball(x, y).unwrap()
+            );
+            assert_eq!(prep.piece_ball(idx, x, y).unwrap(), None);
+        }
+
+        // 5. Unloaded span entries stay compact (no inline `Span` array reserved per span).
+        assert!(size_of::<SpanState>() <= 16);
     }
 }

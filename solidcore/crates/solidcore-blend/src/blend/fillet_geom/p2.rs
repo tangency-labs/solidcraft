@@ -5469,7 +5469,15 @@ impl FilletBrep {
                 let uv_other = tsect.uv_pos(other_srf(first, OP)?);
                 let foot_on_support = |face, uv| -> Result<Point3> {
                     let surface = face_surface(target, Some(face), OP)?;
-                    if at_cliff && matches!(surface.kind(), SurfaceKind::Plane(_)) {
+                    // (#32012) a plane's own extent may end at the face's edge (a box's side, a
+                    // face read from a STEP file): a foot past it is on the plane all the same,
+                    // not on that edge
+                    let past_extent = matches!(surface.kind(), SurfaceKind::Plane(_))
+                        && (at_cliff
+                            || !surface
+                                .natural_uv_domain_with_nurb(k)?
+                                .contains_point(uv, 0.0));
+                    if past_extent {
                         let mut extended = surface.clone_for_evaluation()?;
                         crate::surface::surface::p3::set_out_of_bounds_enabled(&mut extended, true);
                         return extended.evaluate_point(k, uv);

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 
 mod blend;
+mod extrude;
 #[cfg(test)]
 mod freeze_tests;
 mod pipe;
@@ -48,6 +49,7 @@ const REMOVE_REFINED_WELD: TypedContract<params::RemoveRefinedWeld> = TypedContr
 const MATCH: TypedContract<params::Match> = TypedContract::new();
 const SURFACE: TypedContract<params::Surface> = TypedContract::new();
 const PIPE: TypedContract<params::Pipe> = TypedContract::new();
+const EXTRUDE: TypedContract<params::Extrude> = TypedContract::new();
 const BLEND_IMPORT: TypedContract<params::BlendImport> = TypedContract::new();
 const BLEND_EXPORT: TypedContract<params::BlendExport> = TypedContract::new();
 
@@ -71,6 +73,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.pipe","Form Pipe",crate::checked!("form.pipe",pipe::create)).begins_edit().icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&PIPE).output(output_schema_for::<params::Reply>)
         .params("sketch and optional curves, or body and optional edges: source path; diameter?, section_density?:1..12, path_samples?:1..20. Overrides replace the segment list; zero diameter/samples inherit globals. regenerate?: false, required to replace a sculpted pipe cage."),
+    CommandSpec::new("form.extrude","Form Extrude",crate::checked!("form.extrude",extrude::create)).begins_edit().icon("edit").at("SURFACE","FORMS")
+        .noundo().doc_only().contract(&EXTRUDE).output(output_schema_for::<params::Reply>)
+        .params("sketch and optional curves, or body and optional edges: one closed, flat profile of at most 128 curves that does not cross itself; distance?: mm along the normal of the profile's plane, either way (20); symmetric?: false; segments?: 3..256 around the profile (16); layers?: 1..64 along the distance (2), at most 1875 cage faces in all; corner_angle?: degrees, 1..180 (30), a sharper turn of the profile stays a sharp edge; caps?: true, close both ends. regenerate?: false, required to replace a sculpted cage."),
     CommandSpec::new("form.surface","Form Surface",crate::checked!("form.surface",surface)).begins_edit().icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&SURFACE).output(output_schema_for::<params::Reply>)
         .params("body, face: existing CAD source; segments?: [U,V] (2,2); continuity?:0|1. Edit interior guide points while retaining the source rim; Finish replaces that face in its solid. A retained-repair tool preview requires reattach:{swap,reverse_u,reverse_v} and unchanged guide counts."),
@@ -274,7 +279,8 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut scratch = s.scratch();
     scratch.forms_prototype = Some(Box::new(source.as_ref().clone()));
     type Preview = (&'static str, bool, fn(&mut Session, &Value) -> Result<Value>);
-    let operations: [Preview; 11] = [
+    let operations: [Preview; 12] = [
+        ("extrude", args.extrude.is_some(), extrude::create),
         ("pipe", args.pipe.is_some(), pipe::create),
         ("surface", args.surface.is_some(), if repairing_surface { surface_repair } else { surface }),
         ("matching", args.matching.is_some(), if repairing_match { matching_repair } else { matching }),
@@ -362,9 +368,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     if s.forms_prototype.as_ref().is_some_and(|f| f.tool_original.is_some()) {
         return Err(EngineError::Other("apply or cancel the active Form tool first".into()));
     }
-    if s.forms_prototype.as_ref().and_then(|form| form.editing_feature).is_some_and(|id| refined_weld::attached(&s.doc, id)) {
-        return Err(EngineError::Other("remove the refined Weld before replacing its Form source".into()));
-    }
+    refined_weld::check_replace(s)?;
     let p: params::Create = parse(p)?;
     let result = p.result.map(crate::doc::forms::FormResult::from);
     if s.active_sketch.is_some() {
@@ -866,6 +870,9 @@ fn commit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let f = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
     let component = f.authoring_component;
+    if component != 0 && !s.doc.components.iter().any(|c| c.id == component) {
+        return Err(EngineError::Other("the component this Form was started in was deleted: Cancel the Form".into()));
+    }
     let path = f.authoring_path.clone();
     let before = (s.active_component, std::mem::replace(&mut s.active_occurrence_path, path));
     s.active_component = component;
@@ -1657,6 +1664,24 @@ mod tests {
         let undescribed: Vec<&String> = reply.as_object().into_iter().flat_map(|o| o.keys()).filter(|k| !described.contains(k)).collect();
         assert!(undescribed.is_empty(), "{undescribed:?} of {reply} are not in the schema's {described:?}");
         assert!(crate::schema::tests::conforms(schema, schema, &reply), "{reply}");
+    }
+
+    /// A Form started in a component that is deleted before it is finished is refused on Finish
+    /// and stays open to cancel: it had made a feature in a component the design no longer has.
+    #[test]
+    fn finishing_a_form_whose_component_was_deleted_is_refused() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name":"Part"})).unwrap();
+        s.execute("form.prototype.create", &json!({"primitive":"box","segments":[1,1,1],"levels":0})).unwrap();
+        s.execute("component.delete", &json!({"component":"Part"})).unwrap();
+        let features = s.doc.features.len();
+        let error = s.execute("form.prototype.commit", &json!({})).unwrap_err().to_string();
+        assert!(error.contains("was deleted"), "{error}");
+        assert_eq!(s.doc.features.len(), features, "no feature was made");
+        assert!(s.doc.features.iter().all(|f| f.component == 0 || s.doc.components.iter().any(|c| c.id == f.component)));
+        assert!(s.forms_prototype.is_some(), "the Form is still there to cancel");
+        s.execute("form.prototype.close", &json!({})).unwrap();
+        assert!(s.forms_prototype.is_none());
     }
 
     /// Create Form's two doors: `result` solid (the Model tab) and surface (the Surface tab) make
@@ -4499,6 +4524,30 @@ mod tests {
         let error = s.execute("form.refined_weld.remove", &json!({"feature":joined})).unwrap_err().to_string();
         assert!(error.contains("dependency"), "{error}");
         assert_eq!(s.doc.to_json(), consumed);
+    }
+
+    #[test]
+    fn form_extrude_and_pipe_refuse_to_replace_the_source_of_a_refined_weld_before_they_edit() {
+        let (mut s, [a, b]) = refined_weld_fixture(0.0);
+        // A profile before both Forms on the timeline, where the edited Form may follow it.
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY","name":"Profile"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("timeline.reorder", &json!({"feature":sketch,"position":0})).unwrap();
+        s.execute("form.refined_weld", &json!({"features":[a,b]})).unwrap();
+        let welded = s.doc.to_json();
+        s.execute("form.edit", &json!({"feature":a})).unwrap();
+        let source = s.forms_prototype.as_ref().unwrap().definition();
+        for (command, request) in [("form.extrude", json!({"sketch":sketch})), ("form.extrude", json!({})), ("form.pipe", json!({"sketch":sketch}))] {
+            let error = s.execute(command, &request).unwrap_err().to_string();
+            assert!(error.contains("remove the refined Weld before replacing its Form source"), "{command} {request}: {error}");
+            let form = s.forms_prototype.as_ref().unwrap();
+            assert_eq!((form.definition(), form.editing_feature, form.inspect()["undo"].as_u64()), (source.clone(), Some(a), Some(0)));
+        }
+        assert_eq!(s.doc.to_json(), welded);
+        // The source still finishes as it was opened.
+        s.execute("form.prototype.commit", &json!({})).unwrap();
+        assert_eq!(s.doc.to_json(), welded);
     }
 
     #[test]

@@ -40,7 +40,7 @@
 //! one geodesic from a point along a direction, as a curve, built the same way.
 
 use crate::curve::curve::Curve;
-use crate::error::{Result, SolidError};
+use crate::error::SolidError;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
@@ -75,13 +75,88 @@ const CUT_MARGIN: f64 = 1e-9;
 /// ratio of finite lengths a tolerance resolves.
 const EXIT_HALVINGS: usize = 64;
 
+/// The reason of an offset whose geodesics run out of the surface's parameter box ([`leaves`]).
+const LEAVES: &str = "the offset leaves the surface: a geodesic runs out of its parameter box";
+/// The reason of an offset past the curve's radius of curvature on the surface, whose ends run
+/// back against the curve ([`geodesic_offset`]).
+const FOLDS: &str =
+    "the offset folds over itself: the distance is past the curve's radius of curvature on the surface";
+
 /// A geodesic leaving the surface's parameter box.
-fn leaves() -> SolidError {
-    invalid("the offset leaves the surface: a geodesic runs out of its parameter box")
+fn leaves() -> GeodesicError {
+    GeodesicError::Overrun(Overrun::Leaves)
 }
 
-fn invalid(reason: &'static str) -> SolidError {
-    SolidError::invalid_input(OP, reason)
+/// How an offset ran too far for its surface: a shorter distance may not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overrun {
+    /// The distance is past the curve's radius of curvature on the surface: the offset folds
+    /// over itself.
+    Folds,
+    /// A geodesic runs out of the surface's parameter box.
+    Leaves,
+}
+
+impl Overrun {
+    /// The reason this module gives the overrun, in the kernel's words.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Overrun::Folds => FOLDS,
+            Overrun::Leaves => LEAVES,
+        }
+    }
+}
+
+/// The refusal of this module's offsets and geodesics: one of its own overruns, typed, so a
+/// caller that extends by the distance names it as an extension too long
+/// ([`crate::surface::extend::ExtendRefusal`]) by its variant; or any other of the kernel's. As
+/// a [`SolidError`] an overrun is the `InvalidInput` of this module's operation with its reason
+/// ([`Overrun::reason`], [`GeodesicError::into_solid_error`]), so it reads as it always did.
+///
+/// Neither way is a `From`: a kernel refusal becomes one by `map_err(GeodesicError::Kernel)`,
+/// and one becomes a [`SolidError`] by [`GeodesicError::into_solid_error`]. Closures in the
+/// crate that use `?` and end in `Ok(())` (`with_mark_lock`'s, for one) infer their error as
+/// the one type `SolidError` converts both to and from; a second such type would leave them
+/// none.
+#[derive(Debug)]
+pub enum GeodesicError {
+    /// The distance too long for the surface.
+    Overrun(Overrun),
+    /// Any other refusal: bad input, a singular surface, no convergence, a cancelled run.
+    Kernel(SolidError),
+}
+
+impl GeodesicError {
+    /// The refusal as the kernel's: an overrun is the `InvalidInput` of this module's operation
+    /// with its reason, any other the kernel's own.
+    #[must_use]
+    pub fn into_solid_error(self) -> SolidError {
+        match self {
+            GeodesicError::Overrun(o) => SolidError::invalid_input(OP, o.reason()),
+            GeodesicError::Kernel(e) => e,
+        }
+    }
+}
+
+impl std::fmt::Display for GeodesicError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GeodesicError::Overrun(o) => {
+                std::fmt::Display::fmt(&SolidError::invalid_input(OP, o.reason()), f)
+            }
+            GeodesicError::Kernel(e) => std::fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+impl std::error::Error for GeodesicError {}
+
+/// The results of this module: its refusals typed ([`GeodesicError`]).
+pub type Result<T> = std::result::Result<T, GeodesicError>;
+
+fn invalid(reason: &'static str) -> GeodesicError {
+    GeodesicError::Kernel(SolidError::invalid_input(OP, reason))
 }
 
 /// Which side of a curve on a surface the offset lies on, about the surface's own normal
@@ -110,12 +185,14 @@ pub struct GeodesicOffset {
 /// within `tolerance` where the measure allows (module notes).
 ///
 /// # Errors
-/// `InvalidInput` for a distance or a tolerance not finite and positive, a station whose foot is
-/// not found or where the surface is singular, a curve with no tangent at a station, a
-/// geodesic leaving the surface's parameter box, or ends that run back against the curve (the
-/// distance past its radius of curvature on the surface, where the offset folds over itself), or
-/// a geodesic winding more than 2^20 times round a periodic surface; `NotConverged` when a geodesic's end does not
-/// settle within [`MAX_STEPS`] steps; those of the evaluations, the drops and the fit.
+/// [`GeodesicError::Overrun`] for a geodesic leaving the surface's parameter box
+/// ([`Overrun::Leaves`]) or ends that run back against the curve (the distance past its radius
+/// of curvature on the surface, where the offset folds over itself: [`Overrun::Folds`]); else
+/// [`GeodesicError::Kernel`]: `InvalidInput` for a distance or a tolerance not finite and
+/// positive, a station whose foot is not found or where the surface is singular, a curve with no
+/// tangent at a station, or a geodesic winding more than 2^20 times round a periodic surface;
+/// `NotConverged` when a geodesic's end does not settle within [`MAX_STEPS`] steps; those of the
+/// evaluations, the drops and the fit.
 pub fn geodesic_offset(
     k: &Kernel,
     surface: &Surface,
@@ -158,9 +235,7 @@ pub fn geodesic_offset(
                     _ => false,
                 });
             if back {
-                return Err(invalid(
-                    "the offset folds over itself: the distance is past the curve's radius of curvature on the surface",
-                ));
+                return Err(GeodesicError::Overrun(Overrun::Folds));
             }
             Ok((params, ends))
         },
@@ -213,7 +288,11 @@ fn gap_at_quarters(
     for (a, b) in params.iter().zip(params.iter().skip(1)) {
         for f in [0.25, 0.75] {
             let t = a + f * (b - a);
-            worst = worst.max(fit.evaluate_point(k, t)?.distance(truth(t)?));
+            worst = worst.max(
+                fit.evaluate_point(k, t)
+                    .map_err(GeodesicError::Kernel)?
+                    .distance(truth(t)?),
+            );
         }
     }
     Ok(worst)
@@ -232,20 +311,27 @@ fn fitted(
     let mut count = FIRST_STATIONS;
     loop {
         let (params, points) = stations(count)?;
-        let fit = Curve::from(BSplineCurve::create_interpolating_curve_with_params(
-            ParamMethod::ChordLength,
-            3,
-            3,
-            &points,
-            &[],
-            None,
-            false,
-            Some(&params),
-        )?);
+        let fit = Curve::from(
+            BSplineCurve::create_interpolating_curve_with_params(
+                ParamMethod::ChordLength,
+                3,
+                3,
+                &points,
+                &[],
+                None,
+                false,
+                Some(&params),
+            )
+            .map_err(GeodesicError::Kernel)?,
+        );
         let mut worst = 0.0_f64;
         for (a, b) in params.iter().zip(params.iter().skip(1)) {
             let mid = 0.5 * (a + b);
-            worst = worst.max(fit.evaluate_point(k, mid)?.distance(truth(mid)?));
+            worst = worst.max(
+                fit.evaluate_point(k, mid)
+                    .map_err(GeodesicError::Kernel)?
+                    .distance(truth(mid)?),
+            );
         }
         if worst <= tolerance || count >= MAX_STATIONS {
             return Ok(GeodesicOffset {
@@ -302,7 +388,8 @@ pub fn geodesic_end(
 /// `InvalidInput` for a length or a tolerance not finite and positive, a point with no foot, a
 /// direction with no part along the surface or pointing out of the box from its side, or a
 /// surface singular on the way; `NotConverged` where a station or the length does not settle;
-/// those of the fit.
+/// those of the fit (each [`GeodesicError::Kernel`]); [`Overrun::Leaves`] for a station past the
+/// side the geodesic stops at.
 pub fn geodesic_from(
     k: &Kernel,
     surface: &Surface,
@@ -313,7 +400,9 @@ pub fn geodesic_from(
     tolerance: f64,
 ) -> Result<GeodesicOffset> {
     let shoot = Shoot::new(k, surface, domain, None, length, Side::Left, tolerance)?;
-    let foot = surface.drop_point::<NoObject>(k, from, domain, &DropPointOptions::default())?;
+    let foot = surface
+        .drop_point::<NoObject>(k, from, domain, &DropPointOptions::default())
+        .map_err(GeodesicError::Kernel)?;
     if !foot.success {
         return Err(invalid("a geodesic's start with no foot on the surface"));
     }
@@ -351,10 +440,10 @@ pub fn geodesic_from(
             }
             last = next;
         }
-        Err(SolidError::NotConverged {
+        Err(GeodesicError::Kernel(SolidError::NotConverged {
             operation: OP,
             iterations: u32::try_from(MAX_STEPS).unwrap_or(u32::MAX),
-        })
+        }))
     };
     // the length on the surface: all of it, or up to the side it meets. A geodesic stopping
     // short of half its length was integrated in steps longer than the part it ran (the last
@@ -383,9 +472,7 @@ pub fn geodesic_from(
     let on = |s: f64| -> Result<Point3> {
         let (p, stopped) = at(s)?;
         if stopped.is_some_and(|ran| s - ran > shoot.settle) {
-            return Err(invalid(
-                "the offset leaves the surface: a geodesic runs out of its parameter box",
-            ));
+            return Err(leaves());
         }
         Ok(p)
     };
@@ -522,11 +609,16 @@ impl<'a> Shoot<'a> {
             } else {
                 domain.v_interval()
             };
-            Ok(if surface.is_periodic(k, domain, along)? {
-                side.length()
-            } else {
-                0.0
-            })
+            Ok(
+                if surface
+                    .is_periodic(k, domain, along)
+                    .map_err(GeodesicError::Kernel)?
+                {
+                    side.length()
+                } else {
+                    0.0
+                },
+            )
         };
         // the knot lines (a surface with none to read is integrated without cuts), and, for a
         // geodesic that stops at the box ([`Shoot::stops_at_sides`]), the box's sides where the
@@ -592,11 +684,12 @@ impl Shoot<'_> {
     /// take no kernel). A geodesic from a point spends the caller's fuel too, a poll a step; an
     /// offset's geodesics leave the fuel to the offset's callers, who account for it.
     fn poll(&self) -> Result<()> {
-        if self.stops_at_sides() {
+        let polled = if self.stops_at_sides() {
             self.k.check_cancelled(OP)
         } else {
             self.k.check_real_cancelled(OP)
-        }
+        };
+        polled.map_err(GeodesicError::Kernel)
     }
 
     /// Whether state `s`, `left` short of its geodesic's end, leaves the box here: it lies on
@@ -683,18 +776,21 @@ impl Shoot<'_> {
                 crate::nurbs::knots::Side::Left
             }
         };
-        let d = self.surface.evaluate(
-            self.k,
-            uv,
-            2,
-            2,
-            EvaluateFlags {
-                u_side: side(a),
-                v_side: side(b),
-                non_zero_tangents: false,
-                ..EvaluateFlags::default()
-            },
-        )?;
+        let d = self
+            .surface
+            .evaluate(
+                self.k,
+                uv,
+                2,
+                2,
+                EvaluateFlags {
+                    u_side: side(a),
+                    v_side: side(b),
+                    non_zero_tangents: false,
+                    ..EvaluateFlags::default()
+                },
+            )
+            .map_err(GeodesicError::Kernel)?;
         let at = |i: usize, j: usize| -> Result<Vec3> {
             d.get(i)
                 .and_then(|r| r.get(j))
@@ -971,13 +1067,16 @@ impl Shoot<'_> {
     fn end_at(&self, t: f64) -> Result<(Point3, Vec3)> {
         let k = self.k;
         let curve = self.curve.ok_or_else(|| invalid("a station of no curve"))?;
-        let c = curve.evaluate(k, t, 1, false, true)?;
+        let c = curve
+            .evaluate(k, t, 1, false, true)
+            .map_err(GeodesicError::Kernel)?;
         let (Some(&p), Some(&tangent)) = (c.first(), c.get(1)) else {
             return Err(invalid("a curve's derivatives"));
         };
-        let foot =
-            self.surface
-                .drop_point::<NoObject>(k, p, self.domain, &DropPointOptions::default())?;
+        let foot = self
+            .surface
+            .drop_point::<NoObject>(k, p, self.domain, &DropPointOptions::default())
+            .map_err(GeodesicError::Kernel)?;
         if !foot.success {
             return Err(invalid(
                 "a station of the curve with no foot on the surface",
@@ -1026,10 +1125,10 @@ impl Shoot<'_> {
             }
             last = next;
         }
-        Err(SolidError::NotConverged {
+        Err(GeodesicError::Kernel(SolidError::NotConverged {
             operation: OP,
             iterations: u32::try_from(MAX_STEPS).unwrap_or(u32::MAX),
-        })
+        }))
     }
 }
 

@@ -25,6 +25,9 @@ pub fn install(wake: impl Fn() + Send + 'static) -> std::io::Result<()> {
     let mut signals = Signals::new([SIGTERM, SIGHUP, SIGINT])?;
     std::thread::Builder::new().name("system quit".into()).spawn(move || {
         for signal in signals.forever() {
+            // The watchdog may have got this stop too (Ctrl+C reaches the whole terminal's group,
+            // a shutdown every process): it must not pass it on as a second one (#34232).
+            crate::watchdog::stop_received();
             if REQUESTED.swap(true, Ordering::SeqCst) {
                 // Asked again: stop now, as the signal would have without us.
                 let _ = signal_hook::low_level::emulate_default_handler(signal);

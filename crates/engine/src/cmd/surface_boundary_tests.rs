@@ -145,6 +145,35 @@ fn a_network_takes_curves_from_several_sketches() {
     assert!((face - want).abs() < 1e-6 * want, "{face} vs {want}");
 }
 
+/// A wall extruded up from a line along x to a parameter's height, and a boundary surface from
+/// its top edge to a line at (y, z) = (3, 12) (#33103). The surface kept only the point picked on
+/// the edge, so a wall of another height left it on no edge ("no edge at [5, 0, 5]"). It keeps the
+/// edge's name now: the surface is the flat strip from the edge where it is, 10 x √(9 + (12 − H)²).
+#[test]
+fn a_boundary_through_a_picked_edge_follows_it_through_a_parameter_change() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "5 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Foot"}));
+    let foot = line(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    run(&mut s, "sketch.finish", json!({}));
+    let wall = first(&run(&mut s, "surface.extrude", json!({"sketch": "Foot", "curves": [foot], "distance": "H"}))["created_bodies"]);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Top"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let top = line3d(&mut s, [0.0, 3.0, 12.0], [10.0, 3.0, 12.0]);
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "surface.boundary", json!({"u": [{"body": wall, "edges": [[5.0, 0.0, 5.0]]}, {"sketch": "Top", "curves": [top]}]}));
+    let strip = first(&r["created_bodies"]);
+    let want = |h: f64| 10.0 * (9.0 + (12.0 - h) * (12.0 - h)).sqrt();
+    let (face, _) = areas(&mut s, &strip);
+    assert!((face - want(5.0)).abs() < 1e-6 * want(5.0), "{face} vs {}", want(5.0));
+    for h in [8.0, 2.0, 5.0] {
+        let r = run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{h} mm")}));
+        assert_eq!(r["errors"], json!([]), "H = {h}: {r}");
+        let (face, _) = areas(&mut s, &strip);
+        assert!((face - want(h)).abs() < 1e-6 * want(h), "H = {h}: {face} vs {}", want(h));
+    }
+}
+
 /// A quarter cylinder sheet (R = 10, axis along x, its straight top edge at y = 10, z = 0 open)
 /// and a line 3D-sketched above it; returns the sheet's name and the line's id.
 fn cylinder_and_line(s: &mut Session) -> (String, String) {
@@ -671,5 +700,6 @@ fn a_failed_spline_fit_keeps_its_cause() {
     let mut s = Session::default();
     s.run_script(&script).unwrap();
     let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(!errors.is_empty(), "the fixture is refused");
     assert!(errors.iter().all(|e| e.starts_with("boundary surface: the fit of") && !e.contains("status")), "{errors:?}");
 }

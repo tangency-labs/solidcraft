@@ -29,7 +29,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<PlaneAxisPointParams>(), &["axis", "name", "participants", "point", "reverse"]);
     assert_keys(input_schema_for::<PlaneTwoEdgesParams>(), &["a", "b", "name", "participants", "reverse"]);
     assert_keys(input_schema_for::<PlaneThreePointsParams>(), &["a", "b", "c", "name", "participants", "reverse"]);
-    assert_keys(input_schema_for::<PlaneTangentParams>(), &["angle", "at", "face", "name", "participants", "reference", "reverse"]);
+    assert_keys(input_schema_for::<PlaneTangentParams>(), &["angle", "at", "face", "name", "participants", "point", "reference", "reverse"]);
     assert_keys(input_schema_for::<PlaneAlongPathParams>(), &["chain", "name", "orientation", "participants", "path", "reverse", "t"]);
     assert_keys(input_schema_for::<PlanePerpendicularParams>(), &["line", "name", "participants", "plane", "reverse"]);
 }

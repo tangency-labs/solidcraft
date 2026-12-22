@@ -16,9 +16,10 @@
 //!   them, so any kernel takes any body.
 //! - **Configuration:** the kernel runs with the opt-in fixes the application names
 //!   ([`set_fixes`], by `UpstreamFixes` flag name); which ones is the application's choice, never
-//!   ops'. Everything else about the kernel (its tolerances, context, caches) is the kernel's
-//!   default: ops offers no way to change it, so every kernel the session makes is configured
-//!   alike ([`fresh`]). Each call takes them as it starts. A thread may name its own
+//!   ops'. One that names none runs with none, or in a build with the feature `all-fixes` with
+//!   every one from its first call on. Everything else about the kernel (its tolerances,
+//!   context, caches) is the kernel's default: ops offers no way to change it, so every kernel
+//!   the session makes is configured alike ([`fresh`]). Each call takes them as it starts. A thread may name its own
 //!   ([`set_thread_fixes`]), so tests with different fixes run side by side without racing
 //!   (#2983).
 //! - **Panics:** a panic inside a call is caught; the call's kernel, which it may have left
@@ -237,7 +238,20 @@ fn current_fixes() -> UpstreamFixes {
     FIXES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .unwrap_or_default()
+        .unwrap_or_else(unnamed_fixes)
+}
+
+/// The fixes of a process that has named none: every one of them in a build with the feature
+/// `all-fixes`, none without it. An application whose choice is all of them turns the feature on,
+/// so that its first call runs with them as every later one does: named by a call
+/// ([`set_fixes`]) they reach only the calls after it, and the same operation came out
+/// differently before and after.
+fn unnamed_fixes() -> UpstreamFixes {
+    if cfg!(feature = "all-fixes") {
+        UpstreamFixes::all()
+    } else {
+        UpstreamFixes::default()
+    }
 }
 
 /// Installs the failure callback (`None` removes it). It runs with no lock held; a call to ops
@@ -694,6 +708,18 @@ pub(crate) type Note = Option<(u16, &'static str, ErrorClass, &'static str)>;
 /// The note of the call running on this thread, to put back with [`note_back`].
 pub(crate) fn note() -> Note {
     NOTED.try_with(Cell::get).ok().flatten()
+}
+
+/// The failure code this thread holds for [`take_failure_code`], kept: an attempt that may
+/// fail on calls of its own takes it before, and puts it back with [`code_back`] where it gives
+/// up, so the code stays the failure the caller is answered with.
+pub(crate) fn code_now() -> Option<FailureCode> {
+    CODE.with(Cell::get)
+}
+
+/// Puts back a code taken with [`code_now`], forgetting any set since.
+pub(crate) fn code_back(c: Option<FailureCode>) {
+    CODE.with(|cell| cell.set(c));
 }
 
 /// Puts back a note taken with [`note`], forgetting what was noted since.

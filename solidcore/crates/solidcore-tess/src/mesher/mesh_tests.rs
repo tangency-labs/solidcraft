@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use solidcore::eval::plan::EvalSurface;
+use solidcore::eval::plan::{EvalCurve, EvalSurface};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::{BooleanOp, make_box, make_cylinder, make_sphere, make_torus};
 use solidcore_record::Vec3 as P;
@@ -101,6 +101,225 @@ fn a_sphere_on_the_mesh_path_keeps_its_angle_at_its_poles() {
     let stats = shaped_in_3d(&b, 20.0 * 3f64.sqrt(), "sphere");
     // Each pole is its cap's fan: nothing left short there.
     assert!(stats.unshaped.is_empty(), "{:?}", stats.unshaped);
+}
+
+/// The mesh of a body whose curved faces are parts of balls round `centre`, at chord `tol`: how
+/// many triangles. Closed, nothing folded, every curved face's facets at 25 degrees or more in 3D
+/// and nowhere farther off their ball than the chord: the farthest point of a flat facet inside a ball is the one nearest
+/// the centre, measured in closed form.
+fn balls_within_their_chord(b: &brep::Brep, centre: [f64; 3], size: f64, tol: f64, what: &str) -> usize {
+    let (plan, stats) = meshed(b, &MeshSpec::chord(tol), size, None);
+    assert!(stats.unmeshed.is_empty(), "{what}: {:?}", stats.unmeshed);
+    let (m, refused) = plan.evaluate();
+    assert!(refused.is_empty(), "{what}: {refused:?}");
+    assert_nothing_folds(&m, what);
+    let (w, refused) = plan.welded().unwrap();
+    assert!(refused.is_empty(), "{what}: {refused:?}");
+    assert_closed(&w, what);
+    let (mut count, mut under, mut deepest) = (0, 0, 0.0f64);
+    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+        if matches!(plan.surfaces[*f as usize], EvalSurface::Plane { .. }) {
+            continue;
+        }
+        count += 1;
+        let ps = corners(&m, t);
+        under += usize::from(smallest_angle(ps) < 25.0 - 1e-6);
+        let [a, b, c] = ps.map(|p| [p.x - centre[0], p.y - centre[1], p.z - centre[2]]);
+        let radius = length(a);
+        // The facet's point nearest the centre: the foot of the perpendicular where that is inside
+        // the facet, else on one of its sides.
+        let n = cross([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+        let foot = n.map(|x| x * dot(n, a) / dot(n, n));
+        let inside = [(a, b), (b, c), (c, a)].iter().all(|(p, q)| {
+            dot(cross([q[0] - p[0], q[1] - p[1], q[2] - p[2]], [foot[0] - p[0], foot[1] - p[1], foot[2] - p[2]]), n) >= 0.0
+        });
+        let nearest = if inside {
+            length(foot)
+        } else {
+            [(a, b), (b, c), (c, a)]
+                .iter()
+                .map(|(p, q)| {
+                    let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+                    let t = (-dot(*p, d) / dot(d, d)).clamp(0.0, 1.0);
+                    length([p[0] + d[0] * t, p[1] + d[1] * t, p[2] + d[2] * t])
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        deepest = deepest.max(radius - nearest);
+    }
+    eprintln!("{what}: {count} curved triangles, {under} under 25 degrees, {} of the chord deep, unshaped {:?}", deepest / tol, stats.unshaped);
+    assert!(under == 0, "{what}: {under} of {count} facets under 25 degrees; unshaped {:?}", stats.unshaped);
+    assert!(deepest <= tol * (1.0 + 1e-6), "{what}: a facet {deepest} off a chord of {tol}");
+    count
+}
+
+/// A whole ball takes about as many triangles as its chord needs (it took four times as many, and
+/// its face was planned a dozen times over): equilateral ones whose middles sag the chord are
+/// `sqrt(6 r tol)` a side, 4 pi r² / (sqrt(3) / 4 · 6 r tol) of them.
+#[test]
+fn a_ball_takes_the_triangles_its_chord_needs() {
+    for (r, at) in [(12.5, [0.0; 3]), (0.4, [3.0, -2.0, 7.0]), (900.0, [-5e3, 20.0, 1e3])] {
+        let b = record(&make_sphere(at, r).expect("sphere"));
+        let size = 2.0 * r * 3f64.sqrt();
+        for q in [1e-3, 2e-4, 5e-5] {
+            let tol = size * q;
+            let count = balls_within_their_chord(&b, at, size, tol, &format!("a ball of {r} at {q:e}"));
+            let least = 16.0 * std::f64::consts::PI * r / (6.0 * 3f64.sqrt() * tol);
+            assert!((count as f64) < 1.7 * least, "{count} triangles where {least} would do");
+        }
+    }
+}
+
+/// A ball inside a ball, balls cut by planes (through the poles, across them, clear of them, a
+/// corner of one) and a plate with a ball's dimple: the faces' boundaries are not all seams.
+#[test]
+fn parts_of_a_ball_keep_their_chord_and_angle() {
+    let ball = |r: f64| make_sphere([0.0; 3], r).expect("ball");
+    let cut = |r: f64, from: [f64; 3], by: [f64; 3], op: BooleanOp| {
+        record(&boolean(ball(r), make_box(from, by).expect("box"), op).expect("cut").expect("a body"))
+    };
+    let hollow = record(&boolean(ball(12.5), ball(10.0), BooleanOp::Subtract).expect("cut").expect("a body"));
+    let parts = [
+        ("a hollow ball", hollow),
+        ("half a ball through its poles", cut(12.5, [0.0, -20.0, -20.0], [20.0, 40.0, 40.0], BooleanOp::Intersect)),
+        ("half a ball across its poles", cut(12.5, [-20.0, -20.0, 0.0], [40.0, 40.0, 20.0], BooleanOp::Intersect)),
+        ("an eighth of a ball", cut(12.5, [0.0; 3], [20.0; 3], BooleanOp::Intersect)),
+        ("a ball less a corner", cut(12.5, [1.0, 2.0, 3.0], [20.0; 3], BooleanOp::Subtract)),
+        ("a slice of a ball", cut(12.5, [-20.0, -20.0, 3.0], [40.0, 40.0, 2.0], BooleanOp::Intersect)),
+        ("a thin slice of a ball", cut(12.5, [-20.0, 4.0, -20.0], [40.0, 0.05, 40.0], BooleanOp::Intersect)),
+        ("a dimple", {
+            let plate = make_box([-20.0, -20.0, 11.0], [40.0, 40.0, 5.0]).expect("plate");
+            record(&boolean(plate, ball(12.5), BooleanOp::Subtract).expect("cut").expect("a body"))
+        }),
+    ];
+    for (what, b) in &parts {
+        for q in [2e-4, 5e-5] {
+            let _ = balls_within_their_chord(b, [0.0; 3], 43.3, 43.3 * q, &format!("{what} at {q:e}"));
+        }
+    }
+}
+
+/// A quarter by a quarter turn of a ball of 12.5 as a rational spline of degree 2 by 2, cut into
+/// `n` by `n` pieces that change nothing, with control point `at` then moved `bump` away from the
+/// centre: a ball but for three by three of its pieces.
+fn bumped_ball(n: u32, at: usize, bump: f64) -> EvalSurface {
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    // The arc from -45 to 45 degrees: homogeneous (cos, sin, weight).
+    let arc = [[q, -q, 1.0], [1.0, 0.0, q], [q, q, 1.0]];
+    let cut = |k: u32| f64::from(k) / f64::from(n);
+    // The control points of the arc on the knots 0 0 0 1/n .. 1 1 1, by its blossom.
+    let fine: Vec<[f64; 3]> = (0..n + 2)
+        .map(|i| {
+            let (s, t) = (cut(i.saturating_sub(1)), cut(i.min(n)));
+            std::array::from_fn(|c| (1.0 - s) * (1.0 - t) * arc[0][c] + ((1.0 - s) * t + s * (1.0 - t)) * arc[1][c] + s * t * arc[2][c])
+        })
+        .collect();
+    let mut ctrl = Vec::new();
+    for (j, [cj, sj, wj]) in fine.iter().enumerate() {
+        for (i, [ci, si, wi]) in fine.iter().enumerate() {
+            let w = wi * wj;
+            let p = [ci * cj / w, si * cj / w, sj * wi / w].map(|x| 12.5 * x);
+            let out = if (i, j) == (at, at) { 1.0 + bump / length(p) } else { 1.0 };
+            ctrl.push([p[0] * out * w, p[1] * out * w, p[2] * out * w, w]);
+        }
+    }
+    let mut knots = vec![0.0; 2];
+    knots.extend((0..=n).map(cut));
+    knots.extend([1.0; 2]);
+    let count = fine.len();
+    EvalSurface::nurbs([2, 2], [knots.clone(), knots], [count, count], ctrl)
+}
+
+/// The triangles of the part of `s` in the box `from` to `to` of its parameters, at chord `tol`: how
+/// many, each one's middle within the chord of the surface by `off`: how far a point lies off it, given
+/// the surface's own point at the middle of the triangle's parameters.
+fn patch_within_its_chord(s: &EvalSurface, from: [f64; 2], to: [f64; 2], tol: f64, off: impl Fn(Vec3, Vec3) -> f64, what: &str) -> usize {
+    let point = |q: [f64; 2]| s.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates").0;
+    let corner = [from, [to[0], from[1]], to, [from[0], to[1]]];
+    let nodes: Vec<[f64; 2]> = (0..4)
+        .flat_map(|k| {
+            let (a, b) = (corner[k], corner[(k + 1) % 4]);
+            (0..60).map(|i| f64::from(i) / 60.0).map(move |t| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
+        })
+        .collect();
+    let border = seam::Loop { pts: nodes.iter().map(|q| point(*q)).collect(), uv: nodes };
+    let face = poles::Face::new(s.clone(), 0.0);
+    let rules = size::Rules::new(tol, 25.0, None);
+    let (h, speed) = size::face_size(s, &uv::domain(s), &rules);
+    let shape = Shape { min_angle: 25.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
+    let mut stats = PlanStats::default();
+    let plan = plan_face(0, "spline", &face, std::slice::from_ref(&border), &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
+    let Ok(Planned::Face(fp)) = plan else { panic!("{what}: no face") };
+    let mut worst = 0.0f64;
+    for t in &fp.triangles {
+        let q = t.map(|i| fp.uv[i as usize]);
+        let middle = [(q[0][0] + q[1][0] + q[2][0]) / 3.0, (q[0][1] + q[1][1] + q[2][1]) / 3.0];
+        worst = worst.max(off((point(q[0]) + point(q[1]) + point(q[2])) * (1.0 / 3.0), point(middle)));
+    }
+    assert!(worst <= tol * (1.0 + 1e-6), "{what}: a triangle's middle {worst} off the surface");
+    fp.triangles.len()
+}
+
+/// A ball but for a small bump is no ball, wherever the bump is: its triangles are measured from
+/// the surface itself, bump and all. (Told by 25 samples of the whole face, a bump between them was
+/// missed and its triangles, never near the ball, were split to the bound of points: 390,000.)
+#[test]
+fn a_ball_with_a_bump_between_the_samples_is_no_ball() {
+    let (whole, tol) = ([(0.0, 1.0); 2], 0.005);
+    let clean = bumped_ball(40, 0, 0.0);
+    let p = clean.derivs(0.31, 0.77).map(crate::vec::k3).expect("evaluates").0;
+    assert!((p.len() - 12.5).abs() < 1e-12, "the pieces change nothing: {}", p.len());
+    assert!(super::ball_seeds::ball(&clean, whole, tol).is_some(), "a ball in pieces is a ball");
+    for at in 0..42 {
+        for bump in [1.0, -1.0, 1e-3] {
+            assert!(super::ball_seeds::ball(&bumped_ball(40, at, bump), whole, tol).is_none(), "a bump of {bump} at point {at}");
+        }
+    }
+    let bumped = bumped_ball(40, 17, 1.0);
+    // Clear of the bump, a trimmed part of the same surface is a ball still.
+    assert!(super::ball_seeds::ball(&bumped, [(0.6, 0.9), (0.55, 0.95)], tol).is_some());
+    let count = patch_within_its_chord(&bumped, [0.0; 2], [1.0; 2], tol, |p, at| p.dist(at), "a bump");
+    assert!(count < 20_000, "{count} triangles");
+}
+
+/// Half a ball of 12.5 that runs into a straight wall as one turned surface is no ball, however
+/// low the wall and wherever its knots put it. (A wall of 1 mm lay past the last of 25 samples: 526,156
+/// triangles, where the surface needs 21,400.)
+#[test]
+fn a_dome_that_runs_into_a_wall_is_no_ball() {
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let tol = 0.005;
+    // The profile in the xz plane: a quarter arc from the pole, then the wall down.
+    let dome = |wall: f64, last: f64, swap: bool| {
+        let ctrl = vec![
+            [0.0, 0.0, 12.5, 1.0],
+            [12.5 * q, 0.0, 12.5 * q, q],
+            [12.5, 0.0, 0.0, 1.0],
+            [12.5, 0.0, -0.5 * wall, 1.0],
+            [12.5, 0.0, -wall, 1.0],
+        ];
+        EvalSurface::Revolved {
+            profile: EvalCurve { degree: 2, knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0 + last, 1.0 + last, 1.0 + last], ctrl },
+            origin: Vec3::ZERO.into(),
+            axis: Vec3::Z.into(),
+            transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            swap,
+        }
+    };
+    let turn = (0.0, std::f64::consts::TAU);
+    for swap in [false, true] {
+        let over = |to: f64| if swap { [turn, (0.0, to)] } else { [(0.0, to), turn] };
+        for (wall, last) in [(1.0, 0.08), (1.0, 1e-3), (0.01, 1e-4), (30.0, 1e-6)] {
+            let s = dome(wall, last, swap);
+            assert!(super::ball_seeds::ball(&s, over(1.0 + last), tol).is_none(), "a wall of {wall} over {last}");
+            assert!(super::ball_seeds::ball(&s, over(1.0), tol).is_some(), "the dome above it is a ball");
+        }
+    }
+    // The exact distance: from the ball above the wall's top, from the cylinder below it. (Where the profile's
+    // speed jumps, at the wall's top, the middle of the parameters is not the nearest point.)
+    let off = |p: Vec3, _: Vec3| (if p.z >= 0.0 { p.len() } else { (p.x * p.x + p.y * p.y).sqrt() } - 12.5).abs();
+    let count = patch_within_its_chord(&dome(1.0, 0.08, false), [0.2, 0.0], [1.08, 2.0], tol, off, "a dome and its wall");
+    assert!(count < 20_000, "{count} triangles");
 }
 
 /// A torus 20 / 5: its speed round the tube varies by 3 / 5 to 5 / 3 of the mean between its

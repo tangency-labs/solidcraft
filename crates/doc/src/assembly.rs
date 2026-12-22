@@ -652,10 +652,10 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
         // Named origin planes, construction planes and placement datums are the component's own.
         // A sketch's plane is found where the sketch is.
         PlaneRef::Origin { .. } | PlaneRef::Datum { .. } | PlaneRef::Construction { .. } | PlaneRef::Sketch { .. } => {}
-        PlaneRef::Tangent { face, at, reference, .. } => {
+        PlaneRef::Tangent { face, at, reference, point, .. } => {
             *at = apply_point(m, *at);
             map_geo_ref(m, face);
-            if let Some(r) = reference {
+            for r in [reference, point].into_iter().flatten() {
                 map_geo_ref(m, r);
             }
         }
@@ -808,6 +808,16 @@ impl FeatureKind {
             // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
             Geo::Pinned(_) | Geo::Profiles(..) => {}
         });
+        // A given net's control points move with the frame, its weights stay: a B-spline surface
+        // is invariant under an affine map of its points, so the face is the net's surface moved.
+        if let FeatureKind::SurfaceFromNet { net } = self
+            && !is_identity(m)
+        {
+            let data = std::sync::Arc::make_mut(net);
+            for p in data.control_points.iter_mut().flatten() {
+                *p = apply_point(m, *p);
+            }
+        }
         // An Edit Face's displacements are vectors in its body's frame: they turn with the
         // frame, as its face pick moves with it, and never shift.
         if let FeatureKind::EditFace { field, .. } = self {
@@ -1015,14 +1025,17 @@ impl Document {
         self.validate_component_pattern(feature_id).unwrap_or(false)
     }
 
-    /// The occurrences of inactive component patterns. They remain in the design so their
-    /// identity and assembly references survive suppression and history rollback.
+    /// The occurrences that place nothing now: the copies of inactive component patterns, the
+    /// placements the active configuration suppresses ([`crate::config::Column::SuppressOccurrence`]),
+    /// and what only those placements reach. They remain in the design so their identity and
+    /// assembly references survive suppression and history rollback.
     pub fn inactive_pattern_occurrences(&self) -> std::collections::BTreeSet<u64> {
         if self.occurrences.is_empty() {
             return std::collections::BTreeSet::new();
         }
         let marker = self.marker.unwrap_or(self.features.len());
-        self.features
+        let mut inactive: std::collections::BTreeSet<_> = self
+            .features
             .iter()
             .enumerate()
             .filter(|(index, feature)| *index >= marker || feature.suppressed)
@@ -1032,7 +1045,40 @@ impl Document {
             })
             .flatten()
             .copied()
-            .collect()
+            .collect();
+        if self.configs.suppressed_occurrences.is_empty() {
+            return inactive;
+        }
+        // Only a placement the table still has a column for: a value left in a saved table
+        // without its column must not hide a placement that nothing could bring back.
+        for column in &self.configs.columns {
+            if let crate::config::Column::SuppressOccurrence(id) = column
+                && self.configs.suppressed_occurrences.contains(id)
+            {
+                inactive.insert(*id);
+            }
+        }
+        // What a suppressed placement holds is placed only if another placement still reaches
+        // it. Each component is walked once, however often it is placed.
+        if self.occurrences.iter().any(|o| o.parent != 0) {
+            let mut children = std::collections::HashMap::<u64, Vec<u64>>::new();
+            for o in &self.occurrences {
+                if !inactive.contains(&o.id) {
+                    children.entry(o.parent).or_default().push(o.component);
+                }
+            }
+            let mut reached = std::collections::HashSet::new();
+            let mut pending = vec![0];
+            while let Some(parent) = pending.pop() {
+                if reached.insert(parent)
+                    && let Some(members) = children.remove(&parent)
+                {
+                    pending.extend(members);
+                }
+            }
+            inactive.extend(self.occurrences.iter().filter(|o| !reached.contains(&o.parent)).map(|o| o.id));
+        }
+        inactive
     }
 
     /// The placement a pattern of components copies `component` from: the one of its `seeds`
@@ -1444,6 +1490,30 @@ impl Document {
             c = o.parent;
         }
         path
+    }
+
+    /// The occurrence path of the first placement of a component that is placed now: the one
+    /// the world shows its sketches and construction geometry at ([`crate::world_state`]). The
+    /// active configuration can suppress a component's first placement and leave a later one
+    /// ([`Self::inactive_pattern_occurrences`]); that one then stands for the component.
+    /// [`Self::first_path`] while every placement is placed, and when none is.
+    pub fn first_placed_path(&self, component: u64) -> Vec<u64> {
+        let inactive = self.inactive_pattern_occurrences();
+        if inactive.is_empty() {
+            return self.first_path(component);
+        }
+        let mut path = Vec::new();
+        let mut c = component;
+        for _ in 0..1000 {
+            if c == 0 {
+                path.reverse();
+                return path;
+            }
+            let Some(o) = self.occurrences.iter().find(|o| o.component == c && !inactive.contains(&o.id)) else { break };
+            path.push(o.id);
+            c = o.parent;
+        }
+        self.first_path(component)
     }
 
     /// Is `a` inside `b` (or `b` itself)?

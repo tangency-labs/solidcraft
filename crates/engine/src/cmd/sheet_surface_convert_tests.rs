@@ -1171,6 +1171,54 @@ fn picked_corner(s: &Session, picks: [Vec3; 2]) -> solidcraft_doc::Result<[solid
     Ok([sheet.bend_source_edge(first, body)?, sheet.bend_source_edge(second, body)?])
 }
 
+/// A rip is a square cut in the flat pattern, not a bevel through the blank's thickness: no wall
+/// of the joined corner faces along the diagonal, and each panel is cut back the same distance,
+/// t + gap / sqrt(2) at a right angle (gap / sqrt(2) on the other side of the turn), which leaves
+/// the two panels' nearest metal exactly the gap apart. A corner with no kind given, or an
+/// explicit null, is a rip.
+#[test]
+fn a_corner_is_a_rip_with_square_ends_unless_told_otherwise() {
+    let t = TEST.thickness;
+    let gap = 0.1;
+    let joined = |kind: Option<serde_json::Value>| {
+        let mut s = thickened_plate(t);
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, t], [100, 30, t]], "height": 20}));
+        let [covering, covered] = picked_corner(&s, [Vec3::new(50.0, 0.0, 12.0), Vec3::new(100.0, 30.0, 12.0)]).unwrap();
+        let mut params = json!({"covering": covering, "covered": covered, "gap": gap});
+        if let Some(kind) = kind {
+            params["kind"] = kind;
+        }
+        run(&mut s, "sheet.corner_join", params);
+        s
+    };
+    let volume = body_volume(&joined(Some(json!("butt"))), "Plate");
+    for kind in [None, Some(serde_json::Value::Null), Some(json!("butt"))] {
+        let s = joined(kind.clone());
+        let state = s.model.state();
+        let (sheet, body) = (state.surface_sheets.first().unwrap(), state.body("Plate").unwrap());
+        let diagonal = |n: Vec3| (n.x.abs() - 1.0 / SQRT_2).abs() < 1e-6 && (n.y.abs() - 1.0 / SQRT_2).abs() < 1e-6 && n.z.abs() < 1e-6;
+        let beveled = (0..body.body.face_count()).filter_map(|face| body.body.planar_face(face)).filter(|plane| diagonal(plane.normal())).count();
+        assert_eq!(beveled, 0, "{kind:?}: the panels' ends stay square to their faces");
+        let rips = sheet
+            .sheet
+            .joints
+            .iter()
+            .filter_map(|joint| match &joint.kind {
+                solidcraft_feature_sheet_metal::JointKind::Rip(rip) => Some(rip),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [rip] = rips.as_slice() else { panic!("{kind:?}: one rip: {rips:?}") };
+        assert_eq!(rip.lap, solidcraft_feature_sheet_metal::Lap::Miter { gap }, "{kind:?}");
+        let turn = *rip.turns.first().unwrap();
+        assert!((turn.abs() - FRAC_PI_2).abs() < 1e-9, "{kind:?}: a right-angle corner, not {turn}");
+        let cuts = rip.lap.cuts(turn, t);
+        let want = if turn > 0.0 { t + gap / SQRT_2 } else { gap / SQRT_2 };
+        assert!((cuts.0 - want).abs() < 1e-9 && (cuts.1 - want).abs() < 1e-9, "{kind:?}: flat cut {cuts:?}, not {want}");
+        assert!((body_volume(&s, "Plate") - volume).abs() < 1e-9, "{kind:?}: the same metal as an explicit butt");
+    }
+}
+
 /// Corner Join joins a corner of a box made sheet metal by Convert as it joins the same corner
 /// made by two edge flanges (#25526). The box 100 x 60 x 20 converted from its floor, front and
 /// right side is the same metal as the plate flanged up its front and right edges (see

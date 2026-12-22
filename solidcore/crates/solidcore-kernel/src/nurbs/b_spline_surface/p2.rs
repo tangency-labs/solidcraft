@@ -982,6 +982,8 @@ impl BSplineSurface {
     /// loop (not upstream, WR-502): the whole
     /// sphere, a half-meridian revolved a turn about an axis square to the way the four arcs
     /// face, its seam on the far side, so the poles and the seam stay clear of the loop.
+    /// The arcs come back as one loop ([`Self::four_arc_loop`]), counter-clockwise about the
+    /// direction from the centre out to them.
     fn sphere_from_four_arcs(k: &Kernel, arcs: &[SmCurve], tol_3d: f64) -> Result<SphereFromArcs> {
         let mut centre = Point3::ZERO;
         let mut radius = 0.0;
@@ -1068,11 +1070,76 @@ impl BSplineSurface {
         )?;
         let sphere =
             Self::create_surf_of_revolution(k, &meridian, centre, axis, 360.0, false, None)?;
+        let (ccw_arcs, orients) = Self::four_arc_loop(&ends, centre, m, tol_3d)?;
         Ok(SphereFromArcs {
-            ccw_arcs: (0..4).collect(),
-            orients: vec![OrientType::Same; 4],
+            ccw_arcs,
+            orients,
             sphere,
         })
+    }
+
+    /// The four arcs of [`Self::sphere_from_four_arcs`] as one loop (#33152): `ends` are each
+    /// arc's start and end, `m` the unit direction from the centre out to the loop. The loop
+    /// starts at arc 0; each next arc is the unused one with an end at the loop's end
+    /// (within `tol_3d`), [`OrientType::Same`] when it runs from that end on, else
+    /// [`OrientType::Opposite`]. The loop runs counter-clockwise about `m`: the sum of
+    /// `((p_i - centre) x (p_(i+1) - centre)) . m` over its corners `p_i` in order is
+    /// positive, or the loop is reversed (its order turned round, every direction flipped).
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` when no unused arc continues the loop.
+    fn four_arc_loop(
+        ends: &[(Point3, Point3)],
+        centre: Point3,
+        m: Vec3,
+        tol_3d: f64,
+    ) -> Result<(Vec<usize>, Vec<OrientType>)> {
+        let do_not_meet = || SolidError::b_spline(OP_SPHERE, BSplineFailure::ArcsDoNotMeet);
+        let &(first_start, first_end) = ends.first().ok_or_else(do_not_meet)?;
+        let mut order = vec![0usize];
+        let mut orients = vec![OrientType::Same];
+        // the loop's corners: where each arc of the loop starts, as it is run
+        let mut corners = vec![first_start];
+        let mut at = first_end;
+        while order.len() < ends.len() {
+            let next = ends.iter().enumerate().find_map(|(j, &(s, e))| {
+                if order.contains(&j) {
+                    None
+                } else if at.distance(s) < tol_3d {
+                    Some((j, OrientType::Same, e))
+                } else if at.distance(e) < tol_3d {
+                    Some((j, OrientType::Opposite, s))
+                } else {
+                    None
+                }
+            });
+            let (j, orient, far) = next.ok_or_else(do_not_meet)?;
+            order.push(j);
+            orients.push(orient);
+            corners.push(at);
+            at = far;
+        }
+        let mut winding = 0.0;
+        for (i, &p) in corners.iter().enumerate() {
+            let q = corners
+                .get(i + 1)
+                .or_else(|| corners.first())
+                .copied()
+                .ok_or_else(do_not_meet)?;
+            winding += (p - centre).cross(q - centre).dot(m);
+        }
+        if winding < 0.0 {
+            order.reverse();
+            orients.reverse();
+            for o in &mut orients {
+                *o = match *o {
+                    OrientType::Same => OrientType::Opposite,
+                    _ => OrientType::Same,
+                };
+            }
+        }
+        Ok((order, orients))
     }
 
     /// The surface of revolution of `gen_curve` about the axis through `origin` along
@@ -2444,6 +2511,86 @@ mod tests {
                 );
                 let d = surface.evaluate_point(&k, uv).unwrap().length();
                 assert!((d - 2.0).abs() < 1e-9, "{uv:?}: {d}");
+            }
+        }
+    }
+
+    /// Arc `i` of four of radius 2 about the origin, between the points at the polar angle
+    /// 40 degrees and the azimuths 90 `i` and 90 (`i` + 1) degrees; `reversed` runs it from
+    /// the second to the first.
+    fn loop_arc(i: usize, reversed: bool) -> SmCurve {
+        let theta = 40f64.to_radians();
+        let u = |i: usize| {
+            let phi = std::f64::consts::FRAC_PI_2 * i as f64;
+            [
+                det::sin(theta) * det::cos(phi),
+                det::sin(theta) * det::sin(phi),
+                det::cos(theta),
+            ]
+        };
+        let (a, b) = (u(i), u(i + 1));
+        let cos = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let c = [0, 1, 2].map(|j| 2.0 * (a[j] + b[j]) / (1.0 + cos));
+        let (a, b) = (a.map(|x| 2.0 * x), b.map(|x| 2.0 * x));
+        let w = det::cos(det::acos(cos) / 2.0);
+        if reversed {
+            arc3(b, c, w, a)
+        } else {
+            arc3(a, c, w, b)
+        }
+    }
+
+    /// #33152: four arcs given in any order and direction come back as one loop: each arc
+    /// once, each starting (as it is run) where the one before ends, counter-clockwise
+    /// about the direction from the centre out to them (+z here: the arcs lie about it at
+    /// z > 0, and the azimuth rises counter-clockwise about +z).
+    #[test]
+    fn four_arcs_come_back_as_a_counter_clockwise_loop() {
+        let k = Kernel::default();
+        for (order, reversed) in [
+            ([0, 1, 2, 3], [false; 4]),
+            ([0, 2, 1, 3], [false; 4]),
+            ([3, 1, 0, 2], [false, true, false, true]),
+            ([0, 1, 2, 3], [true; 4]),
+            ([2, 1, 0, 3], [true, false, false, true]),
+        ] {
+            let arcs: Vec<SmCurve> = order
+                .iter()
+                .zip(reversed)
+                .map(|(&i, r)| loop_arc(i, r))
+                .collect();
+            let made = BSplineSurface::create_sphere_from_arcs(&k, &arcs, 1e-6).unwrap();
+            let mut seen = made.ccw_arcs.clone();
+            seen.sort_unstable();
+            assert_eq!(seen, [0, 1, 2, 3], "{order:?} {reversed:?}");
+            assert_eq!(made.orients.len(), 4);
+            // each arc's start and end as the loop runs it
+            let runs: Vec<(Point3, Point3)> = made
+                .ccw_arcs
+                .iter()
+                .zip(&made.orients)
+                .map(|(&i, &o)| {
+                    let ivl = arcs[i].natural_interval();
+                    let s = arcs[i].evaluate_point(&k, ivl.min()).unwrap();
+                    let e = arcs[i].evaluate_point(&k, ivl.max()).unwrap();
+                    match o {
+                        OrientType::Same => (s, e),
+                        OrientType::Opposite => (e, s),
+                        OrientType::Unknown => panic!("{order:?} {reversed:?}: no direction"),
+                    }
+                })
+                .collect();
+            for i in 0..4 {
+                let (s, e) = runs[i];
+                assert!(
+                    e.distance(runs[(i + 1) % 4].0) < 1e-9,
+                    "{order:?} {reversed:?}: arc {i} of the loop does not meet the next"
+                );
+                // the azimuth rises along each arc: (s x e) . z > 0
+                assert!(
+                    s.x * e.y - s.y * e.x > 0.0,
+                    "{order:?} {reversed:?}: arc {i} of the loop runs clockwise"
+                );
             }
         }
     }

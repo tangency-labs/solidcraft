@@ -3,6 +3,8 @@
 //! Upstream: none. One of the modules of the blend failure causes, re-exported from
 //! [`super`].
 
+use solidcore_failure::ErrorKind;
+
 use crate::topology::edge::NotBlendable;
 use crate::topology::{EdgeId, VertexId};
 use crate::{EntityRef, SolidError};
@@ -205,6 +207,24 @@ pub enum SetbackTooLongWhy {
 }
 
 impl BlendRefusal {
+    /// The stable [`ErrorKind`] of this refusal.
+    #[must_use]
+    #[allow(clippy::match_same_arms, reason = "one arm per cause")]
+    pub const fn kind(&self) -> ErrorKind {
+        match *self {
+            Self::ChamferAngleTooLarge { .. } => ErrorKind::FilletTooLarge,
+            Self::ContinuesInto { .. } => ErrorKind::TangentContinuationEnd,
+            Self::EdgeNotBlendable { .. } => ErrorKind::InvalidInput,
+            Self::LawCornerWhereItCloses { .. } => ErrorKind::InvalidInput,
+            Self::LawEndsApart { .. } => ErrorKind::InvalidInput,
+            Self::RoundTooSmall { .. } => ErrorKind::StripBelowResolution,
+            Self::SetbackTooLong { .. } => ErrorKind::CornersTakeWholeEdge,
+            Self::SetbackTooShort { .. } => ErrorKind::SetbackTooShort,
+            Self::SetbackUncertifiedWithinRails { .. } => ErrorKind::CornersTakeWholeEdge,
+            Self::SweptTurnPastSharpEdge { .. } => ErrorKind::FilletTooLarge,
+        }
+    }
+
     /// [`crate::SolidError::BlendRefused`] with this refusal, the status `code`.
     #[must_use]
     pub const fn error(self, operation: &'static str, code: i32) -> SolidError {

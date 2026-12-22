@@ -102,7 +102,7 @@ impl Swatch {
                 texture
             }
         };
-        egui::load::SizedTexture::new(texture.id(), texture.size_vec2())
+        egui::load::SizedTexture::new(texture.id(), texture.resolution_vec2())
     }
 }
 

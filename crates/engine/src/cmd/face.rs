@@ -201,6 +201,21 @@ pub(super) fn bodies_on_boundary(st: &solidcraft_doc::ModelState, p: Vec3) -> Ve
     if let Some(names) = crate::frames::picked(p).filter(|n| !n.is_empty()) {
         return model_names(st, &names);
     }
+    bodies_holding(st, p)
+}
+
+/// [`bodies_on_boundary`] for the running command's `nth` pick seen at `p` (counting from 0): two
+/// picks on parts placed apart can be one point in their own frames, and the first pick's bodies
+/// are not the second's.
+pub(super) fn bodies_on_boundary_nth(st: &solidcraft_doc::ModelState, p: Vec3, nth: usize) -> Vec<String> {
+    match crate::frames::picked_nth(p, nth).filter(|n| !n.is_empty()) {
+        Some(names) => model_names(st, &names),
+        None => bodies_holding(st, p),
+    }
+}
+
+/// The bodies whose exact boundary holds `p`, in model order.
+fn bodies_holding(st: &solidcraft_doc::ModelState, p: Vec3) -> Vec<String> {
     st.bodies
         .iter()
         .filter(|b| near_bounds(b, p))

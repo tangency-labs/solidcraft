@@ -4,6 +4,7 @@
 //! edge came from.
 
 use serde_json::json;
+use solidcore_ops::net_sheet::{NetSheet, NetSheetRefusal};
 
 use crate::trace;
 use crate::{Brep, Result, core};
@@ -30,6 +31,35 @@ impl Brep {
     pub fn stitch_uncovered(&self, tolerance: f64) -> Result<(Brep, bool)> {
         let r = core::merge::stitch_uncovered(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
         trace::call("stitch_uncovered", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+        r
+    }
+
+    /// A sheet of one face on the B-spline surface a control net gives, over its whole natural
+    /// box (`solidcore_ops::net_sheet::sheet_from_net`: `points[i][j]` the point of u index `i`
+    /// and v index `j`, `degree` `[u, v]`, full knot vectors or none for clamped uniform, weights
+    /// laid out as the points for a rational surface), with what the sheet is. Traced as
+    /// `sheet_from_net` with the net as its parameters, so the kernel rig replays it. The outer
+    /// error is the call's; the inner one the net's typed refusal.
+    #[allow(clippy::type_complexity)]
+    pub fn sheet_from_net(
+        degree: [usize; 2],
+        knots: Option<[Vec<f64>; 2]>,
+        points: &[Vec<[f64; 3]>],
+        weights: Option<&[Vec<f64>]>,
+    ) -> Result<std::result::Result<(Brep, NetSheet), NetSheetRefusal>> {
+        let r = core::sheet_from_net(degree, knots.clone(), points, weights).map(|made| made.map(|(b, sheet)| (Brep::made_core(b), sheet)));
+        let traced: Result<&Brep> = match &r {
+            Ok(Ok((b, _))) => Ok(b),
+            Ok(Err(why)) => Err(crate::Error::Solidcore(why.to_string())),
+            Err(e) => Err(e.clone()),
+        };
+        trace::call(
+            "sheet_from_net",
+            &[],
+            &traced,
+            |b| vec![b.id],
+            || json!({"degree": degree, "knots": knots, "points": points, "weights": weights}),
+        );
         r
     }
 

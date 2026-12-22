@@ -722,14 +722,15 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
         }
         FeatureKind::SurfaceLoft { sections, rails, rail_fit, connectors, leave, continuity, .. } => {
             let mut found = Vec::with_capacity(sections.len());
-            for sec in sections {
+            for (i, sec) in sections.iter().enumerate() {
                 if sec.body.is_some() || super::surface::section_in_space(st, sec) {
                     return Err(DocError::Invalid(
                         "not supported yet: connectors and end arrows on a surface loft through 3D sketch curves or a body's edges".into(),
                     ));
                 }
                 let raw = super::surface::loft_section_sketch(doc, st, sec)?;
-                found.push(super::surface::planar_loft_section_in(doc, raw, component, sec)?);
+                let section = super::surface::planar_loft_section_in(doc, raw, component, sec);
+                found.push(section.map_err(|e| super::surface::in_loft_section(e, i, raw))?);
             }
             let sections: Vec<ShapeSection> = found.iter().map(|(ss, segs)| ShapeSection { ss, segs: segs.as_slice() }).collect();
             let joins: Vec<Vec<bool>> = sections.iter().map(|s| super::surface::section_joins(s.ss, s.segs)).collect();

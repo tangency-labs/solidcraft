@@ -686,19 +686,14 @@ impl<'a> MenuItem<'a> {
         let t = Tokens::get();
         let enabled = self.enabled && ui.is_enabled();
         let hot = enabled && (self.highlighted || (!self.suppress_pointer_hot && (response.hovered() || response.has_focus())));
-        let ink = if self.danger {
-            t.form_error
+        let (ink, dim) = if self.danger {
+            (t.form_error, t.form_error)
         } else if hot {
-            t.form_primary
+            let fill = solidcraft_theme::composite(t.accent_soft, t.dialog_body);
+            let ink = crate::ink_on(&t, fill, t.selected_ink, 4.5);
+            (ink, ink)
         } else {
-            t.form_ink
-        };
-        let dim = if self.danger {
-            t.form_error
-        } else if hot {
-            t.form_primary
-        } else {
-            t.form_dim
+            (t.form_ink, t.form_dim)
         };
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(r));
         let mut painter = painter;
@@ -726,7 +721,6 @@ impl<'a> MenuItem<'a> {
                 Icon::Kit(name @ ("window_here" | "window_other")) => icons::paint_ink(&painter, icon, name, t.text_dim),
                 Icon::Kit(name) if self.danger => icons::paint_danger(&painter, icon, name, 1.0),
                 Icon::Kit(name) if self.accent.is_some() => icons::paint_accented(&painter, icon, name, self.accent, 1.0),
-                Icon::Kit(name) if hot => icons::paint_ink(&painter, icon, name, dim),
                 plain => plain.paint_plain(&painter, icon, 1.0),
             }
         }

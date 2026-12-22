@@ -2101,6 +2101,117 @@ impl GaussBases {
     }
 }
 
+/// A net's energy rows ([`GX`] squared, as the G2 fill's `energy` lays them out: per point
+/// `R_uu`, `sqrt 2 R_uv`, `R_vv` of each coordinate, times the point's weight) as a linear map of
+/// its control points' coordinates, its weights held: with the weights fixed, the Euclidean
+/// second derivatives are linear in the homogeneous coordinates, so a change of the points
+/// changes the rows by this map applied to the change. `coef[g * pts + i]`: control point i's
+/// share in point g's three rows.
+struct EnergyMap {
+    weights: Vec<f64>,
+    coef: Vec<[f64; 3]>,
+}
+
+impl EnergyMap {
+    /// The map at `net`'s weights.
+    fn of(net: &Net, bases: &mut GaussBases) -> Result<Self> {
+        bases.ensure(net.p)?;
+        bases.ensure(net.q)?;
+        let (bu, bv) = (bases.at(net.p)?, bases.at(net.q)?);
+        let count = net.pts.len();
+        if count != (net.p + 1) * (net.q + 1) {
+            return Err(past_table());
+        }
+        let weights: Vec<f64> = net.pts.iter().map(|h| h[3]).collect();
+        let mut coef = Vec::new();
+        let mut b = vec![[0.0; 6]; count];
+        for ((u0, u1, u2), &gw1) in bu.iter().zip(&GW) {
+            for ((v0, v1, v2), &gw2) in bv.iter().zip(&GW) {
+                // the weight and its derivatives at the point, and each basis product
+                let mut hw = [0.0; 6];
+                for i in 0..=net.p {
+                    let (ui0, ui1, ui2) = (el(u0, i)?, el(u1, i)?, el(u2, i)?);
+                    for j in 0..=net.q {
+                        let (vj0, vj1, vj2) = (el(v0, j)?, el(v1, j)?, el(v2, j)?);
+                        let at = i * (net.q + 1) + j;
+                        let bk = [
+                            ui0 * vj0,
+                            ui1 * vj0,
+                            ui0 * vj1,
+                            ui2 * vj0,
+                            ui1 * vj1,
+                            ui0 * vj2,
+                        ];
+                        let wt = el(&weights, at)?;
+                        for (h, &x) in hw.iter_mut().zip(&bk) {
+                            *h += x * wt;
+                        }
+                        *el_mut(&mut b, at)? = bk;
+                    }
+                }
+                let [w, w1, w2, w3, w4, w5] = hw;
+                let g = sqrt(gw1 * gw2);
+                for bk in &b {
+                    let cr = bk[0] / w;
+                    let cu = (bk[1] - w1 * cr) / w;
+                    let cv = (bk[2] - w2 * cr) / w;
+                    let cuu = (bk[3] - 2.0 * w1 * cu - w3 * cr) / w;
+                    let cuv = (bk[4] - w2 * cu - w1 * cv - w4 * cr) / w;
+                    let cvv = (bk[5] - 2.0 * w2 * cv - w5 * cr) / w;
+                    coef.push([g * cuu, g * sqrt(2.0) * cuv, g * cvv]);
+                }
+            }
+        }
+        Ok(Self { weights, coef })
+    }
+
+    /// The change of the energy rows from `from` to `to` (the map's net and one whose weights
+    /// are its own), into `out` (`GX.len()^2 * 9` rows): `None` where a weight differs.
+    fn change(&self, from: &Net, to: &Net, out: &mut [f64]) -> Result<Option<()>> {
+        let count = self.weights.len();
+        if from.pts.len() != count || to.pts.len() != count {
+            return Err(past_table());
+        }
+        let mut moved: Vec<(usize, [f64; 3])> = Vec::new();
+        for (i, (a, b)) in from.pts.iter().zip(&to.pts).enumerate() {
+            if b[3].to_bits() != el(&self.weights, i)?.to_bits() {
+                return Ok(None);
+            }
+            let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            if d != [0.0; 3] {
+                moved.push((i, d));
+            }
+        }
+        self.apply(&moved, out)?;
+        Ok(Some(()))
+    }
+
+    /// The change of the energy rows where control points `moved` move by their vectors (the
+    /// weights held), into `out` (`GX.len()^2 * 9` rows).
+    fn apply(&self, moved: &[(usize, [f64; 3])], out: &mut [f64]) -> Result<()> {
+        let count = self.weights.len();
+        if out.len() != GX.len() * GX.len() * 9 {
+            return Err(past_table());
+        }
+        for g in 0..GX.len() * GX.len() {
+            let rows = out.get_mut(9 * g..9 * g + 9).ok_or_else(past_table)?;
+            let mut sum = [[0.0; 3]; 3];
+            for &(i, d) in moved {
+                let k = el(&self.coef, g * count + i)?;
+                for (sc, &dc) in sum.iter_mut().zip(&d) {
+                    for (s, &kt) in sc.iter_mut().zip(&k) {
+                        *s += kt * dc;
+                    }
+                }
+            }
+            for (r, &x) in rows.iter_mut().zip(sum.iter().flatten()) {
+                *r = x;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The solutions of `A x = b` ([`affine_solutions`]): `x = x0 + Z y`, the columns of `Z`
 /// (`n - rank` of them).
 struct Affine {
@@ -2470,6 +2581,7 @@ pub fn fill_hole_to(
         tol,
         None,
         true,
+        &[],
         &mut FillStats::default(),
     )
 }
@@ -2488,6 +2600,34 @@ pub fn fill_hole_counted(
     certify_convexity: bool,
     stats: &mut FillStats,
 ) -> core::result::Result<Fill, Refusal> {
+    fill_hole_with_spring_lifts(
+        kernel,
+        faces,
+        rounds,
+        order,
+        tol,
+        certify_convexity,
+        &[],
+        stats,
+    )
+}
+
+/// Build the fill with the axial changes certified on its cylindrical faces, in input face
+/// order. An empty slice means the unshifted spring curves.
+///
+/// # Errors
+/// As [`fill_hole`]'s, or a non-finite lift or a lift assigned to a non-cylindrical face.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_hole_with_spring_lifts(
+    kernel: &Kernel,
+    faces: &[Face],
+    rounds: &[Round<'_>],
+    order: usize,
+    tol: f64,
+    certify_convexity: bool,
+    spring_lifts: &[f64],
+    stats: &mut FillStats,
+) -> core::result::Result<Fill, Refusal> {
     let orders = FillOrders {
         rounds: order,
         faces: order,
@@ -2500,6 +2640,7 @@ pub fn fill_hole_counted(
         tol,
         None,
         certify_convexity,
+        spring_lifts,
         stats,
     )
 }
@@ -2610,11 +2751,37 @@ pub fn fill_hole_probe(
     probe: &mut Probe,
     stats: &mut FillStats,
 ) -> core::result::Result<Fill, Refusal> {
+    fill_hole_probe_with_spring_lifts(kernel, faces, rounds, tol, probe, &[], stats)
+}
+
+/// Probe the G1 fill using the selected cylindrical spring lifts in input face order.
+///
+/// # Errors
+/// As [`fill_hole_with_spring_lifts`]'s.
+pub fn fill_hole_probe_with_spring_lifts(
+    kernel: &Kernel,
+    faces: &[Face],
+    rounds: &[Round<'_>],
+    tol: f64,
+    probe: &mut Probe,
+    lifts: &[f64],
+    stats: &mut FillStats,
+) -> core::result::Result<Fill, Refusal> {
     let g1 = FillOrders {
         rounds: 1,
         faces: 1,
     };
-    fill_hole_probe_orders(kernel, faces, rounds, g1, tol, probe, stats)
+    fill_hole_with(
+        kernel,
+        faces,
+        rounds,
+        g1,
+        tol,
+        Some(probe),
+        true,
+        lifts,
+        stats,
+    )
 }
 
 /// [`fill_hole_probe`] to `orders` (a corner's growth tries its own fill's order, not only
@@ -2628,10 +2795,29 @@ pub fn fill_hole_probe_orders(
     probe: &mut Probe,
     stats: &mut FillStats,
 ) -> core::result::Result<Fill, Refusal> {
-    fill_hole_with(kernel, faces, rounds, orders, tol, Some(probe), true, stats)
+    fill_hole_with(
+        kernel,
+        faces,
+        rounds,
+        orders,
+        tol,
+        Some(probe),
+        true,
+        &[],
+        stats,
+    )
+}
+
+pub(crate) fn valid_spring_lifts(faces: &[Face], lifts: &[f64]) -> bool {
+    lifts.is_empty()
+        || (lifts.len() == faces.len()
+            && lifts.iter().zip(faces).all(|(&lift, face)| {
+                lift.is_finite() && (lift == 0.0 || face.kind == FaceKind::Cylinder)
+            }))
 }
 
 /// `sm_SbFillHole`: [`fill_hole`] with the probe and the statistics.
+#[allow(clippy::too_many_arguments)]
 fn fill_hole_with(
     kernel: &Kernel,
     faces: &[Face],
@@ -2640,6 +2826,7 @@ fn fill_hole_with(
     tol: f64,
     probe: Option<&mut Probe>,
     certify_convexity: bool,
+    spring_lifts: &[f64],
     stats: &mut FillStats,
 ) -> core::result::Result<Fill, Refusal> {
     *stats = FillStats::default();
@@ -2657,6 +2844,11 @@ fn fill_hole_with(
     if !(tol > 0.0) || rounds.len() < 3 || faces.len() != rounds.len() {
         return Err(Refusal::invalid(
             "SmBlendSetback: a setback fill needs three or more rounds, as many faces, and a positive tolerance",
+        ));
+    }
+    if !valid_spring_lifts(faces, spring_lifts) {
+        return Err(Refusal::invalid(
+            "a setback needs one finite spring lift per face, zero off cylinders",
         ));
     }
     let n = rounds.len();
@@ -2773,6 +2965,7 @@ fn fill_hole_with(
                 round: &cycle_round,
                 face: &cycle_face,
                 rev: &cycle_rev,
+                spring_lifts,
                 tol,
                 margin,
             },
@@ -3192,6 +3385,7 @@ fn fill_hole_with(
         };
 
         // both affine in x: their matrices column by column
+        let mut bases = GaussBases::default();
         let x0 = vec![0.0; unknowns];
         let nets0 = nets(&x0)?;
         let c0 = conditions(&nets0)?;
@@ -3199,17 +3393,42 @@ fn fill_hole_with(
         let (lc, le) = (c0.len(), e0.len());
         let mut ac = vec![0.0; lc * unknowns];
         let mut ae = vec![0.0; le * unknowns];
+        // the energy's change per unknown by each net's map (EnergyMap: the unknowns move
+        // only coordinates, never a weight), not the energy worked out again at every unknown
+        let maps = nets0
+            .iter()
+            .map(|net| EnergyMap::of(net, &mut bases))
+            .collect::<Result<Vec<_>>>()?;
+        let per_net = GX.len() * GX.len() * 9;
+        if le != per_net * nets0.len() {
+            return Err(past_table().into());
+        }
+        let mut col = vec![0.0; le];
         for u in 0..unknowns {
             let mut xs = vec![0.0; unknowns];
             *el_mut(&mut xs, u)? = 1.0;
             let nets_u = nets(&xs)?;
             let cu = conditions(&nets_u)?;
-            let eu = energy(&nets_u)?;
             for i in 0..lc {
                 *el_mut(&mut ac, i * unknowns + u)? = el(&cu, i)? - el(&c0, i)?;
             }
-            for i in 0..le {
-                *el_mut(&mut ae, i * unknowns + u)? = el(&eu, i)? - el(&e0, i)?;
+            for (p, ((map, from), to)) in maps.iter().zip(&nets0).zip(&nets_u).enumerate() {
+                let out = col
+                    .get_mut(p * per_net..(p + 1) * per_net)
+                    .ok_or_else(past_table)?;
+                if map.change(from, to, out)?.is_none() {
+                    // a weight moved (none does): the energy's difference, as worked out at both
+                    let (e_to, e_from) = (
+                        energy(core::slice::from_ref(to))?,
+                        energy(core::slice::from_ref(from))?,
+                    );
+                    for ((o, &a), &b) in out.iter_mut().zip(&e_to).zip(&e_from) {
+                        *o = a - b;
+                    }
+                }
+            }
+            for (i, &x) in col.iter().enumerate() {
+                *el_mut(&mut ae, i * unknowns + u)? = x;
             }
         }
         let mut rhs = vec![0.0; lc];
@@ -3612,6 +3831,90 @@ fn plane_bound(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The energy rows of a net as the G2 fill lays them out (its `energy`): per Gauss
+    /// point, `R_uu`, `sqrt 2 R_uv`, `R_vv` of each coordinate times the point's weight.
+    fn energy_rows(net: &Net) -> Vec<f64> {
+        let mut out = Vec::new();
+        for (&gx1, &gw1) in GX.iter().zip(&GW) {
+            for (&gx2, &gw2) in GX.iter().zip(&GW) {
+                let [ruu, ruv, rvv] = second(net, gx1, gx2).unwrap();
+                let w = sqrt(gw1 * gw2);
+                for c in 0..3 {
+                    out.push(w * ruu.component(c));
+                    out.push(w * sqrt(2.0) * ruv.component(c));
+                    out.push(w * rvv.component(c));
+                }
+            }
+        }
+        out
+    }
+
+    /// A rational net of degree (5, 7) with weights of 0.6 .. 1.4 and points spread over a
+    /// few units, and one moved in some of its points' coordinates, its weights kept.
+    fn net_and_moved(seed: u64) -> (Net, Net) {
+        let mut x = seed;
+        let mut next = move || {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((x >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let (p, q) = (5, 7);
+        let mut pts = Vec::new();
+        for _ in 0..(p + 1) * (q + 1) {
+            let w = 0.6 + 0.8 * next();
+            pts.push([4.0 * next() * w, 4.0 * next() * w, 4.0 * next() * w, w]);
+        }
+        let net = Net { p, q, pts };
+        let mut moved = net.clone();
+        for (i, h) in moved.pts.iter_mut().enumerate() {
+            if i % 3 == 0 {
+                h[i % 2] += 2.0 * next() - 1.0;
+            }
+            if i % 7 == 0 {
+                h[2] -= next();
+            }
+        }
+        (net, moved)
+    }
+
+    /// The G2 fill's energy columns by [`EnergyMap`]: the energy's change from a net to one
+    /// whose points moved and weights did not is the map applied to the move, to the
+    /// rounding of the energies themselves (their difference, as the fill worked it out
+    /// before); a net whose weight moved is left to that difference.
+    #[test]
+    fn an_energy_map_s_change_is_the_change_of_the_energy() {
+        for seed in 1..6 {
+            let (net, moved) = net_and_moved(seed);
+            let mut bases = GaussBases::default();
+            let map = EnergyMap::of(&net, &mut bases).unwrap();
+            let mut out = vec![0.0; GX.len() * GX.len() * 9];
+            assert!(map.change(&net, &moved, &mut out).unwrap().is_some());
+            let (e1, e0) = (energy_rows(&moved), energy_rows(&net));
+            let scale = e1.iter().chain(&e0).fold(0.0f64, |m, x| m.max(x.abs()));
+            assert!(scale > 1.0);
+            let mut moved_rows = 0;
+            for (i, ((&o, &a), &b)) in out.iter().zip(&e1).zip(&e0).enumerate() {
+                assert!(
+                    (o - (a - b)).abs() <= 1e-12 * scale,
+                    "seed {seed} row {i}: {o} vs {}",
+                    a - b
+                );
+                if (a - b).abs() > 1e-6 * scale {
+                    moved_rows += 1;
+                }
+            }
+            assert!(moved_rows > out.len() / 4, "{moved_rows}");
+            // no move, no change
+            assert!(map.change(&net, &net, &mut out).unwrap().is_some());
+            assert!(out.iter().all(|&x| x == 0.0));
+            // a weight moved: not the map's
+            let mut heavier = moved.clone();
+            heavier.pts[5][3] *= 1.5;
+            assert!(map.change(&net, &heavier, &mut out).unwrap().is_none());
+        }
+    }
 
     fn smoothstep(s: f64) -> f64 {
         10.0 * s * s * s - 15.0 * s * s * s * s + 6.0 * s * s * s * s * s

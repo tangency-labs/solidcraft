@@ -1635,6 +1635,39 @@ fn default_placed_parts_list_shifts_left_when_right_column_hits_title_block() {
     assert!((b1.max.y - b2.max.y).abs() < 1e-6, "second stays aligned with the top margin: {b1:?} vs {b2:?}");
 }
 
+/// #26831: on a sheet whose zones move the drawing border in (an explicit ASME standard), tables
+/// added with no `place` are kept clear of one another, of the title block and of the zone strip
+/// in the sheet as it is drawn, not in its stored border.
+#[test]
+fn default_placed_tables_keep_clear_in_an_asme_sheets_drawing_space() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    s.execute("drawing.gdt.standard", &json!({"standard": "asme"})).unwrap();
+    let d = s.drawing("test").unwrap().clone();
+    let resolved = d.resolved_sheet(&d.sheets[0]).unwrap();
+    let drawn = d.sheet_drawing_space(&d.sheets[0]).unwrap();
+    assert_ne!(drawn, crate::drawing_table_paper::drawing_space(&d.sheets[0]), "the ASME zones move the drawing border in");
+    let room = Room::on(&resolved, "test").unwrap();
+    let mut placed = Vec::new();
+    for (kind, set) in [
+        ("parts_list", json!({"row_height_mm": 70.0})),
+        ("parts_list", json!({"row_height_mm": 70.0})),
+        ("revision", json!({})),
+        ("revision", json!({})),
+    ] {
+        let id = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": kind, "set": set})));
+        let b = on_sheet(&s, id).1.expect("table bounds");
+        assert!(room.holds(&b), "{kind} stays inside the drawn drawing space and off the title block: {b:?} in {drawn:?}");
+        placed.push(b);
+    }
+    for (i, a) in placed.iter().enumerate() {
+        for b in &placed[i + 1..] {
+            let shared = a.intersection(b).size();
+            assert!(shared.x <= 1e-6 || shared.y <= 1e-6, "tables must not overlap: {a:?} vs {b:?}");
+        }
+    }
+}
+
 /// The ribbon's Revision Table puts the drawing's revision table on the sheet it names, at its
 /// bottom left, as `drawing.table.add` with kind `revision` does, in one undo step; a sheet the
 /// drawing hasn't got is refused and changes nothing.
@@ -1665,4 +1698,23 @@ fn the_ribbons_revision_table_goes_on_the_sheet() {
     assert_eq!(placed["record"]["place"]["anchor"]["corner"], json!("bottom_left"), "{placed}");
     assert_eq!(s.undo.len(), steps + 1);
     assert_eq!(s.drawing("test").unwrap().tables.len(), 1);
+}
+
+/// A revision table placed with its first row clears the tables already on the sheet with that row
+/// in it: an empty revision table at the bottom left, then the ribbon's Revision Table with a first
+/// row. Both tables list the row, so both are a row taller; the new one stacks a gap above the
+/// first instead of overlapping it by the row it adds.
+#[test]
+fn a_revision_table_with_its_first_row_stacks_clear_of_the_others() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let first = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "revision"})));
+    let row = json!({"description": "First Issue", "date": "16/12/2026", "designer": "R. Brown"});
+    let second = id_of(&run(&mut s, REVISION_TABLE, json!({"sheet": sheet, "first": row})));
+    assert_eq!(s.drawing("test").unwrap().revisions.rows().len(), 1, "the first row is added");
+    let a = on_sheet(&s, first).1.expect("first table bounds");
+    let b = on_sheet(&s, second).1.expect("second table bounds");
+    let shared = a.intersection(&b).size();
+    assert!(shared.x <= 1e-6 || shared.y <= 1e-6, "tables must not overlap: {a:?} vs {b:?}");
+    assert!((b.min.y - a.max.y - TABLE_GAP_MM).abs() < 1e-6, "the second stacks a gap above the first: {a:?} vs {b:?}");
 }

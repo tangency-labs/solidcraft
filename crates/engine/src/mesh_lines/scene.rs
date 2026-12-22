@@ -437,6 +437,16 @@ impl<'a> Budget<'a> {
     }
 }
 
+// Reservations are shared by body chunks and sketch runs. Only completed tests count.
+// A chunk can end with up to 4095 tests still reserved, even on the early return paths.
+impl Drop for Budget<'_> {
+    fn drop(&mut self) {
+        if self.local != 0 {
+            self.global.fetch_add(self.local, Ordering::Relaxed);
+        }
+    }
+}
+
 struct Query<'a, 'b> {
     shared: &'a [Arc<Shared>],
     scene: &'a Scene,
@@ -823,6 +833,32 @@ mod tests {
     use super::*;
     use cad_geom::det::DetMath;
     use solidcraft_viewport::Camera;
+    #[test]
+    fn occlusion_reservations_only_charge_work_actually_done() {
+        let global = AtomicUsize::new(4099);
+        let progress = Stage::new("dxf_occlusion", 2);
+        {
+            let mut first = Budget::new(&global, &progress);
+            first.spend().unwrap();
+            // A second worker can reserve just the last three tokens.
+            {
+                let mut second = Budget::new(&global, &progress);
+                second.spend().unwrap();
+                second.spend().unwrap();
+                assert_eq!(global.load(Ordering::Relaxed), 0);
+            }
+            assert_eq!(global.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(global.load(Ordering::Relaxed), 4096);
+
+        // One short sketch per reservation used to exhaust the entire pool on the first run.
+        for _ in 0..4096 {
+            Budget::new(&global, &progress).spend().unwrap();
+        }
+        assert!(matches!(Budget::new(&global, &progress).spend(), Err(Refused::Work)));
+        assert_eq!(global.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn coverage_handles_disjoint_spans_and_early_complete_coverage() {
         let mut c = Coverage::default();

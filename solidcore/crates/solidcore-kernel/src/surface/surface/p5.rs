@@ -127,6 +127,26 @@ pub const SS_VMAX: u64 = 8;
 /// `SM_SS_UNKNOWN`: singularities not yet tested.
 pub const SS_UNKNOWN: u64 = 16;
 
+/// Not upstream (#32208): whether `point` lies within `tol_3d` of the pole of one of the
+/// singular sides `sides` (the `SS_*` bits), whose points `poles` are `[UMinPole, VMinPole,
+/// UMaxPole, VMaxPole]` as [`Surface::is_singularity_with_poles`] reads them.
+///
+/// [`Surface::is_singularity_with_poles`] also reads a point as singular by its derivatives
+/// alone: where one parametric speed, scaled by its domain length, is below `ZONE_TOL_3D`
+/// times the other and falls toward a pole. That band does not shrink with any tolerance.
+/// On a cone 20 high with a base radius of 15 it holds every circle up to about 4.4e-5 in
+/// radius, so a point 2.5e-5 from the apex, two and a half zone tolerances off it, is
+/// singular there; the band grows with the surface's size. A caller that asks whether a point is at the pole, where its parameter
+/// along the pole is undetermined, asks this too: the pole is one point only within the
+/// tolerance.
+#[must_use]
+pub(crate) fn within_a_pole(point: Point3, sides: u64, poles: &[Point3; 4], tol_3d: f64) -> bool {
+    [SS_UMIN, SS_VMIN, SS_UMAX, SS_VMAX]
+        .into_iter()
+        .zip(poles)
+        .any(|(side, &pole)| (sides & side) != 0 && point.closer_than(tol_3d, pole))
+}
+
 /// `SM_XSECT_TOL_3D` (`2 * SM_ZONE_TOL_3D`).
 const XSECT_TOL_3D: f64 = 2.0 * ZONE_TOL_3D;
 

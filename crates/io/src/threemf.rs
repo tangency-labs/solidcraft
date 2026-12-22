@@ -1010,6 +1010,9 @@ struct Model {
     objects: BTreeMap<u32, Object>,
     materials: HashMap<u32, Vec<Option<[f32; 3]>>>,
     build: Vec<Ref>,
+    /// The slice stacks of the slice extension, which are not read: their `vertex` elements are
+    /// 2D points of a layer, not the vertices of a mesh.
+    slice_stacks: usize,
 }
 
 /// The model parts of a package by key: the root model's key, the parts read, the parts that are
@@ -1063,6 +1066,8 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
     let mut cur_mat: Option<u32> = None;
     let mut elements = 0usize;
     let mut seen_model = false;
+    // Inside a slice stack, whose elements are not read.
+    let mut in_slice_stack = false;
     loop {
         let ev = rd.read_event().map_err(|e| IoError::Invalid(format!("3MF model XML: {e}")))?;
         let (e, empty) = match &ev {
@@ -1077,6 +1082,7 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
                         }
                     }
                     b"basematerials" => cur_mat = None,
+                    b"slicestack" => in_slice_stack = false,
                     _ => {}
                 }
                 continue;
@@ -1095,7 +1101,14 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
             return bad("model too large");
         }
         let tag = e.local_name();
+        if in_slice_stack {
+            continue;
+        }
         match tag.as_ref() {
+            b"slicestack" => {
+                m.slice_stacks += 1;
+                in_slice_stack = !empty;
+            }
             b"vertex" => {
                 let Some((_, o)) = cur.as_mut() else { return bad("vertex outside an object") };
                 if o.positions.len() >= MAX_ELEMENTS {
@@ -1448,6 +1461,10 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
     let Some(model) = pkg.parts.get(&pkg.root) else { return bad("no root model") };
     let mut out = Vec::new();
     let mut warnings = Vec::new();
+    let slice_stacks: usize = pkg.parts.values().map(|m| m.slice_stacks).sum();
+    if slice_stacks > 0 {
+        warnings.push(format!("{slice_stacks} slice stack(s) of the 3MF slice extension are not read: a body comes from the meshes of the objects"));
+    }
     let mut total = 0usize;
     // Bodies of root model objects without a name of their own: (index in `out`, object id).
     let mut unnamed = Vec::new();
@@ -1490,7 +1507,16 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
         }
     }
     if out.is_empty() {
-        return bad(warnings.first().cloned().unwrap_or_else(|| "no meshes to build".into()));
+        // The slice-stack note leads `warnings` when there is one; the failure itself comes after it,
+        // and both are said.
+        let note = usize::from(slice_stacks > 0);
+        let message = match (warnings.get(note), warnings.first()) {
+            (Some(failure), Some(first)) if note == 1 => format!("{failure} ({first})"),
+            (Some(failure), _) => failure.clone(),
+            (None, Some(first)) => first.clone(),
+            (None, None) => "no meshes to build".into(),
+        };
+        return bad(message);
     }
     Ok((out, warnings))
 }
@@ -2189,6 +2215,44 @@ pub(crate) mod tests {
         assert!(o.positions.iter().all(|p| p.z >= 20.0 - 1e-9 && p.z <= 30.0 + 1e-9));
         let v6: f64 = o.triangles.iter().map(|t| o.positions[t[0] as usize].dot(o.positions[t[1] as usize].cross(o.positions[t[2] as usize]))).sum();
         assert!((v6 / 6.0 - 2.0 * 1000.0 / 6.0).abs() < 1e-6, "{}", v6 / 6.0);
+    }
+
+    /// The slice extension's stacks hold 2D `vertex` elements, one set a layer: they are not the
+    /// vertices of a mesh. A package with a stack beside a mesh gives the mesh and says the stack
+    /// was left out; it was refused as `vertex outside an object`.
+    #[test]
+    fn a_slice_stack_is_left_out_and_said() {
+        let stack = r#"<s:slicestack id="7" zbottom="0"><s:slice ztop="0.5"><s:vertices><s:vertex x="0" y="0"/><s:vertex x="1" y="0"/><s:vertex x="1" y="1"/></s:vertices><s:polygon startv="0"><s:segment v2="1"/><s:segment v2="2"/><s:segment v2="0"/></s:polygon></s:slice></s:slicestack>"#;
+        let model = |extensions: &str, resources: &str| {
+            format!(
+                r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:s="http://schemas.microsoft.com/3dmanufacturing/slice/2015/07"{extensions}><resources>{resources}</resources><build><item objectid="1"/></build></model>"#
+            )
+        };
+        let note = "1 slice stack(s) of the 3MF slice extension are not read";
+        for extensions in ["", r#" requiredextensions="s""#, r#" recommendedextensions="s""#] {
+            let (objs, warnings) = read_3mf(&package(&model(extensions, &format!("{stack}{}", tet_object(1, "Tet", 1.0))), None)).unwrap();
+            assert_eq!((objs.len(), objs[0].triangles.len()), (1, 4), "{extensions}");
+            assert!((volume(&objs[0]) - 1.0 / 6.0).abs() < 1e-12, "{extensions}");
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].starts_with(note), "{warnings:?}");
+        }
+        // A stack after the object, and one with nothing in it, count too.
+        let (objs, warnings) =
+            read_3mf(&package(&model("", &format!("{}{stack}<s:slicestack id=\"8\"/>", tet_object(1, "Tet", 1.0))), None)).unwrap();
+        assert_eq!(objs.len(), 1);
+        assert!(warnings[0].starts_with("2 slice stack(s) of the 3MF slice extension"), "{warnings:?}");
+        // An object that is only a stack gives no mesh, and the error says what was left out.
+        let error = read_3mf(&package(&model(r#" requiredextensions="s""#, &format!("{stack}<object id=\"1\" slicestackid=\"7\"/>")), None))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(note), "{error}");
+        // A build item that names an object the package does not have keeps its own cause in the error.
+        let error =
+            read_3mf(&package(&model("", "<s:slicestack id=\"8\"/>").replace("objectid=\"1\"", "objectid=\"9\""), None)).unwrap_err().to_string();
+        assert!(error.contains("missing object 9") && error.contains(note), "{error}");
+        // A vertex that is no part of a stack is still one outside an object.
+        let error = read_3mf(&package(&model("", r#"<vertex x="0" y="0" z="0"/>"#), None)).unwrap_err().to_string();
+        assert!(error.contains("vertex outside an object"), "{error}");
     }
 
     #[test]

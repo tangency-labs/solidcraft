@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.drawing_check.stopped": "The drawing could not be checked"
+  },
+  "ar": {
+    "ui.drawing_check.stopped": "تعذّر فحص الرسم"
+  },
+  "de": {
+    "ui.drawing_check.stopped": "Die Zeichnung konnte nicht geprüft werden"
+  },
+  "he": {
+    "ui.drawing_check.stopped": "לא ניתן היה לבדוק את השרטוט"
+  },
+  "ja": {
+    "ui.drawing_check.stopped": "図面をチェックできませんでした"
+  },
+  "ko": {
+    "ui.drawing_check.stopped": "도면을 검사할 수 없습니다"
+  },
+  "vi": {
+    "ui.drawing_check.stopped": "Không thể kiểm tra bản vẽ"
+  },
+  "zh": {
+    "ui.drawing_check.stopped": "无法检查图纸"
+  }
+}

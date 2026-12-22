@@ -4550,8 +4550,23 @@ impl OffsetGeometryCreation {
             }
         } // end 2 coincident bounding curve checks
 
-        // when vertex does not have 3 bounding edges or is part of a lamina edge
-        if bounding_edges.len() != 3 || brep.vertex_is_lamina(original_vertex)? {
+        // when vertex does not have 3 bounding edges (not upstream, #33152: or 4 arcs of the
+        // vertex's ball, which bound its cap as three do) or is part of a lamina edge
+        let whole_ball = match bounding_edges.len() {
+            3 => brep.vertex_is_lamina(original_vertex)?,
+            4 => {
+                brep.vertex_is_lamina(original_vertex)?
+                    || !self.bounded_by_arcs_of_its_ball(
+                        k,
+                        brep,
+                        original_vertex,
+                        bounding_edges,
+                        tolerance,
+                    )?
+            }
+            _ => true,
+        };
+        if whole_ball {
             let mut arc: Option<BSplineCurve> = None;
             let mut placement = Axis2Placement::IDENTITY;
             let vertex_point = brep.vertex_point(original_vertex)?;
@@ -4631,7 +4646,7 @@ impl OffsetGeometryCreation {
             };
             out.surface = Some(brep.insert_surface(Surface::from(sphere))?);
         } else {
-            // 3 boundary curves none of which are lamina
+            // 3 boundary curves (or 4 arcs of the vertex's ball, #33152) none of which are lamina
             // In this simple case we will assume that we are doing a constant radius
             // offset and that all of the edges are arcs of the same radius
             // (SM_CAST_PTR(SmBSplineCurve, curve), NER: a missing curve or a failed cast is
@@ -4815,10 +4830,43 @@ impl OffsetGeometryCreation {
                 out.trimming_curves
                     .push(brep.insert_curve(Curve::from(copy))?);
             }
-        } // end given 3 boundary curves branch
+        } // end given 3 boundary curves (or 4 arcs) branch
 
         // all done
         Ok(out)
+    }
+
+    /// Whether every one of a vertex's bounding edges is an arc of the vertex's ball
+    /// (#33152): a B-spline kind of curve that is an arc within `tolerance`, its centre at
+    /// the vertex and its radius the offset distance, each within `tolerance`. Four such
+    /// arcs bound the ball's cap; four edges of which one is not (a line of a shell, a curve
+    /// of another kind) keep the whole ball.
+    fn bounded_by_arcs_of_its_ball<O: Copy>(
+        &self,
+        k: &Kernel,
+        brep: &impl VertexOffsetBrep<O>,
+        vertex: O,
+        bounding_edges: &[O],
+        tolerance: f64,
+    ) -> Result<bool> {
+        let centre = brep.vertex_point(vertex)?;
+        for &e in bounding_edges {
+            let Some(c) = brep.edge_curve(e)? else {
+                return Ok(false);
+            };
+            let Some(curve) = vertex_b_spline_kind_of(brep, c)? else {
+                return Ok(false);
+            };
+            let Some((frame, radius, _start, _end)) = curve.is_arc(k, 10, tolerance)? else {
+                return Ok(false);
+            };
+            if distance(frame.origin(), centre) > tolerance
+                || (radius - self.offset_distance.abs()).abs() > tolerance
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The "find the closest point to the plane" blocks of `VertexOffset`: of the
@@ -8980,14 +9028,19 @@ impl OffsetGeometryCreation {
         // UV-space tangent intersections and when trimming both curves to `common_trim_interval`).
         let edge_tol = brep.edge_tolerance(edge)?;
         let ext_surface = surface_of(brep, ext_surf_h)?.clone_for_evaluation()?;
+        // Not upstream (#33282): the fit broken at the edge's own ends, where the extension
+        // starts and where an edge that ends on its face's side runs onto the surface's
+        // extension: a span across either was fitted only to the fit's shortest span, up to
+        // 1.2e-4 mm off there, and its end missed the vertex's offset.
         let lifted = ext_surface
-            .lift_curve_matching_parameterization(
+            .lift_curve_matching_parameterization_breaking_at(
                 k,
                 &ext_domain,
                 &Curve::from(uv_curve_extended.clone()),
                 &ext_ivl,
                 thread_corner::rail_lift_tolerance(edge_tol, shifted_rail_tolerance),
                 false,
+                &[ivl.min(), ivl.max()],
             )?
             .curve;
         let lifted_curve = lifted;
@@ -14082,6 +14135,158 @@ mod tests {
         assert_eq!(e.cause(), Some(&built));
     }
 
+    /// A vertex's bounding arcs for [`a_vertex_of_four_arcs_gets_a_cap_trimmed_by_them`]:
+    /// [`ArcCorner`] with the vertex a lamina one or not.
+    struct RingCorner {
+        corner: ArcCorner,
+        lamina: bool,
+    }
+
+    impl VertexOffsetBrep<usize> for RingCorner {
+        fn brep_tolerance(&self, vertex: usize) -> Result<f64> {
+            self.corner.brep_tolerance(vertex)
+        }
+        fn vertex_point(&self, vertex: usize) -> Result<Point3> {
+            self.corner.vertex_point(vertex)
+        }
+        fn vertex_is_lamina(&self, _vertex: usize) -> Result<bool> {
+            Ok(self.lamina)
+        }
+        fn edge_faces(&self, edge: usize) -> Result<Vec<usize>> {
+            self.corner.edge_faces(edge)
+        }
+        fn edge_is_seam_of_face_surface(
+            &mut self,
+            k: &Kernel,
+            edge: usize,
+            face: usize,
+        ) -> Result<bool> {
+            self.corner.edge_is_seam_of_face_surface(k, edge, face)
+        }
+        fn edge_curve(&self, edge: usize) -> Result<Option<usize>> {
+            self.corner.edge_curve(edge)
+        }
+        fn edge_interval(&self, edge: usize) -> Result<Extent1d> {
+            self.corner.edge_interval(edge)
+        }
+        fn curve(&self, curve: usize) -> Result<&Curve> {
+            self.corner.curve(curve)
+        }
+        fn insert_curve(&mut self, curve: Curve) -> Result<usize> {
+            self.corner.insert_curve(curve)
+        }
+        fn insert_surface(&mut self, surface: Surface) -> Result<usize> {
+            self.corner.insert_surface(surface)
+        }
+    }
+
+    /// #33152: a vertex bounded by four arcs of its ball (a square pyramid's apex) gets a
+    /// cap trimmed by the four, as one bounded by three does: four trim curves in a loop,
+    /// each starting where the one before ends. A lamina vertex with four arcs, a vertex
+    /// with five, and one whose four edges are not all arcs of its ball (its centre, the
+    /// offset's radius) keep the whole ball without trims, as before.
+    #[test]
+    fn a_vertex_of_four_arcs_gets_a_cap_trimmed_by_them() {
+        let k = Kernel::default();
+        let o = Point3::new(0.0, 0.0, 0.0);
+        // four points of the unit ball about the vertex, on its circle z = 0.6 of radius
+        // 0.8, counter-clockwise about +z; arc `i` runs from point `i` to the next (a fifth
+        // arc is the first again: five bounding edges are not read as arcs)
+        let ring = |n: usize| -> Vec<Curve> {
+            let points = [
+                Point3::new(0.8, 0.0, 0.6),
+                Point3::new(0.0, 0.8, 0.6),
+                Point3::new(-0.8, 0.0, 0.6),
+                Point3::new(0.0, -0.8, 0.6),
+            ];
+            (0..n)
+                .map(|i| {
+                    Curve::from(
+                        BSplineCurve::create_arc_from_points(
+                            o,
+                            points[i % 4],
+                            points[(i + 1) % 4],
+                            NurbCircleParam::Quadratic,
+                        )
+                        .unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let creator = OffsetGeometryCreation::new(1.0, 1e-6);
+        let build = |n: usize, lamina: bool| {
+            let mut brep = RingCorner {
+                corner: ArcCorner {
+                    curves: ring(n),
+                    surfaces: Vec::new(),
+                },
+                lamina,
+            };
+            let edges: Vec<usize> = (0..n).collect();
+            let made = creator
+                .vertex_offset_with_backend(&k, &mut brep, Some(0), &edges)
+                .unwrap();
+            (brep, made)
+        };
+
+        let (brep, made) = build(4, false);
+        assert!(made.surface.is_some());
+        assert_eq!(made.trimming_curves.len(), 4);
+        assert_eq!(made.orients.len(), 4);
+        let runs: Vec<(Point3, Point3)> = made
+            .trimming_curves
+            .iter()
+            .zip(&made.orients)
+            .map(|(&c, &orient)| {
+                let ends = brep.curve(c).unwrap().ends(&k).unwrap();
+                if orient == OrientType::Same {
+                    (ends.start, ends.end)
+                } else {
+                    (ends.end, ends.start)
+                }
+            })
+            .collect();
+        for (i, &(start, end)) in runs.iter().enumerate() {
+            let next = runs[(i + 1) % 4].0;
+            assert!(
+                distance(end, next) < 1e-9,
+                "trim {i} does not meet the next"
+            );
+            // counter-clockwise about +z, the way from the vertex out to the arcs
+            assert!(start.x * end.y - start.y * end.x > 0.0, "trim {i}");
+        }
+
+        for (n, lamina) in [(4, true), (5, false)] {
+            let (_, made) = build(n, lamina);
+            assert!(made.surface.is_some(), "{n} {lamina}");
+            assert!(made.trimming_curves.is_empty(), "{n} {lamina}");
+            assert!(made.orients.is_empty(), "{n} {lamina}");
+        }
+
+        // four edges of which one is a line (a shell's), or arcs of another radius than the
+        // offset's, are not four arcs of the vertex's ball: the whole ball, as before
+        let mut with_a_line = ring(4);
+        with_a_line[3] = Curve::from(Line::from_points(
+            Point3::new(0.0, -0.8, 0.6),
+            Point3::new(0.8, 0.0, 0.6),
+            3,
+        ));
+        for (curves, distance) in [(with_a_line, 1.0), (ring(4), 2.0)] {
+            let mut brep = RingCorner {
+                corner: ArcCorner {
+                    curves,
+                    surfaces: Vec::new(),
+                },
+                lamina: false,
+            };
+            let made = OffsetGeometryCreation::new(distance, 1e-6)
+                .vertex_offset_with_backend(&k, &mut brep, Some(0), &[0, 1, 2, 3])
+                .unwrap();
+            assert!(made.surface.is_some(), "{distance}");
+            assert!(made.trimming_curves.is_empty(), "{distance}");
+        }
+    }
+
     /// No vertex is the caller's argument (`SM_ERR_NULL_POINTER`, as upstream's `NER`); a
     /// vertex whose three bounding curves are not all arcs (two arcs and a line: no shell
     /// either) gets no sphere (`SM_ERR`).
@@ -14197,6 +14402,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.offset_failure(), Some(&OffsetFailure::LocalFaceNotListed));
         assert_eq!(e.upstream_status(), Some(SM_ERR));
-        assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
+        assert_eq!(e.kind(), crate::error::ErrorKind::StageFailed);
+        assert!(e.is_defect(), "{e}");
     }
 }

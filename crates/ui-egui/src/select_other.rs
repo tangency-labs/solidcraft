@@ -26,6 +26,8 @@
 //!   is down: moved on after the hold, it draws a selection box from where it was held instead.
 //!   A pen does this in a tool too, where its plain drags draw; lifted still there, it clicks
 //!   for the tool, since the list doesn't open over a tool.
+//!   A pen whose Hold has a job on the Pen & Touch page does that job instead of the box when it
+//!   moves on (`pen_buttons::hold_moved`).
 //!
 //! The control channel's `ui.selectOther` opens, describes and picks from the list.
 
@@ -1268,12 +1270,19 @@ pub fn track_hold(
             // The cancelled press stays consumed until it lifts, so a new tool cannot click it.
         } else {
             let moved = hover.is_some_and(|p| p.distance(p0) > TOUCH_HOLD_SLOP);
-            if !area && moved {
-                app.viewport.select_other.area_chips = true;
+            if !area && moved && down && by == By::Pen && crate::pen_buttons::hold_moved(app, p0) {
+                // The pen's Hold job takes the press from here; it stays consumed until it lifts.
+                app.viewport.select_other.armed = None;
+            } else {
+                if !area && moved {
+                    app.viewport.select_other.area_chips = true;
+                }
+                area |= moved;
+                app.viewport.select_other.area = area;
             }
-            area |= moved;
-            app.viewport.select_other.area = area;
-            if !down && !area && app.tool.is_some() {
+            if app.viewport.select_other.armed.is_none() {
+                // Handed over to the pen's Hold job.
+            } else if !down && !area && app.tool.is_some() {
                 // The list doesn't open over a running tool: the lift is the tool's click, as a
                 // tap there would be.
                 crate::tools::on_click(app, proj, p0, held.shift);

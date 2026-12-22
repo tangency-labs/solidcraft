@@ -19,6 +19,7 @@
 //! | [`open`]                   | (none; SolidCraft's open sections) |
 //! | [`points`]                 | (none) |
 //! | [`runs`]                   | (none) |
+//! | [`loft_row_params`]        | (none) |
 //!
 //! **Winding.** Each section winds the way the section before it does about the normal they
 //! share (its plane's normal, turned over where it faces back from the one before, as
@@ -154,6 +155,55 @@ pub struct LoftSection {
     pub y: Vec3,
     /// The loop, in the plane's coordinates.
     pub segs: Vec<Seg2>,
+}
+
+/// Where each row of a loft to a point lies along it (#15860): `rows` are the rows, each given
+/// by points on it (its pieces' starts), and `apex` the point past the last. Each row is placed
+/// at its centre (the mean of its points), and the rows and the apex are spaced by the straight
+/// distances between those centres, divided by their sum: 0 at the first row, exactly 1 at the
+/// apex. On a cone or pyramid through the apex, rows spaced by distance keep each skinned wall on
+/// its straight generator, so sections on one cone loft into that cone, not a bulged wall.
+/// `None` for no row, an empty row, or centres and apex not strictly apart in order (a zero or
+/// non-finite length), also once divided by the sum: two lengths that differ only in their last
+/// bits can round to one parameter (#34991 review).
+#[must_use]
+pub fn loft_row_params(rows: &[Vec<Vec3>], apex: Vec3) -> Option<Vec<f64>> {
+    let mut stops = Vec::new();
+    for row in rows {
+        let n = row.len() as f64;
+        // summed about the row's first point, not the origin: far from the origin a sum of world
+        // coordinates rounds the centre off by far more than the rows' spacing (#34991 review)
+        // (an empty row has no first point: `None`)
+        let &base = row.first()?;
+        let sum = row
+            .iter()
+            .fold(Vec3::new(0.0, 0.0, 0.0), |s, p| s + (*p - base));
+        stops.push(base + sum * (1.0 / n));
+    }
+    if stops.is_empty() {
+        return None;
+    }
+    stops.push(apex);
+    let mut along = vec![0.0];
+    let mut total = 0.0;
+    for pair in stops.windows(2) {
+        let &[a, b] = pair else { continue };
+        total += (b - a).length();
+        along.push(total);
+    }
+    if !(total.is_finite() && total > 0.0)
+        || along.windows(2).any(|w| !matches!(w, [a, b] if a < b))
+    {
+        return None;
+    }
+    let mut params: Vec<f64> = along.iter().map(|d| d / total).collect();
+    if let Some(last) = params.last_mut() {
+        *last = 1.0;
+    }
+    if params.windows(2).any(|w| !matches!(w, [a, b] if a < b)) {
+        return None;
+    }
+    Some(params)
 }
 
 /// Whether the last segment closes an already ordered chain at its first segment,

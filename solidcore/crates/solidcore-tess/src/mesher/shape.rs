@@ -71,6 +71,12 @@ pub(crate) struct Rules<'a> {
     /// The parameters of a 3D point on or near the surface (within the distance given), from
     /// the parameters given, unwrapped to them: the face's surface's closest point.
     pub project: &'a dyn Fn(Vec3, [f64; 2], f64) -> Option<[f64; 2]>,
+    /// How far a point near the surface lies off it, given the parameters it stands for (0 where
+    /// the surface does not evaluate there).
+    pub off: &'a dyn Fn([f64; 2], Vec3) -> f64,
+    /// How far the middle of the triangle with these corners on the surface lies off it, given the
+    /// mean of their parameters.
+    pub middle_off: &'a dyn Fn([f64; 2], [Vec3; 3]) -> f64,
 }
 
 /// A point is not added nearer a node than this fraction of the longest side of the triangle it
@@ -425,11 +431,10 @@ pub(crate) fn shape(
         // evaluate is taken where it is, as `off` takes a middle that does not evaluate.
         let on = |i: u32, p: Vec3| on_surface.get(i as usize).copied().flatten().unwrap_or(p);
         let (sa, sb, sc) = (on(t[0], a), on(t[1], b), on(t[2], c));
-        let centroid = (sa + sb + sc) * (1.0 / 3.0);
         let middle = [(qa[0] + qb[0] + qc[0]) / 3.0, (qa[1] + qb[1] + qc[1]) / 3.0];
-        let off = |q: [f64; 2], x: Vec3| point(q).map_or(0.0, |s| s.dist(x));
+        let off = rules.off;
         let long = [(a, b), (b, c), (c, a)].iter().any(|(x, y)| x.dist(*y) > LONG * h_at((*x + *y) * 0.5));
-        let sags = off(middle, centroid) > rules.tol
+        let sags = (rules.middle_off)(middle, [sa, sb, sc]) > rules.tol
             || (0..3).any(|k| {
                 let [i, j, _] = super::rot3(t, k);
                 let ([pi, pj, _], [ui, uj, _]) = (super::rot3([sa, sb, sc], k), super::rot3([qa, qb, qc], k));

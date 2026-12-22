@@ -156,6 +156,28 @@ fn remove_first<T: PartialEq>(v: &mut Vec<T>, x: &T) -> bool {
     }
 }
 
+/// The props of the `wanted` targets that are on `targets`, in `wanted` order: for each,
+/// the entry of `props` at the first place it is on `targets` (as `position` gave),
+/// skipped where `targets` does not hold it or `props` is shorter. `targets` is indexed
+/// once per call, not searched once for each wanted target (#35833).
+fn props_for_targets<T: Ord + Copy, P: Copy>(
+    targets: &[T],
+    props: &[P],
+    wanted: impl Iterator<Item = T>,
+) -> Vec<P> {
+    let mut wanted = wanted.peekable();
+    if wanted.peek().is_none() {
+        return Vec::new();
+    }
+    let mut first = std::collections::BTreeMap::new();
+    for (i, &t) in targets.iter().enumerate() {
+        first.entry(t).or_insert(i);
+    }
+    wanted
+        .filter_map(|t| first.get(&t).and_then(|&i| props.get(i)).copied())
+        .collect()
+}
+
 /// `SM_HISTOGRAM_EDGELEN_INDEX(a)`: `0` below `1e-5`, `10` above `1e4`, else
 /// `(ULONG)(floor(log10(a)) + 6)`.
 ///
@@ -2697,34 +2719,28 @@ impl<O: LoopObject> HealData<O> {
     #[must_use]
     pub fn face_props_for_tgts(&self, tgts: &[EntityRef], stale_tgts: bool) -> Vec<FacePropsId> {
         let _ = stale_tgts;
-        let mut out = Vec::new();
-        for t in tgts {
-            if let EntityRef::Face(f) = t {
-                if let Some(i) = self.tgt_faces.iter().position(|x| x == f) {
-                    if let Some(&p) = self.tgt_face_props.get(i) {
-                        out.push(p);
-                    }
-                }
-            }
-        }
-        out
+        props_for_targets(
+            &self.tgt_faces,
+            &self.tgt_face_props,
+            tgts.iter().filter_map(|t| match t {
+                EntityRef::Face(f) => Some(*f),
+                _ => None,
+            }),
+        )
     }
 
     /// `GetEdgeProps_ForTgts`.
     #[must_use]
     pub fn edge_props_for_tgts(&self, tgts: &[EntityRef], stale_tgts: bool) -> Vec<EdgePropsId> {
         let _ = stale_tgts;
-        let mut out = Vec::new();
-        for t in tgts {
-            if let EntityRef::Edge(e) = t {
-                if let Some(i) = self.tgt_edges.iter().position(|x| x == e) {
-                    if let Some(&p) = self.tgt_edge_props.get(i) {
-                        out.push(p);
-                    }
-                }
-            }
-        }
-        out
+        props_for_targets(
+            &self.tgt_edges,
+            &self.tgt_edge_props,
+            tgts.iter().filter_map(|t| match t {
+                EntityRef::Edge(e) => Some(*e),
+                _ => None,
+            }),
+        )
     }
 
     /// `GetVertexProps_ForTgts`.
@@ -2735,17 +2751,14 @@ impl<O: LoopObject> HealData<O> {
         stale_tgts: bool,
     ) -> Vec<VertexPropsId> {
         let _ = stale_tgts;
-        let mut out = Vec::new();
-        for t in tgts {
-            if let EntityRef::Vertex(v) = t {
-                if let Some(i) = self.tgt_vertices.iter().position(|x| x == v) {
-                    if let Some(&p) = self.tgt_vertex_props.get(i) {
-                        out.push(p);
-                    }
-                }
-            }
-        }
-        out
+        props_for_targets(
+            &self.tgt_vertices,
+            &self.tgt_vertex_props,
+            tgts.iter().filter_map(|t| match t {
+                EntityRef::Vertex(v) => Some(*v),
+                _ => None,
+            }),
+        )
     }
 
     /// `RemoveVertexProps_FromLists`: takes `props` (and its vertex) off every list
@@ -4386,6 +4399,40 @@ mod tests {
             .setup(HealerOpType::None, Some(VertexFlag::BadCoincidentVertex));
         b.base.add(&mut arena, ids[0], true).unwrap();
         assert!(b.remove(&arena, ids[1]).is_err());
+    }
+
+    /// Indexing the targets once gives what searching them for each wanted target gave
+    /// (#35833): the props at a target's first place, in wanted order, repeats kept,
+    /// and nothing for a target not on the list or past the end of the props.
+    #[test]
+    fn props_for_targets_matches_a_search_per_target() {
+        let by_search = |targets: &[u32], props: &[char], wanted: &[u32]| -> Vec<char> {
+            wanted
+                .iter()
+                .filter_map(|w| targets.iter().position(|t| t == w))
+                .filter_map(|i| props.get(i).copied())
+                .collect()
+        };
+        let targets = [4, 2, 7, 2, 9, 4, 1];
+        let props = ['a', 'b', 'c', 'd', 'e', 'f'];
+        for wanted in [
+            vec![],
+            vec![2],
+            vec![1],
+            vec![8],
+            vec![4, 2, 4, 9, 7, 2, 8, 1, 1],
+            vec![9, 9, 7, 3, 4],
+        ] {
+            assert_eq!(
+                props_for_targets(&targets, &props, wanted.iter().copied()),
+                by_search(&targets, &props, &wanted),
+                "{wanted:?}"
+            );
+        }
+        assert_eq!(
+            props_for_targets(&targets, &props, [4, 2, 1].into_iter()),
+            vec!['a', 'b']
+        );
     }
 
     #[test]

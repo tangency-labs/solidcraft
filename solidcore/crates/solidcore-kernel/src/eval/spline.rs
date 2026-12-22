@@ -654,18 +654,12 @@ impl EvalSurface {
             EvalSurface::Plane { .. } => Some((Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)),
             EvalSurface::Nurbs(n) => {
                 let [u, v] = n.onto_knots(self.wrap([u, v]))?;
-                let d =
-                    n.nl.as_ref()?
-                        .0
-                        .derivs(u, v, Side::Left, Side::Left, true, 2, 2)
-                        .ok()?;
-                let at = |i: usize, j: usize| {
-                    d.get(i)
-                        .and_then(|r| r.get(j))
-                        .copied()
-                        .filter(|x| x.is_finite())
-                };
-                Some((at(2, 0)?, at(1, 1)?, at(0, 2)?))
+                let (nl, euclid) = n.nl.as_ref()?;
+                let mut d = [[Vec3::ZERO; 3]; 3];
+                nl.second_derivs_net_into(Some(euclid), u, v, Side::Left, Side::Left, true, &mut d)
+                    .ok()?;
+                let [[_, _, vv], [_, uv, _], [uu, _, _]] = d;
+                (uu.is_finite() && uv.is_finite() && vv.is_finite()).then_some((uu, uv, vv))
             }
             EvalSurface::Revolved { .. } => {
                 let d = self.partials(u, v)?;

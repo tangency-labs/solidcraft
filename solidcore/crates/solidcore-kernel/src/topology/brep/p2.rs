@@ -2569,6 +2569,34 @@ fn ray_grazes_edge(
     Ok(sine <= (2.0 * ray_zone_tol_3d * curvature).sqrt())
 }
 
+/// Runs `body` with the notification environment an [`ArenaNotifyState::new`] of `b` gives (a
+/// default record for every object of `b`, an empty attribute store, no context), kept on the
+/// kernel's reused record map (`Kernel::arena_notify_records`) as the stitch's glues and the
+/// primitives' faces keep theirs (solidcraft#15786). Not upstream: a caller that edits a large
+/// B-rep many times in a row, each edit with a state of its own, gave every object a record
+/// for each edit, which is quadratic in the objects (solidcraft#32999: a skin's flat walls made
+/// planes one by one). Reused, the records end exactly as `new` makes them
+/// ([`ArenaNotifyState::reusing`]), and each edit costs what it changes.
+///
+/// # Errors
+///
+/// `body`'s.
+pub fn with_reused_arena_env<T>(
+    k: &mut Kernel,
+    b: &mut Brep,
+    body: impl FnOnce(&Kernel, &mut Brep, &mut NotifyEnv<'_>) -> Result<T>,
+) -> Result<T> {
+    let (tag, records) = crate::heal::stitch::p1::take_arena_records(k, b);
+    let serial = k.context.issued_brep_serial(b.notify_identity());
+    let mut state = ArenaNotifyState::reusing(records, b, serial);
+    let r = {
+        let mut env = state.env(None);
+        body(k, b, &mut env)
+    };
+    k.arena_notify_records = (tag, state.into_records());
+    r
+}
+
 // ---- geometry replacement -----------------------------------------------------------------
 
 /// What [`replace_surface`] does with the face's old surface (`bAddToDeletedList`).

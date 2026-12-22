@@ -142,12 +142,18 @@ pub struct RedoResult {
     pub param_warnings: Vec<String>,
 }
 
-/// `edit.checkpoint` takes no parameters: it remembers the design, the active sketch and the
-/// undo history, to go back to with `edit.restore_checkpoint`. The last 16 are kept, the oldest
-/// dropped first.
-#[derive(Debug, Deserialize, JsonSchema)]
+/// `edit.checkpoint`: remembers the design, the active sketch and the undo history, to go back
+/// to with `edit.restore_checkpoint`. Ordinary user checkpoints keep the last 16 (oldest dropped
+/// first); `internal: true` takes a temporary internal checkpoint that does not count toward or
+/// evict the 16 user slots.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct CheckpointParams {}
+pub struct CheckpointParams {
+    /// True to take an internal temporary checkpoint that does not count toward or evict the
+    /// user's 16 milestone slots. Default: false.
+    #[serde(default)]
+    pub internal: Option<bool>,
+}
 
 /// What `edit.checkpoint` and `edit.restore_checkpoint` return.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -201,6 +207,10 @@ pub struct RestoreCheckpointParams {
     /// `forget`. Default: false.
     #[serde(default)]
     pub keep: Option<bool>,
+    /// If given, refuse the restore (without modifying the design) unless the active design's
+    /// current `document.revision` equals this value. Not with `forget`.
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
 }
 
 // The timeline editing commands (#12547): `timeline.compute_all`, `delete`, `rename`,
@@ -611,6 +621,11 @@ pub struct TimelineDeleteResult {
     /// Later features that worked before and fail now. Absent when there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failing: Option<Vec<FailingFeature>>,
+    /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
+    /// with why, as `joint.solve` lists them in `errors`. They stay in the design. Absent when there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_joints: Option<Vec<super::joints::JointProblem>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -868,6 +883,9 @@ pub struct TimelineEditResult {
     /// Features that worked before the edit and now fail. Absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing: Vec<FailingFeature>,
+    /// That a loft saved leaning off its guide rails follows them after this edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1594,8 +1612,10 @@ pub struct TimelineGroupRenamed {
 }
 
 /// Move features, joints and folders into a timeline folder, or to the top level. They leave the
-/// folders they were in, and each folder must still hold one unbroken run of features. Give at
-/// least one of `features`, `joints` and `groups`. One undo step.
+/// folders they were in, and each folder must still hold one unbroken run of features. Features
+/// moved to the top level from the middle of a folder go right after that folder; refused when a
+/// feature that worked would fail there, or when an active one would end up behind the history
+/// marker. Give at least one of `features`, `joints` and `groups`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = move_needs_an_item)]
 pub struct TimelineMoveToGroupParams {
@@ -1878,7 +1898,8 @@ pub struct TimelineRedefined {
     /// What the feature's command noticed building it. Absent when there is nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
-    /// With `rolled_back`: that the feature is not built, and what to do about it.
+    /// With `rolled_back`: that the feature is not built, and what to do about it. Also that a
+    /// loft saved leaning off its guide rails follows them after this edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// An Endplate Connector's picked ends that don't fit it (by their place in `faces`), and why.
@@ -2020,8 +2041,8 @@ mod tests {
         assert_keys(input_schema_for::<DialogOkParams>(), &[]);
         assert_keys(input_schema_for::<UndoParams>(), &[]);
         assert_keys(input_schema_for::<RedoParams>(), &[]);
-        assert_keys(input_schema_for::<CheckpointParams>(), &[]);
-        assert_keys(input_schema_for::<RestoreCheckpointParams>(), &["checkpoint", "forget", "keep"]);
+        assert_keys(input_schema_for::<CheckpointParams>(), &["internal"]);
+        assert_keys(input_schema_for::<RestoreCheckpointParams>(), &["checkpoint", "expected_revision", "forget", "keep"]);
         assert_keys(input_schema_for::<TimelineComputeAllParams>(), &[]);
         assert_keys(input_schema_for::<TimelineDeleteParams>(), &["feature", "features", "groups"]);
         assert_keys(input_schema_for::<TimelineRenameParams>(), &["feature", "name"]);

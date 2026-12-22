@@ -369,7 +369,7 @@ runs from there to the far end, and a length past the far end stops there. The s
 stop inside the face; the runout (`ease_out`) stays at the inner end. Drawings draw a limit line at
 both ends, and `model.threads` reports the offset span as `start`/`end`. Refused: an offset below
 0, one as long as the face or longer, one with `tip: start` (the start is no longer a free end;
-`tip: both` chamfers only a free far end), and one on a taper pipe thread, whose standard sets its
+`tip: end` and `tip: both` chamfer only a free far end), and one on a taper pipe thread, whose standard sets its
 gauge diameter at the pipe's end or the hole's mouth.
 
 ## Runout and tip
@@ -386,9 +386,12 @@ end. The start never fades: it runs off its free end, cut by the end face, plain
 (`tip`); `ease_in` is refused. Where the section moves, the sweep's walls are within its tolerance
 (1e-4 P) of the true surfaces; full-depth turns are exact radially.
 
-**Tip** (`tip: start` the end the thread starts from, which must be free, `tip: both` each free
-end it reaches; the Thread window's Chamfer row): those ends of any thread, cosmetic or modelled,
-are chamfered by a cone `chamfer_angle` to the axis (45°). On a shaft it is ISO 4753's chamfered
+**Tip** (the Thread window's Chamfer row) defaults to None. Start (`tip: start`) chamfers
+only the end the thread starts from. End (`tip: end`) chamfers only the opposite end, leaving
+the start side, offset and length unchanged. The chosen end must be free. For example, End is
+refused if the thread stops inside the face. Both (`tip: both`) chamfers each free end it reaches.
+
+On a cosmetic or modelled thread the cone makes an angle `chamfer_angle` to the axis (45°). On a shaft it is ISO 4753's chamfered
 end: the material outside the cone reaching d_f = d − 2 `chamfer_depth` at the end is cut, the
 last teeth tapering into it. In a hole each is a countersink (at the start, the hole's entry):
 the material inside the cone that opens to the minor diameter plus 2 `chamfer_depth` at the face

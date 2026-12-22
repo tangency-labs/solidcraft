@@ -702,6 +702,11 @@ pub struct FilletExecutive<O> {
     /// ([`crate::blend::blend_corner::rollover`]): its concave overflow across the cliff is
     /// accepted (`choose_cliff_overflow`) and built as a cliff overflow.
     pub roll_over_pass: bool,
+    /// Not upstream (`false` from the constructor): the session builds the pieces of edges
+    /// split where their ball's contact crosses a tangent seam
+    /// ([`crate::blend::contact_crossings`]; `FilletSession::set_seam_split`): its solvers are
+    /// marked so ([`crate::blend::fillet_solver::p1::FilletSolver::seam_split`]).
+    pub seam_split: bool,
     /// Not upstream (owner 2026-12-06; `true` from the constructor): a concave blend whose
     /// rail runs off its face across convex rims is trimmed by the planar walls beyond them
     /// (`FilletSession::set_concave_overflow_trim`).
@@ -711,6 +716,11 @@ pub struct FilletExecutive<O> {
     /// default, so a session nobody asks rolls past, as designs saved before the option do):
     /// rolls past (`FilletSession::set_keep_edges`).
     pub keep_edges: bool,
+    /// Not upstream (tangency-labs/solidcraft#34108): an Nx1 End whose two side edges lie on
+    /// two faces meeting at the vertex along a straight notch edge is built split along the
+    /// notch's line, each part of its cap on its own face
+    /// (`FilletSession::set_split_ends_at_notches`).
+    pub split_ends_at_notches: bool,
     /// Not upstream (`false` from the constructor): set by `choose_cliff_overflow`
     /// when a blend's rails took the trim of [`Self::concave_overflow_trim`]
     /// (`FilletSession::took_concave_overflow_trim`).

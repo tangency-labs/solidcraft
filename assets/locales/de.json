@@ -6781,7 +6781,6 @@
   "sketch.hint.constraint.horizontal_vertical": "Horizontal/Vertikal: Eine Linie, zwei Punkte oder einen Punkt und eine Linie auswählen; Umschalt gedrückt halten, um einen Linienmittelpunkt auszuwählen",
   "sketch.hint.constraint.midpoint": "Mittelpunkt: Einen Punkt und eine Linie oder einen Bogen auswählen. Alternativ zwei Linien auswählen, um die zweite mittig auf der ersten auszurichten",
   "sketch.hint.constraint.vertical": "Vertikal: Linie, zwei Punkte oder einen Punkt und eine Linie wählen; Umschalt halten, um die Mitte einer Linie zu wählen",
-  "sketch.hint.create3d": "3D-Skizze: Punkte anklicken, um eine 3D-Linie zu zeichnen; Rechtsklick oder Esc beendet. Ein Klick in den leeren Raum landet auf der XY-Ebene. Um sie zu verlassen, am Modell fangen oder danach einen gezeichneten Punkt anklicken und an seinen Pfeilen ziehen",
   "sketch.hint.dimension": "Bemaßung: Ein oder zwei Elemente auswählen und den Wert eingeben (oder zuerst zum Platzieren klicken); eine Bemaßung zum Bearbeiten anklicken; Enter übernimmt",
   "sketch.hint.erase_ink": "Zum Radieren auf Striche klicken oder darüber ziehen. Zum Weiterzeichnen eine Farbe auswählen.",
   "sketch.hint.extend": "Verlängern: Eine Kurve nahe dem zu verlängernden Ende anklicken (Umschalt: Zwei Kurven anklicken, um beide bis zu ihrem Schnittpunkt zu verlängern)",

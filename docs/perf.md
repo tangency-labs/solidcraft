@@ -84,6 +84,41 @@ threads against 3:36 at 8, and the measurements at 8 and 16 threads are identica
 Every file imports the same bodies and triangles, and the measurements of the saved designs are
 identical, each read by the build that saved it.
 
+## STEP import: the trim-curve check stops halving at rounding (2026-12-15)
+
+After the change below, the Sherpa Mini extruder STEP still spent 3 minutes in one solid's
+repair (the rear housing, `housing_rear_nema14`), on one thread. The repair checks each trim
+curve it cleans against the original, window by window between their knots. Most windows are
+unchanged, so the two curves agree there to rounding. The bound (`heal::stitch::bounds::centred`)
+halves a cell until its derivative term is a thousandth of its bound. But here the bound is the
+rounding itself: the difference at the cell's middle is an interval a few units in the last place
+wide around zero, and it is as wide on each half as on the cell. Halving shrinks only the
+derivative term, so the test never passed, and each such window halved to the 4,096-cell budget
+to move the bound in its last digits (1.10e-15 to 0.90e-15 on a sampled window). Through the
+first 8,192 bounds of that repair, the ones that ended below 1e-12 took 92% of the cells.
+
+A cell now also stops halving when its derivative term is within that rounding. A cell whose
+bound is more than about a thousand times the rounding passes the old test first, so only bounds
+at the rounding level change, and only in their rounding digits. For a polyline against itself
+with a knot more, checked window by window, the bound encloses 256 cells instead of 30,464
+(`a_piece_against_itself_stops_halving_at_the_rounding_of_their_difference`); a curve against
+itself 1e-3 to 1e-9 later is bounded bit for bit as before
+(`curves_apart_are_bounded_as_before_the_rounding_stop`).
+
+Cold imports, this change against main with the change below, alternating, on the machine and
+build of the change below:
+
+| File | Runs | Before | After | Import checks |
+|---|---:|---:|---:|---:|
+| Sherpa Mini extruder STEP | 2 | 3:38.7–3:41.0 | 0:48.9–0:50.6 | 206 s → 36 s |
+| V0 core assembly (FreeCAD, 61 MB) | 2 | 6:38.5–6:40.7 | 3:52.9–3:53.0 | 289 s → 120 s |
+| V0 Tri/Hex assembly (FreeCAD, 22 MB) | 2 | 2:43.2–2:43.2 | 2:40.1–2:41.8 | 94.6 s → 91.3 s |
+| CATALYST board (FreeCAD, 26 MB) | 2 | 1:09.1–1:09.8 | 1:09.1–1:10.0 | 13.2 s → 12.9 s |
+| V0-2 printer (FreeCAD, 5 MB) | 3 | 22.7 s (22.4–22.8) | 22.6 s (21.4–23.1) | 7.03 s → 7.01 s |
+
+Every file imports the same bodies and triangles, and each build's saved designs measure the
+same, body for body (volume, area, bounds and mass).
+
 ## STEP import: the trim-curve check of a body's repair reads each spline once (2026-12-14)
 
 A body's tolerance repair checks each trim curve it cleans against the original

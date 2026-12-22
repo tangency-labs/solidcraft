@@ -363,6 +363,19 @@ pub fn text_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> (bo
     row(ui, label, |ui| super::text_field(ui, value, hint))
 }
 
+/// Labelled [`super::date_field`]: a date typed, or picked from the calendar under it. Returns the
+/// day picked this frame. Tokens: `row, field`; the calendar's.
+pub fn date_row(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut String,
+    key: &str,
+    selected: Option<crate::calendar::Day>,
+    today: crate::calendar::Day,
+) -> Option<crate::calendar::Day> {
+    row(ui, label, |ui| super::date_field(ui, value, key, selected, today))
+}
+
 /// Indexed choice row with the caller's unchanged dropdown ID. Tokens: `row, dropdown`.
 pub fn choice_row(ui: &mut Ui, label: &str, id: &str, selected: &mut usize, options: &[&str]) -> Response {
     row(ui, label, |ui| super::dropdown(ui, id, selected, options))

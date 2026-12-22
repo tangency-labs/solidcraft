@@ -457,60 +457,48 @@ impl CurveMemoKey {
         })
     }
 
-    /// Not upstream: writes this key's derived (`Debug`) form into `d`, as the memo digests
-    /// take the kernel's inputs. `k` keeps the text of the last key
-    /// ([`crate::kernel::Kernel::memo_key_text`]) and writes it again for a key equal to it
-    /// bit for bit: the model check formats the same key for every edge it digests.
-    pub(crate) fn write_debug(&self, k: &Kernel, d: &mut crate::geom::content::Digest) {
-        use std::fmt::Write;
-        let mut last = k.memo_key_text.0.borrow_mut();
-        let same = last.as_ref().is_some_and(|(key, _)| {
-            key.downcast_ref::<Self>()
-                .is_some_and(|key| key.same_bits(self))
-        });
-        if !same {
-            *last = Some((Box::new(*self), format!("{self:?}")));
-        }
-        if let Some((_, text)) = last.as_ref() {
-            let _ = d.write_str(text);
-        }
-    }
-
-    /// Whether every field of the two keys is the same bit for bit (so their derived text is
-    /// the same: `==` holds for `0.0` and `-0.0`, which print apart).
-    fn same_bits(&self, other: &Self) -> bool {
+    /// Not upstream: writes every field of this key into `d` bit for bit as structured
+    /// binary words (destructured exhaustively so adding a field cannot silently drop it
+    /// from memo digests). Replaces formatting a multi-kilobyte `Debug` string on every
+    /// memo lookup.
+    pub(crate) fn write_debug(&self, _k: &Kernel, d: &mut crate::geom::content::Digest) {
         let Self {
-            tolerances,
+            tolerances:
+                crate::kernel::Tolerances {
+                    zone_tol_3d,
+                    xsect_tol_3d,
+                    approx_tol_3d,
+                    ang_tol_deg,
+                    tol_gap_gain,
+                    model_size_estimate,
+                    large_small_size_ratio,
+                },
             context_bits,
             context_flags,
             fixes,
             owner_zone_tol_bits,
-        } = self;
-        let crate::kernel::Tolerances {
-            zone_tol_3d,
-            xsect_tol_3d,
-            approx_tol_3d,
-            ang_tol_deg,
-            tol_gap_gain,
-            model_size_estimate,
-            large_small_size_ratio,
-        } = tolerances;
-        let o = &other.tolerances;
-        [
-            (zone_tol_3d, o.zone_tol_3d),
-            (xsect_tol_3d, o.xsect_tol_3d),
-            (approx_tol_3d, o.approx_tol_3d),
-            (ang_tol_deg, o.ang_tol_deg),
-            (tol_gap_gain, o.tol_gap_gain),
-            (model_size_estimate, o.model_size_estimate),
-            (large_small_size_ratio, o.large_small_size_ratio),
-        ]
-        .iter()
-        .all(|(a, b)| a.to_bits() == b.to_bits())
-            && *context_bits == other.context_bits
-            && *context_flags == other.context_flags
-            && *fixes == other.fixes
-            && *owner_zone_tol_bits == other.owner_zone_tol_bits
+        } = *self;
+        d.tag(0x434D_4B31);
+        d.f64(zone_tol_3d);
+        d.f64(xsect_tol_3d);
+        d.f64(approx_tol_3d);
+        d.f64(ang_tol_deg);
+        d.f64(tol_gap_gain);
+        d.f64(model_size_estimate);
+        d.f64(large_small_size_ratio);
+        for bits in context_bits {
+            d.u64(bits);
+        }
+        for flag in context_flags {
+            d.bool(flag);
+        }
+        d.usize(crate::kernel::UpstreamFixes::NAMES.len());
+        let flag_count = fixes.for_each_flag_word(|word| d.u64(word));
+        d.usize(flag_count);
+        d.bool(owner_zone_tol_bits.is_some());
+        if let Some(bits) = owner_zone_tol_bits {
+            d.u64(bits);
+        }
     }
 }
 
@@ -3774,5 +3762,54 @@ mod tests {
         let error = is_arc_base(&query, &unevaluable(), |_, _| Ok(false), 10, 1e-6).unwrap_err();
         assert!(matches!(error, SolidError::OutOfFuel { operation, .. }
             if operation == "curve::curve::p5::is_arc_base"));
+    }
+
+    #[test]
+    fn curve_memo_key_binary_digest_distinguishes_every_field_and_fix_flag() {
+        let digest_of = |k: &Kernel, key: CurveMemoKey| {
+            let mut d = crate::geom::content::Digest::new();
+            key.write_debug(k, &mut d);
+            d.finish()
+        };
+
+        let k = Kernel::default();
+        let base_key = CurveMemoKey::of_kernel(&k).unwrap();
+        let base = digest_of(&k, base_key);
+
+        // Determinism across repeated calls.
+        assert_eq!(base, digest_of(&k, base_key));
+
+        // Signed zero distinction on tolerances and owner zone tolerance.
+        let mut neg_zero = base_key;
+        neg_zero.tolerances.zone_tol_3d = 0.0;
+        let d_pos = digest_of(&k, neg_zero);
+        neg_zero.tolerances.zone_tol_3d = -0.0;
+        let d_neg = digest_of(&k, neg_zero);
+        assert_ne!(d_pos, d_neg);
+
+        // None vs Some(0.0) on owner_zone_tol_bits.
+        assert_ne!(base, digest_of(&k, base_key.with_owner_zone_tol(Some(0.0))));
+        assert_ne!(
+            digest_of(&k, base_key.with_owner_zone_tol(Some(0.0))),
+            digest_of(&k, base_key.with_owner_zone_tol(Some(-0.0)))
+        );
+
+        // Each context bit and doing_boolean flag changes the digest.
+        for i in 0..base_key.context_bits.len() {
+            let mut changed = base_key;
+            changed.context_bits[i] ^= 1;
+            assert_ne!(base, digest_of(&k, changed), "context_bits[{i}]");
+        }
+        let mut flipped_bool = base_key;
+        flipped_bool.context_flags[0] = !flipped_bool.context_flags[0];
+        assert_ne!(base, digest_of(&k, flipped_bool));
+
+        // Flipping every single UpstreamFixes flag produces a distinct digest from base.
+        for &name in crate::kernel::UpstreamFixes::NAMES {
+            let mut changed = base_key;
+            let flag = changed.fixes.flag_mut(name).unwrap();
+            *flag = !*flag;
+            assert_ne!(base, digest_of(&k, changed), "UpstreamFixes::{name}");
+        }
     }
 }

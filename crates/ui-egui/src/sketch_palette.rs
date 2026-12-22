@@ -547,6 +547,38 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     })
 }
 
+/// Only offer individual geometric constraints. Delete expands a shared midpoint glyph,
+/// and removing a pattern relation breaks the whole pattern. Dimensions own parameters.
+fn redundant_constraints(ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<Sel> {
+    use solidcraft_engine::sketch::ConstraintKind::Midpoint;
+    use std::collections::HashSet;
+
+    if ss.report.redundant.is_empty() || !ss.report.shown_ok() || !ss.report.keeps_orientation() {
+        return Vec::new();
+    }
+    let sk = &ss.sketch;
+    let mut eligible: HashSet<_> = ss.report.redundant.iter().map(String::as_str).collect();
+    for id in sk.groups.iter().flat_map(|g| &g.held).chain(sk.patterns.iter().flat_map(|p| &p.instances).flat_map(|i| &i.constraints)) {
+        eligible.remove(id.as_str());
+    }
+    let mut midpoints = HashSet::new();
+    let mut shared = HashSet::new();
+    for c in &sk.constraints {
+        if !c.driven
+            && let Midpoint { p, .. } = c.kind
+            && !midpoints.insert(p)
+        {
+            shared.insert(p);
+        }
+    }
+    sk.constraints
+        .iter()
+        .filter(|c| eligible.contains(c.id.as_str()) && !c.driven && !c.kind.is_dimension())
+        .filter(|c| !matches!(c.kind, Midpoint { p, .. } if shared.contains(&p)))
+        .map(|c| Sel::SketchConstraint { id: c.id.clone() })
+        .collect()
+}
+
 pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
@@ -574,7 +606,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         return;
     }
-    let (opts, remaining, solved, total, geometry, open_ends, untied_ends) = {
+    let (opts, remaining, solved, total, geometry, open_ends, untied_ends, redundant) = {
         let Some(active) = app.session.active_sketch else { return };
         let st = crate::open_meshing::session_world(&app.session);
         let Some(ss) = st.sketch(active) else { return };
@@ -586,6 +618,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             has_geometry(&ss.sketch),
             ss.ends.open.len(),
             ss.ends.untied.len(),
+            if app.tool.is_none() && app.dialog.is_none() && !ss.sketch.view.hide_constraints { redundant_constraints(ss) } else { Vec::new() },
         )
     };
     let is_fully_constrained = remaining == 0 && solved && geometry;
@@ -639,6 +672,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut cancel = false;
     let mut slice_changed = false;
     let mut tie = false;
+    let mut select_redundant = false;
     let mut start = None;
     // A group open for editing its contents: its name, and Close Group.
     let open_group = crate::sketch_group_tree::open_group(app);
@@ -684,6 +718,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         Some(kind) => std::array::from_fn(|i| i == usize::from(kind)),
         None => selected_types,
     };
+    let mut plane_hovered = false;
+    let mut plane_clicked = false;
     let draw_body = |ui: &mut egui::Ui| {
         let t = Tokens::get();
         if let Some((name, _)) = &open_group {
@@ -706,6 +742,26 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::scenario::publish_target("sketch_palette:status_header", status_label.rect.union(meter.rect).intersect(ui.clip_rect()));
         crate::scenario::publish_rect("sketch_palette:meter", meter.rect);
         crate::scenario::publish_count("sketch_palette:constrained_fraction", f64::from(fraction));
+        if !redundant.is_empty() {
+            let label = tr!("sketch.select_redundant", count = &redundant.len().to_string());
+            let button = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal).backing_on_hover_text(tr!("sketch.select_redundant_tip"));
+            crate::panel_runtime::register_content_focus(ui.ctx(), &button);
+            crate::scenario::publish_handle("sketch_palette:select_redundant", button.rect.center());
+            select_redundant = button.clicked();
+        }
+        if let Some(feature) = app.session.active_sketch.and_then(|id| app.session.doc.feature(id))
+            && let solidcraft_engine::doc::FeatureKind::Sketch { plane, .. } = &feature.kind
+        {
+            let value = crate::sketch_attachment_ui::plane_description(&app.session.doc, plane);
+            let button = crate::ui_kit::row(ui, tr!("ui.viewport_status_section_plane"), |ui| {
+                crate::ui_kit::button(ui, &value, crate::ui_kit::Button::Ghost)
+                    .backing_on_hover_text(tr!("sketch_panel.change_plane_tip", plane = &value))
+            });
+            crate::panel_runtime::register_content_focus(ui.ctx(), &button);
+            crate::scenario::publish_target("sketch_palette:plane", button.rect.intersect(ui.clip_rect()));
+            plane_hovered = button.hovered();
+            plane_clicked = button.clicked();
+        }
         if open_ends > 0 {
             let text = tr!("sketch.open_ends", count = &open_ends.to_string());
             ui.label(egui::RichText::new(text).size(t.font_small).color(t.warning)).backing_on_hover_text(tr!(app, "ui.open_ends_tip"));
@@ -952,6 +1008,18 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if toggle_selected_only {
         app.ui.constraint_glyphs_selected_only = !selected_only;
     }
+    if let Some(sketch) = app.session.active_sketch {
+        let owner = (app.session.uid, sketch);
+        let hover = plane_hovered.then_some(owner);
+        if app.hovered_sketch_plane != hover {
+            app.hovered_sketch_plane = hover;
+            ctx.request_repaint();
+        }
+        if change_plane_confirmed(&ctx, owner, plane_clicked) {
+            app.leave_sketch("sketch.finish", Some(owner));
+            return;
+        }
+    }
     if let Some(choice) = chosen_open_view {
         app.ui.sketch_open_view = choice;
     }
@@ -1028,6 +1096,21 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if tie && let Err(error) = app.run("sketch.loose_ends.tie", json!({})) {
         app.set_status(error, true);
     }
+    if select_redundant {
+        match app.run("select.set", json!({ "items": redundant })) {
+            Ok(_) => {
+                // Delete also acts on picks outside the session selection.
+                crate::sketch3d::pick(app, None);
+                crate::model_notes::select(app, None);
+                app.tree.picked_components.clear();
+                app.tree.picked_canvases.clear();
+                app.tree.picked_joints.clear();
+                app.tree.picked_links.clear();
+                app.tree.picked_timeline_groups.clear();
+            }
+            Err(error) => app.set_status(error, true),
+        }
+    }
     if close_group && let Some((_, group)) = &open_group {
         crate::sketch_group_tree::close_contents(app, group);
     }
@@ -1046,6 +1129,22 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     } else if cancel {
         app.cancel_sketch();
     }
+}
+
+/// Choosing a new support needs the model picker. Make finishing the current edit explicit
+/// and let the normal Redefine Sketch Plane panel preview the change before applying it.
+fn change_plane_confirmed(ctx: &egui::Context, owner: (u64, u64), clicked: bool) -> bool {
+    use crate::ui_kit::{Action, Confirm};
+    let id = egui::Id::unique(("sketch_palette_plane", owner));
+    if !clicked && !ctx.data(|data| data.get_temp::<bool>(id).unwrap_or(false)) {
+        return false;
+    }
+    let (closed, action) =
+        Confirm::new(id, "plane", tr!("cmd.sketch_redefine")).actions(tr!("ui.finish_sketch"), tr!("ui.cancel"), None).show(ctx, true, |ui| {
+            crate::ui_kit::text(ui, tr!("sketch_panel.change_plane_confirm"), crate::ui_kit::Text::Inline);
+        });
+    ctx.data_mut(|data| data.insert_temp(id, !closed && action == Action::None));
+    action == Action::Ok
 }
 
 /// The inner margin of the options panel's body, between the panel's edge and its rows: the

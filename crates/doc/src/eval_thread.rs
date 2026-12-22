@@ -115,7 +115,7 @@ pub const THREAD_CLEARANCE_COSMETIC: &str = "a clearance moves a modelled thread
 /// A clearance on a taper pipe thread, whose fit is made by its taper, not a clearance.
 pub const THREAD_CLEARANCE_TAPER: &str = "a taper pipe thread takes no clearance: it seals along its taper, which a clearance would open";
 /// Why a Thread's `offset` is refused with a chamfered tip at its start, by the command and by evaluation.
-pub const THREAD_OFFSET_WITH_TIP: &str = "a chamfered tip at the start needs the thread to start at a free end, and with an offset it starts inside the face: leave out the offset, or chamfer only the far end with `tip: both`";
+pub const THREAD_OFFSET_WITH_TIP: &str = "a chamfered tip at the start needs the thread to start at a free end, and with an offset it starts inside the face: leave out the offset, or chamfer only the far end with `tip: end`";
 
 /// How far a thread runs along its face.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -368,7 +368,7 @@ fn face_seam(doc: &Document, name: &str) -> Option<f64> {
 /// point, and without this the second part's thread went on the first part's body.
 pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
     // The component's own bodies are searched first; the others only when none of its own has
-    // a face there (each body searched is tessellated).
+    // a face there (each body searched uses exact trimmed-face distances).
     let own = |b: &ModelBody| component.is_some_and(|c| b.component == c);
     let search = |want_own: bool| -> Vec<(usize, kernel::CylinderFace)> {
         st.bodies
@@ -868,15 +868,13 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
             continue;
         }
         // Only faces on the same side of the cylinder (bore vs shaft) belong to the same thread.
-        let (chart, material_inward) = crate::sheet_surface_convert::cylinder_chart_with_side(body, &q, f, tol)?;
+        let (_, material_inward) = crate::sheet_surface_convert::cylinder_chart_with_side(body, &q, f, tol)?;
         if material_inward != !cyl.internal {
             continue;
         }
-        // The piece's extent along its own axis, from its outline in its own chart.
-        let (mut a, mut b) = (f64::INFINITY, f64::NEG_INFINITY);
-        for p in chart.outer.polyline(tol) {
-            (a, b) = (a.min(p.x), b.max(p.x));
-        }
+        // The kernel reads the B-rep boundary, including analytic extrema between vertices.
+        let extent = q.cylinder_axial_extent(f, body.tolerance())?;
+        let [a, b] = extent.range;
         let own = CylinderFace { axis_point: arr(origin), axis: arr(*axis), radius, material_toward_axis: !cyl.internal };
         let [x0, x1] = axial_range_in(&host, &own, [a, b]).ok()?;
         if x1 > x0 {
@@ -1031,9 +1029,11 @@ fn start_side(ends: &mut FaceEnds, from: Option<f64>, at: f64) -> Result<usize> 
         _ => {}
     }
     let third = (hi - lo) / 3.0;
-    if at - lo < third {
+    // Include the boundary: on a 6 mm face, z=2 is exactly one third.
+    // Mesh rounding previously put this valid pick just inside the interval.
+    if at - lo <= third {
         Ok(0)
-    } else if hi - at < third {
+    } else if hi - at <= third {
         Ok(1)
     } else {
         let alike = if ends.free(0)? { "both ends of the face are free" } else { "material goes on past both ends of the face" };
@@ -2125,8 +2125,8 @@ fn legacy_chamfer_ends(mut input: Traced, t: &ThreadInfo, groove: &ThreadGroove,
     Ok(input)
 }
 
-/// The chamfered ends of a thread at the free ends `tip` names (`Start`: the end of the axis
-/// `from`, which must be free; `Both`: each free end), each the chamfer of the end's rim
+/// The chamfered ends of a thread at the free ends `tip` names (`Start` at `from`,
+/// `End` opposite it, `Both` at each free end), each the chamfer of the end's rim
 /// ([`chamfer_ends`]) with its cone `angle` to the axis (default 45°). On a shaft (ISO 4753, chamfered end CH): the material
 /// outside the cone that reaches the diameter d_f = d - 2 `depth` at the face's end, so the last
 /// teeth taper into it. In a hole: the entry's countersink, the material inside the cone that
@@ -2208,7 +2208,7 @@ fn tip_ends(
         return Err(DocError::Invalid("the end the thread starts from is not a free end (material goes on past it, or the thread stops inside the face): chamfer it with `tip: both`, or start the thread from its free end".into()));
     }
     for (side, at, out_dir) in [(0usize, t.start, -k), (1, t.end, k)] {
-        if !free(side) || (tip == ThreadTip::Start && side != from) {
+        if !free(side) || (tip == ThreadTip::Start && side != from) || (tip == ThreadTip::End && side == from) {
             continue;
         }
         any_free = true;
@@ -2231,6 +2231,11 @@ fn tip_ends(
         });
     }
     if !any_free {
+        if tip == ThreadTip::End {
+            return Err(DocError::Invalid(
+                "the far end of the thread is not a free end: the thread stops inside the face or meets material beyond it".into(),
+            ));
+        }
         return Err(DocError::Invalid("a chamfered tip needs a free end of the thread (one with no material past it)".into()));
     }
     Ok(out)

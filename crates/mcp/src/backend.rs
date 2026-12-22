@@ -170,6 +170,23 @@ pub trait Backend {
     }
     /// Close any open control connection held by this backend when the MCP session ends (#32652).
     fn disconnect(&mut self) {}
+    /// Take a temporary internal checkpoint without evicting user-created milestone checkpoints.
+    fn take_internal_checkpoint(&mut self) -> Option<u64> {
+        self.call("engine.execute", json!({"command": "edit.checkpoint", "params": {"internal": true}})).ok().and_then(|v| v["checkpoint"].as_u64())
+    }
+    /// Snapshot the current camera/view before a temporary render so automatic feedback or
+    /// `capture_views` does not alter the user's viewport camera.
+    fn save_camera(&mut self) -> Option<Value> {
+        if self.has_ui() { self.call("ui.camera", json!({})).ok() } else { None }
+    }
+    /// Restore a camera/view snapshot previously captured by [`Backend::save_camera`].
+    fn restore_camera(&mut self, saved: Option<Value>) {
+        if self.has_ui()
+            && let Some(cam) = saved
+        {
+            let _ = self.call("ui.camera", cam);
+        }
+    }
 }
 
 /// How a tool error starts when a request is still running in the app after the wait: the
@@ -467,5 +484,21 @@ impl Backend for Headless {
         let sketches = model.sketches.iter().map(|sk| (sk.feature, sk.name.clone())).collect();
         let features = self.session.doc.features.iter().map(|f| (f.id, f.name.clone())).collect();
         Some(DesignState { document_id, revision, structure: Some(DesignStructure { bodies, sketches, features }) })
+    }
+    fn take_internal_checkpoint(&mut self) -> Option<u64> {
+        Some(self.session.internal_checkpoint())
+    }
+    fn save_camera(&mut self) -> Option<Value> {
+        Some(json!({
+            "view": self.view,
+            "camera": self.session.camera,
+        }))
+    }
+    fn restore_camera(&mut self, saved: Option<Value>) {
+        let Some(saved) = saved else { return };
+        if let Ok(view) = serde_json::from_value(saved["view"].clone()) {
+            self.view = view;
+        }
+        self.session.camera = serde_json::from_value(saved["camera"].clone()).ok().flatten();
     }
 }
