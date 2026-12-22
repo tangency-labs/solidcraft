@@ -2109,3 +2109,64 @@ fn an_oblique_circle_screw_cut_keeps_the_circular_wall_exemption() {
     assert!(volumes[0] > 0.0);
     assert!((volumes[1] - volumes[0]).abs() <= 1e-3 * volumes[0]);
 }
+
+/// Which uses of `b`'s edges hold a UV trim curve, edge by edge, and how many edges have
+/// one face on both sides.
+fn trims_and_seams(b: &Brep) -> (Vec<bool>, usize) {
+    let (mut held, mut seams) = (Vec::new(), 0);
+    for e in p1::edges(b, None).unwrap() {
+        let uses = solidcore::topology::edge::edgeuses(b, e, None, None).unwrap();
+        let faces: Vec<_> = uses
+            .iter()
+            .step_by(2)
+            .map(|&eu| edgeuse::p1::face(b, eu).unwrap())
+            .collect();
+        if faces.len() == 2 && faces[0].is_some() && faces[0] == faces[1] {
+            seams += 1;
+        }
+        for eu in uses {
+            held.push(b.edgeuse(eu).unwrap().uv_trim_curve.is_some());
+        }
+    }
+    (held, seams)
+}
+
+/// A sweep whose stitch was told its outside face use has the regions and the trims a ray
+/// search leaves: also where one closed curve is the whole profile.
+#[test]
+fn a_sweep_told_its_outside_has_what_a_search_leaves() {
+    let circle = Meridian::Circle {
+        r: 8.0,
+        z: 0.0,
+        radius: 1.0,
+    };
+    let square = Meridian::Polygon(vec![(7.0, 0.0), (8.0, 0.0), (8.0, 1.0), (7.0, 1.0)]);
+    let mut wrong = Vec::new();
+    for (name, m, pitch, turns) in [
+        ("circle, half a turn", &circle, 5.0, 0.5),
+        ("circle, one turn", &circle, 5.0, 1.0),
+        ("circle, 2.5 turns", &circle, 5.0, 2.5),
+        ("square, 2.5 turns", &square, 5.0, 2.5),
+    ] {
+        let mut k = Kernel::default();
+        let b = screw_sweep(&mut k, &m.curves(), O, Z, pitch, turns, 1e-3).unwrap();
+        let fired = k.work_counters.infinite_region_searches();
+        let mut searched = b.clone_standing_for_self().unwrap();
+        solidcore::heal::stitch::p2::find_and_set_infinite_region(
+            &mut k,
+            &mut searched,
+            None,
+            solidcore::topology::brep::p1::SetRegionVoidType::NestedSolid,
+            None,
+        )
+        .unwrap();
+        let ((has, seams), (left, _)) = (trims_and_seams(&b), trims_and_seams(&searched));
+        assert_eq!(fired, 0, "{name}: a ray was fired");
+        // the case the seam's trims are for
+        assert_eq!(seams, usize::from(name.starts_with("circle")), "{name}");
+        if has != left || searched.infinite_region() != b.infinite_region() {
+            wrong.push(name);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}

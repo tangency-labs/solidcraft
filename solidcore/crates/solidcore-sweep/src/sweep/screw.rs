@@ -97,7 +97,7 @@ use crate::surface::procedural_sweep::ScrewAxialLift;
 use crate::surface::procedural_sweep::{ProceduralSweep, RadialLaw, ScrewMotion};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p8::{self, FaceBuildEnv};
-use crate::topology::{Brep, FaceId};
+use crate::topology::{Brep, FaceId, FaceuseId};
 
 mod overlap;
 
@@ -1030,22 +1030,87 @@ fn joined_knots(pieces: &[Stations]) -> (Vec<f64>, Vec<usize>) {
     (knots, mult)
 }
 
-/// Stitches and orients the B-rep under the identities its faces were made with.
-fn stitch(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+/// Stitches and orients the B-rep under the identities its faces were made with. With
+/// `outside`, a face use on the outside of the one solid the B-rep's faces make
+/// ([`start_cap_outside`]), no ray is fired to tell which region is the infinite one: neither at
+/// the glue that closes the shell nor at the stitch's end
+/// ([`stitch_and_orient_one_solid`](crate::topology::brep::p5::stitch_and_orient_one_solid)).
+fn stitch(k: &mut Kernel, b: &mut Brep, outside: Option<FaceuseId>) -> Result<()> {
     use crate::query::brep::BrepIdentity;
-    use crate::topology::brep::p5::{stitch_and_orient_with_identity, StitchAndOrientOptions};
+    use crate::topology::brep::p5::{
+        stitch_and_orient_one_solid, stitch_and_orient_with_identity, StitchAndOrientOptions,
+    };
     let key_of: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef =
         &crate::topology::loopuse::notify_ref;
     let keys = |object| crate::topology::brep::p2::caller_cache_key(key_of, object);
-    stitch_and_orient_with_identity(
-        k,
-        b,
-        &StitchAndOrientOptions::default(),
-        Some(BrepIdentity {
-            keys: &keys,
-            ..BrepIdentity::default()
-        }),
-    )
+    let identity = Some(BrepIdentity {
+        keys: &keys,
+        ..BrepIdentity::default()
+    });
+    let options = StitchAndOrientOptions::default();
+    match outside {
+        Some(outside) => stitch_and_orient_one_solid(k, b, &options, identity, outside),
+        None => stitch_and_orient_with_identity(k, b, &options, identity),
+    }
+}
+
+/// The face use of the start cap on the solid's outside, when the faces say which it is: the
+/// sweep has no radial law, the start cap is one face (one solid: a profile of one region), and
+/// the motion's velocity at the cap, `k × (p − o) + k pitch / 2π`, crosses the cap's plane the
+/// same way at every control point of the profile's curves. The velocity is affine in `p`, and
+/// the cap lies in the convex hull of those control points (its boundary is arcs of the curves,
+/// each within its control points' hull), so it crosses the cap that way all over: the solid,
+/// every point the cap's points move through just after the start, lies on the side the velocity
+/// points to, and the outside on the other. [`OrientType::Same`] has the surface's normal.
+///
+/// `None` (the stitch then searches as every stitch does) where any of that fails or the
+/// velocity comes within rounding of the plane at a control point.
+fn start_cap_outside(
+    k: &Kernel,
+    b: &Brep,
+    m: &Screw,
+    walls: &[Nurbs],
+    start_cap: &[FaceId],
+) -> Option<FaceuseId> {
+    use crate::nurbs::knots::Side;
+    if !m.offsets.is_empty() {
+        return None;
+    }
+    let [cap] = start_cap else {
+        return None;
+    };
+    let record = b.face(*cap).ok()?;
+    let surface = record.surface.as_ref()?;
+    let uv = record.uv_domain.evaluate(0.5, 0.5);
+    let n = surface
+        .evaluate_normal(k, uv, Side::Right, Side::Right)
+        .ok()?;
+    let rise = m.k * (m.pitch / TAU);
+    let mut sign = 0.0;
+    for p in walls.iter().flat_map(|w| &w.points) {
+        let v = m.k.cross(*p - m.o) + rise;
+        let across = v.dot(n);
+        let margin = 1e-9 * v.length() * n.length();
+        if !(across.abs() > margin) || across * sign < 0.0 {
+            return None;
+        }
+        sign = across;
+    }
+    let first = record.faceuse?;
+    let mate = b.faceuse(first).ok()?.mate?;
+    let (same, opposite) = if b.faceuse(first).ok()?.orientation == OrientType::Same {
+        (first, mate)
+    } else {
+        (mate, first)
+    };
+    // the solid lies on the side the velocity points to
+    if sign > 0.0 {
+        Some(opposite)
+    } else if sign < 0.0 {
+        Some(same)
+    } else {
+        None
+    }
 }
 
 /// The common checks of both entry points; the unit axis.
@@ -1739,6 +1804,10 @@ fn moved_copy(k: &Kernel, base: &Curve, shift: f64, axis: Vec3) -> Result<Curve>
     Ok(moved)
 }
 
+/// A sweep's wall faces, each with the index of the profile curve its wall comes from, and the
+/// faces of its start cap.
+type SweptFaces = (Vec<(FaceId, usize)>, Vec<FaceId>);
+
 /// The faces of a sweep whose turns meet (see `overlap`). Each slab lies within one turn: the
 /// breaks of one turn are the same in every turn (a whole turn is the identity), so the slabs of
 /// turn `n` are the slabs of the first turn with the profile moved `n` pitches along the axis.
@@ -1759,7 +1828,7 @@ fn sweep_meeting_turns(
     tolerance: f64,
     motion: &ScrewMotion,
     brep: &mut Brep,
-) -> Result<Vec<(FaceId, usize)>> {
+) -> Result<SweptFaces> {
     let total = m.total;
     let eps = 4.0 * f64::EPSILON * total;
     // The turns the sweep makes whole, and the part of the last turn it makes (`frac`, in [0, TAU)).
@@ -1849,6 +1918,7 @@ fn sweep_meeting_turns(
     }
     // The caps: the start cap is the first turn's section, and the end cap is the section of the
     // last part turn, moved as its own turn is: `m.placement(frac)` after the `whole` pitches.
+    let mut start_cap = Vec::new();
     for (start, sheet, angle) in [(true, 0, 0.0), (false, whole, frac)] {
         let placement = m.placement(angle);
         let mut cap = Vec::new();
@@ -1859,13 +1929,16 @@ fn sweep_meeting_turns(
                 .map_err(|cause| profile_step_failed(ProfileCurveStep::Place, cause))?;
             cap.push(copy);
         }
-        with_face_env(k, brep, |k, brep, fenv| {
+        let faces = with_face_env(k, brep, |k, brep, fenv| {
             let tol = brep.tolerance();
             let region = brep.infinite_region();
             p8::create_planar_faces_with_3d_curves(k, brep, region, &cap, tol, fenv)
         })?;
+        if start {
+            start_cap = faces;
+        }
     }
-    Ok(walls)
+    Ok((walls, start_cap))
 }
 
 /// The faces of a sweep whose turns do not meet: each profile curve's wall in pieces (one per
@@ -1884,7 +1957,7 @@ fn sweep_pieces(
     walls_layout: Walls,
     tolerance: f64,
     brep: &mut Brep,
-) -> Result<Vec<(FaceId, usize)>> {
+) -> Result<SweptFaces> {
     // Walls of lines parallel to the axis are exact cylinders, which cannot turn on
     // themselves: then every wall comes in pieces of half a turn (the last one up to an
     // eighth longer), each its own face, so the walls on both sides of an edge share
@@ -1972,6 +2045,7 @@ fn sweep_pieces(
         }
     }
     // The caps: the profile where the motion starts and where it ends, placed exactly.
+    let mut start_cap = Vec::new();
     for a in [0.0, total] {
         let placement = m.placement(a);
         let mut cap = Vec::new();
@@ -1983,13 +2057,16 @@ fn sweep_pieces(
                 .map_err(|cause| profile_step_failed(ProfileCurveStep::Place, cause))?;
             cap.push(copy);
         }
-        with_face_env(k, brep, |k, brep, fenv| {
+        let made = with_face_env(k, brep, |k, brep, fenv| {
             let tol = brep.tolerance();
             let region = brep.infinite_region();
             p8::create_planar_faces_with_3d_curves(k, brep, region, &cap, tol, fenv)
         })?;
+        if a == 0.0 {
+            start_cap = made;
+        }
     }
-    Ok(faces)
+    Ok((faces, start_cap))
 }
 
 /// A closed circular section square to the axis has a free seam. If its original
@@ -2232,7 +2309,7 @@ fn sweep(
     } else {
         overlap::arrange(k, profile, m.o, m.k, m.e, m.pitch, m.turns, tol_b)?
     };
-    let faces = match meeting {
+    let (faces, start_cap) = match meeting {
         None => sweep_pieces(
             k,
             profile,
@@ -2258,7 +2335,8 @@ fn sweep(
             )?
         }
     };
-    stitch(k, &mut brep)?;
+    let outside = start_cap_outside(k, &brep, m, &walls, &start_cap);
+    stitch(k, &mut brep, outside)?;
     brep.refresh_cached_topology();
     Ok(ScrewSweep { brep, walls: faces })
 }

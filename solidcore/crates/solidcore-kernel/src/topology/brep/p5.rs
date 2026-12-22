@@ -3536,7 +3536,7 @@ pub fn stitch_and_orient_with_identity(
 /// # Errors
 ///
 /// Those of [`stitch_and_orient`].
-pub(crate) fn stitch_and_orient_one_solid(
+pub fn stitch_and_orient_one_solid(
     k: &mut Kernel,
     b: &mut Brep,
     options: &StitchAndOrientOptions,
