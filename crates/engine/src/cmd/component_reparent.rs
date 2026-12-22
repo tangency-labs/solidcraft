@@ -212,6 +212,7 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
                     rebase(&mut anchor.path);
                     rebase(&mut anchor.author_path);
                 }
+                nested_too_deep |= !plane_paths(plane, &mut rebase, 0);
             }
             FeatureKind::Mirror { plane, placements, .. } => {
                 for path in placements {

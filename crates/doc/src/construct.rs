@@ -133,6 +133,40 @@ impl PlaneAttachment {
         }))
     }
 
+    /// Bodies to keep visible while editing the sketch. Each pick matters independently,
+    /// even when the other end is a fixed point or an origin datum.
+    pub fn supporting_bodies<'a>(&'a self, st: &'a ModelState) -> Vec<&'a str> {
+        let mut bodies = Vec::new();
+        for mut g in self.refs() {
+            while let GeoRef::Snap { of, .. } = g {
+                g = of;
+            }
+            match g {
+                GeoRef::Face { at, name, body } => {
+                    if let Ok((b, ..)) = face_of(st, *at, name, body) {
+                        bodies.push(b.definition_name());
+                    }
+                }
+                GeoRef::Edge { at, name: Some(name) } => {
+                    if let Some((b, _)) = named_edge(st, *at, name) {
+                        bodies.push(b.definition_name());
+                    }
+                }
+                GeoRef::PlacedEdge { body, .. } => bodies.push(body.as_ref()),
+                GeoRef::Vertex { at, edges: Some(edges) } => {
+                    bodies.extend(edges.iter().filter_map(|name| named_edge(st, *at, name).map(|(b, _)| b.definition_name())));
+                }
+                GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } => {
+                    if let Some(c) = st.construct.iter().find(|c| c.feature == feature.0) {
+                        bodies.extend(c.bodies.iter().map(String::as_str));
+                    }
+                }
+                _ => {}
+            }
+        }
+        bodies
+    }
+
     pub(crate) fn align(&self, ctx: &Ctx, plane: &mut Plane) -> Result<()> {
         // A lost named vertex must not move the origin or alignment to an unrelated corner.
         let reference = |g: &GeoRef| match g {

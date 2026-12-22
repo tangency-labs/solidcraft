@@ -1797,6 +1797,16 @@ fn create_sketch_on(s: &mut Session, p: &Value, mut plane: PlaneRef, frame: Opti
     Ok(out)
 }
 
+/// Evaluate the local attachment in the same placement on create and redefine.
+pub(super) fn resolve_attached_frame(s: &Session, plane: &PlaneRef) -> Result<cad_values::Plane> {
+    let model = s.model.state();
+    let doc = s.design_document();
+    let frame = s.active_component_frame();
+    let mut state = solidcraft_doc::state_in_frame_at(&doc, &model, s.active_component, frame)?;
+    plane.frame_attachment(&doc, &mut state, s.active_component, &frame)?;
+    Ok(doc.resolve_plane_in(&s.doc.evaluation_values(), plane, 0, s.active_component, Some(&state))?)
+}
+
 /// `flip` of `sketch.create`: `None` keeps the plane's own side, otherwise the axis to turn
 /// about (`true`: about y when the plane's y axis points upward, so it stays up, else about x).
 pub(super) fn flip_param(s: &Session, p: &Value, plane: &PlaneRef, cmd: &str) -> Result<Option<bool>> {
@@ -1850,12 +1860,7 @@ pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, i
         && let FeatureKind::Sketch { plane, .. } = &mut kind
     {
         super::construct::attach(s, p, "sketch.create", plane)?;
-        let model = s.model.state();
-        let doc = s.design_document();
-        let frame = s.active_component_frame();
-        let mut state = solidcraft_doc::state_in_frame_at(&doc, &model, comp, frame)?;
-        plane.frame_attachment(&doc, &mut state, comp, &frame)?;
-        s.doc.resolve_plane_in(&vals, plane, 0, comp, Some(&state))?;
+        resolve_attached_frame(s, plane)?;
     }
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     s.active_sketch = Some(id);

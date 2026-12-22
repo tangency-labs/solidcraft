@@ -1793,12 +1793,16 @@ impl Session {
     fn removed_later_bodies(&self, sketch: u64, marker: usize) -> std::collections::BTreeSet<String> {
         let none = std::collections::BTreeSet::new();
         let Some(FeatureKind::Sketch { plane, sketch: made }) = self.doc.feature(sketch).map(|f| &f.kind) else { return none };
+        let shown = self.model.state();
         let mut kept: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         let mut plane = plane;
         loop {
             match plane {
+                PlaneRef::Attached { base, attachment } => {
+                    kept.extend(attachment.supporting_bodies(&shown));
+                    plane = base;
+                }
                 PlaneRef::Offset { base, .. }
-                | PlaneRef::Attached { base, .. }
                 | PlaneRef::ThroughPoint { base, .. }
                 | PlaneRef::AtAngle { base, .. }
                 | PlaneRef::Flipped { base, .. } => plane = base,
@@ -1815,7 +1819,6 @@ impl Session {
         for link in &made.links {
             kept.extend(link.source.bodies());
         }
-        let shown = self.model.state();
         let mut removed = std::collections::BTreeSet::new();
         // A feature from `marker` on takes a body away with a Remove, or with a Combine that does
         // not keep its tools.

@@ -4365,7 +4365,9 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
     // Compare the destination in the author frame that the saved sketch will use.
     solidcraft_doc::capture_sketch_plane_placement(&trial.design_document(), &mut plane, component, &trial.active_component_frame())?;
     let flipped = match p.get("flip") {
-        None | Some(Value::Null) if !super::sketch::face::is_face(p) => keep_facing(&trial, id, evaluated_plane, &plane),
+        None | Some(Value::Null) if !super::sketch::face::is_face(p) => {
+            keep_facing(&trial, id, evaluated_plane, &plane, p.get("attachment").is_none())
+        }
         _ => super::sketch::flip_param(&trial, p, &plane, cmd)?,
     };
     if let Some(about_y) = flipped {
@@ -4458,18 +4460,27 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
 ///
 /// `evaluated`: where the sketch is now as the model placed it (a face attachment follows its
 /// face, which may have turned since it was picked); without it, its stored plane.
-fn keep_facing(s: &Session, sketch: u64, evaluated: Option<cad_values::Plane>, next: &PlaneRef) -> Option<bool> {
+fn keep_facing(s: &Session, sketch: u64, evaluated: Option<cad_values::Plane>, next: &PlaneRef, retain: bool) -> Option<bool> {
     use solidcraft_geom::{PlaneGeom, Vec3Geom};
     let vals = s.doc.evaluation_values();
     let state = s.model.state();
-    let now = match evaluated {
-        Some(plane) => plane,
-        None => {
-            let FeatureKind::Sketch { plane: now, .. } = &s.doc.feature(sketch)?.kind else { return None };
-            s.doc.resolve_plane_in(&vals, now, 0, s.active_component, Some(&state)).ok()?
-        }
+    let FeatureKind::Sketch { plane: stored, .. } = &s.doc.feature(sketch)?.kind else { return None };
+    // When retaining a local frame, compare the evaluated sketch with the destination
+    // carrying that same frame. A replacement rotation is an explicit change of facing,
+    // so compare just the two supports before applying it.
+    let (now, next) = if let PlaneRef::Attached { attachment, .. } = stored
+        && retain
+    {
+        let candidate = PlaneRef::Attached { base: Box::new(next.clone()), attachment: attachment.clone() };
+        (evaluated?, super::sketch::resolve_attached_frame(s, &candidate).ok()?)
+    } else {
+        let now = match (stored, evaluated) {
+            (PlaneRef::Attached { base, .. }, _) => s.doc.resolve_attached_plane(&vals, base, s.active_component, &state, &state).ok()?,
+            (_, Some(plane)) => plane,
+            (_, None) => s.doc.resolve_plane_in(&vals, stored, 0, s.active_component, Some(&state)).ok()?,
+        };
+        (now, s.doc.resolve_plane_in(&vals, next, 0, s.active_component, Some(&state)).ok()?)
     };
-    let next = s.doc.resolve_plane_in(&vals, next, 0, s.active_component, Some(&state)).ok()?;
     if now.normal().dot(next.normal()) >= -1e-9 {
         return None;
     }
