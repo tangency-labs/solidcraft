@@ -116,6 +116,8 @@ enum Cancel {
     Thickness,
     /// A Motion Study step solving beside the window.
     MotionStudy,
+    /// Check Drawing checking beside the window.
+    DrawingCheck,
     /// Opening a feature's editor.
     FeatureEdit,
     /// An agent's command.
@@ -258,6 +260,13 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             cancelling: solve.cancelling(),
             cancel: Some(Cancel::MotionStudy),
             ..Row::new(crate::motion_study_job::KEY.to_string(), command_name("motion.study"))
+        });
+    }
+    if let Some(check) = &app.drawing_check {
+        rows.push(Row {
+            queued: check.queued(),
+            cancel: Some(Cancel::DrawingCheck),
+            ..Row::new(crate::drawing_check_job::key(check), command_name("drawing.check"))
         });
     }
     if let Some(saving) = &app.saving {
@@ -532,6 +541,11 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         // It stops at its next check: the pose that landed last stays shown.
         Cancel::MotionStudy => {
             if !crate::motion_study_job::cancel(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        Cancel::DrawingCheck => {
+            if !crate::drawing_check_job::cancel(app) {
                 return Err(format!("no operation `{}` is under way", row.key));
             }
         }
