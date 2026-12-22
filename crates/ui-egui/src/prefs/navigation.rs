@@ -180,11 +180,11 @@ fn orbit(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
         let options = [
             ui_kit::PictureChoice { key: "Origin", label: tr!(app, "ui.origin"), figure: ui_kit::paint_orbit_origin },
             ui_kit::PictureChoice {
-                key: "Model center",
-                label: tr!(app, "nav.model_centre"),
+                key: "View center",
+                label: tr!(app, "ui.view_centre"),
                 figure: |p, rect| ui_kit::preferences_figures::paint_orbit(p, rect, 1),
             },
-            ui_kit::PictureChoice { key: "View center", label: tr!(app, "ui.view_centre"), figure: ui_kit::paint_orbit_centre },
+            ui_kit::PictureChoice { key: "Window center", label: tr!(app, "nav.window_centre"), figure: ui_kit::paint_orbit_centre },
             ui_kit::PictureChoice { key: "Under the cursor", label: tr!(app, "prefs.under_cursor"), figure: ui_kit::paint_orbit_cursor },
         ];
         let selected = match app.preferences.orbit_around {

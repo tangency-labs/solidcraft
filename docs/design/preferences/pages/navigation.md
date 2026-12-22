@@ -18,7 +18,7 @@ its own page." Tag: In profile. Source today: Navigation page (`prefs/navigation
 
 | Label | Control | Edits | Default | Hover | Figure | Notes |
 |---|---|---|---|---|---|---|
-| Origin / Model centre / View centre / Under the cursor | Four picture cards | `Prefs.orbit_around` (`OrbitAround`: Origin, ModelCentre, ViewportCentre, Cursor) | ModelCentre | none | `orbit-origin`, `paint_orbit`, `orbit-centre`, `orbit-cursor` | Changing the mouse mapping preserves the orbit choices. |
+| Origin / View centre / Window centre / Under the cursor | Four picture cards | `Prefs.orbit_around` (`OrbitAround`: Origin, ModelCentre, ViewportCentre, Cursor) | View centre (`view_centre`) | none | `orbit-origin`, `paint_orbit`, `orbit-centre`, `orbit-cursor` | Window centre (`viewport_centre`) keeps the camera target still after a pan. Changing the mouse mapping preserves the orbit choices. |
 
 ## Orbit style
 

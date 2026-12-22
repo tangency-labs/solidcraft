@@ -15,7 +15,7 @@
   {"call": "ui.click", "params": {"x": 800, "y": 500, "button": "middle"}},
   {"expect": {"camera": {"yaw_deg": 0, "pitch_deg": 0, "panned": true, "zoomed": "no"}}},
 
-  {"note": "Pan away from the point chosen by the middle click. View center must turn about the new target."},
+  {"note": "Pan away from the point chosen by the middle click. Window center must turn about the new target."},
   {"camera": {}},
   {"call": "ui.drag", "params": {"x0": 800, "y0": 500, "x1": 920, "y1": 500, "steps": 8, "button": "middle"}},
   {"expect": {"camera": {"panned": true, "zoomed": "no"}}},

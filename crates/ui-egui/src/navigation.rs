@@ -2201,8 +2201,8 @@ pub(crate) fn middle_double_click(app: &mut SolveApp, ui: &egui::Ui, rect: Rect,
     true
 }
 
-/// Orbit by pixel deltas about the configured centre. Model center (the default) keeps the
-/// visible model in place (see [`kept_view_middle`]). View center follows the camera target.
+/// Orbit by pixel deltas about the configured centre. View center (the default) keeps the
+/// visible model in place (see [`kept_view_middle`]). Window center follows the camera target.
 /// A cursor drag starting over empty space turns about the visible geometry.
 pub fn orbit(app: &mut SolveApp, rect: egui::Rect, dx: f64, dy: f64, press: Option<Pos2>) {
     let free = app.preferences.free_orbit;
@@ -2352,12 +2352,12 @@ pub(crate) fn selection_pivot(app: &SolveApp) -> Option<Vec3> {
 }
 
 /// The point an orbit turns about: the viewport centre, model centre ([`view_middle`]), world origin, or the
-/// model point under `at` when the turn began. `kept` records its point and, for Model center,
+/// model point under `at` when the turn began. `kept` records its point and, for View center,
 /// the screen point it was chosen under. The second return value is kept for the next step. One
 /// function for the drag orbit and continuous orbit (which starts at the middle of the view), so both turn about
 /// the same point.
 fn orbit_pivot(app: &SolveApp, rect: Rect, kept: KeptPivot, at: Pos2) -> (Option<Vec3>, KeptPivot) {
-    // CATIA's middle click still recentres the view. Only View center follows a subsequent pan.
+    // CATIA's middle click still recentres the view. Only Window center follows a subsequent pan.
     if app.preferences.orbit_around != OrbitAround::ViewportCentre
         && let Some(p) = centred_pivot(app)
     {
@@ -2446,7 +2446,7 @@ fn screen_middle(app: &SolveApp, mut cam: Camera, bounds: &solidcraft_engine::ge
     at.is_finite().then_some(at)
 }
 
-/// What Model center turns about: the middle of the model the view shows, the
+/// What View center turns about: the middle of the model the view shows, the
 /// point a pan moves and a fit frames. Right after a Home or a Fit that middle is where Home puts
 /// the model, the framing point of the view: the middle of the part of the view the panels leave
 /// free (`Layout::middle`), which with the Browser open lies beside the window's centre, and
@@ -2500,7 +2500,7 @@ pub(crate) fn axis_orbit_begins(app: &mut SolveApp, rect: Rect) {
     }
 }
 
-/// Only Model center recovers the depth of a lost model. View center keeps the target the user
+/// Only View center recovers the depth of a lost model. Window center keeps the target the user
 /// panned to, even when it is outside the model.
 fn find_lost_view_centre(app: &mut SolveApp, rect: Rect, kept_at: Option<Pos2>) {
     if app.preferences.orbit_around == OrbitAround::ModelCentre && centred_pivot(app).is_none() && selection_pivot(app).is_none() {
@@ -3903,10 +3903,10 @@ mod tests {
         assert!(after.distance(before) < 0.5, "the model swung from {before:?} to {after:?}");
     }
 
-    /// With the model still visible after a pan, View center must keep the new camera target
+    /// With the model still visible after a pan, Window center must keep the new camera target
     /// fixed. Neither the model centre nor a previous middle click should pull the orbit away.
     #[test]
-    fn view_center_orbit_stays_in_the_viewport_center_after_panning() {
+    fn window_center_orbit_keeps_the_panned_target_in_place() {
         use super::*;
         for nav in ["freecad", "catia", "fusion"] {
             for perspective in [false, true] {
@@ -6996,7 +6996,7 @@ mod tests {
                 crossed |= found_target(&h.app, rect).is_some();
             }
             assert!(crossed, "free={free}: the part crossed the middle of the view, where the target counts as lost");
-            // Only Model center recovers the part when the target is behind it.
+            // Only View center recovers the part when the target is behind it.
             h.app.cam.target = part - h.app.cam.back() * 80.0;
             let lost = h.app.cam.target;
             h.app.preferences.orbit_around = OrbitAround::ViewportCentre;

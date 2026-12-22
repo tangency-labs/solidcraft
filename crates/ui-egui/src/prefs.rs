@@ -14187,14 +14187,15 @@ mod tests {
             h.call("ui.resize", json!({"width":1600,"height":1100}));
             h.call("ui.prefs", json!({"language":"en","theme":theme,"open":"Navigation"}));
             let camera = h.app.cam;
-            for (key, value) in [
-                ("Origin", OrbitAround::Origin),
-                ("View center", OrbitAround::ViewportCentre),
-                ("Model center", OrbitAround::ModelCentre),
-                ("Under the cursor", OrbitAround::Cursor),
+            for (key, value, stored) in [
+                ("Origin", OrbitAround::Origin, "origin"),
+                ("View center", OrbitAround::ModelCentre, "view_centre"),
+                ("Window center", OrbitAround::ViewportCentre, "viewport_centre"),
+                ("Under the cursor", OrbitAround::Cursor, "cursor"),
             ] {
                 scroll_to_and_click(&mut h, &format!("prefs:orbit_around:{key}"));
                 assert_eq!(h.app.preferences.orbit_around, value);
+                assert_eq!(h.call("ui.prefs", json!({}))["result"]["orbit_around"], stored, "{key}");
                 assert_eq!(h.app.cam, camera, "choosing the pivot does not turn the camera");
                 assert!(!h.app.preferences.orbit_cursor);
             }

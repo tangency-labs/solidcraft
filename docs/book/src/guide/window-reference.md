@@ -276,19 +276,18 @@ open the context menu.
 ### Orbit around
 
 In **Preferences → Navigation**, choose the point that stays still while you turn the view.
-**Model center** keeps the visible model turning in place after a pan. This is the original
-default, previously called **View center**. Saved settings keep that behavior.
+**View center** is the default. It keeps the visible model turning in place after a pan.
 
-Choose **View center** to turn around the middle of the viewport with any mouse preset.
-After a pan, the next turn uses the new center. **Origin** keeps the world origin still.
+Choose **Window center** to turn around the middle of the viewport with any mouse preset.
+After a pan, the next turn holds the new center still. **Origin** keeps the world origin still.
 **Under the cursor** uses the point under the pointer when the drag starts.
 **Orbit around the selection** can override the pivot when you select geometry.
 
 ### Mouse presets
 
 Changing the mouse preset leaves your orbit settings alone. For a FreeCAD-style turn around
-the middle of the window, choose **View center** under **Orbit around** and enable
-**Rounded Arcball** under **Orbit style**. With the CATIA mapping, choose **View center**
+the middle of the window, choose **Window center** under **Orbit around** and enable
+**Rounded Arcball** under **Orbit style**. With the CATIA mapping, choose **Window center**
 and leave **Rounded Arcball** off for a turntable-style drag.
 
 With the **Fusion (Middle pan, Shift orbit)** preset and two-finger pan enabled, hold **Shift**
@@ -311,7 +310,7 @@ pans, and the wheel zooms. **Free orbit** remains a separate preference.
 its own it pans; with the left or right button held too it turns the view; letting that button
 go while the middle one stays down zooms (drag up to zoom in), and pressing it again turns the
 view again. The drag changes between turning and zooming without being let go of. A middle
-click brings the point under the pointer to the middle of the view. With **View center**, you
+click brings the point under the pointer to the middle of the view. With **Window center**, you
 can pan to a new orbit point. With the other choices, the clicked point stays the pivot through
 zoom and pan until Home, Fit or a standard view. Each view keeps its own point unless the
 views share their orientation, in which case they share the point. A middle double-click
