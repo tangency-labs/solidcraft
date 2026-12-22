@@ -192,12 +192,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rollback")
         .contract(&ROLLBACK_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineMarkerResult>)
-        .params("position: number of features to keep active, or \"end\" (omit = end)"),
+        .params("position: number of features to keep active, or \"end\" (omit = end) | feature: id|name (the marker goes right after it); give one of them, not both (a null position is not given)"),
     CommandSpec::new("timeline.roll_to", "Roll History Marker", crate::checked!("timeline.roll_to", roll_to))
         .icon("rollback")
         .contract(&ROLL_TO_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineMarkerResult>)
-        .params("position: number of features to keep active, or \"end\" (omit = end) | feature: id|name (the marker goes right after it)"),
+        .params("position: number of features to keep active, or \"end\" (omit = end) | feature: id|name (the marker goes right after it); give one of them, not both (a null position is not given)"),
     CommandSpec::new("timeline.step_back", "Step History Back", crate::checked!("timeline.step_back", step_back))
         .icon("rollback")
         .contract(&STEP_BACK_CONTRACT)
@@ -1483,6 +1483,11 @@ fn roll_to_end(s: &mut Session, _p: &Value) -> Result<Value> {
 /// `timeline.rollback` and `timeline.roll_to`, refusing in the name of the one asked for (#4712).
 fn move_marker(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     let n = s.doc.features.len();
+    // A null `position` means the end, as an omitted one does, so it is not given (#33913).
+    let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+    if given("feature") && given("position") {
+        return Err(bad(cmd, "give `feature` or `position`, not both"));
+    }
     let pos = match p.get("feature") {
         Some(f) => {
             let id = feature_id(s, Some(f), cmd)?;
@@ -2565,6 +2570,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         while nf.requested_body_names.last().is_some_and(String::is_empty) {
             nf.requested_body_names.pop();
         }
+        let asked: Vec<&str> = nf.body_names.iter().map(String::as_str).collect();
+        super::kept_body::name_kept_instead(s, cmd, id, &asked)?;
+        super::kept_body::pin_hidden_names(&s.doc, &f, &mut nf);
     }
     // An older script's `coped_butt` is Butt with the frame's Coped ticked, as `frame.member` reads it. A corner's
     // member of this frame itself is saved without the name; another frame's is refused.
@@ -5186,15 +5194,19 @@ fn given_group_name(p: &serde_json::Map<String, Value>, line: &str) -> Option<St
 /// A feature that makes one body and is redefined with a new `body_name` renames that body as
 /// `body.rename` does first, so what names it (a sketch on its face, a later cut's target)
 /// follows it (#31602). A rename `body.rename` refuses is left to the redefinition as before.
-fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value) {
+fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value) -> Result<()> {
     let Some(name) = params.get("body_name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else {
-        return;
+        return Ok(());
     };
     let Some(f) = s.doc.feature(id) else {
-        return;
+        return Ok(());
     };
     if f.keep_removed || matches!(f.kind, FeatureKind::Pattern { .. } | FeatureKind::FrameMember { .. }) {
-        return;
+        return Ok(());
+    }
+    // Behind a body kept as it was saved, the body shown is renamed, not the one it hides.
+    if super::kept_body::name_kept_instead(s, cmd, id, &[name])? {
+        return Ok(());
     }
     let made: Vec<String> = s
         .model
@@ -5211,6 +5223,7 @@ fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value
             s.doc = before;
         }
     }
+    Ok(())
 }
 
 fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
@@ -5273,7 +5286,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("`{cid}` does not make a feature")));
     }
     let mut params = p.get("params").cloned().unwrap_or_else(|| json!({}));
-    rename_the_one_body_first(s, cmd, id, &params);
+    rename_the_one_body_first(s, cmd, id, &params)?;
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let old = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
     // What the edit does to the component an extrude belongs to (New Component).
@@ -6242,6 +6255,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             } else {
                 slot.body_names = new.body_names.clone();
                 slot.requested_body_names = new.requested_body_names.clone();
+                super::kept_body::pin_hidden_names(&s.doc, &old, slot);
             }
         }
         if let Some((names, _)) = cap_names {
