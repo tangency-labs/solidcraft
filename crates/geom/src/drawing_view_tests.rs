@@ -499,3 +499,18 @@ fn a_sides_free_axis_is_x_beside_its_parent_and_y_above_or_below() {
         assert_eq!((side.along(p), side.on_free_axis(p, 9.0)), (4.0, Vec2::new(3.0, 9.0)), "{side:?}");
     }
 }
+
+/// A typed scale takes a decimal comma in each number as it takes a point (#22084), and reads any other
+/// text as the saved form does; a number with two marks isn't one.
+#[test]
+fn a_typed_scale_takes_a_decimal_comma() {
+    for (typed, plain) in
+        [("1:2,5", "1:2.5"), (" 2,5 : 1 ", "2.5:1"), ("2,5", "2.5"), ("0,1", "0.1"), ("1/2,5", "1/2.5"), ("1,5:2.5", "1.5:2.5"), ("1:2", "1:2")]
+    {
+        assert_eq!(Scale::typed(typed).unwrap(), plain.parse::<Scale>().unwrap(), "{typed}");
+    }
+    for text in ["1:2,5,1", "1:2.5,1", "1:1.000,5", "1:,5", "1:5,", ",", "", "1:2:3", "x"] {
+        assert!(Scale::typed(text).is_err(), "{text:?}");
+    }
+    assert!("1:2,5".parse::<Scale>().is_err(), "a file and a command write a point");
+}

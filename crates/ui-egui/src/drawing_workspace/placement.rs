@@ -241,7 +241,7 @@ impl Placement {
     fn own_scale(&self) -> Option<String> {
         match SCALES.get(self.scale) {
             Some(listed) => Some((*listed).to_owned()),
-            None => self.typed_scale.trim().parse::<Scale>().ok().map(|scale| scale.to_string()),
+            None => super::panels::typed_scale(&self.typed_scale).map(|scale| scale.to_string()),
         }
     }
 

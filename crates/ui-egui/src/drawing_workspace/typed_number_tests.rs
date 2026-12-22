@@ -32,6 +32,20 @@ fn every_drawing_number_field_takes_a_decimal_comma() {
     }
 }
 
+/// So do the scale fields, the sheet's and a view's, which read theirs with [`panels::typed_scale`] (a
+/// new view's too, in the test of its scale list): what a comma drawing prints, `1:2,5`, can be typed
+/// back (#22084).
+#[test]
+fn every_drawing_scale_field_takes_a_decimal_comma() {
+    for (typed, scale) in [("1:2,5", "1:2.5"), (" 2,5 ", "2.5"), ("1:2.5", "1:2.5")] {
+        let scale = scale.parse::<solidcraft_engine::geom::drawing_view::Scale>().unwrap();
+        for (field, read) in [("sheet", panels::typed_scale(typed)), ("view", panels::typed_view_scale(typed))] {
+            assert_eq!(read, Some(scale), "{field}: `{typed}`");
+        }
+    }
+    assert_eq!(panels::typed_scale("1:2,5,1"), None);
+}
+
 /// A field added to a panel is in the list above: each reading of a typed number in the panels' files
 /// is one of its fields, and none reads one another way.
 #[test]
@@ -49,7 +63,7 @@ fn every_drawing_number_field_is_in_the_list() {
         let source = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
         let shipped = source.split("\n#[cfg(test)]\nmod ").next().unwrap();
         for (at, line) in shipped.lines().enumerate() {
-            let other = ["parse::<f64>", "parse::<f32>", ".parse()"].iter().any(|way| line.contains(way));
+            let other = ["parse::<f64>", "parse::<f32>", "parse::<Scale>", ".parse()"].iter().any(|way| line.contains(way));
             assert!(!other, "{name}:{}: read a typed number with ui_kit::parse_number, which takes a decimal comma: {}", at + 1, line.trim());
         }
         let reads = shipped.matches("parse_number(").count();
