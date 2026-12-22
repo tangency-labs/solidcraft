@@ -927,6 +927,238 @@ fn rounds_overlapping_past_a_tab_corner_are_refused() {
     }
 }
 
+/// #2784: a disc 10 across and 1 high, both rims blended past half its height. Each rim's
+/// blend takes off what it takes alone; the side face goes and the two blends meet in a ridge.
+/// The volume: the disc less, at `u` in from the blend's foot on the side (`5 - d`), what both
+/// keep (the bottom blend keeps `z` above `u` for a chamfer, `d - sqrt(d^2 - u^2)` for a round,
+/// the top one the mirror), swept round the axis (Pappus); a chamfer's in closed form,
+/// `pi (5 - d)^2 + 2 pi (0.25 (5 - d) + 1/24)`.
+#[test]
+#[allow(clippy::disallowed_methods)] // test code computing the expected volume (docs/layers.md §4)
+fn both_rims_of_a_disc_past_half_its_height_build_what_each_takes_alone() {
+    all_fixes();
+    let disc_rims = |d: f64, kind: Blend| -> f64 {
+        if kind == Blend::Chamfer {
+            let a = 5.0 - d;
+            return std::f64::consts::PI * a * a
+                + 2.0 * std::f64::consts::PI * (0.25 * a + 1.0 / 24.0);
+        }
+        let kept = |u: f64| {
+            let lift = d - (d * d - u * u).max(0.0).sqrt();
+            2.0 * std::f64::consts::PI
+                * (5.0 - d + u)
+                * ((1.0 - lift).min(1.0) - lift.max(0.0)).max(0.0)
+        };
+        let n: u32 = 200_000;
+        let h = d / f64::from(n);
+        let mut s = kept(0.0) + kept(d);
+        for i in 1..n {
+            s += kept(h * f64::from(i)) * if i % 2 == 1 { 4.0 } else { 2.0 };
+        }
+        std::f64::consts::PI * (5.0 - d) * (5.0 - d) + s * h / 3.0
+    };
+    // every turn but a swept one: a new fillet's (`MitreFirst`), and those a saved one can have
+    for turn in [Turn::MitreFirst, Turn::Auto, Turn::Mitre] {
+        for kind in [Blend::Round, Blend::Chamfer] {
+            for d in [0.75, 1.0, 1.5, 4.0] {
+                let disc = built(|k| create_cylinder(k, Vec3::new(0.0, 0.0, 0.0), 5.0, 1.0));
+                let rims = [
+                    edge_at(&disc, [-5.0, 0.0, 0.0]),
+                    edge_at(&disc, [-5.0, 0.0, 1.0]),
+                ];
+                let options = BlendOptions {
+                    turn,
+                    ..BlendOptions::default()
+                };
+                let out = blend_with(&disc, kind, &rims, &[d], &[], Corners::Filled, options);
+                assert!(out.is_ok(), "{turn:?} {kind:?} {d}: {out:?}");
+                assert!(
+                    disc.check(CheckLevel::All).unwrap().is_valid(),
+                    "{turn:?} {kind:?} {d}"
+                );
+                assert_eq!(disc.solid_count().unwrap(), 1, "{turn:?} {kind:?} {d}");
+                let want = disc_rims(d, kind);
+                let v = disc.volume(1e-9).unwrap();
+                assert!(
+                    (v - want).abs() <= 1e-6 * want,
+                    "{turn:?} {kind:?} {d}: volume {v}, want {want}"
+                );
+            }
+        }
+    }
+}
+
+/// #2784: the disc above with an R1.5 notch down its side, whose nearer edge is 0.4 from the
+/// disc's seam, both rims blended 0.75. The seam cuts each rim in two, four asked edges; the 0.4
+/// pieces are shorter than the blend, so the seam is moved off them and each is joined into the
+/// rest of its rim before the blends (`off_short_seam_pieces`, #19691): two edges left. `dropped`
+/// is still one flag per asked edge, in the asked order: none, as nothing overflows. The same
+/// notch 3 radians round the disc leaves the seam far from it, and the four pieces as they are.
+/// Both bodies are the disc with its rims blended less the notch: its volume is worked out from
+/// the circles at each height.
+#[test]
+#[allow(clippy::disallowed_methods)] // test code placing points on the rim (docs/layers.md §4)
+fn seam_pieces_of_a_disc_s_rims_past_half_its_height_flag_every_asked_edge() {
+    use std::f64::consts::PI;
+    all_fixes();
+    let (rad, notch, gap, size) = (5.0, 1.5, 0.4, 0.75);
+    // the rim's point `a` radians round, at height `z`
+    let on_rim = |a: f64, z: f64| [rad * det::cos(a), rad * det::sin(a), z];
+    let notched = |turn: f64| {
+        let to_centre = gap / rad + 2.0 * det::asin(notch / (2.0 * rad));
+        let at = on_rim(turn - to_centre, -1.0);
+        let disc = built(|k| {
+            let disc = create_cylinder(k, Vec3::new(0.0, 0.0, 0.0), rad, 1.0)?;
+            let tool = create_cylinder(k, Vec3::new(at[0], at[1], at[2]), notch, 3.0)?;
+            boolean_difference(k, disc, tool)
+        });
+        let mut picks = Vec::new();
+        for z in [0.0, 1.0] {
+            // the middle of the piece between the notch and `turn`, and two points past it, one
+            // either side of the seam of the disc turned away
+            for a in [turn - gap / rad / 2.0, turn + 1.0, turn + 3.5] {
+                let e = edge_at(&disc, on_rim(a, z));
+                if !picks.contains(&e) {
+                    picks.push(e);
+                }
+            }
+        }
+        assert_eq!(picks.len(), 4, "turn {turn}: each rim in two pieces");
+        (disc, picks)
+    };
+    // what is left at each height is the disc drawn in by the blend, less the notch's circle;
+    // the two halves in height are alike
+    let left = |inset: f64| {
+        let (big, apart) = (rad - inset, rad);
+        let toward = (apart * apart + big * big - notch * notch) / (2.0 * apart);
+        let beyond = apart - toward;
+        let half_chord = (big * big - toward * toward).sqrt();
+        let both = big * big * det::acos(toward / big) + notch * notch * det::acos(beyond / notch)
+            - apart * half_chord;
+        PI * big * big - both
+    };
+    for kind in [Blend::Round, Blend::Chamfer] {
+        // the height `h` in from a face and the blend's inset there, along the blend's section
+        // (`s` from 0 at the face to 1 half way up), summed by Simpson's rule
+        let end = det::acos(1.0 - 0.5 / size);
+        let slice = |s: f64| match kind {
+            Blend::Round => {
+                let sin = det::sin(s * end);
+                (left(size * (1.0 - sin)), size * sin * end)
+            }
+            _ => (left(size - 0.5 * s), 0.5),
+        };
+        let n = 2000;
+        let sum: f64 = (0..=n)
+            .map(|i| {
+                let (area, dh) = slice(f64::from(i) / f64::from(n));
+                let weight = match i {
+                    0 => 1.0,
+                    i if i == n => 1.0,
+                    i if i % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                weight * area * dh
+            })
+            .sum();
+        let want = 2.0 * sum / (3.0 * f64::from(n));
+        for turn in [0.0, 3.0] {
+            let at = format!("{kind:?}, turn {turn}");
+            let (disc, picks) = notched(turn);
+            let made = blend(&disc, kind, &picks, &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            assert_eq!(made.dropped, [false; 4], "{at}");
+            assert!(disc.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+            assert_eq!(disc.solid_count().unwrap(), 1, "{at}");
+            let v = disc.volume(1e-9).unwrap();
+            assert!(rel(v, want) < 1e-7, "{at}: volume {v}, want {want}");
+        }
+    }
+}
+
+/// #2784: a quarter cut out of the disc above, its two top edges and both rims rounded 0.6 to 1.5, each
+/// edge with a turn of its own, as a fillet that blends an earlier one again with it asks
+/// ([`blend_with_turns`]). The two top edges turn at the disc's centre, at a square inside
+/// corner. The groups are built apart only where every edge turns as the blend does: edges left
+/// to the kernel keep their swept turn beside a bottom rim asked mitred first (which the second
+/// try, with the kernel's turns, builds), and mitred edges under a blend left to the kernel are
+/// refused, not swept. The swept turn takes `(2 - pi/2) (5/6 - pi/4) r^3` less than the mitre
+/// (`blend_with_turns_preserves_per_corner_turn_by_group`).
+#[test]
+fn rims_past_half_a_disc_s_height_keep_each_edge_s_own_turn() {
+    use std::f64::consts::PI;
+    all_fixes();
+    let run = |r: f64, turn: Turn, per: &[Turn]| {
+        let disc = built(|k| {
+            let disc = create_cylinder(k, Vec3::new(0.0, 0.0, 0.0), 5.0, 1.0)?;
+            let quarter = create_box(k, Vec3::new(0.0, 0.0, -1.0), 6.0, 6.0, 3.0)?;
+            boolean_difference(k, disc, quarter)
+        });
+        let edges = [
+            [2.5, 0.0, 1.0],
+            [0.0, 2.5, 1.0],
+            [-3.0, -4.0, 1.0],
+            [-3.0, -4.0, 0.0],
+        ]
+        .map(|p| edge_at(&disc, p));
+        let turns: Vec<EdgeTurn> = per
+            .iter()
+            .zip([0, 0, 0, 1])
+            .map(|(&turn, group)| EdgeTurn { turn, group })
+            .collect();
+        let options = BlendOptions {
+            turn,
+            ..BlendOptions::default()
+        };
+        blend_with_turns(
+            &disc,
+            Blend::Round,
+            &edges,
+            &[r],
+            &turns,
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .map(|made| {
+            assert_eq!(made.dropped, [false; 4], "{turn:?} {per:?}");
+            assert!(disc.check(CheckLevel::All).unwrap().is_valid());
+            assert_eq!(disc.solid_count().unwrap(), 1);
+            disc.volume(1e-9).unwrap()
+        })
+    };
+    let (auto, first, mitre) = (Turn::Auto, Turn::MitreFirst, Turn::Mitre);
+    for r in [0.6, 1.0, 1.5] {
+        let mitred = run(r, mitre, &[]).unwrap_or_else(|e| panic!("{r}: {e:?}"));
+        let swept = run(r, auto, &[]).unwrap_or_else(|e| panic!("{r}: {e:?}"));
+        // past the height the corner runs out through the bottom face, and keeps less
+        let corner = (2.0 - PI / 2.0) * (5.0 / 6.0 - PI / 4.0) * r * r * r;
+        let kept = swept - mitred;
+        assert!(
+            if r <= 1.0 {
+                (kept - corner).abs() < 1e-6
+            } else {
+                kept > 0.9 * corner
+            },
+            "{r}: {kept}, corner {corner}"
+        );
+        for (turn, per, want) in [
+            (first, vec![], mitred),
+            (first, vec![first; 4], mitred),
+            (auto, vec![auto; 4], swept),
+            (first, vec![auto, auto, auto, first], swept),
+        ] {
+            let v = run(r, turn, &per).unwrap_or_else(|e| panic!("{r} {turn:?} {per:?}: {e:?}"));
+            assert!(
+                (v - want).abs() < 1e-6,
+                "{r} {turn:?} {per:?}: volume {v}, want {want}"
+            );
+        }
+        let kept = run(r, auto, &[mitre, mitre, mitre, auto]);
+        assert!(kept.is_err(), "{r}: mitred edges under Auto: {kept:?}");
+    }
+}
+
 /// SolidCraft #24996: a 60 x 40 x 25 block, a notch `gap` wide, 2.4 deep and 12.5 tall in the
 /// middle of its top +Y edge, and the top loop chamfered 4 across the top and 2 down the sides.
 /// The chamfer's lower edges at y = 20, z = 23 run from the block's corners to the notch.

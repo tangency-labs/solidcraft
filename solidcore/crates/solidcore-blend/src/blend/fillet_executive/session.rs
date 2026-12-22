@@ -501,6 +501,10 @@ struct SessionObjects<'target> {
     /// target's faces before filleting, which the clean-up reads to leave the target's own
     /// faces, and which are removed when filleting ends.
     cleanup_face_marks: Vec<AttributeHandle>,
+    /// Not upstream (#2784): the curved face on which the last faces-outlast check found a
+    /// blend's band reaching another blended edge
+    /// ([`SessionObjects::bands_reach_blended_edges`]).
+    reached_curved_face: Option<FaceId>,
     /// WR-661: the target's boundary (lamina edges) and faces before filleting, which an
     /// open result must keep to be kept ([`finish::OpenInput`]).
     open_input: finish::OpenInput,
@@ -2251,6 +2255,7 @@ impl<'target> FilletSession<'target> {
                 merge_attributes: None,
                 cleanup_kept: None,
                 cleanup_face_marks: Vec::new(),
+                reached_curved_face: None,
                 open_input: finish::OpenInput::default(),
                 vertices_before: BTreeSet::new(),
                 extended_surfaces: BTreeMap::new(),
@@ -6033,6 +6038,9 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         Ok(out)
     }
 
+    fn creation_bands_reached_curved_face(&self) -> bool {
+        self.reached_curved_face.is_some()
+    }
     fn creation_bands_meet(
         &mut self,
         k: &mut Kernel,
@@ -6109,6 +6117,11 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                         let Some(face) = fa.filter(|f| Some(*f) == fb) else {
                             continue;
                         };
+                        // Not the fork's (#2784): whether the shared face is curved
+                        let curved = !crate::topology::face::p2::surface(self.target, face)?
+                            .is_some_and(|s| {
+                                matches!(s.kind(), crate::surface::surface::SurfaceKind::Plane(_))
+                            });
                         let planar = planar_bands::supports(
                             self.target,
                             self.solver(ia)?,
@@ -6164,6 +6177,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                                         EntityRef::Face(fit.face),
                                     )),
                                     at: Some(fit.at),
+                                    curved,
                                 }));
                             }
                             let meet = fit_size::bands_meet_at(
@@ -6187,6 +6201,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                                     EntityRef::Face(face),
                                 )),
                                 at: None,
+                                curved,
                             }))
                         })();
                         if let Some(slot) = self.solvers.get_mut(ia.0 as usize) {
@@ -8017,6 +8032,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
     fn geometry_faces_outlast(&mut self, k: &mut Kernel, solvers: &[FilletObject]) -> Result<bool> {
         use crate::blend::fillet_geom::p1::FilletGeomType;
         use crate::topology::{edgeuse::p1 as eu, loopuse};
+        self.reached_curved_face = None;
         // Each face and blended edge whose blend's rail on that face is a point, and
         // whether that blend's cross section meets the face tangentially.
         let mut point_rails: Vec<(FaceId, EdgeId, bool)> = Vec::new();
@@ -8100,7 +8116,10 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                 }
             }
         }
-        Ok(true)
+        // Not the fork's (#2784): a band that reaches another blended edge of its face
+        // takes the face whole, whatever the face's kind
+        self.reached_curved_face = self.bands_reach_blended_edges(k, solvers)?;
+        Ok(self.reached_curved_face.is_none())
     }
     fn geometry_ease_set_back_sections(
         &mut self,
@@ -8935,6 +8954,110 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         self.bands_crossing_past_ends = crossing;
         Ok(false)
     }
+}
+
+impl SessionObjects<'_> {
+    /// Not the fork's (#2784): the first curved face across which a blend that rolls on it
+    /// reaches another blended edge of that face that shares no vertex with its own (the two rims of
+    /// a disc no higher than the blends). The band check (`BandsClearOtherRails`) drops a
+    /// sample of a rail that lies off the face, so a rail on the far edge or past it, with
+    /// each band taking the whole face, went on to a build that failed. The middle of the
+    /// rail's kept part is judged: it takes the face whole where it lies on the other edge,
+    /// or off the face straight past it, seen from its own ([`reaches_edge`]). Edges are paired as the
+    /// bands' contact size pairs them (`creation_bands_meet`): two closed edges without
+    /// vertices (a washer's rims) are judged too.
+    ///
+    /// # Errors
+    /// Those of the rails' gathering, the evaluations and the face's classification.
+    fn bands_reach_blended_edges(
+        &mut self,
+        k: &mut Kernel,
+        solvers: &[FilletObject],
+    ) -> Result<Option<FaceId>> {
+        let (rails, edges, _rolled_off, tol) = band_rails(self, k, solvers)?;
+        let mut edge_curves = Vec::new();
+        for &(e, _) in &edges {
+            let edge = self.target.edge(e)?;
+            let curve = edge
+                .curve
+                .clone()
+                .ok_or_else(|| invalid("filleted edge without curve"))?;
+            edge_curves.push((curve, edge.interval));
+        }
+        // each rail's middle and its foot on its own edge, judged against the other edges
+        for (a, &(edge_a, ends_a)) in edges.iter().enumerate() {
+            let (Some(rails_a), Some((curve_ea, ivl_ea))) = (rails.get(a), edge_curves.get(a))
+            else {
+                continue;
+            };
+            for (face, curve_a, kept_a) in rails_a {
+                // a plane's bands are judged by the planar band check, which names its own
+                // reason (`BandsOverlap`): only a curved face is judged here
+                let planar =
+                    crate::topology::face::p2::surface(self.target, *face)?.is_some_and(|s| {
+                        matches!(s.kind(), crate::surface::surface::SurfaceKind::Plane(_))
+                    });
+                if planar {
+                    continue;
+                }
+                let p = curve_a.evaluate_point(k, kept_a.evaluate(0.5))?;
+                let on_a = drop_onto_edge(k, curve_ea, ivl_ea, p)?;
+                if !on_a.success {
+                    continue;
+                }
+                let e_a = curve_ea.evaluate_point(k, on_a.parameter)?;
+                for (b, &(edge_b, ends_b)) in edges.iter().enumerate() {
+                    if a == b
+                        || edge_a == edge_b
+                        || ends_a.iter().flatten().any(|v| ends_b.contains(&Some(*v)))
+                    {
+                        continue; // a corner trims them where they meet
+                    }
+                    let (Some(rails_b), Some((curve_eb, ivl_eb))) =
+                        (rails.get(b), edge_curves.get(b))
+                    else {
+                        continue;
+                    };
+                    if !rails_b.iter().any(|(f, _, _)| f == face) {
+                        continue;
+                    }
+                    if reaches_edge(k, self.target, *face, (e_a, p), (curve_eb, ivl_eb), tol)? {
+                        return Ok(Some(*face));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Not the fork's (#2784): whether a band of `face` from the point `from` of its own edge to the
+/// point `to` of its rail reaches the face's other edge on `curve` over `interval`: `to` lies on
+/// that edge, or off the face straight past it, seen from `from` (the other edge's closest point
+/// on the segment between the two), both within `tol`. The segment is straight, not along the
+/// face: a rail past the edge round an arc of the face, whose edge point lies off that segment by
+/// more than `tol` allows, is not seen.
+///
+/// # Errors
+/// Those of the drop, the evaluation and the face's classification.
+fn reaches_edge(
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    (from, to): (crate::math::Point3, crate::math::Point3),
+    (curve, interval): (
+        &crate::curve::curve::Curve,
+        &crate::geom::extent1d::Extent1d,
+    ),
+    tol: f64,
+) -> Result<bool> {
+    let on = drop_onto_edge(k, curve, interval, to)?;
+    if !on.success {
+        return Ok(false);
+    }
+    let edge = curve.evaluate_point(k, on.parameter)?;
+    let past = to.distance(edge) + edge.distance(from) <= to.distance(from) + tol;
+    Ok(to.distance(edge) <= tol || (past && sample_off_face(k, target, face, to)?))
 }
 
 /// A sample of the band check whose foot on a band's run is an end of the band's own edge

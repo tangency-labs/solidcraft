@@ -4924,6 +4924,86 @@ mod tests {
         assert!(out.validity().is_empty(), "{:?}", out.validity());
     }
 
+    /// #2784: a disc 10 across and 1 high, both rims rounded (as `solid.fillet` rounds them, each
+    /// turn mitred first, and as a fillet saved with the kernel's own choice) or chamfered past
+    /// half its height. Each rim's blend takes off what
+    /// it takes alone: the side face goes and the two blends meet in a ridge; past the height,
+    /// each rim's blend alone runs on over the other rim. The body is the disc less, at `u` in
+    /// from the blend's foot on the side (`5 - d`), what both keep (the bottom blend keeps `z`
+    /// above `u` for a chamfer, `d - sqrt(d^2 - u^2)` for a round, the top one the mirror), swept
+    /// round the axis (Pappus); a chamfer's in closed form, `pi (5 - d)^2 + 2 pi (0.25 (5 - d) +
+    /// 1/24)`. Below its height it was refused, at and past it it failed inside the blend.
+    #[test]
+    fn both_rims_of_a_disc_past_half_its_height_build_what_each_takes_alone() {
+        let pi = std::f64::consts::PI;
+        let round_volume = |d: f64| {
+            let kept = |u: f64| {
+                let lift = d - (d * d - u * u).max(0.0).sqrt();
+                2.0 * pi * (5.0 - d + u) * ((1.0 - lift).min(1.0) - lift.max(0.0)).max(0.0)
+            };
+            let n: u32 = 200_000;
+            let h = d / f64::from(n);
+            let mut s = kept(0.0) + kept(d);
+            for i in 1..n {
+                s += kept(h * f64::from(i)) * if i % 2 == 1 { 4.0 } else { 2.0 };
+            }
+            pi * (5.0 - d) * (5.0 - d) + s * h / 3.0
+        };
+        let rims = [Vec3::new(-5.0, 0.0, 0.0), Vec3::new(-5.0, 0.0, 1.0)];
+        for d in [0.75, 1.0, 1.5, 4.0] {
+            let disc = crate::build::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 1.0).unwrap();
+            for turn in [FilletTurn::MitreFirst, FilletTurn::Auto] {
+                let at = format!("round {d}, {turn:?}");
+                let (rounded, gone) = fillet_removing(&disc, &rims, d, turn).unwrap_or_else(|e| panic!("{at}: {e}"));
+                assert!(gone.is_empty(), "{at}: {gone:?}");
+                assert!(rounded.validity().is_empty(), "{at}: {:?}", rounded.validity());
+                let (got, want) = (crate::measure(&rounded).unwrap().volume, round_volume(d));
+                assert!((got - want).abs() < 1e-6 * want, "{at}: {got} vs {want}");
+            }
+            let chamfered = chamfer(&disc, &rims, d).unwrap();
+            assert!(chamfered.validity().is_empty(), "chamfer {d}: {:?}", chamfered.validity());
+            let want = pi * (5.0 - d) * (5.0 - d) + 2.0 * pi * (0.25 * (5.0 - d) + 1.0 / 24.0);
+            let got = crate::measure(&chamfered).unwrap().volume;
+            assert!((got - want).abs() < 1e-6 * want, "chamfer {d}: {got} vs {want}");
+        }
+    }
+
+    /// #2784: a fillet that blends an earlier one again with it, both rims of a disc past half
+    /// its height among their edges: an L-shaped block with a disc on a stem over it. The first
+    /// fillet (saved with the kernel's own turns) rounds the block's top edges, which turn at the
+    /// L's inside corner, and the disc's top rim; the second (mitred first, as `solid.fillet`
+    /// asks) rounds an upright of the block, which ends where two of the first rounds meet, and
+    /// the disc's bottom rim. The inside corner keeps the first fillet's swept turn: the body is
+    /// the block with the same two fillets, the stem, and the disc with both rims rounded. With
+    /// the inside corner mitred it would be 0.0044 less.
+    #[test]
+    fn a_disc_s_rims_past_half_its_height_blended_again_keep_the_earlier_turn() {
+        let r = 0.6;
+        let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(6.0, 6.0, 3.0)).unwrap();
+        let quarter = crate::build::box_solid(Vec3::new(3.0, 3.0, -1.0), Vec3::new(7.0, 7.0, 4.0)).unwrap();
+        let block = crate::boolean(&block, &quarter, crate::BoolOp::Cut).unwrap().unwrap();
+        let disc = crate::build::cylinder(Vec3::new(1.5, 1.5, 4.0), Vec3::Z, 2.0, 1.0).unwrap();
+        let stem = crate::build::cylinder(Vec3::new(1.5, 1.5, 2.5), Vec3::Z, 0.5, 2.0).unwrap();
+        let topped = crate::boolean(&stem, &disc, crate::BoolOp::Union).unwrap().unwrap();
+        let topped = crate::boolean(&block, &topped, crate::BoolOp::Union).unwrap().unwrap();
+        let tops = [(3.0, 0.0), (6.0, 1.5), (4.5, 3.0), (3.0, 4.5), (1.5, 6.0), (0.0, 3.0)].map(|(x, y)| Vec3::new(x, y, 3.0));
+        let upright = Vec3::new(6.0, 3.0, 1.5);
+        let rim = |z: f64| Vec3::new(-0.5, 1.5, z);
+        let twice = |body: &Body, first: &[Vec3], second: &[Vec3]| {
+            let (once, _) = fillet_removing(body, first, r, FilletTurn::Auto).unwrap();
+            let (out, gone) = fillet_removing(&once, second, r, FilletTurn::MitreFirst).unwrap();
+            assert!(gone.is_empty(), "{gone:?}");
+            assert!(out.validity().is_empty(), "{:?}", out.validity());
+            crate::measure(&out).unwrap().volume
+        };
+        let without = twice(&block, &tops, &[upright]);
+        let with = twice(&topped, &[&tops[..], &[rim(5.0)]].concat(), &[upright, rim(4.0)]);
+        let (rounded, _) = fillet_removing(&disc, &[rim(4.0), rim(5.0)], r, FilletTurn::MitreFirst).unwrap();
+        // the stem shows between the block's top at 3 and the disc's foot at 4
+        let want = without + std::f64::consts::PI * 0.25 + crate::measure(&rounded).unwrap().volume;
+        assert!((with - want).abs() < 1e-4, "{with} vs {want}");
+    }
+
     /// #22188: `solid.chamfer` 1.5 x 45 deg on a vertical edge meeting a widened recess floor
     /// whose side edge stops short of 1.5 mm while the wall continues past it.
     #[test]
