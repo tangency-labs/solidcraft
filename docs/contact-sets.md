@@ -81,7 +81,8 @@ holds the part and one that lies in it, at most a millionth of the part's size a
 are clear when the outlines that hold them are clear, and overlap when the ones that lie in them
 overlap; between the two the pair is left to its solids, as for a hole across. A rational spline, a
 spline face that is revolved or lofted, and a spline wall on a part that also has a hole across
-leave the part to its solids.
+leave the part to its solids. So does a part whose spline walls take more than 4096 arcs in all to
+hold that closely: a gear of many spline teeth, for one.
 
 When a motion or assembly exceeds the sampling, geometry or collision-work budget, the command
 returns an error and restores the document. Use smaller drive increments or a smaller contact set.
