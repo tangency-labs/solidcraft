@@ -2301,6 +2301,7 @@ mod sphere_lens;
 mod spiral_join;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
+mod stitch_mirrored_nose_saved;
 mod sweep_into_itself;
 mod thin_lens_saved;
 mod torus_junction_saved;
