@@ -40,7 +40,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             fields
         }
         Kind::Rib { thickness, depth, flip, normal, extend, start_mode, start_offset, end_mode, end_offset, symmetric, .. } => {
-            const STOPS: [&str; 4] = ["Automatic", "ui.rib_path_endpoint", "Distance", "ui.rib_path_support"];
+            const STOPS: [&str; 4] = ["ui.rib_path_automatic", "ui.rib_path_endpoint", "ui.distance", "ui.rib_path_support"];
             let mut options = vec![Field::toggle("flip", "Flip", flip), Field::toggle("symmetric", "ui.symmetric", symmetric)];
             if !*normal && (*start_mode == 0 || *end_mode == 0) {
                 options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
