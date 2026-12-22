@@ -30208,7 +30208,7 @@ mod round_into_wall {
     use super::*;
     use solidcore_ops::blend::{blend, Blend, Corners};
     use solidcore_ops::boolean::boolean;
-    use solidcore_ops::{make_cylinder, BooleanOp, CheckLevel};
+    use solidcore_ops::{make_cylinder, make_sphere, BooleanOp, CheckLevel};
 
     /// The disc's radius (5 thick, z 0 to 5) and the boss's (3 tall, under the disc).
     const DISC: f64 = 10.0;
@@ -30496,6 +30496,201 @@ mod round_into_wall {
                 "t {t}: took {got}, the chamfer cut off by the overhang's plane {expect}"
             );
         }
+    }
+
+    /// The ball of [`legged_ball`]: its radius about the origin, and the height of its flat.
+    const BALL: f64 = 17.4;
+    const FLAT: f64 = 7.0;
+
+    /// A ball of radius [`BALL`] cut flat at z = [`FLAT`], joined with `leg`.
+    fn legged_ball(leg: Body) -> Body {
+        let ball = make_sphere([0.0; 3], BALL).unwrap();
+        let above = make_box([-20.0, -20.0, FLAT], [40.0, 40.0, 20.0]).unwrap();
+        let cut = boolean(ball, above, BooleanOp::Subtract).unwrap().unwrap();
+        boolean(cut, leg, BooleanOp::Union).unwrap().unwrap()
+    }
+
+    /// A leg along x out of the ball, 12 square, its top z = 6 one below the flat.
+    fn square_leg() -> Body {
+        make_box([10.0, -6.0, -6.0], [20.0, 12.0, 12.0]).unwrap()
+    }
+
+    /// What a round `r` of the flat's rim takes off [`legged_ball`], less what lies within the
+    /// leg carried on into the ball: the points of `x > 0` with `|y| < half(z)`.
+    ///
+    /// The ball of radius `r` rolling inside the rim touches the plane z = FLAT and the sphere of
+    /// radius BALL about the origin. Its centre is at the height `zc = FLAT - r`, `BALL - r` from
+    /// the origin, so `rc = sqrt((BALL - r)^2 - zc^2)` from the axis, and it touches the sphere
+    /// on the ray through its centre, at the height `z1 = zc BALL / (BALL - r)`. At a height z
+    /// from z1 to FLAT the round takes the ring between `a = rc + sqrt(r^2 - (z - zc)^2)` and
+    /// `s = sqrt(BALL^2 - z^2)`, of area `pi (s^2 - a^2)`. Of a disc of radius q the leg holds
+    /// `F(q) = integral over |y| < w of sqrt(q^2 - y^2) = w sqrt(q^2 - w^2) + q^2 asin(w / q)`,
+    /// `w = half(z)`, and of the ring `F(s) - F(a)`, which is given back.
+    ///
+    /// With `z = zc + r sin t` the integrand is smooth; the integral in `t` is the midpoint rule
+    /// on 200000 points either side of the leg's top, z = 6, where `half` drops to 0.
+    fn ball_rim_taken(r: f64, half: impl Fn(f64) -> f64) -> f64 {
+        const TOP: f64 = 6.0;
+        let zc = FLAT - r;
+        let rc = ((BALL - r).powi(2) - zc * zc).sqrt();
+        let z1 = zc * BALL / (BALL - r);
+        let area = |z: f64| {
+            let a = rc + (r * r - (z - zc).powi(2)).max(0.0).sqrt();
+            let s = (BALL * BALL - z * z).sqrt();
+            let w = if z < TOP { half(z) } else { 0.0 };
+            let held = |q: f64| w * (q * q - w * w).sqrt() + q * q * (w / q).asin();
+            PI * (s * s - a * a) - (held(s) - held(a))
+        };
+        let between = |lo: f64, hi: f64| {
+            let (t0, t1) = (((lo - zc) / r).asin(), ((hi - zc) / r).asin());
+            let n = 200_000_u32;
+            let h = (t1 - t0) / f64::from(n);
+            (0..n)
+                .map(|i| {
+                    let t = t0 + (f64::from(i) + 0.5) * h;
+                    area(zc + r * t.sin()) * r * t.cos()
+                })
+                .sum::<f64>()
+                * h
+        };
+        let split = z1.max(TOP);
+        between(z1, split) + between(split, FLAT)
+    }
+
+    /// The edges of the flat's rim on [`legged_ball`]: two, parted at the ball's seam, which runs
+    /// up the side of +x, and at +y.
+    fn ball_rim(b: &Body) -> [usize; 2] {
+        let rho = (BALL * BALL - FLAT * FLAT).sqrt();
+        let diagonal = rho * std::f64::consts::FRAC_1_SQRT_2;
+        [[-rho, 0.0, FLAT], [diagonal, diagonal, FLAT]].map(|p| edge_at(b, p))
+    }
+
+    /// The round `r` of the flat's rim on `b`: built, valid, one solid, with one face more than
+    /// before for each edge of the rim, and what it takes off within 1e-7 relative of `expect`.
+    fn ball_rim_round_takes(b: &Body, r: f64, expect: f64) {
+        let before = volume(b);
+        let faces = b.to_record().unwrap().1.faces.len();
+        let rim = ball_rim(b);
+        blend(b, Blend::Round, &rim, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{r}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{r}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{r}");
+        assert_eq!(
+            b.to_record().unwrap().1.faces.len(),
+            faces + rim.len(),
+            "{r}"
+        );
+        let got = before - volume(b);
+        assert!(
+            rel(got, expect) < 1e-7,
+            "{r}: took {got}, the round cut by the leg's walls {expect}"
+        );
+    }
+
+    /// A round of the rim of a ball's flat, beside a leg standing on the ball 1 below the rim: at
+    /// 2 its contact line on the ball, at the height 5 x 17.4 / 15.4 = 5.65, runs under the leg's
+    /// top at 6. The leg is carried on into the ball and the round stops on its walls.
+    #[test]
+    fn a_ball_flat_round_into_a_leg_on_the_ball_stops_on_its_walls() {
+        all_fixes();
+        let r = 2.0;
+        let expect = ball_rim_taken(r, |_| 6.0);
+        // the leg gives something back: the volume tells the round cut by it from the whole ring
+        assert!(rel(expect, ball_rim_taken(r, |_| 0.0)) > 1e-4);
+        ball_rim_round_takes(&legged_ball(square_leg()), r, expect);
+    }
+
+    /// The same between two such legs, out of the ball either way along x: each gives back what
+    /// it holds.
+    #[test]
+    fn a_ball_flat_round_into_two_opposite_legs_stops_on_both() {
+        all_fixes();
+        let r = 2.0;
+        let other = make_box([-30.0, -6.0, -6.0], [20.0, 12.0, 12.0]).unwrap();
+        let b = boolean(legged_ball(square_leg()), other, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let whole = ball_rim_taken(r, |_| 0.0);
+        let one = ball_rim_taken(r, |_| 6.0);
+        ball_rim_round_takes(&b, r, 2.0 * one - whole);
+    }
+
+    /// The same beside a round leg, of radius 6 about the x axis: `|y| < sqrt(36 - z^2)`.
+    #[test]
+    fn a_ball_flat_round_into_a_round_leg_on_the_ball_stops_on_its_wall() {
+        all_fixes();
+        let leg = make_cylinder([0.0; 3], 6.0, 20.0).unwrap();
+        // z to x, x to y, y to z; then out of the ball's middle
+        leg.transform(&[
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let expect = ball_rim_taken(2.0, |z| (36.0 - z * z).sqrt());
+        ball_rim_round_takes(&legged_ball(leg), 2.0, expect);
+    }
+
+    /// At 1.5 the contact line on the ball is at 5.5 x 17.4 / 15.9 = 6.02, clear of the leg: the
+    /// round is the whole ring, built without the leg being carried on.
+    #[test]
+    fn a_ball_flat_round_clear_of_the_leg_is_the_whole_ring() {
+        all_fixes();
+        let expect = ball_rim_taken(1.5, |_| 0.0);
+        ball_rim_round_takes(&legged_ball(square_leg()), 1.5, expect);
+    }
+
+    /// A ball's flat with the rim's round of 2 refused as running into the material, the body
+    /// left as it was.
+    fn ball_rim_round_is_refused(b: &Body) {
+        let before = volume(b);
+        let rim = ball_rim(b);
+        let refused = blend(b, Blend::Round, &rim, &[2.0], &[], Corners::Filled);
+        assert!(
+            matches!(
+                refused,
+                Err(Error::TooLarge {
+                    why: Some(solidcore_ops::RoomReason::RunsIntoMaterial),
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        assert!(rel(volume(b), before) < 1e-12);
+    }
+
+    /// Where the leg cannot be carried on into the ball the refusal stands: its four walls a loft
+    /// bulging through three squares, of half sides 6 at x = 10 and 30 and 6.4 at x = 20, whose
+    /// extension the offset refuses (it has no certified bound). The top of its foot, at 6.35 or
+    /// less, is above the round's contact line and below the flat.
+    #[test]
+    fn a_ball_flat_round_into_a_lofted_leg_is_still_refused() {
+        all_fixes();
+        let square = |x: f64, h: f64| {
+            let p = [[x, h, h], [x, -h, h], [x, -h, -h], [x, h, -h]];
+            (0..4)
+                .map(|i| Curve::Line {
+                    start: p[i],
+                    end: p[(i + 1) % 4],
+                })
+                .collect::<Vec<_>>()
+        };
+        let sections = [square(10.0, 6.0), square(20.0, 6.4), square(30.0, 6.0)];
+        let leg = solidcore_ops::sweep::loft(&sections, 2, true).unwrap();
+        ball_rim_round_is_refused(&legged_ball(leg));
+    }
+
+    /// Where the box round the leg's foot holds another piece of the part outside the ball, the
+    /// wall's solid is not the leg alone and the refusal stands: a second leg 1 beside the first,
+    /// which the box, 4 and more wider than the foot, cuts through.
+    #[test]
+    fn a_ball_flat_round_into_two_legs_side_by_side_is_still_refused() {
+        all_fixes();
+        let ball = legged_ball(square_leg());
+        let beside = make_box([5.0, 7.0, -6.0], [20.0, 12.0, 12.0]).unwrap();
+        let b = boolean(ball, beside, BooleanOp::Union).unwrap().unwrap();
+        ball_rim_round_is_refused(&b);
     }
 }
 
