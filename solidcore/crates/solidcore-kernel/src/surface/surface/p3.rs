@@ -1730,10 +1730,12 @@ impl Surface {
             && !update_domain.is_contained_by(&orig_domain, 0.0)
         {
             if let Some(fold) = self.continuation_fold(k, &update_domain)? {
-                // Only reject when the actual dropped points require a folding continuation;
-                // do not refuse solely because the 2% sample-boundary pad pushed a side past
-                // `orig_domain` into a folding end-span continuation (e.g. stacked extrusions
-                // sharing a B-spline generator whose end control leg is short).
+                // Only drop the 2% sample-boundary pad on sides where the actual dropped points
+                // stayed inside `orig_domain` (so only the 2% pad pushed that side past
+                // `orig_domain` into a folding continuation, e.g. stacked extrusions sharing a
+                // B-spline generator whose end control leg is short). Sides where dropped points
+                // genuinely extend past `orig_domain` must keep their 2% pad so curved boundary
+                // edges between sample points stay inside the face domain (SmBrep::Test #71/#72).
                 let mut dropped_in_window = with_pole_v(raw_dropped.intersect(&window)?, &pole_v);
                 if crossed_u {
                     dropped_in_window = Extent2d::from_points(
@@ -1747,24 +1749,46 @@ impl Surface {
                         Point2::new(dropped_in_window.max().x, orig_domain.max().y),
                     );
                 }
-                let tight = orig_domain.union(&dropped_in_window);
-                if tight == update_domain {
+                let clamped = Extent2d::from_bounds(
+                    if dropped_in_window.min().x >= orig_domain.min().x {
+                        orig_domain.min().x
+                    } else {
+                        update_domain.min().x
+                    },
+                    if dropped_in_window.min().y >= orig_domain.min().y {
+                        orig_domain.min().y
+                    } else {
+                        update_domain.min().y
+                    },
+                    if dropped_in_window.max().x <= orig_domain.max().x {
+                        orig_domain.max().x
+                    } else {
+                        update_domain.max().x
+                    },
+                    if dropped_in_window.max().y <= orig_domain.max().y {
+                        orig_domain.max().y
+                    } else {
+                        update_domain.max().y
+                    },
+                );
+                if clamped == update_domain {
                     return Ok(CoverCoincident {
                         fold: Some(fold),
                         ..failure
                     });
                 }
-                if !tight.is_contained_by(&orig_domain, 0.0) {
-                    if let Some(tight_fold) = self.continuation_fold(k, &tight)? {
+                if !clamped.is_contained_by(&orig_domain, 0.0) {
+                    if let Some(clamped_fold) = self.continuation_fold(k, &clamped)? {
                         return Ok(CoverCoincident {
-                            fold: Some(tight_fold),
+                            fold: Some(clamped_fold),
                             ..failure
                         });
                     }
                 }
-                // `tight` is fold-free. Keep the 2% pad on each side whose widening stays
-                // fold-free, dropping it only on sides that push into a fold.
-                let mut chosen = tight;
+                // `clamped` is fold-free and keeps the full 2% pad on every genuinely extended
+                // side. Restore the 2% pad on any non-extended side whose widening stays
+                // fold-free, dropping it only on non-extended sides that push into a fold.
+                let mut chosen = clamped;
                 for side in 0..4_u8 {
                     let candidate = match side {
                         0 => Extent2d::from_bounds(
@@ -3672,7 +3696,67 @@ mod tests {
             "v domain should cover stacked extrusion [0, 61]: {dom:?}"
         );
 
-        // Negative control: when the peer's dropped points themselves cross a real fold, cover
+        // Negative control 1: when `other`'s dropped points genuinely extend past `orig_domain`
+        // (cubic `x(u) = 3u - (4/9)u^3` folds at `u = 1.5`; `x = 2.9992` drops at `u ≈ 1.48 > 1.0`,
+        // fold-free unpadded, while its 2% pad reaches `u ≈ 1.51 > 1.5`), the extended side must
+        // keep its 2% sample-boundary pad so curved edges between samples stay inside the face
+        // domain — so cover must still refuse with a ContinuationFold witness instead of returning
+        // an unpadded extrapolated domain.
+        {
+            use crate::nurbs::b_spline_surface::p1::BSplineSurface as Bss;
+            use crate::nurbs::srf_basic::Surface as NlSurface;
+
+            let xs = [0.0, 1.0, 2.0, 2.0 + 5.0 / 9.0];
+            let net = xs
+                .iter()
+                .map(|x| {
+                    vec![
+                        CPoint::from_point(Vec3::new(*x, 0.0, 0.0)),
+                        CPoint::from_point(Vec3::new(*x, 1.0, 0.0)),
+                    ]
+                })
+                .collect();
+            let nl = NlSurface::new(
+                net,
+                3,
+                1,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            )?;
+            let mut this = Surface::from(Bss::from_nurb(nl, false));
+            let other_net = vec![
+                vec![
+                    CPoint::from_point(Vec3::new(0.0, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(0.0, 1.0, 0.0)),
+                ],
+                vec![
+                    CPoint::from_point(Vec3::new(2.9992, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(2.9992, 1.0, 0.0)),
+                ],
+            ];
+            let other = Surface::from(Bss::from_nurb(
+                NlSurface::new(
+                    other_net,
+                    1,
+                    1,
+                    vec![0.0, 0.0, 1.0, 1.0],
+                    vec![0.0, 0.0, 1.0, 1.0],
+                )?,
+                false,
+            ));
+            let extended_refused =
+                this.cover_coincident_surface_deferring_trims(&k, &other, 1e-6, None)?;
+            assert!(
+                !extended_refused.success,
+                "genuinely extended side whose 2% pad folds must still be refused: {extended_refused:?}"
+            );
+            assert!(
+                extended_refused.fold.is_some(),
+                "expected ContinuationFold witness when extended side's 2% pad folds: {extended_refused:?}"
+            );
+        }
+
+        // Negative control 2: when the peer's dropped points themselves cross a real fold, cover
         // still refuses with a ContinuationFold witness and leaves `u_max` untouched.
         let (refused, u_max) = issue_434_cover_across_a_fold(&k)?;
         assert!(!refused.success, "real fold must still be refused");
