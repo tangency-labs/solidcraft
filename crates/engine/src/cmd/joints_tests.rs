@@ -791,6 +791,38 @@ fn a_joint_value_out_of_range_says_so() {
     assert!(e.contains("a joint value must be a number or an expression") && !e.contains("between"), "{e}");
 }
 
+/// `values` is a list: a lone number or text there used to be dropped, setting the joint to 0 as
+/// the reply said it moved. It is refused by name, and the joint stays where it was.
+#[test]
+fn values_that_are_not_a_list_are_refused_not_driven_to_zero() {
+    let mut s = Session::default();
+    leaf(&mut s, "LeafA");
+    leaf(&mut s, "LeafB");
+    let o = occ(&s, "LeafA");
+    run(&mut s, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+    let hinge = json!({"type": "revolute", "a": {"occurrence": "LeafA", "circle": [1, 37, 4]}, "b": {"occurrence": "LeafB", "circle": [1, 37, 4]}, "flip": true, "name": "Hinge"});
+    run(&mut s, "joint.create", hinge.clone());
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "values": [30]}));
+    let p = Vec3::new(20.0, 0.0, 0.0);
+    let turned = place(&s, "LeafB", p);
+    for values in [json!(45), json!("45"), json!(true), json!({"angle": 45})] {
+        let e = s.execute("joint.drive", &json!({"joint": "Hinge", "values": values})).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("`values` must be a list") && e.contains("`value`"), "{values}: {e}");
+        assert!(near(place(&s, "LeafB", p), turned), "{values}: the joint moved");
+    }
+    // The same on joint.create: no joint is made.
+    let mut t = Session::default();
+    leaf(&mut t, "LeafA");
+    leaf(&mut t, "LeafB");
+    let o = occ(&t, "LeafA");
+    run(&mut t, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+    let mut made = hinge;
+    made["values"] = json!(30);
+    let e = t.execute("joint.create", &made).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("`values` must be a list"), "{e}");
+    assert!(t.doc.assembly.joints.is_empty(), "a refused joint.create left a joint");
+}
+
 /// Two 10 mm cubes in components A (grounded) and B.
 fn two_cubes() -> Session {
     let mut s = Session::default();

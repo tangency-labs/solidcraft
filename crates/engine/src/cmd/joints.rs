@@ -2220,6 +2220,10 @@ fn limit_exprs(p: &Value) -> Vec<[Option<String>; 2]> {
 
 fn values_param(s: &Session, p: &Value, kind: JointKind, cmd: &str) -> Result<Vec<f64>> {
     let n = kind.dofs().len();
+    // A lone number or text is not a list: it would otherwise be dropped and the joint set to 0.
+    if p.get("values").is_some_and(|v| !v.is_array() && !v.is_null()) {
+        return Err(bad(cmd, "`values` must be a list, such as [45]; a single number goes in `value`"));
+    }
     let list: Vec<Value> = match (p.get("values"), p.get("value")) {
         (Some(Value::Array(a)), _) => a.clone(),
         (_, Some(v)) => vec![v.clone()],
