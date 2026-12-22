@@ -230,6 +230,7 @@ const ANSWERING: &[&str] = &[
     "stitch",
     "stitch_at_requested_tolerance",
     "stitch_uncovered",
+    "sheet_from_net",
     "offset_sheet",
     "offset_sheet_joined",
     "turns_sharply",
@@ -423,6 +424,8 @@ fn every_entry_point_answers() {
     says("stitch", sheet.stitch(0.1));
     says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
+    says("sheet_from_net", Brep::sheet_from_net([1, 1], None, &[vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![[0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]], None));
+    says("sheet_from_net", Brep::sheet_from_net([3, 3], None, &[vec![[f64::NAN; 3]]], None));
     says("offset_sheet", sheet.offset_sheet(1.0));
     says("offset_sheet_joined", sheet.offset_sheet_joined(1.0));
     assert!(sheet.offset_sheet_joined(f64::NAN).is_err());
@@ -937,6 +940,32 @@ fn a_work_limit_stops_a_call_at_its_count_and_says_so() {
         })
     });
     assert!(result.is_err() && !spent, "stopped from outside, not by the limit");
+}
+
+/// A stop met anywhere in making a sheet from a control net is the call's error, not a refusal
+/// of the net: each limit on the kernel's checks short of the one the call finishes within stops
+/// it with the outer cancellation, and at least one of them stops it past its own check before it
+/// starts, inside the kernel's work.
+#[test]
+fn a_sheet_from_a_net_stopped_anywhere_is_the_call_s_cancellation() {
+    let points = vec![vec![[0.0, 0.0, 0.0], [0.0, 10.0, 0.0]], vec![[10.0, 0.0, 0.0], [10.0, 10.0, 0.0]]];
+    let mut stopped = 0_u32;
+    for polls in 1..=100_000_u64 {
+        let (made, spent) = stop::within_polls(polls, || Brep::sheet_from_net([1, 1], None, &points, None));
+        match made {
+            Ok(Ok(_)) => {
+                assert!(!spent, "made, yet stopped at check {polls}");
+                assert!(stopped >= 2, "stopped only before it started: {stopped}");
+                return;
+            }
+            Ok(Err(why)) => panic!("stopped at check {polls}, the net came back refused: {why}"),
+            Err(e) => {
+                assert!(spent && e.to_string().contains("cancel"), "check {polls}: {e}");
+                stopped += 1;
+            }
+        }
+    }
+    panic!("the sheet was not made within 100000 checks");
 }
 
 /// Every call samples the same random points, whatever its kernel did before: what depends on

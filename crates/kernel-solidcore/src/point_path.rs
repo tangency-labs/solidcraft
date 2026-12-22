@@ -90,7 +90,7 @@ pub fn point_path_points(path: &PointPath) -> Vec<Vec3> {
 /// The path as segments: each spline span exactly ([`PathSeg::Bezier`]), each polyline as the
 /// lines between its points, starting where the piece before it ended (as
 /// [`point_path_points`] chains them).
-pub(crate) fn path_segs(path: &PointPath) -> Result<Vec<PathSeg>> {
+pub fn path_segs(path: &PointPath) -> Result<Vec<PathSeg>> {
     Ok(path_segs_by_piece(path)?.into_iter().map(|(s, _)| s).collect())
 }
 
@@ -185,6 +185,18 @@ pub fn project_onto_face(
         return Err(KernelError::Invalid("curve projection: a point, a direction and 1…4096 curves".into()));
     }
     crate::smlib_sweeps::project_onto_face(body, face_at, plane, segs, direction)
+}
+
+/// The parameters inside `interval` where the record curve `curve` (a curve
+/// [`project_onto_face`] made), seen along `direction`, turns back on itself: where it crosses
+/// the outline of the face it lies on, seen that way, from the side the projection meets first to
+/// the side behind. Ascending; a curve whose tangent is not held (a traced intersection) gives
+/// none. Refused when the turns could not all be isolated.
+pub fn projection_folds(curve: &brep::Curve, interval: [f64; 2], direction: Vec3) -> Result<Vec<f64>> {
+    let eval = solidcore_ops::eval_curve::ExactCurve::new(curve).map_err(|_| KernelError::Invalid("projected curve: it does not evaluate".into()))?;
+    let [a, b] = interval;
+    eval.folds_along([a.min(b), a.max(b)], direction)
+        .ok_or_else(|| KernelError::Invalid("projected curve: where it turns behind the face could not be found".into()))
 }
 
 /// The face `face` of `body` through `at` cut along `along` by the plane through `at` that holds

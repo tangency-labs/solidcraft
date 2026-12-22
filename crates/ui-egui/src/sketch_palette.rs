@@ -684,6 +684,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         Some(kind) => std::array::from_fn(|i| i == usize::from(kind)),
         None => selected_types,
     };
+    let mut plane_hovered = false;
+    let mut plane_clicked = false;
     let draw_body = |ui: &mut egui::Ui| {
         let t = Tokens::get();
         if let Some((name, _)) = &open_group {
@@ -706,6 +708,19 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::scenario::publish_target("sketch_palette:status_header", status_label.rect.union(meter.rect).intersect(ui.clip_rect()));
         crate::scenario::publish_rect("sketch_palette:meter", meter.rect);
         crate::scenario::publish_count("sketch_palette:constrained_fraction", f64::from(fraction));
+        if let Some(feature) = app.session.active_sketch.and_then(|id| app.session.doc.feature(id))
+            && let solidcraft_engine::doc::FeatureKind::Sketch { plane, .. } = &feature.kind
+        {
+            let value = crate::sketch_attachment_ui::plane_description(&app.session.doc, plane);
+            let button = crate::ui_kit::row(ui, tr!("ui.viewport_status_section_plane"), |ui| {
+                crate::ui_kit::button(ui, &value, crate::ui_kit::Button::Ghost)
+                    .backing_on_hover_text(tr!("sketch_panel.change_plane_tip", plane = &value))
+            });
+            crate::panel_runtime::register_content_focus(ui.ctx(), &button);
+            crate::scenario::publish_target("sketch_palette:plane", button.rect.intersect(ui.clip_rect()));
+            plane_hovered = button.hovered();
+            plane_clicked = button.clicked();
+        }
         if open_ends > 0 {
             let text = tr!("sketch.open_ends", count = &open_ends.to_string());
             ui.label(egui::RichText::new(text).size(t.font_small).color(t.warning)).backing_on_hover_text(tr!(app, "ui.open_ends_tip"));
@@ -805,7 +820,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             let segments = LINE_TYPES.map(|(key, icon, name)| {
                 let name = app.tr_label(name);
                 let tip = if has_curves { tr!("sketch.make_selection", linetype = name) } else { tr!("sketch.draw_curves", linetype = name) };
-                crate::ui_kit::IconSegment { key, icon, tip }
+                crate::ui_kit::IconSegment { key, icon, tip, enabled: true }
             });
             let mut selected = row_types.iter().position(|on| *on).unwrap_or(usize::MAX);
             if crate::ui_kit::segmented_icons(ui, &mut selected, &segments, &row_types) {
@@ -952,6 +967,18 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if toggle_selected_only {
         app.ui.constraint_glyphs_selected_only = !selected_only;
     }
+    if let Some(sketch) = app.session.active_sketch {
+        let owner = (app.session.uid, sketch);
+        let hover = plane_hovered.then_some(owner);
+        if app.hovered_sketch_plane != hover {
+            app.hovered_sketch_plane = hover;
+            ctx.request_repaint();
+        }
+        if change_plane_confirmed(&ctx, owner, plane_clicked) {
+            app.leave_sketch("sketch.finish", Some(owner));
+            return;
+        }
+    }
     if let Some(choice) = chosen_open_view {
         app.ui.sketch_open_view = choice;
     }
@@ -1046,6 +1073,22 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     } else if cancel {
         app.cancel_sketch();
     }
+}
+
+/// Choosing a new support needs the model picker. Make finishing the current edit explicit
+/// and let the normal Redefine Sketch Plane panel preview the change before applying it.
+fn change_plane_confirmed(ctx: &egui::Context, owner: (u64, u64), clicked: bool) -> bool {
+    use crate::ui_kit::{Action, Confirm};
+    let id = egui::Id::unique(("sketch_palette_plane", owner));
+    if !clicked && !ctx.data(|data| data.get_temp::<bool>(id).unwrap_or(false)) {
+        return false;
+    }
+    let (closed, action) =
+        Confirm::new(id, "plane", tr!("cmd.sketch_redefine")).actions(tr!("ui.finish_sketch"), tr!("ui.cancel"), None).show(ctx, true, |ui| {
+            crate::ui_kit::text(ui, tr!("sketch_panel.change_plane_confirm"), crate::ui_kit::Text::Inline);
+        });
+    ctx.data_mut(|data| data.insert_temp(id, !closed && action == Action::None));
+    action == Action::Ok
 }
 
 /// The inner margin of the options panel's body, between the panel's edge and its rows: the
