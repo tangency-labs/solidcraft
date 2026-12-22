@@ -4007,17 +4007,24 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         faces: Vec<Position>,
     },
-    /// The face at `face` restored towards its surface: the inner loops at the `holes` points
-    /// taken away (every one when `None`; none when empty), and with `outer` its outer boundary
-    /// back at the surface's natural bounds (an analytic surface's: the face's own span; with
-    /// `full` too, a surface of revolution grown to its full turn and poles where it closes). A
-    /// new surface body; with `in_place`, a surface body's face is untrimmed where it is.
+    /// The face at `face`, and each of `additional_faces`, restored towards its surface: the
+    /// inner loops at the `holes` points taken away (every one when `None`; none when empty), and
+    /// with `outer` its outer boundary back at the surface's natural bounds (an analytic
+    /// surface's: the face's own span; with `full` too, a surface of revolution grown to its full
+    /// turn and poles where it closes). A new surface body per face; with `in_place`, a surface
+    /// body's faces are untrimmed where they are. One feature: a face that can't be untrimmed
+    /// fails it whole (#34052).
     SurfaceUntrim {
         // The face is picked (and named); the holes are picked by points on their edges.
         #[walk(picks_faces)]
         face: FaceAt,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         holes: Option<Vec<Position>>,
+        /// More faces untrimmed alike, in pick order, each on its own body (#34052). Empty in
+        /// features saved before and in one-face Untrims, which save as before.
+        #[walk(picks_faces)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        additional_faces: Vec<FaceAt>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         outer: bool,
         /// With `outer`: the outer boundary full (`outer: "full"`, #34053). Absent in features

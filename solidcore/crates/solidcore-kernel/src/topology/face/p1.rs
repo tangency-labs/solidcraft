@@ -3827,7 +3827,49 @@ pub fn delete_inner_loop(
     l: LoopId,
 ) -> Result<()> {
     brep_p3::with_caller_identities_for(k, b, env, None, 0, |k, b, env| {
-        delete_inner_loop_in(k, b, env, f, l)
+        delete_inner_loop_in(k, b, env, f, l, false)
+    })
+}
+
+/// Not upstream (tangency-labs/solidcraft#34054): [`delete_inner_loop`] where the loop's edges
+/// may also be used by other faces (a patch sewn into the hole). This face's edge uses and
+/// vertex uses of the loop go, as [`delete_inner_loop`] deletes them; an edge or vertex another
+/// face still uses stays, with that face's uses (an edge of two faces becomes a lamina edge of
+/// the other), as `DeleteFace` leaves the edges it shares. The shells are not split: a face
+/// the loop alone joined to this one is still in its shell
+/// ([`crate::topology::brep::p3::split_disconnected_shells`] splits them).
+///
+/// # Errors
+///
+/// As [`delete_inner_loop`], but for a loop edge used by other faces: `SM_ERR`
+/// ([`TopologyFailure::LoopEdgeNotLamina`]) only where this face uses the edge other than
+/// through the loop (twice, or in another of its loops); nothing has changed then.
+pub fn delete_inner_loop_keeping_shared_edges(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut crate::topology::edge::NotifyEnv<'_>,
+    f: FaceId,
+    l: LoopId,
+) -> Result<()> {
+    brep_p3::with_caller_identities_for(k, b, env, None, 0, |k, b, env| {
+        delete_inner_loop_in(k, b, env, f, l, true)
+    })
+}
+
+/// [`delete_inner_loop_keeping_shared_edges`] through the kernel context's callbacks, as
+/// [`delete_inner_loop_with_kernel_callbacks`].
+///
+/// # Errors
+///
+/// As [`delete_inner_loop_keeping_shared_edges`].
+pub fn delete_inner_loop_keeping_shared_edges_with_kernel_callbacks(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    l: LoopId,
+) -> Result<()> {
+    brep_p3::with_kernel_callbacks(k, b, |k, b, env| {
+        delete_inner_loop_keeping_shared_edges(k, b, env, f, l)
     })
 }
 
@@ -3848,13 +3890,16 @@ pub fn delete_inner_loop_with_kernel_callbacks(
     brep_p3::with_kernel_callbacks(k, b, |k, b, env| delete_inner_loop(k, b, env, f, l))
 }
 
-/// [`delete_inner_loop`] once the identities are checked and seeded.
+/// [`delete_inner_loop`] once the identities are checked and seeded; with `keep_shared`, the
+/// edges and vertices other faces still use stay
+/// ([`delete_inner_loop_keeping_shared_edges`]).
 fn delete_inner_loop_in(
     k: &mut Kernel,
     b: &mut Brep,
     env: &mut crate::topology::edge::NotifyEnv<'_>,
     f: FaceId,
     l: LoopId,
+    keep_shared: bool,
 ) -> Result<()> {
     // Check that this loop is indeed in this Face, and that it's not an outer loop.
     let face_loops = fp2::loops(b, f, false, None)?;
@@ -3876,7 +3921,11 @@ fn delete_inner_loop_in(
         .map(|e| e.ok_or_else(|| null("DeleteInnerLoop: edge use without edge")))
         .collect::<Result<Vec<EdgeId>>>()?;
     for &e in &loop_edges {
-        if !crate::topology::edge::is_lamina(b, e)? {
+        if crate::topology::edge::is_lamina(b, e)? {
+            continue;
+        }
+        // Kept for the other faces: an edge this face uses only through the loop's two uses.
+        if !keep_shared || uses_on_face(b, e, f)? != 2 {
             return Err(SolidError::topology(OP, TopologyFailure::LoopEdgeNotLamina));
         }
     }
@@ -3931,7 +3980,10 @@ fn delete_inner_loop_in(
         }
     }
     for e in loop_edges {
-        crate::topology::edge::destroy(k, b, e, env)?; // Also deletes: its curve.
+        // (another face's edge, with `keep_shared`, keeps its uses and its curve)
+        if b.edge(e).is_ok_and(|r| r.edgeuses.is_empty()) {
+            crate::topology::edge::destroy(k, b, e, env)?; // Also deletes: its curve.
+        }
     }
 
     // Finally, remove the Loop.
@@ -3942,6 +3994,17 @@ fn delete_inner_loop_in(
         destroy_loop_record(k, b, env, EntityRef::Loopuse(lu))?;
     }
     destroy_loop_record(k, b, env, EntityRef::Loop(l))
+}
+
+/// How many of edge `e`'s uses lie on face `f`.
+fn uses_on_face(b: &Brep, e: EdgeId, f: FaceId) -> Result<usize> {
+    let mut n = 0usize;
+    for eu in b.edge(e)?.edgeuses.clone() {
+        if eu1::face(b, eu)? == Some(f) {
+            n = n.saturating_add(1);
+        }
+    }
+    Ok(n)
 }
 
 /// The data of the face's edit notifications: the face and `SM_NO_GET_BREP(this)`.

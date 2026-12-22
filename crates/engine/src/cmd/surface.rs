@@ -141,7 +141,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_untrim")
         .contract(&UNTRIM_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("face: {body, point}; holes?: all|[[x,y,z]] (points on the inner loops to remove; default: all); outer?: bool|\"full\" (restore the outer boundary to the surface's natural bounds: a free-form surface's own, an analytic surface's span of the face; \"full\": a cylinder, cone, sphere or torus goes on past the face's span to its full turn, and a sphere to its poles, a cylinder or cone keeping its height); in_place?: bool (untrim a surface body's face where it is; a solid's face is always copied out). A surface body; the face keeps its name", feature_common_doc!())),
+        .params(concat!("face: {body, point}, or faces: [{body, point}, ...] (1–1000 faces, of one body or several, untrimmed alike in one feature: each its own new surface body, or each where it is with in_place; one that can't be untrimmed refuses the whole feature, naming it; two picks on one face untrim it once, with a warning); holes?: all|[[x,y,z]] (points on the inner loops to remove, with one face only; default: all); outer?: bool|\"full\" (restore the outer boundary to the surface's natural bounds: a free-form surface's own, an analytic surface's span of the face; \"full\": a cylinder, cone, sphere or torus goes on past the face's span to its full turn, and a sphere to its poles, a cylinder or cone keeping its height); in_place?: bool (untrim a surface body's face where it is; a solid's face is always copied out). A surface body; the face keeps its name", feature_common_doc!())),
     CommandSpec::new("surface.unstitch", "Unstitch", crate::checked!("surface.unstitch", unstitch)).begins_edit()
         .at("SURFACE", "MODIFY")
         .icon("surface_unstitch")
@@ -448,14 +448,44 @@ fn reverse_normal(s: &mut Session, p: &Value) -> Result<Value> {
     add_feature(s, p, FeatureKind::ReverseNormal { body: BodyName(body), faces: faces.into_iter().map(Position).collect() })
 }
 
-fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "surface.untrim";
-    let face = p.get("face").ok_or_else(|| bad(cmd, "`face` is required: {body, point}"))?;
+/// One face Untrim takes, `{body, point}`, in the order its parts are checked: `face`'s messages.
+fn untrim_face(s: &Session, face: &Value, cmd: &str) -> Result<(String, cad_values::Vec3)> {
+    if face.is_array() {
+        return Err(bad(cmd, crate::schema::surface::UNTRIM_FACE_LIST));
+    }
     let body = face.get("body").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`face.body` must name a body"))?.to_string();
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
     let point = face.get("point").and_then(vec3).ok_or_else(|| bad(cmd, "`face.point` must be [x, y, z] on the face"))?;
+    Ok((body, point))
+}
+
+/// Untrim's `faces` (#34052): 1 to 1000 faces, each `{body, point}` on a body there is.
+fn untrim_faces(s: &Session, faces: &Value, cmd: &str) -> Result<Vec<(String, cad_values::Vec3)>> {
+    use crate::schema::surface::{MAX_UNTRIM_FACES, UNTRIM_FACES_FORM};
+    let list = faces.as_array().filter(|l| (1..=MAX_UNTRIM_FACES).contains(&l.len())).ok_or_else(|| bad(cmd, UNTRIM_FACES_FORM))?;
+    let picks: Vec<(String, cad_values::Vec3)> = list
+        .iter()
+        .map(|f| Some((f.get("body")?.as_str()?.to_string(), f.get("point").and_then(vec3)?)))
+        .collect::<Option<_>>()
+        .ok_or_else(|| bad(cmd, UNTRIM_FACES_FORM))?;
+    if let Some((body, _)) = picks.iter().find(|(body, _)| s.model.state().body(body).is_none()) {
+        return Err(bad(cmd, format!("no body `{body}`")));
+    }
+    Ok(picks)
+}
+
+fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "surface.untrim";
+    let face = p.get("face").map(|face| untrim_face(s, face, cmd)).transpose()?;
+    let faces = p.get("faces").map(|faces| untrim_faces(s, faces, cmd)).transpose()?;
+    let picks = match (face, faces) {
+        (Some(_), Some(_)) => return Err(bad(cmd, "give `face` or `faces`, not both")),
+        (Some(face), None) => vec![face],
+        (None, Some(faces)) => faces,
+        (None, None) => return Err(bad(cmd, "`face` is required: {body, point} (or `faces`: a list of them)")),
+    };
     let holes = match p.get("holes") {
         None | Some(Value::Null) => None,
         Some(Value::String(all)) if all == "all" => None,
@@ -468,6 +498,10 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(_) => return Err(bad(cmd, "`holes` must be \"all\" or a list of points [x, y, z] on the inner loops")),
     };
+    // A hole's point picks a hole of the one face it is on: with several faces, every hole or none.
+    if picks.len() > 1 && holes.as_ref().is_some_and(|h| !h.is_empty()) {
+        return Err(bad(cmd, "points in `holes` pick holes of one face: with several faces, give `holes` \"all\" or []"));
+    }
     // `true` or `false`, or "full" (#34053): the span grown to the full turn where it closes
     let (outer, full) = match p.get("outer") {
         Some(Value::String(full)) if full == "full" => (true, true),
@@ -479,19 +513,27 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let in_place = bool_(p, "in_place").unwrap_or(false);
     // Only a surface's face is untrimmed where it is; a copy is made where the sheet is shown.
-    let (mut point, mut holes) = (point, holes);
-    if in_place
-        && s.model.state().body(&body).is_some_and(|b| b.body.is_surface())
-        && let Some(m) = pick_on_body(s, &body, cmd)?
-    {
-        point = solidcraft_doc::apply_point(&m, point);
-        for h in holes.iter_mut().flatten() {
-            *h = solidcraft_doc::apply_point(&m, *h);
+    let mut faces = Vec::with_capacity(picks.len());
+    let mut holes = holes;
+    for (body, mut point) in picks {
+        if in_place
+            && s.model.state().body(&body).is_some_and(|b| b.body.is_surface())
+            && let Some(m) = pick_on_body(s, &body, cmd)?
+        {
+            point = solidcraft_doc::apply_point(&m, point);
+            // Hole points go with the one face they may be given with.
+            for h in holes.iter_mut().flatten() {
+                *h = solidcraft_doc::apply_point(&m, *h);
+            }
         }
+        faces.push(FaceAt { body: BodyName(body), point: Position(point) });
     }
+    let mut faces = faces.into_iter();
+    let face = faces.next().ok_or_else(|| bad(cmd, "`face` is required: {body, point}"))?;
     let kind = FeatureKind::SurfaceUntrim {
-        face: FaceAt { body: BodyName(body), point: Position(point) },
+        face,
         holes: holes.map(|h| h.into_iter().map(Position).collect()),
+        additional_faces: faces.collect(),
         outer,
         full,
         in_place,
@@ -718,15 +760,20 @@ fn pick_frame(s: &Session, mut kind: FeatureKind) -> FeatureKind {
     let kept = match (old, &kind) {
         (Some(SurfaceOffset { body: a, faces: x, shown_pick, .. }), SurfaceOffset { body: b, faces: y, .. }) if a == b && x == y => Some(*shown_pick),
         (Some(SurfaceRuled { body: a, edges: x, shown_pick, .. }), SurfaceRuled { body: b, edges: y, .. }) if a == b && x == y => Some(*shown_pick),
-        (Some(SurfaceUntrim { face: a, shown_pick, .. }), SurfaceUntrim { face: b, .. }) if a == b => Some(*shown_pick),
+        (Some(SurfaceUntrim { face: a, additional_faces: x, shown_pick, .. }), SurfaceUntrim { face: b, additional_faces: y, .. })
+            if a == b && x == y =>
+        {
+            Some(*shown_pick)
+        }
         (Some(Patch { body: a, edges: x, shown_pick, .. }), Patch { body: b, edges: y, .. }) if a == b && x == y => Some(*shown_pick),
         _ => None,
     };
     let shown = kept.unwrap_or_else(|| {
-        let body: Option<&str> = match &kind {
-            SurfaceOffset { body, .. } | Patch { body, .. } => body.as_ref().map(|b| &**b),
-            SurfaceRuled { body, .. } => Some(body),
-            SurfaceUntrim { face, .. } => Some(&face.body),
+        // Several faces of an Untrim (#34052): apart when any of their bodies is.
+        let bodies: Option<Vec<&str>> = match &kind {
+            SurfaceOffset { body, .. } | Patch { body, .. } => body.as_ref().map(|b| vec![&**b]),
+            SurfaceRuled { body, .. } => Some(vec![body]),
+            SurfaceUntrim { face, additional_faces, .. } => Some(std::iter::once(face).chain(additional_faces).map(|f| &*f.body).collect()),
             _ => None,
         };
         let Some(inverse) = solidcraft_doc::mat_inverse(&s.placed_document().component_transform(s.active_component)) else {
@@ -734,8 +781,8 @@ fn pick_frame(s: &Session, mut kind: FeatureKind) -> FeatureKind {
         };
         let frames = s.body_frames();
         let apart = |m: &solidcraft_doc::Mat| !solidcraft_doc::is_identity(&solidcraft_doc::mat_mul(&inverse, m));
-        match body {
-            Some(body) => frames.iter().find(|(_, own, _)| own == body).is_some_and(|(_, _, m)| apart(m)),
+        match bodies {
+            Some(bodies) => bodies.iter().any(|body| frames.iter().find(|(_, own, _)| own == body).is_some_and(|(_, _, m)| apart(m))),
             None => frames.iter().any(|(_, _, m)| apart(m)),
         }
     });
@@ -6741,6 +6788,353 @@ mod tests {
         let reply = run(&mut s, "surface.untrim", json!({"face": {"body": "Plate", "point": [5.0, 5.0, 2.0]}, "outer": "full", "body_name": "Top"}));
         assert!(reply["warning"].as_str().is_some_and(|w| w.contains("restored to the face's span")), "{reply}");
         assert!((area(&s, "Top") - 800.0).abs() < 1e-6, "{}", area(&s, "Top"));
+    }
+
+    /// #34052's two sheets: a 20 × 20 square patch on z = `z` named `name`, with the Ø10 circle
+    /// round (10, 10) trimmed out when `holed`: area 400 − 25π (321.460), else 400.
+    fn untrim_sheet(s: &mut Session, name: &str, z: f64, holed: bool) {
+        let sketch = format!("S{name}");
+        run(s, "sketch.create", json!({"plane": "XY", "offset": z, "name": sketch}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": sketch, "body_name": name}));
+        if holed {
+            let hole = format!("H{name}");
+            run(s, "sketch.create", json!({"plane": "XY", "offset": z, "name": hole}));
+            run(s, "sketch.circle.center", json!({"center": [10, 10], "diameter": 10}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.trim", json!({"body": name, "curves": {"sketch": hole}, "keep": [2, 2, z]}));
+        }
+    }
+
+    /// The area of a 20 × 20 square with a Ø10 hole: 400 − 25π = 321.460.
+    fn holed_square() -> f64 {
+        400.0 - 25.0 * std::f64::consts::PI
+    }
+
+    /// #34054's sheet: A, the 20 × 20 square with its Ø10 hole (400 − 25π), and `filler` made by
+    /// `make` from the hole's sketch `H` and sewn into the hole: one body A.
+    fn sewn_into_the_hole(s: &mut Session, make: &str, params: Value) {
+        untrim_sheet(s, "A", 0.0, true);
+        let mut p = params;
+        p["sketch"] = json!("HA");
+        p["body_name"] = json!("Filler");
+        run(s, make, p);
+        run(s, "surface.stitch", json!({"bodies": ["A", "Filler"], "allow_open": true}));
+        let st = s.world_state().unwrap();
+        assert!(st.body("Filler").is_none() && st.body("A").unwrap().body.is_surface(), "one sheet A");
+    }
+
+    /// #34054, the issue's design: a Ø10 disc patched into the hole lies on the square's plane, so
+    /// Untrim in place merges it in: one face of 20 · 20 = 400 mm², nothing said. 0.68.0 refused
+    /// ("another face uses its hole's edges"). The outer boundary restored too gives the same face
+    /// (the square is its own span).
+    #[test]
+    fn untrim_in_place_merges_a_disc_sewn_into_the_hole() {
+        for outer in [false, true] {
+            let mut s = Session::default();
+            sewn_into_the_hole(&mut s, "surface.patch", json!({}));
+            let reply = run(&mut s, "surface.untrim", json!({"face": {"body": "A", "point": [2, 2, 0]}, "in_place": true, "outer": outer}));
+            assert!(reply["warning"].is_null(), "{outer}: {reply}");
+            assert!((area(&s, "A") - 400.0).abs() < 1e-9, "{outer}: {}", area(&s, "A"));
+            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 1, "{outer}");
+        }
+    }
+
+    /// #34054 with #34052's several faces: the square picked, then the disc sewn into its hole. The
+    /// square's untrim merges the disc into it (one face of 20 · 20 = 400 mm²), so the disc's pick
+    /// now lies on the face already untrimmed: it is untrimmed once, said so, kept and restored
+    /// outer boundary alike (without the outer boundary, a second untrim of the whole square
+    /// would have found no hole and failed the feature).
+    #[test]
+    fn untrim_in_place_of_a_square_and_the_disc_merged_into_it_untrims_once() {
+        for outer in [false, true] {
+            let mut s = Session::default();
+            sewn_into_the_hole(&mut s, "surface.patch", json!({}));
+            let faces = json!([{"body": "A", "point": [2, 2, 0]}, {"body": "A", "point": [10, 10, 0]}]);
+            let reply = run(&mut s, "surface.untrim", json!({"faces": faces, "in_place": true, "outer": outer}));
+            let said = reply["warning"].as_str().unwrap_or_default();
+            assert!(said.contains("merged into its own face: it is untrimmed with that face"), "{outer}: {reply}");
+            assert!((area(&s, "A") - 400.0).abs() < 1e-9, "{outer}: {}", area(&s, "A"));
+            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 1, "{outer}");
+        }
+    }
+
+    /// #34054 with #34052's several faces: a pick is followed to its own face, not to one an
+    /// earlier pick's untrim grew over its point. The 20 × 20 square cut along its diagonal into
+    /// two triangles sewn together, with a wall 5 high standing on the side x = 0: each triangle's
+    /// span is the whole square, so untrimming the first with its outer boundary restored covers
+    /// the second, which is still untrimmed: 2 · 400 and the wall's 100, picked in either order.
+    /// No pick is said to be merged, and the faces left free have the names they had in the sheet,
+    /// not places (`A:face:0`) in a body made on the way.
+    #[test]
+    fn untrim_in_place_follows_each_pick_to_its_own_face() {
+        for flip in [false, true] {
+            let mut s = Session::default();
+            for (name, points) in [("A", json!([[0, 0], [20, 0], [20, 20]])), ("B", json!([[0, 0], [20, 20], [0, 20]]))] {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": format!("S{name}")}));
+                run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": format!("S{name}"), "body_name": name}));
+            }
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SW"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]], "ids": ["side"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "SW", "curves": ["side"], "distance": 5, "body_name": "W"}));
+            run(&mut s, "surface.stitch", json!({"bodies": ["A", "B", "W"], "allow_open": true}));
+            let st = s.world_state().unwrap();
+            assert_eq!((st.bodies.len(), st.body("A").unwrap().body.face_count()), (1, 3));
+            assert!((area(&s, "A") - 500.0).abs() < 1e-6, "{}", area(&s, "A"));
+            let mut faces = vec![json!({"body": "A", "point": [15, 5, 0]}), json!({"body": "A", "point": [5, 15, 0]})];
+            if flip {
+                faces.reverse();
+            }
+            let reply = run(&mut s, "surface.untrim", json!({"faces": faces, "in_place": true, "outer": true}));
+            let said = reply["warning"].as_str().unwrap_or_default();
+            assert!(!said.contains("merged") && !said.contains("already picked"), "flip {flip}: {said}");
+            // the triangle sewn to the one untrimmed first (patches F2 and F4), and the wall (F6)
+            let other = if flip { "F2:face:0" } else { "F4:face:0" };
+            let named = [format!("face {other}"), "face F6:side:side".into(), "of `A` are left with free edges".into()];
+            assert!(named.iter().all(|n| said.contains(n)) && said.matches("face F").count() == 2, "flip {flip}: {said}");
+            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 3, "flip {flip}");
+            assert!((area(&s, "A") - 900.0).abs() < 1e-6, "flip {flip}: {}", area(&s, "A"));
+        }
+    }
+
+    /// #34054: a tube (radius 5, 5 high) extruded from the hole's circle and sewn into it is not on
+    /// the plane: Untrim in place restores the square (400) and keeps the tube (2π · 5 · 5 = 50π),
+    /// its bottom edge free, and says so naming the tube's face and body A.
+    #[test]
+    fn untrim_in_place_leaves_a_tube_sewn_into_the_hole_free_and_says_so() {
+        let mut s = Session::default();
+        sewn_into_the_hole(&mut s, "surface.extrude", json!({"distance": 5}));
+        let reply = run(&mut s, "surface.untrim", json!({"face": {"body": "A", "point": [2, 2, 0]}, "in_place": true}));
+        let said = reply["warning"].as_str().unwrap_or_default();
+        assert!(said.contains("of `A` is left with free edges where it was sewn to the untrimmed face"), "{reply}");
+        assert!(said.starts_with("Untrim: face "), "{said}");
+        let want = 400.0 + 50.0 * std::f64::consts::PI;
+        assert!((area(&s, "A") - want).abs() < want * 1e-3, "{} vs {want}", area(&s, "A")); // (measured on meshes)
+        assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 2);
+    }
+
+    /// #34054: 0.69.0 untrimmed the issue's sheet in place with its outer boundary restored by
+    /// leaving the disc sewn into the hole free over the restored square: two faces, 400 + 25π
+    /// (478.540). Opened here, the design shows what 0.69.0 saved, the recheck says it came out
+    /// differently, and undo shows it rebuilt: the disc merged in, one face of 400 mm² (derived in
+    /// [`untrim_in_place_merges_a_disc_sewn_into_the_hole`]).
+    #[test]
+    fn an_untrim_in_place_over_a_sewn_disc_saved_by_0_69_0_says_it_came_out_differently() {
+        let saved = 400.0 + 25.0 * std::f64::consts::PI;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/untrim-sewn-disc-outer-0.69.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        assert!((area(&opened, "A") - saved).abs() < 1e-6, "shown as 0.69.0 saved it at first: {}", area(&opened, "A"));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        run(&mut opened, "edit.undo", json!({}));
+        assert!((area(&opened, "A") - 400.0).abs() < 1e-9, "rebuilt as built here: {}", area(&opened, "A"));
+        assert_eq!(opened.world_state().unwrap().body("A").unwrap().body.face_count(), 1);
+    }
+
+    /// #34052, the issue's design: sheets A (z = 0) and B (z = 30), each 400 − 25π with its hole,
+    /// untrimmed in place by one feature with `faces`: both whole squares again, 20 · 20 = 400,
+    /// still two bodies. One undo step takes both back, redo restores both; the saved feature
+    /// keeps the first face as `face` and the other in `additional_faces`, each face named on its
+    /// own body, and the design reopens to the same. A one-face Untrim saves no
+    /// `additional_faces`.
+    #[test]
+    fn untrim_two_holed_sheets_in_one_feature() {
+        let mut s = Session::default();
+        untrim_sheet(&mut s, "A", 0.0, true);
+        untrim_sheet(&mut s, "B", 30.0, true);
+        let holed = holed_square();
+        for name in ["A", "B"] {
+            assert!((area(&s, name) - holed).abs() < holed * 1e-3, "{name}: {}", area(&s, name)); // (measured on meshes)
+        }
+        let before = s.doc.features.len();
+        let name_at = |s: &Session, body: &str, z: f64| {
+            solidcraft_doc::naming::face_name_at_body(s.model.state().body(body).unwrap(), cad_values::Vec3::new(2.0, 2.0, z)).unwrap()
+        };
+        let names = vec![name_at(&s, "A", 0.0), name_at(&s, "B", 30.0)];
+        let faces = json!([{"body": "A", "point": [2, 2, 0]}, {"body": "B", "point": [2, 2, 30]}]);
+        let reply = run(&mut s, "surface.untrim", json!({"faces": faces, "in_place": true}));
+        assert!(reply["warning"].is_null(), "{reply}");
+        assert_eq!(s.doc.features.len(), before + 1, "one feature");
+        let whole = |s: &Session| ["A", "B"].map(|name| area(s, name));
+        for a in whole(&s) {
+            assert!((a - 400.0).abs() < 1e-6, "{a}");
+        }
+        assert_eq!(s.world_state().unwrap().bodies.len(), 2, "untrimmed where they are");
+        let f = s.doc.features.last().unwrap();
+        let FeatureKind::SurfaceUntrim { face, additional_faces, .. } = &f.kind else { panic!("{:?}", f.kind) };
+        assert_eq!((face.body.as_ref(), additional_faces.len()), ("A", 1));
+        assert_eq!(additional_faces.first().map(|f| f.body.as_ref()), Some("B"));
+        assert_eq!(f.face_names, names, "each face named on its own body");
+        assert_eq!(vec![name_at(&s, "A", 0.0), name_at(&s, "B", 30.0)], names, "the faces keep their names");
+        let saved = serde_json::to_value(&f.kind).unwrap();
+        assert_eq!((saved["face"]["body"].as_str(), saved["additional_faces"][0]["body"].as_str()), (Some("A"), Some("B")), "{saved}");
+        run(&mut s, "edit.undo", json!({}));
+        for a in whole(&s) {
+            assert!((a - holed).abs() < holed * 1e-3, "{a}");
+        }
+        run(&mut s, "edit.redo", json!({}));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for a in whole(&s).into_iter().chain(whole(&cold)) {
+            assert!((a - 400.0).abs() < 1e-6, "{a}");
+        }
+        // One face, by `faces` or `face`, saves as before: no `additional_faces`.
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "surface.untrim", json!({"faces": [{"body": "A", "point": [2, 2, 0]}], "in_place": true}));
+        let one = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
+        assert!(one.get("additional_faces").is_none(), "{one}");
+        assert!((area(&s, "A") - 400.0).abs() < 1e-6 && (area(&s, "B") - holed).abs() < holed * 1e-3);
+    }
+
+    /// Faces of different kinds of body in one Untrim, in place: sheet A's (z = 0, 400 − 25π) is
+    /// untrimmed where it is, to 400; the solid plate's top (40 × 20 with three holes) is copied
+    /// out as a new sheet, `Top`, the whole 40 · 20 = 800 rectangle, and the plate stays. Copies
+    /// without `in_place`: one new sheet for each face, named in pick order, A left as it was.
+    #[test]
+    fn untrim_faces_of_a_sheet_and_a_solid() {
+        let mut s = Session::default();
+        plate_with_three_holes(&mut s);
+        untrim_sheet(&mut s, "A", -10.0, true);
+        let faces = json!([{"body": "A", "point": [2, 2, -10]}, {"body": "Plate", "point": [5, 5, 2]}]);
+        run(&mut s, "surface.untrim", json!({"faces": faces.clone(), "in_place": true, "body_name": "Top"}));
+        assert!((area(&s, "A") - 400.0).abs() < 1e-6, "{}", area(&s, "A"));
+        assert!((area(&s, "Top") - 800.0).abs() < 1e-6, "{}", area(&s, "Top"));
+        let st = s.world_state().unwrap();
+        assert_eq!(st.bodies.len(), 3, "A in place, the plate, its top copied out");
+        assert!(!st.body("Plate").unwrap().body.is_surface());
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "surface.untrim", json!({"faces": faces, "body_names": ["A copy", "Top"]}));
+        let holed = holed_square();
+        assert!((area(&s, "A") - holed).abs() < holed * 1e-3, "A stays: {}", area(&s, "A"));
+        assert!((area(&s, "A copy") - 400.0).abs() < 1e-6, "{}", area(&s, "A copy"));
+        assert!((area(&s, "Top") - 800.0).abs() < 1e-6, "{}", area(&s, "Top"));
+    }
+
+    /// Two faces of one sheet untrimmed where they are, one after the other: sheets A (x 0…20) and
+    /// B (x 20…40, the same square 20 along x), each 400 − 25π with its hole, stitched
+    /// into A along x = 20, untrimmed by one feature in place: A one body of the whole 40 · 20 =
+    /// 800, both faces keeping their names. Picked the other way round, the same.
+    #[test]
+    fn untrim_two_faces_of_one_sheet_in_place() {
+        for flip in [false, true] {
+            let mut s = Session::default();
+            untrim_sheet(&mut s, "A", 0.0, true);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SB"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [40, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "SB", "body_name": "B"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "HB"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [30, 10], "diameter": 10}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.trim", json!({"body": "B", "curves": {"sketch": "HB"}, "keep": [22, 2, 0]}));
+            run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true}));
+            let st = s.world_state().unwrap();
+            assert_eq!((st.bodies.len(), st.body("A").unwrap().body.face_count()), (1, 2));
+            let holed = 2.0 * holed_square();
+            assert!((area(&s, "A") - holed).abs() < holed * 1e-3, "{}", area(&s, "A")); // (measured on meshes)
+            let name_at = |s: &Session, x: f64| {
+                solidcraft_doc::naming::face_name_at_body(s.model.state().body("A").unwrap(), cad_values::Vec3::new(x, 2.0, 0.0)).unwrap()
+            };
+            let names = [name_at(&s, 2.0), name_at(&s, 22.0)];
+            let mut faces = vec![json!({"body": "A", "point": [2, 2, 0]}), json!({"body": "A", "point": [22, 2, 0]})];
+            if flip {
+                faces.reverse();
+            }
+            run(&mut s, "surface.untrim", json!({"faces": faces, "in_place": true}));
+            let st = s.world_state().unwrap();
+            assert_eq!((st.bodies.len(), st.body("A").unwrap().body.face_count()), (1, 2), "flip {flip}");
+            assert!((area(&s, "A") - 800.0).abs() < 1e-6, "flip {flip}: {}", area(&s, "A"));
+            assert_eq!([name_at(&s, 2.0), name_at(&s, 22.0)], names, "flip {flip}");
+        }
+    }
+
+    /// Two picks on one face untrim it once and say so: two points on sheet A's face, in place,
+    /// leave A the whole 400; two on the plate's top make one copy (800), not two; with A's face
+    /// too, two copies, whose names the reopened design keeps.
+    #[test]
+    fn untrim_two_picks_on_one_face_untrim_it_once() {
+        let mut s = Session::default();
+        plate_with_three_holes(&mut s);
+        untrim_sheet(&mut s, "A", -10.0, true);
+        let reply = run(
+            &mut s,
+            "surface.untrim",
+            json!({"faces": [{"body": "A", "point": [2, 2, -10]}, {"body": "A", "point": [18, 18, -10]}], "in_place": true}),
+        );
+        assert!(reply["warning"].as_str().is_some_and(|w| w.contains("already picked")), "{reply}");
+        assert!((area(&s, "A") - 400.0).abs() < 1e-6, "{}", area(&s, "A"));
+        let bodies = s.world_state().unwrap().bodies.len();
+        let reply = run(
+            &mut s,
+            "surface.untrim",
+            json!({"faces": [{"body": "Plate", "point": [5, 5, 2]}, {"body": "Plate", "point": [35, 15, 2]}], "body_name": "Top"}),
+        );
+        assert!(reply["warning"].as_str().is_some_and(|w| w.contains("already picked")), "{reply}");
+        assert_eq!(s.world_state().unwrap().bodies.len(), bodies + 1, "one copy");
+        assert!((area(&s, "Top") - 800.0).abs() < 1e-6, "{}", area(&s, "Top"));
+        // Copies with a repeat pick and no names given: the two bodies made keep their names
+        // when the design is reopened (named in the order made, as the session pins them).
+        let names = |s: &Session| -> Vec<String> { s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect() };
+        let plate = |x: f64| json!({"body": "Plate", "point": [x, 5, 2]});
+        run(&mut s, "surface.untrim", json!({"faces": [plate(5.0), plate(35.0), {"body": "A", "point": [2, 2, -10]}], "outer": true}));
+        let made = names(&s);
+        assert_eq!(made.len(), bodies + 3, "{made:?}");
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(names(&cold), made);
+    }
+
+    /// A face that can't be untrimmed refuses the whole feature, naming it: sheet C has no hole
+    /// and its outer boundary is kept, so with A's it is refused, `C` named, and A keeps its hole
+    /// (no feature, nothing changed). The command refuses `face` and `faces` together, a list as
+    /// `face` (pointing to `faces`), an empty or malformed `faces`, a body there isn't, and hole
+    /// points with several faces.
+    #[test]
+    fn untrim_refuses_the_whole_feature_for_one_face() {
+        let mut s = Session::default();
+        untrim_sheet(&mut s, "A", 0.0, true);
+        untrim_sheet(&mut s, "C", 60.0, false);
+        let before = s.doc.features.len();
+        let a = json!({"body": "A", "point": [2, 2, 0]});
+        let c = json!({"body": "C", "point": [2, 2, 60]});
+        let e = s.execute("surface.untrim", &json!({"faces": [a, c], "in_place": true})).unwrap_err().to_string();
+        assert!(e.contains("`C`") && e.contains("no holes"), "{e}");
+        assert_eq!(s.doc.features.len(), before);
+        let holed = holed_square();
+        assert!((area(&s, "A") - holed).abs() < holed * 1e-3, "{}", area(&s, "A"));
+        for (bad, says) in [
+            (json!({"face": a, "faces": [c]}), "not both"),
+            (json!({"face": [a, c]}), "`faces`"),
+            (json!({"faces": []}), "1 to 1000"),
+            (json!({"faces": null}), "1 to 1000"),
+            (json!({"faces": [{"body": "A"}]}), "1 to 1000"),
+            (json!({"faces": [a, {"body": "Nope", "point": [0, 0, 0]}]}), "no body `Nope`"),
+            (json!({"faces": [a, c], "holes": [[15, 10, 0]]}), "one face"),
+        ] {
+            let e = s.execute("surface.untrim", &bad).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+        assert_eq!(s.doc.features.len(), before);
+    }
+
+    /// `outer` is each face's: A's flat face and the quarter cylinder QC (#34053: radius 10, 90°,
+    /// 20 tall) untrimmed in place with `outer: "full"` give A its span, the whole 400 square,
+    /// and QC the whole cylinder, 2π · 10 · 20 = 400π; the warning names A alone.
+    #[test]
+    fn untrim_full_goes_to_each_face() {
+        let mut s = Session::default();
+        untrim_sheet(&mut s, "A", -10.0, true);
+        quarter_cylinder(&mut s, "QC");
+        let faces = json!([{"body": "A", "point": [2, 2, -10]}, {"body": "QC", "point": [7.0710678, 7.0710678, 10.0]}]);
+        let reply = run(&mut s, "surface.untrim", json!({"faces": faces, "outer": "full", "in_place": true}));
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("`A`") && !warning.contains("`QC`"), "{reply}");
+        let pi = std::f64::consts::PI;
+        assert!((area(&s, "A") - 400.0).abs() < 1e-6, "{}", area(&s, "A"));
+        assert!((area(&s, "QC") - 400.0 * pi).abs() < 400.0 * pi * 1e-3, "{}", area(&s, "QC")); // (measured on meshes)
     }
 
     #[cfg(feature = "solidcore")]

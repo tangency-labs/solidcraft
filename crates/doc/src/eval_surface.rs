@@ -1453,63 +1453,257 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, shown_pick } => {
-            let i = st.bodies.iter().position(|b| b.name == face.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", face.body)))?;
-            let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let hole_points = holes.as_ref().map(|points| crate::plain(points));
-            // A surface body's face is untrimmed where it is when asked; a solid's is copied out.
-            let replace = *in_place && mb.body.is_surface();
-            // Full on a face that isn't held as a cylinder, cone, sphere or torus restores its span:
-            // said so (#34053).
-            let span_only = std::cell::Cell::new(false);
-            let build = |mb: &ModelBody| -> Result<Traced> {
-                let fi = crate::appearance::face_index_at(mb, face.point.0)
-                    .ok_or_else(|| DocError::Invalid(format!("Untrim: no face of {} at {}", mb.name, face.point.0)))?;
-                if *outer && *full {
-                    // as the kernel decides: a face held as its analytic cylinder, cone, sphere or
-                    // torus, not a spline found to be one
-                    use kernel::FaceSurface as S;
-                    let analytic =
-                        matches!(kernel::face_surface(&mb.body, fi), Some(S::Cylinder { .. } | S::Cone { .. } | S::Sphere { .. } | S::Torus { .. }));
-                    span_only.set(!analytic || kernel::face_label(&mb.body, fi) == kernel::FaceLabel::Spline);
-                }
-                let which = match &hole_points {
-                    None => kernel::UntrimHoles::All,
-                    Some(points) => kernel::UntrimHoles::At(points),
-                };
-                let outer = match (*outer, *full) {
-                    (true, true) => kernel::UntrimOuter::Full,
-                    (o, _) => o.into(),
-                };
-                Ok(mb.traced().then(kernel::untrim(&mb.body, fi, which, outer, replace)?))
+        FeatureKind::SurfaceUntrim { face, holes, additional_faces, outer, full, in_place, shown_pick } => {
+            let picks: Vec<&FaceAt> = std::iter::once(face).chain(additional_faces).collect();
+            let outer = match (*outer, *full) {
+                (true, true) => kernel::UntrimOuter::Full,
+                (o, _) => o.into(),
             };
-            // The body kept stays in its own frame; a new one is made in this feature's.
-            let made = if replace {
-                build(&mb)?
-            } else {
-                from_shown(doc, st, f, *shown_pick, |st| {
-                    build(st.body(&face.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", face.body)))?)
-                })?
-            };
-            if replace {
-                if let Some(slot) = st.bodies.get_mut(i) {
-                    *slot = mb.remade(made);
-                }
-            } else {
-                let name = new_name(st, f, 0);
-                st.bodies.push(ModelBody::traced_new(name, made, f.id));
-            }
-            if span_only.get() {
-                append_warning(
-                    warning,
-                    "Untrim: the face isn't held as a cylinder, cone, sphere or torus, so a full outer boundary is restored to the face's span."
-                        .to_string(),
-                );
-            }
-            Ok(())
+            let ask = UntrimAsk { holes: holes.as_ref().map(|points| crate::plain(points)), outer, in_place: *in_place, shown_pick: *shown_pick };
+            untrim_faces(doc, st, f, &picks, &ask, warning)
         }
         _ => Err(DocError::Invalid("not a surface feature".into())),
     }
+}
+
+/// What an Untrim asks of each of its faces.
+struct UntrimAsk {
+    /// Points on the holes to take away; `None`: every hole.
+    holes: Option<Vec<Vec3>>,
+    outer: kernel::UntrimOuter,
+    in_place: bool,
+    shown_pick: bool,
+}
+
+/// An Untrim face's failure `e` with the face named first (`at`), keeping its kind: a refusal
+/// stays a refusal, a failure a failure, and the wrapper's failure keeps its structured cause (the
+/// face named before the step, as a blend names its edge); a stop, a panic and any other error
+/// pass on as they are.
+fn untrim_pick_error(at: &str, e: DocError) -> DocError {
+    use kernel::KernelError as K;
+    match e {
+        DocError::Kernel(K::Invalid(why)) => DocError::Kernel(K::Invalid(format!("{at}: {why}"))),
+        DocError::Kernel(K::Failed(why)) => DocError::Kernel(K::Failed(format!("{at}: {why}"))),
+        DocError::Kernel(K::Wrapper { call, error, note }) => DocError::Kernel(K::Wrapper { call: format!("{at}: {call}"), error, note }),
+        DocError::Invalid(why) => DocError::Invalid(format!("{at}: {}", why.trim_start_matches("Untrim: "))),
+        e => e,
+    }
+}
+
+/// Untrim's faces `picks` (its `face`, then its `additional_faces`, #34052), each untrimmed as
+/// [`UntrimAsk`] says. A surface body's faces are untrimmed where they are when asked, one after
+/// another on the body (each followed by the kernel's history of the untrims so far, else found
+/// again by its point), and the body replaced once; any other face is copied out as a new
+/// surface body of its own, named in pick order. A pick on a face already picked untrims it once,
+/// said so. Every result is made before the model changes: a face that can't be untrimmed fails
+/// the feature, named, and nothing of it is kept.
+fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&FaceAt], ask: &UntrimAsk, warning: &mut Option<String>) -> Result<()> {
+    let several = picks.len() > 1;
+    // A face's failure, with several faces, says which face, keeping its kind (a refusal stays a
+    // refusal, a failure a failure); a stop, a panic and any other error pass on as they are.
+    let named = |pick: &FaceAt, e: DocError| -> DocError {
+        if !several {
+            return e;
+        }
+        untrim_pick_error(&format!("Untrim: the face of `{}` at {}", pick.body, pick.point.0), e)
+    };
+    let find = |mb: &ModelBody, pick: &FaceAt| -> Result<usize> {
+        crate::appearance::face_index_at(mb, pick.point.0)
+            .ok_or_else(|| DocError::Invalid(format!("Untrim: no face of {} at {}", mb.name, pick.point.0)))
+    };
+    // Full on a face that isn't held as a cylinder, cone, sphere or torus restores its span:
+    // said so (#34053).
+    let mut span_only: Vec<FaceAt> = Vec::new();
+    let mut again: Vec<&FaceAt> = Vec::new();
+    // A pick whose face an earlier pick's untrim in place merged into its own (#34054): that face
+    // is untrimmed once, said so.
+    let mut merged: Vec<&FaceAt> = Vec::new();
+    // The faces an untrim in place left with free edges, by body (#34054): a face sewn into a
+    // hole taken away that isn't on the face's surface, or sewn along a boundary rebuilt.
+    let mut freed: Vec<(String, Vec<String>)> = Vec::new();
+    let mut one = |mb: &ModelBody, fi: usize, pick: &FaceAt, replace: bool| -> Result<(kernel::Body, Vec<usize>)> {
+        if ask.outer == kernel::UntrimOuter::Full {
+            // as the kernel decides: a face held as its analytic cylinder, cone, sphere or
+            // torus, not a spline found to be one
+            use kernel::FaceSurface as S;
+            let analytic =
+                matches!(kernel::face_surface(&mb.body, fi), Some(S::Cylinder { .. } | S::Cone { .. } | S::Sphere { .. } | S::Torus { .. }));
+            if !analytic || kernel::face_label(&mb.body, fi) == kernel::FaceLabel::Spline {
+                span_only.push(pick.clone());
+            }
+        }
+        let which = match &ask.holes {
+            None => kernel::UntrimHoles::All,
+            Some(points) => kernel::UntrimHoles::At(points),
+        };
+        Ok(kernel::untrim_noted(&mb.body, fi, which, ask.outer, replace)?)
+    };
+    // The surface bodies untrimmed where they are, in the order first picked, each with its
+    // picks; every other pick is copied out.
+    let mut in_place: Vec<(usize, Vec<&FaceAt>)> = Vec::new();
+    let mut copied: Vec<&FaceAt> = Vec::new();
+    for &pick in picks {
+        let i = st.bodies.iter().position(|b| b.name == pick.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", pick.body)))?;
+        if !(ask.in_place && st.bodies.get(i).is_some_and(|b| b.body.is_surface())) {
+            copied.push(pick);
+        } else if let Some((_, on)) = in_place.iter_mut().find(|(at, _)| *at == i) {
+            on.push(pick);
+        } else {
+            in_place.push((i, vec![pick]));
+        }
+    }
+    // Untrimmed where they are: each body kept stays in its own frame.
+    let mut remade: Vec<(usize, ModelBody)> = Vec::new();
+    for (i, on) in &in_place {
+        let Some(mb) = st.bodies.get(*i) else { return Err(DocError::Invalid("body".into())) };
+        // Which picks are on one face is told on the body before any is untrimmed: each kept pick
+        // with its face there.
+        let mut kept: Vec<(&FaceAt, usize)> = Vec::new();
+        for &pick in on {
+            let fi = find(mb, pick).map_err(|e| named(pick, e))?;
+            if kept.iter().any(|(_, k)| *k == fi) {
+                again.push(pick);
+            } else {
+                kept.push((pick, fi));
+            }
+        }
+        let mut current = mb.clone();
+        // The faces of `mb` each face of `current` came from, by the history of the untrims so far
+        // (none: a kernel gave none). A pick's face is followed by it, never by the pick's point,
+        // which an outer boundary restored may have grown another face over; and a face left with
+        // free edges is named as on `mb`, as the bodies made on the way have no names yet.
+        let mut from: Option<Vec<Vec<usize>>> = Some((0..mb.body.face_count()).map(|k| vec![k]).collect());
+        // The face of `current` that `pick`'s face `at` of `mb` is now; none once it is gone.
+        let resolve = |current: &ModelBody, from: &Option<Vec<Vec<usize>>>, pick: &FaceAt, at: usize| -> Result<Option<usize>> {
+            match from {
+                Some(from) => Ok(from.iter().position(|faces| faces.contains(&at))),
+                None => find(current, pick).map(Some).map_err(|e| named(pick, e)),
+            }
+        };
+        // the picks untrimmed so far, with their faces
+        let mut done: Vec<(&FaceAt, usize)> = Vec::new();
+        let mut left_free: Vec<String> = Vec::new();
+        for (pick, at) in kept {
+            // gone, or on a face a pick untrimmed before, though first on a face of its own: merged
+            // into that face by its untrim (a face sewn into a hole taken away, on its surface)
+            let Some(fi) = resolve(&current, &from, pick, at)? else {
+                merged.push(pick);
+                continue;
+            };
+            let mut earlier = false;
+            for (d, k) in &done {
+                earlier |= resolve(&current, &from, d, *k)? == Some(fi);
+            }
+            if earlier {
+                merged.push(pick);
+                continue;
+            }
+            let (made, left) = one(&current, fi, pick, true).map_err(|e| named(pick, e))?;
+            if !left.is_empty() {
+                let names = crate::naming::face_names(mb);
+                let labels = left.iter().map(|&g| {
+                    let was = from.as_ref().and_then(|from| from.get(g)?.first().copied());
+                    match was.and_then(|k| names.get(k)).filter(|n| !n.is_empty()) {
+                        Some(name) => format!("face {name}"),
+                        None => format!("face {}", was.unwrap_or(g) + 1),
+                    }
+                });
+                // (once, though sewn to two of the faces untrimmed)
+                for label in labels {
+                    if !left_free.contains(&label) {
+                        left_free.push(label);
+                    }
+                }
+            }
+            from = from.as_ref().zip(made.history()).map(|(from, history)| {
+                let origins = |f: &kernel::history::FaceProv| -> Vec<usize> {
+                    f.origins
+                        .iter()
+                        .filter_map(|o| match *o {
+                            kernel::history::FaceOrigin::Face { operand: 0, face } => from.get(face),
+                            _ => None,
+                        })
+                        .flatten()
+                        .copied()
+                        .collect()
+                };
+                history.faces.iter().map(origins).collect()
+            });
+            current = current.remade(current.traced().then(made));
+            done.push((pick, at));
+        }
+        if !left_free.is_empty() {
+            freed.push((mb.name.clone(), left_free));
+        }
+        remade.push((*i, current));
+    }
+    // Copied out: new sheets made in this feature's frame, in pick order.
+    let made: Vec<Traced> = if copied.is_empty() {
+        Vec::new()
+    } else {
+        from_shown(doc, st, f, ask.shown_pick, |st| {
+            let mut seen: Vec<(&str, usize)> = Vec::new();
+            let mut made = Vec::new();
+            for &pick in &copied {
+                let mb = st.body(&pick.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", pick.body)))?;
+                let fi = find(mb, pick).map_err(|e| named(pick, e))?;
+                if seen.contains(&(pick.body.as_ref(), fi)) {
+                    again.push(pick);
+                    continue;
+                }
+                seen.push((pick.body.as_ref(), fi));
+                // (a copy leaves its body as it was: no face of it with free edges)
+                let (copy, _) = one(mb, fi, pick, false).map_err(|e| named(pick, e))?;
+                made.push(mb.traced().then(copy));
+            }
+            Ok(made)
+        })?
+    };
+    for (i, body) in remade {
+        if let Some(slot) = st.bodies.get_mut(i) {
+            *slot = body;
+        }
+    }
+    // Named in the order made, as the session pins the names of a feature's bodies: a repeat
+    // pick makes no body and takes no name.
+    for (k, made) in made.into_iter().enumerate() {
+        let name = new_name(st, f, k);
+        st.bodies.push(ModelBody::traced_new(name, made, f.id));
+    }
+    for pick in again {
+        append_warning(warning, format!("Untrim: `{}` at {} picks a face already picked: it is untrimmed once.", pick.body, pick.point.0));
+    }
+    for pick in merged {
+        append_warning(
+            warning,
+            format!(
+                "Untrim: `{}` at {} picks a face an earlier pick's untrim merged into its own face: it is untrimmed with that face.",
+                pick.body, pick.point.0
+            ),
+        );
+    }
+    for (body, faces) in freed {
+        let (are, they) = if faces.len() == 1 { ("is", "it was") } else { ("are", "they were") };
+        append_warning(
+            warning,
+            format!("Untrim: {} of `{body}` {are} left with free edges where {they} sewn to the untrimmed face.", faces.join(", ")),
+        );
+    }
+    for pick in span_only {
+        append_warning(
+            warning,
+            if several {
+                format!(
+                    "Untrim: the face of `{}` at {} isn't held as a cylinder, cone, sphere or torus, so its full outer boundary is restored to the face's span.",
+                    pick.body, pick.point.0
+                )
+            } else {
+                "Untrim: the face isn't held as a cylinder, cone, sphere or torus, so a full outer boundary is restored to the face's span."
+                    .to_string()
+            },
+        );
+    }
+    Ok(())
 }
 
 /// A surface extrude to a curved or slanted face runs its walls out further, each time
@@ -2986,6 +3180,27 @@ fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An Untrim face's kernel failure through the solidcore wrapper (an ordinary status failure
+    /// reaches the document so) names the face first like a plain failure, and keeps its status
+    /// and words as data; a stop passes as it is.
+    #[test]
+    fn an_untrim_faces_wrapper_failure_names_the_face_and_keeps_its_cause() {
+        let at = "Untrim: the face of `A` at [2, 2, 0]";
+        let error = kernel::api::CallError { words: "SM_ERR".into(), status: Some(3), offset: None };
+        let wrapped = DocError::Kernel(kernel::KernelError::Wrapper { call: "untrim".into(), error: error.clone(), note: String::new() });
+        match untrim_pick_error(at, wrapped) {
+            DocError::Kernel(kernel::KernelError::Wrapper { call, error: kept, note }) => {
+                assert_eq!(call, format!("{at}: untrim"));
+                assert_eq!((kept, note), (error, String::new()));
+            }
+            e => panic!("{e:?}"),
+        }
+        let failed = untrim_pick_error(at, DocError::Kernel(kernel::KernelError::Failed("no hole".into())));
+        assert_eq!(failed.to_string(), DocError::Kernel(kernel::KernelError::Failed(format!("{at}: no hole"))).to_string());
+        let stop = DocError::Kernel(kernel::KernelError::Stopped("cancelled".into()));
+        assert!(matches!(untrim_pick_error(at, stop), DocError::Kernel(kernel::KernelError::Stopped(w)) if w == "cancelled"));
+    }
 
     /// #34464: an extension the self-crossing check could not be made on is built and said,
     /// without the kernel's reason, after a warning already said; the other note is not taken for it.

@@ -80,16 +80,32 @@ impl Brep {
     /// where it closes. The face alone, or
     /// with `in_place` the whole body with it replaced. Tags follow the face and its edges.
     pub fn untrim_face(&self, point: [f64; 3], tolerance: f64, holes: Holes, outer: impl Into<Outer>, in_place: bool) -> Result<Brep> {
+        self.untrim_face_noted(point, tolerance, holes, outer, in_place).map(|(b, _)| b)
+    }
+
+    /// [`Brep::untrim_face`], with the faces of `self` (indices in its face order) the untrim
+    /// left with free edges: in place, a face sewn into a hole taken away that does not lie on
+    /// the face's surface (one that does is merged into it), or one along a boundary that is
+    /// rebuilt.
+    pub fn untrim_face_noted(
+        &self,
+        point: [f64; 3],
+        tolerance: f64,
+        holes: Holes,
+        outer: impl Into<Outer>,
+        in_place: bool,
+    ) -> Result<(Brep, Vec<usize>)> {
         let outer = outer.into();
         let holes = match holes {
             Holes::All => None,
             Holes::At(at) => Some(at),
         };
-        let r = core::trim::untrim_face(self.core(), point, tolerance, holes, outer, in_place).map(Brep::made_core);
-        trace::made(
+        let r = core::trim::untrim_face(self.core(), point, tolerance, holes, outer, in_place).map(|(b, freed)| (Brep::made_core(b), freed));
+        trace::call(
             "untrim_face",
             &[self],
             &r,
+            |(b, _)| vec![b.id],
             || json!({"face": trace::picks(self, trace::PickKind::NearestFace, &[point], tolerance), "holes": holes, "outer": trace_outer(outer), "in_place": in_place}),
         );
         r

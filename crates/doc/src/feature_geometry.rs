@@ -110,9 +110,8 @@ impl FeatureKind {
             FeatureKind::Boss { .. } | FeatureKind::SnapFit { .. } | FeatureKind::Rest { .. } => &["position"],
             FeatureKind::Thread { .. } => &["face", "up_to"],
             FeatureKind::ShaftSpline { .. } => &["shaft", "shaft_start", "bore", "bore_start"],
-            FeatureKind::SheetConvert { .. } | FeatureKind::Lip { .. } | FeatureKind::SurfaceUntrim { .. } | FeatureKind::SurfaceRuled { .. } => {
-                &["face"]
-            }
+            FeatureKind::SheetConvert { .. } | FeatureKind::Lip { .. } | FeatureKind::SurfaceRuled { .. } => &["face"],
+            FeatureKind::SurfaceUntrim { .. } => &["face", "additional_faces"],
             FeatureKind::Emboss { .. } | FeatureKind::Dome { .. } | FeatureKind::TransformFace { .. } => &["face"],
             FeatureKind::EditFace { .. } => &["face"],
             FeatureKind::Revolve { .. } => &["to"],
@@ -185,10 +184,15 @@ impl FeatureKind {
     }
 
     /// The body a face point slot picks a face of, when each slot names its own body: a Thread's
-    /// target faces, Split Face across bodies, and the `a` and `b` faces of Surface Fillet and Surface Chamfer. The point is
-    /// named, and found again, on that body only.
+    /// target faces, Split Face across bodies, the `a` and `b` faces of Surface Fillet and Surface
+    /// Chamfer, and an Untrim's faces. The point is named, and found again, on that body only.
     pub fn face_slot_body(&self, slot: usize) -> Option<&str> {
         match self {
+            // Only with several faces: a one-face Untrim finds its face again as before.
+            FeatureKind::SurfaceUntrim { face, additional_faces, .. } if !additional_faces.is_empty() => match slot.checked_sub(1) {
+                None => Some(face.body.as_ref()),
+                Some(k) => additional_faces.get(k).map(|f| f.body.as_ref()),
+            },
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => match slot {
                 0 => Some(a.body.0.as_str()),
                 1 => Some(b.body.0.as_str()),

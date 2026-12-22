@@ -242,6 +242,21 @@ pub fn untrim(
     outer: impl Into<solidcraft_kernel_api::op_values::UntrimOuter>,
     in_place: bool,
 ) -> Result<Body> {
+    untrim_noted(body, face, holes, outer, in_place).map(|(b, _)| b)
+}
+
+/// [`untrim`], with the faces of `body` (in its face order) it left with free edges
+/// ([`solidcraft_kernel_solidcore::untrim_noted`]: in place, a face sewn into a hole taken away
+/// that is not on the face's surface, or along a boundary rebuilt). A held kernel's untrim
+/// names none.
+#[allow(clippy::too_many_arguments)]
+pub fn untrim_noted(
+    body: &Body,
+    face: usize,
+    holes: UntrimHoles,
+    outer: impl Into<solidcraft_kernel_api::op_values::UntrimOuter>,
+    in_place: bool,
+) -> Result<(Body, Vec<usize>)> {
     use solidcraft_kernel_api::op_values::UntrimOuter;
     let outer = outer.into();
     let held_outer = match outer {
@@ -255,11 +270,11 @@ pub fn untrim(
             k.untrim(h, id, holes, held_outer, in_place)
         };
         if let Some(made) = crate::modelling::held_as(body, OpKind::Split, ask, |made| solidcraft_kernel_solidcore::adopt::made_from(made, body)) {
-            return made;
+            return made.map(|b| (b, Vec::new()));
         }
     }
     let _ = which(OpKind::Split);
-    crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::untrim(body, face, holes, outer, in_place))
+    crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::untrim_noted(body, face, holes, outer, in_place))
 }
 
 /// [`solidcraft_kernel_solidcore::stitch_split`], marking the Split operation's family used.

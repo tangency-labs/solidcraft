@@ -72,6 +72,17 @@ fn a_solids_face_comes_out() {
     one_face("holes gone", &gone, SQUARE);
 }
 
+/// A hole no other face uses leaves no face free (#34054's note), in place or copied out.
+#[test]
+fn a_lamina_hole_frees_no_face() {
+    let (b, o) = sheet();
+    for (outer, in_place) in [(false, true), (true, true), (false, false)] {
+        let u = untrim_face_noted(&b, &o, 0, Holes::All, outer, in_place).unwrap();
+        one_face("every hole", &u.body, SQUARE);
+        assert!(u.freed.is_empty(), "{outer} {in_place}: {:?}", u.freed);
+    }
+}
+
 /// In the solid, the hole's edges are the bore's too: no hole of a sheet.
 #[test]
 fn a_hole_of_a_solid_stays_in_place() {

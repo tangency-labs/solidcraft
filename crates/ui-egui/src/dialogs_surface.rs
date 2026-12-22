@@ -646,7 +646,8 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
             SelInput::new("Other surface (mutual trim)", BODIES, false),
             SelInput::new("Keep of the other surface", FACES, true).places(),
         ],
-        Surf::Untrim { .. } => vec![SelInput::new("Face", FACES, false), SelInput::new("Holes (edges on them)", EDGES, true)],
+        // Several faces untrim alike in one feature (#34052).
+        Surf::Untrim { .. } => vec![SelInput::new("Face", FACES, true), SelInput::new("Holes (edges on them)", EDGES, true)],
         Surf::SplitFace { .. } => vec![
             SelInput::new("Faces to split", FACES, true),
             // A sketch's curves divide the faces, as the command does (#17555), and so do 3D
@@ -1880,13 +1881,20 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         }
         Surf::Untrim { holes, outer, in_place, full } => {
             need(0, "the face to untrim")?;
-            let (body, point) = items(inputs, 0)
-                .first()
-                .and_then(|x| if let Sel::Face { body, point, .. } = x { Some((body.clone(), pt(*point))) } else { None })
-                .ok_or("pick the face to untrim")?;
-            let mut p = json!({"face": {"body": body, "point": point}});
+            let faces: Vec<Value> = items(inputs, 0)
+                .iter()
+                .filter_map(|x| if let Sel::Face { body, point, .. } = x { Some(json!({"body": body, "point": pt(*point)})) } else { None })
+                .collect();
+            // One face as `face`, as before; several as `faces` (#34052).
+            let multi = faces.len() > 1;
+            let mut p = match faces.as_slice() {
+                [] => return Err("pick the face to untrim".into()),
+                [face] => json!({"face": face}),
+                _ => json!({"faces": faces}),
+            };
             match holes {
                 0 => p["holes"] = json!("all"),
+                1 if multi => return Err("picked holes take one face: with several faces, take away every hole or none".into()),
                 1 => {
                     let picked: Vec<Value> = items(inputs, 1).edge_points().into_iter().map(pt).collect();
                     if picked.is_empty() {
@@ -2568,7 +2576,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 ],
             )
         }
-        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, .. } => {
+        FeatureKind::SurfaceUntrim { face, holes, additional_faces, outer, full, in_place, .. } => {
             let (index, picked) = match holes {
                 None => (0, Vec::new()),
                 Some(points) if points.is_empty() => (2, Vec::new()),
@@ -2576,7 +2584,27 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             };
             (
                 Surf::Untrim { holes: index, outer: *outer, in_place: *in_place, full: *full },
-                vec![crate::dialogs::saved_face_sel(s, Some(face.body.as_ref()), face.point.0).into_iter().collect(), picked],
+                // Each saved face found again on its own body by its name, else its point. Every
+                // face or none: one not found again leaves the box empty, to be picked again,
+                // rather than an edit that quietly drops it.
+                vec![
+                    std::iter::once(face)
+                        .chain(additional_faces)
+                        .enumerate()
+                        .map(|(k, face)| {
+                            // Only ever on the face's own body: a body that is gone finds nothing.
+                            let body: &str = face.body.as_ref();
+                            crate::open_meshing::session_world(s).body(body)?;
+                            face_names
+                                .get(k)
+                                .filter(|name| !name.is_empty())
+                                .and_then(|name| crate::dialogs::named_refill_on_body(s, body, name, face.point.0))
+                                .or_else(|| crate::dialogs::saved_face_sel(s, Some(body), face.point.0))
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .unwrap_or_default(),
+                    picked,
+                ],
             )
         }
         FeatureKind::SplitFace { faces, body, face_bodies, plane, tool, sketch, loops, wires, direction, .. } => {
