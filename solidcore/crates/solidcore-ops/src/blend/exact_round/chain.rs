@@ -977,7 +977,10 @@ mod tests {
                     let p = at(f64::from(i) / 8.0, f64::from(j) / 8.0);
                     let rho = (p[0] - centre[0]).hypot(p[1] - centre[1]);
                     let tube = (rho - (rc - r)).hypot(p[2] - (20.0 - r));
-                    assert!((tube - r).abs() < 1e-9, "{p:?} is {tube} from the core circle");
+                    assert!(
+                        (tube - r).abs() < 1e-9,
+                        "{p:?} is {tube} from the core circle"
+                    );
                 }
             }
             tori += 1;
