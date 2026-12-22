@@ -47,8 +47,8 @@ const REMOVE_KNOTS_CONTRACT: TypedContract<RemoveKnotsParams> = TypedContract::n
 /// The reply's tail every knot edit gives, as `surface.rebuild` words it.
 macro_rules! edit_reply_words {
     () => {
-        "→ the feature's result, plus body, tolerance_mm, faces [{face, face_name, before {degree {u,v}, count {u,v}}, after {…}, \
-         bound_mm, area_mm2_before, area_mm2_after}] and edges [{edge, kind: free|seam|inner|followed|held, moved_at_most_mm, \
+        "→ the feature's result, plus body, tolerance_mm, faces [{face, face_name, before {degree {u,v}, count {u,v}, spans {u,v}}, \
+         after {…}, bound_mm, area_mm2_before, area_mm2_after}] and edges [{edge, kind: free|seam|inner|followed|held, moved_at_most_mm, \
          angle_after_deg}]"
     };
 }
@@ -94,7 +94,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          cannot certify the refit within the tolerance (code past_tolerance), a neighbour that is not rebuilt \
          cannot keep the edge (held_edge), the face is trimmed or no spline (trimmed, not_spline). A face on \
          a rational surface (a revolve, an imported NURBS) is refitted to a non-rational net. → the feature's result, plus body, tolerance_mm, faces [{face, face_name, before {degree {u,v}, \
-         count {u,v}}, after {…}, bound_mm, area_mm2_before, area_mm2_after}] and edges [{edge, kind: \
+         count {u,v}, spans {u,v}}, after {…}, bound_mm, area_mm2_before, area_mm2_after}] and edges [{edge, kind: \
          free|seam|inner|followed|held, moved_at_most_mm, angle_after_deg (largest normal angle after across its two \
          uses, a closed face's seam included; null for a free edge)}]",
         )),
@@ -111,7 +111,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             ". Inserts the knot \
              into the untrimmed B-spline face's net (Boehm's insertion): the same surface on more control points, so the \
              face moves by rounding only (bound_mm, certified within the body's tolerance) and every edge is held. Refused \
-             for a value at or past the ends, past the degree (argument), a rational face (rational), trimmed or no spline. ",
+             for a value at or past the ends (knot_outside, with the ends), past the degree (argument), a rational face (rational: \
+             surface.rebuild refits it first), trimmed or no spline. ",
             edit_reply_words!()
         )),
     CommandSpec::new("surface.remove_knots", "Remove Knots", crate::checked!("surface.remove_knots", remove_knots_edit))
@@ -126,16 +127,18 @@ pub static COMMANDS: &[CommandSpec] = &[
              keep (default) | g0",
             feature_common_doc!(),
             ". Removes knots from the untrimmed B-spline face's net, keeping the body's faces and \
-             edges, and refuses where none is removable (none_removable), the kernel cannot certify the face within the \
-             tolerance (past_tolerance, with the bound it reached), a knot is not one of the face's (argument), a \
-             neighbour cannot keep the edge (held_edge) or the face is rational (rational). ",
+             edges. With no knots given and none removable the body is left as it is, with a warning. Refused where the kernel \
+             cannot certify the face within the tolerance (past_tolerance, with the bound it reached), a knot named is not \
+             one of the face's (not_a_knot, with the nearest; knot_outside, with the ends), a neighbour cannot keep the edge \
+             (held_edge) or the face is rational (rational: surface.rebuild refits it first). ",
             edit_reply_words!()
         )),
 ];
 
-/// A net's degree and count for the reply.
-fn net(shape: NetShape) -> RebuiltNet {
-    RebuiltNet { degree: Uv::from(shape.degree), count: Uv::from(shape.count) }
+/// The net `shape` for the reply, its spans read from `body`, whose face `face` is on it.
+fn net(shape: NetShape, body: &solidcraft_kernel::Body, face: usize) -> RebuiltNet {
+    let read = crate::kernel::nets::face_net(body, face, crate::kernel::nets::MAX_NET_POINTS);
+    RebuiltNet { degree: Uv::from(shape.degree), count: Uv::from(shape.count), spans: read.ok().map(|n| Uv::from(n.spans())) }
 }
 
 /// The body with a face at `at` among `bodies`, decided on their exact faces, never their
@@ -235,8 +238,8 @@ fn edit_reply(s: &mut Session, cmd: &str, mut out: Value, model_name: String, mb
         .map(|e| RebuiltFace {
             face: e.face,
             face_name: names.get(e.face).filter(|n| !n.is_empty()).cloned(),
-            before: net(e.before),
-            after: net(e.after),
+            before: net(e.before, &mb.body, e.face),
+            after: net(e.after, &rebuilt.body, e.face),
             bound_mm: e.bound,
             area_mm2_before: super::measure_exact::face_area(&mb.body, e.face),
             area_mm2_after: super::measure_exact::face_area(&rebuilt.body, e.face),

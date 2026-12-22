@@ -57,6 +57,17 @@ impl FaceNet {
         }
         i.checked_mul(cols).and_then(|row| row.checked_add(j)).and_then(|n| self.points.get(n)).copied()
     }
+
+    /// The spans along u and v: the knot intervals of non-zero length in the surface's own
+    /// domain, which runs from the knot at index `degree` to the one at index `count` (the knots
+    /// past them, in an unclamped vector, bound no part of the surface).
+    pub fn spans(&self) -> [usize; 2] {
+        let along = |knots: &[f64], degree: usize, count: usize| {
+            knots.get(degree..=count).map_or(0, |own| own.iter().zip(own.iter().skip(1)).filter(|(a, b)| a < b).count())
+        };
+        let ([u, v], [p, q], [m, n]) = (&self.knots, self.degree, self.count);
+        [along(u, p, m), along(v, q, n)]
+    }
 }
 
 /// Why a kernel does not read a face's control net, or why an edit of it would not take the face
@@ -204,6 +215,16 @@ pub enum NetDirection {
     U,
     /// Two v indices: the run goes along u.
     V,
+}
+
+impl NetDirection {
+    /// `u` or `v`.
+    pub const fn code(self) -> &'static str {
+        match self {
+            NetDirection::U => "u",
+            NetDirection::V => "v",
+        }
+    }
 }
 
 /// A stretch where two neighbouring lines of the net nearly meet, but unevenly ([`NetCheck::creases`]).
@@ -521,6 +542,11 @@ fn reached(after: Option<u8>) -> String {
     after.map_or_else(|| "not even G0 (apart)".to_owned(), |order| format!("G{order}"))
 }
 
+/// The nearest knot inside a knot vector, for a refusal that did not find the one asked for.
+fn nearest_words(nearest: Option<f64>) -> String {
+    nearest.map_or_else(|| "it has no knot inside to remove that way".to_owned(), |k| format!("the nearest is {k}"))
+}
+
 /// Why a kernel does not make a control-net edit ([`ControlNets::edit_nets`]). Nothing is changed
 /// when an edit is refused.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
@@ -530,10 +556,6 @@ pub enum NetEditRefused {
     /// its own, a trimmed face, periodic or unclamped knots, a body with no exact faces.
     #[error("face {face}: {why}")]
     Net { face: usize, why: NetRefused },
-    /// The face is on a rational surface, which the edit does not take yet: an Edit Face field
-    /// that is not on the rational net's own. Rebuild Surface takes rational faces.
-    #[error("face {face} is on a rational surface, which this edit does not take yet")]
-    Rational { face: usize },
     /// The kernel could not certify the face's refit within the tolerance: `bound` is its
     /// certified bound of how far the face moved, an upper bound (the largest distance between
     /// matching Bézier control points, or for a face on a rational surface the farthest Bézier
@@ -580,15 +602,27 @@ pub enum NetEditRefused {
     /// The face is on a rational surface, which the edit does not take yet: a knot edit (the
     /// kernel's certified bound compares a rational surface with a polynomial one only, and a knot
     /// edit keeps the weights), or an Edit Face field that is not on the rational net's own.
+    /// Rebuild Surface takes rational faces, and refits them to a non-rational net.
     #[error("face {face} is on a rational surface, which this edit does not take yet")]
     Rational { face: usize },
     /// A removal of every removable knot ([`NetEdit::RemoveKnots`] with no list) found none within
     /// the tolerance.
     #[error("no knot of face {face} can be removed within the tolerance")]
-    NoneRemovable { face: usize },
+    NoneRemovable {
+        face: usize,
+        /// The face's net, which the removal leaves as it is.
+        net: NetShape,
+    },
+    /// A knot to insert or remove that is not strictly inside its knot vector, which runs from
+    /// `ends[0]` to `ends[1]`.
+    #[error("the knot {value} along {} is not strictly inside face {face}'s knots, which run from {} to {}", along.code(), ends[0], ends[1])]
+    KnotOutside { face: usize, along: NetDirection, value: f64, ends: [f64; 2] },
+    /// A knot to remove that is not one of the face's (matched exactly): `nearest` is the nearest
+    /// knot inside that knot vector, `None` where it has none inside.
+    #[error("{value} is not a knot of face {face} along {}: {}", along.code(), nearest_words(*.nearest))]
+    NotAKnot { face: usize, along: NetDirection, value: f64, nearest: Option<f64> },
     /// An argument the kernel refuses: a degree, span count or tolerance out of range, no face, a
-    /// face named twice, a knot not strictly inside its knot vector, inserted past the degree or
-    /// removed more often than it is there.
+    /// face named twice, a knot inserted past the degree or removed more often than it is there.
     #[error("{0}")]
     Argument(&'static str),
     /// The kernel has no control-net edits.
@@ -609,7 +643,6 @@ impl NetEditRefused {
     pub const fn code(&self) -> &'static str {
         match self {
             NetEditRefused::Net { why, .. } => why.code(),
-            NetEditRefused::Rational { .. } => "rational",
             NetEditRefused::PastTolerance { .. } => "past_tolerance",
             NetEditRefused::SpansDiffer { .. } => "spans_differ",
             NetEditRefused::HeldEdge { .. } => "held_edge",
@@ -620,6 +653,8 @@ impl NetEditRefused {
             NetEditRefused::TooManySamples { .. } => "too_many_samples",
             NetEditRefused::Rational { .. } => "rational",
             NetEditRefused::NoneRemovable { .. } => "none_removable",
+            NetEditRefused::KnotOutside { .. } => "knot_outside",
+            NetEditRefused::NotAKnot { .. } => "not_a_knot",
             NetEditRefused::Argument(_) => "argument",
             NetEditRefused::Unsupported => "unsupported",
             NetEditRefused::Failed(_) => "failed",
@@ -874,6 +909,34 @@ mod tests {
         assert_eq!(net.point(2, 0), None);
         assert_eq!(net.point(0, 3), None);
         assert_eq!(net.point(usize::MAX, usize::MAX), None);
+        // u: one interval, 0 to 1; v: 0 to 0.5 and 0.5 to 1
+        assert_eq!(net.spans(), [1, 2]);
+    }
+
+    /// A full circle as four rational quadratic quarter arcs has 9 points and each inner knot
+    /// twice: 4 spans, a repeated knot bounding no span of its own. A periodic cubic of 4 spans
+    /// has 7 points on the 11 knots -3..=7: its domain is 0 to 4, so the 3 intervals before and
+    /// after it are not spans. A knot vector shorter than its count says has none.
+    #[test]
+    fn spans_are_the_intervals_of_the_surface_s_own_domain() {
+        let mut net = FaceNet {
+            rational: true,
+            trimmed: false,
+            same_sense: Some(true),
+            degree: [2, 3],
+            count: [9, 7],
+            knots: [vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0], (-3..=7).map(f64::from).collect()],
+            clamped: [true, false],
+            periodic: [false, true],
+            domain: [[0.0, 4.0], [0.0, 4.0]],
+            points: vec![[0.0; 3]; 63],
+            weights: Some(vec![1.0; 63]),
+            ties: Vec::new(),
+            editable: Err(NetRefused::Periodic),
+        };
+        assert_eq!(net.spans(), [4, 4]);
+        net.knots[0].truncate(5);
+        assert_eq!(net.spans(), [0, 4]);
     }
 
     #[test]
@@ -899,7 +962,6 @@ mod tests {
     #[test]
     fn edit_refusals_and_edge_kinds_have_their_own_codes() {
         let all = [
-            NetEditRefused::Rational { face: 0 },
             NetEditRefused::PastTolerance { face: 0, bound: 0.5 },
             NetEditRefused::SpansDiffer { edge: 1, faces: [0, 2] },
             NetEditRefused::NetChanged { face: 4 },
@@ -909,7 +971,9 @@ mod tests {
             NetEditRefused::ContinuityLost { edge: 1, before: 2, after: Some(0), angle_before_deg: 0.0, angle_after_deg: 3.0 },
             NetEditRefused::TooManySamples { samples: 10, max: 5 },
             NetEditRefused::Rational { face: 1 },
-            NetEditRefused::NoneRemovable { face: 1 },
+            NetEditRefused::NoneRemovable { face: 1, net: NetShape { degree: [3, 1], count: [7, 2] } },
+            NetEditRefused::KnotOutside { face: 1, along: NetDirection::U, value: 4.0, ends: [0.0, 4.0] },
+            NetEditRefused::NotAKnot { face: 1, along: NetDirection::V, value: 0.3, nearest: Some(0.25) },
             NetEditRefused::Argument("no face"),
             NetEditRefused::Unsupported,
             NetEditRefused::Failed("why".into()),
@@ -928,6 +992,19 @@ mod tests {
         kind_codes.dedup();
         assert_eq!(kind_codes.len(), kinds.len());
         assert_eq!(Continuity::default(), Continuity::Keep, "an edit keeps what smoothness it found unless told otherwise");
+    }
+
+    /// A knot the face cannot take is refused with one it can, written so it reads back as the
+    /// same number (1/3 to its last digit): the ends it must lie between, or the nearest knot.
+    #[test]
+    fn a_knot_refusal_names_a_knot_that_works() {
+        let outside = NetEditRefused::KnotOutside { face: 2, along: NetDirection::U, value: 4.0, ends: [0.0, 4.0] }.to_string();
+        assert!(outside.contains("knot 4 along u") && outside.contains("from 0 to 4"), "{outside}");
+        let missed = |nearest| NetEditRefused::NotAKnot { face: 2, along: NetDirection::V, value: 0.3333, nearest }.to_string();
+        let third = missed(Some(1.0 / 3.0));
+        let named: f64 = third.rsplit(' ').next().unwrap().parse().unwrap();
+        assert!(third.starts_with("0.3333 is not a knot of face 2 along v") && named == 1.0 / 3.0, "{third}");
+        assert!(missed(None).contains("no knot inside"), "{}", missed(None));
     }
 
     #[test]

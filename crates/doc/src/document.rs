@@ -4429,10 +4429,10 @@ pub enum FeatureKind {
     },
     /// Knots removed from the net of the B-spline face at `face` of `body`
     /// (`surface.remove_knots`): with no `knots`, every knot the kernel removes within
-    /// `tolerance` (what `inspect.control_net_check` reports as removable knots), refused when
-    /// there is none; else those knots, each `times` times, refused unless the kernel certifies
-    /// the face within `tolerance` of where it was. The body's topology is kept, and the edges
-    /// are held or followed as Rebuild Surface's are; `continuity` as there.
+    /// `tolerance` (what `inspect.control_net_check` reports as removable knots), the body left as
+    /// it is with a warning when there is none; else those knots, each `times` times, refused
+    /// unless the kernel certifies the face within `tolerance` of where it was. The body's topology
+    /// is kept, and the edges are held or followed as Rebuild Surface's are; `continuity` as there.
     SurfaceRemoveKnots {
         body: BodyName,
         face: FacePick,

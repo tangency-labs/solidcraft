@@ -222,6 +222,9 @@ pub struct RebuildParams {
 pub struct RebuiltNet {
     pub degree: Uv<usize>,
     pub count: Uv<usize>,
+    /// The spans along u and v (the knot intervals of non-zero length); null where the net is too
+    /// large to read.
+    pub spans: Option<Uv<usize>>,
 }
 
 /// One rebuilt face.
@@ -407,8 +410,9 @@ pub struct KnotToRemove {
 }
 
 /// Remove knots from one B-spline face's net within a tolerance: every knot the kernel removes
-/// within it (inspect.control_net_check's removable_knots) or the knots named, refused unless the
-/// kernel certifies the face within the tolerance. One undo step.
+/// within it (inspect.control_net_check's removable_knots; none leaves the body as it is, with a
+/// warning) or the knots named, refused unless the kernel certifies the face within the tolerance.
+/// One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RemoveKnotsParams {

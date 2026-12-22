@@ -7,7 +7,9 @@
 
 use super::*;
 use crate::{KnotDirection, NetContinuity, NetCounts, NetData, NetKnot};
-use kernel::nets::{Continuity, EditLimits, FaceEdit, KnotTimes, NetDirection, NetEdit, NetEditRefused, NetInput, NetSheetRefused};
+use kernel::nets::{
+    Continuity, EditLimits, FaceEdit, FaceEdited, KnotTimes, NetDirection, NetEdit, NetEditRefused, NetEdited, NetInput, NetSheetRefused,
+};
 
 /// The largest tolerance a rebuild takes, in mm: a refit that may move a face farther is not a
 /// rebuild of it.
@@ -127,12 +129,16 @@ fn knot(direction: KnotDirection, value: f64, times: u32) -> KnotTimes {
 }
 
 /// A knot edit's refusal as the design's error, named by `what` (`Insert Knot`, `Remove Knots`):
-/// as [`refused`], with a bound past the tolerance said in millimetres beside the tolerance.
+/// as [`refused`], with a bound past the tolerance said in millimetres beside the tolerance, and a
+/// rational face sent to Rebuild Surface, which takes it.
 fn knots_refused(what: &str, tol: f64) -> impl Fn(NetEditRefused) -> DocError + '_ {
     move |why| match why {
         NetEditRefused::Stopped(words) => DocError::Kernel(kernel::KernelError::Stopped(format!("{what}: {words}"))),
         NetEditRefused::PastTolerance { face, bound } => DocError::Invalid(format!(
             "{what}: the kernel can only certify face {face} within {bound:.3e} mm of where it was, past the tolerance of {tol} mm (past_tolerance)"
+        )),
+        NetEditRefused::Rational { face } => DocError::Invalid(format!(
+            "{what}: face {face} is on a rational surface, which a knot edit does not take; Rebuild Surface refits it to a non-rational net first (rational)"
         )),
         why => DocError::Invalid(format!("{what}: {why} ({})", why.code())),
     }
@@ -140,8 +146,10 @@ fn knots_refused(what: &str, tol: f64) -> impl Fn(NetEditRefused) -> DocError + 
 
 /// `SurfaceInsertKnot` and `SurfaceRemoveKnots`: the face of `body` at the feature's pick with
 /// its knots inserted or removed in place. An insertion moves the face by rounding only, so it is
-/// held to the body's own tolerance; a removal to the feature's.
-pub(super) fn eval_knots(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState) -> Result<()> {
+/// held to the body's own tolerance; a removal to the feature's. A removal of every removable knot
+/// that finds none leaves the body as it is, with a warning: an edit upstream can take away the
+/// knots it took, and what it asks for (no knot left to remove) then already holds.
+pub(super) fn eval_knots(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     let (what, body, face, edit, tolerance, continuity) = match &f.kind {
         FeatureKind::SurfaceInsertKnot { body, face, direction, value, times } => {
             ("Insert Knot", body, face, NetEdit::InsertKnots { knots: vec![knot(*direction, *value, *times)] }, None, NetContinuity::Keep)
@@ -168,7 +176,21 @@ pub(super) fn eval_knots(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     let fi = crate::appearance::one_face_at(&mb, face.0)
         .map_err(|held| DocError::Invalid(format!("{what}: {}", crate::appearance::one_face_problem(body, face.0, &held))))?;
     let limits = EditLimits { tolerance: tol, continuity: kernel_continuity(continuity) };
-    let (edited, report) = kernel::nets::edit_nets(&mb.body, &[FaceEdit { face: fi, edit }], &limits).map_err(knots_refused(what, tol))?;
+    let (edited, report) = match kernel::nets::edit_nets(&mb.body, &[FaceEdit { face: fi, edit }], &limits) {
+        Ok(made) => made,
+        Err(NetEditRefused::NoneRemovable { face, net }) => {
+            let note = format!("no knot of the face can be removed within {tol} mm, so it is left as it is");
+            // after any note the pick left (a face found by its geometry), as other features join theirs
+            *warning = Some(match warning.take() {
+                Some(prior) => format!("{prior}; {note}"),
+                None => note,
+            });
+            let unmoved = FaceEdited { face, before: net, after: net, bound: 0.0 };
+            st.net_edits.insert(f.id, NetEdited { faces: vec![unmoved], edges: Vec::new() });
+            return Ok(());
+        }
+        Err(why) => return Err(knots_refused(what, tol)(why)),
+    };
     // The kernel's history maps every face and edge to the one it was, so the body keeps its
     // names.
     let remade = mb.remade(mb.traced().then(edited));

@@ -609,8 +609,9 @@ fn knots_refused(s: &mut Session, c: &str, p: Value) -> String {
 /// u, a bound at roundoff, every edge held where it was or the seam, the volume 4880 mm³. Removing
 /// every removable knot then leaves the 7 × 2 net that holds the lens exactly (four even C2
 /// spans clamped: 4 + 3), whatever knots the extrusion wrote the wall on, with the volume and the
-/// face names as they were; a second removal has nothing left to take. Each edit is one undo
-/// step, and a cold reopen of the saved design evaluates both again to the same 7 × 2 wall.
+/// face names as they were. A clamped net of degree p on n points has n − p spans where no inner
+/// knot repeats, so 7 × 2 at degree 3 × 1 is 4 spans by 1. Each edit is one undo step, and
+/// a cold reopen of the saved design evaluates both again to the same 7 × 2 wall.
 #[test]
 fn the_lens_wall_s_knots_inserted_then_removed_come_back_to_seven_by_two() {
     let mut s = Session::default();
@@ -629,8 +630,8 @@ fn the_lens_wall_s_knots_inserted_then_removed_come_back_to_seven_by_two() {
     assert!((volume(&s, "Lens") - 4880.0).abs() <= 1e-6, "{}", volume(&s, "Lens"));
     assert_eq!(names(&mut s, "Lens"), before);
     assert_eq!(count(&mut s, "Lens", LENS_WALL), (7, 2));
-    let why = knots_refused(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "tolerance": 1e-6}));
-    assert!(why.contains("none_removable"), "{why}");
+    assert_eq!(r["faces"][0]["after"]["spans"], json!({"u": 4, "v": 1}), "{r}");
+    assert!(r["warning"].is_null(), "{r}");
     // each edit one undo step; both saved and evaluated again from the file alone
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(count(&mut s, "Lens", LENS_WALL), (u + 2, v));
@@ -646,8 +647,9 @@ fn the_lens_wall_s_knots_inserted_then_removed_come_back_to_seven_by_two() {
 }
 
 /// #26034 step 4: a named knot comes out as it went in (0.5 inserted once along u and removed
-/// once: the count back, the bound at roundoff), and the refusals say why: a knot that is not one
-/// of the face's, a knot at the end of its vector, and a face on a rational surface (a revolve).
+/// once: the count back, the bound at roundoff), and the refusals say what would work: a knot that
+/// is not one of the face's names the nearest, one at an end of its vector the ends, and a face on
+/// a rational surface (a revolve) Rebuild Surface.
 #[test]
 fn a_named_knot_is_removed_and_the_refusals_name_their_cause() {
     let mut s = Session::default();
@@ -657,15 +659,113 @@ fn a_named_knot_is_removed_and_the_refusals_name_their_cause() {
     let r = run(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "knots": [{"direction": "u", "value": 0.5}], "tolerance": 1e-6}));
     assert_eq!(r["faces"][0]["after"]["count"]["u"], json!(u), "{r}");
     assert!(r["faces"][0]["bound_mm"].as_f64().unwrap() <= 1e-9, "{r}");
-    let why =
-        knots_refused(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "knots": [{"direction": "u", "value": 0.25}], "tolerance": 1e-6}));
-    assert!(why.contains("(argument)"), "{why}");
-    let why = knots_refused(&mut s, "surface.insert_knot", json!({"face": LENS_WALL, "direction": "u", "value": 0.0}));
-    assert!(why.contains("(argument)"), "{why}");
+    // the wall's u knots run from 0 to 4; the refusal names the one inside nearest 0.25, of those
+    // model.control_net lists
+    let net = run(&mut s, "model.control_net", json!({"body": "Lens", "face": LENS_WALL}));
+    let inside: Vec<f64> =
+        net["distinct_knots"]["u"].as_array().unwrap().iter().map(|k| k["value"].as_f64().unwrap()).filter(|&k| k > 0.0 && k < 4.0).collect();
+    let nearest = inside.iter().copied().min_by(|a, b| (a - 0.25).abs().total_cmp(&(b - 0.25).abs())).unwrap();
+    let named = |value: f64| json!({"face": LENS_WALL, "knots": [{"direction": "u", "value": value}], "tolerance": 1e-6});
+    let why = knots_refused(&mut s, "surface.remove_knots", named(0.25));
+    assert!(why.contains("(not_a_knot)") && why.contains(&format!("the nearest is {nearest} ")), "{why}");
+    for value in [0.0, 4.0] {
+        let why = knots_refused(&mut s, "surface.insert_knot", json!({"face": LENS_WALL, "direction": "u", "value": value}));
+        assert!(why.contains("(knot_outside)") && why.contains("from 0 to 4"), "{why}");
+    }
     let curve = spline(&mut s, json!("XY"), "Profile", json!([[10, 0], [14, 5], [12, 10]]), false);
     run(&mut s, "surface.revolve", json!({"sketch": "Profile", "curves": [curve], "axis": "y", "angle": "90 deg", "body_name": "Turned"}));
     let why = knots_refused(&mut s, "surface.insert_knot", json!({"body": "Turned", "face": [14, 5, 0], "direction": "u", "value": 0.5}));
-    assert!(why.contains("(rational)"), "{why}");
+    assert!(why.contains("(rational)") && why.contains("Rebuild Surface"), "{why}");
+}
+
+/// A Remove Knots with no knots named asks for no removable knot to be left, so with none to take
+/// it leaves the body as it is, with a warning, and a saved one stays good when an edit upstream
+/// takes away the knots it took. The lens's wall rebuilt to four even spans is 7 × 2 and needs
+/// every knot; 0.5 inserted makes 8 × 2 and the removal gives 7 × 2 back. With the insertion
+/// suppressed there is nothing to remove: the removal warns, the wall stays 7 × 2 and the solid
+/// 4880 mm³, also after a cold reopen; unsuppressed, it removes again with no warning. A knot
+/// named is still refused when it is not there.
+#[test]
+fn a_removal_with_nothing_to_remove_warns_and_changes_nothing() {
+    let mut s = Session::default();
+    lens(&mut s);
+    run(&mut s, "surface.rebuild", json!({"faces": [LENS_WALL], "degree": {"u": 3, "v": 1}, "spans": {"u": 4, "v": 1}, "tolerance": 1e-6}));
+    let r = run(&mut s, "surface.insert_knot", json!({"face": LENS_WALL, "direction": "u", "value": 0.5}));
+    assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 8, "v": 2}), "{r}");
+    assert_eq!(r["faces"][0]["after"]["spans"], json!({"u": 5, "v": 1}), "{r}");
+    let inserted = r["feature"].clone();
+    let r = run(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "tolerance": 1e-6}));
+    assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 7, "v": 2}), "{r}");
+    let removal = r["feature"].as_u64().unwrap();
+    let warned = |s: &Session| {
+        let res = s.model.result(removal).unwrap();
+        assert!(res.error.is_none(), "{:?}", res.error);
+        res.warning.clone().is_some_and(|w| w.contains("no knot of the face can be removed"))
+    };
+    assert!(!warned(&s));
+    run(&mut s, "timeline.suppress", json!({"feature": inserted, "suppressed": true}));
+    let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut cold] {
+        assert!(warned(s));
+        assert_eq!(count(s, "Lens", LENS_WALL), (7, 2));
+        assert!((volume(s, "Lens") - 4880.0).abs() <= 1e-6, "{}", volume(s, "Lens"));
+    }
+    // asked for with nothing to remove: the same warning, the net the same before and after
+    let r = run(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "tolerance": 1e-6}));
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("no knot of the face can be removed")), "{r}");
+    let face = &r["faces"][0];
+    assert_eq!((&face["before"], &face["bound_mm"]), (&face["after"], &json!(0.0)), "{r}");
+    assert_eq!(face["after"], json!({"degree": {"u": 3, "v": 1}, "count": {"u": 7, "v": 2}, "spans": {"u": 4, "v": 1}}), "{r}");
+    let named = json!({"face": LENS_WALL, "knots": [{"direction": "u", "value": 0.5}], "tolerance": 1e-6});
+    let why = knots_refused(&mut s, "surface.remove_knots", named);
+    assert!(why.contains("(not_a_knot)"), "{why}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "timeline.suppress", json!({"feature": inserted, "suppressed": false}));
+    assert!(!warned(&s));
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (7, 2));
+}
+
+/// The lens in a component moved 10 mm along X and turned 30 degrees about Z, a knot inserted
+/// and then every removable one removed, with the component or the root active: picked where it
+/// is shown, the wall is edited in the component's frame. The insertion adds one point along u;
+/// the removal leaves the 7 × 2 net that holds the lens exactly, the solid keeping its 4880 mm³
+/// where it is shown; undo, redo and a cold reopen agree.
+#[test]
+fn a_face_of_a_moved_component_has_its_knots_edited_where_it_is_shown() {
+    for root in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "LensPart", "grounded": false}));
+        lens(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let turn = json!({"occurrence": "LensPart:1", "space": "world", "translate": [10, 0, 0], "axis": [0, 0, 1], "angle": "30 deg"});
+        run(&mut s, "occurrence.move", turn);
+        run(&mut s, "component.activate", json!({"component": "LensPart"}));
+        let frame = s.active_component_frame();
+        if root {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        let at = solidcraft_doc::apply_point(&frame, Vec3::new(LENS_WALL[0], LENS_WALL[1], LENS_WALL[2]));
+        let shown = [at.x, at.y, at.z];
+        let bounds = |s: &Session| {
+            let b = s.world_state().unwrap().body("Lens").unwrap().body.outline_bounds();
+            [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z]
+        };
+        let (before, (u, v)) = (bounds(&s), count(&mut s, "Lens", shown));
+        let r = run(&mut s, "surface.insert_knot", json!({"face": shown, "direction": "u", "value": 0.5}));
+        assert_eq!(r["body"], json!("Lens"), "root active {root}: {r}");
+        assert_eq!(r["faces"][0]["after"]["count"], json!({"u": u + 1, "v": v}), "root active {root}: {r}");
+        let r = run(&mut s, "surface.remove_knots", json!({"face": shown, "tolerance": 1e-6}));
+        assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 7, "v": 2}), "root active {root}: {r}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(count(&mut s, "Lens", shown), (u + 1, v), "root active {root}");
+        run(&mut s, "edit.redo", json!({}));
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for s in [&mut s, &mut cold] {
+            assert_eq!(count(s, "Lens", shown), (7, 2), "root active {root}");
+            assert!((volume(s, "Lens") - 4880.0).abs() <= 1e-6, "root active {root}: {}", volume(s, "Lens"));
+            assert!(bounds(s).iter().zip(&before).all(|(a, b)| (a - b).abs() <= 1e-3), "root active {root}: {:?} {before:?}", bounds(s));
+        }
+    }
 }
 
 // ---- surface.from_net ------------------------------------------------------------------------

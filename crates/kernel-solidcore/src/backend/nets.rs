@@ -58,7 +58,7 @@ fn face_net(read: OpsNet) -> FaceNet {
 /// solidcore's crease run as the interface's.
 fn crease(r: OpsRun) -> CreaseRun {
     CreaseRun {
-        direction: if r.direction == Direction::V { NetDirection::V } else { NetDirection::U },
+        direction: knot_along(r.direction),
         lines: r.lines,
         run: r.run,
         gaps: r.gaps.into_iter().map(|g| RunGap { index: g.index, position: g.position, gap: g.gap }).collect(),
@@ -151,12 +151,24 @@ fn edit_refused(r: EditRefusal) -> NetEditRefused {
         }
         EditRefusal::TooManySamples { samples, max } => NetEditRefused::TooManySamples { samples, max },
         EditRefusal::RationalKnots { face } => NetEditRefused::Rational { face },
-        EditRefusal::NoneRemovable { face } => NetEditRefused::NoneRemovable { face },
+        EditRefusal::NoneRemovable { face, net } => NetEditRefused::NoneRemovable { face, net: shape(net) },
+        EditRefusal::KnotOutside { face, knot, ends } => {
+            NetEditRefused::KnotOutside { face, along: knot_along(knot.direction), value: knot.value, ends }
+        }
+        EditRefusal::NotAKnot { face, knot, nearest } => {
+            NetEditRefused::NotAKnot { face, along: knot_along(knot.direction), value: knot.value, nearest }
+        }
         EditRefusal::Argument(why) => NetEditRefused::Argument(why),
         // stopped work (cancelled, out of fuel) is passed on as stopped, not as a failure
         EditRefusal::Failed(e) if crate::body::ops_stopped(&e) => NetEditRefused::Stopped(e.to_string()),
         EditRefusal::Failed(e) => NetEditRefused::Failed(e.to_string()),
     }
+}
+
+/// The knot vector a knot is in: one of the two (a knot asked for in both at once is refused before
+/// any is looked up).
+fn knot_along(direction: Direction) -> NetDirection {
+    if direction == Direction::V { NetDirection::V } else { NetDirection::U }
 }
 
 /// solidcore's net shape as the interface's.

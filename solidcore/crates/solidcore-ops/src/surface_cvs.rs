@@ -2781,7 +2781,10 @@ mod tests {
         );
         assert_eq!(
             knot_edit(&after, Make::RemoveKnots(None), 0.05).err(),
-            Some(EditRefusal::NoneRemovable { face: 0 })
+            Some(EditRefusal::NoneRemovable {
+                face: 0,
+                net: f.after
+            })
         );
     }
 
@@ -2820,9 +2823,7 @@ mod tests {
             let got = knot_edit(&s, make, 0.05);
             assert!(matches!(got, Err(EditRefusal::Argument(_))), "{got:?}");
         };
-        // an end knot, outside the vector, past the degree (0.5 is there once: 1 + 3 > 3)
-        argument(Make::InsertKnots(vec![in_u(0.0, 1)]));
-        argument(Make::InsertKnots(vec![in_u(1.5, 1)]));
+        // past the degree (0.5 is there once: 1 + 3 > 3)
         argument(Make::InsertKnots(vec![in_u(0.5, 3)]));
         // none, none at all, not finite, both ways at once
         argument(Make::InsertKnots(Vec::new()));
@@ -2833,11 +2834,53 @@ mod tests {
             value: 0.5,
             times: 1,
         }])));
-        // not one of its knots, more often than it is there
-        argument(Make::RemoveKnots(Some(vec![in_u(0.25, 1)])));
+        // more often than it is there
         argument(Make::RemoveKnots(Some(vec![in_u(0.5, 2)])));
         // 0.5 twice more makes it three times, the degree: a knot line of position only
         let (_, report) = knot_edit(&s, Make::InsertKnots(vec![in_u(0.5, 2)]), 1e-9).unwrap();
         assert_eq!(report.faces[0].after.count, [7, 4]);
+    }
+
+    /// A knot value the face cannot take is refused with one it can. The refined bicubic's u knots
+    /// run from 0 to 1 with 0.5 inside, its v knots 0 to 1 with none inside: an end or a value past
+    /// them is refused with the ends 0 and 1, to insert or to remove; a value inside that is no
+    /// knot is refused with the nearest one, 0.5 along u and none along v. With 0.25 inserted too,
+    /// 0.3 is 0.05 from 0.25 and 0.2 from 0.5, and 0.375 as near to both takes the smaller.
+    #[test]
+    fn a_knot_the_face_cannot_take_is_refused_with_one_it_can() {
+        let s = bicubic_refined();
+        for value in [0.0, 1.0, 1.5, -2.0] {
+            let knot = in_u(value, 1);
+            let refused = Some(EditRefusal::KnotOutside {
+                face: 0,
+                knot,
+                ends: [0.0, 1.0],
+            });
+            for make in [
+                Make::InsertKnots(vec![knot]),
+                Make::RemoveKnots(Some(vec![knot])),
+            ] {
+                assert_eq!(knot_edit(&s, make, 0.05).err(), refused, "{value}");
+            }
+        }
+        let not_a_knot = |s: &Brep, knot: KnotTimes, nearest: Option<f64>| {
+            assert_eq!(
+                knot_edit(s, Make::RemoveKnots(Some(vec![knot])), 0.05).err(),
+                Some(EditRefusal::NotAKnot {
+                    face: 0,
+                    knot,
+                    nearest
+                })
+            );
+        };
+        not_a_knot(&s, in_u(0.25, 1), Some(0.5));
+        let along_v = KnotTimes {
+            direction: Direction::V,
+            ..in_u(0.25, 1)
+        };
+        not_a_knot(&s, along_v, None);
+        let (two, _) = knot_edit(&s, Make::InsertKnots(vec![in_u(0.25, 1)]), 1e-9).unwrap();
+        not_a_knot(&two, in_u(0.3, 1), Some(0.25));
+        not_a_knot(&two, in_u(0.375, 1), Some(0.25));
     }
 }

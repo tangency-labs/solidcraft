@@ -349,6 +349,26 @@ pub enum EditRefusal {
     NoneRemovable {
         /// The face.
         face: usize,
+        /// Its net, which the removal leaves as it is.
+        net: NetShape,
+    },
+    /// A knot to insert or remove that is not strictly inside its knot vector.
+    KnotOutside {
+        /// The face.
+        face: usize,
+        /// The knot asked for.
+        knot: KnotTimes,
+        /// The vector's first and last knots: a knot edit takes a value between them.
+        ends: [f64; 2],
+    },
+    /// A knot to remove that is not one of the face's knots.
+    NotAKnot {
+        /// The face.
+        face: usize,
+        /// The knot asked for.
+        knot: KnotTimes,
+        /// The nearest knot inside that knot vector; `None` where it has none inside.
+        nearest: Option<f64>,
     },
     /// A bad argument, named.
     Argument(&'static str),
@@ -419,9 +439,10 @@ pub fn edit_faces(
 ///
 /// # Errors
 /// As [`edit_faces`]; [`EditRefusal::RationalKnots`] for a knot edit of a rational face,
-/// [`EditRefusal::NoneRemovable`] for a removal of every removable knot that finds none, and
-/// [`EditRefusal::Argument`] for a knot not strictly inside its vector, inserted past the degree,
-/// removed more often than it is there, or a net past [`KNOT_MAX_POINTS`].
+/// [`EditRefusal::NoneRemovable`] for a removal of every removable knot that finds none,
+/// [`EditRefusal::KnotOutside`] and [`EditRefusal::NotAKnot`] for a knot the face cannot take, and
+/// [`EditRefusal::Argument`] for a knot inserted past the degree or removed more often than it is
+/// there, or a net past [`KNOT_MAX_POINTS`].
 pub fn edit_faces_with(
     body: &Brep,
     edits: &[FaceMake],
@@ -853,28 +874,44 @@ fn along(s: &NurbSurface, direction: Direction) -> (usize, &[f64]) {
     }
 }
 
-/// How often `value` is in `knots`, refused unless strictly inside them (an end knot is the
-/// face's boundary, not a knot of its inside).
-fn inner_multiplicity(knots: &[f64], value: f64) -> Result<usize, EditRefusal> {
+/// How often face `face`'s knot vector `knots` holds the knot `asked`, refused unless strictly
+/// inside them (an end knot is the face's boundary, not a knot of its inside).
+fn inner_multiplicity(face: usize, knots: &[f64], asked: KnotTimes) -> Result<usize, EditRefusal> {
     let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
         return Err(EditRefusal::Argument("a face with no knots"));
     };
-    if !(first < value && value < last) {
-        return Err(EditRefusal::Argument(
-            "a knot not strictly inside its knot vector",
-        ));
+    if !(first < asked.value && asked.value < last) {
+        return Err(EditRefusal::KnotOutside {
+            face,
+            knot: asked,
+            ends: [first, last],
+        });
     }
-    Ok(knots.iter().filter(|&&k| k == value).count())
+    Ok(knots.iter().filter(|&&k| k == asked.value).count())
+}
+
+/// The knot strictly inside `knots` nearest `value`, the smaller of two as near.
+fn nearest_inner(knots: &[f64], value: f64) -> Option<f64> {
+    let (&first, &last) = (knots.first()?, knots.last()?);
+    knots
+        .iter()
+        .copied()
+        .filter(|&k| first < k && k < last)
+        .min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()))
 }
 
 /// `original` with `knots` inserted in order (the kernel's [`insert_knot`]), each strictly inside
 /// its knot vector and in it at most its degree often after, the net at most
 /// [`KNOT_MAX_POINTS`] each way.
-fn inserted(original: &NurbSurface, knots: &[KnotTimes]) -> Result<NurbSurface, EditRefusal> {
+fn inserted(
+    face: usize,
+    original: &NurbSurface,
+    knots: &[KnotTimes],
+) -> Result<NurbSurface, EditRefusal> {
     let mut s = original.clone();
     for k in knots {
         let (degree, vector) = along(&s, k.direction);
-        let have = inner_multiplicity(vector, k.value)?;
+        let have = inner_multiplicity(face, vector, *k)?;
         if have.saturating_add(k.times) > degree {
             return Err(EditRefusal::Argument(
                 "a knot inserted more often than the degree that way",
@@ -900,6 +937,7 @@ fn inserted(original: &NurbSurface, knots: &[KnotTimes]) -> Result<NurbSurface, 
 /// the certified bound judges the result after).
 fn removed(
     face: usize,
+    net: NetShape,
     original: &NurbSurface,
     knots: Option<&[KnotTimes]>,
     tol: f64,
@@ -909,18 +947,20 @@ fn removed(
             remove_all_knots(original, tol, Direction::UV).map(Ok::<_, Error>)
         })??;
         if s.n() == original.n() && s.m() == original.m() {
-            return Err(EditRefusal::NoneRemovable { face });
+            return Err(EditRefusal::NoneRemovable { face, net });
         }
         return Ok(s);
     };
     let mut s = original.clone();
     for k in knots {
         let (_, vector) = along(&s, k.direction);
-        let have = inner_multiplicity(vector, k.value)?;
+        let have = inner_multiplicity(face, vector, *k)?;
         if have == 0 {
-            return Err(EditRefusal::Argument(
-                "a knot to remove that is not one of the face's knots",
-            ));
+            return Err(EditRefusal::NotAKnot {
+                face,
+                knot: *k,
+                nearest: nearest_inner(vector, k.value),
+            });
         }
         if k.times > have {
             return Err(EditRefusal::Argument(
@@ -959,6 +999,10 @@ fn read(body: &Brep, asked: &FaceMake, tol: f64) -> Result<Picked, EditRefusal> 
             Ok((e, side, rises(&u.pcurve, side)))
         })
         .collect::<Result<Vec<_>, Error>>()?;
+    let before = NetShape {
+        degree: read.net.degree,
+        count: [read.net.rows, read.net.cols],
+    };
     let (degree, knots, fit) = match &asked.make {
         Make::Refit { degree, spans } => {
             let knots = refit_knots(&original, *degree, *spans)
@@ -969,14 +1013,11 @@ fn read(body: &Brep, asked: &FaceMake, tol: f64) -> Result<Picked, EditRefusal> 
         Make::InsertKnots(_) | Make::RemoveKnots(_) if original.is_rational() => {
             return Err(EditRefusal::RationalKnots { face });
         }
-        Make::InsertKnots(knots) => made(inserted(&original, knots)?),
-        Make::RemoveKnots(knots) => made(removed(face, &original, knots.as_deref(), tol)?),
+        Make::InsertKnots(knots) => made(inserted(face, &original, knots)?),
+        Make::RemoveKnots(knots) => made(removed(face, before, &original, knots.as_deref(), tol)?),
     };
     Ok(Picked {
-        before: NetShape {
-            degree: read.net.degree,
-            count: [read.net.rows, read.net.cols],
-        },
+        before,
         fit,
         original,
         uses,
