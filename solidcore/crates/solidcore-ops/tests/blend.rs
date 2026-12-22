@@ -15998,6 +15998,50 @@ fn a_variable_round_with_a_slight_corner_in_its_law_is_split_there() {
     }
 }
 
+/// Where the split at a law corner too slight for the curves' test fails, the round is built as
+/// before, smoothly across the corner: on the box above, 1.5 -> 1.94916 -> 3 with the corner at
+/// 0.3 (0.00084 below the straight line, a dip whose split result is not a closed solid). It
+/// builds closed with one face for the round, the volume the SolidCraft 0.69.0 release gives (its
+/// CLI measured it): 59954.96871; the balls' volume, by the integration above, is 59954.97001.
+/// The answer is the round as before on a fresh box, to the last bit. (The other such row, a
+/// corner 0.04 mm from the edge's end, is the engine's: on a plain box this call refuses it on the
+/// build before the law's corners were read as well, so it is tested through the app's command,
+/// `fillet_cone_run_out_saved.rs`.)
+#[test]
+fn a_variable_round_whose_split_at_a_slight_law_corner_fails_is_built_as_before() {
+    use solidcore::blend::fillet_standard_solver::touch_circle::with_law_corners_as_before;
+    all_fixes();
+    let (knots, radii) = ([0.0, 0.0, 0.3, 1.0, 1.0], [1.5, 1.94916, 3.0]);
+    // the round on a fresh box, as before when `as_before`; the box it leaves
+    let round = |as_before: bool| {
+        let b = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+        let e = edge_at(&b, [-30.0, 0.0, 25.0]);
+        let start = vertex_at(&b, [-30.0, -20.0, 25.0]);
+        let attempt = || fillet_variable(&b, e, start, 1, &knots, &radii);
+        let made = if as_before {
+            with_law_corners_as_before(attempt)
+        } else {
+            attempt()
+        };
+        made.unwrap_or_else(|e| panic!("as before {as_before}: {e:?}"));
+        b
+    };
+    let b = round(false);
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let got = volume(&b);
+    assert!((got - 59954.96871).abs() <= 1e-4, "{got}");
+    assert_eq!(b.counts().unwrap()[0], 7);
+    let before = round(true);
+    assert_eq!(
+        got.to_bits(),
+        volume(&before).to_bits(),
+        "{got} against {} as before",
+        volume(&before)
+    );
+    assert_eq!(b.counts().unwrap(), before.counts().unwrap());
+}
+
 /// A single round on a 20 mm cube's edge is taken off by `delete_fillet_chain` like a chain:
 /// the cube comes back. A plane of the cube is no fillet: `None`, no error.
 #[test]

@@ -1,1 +1,0 @@
-offset: Move and Offset Faces' put-back of a variable round keeps a slight corner in its radius law, as the round does (#35983)

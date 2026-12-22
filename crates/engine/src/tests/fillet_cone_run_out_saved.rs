@@ -31,3 +31,59 @@ fn a_round_run_out_onto_cone_frusta_saved_by_0_67_1_is_rebuilt_on_the_cones() {
     assert_eq!(other_faces(&mut opened), (0, 11), "rebuilt on the cones");
     assert!(rel(volume(&mut opened), saved_volume) < 1e-12, "the same solid: {}", volume(&mut opened));
 }
+
+/// `variable-round-slight-law-corner-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI
+/// (`solidcraft-cli run --save`) from the 60 x 40 x 25 box at (-30, -20, 0) with its edge at
+/// (-30, 0, 25) rounded 1.5 -> 2.31 -> 3 from (-30, -20, 25), the radius's corner at the middle
+/// (`smooth: false`). 0.69.0 built the round smoothly across that corner as one face, 59953.89382
+/// mm³ and 7 faces (its CLI measured both when saving the fixture). This build splits the round
+/// there (the blend family's pending result version, `blend-slight-law-corner.txt`): the balls'
+/// 59953.78539 mm³ with 8 faces. Opened, the design is shown as saved, the rebuild says the body
+/// came out differently and keeps it, and Undo shows it rebuilt.
+#[test]
+fn a_variable_round_with_a_slight_law_corner_saved_by_0_69_0_is_rebuilt_split_there() {
+    let measured = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        let body = &m["bodies"][0];
+        (body["volume_mm3"].as_f64().unwrap(), body["kernel"]["faces"].as_u64().unwrap())
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-round-slight-law-corner-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let (saved, faces) = measured(&mut opened);
+    assert!((saved - 59953.89382).abs() < 1e-4 && faces == 7, "shown as 0.69.0 saved it at first: {saved} with {faces} faces");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let (kept, faces) = measured(&mut opened);
+    assert!((kept - saved).abs() < 1e-9 && faces == 7, "kept as saved: {kept} with {faces} faces");
+    run(&mut opened, "edit.undo", json!({}));
+    let (rebuilt, faces) = measured(&mut opened);
+    assert!((rebuilt - 59953.78539).abs() <= 2e-3 && faces == 8, "rebuilt split at the corner: {rebuilt} with {faces} faces");
+}
+
+/// The two rows of #36213's review that 0.69.0 builds and whose split at a slight corner in the
+/// law fails, as the app runs them: the 60 x 40 x 25 box at (-30, -20, 0) with its edge at (-30, 0,
+/// 25) rounded from (-30, -20, 25), 1.5 -> 1.94916 -> 3 with the corner at 0.3 (a dip 0.00084 below
+/// the straight line, whose split result is not a closed solid) and 1.5 -> 2.99854 -> 3 at 0.999
+/// (0.04 mm from the edge's end, where a face of the split round lies on no piece). Each is built
+/// as before, smoothly across the corner: one closed body of 7 faces with the volume the 0.69.0
+/// release CLI gives, 59954.96871 and 59954.96849 mm³ (the balls' are 59954.97001 and
+/// 59954.95365). The second is tested here and not in `solidcore-ops`: there the call on a plain
+/// box refuses it on the build before the law's corners were read as well.
+#[test]
+fn a_variable_round_whose_split_at_a_slight_law_corner_fails_is_built_as_0_69_0_built_it() {
+    for (at, middle, want) in [(0.3, 1.94916, 59954.96871), (0.999, 2.99854, 59954.96849)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [-30, -20, 0], "operation": "new", "body_name": "Part"}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[-30, 0, 25]], "radius": 1.5, "type": "variable", "radius2": 3, "start": [-30, -20, 25], "mid": [[at, middle]], "smooth": false}),
+        );
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let body = &m["bodies"][0];
+        let (got, faces) = (body["volume_mm3"].as_f64().unwrap(), body["kernel"]["faces"].as_u64().unwrap());
+        assert_eq!(body["closed"], json!(true), "{middle} at {at}");
+        assert!((got - want).abs() <= 1e-4 && faces == 7, "{middle} at {at}: {got} with {faces} faces, want {want} with 7");
+    }
+}

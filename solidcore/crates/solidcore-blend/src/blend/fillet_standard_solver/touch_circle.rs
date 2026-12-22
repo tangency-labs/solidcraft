@@ -92,7 +92,9 @@ pub fn fillet_curve_corners(
 /// by up to the slope's jump times a share of the span.
 ///
 /// One piece of a round between its law's corners ([`LawBall::span`]) has none inside it, so
-/// only its curves are looked at.
+/// only its curves are looked at. Under [`with_law_corners_as_before`], only the curves are
+/// looked at for any round, as before; each corner found through the law alone is counted
+/// ([`law_only_corners_found`]).
 ///
 /// # Errors
 ///
@@ -109,6 +111,9 @@ pub fn round_corners(
 ) -> Result<Vec<f64>> {
     let mut corners =
         fillet_curve_corners(center_line, rail1, rail2, corner_angle(ball.ang_tol_rad))?;
+    if law_corners_as_before() {
+        return Ok(corners);
+    }
     let Some(law) = ball.law.as_ref().filter(|law| law.span.is_none()) else {
         return Ok(corners);
     };
@@ -138,10 +143,59 @@ pub fn round_corners(
             .min_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()));
         if let Some(knot) = knot.filter(|knot| !corners.contains(knot)) {
             corners.push(knot);
+            note_law_only_corner();
         }
     }
     corners.sort_by(f64::total_cmp);
     Ok(corners)
+}
+
+// solidcore keeps its state in the `Kernel` (solidcore/AGENTS.md). These two cross a retry that
+// solidcore-ops makes as a second call, which may run on another kernel, so they are kept per
+// thread, as `fillet_executive::session` keeps its count of chains chamfered station by station
+// for the same kind of retry (T-7073). Only `with_law_corners_as_before` sets the switch, and it
+// puts it back on return and on a panic; the count only grows and is read as a difference.
+std::thread_local! {
+    /// [`with_law_corners_as_before`] is running on this thread.
+    static LAW_CORNERS_AS_BEFORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many corners this thread's rounds have found through their laws alone
+    /// ([`law_only_corners_found`]).
+    static LAW_ONLY_CORNERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many corners [`round_corners`] has found on this thread through a radius law alone,
+/// where the angle test on the round's curves saw none: a count that only grows. A caller whose
+/// blend failed with the count moved knows a round was split at such a corner, and may try the
+/// blend again with the curves' test alone ([`with_law_corners_as_before`]).
+#[must_use]
+pub fn law_only_corners_found() -> u64 {
+    LAW_ONLY_CORNERS.with(std::cell::Cell::get)
+}
+
+/// `f`, with the rounds it makes on this thread split at the corners the angle test on their
+/// curves finds and no others ([`fillet_curve_corners`]), as before the law's own corners were
+/// read: a corner of the law too slight for that test is built smoothly across.
+pub fn with_law_corners_as_before<T>(f: impl FnOnce() -> T) -> T {
+    /// Puts the setting before back when dropped: on return and on a panic out of `f` alike.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            LAW_CORNERS_AS_BEFORE.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(LAW_CORNERS_AS_BEFORE.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_law_corners_as_before`] is running on this thread.
+fn law_corners_as_before() -> bool {
+    LAW_CORNERS_AS_BEFORE.with(std::cell::Cell::get)
+}
+
+/// Count one corner found through a law alone ([`law_only_corners_found`]).
+fn note_law_only_corner() {
+    LAW_ONLY_CORNERS.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
 /// The angle above which a knot is a corner in `SmGnSectionFSG::CircleSurface`:
