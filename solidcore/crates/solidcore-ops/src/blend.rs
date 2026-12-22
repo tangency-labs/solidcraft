@@ -8306,8 +8306,9 @@ fn cut_running_out(
 /// faces in the face's plane are its footprints
 /// ([`solidcore::blend::run_out::regions_in_plane`]). Under each the part's material is kept, so
 /// a pin's sides run on down to the blend's face, as where the executives' blend meets a pin on
-/// its face, and nothing past the face's own plane is cut. `None` where `cut` did not come
-/// apart, nothing stands in the band, or the part comes apart all the same.
+/// its face, and nothing past the face's own plane is cut. A piece nothing can hold (a peg on a
+/// side wall the blend takes whole) comes loose all the same. `None` where `cut` did not come
+/// apart, nothing stands in the band, or no fewer pieces come loose than in `cut`.
 ///
 /// # Errors
 /// The kernel's errors from the counts, the prisms, the booleans and the classification.
@@ -8319,8 +8320,8 @@ fn leaving_what_stands(
 ) -> Result<Option<Body>> {
     use solidcore::prism::profile::{Loop2, Region2, Seg2};
     use solidcore::Point2 as P;
-    let solids = out.solid_count()?;
-    if cut.solid_count()? <= solids {
+    let loose = cut.solid_count()?;
+    if loose <= out.solid_count()? {
         return Ok(None);
     }
     let deep = 4.0 * p.reach;
@@ -8397,7 +8398,8 @@ fn leaving_what_stands(
         };
         result = less;
     }
-    Ok((result.solid_count()? <= solids).then_some(result))
+    // a piece nothing can hold still comes loose; what can stand stands beside it
+    Ok((result.solid_count()? < loose).then_some(result))
 }
 
 /// `out` less the pieces of `of`'s material within `prism` that hold the run-out `p`'s inside

@@ -2069,7 +2069,8 @@ fn a_round_wider_than_a_low_step_keeps_its_foot_or_rolls_past_it_onto_the_floor(
 /// at `x` from the edge the chamfer has dropped `h (1 - x / d)`. A pocket 0.1 deep beside the
 /// pin, as far from the edge, is cut through as before: of its 0.4 x 0.4 only what the round
 /// takes under the pocket's floor goes, the drop less 0.1 where that is over 0 (from
-/// `u = sqrt(0.19)`).
+/// `u = sqrt(0.19)`). A peg on the step's side wall alone loses all that holds it to the round
+/// and comes loose, whole: the pin beside it stays joined all the same.
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 #[test]
 fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
@@ -2113,7 +2114,7 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
     let u = 0.19_f64.sqrt();
     let under_pocket = 0.4 * ((dropped(0.5) - dropped(u)) - 0.1 * (0.5 - u));
     let pocket_strip = 0.4 * (dropped(0.5) - dropped(0.1));
-    for (label, kind, h, size, overflow, stands, pocket, want_taken) in [
+    for (label, kind, h, size, overflow, stands, pocket, solids, want_taken) in [
         (
             "pin, round",
             Blend::Round,
@@ -2122,6 +2123,7 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
             EdgeOverflow::RollPast,
             ((9.1, 9.5), (5.0, 5.4)),
             false,
+            1,
             round - pin_column,
         ),
         (
@@ -2132,6 +2134,7 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
             EdgeOverflow::RollPast,
             ((9.1, 9.5), (0.0, 0.4)),
             false,
+            1,
             round - pin_column,
         ),
         (
@@ -2142,7 +2145,19 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
             EdgeOverflow::RollPast,
             ((9.1, 9.5), (5.0, 5.4)),
             true,
+            1,
             round - pin_column - pocket_strip + under_pocket,
+        ),
+        (
+            "pin, and a peg nothing holds, round",
+            Blend::Round,
+            0.2,
+            1.0,
+            EdgeOverflow::RollPast,
+            ((9.1, 9.5), (5.0, 5.4)),
+            false,
+            2,
+            round - pin_column,
         ),
         (
             "block, chamfer",
@@ -2152,6 +2167,7 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
             EdgeOverflow::KeepEdges,
             ((8.75, 9.25), (5.0, 7.0)),
             false,
+            1,
             20.0 * 0.5 * 2.0 * 0.5 - 0.25,
         ),
     ] {
@@ -2169,6 +2185,10 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
                 solidcore_ops::BooleanOp::Subtract,
             );
         }
+        if solids == 2 {
+            // on the step's side wall alone, clear of the floor and the top
+            b = joined(b, block((9.9, 10.5), (10.05, 10.15), (14.0, 15.0)), union);
+        }
         let before = b.volume(1e-12).unwrap();
         let e = edge_at(&b, [10.0, top, 10.0]);
         let options = BlendOptions {
@@ -2179,7 +2199,7 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
             .unwrap_or_else(|e| panic!("{label}: {e:?}"));
         let report = b.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{label}: {report}");
-        assert_eq!(b.solid_count().unwrap(), 1, "{label}");
+        assert_eq!(b.solid_count().unwrap(), solids, "{label}");
         let taken = before - b.volume(1e-12).unwrap();
         assert!(
             (taken - want_taken).abs() < 1e-8 * before,
