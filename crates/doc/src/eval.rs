@@ -1755,7 +1755,6 @@ pub(crate) fn no_closed_profiles(ss: &SolvedSketch) -> DocError {
     DocError::Invalid(format!("{} has no closed profiles{where_open}", ss.name))
 }
 
-/// A length in mm, without trailing zeros.
 /// A length of `v` mm for a message, in the design's own length unit: `25.4` reads `1 in` in an inch design. A
 /// millimetre design keeps the text `as_mm` gives.
 fn length_shown(doc: &Document, v: f64, as_mm: impl FnOnce() -> String) -> String {
@@ -1765,6 +1764,7 @@ fn length_shown(doc: &Document, v: f64, as_mm: impl FnOnce() -> String) -> Strin
     }
 }
 
+/// A length in mm, without trailing zeros.
 fn show_mm(v: f64) -> String {
     let s = format!("{v:.6}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
