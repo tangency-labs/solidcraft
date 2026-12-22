@@ -504,7 +504,8 @@ fn forms_tool_actions_stay_visible_while_settings_scroll() {
     fn open_tool(h: &mut Harness, handle: &str) {
         // Topology is under the card's More, after the primitive and refinement controls.
         h.call("ui.resize", json!({"width":1280,"height":2200}));
-        for _ in 0..3 {
+        // Topology is under the Form card's More.
+        for _ in 0..4 {
             h.frames(10);
             if scenario::handle_at(handle).is_some() {
                 break;
