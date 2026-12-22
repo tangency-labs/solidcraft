@@ -1419,12 +1419,14 @@ pub struct MirrorParams {
 /// Faces, edges or vertices, and the size the fillet's `type` needs ([`fillet_size`]).
 fn fillet_selection(schema: &mut Schema) {
     fillet_size(schema);
+    // Keep the alternatives as required keys so find_commands can list them.
+    schema.insert("anyOf".into(), json!([{"required": ["faces"]}, {"required": ["edges"]}, {"required": ["vertices"]}]));
     schema.insert(
-        "oneOf".into(),
-        json!([
-            {"required": ["vertices"], "not": {"anyOf": [{"required": ["edges"]}, {"required": ["faces"]}, {"required": ["edge_radii"]}]}},
-            {"anyOf": [{"required": ["faces"]}, {"required": ["edges"]}], "not": {"required": ["vertices"]}}
-        ]),
+        "not".into(),
+        json!({
+            "required": ["vertices"],
+            "anyOf": [{"required": ["faces"]}, {"required": ["edges"]}, {"required": ["edge_radii"]}]
+        }),
     );
 }
 
