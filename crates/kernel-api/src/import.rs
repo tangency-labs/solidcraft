@@ -104,6 +104,8 @@ pub enum IssueKind {
     NeedsRepair,
     /// Something was repaired on the way (edges split at a pole, faces turned, gaps covered).
     Repaired,
+    /// The file's length unit is one the reader does not know: its sizes were taken as millimetres.
+    UnitAssumed,
     /// The file as a whole: its assembly structure, its limits, its entity ids.
     File,
 }

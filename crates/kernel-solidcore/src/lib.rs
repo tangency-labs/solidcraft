@@ -733,6 +733,7 @@ pub use step_in::records::RecordMesh;
 pub use step_in::records::RecordsDigest;
 pub use step_in::records::SharedRecords;
 pub use step_in::records::import_trims;
+pub use step_in::records::record_note;
 pub use step_in::records::records_digest;
 pub use step_in::records::records_from_bodies;
 pub use step_in::records::records_import;

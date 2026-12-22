@@ -313,7 +313,11 @@ pub fn import(bytes: &[u8], format: Format, options: &ImportOptions) -> Result<I
 }
 
 fn read(bytes: &[u8], format: Format, options: &ImportOptions) -> Result<Imported, ExchangeError> {
-    read_nested(bytes, format, options, &creo::Chain::default()).map(|(imported, _)| imported)
+    let (mut imported, _) = read_nested(bytes, format, options, &creo::Chain::default())?;
+    if format == Format::Creo {
+        creo::say_first(&mut imported);
+    }
+    Ok(imported)
 }
 
 /// [`read`], for a file that `chain` (the Creo assemblies above it, outermost first) places, with

@@ -1327,6 +1327,9 @@ pub(crate) fn import_summary(report: &ImportReport) -> String {
     let counted =
         |key: &str, n: usize| solidcraft_ui_text::format(&format!("{key}_{}", if n == 1 { "one" } else { "other" }), &[("count", &n.to_string())]);
     let mut out = Vec::new();
+    if report.issues.iter().any(|i| i.kind == IssueKind::UnitAssumed) {
+        out.push(tr!("import_report.unit_assumed").to_string());
+    }
     if report.parts > 1 && report.solids < report.parts {
         out.push(tr!("import_report.solids", solids = &report.solids.to_string(), parts = &report.parts.to_string()));
     }
@@ -2447,6 +2450,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(super::import_summary(&repaired), "Small flaws were repaired in 1 part.");
+        // A unit the reader does not know: the sentence says so and how to put the size right.
+        let assumed = ImportReport { issues: vec![issue(IssueKind::UnitAssumed, None, 0, "…")], ..repaired };
+        assert_eq!(
+            super::import_summary(&assumed),
+            "The file's length unit wasn't recognized, so its sizes were taken as millimeters. If it was drawn in inches, scale it by 25.4."
+        );
     }
 
     #[test]

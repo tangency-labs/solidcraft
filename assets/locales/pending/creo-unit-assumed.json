@@ -1,0 +1,29 @@
+{
+  "en": {
+    "import_report.unit_assumed": "The file's length unit wasn't recognized, so its sizes were taken as millimeters. If it was drawn in inches, scale it by 25.4."
+  },
+  "en-GB": {
+    "import_report.unit_assumed": "The file's length unit wasn't recognised, so its sizes were taken as millimetres. If it was drawn in inches, scale it by 25.4."
+  },
+  "de": {
+    "import_report.unit_assumed": "Die Längeneinheit der Datei wurde nicht erkannt, daher wurden ihre Maße als Millimeter gelesen. Wurde sie in Zoll gezeichnet, skalieren Sie sie mit 25,4."
+  },
+  "ar": {
+    "import_report.unit_assumed": "لم يتم التعرف على وحدة الطول في الملف، لذلك اعتُبرت قياساته بالمليمتر. إذا كان مرسومًا بالبوصة، فغيّر مقياسه بمعامل 25.4."
+  },
+  "he": {
+    "import_report.unit_assumed": "יחידת האורך של הקובץ לא זוהתה, ולכן המידות שלו נקראו כמילימטרים. אם הוא שורטט באינצ'ים, שנו את קנה המידה פי 25.4."
+  },
+  "ja": {
+    "import_report.unit_assumed": "ファイルの長さの単位を認識できなかったため、寸法をミリメートルとして読み込みました。インチで作図されている場合は、25.4 倍に拡大してください。"
+  },
+  "ko": {
+    "import_report.unit_assumed": "파일의 길이 단위를 인식하지 못해 치수를 밀리미터로 읽었습니다. 인치로 그린 파일이면 25.4배로 크기를 조정하세요."
+  },
+  "vi": {
+    "import_report.unit_assumed": "Không nhận ra đơn vị chiều dài của tệp nên kích thước được đọc theo milimét. Nếu tệp được vẽ bằng inch, hãy phóng to 25,4 lần."
+  },
+  "zh": {
+    "import_report.unit_assumed": "无法识别文件的长度单位，因此其尺寸按毫米读取。如果文件是以英寸绘制的，请放大 25.4 倍。"
+  }
+}

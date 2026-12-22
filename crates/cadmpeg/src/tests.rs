@@ -231,6 +231,34 @@ fn a_creo_part_reads_as_one_solid() {
     assert_eq!(counts, [4, 6, 4], "faces, edges, vertices");
 }
 
+/// A Creo file whose length unit cadmpeg does not know (the tetrahedron states none), and a part
+/// that is an open surface: the import says each as an issue of its own kind, before cadmpeg's
+/// many notes, and names the body as one that is no solid. The solid has no such note.
+#[test]
+fn a_creo_import_says_an_assumed_unit_and_an_open_part_first() {
+    use solidcraft_kernel::IssueKind;
+    let read = || crate::read_nested(TETRA_PRT, Format::Creo, &ImportOptions::new("tetra.prt"), &crate::creo::Chain::default()).unwrap().0;
+    let kinds = |imported: &Imported| {
+        let made = solidcraft_kernel::records_import(&imported.records).unwrap();
+        let kinds: Vec<IssueKind> = made.report.issues.iter().map(|i| i.kind).filter(|k| *k != IssueKind::File).collect();
+        (kinds, made)
+    };
+
+    let (whole, made) = kinds(&import(TETRA_PRT, Format::Creo, &ImportOptions::new("tetra.prt")).unwrap());
+    assert_eq!(whole, [IssueKind::UnitAssumed], "{:?}", made.warnings);
+    assert!(made.warnings[0].contains("taken as millimeters") && made.warnings[0].contains("25.4"), "{:?}", made.warnings);
+    assert!(made.bodies[0].closed && made.bodies[0].refused.is_none());
+
+    let mut open = read();
+    open.records.bodies[0].sheet = true;
+    crate::creo::say_first(&mut open);
+    let (found, made) = kinds(&open);
+    assert_eq!(found, [IssueKind::UnitAssumed, IssueKind::ImportedAsSurfaces], "{:?}", made.warnings);
+    assert!(made.warnings[1].contains("tetra: came in as an open surface with 4 faces, not a solid"), "{:?}", made.warnings);
+    assert_eq!(made.bodies[0].refused.as_ref(), Some(&made.warnings[1]));
+    assert!(!made.bodies[0].closed);
+}
+
 /// The files beside an assembly, by name: `BRACKET` is the tetrahedron, saved as version 2;
 /// `SUBASM` is not there.
 fn beside_members() -> Siblings {

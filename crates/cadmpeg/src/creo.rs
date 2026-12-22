@@ -117,6 +117,40 @@ pub(crate) fn key(name: &str) -> String {
 /// open them: [`Externals`] does, and says which it could not.
 pub(crate) const NOT_OPENED: &str = "creo/assembly.components-external";
 
+/// cadmpeg's note that a file's length unit is not one it knows, so it took the lengths as mm.
+const UNIT_ASSUMED: &str = "creo/geometry.length-unit-assumed";
+
+/// Put what matters most about a Creo import before the hundreds of notes cadmpeg can give: that
+/// the unit was assumed, and each part that came in as an open surface. cadmpeg reads many real
+/// parts in part only, and the faces it did read are then no solid.
+pub(crate) fn say_first(imported: &mut crate::Imported) {
+    use solidcraft_kernel::{IssueKind, record_note};
+    let records = &mut imported.records;
+    let mut first = Vec::new();
+    if records.warnings.iter().chain(&imported.warnings).any(|w| w.contains(UNIT_ASSUMED)) {
+        first.push(record_note(
+            None,
+            IssueKind::UnitAssumed,
+            0,
+            "the file's length unit was not recognized, so its sizes were taken as millimeters; if it was drawn in inches, scale it by 25.4",
+        ));
+    }
+    for (item, body) in (1u64..).zip(&records.bodies) {
+        let Some(brep) = body.brep.as_ref().filter(|b| body.sheet || b.regions.len() <= 1) else { continue };
+        let name = Some(body.name.as_str()).filter(|n| !n.is_empty()).or(body.path.last().map(String::as_str)).unwrap_or("a part");
+        let faces = brep.faces.len();
+        let detail = format!(
+            "{name}: came in as an open surface with {faces} face{}, not a solid; faces of the part may be missing",
+            if faces == 1 { "" } else { "s" }
+        );
+        first.push(record_note(Some(item), IssueKind::ImportedAsSurfaces, 0, &detail));
+    }
+    if !first.is_empty() {
+        records.warnings.splice(0..0, first);
+        records.invalidate_digest();
+    }
+}
+
 /// The product name of the file called `name`: without its extension, nor a Creo version number
 /// after that (`plate.prt.3` is `plate`).
 pub(crate) fn stem(name: &str) -> Option<String> {
