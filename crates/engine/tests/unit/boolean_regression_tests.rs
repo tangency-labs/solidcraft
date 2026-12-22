@@ -6504,3 +6504,128 @@ fn feature_body_selection_split_tool_body_features() {
     let loaded = solidcraft_doc::format::read(&saved).unwrap();
     assert_eq!(loaded.feature(feat_only_id).unwrap().kind.feature_body_ids(), vec![solidcraft_doc::FeatureId(pat_id)]);
 }
+
+/// Runs `op` between a plate and a box flush with its lower side, and gives the total volume of
+/// the bodies left. The plate, `height` thick, lies between y 3 and the cubic spline through
+/// `points` (its control polygon, on uniform knots 1 apart, with x running evenly); the box has a
+/// face on y = 0 and lies below it, or above it (`above`). `turned` turns both about a skew axis.
+fn spline_plate_and_flush_box(points: &[[f64; 2]], height: f64, above: bool, turned: bool, op: &str) -> f64 {
+    let inner = points.len() - 3;
+    let knots: Vec<f64> = [0; 3].into_iter().chain(0..=inner).chain([inner; 3]).map(|k| k as f64).collect();
+    spline_plate_and_box(points, 3, &knots, 3.0, height, above, turned, op)
+}
+
+/// [`spline_plate_and_flush_box`] with the spline of any degree and knots, the plate reaching up
+/// to y `top` and the box as deep.
+#[allow(clippy::too_many_arguments)]
+fn spline_plate_and_box(points: &[[f64; 2]], degree: usize, knots: &[f64], top: f64, height: f64, above: bool, turned: bool, op: &str) -> f64 {
+    let (first, last) = (points[0], points[points.len() - 1]);
+    let (y, width) = if above { (0.0, top + 1.0) } else { (-top, top) };
+    let mut s = crate::session();
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.spline.control_knots", json!({"points": points, "degree": degree, "knots": knots})),
+        ("sketch.line", json!({"points": [first, [first[0], top], [last[0], top], last]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": height, "body_name": "Plate"})),
+        (
+            "solid.box",
+            json!({"corner": [first[0] - 1.0, y, -1], "length": last[0] - first[0] + 2.0, "width": width, "height": height + 2.0, "operation": "new_body", "body_name": "Box"}),
+        ),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    if turned {
+        s.execute("solid.move", &json!({"bodies": ["Plate", "Box"], "axis": [1, 2, 3], "angle": "37 deg"})).unwrap();
+    }
+    let (target, tool, op) = if op == "box minus plate" { ("Box", "Plate", "cut") } else { ("Plate", "Box", op) };
+    s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": op})).unwrap();
+    let state = s.model.state();
+    state
+        .bodies
+        .iter()
+        .map(|b| {
+            assert!(b.body.validity().is_empty(), "{:?}", b.body.validity());
+            solidcraft_kernel::measure(&b.body).unwrap().volume
+        })
+        .sum()
+}
+
+/// #36480: a spline side that runs along the box's face for part of its length (four or more
+/// control points in a row on y = 0) and leaves it with equal curvature was read as touching the
+/// face along a line, and the combine was refused. The areas are exact integrals of the cubic
+/// pieces, y dx, none of them measured from a body:
+/// - one flat side, the end bent down by control heights -1, -1: 181/120 below y = 0, and 3·7 above;
+/// - the issue's plate: 40.120833… in all, 1.8391885473894636 of it below y = 0 (that part's ends are
+///   roots of cubics, so it has no short closed form; the box above y = 0 leaves the same split).
+#[test]
+fn a_spline_side_partly_flush_with_the_tool_cuts_exactly() {
+    let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 1e-6 * want, "{what}: {got} expected {want}");
+
+    let one_end: Vec<[f64; 2]> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0].iter().zip(0..).map(|(&y, x)| [f64::from(x), y]).collect();
+    let below = 181.0 / 120.0;
+    for (h, turned) in [(2.0, false), (2.0, true), (0.02, false)] {
+        let what = format!("one end, height {h}, turned {turned}");
+        near(spline_plate_and_flush_box(&one_end, h, false, turned, "cut"), 21.0 * h, &what);
+        near(spline_plate_and_flush_box(&one_end, h, false, turned, "intersect"), below * h, &what);
+        near(spline_plate_and_flush_box(&one_end, h, false, turned, "join"), 21.0 * h + 27.0 * (h + 2.0), &what);
+        near(spline_plate_and_flush_box(&one_end, h, false, turned, "box minus plate"), 27.0 * (h + 2.0) - below * h, &what);
+    }
+
+    let heights = [-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, -0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let both_ends: Vec<[f64; 2]> = heights.iter().zip(0..).map(|(&y, x)| [f64::from(x), y]).collect();
+    // 3·13 less the integral of the spline's height
+    let (all, below) = (40.0 + 29.0 / 240.0, 1.839_188_547_389_463_6);
+    for (h, turned) in [(2.0, false), (2.0, true), (0.02, false)] {
+        let what = format!("the issue's plate, height {h}, turned {turned}");
+        near(spline_plate_and_flush_box(&both_ends, h, false, turned, "cut"), (all - below) * h, &what);
+        near(spline_plate_and_flush_box(&both_ends, h, false, turned, "intersect"), below * h, &what);
+        near(spline_plate_and_flush_box(&both_ends, h, false, turned, "box minus plate"), 45.0 * (h + 2.0) - below * h, &what);
+    }
+    near(spline_plate_and_flush_box(&both_ends, 2.0, true, false, "cut"), below * 2.0, "box on the other side");
+    near(spline_plate_and_flush_box(&both_ends, 2.0, true, false, "intersect"), (all - below) * 2.0, "box on the other side");
+
+    // flush along the whole side: the plate is the 7 x 3 rectangle, and the box only touches it
+    let whole: Vec<[f64; 2]> = (0..8).map(|x| [f64::from(x), 0.0]).collect();
+    near(spline_plate_and_flush_box(&whole, 2.0, false, false, "cut"), 42.0, "whole side");
+    near(spline_plate_and_flush_box(&whole, 2.0, false, false, "join"), 42.0 + 27.0 * 4.0, "whole side");
+}
+
+/// #36480: contacts one reading cannot settle. Closed forms: over `[-10, 10]` with knots at -0.05
+/// and 0.05 and only the end heights not 0, the side is `((|x| - 0.05) / 9.95)^3` times that end's
+/// height beyond the flat piece, 9.95 / 4 of area on each side; `a (x / 20)^4` over `[-20, 20]`
+/// has the area `8 a`.
+/// - A side that goes through the face with a short flat piece on the way was refused when that
+///   piece was read as coincident.
+/// - A true fourth-order touch on a large plate builds only when it is read as coincident, which
+///   0.69.0 always did: the combine is tried again with the other reading.
+#[test]
+fn a_spline_side_combines_whichever_way_its_contact_reads() {
+    let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 1e-6 * want, "{what}: {got} expected {want}");
+
+    let knots = [-10.0, -10.0, -10.0, -10.0, -0.05, 0.05, 10.0, 10.0, 10.0, 10.0];
+    let quarter = 9.95 / 4.0;
+    for (ends, above, below) in [([1.0, -1.0], quarter, quarter), ([-1.0, 1.0], quarter, quarter), ([-1.0, -1.0], 0.0, 2.0 * quarter)] {
+        // the control points stand over the means of three knots in a row
+        let points: Vec<[f64; 2]> =
+            [ends[0], 0.0, 0.0, 0.0, 0.0, ends[1]].iter().enumerate().map(|(i, &y)| [knots[i + 1..i + 4].iter().sum::<f64>() / 3.0, y]).collect();
+        // (turned, a crossing is refused by every version so far)
+        for turned in [false, true].into_iter().take(if ends[0] == ends[1] { 2 } else { 1 }) {
+            let what = format!("ends {ends:?}, turned {turned}");
+            let run = |op| spline_plate_and_box(&points, 3, &knots, 15.0, 10.0, false, turned, op);
+            near(run("cut"), (300.0 - above) * 10.0, &what);
+            near(run("intersect"), below * 10.0, &what);
+            near(run("box minus plate"), 22.0 * 15.0 * 12.0 - below * 10.0, &what);
+        }
+    }
+
+    let knots = [-20.0, -20.0, -20.0, -20.0, -20.0, 20.0, 20.0, 20.0, 20.0, 20.0];
+    for (a, height, turned, op, want) in [
+        (-1.85, 20.0, true, "intersect", 8.0 * 1.85 * 20.0),
+        (-10.4, 20.0, false, "intersect", 8.0 * 10.4 * 20.0),
+        (0.774, 1.0, false, "cut", 1200.0 - 8.0 * 0.774),
+    ] {
+        let points: Vec<[f64; 2]> = [a, -a, a, -a, a].iter().zip(-2..).map(|(&y, i)| [10.0 * f64::from(i), y]).collect();
+        near(spline_plate_and_box(&points, 4, &knots, 30.0, height, false, turned, op), want, &format!("{op} {a}"));
+    }
+}

@@ -3161,6 +3161,80 @@ fn curvature_rounds_of_an_arc_and_a_line_mitre_section_by_section() {
     }
 }
 
+/// #36224: a block 40 wide whose front turns by `turn` degrees at x = 0, its walls drafted 5
+/// degrees either way, the two edges of its foot along the front rounded 2 in one call. Both
+/// walls lean on the foot's face by one angle, so the two rounds have one section profile and
+/// their mitre is built section by section. Its trace left the G2 result open at every turn
+/// here but one, and that by the order the edges came in; circular rounds always built.
+///
+/// The part is its own mirror image in x = 0, so the two rounds have one area. Each G2
+/// section takes off the circular one's area (the equal-area thumbweight), so the volume
+/// taken off is the circular rounds' within their sections' centroids' shift.
+#[test]
+fn curvature_rounds_of_drafted_walls_that_turn_mitre_section_by_section() {
+    all_fixes();
+    for turn in [1.0_f64, 10.0, 45.0, 90.0] {
+        for draft in [-5.0_f64, 5.0] {
+            let h = 20.0 * (0.5 * turn).to_radians().tan();
+            let corners = [
+                [0.0, 0.0, 0.0],
+                [20.0, h, 0.0],
+                [20.0, 40.0, 0.0],
+                [-20.0, 40.0, 0.0],
+                [-20.0, h, 0.0],
+            ];
+            let profile: Vec<Curve> = (0..5)
+                .map(|i| Curve::Line {
+                    start: corners[i],
+                    end: corners[(i + 1) % 5],
+                })
+                .collect();
+            let taken = |kind: Blend, swap: bool| {
+                let what = format!("turn {turn} draft {draft} {kind:?} swap {swap}");
+                let b = extrude(
+                    &profile,
+                    [0.0, 0.0, 1.0],
+                    20.0,
+                    draft.to_radians(),
+                    DraftCorner::default(),
+                    true,
+                )
+                .unwrap();
+                let before = volume(&b);
+                let mut edges = [
+                    edge_at(&b, [10.0, 0.5 * h, 0.0]),
+                    edge_at(&b, [-10.0, 0.5 * h, 0.0]),
+                ];
+                if swap {
+                    edges.reverse();
+                }
+                blend(&b, kind, &edges, &[2.0], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+                assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+                let (record, order) = b.to_record().unwrap();
+                // the prism's 7 faces and the two rounds
+                assert_eq!(record.faces.len(), 9, "{what}");
+                let mut areas: Vec<f64> = (0..9)
+                    .map(|f| b.face_area(&order, f, 1e-9).unwrap())
+                    .collect();
+                areas.sort_by(f64::total_cmp);
+                // the rounds are the two smallest faces
+                assert!((areas[0] - areas[1]).abs() < 1e-5, "{what}: {areas:?}");
+                before - volume(&b)
+            };
+            let round = taken(Blend::Round, false);
+            for swap in [false, true] {
+                let g2 = taken(Blend::Curvature, swap);
+                assert!(
+                    (g2 - round).abs() <= 5e-3 * round,
+                    "turn {turn} draft {draft}: {g2} against {round}"
+                );
+            }
+        }
+    }
+}
+
 /// Two flat walls 10 tall and 20 long, mirror images about x = 0, meeting on Z at a turn of
 /// `turn` degrees and sewn to the flat floor on their +Y side: an open sheet. Both floor
 /// edges are rounded curvature-continuously in one call, the walls drawn from either end and
@@ -6788,6 +6862,129 @@ fn a_round_on_an_arc_shorter_than_its_diameter_meets_the_next_side_at_its_own_cr
         nearest(crossing(-1.0))
     );
     assert!(nearest(crossing(1.0)) > 1.0, "{}", nearest(crossing(1.0)));
+}
+
+/// The circle through (0, 10), (-7.5, 5) and (0, 0), #33590's three-point arc: its centre is
+/// `(ARC_X, 5)` and its radius `ARC_R`. The arc left of its chord covers 225.24 degrees and
+/// leaves 134.76 open.
+const ARC_X: f64 = -25.0 / 12.0;
+const ARC_R: f64 = 65.0 / 12.0;
+
+/// The plate from y = 0 to 10 and up to x = 35, 25 high on z = 0, its left side that arc. The
+/// arc dips under y = 0 before it ends at the origin, so it meets the bottom side there at a
+/// concave corner.
+fn plate_with_an_arc_turning_back() -> Body {
+    let line = |start: [f64; 2], end: [f64; 2]| Curve::Line {
+        start: [start[0], start[1], 0.0],
+        end: [end[0], end[1], 0.0],
+    };
+    let end = det::atan2(5.0, -ARC_X);
+    let profile = [
+        line([0.0, 0.0], [35.0, 0.0]),
+        line([35.0, 0.0], [35.0, 10.0]),
+        line([35.0, 10.0], [0.0, 10.0]),
+        Curve::Arc {
+            center: [ARC_X, 5.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: ARC_R,
+            start: end,
+            end: 2.0 * PI - end,
+        },
+    ];
+    let up = [0.0, 0.0, 1.0];
+    extrude(&profile, up, 25.0, 0.0, DraftCorner::default(), true).unwrap()
+}
+
+/// What a chamfer or a round of size `d` takes off that plate along its bottom side at z = 0.
+/// The blend ends on the arc's cylinder carried on past the corner, `x = right(y)`, the right
+/// side of its circle: the material inside the cylinder stays, the arc's dip with it, and the
+/// cap there carries the arc's own face on. At height y the blend takes the part up to `z(y)`,
+/// `d - y` for a chamfer and `d - sqrt(2 d y - y^2)` for a round, from that cylinder to x = 35:
+/// `int_0^d z(y) (35 - right(y)) dy`, here over `y = d (1 - cos t)`, which makes the round's
+/// `z = d (1 - sin t)`. Two rules agree to 1e-13, far under the 1e-9 the volumes are held to.
+fn taken_beside_the_arc(kind: Blend, d: f64) -> f64 {
+    let f = |t: f64| {
+        let y = d * (1.0 - det::cos(t));
+        let z = if kind == Blend::Chamfer {
+            d - y
+        } else {
+            d * (1.0 - det::sin(t))
+        };
+        let right = ARC_X + (ARC_R * ARC_R - (y - 5.0) * (y - 5.0)).sqrt();
+        z * (35.0 - right) * d * det::sin(t)
+    };
+    let a = gauss(&f, 0.0, PI / 2.0, 20, 8);
+    let b = gauss(&f, 0.0, PI / 2.0, 30, 16);
+    assert!((a - b).abs() <= 1e-13 * a.abs(), "{a} {b}");
+    b
+}
+
+/// #33590: the plate's bottom edge, chamfered and rounded. The rail on the bottom face, y = d,
+/// meets the arc's circle on its right side, all the way up to the arc's other end, y = 10. A
+/// quarter of the open turn past the corner is the circle's point at y = 1.9954, and every size
+/// from there on was refused: the rail was ended on the arc itself, at the far side. The result
+/// has the plate's six faces and the blend's: the cap is part of the arc's face.
+#[test]
+fn a_blend_ends_on_an_arc_that_turns_back_as_far_round_as_its_rail_meets_it() {
+    all_fixes();
+    let before = volume(&plate_with_an_arc_turning_back());
+    for kind in [Blend::Chamfer, Blend::Round] {
+        for d in [1.0, 1.99, 1.9954, 2.0, 3.0, 5.0, 7.0, 9.9] {
+            let b = plate_with_an_arc_turning_back();
+            let e = edge_at(&b, [17.5, 0.0, 0.0]);
+            blend(&b, kind, &[e], &[d], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("{kind:?} {d}: {err}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{kind:?} {d}");
+            let (got, want) = (volume(&b), before - taken_beside_the_arc(kind, d));
+            assert!(rel(got, want) < 1e-9, "{kind:?} {d}: {got}, exact {want}");
+            assert_eq!(b.to_record().unwrap().0.faces.len(), 7, "{kind:?} {d}");
+        }
+    }
+}
+
+/// The plate's two long edges at z = 0, which end on the two sides of the arc, blended in one
+/// call: the two ends share the turn the arc leaves open. The plate is the same turned over, so
+/// each blend takes off what it takes alone, up to where their rails meet, at 5.
+#[test]
+fn two_blends_that_end_on_the_two_sides_of_one_arc_share_its_open_turn() {
+    all_fixes();
+    let before = volume(&plate_with_an_arc_turning_back());
+    for kind in [Blend::Chamfer, Blend::Round] {
+        for d in [1.5, 2.5, 4.8] {
+            let b = plate_with_an_arc_turning_back();
+            let edges = [
+                edge_at(&b, [17.5, 0.0, 0.0]),
+                edge_at(&b, [17.5, 10.0, 0.0]),
+            ];
+            blend(&b, kind, &edges, &[d], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("{kind:?} {d}: {err}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{kind:?} {d}");
+            let (got, want) = (volume(&b), before - 2.0 * taken_beside_the_arc(kind, d));
+            assert!(rel(got, want) < 1e-9, "{kind:?} {d}: {got}, exact {want}");
+        }
+    }
+}
+
+/// The same plate past its room: at 10 the rail is the plate's far side, where the arc's other
+/// end is, so the blend's end would close the arc's cylinder; at 11 the rail passes over the
+/// whole circle, whose top is at 5 + 65/12 = 10.42. Both are refused as too large for the
+/// faces, not as a step that failed, and the plate is left as it was.
+#[test]
+fn a_blend_past_the_arc_it_ends_on_is_refused_as_too_large() {
+    all_fixes();
+    let b = plate_with_an_arc_turning_back();
+    let before = volume(&b);
+    let e = edge_at(&b, [17.5, 0.0, 0.0]);
+    for kind in [Blend::Chamfer, Blend::Round] {
+        for d in [10.0, 11.0] {
+            match blend(&b, kind, &[e], &[d], &[], Corners::Filled) {
+                Err(Error::NoRoom | Error::TooLarge { .. }) => {}
+                other => panic!("{kind:?} {d}: {other:?}"),
+            }
+            assert_eq!(volume(&b).to_bits(), before.to_bits(), "{kind:?} {d}");
+        }
+    }
 }
 
 /// solidcore#2250's box: 40 x 30 x 20, its top back edge chamfered 5 (V0 23500); A, the
@@ -31125,6 +31322,104 @@ fn a_concave_round_that_would_fill_a_hole_in_its_band_is_refused() {
         blend::BandFeatureKind::Hole,
         [20.0, 12.0, 20.0],
     );
+}
+
+/// #36692: chord-length and curvature-continuous rounds of the step's foot of [`stepped_block`]
+/// over a boss, or over a blind hole, inside their band are refused as the constant round of the
+/// same width is (the two tests above), naming what would be lost, and leave the body as it was.
+/// Both dropped the boss and filled the hole with no error. The chord is the constant round's of
+/// radius 3 at a square corner, `3 sqrt(2)`; the curvature-continuous round has its rails.
+#[test]
+fn chord_and_curvature_rounds_that_would_lose_a_boss_or_a_hole_are_refused() {
+    all_fixes();
+    let at = [20.0, 12.0, 20.0];
+    for (kind, size) in [
+        (Blend::Chord, 3.0 * 2.0_f64.sqrt()),
+        (Blend::Curvature, 3.0),
+        (Blend::Round, 3.0),
+    ] {
+        for (what, from, height, op) in [
+            (
+                blend::BandFeatureKind::Boss,
+                20.0,
+                2.0,
+                solidcore_ops::BooleanOp::Union,
+            ),
+            (
+                blend::BandFeatureKind::Hole,
+                18.0,
+                5.0,
+                solidcore_ops::BooleanOp::Subtract,
+            ),
+        ] {
+            let b = solidcore_ops::boolean::boolean(
+                stepped_block(),
+                make_cylinder([20.0, 12.0, from], 0.5, height).unwrap(),
+                op,
+            )
+            .unwrap()
+            .unwrap();
+            let before = volume(&b);
+            let foot = edge_at(&b, [5.0, 10.0, 20.0]);
+            match blend(&b, kind, &[foot], &[size], &[], Corners::Filled) {
+                Err(Error::BandFeatureLost { kind: k, at: p }) => {
+                    assert_eq!(k, what, "{kind:?}");
+                    let d = (0..3).map(|i| (p[i] - at[i]).powi(2)).sum::<f64>().sqrt();
+                    assert!(d < 1e-6, "{kind:?} {what:?}: {p:?}");
+                }
+                other => panic!("{kind:?} {what:?}: {other:?}"),
+            }
+            assert_eq!(volume(&b).to_bits(), before.to_bits(), "{kind:?} {what:?}");
+        }
+    }
+}
+
+/// #36692: a boss and a hole clear of the band are left to the chord-length and
+/// curvature-continuous rounds as before: the step's foot of [`stepped_block`] (40 long, its
+/// band 3 wide, out to y 13) with a boss or a blind hole of radius 0.5 at y 13.6 takes the
+/// round's whole fill, `(1 - pi/4) 9 * 40`, whichever the section (the curvature-continuous
+/// one's area is the circle's). So does a boss lower than the round all over it (0.25 high at y
+/// 11, where the circle is at least `3 - sqrt(6.75)` = 0.402 high), less its volume: it is inside the fill, not lost.
+#[test]
+fn chord_and_curvature_rounds_keep_what_they_do_not_lose() {
+    all_fixes();
+    let fill = (1.0 - PI / 4.0) * 9.0 * 40.0;
+    for (kind, size) in [
+        (Blend::Chord, 3.0 * 2.0_f64.sqrt()),
+        (Blend::Curvature, 3.0),
+    ] {
+        for (y, from, height, op, inside) in [
+            (13.6, 20.0, 2.0, solidcore_ops::BooleanOp::Union, 0.0),
+            (13.6, 18.0, 5.0, solidcore_ops::BooleanOp::Subtract, 0.0),
+            (
+                11.0,
+                20.0,
+                0.25,
+                solidcore_ops::BooleanOp::Union,
+                PI * 0.25 * 0.25,
+            ),
+        ] {
+            let what = format!("{kind:?}, y {y}, from {from}");
+            let b = solidcore_ops::boolean::boolean(
+                stepped_block(),
+                make_cylinder([20.0, y, from], 0.5, height).unwrap(),
+                op,
+            )
+            .unwrap()
+            .unwrap();
+            let before = volume(&b);
+            let foot = edge_at(&b, [5.0, 10.0, 20.0]);
+            blend(&b, kind, &[foot], &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let added = volume(&b) - before;
+            assert!(
+                (added - (fill - inside)).abs() < 1e-6,
+                "{what}: {added} for {}",
+                fill - inside
+            );
+        }
+    }
 }
 
 /// A radial hole drilled into a cylinder's side inside its top rim's round band (#33618's
