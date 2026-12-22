@@ -3342,10 +3342,13 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     {
         return Err(EngineError::Other(format!("{shown}: the design has a feature that fails ({e}); fix it before linking it")));
     }
+    // Use the same first surviving placement for the tree, body names and inverse
+    // transform. A configuration can suppress the original and keep a translated copy.
+    let doc = part.doc.active_assembly();
     let mut source = match (structure, joints) {
         (false, _) => tree::SourceTree::default(),
-        (true, false) => tree::SourceTree::of(&part.doc),
-        (true, true) => tree::SourceTree::of(&part.doc).with_joints(&part.doc, &part.model.state()),
+        (true, false) => tree::SourceTree::of(&doc),
+        (true, true) => tree::SourceTree::of(&doc).with_joints(&doc, &part.model.state()),
     };
     // A subassembly's bodies are taken where the design has them, each in its component's own
     // frame: a flexible subassembly inside that design is as its own design was saved, not in the
@@ -3353,7 +3356,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     let world = if source.is_empty() {
         part.world_state()?
     } else {
-        std::sync::Arc::new(solidcraft_doc::world_state_as_designed(&part.doc, &part.model.state())?)
+        std::sync::Arc::new(solidcraft_doc::world_state_as_designed(&doc, &part.model.state())?)
     };
     // Each body the design shows, by the name it is shown under: its component, and whether this
     // is that component's first placement (where a body keeps its own name). A link that keeps the
@@ -3361,8 +3364,8 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     let mut owners: std::collections::HashMap<String, (u64, bool)> = std::collections::HashMap::new();
     if !source.is_empty() {
         let mut first: std::collections::BTreeMap<u64, Vec<u64>> = std::collections::BTreeMap::new();
-        for (shown_as, _, component, path, _) in part.doc.body_frames_with_source(&part.model.state()) {
-            let primary = *first.entry(component).or_insert_with(|| part.doc.first_path(component)) == path;
+        for (shown_as, _, component, path, _) in doc.body_frames_with_source(&part.model.state()) {
+            let primary = *first.entry(component).or_insert_with(|| doc.first_path(component)) == path;
             owners.insert(shown_as, (component, primary));
         }
     }
@@ -3512,7 +3515,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
             let frame = match frames.get(&component) {
                 Some(frame) => *frame,
                 None => {
-                    let placed = if component == 0 { solidcraft_doc::IDENTITY } else { part.doc.component_transform(component) };
+                    let placed = if component == 0 { solidcraft_doc::IDENTITY } else { doc.component_transform(component) };
                     let frame = solidcraft_doc::mat_inverse(&placed)
                         .ok_or_else(|| EngineError::Other(format!("{shown}: the placement of linked body {} can't be inverted", body.name)))?;
                     frames.insert(component, frame);
