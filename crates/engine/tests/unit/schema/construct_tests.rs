@@ -41,9 +41,18 @@ fn schemas_and_the_key_check_agree() {
 #[test]
 fn shared_attachment_inputs_agree_across_sketches_and_construction_planes() {
     use solidcraft_engine::schema::{browser::RedefineSketchParams, features::OffsetPlaneParams, sketch_session::CreateParams};
+    let redefine = input_schema_for::<RedefineSketchParams>();
+    let root = redefine.as_value();
+    assert!(conforms(root, root, &json!({"sketch":1,"attachment":null})));
+    for key in ["offset", "flip", "frame"] {
+        let mut params = json!({"sketch":1,"attachment":null});
+        params[key] = Value::Null;
+        assert!(!conforms(root, root, &params), "{params}");
+    }
     for (schema, mut params) in [
         (input_schema_for::<CreateParams>(), json!({"plane":"XY"})),
         (input_schema_for::<RedefineSketchParams>(), json!({"sketch":1,"plane":"XY"})),
+        (input_schema_for::<RedefineSketchParams>(), json!({"sketch":1})),
         (input_schema_for::<OffsetPlaneParams>(), json!({"base":"XY","offset":0})),
     ] {
         let root = schema.as_value();

@@ -87,7 +87,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane")
         .contract(&REDEFINE_SKETCH_CONTRACT)
         .output(output_schema_for::<RedefineSketchResult>)
-        .params("sketch: id or name; plane: as sketch.create; attachment?: as sketch.create (omitted keeps it, null clears it); flip?: bool | \"x\" | \"y\" as sketch.create (not on a face; default: when the new plane faces the other way, it is turned so the sketch keeps facing the way it did and stays upright, and the reply's `flip` says about which axis; false keeps the new plane's own side); frame?: as sketch.create; author_path?: exact owner occurrence ids; explicitly rebinds or freezes the plane while preserving geometry and dimension names; a construction plane later in the timeline that the sketch can't use where it is moves the sketch to just after that plane in the same step (note says so), refused with why when the plane uses the sketch or the move breaks a feature"),
+        .params("sketch: id or name; plane?: as sketch.create (omit only to edit the attachment on the current support); attachment?: as sketch.create (omitted keeps it, null clears it); flip?: bool | \"x\" | \"y\" as sketch.create (not on a face; default: when the new plane faces the other way, it is turned so the sketch keeps facing the way it did and stays upright, and the reply's `flip` says about which axis; false keeps the new plane's own side); frame?: as sketch.create; author_path?: exact owner occurrence ids; explicitly rebinds or freezes the plane while preserving geometry and dimension names; a construction plane later in the timeline that the sketch can't use where it is moves the sketch to just after that plane in the same step (note says so), refused with why when the plane uses the sketch or the move breaks a feature"),
     CommandSpec::new("browser.group", "New Group", crate::checked!("browser.group", group))
         .icon("folder")
         .contract(&GROUP_CONTRACT)
@@ -4264,7 +4264,7 @@ fn redefine_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         Some(f) => f.id,
         None => return Err(bad(cmd, format!("no sketch `{key}`"))),
     };
-    if p.get("plane").is_none() {
+    if p.get("plane").is_none() && (p.get("attachment").is_none() || ["offset", "flip", "frame"].iter().any(|key| p.get(key).is_some())) {
         return Err(bad(cmd, "`plane` is required"));
     }
     let later = later_plane(s, id, p, cmd)?;
@@ -4368,21 +4368,32 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
             _ => None,
         })
         .cloned();
-    let mut plane = super::sketch::plane_ref_numbers_with(&trial, p, cmd, super::sketch::face::IndexMode::MayBeStale)?;
-    if super::sketch::face::is_face(p) {
-        super::sketch::face::capture_positions(&mut trial, &plane)?;
-    }
-    // Compare the destination in the author frame that the saved sketch will use.
-    solidcraft_doc::capture_sketch_plane_placement(&trial.design_document(), &mut plane, component, &trial.active_component_frame())?;
-    let flipped = match p.get("flip") {
-        None | Some(Value::Null) if !super::sketch::face::is_face(p) => {
-            keep_facing(&trial, id, evaluated_plane, &plane, p.get("attachment").is_none())
+    let (mut plane, flipped) = if p.get("plane").is_none() {
+        // Editing only the local frame must retain the exact face, offset and side.
+        let FeatureKind::Sketch { plane, .. } = &feature.kind else { return Err(bad(cmd, "sketch disappeared")) };
+        let support = match plane {
+            PlaneRef::Attached { base, .. } => base.as_ref(),
+            other => other,
+        };
+        (support.clone(), None)
+    } else {
+        let mut plane = super::sketch::plane_ref_numbers_with(&trial, p, cmd, super::sketch::face::IndexMode::MayBeStale)?;
+        if super::sketch::face::is_face(p) {
+            super::sketch::face::capture_positions(&mut trial, &plane)?;
         }
-        _ => super::sketch::flip_param(&trial, p, &plane, cmd)?,
+        // Compare the destination in the author frame that the saved sketch will use.
+        solidcraft_doc::capture_sketch_plane_placement(&trial.design_document(), &mut plane, component, &trial.active_component_frame())?;
+        let flipped = match p.get("flip") {
+            None | Some(Value::Null) if !super::sketch::face::is_face(p) => {
+                keep_facing(&trial, id, evaluated_plane, &plane, p.get("attachment").is_none())
+            }
+            _ => super::sketch::flip_param(&trial, p, &plane, cmd)?,
+        };
+        if let Some(about_y) = flipped {
+            plane = PlaneRef::Flipped { base: Box::new(plane), about_y };
+        }
+        (plane, flipped)
     };
-    if let Some(about_y) = flipped {
-        plane = PlaneRef::Flipped { base: Box::new(plane), about_y };
-    }
     if p.get("attachment").is_none()
         && let FeatureKind::Sketch { plane: PlaneRef::Attached { attachment, .. }, .. } = &feature.kind
     {

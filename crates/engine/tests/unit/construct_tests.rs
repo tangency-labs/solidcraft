@@ -158,6 +158,27 @@ fn shared_attachment_on_face_redefines_preserves_and_clears_the_local_frame() {
 }
 
 #[test]
+fn shared_attachment_edits_keep_the_support_offset_and_flip() {
+    let mut s = crate::session();
+    let id = run(&mut s, "sketch.create", json!({"plane":"XY","offset":4,"flip":"x"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let frame = |s: &Session| s.model.state().sketch(id).unwrap().plane;
+    let support = frame(&s);
+    assert!(near(support.normal(), -Vec3::Z));
+    run(&mut s, "sketch.redefine", json!({"sketch":id,"attachment":{"offset":[3,0,0],"rotation":[0,0,90]}}));
+    assert!(near(frame(&s).origin, support.origin + support.x * 3.) && near(frame(&s).x, support.y));
+    let before = s.doc.to_json();
+    for change in [json!({"offset":2}), json!({"frame":"world"}), json!({"flip":false})] {
+        let mut params = json!({"sketch":id,"attachment":null});
+        params.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        assert!(s.execute("sketch.redefine", &params).is_err());
+        assert_eq!(s.doc.to_json(), before);
+    }
+    run(&mut s, "sketch.redefine", json!({"sketch":id,"attachment":null}));
+    assert!(near(frame(&s).origin, support.origin) && near(frame(&s).x, support.x) && near(frame(&s).y, support.y));
+}
+
+#[test]
 fn shared_attachment_redefine_keeps_the_facing_of_the_rotated_sketch() {
     let mut s = crate::session();
     let id = run(&mut s, "sketch.create", json!({"plane":"XY","attachment":{"rotation":[180,0,0]}}))["sketch"].as_u64().unwrap();
