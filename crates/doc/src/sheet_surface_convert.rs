@@ -1692,13 +1692,28 @@ fn read_surfaces(
             _ => 0.0,
         }
     };
+    // Gross outline area of face `f` (excluding inner hole/cutout loops), so cutting holes into
+    // a face does not shrink it below an equal-sized un-drilled side face (#35292).
+    let face_outer_area = |f: usize| -> f64 {
+        let chart = charts.get(f).and_then(Option::as_ref).map_or(0.0, |(r, _)| r.outer.signed_area().abs());
+        match probe(f) {
+            Some(Shape::Plane { .. }) => chart,
+            Some(Shape::Cylinder { radius, .. }) => chart * radius,
+            _ => 0.0,
+        }
+    };
+    let face_holes = |f: usize| -> f64 {
+        let n = charts.get(f).and_then(Option::as_ref).map_or(0usize, |(r, _)| r.holes.len());
+        f64::from(u32::try_from(n).unwrap_or(u32::MAX))
+    };
     // Recognizing, where the walk starts, and so which side of a shell or a plate is the sheet's
-    // surface: the face given, else the largest face with another behind it; of two as large (a
-    // plate's sides), the one facing most up, then most along y and x, then the one higher up;
-    // and from there the larger of the body's two sides (below). Chosen from the picks and the
-    // geometry, never from the order of the body's faces. Converting, the body is surfaces, which
-    // take the rule's thickness: every face is the sheet's (the faces picked, with every face a
-    // bend joins to them), and nothing depends on where the walk starts.
+    // surface: the face given, else the face with the largest outer outline area that has another
+    // behind it; of two with the same outer area (e.g. a square bar's sides), the one carrying
+    // more inner cutouts/holes, then the one facing most up, then most along y and x, then the
+    // one higher up; and from there the larger of the body's two sides (below). Chosen from the
+    // picks and the geometry, never from the order of the body's faces. Converting, the body is
+    // surfaces, which take the rule's thickness: every face is the sheet's (the faces picked, with
+    // every face a bend joins to them), and nothing depends on where the walk starts.
     let first_thin = match faces {
         SheetFaces::Sheet { face: Some(p), .. } => {
             let f = face_at(p, "surface face")?;
@@ -1717,14 +1732,15 @@ fn read_surfaces(
             let faces: Vec<(usize, f64)> = (0..count).filter_map(|f| thin(f).map(|d| (f, d))).collect();
             let keys = faces.iter().map(|&(f, _)| {
                 let [nz, ny, nx, pz, py, px] = facing(f);
-                [face_area(f), nz, ny, nx, pz, py, px]
+                [face_outer_area(f), face_holes(f), nz, ny, nx, pz, py, px]
             });
             // Each in turn, a number as far from another as rounding allows: a plate stood on its
             // edge by a turn of 90 degrees has an up of about 6e-17 on one side and -6e-17 on the
             // other, which is not a side facing more up.
             highest(keys.collect(), |i, top| match i {
                 0 => 1e-9 * top.abs(),
-                1..=3 => 1e-9,
+                1 => 0.5,
+                2..=4 => 1e-9,
                 _ => tol,
             })
             .and_then(|i| faces.get(i).copied())
