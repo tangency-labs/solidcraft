@@ -10,6 +10,11 @@ macro_rules! unpaged_preferences {
         $next! { $($rest),* ; $($fields)*
             /// "Always allow" answers: per agent, the tools it may use without asking.
             agent_always_allow: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+            /// Read with 24 no longer the default agent chat limit. Missing (false) only in preferences
+            /// saved before this was recorded, where 24 may be the old default: [`migrate`] reads it as
+            /// no limit once and sets this, so 24 chosen from then on stays.
+            #[serde(default)]
+            agent_chat_turn_limit_migrated: bool = true;
             /// Discovered non-model harness configuration options cached per agent id so Preferences displays them even offline.
             agent_config_cache: std::collections::BTreeMap<String, Vec<crate::agent_chat::acp::ConfigOption>> = Default::default();
             /// The agent a new conversation starts with (an agent's id; empty: the first one available).
@@ -44,6 +49,17 @@ macro_rules! unpaged_preferences {
             dialog_dock: std::collections::BTreeMap<String, String> = Default::default();
             /// The user has agreed to Open with EasyPrint uploading a model to Printables' servers.
             easyprint_consent: bool = false;
+            /// Read with double Esc no longer finishing a sketch by default. Missing (false) only in
+            /// preferences saved before that, which all carry `escape_twice_finishes_sketch: true`
+            /// whether it was chosen or not: [`migrate`] turns it off once and sets this, so turning it
+            /// back on in Preferences stays.
+            #[serde(default)]
+            escape_twice_migrated: bool = true;
+            /// File › Export › Visible bodies only (#26619): ticked, an export from the File menu writes only
+            /// the bodies the view shows, and Export STL and Export 3MF start with them in Bodies. Kept as
+            /// last ticked, across restarts too. Set by the menu's own tick; no Preferences page shows or
+            /// resets it. Off until the person first ticks it: every body, as before.
+            export_visible_only: bool = false;
             /// The distance the last new extrude was applied with, in mm (empty until one is); kept when
             /// defaults are restored.
             extrude_last_distance: String = String::new();
@@ -69,11 +85,21 @@ macro_rules! unpaged_preferences {
             /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
             /// defaults (or the session's, with `remember_dialog_values`).
             hole_remember: bool = false;
+            /// The material library entries the user starred, by qualified id (`<library id>/<entry id>`),
+            /// across every library (`library.entry.favorite`). A starred appearance entry is in
+            /// `render_library_favorites`, by its look. Per user, never the design; no page reset
+            /// discards them.
+            #[serde(deserialize_with = "strings_that_read")]
+            library_favorites: std::collections::BTreeSet<String> = Default::default();
             /// The user's library places, in the order their libraries are used, after the built-in library
             /// and My Library (`library_places`). Changed through `library.places.*`; no page reset
             /// discards them.
             #[serde(deserialize_with = "places_that_read")]
             library_places: Vec<solidcraft_engine::io::library::PlaceRow> = Vec::new();
+            /// The library entries the user copied into a design (`material.assign` or `appearance.assign`
+            /// with `entry`), newest first, by qualified id. No page reset discards them.
+            #[serde(deserialize_with = "strings_that_read")]
+            library_recent: std::collections::VecDeque<String> = Default::default();
             /// My Library: the folder new libraries are saved to, listed right after the built-in library.
             /// Empty where there is no data folder (the browser): then there is no My Library.
             my_library_folder: String = solidcraft_engine::recovery::data_dir().map(|d| d.join("libraries").to_string_lossy().into_owned()).unwrap_or_default();
@@ -114,6 +140,14 @@ macro_rules! unpaged_preferences {
             /// the next, across restarts too. Set by the report's own check box; no Preferences page shows
             /// or resets it. Off until the person first ticks it.
             report_include_design: bool = false;
+            /// A problem report's kernel case box ("Include the failing operation's geometry"): ticked or not
+            /// the last time a report offered it, kept for the next. Set by the box only; no Preferences
+            /// page shows or resets it. Off until the person first ticks it.
+            report_kernel_case: bool = false;
+            /// Drawn of the last row Add Drawing Revision added: its window opens with it for the next row,
+            /// in any design and across restarts, so a name is typed once. Set by the window; no
+            /// Preferences page shows or resets it. Empty until a row is added with one.
+            revision_drawn_last: String = String::new();
             /// Save as mesh: the last format (`stl` or `3mf`). Older versions also kept a "send to slicer"
             /// choice here (`save_mesh_send`, `save_mesh_slicer`); a settings file that still has them loads,
             /// and they are ignored.
@@ -139,6 +173,11 @@ macro_rules! unpaged_preferences {
             /// the arc's centre. Off (the default): the tool is as it always was, its point snaps on the curve and
             /// shows only the pointer's coordinates.
             sketch_arc_tangent_snap: bool = false;
+            /// A new sketch starts with its Sketch Grid off (#28838): the choice made last in an open sketch,
+            /// in the Sketch Palette or with the Display menu's Grid. Each sketch saves its own option, so one
+            /// that is already there keeps it; no Preferences page shows or resets this. Off (the default): a
+            /// new sketch shows its grid.
+            sketch_grid_hidden: bool = false;
             /// While a sketch is edited, clicks, tool picks, snaps and Select Other in the view find only
             /// that sketch's own curves, points and profiles, and an origin axis that is its own x or y
             /// axis (#29459). Project, Intersect, Include 3D Geometry, Project To Surface, Intersection
@@ -192,6 +231,9 @@ macro_rules! unpaged_preferences {
             space_mouse_offered: std::collections::BTreeSet<String> = Default::default();
             /// Oldest-first bounded file answers; resetting settings preserves user history.
             stand_up_answers: crate::stand_up::Answers = Default::default();
+            /// Saved custom thread sizes, offered under the Custom series of the Thread and Hole dialogs
+            /// of every design in this profile (#6134). No page reset discards this user-authored library.
+            thread_sizes: crate::thread_sizes::Library = crate::thread_sizes::Library::default();
             /// The user has set touchscreen navigation themselves (in Preferences, or another way
             /// that changed it). Until they have, the first pen turns it on (`pencil::pen_turns_on_touch`),
             /// so fingers move the view on a device with a pen; once they have, their choice stays.

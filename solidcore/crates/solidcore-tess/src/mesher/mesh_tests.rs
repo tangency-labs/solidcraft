@@ -4,13 +4,13 @@
 
 use std::collections::BTreeMap;
 
-use solidcore::eval::plan::EvalSurface;
+use solidcore::eval::plan::{EvalCurve, EvalSurface};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::{BooleanOp, make_box, make_cylinder, make_sphere, make_torus};
 use solidcore_record::Vec3 as P;
 use solidcore_record::brep;
 
-use crate::{Mesh, MeshSpec, PlanStats, PlanarFaces, TessError, TessPlan, WeldedMesh};
+use crate::{CurvedFaces, FaceModes, Mesh, MeshSpec, PlanStats, PlanarFaces, TessError, TessPlan, WeldedMesh};
 
 use solidcore::Vec3;
 
@@ -101,6 +101,225 @@ fn a_sphere_on_the_mesh_path_keeps_its_angle_at_its_poles() {
     let stats = shaped_in_3d(&b, 20.0 * 3f64.sqrt(), "sphere");
     // Each pole is its cap's fan: nothing left short there.
     assert!(stats.unshaped.is_empty(), "{:?}", stats.unshaped);
+}
+
+/// The mesh of a body whose curved faces are parts of balls round `centre`, at chord `tol`: how
+/// many triangles. Closed, nothing folded, every curved face's facets at 25 degrees or more in 3D
+/// and nowhere farther off their ball than the chord: the farthest point of a flat facet inside a ball is the one nearest
+/// the centre, measured in closed form.
+fn balls_within_their_chord(b: &brep::Brep, centre: [f64; 3], size: f64, tol: f64, what: &str) -> usize {
+    let (plan, stats) = meshed(b, &MeshSpec::chord(tol), size, None);
+    assert!(stats.unmeshed.is_empty(), "{what}: {:?}", stats.unmeshed);
+    let (m, refused) = plan.evaluate();
+    assert!(refused.is_empty(), "{what}: {refused:?}");
+    assert_nothing_folds(&m, what);
+    let (w, refused) = plan.welded().unwrap();
+    assert!(refused.is_empty(), "{what}: {refused:?}");
+    assert_closed(&w, what);
+    let (mut count, mut under, mut deepest) = (0, 0, 0.0f64);
+    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+        if matches!(plan.surfaces[*f as usize], EvalSurface::Plane { .. }) {
+            continue;
+        }
+        count += 1;
+        let ps = corners(&m, t);
+        under += usize::from(smallest_angle(ps) < 25.0 - 1e-6);
+        let [a, b, c] = ps.map(|p| [p.x - centre[0], p.y - centre[1], p.z - centre[2]]);
+        let radius = length(a);
+        // The facet's point nearest the centre: the foot of the perpendicular where that is inside
+        // the facet, else on one of its sides.
+        let n = cross([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+        let foot = n.map(|x| x * dot(n, a) / dot(n, n));
+        let inside = [(a, b), (b, c), (c, a)].iter().all(|(p, q)| {
+            dot(cross([q[0] - p[0], q[1] - p[1], q[2] - p[2]], [foot[0] - p[0], foot[1] - p[1], foot[2] - p[2]]), n) >= 0.0
+        });
+        let nearest = if inside {
+            length(foot)
+        } else {
+            [(a, b), (b, c), (c, a)]
+                .iter()
+                .map(|(p, q)| {
+                    let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+                    let t = (-dot(*p, d) / dot(d, d)).clamp(0.0, 1.0);
+                    length([p[0] + d[0] * t, p[1] + d[1] * t, p[2] + d[2] * t])
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        deepest = deepest.max(radius - nearest);
+    }
+    eprintln!("{what}: {count} curved triangles, {under} under 25 degrees, {} of the chord deep, unshaped {:?}", deepest / tol, stats.unshaped);
+    assert!(under == 0, "{what}: {under} of {count} facets under 25 degrees; unshaped {:?}", stats.unshaped);
+    assert!(deepest <= tol * (1.0 + 1e-6), "{what}: a facet {deepest} off a chord of {tol}");
+    count
+}
+
+/// A whole ball takes about as many triangles as its chord needs (it took four times as many, and
+/// its face was planned a dozen times over): equilateral ones whose middles sag the chord are
+/// `sqrt(6 r tol)` a side, 4 pi r² / (sqrt(3) / 4 · 6 r tol) of them.
+#[test]
+fn a_ball_takes_the_triangles_its_chord_needs() {
+    for (r, at) in [(12.5, [0.0; 3]), (0.4, [3.0, -2.0, 7.0]), (900.0, [-5e3, 20.0, 1e3])] {
+        let b = record(&make_sphere(at, r).expect("sphere"));
+        let size = 2.0 * r * 3f64.sqrt();
+        for q in [1e-3, 2e-4, 5e-5] {
+            let tol = size * q;
+            let count = balls_within_their_chord(&b, at, size, tol, &format!("a ball of {r} at {q:e}"));
+            let least = 16.0 * std::f64::consts::PI * r / (6.0 * 3f64.sqrt() * tol);
+            assert!((count as f64) < 1.7 * least, "{count} triangles where {least} would do");
+        }
+    }
+}
+
+/// A ball inside a ball, balls cut by planes (through the poles, across them, clear of them, a
+/// corner of one) and a plate with a ball's dimple: the faces' boundaries are not all seams.
+#[test]
+fn parts_of_a_ball_keep_their_chord_and_angle() {
+    let ball = |r: f64| make_sphere([0.0; 3], r).expect("ball");
+    let cut = |r: f64, from: [f64; 3], by: [f64; 3], op: BooleanOp| {
+        record(&boolean(ball(r), make_box(from, by).expect("box"), op).expect("cut").expect("a body"))
+    };
+    let hollow = record(&boolean(ball(12.5), ball(10.0), BooleanOp::Subtract).expect("cut").expect("a body"));
+    let parts = [
+        ("a hollow ball", hollow),
+        ("half a ball through its poles", cut(12.5, [0.0, -20.0, -20.0], [20.0, 40.0, 40.0], BooleanOp::Intersect)),
+        ("half a ball across its poles", cut(12.5, [-20.0, -20.0, 0.0], [40.0, 40.0, 20.0], BooleanOp::Intersect)),
+        ("an eighth of a ball", cut(12.5, [0.0; 3], [20.0; 3], BooleanOp::Intersect)),
+        ("a ball less a corner", cut(12.5, [1.0, 2.0, 3.0], [20.0; 3], BooleanOp::Subtract)),
+        ("a slice of a ball", cut(12.5, [-20.0, -20.0, 3.0], [40.0, 40.0, 2.0], BooleanOp::Intersect)),
+        ("a thin slice of a ball", cut(12.5, [-20.0, 4.0, -20.0], [40.0, 0.05, 40.0], BooleanOp::Intersect)),
+        ("a dimple", {
+            let plate = make_box([-20.0, -20.0, 11.0], [40.0, 40.0, 5.0]).expect("plate");
+            record(&boolean(plate, ball(12.5), BooleanOp::Subtract).expect("cut").expect("a body"))
+        }),
+    ];
+    for (what, b) in &parts {
+        for q in [2e-4, 5e-5] {
+            let _ = balls_within_their_chord(b, [0.0; 3], 43.3, 43.3 * q, &format!("{what} at {q:e}"));
+        }
+    }
+}
+
+/// A quarter by a quarter turn of a ball of 12.5 as a rational spline of degree 2 by 2, cut into
+/// `n` by `n` pieces that change nothing, with control point `at` then moved `bump` away from the
+/// centre: a ball but for three by three of its pieces.
+fn bumped_ball(n: u32, at: usize, bump: f64) -> EvalSurface {
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    // The arc from -45 to 45 degrees: homogeneous (cos, sin, weight).
+    let arc = [[q, -q, 1.0], [1.0, 0.0, q], [q, q, 1.0]];
+    let cut = |k: u32| f64::from(k) / f64::from(n);
+    // The control points of the arc on the knots 0 0 0 1/n .. 1 1 1, by its blossom.
+    let fine: Vec<[f64; 3]> = (0..n + 2)
+        .map(|i| {
+            let (s, t) = (cut(i.saturating_sub(1)), cut(i.min(n)));
+            std::array::from_fn(|c| (1.0 - s) * (1.0 - t) * arc[0][c] + ((1.0 - s) * t + s * (1.0 - t)) * arc[1][c] + s * t * arc[2][c])
+        })
+        .collect();
+    let mut ctrl = Vec::new();
+    for (j, [cj, sj, wj]) in fine.iter().enumerate() {
+        for (i, [ci, si, wi]) in fine.iter().enumerate() {
+            let w = wi * wj;
+            let p = [ci * cj / w, si * cj / w, sj * wi / w].map(|x| 12.5 * x);
+            let out = if (i, j) == (at, at) { 1.0 + bump / length(p) } else { 1.0 };
+            ctrl.push([p[0] * out * w, p[1] * out * w, p[2] * out * w, w]);
+        }
+    }
+    let mut knots = vec![0.0; 2];
+    knots.extend((0..=n).map(cut));
+    knots.extend([1.0; 2]);
+    let count = fine.len();
+    EvalSurface::nurbs([2, 2], [knots.clone(), knots], [count, count], ctrl)
+}
+
+/// The triangles of the part of `s` in the box `from` to `to` of its parameters, at chord `tol`: how
+/// many, each one's middle within the chord of the surface by `off`: how far a point lies off it, given
+/// the surface's own point at the middle of the triangle's parameters.
+fn patch_within_its_chord(s: &EvalSurface, from: [f64; 2], to: [f64; 2], tol: f64, off: impl Fn(Vec3, Vec3) -> f64, what: &str) -> usize {
+    let point = |q: [f64; 2]| s.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates").0;
+    let corner = [from, [to[0], from[1]], to, [from[0], to[1]]];
+    let nodes: Vec<[f64; 2]> = (0..4)
+        .flat_map(|k| {
+            let (a, b) = (corner[k], corner[(k + 1) % 4]);
+            (0..60).map(|i| f64::from(i) / 60.0).map(move |t| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
+        })
+        .collect();
+    let border = seam::Loop { pts: nodes.iter().map(|q| point(*q)).collect(), uv: nodes };
+    let face = poles::Face::new(s.clone(), 0.0);
+    let rules = size::Rules::new(tol, 25.0, None);
+    let (h, speed) = size::face_size(s, &uv::domain(s), &rules);
+    let shape = Shape { min_angle: 25.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
+    let mut stats = PlanStats::default();
+    let plan = plan_face(0, "spline", &face, std::slice::from_ref(&border), &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
+    let Ok(Planned::Face(fp)) = plan else { panic!("{what}: no face") };
+    let mut worst = 0.0f64;
+    for t in &fp.triangles {
+        let q = t.map(|i| fp.uv[i as usize]);
+        let middle = [(q[0][0] + q[1][0] + q[2][0]) / 3.0, (q[0][1] + q[1][1] + q[2][1]) / 3.0];
+        worst = worst.max(off((point(q[0]) + point(q[1]) + point(q[2])) * (1.0 / 3.0), point(middle)));
+    }
+    assert!(worst <= tol * (1.0 + 1e-6), "{what}: a triangle's middle {worst} off the surface");
+    fp.triangles.len()
+}
+
+/// A ball but for a small bump is no ball, wherever the bump is: its triangles are measured from
+/// the surface itself, bump and all. (Told by 25 samples of the whole face, a bump between them was
+/// missed and its triangles, never near the ball, were split to the bound of points: 390,000.)
+#[test]
+fn a_ball_with_a_bump_between_the_samples_is_no_ball() {
+    let (whole, tol) = ([(0.0, 1.0); 2], 0.005);
+    let clean = bumped_ball(40, 0, 0.0);
+    let p = clean.derivs(0.31, 0.77).map(crate::vec::k3).expect("evaluates").0;
+    assert!((p.len() - 12.5).abs() < 1e-12, "the pieces change nothing: {}", p.len());
+    assert!(super::ball_seeds::ball(&clean, whole, tol).is_some(), "a ball in pieces is a ball");
+    for at in 0..42 {
+        for bump in [1.0, -1.0, 1e-3] {
+            assert!(super::ball_seeds::ball(&bumped_ball(40, at, bump), whole, tol).is_none(), "a bump of {bump} at point {at}");
+        }
+    }
+    let bumped = bumped_ball(40, 17, 1.0);
+    // Clear of the bump, a trimmed part of the same surface is a ball still.
+    assert!(super::ball_seeds::ball(&bumped, [(0.6, 0.9), (0.55, 0.95)], tol).is_some());
+    let count = patch_within_its_chord(&bumped, [0.0; 2], [1.0; 2], tol, |p, at| p.dist(at), "a bump");
+    assert!(count < 20_000, "{count} triangles");
+}
+
+/// Half a ball of 12.5 that runs into a straight wall as one turned surface is no ball, however
+/// low the wall and wherever its knots put it. (A wall of 1 mm lay past the last of 25 samples: 526,156
+/// triangles, where the surface needs 21,400.)
+#[test]
+fn a_dome_that_runs_into_a_wall_is_no_ball() {
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let tol = 0.005;
+    // The profile in the xz plane: a quarter arc from the pole, then the wall down.
+    let dome = |wall: f64, last: f64, swap: bool| {
+        let ctrl = vec![
+            [0.0, 0.0, 12.5, 1.0],
+            [12.5 * q, 0.0, 12.5 * q, q],
+            [12.5, 0.0, 0.0, 1.0],
+            [12.5, 0.0, -0.5 * wall, 1.0],
+            [12.5, 0.0, -wall, 1.0],
+        ];
+        EvalSurface::Revolved {
+            profile: EvalCurve { degree: 2, knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0 + last, 1.0 + last, 1.0 + last], ctrl },
+            origin: Vec3::ZERO.into(),
+            axis: Vec3::Z.into(),
+            transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            swap,
+        }
+    };
+    let turn = (0.0, std::f64::consts::TAU);
+    for swap in [false, true] {
+        let over = |to: f64| if swap { [turn, (0.0, to)] } else { [(0.0, to), turn] };
+        for (wall, last) in [(1.0, 0.08), (1.0, 1e-3), (0.01, 1e-4), (30.0, 1e-6)] {
+            let s = dome(wall, last, swap);
+            assert!(super::ball_seeds::ball(&s, over(1.0 + last), tol).is_none(), "a wall of {wall} over {last}");
+            assert!(super::ball_seeds::ball(&s, over(1.0), tol).is_some(), "the dome above it is a ball");
+        }
+    }
+    // The exact distance: from the ball above the wall's top, from the cylinder below it. (Where the profile's
+    // speed jumps, at the wall's top, the middle of the parameters is not the nearest point.)
+    let off = |p: Vec3, _: Vec3| (if p.z >= 0.0 { p.len() } else { (p.x * p.x + p.y * p.y).sqrt() } - 12.5).abs();
+    let count = patch_within_its_chord(&dome(1.0, 0.08, false), [0.2, 0.0], [1.08, 2.0], tol, off, "a dome and its wall");
+    assert!(count < 20_000, "{count} triangles");
 }
 
 /// A torus 20 / 5: its speed round the tube varies by 3 / 5 to 5 / 3 of the mean between its
@@ -792,7 +1011,7 @@ fn a_loop_collapsed_at_a_pole_bounds_no_area_on_the_mesh_path() {
     let collapsed = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.05, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     let mut stats = PlanStats::default();
     let plan = plan_face(3, "rational spline", &face, std::slice::from_ref(&collapsed), &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
     let Ok(Planned::Face(fp)) = plan else { panic!("the collapsed loop is left out") };
@@ -812,7 +1031,7 @@ fn a_loop_collapsed_at_a_pole_with_the_patch_on_its_left_is_refused() {
     let collapsed = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.05, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     let mut stats = PlanStats::default();
     let plan = plan_face(3, "rational spline", &face, std::slice::from_ref(&collapsed), &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
     match plan {
@@ -958,6 +1177,40 @@ fn a_node_within_reach_beside_a_pole_keeps_its_own_parameter() {
     }
 }
 
+#[test]
+fn consecutive_nodes_on_the_same_pole_line_do_not_cross() {
+    let s = cusp_patch();
+    let face = poles::Face::new(s.clone(), 0.0);
+    let rules = size::Rules::new(3.6e-3, 18.0, None);
+    let (h, _) = size::face_size(&s, &uv::domain(&s), &rules);
+    let half = std::f64::consts::FRAC_PI_2;
+    let reach = 3.6e-3;
+    for (u0, u1) in [(0.0, 0.0), (0.01, 0.01 + 2.0 * f64::EPSILON), (0.01, 0.02)] {
+        let uv = vec![
+            [u0, 0.0],
+            [half, 0.0],
+            [half, CUSP_V],
+            [u1, CUSP_V],
+        ];
+        let pts = uv
+            .iter()
+            .map(|q| s.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates").0)
+            .collect();
+        let l = seam::Loop { uv, pts };
+        let Ok(p) = super::polygons(&face, std::slice::from_ref(&l), &rules, h, reach) else {
+            panic!("({u0:e}, {u1:e}): polygons failed");
+        };
+        let (area, crossing) = area_and_crossing(&p.uvs);
+        let want_area = (half - u0 + half - u1) * CUSP_V;
+        assert!(!crossing, "({u0:e}, {u1:e}): polygon crosses itself: {:?}", p.uvs);
+        assert!(
+            (area - want_area).abs() < 1e-9,
+            "({u0:e}, {u1:e}): twice area {area}, expected {want_area}"
+        );
+        assert_eq!(p.uvs.len(), 4, "({u0:e}, {u1:e}): unexpected split: {:?}", p.uvs);
+    }
+}
+
 /// tangency-labs/solidcraft#19628: the face of [`cusp_loop`] is planned on the mesh path, the
 /// run of the node beside the pole and the pole's copies fanned as one cap. It was refused
 /// with "a pole's cap cannot be fanned in (u, v)". Its triangles all turn one way in (u, v) and
@@ -971,7 +1224,7 @@ fn a_cusp_at_a_pole_is_fanned_on_the_mesh_path() {
     let face = poles::Face::new(s.clone(), 0.0);
     let rules = size::Rules::new(3.6e-3, 18.0, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     for (before, after) in [(true, false), (false, true), (true, true)] {
         let l = cusp_loop(&s, 0.0, before, after);
         let mut stats = PlanStats::default();
@@ -1021,7 +1274,7 @@ fn a_sliver_narrower_than_the_reach_is_meshed_by_its_boundary_nodes() {
     let sliver = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.001, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     let mut stats = PlanStats::default();
     let plan = plan_face(7, "spline", &face, std::slice::from_ref(&sliver), &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
     let fp = match plan {
@@ -1048,7 +1301,7 @@ fn a_tiny_open_patch_within_the_reach_is_never_given_an_empty_plan() {
     let tiny = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.001, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     let mut stats = PlanStats::default();
     let plan = plan_face(9, "spline", &face, std::slice::from_ref(&tiny), &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
     if let Ok(Planned::Face(fp)) = plan {
@@ -1070,7 +1323,7 @@ fn an_open_patch_with_a_span_under_a_billionth_of_its_domain_is_never_given_an_e
     let thin = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.001, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     let mut stats = PlanStats::default();
     let plan = plan_face(9, "spline", &face, std::slice::from_ref(&thin), &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
     if let Ok(Planned::Face(fp)) = plan {
@@ -1606,6 +1859,173 @@ fn a_slit_inside_a_face_needs_its_triangles() {
     }
 }
 
+/// #25950: `CurvedFaces::Chord` meshes a curved face to the chord alone. A sheet 0.75 mm thick
+/// bent about 10 degrees at radius 600, 90 long (the reporter's roof sheet, smaller): its long
+/// planar sides are strips 0.75 wide, sharp triangles on boundary nodes alone, which make the
+/// shaping split the sides they share with the walls round after round, and the walls take every
+/// node. To the chord alone the walls take under half those triangles, each facet within the
+/// chord asked of its cylinder (measured at its deepest point: 0.0260 against the chord 0.0274;
+/// the shaped mesh's facets reach 0.0254, so the chord mesh is not held to those), the planar
+/// faces the same count as shaped, the mesh closed and of the same volume within the chord's band.
+#[test]
+fn curved_faces_to_the_chord_alone_take_far_fewer_triangles_within_the_chord() {
+    let outer = make_cylinder([0.0; 3], 600.75, 90.0).expect("outer");
+    let inner = make_cylinder([0.0, 0.0, -1.0], 600.0, 92.0).expect("inner");
+    let tube = boolean(outer, inner, BooleanOp::Subtract).expect("cut").expect("a tube");
+    let wedge = make_box([0.0, 0.0, 0.0], [601.0, 104.0, 90.0]).expect("wedge");
+    let sheet = boolean(tube, wedge, BooleanOp::Intersect).expect("cut").expect("a sheet");
+    let b = record(&sheet);
+    let size = (det::powi(10.0f64, 2) + det::powi(104.0f64, 2) + det::powi(90.0f64, 2)).sqrt();
+    let spec = MeshSpec::chord(size * 2e-4);
+    let (shaped, _) = meshed(&b, &spec, size, None);
+    let faces = FaceModes { planar: PlanarFaces::Shaped, curved: CurvedFaces::Chord };
+    let (chord, _) = crate::mesh_with_planar(&b, &spec, faces, size, None).expect("chord");
+    let (wc, refused) = chord.welded().expect("welded");
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_closed(&wc, "chord-only sheet");
+    let (ws, _) = shaped.welded().expect("welded");
+    let walls: Vec<u32> = (0..b.faces.len() as u32).filter(|&f| !matches!(b.faces[f as usize].surface, brep::Surface::Plane { .. })).collect();
+    assert_eq!(walls.len(), 2, "the tube's two walls");
+    let count = |w: &WeldedMesh, curved: bool| w.tri_face.iter().filter(|f| walls.contains(f) == curved).count();
+    // the farthest any point of a wall facet stands off its own cylinder (#30363 review: the
+    // centroid does not bound it). The radius from the axis is convex over the facet, so its
+    // largest is at a corner. Its least is at the projected facet's point nearest the axis,
+    // which lies on one of its three projected sides, since the axis is outside the facet's
+    // projection: so the sides are measured, which also holds where the projection is a
+    // segment (two corners one above the other, as on a wall's vertical side), where a
+    // triangle's closest point would divide by zero. The facet's cylinder is the one its
+    // corners lie on.
+    let off = |w: &WeldedMesh| {
+        w.triangles
+            .iter()
+            .zip(&w.tri_face)
+            .filter(|(_, f)| walls.contains(f))
+            .map(|(t, _)| {
+                let [a, b, c] = t.map(|i| {
+                    let v = w.positions[i as usize];
+                    [v.x, v.y, 0.0]
+                });
+                let radius = if (norm(a) - 600.0).abs() < (norm(a) - 600.75).abs() { 600.0 } else { 600.75 };
+                let nearest = segment_distance(a, b).min(segment_distance(b, c)).min(segment_distance(c, a));
+                assert!(nearest.is_finite(), "facet {a:?} {b:?} {c:?}");
+                let farthest = norm(a).max(norm(b)).max(norm(c));
+                (radius - nearest).max(farthest - radius)
+            })
+            .fold(0.0_f64, f64::max)
+    };
+    let (walls_chord, walls_shaped) = (count(&wc, true), count(&ws, true));
+    // measured: 1410 to the chord against 3878 shaped
+    assert!(2 * walls_chord <= walls_shaped, "walls: {walls_chord} to the chord against {walls_shaped} shaped");
+    assert_eq!(count(&wc, false), count(&ws, false), "the planar faces are meshed as shaped");
+    // within the chord asked, as the shaped mesh is
+    assert!(off(&wc) <= spec.chord * 1.0001, "{} past the chord {}", off(&wc), spec.chord);
+    assert!(off(&ws) <= spec.chord * 1.0001, "shaped {} past the chord {}", off(&ws), spec.chord);
+    let (vc, vs) = (enclosed_volume(&wc), enclosed_volume(&ws));
+    // each wall's facets stand within the chord of it: the volumes differ by less than that band
+    assert!((vc - vs).abs() < spec.chord * 2.0 * 105.0 * 90.0, "{vc} against {vs}");
+}
+
+/// #30363 review: a sphere's pole rings to the chord alone. Shaped, each pole's ring takes its
+/// segments from the 25 degree angle; to the chord alone it asks for no angle, so it starts at a
+/// quarter turn a segment and is divided only where a chord sags past the tolerance: fewer
+/// triangles meet each pole, every facet still within the chord of the sphere, the mesh closed.
+#[test]
+fn a_sphere_s_pole_rings_to_the_chord_alone_take_fewer_segments() {
+    let b = record(&make_sphere([0.0; 3], 10.0).expect("sphere"));
+    let spec = MeshSpec::chord(0.05);
+    let size = 20.0 * 3f64.sqrt();
+    let (shaped, _) = meshed(&b, &spec, size, None);
+    let faces = FaceModes { planar: PlanarFaces::Shaped, curved: CurvedFaces::Chord };
+    let (chord, _) = crate::mesh_with_planar(&b, &spec, faces, size, None).expect("chord");
+    let (wc, refused) = chord.welded().expect("welded");
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_closed(&wc, "chord-only sphere");
+    let (ws, _) = shaped.welded().expect("welded");
+    // the triangles with a corner at a pole (z = +-10)
+    let at_poles = |w: &WeldedMesh| {
+        w.triangles.iter().filter(|t| t.iter().any(|&i| (w.positions[i as usize].z.abs() - 10.0).abs() < 1e-9)).count()
+    };
+    let (pc, ps) = (at_poles(&wc), at_poles(&ws));
+    assert!(pc > 0 && pc < ps, "{pc} triangles at the poles to the chord against {ps} shaped");
+    // Each facet's deepest point inside the sphere is its point nearest the centre (the centroid
+    // need not be): within the chord of the sphere.
+    for t in &wc.triangles {
+        let [a, b, c] = t.map(|i| {
+            let q = wc.positions[i as usize];
+            [q.x, q.y, q.z]
+        });
+        let r = norm(closest_on_triangle([0.0; 3], a, b, c));
+        assert!(10.0 - r <= spec.chord * 1.0001, "a facet {} off the sphere", 10.0 - r);
+    }
+}
+
+fn sub3([px, py, pz]: [f64; 3], [qx, qy, qz]: [f64; 3]) -> [f64; 3] {
+    [px - qx, py - qy, pz - qz]
+}
+
+fn dot3([px, py, pz]: [f64; 3], [qx, qy, qz]: [f64; 3]) -> f64 {
+    px * qx + py * qy + pz * qz
+}
+
+fn norm(p: [f64; 3]) -> f64 {
+    dot3(p, p).sqrt()
+}
+
+/// How far the origin is from the segment `p`..`q` (a point where they coincide).
+fn segment_distance(p: [f64; 3], q: [f64; 3]) -> f64 {
+    let d = sub3(q, p);
+    let len2 = dot3(d, d);
+    // the foot's place along the side, kept on it (written out: solidcore keeps off `clamp`,
+    // which panics on a NaN bound)
+    let t = if len2 > 0.0 { -dot3(p, d) / len2 } else { 0.0 };
+    #[allow(clippy::manual_clamp)]
+    let along = if t <= 0.0 {
+        0.0
+    } else if t >= 1.0 {
+        1.0
+    } else {
+        t
+    };
+    let [px, py, pz] = p;
+    let [dx, dy, dz] = d;
+    norm([px + along * dx, py + along * dy, pz + along * dz])
+}
+
+/// The point of triangle `abc` nearest `p`, by the Voronoi regions of its corners, edges and
+/// face (Ericson, Real-Time Collision Detection, 2005, section 5.1.5).
+fn closest_on_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    let at = |[ux, uy, uz]: [f64; 3], s: f64, [wx, wy, wz]: [f64; 3]| [ux + s * wx, uy + s * wy, uz + s * wz];
+    let (ab, ac, ap) = (sub3(b, a), sub3(c, a), sub3(p, a));
+    let (d1, d2) = (dot3(ab, ap), dot3(ac, ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = sub3(p, b);
+    let (d3, d4) = (dot3(ab, bp), dot3(ac, bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return at(a, d1 / (d1 - d3), ab);
+    }
+    let cp = sub3(p, c);
+    let (d5, d6) = (dot3(ab, cp), dot3(ac, cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return at(a, d2 / (d2 - d6), ac);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        return at(b, (d4 - d3) / ((d4 - d3) + (d5 - d6)), sub3(c, b));
+    }
+    let denom = 1.0 / (va + vb + vc);
+    at(at(a, vb * denom, ab), vc * denom, ac)
+}
+
 /// The same run into the face is a slit, so the mesh keeps two triangles along its tip.
 #[test]
 fn an_interior_retraced_line_has_two_sides() {
@@ -1781,4 +2201,215 @@ fn thin_planar_crescent_shaped_chord_0012_has_consistent_winding() {
     }
     let bad = bit_sides.values().filter(|&&(fwd, bwd)| fwd != 1 || bwd != 1).count();
     assert_eq!(bad, 0, "chord {chord}: {bad} bit-welded edges lack balanced (1, 1) winding");
+}
+
+/// A thin three-sided corner patch with a pole, as an importer writes one: a rational spline of
+/// degree 2 by 3, u across and v along, its side v = 1 one point, 1.18 mm from the base side v = 0
+/// that is 0.11 mm wide, so at 0.1 mm from the pole the face is 0.01 mm wide. The sides u = 0 and
+/// the base are straight; the side u = 1 is the iso-line only at its ends. A fitted trim does not
+/// follow the iso-line where the face is narrower than the fit: its curve in (u, v) bends away to
+/// u = 0.7 over the last tenth of the side and returns to u = 1 at the pole, as a pcurve fitted
+/// to a curve nearer the pole than the surface's own parametrisation tells apart. `bump` lifts the
+/// middle of the net out of the plane (0: the patch is flat). The side u = 1 is a polyline of 120
+/// segments on the surface, so its curve and the face's boundary agree. One face, an open shell.
+fn bent_pole_patch(bump: f64, bend: f64, skew: f64) -> brep::Brep {
+    const SEGMENTS: usize = 120;
+    let kv = [0.0, 0.0, 0.0, 0.0, 0.1, 0.1, 0.9, 0.9, 1.0, 1.0, 1.0, 1.0];
+    // The net's columns at the knots' averages, so the sides u = 0 and u = 1 are straight and
+    // run evenly along v.
+    let g: Vec<f64> = (0..8).map(|j| (kv[j + 1] + kv[j + 2] + kv[j + 3]) / 3.0).collect();
+    let (base0, base1, pole) = ([0.0, 0.0, 0.0], [0.0, 0.077, 0.083], [1.18, 0.058, 0.0]);
+    let lerp = |p: [f64; 3], q: [f64; 3], t: f64| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t];
+    let mut hom = vec![vec![[0.0; 4]; 8]; 3];
+    for j in 0..8 {
+        let (p0, p2) = (lerp(base0, pole, g[j]), lerp(base1, pole, g[j]));
+        let mut p1 = lerp(p0, p2, 0.5 + if j > 0 && j < 7 { skew } else { 0.0 });
+        let inner = j > 0 && j < 7;
+        if inner {
+            p1[2] += bump * 4.0 * g[j] * (1.0 - g[j]);
+        }
+        let w = if inner { 0.85 } else { 1.0 };
+        hom[0][j] = [p0[0], p0[1], p0[2], 1.0];
+        hom[1][j] = [p1[0] * w, p1[1] * w, p1[2] * w, w];
+        hom[2][j] = [p2[0], p2[1], p2[2], 1.0];
+    }
+    let ctrl: Vec<[f64; 4]> = (0..8).flat_map(|j| (0..3).map(move |i| (i, j))).map(|(i, j)| hom[i][j]).collect();
+    let ku = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let s = EvalSurface::nurbs([2, 3], [ku.clone(), kv.to_vec()], [3, 8], ctrl);
+    let at = |u: f64, v: f64| {
+        let p = s.derivs(u, v).map(crate::vec::k3).expect("evaluates").0;
+        [p.x, p.y, p.z]
+    };
+    let dip = |v: f64| {
+        let x = 1.0 - v;
+        bend * if x < 0.11 { det::sin(std::f64::consts::FRAC_PI_2 * x / 0.11) } else { det::powi(1.0 - (x - 0.11) / 0.89, 2) }
+    };
+    let (corner0, corner1, tip) = (at(0.0, 0.0), at(1.0, 0.0), at(1.0, 1.0));
+    let right: Vec<([f64; 2], [f64; 3])> = (0..=SEGMENTS)
+        .map(|k| {
+            let v = k as f64 / SEGMENTS as f64;
+            let q = [1.0 - dip(v), v];
+            (q, if k == 0 { corner1 } else if k == SEGMENTS { tip } else { at(q[0], q[1]) })
+        })
+        .collect();
+    let mut right_knots = vec![0.0, 0.0];
+    right_knots.extend((1..SEGMENTS).map(|k| k as f64));
+    right_knots.extend([SEGMENTS as f64, SEGMENTS as f64]);
+    let tol = 0.05;
+    let edge = |curve: brep::Curve, interval: [f64; 2], vertices: [u32; 2], position: u32, forward: bool| brep::Edge {
+        curve,
+        nurbs: None,
+        interval,
+        vertices,
+        tolerance: tol,
+        uses: vec![brep::EdgeUseRef { face: 0, r#loop: 0, position, upper: !forward }],
+    };
+    let edges = vec![
+        edge(brep::Curve::Line { start: corner0, end: corner1 }, [0.0, 1.0], [0, 1], 0, true),
+        edge(brep::Curve::Polyline { points: right.iter().map(|r| r.1).collect() }, [0.0, SEGMENTS as f64], [1, 2], 1, true),
+        edge(brep::Curve::Line { start: corner0, end: tip }, [0.0, 1.0], [0, 2], 2, false),
+    ];
+    let uses = vec![
+        brep::OrientedEdge { edge: 0, forward: true, pcurve: straight([0.0, 1.0], [0.0, 0.0], [1.0, 0.0]) },
+        brep::OrientedEdge { edge: 1, forward: true, pcurve: brep::Curve2::Spline { knots: right_knots, points: right.iter().map(|r| r.0).collect() } },
+        brep::OrientedEdge { edge: 2, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [0.0, 1.0]) },
+    ];
+    brep::Brep {
+        version: brep::VERSION,
+        tolerance: tol,
+        regions: vec![brep::Region { shells: vec![0], void: false }],
+        shells: vec![brep::Shell::Faces { faces: vec![brep::OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
+        faces: vec![brep::Face {
+            surface: brep::Surface::RationalSpline { u_knots: ku, v_knots: kv.to_vec(), homogeneous: hom },
+            nurbs: None,
+            domain: [[0.0, 1.0], [0.0, 1.0]],
+            loops: vec![brep::Loop::Edges { edges: uses }],
+        }],
+        edges,
+        vertices: vec![corner0, corner1, tip].into_iter().map(|point| brep::Vertex { point, tolerance: tol }).collect(),
+    }
+}
+
+/// How far `p` is from `s` (mm): the nearest point of the patch found from the parameters `q` by
+/// Gauss-Newton steps, kept on the domain.
+fn distance_to_patch(s: &EvalSurface, p: [f64; 3], mut q: [f64; 2]) -> f64 {
+    let at = |q: [f64; 2]| s.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates");
+    for _ in 0..60 {
+        let (x, su, sv) = at(q);
+        let r = Vec3::new(p[0] - x.x, p[1] - x.y, p[2] - x.z);
+        let (a, b, c) = (su.dot(su), su.dot(sv), sv.dot(sv));
+        let det = a * c - b * b;
+        if !(det.abs() > 1e-30) {
+            break;
+        }
+        let (ru, rv) = (su.dot(r), sv.dot(r));
+        q = [(q[0] + (c * ru - b * rv) / det).clamp(0.0, 1.0), (q[1] + (a * rv - b * ru) / det).clamp(0.0, 1.0)];
+    }
+    let x = at(q).0;
+    length([p[0] - x.x, p[1] - x.y, p[2] - x.z])
+}
+
+/// The patch of [`bent_pole_patch`] meshed to `chord` as the mesh path does, and what its mesh
+/// must be whatever the chord: every triangle has three distinct corners and an area, none is
+/// folded against its surface's normals, the sides used once are exactly the sides between the
+/// nodes of its three edges (what a neighbour across them is meshed to, so it is closed against
+/// it), and a flat triangle's points stand off the patch by no more than the chord. Returns the
+/// mesh's area and the area its boundary polygon encloses (the patch's own, as the edges' nodes
+/// bound it).
+fn assert_bent_pole_patch_meshes(bump: f64, bend: f64, skew: f64, chord: f64, what: &str) -> (f64, f64) {
+    let b = bent_pole_patch(bump, bend, skew);
+    let (plan, _) = meshed(&b, &MeshSpec::chord(chord), 1.3, None);
+    let (m, refused) = plan.evaluate();
+    assert!(refused.is_empty(), "{what}: {refused:?}");
+    assert_nothing_folds(&m, what);
+    let (w, refused) = plan.welded().expect("welded");
+    assert!(refused.is_empty(), "{what}: {refused:?}");
+    let xyz = |i: u32| {
+        let p = w.positions[i as usize];
+        [p.x, p.y, p.z]
+    };
+    let mut area = 0.0;
+    let mut sides: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    let mut directed: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    for t in &w.triangles {
+        assert!(t[0] != t[1] && t[1] != t[2] && t[2] != t[0], "{what}: triangle {t:?} has two corners on one vertex");
+        let (a, b, c) = (w.positions[t[0] as usize], w.positions[t[1] as usize], w.positions[t[2] as usize]);
+        let twice = length(cross(sub(b, a), sub(c, a)));
+        assert!(twice > 0.0, "{what}: triangle {t:?} has no area");
+        area += 0.5 * twice;
+        for k in 0..3 {
+            let (p, q) = (t[k], t[(k + 1) % 3]);
+            *sides.entry((p.min(q), p.max(q))).or_default() += 1;
+            *directed.entry((p, q)).or_default() += 1;
+        }
+    }
+    // The boundary the neighbours share: the nodes of the three edges, in the order of the loop.
+    let mut loop_nodes: Vec<u32> = Vec::new();
+    let mut edge_sides: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    for (e, forward) in [(0, true), (1, true), (2, false)] {
+        let mut nodes = w.edges[e].clone();
+        if !forward {
+            nodes.reverse();
+        }
+        for p in nodes.windows(2) {
+            *edge_sides.entry((p[0].min(p[1]), p[0].max(p[1]))).or_default() += 1;
+        }
+        loop_nodes.extend(&nodes[..nodes.len() - 1]);
+    }
+    let once: BTreeMap<(u32, u32), u32> = sides.iter().filter(|(_, n)| **n == 1).map(|(s, n)| (*s, *n)).collect();
+    assert!(sides.values().all(|n| *n <= 2), "{what}: a side in more than two triangles");
+    assert!(directed.values().all(|n| *n == 1), "{what}: a side run the same way by two triangles");
+    assert_eq!(once, edge_sides, "{what}: the sides used once are not the sides of its edges' nodes");
+    let mut sum = [0.0; 3];
+    for k in 0..loop_nodes.len() {
+        let c = cross(xyz(loop_nodes[k]), xyz(loop_nodes[(k + 1) % loop_nodes.len()]));
+        sum = [sum[0] + c[0], sum[1] + c[1], sum[2] + c[2]];
+    }
+    let enclosed = 0.5 * length(sum);
+    // Where a flat triangle stands off the patch: the middle of each of its sides and its centre.
+    let [face] = plan.faces.as_slice() else { panic!("{what}: one face") };
+    let s = &plan.surfaces[0];
+    let pos = |i: u32| -> [f64; 3] {
+        match face.fixed.get(i as usize) {
+            Some(p) => [p.x, p.y, p.z],
+            None => {
+                let q = face.uv[i as usize];
+                let p = s.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates").0;
+                [p.x, p.y, p.z]
+            }
+        }
+    };
+    let mut worst = 0.0_f64;
+    for t in &face.triangles {
+        let (uv, p) = (t.map(|i| face.uv[i as usize]), t.map(pos));
+        for weights in [[0.5, 0.5, 0.0], [0.0, 0.5, 0.5], [0.5, 0.0, 0.5], [1.0 / 3.0; 3]] {
+            let mix = |x: [[f64; 3]; 3]| [0, 1, 2].map(|d| (0..3).map(|k| weights[k] * x[k][d]).sum::<f64>());
+            let q = [0, 1].map(|d| (0..3).map(|k| weights[k] * uv[k][d]).sum::<f64>());
+            worst = worst.max(distance_to_patch(s, mix(p), q));
+        }
+    }
+    assert!(worst <= chord, "{what}: a triangle stands {worst} mm off the patch, past the chord {chord}");
+    (area, enclosed)
+}
+
+/// tangency-labs/solidcraft#33765: a thin three-sided patch with a pole ([`bent_pole_patch`]),
+/// bent out of its plane, is refused at the chords 0.1 to 0.012 mm, "a pole's cap cannot be fanned
+/// in (u, v)", and meshes at a chord of 0.2 and of 0.01 and finer (down to the 0.003 tried): the
+/// refusal is of the reach of the pole against the width of the face, not of a fine chord alone.
+/// At such a chord the first node of the bent side that lies within the reach of the pole has two
+/// copies in (u, v) a step apart along v = const (its own u and the one of the node before it),
+/// which are one point in 3D. The fan's triangle on that step has no area in 3D (the planner
+/// leaves it out) but turned against the cap's polygon in (u, v), so the cap was refused though
+/// every triangle of the fan that has an area covers it once. Flat, the mesh's area is what its
+/// boundary polygon encloses; bent, every point of its triangles stands within the chord of the
+/// patch; either way every triangle has an area and is not folded, and the mesh is closed
+/// against the neighbours across its three edges.
+#[test]
+fn a_thin_patch_with_a_pole_and_a_bent_trim_meshes_at_a_fine_chord() {
+    for chord in [0.2, 0.06, 0.02, 0.012, 0.005] {
+        let what = format!("flat, chord {chord}");
+        let (area, enclosed) = assert_bent_pole_patch_meshes(0.0, 0.3, 0.0, chord, &what);
+        assert!((area - enclosed).abs() <= 1e-9 * enclosed, "{what}: the mesh's area {area}, its boundary polygon's {enclosed}");
+        assert_bent_pole_patch_meshes(0.03, 0.3, 0.0, chord, &format!("bent, chord {chord}"));
+    }
 }

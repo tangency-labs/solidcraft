@@ -293,9 +293,10 @@ fn is_format_or_bidi(c: char) -> bool {
     )
 }
 
-/// ASCII case-folded key so `Gear.sc` and `gear.sc` collide (Windows / macOS; also within one run on Linux).
+/// Case-folded, NFC key so `Gear.sc` and `gear.sc`, `Étagère.sc` and `étagère.sc`, and one name in
+/// its composed and decomposed forms collide (Windows / macOS; also within one run on Linux).
 fn name_key(name: &str) -> String {
-    name.to_ascii_lowercase()
+    solidcraft_io::vfs::name_key(name)
 }
 
 /// File / directory names already in `folder`, keyed by [`name_key`]. Missing folder → empty.
@@ -527,10 +528,11 @@ fn export_owned_bodies<'a>(
         if let Some(turn) = turn {
             offset = solidcraft_doc::mat_mul(&turn, &offset);
         }
+        let base = body.exchange_body().map_err(|e| EngineError::Other(format!("split: {e}")))?;
         let local = if solidcraft_doc::is_identity(&offset) {
-            body.body.clone()
+            base.into_owned()
         } else {
-            solidcraft_kernel::place_matrix(&body.body, offset).map_err(|e| EngineError::Other(format!("split: {e}")))?
+            solidcraft_kernel::place_matrix(&base, offset).map_err(|e| EngineError::Other(format!("split: {e}")))?
         };
         let color = source.doc.body_color(body);
         locals.push((bname.clone(), local, color));

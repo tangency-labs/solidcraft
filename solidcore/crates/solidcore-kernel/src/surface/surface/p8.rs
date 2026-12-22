@@ -21,7 +21,8 @@
 //! upstream makes them again for every check. The curves are a function of the surface
 //! value, the domain and the kernel's tolerances, so a hit gives what a fresh build
 //! gives; `Kernel::memoize_curve_caches` turns it off with the curve cache memo.
-//! The partial coincidence check distinguishes cones and tori by their analytic
+//! The partial coincidence check excludes isolated tangent rulings of parallel
+//! extrusions (#32311) and distinguishes cones and tori by their analytic
 //! definitions, including at a contact where the second-order shapes agree.
 //! [`SpGlobalSolver::local_solve_branch`] counts the leaves it solves or skips without
 //! an enclosure excluding them ([`SpGlobalSolver::leaves_solved`], #23057).
@@ -532,6 +533,22 @@ fn boundary_intersections(
 
 // ---- SmSurface members ------------------------------------------------------------------------
 
+// A common ruling can pass both the curvature and binormal tests even
+// when the profiles separate across the overlap. Only use the generator
+// proof on the domain it covers.
+fn extrusions_touch_only_at_boundary(a: &Surface, b: &Surface, tol: f64) -> bool {
+    let (SurfaceKind::SurfOfExtrusion(a), SurfaceKind::SurfOfExtrusion(b)) = (a.kind(), b.kind())
+    else {
+        return false;
+    };
+    let ((Some(c), ea), (Some(d), eb)) = (a.canonical(), b.canonical()) else {
+        return false;
+    };
+    a.step_uv_domain().u_interval() == c.natural_interval()
+        && b.step_uv_domain().u_interval() == d.natural_interval()
+        && crate::surface::bspline_coincide::extrusion::tangent_end(c, ea, d, eb, tol).is_some()
+}
+
 /// A regular cone's rulings preclude a shared open patch with a torus. This also covers
 /// cylinders: their rulings are parallel to the axis. For a cone, the direction of each
 /// ruling has a unit axial component and a radial component in the placement's XY plane.
@@ -845,12 +862,32 @@ impl Surface {
         max_continuity: ContinuityType,
         at_continuity: bool,
     ) -> Result<(Vec<f64>, Vec<f64>)> {
+        self.find_knots_by_max_continuity_within(k, max_continuity, at_continuity, None)
+    }
+
+    /// [`Surface::find_knots_by_max_continuity`] with, for `Some(angle_deg)`, the continuities
+    /// read with tangents that differ by no more than `angle_deg` degrees taken as one
+    /// ([`Surface::calculate_continuities_within`]); `None` is upstream's half a degree.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::find_knots_by_max_continuity`].
+    pub(crate) fn find_knots_by_max_continuity_within(
+        &self,
+        k: &Kernel,
+        max_continuity: ContinuityType,
+        at_continuity: bool,
+        angle_deg: Option<f64>,
+    ) -> Result<(Vec<f64>, Vec<f64>)> {
         let mut found = [Vec::new(), Vec::new()];
         for (dir, out) in [SurfParamType::U, SurfParamType::V]
             .into_iter()
             .zip(found.iter_mut())
         {
-            let (_, continuities) = self.calculate_continuities(k, dir)?;
+            let (_, continuities) = match angle_deg {
+                Some(angle) => self.calculate_continuities_within(k, dir, angle, &mut None)?,
+                None => self.calculate_continuities(k, dir)?,
+            };
             let (knots, _) = self.knots_with_nurb(k, dir, None)?;
             // note: can't say knots.len() - 1
             let mut i = 1;
@@ -1081,10 +1118,11 @@ impl Surface {
                 && crate::surface::bspline_coincide::is_exact_bspline_definition(other)
             {
                 if let (Some(na), Some(nb)) = (a.gw_nurb(), b.gw_nurb()) {
-                    if crate::surface::bspline_coincide::certify_nurbs_full_coincidence(
+                    if crate::surface::bspline_coincide::certify_nurbs_full_coincidence_cancellable(
                         na,
                         nb,
                         whole_surface,
+                        &|| k.is_cancelled(),
                     ) == Some(true)
                     {
                         res.are_coincident = true;
@@ -1099,13 +1137,26 @@ impl Surface {
                 }
             }
         }
+        // A cancelled exact check answers "not certified"; report the cancellation instead.
+        k.check_cancelled(OP_COINC)?;
 
         if whole_surface {
             return self.whole_surface_coincidence(k, other, &domain0, &domain1, tol_3d, res);
         }
 
-        if cone_and_torus_are_distinct(self, other) {
+        if cone_and_torus_are_distinct(self, other)
+            || extrusions_touch_only_at_boundary(self, other, tol_3d)
+        {
             return Ok(res);
+        }
+
+        if let (SurfaceKind::Torus(a), SurfaceKind::Torus(b)) = (self.kind(), other.kind()) {
+            if a.base.planar_generator
+                && b.base.planar_generator
+                && self.same_analytic_surface(other, tol_3d, &bbox0.union(&bbox1)) == Some(false)
+            {
+                return Ok(res);
+            }
         }
 
         // Now we're looking for any partial overlap.
@@ -5588,6 +5639,67 @@ mod tests {
         for (a, b) in [(&cylinder, &torus), (&torus, &cylinder)] {
             let result = a.base_coincidence_check(&k, b, 1e-5, false).unwrap();
             assert!(!result.are_coincident, "{result:?}");
+        }
+    }
+
+    #[test]
+    fn linked_tori_with_matching_second_order_contact_are_distinct() {
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = Kernel::default();
+        let mut torus_a = Torus::new(
+            &k,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0),
+            30.0,
+            15.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        torus_a.make_nurb(&k).unwrap();
+        let torus_a = Surface::from(torus_a);
+
+        // Second torus about Y through (30, 0, 0): at (15, 0, 0) both surfaces share the
+        // tangent plane and principal curvatures (-1/15 in XY, +1/15 in XZ) with opposite
+        // normals, yet their axes are perpendicular.
+        let mut torus_b = Torus::new(
+            &k,
+            Vec3::new(30.0, 0.0, 0.0),
+            Vec3::X,
+            -Vec3::Z,
+            Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0),
+            30.0,
+            15.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        torus_b.make_nurb(&k).unwrap();
+        let torus_b = Surface::from(torus_b);
+
+        for (a, b) in [(&torus_a, &torus_b), (&torus_b, &torus_a)] {
+            let result = a.base_coincidence_check(&k, b, 1e-5, false).unwrap();
+            assert!(!result.are_coincident, "{result:?}");
+        }
+
+        // Control: an overlapping patch on the same torus still reports coincidence.
+        let mut patch = Torus::new(
+            &k,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Extent2d::from_bounds(45.0, 30.0, 180.0, 210.0),
+            30.0,
+            15.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        patch.make_nurb(&k).unwrap();
+        let patch = Surface::from(patch);
+        for (a, b) in [(&torus_a, &patch), (&patch, &torus_a)] {
+            let result = a.base_coincidence_check(&k, b, 1e-5, false).unwrap();
+            assert!(result.are_coincident, "{result:?}");
         }
     }
 

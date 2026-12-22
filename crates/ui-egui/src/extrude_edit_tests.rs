@@ -276,6 +276,10 @@ fn an_editor_open_when_another_builds_design_is_rebuilt_keeps_ok_and_cancel() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(!h.app.session.rechecking(), "ok={ok}: the rebuild is taken after the editor closed");
+        // The rebuild of the edited design is the window's own (the one above was started here).
+        let quality = crate::prefs::drawn_quality(&h.app);
+        let drawn = h.app.session.model.state().bodies.iter().all(|b| b.plan_mesh_in_place_made(quality));
+        assert!(drawn || !ok, "what the window draws the rebuild from was made beside the window");
         let top = crate::open_meshing::session_world(&h.app.session).body("Main").unwrap().mesh().bounds().max.z;
         assert_eq!(top, if ok { 15.0 } else { 10.0 });
         assert!(!h.app.session.is_dirty() || ok, "Cancel leaves nothing unsaved");
@@ -930,6 +934,7 @@ fn a_touch_press_on_the_extrude_arrow_stem_drags_it() {
 
 /// A finger, or a pen that can't hover, drags the arrow from its stem too (#14565): its press is
 /// the first the view hears of it, with no hover before it to put the stem's grab under it.
+/// The distance keeps that offset, then snaps to the lines on screen (the drawn grid step).
 #[test]
 fn the_extrude_arrow_drags_from_its_stem_without_a_hover() {
     let mut h = make(json!({"distance":10.3}));
@@ -954,7 +959,17 @@ fn the_extrude_arrow_drags_from_its_stem_without_a_hover() {
     h.app.synthetic.extend([button(to, false), egui::Event::PointerGone]);
     h.frames(2);
     assert_eq!(h.app.cam, camera, "the press drags the arrow rather than the camera");
-    assert!((dialog_distance(&h) - 15.0).abs() < 1e-6, "{}", dialog_distance(&h));
+    let ctx = solidcraft_engine::view::GridDrawContext::default();
+    let hh = h.app.cam.half_height();
+    let (drawn, lattice) = solidcraft_engine::view::sketch_grid_step_with(hh, ctx);
+    let step = crate::canvas::snap_step(hh, ctx);
+    assert!((step - drawn).abs() < 1e-9 && (lattice - drawn).abs() < 1e-9, "half height {hh}: snap {step}, drawn {drawn}, lattice {lattice}");
+    // The press is 4 mm along an arrow of 10.3 mm and the release is at 9 mm, so the stem's
+    // offset keeps 15.3 mm, and that snaps to the drawn step.
+    let kept = 10.3 + (9.0 - 4.0);
+    let end = dialog_distance(&h);
+    let on_lines = (kept / step).round() * step;
+    assert!((end - on_lines).abs() < 1e-6, "half height {hh}: distance {end}, {kept} snapped to the {step} mm lines is {on_lines}");
 }
 
 #[test]
@@ -1645,7 +1660,7 @@ fn without_face_stops_the_extrude_arrow_moves_in_round_steps() {
     assert_eq!(hold_arrow_at(&mut h, json!({"world":[5,5,-12.2]})), None);
     let d = dialog_distance(&h);
     assert!((d - 12.345678).abs() > 1e-3, "{d}");
-    let step = crate::canvas::snap_step(h.app.cam.half_height());
+    let step = crate::canvas::snap_step(h.app.cam.half_height(), solidcraft_engine::view::GridDrawContext::default());
     assert!(((d / step).round() * step - d).abs() < 1e-9, "{d} is not a multiple of the {step} mm step");
     let_go(&mut h);
 }
@@ -2573,7 +2588,13 @@ fn extrude_body_name_row_shows_for_new_body_and_a_typed_name_is_sent() {
     // Editing shows the name the body has, and keeps it.
     open(&mut h);
     assert!(shows(&h));
-    assert_eq!(sent(&h).as_deref(), Some("Main"));
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("body_name"), Some(&json!("Main")));
+    // An unchanged name is not sent, so the feature keeps its own (#29701).
+    assert_eq!(sent(&h), None);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert!(h.app.session.world_state().unwrap().body("Main").is_some());
+    open(&mut h);
     // Join and Cut hide the row and send no name.
     for operation in [1, 2] {
         if let Some(Kind::Extrude { operation: op, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
@@ -2891,6 +2912,49 @@ fn other_feature_windows_take_a_name_as_the_feature_is_made() {
     }
 }
 
+/// #32836: the construction plane, axis and point windows have the Name row too, and what they
+/// make takes the name typed there.
+#[test]
+fn construction_windows_take_a_name_as_the_plane_is_made() {
+    let plane = |name: &str| solidcraft_engine::Sel::Plane { name: name.into(), feature: None };
+    for (command, picks) in [("construct.plane.offset", vec![plane("XY")]), ("construct.plane.midplane", vec![plane("XY"), plane("Upper")])] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Upper"})).unwrap();
+        h.app.start(command);
+        h.frames(8);
+        assert!(crate::scenario::handle_at("dialog:Name").is_some(), "{command}: a Name row");
+        let d = h.app.dialog.as_mut().unwrap_or_else(|| panic!("{command}: a window"));
+        for (input, pick) in d.inputs.iter_mut().zip(picks) {
+            input.items = vec![pick];
+        }
+        d.extra.insert("feature_edit_name".into(), json!("  Datum A "));
+        h.frames(2);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(
+            h.app.dialog.is_none(),
+            "{command}: {:?}",
+            h.app.dialog.as_ref().map(|d| (d.error.clone(), crate::dialogs::apply_commands(&h.app, d)))
+        );
+        assert_eq!(h.app.session.doc.features.last().map(|f| f.name.as_str()), Some("Datum A"), "{command}");
+    }
+    // Left blank, the plane is named as the command always has.
+    let mut h = crate::scenario::Harness::new();
+    h.app.start("construct.plane.offset");
+    h.frames(8);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![plane("XY")];
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert!(h.app.session.doc.features.last().is_some_and(|f| !f.name.trim().is_empty() && f.name != "Datum A"));
+    // The axis and point windows show the row as well.
+    for command in ["construct.axis.two_points", "construct.point.vertex"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.start(command);
+        h.frames(8);
+        assert!(h.app.dialog.is_some() && crate::scenario::handle_at("dialog:Name").is_some(), "{command}: a Name row");
+    }
+}
+
 /// #18668: a name another feature has is refused as the feature is made, and nothing is made.
 #[test]
 fn a_taken_name_is_refused_for_a_new_shell() {
@@ -3203,6 +3267,31 @@ fn rib_and_web_take_a_name_as_the_feature_is_made() {
     }
 }
 
+#[test]
+fn rib_draft_and_pull_survive_opening_the_feature_editor() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[10, 20], [30, 20]], "ids": ["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app
+            .run(command, json!({"sketch":"R", "curves":["l1"], "direction":"normal", "thickness":2, "draft":"2 deg", "pull":"Z", "name":"Fin"}))
+            .unwrap();
+        h.frames(4);
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":"Fin"}})).unwrap();
+        h.frames(6);
+        let d = h.app.dialog.as_ref().unwrap();
+        let crate::dialogs::Kind::Rib { draft, pull, .. } = &d.kind else { panic!("rib") };
+        assert!(!draft.is_empty());
+        assert_eq!(serde_json::from_str::<Value>(pull).unwrap(), json!([0.0, 0.0, 1.0]));
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        let fin = h.app.session.doc.find_feature("Fin").unwrap();
+        assert!(matches!(fin.kind, FeatureKind::Rib { draft: Some(_), pull: Some(_), .. }));
+    }
+}
+
 /// The distance typed in the Extrude window.
 fn window_distance(h: &Harness) -> String {
     match h.app.dialog.as_ref().map(|d| &d.kind) {
@@ -3245,4 +3334,71 @@ fn another_button_on_the_taper_handle_leaves_the_view_box_on_distance() {
         assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper Angle"), "{button}: {texts:?}");
         assert_eq!(taper(&h), before, "{button}: the angle is left alone");
     }
+}
+
+/// #32041: with a component active, the Extrude window from a sketch on a moved part inside it
+/// joins that part's body.
+#[test]
+fn extrude_from_the_parent_onto_a_moved_parts_face_joins_it() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let gimbal = h.app.run("component.create", json!({"name":"gimbal"})).unwrap();
+    let holder = h.app.run("component.create", json!({"name":"holder","grounded":false})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Body2"})).unwrap();
+    h.app.run("component.activate", json!({"component":gimbal["component"]})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":holder["occurrence"],"translate":[30,5,2]})).unwrap();
+    h.app.run("component.capture_position", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane":{"face":[35,10,12]},"project_edges":false,"name":"Top"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[35,10],"radius":2})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.frames(4);
+    h.app.start("solid.extrude");
+    h.frames(8);
+    let d = h.app.dialog.as_mut().unwrap();
+    let crate::dialogs::Kind::Extrude { distance, .. } = &mut d.kind else { panic!("extrude") };
+    *distance = "7 mm".into();
+    h.settle();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    let crate::dialogs::Kind::Extrude { operation, .. } = &d.kind else { panic!("extrude") };
+    assert_eq!((*operation, target_bodies(&h)), (1, Some(vec!["Body2".to_string()])), "{:?}", d.inputs.first().map(|i| &i.items));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    let want = 1000.0 + std::f64::consts::PI * 4.0 * 7.0;
+    assert_eq!(h.app.session.model.state().bodies.len(), 1, "no new body");
+    assert!((volume(&h, "Body2") - want).abs() < 1e-3 * want, "{}", volume(&h, "Body2"));
+}
+
+/// An extrude made without picking profiles, from a square with a round hole, saves the default
+/// as a rule (`drawn_material`) that follows the sketch (#33362). Edited with its picks
+/// unchanged, it keeps the rule, so a later redraw of the outline still builds; picking a profile
+/// saves that pick instead.
+#[test]
+fn an_unchanged_edit_keeps_the_default_profile_rule() {
+    use solidcraft_engine::doc::ProfileSel;
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[40,0],[40,40],[0,40]],"closed":true})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[20,20],"radius":5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch":"Base","distance":"5 mm","name":"Depth","body_name":"Main"})).unwrap();
+    let profiles = |h: &Harness| {
+        let FeatureKind::Extrude { profiles, .. } = &h.app.session.doc.find_feature("Depth").unwrap().kind else { panic!("extrude") };
+        profiles.clone()
+    };
+    assert_eq!(profiles(&h), ProfileSel::DrawnMaterial);
+    open(&mut h);
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["params"]["profiles"], json!({"type":"drawn_material"}), "{:?}", commands[0]);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert_eq!(profiles(&h), ProfileSel::DrawnMaterial);
+    // Picking the plate's region again is a pick: it is saved as that pick.
+    let id = h.app.session.doc.find_feature("Depth").unwrap().id;
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    d.active = 0;
+    let plate = solidcraft_engine::Sel::Profile { sketch, index: 0 };
+    d.take_box(&h.app.session, vec![plate], false);
+    let commands = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    assert!(commands[0].1["params"]["profiles"].is_array(), "{:?}", commands[0]);
 }

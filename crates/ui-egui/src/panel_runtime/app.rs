@@ -1,9 +1,61 @@
 use solidcraft_engine::Session;
 use solidcraft_engine::panels::*;
+use solidcraft_ui_text::Locale;
 
 use super::*;
 
 pub(crate) struct CatalogueLayoutStore<'a>(pub(crate) &'a mut dyn commands::LayoutCatalogue);
+
+/// The refusal of a panel command while a saved layout waits to be restored. It names the one
+/// command that ends the wait (#32618).
+const RESTORE_PENDING: &str =
+    "the saved panel layout could not be restored yet, so panels cannot be changed; run Reset Layout to go back to the default layout";
+
+/// What a refused layout change was about, as the status line names it.
+#[derive(Clone, Copy)]
+pub(crate) enum PanelSubject<'a> {
+    /// A panel the user asked to see or place, by its title. When its place is refused the
+    /// panel stays out of reach, so the message also offers Reset Layout (#31020).
+    Panel(&'a str),
+    /// A panel or layout command, by its label. A place it refuses is an answer to that one
+    /// request: the layout is as it was, and resetting it would not help.
+    Command(&'a str),
+}
+
+/// A refused layout change as the window says it: the panel or command, then what failed, in
+/// `language`. The structured error ([`commands::error_text`]) stays what commands answer, for
+/// scripts and MCP; only the status line reads this (#31020).
+pub(crate) fn panel_error_message(language: Locale, subject: PanelSubject<'_>, reason: &PanelError) -> String {
+    let (PanelSubject::Panel(name) | PanelSubject::Command(name)) = subject;
+    match (reason.rule, subject) {
+        (Rule::Availability, _) if reason.detail == RESTORE_PENDING => {
+            tr!(language, "ui.panel_host.restore_pending", subject = name, reset = tr!(language, "cmd.layout.reset"))
+        }
+        (Rule::Placement, PanelSubject::Panel(_)) => {
+            tr!(language, "ui.panel_host.placement_failed", subject = name, reset = tr!(language, "cmd.layout.reset"))
+        }
+        (rule, _) => tr!(language, "ui.panel_host.refusal", subject = name, reason = language.text(super::rule_key(rule))),
+    }
+}
+
+/// [`panel_error_message`] for the error text of the command `id`, in this thread's language.
+/// `None` when `id` is no command that answers with a layout error, or `text` is not one: the
+/// caller then shows the text as any command's error.
+pub(crate) fn panel_command_message(id: &str, text: &str) -> Option<String> {
+    // The size limit of `commands::structured_error`. Only the commands that answer with a
+    // layout error are read as one: another command's output or a user's text never is.
+    if text.len() > 4096 || !text.starts_with('{') {
+        return None;
+    }
+    let language = solidcraft_ui_text::locale();
+    let subject = match id {
+        "view.timeline" | "view.history_layout" => PanelSubject::Panel(tr!(language, "ui.history_title")),
+        _ if id == "view.render_dock" || commands::is_command(id) => PanelSubject::Command(language.command(id, crate::command_label(id))),
+        _ => return None,
+    };
+    let reason = serde_json::from_str::<PanelError>(text).ok()?;
+    Some(panel_error_message(language, subject, &reason))
+}
 
 impl PanelLayoutStore for CatalogueLayoutStore<'_> {
     fn remembered_key(&self, workspace: &WorkspaceId) -> Option<&[u8]> {
@@ -341,8 +393,11 @@ impl AppPanelRuntime {
         catalogue.remember(&envelope, None, registry)?;
         self.restore_preference_catalogue(session, catalogue.state().clone(), envelope)?;
         if let Some(state) = &mut self.preferences {
-            let original = record.value();
-            state.rejected = record.rejected.or(Some(original));
+            // The record that waited is not kept beside the reset layouts (#32618): the next
+            // start would read it there, restore it over whatever was saved since, and wait
+            // again where it still cannot be placed. Its named layouts and other workspaces are
+            // in the catalogue above; only the arrangement the reset replaces is let go.
+            state.rejected = record.rejected;
             state.legacy = record.legacy;
             state.unread = record.unread;
             state.pending = None;
@@ -461,7 +516,7 @@ impl AppPanelRuntime {
         }
         let command = commands::parse_command(id, params)?;
         if !matches!(id, "panel.list" | "layout.get" | "layout.reset") && self.preferences.as_ref().is_some_and(|state| state.pending.is_some()) {
-            return Err(error(Rule::Availability, "saved panel layout restoration is pending; reset explicitly to recover"));
+            return Err(error(Rule::Availability, RESTORE_PENDING));
         }
         self.reconcile(session)?;
         if !matches!(&command, commands::PanelCommand::HeaderAction(_)) {
@@ -482,7 +537,7 @@ impl AppPanelRuntime {
     }
     pub fn command_batch(&mut self, session: &Session, steps: &[serde_json::Value]) -> PanelResult<serde_json::Value> {
         if self.preferences.as_ref().is_some_and(|state| state.pending.is_some()) {
-            return Err(error(Rule::Availability, "saved panel layout restoration is pending"));
+            return Err(error(Rule::Availability, RESTORE_PENDING));
         }
         if let Some(host) = &mut self.host {
             host.cancel_gesture();
@@ -549,7 +604,7 @@ impl AppPanelRuntime {
     }
     pub fn dispatch(&mut self, session: &Session, action: LayoutAction) -> PanelResult<LayoutReply> {
         if action != LayoutAction::Inspect && self.preferences.as_ref().is_some_and(|state| state.pending.is_some()) {
-            return Err(error(Rule::Availability, "saved panel layout restoration is pending"));
+            return Err(error(Rule::Availability, RESTORE_PENDING));
         }
         if let Some(host) = &mut self.host {
             host.cancel_gesture();
@@ -1299,6 +1354,14 @@ impl ActionSink for CommandActionSink<'_> {
 }
 
 impl crate::SolveApp {
+    /// The status line for a panel or layout command that failed where `finish_command` does not
+    /// follow it: Preferences › Layout, the workspace menu, and one started by its key or from
+    /// the command search.
+    pub(crate) fn report_layout_error(&mut self, id: &str, text: &str) {
+        let _language = solidcraft_ui_text::scope(&self.preferences.language);
+        self.set_status(crate::friendly_error(id, text), true);
+    }
+
     /// Read-only command metadata uses the exact host eligibility used at execution.
     pub(crate) fn panel_contextual_disabled_reason(&self, action: ContextualPanelAction) -> Option<String> {
         let eligibility = self
@@ -1833,6 +1896,9 @@ impl crate::SolveApp {
     /// The caller keeps the app bar, ribbon, existing
     /// viewport/navigation and late feature/system overlays in their normal flow.
     pub(crate) fn universal_workspace_ui(&mut self, ui: &mut egui::Ui) {
+        // The UI pass up to here (the prompts and questions shown over the design) is a step of
+        // its own, apart from the workspace's steps below.
+        crate::frame_watch::step(self, "before the workspace");
         // Capture before either ribbon or bottom chrome consumes root layout.
         // Rendering and picking always share this full domain below the app bar.
         let render_domain = ui.available_rect_before_wrap();
@@ -1856,7 +1922,14 @@ impl crate::SolveApp {
             backdrop.edge_frame(solidcraft_theme::Tokens::get().panel),
             ui.available_rect_before_wrap(),
         );
+        if crate::timeline::name_followed(self) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        crate::feature_dims::show_waiting(self);
         crate::timeline::follow_view_pick(self);
+        // The timeline follows what the view picked, and may name the feature of a picked face:
+        // a slow frame says whether it was there, in the panels' layout or in the view.
+        crate::frame_watch::step(self, "view pick");
         crate::dialogs::sync_feature_edit(self);
         if cfg!(not(target_arch = "wasm32")) && self.preferences.agent_chat_popped {
             // Keep the previous embedded-window rect for hover shortcuts.
@@ -1881,6 +1954,7 @@ impl crate::SolveApp {
         self.publish_tab_accent(ui.ctx());
         crate::browser::publish_row_prefs(self, ui.ctx());
         let prepared = self.prepare_workspace_panels(ui, render_domain, true);
+        crate::frame_watch::step(self, "panel layout");
         self.shell.content = Some(render_domain);
         if render_domain.is_positive() && render_domain.is_finite() {
             crate::preview::update(self, ui.ctx());
@@ -1917,6 +1991,7 @@ impl crate::SolveApp {
                     self.panel_runtime = Some(integration);
                 }
             });
+        crate::frame_watch::step(self, "panels");
         // Legacy drawing chrome needs the measured ribbon and Browser bounds.
         if crate::drawing_workspace::active(self)
             && self.preferences.drawing_sheets_visibility == "legacy"

@@ -273,6 +273,17 @@ fn zone_tolerance(owner: PlaneOwner) -> Result<f64> {
     }
 }
 
+/// Not upstream (#33610): whether a graze `point` of a clipped curve already lies on the
+/// clip's output, within `tol`: on a touch made before, or on an end of a kept stretch (a
+/// side tangent where the curve crosses into the domain). A point curve must not lie on
+/// another curve, so no touch is made there.
+fn graze_lies_on_output(point: Point3, touches: &[Point3], kept_ends: &[Point3], tol: f64) -> bool {
+    touches
+        .iter()
+        .chain(kept_ends)
+        .any(|q| q.distance(point) <= tol)
+}
+
 impl Plane {
     // ---- new surfaces -----------------------------------------------------------------
 
@@ -1065,6 +1076,12 @@ impl Plane {
     /// interval becomes a trimmed copy of the curve (coincident ranges are kept); two
     /// consecutive outside intervals give a degenerate curve at their common end.
     ///
+    /// Not upstream (#32270): a `uv_domain` running past the plane's own is clamped into
+    /// it for the classification too (upstream clamps only the boundary corners, keeping a
+    /// stretch between the two), and overlapping coincident ranges (a plane narrower than
+    /// `tol_3d`) give one piece. A `tol_3d` of zero or less is the scaled zero of the
+    /// domain (#32305).
+    ///
     /// # Errors
     ///
     /// Those of the curve evaluations, copies and degenerate curves (statuses upstream
@@ -1120,10 +1137,24 @@ impl Plane {
         let mut proper_crossings = true;
         // init output
         let mut curves_3d = Vec::new();
+        // Not upstream (#33610): the curve parameters of the skipped grazing solutions
+        let mut grazes: Vec<f64> = Vec::new();
 
         // locals
         let ivl = curve.natural_interval();
         let mut solutions: SolutionArray<CurveHandle> = SolutionArray::new();
+
+        // Not upstream (#32270): the region the boundary lines bound. `evaluate_point` clamps
+        // the corners into the plane's own domain, so a `uv_domain` running past it is
+        // trimmed to the requested domain clamped into the plane's own; the intervals are
+        // classified against that same region below, or a stretch between the two is kept.
+        let region = self.evaluation_domain().map_or(*uv_domain, |own| {
+            Extent2d::from_points(
+                own.clamp_point(uv_domain.min()),
+                own.clamp_point(uv_domain.max()),
+            )
+        });
+        let uv_domain = &region;
 
         // get Plane domain corners
         let min_x = uv_domain.min().x;
@@ -1134,6 +1165,19 @@ impl Plane {
         let p01 = self.evaluate_point(Point2::new(min_x, max_y));
         let p10 = self.evaluate_point(Point2::new(max_x, min_y));
         let p11 = self.evaluate_point(Point2::new(max_x, max_y));
+
+        // Not upstream (#32305): no tolerance (zero or less) is the scaled zero of the
+        // domain. Points the solvers compute are never exactly on both curves, so at zero
+        // the boundary intersections find no crossing and the one interval left, classified
+        // by its midpoint, kept a whole curve running outside the domain.
+        let tol_3d = if tol_3d > 0.0 {
+            tol_3d
+        } else {
+            let size = [p00, p01, p10, p11]
+                .iter()
+                .fold(0.0, |m: f64, p| max2(m, p.max_dimension()));
+            EFF_ZERO * (1.0 + size)
+        };
 
         // Sides that coincide within the model tolerance cannot distinguish a
         // crossing from a point contact. Let the surface intersector classify them.
@@ -1210,6 +1254,7 @@ impl Plane {
                     )?
                 {
                     proper_crossings = false;
+                    grazes.push(solution.start.param(0)?);
                     continue;
                 }
 
@@ -1232,6 +1277,21 @@ impl Plane {
             // get curve interval from last boundary to start of this solution
             let s_param = ends.last().copied().unwrap_or_else(|| ivl.min());
             let e_param = solution.start.param(0)?;
+
+            // Not upstream (#32270): a solution starting inside the coincident range before
+            // it (two boundary lines within the tolerance of one stretch, as on a plane
+            // narrower than the tolerance) extends that range; an interval back to its
+            // start would report the stretch twice.
+            if e_param < s_param && keeps.last() == Some(&1) {
+                proper_crossings = false;
+                if solution.solution_type == SolutionType::RangeOfValues {
+                    let end = solution.end.param(0)?;
+                    if let Some(last) = ends.last_mut() {
+                        *last = max2(*last, end);
+                    }
+                }
+                continue;
+            }
 
             // skip zero length intervals at the curve start, curve end, and
             // PlaneCorner/curve intersections (statuses ignored)
@@ -1345,18 +1405,56 @@ impl Plane {
 
         // build an output curve for every keeper interval
         let mut prev_keep: Option<u8> = None;
+        let mut touches: Vec<Point3> = Vec::new();
+        // Not upstream (#33610): the ends of the kept stretches. A graze there (a side
+        // tangent at the point where the curve crosses into the domain) is on a kept
+        // curve already, and a point curve must not lie on another curve.
+        let mut kept_ends: Vec<Point3> = Vec::new();
+        if purpose != ClipPurpose::Section && !grazes.is_empty() {
+            for ((&s_param, &e_param), &keep) in starts.iter().zip(&ends).zip(&keeps) {
+                if keep == 1 {
+                    kept_ends.push(curve.evaluate_point(k, s_param)?);
+                    kept_ends.push(curve.evaluate_point(k, e_param)?);
+                }
+            }
+        }
         for ((&s_param, &e_param), &keep) in starts.iter().zip(&ends).zip(&keeps) {
             // degenerate curves for tangency intersections
             if keep == 0 && prev_keep == Some(0) {
                 // Create a degenerate curve - at the curve point (statuses ignored)
                 let point = curve.evaluate_point(k, s_param)?;
-                let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
-                curves_3d.push(Curve::from(bsp));
+                // Not upstream (#33610): a graze kept from the stretch before may be this
+                // same point; one touch is made of it.
+                if !touches.iter().any(|q| q.distance(point) <= tol_3d) {
+                    let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
+                    curves_3d.push(Curve::from(bsp));
+                    touches.push(point);
+                }
             }
             prev_keep = Some(keep);
 
             // skip intervals outside the square
             if keep == 0 {
+                // Not upstream (#33610): a grazing solution skipped above, in a stretch
+                // outside the domain, is where the curve touches a side from outside: the
+                // stretch's only point in the domain, a touch. Upstream drops it, so a
+                // circle tangent to a side of a bounded plane from outside (a sphere's section
+                // through the plane, grazing the face's side) left no intersection at all.
+                // A section leaves such a pair to the surface intersector (`proper_crossings`).
+                if purpose != ClipPurpose::Section {
+                    for &t in &grazes {
+                        if t < s_param || t > e_param {
+                            continue;
+                        }
+                        let point = curve.evaluate_point(k, t)?;
+                        if graze_lies_on_output(point, &touches, &kept_ends, tol_3d) {
+                            continue;
+                        }
+                        let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
+                        curves_3d.push(Curve::from(bsp));
+                        touches.push(point);
+                    }
+                }
                 continue;
             }
 
@@ -2770,6 +2868,204 @@ mod tests {
     }
 
     #[test]
+    fn zero_tolerance_trim_keeps_only_the_in_domain_arcs() {
+        // #32305: a radius-4 circle about the origin crosses v = ±3 four times. At zero
+        // tolerance the trim kept the whole circle, up to 1.0 outside the domain. It must
+        // keep the arcs inside (the right one split at the circle's seam, at (4, 0)), as a
+        // trim at a small positive tolerance does.
+        let k = Kernel::default();
+        let circle = Curve::from(
+            Ellipse::new_circle(
+                &k,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Extent1d::from_min_max(0.0, 360.0),
+                4.0,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        let pieces = rect()
+            .trim_curve_to_plane_domain(&k, &dom(), &circle, 0.0)
+            .unwrap();
+        let reference = rect()
+            .trim_curve_to_plane_domain(&k, &dom(), &circle, 1e-9)
+            .unwrap();
+        assert_eq!(
+            pieces.len(),
+            3,
+            "the left arc and the right arc in two at the seam"
+        );
+        assert_eq!(pieces.len(), reference.len());
+        for (piece, at_tol) in pieces.iter().zip(&reference) {
+            let (a, b) = (piece.natural_interval(), at_tol.natural_interval());
+            assert!((a.min() - b.min()).abs() < 1e-9 && (a.max() - b.max()).abs() < 1e-9);
+        }
+        for piece in &pieces {
+            let ivl = piece.natural_interval();
+            for i in 0..=64 {
+                let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 64.0;
+                let p = piece.evaluate_point(&k, t).unwrap();
+                assert!(p.y.abs() <= 3.0 + 1e-9, "piece leaves the domain at {p:?}");
+            }
+        }
+    }
+
+    /// #33610: a circle tangent to a side of the domain from outside meets the domain in its
+    /// tangent point only, a touch; one tangent from inside stays whole, and one clear of the
+    /// domain gives nothing.
+    #[test]
+    fn a_circle_grazing_a_side_from_outside_is_a_touch() {
+        let k = Kernel::default();
+        let circle = |centre: Vec3, radius: f64| {
+            Curve::from(
+                Ellipse::new_circle(
+                    &k,
+                    centre,
+                    Vec3::X,
+                    Vec3::Y,
+                    Extent1d::from_min_max(0.0, 360.0),
+                    radius,
+                    &EllipseOptions::default(),
+                )
+                .unwrap(),
+            )
+        };
+        let tolerance = 1e-6;
+        for (centre, touch) in [
+            (Vec3::new(6.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0)),
+            (Vec3::new(-6.0, 1.0, 0.0), Vec3::new(-5.0, 1.0, 0.0)),
+            (Vec3::new(2.0, 4.0, 0.0), Vec3::new(2.0, 3.0, 0.0)),
+            (Vec3::new(-1.0, -4.0, 0.0), Vec3::new(-1.0, -3.0, 0.0)),
+        ] {
+            let pieces = rect()
+                .trim_curve_to_plane_domain(&k, &dom(), &circle(centre, 1.0), tolerance)
+                .unwrap();
+            assert_eq!(pieces.len(), 1, "{centre:?}");
+            let ivl = pieces[0].natural_interval();
+            for t in [ivl.min(), ivl.mid(), ivl.max()] {
+                let p = pieces[0].evaluate_point(&k, t).unwrap();
+                assert!(p.distance(touch) < tolerance, "{centre:?}: {p:?}");
+            }
+        }
+        // tangent to a side at the domain's corner, crossing the other side there: one touch
+        let corner = rect()
+            .trim_curve_to_plane_domain(
+                &k,
+                &dom(),
+                &circle(Vec3::new(-5.0, 4.0, 0.0), 1.0),
+                tolerance,
+            )
+            .unwrap();
+        assert_eq!(corner.len(), 1, "a touch at the corner, once");
+        let ivl = corner[0].natural_interval();
+        assert!(
+            corner[0]
+                .evaluate_point(&k, ivl.mid())
+                .unwrap()
+                .distance(Vec3::new(-5.0, 3.0, 0.0))
+                < tolerance
+        );
+        // tangent to both long sides from inside: the whole circle
+        let inside = rect()
+            .trim_curve_to_plane_domain(&k, &dom(), &circle(Vec3::ZERO, 3.0), tolerance)
+            .unwrap();
+        assert_eq!(inside.len(), 1);
+        assert!(!inside[0].is_degenerate(&k, tolerance, None).unwrap());
+        // clear of the domain: nothing
+        let clear = rect()
+            .trim_curve_to_plane_domain(
+                &k,
+                &dom(),
+                &circle(Vec3::new(7.0, 0.0, 0.0), 1.0),
+                tolerance,
+            )
+            .unwrap();
+        assert!(clear.is_empty());
+    }
+
+    /// #33610: a unit circle clipped to x = [0, 2], y = [-1, 1] is tangent to the top and
+    /// bottom sides at (0, ±1), where it crosses the left side. Those grazes are the ends
+    /// of the two kept arcs, so no point curve is made there: two arcs and nothing else.
+    #[test]
+    fn a_graze_at_a_kept_arc_end_is_no_touch() {
+        let k = Kernel::default();
+        let circle = Curve::from(
+            Ellipse::new_circle(
+                &k,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Extent1d::from_min_max(0.0, 360.0),
+                1.0,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        let tolerance = 1e-6;
+        let domain = Extent2d::from_bounds(0.0, -1.0, 2.0, 1.0);
+        let plane = rect();
+        for (name, pieces) in [
+            (
+                "trim",
+                plane
+                    .trim_curve_to_plane_domain(&k, &domain, &circle, tolerance)
+                    .unwrap(),
+            ),
+            (
+                "joined",
+                plane
+                    .trim_curve_to_plane_domain_joined(&k, &domain, &circle, tolerance)
+                    .unwrap(),
+            ),
+        ] {
+            assert_eq!(pieces.len(), 2, "{name}: the two arcs only");
+            for piece in &pieces {
+                assert!(
+                    !piece.is_degenerate(&k, tolerance, None).unwrap(),
+                    "{name}: a point curve on a kept arc's end"
+                );
+                let ivl = piece.natural_interval();
+                let mid = piece.evaluate_point(&k, ivl.mid()).unwrap();
+                assert!(mid.x > 0.5, "{name}: {mid:?} is on the kept side");
+            }
+        }
+    }
+
+    /// #33610: the decision behind `a_graze_at_a_kept_arc_end_is_no_touch`, which depends
+    /// there on where the solver's graze root rounds: a graze on a kept stretch's end, or
+    /// within the tolerance of it, is on the output already; one on an earlier touch too;
+    /// one clear of both is a new touch.
+    #[test]
+    fn a_graze_on_a_kept_end_or_a_touch_lies_on_the_output() {
+        let tol = 1e-6;
+        let top = Vec3::new(0.0, 1.0, 0.0);
+        let bottom = Vec3::new(0.0, -1.0, 0.0);
+        let kept_ends = [
+            Vec3::new(1.0, 0.0, 0.0),
+            top,
+            bottom,
+            Vec3::new(1.0, 0.0, 0.0),
+        ];
+        assert!(graze_lies_on_output(top, &[], &kept_ends, tol));
+        assert!(graze_lies_on_output(
+            Vec3::new(0.5e-6, -1.0, 0.0),
+            &[],
+            &kept_ends,
+            tol
+        ));
+        assert!(graze_lies_on_output(bottom, &[bottom], &[], tol));
+        assert!(!graze_lies_on_output(
+            Vec3::new(5.0, 0.0, 0.0),
+            &[top],
+            &kept_ends,
+            tol
+        ));
+        assert!(!graze_lies_on_output(top, &[], &[], tol));
+    }
+
+    #[test]
     fn clipped_sub_tolerance_tails_are_point_contacts() {
         let k = Kernel::default();
         let plane = rect();
@@ -2974,6 +3270,175 @@ mod tests {
             (4, 2, 2),
             "{ends:?}"
         );
+    }
+
+    /// The plane, requested domain and degree-1 B-spline of a `surface.plane_p2` golden
+    /// `TrimCurve` case whose requested domain runs past the plane's own.
+    fn past_own_case(
+        o: [f64; 3],
+        x: [f64; 3],
+        y: [f64; 3],
+        scale: [f64; 2],
+        own: [f64; 4],
+        cpts: &[[f64; 3]],
+        knots: &[f64],
+    ) -> (Plane, Curve) {
+        use crate::nurbs::math::CPoint;
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let mut plane = Plane::new(
+            v(o),
+            v(x),
+            v(y),
+            Vec2::new(scale[0], scale[1]),
+            &Extent2d::from_bounds(own[0], own[1], own[2], own[3]),
+        );
+        plane.make_nurb().unwrap();
+        let pw: Vec<CPoint> = cpts
+            .iter()
+            .map(|q| CPoint::new(q[0], q[1], q[2], 1.0))
+            .collect();
+        let curve =
+            BSplineCurve::from_data(3, pw.len() - 1, knots.len() - 1, 1, &pw, knots).unwrap();
+        (plane, Curve::from(curve))
+    }
+
+    /// Trims `curve` to `dom` and checks the pieces against the requested domain clamped
+    /// into the plane's own (where the boundary lines run): sampled along each piece,
+    /// every point projects within `slack_uv` of that region; the pieces' intervals are
+    /// in order and disjoint; and every curve sample more than `slack_uv` inside the
+    /// region is in a piece. Returns the pieces' intervals.
+    fn trim_keeps_exactly_the_region(
+        plane: &Plane,
+        dom: Extent2d,
+        curve: &Curve,
+        tol: f64,
+        slack_uv: f64,
+    ) -> Vec<[f64; 2]> {
+        let k = Kernel::default();
+        let own = plane.step_uv_domain();
+        let region = Extent2d::from_points(own.clamp_point(dom.min()), own.clamp_point(dom.max()));
+        let depth = |q: Point3| {
+            let uv = plane.project_point_to_uv_domain(q);
+            (uv.x - region.min().x)
+                .min(region.max().x - uv.x)
+                .min(uv.y - region.min().y)
+                .min(region.max().y - uv.y)
+        };
+        let pieces = plane
+            .trim_curve_to_plane_domain(&k, &dom, curve, tol)
+            .unwrap();
+        let ivls: Vec<[f64; 2]> = pieces
+            .iter()
+            .map(|p| [p.natural_interval().min(), p.natural_interval().max()])
+            .collect();
+        for (p, w) in pieces.iter().zip(&ivls) {
+            for i in 0..=64 {
+                let t = w[0] + (w[1] - w[0]) * f64::from(i) / 64.0;
+                let q = p.evaluate_point(&k, t).unwrap();
+                assert!(
+                    depth(q) >= -slack_uv,
+                    "{ivls:?}: t = {t} is {} outside",
+                    -depth(q)
+                );
+            }
+        }
+        for pair in ivls.windows(2) {
+            assert!(pair[0][1] <= pair[1][0], "overlapping pieces {ivls:?}");
+        }
+        let ivl = curve.natural_interval();
+        for i in 0..=4096 {
+            let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 4096.0;
+            if depth(curve.evaluate_point(&k, t).unwrap()) > slack_uv {
+                assert!(
+                    ivls.iter().any(|w| w[0] <= t && t <= w[1]),
+                    "t = {t} dropped: {ivls:?}"
+                );
+            }
+        }
+        ivls
+    }
+
+    #[test]
+    fn issue_32270_a_trim_past_the_planes_domain_keeps_only_the_stretch_inside_it() {
+        // `surface.plane_p2` gen0099: the plane's own domain ends at u = 1.6009, the
+        // requested one at u = 2.1008. The curve crosses the clamped side at t = 0.43215
+        // and its end, 0.93 past that side, was kept (classified against the request).
+        let (plane, curve) = past_own_case(
+            [-4.0, -0.5294544605043185, 7.5717618940076825],
+            [1.0, 0.0, 0.0],
+            [0.0, -0.7532335190079053, -0.657753195235848],
+            [1.7423625996674648, 1.127066941561294],
+            [
+                -3.9215573627500717,
+                6.090965504666794,
+                1.6008288487933848,
+                14.031358999986777,
+            ],
+            &[
+                [
+                    -2.7668224029283373,
+                    -11.194707213013476,
+                    -1.7415571484063044,
+                ],
+                [-0.9664805643209382, -6.9629744784989, 1.9537586564150198],
+                [
+                    -0.2785182034896212,
+                    -12.071663349435132,
+                    -2.5073498093234203,
+                ],
+            ],
+            &[0.0, 0.0, 0.5, 1.0, 1.0],
+        );
+        let dom = Extent2d::from_bounds(
+            -4.921557362750072,
+            6.090965504666794,
+            2.100828848793385,
+            14.031358999986777,
+        );
+        // 1e-6 in 3D is under 1e-6 in u and v (both scales exceed 1)
+        let ivls = trim_keeps_exactly_the_region(&plane, dom, &curve, 1e-6, 1e-6);
+        assert_eq!(ivls.len(), 1, "{ivls:?}");
+        assert!(
+            (ivls[0][1] - 0.432_153_128_968_631_84).abs() < 1e-9,
+            "{ivls:?}"
+        );
+    }
+
+    #[test]
+    fn issue_32270_a_plane_narrower_than_the_tolerance_reports_a_stretch_once() {
+        // `surface.plane_p2` gen0045: the plane is a strip 1e-9 wide in u, the request
+        // 1.5 wide. The curve runs to and fro along the strip within the tolerance of
+        // both its long sides, whose coincident ranges overlap: the trim gave
+        // [0.2162, 0.8717] twice and [0.2162, 0.8] once.
+        let (plane, curve) = past_own_case(
+            [-7.673284185446436, 1.0, 2.361333337460863],
+            [
+                -0.07558446526557686,
+                -0.8076566983543954,
+                0.5847885482922812,
+            ],
+            [
+                0.9683111759836065,
+                -0.1994511698872656,
+                -0.15030867338861664,
+            ],
+            [1.0, 1.0],
+            [9.040643442796586, 1.0, 9.040643443796586, 4.417901219996068],
+            &[
+                [-2.7699011566722875, -7.452478802139559, 6.780985387333013],
+                [-4.00268792035274, -7.198551378187589, 6.972347985877828],
+                [-4.940740262817355, -7.005332873898697, 7.117959651496452],
+                [-4.236744701117591, -7.150340740014963, 7.008680070429417],
+                [-4.653831587659791, -7.06442985809462, 7.073423490119097],
+                [-3.049650923383421, -7.394856396415257, 6.824410286807627],
+            ],
+            &[0.0, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.0],
+        );
+        let dom =
+            Extent2d::from_bounds(8.040643442796586, 1.0, 9.540643443796586, 4.417901219996068);
+        // the strip is narrower than the tolerance: a piece lies within it to 1e-6
+        let ivls = trim_keeps_exactly_the_region(&plane, dom, &curve, 1e-6, 1e-6);
+        assert!(!ivls.is_empty());
     }
 
     #[test]

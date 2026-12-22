@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use crate::content::Contents;
-use crate::schema::{check_arguments, check_prompt_arguments};
+use crate::schema::{check_arguments, check_prompt_arguments, read_quoted_booleans};
 
 /// The newest protocol revision we speak; offered when the client asks for one we don't know.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -161,6 +161,11 @@ pub trait Tools {
     fn definition(&mut self, name: &str) -> Option<Value> {
         self.list().into_iter().find(|t| t["name"].as_str() == Some(name))
     }
+    /// Tool definitions used for unknown-tool suggestions without triggering side-effecting
+    /// dynamic lookups (such as remote plugin queries). Defaults to [`Tools::list`].
+    fn builtin_definitions(&mut self) -> Vec<Value> {
+        self.list()
+    }
     /// Run tool `name`. The server calls it right after the [`Tools::definition`] its arguments were
     /// checked against ([`crate::check_arguments`]), so it runs the tool as that listing defined
     /// it. Failures are tool results with `isError: true` ([`crate::text_result`]); it never
@@ -201,6 +206,16 @@ pub trait Tools {
     /// Whether this app may send `notifications/resources/list_changed`
     /// (`capabilities.resources.listChanged`).
     fn resource_list_changed(&self) -> bool {
+        false
+    }
+    /// Whether this app may send `notifications/tools/list_changed`
+    /// (`capabilities.tools.listChanged`).
+    fn tool_list_changed(&self) -> bool {
+        false
+    }
+    /// Whether this app may send `notifications/prompts/list_changed`
+    /// (`capabilities.prompts.listChanged`).
+    fn prompt_list_changed(&self) -> bool {
         false
     }
     /// Subscribe this session to updates for resource `uri` (`resources/subscribe`). Called only
@@ -500,12 +515,21 @@ impl<T: Tools> Server<T> {
             "tools/list" => Ok(json!({"tools": self.tools.list()})),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).ok_or((INVALID_PARAMS, "missing tool `name`".to_string()))?;
-                let args = match params.get("arguments") {
+                let mut args = match params.get("arguments") {
                     None | Some(Value::Null) => json!({}),
                     Some(a) => a.clone(),
                 };
                 let definition = self.tools.definition(name);
-                check_arguments(definition.as_slice(), name, &args).map_err(|e| (INVALID_PARAMS, e))?;
+                read_quoted_booleans(definition.as_slice(), name, &mut args);
+                let listed;
+                let defs = match definition.as_slice() {
+                    [] => {
+                        listed = self.tools.builtin_definitions();
+                        listed.as_slice()
+                    }
+                    found => found,
+                };
+                check_arguments(defs, name, &args).map_err(|e| (INVALID_PARAMS, e))?;
                 let progress =
                     progress_token(params).and_then(|token| self.notifier.as_ref().and_then(|emit| ProgressReporter::new(token, Arc::clone(emit))));
                 Ok(self.tools.call_with_progress(name, &args, progress.as_ref()))
@@ -576,7 +600,7 @@ impl<T: Tools> Server<T> {
     /// What the server tells a client at `initialize` that it serves: the tools always, and the
     /// rest only when the app has some.
     fn capabilities(&self) -> Value {
-        let mut capabilities = json!({"tools": {"listChanged": false}});
+        let mut capabilities = json!({"tools": {"listChanged": self.tools.tool_list_changed()}});
         if !self.tools.resources().is_empty() || !self.tools.resource_templates().is_empty() {
             let mut resources = json!({"listChanged": self.tools.resource_list_changed()});
             if self.tools.resource_subscribe() {
@@ -585,7 +609,7 @@ impl<T: Tools> Server<T> {
             capabilities["resources"] = resources;
         }
         if !self.tools.prompts().is_empty() {
-            capabilities["prompts"] = json!({"listChanged": false});
+            capabilities["prompts"] = json!({"listChanged": self.tools.prompt_list_changed()});
         }
         if self.completes() {
             capabilities["completions"] = json!({});

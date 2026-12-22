@@ -36,7 +36,7 @@ use winit::window::{Window, WindowId};
 
 use crate::painter::Painter;
 use crate::recovery::{DeviceReset, Request};
-use egui_wgpu::{RenderState, WgpuConfiguration, WgpuError};
+use egui_wgpu::{RenderState, WgpuConfiguration};
 
 /// How soon the loop paints a window that the window system will not ask to repaint. eframe uses
 /// the same interval for invisible windows: long enough not to busy-loop, short enough that a
@@ -144,6 +144,12 @@ pub struct RunOptions {
     /// The main window's size and place from the last run, restored when it opens (clamped to
     /// the monitors there are now), as eframe's `persist_window` does.
     pub window_settings: Option<egui_winit::WindowSettings>,
+    /// Optional platform surface host (e.g. Windows OpenGL borderless child `HWND`).
+    pub surface_host: Option<Arc<dyn crate::SurfaceHost>>,
+    /// egui's memory from the last run, in the context before the main window opens: its zoom
+    /// (the app's interface scale) turns `window_settings`' points into the window's size, as
+    /// it turned the window's size into them when they were saved (#33467).
+    pub memory: Option<egui::Memory>,
 }
 
 /// An error running the window.
@@ -154,7 +160,7 @@ pub enum RunError {
     #[error(transparent)]
     Os(#[from] winit::error::OsError),
     #[error(transparent)]
-    Gpu(#[from] WgpuError),
+    Gpu(#[from] crate::painter::OpenError),
 }
 
 /// What the loop is woken with from other threads.
@@ -193,8 +199,7 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
     {
         setup.display_handle = Some(Box::new(event_loop.owned_display_handle()));
     }
-    let ctx = egui::Context::default();
-    ctx.set_embed_viewports(false);
+    let ctx = new_context(options.memory.take());
     let proxy = event_loop.create_proxy();
     let waker = Waker(proxy.clone());
     let accesskit_proxy = proxy.clone();
@@ -204,11 +209,13 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
         // The loop is gone once the main window has closed: nothing to wake.
         let _ = proxy.send_event(UserEvent::Repaint { viewport: info.viewport_id, when, cumulative_pass_nr });
     });
-    let painter = pollster::block_on(Painter::new(ctx.clone(), options.wgpu, options.transparent, options.renderer));
+    let painter =
+        pollster::block_on(Painter::new(ctx.clone(), options.wgpu, options.transparent, options.renderer)).with_surface_host(options.surface_host);
     let mut viewports = ViewportIdMap::default();
     viewports.insert(ViewportId::ROOT, Viewport::new(ViewportIdPair::ROOT, ViewportClass::Root, options.viewport, None));
     let shared = Rc::new(RefCell::new(Shared {
         ctx: ctx.clone(),
+        began: Instant::now(),
         painter,
         viewports,
         by_window: HashMap::new(),
@@ -321,6 +328,8 @@ impl Viewport {
 /// What the loop and the immediate viewport renderer share.
 struct Shared {
     ctx: egui::Context,
+    /// When the run began: the one clock of every window ([`on_clock`]).
+    began: Instant,
     painter: Painter,
     viewports: ViewportIdMap<Viewport>,
     by_window: HashMap<WindowId, ViewportId>,
@@ -504,7 +513,7 @@ impl Shared {
         let window = viewport.window.clone()?;
         egui_winit::update_viewport_info(&mut viewport.info, &self.ctx, &window, false);
         let state = viewport.state.as_mut()?;
-        let mut input = state.take_egui_input(&window);
+        let mut input = on_clock(state.take_egui_input(&window), self.began);
         input.viewports = infos;
         if let Some(info) = input.viewports.get_mut(&id) {
             *info = viewport.info.clone();
@@ -567,9 +576,9 @@ impl Shared {
             let ids = ViewportIdPair::from_self_and_parent(id, parent);
             let class = shown_class(id, class, viewport_ui_cb.is_some());
             let viewport = self.viewport_for(ids, class, builder, viewport_ui_cb);
-            match &viewport.window {
-                Some(window) => egui_winit::process_viewport_commands(&ctx, &mut viewport.info, commands, window, &mut viewport.actions),
-                None => viewport.deferred_commands.extend(commands),
+            let now = commands_now(viewport.window.is_some(), commands, &mut viewport.deferred_commands);
+            if let Some(window) = &viewport.window {
+                egui_winit::process_viewport_commands(&ctx, &mut viewport.info, now, window, &mut viewport.actions);
             }
             if repaint_delay < std::time::Duration::MAX {
                 viewport.ask_repaint_throttled(Instant::now() + repaint_delay);
@@ -605,7 +614,7 @@ impl Shared {
                 viewport.class = class;
                 viewport.ids.parent = ids.parent;
                 viewport.ui_cb = ui_cb;
-                let (mut commands, recreate) = viewport.builder.patch(builder);
+                let (commands, recreate) = viewport.builder.patch(builder);
                 if recreate {
                     if let Some(window) = viewport.window.take() {
                         self.by_window.remove(&window.id());
@@ -615,7 +624,10 @@ impl Shared {
                         log::warn!("The window of viewport {:?} could not be let go: {error}", ids.this);
                     }
                 }
-                viewport.deferred_commands.append(&mut commands);
+                let now = commands_now(viewport.window.is_some(), commands, &mut viewport.deferred_commands);
+                if let Some(window) = &viewport.window {
+                    egui_winit::process_viewport_commands(&self.ctx, &mut viewport.info, now, window, &mut viewport.actions);
+                }
                 viewport
             }
         }
@@ -637,18 +649,18 @@ fn largest_monitor_points(zoom: f32, event_loop: &ActiveEventLoop) -> egui::Vec2
 /// loop next waits.
 fn render_immediate(shared: &Rc<RefCell<Shared>>, immediate: ImmediateViewport<'_>) {
     let ImmediateViewport { ids, builder, mut viewport_ui_cb } = immediate;
-    let (ctx, input) = {
+    let (ctx, began, input) = {
         let Ok(mut shared) = shared.try_borrow_mut() else {
             log::warn!("An immediate viewport was shown while the windows were busy; it runs without a window this pass");
             return run_without_window(&egui::Context::default(), ImmediateViewport { ids, builder, viewport_ui_cb });
         };
         shared.viewport_for(ids, ViewportClass::Immediate, builder, None);
-        (shared.ctx.clone(), shared.take_input(ids.this))
+        (shared.ctx.clone(), shared.began, shared.take_input(ids.this))
     };
     let Some((input, _window)) = input else {
         // Nothing to paint into yet: only the output's texture changes are kept, for the
         // window's first paint.
-        let output = ctx.run_ui(windowless_input(ids.this), |ui| viewport_ui_cb(ui));
+        let output = ctx.run_ui(on_clock(windowless_input(ids.this), began), |ui| viewport_ui_cb(ui));
         match shared.try_borrow_mut() {
             Ok(mut shared) => set_aside(output, shared.viewports.get_mut(&ids.this).map(|v| &mut v.pending_delta)),
             Err(_) => set_aside(output, None),
@@ -685,6 +697,14 @@ fn set_aside(mut output: egui::FullOutput, pending: Option<&mut egui::TexturesDe
 /// on its own it would run the app's whole UI, which shows it again inside its own pass (#24651).
 fn shown_class(id: ViewportId, class: ViewportClass, callback: bool) -> ViewportClass {
     if id != ViewportId::ROOT && !callback { ViewportClass::Immediate } else { class }
+}
+
+/// `input` on the clock all windows share. `egui_winit` counts each window's time from when that
+/// window opened, but the windows share one egui context and its animations: with a clock each, a
+/// newer window's pass went back in time, and an animation both windows show ran the wrong way.
+fn on_clock(mut input: egui::RawInput, began: Instant) -> egui::RawInput {
+    input.time = Some(began.elapsed().as_secs_f64());
+    input
 }
 
 /// The input of a pass for viewport `id`, which has no window yet: no events, and default info
@@ -1111,6 +1131,38 @@ fn new_surface(main: bool, ready: bool) -> NewSurface {
     }
 }
 
+/// The context the windows open with: egui's `memory` from the last run in it already, so the
+/// main window is sized with the zoom its saved size was measured in (#33467). Without it the
+/// window opened at zoom 1, and at an interface scale above 100% it came back smaller by that
+/// scale on every start. A saved zoom that is not a positive number (a damaged settings file)
+/// is taken as 1: winit refuses such a scale when the window is sized.
+fn new_context(memory: Option<egui::Memory>) -> egui::Context {
+    let ctx = egui::Context::default();
+    if let Some(mut memory) = memory {
+        let zoom = memory.options.zoom_factor;
+        if !(zoom.is_finite() && zoom > 0.0) {
+            memory.options.zoom_factor = 1.0;
+        }
+        ctx.memory_mut(|m| *m = memory);
+    }
+    ctx.set_embed_viewports(false);
+    ctx
+}
+
+/// The viewport commands its window takes now: all of them when the viewport `has_window`; else
+/// none, and they wait in `deferred` until its window opens. A builder change's commands go the
+/// same way as a pass's: a panel moved into its own window by a command is shown by the
+/// `Visible(true)` of its builder once its window exists, and kept for later it was never applied,
+/// so the window stayed hidden (#32521).
+fn commands_now(has_window: bool, commands: Vec<ViewportCommand>, deferred: &mut Vec<ViewportCommand>) -> Vec<ViewportCommand> {
+    if has_window {
+        commands
+    } else {
+        deferred.extend(commands);
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1190,6 +1242,27 @@ mod tests {
         assert_eq!(new_surface(false, true), NewSurface::Drawn);
         assert_eq!(new_surface(true, false), NewSurface::NoDevice, "the main window still needs its surface");
         assert_eq!(new_surface(true, true), NewSurface::Drawn);
+    }
+
+    /// Two windows show the same closed animation (the command search's list): it stays closed in
+    /// the window opened later. On its own clock, each of that window's passes went back in time
+    /// and opened it.
+    #[test]
+    fn an_animation_both_windows_show_stays_closed_in_the_newer_one() {
+        let ctx = egui::Context::default();
+        let began = Instant::now();
+        let second = egui::ViewportId::from_hash_of("a view in its own window");
+        // `egui_winit` counts from the window's opening: 20 s ago, and just now.
+        for (id, open_for) in [(egui::ViewportId::ROOT, 20.0), (second, 0.1), (egui::ViewportId::ROOT, 20.1), (second, 0.2)] {
+            let mut input = super::windowless_input(id);
+            input.time = Some(open_for);
+            let mut shown = None;
+            let mut output = ctx.run_ui(super::on_clock(input, began), |ui| {
+                shown = Some(ui.ctx().animate_bool_with_time(egui::Id::unique("list"), false, 0.12));
+            });
+            output.textures_delta.clear();
+            assert_eq!(shown, Some(0.0), "the closed list shows in {id:?}, open for {open_for} s");
+        }
     }
 
     #[test]
@@ -1310,6 +1383,68 @@ mod tests {
         });
         super::set_aside(output, None);
         assert_eq!(app.read, click, "the painted pass reads the click queued before the logic pass");
+    }
+
+    /// #32521: a panel moved into its own window by the `panel.popout` command opens its window
+    /// hidden, then shows it with a builder made visible once the window exists. That builder
+    /// change's `Visible(true)` went to the commands kept for a window not opened yet, so it was
+    /// never applied and the window stayed hidden. A viewport with a window takes it at once; one
+    /// without keeps it until its window opens.
+    #[test]
+    fn a_builder_made_visible_shows_a_window_that_already_exists() {
+        use egui::{ViewportBuilder, ViewportCommand};
+        let mut builder = ViewportBuilder::default().with_title("History").with_visible(false);
+        let (commands, recreate) = builder.patch(ViewportBuilder::default().with_title("History").with_visible(true));
+        assert!(!recreate, "showing a window keeps it");
+        assert_eq!(commands, vec![ViewportCommand::Visible(true)], "the builder change asks to show the window");
+
+        let mut deferred = Vec::new();
+        let now = super::commands_now(true, commands.clone(), &mut deferred);
+        assert_eq!(now, vec![ViewportCommand::Visible(true)], "a window that exists is shown at once");
+        assert!(deferred.is_empty(), "nothing waits for a window that is already open");
+
+        let now = super::commands_now(false, commands, &mut deferred);
+        assert!(now.is_empty(), "no window to show yet");
+        assert_eq!(deferred, vec![ViewportCommand::Visible(true)], "the window shows once it opens");
+    }
+
+    /// #33467: the main window's saved size is in points, measured at the app's zoom (its
+    /// interface scale). The context the window opens with holds the last run's memory, zoom
+    /// included, so the saved points give back the size the window closed at. A context at zoom 1
+    /// opened it smaller by the scale on every start (1200 wide at 110 %, then 1091, then 992).
+    #[test]
+    fn the_main_window_opens_at_the_size_it_closed_at_with_an_interface_scale() {
+        use egui::ViewportBuilder;
+        use winit::dpi::Size;
+        let mut memory = egui::Memory::default();
+        memory.options.zoom_factor = 1.1;
+        // A window 1200 x 800 at zoom 1.1, as `WindowSettings::from_window` saves it.
+        let saved = egui::vec2(1200.0, 800.0) / 1.1;
+        let opens_at = |ctx: &egui::Context| match egui_winit::create_winit_window_attributes(ctx, ViewportBuilder::default().with_inner_size(saved))
+            .inner_size
+        {
+            Some(Size::Logical(size)) => (size.width, size.height),
+            other => panic!("a logical size is asked for, got {other:?}"),
+        };
+        let near = |(w, h): (f64, f64), (ew, eh): (f64, f64)| (w - ew).abs() < 0.01 && (h - eh).abs() < 0.01;
+
+        let ctx = super::new_context(Some(memory));
+        assert!((ctx.zoom_factor() - 1.1).abs() < f32::EPSILON, "the saved zoom is in place before a window opens");
+        let size = opens_at(&ctx);
+        assert!(near(size, (1200.0, 800.0)), "opens at the size it closed at, got {size:?}");
+
+        // No saved memory (a first start): zoom 1, the points are the size.
+        let first = opens_at(&super::new_context(None));
+        assert!(near(first, (f64::from(saved.x), f64::from(saved.y))), "got {first:?}");
+        assert!(!ctx.embed_viewports(), "pop-outs open as windows of their own, memory or not");
+
+        // A damaged settings file: a zoom that is not a positive number is taken as 1.
+        for bad in [0.0, -1.1, f32::NAN, f32::INFINITY] {
+            let mut memory = egui::Memory::default();
+            memory.options.zoom_factor = bad;
+            let zoom = super::new_context(Some(memory)).zoom_factor();
+            assert!((zoom - 1.0).abs() < f32::EPSILON, "saved zoom {bad} opens at {zoom}");
+        }
     }
 
     #[test]

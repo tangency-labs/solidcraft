@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Curve, CurveKind, OffsetChain, Sketch, SketchError};
 type Result<T> = std::result::Result<T, SketchError>;
-const MAX_GROUPS: usize = 128;
+pub(crate) const MAX_GROUPS: usize = 128;
 const MAX_ROLES: usize = 512;
 const MAX_TOTAL_ROLES: usize = 20_000;
 const MAX_WORK: usize = 262_144;
@@ -637,6 +637,7 @@ impl Sketch {
             outputs: outputs.clone(),
             distance,
             closed: true,
+            free_ends: false,
             topology: Some(OffsetTopology { version: 1, id: association.clone(), roles }),
         });
         candidate.validate_offset_topologies()?;

@@ -77,7 +77,20 @@ fn opengl_viewport_pipelines_render_a_model() {
     let c = Capturer::new(&adapter, device, queue).unwrap();
     let s = session(&[("solid.box", json!({"length": 40, "width": 30, "height": 20}))]);
     let cam = view::home_camera(&s).unwrap();
-    let img = c.rgba(&view::scene_with_guides(&s, &cam, &[], Guides { grid: false, axes: false }).unwrap(), &cam, 160, 100).unwrap();
+    let img = c
+        .rgba(
+            &view::scene_with_guides(
+                &s,
+                &cam,
+                &[],
+                Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+            )
+            .unwrap(),
+            &cam,
+            160,
+            100,
+        )
+        .unwrap();
     let empty = c.rgba(&Default::default(), &cam, 160, 100).unwrap();
     let changed = pixels(&img).zip(pixels(&empty)).filter(|(a, b)| a != b).count();
     assert!(changed > 500, "the model covers only {changed} pixels");
@@ -109,7 +122,13 @@ fn the_renderer_counts_what_it_draws() {
     let Some(c) = capturer() else { return };
     let drawn = |s: &Session| {
         let cam = view::home_camera(s).unwrap();
-        let scene = view::scene_with_guides(s, &cam, &[], Guides { grid: false, axes: false }).unwrap();
+        let scene = view::scene_with_guides(
+            s,
+            &cam,
+            &[],
+            Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+        )
+        .unwrap();
         let triangles: usize = scene.meshes.iter().map(|m| m.mesh.triangles.len()).sum();
         let (_, stats) = c.rgba_with_stats(&scene, &cam, 160, 100).unwrap();
         (stats, triangles as u64)
@@ -136,7 +155,16 @@ fn pictures_drawn_at_once_each_count_their_own() {
     let Some(c) = capturer() else { return };
     let scene = |s: &Session| {
         let cam = view::home_camera(s).unwrap();
-        (view::scene_with_guides(s, &cam, &[], Guides { grid: false, axes: false }).unwrap(), cam)
+        (
+            view::scene_with_guides(
+                s,
+                &cam,
+                &[],
+                Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+            )
+            .unwrap(),
+            cam,
+        )
     };
     let empty = scene(&solidcraft_engine_app::session());
     let solid = scene(&session(&[("solid.box", json!({"length": 40, "width": 30, "height": 20}))]));
@@ -162,7 +190,13 @@ fn one_section_plane_draws_no_hole() {
     let mut s = session(&[("solid.box", json!({"length": 40, "width": 30, "height": 20}))]);
     let drawn = |s: &Session| {
         let cam = view::home_camera(s).unwrap();
-        let scene = view::scene_with_guides(s, &cam, &s.section, Guides { grid: false, axes: false }).unwrap();
+        let scene = view::scene_with_guides(
+            s,
+            &cam,
+            &s.section,
+            Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+        )
+        .unwrap();
         let triangles: usize = scene.meshes.iter().map(|m| m.mesh.triangles.len()).sum();
         let (_, stats) = c.rgba_with_stats(&scene, &cam, 160, 100).unwrap();
         (stats.triangles, triangles as u64)
@@ -181,7 +215,21 @@ fn guides_change_the_picture() {
     let Some(c) = capturer() else { return };
     let s = session(&[("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [10, -15, -10]}))]);
     let cam = view::home_camera(&s).unwrap();
-    let picture = |grid, axes| c.rgba(&view::scene_with_guides(&s, &cam, &[], Guides { grid, axes }).unwrap(), &cam, 160, 100).unwrap();
+    let picture = |grid, axes| {
+        c.rgba(
+            &view::scene_with_guides(
+                &s,
+                &cam,
+                &[],
+                Guides { grid, axes, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+            )
+            .unwrap(),
+            &cam,
+            160,
+            100,
+        )
+        .unwrap()
+    };
     let (all, no_grid, no_axes, bare) = (picture(true, true), picture(false, true), picture(true, false), picture(false, false));
     assert!(all != no_grid && all != no_axes && no_grid != bare && no_axes != bare);
 }
@@ -192,7 +240,20 @@ fn pictures_draw_silhouettes_on_curved_surfaces() {
     let Some(c) = capturer() else { return };
     let s = session(&[("solid.sphere", json!({"diameter": 20}))]);
     let cam = view::home_camera(&s).unwrap();
-    let img = c.rgba(&view::scene_with_guides(&s, &cam, &[], Guides { grid: false, axes: false }).unwrap(), &cam, 400, 400).unwrap();
+    let img = c
+        .rgba(
+            &view::scene_with_guides(
+                &s,
+                &cam,
+                &[],
+                Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+            )
+            .unwrap(),
+            &cam,
+            400,
+            400,
+        )
+        .unwrap();
     let dark = pixels(&img).filter(|p| p[0] < 90 && p[1] < 90 && p[2] < 95).count();
     assert!(dark > 40, "silhouette pixels: {dark}");
 }
@@ -418,7 +479,13 @@ fn pictures_cap_a_cut_that_reaches_past_another_plane() {
         for fov in [0.0, 0.5] {
             let mut cam = view::home_camera(&s).unwrap().looking_from(Vec3::new(1.0, 0.5, 0.7));
             cam.fov = fov;
-            let mut sc = view::scene_with_guides(&s, &cam, &s.section, Guides { grid: false, axes: false }).unwrap();
+            let mut sc = view::scene_with_guides(
+                &s,
+                &cam,
+                &s.section,
+                Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+            )
+            .unwrap();
             sc.part_hatch = None;
             let img = c.rgba(&sc, &cam, size.0 as u32, size.1 as u32).unwrap();
             let cpu = solidcraft_viewport::render(&sc, &cam, size.0, size.1).rgba;
@@ -483,7 +550,13 @@ fn a_hidden_surface_body_shows_no_cap() {
             let mut cam = view::home_camera(&s).unwrap().looking_from(from);
             cam.fov = fov;
             let picture = |s: &Session| {
-                let sc = view::scene_with_guides(s, &cam, &s.section, Guides { grid: false, axes: false }).unwrap();
+                let sc = view::scene_with_guides(
+                    s,
+                    &cam,
+                    &s.section,
+                    Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                )
+                .unwrap();
                 (c.rgba(&sc, &cam, size.0 as u32, size.1 as u32).unwrap(), solidcraft_viewport::render(&sc, &cam, size.0, size.1).rgba)
             };
             let ((gpu, cpu), (want_gpu, want_cpu)) = (picture(&s), picture(&alone));
@@ -512,7 +585,7 @@ fn hidden_material_casts_no_occlusion() {
     for fov in [0.0, 0.5] {
         let mut cam = view::home_camera(&cut).unwrap().looking_from(Vec3::new(1.0, -0.4, 0.9));
         cam.fov = fov;
-        let guides = Guides { grid: false, axes: false };
+        let guides = Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
         let a = view::scene_with_guides(&cut, &cam, &cut.section, guides).unwrap();
         let b = view::scene_with_guides(&short, &cam, &[], guides).unwrap();
         // The viewport's radius for the cut design.
@@ -621,7 +694,13 @@ fn a_surface_inside_a_cut_solid_hides_under_the_cap() {
                 let mut cam = view::home_camera(&alone).unwrap().looking_from(from);
                 cam.fov = fov;
                 let picture = |s: &Session| {
-                    let sc = view::scene_with_guides(s, &cam, &s.section, Guides { grid: false, axes: false }).unwrap();
+                    let sc = view::scene_with_guides(
+                        s,
+                        &cam,
+                        &s.section,
+                        Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                    )
+                    .unwrap();
                     (c.rgba(&sc, &cam, 300, 220).unwrap(), solidcraft_viewport::render(&sc, &cam, 300, 220).rgba, sc.radius)
                 };
                 let ((gpu, cpu, radius), (want_gpu, want_cpu, _)) = (picture(&with), picture(&alone));
@@ -689,7 +768,21 @@ fn pictures_show_the_surface_analysis() {
         ("solid.hole", json!({"position": [30, 20, 20], "diameter": 10, "depth": 20})),
     ]);
     let cam = view::home_camera(&s).unwrap();
-    let picture = |s: &Session| c.rgba(&view::scene_with_guides(s, &cam, &[], Guides { grid: false, axes: false }).unwrap(), &cam, 320, 200).unwrap();
+    let picture = |s: &Session| {
+        c.rgba(
+            &view::scene_with_guides(
+                s,
+                &cam,
+                &[],
+                Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+            )
+            .unwrap(),
+            &cam,
+            320,
+            200,
+        )
+        .unwrap()
+    };
     let plain = picture(&s);
     s.execute("inspect.curvature_map", &json!({})).unwrap();
     let curvature = picture(&s);
@@ -728,7 +821,20 @@ fn zebra_on_flat_faces_holds_still_while_the_view_turns() {
         .map(|step| {
             let mut cam = home;
             cam.yaw += f64::from(step) * 0.11_f64.to_radians();
-            let img = c.rgba(&view::scene_with_guides(&s, &cam, &[], Guides { grid: false, axes: false }).unwrap(), &cam, 320, 200).unwrap();
+            let img = c
+                .rgba(
+                    &view::scene_with_guides(
+                        &s,
+                        &cam,
+                        &[],
+                        Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                    )
+                    .unwrap(),
+                    &cam,
+                    320,
+                    200,
+                )
+                .unwrap();
             pixels(&img).filter(|p| p[0] > 225 && p[1] > 225 && p[2] > 225).count()
         })
         .collect();

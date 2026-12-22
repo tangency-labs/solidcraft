@@ -23,7 +23,7 @@ use solidcore::SolidError;
 
 use crate::body::Body;
 use crate::order::Order;
-use crate::session::{measure_body_mapped, read_body};
+use crate::session::{measure_body_mapped, measure_body_taken, read_body};
 use crate::{Error, Result};
 
 /// How many of solidcore's tests to run.
@@ -79,6 +79,17 @@ impl std::fmt::Display for CheckReport {
             write!(f, "{} failed tests:\n{}", self.failures, self.text)
         }
     }
+}
+
+/// An edge of a body that runs through the inside of one of its faces ([`Body::first_crossing`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crossing {
+    /// The edge's index in the body's record.
+    pub edge: Option<usize>,
+    /// The face's index in the body's record.
+    pub face: Option<usize>,
+    /// A point where the edge passes through the face, in mm.
+    pub at: [f64; 3],
 }
 
 /// Why [`Body::check`] could not run.
@@ -149,6 +160,64 @@ impl Body {
                 if c.failures().next().is_some() {
                     let originals = self.lock().edge_list().to_vec();
                     owners = EdgeOwners::of(b, map, &originals, c);
+                }
+            }
+            Ok(checked)
+        })?;
+        report(checked, &owners)
+    }
+
+    /// The first edge of the body that runs through the inside of one of its faces
+    /// ([`solidcore::topology::brep::validation::crossing::first_crossing`]): two of its faces
+    /// cross. Not part of [`Body::check`], which runs after every feature: this costs a
+    /// curve/surface solve for each edge lying against a face it does not bound, so it is asked
+    /// for on its own (a check on request, a certified export). The edge and the face are given
+    /// as indices in the record `order` is the [`Order`] of (`None` for one it does not name).
+    ///
+    /// # Errors
+    /// Those of the session's call on the body.
+    pub fn first_crossing(&self, order: &Order) -> Result<Option<Crossing>> {
+        read_body("crossing faces", self, |k, b| {
+            let found = solidcore::topology::brep::validation::crossing::first_crossing(k, b)?;
+            Ok(found.map(|c| Crossing {
+                edge: order.edges.iter().position(|e| *e == c.edge),
+                face: order.faces.iter().position(|f| *f == c.face),
+                at: [c.at.x, c.at.y, c.at.z],
+            }))
+        })
+    }
+
+    /// [`Body::check_scoped`] of a body nobody else reads, which it takes: the check runs on the
+    /// body's own B-rep rather than on a copy of it (the copy [`Body::check_scoped`] makes so
+    /// that the body it was asked about keeps nothing of the check). For a caller that made
+    /// this body as a copy to check: the same tests on the same B-rep, so the same report, with
+    /// one copy of the body fewer. A test reported on an edge names it by its index in this
+    /// body's edge order, as [`Body::check_scoped`] names the body's own.
+    ///
+    /// # Errors
+    /// Those of [`Body::check`].
+    pub fn check_scoped_taken(
+        self,
+        level: CheckLevel,
+        scope: ValidityScope,
+    ) -> Result<CheckReport> {
+        let lv = kernel_level(level);
+        let guard = self.lock();
+        let unknown = guard.naming() == NamingScheme::Unknown;
+        let trusted_record = guard.trusted_record();
+        drop(guard);
+        let mut owners = EdgeOwners::default();
+        let checked = measure_body_taken("check", self, |k, b| {
+            if trusted_record {
+                b.set_validate_only(true);
+            }
+            if !unknown && lv.code() > 0 {
+                take_blend_gaps_side_by_side(k, b, lv, scope);
+            }
+            let checked = answer(unknown, || check_brep_scoped(k, b, lv, scope))?;
+            if let Ok(c) = &checked {
+                if c.failures().next().is_some() {
+                    owners = EdgeOwners::own(b, c);
                 }
             }
             Ok(checked)
@@ -428,6 +497,20 @@ impl EdgeOwners {
                     continue;
                 };
                 owners.insert(key, index);
+            }
+        }
+        Self(owners)
+    }
+
+    /// [`EdgeOwners::of`] for a check that ran on the body itself ([`Body::check_scoped_taken`]):
+    /// each edge is its own original, named by its own index.
+    fn own(b: &Brep, check: &BrepCheck) -> Self {
+        let mut owners = BTreeMap::new();
+        for r in check.failures() {
+            for key in [r.owner, r.other, r.reporter].into_iter().flatten() {
+                if let Some(e) = edge_of_report_key(b, key) {
+                    owners.insert(key, e.index());
+                }
             }
         }
         Self(owners)
