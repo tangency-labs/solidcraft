@@ -1465,8 +1465,10 @@ fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
 /// #33026). The quad of the test above, its corners alternately 4 up, with two points more on
 /// each side, drawn as a polyline a side or as one round it, to the same quad 30 higher with
 /// none: a wall a side, four strips of 20 by 30 (2400), not one for each stretch between points.
-/// The points are a fifth and seven tenths of the way along: thirds would not tell, as stretches
-/// of one length run on at one speed and share a wall whether or not they are one drawn curve.
+/// The points are a fifth and seven tenths of the way along. This pins the walls only: it passes
+/// too where a polyline's stretches are not joined as one drawn curve. The engine's
+/// `a_closed_loft_through_curves_known_only_as_points_saved_by_0_69_0_comes_out_the_same` is the
+/// test that fails there.
 #[test]
 fn loft_sheet_space_runs_a_closed_sections_points_on_as_the_curve_they_are() {
     use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails_joined};
@@ -1492,11 +1494,6 @@ fn loft_sheet_space_runs_a_closed_sections_points_on_as_the_curve_they_are() {
     }
 }
 
-/// A flat 3D sketch loop with a loop inside it is a solid loft's section in its own plane
-/// (#32026): the square of four lines round a circle of radius 5, at z = 0 and again at z = 30
-/// drawn the other way round from another corner, lofts into the square prism with a round
-/// hole, 30·(400 − 25π); a loop off its plane by more than 1e-5 mm is refused, one within it
-/// is not.
 /// A loop with a rational curve of degree 3 or more is refused by its kind, before its area or
 /// how far it lies off its plane is asked (neither has a bound for it; from the review of
 /// #33026): a 20 × 20 square with a hole of one cubic, weights 1, 2, 2, 1, closing on itself.
@@ -1515,6 +1512,11 @@ fn flat_space_region_refuses_a_rational_cubic_by_its_kind() {
     assert!(err.contains("not supported yet: a rational curve of degree 3 or more"), "{err}");
 }
 
+/// A flat 3D sketch loop with a loop inside it is a solid loft's section in its own plane
+/// (#32026): the square of four lines round a circle of radius 5, at z = 0 and again at z = 30
+/// drawn the other way round from another corner, lofts into the square prism with a round
+/// hole, 30·(400 − 25π); a loop off its plane by more than 1e-5 mm is refused, one within it
+/// is not.
 #[test]
 fn flat_space_region_is_a_loft_section_in_its_own_plane() {
     use crate::{LoftShape, PathSeg, PointPath, PointPiece, flat_space_region, loft_regions_shaped};
