@@ -481,21 +481,35 @@ impl FilletSurfaceGenerator {
                 )?;
                 return Ok((Surface::from(s), kept));
             }
-            // Refine a collapsed contact for a radius bound on the extension
-            // used to trim a fitted support. At a cusp the first round can be
-            // the only fitted support, opposite an analytic wall (#3750).
+            // The extension that trims a fitted B-spline support at a collapsed
+            // contact wants a radius bound. Between two such supports take the
+            // full refinement. Opposite an analytic wall a rail need not be the
+            // foot of the ball (WR-698), so there try only a short one. Without
+            // a proof the ordinary skin stands either way (#3750).
             if solver_type == FilletSolverType::ConstRadius && !ball.square_to_edge() {
-                let has_fitted_support = surfaces.iter().any(|s| {
+                let fitted = surfaces.map(|s| {
                     matches!(s.kind(), SurfaceKind::OffsetSurface(offset)
                         if matches!(offset.base_surface().kind(), SurfaceKind::BSpline(_)))
                 });
-                if let Some([r, _]) = ball
-                    .radii
-                    .filter(|[a, b]| has_fitted_support && a == b && *a > approx_tol_3d)
-                {
-                    return g
-                        .create_radius_checked_skin(k, approx_tol_3d, r, center, [rail1, rail2])
-                        .map(|skin| (Surface::from(skin), None));
+                let radius = ball.radii.filter(|[a, b]| a == b && *a > approx_tol_3d);
+                if let Some([r, _]) = radius.filter(|_| fitted.contains(&true)) {
+                    if CircularCrossSectionFsg::has_point_end([rail1, rail2], approx_tol_3d)? {
+                        let rails = [rail1, rail2];
+                        let skin = if fitted == [true; 2] {
+                            let [a, b] = rails;
+                            let ends = [&mut *a, &mut *b];
+                            match g.create_radius_checked_skin(k, approx_tol_3d, r, center, ends) {
+                                Ok(skin) => skin,
+                                Err(e) if e.is_cancelled() => return Err(e),
+                                Err(_) => {
+                                    g.create_surface(k, approx_tol_3d, solver_type, center, a, b)?
+                                }
+                            }
+                        } else {
+                            g.create_radius_preferred_skin(k, approx_tol_3d, r, center, rails)?
+                        };
+                        return Ok((Surface::from(skin), None));
+                    }
                 }
             }
         }
