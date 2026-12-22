@@ -2172,6 +2172,12 @@ fn one_reference_along_each_seam(sewn: &kernel::Body, seams: &[Vec<Vec3>], flip:
 /// rounded as between two surfaces. The solid is not changed. With `trim` both or first (alike
 /// for this pair: the solid is never cut) the surface's body is the cut-back surface sewn to every
 /// round; with `none` the surface is as it was and each round alone is a new surface body.
+///
+/// Where that face alone does not build (the seam runs on across an edge of the face onto
+/// others), every face of the solid the seam runs across is taken instead
+/// ([`kernel::faces_crossed_from`]: the picked face and the faces the surface cuts joined to it),
+/// and the round runs across them as it does across a surface's faces, meeting in a mitre where
+/// the seam turns at a sharp edge of the solid. What builds from the one face is never changed.
 fn round_to_solid_face(
     doc: &Document,
     st: &mut ModelState,
@@ -2201,8 +2207,44 @@ fn round_to_solid_face(
         kernel::copy_faces(&solid_shown.body, &[solid.point.0])?
     };
     let face = Traced::step(face, &[&solid_shown]);
-    let (ts, tf) = kernel::mutual_trim(&sb.body, &face.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
-    let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[&face]));
+    let one_face = match round_to_faces(st, f, i, &sb, sheet, solid, &face, trim, extend, round) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    if stopped(&one_face) || solid_shown.body.face_count() < 2 {
+        return Err(one_face);
+    }
+    // The faces the seam runs across, when it runs on past the picked face's edges. Where there
+    // are none, or they can't be told, the refusal of the one face stands; where there are, the
+    // seam is theirs, and what refuses the round across them (a radius too large) is the reason.
+    let faces = match kernel::faces_crossed_from(&solid_shown.body, &sb.body, solid.point.0, extend).map_err(DocError::from) {
+        Ok(Some(faces)) => faces,
+        Ok(None) => return Err(one_face),
+        Err(e) if stopped(&e) => return Err(e),
+        Err(_) => return Err(one_face),
+    };
+    let faces = Traced::step(faces, &[&solid_shown]);
+    round_to_faces(st, f, i, &sb, sheet, solid, &faces, trim, extend, round)
+}
+
+/// [`round_to_solid_face`] with `faces` (copied out of the solid, the face at `solid`'s point
+/// among them) as the second surface: the surface body at `i` (`sb`, picked at `sheet`) and the
+/// faces cut each other, are sewn and rounded, and the result is written to `st` (nothing is
+/// written where it is refused).
+fn round_to_faces(
+    st: &mut ModelState,
+    f: &Feature,
+    i: usize,
+    sb: &ModelBody,
+    sheet: &FaceAt,
+    solid: &FaceAt,
+    faces: &Traced,
+    trim: FilletTrim,
+    extend: bool,
+    round: SeamBlend<'_>,
+) -> Result<()> {
+    let (ts, tf) = kernel::mutual_trim(&sb.body, &faces.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
+    let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[faces]));
     // Sewn along whole edges, every cut edge is sewn to the other's along all its length. A
     // surface narrower or wider than the face leaves part of the longer cut edge free (the
     // stitch split it where the other's ends lie), where the round would have to end partway
@@ -2226,7 +2268,7 @@ fn round_to_solid_face(
     let blends: Vec<Traced> = blends.into_iter().map(|b| rounded.then(b)).collect();
     let joined = sewn_to_rounds(&piece, &blends)?;
     if let Some(slot) = st.bodies.get_mut(i) {
-        *slot = ModelBody::traced_new(sb.name, joined, sb.feature);
+        *slot = ModelBody::traced_new(sb.name.clone(), joined, sb.feature);
     }
     Ok(())
 }
@@ -2625,15 +2667,22 @@ pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, compone
     Ok((ss, chain))
 }
 
+/// Whether `e` is work that was stopped (a cancel, out of fuel) rather than an answer about the
+/// input: it is passed on, never tried another way.
+fn stopped(e: &DocError) -> bool {
+    matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_)))
+        || kernel::stop_token().is_some_and(|token| token.is_cancelled())
+        || kernel::watch::cancelled()
+        || crate::progress::cancelled()
+}
+
 /// Why a Surface Loft through 3D sketch sections without guide rails is blended after all, as
 /// its warning says it, from the error `e` of the loft through the sections' own curves (#32055).
 /// Main blended every such loft, so any refusal of the exact loft falls back to the blend; work
 /// that was stopped (a cancel, out of fuel) is no answer about the sections and is passed on.
 fn space_loft_blend_note(e: DocError) -> Result<String> {
-    let cancelled = kernel::stop_token().is_some_and(|token| token.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled();
     match e {
-        e @ DocError::Kernel(kernel::KernelError::Stopped(_)) => Err(e),
-        e if cancelled => Err(e),
+        e if stopped(&e) => Err(e),
         // Past its size limits: a section of more than 4096 pieces, or more curves in all than
         // the skin takes.
         DocError::Kernel(kernel::KernelError::TooLarge(why)) => Ok(format!("the sections are too large to loft through their own curves ({why})")),
