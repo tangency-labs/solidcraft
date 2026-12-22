@@ -60,6 +60,7 @@ pub mod render_lights;
 pub mod render_preparation;
 pub mod render_screens;
 pub mod report_issue;
+pub mod ribbon;
 pub mod sample;
 pub mod schema;
 pub mod script_api;
@@ -2033,6 +2034,7 @@ pub(crate) struct Checkpoint {
     pub redo: Vec<Snapshot>,
     redo_watch: Option<RedoWatch>,
     pub section: SectionState,
+    pub internal: bool,
 }
 
 impl Checkpoint {
@@ -3793,7 +3795,9 @@ impl Session {
     fn authored_sketches(&self, mut w: solidcraft_doc::ModelState) -> Result<solidcraft_doc::ModelState> {
         // Sketch definitions are displayed once, at the placement currently being authored.
         if self.active_occurrence_path.is_some() && self.active_component != 0 {
-            let first = self.occurrence_placement(&self.doc.first_path(self.active_component)).map(|p| p.world).unwrap_or(solidcraft_doc::IDENTITY);
+            // Where the world state drew them: the component's first placement placed now.
+            let drawn = self.doc.first_placed_path(self.active_component);
+            let first = self.occurrence_placement(&drawn).map(|p| p.world).unwrap_or(solidcraft_doc::IDENTITY);
             let inverse = solidcraft_doc::mat_inverse(&first)
                 .ok_or_else(|| EngineError::Other(format!("the placement of component {} cannot be inverted", self.active_component)))?;
             {
@@ -5123,7 +5127,8 @@ impl Session {
 
     /// Hidden construction geometry stays hidden when the design renames it, or undo or redo
     /// gives it another name (#4353): the hidden list keeps it by name. A name another
-    /// construction still has (one in another component) stays listed beside the new one.
+    /// construction still has (one in another component) stays listed beside the new one. A
+    /// deleted construction's name leaves the list: the next construction takes that name.
     fn follow_construction_renames(&mut self, previous: &Document) {
         if self.visibility.hidden_origin.is_empty() {
             return;
@@ -5136,15 +5141,24 @@ impl Session {
                 renamed.entry(f.name.as_str()).or_default().push(new);
             }
         }
-        if !self.visibility.hidden_origin.iter().any(|h| renamed.contains_key(h.as_str())) {
+        let held: std::collections::HashSet<&str> = names.values().copied().collect();
+        // An origin item (a design's, or a placement's key such as `o:2/origin/X`) is listed under
+        // its own name, which no delete frees, even when a construction was given the same name.
+        let deleted: std::collections::HashSet<&str> = previous
+            .features
+            .iter()
+            .filter(|f| f.kind.is_construction() && !names.contains_key(&f.id))
+            .map(|f| f.name.as_str())
+            .filter(|name| !held.contains(name) && !origins::ITEMS.contains(name) && origins::item(name).is_none())
+            .collect();
+        if !self.visibility.hidden_origin.iter().any(|h| renamed.contains_key(h.as_str()) || deleted.contains(h.as_str())) {
             return;
         }
-        let held: std::collections::HashSet<&str> = names.values().copied().collect();
         let mut seen = std::collections::HashSet::new();
         let mut hidden = Vec::new();
         for name in &self.visibility.hidden_origin {
             let new = renamed.get(name.as_str());
-            let old = (new.is_none() || held.contains(name.as_str())).then_some(name.as_str());
+            let old = (held.contains(name.as_str()) || new.is_none() && !deleted.contains(name.as_str())).then_some(name.as_str());
             for n in old.into_iter().chain(new.into_iter().flatten().copied()) {
                 if seen.insert(n) {
                     hidden.push(n.to_string());
@@ -6454,6 +6468,16 @@ impl Session {
     /// Remember the design, editing sessions, open drawing, pending positions, undo history and
     /// section; returns the checkpoint's id.
     pub fn checkpoint(&mut self) -> u64 {
+        self.push_checkpoint(false)
+    }
+
+    /// Take an internal temporary checkpoint that does not count toward or evict the user's
+    /// [`MAX_CHECKPOINTS`] milestone slots.
+    pub fn internal_checkpoint(&mut self) -> u64 {
+        self.push_checkpoint(true)
+    }
+
+    fn push_checkpoint(&mut self, internal: bool) -> u64 {
         let id = self.next_checkpoint;
         self.next_checkpoint += 1;
         self.checkpoints.push(Checkpoint {
@@ -6477,9 +6501,12 @@ impl Session {
             redo: self.redo.iter().map(Snapshot::clone_without_evaluated).collect(),
             redo_watch: self.redo_watch.clone(),
             section: self.section_state(),
+            internal,
         });
-        if self.checkpoints.len() > MAX_CHECKPOINTS {
-            self.checkpoints.remove(0);
+        if self.checkpoints.iter().filter(|c| c.internal == internal).count() > MAX_CHECKPOINTS
+            && let Some(pos) = self.checkpoints.iter().position(|c| c.internal == internal)
+        {
+            self.checkpoints.remove(pos);
         }
         id
     }
@@ -7756,6 +7783,8 @@ impl Session {
                 computed.world_state().map(|world| world.bodies.iter().map(|b| b.name.clone()).collect()).unwrap_or_default();
             let mut opacity = (*computed.visibility.opacity).clone();
             opacity.take_changes(&base, &changed, |name| bodies.contains(name), |path| computed.occurrence_placement(path).is_ok());
+            // A percentage the copy forgot with its body (Delete, Update Links, Relink Source) goes here too.
+            opacity.take_forgotten(&base, &changed);
             computed.visibility.opacity = opacity.into();
         }
         self.visibility.opacity = std::mem::take(&mut computed.visibility.opacity);

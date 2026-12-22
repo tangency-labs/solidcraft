@@ -246,6 +246,10 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("pipe", json!({"type": "pipe", "path_sketch": 1, "path": ["l1"], "diameter": "pipe.diameter", "wall": "pipe.wall"})),
         ("cable_body", json!({"type": "cable_body", "route": 7})),
         (
+            "solid_sweep",
+            json!({"type": "solid_sweep", "tool": "B", "motion": "screw", "path_sketch": 1, "path": ["l1"], "axis": ["solid_sweep.ax", "0", "1"], "origin": ["solid_sweep.x", "solid_sweep.y", "solid_sweep.z"], "distance": "solid_sweep.distance", "angle": "solid_sweep.angle", "pitch": "solid_sweep.pitch"}),
+        ),
+        (
             "frame_member",
             json!({"type": "frame_member", "path_sketch": 1, "lines": ["l1"],
                 "profile": {"source": "library", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}}, "angle": "frame_member.angle",
@@ -407,6 +411,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "tolerance": "srebuild.tolerance"}),
         ),
         (
+            "surface_from_net",
+            json!({"type": "surface_from_net", "net": {"degree": {"u": 1, "v": 1},
+                "control_points": [[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]]}}),
+        ),
+        (
             "edit_face",
             json!({"type": "edit_face", "body": "B", "face": o,
                 "field": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]},
@@ -481,7 +490,7 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
     let o = [0, 0, 0];
     let tool = json!({"body": "B", "point": o});
     let extra = match name {
-        "extrude" | "extrude_thin" | "revolve" | "sweep" | "sweep_options" | "pipe" | "coil" | "cell_grid" => {
+        "extrude" | "extrude_thin" | "revolve" | "sweep" | "sweep_options" | "pipe" | "coil" | "cell_grid" | "solid_sweep" => {
             json!({"targets": ["B"], "target_features": [7]})
         }
         "thicken" => json!({"body_features": [7], "targets": ["B"], "target_features": [8]}),
