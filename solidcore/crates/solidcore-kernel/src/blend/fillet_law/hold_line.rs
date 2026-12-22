@@ -32,6 +32,7 @@
 
 use super::radii::{chain_path, chain_shares};
 use super::FilletLaw;
+use crate::curve::curve::Curve;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::nurbs::knots::Side;
@@ -215,7 +216,22 @@ impl FilletLaw {
             let Some(&e) = edges.get(i) else {
                 return Ok(Err("the edges are not one open chain"));
             };
-            parts.push((e, reversed, from, to));
+            let Some(curve) = topo_edge::evaluation_curve(b, e)? else {
+                return Ok(Err("an edge of the chain has no curve"));
+            };
+            let interval = topo_edge::interval(b, e)?;
+            let (lo, hi) = (interval.min(), interval.max());
+            if hi.is_nan() || lo.is_nan() || hi <= lo {
+                return Ok(Err("an edge of the chain has no length"));
+            }
+            parts.push(Part {
+                curve,
+                lo,
+                hi,
+                reversed,
+                from,
+                to,
+            });
         }
         let other_points = face_points(b, other_face)?;
         let scale = chain_scale(k, b, edges)?;
@@ -257,7 +273,7 @@ impl FilletLaw {
                 return Ok(Err("no ball on the hold line touches the other face"));
             };
             let c = h + n * r;
-            let Some((position, foot)) = position(k, b, &parts, c, scale)? else {
+            let Some((position, foot)) = position(k, &parts, c, scale)? else {
                 return Ok(Err("a ball on the hold line finds no point of the chain"));
             };
             samples.push(HoldPoint {
@@ -309,7 +325,7 @@ fn face_points(b: &Brep, f: FaceId) -> Result<Vec<Vec3>> {
 fn chain_scale(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> Result<f64> {
     let mut total = 0.0;
     for &e in edges {
-        if let Some(curve) = b.edge(e)?.curve.as_ref() {
+        if let Some(curve) = topo_edge::evaluation_curve(b, e)? {
             let interval = topo_edge::interval(b, e)?;
             total += curve.length(k, &interval, crate::math::EFF_ZERO)?;
         }
@@ -471,27 +487,33 @@ fn root(f: &impl Fn(f64) -> Result<f64>, f0: f64, scale: f64) -> Result<Option<f
     Ok(Some(0.5 * (lo + hi)))
 }
 
-/// The position along the chain (its parts: edge, reversed, from, to) of the foot of `c` on it,
+/// One edge of the chain: its curve with the edge's own tolerance (`topo_edge::evaluation_curve`;
+/// the curve a B-rep holds has none, and a B-spline's closest point needs one), its interval,
+/// whether the chain runs it backwards, and its part of the law.
+struct Part {
+    curve: Curve,
+    lo: f64,
+    hi: f64,
+    reversed: bool,
+    from: f64,
+    to: f64,
+}
+
+/// The position along the chain (its `parts`) of the foot of `c` on it,
 /// and that foot: the edge whose nearest point is nearest, the position in proportion to its
 /// parameter. Past an end of the chain (`c` ahead of the edge's end along its tangent there) the
 /// position goes on, below 0 or above 1, by the distance over the chain's length `scale`.
-fn position(
-    k: &Kernel,
-    b: &Brep,
-    parts: &[(EdgeId, bool, f64, f64)],
-    c: Vec3,
-    scale: f64,
-) -> Result<Option<(f64, Vec3)>> {
+fn position(k: &Kernel, parts: &[Part], c: Vec3, scale: f64) -> Result<Option<(f64, Vec3)>> {
     let mut best: Option<(f64, f64, Vec3)> = None;
-    for (n, &(e, reversed, from, to)) in parts.iter().enumerate() {
-        let Some(curve) = b.edge(e)?.curve.as_ref() else {
-            return Ok(None);
-        };
-        let interval = topo_edge::interval(b, e)?;
-        let (lo, hi) = (interval.min(), interval.max());
-        if hi.is_nan() || lo.is_nan() || hi <= lo {
-            return Ok(None);
-        }
+    for (n, part) in parts.iter().enumerate() {
+        let Part {
+            ref curve,
+            lo,
+            hi,
+            reversed,
+            from,
+            to,
+        } = *part;
         // how far `c` lies past the edge's end at `t`, along its tangent out of the edge there
         let past = |t: f64, out: f64| -> Result<f64> {
             let d = curve.evaluate(k, t, 1, false, true)?;
