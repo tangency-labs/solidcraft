@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 
 use solidcore_record::Vec3;
 use solidcraft_geom::Aabb3;
+use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
 use crate::history::{EdgeOrigin, FaceOrigin, faces_of};
@@ -117,7 +118,8 @@ fn meets_another(body: &Body, face: usize, moved: &Body) -> bool {
     let Some(at) = boxes.get(face) else { return true };
     let mut swept = *at;
     for to in pieces(moved, face).into_iter().filter_map(|f| after.get(f)) {
-        swept = Aabb3 { min: swept.min.min(to.min), max: swept.max.max(to.max) };
+        swept.add(to.min);
+        swept.add(to.max);
     }
     let beside: BTreeSet<usize> = body.record().edges.iter().map(faces_of).filter(|f| f.contains(&face)).flatten().collect();
     let tol = body.tolerance();
