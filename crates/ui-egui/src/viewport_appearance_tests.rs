@@ -31,8 +31,8 @@ fn a_finished_sketch_on_a_face_draws_a_halo_under_its_own_curves_only() {
                 let projection = super::projection(&app, rect);
                 let enabled_key = super::sketch_scene_key(&app, &projection);
                 let scene = super::build_sketch_scene(&app, &projection);
-                // The sketch being edited draws on top; a finished one is depth-tested.
-                let bytes = if finished { &scene.lines } else { &scene.overlay };
+                // The sketch being edited and a shown finished one both draw on top (x-ray).
+                let bytes = &scene.overlay;
                 let (lines, remainder) = bytes.as_chunks::<{ crate::gpu::LINE_SIZE }>();
                 assert!(remainder.is_empty());
                 let halo = super::c4(tokens.sketch_halo);
@@ -40,7 +40,7 @@ fn a_finished_sketch_on_a_face_draws_a_halo_under_its_own_curves_only() {
                 crate::prefs::set(&mut app, &json!({"sketch_halo": false, "dimension_rim": false})).unwrap();
                 assert_ne!(super::sketch_scene_key(&app, &projection), enabled_key, "changing the preference rebuilds the sketch scene");
                 let disabled = super::build_sketch_scene(&app, &projection);
-                let disabled_bytes = if finished { &disabled.lines } else { &disabled.overlay };
+                let disabled_bytes = &disabled.overlay;
                 let (without_halos, _) = disabled_bytes.as_chunks::<{ crate::gpu::LINE_SIZE }>();
                 let cores_only: Vec<&[u8]> = lines.iter().filter(|line| line_color(&scene, *line) != halo).map(|line| &line[..]).collect();
                 assert_eq!(cores_only.len(), without_halos.len(), "off draws only the original curves");
@@ -108,7 +108,7 @@ fn sketches_of_other_components_fade_while_a_component_is_active() {
     // Lines in the finished colour and in the faded one.
     let counts = |app: &SolveApp| {
         let scene = super::build_sketch_scene(app, &super::projection(app, rect));
-        let (lines, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        let (lines, _) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
         let count = |c: [u8; 4]| lines.iter().filter(|line| line_color(&scene, *line) == c).count();
         (count(finished), count(greyed))
     };
@@ -466,11 +466,36 @@ fn an_appearance_edit_resolves_only_the_bodies_it_changes() {
     app.run("solid.box", json!({"length": 20, "width": 15, "height": 10, "body_name": "A"})).unwrap();
     app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "B"})).unwrap();
     let _ = build_scene(&app);
-    let before = app.viewport.appearance.lock().unwrap().resolved;
+    let before = app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
     app.run("appearance.assign", json!({"bodies": ["A"], "color": "#336699"})).unwrap();
     let _ = build_scene(&app);
-    let after = app.viewport.appearance.lock().unwrap().resolved;
+    let after = app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(after.saturating_sub(before), 1, "only the body whose look changed is resolved again");
+}
+
+#[test]
+fn hovering_and_clearing_selection_reuses_the_cached_face_appearances() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.ui.ground_shadow = false;
+    app.set_origin_shown(false);
+    app.run("solid.box", json!({"length": 20, "width": 15, "height": 10, "body_name": "Part"})).unwrap();
+    app.run("appearance.assign", json!({"faces": [[10, 7.5, 10]], "color": "#cc3344"})).unwrap();
+    let _ = build_scene(&app);
+    let resolved = app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
+    for index in 0..6 {
+        app.viewport.hover = Some(super::Hit::Face { body: "Part".into(), index, point: Vec3::new(10.0, 7.5, 10.0) });
+        let _ = super::build_highlight(&app);
+    }
+    app.run("select.set", json!({"items": [{"type": "face", "body": "Part", "index": 0}]})).unwrap();
+    let _ = super::build_highlight(&app);
+    app.run("select.clear", json!({})).unwrap();
+    app.viewport.hover = None;
+    let _ = super::build_highlight(&app);
+    assert_eq!(
+        app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed),
+        resolved,
+        "hovering faces and clearing selection must not resolve appearances again",
+    );
 }
 
 #[test]
@@ -1473,26 +1498,25 @@ fn editing_a_sketch_fades_other_sketch_geometry_on_the_same_plane() {
         solidcraft_theme::set_dark(dark);
         let t = solidcraft_theme::Tokens::get();
         let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
-        let (lines, rest) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        // Both sketches are shown, so both are drawn on top (x-ray); told apart by their rows.
+        let (lines, rest) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
         assert!(rest.is_empty());
+        let on_row = |line: &[u8], y: f32| {
+            let a = f32::from_le_bytes(line[4..8].try_into().unwrap());
+            let b = f32::from_le_bytes(line[16..20].try_into().unwrap());
+            (a - y).abs() < 1e-5 && (b - y).abs() < 1e-5
+        };
         for (y, colour) in [(0.0, t.sketch_fixed), (10.0, t.sketch_construction), (20.0, t.sketch_centerline)] {
-            let row: Vec<_> = lines
-                .iter()
-                .filter(|line| {
-                    let a = f32::from_le_bytes(line[4..8].try_into().unwrap());
-                    let b = f32::from_le_bytes(line[16..20].try_into().unwrap());
-                    (a - y).abs() < 1e-5 && (b - y).abs() < 1e-5
-                })
-                .collect();
+            let row: Vec<_> = lines.iter().filter(|line| on_row(&line[..], y)).collect();
             assert!(!row.is_empty(), "the reference line at y={y} is actually drawn");
             assert!(
                 row.iter().all(|line| line_color(&scene, *line) == super::faded_colour(super::c4(colour))),
                 "reference line at y={y} stays in its line-type colour, faded"
             );
         }
-        let (active, _) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        let active: Vec<_> = lines.iter().filter(|line| on_row(&line[..], 40.0)).collect();
         assert!(!active.is_empty(), "the working sketch is drawn on top");
-        assert!(active.iter().all(|line| line_color(&scene, line) == super::c4(t.sketch)), "the working sketch stays in its own colour");
+        assert!(active.iter().all(|line| line_color(&scene, *line) == super::c4(t.sketch)), "the working sketch stays in its own colour");
         assert_eq!(super::standalone_point_colour(&app, reference), super::faded_colour(super::c4(t.sketch)));
         assert_eq!(super::standalone_point_colour(&app, working), super::c4(t.sketch));
         assert_eq!(serde_json::to_value(&app.session.doc).unwrap(), saved, "display does not edit either sketch");
@@ -1889,6 +1913,37 @@ fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
     assert_ne!(super::base_scene_key(&app, &renamed), held);
 }
 
+#[test]
+fn thin_edges_rebuilds_when_a_cold_hidden_body_becomes_shown() {
+    let mut setup = SolveApp::new(Session::default(), Services::default());
+    setup.run("solid.box", json!({"length": 55, "width": 25, "height": 1.6, "body_name": "Board", "operation": "new"})).unwrap();
+    setup
+        .run("solid.box", json!({"length": 20, "width": 0.1, "height": 0.01, "corner": [15, 12, 1.6], "body_name": "Ink", "operation": "new"}))
+        .unwrap();
+    setup.run("solid.move", json!({"bodies": ["Ink"], "axis": [0, 0, 1], "origin": [25, 12.05, 0], "angle": "45 deg"})).unwrap();
+
+    // Fresh session clone leaves `Ink` cold while hidden.
+    let mut app = SolveApp::new(Session::new((*setup.session.doc).clone()), Services::default());
+    // What is hidden belongs to the session, not to the document it was made from.
+    app.session.visibility.hidden_bodies = vec!["Ink".into()];
+    app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+    app.cam.target = Vec3::new(25.0, 12.05, 1.61);
+    app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    app.cam.distance = 75.0;
+
+    let world = crate::open_meshing::session_world(&app.session);
+    assert!(!app.body_drawn("Ink"));
+    assert!(!world.bodies.iter().find(|b| b.name == "Ink").unwrap().mesh_in_place_made());
+    let _ = super::thin_edges(&app, &world);
+
+    // Showing `Ink` does not change the `ModelState` Arc, so `thin_edges` must invalidate the outline entry.
+    app.run("browser.visibility", json!({"items": ["Ink"], "visible": true})).unwrap();
+    let shown = crate::open_meshing::session_world(&app.session);
+    assert!(std::sync::Arc::ptr_eq(&world, &shown), "visibility does not allocate a new world");
+    let (_, masked) = super::thin_edges(&app, &shown);
+    assert!(masked.contains("Ink"), "rotated thin stroke must be masked once shown");
+}
+
 /// A curve that blends into the coloured part its sketch is drawn on gets the halo and keeps its
 /// state colour (#28149); over an uncoloured or a hidden part nothing changes.
 #[test]
@@ -1916,7 +1971,7 @@ fn a_sketch_curve_blending_into_its_coloured_host_gets_a_halo_and_keeps_its_colo
             app.run("sketch.finish", json!({})).unwrap();
             crate::prefs::set(&mut app, &json!({"sketch_halo": false, "dimension_rim": false})).unwrap();
             let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
-            let (lines, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+            let (lines, _) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
             let count = |c: [u8; 4]| lines.iter().filter(|line| line_color(&scene, *line) == c).count();
             (count(halo), count(ink))
         };
