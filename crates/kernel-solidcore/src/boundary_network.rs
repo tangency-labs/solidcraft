@@ -2158,12 +2158,23 @@ mod tests {
         }
     }
 
-    /// A rounded rectangle 30 × 20 with corners of radius 3 turns too sharply for the fit (its
-    /// curvature jumps by 1/3 at eight points; the best fit is 2e-4 off, past the 1e-4 allowed):
-    /// two of them 20 apart are refused in words that say so, with or without lines across.
-    /// Corners of radius 5 build (#35147 review).
+    /// Rounded rectangles 30 × 20, two of them 20 apart (#35147 review). Their curvature jumps by
+    /// one over the corner radius at eight joints, which the fit takes only on short spans.
+    ///
+    /// Corners of radius 5 build with no lines across and with two, halfway along the long sides.
+    /// Radius 3 was refused both ways ("turns very sharply"); with no lines that was the second
+    /// ring's joints, breaks a hair from the first's, and it builds now. With the two lines it is
+    /// still refused in those words, and so is radius 0.5 without: the two
+    /// lines are two more breaks, so the level to which the fit halves spans freely
+    /// (`fit_direction` in the kernel) comes one halving sooner.
+    ///
+    /// What builds is a valid tube with area 20 times the perimeter `100 − 8r + 2πr`. The fit is
+    /// checked at three points a span, so it is within 1.8601 of its tolerance between them
+    /// (`fit_direction` derives it). That far off the curve all round, its length is
+    /// off by `2π` times as much, and the area by 0.0234; twice that leaves room for the slope of
+    /// the ripple. An edge's tolerance is twice its proved gap: at most 4 times the fit's.
     #[test]
-    fn a_rounded_rectangle_with_tight_corners_is_refused_as_turning_sharply() {
+    fn a_rounded_rectangle_builds_until_its_corners_turn_too_sharply() {
         use std::f64::consts::PI;
         let rounded = |r: f64| -> Vec<Seg2> {
             let (x, y) = (15.0 - r, 10.0 - r);
@@ -2182,11 +2193,20 @@ mod tests {
             line3("w1", Vec3::new(0.0, -10.0, 0.0), Vec3::new(0.0, -10.0, 20.0)),
             line3("w2", Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 10.0, 20.0)),
         ];
-        for across in [&lines[..0], &lines[..]] {
-            let rings = |r: f64| [0.0, 20.0].map(|z| sketch(&format!("R{z}"), Plane::XY.offset(z), rounded(r)));
-            let refused = boundary_surface(&rings(3.0), across).unwrap_err().to_string();
-            assert!(refused.contains("can't be fitted closely enough: a curve that turns very sharply"), "{refused}");
-            boundary_surface(&rings(5.0), across).unwrap();
+        let rings = |r: f64| [0.0, 20.0].map(|z| sketch(&format!("R{z}"), Plane::XY.offset(z), rounded(r)));
+        for (r, across) in [(5.0, &lines[..0]), (5.0, &lines[..]), (3.0, &lines[..0])] {
+            let case = format!("corners {r}, {} across", across.len());
+            let body = boundary_surface(&rings(r), across).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let check = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{case}: {check}");
+            let want = 20.0 * (100.0 - 8.0 * r + 2.0 * PI * r);
+            let area = body.smlib().unwrap().area(1e-8).unwrap();
+            assert!((area - want).abs() < 0.047, "{case}: area {area}, not {want}");
+            assert!(widest(&body) <= 4.0 * FIT_TOLERANCE, "{case}: {}", widest(&body));
+        }
+        for (r, across) in [(3.0, &lines[..]), (0.5, &lines[..0])] {
+            let refused = boundary_surface(&rings(r), across).unwrap_err().to_string();
+            assert!(refused.contains("can't be fitted closely enough: a curve that turns very sharply"), "{r}: {refused}");
         }
     }
 

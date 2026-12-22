@@ -5974,8 +5974,11 @@ mod tests {
     /// apart. The second's seam is the point nearest the first's, read to a few 1e-9 of the ring,
     /// so its quarter points came out that far from the first's: breaks closer than the surface
     /// tells knots apart (1.2e-8), which the surface then moved. Each quarter point is one break
-    /// now, and a circle is as easy to fit everywhere, so the mesh is equal spans, at most
-    /// [`MAX_SPANS`]: no two knots are nearer than 1/512. The surface is the cylinder to the fit.
+    /// now, so every knot comes from halving the quarters. A circle is as easy to fit everywhere
+    /// but beside its joints, where the map from arc length to its parameter bends a little (its
+    /// table measures chords, its end slope the true speed): equal spans up to 1250, 1/128 each,
+    /// and a few spans halved to 1/512 at 2000 and 1/1024 at 5000 beside each quarter point.
+    /// None is halved past 1/2048. The surface is the cylinder to the fit.
     #[test]
     fn a_loft_of_rings_has_one_break_at_each_quarter_at_every_size() {
         let app = Tolerances {
@@ -5999,7 +6002,7 @@ mod tests {
                     .map(|w| w[1] - w[0])
                     .filter(|d| *d > 0.0)
                     .fold(f64::INFINITY, f64::min);
-                assert!(nearest > 0.999 / 512.0, "r {r}, h {h}: {nearest:e}");
+                assert!(nearest > 0.999 / 2048.0, "r {r}, h {h}: {nearest:e}");
                 let off = off_frustum(&s, r, r, h);
                 assert!(off < 2e-4, "r {r}, h {h}: {off:e}");
                 closes_round_in_u(&s);
