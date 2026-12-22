@@ -765,3 +765,165 @@ fn a_stop_in_the_search_is_passed_on() {
         Ok(_) => panic!("built past the far side"),
     }
 }
+
+fn arc(x: f64, y: f64, r: f64, from: f64, to: f64) -> Curve {
+    Curve::from(create_arc(Point3::new(x, y, 0.0), r, from, to).unwrap())
+}
+
+fn sheet_of(k: &mut Kernel, outline: &[Curve]) -> (Brep, FaceId) {
+    let b = create_planar_faces(k, outline).unwrap();
+    let f = *b.face_list().first().unwrap();
+    (b, f)
+}
+
+/// The 20 by 20 square less its corner past (10, 10), its inner corner's two sides joined by
+/// `corner` from (`x`, 10) to (`cx`, `y`), the column's side then x = `cx`: the edge y = 10 runs
+/// from x = 20 to `x`.
+fn l_sheet(k: &mut Kernel, x: f64, corner: Vec<Curve>, cx: f64, y: f64) -> (Brep, FaceId) {
+    let mut outline = vec![
+        flat([0.0, 0.0], [20.0, 0.0]),
+        flat([20.0, 0.0], [20.0, 10.0]),
+        flat([20.0, 10.0], [x, 10.0]),
+    ];
+    outline.extend(corner);
+    outline.extend([
+        flat([cx, y], [cx, 20.0]),
+        flat([cx, 20.0], [0.0, 20.0]),
+        flat([0.0, 20.0], [0.0, 0.0]),
+    ]);
+    sheet_of(k, &outline)
+}
+
+/// The area left when the edge through `at` is pulled back `d`.
+fn left_by(k: &mut Kernel, (b, f): &(Brep, FaceId), at: [f64; 2], d: f64) -> f64 {
+    let e = edge_at(k, b, [at[0], at[1], 0.0]);
+    let mut out = shrink_trim(k, b, *f, &[e], d).unwrap();
+    area(k, &mut out.brep, out.face)
+}
+
+/// Why pulling the edge through `at` back `d` is not supported; one that builds fails with its
+/// area.
+fn unsupported_at(k: &mut Kernel, (b, f): &(Brep, FaceId), at: [f64; 2], d: f64) -> &'static str {
+    let e = edge_at(k, b, [at[0], at[1], 0.0]);
+    match shrink_trim(k, b, *f, &[e], d) {
+        Err(SolidError::Unsupported { reason, .. }) => reason,
+        Err(e) => panic!("{at:?} by {d}: {e:?}"),
+        Ok(mut out) => panic!(
+            "{at:?} by {d} built: {}",
+            area(k, &mut out.brep, out.face)
+        ),
+    }
+}
+
+/// The L, 300. Its edge y = 10 (x 10 to 20) pulled back 2 should leave 300 - 20 = 280, the column's
+/// side x = 10 carried on down to y = 8. Cutting the next edge the moved one meets instead takes
+/// the column above y = 8 away, 20 by 8 = 160: refused, at any distance; so is the column's side
+/// x = 10, whose other neighbour y = 10 leaves the same corner away from it. The sides with only
+/// outer corners still build: x = 20 by 2, 300 - 20 = 280, and y = 0 by 2, 300 - 40 = 260.
+#[test]
+fn an_edge_at_an_inner_corner_is_refused() {
+    let mut k = Kernel::default();
+    let s = l_sheet(&mut k, 10.0, vec![], 10.0, 10.0);
+    for (at, d) in [
+        ([15.0, 10.0], 2.0),
+        ([15.0, 10.0], 0.5),
+        ([15.0, 10.0], 25.0),
+        ([10.0, 15.0], 2.0),
+    ] {
+        let why = unsupported_at(&mut k, &s, at, d);
+        assert!(why.contains("inner corner"), "{at:?} by {d}: {why}");
+    }
+    for (at, want) in [([20.0, 5.0], 280.0), ([5.0, 0.0], 260.0)] {
+        let a = left_by(&mut k, &s, at, 2.0);
+        assert!((a - want).abs() < 1e-8, "{at:?}: {a}");
+    }
+}
+
+/// The L with a short edge at its inner corner. A chamfer from (11, 10) to (10, 11) leaves the
+/// corner away from the move: refused. A groove 1 wide and 1 deep (down x = 10 to y = 9, across to
+/// x = 9, the column's side; 200 - 1 + 90 = 289) is cut by the edge pulled back 0.5, 289 - 5 = 284;
+/// pulled back 2 the edge passes it, and the column's side past it leaves away from the move:
+/// refused.
+#[test]
+fn an_inner_corner_past_a_short_edge_is_refused() {
+    let mut k = Kernel::default();
+    let edge = [15.0, 10.0];
+    let chamfer = vec![flat([11.0, 10.0], [10.0, 11.0])];
+    let s = l_sheet(&mut k, 11.0, chamfer, 10.0, 11.0);
+    let why = unsupported_at(&mut k, &s, edge, 2.0);
+    assert!(why.contains("inner corner"), "{why}");
+    let groove = vec![
+        flat([10.0, 10.0], [10.0, 9.0]),
+        flat([10.0, 9.0], [9.0, 9.0]),
+    ];
+    let s = l_sheet(&mut k, 10.0, groove, 9.0, 9.0);
+    let a = left_by(&mut k, &s, edge, 0.5);
+    assert!((a - 284.0).abs() < 1e-8, "{a}");
+    let why = unsupported_at(&mut k, &s, edge, 2.0);
+    assert!(why.contains("inner corner"), "{why}");
+}
+
+/// The L with a round groove of radius 0.5 at its inner corner (from (10, 10) round to (9, 10)): the
+/// edge is cut by it down to its bottom, 0.5, and past that it is refused as past the far side
+/// there, naming the longest: the groove turns back up on its way, and would go with the column
+/// past it.
+#[test]
+fn a_round_groove_at_an_inner_corner_is_met_up_to_its_bottom() {
+    let mut k = Kernel::default();
+    let groove = vec![arc(9.5, 10.0, 0.5, 180.0, 360.0)];
+    let (b, f) = l_sheet(&mut k, 10.0, groove, 9.0, 10.0);
+    let e = edge_at(&k, &b, [15.0, 10.0, 0.0]);
+    match shrink_trim(&mut k, &b, f, &[e], 2.0) {
+        Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::PastFarSide,
+            distance: Some(l),
+            ..
+        }) => assert!(l < 0.5 && 0.5 - l < 1e-4, "{l}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An edge that runs on smoothly into the next one, which never meets the moved edge: the L's
+/// inner corner rounded by a fillet of radius 1 (from (11, 10) up to (10, 11)), and the square's
+/// side x = 20 in two halves, one picked. Taking the next edge along would take a column, or the
+/// half not picked: refused.
+#[test]
+fn an_edge_that_runs_on_smoothly_past_the_move_is_refused() {
+    let mut k = Kernel::default();
+    let round = vec![arc(11.0, 11.0, 1.0, 180.0, 270.0)];
+    let s = l_sheet(&mut k, 11.0, round, 10.0, 11.0);
+    let why = unsupported_at(&mut k, &s, [15.0, 10.0], 2.0);
+    assert!(why.contains("smoothly"), "{why}");
+    let halves = [
+        flat([0.0, 0.0], [20.0, 0.0]),
+        flat([20.0, 0.0], [20.0, 10.0]),
+        flat([20.0, 10.0], [20.0, 20.0]),
+        flat([20.0, 20.0], [0.0, 20.0]),
+        flat([0.0, 20.0], [0.0, 0.0]),
+    ];
+    let s = sheet_of(&mut k, &halves);
+    let why = unsupported_at(&mut k, &s, [20.0, 5.0], 5.0);
+    assert!(why.contains("smoothly"), "{why}");
+}
+
+/// The square with its corner (20, 20) rounded by radius 2 about (18, 18), 396 + pi: the side
+/// x = 20 runs smoothly into a round that bends the way it moves, so it is cut. By 1, x = 19 cuts
+/// the round: the strip goes, the integral of 18 + sqrt(4 - s^2) for s from 1 to 2, which is
+/// 18 + 2 pi / 3 - sqrt(3) / 2. By 5 the round goes whole: 15 by 20 = 300.
+#[test]
+fn a_side_pulled_back_into_and_past_a_round_is_cut() {
+    let mut k = Kernel::default();
+    let outline = [
+        flat([0.0, 0.0], [20.0, 0.0]),
+        flat([20.0, 0.0], [20.0, 18.0]),
+        arc(18.0, 18.0, 2.0, 0.0, 90.0),
+        flat([18.0, 20.0], [0.0, 20.0]),
+        flat([0.0, 20.0], [0.0, 0.0]),
+    ];
+    let s = sheet_of(&mut k, &outline);
+    let a = left_by(&mut k, &s, [20.0, 9.0], 1.0);
+    let want = 396.0 + PI - (18.0 + 2.0 * PI / 3.0 - 0.5 * 3.0_f64.sqrt());
+    assert!((a - want).abs() < 1e-8, "{a} not {want}");
+    let a = left_by(&mut k, &s, [20.0, 9.0], 5.0);
+    assert!((a - 300.0).abs() < 1e-8, "{a}");
+}
