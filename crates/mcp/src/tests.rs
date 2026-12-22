@@ -9831,6 +9831,49 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
     assert!(said.contains("no longer open") && said.contains("made-2"), "{said}");
 }
 
+/// A hosts file can point `localhost` at another machine: neither the calls nor the subscription,
+/// which opens a socket of its own, goes there, so the token stays on this machine. The
+/// subscription goes to the app here when the name also resolves to it.
+#[test]
+fn a_remapped_localhost_never_gets_the_subscription() {
+    use crate::Backend;
+    use std::io::{BufRead, Write};
+    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+
+    static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+    static PORT: AtomicU16 = AtomicU16::new(0);
+
+    let mut r = crate::Remote::new("localhost:7878", Some("secret"));
+    r.set_resolver(|_| {
+        LOOKUPS.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![([192, 0, 2, 1], 7878).into()])
+    });
+    let err = r.try_connect().unwrap_err().to_string();
+    assert!(err.contains("resolves to 192.0.2.1:7878, not this machine"), "{err}");
+    assert_eq!(LOOKUPS.load(Ordering::SeqCst), 1);
+    assert!(matches!(r.subscribe_changes(Box::new(|_| {})), crate::SubscribeOutcome::Unavailable));
+    assert_eq!(LOOKUPS.load(Ordering::SeqCst), 2, "the subscription resolves through the checked connect");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    PORT.store(port, Ordering::SeqCst);
+    let app = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+        writeln!(&stream, "{}", json!({"ok": false, "error": "unknown method `control.subscribe`"})).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    });
+    let mut r = crate::Remote::new(&format!("localhost:{port}"), Some("secret"));
+    r.set_resolver(|_| {
+        let port = PORT.load(Ordering::SeqCst);
+        Ok(vec![([192, 0, 2, 1], port).into(), ([127, 0, 0, 1], port).into()])
+    });
+    assert!(matches!(r.subscribe_changes(Box::new(|_| {})), crate::SubscribeOutcome::Unsupported));
+    let asked = app.join().unwrap();
+    assert_eq!((&asked["method"], &asked["token"]), (&json!("control.subscribe"), &json!("secret")));
+}
+
 #[test]
 fn remote_control_subscribe_pushes_changes_without_idle_revision_polling() {
     use std::io::{BufRead, Write};

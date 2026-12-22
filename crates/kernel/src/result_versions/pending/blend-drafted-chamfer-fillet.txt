@@ -1,0 +1,1 @@
+blend: rounds along a chamfer on a drafted wall close at the wall's smooth seams (#14073)

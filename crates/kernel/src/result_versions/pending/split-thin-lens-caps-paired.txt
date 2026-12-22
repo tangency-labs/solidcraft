@@ -1,0 +1,1 @@
+split: a split whose Boolean merge meets a face lying on the other solid over its whole extent deletes the pair where it was refused

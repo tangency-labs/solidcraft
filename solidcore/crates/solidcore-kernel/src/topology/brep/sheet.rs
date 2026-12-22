@@ -1252,4 +1252,58 @@ mod tests {
         assert_eq!(mapped(&m, tiny_top), Some(top));
         assert_eq!(mapped(&m, seam), None);
     }
+
+    /// solidcraft#13619: a least-squares fit of a smooth grid (`lst_sq_approx` of
+    /// z = 3 sin(x/12) cos(y/9) on 30 × 20 points 2 mm apart, a 7 × 6 bicubic net) makes a sheet
+    /// of one face on its whole box, four edges round it, and the body check passes it with no
+    /// finding at all, as `surface.from_net` and every net edit build their sheets.
+    #[test]
+    fn a_least_squares_fit_makes_a_valid_one_face_sheet() {
+        use crate::math::det;
+        use crate::nurbs::crv_fit::p1::ParamMethod;
+        use crate::topology::brep::{validity_allowing_kinks, KinkedValidity};
+        let grid: Vec<Vec<crate::math::Vec3>> = (0..30)
+            .map(|i| {
+                (0..20)
+                    .map(|j| {
+                        let (x, y) = (2.0 * f64::from(i), 2.0 * f64::from(j));
+                        crate::math::Vec3::new(x, y, 3.0 * det::sin(x / 12.0) * det::cos(y / 9.0))
+                    })
+                    .collect()
+            })
+            .collect();
+        let fit = crate::nurbs::srf_fit::lst_sq_approx(&grid, 6, 5, 3, 3, ParamMethod::ChordLength)
+            .expect("the fit");
+        let mut k = Kernel::default();
+        let (mut b, _) =
+            sheet_on(&mut k, of(&fit), 1e-6).expect("a sheet on the fit (#13619: 1001)");
+        assert_eq!((b.face_list().len(), b.edge_list().len()), (1, 4));
+        assert_eq!(
+            validity_allowing_kinks(&mut k, &mut b).unwrap(),
+            KinkedValidity::Valid(Vec::new())
+        );
+    }
+
+    /// A net with a crease (degree 1, an interior knot) makes a valid sheet but for kink
+    /// findings, which the check allows by their typed codes; nothing else is found.
+    #[test]
+    fn a_creased_sheet_is_valid_but_for_its_kinks() {
+        use crate::topology::brep::{validity_allowing_kinks, KinkedValidity};
+        let mut k = Kernel::default();
+        let (mut b, _) = sheet_on(&mut k, of(&crease()), 1e-6).expect("a creased sheet");
+        match validity_allowing_kinks(&mut k, &mut b).unwrap() {
+            KinkedValidity::Valid(kinks) => {
+                // the crease is found (a check that dropped kink findings would pass an empty
+                // list), and every finding is a kink
+                assert!(!kinks.is_empty(), "the crease makes no kink finding");
+                assert!(
+                    kinks
+                        .iter()
+                        .all(|f| crate::geom::assert_array::labels::KINKS.contains(&f.code)),
+                    "{kinks:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 }

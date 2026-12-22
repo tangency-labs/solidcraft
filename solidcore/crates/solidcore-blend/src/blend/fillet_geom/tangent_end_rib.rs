@@ -444,6 +444,105 @@ fn settled_point(
     })
 }
 
+/// A split bevel ending across a smooth seam. At a near touch a trace can run
+/// out on the continuation of the rail beyond its face. Instead hold the two
+/// rail crossings and solve across the round that runs on past the seam.
+/// Prove the resulting crease over its whole length against both rounds.
+pub(super) fn split_mitre(
+    k: &Kernel,
+    [a, b]: [&Surface; 2],
+    [p, q]: [Point3; 2],
+    second: bool,
+    tol: f64,
+) -> Result<super::p4::SrfSrfCurves> {
+    use crate::blend::blend_corner::proved_trim::{held_in_domain, proved_trim_gap};
+    use crate::surface::procedural_blend::NetScope;
+    use crate::surface::surface::p4::NoObject;
+
+    let refused = |reason| SolidError::Unsupported {
+        operation: "blend::fillet_geom::tangent_end_rib::split_mitre",
+        reason,
+    };
+    let _scope = NetScope::exact(k);
+    let (f, e) = if second { (b, a) } else { (a, b) };
+    let foot = |s: &Surface, x| {
+        let d = s.drop_point::<NoObject>(
+            k,
+            x,
+            &s.natural_uv_domain_with_nurb(k)?,
+            &DropPointOptions::default(),
+        )?;
+        if d.success && d.gap <= tol {
+            Ok(d.result_uv)
+        } else {
+            Err(refused("the split mitre's end is off its round"))
+        }
+    };
+    let (u0, u1) = (foot(f, p)?, foot(f, q)?);
+    let (v0, v1) = (foot(e, p)?, foot(e, q)?);
+    let xyz = |uv: Point2| Point3::new(uv.x, uv.y, 0.0);
+    // As in section_mitre_curve, double the intervals up to the mitre's work limit.
+    // The fillet runs along u. Fix v across it, solving for u and both
+    // parameters of the other round from the chord between the known ends.
+    let mut spans = 8;
+    while spans <= 256 {
+        k.check_cancelled(OP_RIB)?;
+        let mut ts = vec![0.0];
+        let mut xs = vec![p];
+        let mut us = vec![xyz(u0)];
+        let mut vs = vec![xyz(v0)];
+        for i in 1..spans {
+            let t = f64::from(i) / f64::from(spans);
+            let u = u0 + (u1 - u0) * t;
+            let v = v0 + (v1 - v0) * t;
+            let (alpha, uv, x) = tangent_end_rib_point(k, f, e, 1, u.y, u.x, v, None)?
+                .ok_or_else(|| refused("the split mitre has no crossing at a section"))?;
+            ts.push(t);
+            xs.push(x);
+            us.push(Point3::new(alpha, u.y, 0.0));
+            vs.push(xyz(uv));
+        }
+        ts.push(1.0);
+        xs.push(q);
+        us.push(xyz(u1));
+        vs.push(xyz(v1));
+        let fit = |points: &[Point3], dim| {
+            BSplineCurve::create_interpolating_curve_with_params(
+                ParamMethod::Uniform,
+                dim,
+                3,
+                points,
+                &[],
+                None,
+                false,
+                Some(&ts),
+            )
+        };
+        let curve = Curve::from(fit(&xs, 3)?);
+        let mut trims = Vec::new();
+        for (s, pts) in [(f, us), (e, vs)] {
+            let mut trim = fit(&pts, 2)?;
+            held_in_domain(&mut trim, &s.natural_uv_domain_with_nurb(k)?)?;
+            let trim = Curve::from(trim);
+            let proof = proved_trim_gap(k, s, &trim, &curve, curve.natural_interval(), tol)?;
+            if proof.is_none() {
+                break;
+            }
+            trims.push(trim);
+        }
+        if let Ok([u, v]) = <[Curve; 2]>::try_from(trims) {
+            let (u, v) = if second { (v, u) } else { (u, v) };
+            return Ok(super::p4::SrfSrfCurves {
+                curve_3d: Some(curve),
+                uv_curve1: Some(u),
+                uv_curve2: Some(v),
+            });
+        }
+        spans *= 2;
+    }
+    Err(refused("the split mitre is not proved on both rounds"))
+}
+
 /// The curves of [`tangent_end_rib`].
 #[derive(Debug, Clone)]
 pub struct TangentEndRib {
@@ -655,6 +754,56 @@ pub fn tangent_end_rib(
     )
 }
 
+/// Not upstream (#14073): the other end of the fillet surface's section through
+/// `tangent_end`, a point of one of its rails: the `other_end` that orients a rib run to a
+/// stop (the split end of a bevel at a tangent seam, where the smaller round's rail crosses
+/// this round). The rails bound the fillet surface across its sections, so the point is the
+/// surface at the far side of the section parameter's interval.
+///
+/// # Errors
+///
+/// [`BlendFailure::RibPointNotDropped`] when `tangent_end` does not drop onto the fillet
+/// surface; a [`BlendFailure::Defect`] when it lies off the surface, or on no rail (on no
+/// side of either parameter's interval, or on a side of both); those of the evaluation.
+pub(super) fn section_other_rail_end(
+    k: &Kernel,
+    fillet: &Surface,
+    tangent_end: Point3,
+    approx_tol: f64,
+) -> Result<Point3> {
+    let dom = fillet.natural_uv_domain_with_nurb(k)?;
+    let d = fillet.drop_point::<crate::surface::surface::p4::NoObject>(
+        k,
+        tangent_end,
+        &dom,
+        &DropPointOptions::default(),
+    )?;
+    if !d.success {
+        return Err(not_dropped(RibPoint::TangentEnd, false, approx_tol));
+    }
+    if d.gap > approx_tol {
+        return Err(defect(OP_RIB, END_OFF_FILLET));
+    }
+    let uv = d.result_uv;
+    // the far side of `ivl` where `x` is on one of its sides, as the rib's own test reads it
+    let far = |x: f64, ivl: crate::geom::extent1d::Extent1d| {
+        let tol = EFF_ZERO_SQRT * smax(1.0, ivl.length());
+        if (x - ivl.min()).abs() <= tol {
+            Some(ivl.max())
+        } else if (x - ivl.max()).abs() <= tol {
+            Some(ivl.min())
+        } else {
+            None
+        }
+    };
+    let across = match (far(uv.x, dom.u_interval()), far(uv.y, dom.v_interval())) {
+        (Some(u), None) => Point2::new(u, uv.y),
+        (None, Some(v)) => Point2::new(uv.x, v),
+        _ => return Err(defect(OP_RIB, TANGENT_END_OFF_ONE_RAIL)),
+    };
+    fillet.evaluate_point(k, across)
+}
+
 /// [`tangent_end_rib`] at a tangent end on a continued seam. The rail's point is on its
 /// own support and proved within the seam's tolerance of the end face, so the seam is a
 /// touch. Where that point stands off the end surface ([`standoff_at`]: not zero, within
@@ -698,35 +847,12 @@ pub(super) fn tangent_end_rib_at_seam(
             &core::cell::Cell::new(false),
             true,
         )?;
-        // A rib on a cone or cylinder claims no bound (`TangentEndRib::bound`).
-        // Prove the finished trim on each surface as it is, in its own chart.
-        let edge = Curve::from(rib.curve_3d.clone());
-        let interval = edge.natural_interval();
-        for (face, uv, tol) in [
-            (fillet, &rib.fillet_uv, approx_tol),
-            (end, &rib.end_uv, standoff_tol.max(approx_tol)),
-        ] {
-            let uv = Curve::from(uv.clone());
-            let gap = trim_same_parameter_gap_bound_within(
-                k,
-                face,
-                &edge,
-                &uv,
-                [interval.min(), interval.max()],
-                0.0,
-                [tol, tol],
-                None,
-            )?;
-            if !gap.is_some_and(|gap| gap <= tol) {
-                return Err(SolidError::blend(
-                    OP_RIB,
-                    BlendFailure::NotCertified {
-                        halvings: 0,
-                        stations: rib.curve_3d.number_control_points()?,
-                    },
-                ));
-            }
-        }
+        prove_rib_trims(
+            k,
+            &rib,
+            [fillet, end],
+            [approx_tol, standoff_tol.max(approx_tol)],
+        )?;
         return Ok(rib);
     }
     // "Certify geometry" off: the rib sampled, as upstream builds it (its spans' midpoints
@@ -790,6 +916,44 @@ pub(super) fn tangent_end_rib_at_seam(
         &core::cell::Cell::new(false),
         true,
     )
+}
+
+/// Prove each finished trim in its surface's own chart. The rib's solution
+/// certificate does not enclose every surface kind, including cones and cylinders.
+pub(super) fn prove_rib_trims(
+    k: &Kernel,
+    rib: &TangentEndRib,
+    [fillet, end]: [&Surface; 2],
+    [fillet_tol, end_tol]: [f64; 2],
+) -> Result<()> {
+    let edge = Curve::from(rib.curve_3d.clone());
+    let interval = edge.natural_interval();
+    for (face, uv, tol) in [
+        (fillet, &rib.fillet_uv, fillet_tol),
+        (end, &rib.end_uv, end_tol),
+    ] {
+        let uv = Curve::from(uv.clone());
+        let gap = trim_same_parameter_gap_bound_within(
+            k,
+            face,
+            &edge,
+            &uv,
+            [interval.min(), interval.max()],
+            0.0,
+            [tol, tol],
+            None,
+        )?;
+        if !gap.is_some_and(|gap| gap <= tol) {
+            return Err(SolidError::blend(
+                OP_RIB,
+                BlendFailure::NotCertified {
+                    halvings: 0,
+                    stations: rib.curve_3d.number_control_points()?,
+                },
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// [`tangent_end_rib`]'s rib: of the surfaces as they are, or with `standoff` of the end
@@ -1529,6 +1693,10 @@ const GENERATOR_WITHOUT_ORDER: &str = "the fillet's surface generator is neither
 /// Why the tangent end is on no rail ([`gn_section_contact_order`]).
 const TANGENT_END_ON_NO_RAIL: &str = "the tangent end does not drop onto either rail of the \
      G^n fillet within its tolerance, though the corner placed it at a rail's end";
+/// Why the tangent end is not on exactly one rail ([`section_other_rail_end`]).
+const TANGENT_END_OFF_ONE_RAIL: &str = "the tangent end lies on neither rail of the fillet \
+     surface or at a corner of its domain, though the corner placed it where one rail crosses \
+     the side edge";
 /// Why a contact order does not fit 32 bits ([`gn_section_contact_order`]).
 const ORDER_PAST_U32: &str = "the G^n section's contact order does not fit 32 bits, though it \
      is its order of continuity plus one or two";
