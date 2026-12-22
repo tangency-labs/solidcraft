@@ -69,7 +69,7 @@ pub fn replace_implicit_offsets_simple(
 /// # Errors
 ///
 /// [`crate::error::SolidError::NotFound`] for a dangling face.
-fn has_implicit_offset(brep: &Brep) -> Result<bool> {
+pub fn has_implicit_offset(brep: &Brep) -> Result<bool> {
     for f in bp1::faces(brep, None)? {
         if brep
             .face(f)?

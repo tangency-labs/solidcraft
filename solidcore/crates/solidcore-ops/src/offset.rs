@@ -34,7 +34,9 @@ use solidcore::offset::construction::extract_sheet::construct_offset_sheet;
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
 use solidcore::offset::draft::{draft_surface, refuse_closing_wall, Draft, DraftRefusal};
 use solidcore::offset::offset_executive::by_shell::{offset_by_shell, shell_by_shell};
-use solidcore::offset::offset_executive::certified_sheets::replace_implicit_offsets_simple;
+use solidcore::offset::offset_executive::certified_sheets::{
+    has_implicit_offset, replace_implicit_offsets_simple,
+};
 use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
 };
@@ -1637,15 +1639,61 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
 /// `made`, an offset's result, with each face the executive left on an implicit offset surface
 /// given its certified sheet within `tolerance` (the input body's), which keeps the face's
 /// definition: its base, distance and bound (solidcraft#32919, as the shell's and the closed
-/// thicken's faces are; `replace_implicit_offsets_simple`). A face with no certified sheet it can keep
-/// (a crease inside it, or a knot where it is only C0) stays the exact implicit offset it is, which the body's writer fits as
-/// it always has, so nothing that built before is refused.
+/// thicken's faces are; `replace_implicit_offsets_simple`). A face with no certified sheet it can
+/// keep (a crease inside it, or a knot where it is only C0) stays the exact implicit offset it is,
+/// which the body's writer fits as it always has.
+///
+/// The offset itself has succeeded by now, so an error in this step (swapping a face's surface,
+/// making its new UV trims, raising the tolerances, moving its seams) never refuses it: `made` is
+/// given back as it came in, every face on its implicit offset, the kernel's snapshot of it taken
+/// first ([`Brep::with_rollback`]; none for an offset with no implicit surface, which this step
+/// leaves as it is).
 ///
 /// # Errors
-/// A cancel, an empty fuel tank and an unported step; those of replacing a face's surface.
+/// A cancel, an empty fuel tank and an unported step, and no other.
 fn certified_sheets(k: &mut Kernel, mut made: Brep, tolerance: f64) -> solidcore::Result<Brep> {
-    replace_implicit_offsets_simple(k, &mut made, tolerance, Uncertifiable::KeepImplicit)?;
-    Ok(made)
+    if matches!(has_implicit_offset(&made), Ok(false)) {
+        return Ok(made);
+    }
+    #[cfg(test)]
+    let test = SHEETS_TEST.with(std::cell::Cell::get);
+    #[cfg(test)]
+    if matches!(test, SheetsTest::NotTried) {
+        return Ok(made);
+    }
+    let certified = made.with_rollback(
+        |b| {
+            replace_implicit_offsets_simple(k, b, tolerance, Uncertifiable::KeepImplicit)?;
+            #[cfg(test)]
+            if let SheetsTest::Fails(error) = test {
+                return Err(error());
+            }
+            Ok(())
+        },
+        solidcore::Result::is_ok,
+    );
+    match certified {
+        // (`is_cancelled` is true of an empty tank too)
+        Err(e) if e.is_cancelled() || e.is_unported() => Err(e),
+        Ok(()) | Err(_) => Ok(made),
+    }
+}
+
+/// How this crate's unit tests run [`certified_sheets`]: as it is, not at all (the offset as it
+/// was before #32919), or failing with an error once every face is on its sheet.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum SheetsTest {
+    AsItIs,
+    NotTried,
+    Fails(fn() -> SolidError),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`SheetsTest`] on this thread.
+    static SHEETS_TEST: std::cell::Cell<SheetsTest> =
+        const { std::cell::Cell::new(SheetsTest::AsItIs) };
 }
 
 /// The largest draft angle a draft takes, radians, not included (SolidCraft's: a turn short of
