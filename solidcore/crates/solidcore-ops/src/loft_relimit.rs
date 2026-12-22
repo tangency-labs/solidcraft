@@ -91,7 +91,7 @@ pub fn relimit_between_sections(
             domain: face.domain,
             hull: net.hull_box(),
             whole: kernel_surface(u_knots, v_knots, net)?,
-            accept: sheet.tolerance.max(1e-7) * 10.0,
+            accept: on_wall_within(sheet),
         };
         let (held, [a, b]) = wall.kept(&sections, keep)?;
         let (lo, hi) = (a.min(b), a.max(b));
@@ -120,6 +120,13 @@ pub fn relimit_between_sections(
     Ok(out)
 }
 
+/// How near a point must be to a wall of `sheet` to be on it.
+// The sheet's tolerance scaled, not geometry.
+#[allow(clippy::float_arithmetic)]
+fn on_wall_within(sheet: &Brep) -> f64 {
+    sheet.tolerance.max(1e-7) * 10.0
+}
+
 /// The refusal of a face that is no loft wall.
 const NOT_A_WALL: &str = "a loft wall that is not one untrimmed spline face";
 
@@ -130,16 +137,19 @@ const NOT_ALONG: &str = "a section that does not lie on a loft wall along one li
 const NOT_TOLD_APART: &str =
     "sections that lie on more than one line of a loft wall, in an order that does not say which";
 
+/// A section's points.
+type Points = Rc<Vec<[f64; 3]>>;
+
 /// The sections' points, read once for each number of steps.
 struct Sections<'a> {
     count: usize,
     sample: &'a dyn Fn(usize, usize) -> Vec<[f64; 3]>,
-    read: RefCell<BTreeMap<(usize, usize), Rc<Vec<[f64; 3]>>>>,
+    read: RefCell<BTreeMap<(usize, usize), Points>>,
 }
 
 impl Sections<'_> {
     /// Section `i`'s points by `steps` steps along each piece of it.
-    fn points(&self, i: usize, steps: usize) -> Result<Rc<Vec<[f64; 3]>>> {
+    fn points(&self, i: usize, steps: usize) -> Result<Points> {
         if let Some(known) = self.read.borrow().get(&(i, steps)) {
             return Ok(Rc::clone(known));
         }
