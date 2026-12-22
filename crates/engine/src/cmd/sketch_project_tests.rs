@@ -401,6 +401,33 @@ fn projection_in_place_refuses_later_bodies_and_new_geometry_on_an_earlier_body(
 }
 
 #[test]
+fn project_to_surface_in_place_does_not_substitute_nearby_earlier_edges_or_faces() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":3,"body_name":"Plate"}));
+    run(&mut s, "solid.box", json!({"corner":[5,5,8],"length":10,"width":10,"height":2,"operation":"new","body_name":"Block"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY","offset":12}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    // The later top and its rim are only 0.005 mm from the original picks.
+    run(&mut s, "solid.box", json!({"corner":[5,5,10],"length":10,"width":10,"height":0.005,"operation":"join","targets":["Block"]}));
+    run(&mut s, "sketch.edit", json!({"sketch":sketch,"restore_marker":false}));
+    let earlier = s.model.state_before(sketch);
+    assert!(solidcraft_doc::pick_reach(earlier.body("Block").unwrap()) > 0.005);
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    let cmd = "sketch.project_to_surface";
+    for pick in [json!({"body":"Block","edge":[10,5,10.005]}), json!({"body":"Block","face":[10,10,10.005]})] {
+        let err = s.execute(cmd, &json!({"sources":[pick],"body":"Plate","face":[4,4,3]})).unwrap_err();
+        assert!(err.to_string().contains("comes after the sketch in the timeline"), "{err}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(s.undo.len(), undo);
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.edit", json!({"sketch":sketch}));
+    let result = run(&mut s, cmd, json!({"sources":[{"body":"Block","edge":[10,5,10]}],"body":"Plate","face":[4,4,3]}));
+    assert_eq!(result["links"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn in_place_vertex_snaps_do_not_substitute_a_nearby_earlier_corner() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Base"}));

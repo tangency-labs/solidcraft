@@ -160,15 +160,33 @@ fn individual_curves(s: &Session, p: &Value) -> Result<Vec<Input>> {
 pub(super) fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     let (picks, faces) = ProjectToSurfaceParams::selections(p).map_err(|why| bad(CMD, why))?;
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
+    let before = s.model.state_before(id);
     let mut bodies = Vec::new();
     for pick in picks.iter().flatten() {
         if let SurfaceSource::Edge { body, .. } | SurfaceSource::Face { body, .. } = pick {
             bodies.push(body.as_str());
         }
     }
+    // An in-place edit can show a later revision of a source. Its pick point alone
+    // cannot identify an edge or face on the earlier shape, even within pick reach.
+    // Check the definitions before framing the picks or expanding a face into edges.
+    if s.sketch_restore_marker().is_none() && s.doc.features.last().is_some_and(|f| f.id != id) {
+        let shown = s.model.state();
+        for &name in &bodies {
+            let placed = world_body(s, name, None);
+            let own = placed.as_ref().map_or(name, |b| b.own.as_str());
+            if !shown.body(own).zip(before.body(own)).is_some_and(|(now, then)| now.body.same_shape(&then.body)) {
+                return Err(bad(
+                    CMD,
+                    format!(
+                        "The displayed geometry of {name} comes after the sketch in the timeline. Choose an earlier body or edit the sketch with the timeline rolled back."
+                    ),
+                ));
+            }
+        }
+    }
     bodies.extend(str_(p, "body"));
     bodies.extend(faces.iter().flatten().map(|t| t.body.as_str()));
-    let before = s.model.state_before(id);
     let doc = placed_candidate(s, &s.doc);
     let state = state_for_sketch(s, &doc, id, &before, &bodies)?;
     let targets = if let Some(faces) = faces {
