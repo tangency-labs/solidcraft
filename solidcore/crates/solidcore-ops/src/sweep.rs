@@ -2106,6 +2106,80 @@ pub fn match_open_loft_sections(
     )
 }
 
+/// An open loft section in space for [`match_open_space_loft_sections`] (its pieces, end to
+/// end), and such sections as matched (the kernel's `sweep::loft_sections::open`).
+pub use solidcore::sweep::loft_sections::open::{
+    SpaceLoftMatch as LoftSpaceMatch, SpaceMatchedSection as LoftSpaceMatchedSection,
+    SpaceSection as LoftSpaceSection,
+};
+
+/// What [`match_open_space_loft_sections`] gives.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LoftSpaceMatched {
+    /// The sections matched.
+    Matched(LoftSpaceMatch),
+    /// The match would give a section more than `max_segments` pieces: valid sections the
+    /// caller builds another way.
+    TooLarge,
+    /// The connectors are refused.
+    Refused(LoftPointRefusal),
+}
+
+/// Open loft sections in space (drawn as 3D curves, or a body's edges) matched as planar ones
+/// are by [`match_open_loft_sections`] (the kernel's
+/// `sweep::loft_sections::open::match_open_space_loft_sections`): each turned to run the way the
+/// one before it does, cut at the connectors (one point a section: a piece and the fraction of
+/// its own parameter, as [`space_loft_section_point`] gives it), and given the same number of
+/// runs in every strip between them. Each matched piece is exactly part of the given piece it
+/// comes from.
+///
+/// # Errors
+/// [`Error::Argument`] for a section refused (no sections, no pieces, a piece that does not
+/// evaluate).
+pub fn match_open_space_loft_sections(
+    sections: &[LoftSpaceSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<LoftSectionPoint>],
+    max_segments: usize,
+) -> Result<LoftSpaceMatched> {
+    use solidcore::sweep::loft_sections as kl;
+    match kl::open::match_open_space_loft_sections(sections, joins, connectors, max_segments) {
+        Ok(m) => Ok(LoftSpaceMatched::Matched(m)),
+        Err(e) if kl::too_large(&e) => Ok(LoftSpaceMatched::TooLarge),
+        Err(e) => match LoftPointRefusal::of(&e) {
+            Some(r) => Ok(LoftSpaceMatched::Refused(r)),
+            None => Err(argument_or_status(e)),
+        },
+    }
+}
+
+/// The point of an open loft section in space nearest `point`: its piece and the fraction of
+/// that piece's own parameter (as [`match_open_space_loft_sections`] takes it), and the
+/// distance. `None` for a section with no pieces (the kernel's
+/// `sweep::loft_sections::open::space_section_point_nearest`).
+///
+/// # Errors
+/// [`Error::Argument`] for a point that is not finite or a piece that does not evaluate.
+pub fn space_loft_section_point(
+    section: &LoftSpaceSection,
+    point: [f64; 3],
+) -> Result<Option<(LoftSectionPoint, f64)>> {
+    solidcore::sweep::loft_sections::open::space_section_point_nearest(section, point.into())
+        .map_err(argument_or_status)
+}
+
+/// The point at `fraction` (0 to 1) of a curve drawn as the spans `spans`, each span taking the
+/// same part of the fraction at its own parameter, as a connector's point on a drawn curve is
+/// placed. `None` for no spans, a fraction that is not a number, or a span that does not
+/// evaluate (the kernel's `sweep::loft_sections::open::space_curve_point`).
+#[must_use]
+pub fn space_loft_curve_point(
+    spans: &[cad_geom::path::PathSpan],
+    fraction: f64,
+) -> Option<[f64; 3]> {
+    solidcore::sweep::loft_sections::open::space_curve_point(spans, fraction).map(Into::into)
+}
+
 /// The point of `section` as given nearest `point` (in space): its piece and the fraction of
 /// that piece's own parameter, and the distance (off the plane included). `None` for a section
 /// with no pieces (the kernel's `sweep::loft_sections::points::section_point_nearest`).
@@ -3182,7 +3256,8 @@ pub const LOFT_END_MOST_ORDER: usize = solidcore::sweep::skin_ends::SQUARE_MOST_
 /// # Errors
 /// [`Error::Argument`] for a section or number refused, both ends free, a weight that is not a
 /// number above 0 and an order outside 1 to [`LOFT_END_MOST_ORDER`]; the kernel's status
-/// (sections that are not closed planar loops, an end whose next section's centre lies in its
+/// (an end section or its neighbour that does not span a unique plane, open sections when
+/// `cap` is true or a drafted end is asked, an end whose next section's centre lies in its
 /// plane); [`Error::Empty`], [`Error::NotSolid`].
 pub fn loft_with_ends(sections: &[Vec<Curve>], cap: bool, ends: [LoftEnd; 2]) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES {
@@ -3445,6 +3520,35 @@ pub fn loft_to_point_tangent(section: &[Curve], apex: [f64; 3]) -> Result<Body> 
         b.refresh_cached_topology();
         finish_closed(k, b, Expect::SOLID)
     })
+}
+
+/// Where each row of a loft to a point lies along it (#15860), for [`loft_to_point_through`]'s
+/// `params`: `sections` are the rows, each given by points on it (its pieces' starts), and
+/// `apex` the point past the last. Each row is placed at its centre (the mean of its points), and
+/// the rows and the apex are spaced by the straight distances between those centres, divided by
+/// their sum: 0 at the first row, 1 at the apex. On a cone or pyramid through the apex, rows
+/// spaced by distance keep each skinned wall on its straight generator, so sections on one cone
+/// loft into that cone, not a bulged wall.
+///
+/// # Errors
+/// [`Error::Argument`] for no row, a row with no point, more rows than [`MAX_STATIONS`],
+/// coordinates out of range, or centres and apex not strictly apart in order (a zero or
+/// non-finite length).
+pub fn loft_row_params(sections: &[Vec<[f64; 3]>], apex: [f64; 3]) -> Result<Vec<f64>> {
+    if !coord_ok(&apex)
+        || sections.len() > MAX_STATIONS
+        || sections
+            .iter()
+            .any(|row| row.len() > MAX_STATION_CURVES || !row.iter().all(|q| coord_ok(q)))
+    {
+        return Err(Error::Argument);
+    }
+    let point = |&[x, y, z]: &[f64; 3]| Vec3::new(x, y, z);
+    let rows: Vec<Vec<Vec3>> = sections
+        .iter()
+        .map(|row| row.iter().map(point).collect())
+        .collect();
+    solidcore::sweep::loft_sections::loft_row_params(&rows, point(&apex)).ok_or(Error::Argument)
 }
 
 /// A loft from the planar first of `sections` (one closed loop of curves, in order) through the
@@ -4076,6 +4180,67 @@ pub fn face_section(
     plane_normal: [f64; 3],
     tolerance: f64,
 ) -> Result<Vec<(Curve, [f64; 2])>> {
+    // Validate the selected face even when the plane misses the whole body.
+    order::face(order, face)?;
+    let out: Vec<_> =
+        selected_sections(body, order, &[face], plane_point, plane_normal, tolerance)?
+            .into_iter()
+            .filter(|(index, _, _)| *index == face)
+            .map(|(_, curve, interval)| (curve, interval))
+            .collect();
+    if out.is_empty() {
+        Err(Error::Empty)
+    } else {
+        Ok(out)
+    }
+}
+
+/// Exact plane sections grouped by record face index. Shared boundary curves occur for
+/// each incident face, so selecting either face retains its boundary.
+///
+/// # Errors
+/// The same argument, conversion and section errors as [`face_section`].
+pub fn body_sections(
+    body: &Body,
+    order: &Order,
+    plane_point: [f64; 3],
+    plane_normal: [f64; 3],
+    tolerance: f64,
+) -> Result<Vec<(usize, Curve, [f64; 2])>> {
+    sections(body, order, None, plane_point, plane_normal, tolerance)
+}
+
+/// Exact sections of only the selected record faces. Other faces are never intersected
+/// or converted; shared boundaries remain present for each selected incident face.
+///
+/// # Errors
+/// The same errors as [`body_sections`], including invalid selected face indices.
+pub fn selected_sections(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    plane_point: [f64; 3],
+    plane_normal: [f64; 3],
+    tolerance: f64,
+) -> Result<Vec<(usize, Curve, [f64; 2])>> {
+    sections(
+        body,
+        order,
+        Some(faces),
+        plane_point,
+        plane_normal,
+        tolerance,
+    )
+}
+
+fn sections(
+    body: &Body,
+    order: &Order,
+    selected: Option<&[usize]>,
+    plane_point: [f64; 3],
+    plane_normal: [f64; 3],
+    tolerance: f64,
+) -> Result<Vec<(usize, Curve, [f64; 2])>> {
     if !plane_point
         .iter()
         .chain(&plane_normal)
@@ -4084,17 +4249,31 @@ pub fn face_section(
     {
         return Err(Error::Argument);
     }
-    with_body("face_section", body, |k, b| {
-        let face = parsed!(face_of(b, order, face));
+    with_body("body_sections", body, |k, b| {
+        for index in 0..order.faces.len() {
+            parsed!(face_of(b, order, index));
+        }
+        let subset_faces = match selected {
+            Some(indices) => {
+                let mut faces = Vec::new();
+                for &index in indices {
+                    faces.push(parsed!(face_of(b, order, index)));
+                }
+                Some(faces)
+            }
+            None => None,
+        };
         // UV curves are asked for, so the classify is forced: an analytic face's intersector
         // makes none, and without it the trim drops the whole section (solidcore#1769).
         let opts = PlanarSectionOptions {
+            subset_faces,
             approx_tol_3d: Some(tolerance),
             outputs: SectionOutputs {
                 curves_3d: true,
                 uv_curves: true,
                 faces: true,
             },
+            shared_for_each_face: true,
             force_uv_classify: true,
             ..PlanarSectionOptions::default()
         };
@@ -4112,9 +4291,9 @@ pub fn face_section(
         }
         let mut out = Vec::new();
         for (c, &f) in curves.iter().zip(&faces) {
-            if f == face {
+            if let Some(index) = order.faces.iter().position(|id| *id == f) {
                 match put_curve(c)? {
-                    Ok(x) => out.push(x),
+                    Ok((curve, interval)) => out.push((index, curve, interval)),
                     Err(e) => return Ok(Err(e)),
                 }
             }
@@ -4260,6 +4439,51 @@ mod tests {
 
     use super::*;
     use solidcore_record::profile::Seg2;
+
+    #[test]
+    fn a_spline_path_is_not_certified_in_the_controlled_sweep() {
+        let path = [controlled::Piece::Spline {
+            degree: 2,
+            points: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 0.0, 1.0],
+                [2.0, 0.0, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        }];
+        let result = controlled::sweep_controlled(
+            &[],
+            [0.0, 0.0, 1.0],
+            &path,
+            &controlled::ControlledSweep::default(),
+        );
+        assert!(matches!(result, Err(Error::Unsupported(why))
+            if why == "a spline path: not certified in the controlled sweep"));
+    }
+
+    #[test]
+    fn a_polynomial_centerline_keeps_its_polynomial_derivative() {
+        use solidcore::sweep::stations::Piece as KernelPiece;
+
+        let piece = controlled::Piece::Spline {
+            degree: 3,
+            points: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 0.0, 1.0],
+                [2.0, 1.0, 0.0, 1.0],
+                [3.0, 0.0, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let KernelPiece::Spline(curve) = controlled::kernel_piece(&piece).unwrap() else {
+            panic!("a spline must remain a spline");
+        };
+        assert!(!curve.is_rational());
+        let derivative = curve.rat_first_deriv().unwrap();
+        // Differentiating a polynomial cubic gives a polynomial quadratic.
+        assert!(!derivative.is_rational());
+        assert_eq!(derivative.degree(), 2);
+    }
 
     /// The end clearance test refuses only a crossing it finds. A disc of radius 1 leaning 60
     /// degrees, swept open along a path that comes back past its start 1.1 below it (up 10, a
@@ -4616,6 +4840,28 @@ mod tests {
         let body = loft(&[lower, upper], 1, true).expect("loft");
         assert_eq!(body.counts().expect("counts"), [6, 12, 8]);
         assert!((body.volume(1.0e-3).expect("volume") - 96.0).abs() < 1.0e-6);
+    }
+
+    /// A spline beside the axis (its plane misses it), revolved a whole turn, is a valid band
+    /// whatever its knots start at: with parameter 0 inside them, the revolution's frame faces
+    /// the point there and not the profile's start, from which its angles are measured.
+    #[test]
+    fn a_profile_beside_the_axis_revolves_whatever_its_knots() {
+        for start in [0.0, -1.0] {
+            let profile = [Curve::Nurbs {
+                degree: 3,
+                points: vec![
+                    [2.0, -3.0, -3.0, 1.0],
+                    [2.0, -1.0, -1.0, 1.0],
+                    [2.5, 1.0, 1.0, 1.0],
+                    [2.0, 3.0, 3.0, 1.0],
+                ],
+                knots: vec![start, start, start, start, 1.0, 1.0, 1.0, 1.0],
+            }];
+            let band = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, false).unwrap();
+            let report = band.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "knots from {start}: {report}");
+        }
     }
 
     /// A whole circle touching the revolve axis must not depend on the position of its seam.

@@ -735,6 +735,78 @@ fn a_coil_from_the_dialog_can_make_a_new_component_and_reopens_on_it() {
     assert_eq!(d.extra.get("component_name").and_then(serde_json::Value::as_str), Some("Spring"));
 }
 
+/// Editing a Box that started a component, after that component was moved (#33755): the window
+/// opens on New Component, so OK keeps the Box there, also with nothing changed.
+#[test]
+fn a_box_in_a_moved_component_is_edited_and_stays_in_its_component() {
+    use crate::dialogs_new_component::NEW_COMPONENT;
+    // How the component was displaced, and where the history and the active component were.
+    for (jointed, rolled_back, from_browser) in
+        [(false, false, false), (true, false, false), (true, true, false), (true, false, true), (true, true, true)]
+    {
+        let case = format!("jointed {jointed}, rolled back {rolled_back}, from the Browser {from_browser}");
+        let mut h = Harness::new();
+        let s = &mut h.app.session;
+        let mut run = |command: &str, params: serde_json::Value| s.execute(command, &params).unwrap_or_else(|e| panic!("{case}: {command}: {e}"));
+        run("solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [0, 0, 0], "new_component": true, "name": "First"}));
+        let made = run("solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [40, 0, 0], "new_component": true, "name": "Second"}));
+        let component = made["component"].as_u64().unwrap();
+        let first = s.doc.occurrence_of(s.doc.find_feature("First").unwrap().component).unwrap().id;
+        let occurrence = s.doc.occurrence_of(component).unwrap().id;
+        let mut run = |command: &str, params: serde_json::Value| s.execute(command, &params).unwrap_or_else(|e| panic!("{case}: {command}: {e}"));
+        run("occurrence.move", json!({"occurrence": occurrence, "translate": ["50 mm", "0 mm", "0 mm"]}));
+        run("component.capture_position", json!({}));
+        if jointed {
+            run(
+                "joint.create",
+                json!({"type": "rigid", "a": {"occurrence": first, "point": [20, 10, 0]}, "b": {"occurrence": occurrence, "point": [40, 10, 0]}}),
+            );
+        }
+        if rolled_back {
+            run("timeline.roll_to", json!({"position": 1}));
+        }
+        let id = h.app.session.doc.find_feature("Second").unwrap().id;
+        if from_browser {
+            h.app.edit_feature_in(id, Some((component, &[occurrence])));
+        } else {
+            h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Second"}})).unwrap();
+        }
+        h.frames(8);
+        let d = h.app.dialog.as_ref().unwrap_or_else(|| panic!("{case}: no window: {:?}", h.app.session.log));
+        assert!(matches!(d.kind, Kind::Primitive { operation: NEW_COMPONENT, .. }), "{case}: {:?}", d.kind);
+        let sent = crate::dialogs::apply_commands(&h.app, d).unwrap();
+        assert_eq!(sent[0].1["params"]["operation"], "new_component", "{case}");
+        assert!(sent[0].1["params"].get("new_component").is_none(), "{case}: {sent:?}");
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(8);
+        assert!(h.app.dialog.is_none(), "{case}: {:?}", h.app.session.log);
+        assert_eq!(h.app.session.doc.component_started_by(id), Some(component), "{case}");
+
+        // New Body would take the Box out: refused, and the window says how to keep it there.
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Second"}})).unwrap();
+        h.frames(8);
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Primitive { operation, .. } = &mut d.kind else { panic!("{case}: {:?}", d.kind) };
+        *operation = 0;
+        d.op_auto.manual = true;
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        // The window shows OK's refusal or the preview's; both come from a worker.
+        let shown = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.error.clone().or_else(|| h.app.preview.error.clone()));
+        for _ in 0..500 {
+            h.frames(1);
+            if h.app.applying.is_none() && shown(&h).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let error =
+            shown(&h).unwrap_or_else(|| panic!("{case}: no refusal, window {:?}, {:?}", h.app.dialog.as_ref().map(|d| &d.kind), h.app.session.log));
+        assert!(error.contains("choose New Component as the Operation"), "{case}: {error}");
+        assert_eq!(h.app.session.doc.component_started_by(id), Some(component), "{case}");
+    }
+}
+
 /// A sweep made without picking profiles, from a square with a round hole, keeps that default
 /// as a rule (`drawn_material`) that follows the sketch (#33362): an unchanged edit keeps it, and
 /// boxing the region it already has saves that pick instead.
