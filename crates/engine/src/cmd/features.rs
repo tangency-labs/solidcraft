@@ -235,7 +235,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&FILLET_CONTRACT)
         .output(output_schema_for::<FilletResult>)
         .params(concat!(
-            "edges: [[x,y,z] point on edge | {body, index}] ; ",
+            "edges?: [[x,y,z] point on edge | {body, index}], faces?: [point or face name] (round each face's boundary edges); ",
+            "between_faces?: bool (true: give two adjacent faces on one solid in faces, without edges, edge_radii or tangent_chain: true. Only their shared edges are rounded and saved); ",
             "radius: expr (required except with type: two_distance); ",
             "tangent_chain?: bool (default true: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
@@ -4094,11 +4095,82 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+/// Resolve two adjacent faces to ordinary named edge picks. A face pick kept
+/// in the feature would round its entire boundary on every rebuild.
+fn between_face_edges(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
+    let Some([first, second]) = p.get("faces").and_then(Value::as_array).map(Vec::as_slice) else {
+        return Err(bad(cmd, "`between_faces` needs two faces on one solid"));
+    };
+    if p.get("edges").is_some() || p.get("edge_radii").is_some() {
+        return Err(bad(cmd, "give two faces without `edges` or `edge_radii` for `between_faces`"));
+    }
+    if bool_(p, "tangent_chain") == Some(true) {
+        return Err(bad(cmd, "`between_faces` rounds only shared edges, so turn off `tangent_chain`"));
+    }
+    let st = s.model.state();
+    let body = str_(p, "body");
+    let resolve = |value: &Value, nth: usize| -> Result<(&solidcraft_doc::ModelBody, usize)> {
+        match super::face::face_ref_form(value).map_err(|why| bad(cmd, why))? {
+            super::face::FaceRefForm::Name(name) => {
+                let hit = solidcraft_doc::naming::locate_one(&st, body, name).map_err(|why| bad(cmd, why))?;
+                let b = st.bodies.get(hit.body).ok_or_else(|| bad(cmd, format!("no face is named `{name}`")))?;
+                Ok((b, hit.face))
+            }
+            super::face::FaceRefForm::Point(point) => {
+                let names = body.map_or_else(|| super::face::bodies_on_boundary_nth(&st, point, nth), |n| vec![n.to_string()]);
+                let [name] = names.as_slice() else {
+                    return Err(bad(cmd, "pick inside a face on one solid or give `body`"));
+                };
+                let b = st.body(name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
+                let held = solidcraft_doc::appearance::faces_within(b, point, b.body.tolerance());
+                let &[face] = held.as_slice() else {
+                    return Err(bad(cmd, solidcraft_doc::appearance::one_face_problem(name, point, &held)));
+                };
+                Ok((b, face))
+            }
+        }
+    };
+    let (b, a) = resolve(first, 0)?;
+    let (other, c) = resolve(second, usize::from(first == second))?;
+    if b.name != other.name || b.body.is_surface() || b.body.is_mesh() {
+        return Err(bad(cmd, "`between_faces` needs two faces on one solid"));
+    }
+    if a == c {
+        return Err(bad(cmd, "pick two different faces"));
+    }
+    let topology = b.body.topology();
+    let boundary =
+        |face| topology.face_edge_loops(face).into_iter().flatten().flatten().map(|(edge, _)| edge).collect::<std::collections::BTreeSet<_>>();
+    let mut points = Vec::new();
+    for &edge in boundary(a).intersection(&boundary(c)) {
+        if points.len() >= 1000 {
+            return Err(bad(cmd, "the faces share more than 1000 edges"));
+        }
+        let mid = solidcraft_kernel::edge_middle(&b.body, edge as usize)?.ok_or_else(|| bad(cmd, "cannot locate the middle of a shared edge"))?;
+        points.push(mid);
+    }
+    if points.is_empty() {
+        return Err(bad(cmd, "the two faces must share an edge"));
+    }
+    Ok(EdgePicks { points, body: Some(b.name.clone()) })
+}
+
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.fillet";
-    let faces = if p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
+    let between = match p.get("between_faces") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        _ => return Err(bad(cmd, "`between_faces` must be true or false")),
+    };
+    let faces = if !between && p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
     let face_picked = (p.get("edges").is_none() && !faces.is_empty()).then(|| faces_body(s, p, &faces));
-    let picks = if let Some(picked) = &face_picked { EdgePicks { points: Vec::new(), body: picked.body.clone() } } else { edge_points(s, p, cmd)? };
+    let picks = if between {
+        between_face_edges(s, p, cmd)?
+    } else if let Some(picked) = &face_picked {
+        EdgePicks { points: Vec::new(), body: picked.body.clone() }
+    } else {
+        edge_points(s, p, cmd)?
+    };
     // Each picked edge's own radius, in the order of `edges` (all rounded in one blend).
     let mut edge_radii = Vec::new();
     if let Some(list) = p.get("edge_radii") {
@@ -4239,7 +4311,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some("roll_past") => solidcraft_doc::FilletOverflow::RollPast,
         Some(o) => return Err(bad(cmd, format!("unknown overflow `{o}` (keep_edges or roll_past)"))),
     };
-    let tangent_chain = bool_(p, "tangent_chain").unwrap_or(true);
+    let tangent_chain = bool_(p, "tangent_chain").unwrap_or(!between);
     if !edge_radii.is_empty()
         && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
     {
