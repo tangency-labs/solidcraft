@@ -948,6 +948,35 @@ fn an_open_profile_that_crosses_or_touches_itself_is_refused() {
     assert_eq!(refused(&tip, 0.5), Ok(0));
 }
 
+#[test]
+fn an_open_profile_that_runs_back_along_its_own_side_is_refused() {
+    let refused = |points: &[Vec3]| {
+        let path = Path {
+            points,
+            pieces: &[],
+            tolerance: 0.0,
+            forward: true,
+        };
+        revolved(&[path], None, &about_z(360.0, 2, 8)).map(|built| poles(&built))
+    };
+    // Out to (20, 10) and halfway back along the same side: the two sides share the stretch
+    // from (15, 5) to (20, 10), not only their corner.
+    let retraced = [m(10.0, 0.0), m(20.0, 10.0), m(15.0, 5.0)];
+    assert_eq!(refused(&retraced), Err(Refused::MeetsItself));
+    // Back past where it set out, to (5, -5): the start (10, 0) lies on the second side.
+    let overshot = [m(10.0, 0.0), m(20.0, 10.0), m(5.0, -5.0)];
+    assert_eq!(refused(&overshot), Err(Refused::MeetsItself));
+    // The same run back from the other end: the first side lies on the second.
+    let reversed = [m(15.0, 5.0), m(20.0, 10.0), m(10.0, 0.0)];
+    assert_eq!(refused(&reversed), Err(Refused::MeetsItself));
+    // A turn of 179 degrees is a tight corner and no more. The first side heads at 45 degrees,
+    // so the second, 10 long, heads at 224 degrees, along (-cos 44°, -sin 44°) =
+    // (-0.719340, -0.694658), and ends at (12.806602, 3.053416); that end lies
+    // 10 sin 1° = 0.174524 from the first side.
+    let tight = [m(10.0, 0.0), m(20.0, 10.0), m(12.806_602, 3.053_416)];
+    assert_eq!(refused(&tight), Ok(0));
+}
+
 /// The curve of the smooth `pieces` through `points`, its chords up to 0.35 from it.
 fn smooth<'a>(points: &'a [Vec3], pieces: &'a [Piece], forward: bool) -> Path<'a> {
     Path {
