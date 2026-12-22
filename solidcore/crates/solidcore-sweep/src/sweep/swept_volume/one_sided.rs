@@ -30,8 +30,11 @@
 //! **The tolerance** `e` at a point is the larger of two, for a length `d` given: `N` that the
 //! motion's whole length turns into a step of at most `d` out of the solid (`n · v ≤ d`, `v` the
 //! motion's whole velocity), and `N` whose nought lies within `d` along the surface, by its
-//! derivative there. So where a piece is sorted wrongly at all, it is by a strip along a cut as
-//! narrow as `d`, or by less than `d` of motion.
+//! derivative there. It is measured at the point asked about, and what it bounds is `N` there. So a
+//! piece sorted wrongly somewhere has its least `N` within `d`, of width or of motion, at that point.
+//! That is no bound on the whole strip about it: where `|M|` or the slope of `N` varies over the
+//! patch, as beside a pole, the strip can be wider than `d` and `n · v` in it past `-d` (1.3e-3 wide
+//! and -2.2e-5 were measured for `d` = 2e-6).
 //!
 //! What is not shown is refused: a characteristic no cut follows, a cut that strays from it, a
 //! piece sorted by a point on the wrong side of either. Nothing is taken from a sample, and no
@@ -55,6 +58,9 @@ const MOST_HALVINGS: u32 = 40;
 /// The narrowest box (in a patch's `[0, 1]²`) `N`'s derivatives are read off its own
 /// coefficients over.
 const NARROW: f64 = 1e-3;
+/// A patch's `[0, 1]` with a hair of slack, so that a trim along its side is looked at from both
+/// sides, and one along the surface's own side is not lost to rounding.
+const UNIT: [f64; 2] = [-1e-9, 1.0 + 1e-9];
 /// How large the coefficients of the normal along a pole's side may be against its largest
 /// anywhere: rounding, no more. They are dropped, which is felt only within this share of the
 /// patch from the pole.
@@ -82,7 +88,7 @@ pub struct Piece {
 pub enum Unproved {
     /// Its surface or a trim has no form here.
     Kind,
-    /// A trim of the piece strays from the characteristic.
+    /// A trim of the piece strays from the characteristic, or off the surface.
     Trim(usize),
     /// Part of a piece moves the other way than it is sorted by.
     Inside(usize),
@@ -270,6 +276,11 @@ impl Field {
     fn local(&self, k: usize, x: Ivl) -> Ivl {
         let [a, b] = self.domain.get(k).copied().unwrap_or([0.0, 1.0]);
         (x - ivl(a)) / (ivl(b) - ivl(a))
+    }
+
+    /// Whether a box in the surface's parameters meets the patch, with [`UNIT`]'s slack.
+    fn near(&self, [u, v]: [Ivl; 2]) -> bool {
+        meets(self.local(0, u), UNIT) && meets(self.local(1, v), UNIT)
     }
 
     /// The box `b` of the patch in the surface's parameters.
@@ -463,12 +474,10 @@ impl Proof<'_> {
             first: [u1, v1],
             second: [u2, v2],
         } = t.net.over([a, b]);
-        let (lu, lv) = (f.local(0, u), f.local(1, v));
-        // a hair of slack, so a trim along the patch's side is looked at from both sides
-        let unit = [-1e-9, 1.0 + 1e-9];
-        if !meets(lu, unit) || !meets(lv, unit) {
+        if !f.near([u, v]) {
             return Ok(());
         }
+        let (lu, lv) = (f.local(0, u), f.local(1, v));
         let held = [[lu.lo, lu.hi], [lv.lo, lv.hi]];
         let small = lu.hi - lu.lo <= 0.5 && lv.hi - lv.lo <= 0.5;
         if small {
@@ -514,9 +523,8 @@ impl Proof<'_> {
 }
 
 /// Proves that the motion (checked) crosses each of `pieces`, the pieces of one face of `surface`
-/// (a spline surface, the trims in its parameters), the way the piece is sorted by, but for strips
-/// along its trims at most `length` wide or places it crosses by at most `length` over the whole
-/// motion (see the module's notes). `locate` tells the piece a point of the parameters lies inside
+/// (a spline surface, the trims in its parameters), the way the piece is sorted by, but for what
+/// the tolerance taken from `length` leaves (see the module's notes). `locate` tells the piece a point of the parameters lies inside
 /// (`None` outside them all, or on
 /// a trim); it is also asked with no point now and then, so that it can stop the proof (a cancel).
 ///
@@ -571,34 +579,29 @@ pub fn one_sided<E>(
         length,
         work: 0,
     };
-    // every piece lies in the box of its trims: one that meets no patch is not on this surface
-    let boxes: Vec<[Ivl; 2]> = (0..pieces.len())
-        .map(|i| {
-            trims
+    // a trim off every patch would be looked at from none
+    if let Some(t) = trims
+        .iter()
+        .find(|t| !fields.iter().any(|f| f.near(t.held)))
+    {
+        return Err(unproved(Unproved::Trim(t.piece)));
+    }
+    for f in &fields {
+        // only where some piece reaches: every piece lies in the box of its trims
+        let [du, dv] = f.domain;
+        let reaches = (0..pieces.len()).any(|i| {
+            let held = trims
                 .iter()
                 .filter(|t| t.piece == i)
                 .map(|t| t.held)
-                .reduce(|[a, b], [c, d]| [a.hull(c), b.hull(d)])
-                .unwrap_or([Ivl::whole(); 2])
-        })
-        .collect();
-    let on = |[u, v]: &[Ivl; 2], [du, dv]: [[f64; 2]; 2]| meets(*u, du) && meets(*v, dv);
-    let off = boxes
-        .iter()
-        .position(|b| !fields.iter().any(|f| on(b, f.domain)));
-    if let Some(i) = off {
-        return Err(unproved(Unproved::Inside(i)));
-    }
-    for f in &fields {
-        // only where some piece reaches
-        let [du, dv] = f.domain;
-        let reaches = boxes.iter().any(|b| on(b, f.domain));
+                .reduce(|[a, b], [c, d]| [a.hull(c), b.hull(d)]);
+            held.is_none_or(|[u, v]| meets(u, du) && meets(v, dv))
+        });
         if !reaches {
             continue;
         }
         for t in &trims {
-            let [u, v] = t.held;
-            if meets(u, du) && meets(v, dv) {
+            if f.near(t.held) {
                 proof.along(f, t, [0.0, 1.0], 0, &mut locate)?;
             }
         }
@@ -730,21 +733,29 @@ mod tests {
         assert!(cut_at(&plain, 0.25).is_err());
     }
 
-    /// A piece whose trims lie off the surface is not proved.
+    /// A piece with a trim off the surface is not proved, whether the others lie on it or not.
     #[test]
-    fn a_piece_off_the_surface_is_refused() {
+    fn a_trim_off_the_surface_is_refused() {
         let slide = Motion::Slide {
             by: [1.0, 0.0, 0.0],
         };
-        let pieces = [Piece {
-            along_normal: true,
-            trims: rectangle([2.0, 3.0], [0.0, 1.0]),
-        }];
-        let r = one_sided(&ridge(0.0), &slide, &pieces, 2e-6, |_| Ok::<_, ()>(None));
-        assert!(
-            matches!(r, Err(Failed::Unproved(Unproved::Inside(0)))),
-            "{r:?}"
-        );
+        let prove = |u: [f64; 2]| {
+            let pieces = [Piece {
+                along_normal: true,
+                trims: rectangle(u, [0.0, 1.0]),
+            }];
+            one_sided(&ridge(0.0), &slide, &pieces, 2e-6, |_| Ok::<_, ()>(None))
+        };
+        assert!(prove([0.6, 1.0]).is_ok());
+        // a side of the surface missed by rounding is still that side
+        assert!(prove([0.6, 1.0 + 1e-12]).is_ok());
+        for u in [[0.6, 3.0], [2.0, 3.0]] {
+            let r = prove(u);
+            assert!(
+                matches!(r, Err(Failed::Unproved(Unproved::Trim(0)))),
+                "{u:?} {r:?}"
+            );
+        }
     }
 
     /// The bump beside the crest has a closed characteristic of its own, inside the very grid cell
