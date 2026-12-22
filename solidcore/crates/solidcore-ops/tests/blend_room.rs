@@ -3891,21 +3891,24 @@ fn a_chamfer_keeping_a_low_step_s_foot_stops_at_a_notch() {
 /// that the rounds meet across every side: each edge is in two strips. What is left is n arcs of
 /// radius r about points d = R - r / cos t from the middle (t = pi / n), each from its corner's
 /// axis to the middle of the side: with the arc turning p = t + asin(d sin t / r) from the one to
-/// the other, the section is n (r^2 p + d r sin p).
+/// the other, the section is n (r^2 p + d r sin p). `want` is that times the height.
 #[test]
 fn every_upright_of_a_prism_is_rounded_so_wide_that_the_rounds_meet() {
     all_fixes();
-    for (n, circle, r, h) in [
-        (6, 10.0, 9.0, 40.0),
-        (5, 7.7, 6.3, 31.0),
-        (5, 7.7, 6.9, 20.0),
+    // the cosine and sine of a turn from one corner to the next
+    let root5 = det::sqrt(5.0);
+    let five = [(root5 - 1.0) / 4.0, det::sqrt(10.0 + 2.0 * root5) / 4.0];
+    let six = [0.5, det::sqrt(0.75)];
+    for (n, [c, s], circle, r, h, want) in [
+        (6, six, 10.0, 9.0, 40.0, 9347.442900254855),
+        (5, five, 7.7, 6.3, 31.0, 3765.81290120631),
+        (5, five, 7.7, 6.9, 20.0, 2352.321664715352),
     ] {
-        let t = std::f64::consts::PI / f64::from(n);
-        let at = |i: i32| {
-            let a = 2.0 * t * f64::from(i);
-            (circle * det::cos(a), circle * det::sin(a))
-        };
-        let pts: Vec<(f64, f64)> = (0..n).map(at).collect();
+        let mut pts: Vec<(f64, f64)> = vec![(circle, 0.0)];
+        for i in 1..n {
+            let (x, y) = pts[i - 1];
+            pts.push((x * c - y * s, x * s + y * c));
+        }
         let b = prism(&pts, h);
         let edges: Vec<usize> = pts
             .iter()
@@ -3920,9 +3923,6 @@ fn every_upright_of_a_prism_is_rounded_so_wide_that_the_rounds_meet() {
             Corners::Filled,
         )
         .unwrap_or_else(|e| panic!("{n} sides, {r}: {e:?}"));
-        let d = circle - r / det::cos(t);
-        let p = t + det::asin(d * det::sin(t) / r);
-        let want = h * f64::from(n) * (r * r * p + d * r * det::sin(p));
         let got = b.volume(1e-12).unwrap();
         assert!(
             (got - want).abs() < 1e-9 * want,
