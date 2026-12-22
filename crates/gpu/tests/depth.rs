@@ -73,7 +73,19 @@ fn session(script: &[(&str, serde_json::Value)]) -> Session {
 }
 
 fn picture(c: &Capturer, s: &Session, cam: &Camera, w: u32, h: u32) -> Vec<u8> {
-    c.rgba(&view::scene_with_guides(s, cam, &[], Guides { grid: false, axes: false }).unwrap(), cam, w, h).unwrap()
+    c.rgba(
+        &view::scene_with_guides(
+            s,
+            cam,
+            &[],
+            Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+        )
+        .unwrap(),
+        cam,
+        w,
+        h,
+    )
+    .unwrap()
 }
 
 fn differing(a: &[u8], b: &[u8]) -> usize {
@@ -858,7 +870,13 @@ fn a_body_standing_on_another_keeps_its_own_cap_seen_at_an_angle() {
                     let mut cam = view::home_camera(&s).unwrap();
                     (cam.target, cam.yaw, cam.pitch, cam.distance, cam.fov) = (case.camera.0, case.camera.1, case.camera.2, case.camera.3, fov);
                     // Without the origin's axes: the Z axis runs through the samples at x = 0.
-                    let scene = view::scene_with_guides(&s, &cam, &s.section, Guides { grid: false, axes: false }).unwrap();
+                    let scene = view::scene_with_guides(
+                        &s,
+                        &cam,
+                        &s.section,
+                        Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                    )
+                    .unwrap();
                     let img = c.rgba(&scene, &cam, 400, 400).unwrap();
                     let vp = cam.view_proj(1.0, scene.radius);
                     let at = |p: Vec3| {

@@ -62,10 +62,11 @@ pub enum Kind {
     ExportMesh,
     /// Export a sheet of the open drawing to a file or a control-channel reply.
     ExportSheet,
-    /// File › Export and a body's right-click Export… (`file.export`, `file_load::export`). With
+    /// File › Export and a body's right-click Export… (`file.export`, or `file.export_step`
+    /// when writing saved selections as face names). With
     /// `status_error`, a failure is said again on the status line after the command's own
     /// message, as File › Export always said it; the right-click one leaves the command's.
-    Export { status_error: bool },
+    Export { command: &'static str, status_error: bool },
     /// Read the active design's linked designs again (`component.update_links`, with the
     /// request's options: `component` or `components` reads only those links).
     UpdateLinks,
@@ -272,7 +273,7 @@ impl Request {
             // Printing writes the whole drawing's PDF that asks for actual size.
             Kind::ExportSheet if self.print => ("drawing.print", Value::Object(self.options.clone())),
             Kind::ExportSheet => ("drawing.export", Value::Object(self.options.clone())),
-            Kind::Export { .. } => ("file.export", self.params()),
+            Kind::Export { command, .. } => (command, self.params()),
             Kind::UpdateLinks => ("component.update_links", Value::Object(self.options.clone())),
             Kind::ReloadCloud => ("pointcloud.reload", Value::Object(self.options.clone())),
         }
@@ -706,6 +707,10 @@ impl FileLoad {
     pub fn features(&self) -> Option<(usize, usize)> {
         self.running.as_ref().map(Running::features)
     }
+    /// An importer's refusal waits to be acknowledged in its window.
+    pub(crate) fn has_refusal(&self) -> bool {
+        !self.refusals.is_empty()
+    }
     /// No active or queued request; cancelled import workers may still be unwinding.
     pub fn idle(&self) -> bool {
         self.running.is_none() && self.waiting.is_empty() && self.queued.is_empty()
@@ -905,12 +910,18 @@ pub fn begin(app: &mut SolveApp, path: &str, insert: bool) {
     if crate::import_options::ask(app, path, insert) {
         return;
     }
-    let mut request = Request::new(path, if insert { Kind::Insert } else { Kind::Open });
-    if !insert && app.preferences.verify_opened_designs && solidcraft_engine::io::is_design_path(path) {
+    let request = if insert { Request::new(path, Kind::Insert) } else { open_request(app, path) };
+    let _ = begin_request(app, request);
+}
+
+/// The request that opens `path` as a person's own open does: a design with the Verify preference.
+pub(crate) fn open_request(app: &SolveApp, path: &str) -> Request {
+    let mut request = Request::new(path, Kind::Open);
+    if app.preferences.verify_opened_designs && solidcraft_engine::io::is_design_path(path) {
         request.options.insert("verify".into(), json!(true));
         request.auto_verify = true;
     }
-    let _ = begin_request(app, request);
+    request
 }
 
 /// Insert PCB: insert the board the picked `path` is, or belongs to, beside the window. A KiCad
@@ -1146,8 +1157,12 @@ fn report_export(app: &mut SolveApp, request: &Request, result: &Value) {
 /// was: with a save under way, a file operation holding the design ("Wait for files to open"), or
 /// a tab showing its saved model while it rebuilds, it goes through `run`.
 pub(crate) fn export(app: &mut SolveApp, path: &str, params: Value, status_error: bool) {
+    export_command(app, path, "file.export", params, status_error);
+}
+
+pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static str, params: Value, status_error: bool) {
     let Value::Object(options) = params else { return };
-    let mut request = Request::new(path, Kind::Export { status_error });
+    let mut request = Request::new(path, Kind::Export { command, status_error });
     request.options = options;
     if app.saving.is_some() || crate::edit_in_place::saving_finish_host(app) || app.file_load_holds() || app.session.provisional {
         let (command, params) = request.command();
@@ -1164,10 +1179,10 @@ pub(crate) fn export(app: &mut SolveApp, path: &str, params: Value, status_error
     let _ = begin_request(app, request);
 }
 
-/// What File › Export and the right-click Export… say once `file.export` has run: where the file
+/// What File › Export and the right-click Export… say once the export has run: where the file
 /// went with its warnings ([`crate::toolbar::exported`]), and for File › Export a failure again.
 fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>) {
-    let Kind::Export { status_error } = request.kind else { return };
+    let Kind::Export { status_error, .. } = request.kind else { return };
     match r {
         Ok(result) => crate::toolbar::exported(app, &request.path, result),
         Err(e) if status_error => app.set_status(e.clone(), true),
@@ -2995,6 +3010,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     }
                     let r = Ok(made.result);
                     app.finish_command(id, &r);
+                    crate::open_meshing::resume_if_cold(app, true);
                     // The reload is its own undo step: the open card folds only what comes after it.
                     if request.kind == Kind::ReloadCloud
                         && let Some(panel) = app.tree.cloud_panel.as_mut()
@@ -4466,6 +4482,10 @@ M30
         ]);
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 L10 0 L10 10"/></svg>"#;
         for (file, text) in [("outline.DXF", dxf.as_str()), ("outline.SVG", svg)] {
+            // A dropped SVG asks for its placement while import options are asked
+            // (`a_dropped_svg_is_placed_as_insert_svg_or_file_open_places_it`); here it goes in as
+            // drawn, as a DXF does.
+            h.app.preferences.ask_import_options = !file.ends_with("SVG");
             h.app.run("file.new", json!({})).unwrap();
             h.app.run("sketch.create", json!({"plane":"YZ"})).unwrap();
             h.app.run("sketch.finish", json!({})).unwrap();
@@ -4503,6 +4523,266 @@ M30
             h.app.insert_path(&path);
             assert_eq!(h.app.session.doc.sketch(new_id).unwrap().curves.len(), 4);
         }
+    }
+
+    /// A dropped SVG shows the SVG placement window first (#34522): File Open's into an empty
+    /// design and over Home, and Insert SVG's into a design it joins, the sketch being edited
+    /// included (its drawing tool ended, as the command ends it). The design is unchanged before
+    /// OK, and Cancel leaves it unchanged. The host's Open dialog never shows for a drop, and the
+    /// next Insert SVG shows it again. An SVG dropped with another file goes in as drawn, as
+    /// before: two placements at once would replace each other.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_dropped_svg_is_placed_as_insert_svg_or_file_open_places_it() {
+        use crate::dialogs::Kind;
+        use crate::dialogs_insert_drawing::{Align, Destination, Place};
+        use crate::scenario::Harness;
+
+        #[derive(Debug)]
+        struct Dropped(std::path::PathBuf);
+        impl egui::DroppedFile for Dropped {
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                std::fs::read(&self.0).map_err(|e| e.to_string())
+            }
+        }
+
+        let mut h = Harness::new();
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = asked.clone();
+        h.app.services.pick_open = Some(Box::new(move |_| {
+            seen.set(seen.get() + 1);
+            Box::pin(std::future::ready(None))
+        }));
+        assert!(h.app.preferences.ask_import_options, "asked by default");
+        // A rectangle (4 lines) and a triangle (3 lines), so each file's curves can be told apart.
+        let path = h.dir.join("plate.SvG").to_string_lossy().into_owned();
+        let other = h.dir.join("wedge.svg").to_string_lossy().into_owned();
+        std::fs::write(
+            &path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &other,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><path d="M0 0 L10 0 L5 8 Z"/></svg>"#,
+        )
+        .unwrap();
+        let placed = |h: &mut Harness, file: &str| -> Place {
+            h.step(&json!({"until": {"dialog": "InsertDrawing"}})).unwrap();
+            let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the SVG placement window is open") };
+            assert_eq!(p.path, file);
+            p.clone()
+        };
+        let curves = |h: &Harness| h.app.session.active_sketch.and_then(|id| h.app.session.doc.sketch(id).ok()).map_or(0, |s| s.curves.len());
+
+        // An empty design, the file dropped on the window: File Open's placement, at the file's
+        // own origin.
+        h.app.home.open = false;
+        let (before, design) = (h.app.session.doc.to_json(), h.app.session.document_id.clone());
+        h.drop_files(egui::pos2(600.0, 400.0), vec![std::sync::Arc::new(Dropped(path.clone().into())) as egui::DroppedFileHandle]);
+        let p = placed(&mut h, &path);
+        assert_eq!((p.destination, p.align), (Destination::Open { from_home: false }, Align::Origin));
+        assert_eq!((h.app.session.doc.to_json(), h.app.docs.count()), (before.clone(), 1), "the design is unchanged before OK");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none() && h.app.file_load.idle());
+        assert_eq!((h.app.session.doc.to_json(), h.app.session.document_id.clone()), (before, design), "Cancel leaves it unchanged");
+        h.app.drop_path(&path);
+        placed(&mut h, &path);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.name, "plate");
+        assert!(h.app.session.path.is_none() && h.app.session.is_dirty(), "a new, unsaved design");
+        assert_eq!(h.app.session.world_state().unwrap().sketches[0].sketch.curves.len(), 4);
+
+        // Home over an empty design: Cancel goes back to Home.
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.home.open = true;
+        h.app.drop_path(&path);
+        let p = placed(&mut h, &path);
+        assert_eq!(p.destination, Destination::Open { from_home: true });
+        assert!(!h.app.home.open, "the window shows over the design area");
+        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none() && h.app.home.open, "Cancel goes back to Home");
+
+        // Home over a design with a body: File Open's placement too, not an insert into the design
+        // Home hides; Cancel goes back to Home and leaves the design unchanged.
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        h.settle();
+        let before = h.app.session.doc.to_json();
+        h.app.home.open = true;
+        h.app.drop_path(&path);
+        assert_eq!(placed(&mut h, &path).destination, Destination::Open { from_home: true });
+        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none() && h.app.home.open, "Cancel goes back to Home");
+        assert_eq!(h.app.session.doc.to_json(), before, "the design Home hides is unchanged");
+
+        // A design with a body and no sketch: Insert SVG's placement, about the drawing's middle;
+        // OK puts the drawing in a new sketch on XY, as Insert SVG does.
+        h.app.home.open = false;
+        let features = h.app.session.doc.features.len();
+        h.app.drop_path(&path);
+        let p = placed(&mut h, &path);
+        assert_eq!((p.destination, p.align), (Destination::Insert, Align::Middle));
+        assert_eq!(h.app.session.doc.to_json(), before, "the design is unchanged before OK");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.features.len(), features + 1);
+        let id = h.app.session.active_sketch.expect("the drawing's sketch is being edited");
+        assert_eq!(h.app.session.model.state().sketch(id).unwrap().plane, cad_values::Plane::XY);
+        assert_eq!(curves(&h), 4);
+
+        // The sketch being edited, with a drawing tool on: the tool ends and the drawing goes into
+        // that sketch.
+        h.app.start("sketch.line");
+        assert!(h.app.tool.is_some());
+        h.app.drop_path(&other);
+        let p = placed(&mut h, &other);
+        assert_eq!(p.destination, Destination::Insert);
+        assert!(h.app.tool.is_none(), "the drop ends the drawing tool, as Insert SVG does");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert_eq!((h.app.session.active_sketch, curves(&h)), (Some(id), 7));
+
+        // Two files in one drop: each goes in as drawn, into the sketch being edited.
+        h.app.drop_paths(&[path.clone(), other.clone()]);
+        h.settle();
+        assert!(h.app.dialog.is_none() && h.app.insert_read.is_none(), "no placement for a drop of several files");
+        assert_eq!((h.app.session.active_sketch, curves(&h)), (Some(id), 14));
+
+        // The host's Open dialog was never shown for a drop; Insert SVG shows it again.
+        assert_eq!(asked.get(), 0);
+        h.app.start("sketch.insert_svg");
+        assert_eq!(asked.get(), 1, "a later Insert SVG asks for its file");
+    }
+
+    /// A file dropped while an earlier dropped SVG is read for its placement window, or placed in
+    /// it, is refused with a message naming that SVG: going in, it could open a design or start a
+    /// sketch and so cancel the placement. Once the SVG is placed or cancelled, a drop goes in
+    /// again, here as a placement of its own, as it does once its read is cancelled. A feature
+    /// editor still opening keeps the drop's direct import (#34522).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_drop_is_refused_while_a_dropped_svg_is_placed() {
+        use crate::dialogs::Kind;
+        use crate::dialogs_insert_drawing::Destination;
+        use crate::scenario::Harness;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("plate.svg").to_string_lossy().into_owned();
+        let other = h.dir.join("wedge.svg").to_string_lossy().into_owned();
+        std::fs::write(
+            &path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &other,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><path d="M0 0 L10 0 L5 8 Z"/></svg>"#,
+        )
+        .unwrap();
+        let placed = |h: &mut Harness, file: &str| -> Destination {
+            h.step(&json!({"until": {"dialog": "InsertDrawing"}})).unwrap();
+            let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the SVG placement window is open") };
+            assert_eq!(p.path, file);
+            p.destination
+        };
+        let refused = |h: &mut Harness| {
+            h.app.status = None;
+            let before = h.app.session.doc.to_json();
+            h.app.drop_path(&other);
+            let expected = tr!("ui.drop_finish_svg_placement", placing = "plate.svg");
+            assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *text == expected && *error), "{:?}", h.app.status);
+            assert!(h.app.file_load.idle(), "the refused file is not read");
+            assert_eq!(h.app.session.doc.to_json(), before);
+        };
+        let curves = |h: &Harness| h.app.session.active_sketch.and_then(|id| h.app.session.doc.sketch(id).ok()).map_or(0, |s| s.curves.len());
+
+        // An empty design: refused while the first file is read; once it is cancelled, the second
+        // gets its own window.
+        h.app.drop_path(&path);
+        assert!(h.app.insert_read.is_some(), "the first file is being read for its placement");
+        refused(&mut h);
+        assert_eq!(placed(&mut h, &path), Destination::Open { from_home: false });
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+        h.app.drop_path(&other);
+        assert_eq!(placed(&mut h, &other), Destination::Open { from_home: false });
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.name, "wedge");
+        assert_eq!(h.app.session.world_state().unwrap().sketches[0].sketch.curves.len(), 3);
+
+        // A design with a body and no sketch: refused while the first window is open; after its OK
+        // made a sketch, the second goes into that sketch.
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        h.settle();
+        h.app.drop_path(&path);
+        assert_eq!(placed(&mut h, &path), Destination::Insert);
+        refused(&mut h);
+        assert_eq!(h.app.session.active_sketch, None);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        let id = h.app.session.active_sketch;
+        assert!(id.is_some());
+        h.app.drop_path(&other);
+        assert_eq!(placed(&mut h, &other), Destination::Insert);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert_eq!((h.app.session.active_sketch, curves(&h)), (id, 7));
+
+        // With "Keep work when switching designs" on, the window put aside with its design is
+        // still the dropped one when that design is shown again.
+        h.app.preferences.keep_work_on_tab_switch = true;
+        h.app.drop_path(&path);
+        placed(&mut h, &path);
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none() && crate::dialogs_insert_drawing::dropped_placing(&h.app).is_none(), "the other design has none");
+        crate::documents::switch(&mut h.app, 0);
+        h.frames(2);
+        assert_eq!(placed(&mut h, &path), Destination::Insert, "the window is back with its design");
+        refused(&mut h);
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+
+        // A placement started from the menu is not a dropped one: no drop is refused for it.
+        h.step(&json!({"choose_file": other})).unwrap();
+        h.app.start("sketch.insert_svg");
+        assert_eq!(placed(&mut h, &other), Destination::Insert);
+        assert_eq!(crate::dialogs_insert_drawing::dropped_placing(&h.app), None);
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+
+        // A dropped read cancelled from the operations panel refuses nothing while its worker
+        // finishes: the next drop replaces it with a placement of its own.
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.drop_path(&path);
+        h.app.insert_read.as_mut().expect("the first file is being read").cancel();
+        assert_eq!(crate::dialogs_insert_drawing::dropped_placing(&h.app), None);
+        h.app.drop_path(&other);
+        assert_eq!(placed(&mut h, &other), Destination::Open { from_home: false });
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+
+        // A feature editor still opening: the drop does not start a placement it could replace.
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        h.settle();
+        let feature = h.app.session.doc.features[0].id;
+        h.app.prepare_feature_edit(feature, 0, None);
+        assert!(h.app.pending_feature_edit.is_some());
+        h.app.drop_path(&path);
+        assert!(h.app.insert_read.is_none() && h.app.dialog.is_none(), "no placement while the editor opens");
+        assert!(!h.app.file_load.idle(), "the file goes in directly, as before");
+        assert_eq!(crate::dialogs_insert_drawing::dropped_placing(&h.app), None);
     }
 
     #[test]
@@ -5158,8 +5438,8 @@ M30
             ..Default::default()
         };
         let picture = saved_picture(preview).unwrap().picture;
-        assert_eq!(picture.size, solidcraft_engine::thumbnail::SIZE);
-        assert!(picture.pixels.iter().any(|p| u16::from(p.r()) > u16::from(p.g()) * 2));
+        assert_eq!(picture.resolution(), solidcraft_engine::thumbnail::SIZE);
+        assert!(picture.pixels().iter().any(|p| u16::from(p.r()) > u16::from(p.g()) * 2));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

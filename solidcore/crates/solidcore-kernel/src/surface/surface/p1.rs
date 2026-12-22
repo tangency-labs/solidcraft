@@ -307,7 +307,7 @@ pub fn evaluate_1st_derivatives<S: SurfaceEvaluate + ?Sized>(
     u_side: Side,
     v_side: Side,
 ) -> Result<(Point3, Vec3, Vec3)> {
-    if let Some([point, du, dv]) = surface.first_partials(k, uv)? {
+    if let Some([point, du, dv]) = surface.first_partials(k, uv, u_side, v_side)? {
         return Ok((point, du, dv));
     }
     let m = surface.evaluate(k, uv, 1, 1, side_flags(u_side, v_side, true))?;
@@ -349,6 +349,18 @@ pub fn evaluate_2nd_derivatives<S: SurfaceEvaluate + ?Sized>(
     u_side: Side,
     v_side: Side,
 ) -> Result<SecondDerivatives> {
+    let mut fast = [[Vec3::ZERO; 3]; 3];
+    if surface.second_partials_into(k, uv, u_side, v_side, true, &mut fast)? {
+        let [[point, dv, dvv], [du, duv, _], [duu, _, _]] = fast;
+        return Ok(SecondDerivatives {
+            point,
+            du,
+            dv,
+            duv,
+            duu,
+            dvv,
+        });
+    }
     let m = surface.evaluate(k, uv, 2, 2, side_flags(u_side, v_side, true))?;
     Ok(SecondDerivatives {
         point: at_checked(&m, 0, 0)?,
@@ -3996,11 +4008,18 @@ pub fn find_uv_curve_ivl_in_domain<O: SolutionObject>(
             // became a point, and the body a chord polygon). "Wholly inside" is checked at
             // both ends and three points between: a piece whose midpoint alone is within the
             // tolerance can still run outside, and is kept as it was, never joined.
+            // "Inside" allows the kernel's UV point tolerance, `EFF_ZERO_SQRT * (1 + |uv|)`, the
+            // one the offset's caller accepts the same curve with (its midpoint test and
+            // `uv_piece_in_domain`), not the splits' `scaled_zero`: a fitted trim that runs
+            // along a side strays outside by its fitting noise (1e-10) between its knots, and
+            // cutting it there kept half its edge (#33275). A piece that leaves the domain by
+            // more is still kept alone.
             let inside = |a: f64, b: f64| -> Result<bool> {
                 for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
                     let q = uv_curve.evaluate_point(k, a + t * (b - a))?;
+                    let tolerance = EFF_ZERO_SQRT * (1.0 + q.max_dimension());
                     if !trim_domain
-                        .contains_point_dist(Point2::new(q.x, q.y), scaled_zero)
+                        .contains_point_dist(Point2::new(q.x, q.y), tolerance)
                         .0
                     {
                         return Ok(false);
