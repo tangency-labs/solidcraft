@@ -301,7 +301,11 @@ impl DragMotions {
         let origin_moves = s.visibility.shown_component_origins.iter().any(|path| path.iter().any(|o| self.moved.contains(o)));
         self.stale = origin_moves
             || self.world.sketches.iter().any(|sk| solidcraft_engine::view::sketch_shown(s, sk.feature) && moves_with(sk.feature))
-            || self.world.construct.iter().any(|c| s.construction_visible(&c.name) && moves_with(c.feature));
+            || self
+                .world
+                .construct
+                .iter()
+                .any(|c| s.construct_visible(c.feature, &c.name) && moves_with(solidcraft_engine::doc::construct::made_by(c.feature)));
         self.carriers = carriers;
         self.shown = shown;
         self.scene = app.viewport.key;

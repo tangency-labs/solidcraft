@@ -1722,7 +1722,7 @@ impl Document {
             }
             // The identity is a rigid motion, so the placement needs no check.
             // [`Document::allocate_model_id`], on the counter borrowed apart from the occurrences.
-            let id = Document::take_id(next_id, 1)?;
+            let id = Document::take_model_id(next_id)?;
             let count = counts.entry(component).or_default();
             let next = *count + 1;
             *count = next;

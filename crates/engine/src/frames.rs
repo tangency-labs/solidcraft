@@ -1088,36 +1088,18 @@ impl Mapper<'_> {
         // first (#11258), never the first plane of that name in the timeline. A name several
         // planes share is left for the command to refuse.
         let is_plane = |f: &solidcraft_doc::Feature| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionPlane { .. });
-        let named = match self.s.doc.find_one_feature_in(&name, Some(self.s.active_component), is_plane) {
-            Ok(found) => found,
-            Err(_) => return None,
-        };
-        // A pattern's copy of a plane (#26900), in its pattern's component.
+        // A pattern's copy of a plane too (#26900), in its pattern's component.
         let state = self.s.model.state();
-        // Found as the command finds it (`plane_param`); a name several share is the command's to refuse.
-        let plane_copy = |g: &solidcraft_doc::construct::ConstructGeom| matches!(g, solidcraft_doc::construct::ConstructGeom::Plane(_));
-        let copy = || {
-            let id = crate::cmd::copy_named(self.s, &name, plane_copy, "").ok()??;
-            Some((self.s.doc.feature(solidcraft_doc::construct::made_by(id))?, id))
-        };
-        let (named, at) = match named {
-            Some(f) => (Some(f), f.id),
-            None => match copy() {
-                Some((pattern, id)) => (Some(pattern), id),
-                None => match self.s.doc.find_feature(&name) {
-                    Some(f) => (Some(f), f.id),
-                    None => (None, 0),
-                },
-            },
-        };
+        let named = self.s.doc.find_one_construction(&state, &name, Some(self.s.active_component), is_plane).ok()?;
         let (source, plane) = match named {
-            Some(f) if is_plane(f) || at != f.id => {
+            Some(id) => {
+                let f = self.s.doc.feature(solidcraft_doc::construct::made_by(id))?;
                 let source =
                     if f.component == self.s.active_component { self.f.active } else { self.s.placed_document().component_transform(f.component) };
                 if alike(&source, &target) {
                     return None;
                 }
-                let found = state.construct.iter().find(|c| c.feature == at).and_then(|c| match &c.geom {
+                let found = state.construct.iter().find(|c| c.feature == id).and_then(|c| match &c.geom {
                     solidcraft_doc::construct::ConstructGeom::Plane(p) => Some(*p),
                     _ => None,
                 });
@@ -1132,7 +1114,7 @@ impl Mapper<'_> {
                 }
             }
             // Not a plane: the command refuses it.
-            Some(_) => return None,
+            None if self.s.doc.find_feature(&name).is_some() => return None,
             None => match cad_values::Plane::named(&name) {
                 Some(p) => {
                     if alike(&self.f.active, &target) {

@@ -3735,7 +3735,11 @@ mod tests {
             return Err(DocError::Invalid("an occurrence's placement must be a rigid motion (no scaling or mirroring) within 1e9 mm".into()));
         }
         let id = d.next_id.max(1);
-        d.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        // The ids past the feature ids are a pattern's copies' (#26900).
+        if id > crate::MAX_FEATURE_ID {
+            return Err(DocError::Invalid("too many items in the design".into()));
+        }
+        d.next_id = id + 1;
         let cname = d.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
         let next = d.occurrences.iter().filter(|o| o.component == component).count() + 1;
         let free = |k: &usize| {
@@ -3867,7 +3871,7 @@ mod tests {
             d.occurrences.push(occurrence(500 + i, component, parent, name));
         }
         d.next_id = match draw.below(10) {
-            0 => u64::MAX - draw.below(3),
+            0 => crate::MAX_FEATURE_ID + 1 - draw.below(3),
             1 => 0,
             _ => 600 + draw.below(3),
         };

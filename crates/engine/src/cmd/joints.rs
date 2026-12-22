@@ -1355,8 +1355,8 @@ fn own_plane(s: &Session, occurrence: u64, name: &str) -> solidcraft_doc::PlaneR
 }
 
 /// The construction plane or axis named exactly `name`, by the one rule every name lookup follows
-/// (#11258, #28953): `component`'s own first, then any; a name several share is refused with
-/// their feature ids.
+/// (#11258, #28953): `component`'s own first, then any, then the one whose id `name` is; a name
+/// several share is refused with their ids.
 fn construct_named<'a>(
     s: &Session,
     st: &'a solidcraft_doc::ModelState,
@@ -1369,10 +1369,10 @@ fn construct_named<'a>(
         named.iter().copied().filter(|c| s.doc.construction_component(c.feature) == Some(component)).collect();
     match (&own[..], &named[..]) {
         ([c], _) | ([], [c]) => Ok(Some(*c)),
-        ([], []) => Ok(None),
+        ([], []) => Ok(name.parse::<u64>().ok().and_then(|id| st.construct.iter().find(|c| c.feature == id))),
         ([], several) | (several, _) => {
             let ids = several.iter().map(|c| c.feature.to_string()).collect::<Vec<_>>().join(", ");
-            Err(bad(cmd, format!("several planes or axes are called `{name}` (features {ids}): give the occurrence it is on")))
+            Err(bad(cmd, format!("several planes or axes are called `{name}` (features {ids}): give the occurrence it is on, or its id")))
         }
     }
 }

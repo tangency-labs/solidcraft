@@ -25484,8 +25484,8 @@ pub(crate) fn mirror_matrix(pl: &Plane) -> Mat {
 /// The most copies one pattern makes (the original included), and so one mirror or pattern step
 /// of nested ones; perforated plates and perfboard grids need a few thousand (#3042).
 pub const MAX_PATTERN_INSTANCES: usize = 10_000;
-/// The most construction geometry, copies included, a design builds (#26900).
-const MAX_CONSTRUCTION: usize = 100_000;
+/// The most copies of construction geometry the patterns of a design make (#26900).
+const MAX_CONSTRUCTION_COPIES: usize = 100_000;
 const MAX_INSTANCES: usize = MAX_PATTERN_INSTANCES;
 
 const PATTERN_SPACING_COORDINATE_RANGE: &str = "A pattern copy would lie beyond the supported coordinate range. Reduce the spacing or count.";
@@ -27312,7 +27312,11 @@ fn source_pattern_transforms(
                 if bodies.is_empty() && !features.is_empty() && features.iter().all(|id| doc.feature(id.0).is_some_and(|f| f.suppressed)) {
                     return Ok(Vec::new());
                 }
-                Some((pattern_seed_center(doc, vals, st, component, features, bodies, placements, copier)?, construction_state(doc, st, component)?))
+                let at = match construction_seed(doc, st, features) {
+                    Some(at) => at,
+                    None => pattern_seed_center(doc, vals, st, component, features, bodies, placements, copier)?,
+                };
+                Some((at, construction_state(doc, st, component)?))
             } else {
                 None
             };
@@ -29107,18 +29111,37 @@ fn construction_seed(doc: &Document, st: &ModelState, features: &[FeatureId]) ->
     })
 }
 
+/// The option for body copies pattern `kind` is saved with, if any.
+fn saved_body_option(kind: &FeatureKind) -> Option<&'static str> {
+    use crate::PatternKind as P;
+    let FeatureKind::Pattern { join, body_name_template, pattern, .. } = kind else { return None };
+    let (P::Rectangular { skip, skip_members, .. } | P::Circular { skip, skip_members, .. } | P::Path { skip, skip_members, .. }) = pattern;
+    let saved = [
+        ("join", *join),
+        ("body_name_template", body_name_template.is_some()),
+        ("skip", !skip.is_empty()),
+        ("skip_members", !skip_members.is_empty()),
+    ];
+    saved.into_iter().find(|(_, given)| *given).map(|(option, _)| option)
+}
+
 /// Pattern `f` of construction geometry (#26900): each copy of each of `features` is construction
 /// geometry of its own, known by its copy id ([`crate::construct::copy_id`]) and named after its
 /// source and instance, "Plane1 (2)". The sources are of the pattern's own component.
 fn pattern_constructions(doc: &Document, vals: &BTreeMap<String, Value>, st: &mut ModelState, f: &Feature, features: &[FeatureId]) -> Result<()> {
+    // Kept from when the pattern copied bodies: an edit can change what it copies.
+    if let Some(option) = saved_body_option(&f.kind) {
+        return Err(DocError::Invalid(format!("`{option}` is for bodies: a pattern of construction geometry makes construction geometry")));
+    }
     let mats = own_copies(doc, vals, st, f)?;
     // As many as a copy's id holds.
     if mats.len() >= crate::construct::MAX_COPIES {
         return Err(DocError::Invalid(format!("a pattern makes at most {} copies of construction geometry", crate::construct::MAX_COPIES - 1)));
     }
-    // And as many as a design holds, so a file of many patterns of one plane stays small.
-    if st.construct.len() + mats.len() > MAX_CONSTRUCTION {
-        return Err(DocError::Invalid(format!("a design holds at most {MAX_CONSTRUCTION} pieces of construction geometry")));
+    // Each feature makes one construction, a pattern many: a file of many patterns stays small.
+    let made = st.construct.iter().filter(|c| crate::construct::copy_of(c.feature).is_some()).count();
+    if made + mats.len() > MAX_CONSTRUCTION_COPIES {
+        return Err(DocError::Invalid(format!("the patterns of a design make at most {MAX_CONSTRUCTION_COPIES} copies of construction geometry")));
     }
     let mut copies = Vec::with_capacity(mats.len() * features.len());
     for (k, id) in features.iter().enumerate() {
