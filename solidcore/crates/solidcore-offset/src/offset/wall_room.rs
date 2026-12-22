@@ -371,8 +371,8 @@ pub struct ThickWall {
 }
 
 /// Where taking the feature `feature` off `b` leaves the wall under it thickest, when that is
-/// thicker than asked, `None` when no such place is found (solidcraft#36479): `base` is `b` without the feature, closed by the faces `caps` over its
-/// footprint. The hollow of `base` ends `wall` under a cap, as if the outside were there. That
+/// thicker than asked, `None` when no such place is found (solidcraft#36479): `base` is `b`
+/// without the feature, closed by the faces `caps` over its footprint. The hollow of `base` ends `wall` under a cap, as if the outside were there. That
 /// is the hollow of `b` only under a footprint no wider than two walls, where the walls of the
 /// feature's own sides meet. Under a wider one the hollow rises into the feature.
 ///

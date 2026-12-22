@@ -4242,10 +4242,11 @@ pub fn certify_regular_on(
     certify_regular_counted(k, s, d, uv_box, face, least, &mut 0)
 }
 
-/// [`certify_regular_on`] (over the whole box where `face` is `None`) with its whole budget spent before it gives up: it goes on past a
-/// point where the normal vanishes (#3767), so it names a fold elsewhere on the face that
-/// [`certify_regular_on`] leaves unnamed there. Seconds, not milliseconds, on such a face: for
-/// a caller whose answer turns on whether the face folds (solidcraft#36479).
+/// [`certify_regular_on`] (over the whole box where `face` is `None`) with its whole budget
+/// spent before it gives up: it goes on past a point where the normal vanishes (#3767), so it
+/// names a fold elsewhere on the face that [`certify_regular_on`] leaves unnamed there. Seconds,
+/// not milliseconds, on such a face: for a caller whose answer turns on whether the face folds
+/// (solidcraft#36479).
 ///
 /// # Errors
 ///
