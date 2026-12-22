@@ -9,8 +9,8 @@
 //! close up make a solid. An offset SMLib cannot make (one that would fold a face over) is its
 //! error. With [`OffsetRecord::Definition`] a spline face's offset is a certified net that keeps the
 //! offset as its definition (base, distance, bound). With [`OffsetRecord::Net`] ([`offset_surface`]),
-//! or with no certified sheet it can keep (a crease inside the face, or a knot where it is only C0),
-//! it is a net fitted to the offset, as every offset face was before #32919, and the body names it
+//! or with no certified sheet it can keep (a crease inside the face, or a knot where it is only C0,
+//! unless it is a face of revolution, whose net is its circles turned), it is a net fitted to the offset, as every offset face was before #32919, and the body names it
 //! ([`Body::fitted_faces`]).
 
 use crate::body::Body;
