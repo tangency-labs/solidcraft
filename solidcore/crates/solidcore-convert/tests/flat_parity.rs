@@ -493,6 +493,15 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
             set(&[".edges[*].curve.end[*]"]),
             &["assemblies/cov-contact-check-touching-faces-do-not-overlap.json:b725"],
         ),
+        // six blend faces of a cut wall, each on a part of its net (face 10 on u 629.5 to 764.0 of
+        // 299.2 to 767.6; the other corpus blends span their nets whole). Adopting the
+        // definition (`procedural_blend::convert::adopt_definitions`) sets the face's surface
+        // again, and `SetSurface` gives the face its surface's natural domain, the whole net's.
+        // The trims are kept as they were, so the face is the same; only its box is wider
+        (
+            set(&[".faces[*].domain[*][*]"]),
+            &["fillets/t7073-chamfer-holds-its-setback-along-a-cut-across-an-s-wall.json:b73"],
+        ),
     ];
     let mut out = BTreeMap::new();
     for (classes, bodies) in groups {
