@@ -269,6 +269,7 @@ const ANSWERING: &[&str] = &[
     "face_section",
     "loft",
     "sweep_stations",
+    "sweep_stations_miss",
     "loft_to_point",
     "loft_to_point_tangent",
     "loft_to_point_through",
@@ -470,6 +471,10 @@ fn every_entry_point_answers() {
     says("loft", Brep::loft(&[lines.clone(), lifted], 1, true));
     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     says("sweep_stations", Brep::sweep_stations(&lines, &[Affine { m: i3, t: [0.0; 3] }, Affine { m: i3, t: [0.0, 0.0, 2.0] }], Ends::Capped));
+    says(
+        "sweep_stations_miss",
+        Brep::sweep_stations_miss(&lines, &[lines.len()], &[Affine { m: i3, t: [0.0; 3] }, Affine { m: i3, t: [0.0, 0.0, 2.0] }], &[]),
+    );
     says("loft_to_point", Brep::loft_to_point(&lines, p(5.0, 5.0, 12.0)));
     says("loft_to_point_tangent", Brep::loft_to_point_tangent(&lines, p(5.0, 5.0, 12.0)));
     // The base twice, at one height: its own refusal.

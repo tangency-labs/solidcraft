@@ -255,6 +255,16 @@ impl Brep {
         r
     }
 
+    /// How far the skin [`Brep::sweep_stations`] would make through the `coarse` stations misses
+    /// each of `samples`, the stations it leaves out: `(span, share, map)` is the map `share`
+    /// of the way from coarse station `span` to the next. The mean along the sweep of the
+    /// farthest any control point of the profile is from where its map puts it. `loops` is how
+    /// many of the profile's curves make each loop: the skin parametrises each loop's points
+    /// together.
+    pub fn sweep_stations_miss(profile: &[Curve], loops: &[usize], coarse: &[Affine], samples: &[(usize, f64, Affine)]) -> Result<f64> {
+        core::sweep::sweep_station_miss(profile, loops, coarse, samples)
+    }
+
     /// A loft from the planar `section` (one closed loop of lines, in order) to the point `apex`
     /// off its plane: a pyramid, its base the section and a triangle on each line.
     pub fn loft_to_point(section: &[Curve], apex: [f64; 3]) -> Result<Brep> {
