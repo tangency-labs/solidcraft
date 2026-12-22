@@ -1809,7 +1809,7 @@ pub(crate) fn connect_on(
     if let Some(hint) = entry.problem_hint() {
         chat.notice(hint, true);
     }
-    let allow_paths = configured_allow_paths(&preferences.agent_allowed_paths);
+    let allow_paths = bridge_allow_paths(&preferences.agent_allowed_paths);
     let bridge = cli.zip(chat.tools_port).map(|((cli, cli_args), port)| acp::McpBridge { cli, cli_args, port, allow_paths });
     chat.tools_available = Some(bridge.is_some());
     chat.tools_bridged = bridge.is_some();
@@ -3292,7 +3292,7 @@ pub fn new_chat(app: &mut SolveApp) {
         chat.manual_edits = None;
         chat.plan_approved = false;
         chat.state = Some(State::Starting);
-        let allow_paths = configured_allow_paths(&app.preferences.agent_allowed_paths);
+        let allow_paths = bridge_allow_paths(&app.preferences.agent_allowed_paths);
         if let Some(b) = chat.backend.as_mut() {
             // Instructions and allowed folders edited since the last session apply from this one on.
             b.set_instructions(&app.preferences.agent_instructions);
@@ -3302,6 +3302,41 @@ pub fn new_chat(app: &mut SolveApp) {
         }
     }
     chat.clear_config();
+}
+
+/// Add the folders an Assistant request may use to its `allow_paths`: the chat's own working
+/// folder `work`, where the agent works and saves (#34299), and the folders configured in
+/// Assistant preferences (`agent_allowed_paths`, #20326). A request without folders of its own
+/// gets just these; one from the bridged MCP server keeps its own (recovery and scratch folders)
+/// as well. Nothing else is added.
+fn add_chat_folders(params: &mut Value, work: &std::path::Path, allowed: &[String]) {
+    let Some(o) = params.as_object_mut() else { return };
+    let mut add = vec![json!(work.to_string_lossy())];
+    add.extend(configured_allow_paths(allowed).iter().map(|p| json!(p.to_string_lossy())));
+    let has_allow_paths = o.contains_key("allow_paths");
+    match o.get_mut("allow_paths").and_then(Value::as_array_mut) {
+        Some(arr) => {
+            for path in add {
+                if !arr.contains(&path) {
+                    arr.push(path);
+                }
+            }
+        }
+        // Not a list (or missing): a malformed one is left for the scope check to refuse.
+        None if !has_allow_paths => {
+            o.insert("allow_paths".into(), Value::Array(add));
+        }
+        None => {}
+    }
+}
+
+/// The folders the bridged MCP server is started with (`--allow-path`): the chat's working
+/// folder, so it can read back what the app saved there for it (a screenshot, #34299), and the
+/// folders configured in Assistant preferences (#20326).
+fn bridge_allow_paths(allowed: &[String]) -> Vec<std::path::PathBuf> {
+    let work = working_dir();
+    let configured: Vec<_> = configured_allow_paths(allowed).into_iter().filter(|p| *p != work).collect();
+    std::iter::once(work).chain(configured).collect()
 }
 
 /// Configured extra folders the assistant's MCP bridge may reach (#20326).
@@ -4265,22 +4300,7 @@ fn pump_tools_for(
         // reaches files only through the app (`ControlRequest::app_only`).
         req.app_only = chat.running_kind != Some(agents::Kind::Acp);
         turn.requests += 1;
-        // Requests without folders of their own stay inside the chat's working folder; folders
-        // configured in Assistant preferences (`agent_allowed_paths`, #20326) apply as well.
-        if let Some(o) = req.params.as_object_mut() {
-            let extra: Vec<Value> = preferences.agent_allowed_paths.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| json!(s)).collect();
-            if !o.contains_key("allow_paths") {
-                let mut paths = vec![json!(working_dir().to_string_lossy())];
-                paths.extend(extra);
-                o.insert("allow_paths".into(), Value::Array(paths));
-            } else if let Some(arr) = o.get_mut("allow_paths").and_then(Value::as_array_mut) {
-                for path in extra {
-                    if !arr.contains(&path) {
-                        arr.push(path);
-                    }
-                }
-            }
-        }
+        add_chat_folders(&mut req.params, &working_dir(), &preferences.agent_allowed_paths);
         // Explicit review is a held, in-app-only action. It does not inherit the
         // permission setting or an Always allow answer for a normal Hole.
         if review {

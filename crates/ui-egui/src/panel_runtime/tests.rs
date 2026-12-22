@@ -15580,6 +15580,93 @@ fn production_preferences_without_a_panel_record_preserve_the_live_catalogue() {
     assert!(super::preferences::preferences_enabled(&h.app));
 }
 
+/// A saved layout that waits to be restored, as one that found too little room does (#32618):
+/// every layout change is refused until Reset Layout.
+fn hold_a_pending_restore(h: &mut crate::scenario::Harness) {
+    let runtime = h.app.panel_runtime.as_mut().unwrap();
+    let waiting = runtime.preference_record().unwrap();
+    runtime.preferences.as_mut().unwrap().pending = Some(waiting);
+}
+
+/// #31020: the Assistant button refused while a saved layout waits. The status line names the
+/// Assistant and the Reset Layout command in the interface language, not the error's JSON.
+#[test]
+fn assistant_refusal_names_the_panel_and_reset_layout_in_the_app_language() {
+    let mut h = production_content_harness(false, true);
+    crate::agent_chat::toggle(&mut h.app);
+    h.frames(2);
+    assert!(!h.app.agent_chat.open);
+
+    hold_a_pending_restore(&mut h);
+    h.app.preferences.language = "ja".into();
+    crate::agent_chat::toggle(&mut h.app);
+
+    assert!(!h.app.agent_chat.open);
+    let (message, _, failed) = h.app.status.as_ref().unwrap();
+    assert!(*failed && message.contains(h.app.tr_by_id("ui.assistant")), "{message}");
+    assert!(message.contains(h.app.tr_by_id("cmd.layout.reset")), "{message}");
+    assert!(!message.contains("detail") && !message.contains("rule") && !message.contains('{'), "{message}");
+}
+
+/// #31020: the workspace menu's Apply Layout fails. The command still answers with the structured
+/// error a script reads; the status line says the command and the rule in the interface language.
+#[test]
+fn workspace_menu_reports_the_localized_layout_failure_and_preserves_the_command_reply() {
+    let mut h = production_content_harness(false, false);
+    h.app.preferences.language = "fr".into();
+    let params = serde_json::json!({"name":"Absent"});
+    let err = h.app.run("layout.apply", params.clone()).unwrap_err();
+    let reason: PanelError = serde_json::from_str(&err).unwrap();
+    crate::workspace::run_option(&mut h.app, "layout.apply", params);
+
+    let (message, _, failed) = h.app.status.as_ref().unwrap();
+    assert!(*failed && message.contains(h.app.tr_by_id("cmd.layout.apply")), "{message}");
+    assert!(message.contains(h.app.tr_by_id(rule_key(reason.rule))), "{message}");
+    assert!(!message.contains(&reason.detail) && !message.contains('{'), "{message}");
+}
+
+/// #31020: a panel command started by its key or from the command search (`start`) reports its
+/// refusal as the menus do, and the command itself still answers with the structured error.
+#[test]
+fn started_panel_command_reports_its_refusal_in_the_app_language() {
+    let mut h = production_content_harness(false, false);
+    hold_a_pending_restore(&mut h);
+    h.app.preferences.language = "fr".into();
+    let err = h.app.run("panel.focus.next", serde_json::json!({})).unwrap_err();
+    let reason: PanelError = serde_json::from_str(&err).unwrap();
+    assert_eq!(reason.rule, Rule::Availability);
+    h.app.status = None;
+    h.app.start("panel.focus.next");
+
+    let (message, _, failed) = h.app.status.as_ref().unwrap();
+    assert!(*failed && message.contains(h.app.tr_by_id("cmd.panel.focus.next")), "{message}");
+    assert!(message.contains(h.app.tr_by_id("cmd.layout.reset")), "{message}");
+    assert!(!message.contains(&reason.detail) && !message.contains('{'), "{message}");
+}
+
+/// #31020: a place refused to History names the panel and offers Reset Layout, since the panel
+/// stays out of reach. A panel command refused a place says only that: the layout is as it was.
+/// The error of any other command is never read as a layout error.
+#[test]
+fn history_placement_error_names_the_panel_and_the_way_to_restore_the_layout() {
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("fr");
+    let refusal = commands::error_text(error(Rule::Placement, "remembered zone forbidden"));
+    let reset = solidcraft_ui_text::tr_by_id("cmd.layout.reset");
+    let message = crate::friendly_error("view.history_layout", &refusal);
+    assert!(message.contains(solidcraft_ui_text::tr_by_id("ui.history_title")), "{message}");
+    assert!(message.contains(reset), "{message}");
+    assert!(!message.contains("remembered zone forbidden"), "{message}");
+
+    let message = crate::friendly_error("panel.move", &refusal);
+    assert!(message.contains(solidcraft_ui_text::tr_by_id("cmd.panel.move")), "{message}");
+    assert!(message.contains(solidcraft_ui_text::tr_by_id(rule_key(Rule::Placement))), "{message}");
+    assert!(!message.contains(reset) && !message.contains("remembered zone forbidden"), "{message}");
+
+    let message = crate::friendly_error("solid.box", &refusal);
+    assert!(message.contains("remembered zone forbidden"), "{message}");
+}
+
 /// #31020: the Assistant was closed while it shared a tab group with History. History then moved
 /// to the bottom strip and kept the group's section id, as a sole tab does. The Assistant button
 /// must open the Assistant where it may dock, not try to join that bottom group and fail.

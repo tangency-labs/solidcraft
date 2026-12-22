@@ -735,6 +735,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             connectors: _,
             leave: _,
             continuity: _,
+            rails_leaning: _,
         } => {
             no_attachments(f)
                 && target_features.is_empty()
@@ -760,6 +761,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             tangent_chain: _,
             edge_radii: _,
             overflow: _,
+            saved_radii: _,
         }
         | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _, measure: _, corner: _ } => {
             no_face_attachments(f)

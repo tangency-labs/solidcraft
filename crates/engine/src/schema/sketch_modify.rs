@@ -1731,6 +1731,18 @@ pub struct ExtendResult {
     pub param_warnings: Vec<String>,
 }
 
+/// A line a sketch fillet used up: its radius needed the line's whole length, so no stub was
+/// left and the line was removed.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct UsedUpLine {
+    /// The line that was removed.
+    pub line: String,
+    /// The construction line left where it was, which the arc stays tangent to. Left out when the
+    /// arc runs on into a curve that was already tangent to the line at its far end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub construction: Option<String>,
+}
+
 /// What `sketch.fillet` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FilletResult {
@@ -1751,6 +1763,17 @@ pub struct FilletResult {
     /// The offsets whose corners were cut, released into ordinary curves: their curve ids.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offset_released: Vec<String>,
+    /// The lines whose whole length the radius needed: they were removed, and a smaller radius
+    /// later does not bring them back. Left out when every line kept a part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub used_up_lines: Vec<UsedUpLine>,
+    /// The constraints the sketch had on those lines that went with them, as `{id, kind}`. Left
+    /// out when none did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released: Vec<Value>,
+    /// Says which lines were removed and what that means for a later radius. Left out when none was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
