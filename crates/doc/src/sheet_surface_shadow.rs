@@ -527,6 +527,11 @@ impl Reader<'_> {
         Some((w.surface.point(uv)?, n * w.sign))
     }
 
+    /// Points this near are one in the outline: within the edges' tolerance.
+    fn join(&self) -> f64 {
+        self.tol.max(self.q.tolerance()) * 10.0
+    }
+
     /// Whether `p`, a step `step` on from a point of wall `f`, is still on it: on it as the
     /// record tells, or else too far from all its edges to have crossed one (a seam, which the
     /// wall has on both sides, it crosses staying on it).
@@ -549,12 +554,11 @@ impl Reader<'_> {
     /// [`EDGE_ON`] where the hole widens going deeper.
     fn lean(&self, f: usize, p: Vec3) -> Option<f64> {
         let (_, n) = self.onto(f, p, self.tol * 10.0)?;
-        Some(n.dot(self.slab.depth(p)?.deeper))
+        Some(n.dot(self.slab.depth(p)?.deeper) - EDGE_ON)
     }
 
-    /// Whether wall `f` widens the hole at its point `p`; edge-on it does not.
     fn widens(&self, f: usize, p: Vec3) -> Result<bool, String> {
-        self.lean(f, p).map(|h| h > EDGE_ON).ok_or_else(|| format!("a wall of the cut on {} can't be read", self.name))
+        self.lean(f, p).map(|h| h > 0.0).ok_or_else(|| format!("a wall of the cut on {} can't be read", self.name))
     }
 
     /// Where wall `f`'s leaning changes along `curve` between parameters `a`, where it widens
@@ -563,8 +567,7 @@ impl Reader<'_> {
         for _ in 0..64 {
             let m = 0.5 * (a + b);
             let p = curve.point(m).ok_or_else(|| format!("an edge of the cut on {} can't be read", self.name))?;
-            let h = self.lean(f, p).ok_or_else(|| format!("a wall of the cut on {} can't be read", self.name))?;
-            if (h > 0.0) == wa {
+            if self.widens(f, p)? == wa {
                 a = m;
             } else {
                 b = m;
@@ -577,15 +580,7 @@ impl Reader<'_> {
     fn corners(&self, edge: &mut Edge) -> Result<(), String> {
         let samples = self.q.edge_points(edge.e, self.sag).ok_or_else(|| format!("an edge of the cut on {} can't be read", self.name))?;
         for f in edge.kind.walls() {
-            // Edge-on samples are contacts, not a side of a crossing. In particular a
-            // periodic rim may start and end at the same tangent point. Shifting the
-            // zero by EDGE_ON creates two artificial folds beside that point.
-            let signed = samples
-                .iter()
-                .map(|(t, p)| self.lean(f, *p).map(|h| (*t, h)).ok_or_else(|| format!("a wall of the cut on {} can't be read", self.name)))
-                .collect::<Result<Vec<_>, _>>()?;
-            let samples: Vec<_> = signed.into_iter().filter(|(_, h)| h.abs() > EDGE_ON).collect();
-            let wide: Vec<bool> = samples.iter().map(|(_, h)| *h > 0.0).collect();
+            let wide: Vec<bool> = samples.iter().map(|(_, p)| self.widens(f, *p)).collect::<Result<_, _>>()?;
             let mut found: Vec<f64> = Vec::new();
             for (pair, ts) in wide.windows(2).zip(samples.windows(2)) {
                 if let ([a, b], [(ta, _), (tb, _)]) = (pair, ts)
@@ -594,17 +589,24 @@ impl Reader<'_> {
                     found.push(self.corner(&edge.curve, f, (*ta, *a), *tb)?);
                 }
             }
-            // Two corners nearer than the tolerance are a fold touching the edge there, not
-            // crossing it: the wall's leaning dips past edge-on and back within the tolerance.
-            let at = |t: f64| edge.curve.point(t);
+            // Two corners the outline would join into one point are a fold touching the edge
+            // there, not crossing it: the wall's leaning dips past edge-on and back.
+            let one = |a: f64, b: f64| matches!((edge.curve.point(a), edge.curve.point(b)), (Some(p), Some(q)) if p.dist(q) <= self.join());
             let mut kept: Vec<f64> = Vec::new();
             for t in found {
                 match kept.last() {
-                    Some(&last) if matches!((at(last), at(t)), (Some(p), Some(q)) if p.dist(q) <= self.tol * 10.0) => {
+                    Some(&last) if one(last, t) => {
                         kept.pop();
                     }
                     _ => kept.push(t),
                 }
+            }
+            // A closed edge may start where the fold touches it: the two are its first and last.
+            if one(edge.span[0], edge.span[1])
+                && let [first, between @ .., last] = kept.as_slice()
+                && one(*first, *last)
+            {
+                kept = between.to_vec();
             }
             edge.corners.extend(kept.into_iter().map(|t| (t, f)));
         }
@@ -776,9 +778,7 @@ impl Reader<'_> {
         let (k, _) = samples.iter().enumerate().min_by(|a, b| a.1.1.dist(x).total_cmp(&b.1.1.dist(x))).ok_or_else(unread)?;
         let (lo, hi) = (k.saturating_sub(3), (k + 3).min(samples.len().saturating_sub(1)));
         let near = samples.get(lo..=hi).ok_or_else(unread)?;
-        let signed = near.iter().map(|(t, p)| self.lean(f, *p).map(|h| (*t, h)).ok_or_else(unread)).collect::<Result<Vec<_>, _>>()?;
-        let near: Vec<_> = signed.into_iter().filter(|(_, h)| h.abs() > EDGE_ON).collect();
-        let wide: Vec<bool> = near.iter().map(|(_, h)| *h > 0.0).collect();
+        let wide: Vec<bool> = near.iter().map(|(_, p)| self.widens(f, *p)).collect::<Result<_, _>>()?;
         let found = wide.windows(2).zip(near.windows(2)).find_map(|pair| match pair {
             ([a, b], [(ta, _), (tb, _)]) if a != b => Some((*a, *ta, *tb)),
             _ => None,
@@ -946,21 +946,16 @@ pub(crate) fn shadow(
         for pair in cuts.windows(2) {
             let &[a, b] = pair else { continue };
             let mid = edge.curve.point(0.5 * (a + b)).ok_or_else(unread)?;
-            // Crossings partition the interval into one-sided pieces, but an isolated
-            // contact may still lie inside one. In particular the midpoint can be the
-            // bend/web tangency: its zero lean does not describe the rest of the rim.
-            // Prefer the clearest lean in the interval; a wholly edge-on wall retains
-            // the near-rim convention. Read exact wall normals, never display normals.
+            // How a wall leans on the piece is read where it leans most clearly: its middle may
+            // be where a fold only touches it, edge-on. A piece edge-on all along does not widen.
+            let inner: Vec<Vec3> = std::iter::once(mid).chain(samples.iter().filter(|(t, _)| *t > a && *t < b).map(|(_, p)| *p)).collect();
             let wide: Vec<bool> = edge
                 .kind
                 .walls()
                 .iter()
                 .map(|f| {
-                    let leaning = std::iter::once(mid)
-                        .chain(samples.iter().filter(|(t, _)| *t > a && *t < b).map(|(_, p)| *p))
-                        .map(|p| r.lean(*f, p).ok_or_else(unread))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    Ok(leaning.into_iter().max_by(|a, b| a.abs().total_cmp(&b.abs())).is_some_and(|h| h > EDGE_ON))
+                    let leans = inner.iter().map(|p| r.lean(*f, *p).ok_or_else(unread)).collect::<Result<Vec<_>, _>>()?;
+                    Ok(leans.into_iter().max_by(|x, y| x.abs().total_cmp(&y.abs())).is_some_and(|h| h > 0.0))
                 })
                 .collect::<Result<_, String>>()?;
             if !edge.kind.outline(&wide) {
@@ -1063,7 +1058,7 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&
     let broken = || format!("the cut's outline on {name} can't be followed round");
     // The pieces' ends, as points one within the edges' tolerance; a piece all within it is a
     // point (an edge's bit between a vertex and a touch beside it).
-    let join = r.tol.max(r.q.tolerance()) * 10.0;
+    let join = r.join();
     let pieces: Vec<Piece> = pieces.into_iter().filter(|Piece(p, ..)| p.first().is_some_and(|p0| p.iter().any(|x| x.dist(*p0) > join))).collect();
     let mut nodes: Vec<Vec3> = Vec::new();
     let mut ends: Vec<[usize; 2]> = Vec::new();
