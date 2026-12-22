@@ -1217,13 +1217,15 @@ fn surface_fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let (a, b) = fillet_faces(s, p, cmd)?;
     let hold = hold_line(s, p, cmd)?;
     let radius = match (&hold, p.get("radius").filter(|v| !v.is_null())) {
-        // With a hold line the radius follows the line: one given is kept but not used.
+        // With a hold line the radius follows the line.
         (Some(_), None) => solidcraft_doc::Expr::from("0 mm"),
-        _ => required_expr(p, "radius", cmd, "`radius` is required (or give a `hold` line)")?,
+        // One given beside it is kept, for when the line is taken away, so it must be one.
+        _ => {
+            let radius = required_expr(p, "radius", cmd, "`radius` is required (or give a `hold` line)")?;
+            check_expr(s, &radius, Kind::Length, cmd, "radius")?;
+            radius
+        }
     };
-    if hold.is_none() {
-        check_expr(s, &radius, Kind::Length, cmd, "radius")?;
-    }
     let trim = trim_param(p, cmd)?;
     add_feature(s, p, FeatureKind::SurfaceFillet { a, b, radius, trim, extend: optional_flag(p, "extend", false, cmd)?, hold })
 }
@@ -1938,6 +1940,12 @@ mod tests {
         run(&mut s2, "sketch.finish", json!({}));
         let e = s2.execute("surface.fillet", &p).unwrap_err().to_string();
         assert!(e.contains("short of the end"), "{e}");
+        // A radius given beside the line is kept, so it has to be one.
+        for radius in ["foo+", "foo", "30 deg"] {
+            let mut both = p.clone();
+            both["radius"] = json!(radius);
+            assert!(s2.execute("surface.fillet", &both).unwrap_err().to_string().contains("radius"), "{radius}");
+        }
         // Neither a radius nor a hold line: refused.
         let mut bare = p.clone();
         bare.as_object_mut().unwrap().remove("hold");
