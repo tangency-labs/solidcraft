@@ -1,0 +1,1 @@
+blend: A round between plane faces that ends at a wall narrower than its radius, refused before where a face beside it had a round hole or boss, now builds; where it runs across a straight through hole, it is built on the part with the hole filled and the hole then cut again.

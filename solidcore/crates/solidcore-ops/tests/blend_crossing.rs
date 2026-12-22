@@ -1840,6 +1840,44 @@ fn near_ring_foot_and_bar_round_alone_keep_their_volumes() {
     }
 }
 
+/// The ring's foot and the bar's edge again, with a 3 mm hole through the bar at (10, 4) that the
+/// 3 mm round of the edge runs across: the foot first, then the edge with the hole filled and cut
+/// again. The hole takes pi*1.5^2*10, less what the round has already taken there: chord
+/// 2*sqrt(1.5^2-(y-4)^2) times the height 3-sqrt(9-(3-y)^2) over y = 2.5..3.
+#[test]
+fn near_ring_foot_and_bar_round_across_a_hole_in_both_pick_orders() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let hole = built(|k| create_cylinder(k, Vec3::new(10.0, 4.0, -8.0), 1.5, 16.0));
+    let part = boolean(bar_with_near_ring_foot(), hole, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let a = (25.0_f64 * 25.0 - 25.0).sqrt() - 23.5;
+    let picks = [
+        edge_at(&part, [25.0, 0.0, 5.0]),
+        edge_at(&part, [56.0, a, 5.0]),
+    ];
+    let (base, cove, removed) = near_ring_round_volumes(3.0);
+    // y = 2.5 + t^2 takes the square root's end out of the integral; Simpson's rule in t
+    let (n, end) = (4096, 0.5_f64.sqrt());
+    let step = end / f64::from(n);
+    let shared = |t: f64| {
+        let u = t * t;
+        4.0 * u * (3.0 - u).sqrt() * (3.0 - (9.0 - (0.5 - u) * (0.5 - u)).sqrt())
+    };
+    let inner: f64 = (1..n)
+        .map(|i| if i % 2 == 0 { 2.0 } else { 4.0 } * shared(f64::from(i) * step))
+        .sum();
+    let shared = (shared(0.0) + inner + shared(end)) * step / 3.0;
+    let want = base + cove - removed - pi * 2.25 * 10.0 + shared;
+    for edges in [picks, [picks[1], picks[0]]] {
+        let out = part.copy().unwrap();
+        blend(&out, Blend::Round, &edges, &[3.0], &[], Corners::Filled).unwrap();
+        let got = volume(&out);
+        assert!(rel(got, want) < 1e-6, "{got} (want {want})");
+    }
+}
+
 /// A 60 x 60 x 5 plate with a round boss of radius 12 standing 1 high on it.
 fn plate_with_low_boss() -> Body {
     built(|k| {

@@ -1,0 +1,1 @@
+blend: Inside and outside edges whose rounds overrun each other also build one after the other where the part has a hole beside them.
