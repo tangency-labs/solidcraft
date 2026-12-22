@@ -1407,6 +1407,45 @@ pub(super) fn add_feature(s: &mut Session, p: &Value, kind: FeatureKind) -> Resu
     add_feature_in(s, p, kind, true)
 }
 
+/// An edge flange's `open_picks` for its `edges`, named `names` in the model `st` before it (see
+/// [`FeatureKind::SheetFlange`]). Each is a new pick, save one that the flange being edited,
+/// `old`, already has, which stays as it was there: the one at its point, else one whose name
+/// finds it there now (where `timeline.redefine` moves the point a window sends back), else one
+/// with its name. Two pieces of an end can share a name, so a name alone comes last.
+pub(super) fn flange_open_picks(
+    st: &solidcraft_doc::ModelState,
+    old: Option<&solidcraft_doc::Feature>,
+    edges: &[solidcraft_doc::FlangeEdge],
+    names: &[String],
+) -> Vec<bool> {
+    let had = old.and_then(|f| match &f.kind {
+        FeatureKind::SheetFlange { edges, open_picks, .. } => Some((edges, open_picks, &f.edge_names)),
+        _ => None,
+    });
+    let open: Vec<bool> = edges
+        .iter()
+        .enumerate()
+        .map(|(k, e)| {
+            let Some((was, open, was_named)) = had else { return true };
+            let point = e.point.0;
+            let named = |j: usize| was_named.get(j).filter(|n| !n.is_empty());
+            let found_here = |(j, o): (usize, &solidcraft_doc::FlangeEdge)| {
+                named(j).is_some_and(|n| {
+                    st.bodies.iter().any(|b| solidcraft_doc::naming::find_edge(b, n, o.point.0).is_ok_and(|at| at.dist(point) < 1e-6))
+                })
+            };
+            let same = was
+                .iter()
+                .position(|o| o.point.0.dist(point) < 1e-9)
+                .or_else(|| was.iter().enumerate().position(found_here))
+                .or_else(|| (0..was.len()).find(|j| named(*j).is_some_and(|n| names.get(k) == Some(n))));
+            same.is_none_or(|j| open.get(j) == Some(&true))
+        })
+        .collect();
+    // All read as before is saved as nothing, so an edit of an older flange adds no key.
+    if open.contains(&true) { open } else { Vec::new() }
+}
+
 /// Bare lengths typed in an inch (or cm…) design mean that unit: `kind`'s inputs with it written
 /// out, as the feature is made and as a preview of it is read.
 pub(super) fn in_design_units(s: &Session, kind: &mut FeatureKind) {
@@ -1545,6 +1584,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         }
         _ => (Vec::new(), Vec::new()),
     };
+    // An edge flange's new picks are refused on an edge a corner closes (#34762); an edit keeps
+    // how the edges it had are read.
+    let edited = s.redefining.and_then(|id| s.doc.feature(id)).cloned();
+    if let FeatureKind::SheetFlange { edges, open_picks, .. } = &mut kind {
+        *open_picks = flange_open_picks(&s.model.state(), edited.as_ref(), edges, &names);
+    }
     let face_names = {
         let pts = kind.face_points();
         if let FeatureKind::Emboss { face: Some(face), .. } = &kind {

@@ -15719,3 +15719,20 @@ fn an_edge_flange_stays_on_its_wall_end_when_the_wall_beside_it_is_raised() {
     );
     on_the_wall_end(&mut s, 21_525.744_312, "F4:far:F3:end1:", [148.8, 2.366, 31.0]);
 }
+
+/// A flange's edge picked again is matched to the one it had by its point before its name: two
+/// pieces of an end can share a name.
+#[test]
+fn an_edited_flange_matches_its_edges_by_point_before_name() {
+    let s = saved_by_0_69_1();
+    let mut old = s.doc.features.last().unwrap().clone();
+    let a = solidcraft_doc::FlangeEdge::at(Vec3::new(0.0, 0.0, 0.0));
+    let b = solidcraft_doc::FlangeEdge::at(Vec3::new(10.0, 0.0, 0.0));
+    let solidcraft_doc::FeatureKind::SheetFlange { edges, open_picks, .. } = &mut old.kind else { panic!("{:?}", old.kind) };
+    *edges = vec![a.clone(), b.clone()];
+    *open_picks = vec![false, true];
+    let names = vec!["one".to_string(), "one".to_string()];
+    old.edge_names = names.clone();
+    let open = crate::cmd::features::flange_open_picks(&s.model.state(), Some(&old), &[b, a], &names);
+    assert_eq!(open, vec![true, false]);
+}

@@ -2652,6 +2652,16 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             );
         }
     }
+    // Edges the edit sends that the flange did not have are new picks (#34762).
+    if let (FeatureKind::SheetFlange { edges: a, .. }, FeatureKind::SheetFlange { edges: b, .. }) = (&nf.kind, &f.kind)
+        && a.iter().map(|x| x.point).ne(b.iter().map(|x| x.point))
+    {
+        s.flush_deferred_edits();
+        let open = super::features::flange_open_picks(&s.model.state_before(id), Some(&f), a, &nf.edge_names);
+        if let FeatureKind::SheetFlange { open_picks, .. } = &mut nf.kind {
+            *open_picks = open;
+        }
+    }
     // A hole's `direction: null` (#24113): back to the way a hole made without a `direction` drills, against the
     // outward normal of the face its position lies on, kept as numbers like any direction.
     if clear_direction && let FeatureKind::Hole { position, at, direction, .. } = &mut nf.kind {

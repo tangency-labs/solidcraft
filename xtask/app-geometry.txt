@@ -395,7 +395,6 @@ crates/doc/src/sheet_surface_features.rs:SurfaceSheet::add_copied_fold component
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::add_path_flange dot=4
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::clear_of_neighbours dot=5,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::copied cross=1,dot=5
-crates/doc/src/sheet_surface_features.rs:SurfaceSheet::curved_edge_at components=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_left_by_cuts dot=2
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_slants dot=2,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::far_edge cross=1
@@ -404,7 +403,6 @@ crates/doc/src/sheet_surface_features.rs:SurfaceSheet::fold_markers components=2
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::fold_panel_at components=1,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::fold_setup components=1,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::fold_side dot=5
-crates/doc/src/sheet_surface_features.rs:SurfaceSheet::free_edge_at components=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::free_rip_stretches dot=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::held_beside dot=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::joint_along cross=1,dot=1
@@ -428,6 +426,7 @@ crates/doc/src/sheet_surface_features.rs:nearest dot=5
 crates/doc/src/sheet_surface_features.rs:notches_across cross=1,dot=1,normalized=1
 crates/doc/src/sheet_surface_features.rs:outline_corners cross=1,dot=1
 crates/doc/src/sheet_surface_features.rs:part_rip dot=3,normalized=1
+crates/doc/src/sheet_surface_features.rs:pick_in_chart components=1
 crates/doc/src/sheet_surface_features.rs:reach_from dot=1
 crates/doc/src/sheet_surface_features.rs:reaches dot=1
 crates/doc/src/sheet_surface_features.rs:runs_along cross=1,dot=1
