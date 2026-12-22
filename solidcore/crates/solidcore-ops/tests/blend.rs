@@ -32274,9 +32274,10 @@ fn a_chamfer_of_a_step_s_foot_keeps_a_boss_and_a_hole_in_its_band() {
             let before = volume(&part);
             let foot = edge_at(&part, [5.0, 10.0, 20.0]);
             match sides {
-                None => blend(&part, Blend::Chamfer, &[foot], &[a], &[], Corners::Filled)
-                    .map(|_| ())
-                    .unwrap_or_else(|e| panic!("{what}: {e:?}")),
+                None => {
+                    blend(&part, Blend::Chamfer, &[foot], &[a], &[], Corners::Filled)
+                        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                }
                 Some(second) => chamfer_sides_facing(&part, &[foot], a, second, up)
                     .unwrap_or_else(|e| panic!("{what}: {e:?}")),
             }

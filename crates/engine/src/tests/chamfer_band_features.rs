@@ -86,3 +86,20 @@ fn chamfers_0_69_0_lost_a_pin_and_a_hole_to_say_so_when_opened() {
     let drilled = volume_of(&mut s, "Drilled");
     assert!((drilled - (lost - (4.0 + 1.5) * circle)).abs() < 1e-5, "{drilled}");
 }
+
+/// #36808: a hole beside the corner of a square post, its feet chamfered all round: the two
+/// chamfers meet over the hole, which the kernel cannot keep yet. Refused naming the hole, not
+/// with what the other ways to build the chamfer failed at, and the part stays as it was. It was
+/// filled with no message.
+#[test]
+fn a_chamfer_that_would_fill_a_hole_at_a_corner_is_refused_naming_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 10}));
+    run(&mut s, "solid.box", json!({"corner": [-7, -7, 10], "length": 14, "width": 14, "height": 12, "operation": "join"}));
+    run(&mut s, "solid.box", json!({"corner": [8.2, 8, 6], "length": 1.2, "width": 1.2, "height": 40, "operation": "cut"}));
+    let before = volume(&mut s);
+    let feet = json!({"edges": [[7, 0, 10], [0, 7, 10], [-7, 0, 10], [0, -7, 10]], "distance": 2.5, "angle": "20 deg"});
+    let e = s.execute("solid.chamfer", &feet).unwrap_err().to_string();
+    assert!(e.contains("the chamfer would remove the hole inside its band"), "{e}");
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+}
