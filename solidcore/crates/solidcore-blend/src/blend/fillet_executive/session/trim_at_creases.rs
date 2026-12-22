@@ -2908,6 +2908,23 @@ impl FilletSession<'_> {
                                 *site = Some((edge_id, mid));
                             }
                         }
+                        // #10843 (generic-blend.md §3.5): an overflow the trim cannot build is
+                        // absent below the size at which the round's rails stay on its faces,
+                        // so that size (open), as the other refusals of an overflow name it;
+                        // where no such size is found the refusal stays as it was
+                        if let Some(&solver) = solvers.get(i) {
+                            if self
+                                .executive
+                                .note_fit_on_its_faces(k, &mut self.objects, solver)?
+                                .is_some()
+                            {
+                                return refuse_no_room(
+                                    note,
+                                    NoRoomReason::RailLeavesFace,
+                                    "Fillet Error: a blend past its faces lies on the body's boundary away from its creases: a blend whose rails stay on its faces builds",
+                                );
+                            }
+                        }
                     }
                     return refuse(
                         note,
