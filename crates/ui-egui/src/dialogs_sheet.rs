@@ -708,7 +708,16 @@ pub(crate) fn remember_profile_sketch(app: &mut SolveApp, ctx: &egui::Context, k
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let (sm, inputs) = match id {
         "sheet.flange" => (new_flange(app, 0), vec![SelInput::new("Profile / Edges", PROFILES | EDGES | CURVES, true)]),
-        "sheet.corner_join" => (Sm::CornerJoin { kind: 0, overlap: String::new(), gap: String::new(), saved: None, flipped: false }, corner_inputs()),
+        "sheet.corner_join" => (
+            Sm::CornerJoin {
+                kind: corner_kind_index(CornerJoinKind::default()),
+                overlap: String::new(),
+                gap: String::new(),
+                saved: None,
+                flipped: false,
+            },
+            corner_inputs(),
+        ),
         "sheet.unfold" => (Sm::Unfold { refold: false }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
         "sheet.refold" => (Sm::Unfold { refold: true }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
         "sheet.convert" => (Sm::Convert { rule: 0, side: 0, thin: None, keep_body: false }, convert_inputs()),
@@ -889,7 +898,7 @@ pub(crate) fn corner_kind(kind: usize, overlap: &str) -> CornerJoinKind {
     match CORNER_KINDS.get(kind) {
         Some(CornerJoinKind::PartialOverlap) if overlap.trim().is_empty() => CornerJoinKind::FullOverlap,
         Some(kind) => *kind,
-        None => CornerJoinKind::Butt,
+        None => CornerJoinKind::default(),
     }
 }
 
@@ -1029,7 +1038,7 @@ fn corner_rows(app: &SolveApp, corners: &[FlangeCorner], discovered: &[[SheetEdg
             let saved = corners.iter().position(|corner| same_corner(&corner.sources, &sources));
             let corner = saved.and_then(|i| corners.get(i)).cloned().unwrap_or_else(|| FlangeCorner {
                 sources: sources.clone(),
-                kind: 0,
+                kind: corner_kind_index(CornerJoinKind::default()),
                 overlap: String::new(),
                 gap: String::new(),
             });
@@ -1081,7 +1090,7 @@ fn apply_corner_rows(app: &mut SolveApp, corners: &mut Vec<FlangeCorner>, rows: 
         }
         if let Some(saved) = row.saved.and_then(|index| corners.get_mut(index)) {
             *saved = corner;
-        } else if (corner.kind != 0 || !corner.gap.trim().is_empty()) && corners.len() < 2000 {
+        } else if (corner.kind != corner_kind_index(CornerJoinKind::default()) || !corner.gap.trim().is_empty()) && corners.len() < 2000 {
             corners.push(corner);
         }
     }

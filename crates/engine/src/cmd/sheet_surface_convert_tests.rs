@@ -1212,6 +1212,53 @@ fn a_flanged_miter_keeps_square_end_walls_and_the_flat_cut() {
     assert!((cuts.0 - want).abs() < 1e-9 && (cuts.1 - want).abs() < 1e-9, "flat Miter cut {cuts:?}, not {want}");
 }
 
+/// A corner joined with no kind given, or with an explicit null kind, is cut exactly as before
+/// Butt and Miter were separate kinds: both panels on the diagonal, each cut by the miter's
+/// closed-form distance for a right-angle turn, t + gap / sqrt(2) (gap / sqrt(2) on the other
+/// side of the turn). It builds the same metal as an explicit Miter and different metal from Butt.
+#[test]
+fn a_corner_with_no_join_kind_given_is_cut_as_a_miter() {
+    let t = TEST.thickness;
+    let gap = 0.1;
+    let joined = |kind: Option<serde_json::Value>| {
+        let mut s = thickened_plate(t);
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, t], [100, 30, t]], "height": 20}));
+        let [covering, covered] = picked_corner(&s, [Vec3::new(50.0, 0.0, 12.0), Vec3::new(100.0, 30.0, 12.0)]).unwrap();
+        let mut params = json!({"covering": covering, "covered": covered, "gap": gap});
+        if let Some(kind) = kind {
+            params["kind"] = kind;
+        }
+        run(&mut s, "sheet.corner_join", params);
+        s
+    };
+    let miter_volume = body_volume(&joined(Some(json!("miter"))), "Plate");
+    let butt_volume = body_volume(&joined(Some(json!("butt"))), "Plate");
+    assert!((miter_volume - butt_volume).abs() > 1e-6, "Butt and Miter cut different metal: {miter_volume} vs {butt_volume}");
+    for kind in [None, Some(serde_json::Value::Null)] {
+        let s = joined(kind.clone());
+        let state = s.model.state();
+        let sheet = state.surface_sheets.first().unwrap();
+        let laps = sheet
+            .sheet
+            .joints
+            .iter()
+            .filter_map(|joint| match &joint.kind {
+                solidcraft_feature_sheet_metal::JointKind::Rip(rip) => Some(rip),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [rip] = laps.as_slice() else { panic!("{kind:?}: one rip: {laps:?}") };
+        assert_eq!(rip.lap, solidcraft_feature_sheet_metal::Lap::Miter { gap }, "{kind:?}");
+        let turn = *rip.turns.first().unwrap();
+        assert!((turn.abs() - FRAC_PI_2).abs() < 1e-9, "{kind:?}: a right-angle corner, not {turn}");
+        let cuts = rip.lap.cuts(turn, t);
+        let want = if turn > 0.0 { t + gap / SQRT_2 } else { gap / SQRT_2 };
+        assert!((cuts.0 - want).abs() < 1e-9 && (cuts.1 - want).abs() < 1e-9, "{kind:?}: flat cut {cuts:?}, not {want}");
+        let volume = body_volume(&s, "Plate");
+        assert!((volume - miter_volume).abs() < 1e-9, "{kind:?}: {volume} is the Miter's {miter_volume}");
+    }
+}
+
 /// Corner Join joins a corner of a box made sheet metal by Convert as it joins the same corner
 /// made by two edge flanges (#25526). The box 100 x 60 x 20 converted from its floor, front and
 /// right side is the same metal as the plate flanged up its front and right edges (see
