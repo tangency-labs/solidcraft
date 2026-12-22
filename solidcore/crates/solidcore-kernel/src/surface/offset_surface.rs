@@ -1192,6 +1192,38 @@ impl OffsetSurface {
         extended.copy_and_add_analytics(k)
     }
 
+    /// `surface` ([`Self::continues_as_itself`]) continued as itself round its axis until it
+    /// closes its turn, and along its generator over at least `over`
+    /// ([`Self::continue_as_itself`]); `None` for one that closes it already.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::continue_as_itself`].
+    pub fn closed_round_its_axis(
+        k: &Kernel,
+        surface: &Surface,
+        over: &Extent2d,
+    ) -> Result<Option<Surface>> {
+        if !Self::continues_as_itself(surface) {
+            return Err(SolidError::surface(
+                OP_EXTEND,
+                SurfaceFailure::DoesNotContinueAsItself,
+            ));
+        }
+        let rev = revolution_of(k, surface)?.0;
+        if rev.end_angle_deg() - rev.start_angle_deg() >= 360.0 - EFF_ZERO_SQRT {
+            return Ok(None);
+        }
+        let turn = rot_turn(rev)?;
+        let (mut lo, mut hi) = (over.min(), over.max());
+        if turn.rot == 0 {
+            (lo.x, hi.x) = (turn.lo, turn.hi);
+        } else {
+            (lo.y, hi.y) = (turn.lo, turn.hi);
+        }
+        Self::continue_as_itself(k, surface, lo, hi).map(Some)
+    }
+
     /// Exact evaluation copy (no knot fix-up) that takes the current extension, pending
     /// or stored, as main's copy does; the caller validates the complete geometry graph
     /// first.
@@ -3380,9 +3412,9 @@ fn le(a: f64, b: f64) -> bool {
 
 /// A control point and its weight (the fork's `sm_CPt`).
 #[derive(Debug, Clone, Copy)]
-struct WeightedPoint {
-    p: Point3,
-    w: f64,
+pub(super) struct WeightedPoint {
+    pub(super) p: Point3,
+    pub(super) w: f64,
 }
 
 /// `x` turned by `t` (radians) about the line through `o` along unit `a` (the fork's
@@ -3396,7 +3428,13 @@ fn turn_about(x: Point3, o: Point3, a: Vec3, t: f64) -> Point3 {
 /// the line through `o` along unit `a`, the circle that ends at `e`: middle, end, middle,
 /// end, ... (the fork's `sm_ArcSpans`; the rational quadratic arc, its middle point where
 /// the end tangents meet at weight `cos(angle / 2)` times the end's).
-fn arc_spans(e: WeightedPoint, o: Point3, a: Vec3, n: usize, angle: f64) -> Vec<WeightedPoint> {
+pub(super) fn arc_spans(
+    e: WeightedPoint,
+    o: Point3,
+    a: Vec3,
+    n: usize,
+    angle: f64,
+) -> Vec<WeightedPoint> {
     let c = det::cos(0.5 * angle);
     let foot = o + a * a.dot(e.p - o);
     let mut out = Vec::new();
