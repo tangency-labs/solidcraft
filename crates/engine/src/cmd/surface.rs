@@ -6983,6 +6983,10 @@ mod tests {
         let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         let extend = cold.doc.features.last().unwrap().id;
         assert_eq!(cold.model.result(extend).unwrap().warning.as_deref(), Some(apart));
+        // The command's schema names this outcome too, not only the sewn one.
+        let help = run(&mut s, "engine.describe", json!({"command": "surface.extend"}));
+        let input = help["input"].to_string();
+        assert!(input.contains("one face picked alone is left apart from them, with a warning, and several are refused"), "{input}");
 
         let mut sewn = Session::default();
         parabola_pair_trimmed(&mut sewn);
