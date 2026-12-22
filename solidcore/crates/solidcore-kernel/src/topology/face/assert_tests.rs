@@ -637,8 +637,12 @@ pub fn assert_test_face38_counted(
     let (surface, zone_tol_3d) = {
         let s = crate::topology::face::p2::surface(b, f)?
             .ok_or_else(|| null("sm_AssertTestFace38: face without surface"))?;
-        let zt = crate::surface::surface::p1::zone_tol_3d(k, s)?;
-        (s.clone(), zt)
+        let copy = s.clone();
+        // Use the face's own zone tolerance only when finer than the copy's (main's) zone, so
+        // coarser-than-default imported parts do not get a stricter loop-touch check than main.
+        let zt = crate::surface::surface::p1::zone_tol_3d(k, s)?
+            .min(crate::surface::surface::p1::zone_tol_3d(k, &copy)?);
+        (copy, zt)
     };
 
     // no work - a Face with fewer than 2 Loops has no Loop pair to intersect
@@ -710,8 +714,12 @@ pub fn loop_crosses_itself(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> 
     let (surface, zone_tol_3d) = {
         let s = crate::topology::face::p2::surface(b, f)?
             .ok_or_else(|| null("loop_crosses_itself: face without surface"))?;
-        let zt = crate::surface::surface::p1::zone_tol_3d(k, s)?;
-        (s.clone(), zt)
+        let copy = s.clone();
+        // Use the face's own zone tolerance only when finer than the copy's (main's) zone, so
+        // coarser-than-default imported parts do not get a stricter loop-touch check than main.
+        let zt = crate::surface::surface::p1::zone_tol_3d(k, s)?
+            .min(crate::surface::surface::p1::zone_tol_3d(k, &copy)?);
+        (copy, zt)
     };
     let mut uv_tol = None;
     for l in loops {

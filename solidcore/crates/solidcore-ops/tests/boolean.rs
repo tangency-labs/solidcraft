@@ -16302,3 +16302,42 @@ fn issue_33627_fine_part_and_box_2e_6_apart_join_as_one_shell() {
         );
     }
 }
+
+/// #33627 / PR #33858 review: a part at a looser-than-default tolerance (0.01 mm, as STEP files
+/// often state) with 4 mm holes 0.005 mm from its side and 0.005 mm from each other must still
+/// allow a 4 x 4 mm through-cut far from those holes without `assert_test_face38` refusing it as
+/// "two loops touching".
+#[test]
+fn issue_33627_coarse_0_01_plate_with_close_holes_allows_far_cut() {
+    all_fixes();
+
+    let mut plate = make_box([0.0, 0.0, 0.0], [60.0, 40.0, 10.0]).unwrap();
+    for (cx, cy) in [(20.0, 2.005), (40.0, 20.0), (44.005, 20.0)] {
+        let hole = solidcore_ops::make_cylinder([cx, cy, -1.0], 2.0, 12.0).unwrap();
+        plate = boolean(plate, hole, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    let (mut rec, _) = plate.to_record().unwrap();
+    // Simulate a STEP import with stated tolerance 0.01 mm (zone tolerance 0.005 mm).
+    rec.tolerance = 0.01;
+    for edge in &mut rec.edges {
+        edge.tolerance = 0.01;
+    }
+    for vertex in &mut rec.vertices {
+        vertex.tolerance = 0.01;
+    }
+    let (coarse_plate, _) = Body::from_record(&rec, true).unwrap();
+
+    let cutter = make_box([10.0, 30.0, -1.0], [4.0, 4.0, 12.0]).unwrap();
+    let cut = boolean(coarse_plate, cutter, BooleanOp::Subtract)
+        .unwrap_or_else(|e| panic!("0.01 mm plate far cut failed: {e:?}"))
+        .unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(cut.solid_count().unwrap(), 1);
+    let want_vol = 60.0 * 40.0 * 10.0 - 3.0 * PI * 4.0 * 10.0 - 4.0 * 4.0 * 10.0;
+    let got_vol = cut.volume(1e-7).unwrap();
+    assert!(
+        (got_vol - want_vol).abs() < 1e-3,
+        "vol {got_vol:.6} vs {want_vol:.6}"
+    );
+}
