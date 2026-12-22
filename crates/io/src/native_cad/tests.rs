@@ -1701,3 +1701,19 @@ fn a_polar_pitch_becomes_an_angle_only_where_it_means_the_same() {
     assert_eq!(design::polar_angle(deg(119.999_999_980_866_68), 4.0), None);
     assert_eq!(design::polar_angle(deg(150.0), 4.0), None);
 }
+
+/// macOS's file dialog goes by a name's last extension, which for `plate.prt.12` is the version.
+#[test]
+fn a_dialog_that_goes_by_the_last_extension_lists_creo_versions() {
+    let listed = |name: &str| {
+        let last = std::path::Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_string();
+        dialog_last_extensions("prt").contains(&last)
+    };
+    for name in ["plate.prt", "plate.prt.1", "plate.prt.12", "plate.prt.99"] {
+        assert!(listed(name), "{name}");
+    }
+    for name in ["plate.prt.bak", "notes.txt", "plate.prt.0"] {
+        assert!(!listed(name), "{name}");
+    }
+    assert_eq!(dialog_last_extensions("step"), ["step"]);
+}

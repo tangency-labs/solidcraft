@@ -1158,9 +1158,9 @@ impl DialogFolder {
 }
 
 /// The patterns a native file dialog lists `ext` by, after their `*.`: with a Creo file's versions
-/// (`plate.prt.3`). The macOS dialog takes extensions, not patterns, so it gets the extension alone.
+/// (`plate.prt.3`). The macOS dialog takes extensions, not patterns, and goes by a name's last one.
 fn dialog_patterns(ext: &str) -> Vec<String> {
-    if cfg!(target_os = "macos") { vec![ext.to_string()] } else { io::dialog_patterns(ext) }
+    if cfg!(target_os = "macos") { io::dialog_last_extensions(ext) } else { io::dialog_patterns(ext) }
 }
 
 /// Extensions as given and in lower and upper case, each once (Linux dialogs match case).

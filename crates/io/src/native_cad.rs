@@ -67,6 +67,14 @@ pub fn dialog_extensions(ext: &str) -> Vec<String> {
     std::iter::once(ext.to_string()).chain(versions.map(|version| format!("{ext}.{version}"))).collect()
 }
 
+/// [`dialog_patterns`] for a dialog that goes by a name's last extension alone (macOS's): the
+/// extension, and for a Creo one its first 99 versions, which is all such a dialog sees of
+/// `part.prt.12`. It lists other files ending in such a number too; opening one says what it is not.
+pub fn dialog_last_extensions(ext: &str) -> Vec<String> {
+    let versions = 1..=if CREO_EXTS.contains(&ext) { 99 } else { 0 };
+    std::iter::once(ext.to_string()).chain(versions.map(|version: u32| version.to_string())).collect()
+}
+
 /// Is this a FreeCAD, Rhino or Creo file name (any case, a Creo version number allowed)?
 pub fn is_native_cad_path(path: &str) -> bool {
     cad_extension(path).is_some_and(|e| NATIVE_CAD_EXTS.contains(&e.as_str()))
