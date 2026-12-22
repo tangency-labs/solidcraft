@@ -1817,7 +1817,12 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     let mut skipped = Vec::new();
     let mut first_error = None;
     for (sketch, curve) in sources {
-        match one_link(s, cmd, LinkKind::Project, LinkSource::OnSurface { sketch, curve: curve.clone(), body: body.clone(), at, direction }) {
+        match one_link(
+            s,
+            cmd,
+            LinkKind::Project,
+            LinkSource::OnSurface { sketch, curve: curve.clone(), body: body.clone(), at, direction, whole: false },
+        ) {
             Ok(made) => out.push(made),
             Err(e) if misses_the_face(&e) => {
                 skipped.push(SkippedCurve { sketch, curve, reason: e.to_string() });

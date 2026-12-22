@@ -88,8 +88,8 @@ fn documents() -> (Document, Document) {
         NamedOrigin { name: "Outside".into(), origin: at(9), export_frame: false },
     ];
     source.assembly.links = vec![
-        MotionLink { a: 1, ia: 0, b: 2, ib: 0, ratio: -2.0, offset: 0.3, coupling: None, lift: Vec::new(), carried_cam: false },
-        MotionLink { a: 1, ia: 0, b: 3, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false },
+        MotionLink { a: 1, ia: 0, b: 2, ib: 0, ratio: -2.0, offset: 0.3, coupling: None, lift: Vec::new(), carried_cam: false, offset_expr: None },
+        MotionLink { a: 1, ia: 0, b: 3, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false, offset_expr: None },
     ];
     source.assembly.contact_sets = vec![
         ContactSet { id: 1, name: "Internal contact".into(), occurrences: vec![1, 2], suppressed: true },
@@ -236,6 +236,7 @@ fn copied_gears_take_their_picked_faces_along() {
             coupling: Some(gear(circle("F1:side"))),
             lift: Vec::new(),
             carried_cam: false,
+            offset_expr: None,
         },
         MotionLink {
             a: 2,
@@ -247,6 +248,7 @@ fn copied_gears_take_their_picked_faces_along() {
             coupling: Some(gear(circle("F99:side"))),
             lift: Vec::new(),
             carried_cam: false,
+            offset_expr: None,
         },
     ];
     let mut destination = source.clone();
@@ -362,6 +364,46 @@ fn paste_new_internal_motion_study_drives_only_the_copied_assembly_and_reopens()
     let reopened = Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(reopened.assembly, s.doc.assembly);
     assert!(reopened.assembly.studies.iter().any(|m| m.name == "Travel (2)" && m.keys[0].joint == copied_joint));
+}
+
+/// A motion link whose offset follows a parameter keeps following it when its assembly is copied
+/// within the design (the parameters are the same), and is copied with the offset as a number
+/// into another design, whose parameter of the same name is another one (#34095).
+#[test]
+fn a_copied_motion_link_offset_follows_a_parameter_only_in_its_own_design() {
+    use serde_json::Value;
+    use solidcraft_derive::json;
+    fn run(s: &mut crate::Session, command: &str, params: Value) -> Value {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
+    }
+    let mut s = crate::Session::default();
+    run(&mut s, "parameters.add", json!({"name":"Phase","expression":"10 mm"}));
+    let made = run(&mut s, "component.create", json!({"name":"Mechanism"}));
+    let (parent, placed) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    let fixed = run(&mut s, "component.create", json!({"name":"Support"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"SupportBox"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence":fixed,"grounded":true}));
+    for (name, z) in [("Driver", 5), ("Follower", 10)] {
+        run(&mut s, "component.activate", json!({"component":parent}));
+        let moving = run(&mut s, "component.create", json!({"name":name}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"corner":[0,0,z],"body_name":format!("{name}Box")}));
+        run(&mut s, "joint.as_built", json!({"type":"slider","a":fixed,"b":moving,"name":format!("{name} rail")}));
+    }
+    run(&mut s, "joint.motion_link", json!({"a":"Driver rail","b":"Follower rail","ratio":1,"offset":"Phase"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    assert_eq!((s.doc.assembly.links[0].offset, s.doc.assembly.links[0].offset_expr.as_deref()), (10.0, Some("Phase")));
+    // Another design with its own Phase: the copy keeps 10 as a number.
+    let mut target = crate::Session::default();
+    run(&mut target, "parameters.add", json!({"name":"Phase","expression":"100 mm"}));
+    target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![placed]]).unwrap()));
+    run(&mut target, "component.paste_from_design", json!({}));
+    let links = &target.doc.assembly.links;
+    assert_eq!(links.iter().map(|l| (l.offset, l.offset_expr.clone())).collect::<Vec<_>>(), vec![(10.0, None)], "{links:?}");
+    // Within the design, the copy follows Phase as the original does.
+    run(&mut s, "component.paste_new", json!({"component":parent,"translate":[20,0,0]}));
+    let links = &s.doc.assembly.links;
+    assert_eq!(links.len(), 2, "{links:?}");
+    assert!(links.iter().all(|l| l.offset_expr.as_deref() == Some("Phase")), "{links:?}");
 }
 
 /// A configuration row that suppresses a joint inside the pasted assembly suppresses the copy's
