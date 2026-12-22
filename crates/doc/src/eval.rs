@@ -6348,6 +6348,7 @@ fn construct_digest(
         // A sketch's links to construction geometry carry plain feature ids (#28953).
         json_construction_ids(&json, &mut ids);
         // A pattern's copy of construction geometry (#26900): as it came out, else its pattern.
+        let mut patterns = std::collections::BTreeSet::new();
         for &copy in ids.iter().filter(|&&id| crate::construct::copy_of(id).is_some()) {
             if !seen.insert(copy) {
                 continue;
@@ -6357,7 +6358,9 @@ fn construct_digest(
             match st.map(|st| st.construct.iter().filter(|x| x.feature == copy).collect::<Vec<_>>()).filter(|v| !v.is_empty()) {
                 Some(done) => serde_json::to_string(&done).unwrap_or_default().hash(&mut h),
                 None => {
-                    if let Some(pattern) = doc.feature(crate::construct::made_by(copy)) {
+                    if let Some(pattern) = doc.feature(crate::construct::made_by(copy))
+                        && patterns.insert(pattern.id)
+                    {
                         fingerprint(doc, 0, pattern, vals, false, &digests.texts_only()).hash(&mut h);
                         todo.push(pattern);
                     }
@@ -7011,12 +7014,14 @@ impl PlacementReads {
                 }
                 None => self.all = true,
             },
-            L::ConstructionPoint { feature } | L::ConstructionAxis { feature } | L::ConstructionPlane { feature } => match doc.feature(*feature) {
-                Some(construct) => {
-                    self.components.insert(construct.component);
+            L::ConstructionPoint { feature } | L::ConstructionAxis { feature } | L::ConstructionPlane { feature } => {
+                match doc.construction_component(*feature) {
+                    Some(component) => {
+                        self.components.insert(component);
+                    }
+                    None => self.all = true,
                 }
-                None => self.all = true,
-            },
+            }
             L::Plane { name } => {
                 if Plane::named(name).is_none() {
                     match doc.find_feature(name) {
@@ -7781,7 +7786,7 @@ impl Feature {
                     Some(())
                 }
                 crate::AxisRef::Construction { feature } => {
-                    if !doc.feature(feature.0).is_some_and(|x| x.component == self.component) {
+                    if doc.construction_component(feature.0) != Some(self.component) {
                         return None;
                     }
                     Some(())
@@ -9671,7 +9676,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 }
             }
             AxisRef::Construction { feature } => {
-                if let Some(owner) = doc.feature(feature.0).map(|feature| feature.component)
+                if let Some(owner) = doc.construction_component(feature.0)
                     && owner != f.component
                 {
                     reads.components.insert(owner);
@@ -10194,7 +10199,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                             }
                         }
                         AxisRef::Construction { feature } => {
-                            if let Some(owner) = doc.feature(feature.0).map(|feature| feature.component)
+                            if let Some(owner) = doc.construction_component(feature.0)
                                 && owner != src.component
                             {
                                 reads.components.insert(owner);
@@ -19178,7 +19183,8 @@ pub(crate) fn construction_axis_in(doc: Option<&Document>, st: &ModelState, feat
 /// was: the legacy convention starts a symmetric turn and measures a To point about the signed
 /// axis, and a surface revolve sweeps about it.
 pub(crate) fn construction_axis_unreversed_in(doc: &Document, st: &ModelState, feature: crate::FeatureId, comp: u64) -> Result<(Vec3, Vec3)> {
-    let reversed = matches!(doc.feature(feature.0).map(|a| &a.kind), Some(FeatureKind::ConstructionAxis { reverse: true, .. }));
+    // A copy keeps its source's direction, reversed or not (#26900).
+    let reversed = matches!(doc.feature(doc.copy_source(feature.0)).map(|a| &a.kind), Some(FeatureKind::ConstructionAxis { reverse: true, .. }));
     construction_axis_in(Some(doc), st, feature, comp).map(|(o, d)| if reversed { (o, -d) } else { (o, d) })
 }
 
@@ -25371,6 +25377,8 @@ pub(crate) fn mirror_matrix(pl: &Plane) -> Mat {
 /// The most copies one pattern makes (the original included), and so one mirror or pattern step
 /// of nested ones; perforated plates and perfboard grids need a few thousand (#3042).
 pub const MAX_PATTERN_INSTANCES: usize = 10_000;
+/// The most construction geometry, copies included, a design builds (#26900).
+const MAX_CONSTRUCTION: usize = 100_000;
 const MAX_INSTANCES: usize = MAX_PATTERN_INSTANCES;
 
 const PATTERN_SPACING_COORDINATE_RANGE: &str = "A pattern copy would lie beyond the supported coordinate range. Reduce the spacing or count.";
@@ -28989,6 +28997,10 @@ fn pattern_constructions(doc: &Document, vals: &BTreeMap<String, Value>, st: &mu
     // As many as a copy's id holds.
     if mats.len() >= crate::construct::MAX_COPIES {
         return Err(DocError::Invalid(format!("a pattern makes at most {} copies of construction geometry", crate::construct::MAX_COPIES - 1)));
+    }
+    // And as many as a design holds, so a file of many patterns of one plane stays small.
+    if st.construct.len() + mats.len() > MAX_CONSTRUCTION {
+        return Err(DocError::Invalid(format!("a design holds at most {MAX_CONSTRUCTION} pieces of construction geometry")));
     }
     let mut copies = Vec::with_capacity(mats.len() * features.len());
     for (k, id) in features.iter().enumerate() {

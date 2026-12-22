@@ -1160,7 +1160,7 @@ fn construct_named<'a>(
 ) -> Result<Option<&'a solidcraft_doc::construct::Construct>> {
     let named: Vec<&solidcraft_doc::construct::Construct> = st.construct.iter().filter(|c| c.name == name).collect();
     let own: Vec<&solidcraft_doc::construct::Construct> =
-        named.iter().copied().filter(|c| s.doc.feature(c.feature).is_some_and(|f| f.component == component)).collect();
+        named.iter().copied().filter(|c| s.doc.construction_component(c.feature) == Some(component)).collect();
     match (&own[..], &named[..]) {
         ([c], _) | ([], [c]) => Ok(Some(*c)),
         ([], []) => Ok(None),
@@ -1223,7 +1223,7 @@ fn side_occurrence(s: &Session, name: &str, world_pick: Option<Vec3>, cmd: &str)
     // A name several components share is refused here: an occurrence settled on for it would
     // pick the root's own plane or axis.
     if let Some(c) = construct_named(s, &st, trimmed, s.active_component, cmd)? {
-        let comp = s.doc.feature(c.feature).map(|f| f.component).unwrap_or(0);
+        let comp = s.doc.construction_component(c.feature).unwrap_or(0);
         return Ok(if comp == 0 { 0 } else { s.doc.occurrence_of(comp).map(|o| o.id).unwrap_or(0) });
     }
     if let Some(datum) = solidcraft_doc::construct::DatumRef::parse_key(trimmed) {
@@ -1247,7 +1247,7 @@ fn origin_from_name(s: &Session, name: &str, occurrence: Option<u64>, cmd: &str)
     let component = occurrence.map_or(s.active_component, |occ| component_of(s, occ));
     if let Some(c) = construct_named(s, &st, name_trim, component, cmd)? {
         let occ = occurrence.unwrap_or_else(|| {
-            let comp = s.doc.feature(c.feature).map(|f| f.component).unwrap_or(0);
+            let comp = s.doc.construction_component(c.feature).unwrap_or(0);
             if comp == 0 { 0 } else { s.doc.occurrence_of(comp).map(|o| o.id).unwrap_or(0) }
         });
         let snap = match &c.geom {

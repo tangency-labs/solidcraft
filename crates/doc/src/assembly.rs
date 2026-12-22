@@ -335,7 +335,8 @@ pub fn reframe_plane_placements(plane: &mut PlaneRef, author: &Mat, source: impl
         match current {
             PlaneRef::Construction { feature, placement } => {
                 if let Some(saved) = placement {
-                    let from = source(feature.0);
+                    // A pattern's copy is where its pattern is (#26900).
+                    let from = source(crate::construct::made_by(feature.0));
                     if !is_placement(author) || !is_placement(&from) || !is_placement(saved) {
                         return Err(DocError::Invalid("invalid construction plane frame change".into()));
                     }

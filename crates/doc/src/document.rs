@@ -9880,6 +9880,26 @@ impl Document {
     /// Find a feature by id (number) or name.
     /// How an error names the feature `id` a reference keeps: its name, or the name it had when
     /// it was deleted (#28953), or the bare id when neither is known.
+    /// The component of construction geometry `id`: its feature's, or for a pattern's copy its
+    /// pattern's (#26900), since a copy has no feature.
+    pub fn construction_component(&self, id: u64) -> Option<u64> {
+        self.feature(crate::construct::made_by(id)).map(|f| f.component)
+    }
+
+    /// The construction a pattern's copy `id` copies (#26900), else `id` itself.
+    pub fn copy_source(&self, id: u64) -> u64 {
+        match crate::construct::copy_of(id).and_then(|(pattern, source, _)| self.feature(pattern).map(|p| (&p.kind, source))) {
+            Some((FeatureKind::Pattern { features, .. }, source)) => features.get(source).map_or(id, |s| s.0),
+            _ => id,
+        }
+    }
+
+    /// Construction geometry `id` as a message shows it: by its label while what makes it is in the
+    /// design, else the id as given.
+    pub fn construction_shown(&self, id: u64) -> String {
+        if self.feature(crate::construct::made_by(id)).is_some() { self.feature_label(id) } else { id.to_string() }
+    }
+
     pub fn feature_label(&self, id: u64) -> String {
         // A pattern's copy of construction geometry: its source's name and its instance (#26900).
         if let Some((pattern, source, instance)) = crate::construct::copy_of(id)
@@ -10162,6 +10182,10 @@ impl Document {
         if f.id == 0 {
             // Reserved below, with a kept id, once nothing refuses the feature.
             f.id = self.next_model_id();
+            // Ids past this are a pattern's copies' (#26900, `construct::copy_id`).
+            if f.id > MAX_FEATURE_ID {
+                return Err(DocError::Invalid("too many items in the design".into()));
+            }
         } else if f.id > MAX_FEATURE_ID {
             return Err(DocError::Invalid(format!("feature id {} is out of range", f.id)));
         } else if self.feature(f.id).is_some() || self.user_parameter_groups.groups().iter().any(|group| group.id == f.id) {
@@ -10747,7 +10771,7 @@ impl Document {
                     // A name that could not be resolved when an older design opened keeps id 0,
                     // which no feature has (#1134): the reference dangles, as it always did.
                     _ => {
-                        let shown = self.feature(feature.0).map(|f| f.name.clone()).unwrap_or_else(|| feature.to_string());
+                        let shown = self.construction_shown(feature.0);
                         Err(DocError::Unknown(format!("construction plane `{shown}`")))
                     }
                 }

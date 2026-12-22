@@ -4239,8 +4239,8 @@ fn redefine_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, out)
 }
 
-/// The construction plane `p` names, as its feature id, when it comes after sketch `id` in the
-/// timeline.
+/// The feature that makes the construction plane `p` names (its pattern, for a copy), when it
+/// comes after sketch `id` in the timeline.
 fn later_plane(s: &Session, id: u64, p: &Value, cmd: &str) -> Result<Option<u64>> {
     let Some(v @ (Value::String(_) | Value::Number(_))) = p.get("plane") else { return Ok(None) };
     let solidcraft_doc::PlaneRef::Construction { feature, .. } = super::features::plane_param(s, Some(v), cmd)? else { return Ok(None) };

@@ -3453,7 +3453,9 @@ fn a_pattern_of_construction_geometry_in_a_moved_component_is_where_the_componen
     run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
     run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 40, "base": [100, 0, 0], "body_name": "Post"}));
     run(&mut s, "construct.plane.tangent", json!({"face": {"face": [110, 0, 20]}, "name": "T"}));
-    let quarter = std::f64::consts::PI * 5.0;
+    // An eighth of the way round: the copy faces x and y both, so it is only where it is shown
+    // when the part's move is taken into account.
+    let quarter = std::f64::consts::PI * 2.5;
     run(
         &mut s,
         "solid.pattern.path",
@@ -3509,4 +3511,74 @@ fn a_circular_pattern_copies_a_construction_point_round_its_axis() {
         point(&s, "P (2)"),
         point(&s, "P (3)")
     );
+}
+
+/// From the root, a copy in a part is found by its name in any letter case, as a construction
+/// plane there is (#11258, #26900).
+#[test]
+fn a_copy_in_a_part_is_found_by_name_from_the_root() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 40, "body_name": "Post"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [10, 0, 20]}, "name": "T"}));
+    let quarter = std::f64::consts::PI * 5.0;
+    run(
+        &mut s,
+        "solid.pattern.path",
+        json!({"features": ["T"], "path_body": "Post", "path_edges": [[0, 10, 40]], "count": 2, "spacing": quarter, "orientation": "path"}),
+    );
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let sk = run(&mut s, "sketch.create", json!({"plane": "t (2)"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let at = s.world_state().unwrap().sketch(sk).unwrap().plane.origin;
+    assert!(near(at, plane(&s, "T (2)").origin), "{at:?}");
+}
+
+/// A copy of a reversed axis (#30164) turns a revolve the way its source does (#26900).
+#[test]
+fn a_revolve_about_a_copy_of_a_reversed_axis_turns_as_about_the_axis() {
+    let mut s = Session::default();
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 30, 0]}, "reverse": true, "name": "A"}));
+    // Round the axis's own line, so the copy lies on the axis, the same way.
+    run(&mut s, "solid.pattern.circular", json!({"features": ["A"], "axis": "Y", "count": 2, "angle": "360 deg"}));
+    let sketch = run(&mut s, "sketch.create", json!({"name": "Profile", "plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2, 0], "p1": [4, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    for convention in ["sketch_normal", "legacy_axis_start"] {
+        for direction in ["positive", "symmetric"] {
+            let mut bounds = Vec::new();
+            for axis in ["A", "A (2)"] {
+                let body = format!("{axis} {convention} {direction}");
+                let params = json!({"sketch": sketch, "axis": axis, "angle": "90 deg", "direction": direction, "convention": convention, "operation": "new", "profiles": [0], "body_name": body});
+                run(&mut s, "solid.revolve", params);
+                let state = s.model.state();
+                let b = state.bodies.iter().find(|b| b.name == body).unwrap();
+                bounds.push(b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-4)).unwrap().bounds());
+            }
+            let same = (bounds[0].min - bounds[1].min).len() < 1e-6 && (bounds[0].max - bounds[1].max).len() < 1e-6;
+            assert!(same, "{convention} {direction}: {bounds:?}");
+        }
+    }
+}
+
+/// A saved id past the range feature ids take is refused, not read as a pattern's copy (#26900).
+#[test]
+fn a_saved_id_past_the_feature_ids_range_is_refused() {
+    fn set_id(v: &mut Value, name: &str, id: u64) -> bool {
+        match v {
+            Value::Object(o) if o.get("name").and_then(Value::as_str) == Some(name) && o.contains_key("id") => {
+                o.insert("id".into(), json!(id));
+                true
+            }
+            Value::Object(o) => o.values_mut().any(|x| set_id(x, name, id)),
+            Value::Array(a) => a.iter_mut().any(|x| set_id(x, name, id)),
+            _ => false,
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [1, 0, 0]}, "name": "P"}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert!(set_id(&mut saved, "P", (1 << 52) | (1 << 24) | 2));
+    let e = solidcraft_doc::Document::from_json(&saved.to_string()).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("damaged design"), "{e}");
 }

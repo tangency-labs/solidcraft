@@ -544,8 +544,8 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
         // A construction point, axis or plane, by id (#28953). Origin axes and planes and a
         // component origin's datum keys are no feature's.
         LinkSource::ConstructionPoint { feature } | LinkSource::ConstructionAxis { feature } | LinkSource::ConstructionPlane { feature } => {
-            if let Some(new) = ids.get(feature) {
-                *feature = *new;
+            if let Some(new) = crate::construct::moved_id(*feature, ids) {
+                *feature = new;
             }
         }
         _ => {}

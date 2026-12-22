@@ -1089,24 +1089,25 @@ impl Mapper<'_> {
         // planes share is left for the command to refuse.
         let is_plane = |f: &solidcraft_doc::Feature| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionPlane { .. });
         let named = match self.s.doc.find_one_feature_in(&name, Some(self.s.active_component), is_plane) {
-            Ok(Some(f)) => Some(f),
-            Ok(None) => self.s.doc.find_feature(&name),
+            Ok(found) => found,
             Err(_) => return None,
         };
         // A pattern's copy of a plane (#26900), in its pattern's component.
         let state = self.s.model.state();
+        // Found as the command finds it (`plane_param`); a name several share is the command's to refuse.
+        let plane_copy = |g: &solidcraft_doc::construct::ConstructGeom| matches!(g, solidcraft_doc::construct::ConstructGeom::Plane(_));
         let copy = || {
-            let c = state
-                .construct
-                .iter()
-                .find(|c| solidcraft_doc::construct::copy_of(c.feature).is_some() && (c.name == name || c.feature.to_string() == name))?;
-            Some((self.s.doc.feature(solidcraft_doc::construct::made_by(c.feature))?, c.feature))
+            let id = crate::cmd::copy_named(self.s, &name, plane_copy, "").ok()??;
+            Some((self.s.doc.feature(solidcraft_doc::construct::made_by(id))?, id))
         };
         let (named, at) = match named {
             Some(f) => (Some(f), f.id),
             None => match copy() {
                 Some((pattern, id)) => (Some(pattern), id),
-                None => (None, 0),
+                None => match self.s.doc.find_feature(&name) {
+                    Some(f) => (Some(f), f.id),
+                    None => (None, 0),
+                },
             },
         };
         let (source, plane) = match named {

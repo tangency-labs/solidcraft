@@ -870,9 +870,11 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
             // of its own: each plane is made before what is built on it, so the chain ends.
             let mut next = construction_under(plane);
             while let Some(id) = next {
-                let used = source.feature(id);
-                if !inside.contains(&id) && !carried.contains(&id) {
-                    let used = used.map_or("a construction plane", |p| p.name.as_str());
+                // A pattern's copy goes where its pattern does (#26900).
+                let made = solidcraft_doc::construct::made_by(id);
+                let used = source.feature(made);
+                if !inside.contains(&made) && !carried.contains(&made) {
+                    let used = if used.is_some() { source.feature_label(id) } else { "a construction plane".into() };
                     return Err(bad(cmd, format!("{} is drawn on {used}, which stays outside {name}", f.name)));
                 }
                 next = match used.map(|u| &u.kind) {

@@ -1068,6 +1068,16 @@ fn finish_decode(
     {
         return Err(DocError::Invalid("damaged design: duplicate feature, component, occurrence or configuration row id".into()));
     }
+    // Ids past the feature ids' range are a pattern's copies' (#26900, `construct::copy_id`).
+    if d.features
+        .iter()
+        .map(|f| f.id)
+        .chain(d.components.iter().map(|c| c.id))
+        .chain(d.occurrences.iter().map(|o| o.id))
+        .any(|id| id > crate::MAX_FEATURE_ID)
+    {
+        return Err(DocError::Invalid("damaged design: a feature, component or occurrence id is out of range".into()));
+    }
     let component_ids: std::collections::BTreeSet<_> = d.components.iter().map(|component| component.id).chain(std::iter::once(0)).collect();
     // A 3D constraint that no longer checks out (it names a fit point its curve no longer has)
     // is dropped rather than refusing the design (#10608); damaged ids still refuse it.

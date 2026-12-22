@@ -431,7 +431,7 @@ fn construct_owner(ctx: &Ctx, feature: u64) -> u64 {
 /// releases read it, and it stays below 2^53, which a JSON reader in JavaScript keeps exact.
 /// Wherever a construction reference's id is looked up as a feature, look up [`made_by`] instead.
 const COPY: u64 = 1 << 52;
-/// The highest instance, and the most sources, a pattern's copy ids hold.
+/// The highest instance a pattern's copy ids hold, and the highest place of a source in its list.
 pub const MAX_COPIES: usize = (1 << 12) - 1;
 
 /// The id of instance `instance` (2 and up) of source `source` of pattern `pattern`.
@@ -451,7 +451,8 @@ pub fn copy_of(id: u64) -> Option<(u64, usize, usize)> {
 pub fn moved_id(id: u64, ids: &BTreeMap<u64, u64>) -> Option<u64> {
     match ids.get(&id) {
         Some(new) => Some(*new),
-        None => copy_of(id).and_then(|(pattern, source, instance)| copy_id(*ids.get(&pattern)?, source, instance)),
+        // A copy of a pattern whose new id no copy id holds dangles, as id 0 does.
+        None => copy_of(id).and_then(|(pattern, source, instance)| Some(copy_id(*ids.get(&pattern)?, source, instance).unwrap_or(0))),
     }
 }
 
@@ -1347,8 +1348,7 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
         }
     });
     if let Some(id) = later {
-        // A copy of a pattern there is named after its source (#26900); an id of nothing, as given.
-        let name = if ctx.doc.feature(made_by(id)).is_some() { ctx.doc.feature_label(id) } else { id.to_string() };
+        let name = ctx.doc.construction_shown(id);
         return Err(bad(format!("`{name}` must come before the feature that uses it in the timeline")));
     }
     match &r.0 {

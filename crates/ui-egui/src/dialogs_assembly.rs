@@ -1568,7 +1568,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
                     .iter()
                     .find(|c| c.name == *name)
                     .and_then(|c| {
-                        let comp = s.doc.feature(c.feature).map(|f| f.component).unwrap_or(0);
+                        let comp = s.doc.construction_component(c.feature).unwrap_or(0);
                         if comp == 0 { Some(0) } else { s.doc.occurrence_of(comp).map(|o| o.id) }
                     })
                     .unwrap_or(0);
@@ -1582,7 +1582,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
                 let selected_component = if occ == 0 { 0 } else { s.doc.occurrences.iter().find(|o| o.id == occ).map(|o| o.component).unwrap_or(0) };
                 let c = model_st.construct.iter().find(|c| {
                     c.name == plane_name
-                        && s.doc.feature(c.feature).map(|f| f.component) == Some(selected_component)
+                        && s.doc.construction_component(c.feature) == Some(selected_component)
                         && matches!(&c.geom, solidcraft_engine::doc::construct::ConstructGeom::Plane(_))
                 })?;
                 match &c.geom {
@@ -1624,7 +1624,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
                     .iter()
                     .find(|c| c.name == *name)
                     .and_then(|c| {
-                        let comp = s.doc.feature(c.feature).map(|f| f.component).unwrap_or(0);
+                        let comp = s.doc.construction_component(c.feature).unwrap_or(0);
                         if comp == 0 { Some(0) } else { s.doc.occurrence_of(comp).map(|o| o.id) }
                     })
                     .unwrap_or(0);
@@ -1656,7 +1656,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
                 solidcraft_engine::doc::construct::ConstructGeom::Point(p) => *p,
                 _ => return None,
             };
-            let comp = s.doc.feature(c.feature).map(|f| f.component).unwrap_or(0);
+            let comp = s.doc.construction_component(c.feature).unwrap_or(0);
             let occ = if comp == 0 { 0 } else { s.doc.occurrence_of(comp).map(|o| o.id).unwrap_or(0) };
             let t = if occ == 0 { solidcraft_engine::doc::IDENTITY } else { solidcraft_engine::doc::joints::occurrence_world(&s.doc, occ) };
             let at = solidcraft_engine::doc::apply_point(&t, p);

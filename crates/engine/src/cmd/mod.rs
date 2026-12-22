@@ -80,6 +80,7 @@ pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as
 pub(crate) mod component_clone;
 mod component_clone_assembly;
 mod construct;
+pub(crate) use construct::copy_named;
 mod construct_auto;
 mod control_net;
 pub(crate) mod delete;

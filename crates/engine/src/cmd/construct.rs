@@ -428,22 +428,30 @@ pub(crate) fn construction_feature<'a>(s: &'a Session, key: &str, what: &str, cm
 /// [`construction_feature`] does not find it. A name several copies share is refused with their ids,
 /// as one several construction features share is.
 pub(crate) fn copy_named(s: &Session, key: &str, kind: impl Fn(&solidcraft_doc::construct::ConstructGeom) -> bool, cmd: &str) -> Result<Option<u64>> {
+    use solidcraft_doc::construct::Construct;
     use solidcraft_doc::construct::{copy_of, made_by};
     let st = s.model.state();
-    let copies = || st.construct.iter().filter(|c| copy_of(c.feature).is_some() && kind(&c.geom));
-    if let Some(c) = copies().find(|c| c.feature.to_string() == key) {
-        return Ok(Some(c.feature));
-    }
-    let here = |c: &&solidcraft_doc::construct::Construct| s.doc.feature(made_by(c.feature)).is_some_and(|p| p.component == s.active_component);
-    let named: Vec<u64> = copies().filter(|c| c.name == key).filter(here).map(|c| c.feature).collect();
-    match named.as_slice() {
-        [] => Ok(None),
-        [one] => Ok(Some(*one)),
-        several => {
-            let ids = several.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
-            Err(bad(cmd, format!("several copies are called `{key}` (ids {ids}): give the copy's id")))
+    let copies: Vec<&Construct> = st.construct.iter().filter(|c| copy_of(c.feature).is_some() && kind(&c.geom)).collect();
+    let here = |c: &Construct| s.doc.construction_component(c.feature) == Some(s.active_component);
+    // In the order a feature's name is looked up in (`Document::find_one_feature_in`).
+    let steps: [&dyn Fn(&Construct) -> bool; 5] = [
+        &|c: &Construct| c.name == key && here(c),
+        &|c: &Construct| c.name == key,
+        &|c: &Construct| c.feature.to_string() == key,
+        &|c: &Construct| c.name.eq_ignore_ascii_case(key) && here(c),
+        &|c: &Construct| c.name.eq_ignore_ascii_case(key),
+    ];
+    for step in steps {
+        match copies.iter().filter(|c| step(c)).collect::<Vec<_>>().as_slice() {
+            [] => {}
+            [one] => return Ok(Some(one.feature)),
+            several => {
+                let by = several.iter().map(|c| s.doc.feature_label(made_by(c.feature))).collect::<Vec<_>>().join(", ");
+                return Err(bad(cmd, format!("several copies are called `{key}`, made by {by}: give the copy's id")));
+            }
         }
     }
+    Ok(None)
 }
 
 fn t_param(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Expr> {
