@@ -1871,7 +1871,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        THICKNESS_FACE_TESTS, THICKNESS_GENERAL_RAYS, THICKNESS_SLOW_RAYS, ThicknessBudget, contract, measuring_order, spread_order,
+        THICKNESS_FACE_TESTS, THICKNESS_GENERAL_RAYS, THICKNESS_SLOW_RAYS, ThicknessBudget, body_thickness, contract, measuring_order, spread_order,
         thickness_incomplete,
     };
     use crate::{Session, SurfaceAnalysis};
