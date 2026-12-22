@@ -4374,6 +4374,65 @@ mod tests {
         );
     }
 
+    /// A pole and the gap of a closed line are read apart: a net of rings that end a rounding
+    /// error from their start, closing on a noisy point, passes only with both, and a ring that
+    /// turns back is refused with both. The rings run along rows, then along columns.
+    #[test]
+    fn a_noisy_pole_and_a_closed_lines_gap_are_each_passed_over_on_their_own() {
+        const TOL: f64 = 1.0e-6;
+        const NOISE: f64 = 1.0e-9;
+        let p = Point3::new;
+        // the pole's points alternate along x; each ring is a square from the middle of a side
+        let pole = [0.0, NOISE, 0.0, NOISE, 0.0, NOISE].map(|x| p(x, 0.0, 0.0));
+        let ring = |r: f64| {
+            [
+                p(r, 0.0, r),
+                p(r, r, r),
+                p(-r, r, r),
+                p(-r, -r, r),
+                p(r, -r, r),
+                p(r, NOISE, r),
+            ]
+        };
+        let mut back = ring(2.0);
+        back[2] = p(2.0, 1.0, 2.0);
+        for (last, turns) in [(ring(2.0), false), (back, true)] {
+            let lines = [pole, ring(1.0), last];
+            let rows: Vec<_> = lines.iter().flatten().copied().collect();
+            let cols: Vec<_> = (0..6).flat_map(|j| lines.map(|line| line[j])).collect();
+            for (what, points, u_count, v_count) in [("rows", rows, 3, 6), ("columns", cols, 6, 3)]
+            {
+                let net = ControlPointNet {
+                    u_count,
+                    v_count,
+                    points,
+                    weights: Vec::new(),
+                };
+                let poles = Poles::of(&net, TOL).unwrap();
+                let along_rows = what == "rows";
+                assert_eq!(poles.rows, [along_rows, false], "{what}");
+                assert_eq!(poles.cols, [!along_rows, false], "{what}");
+                let folds = |poles, seam_gap| {
+                    let (zero, points) = (Zero::Rounding, &net.points);
+                    grid_non_monotonic(
+                        points,
+                        v_count,
+                        !along_rows,
+                        along_rows,
+                        zero,
+                        poles,
+                        seam_gap,
+                    )
+                    .unwrap()
+                };
+                assert!(folds(Poles::default(), 0.0), "{what}: neither");
+                assert!(folds(poles, 0.0), "{what}: the gap read as a step");
+                assert!(folds(Poles::default(), TOL), "{what}: the pole read");
+                assert_eq!(folds(poles, TOL), turns, "{what}: both passed over");
+            }
+        }
+    }
+
     /// Put the same closed line along rows and columns. The other direction has only
     /// one step, so it cannot account for either result.
     fn expect_closed_grid_line(line: &[Point3], absolute: bool, rounding: bool) {
