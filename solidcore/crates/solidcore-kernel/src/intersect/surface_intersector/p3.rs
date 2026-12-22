@@ -167,6 +167,11 @@ struct KnotCrossing {
     sides: [(Side, Side); 2],
 }
 
+/// How near along the curve a start point or a step's end is taken for a point of a `C0` knot
+/// line, in tolerances (tangency-labs/solidcraft#36906): the span between the two is too short
+/// for an edge.
+const KNOT_LINE_REACH: f64 = 10.0;
+
 /// One evaluation of the crossing surface (along the knot line) and the other surface.
 struct KnotEval {
     pc: Point3,
@@ -1695,8 +1700,6 @@ impl SurfaceIntersector<'_> {
     /// A start point the curve leaves the side at stays: moved, the curve would end short of
     /// the side.
     pub(crate) fn put_starts_on_knot_lines(&mut self, k: &Kernel) -> Result<()> {
-        /// How far along the curve a start point is moved, in tolerances.
-        const REACH: f64 = 10.0;
         self.knot_line_starts.clear();
         let lines = self.trace_knot_lines(k)?;
         if lines.iter().all(KnotLines::is_empty) {
@@ -1713,7 +1716,7 @@ impl SurfaceIntersector<'_> {
             {
                 continue;
             }
-            let reach = REACH * self.this_approx_tol_3d;
+            let reach = KNOT_LINE_REACH * self.this_approx_tol_3d;
             let mut moved = None;
             for (s, lines) in surfaces.into_iter().zip(&lines) {
                 let (from, along) = (start.uv_pos(s), start.uv_deriv(s));
@@ -2035,7 +2038,7 @@ impl SurfaceIntersector<'_> {
             uvs: on_uvs,
             pos: on_pos,
             sides: came_sides,
-        }) = self.cross_knot_line(k, &prev_tsp, search_uvs)?
+        }) = self.stop_on_knot_line(k, &prev_tsp, search_uvs)?
         {
             let dist_3d = on_pos.distance(prev_tsp.crv_pos());
             if dist_3d > 0.0 {
@@ -3024,6 +3027,45 @@ impl SurfaceIntersector<'_> {
             }
         }
         sides
+    }
+
+    /// Where the step from `prev_tsp` to `next_uvs` stops on a `C0` knot line
+    /// ([`SurfaceIntersector::cross_knot_line`]). A step that ends up to [`KNOT_LINE_REACH`]
+    /// short of a line goes on to it (not upstream, tangency-labs/solidcraft#36906): the next
+    /// one would stop there, on a span too short for an edge.
+    fn stop_on_knot_line(
+        &mut self,
+        k: &Kernel,
+        prev_tsp: &TsectPnt,
+        next_uvs: [Point2; 2],
+    ) -> Result<Option<KnotCrossing>> {
+        let speed = prev_tsp.crv_deriv().length();
+        if prev_tsp.point_type == IntersectionPointType::Crossing && !is_zero(speed) {
+            let lines = self.trace_knot_lines(k)?;
+            for (s, lines) in [SrfIndex::First, SrfIndex::Second].into_iter().zip(&lines) {
+                let (from, along) = (*at(&next_uvs, s), prev_tsp.uv_deriv(s));
+                let reach = KNOT_LINE_REACH * self.this_approx_tol_3d / speed;
+                let uv_reach = [along.x, along.y].map(|d| d.abs() * reach);
+                let Some(line) = lines.ahead_within(from, along, uv_reach) else {
+                    continue;
+                };
+                let rate = if line.direction == SurfParamType::U {
+                    along.x
+                } else {
+                    along.y
+                };
+                // as far past the line as the step ends before it
+                let step = -2.0 * line.offset(from) / rate;
+                let past = [SrfIndex::First, SrfIndex::Second].map(|s| {
+                    let uv = *at(&next_uvs, s) + prev_tsp.uv_deriv(s) * step;
+                    at(&self.uv_domains, s).clamp_point(uv)
+                });
+                if let Some(stop) = self.cross_knot_line(k, prev_tsp, past)? {
+                    return Ok(Some(stop));
+                }
+            }
+        }
+        self.cross_knot_line(k, prev_tsp, next_uvs)
     }
 
     /// Where the step from `prev_tsp` to `next_uvs` strictly crosses one or more `C0` knot
