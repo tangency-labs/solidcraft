@@ -14974,6 +14974,70 @@ fn a_hem_beside_a_contour_flanges_bend_stops_where_the_bend_starts() {
     }
 }
 
+/// #28885, cut down to the walls it needs: a 200 x 300 mm tray, 0.6 mm thick, its end walls (y = 0
+/// and y = 300) 20 mm high and its side walls 25 mm, lapped over the end walls' ends, so that metal
+/// folded in off a side wall's top runs the tray's whole length: over the end walls, and through
+/// them where it comes down past 20 mm. Each tool that folds metal off an edge was silent there. It
+/// builds what was asked, as before, and says where the metal runs through: in an end wall (its y
+/// within the 0.6 mm at either end), below its top. The same metal kept short of the end walls, or
+/// turned away from them, says nothing.
+#[test]
+fn metal_folded_down_through_another_wall_says_where() {
+    let tray = |more: &[(&str, Value)]| {
+        let mut s = Session::default();
+        let rule = json!({"name": "T", "thickness": "0.6 mm", "bend_radius": "0.6 mm", "k_factor": 0.44, "gap": "0.5 mm", "active": true});
+        let rim = |wall: &str, k: usize| format!("{wall}:bend.inner:F2:side:l{k}|{wall}:top:F2:side:l{k}");
+        let laps = [(4, 1), (4, 3), (2, 1), (2, 3)]
+            .map(|(side, end)| json!({"covering": rim("F4", side), "covered": rim("F3", end), "kind": "full_overlap"}));
+        let steps = [
+            ("sheet.manage_rules", rule),
+            ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+            ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 300]})),
+            ("sketch.finish", json!({})),
+            ("sheet.flange", json!({"sketch": "Base"})),
+            ("sheet.flange", json!({"edges": [[100, 0, 0.6], [100, 300, 0.6]], "height": 20})),
+            ("sheet.flange", json!({"edges": [[0, 150, 0.6], [200, 150, 0.6]], "height": 25, "corners": laps})),
+        ];
+        for (id, p) in steps.iter().chain(more) {
+            run(&mut s, id, p.clone());
+        }
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{more:?}: {:?}", s.model.results);
+        s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default()
+    };
+    let inward = ("sheet.flange", json!({"edges": [[0.6, 150, 25]], "height": 10}));
+    let down = |height: f64, flip: bool| ("sheet.flange", json!({"edges": [[10, 150, 24.4]], "height": height, "angle": "45 deg", "flip": flip}));
+    let hem = |length: f64, flip: bool| ("sheet.hem", json!({"edges": [[0, 150, 25]], "length": length, "gap": 1, "flip": flip}));
+    let path = |to: f64| {
+        vec![
+            inward.clone(),
+            ("sketch.create", json!({"plane": "XZ", "name": "Path"})),
+            ("sketch.line", json!({"points": [[10, 24.4], [10, to]], "ids": ["p1"]})),
+            ("sketch.finish", json!({})),
+            ("sheet.path_flange", json!({"edge": [10, 150, 24.4], "sketch": "Path", "curves": ["p1"]})),
+        ]
+    };
+    let cases = [
+        ("a 10 mm flange turned down 45 degrees", vec![inward.clone(), down(10.0, false)], true),
+        ("a 4 mm one", vec![inward.clone(), down(4.0, false)], false),
+        ("one turned up", vec![inward.clone(), down(10.0, true)], false),
+        ("a 10 mm hem on the inside", vec![hem(10.0, false)], true),
+        ("a 3 mm one", vec![hem(3.0, false)], false),
+        ("one on the outside", vec![hem(10.0, true)], false),
+        ("a path 12 mm down", path(12.0), true),
+        ("a path 3 mm down", path(21.4), false),
+    ];
+    for (what, steps, through) in cases {
+        let said = tray(&steps);
+        assert_eq!(said.contains(solidcraft_doc::RUNS_THROUGH), through, "{what}: {said:?}");
+        if through {
+            let at = said.split_once("near (").and_then(|(_, rest)| rest.split_once(')')).map(|(at, _)| at).unwrap_or_default();
+            let at: Vec<f64> = at.split(", ").filter_map(|x| x.parse().ok()).collect();
+            let [_, y, z] = at[..] else { panic!("{what}: no place in {said:?}") };
+            assert!((0.0..=0.6).contains(&y.min(300.0 - y)) && z < 20.0, "{what}: {said:?}");
+        }
+    }
+}
+
 /// Opens `fixture`, [`contour_u_with_hems`] on both edges as a build from before #29606 saved it
 /// with its model, in a window: the hems run on to the bends' sharps, 30 mm past a bend at three
 /// ends (the left wall's at one, the back wall's at both).

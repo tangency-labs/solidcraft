@@ -3404,7 +3404,7 @@ impl SurfaceSheet {
                     // [`bent_box`]); laid out flat, its slab's, the flat's placing an affine map.
                     let zone = dev.zones.get(z)?;
                     let (b, metal) = match fold.as_ref() {
-                        Some(fold) => (bent_box(&fold.bends.get(zone.joint).copied().flatten()?, region, t), PieceMetal::Bent(region.clone())),
+                        Some(fold) => (bent_box(&fold.bends.get(zone.joint).copied().flatten()?, region, t, |p| p), PieceMetal::Bent(region.clone())),
                         None => (slab(&self.flat, region), PieceMetal::Unknown),
                     };
                     boxes.push((Some(*piece), b, metal));
@@ -5007,7 +5007,8 @@ pub(crate) enum PieceMetal {
     Unknown,
 }
 
-/// A box that holds a bend's zone `region` (in the flat), `t` thick, as `bent` folds it. A point
+/// A box that holds a bend's zone `region` (in the flat), `t` thick, as `bent` folds it, in the
+/// frame `to` carries space to. A point
 /// of the flat goes to a length along the bend and a turn round it, both affine in the point, so
 /// over the zone each lies between its least and greatest on the zone's outline, read off the
 /// outline's points furthest along the bend and across it (see
@@ -5019,7 +5020,7 @@ pub(crate) enum PieceMetal {
 /// linear in the depth), so least and greatest at their ends; and round the turn least and
 /// greatest at its ends, or where the arc faces along the axis (φ = atan2(b, a)) or against it
 /// (half a turn on), where that lies within the turn.
-fn bent_box(bent: &solidcraft_feature_sheet_metal::Bent, region: &Region2, t: f64) -> solidcraft_geom::Aabb3 {
+pub(crate) fn bent_box(bent: &solidcraft_feature_sheet_metal::Bent, region: &Region2, t: f64, to: impl Fn(Vec3) -> Vec3) -> solidcraft_geom::Aabb3 {
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
     let way = bent.flat_way();
     let (mut along, mut turn) = ((f64::INFINITY, f64::NEG_INFINITY), (f64::INFINITY, f64::NEG_INFINITY));
@@ -5034,7 +5035,7 @@ fn bent_box(bent: &solidcraft_feature_sheet_metal::Bent, region: &Region2, t: f6
     }
     for depth in [0.0, t] {
         // At length 0 and this depth, the point turned φ is `c + x cos φ + y sin φ`.
-        let (p0, p_half, p_pi) = (bent.at(0.0, 0.0, depth), bent.at(0.0, FRAC_PI_2, depth), bent.at(0.0, PI, depth));
+        let (p0, p_half, p_pi) = (to(bent.at(0.0, 0.0, depth)), to(bent.at(0.0, FRAC_PI_2, depth)), to(bent.at(0.0, PI, depth)));
         let c = (p0 + p_pi) * 0.5;
         let (x, y) = (p0 - c, p_half - c);
         let mut turns = vec![turn.0, turn.1];
@@ -5049,7 +5050,7 @@ fn bent_box(bent: &solidcraft_feature_sheet_metal::Bent, region: &Region2, t: f6
         }
         for l in [along.0, along.1] {
             for phi in &turns {
-                out.add(bent.at(l, *phi, depth));
+                out.add(to(bent.at(l, *phi, depth)));
             }
         }
     }
@@ -6577,7 +6578,7 @@ mod tests {
         let Ok(dev) = develop(&sheet, &[(0, Rigid2::IDENTITY)]) else { panic!("the bracket lays out") };
         let Ok(folded) = fold(&sheet, &dev, &[Rigid3::IDENTITY]) else { panic!("the bracket folds") };
         let (Some(Some(bent)), Some(zone)) = (folded.bends.first(), dev.zones.first()) else { panic!("one bend: {dev:?}") };
-        let b = bent_box(bent, &zone.region, 2.0);
+        let b = bent_box(bent, &zone.region, 2.0, |p| p);
         let near = |a: Vec3, b: Vec3| a.dist(b) < 1e-9;
         let top = 4.0 + 4.0 * (PI / 18.0).det_sin();
         assert!(near(b.min, Vec3::new(0.0, -4.0, 0.0)) && near(b.max, Vec3::new(100.0, 0.0, top)), "{b:?}");

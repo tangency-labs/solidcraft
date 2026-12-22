@@ -1687,7 +1687,7 @@ fn profiles_cut_short_note() -> String {
 }
 
 /// Add `note` to a feature's warning.
-fn append_warning(warning: &mut Option<String>, note: String) {
+pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
     *warning = Some(match warning.take() {
         Some(w) => format!("{w}; {note}"),
         None => note,
@@ -34735,7 +34735,9 @@ fn eval_feature_kind(
         | FeatureKind::SheetUnfold { .. }
         | FeatureKind::SheetConvert { .. }
         | FeatureKind::SheetSurfaceConvert { .. }
-        | FeatureKind::SheetRecognize { .. } => more::sheet_eval(doc, vals, f, st, warning),
+        | FeatureKind::SheetRecognize { .. } => {
+            crate::sheet_surface_through::watched(f, st, warning, |st, warning| more::sheet_eval(doc, vals, f, st, warning))
+        }
         FeatureKind::Boss { .. } | FeatureKind::Lip { .. } | FeatureKind::SnapFit { .. } | FeatureKind::Rest { .. } => {
             more::plastic_eval(doc, vals, f, st)
         }

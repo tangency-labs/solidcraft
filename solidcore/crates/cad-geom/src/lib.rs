@@ -56,6 +56,7 @@ pub mod mass;
 pub mod mesh_qualification;
 pub mod mesh_radius;
 pub mod numbered;
+pub mod parted;
 pub mod path;
 pub mod placed_copy;
 pub mod placement3;
