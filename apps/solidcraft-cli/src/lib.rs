@@ -950,9 +950,7 @@ fn read_input(
         // was read from the file, on the command line as in the window (#30605).
         session.disk = solidcraft_engine::io::design_lock::stamp(path);
         session.param_check = check;
-        // A file whose model was taken holds no other build's.
-        let other_build = if saved.is_some() { None } else { solidcraft_engine::io::read_stale_model(&bytes) };
-        return Ok((session, other_build));
+        return Ok((session, solidcraft_engine::io::read_stale_model(&bytes)));
     }
     let v: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?;
     if v.get("format").and_then(Value::as_str).is_some_and(|f| solidcraft_engine::doc::format::version_of(f).is_some()) {
