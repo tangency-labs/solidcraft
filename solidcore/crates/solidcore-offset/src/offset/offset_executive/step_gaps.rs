@@ -114,6 +114,57 @@ fn point_at(k: &Kernel, b: &mut Brep, u: EdgeuseId, t: f64) -> Result<Point3> {
     Ok(eu3::normalized_evaluate(k, b, u, t, false, false, true)?.point)
 }
 
+/// Not upstream (#35649 review): the largest distance vertex `v`, at `p`, must cover once a loop
+/// gap ending at `gap_end` is closed by its tolerance, each a bound worked out from computed
+/// points as the boolean's `certified_vertex_gaps` takes them: the gap, the distance between
+/// `p` and `gap_end` plus its rounding (`gamma(8)` of the two points' magnitudes); and `p`'s
+/// distance from each face at `v`, bounded above by a witness, the point of the face's surface
+/// at the vertex's own UV point there (`compute_uv_point`, the projection the vertex's uses are
+/// given; the surface's nearest point is no farther), plus that distance's rounding. `None`
+/// when a face at `v` has no surface or its UV point cannot be worked out: the gap is then not
+/// certified, and the caller bridges it.
+///
+/// Pinned by `a_gap_cover_takes_the_vertex_off_its_face_into_account`: a vertex 0.0003 mm off
+/// its face, at a gap of 0.0001 mm, needs a cover of 0.0003 mm; twice the gap alone would leave
+/// the face outside half the vertex's tolerance.
+///
+/// # Errors
+///
+/// A cancellation or spent fuel; those of the topology reads and the evaluations.
+fn certified_gap_cover(
+    kernel: &Kernel,
+    b: &mut Brep,
+    v: VertexId,
+    p: Point3,
+    gap_end: Point3,
+) -> Result<Option<f64>> {
+    const OP: &str = "step_gaps::certified_gap_cover";
+    let rounded = |q: Point3| p.distance(q) + gamma(8) * (p.length() + q.length());
+    let mut cover = rounded(gap_end);
+    for vu in crate::topology::vertex::vertexuses(b, v)? {
+        kernel.check_cancelled(OP)?;
+        if vertexuse::is_shell_vertexuse(b, vu)? {
+            continue;
+        }
+        let Some(fu) = vertexuse::faceuse(b, vu)? else {
+            continue;
+        };
+        let Some(g) = b.faceuse(fu)?.face else {
+            return Ok(None);
+        };
+        let uv = match vertexuse::compute_uv_point(kernel, b, vu, false) {
+            Ok(uv) => uv,
+            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let Some(surface) = b.face(g)?.surface.as_ref() else {
+            return Ok(None);
+        };
+        cover = max2(cover, rounded(surface.evaluate_point(kernel, uv)?));
+    }
+    Ok(Some(cover))
+}
+
 /// Not upstream (#34749 review): whether a ball of radius `r` about vertex `v` reaches nothing
 /// `v` does not bound, so that `v`'s tolerance may grow to `r` (Jackson 1995, §3.2: a curve end
 /// need only lie within its vertex's tolerance; §3.1: a tolerance region is the entity's own).
@@ -1523,13 +1574,20 @@ impl OffsetExecutive {
         // without swallowing the other (`certified_vertex_gaps`), so it refused the shell.
         // The grown tolerance's ball must reach nothing the vertex does not bound (#34749
         // review): where another vertex or edge lies inside it, the gap is bridged as before.
-        // It is twice the gap, so the gap lies within half the vertex's tolerance, as every
-        // body's vertex/edge gaps must (docs/validity-and-tolerances.md, #34749 review).
+        // It is twice the vertex's certified cover ([`certified_gap_cover`]: the gap and the
+        // vertex's distance from each face at it, each a bound with its rounding), so every
+        // gap the vertex covers lies within half its tolerance, as every body's vertex/edge
+        // and vertex/face gaps must (docs/validity-and-tolerances.md, #34749 and #35649
+        // review). A gap whose cover cannot be certified is bridged as before.
         let gap_length = vertex_point.distance(gap_end);
-        let grown = max2(2.0 * gap_length, b.tolerance());
-        if gap_length <= tolerance_gap(b) && ball_is_clear(kernel, b, v, grown)? {
-            crate::topology::vertex::set_tolerance(b, v, grown, true, false)?;
-            return Ok(None);
+        if gap_length <= tolerance_gap(b) {
+            if let Some(cover) = certified_gap_cover(kernel, b, v, vertex_point, gap_end)? {
+                let grown = max2(2.0 * cover, b.tolerance());
+                if cover <= tolerance_gap(b) && ball_is_clear(kernel, b, v, grown)? {
+                    crate::topology::vertex::set_tolerance(b, v, grown, true, false)?;
+                    return Ok(None);
+                }
+            }
         }
 
         // The straight segment must lie on the face's surface (as extended for the offset:
@@ -5672,6 +5730,41 @@ mod tests {
             .unwrap();
         assert!(ball_is_clear(&kernel, &b, v, 9.9).unwrap());
         assert!(!ball_is_clear(&kernel, &b, v, 10.5).unwrap());
+    }
+
+    /// (#35649 review) A loop gap's close certifies what the vertex covers, not the gap alone:
+    /// the box's corner (0, 0, 10) taken at 0.0003 mm above its top face, with a gap of
+    /// 0.0001 mm along x, needs a cover of 0.0003 mm (the vertex's own projection onto each of
+    /// its three faces is the corner), within the projection's rounding; on the gap alone the vertex would grow to 0.0002 mm and
+    /// leave its top face 0.0003 mm away, past half of it. A point on all three faces needs
+    /// just the gap.
+    #[test]
+    fn a_gap_cover_takes_the_vertex_off_its_face_into_account() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut kernel = Kernel::default();
+        let mut b = create_box(&mut kernel, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let corner = Point3::new(0.0, 0.0, 10.0);
+        let v = bp1::vertices(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&v| b.vertex(v).unwrap().point.distance(corner) < 1e-9)
+            .unwrap();
+        assert_eq!(crate::topology::vertex::faces(&b, v).unwrap().len(), 3);
+        let (off, gap) = (3.0e-4, 1.0e-4);
+        let p = Point3::new(0.0, 0.0, 10.0 + off);
+        let cover = certified_gap_cover(&kernel, &mut b, v, p, Point3::new(gap, 0.0, 10.0 + off))
+            .unwrap()
+            .unwrap();
+        assert!(cover >= off && cover <= off + 1e-9, "cover {cover:e}");
+        assert!(
+            2.0 * gap / 2.0 < off,
+            "twice the gap alone leaves the face out"
+        );
+        let on = certified_gap_cover(&kernel, &mut b, v, corner, Point3::new(gap, 0.0, 10.0))
+            .unwrap()
+            .unwrap();
+        assert!(on >= gap && on <= gap + 1e-9, "cover on the faces {on:e}");
     }
 
     /// (#34749 review) An edge clears a ball only by a proof: the quadratic arc through
