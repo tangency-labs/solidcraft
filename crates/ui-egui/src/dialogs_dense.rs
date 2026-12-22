@@ -2632,6 +2632,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
             // A slice has its own thickness (0: the cut).
             let mut keep = if *slice { 2 } else { usize::from(*flip) };
+            let scopes = [tr!("section.scope_all"), tr!("section.scope_include"), tr!("section.scope_exclude")];
+            let mut scope = if d.inputs.get(1).is_none() { 0 } else { 1 + usize::from(d.extra.contains_key("section_exclude")) };
+            let previous_scope = scope;
+            let mut children = !d.extra.contains_key("section_direct_only");
             let mut planes = d.extra.get("planes_hidden").and_then(Value::as_bool) != Some(true);
             let mut fields = vec![
                 Field::expr("distance", "Distance", offset, ""),
@@ -2642,6 +2646,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if *slice {
                 fields.push(Field::expr("section_thickness", "Thickness", thickness, ""));
             }
+            fields.push(Field::choice("section_scope", tr!("section.scope"), &mut scope, &scopes).reveals(&["Bodies"]));
+            if previous_scope != 0 && !app.session.doc.occurrences.is_empty() {
+                fields.push(Field::toggle("section_children", "section.scope_children", &mut children).with_help(tr!("section.scope_children_tip")));
+            }
             fields.push(Field::section(
                 "feature_options",
                 "Options",
@@ -2650,6 +2658,20 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             ));
             enter |= render(host, fields);
             (*flip, *slice) = (keep == 1, keep == 2);
+            if scope != previous_scope {
+                d.mode_drafts.pick_as(&mut d.inputs, &mut d.active, "Bodies", section_bodies, scope != 0);
+                d.active = usize::from(scope != 0);
+                if scope == 2 {
+                    d.extra.insert("section_exclude".into(), json!(true));
+                } else {
+                    d.extra.remove("section_exclude");
+                }
+            }
+            if children || scope == 0 {
+                d.extra.remove("section_direct_only");
+            } else {
+                d.extra.insert("section_direct_only".into(), json!(true));
+            }
             if planes {
                 d.extra.remove("planes_hidden");
             } else {
@@ -2658,7 +2680,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if edit.is_some() {
                 render(host, [crate::tool_form::Field::hint("section_edit", tr!("section.edit_hint"))]);
             } else if *add && !app.session.section.is_empty() {
-                render(host, [crate::tool_form::Field::hint("section_add", tr!("section.add_hint"))]);
+                let hint = if scope != 0 || !app.session.section_scopes.is_empty() { tr!("section.add_scope_hint") } else { tr!("section.add_hint") };
+                render(host, [Field::hint("section_add", hint)]);
             }
             saved_section_rows(app, d, host);
         }
@@ -2770,11 +2793,11 @@ fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBo
     if let Some((cmd, params)) = act {
         let deleted = (cmd == "inspect.section.delete").then(|| params.get("section").and_then(Value::as_str).map(str::to_string)).flatten();
         match app.run(cmd, params) {
-            Ok(_) => {
+            Ok(result) => {
                 draft.error.clear();
                 if cmd == "inspect.section.show" {
                     // The dialog's preview and OK now stand for the section just shown.
-                    crate::dialogs::load_shown_section(app, d);
+                    crate::dialogs::load_shown_section(app, d, result["section"].as_str());
                 } else {
                     draft.name.clear();
                     draft.renaming = None;

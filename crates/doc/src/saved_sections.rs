@@ -14,6 +14,30 @@ fn yes() -> bool {
     true
 }
 
+/// The placed body names a section plane cuts or leaves whole. Older planes cut every body.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionScope {
+    #[default]
+    All,
+    Include(std::collections::BTreeSet<String>),
+    Exclude(std::collections::BTreeSet<String>),
+}
+
+impl SectionScope {
+    pub fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    pub fn cuts(&self, body: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Include(names) => names.contains(body),
+            Self::Exclude(names) => !names.contains(body),
+        }
+    }
+}
+
 /// One cutting plane of a saved section: what lies on the side its normal points to is hidden.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedSectionPlane {
@@ -30,6 +54,8 @@ pub struct SavedSectionPlane {
     /// normal side alone is hidden).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice: Option<f64>,
+    #[serde(default, skip_serializing_if = "SectionScope::is_all")]
+    pub scope: SectionScope,
 }
 
 /// A named Section Analysis.

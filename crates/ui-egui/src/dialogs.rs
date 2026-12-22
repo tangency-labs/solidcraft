@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
+use solidcraft_engine::doc::saved_sections::SectionScope;
 use solidcraft_engine::doc::{
     AxisRef, Direction, DomeShape, FeatureKind, FilletStyle, HoleKind, Operation, PatternAddress, PatternDistance, PatternKind, PatternMember,
     PlaneRef, ProfileSel, ThinSide,
@@ -2963,10 +2964,12 @@ impl Dialog {
 
     /// The chat's picker takes a step or a body clicked in the History or the Browser into the
     /// list that takes it, whichever list is active (#11318): make that list the active one.
-    /// So does Parting Draft, whose plane and body fields take different things. Other dialogs
-    /// keep their active input.
+    /// So do Parting Draft and Section Analysis, whose plane and body fields take different
+    /// things. Other dialogs keep their active input.
     pub(crate) fn activate_input_taking(&mut self, accept: Accept) {
-        if !matches!(self.kind, Kind::ChatContext | Kind::PartingDraft { .. }) || self.active_input().is_some_and(|i| i.accept & accept != 0) {
+        if !matches!(self.kind, Kind::ChatContext | Kind::PartingDraft { .. } | Kind::Section { .. })
+            || self.active_input().is_some_and(|i| i.accept & accept != 0)
+        {
             return;
         }
         if let Some(i) = self.inputs.iter().position(|i| i.accept & accept != 0) {
@@ -8599,6 +8602,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             for key in ["turn0", "pivot", "pivot_grab"] {
                 d.extra.remove(key);
             }
+            load_section_scope(&mut d, None);
         }
         let _ = app.session.execute("select.clear", &json!({}));
     }
@@ -8824,6 +8828,8 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         }
         (Kind::Revolve { axis, .. }, Kind::Revolve { axis: fresh, .. }) => *axis = fresh.clone(),
         (Kind::PathPlane { sketch, .. }, Kind::PathPlane { sketch: fresh, .. }) => *sketch = *fresh,
+        // A new section never replaces a plane remembered from the last edit.
+        (Kind::Section { edit, add, .. }, Kind::Section { .. }) => (*edit, *add) = (None, true),
         // The sizes come back; which ends an edit could not find belonged to that edit.
         (Kind::EndCap(c), Kind::EndCap(_)) => c.unresolved.clear(),
         (Kind::Thread { designation, suggested, of, side, .. }, Kind::Thread { suggested: fresh_suggested, of: fresh_of, side: fresh_side, .. }) => {
@@ -10310,6 +10316,32 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
     if let Some(&t) = app.session.section_slices.get(&plane.id) {
         set_section_slice(d, t);
     }
+    load_section_scope(d, app.session.section_scopes.get(&plane.id));
+}
+
+fn section_bodies() -> SelInput {
+    SelInput::new("Bodies", BODIES, true).follows_control()
+}
+
+/// Body picks belong to one plane, including those held aside while All bodies is selected.
+fn load_section_scope(d: &mut Dialog, scope: Option<&SectionScope>) {
+    d.mode_drafts.picks.remove("Bodies");
+    d.inputs.truncate(1);
+    d.active = 0;
+    d.listed = None;
+    d.extra.remove("section_exclude");
+    d.extra.remove("section_direct_only");
+    let names = match scope {
+        Some(SectionScope::Include(names)) => names,
+        Some(SectionScope::Exclude(names)) => {
+            d.extra.insert("section_exclude".into(), json!(true));
+            names
+        }
+        _ => return,
+    };
+    let mut input = section_bodies();
+    input.items = names.iter().map(|name| Sel::Body { name: name.clone() }).collect();
+    d.inputs.push(input);
 }
 
 /// Show a Section Analysis dialog's plane as a slice `t` thick (mm).
@@ -10503,11 +10535,20 @@ pub(crate) fn section_ring_drag(app: &SolveApp, d: &mut Dialog, g: crate::gizmo:
 /// The Section Analysis dialog on a plane's actual geometry: its distance from the parallel
 /// plane through the origin, as the Section status shows it, and no plane picked.
 /// Keep the draft in sync when the section list shows a saved cut.
-pub(crate) fn load_shown_section(app: &SolveApp, d: &mut Dialog) {
+pub(crate) fn load_shown_section(app: &SolveApp, d: &mut Dialog, name: Option<&str>) {
     let planes = app.session.section.iter().chain(&app.session.section_hidden);
     let Some(plane) = planes.max_by_key(|plane| plane.id) else { return };
-    let edit = (app.session.section.len() + app.session.section_hidden.len() > 1).then_some(plane.id);
-    section_from_geometry(d, *plane, app.session.section_hatch, edit);
+    // Replace the plane, even when it is the only one. Adding another cut would leave
+    // the old body scope in force too. Save one plane without overwriting a whole set.
+    d.extra.remove("saved");
+    if let Some(name) = name.filter(|_| app.session.section.len() + app.session.section_hidden.len() == 1) {
+        d.extra.insert("saved".into(), json!(name));
+    }
+    section_from_geometry(d, *plane, app.session.section_hatch, Some(plane.id));
+    if let Some(&t) = app.session.section_slices.get(&plane.id) {
+        set_section_slice(d, t);
+    }
+    load_section_scope(d, app.session.section_scopes.get(&plane.id));
 }
 
 fn section_from_geometry(d: &mut Dialog, plane: solidcraft_engine::SectionPlane, hatch: bool, edit: Option<u64>) {
@@ -10542,9 +10583,11 @@ pub(crate) fn next_section_name(s: &Session) -> String {
         .unwrap_or_default()
 }
 
-/// Whether a plane of the section is a saved one: the same cut, and the same slice if any.
+/// A saved plane must cut the same bodies, at the same place and slice thickness.
 fn same_plane(app: &SolveApp, c: &solidcraft_engine::SectionPlane, p: &solidcraft_engine::doc::SavedSectionPlane) -> bool {
-    same_cut((c.origin, c.normal), (p.origin, p.normal)) && app.session.section_slices.get(&c.id).copied() == p.slice
+    same_cut((c.origin, c.normal), (p.origin, p.normal))
+        && app.session.section_slices.get(&c.id).copied() == p.slice
+        && app.session.section_scopes.get(&c.id).unwrap_or(&SectionScope::All) == &p.scope
 }
 
 /// The saved section a plane of the section is (one of its planes is that cut), if any.
@@ -10591,6 +10634,7 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
     let Some(mut d) = app.dialog.take() else { return };
     if matches!(d.kind, Kind::Section { .. }) {
         section_from_geometry(&mut d, solidcraft_engine::SectionPlane { id: 0, origin: p.origin, normal: p.normal }, saved.hatch, None);
+        load_section_scope(&mut d, Some(&p.scope));
         if let Some(t) = p.slice {
             set_section_slice(&mut d, t);
         }
@@ -12230,6 +12274,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             // "Section N". It joins the planes on show, or moves the one opened.
             let name = d.extra.get("saved").and_then(Value::as_str).map_or_else(|| next_section_name(s), str::to_string);
             let mut p = json!({"plane": plane, "offset": offset, "flip": flip, "hatch": hatch, "save": name});
+            if d.inputs.get(1).is_some() {
+                need(1, "bodies")?;
+                let key = if d.extra.contains_key("section_exclude") { "exclude" } else { "include" };
+                p["scope"] = json!({ (key): sels(d, 1).body_names() });
+            } else if edit.is_some() {
+                // Omitting the scope when moving a plane keeps the old list.
+                p["scope"] = json!("all");
+            }
             if *slice {
                 p["slice"] = json!(thickness);
                 p["flip"] = json!(false);
@@ -12238,7 +12290,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 Some(id) => p["replace"] = json!(id),
                 None => p["add"] = json!(true),
             }
-            ("inspect.section", p)
+            // The picking options and the manipulator state in `extra` stay in the dialog.
+            return Ok(vec![("inspect.section".into(), p)]);
         }
         Kind::Move { .. } => return crate::dialogs_move::commands(app, d),
         Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } => {

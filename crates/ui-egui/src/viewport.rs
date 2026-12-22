@@ -1464,7 +1464,9 @@ fn base_scene_key_with_names(
     // shader has compiled, #4860).
     app.viewport.gpu.is_some_and(|g| g.tess).hash(&mut h);
     // The section's planes (their cut outlines are part of the model scene).
+    section_scopes(app).hash(&mut h);
     for c in section_planes(app) {
+        c.id.hash(&mut h);
         [c.origin.x, c.origin.y, c.origin.z, c.normal.x, c.normal.y, c.normal.z].map(f64::to_bits).hash(&mut h);
     }
     app.cam.up.hash(&mut h);
@@ -4259,7 +4261,8 @@ fn section_outlines(sc: &mut GpuScene, app: &SolveApp, st: &solidcraft_engine::d
     }
     let s = &app.session;
     let active_bodies = active_body_names(app);
-    let col = sc.color(c4(Tokens::view().text.gamma_multiply(0.9)));
+    let scopes = section_scopes(app);
+    let color = c4(Tokens::view().text.gamma_multiply(0.9));
     let mut kept = app.viewport.section_index.lock().map(|mut k| std::mem::take(&mut *k)).unwrap_or_default();
     let mut made = std::collections::HashMap::with_capacity(kept.len());
     // The closed solid bodies the section cuts and where it cuts them: their hatches by part.
@@ -4267,7 +4270,13 @@ fn section_outlines(sc: &mut GpuScene, app: &SolveApp, st: &solidcraft_engine::d
     let mut cuts: Vec<(&str, Vec<(Vec3, Vec3)>)> = Vec::new();
     for b in st.bodies.iter().filter(|b| app.body_drawn(&b.name)) {
         let display = app.display_opacity(&b.name);
-        let col = if display < 1.0 { sc.color(at_display(c4(Tokens::view().text.gamma_multiply(0.9)), display)) } else { col };
+        let skip = solidcraft_engine::section_clip_skip(&scopes, &planes, &b.name);
+        let planes = solidcraft_engine::section_for_body(&scopes, &planes, &b.name);
+        if planes.is_empty() {
+            continue;
+        }
+        let rgba = if display < 1.0 { at_display(color, display) } else { color };
+        let col = std::sync::Arc::make_mut(&mut sc.palette).intern_scoped(rgba, 0, skip);
         let mesh = b.mesh();
         let key = std::sync::Arc::as_ptr(&mesh) as usize;
         let index = match kept.remove(&key).filter(|(m, _)| std::sync::Arc::ptr_eq(m, &mesh)) {
@@ -4562,6 +4571,8 @@ fn body_scene(
     let scene_doc = preview_doc.as_deref().unwrap_or(&s.doc);
     let doc = std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&s.doc)) as usize;
     let colored = Colouring::of(s);
+    let planes = section_planes(app);
+    let scopes = section_scopes(app);
     let keyed: Vec<_> = {
         let mut appearance = app.viewport.appearance.lock().unwrap_or_else(|e| e.into_inner());
         if appearance.doc != Some((doc, colored)) {
@@ -4577,7 +4588,7 @@ fn body_scene(
         // more than once that look the same share its slots: a slot per face of every placement
         // filled the palette (`MAX_PALETTE`) at a hundred placements of a large assembly, and the
         // rest were drawn in one grey, without edges.
-        let mut copy_keys: std::collections::HashMap<(usize, u64, bool), String> = std::collections::HashMap::new();
+        let mut copy_keys: std::collections::HashMap<(usize, u64, bool, u8), String> = std::collections::HashMap::new();
         let keyed: Vec<_> = shown
             .iter()
             .map(|b| {
@@ -4600,10 +4611,13 @@ fn body_scene(
                     // its face slots: shared, they would name no motion, and a joint drag would leave it.
                     .filter(|_| repeated_copy(app, b) && refined(app, b).is_none())
                     .map(|definition| (definition, at_display_key(look_key(scene_doc, b, &appearance.faces, colored), display)));
+                // Placements share face slots only when the same planes cut them.
+                let skip = solidcraft_engine::section_clip_skip(&scopes, &planes, &b.name);
                 let slots = match copy {
                     Some((definition, look)) => {
-                        let key =
-                            copy_keys.entry((definition, look, faded)).or_insert_with(|| format!("\u{0}placed {definition:x} {look:x} {faded}"));
+                        let key = copy_keys
+                            .entry((definition, look, faded, skip))
+                            .or_insert_with(|| format!("\u{0}placed {definition:x} {look:x} {faded} {skip}"));
                         arena.shared(&b.name, key, b.body.face_count())
                     }
                     None => arena.body(&b.name, b.body.face_count()),
@@ -4620,7 +4634,7 @@ fn body_scene(
                         resolved
                     }
                 };
-                (faded, slots, copy, triangle_edge, resolved)
+                (faded, slots, copy, triangle_edge, resolved, skip)
             })
             .collect();
         // Every shown body has its entries, so only a larger map holds bodies no longer shown.
@@ -4653,7 +4667,17 @@ fn body_scene(
     let mut thread_budget = solidcraft_engine::cosmetic_threads::Budget::default();
     let bead_looks = if app.preferences.process_textures && shaded { s.weld_bead_looks() } else { Default::default() };
     let mut bead_pictures = BeadPictures::new();
-    for (b, (faded, slots, copy, triangle_edge, resolved)) in shown.into_iter().zip(keyed) {
+    for (b, (faded, slots, copy, triangle_edge, resolved, skip)) in shown.into_iter().zip(keyed) {
+        if skip != 0 {
+            let palette = std::sync::Arc::make_mut(&mut sc.palette);
+            for slot in (0..slots.face_capacity as usize)
+                .map(|f| slots.face(f))
+                .chain([slots.body, slots.instance, slots.edge, slots.hidden_edge])
+                .chain(triangle_edge)
+            {
+                palette.set_clip_skip(slot, skip);
+            }
+        }
         // What an Isolate hid, shown as its edges: faint edges, no faces, never from a plan or an
         // instance (whose faces those draw).
         let wire = wire_ghost(app, b);
@@ -7701,7 +7725,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // picked, and where the cut crosses a body its cap hides what lies behind it (#6328), as
     // `view.pick` answers.
     let section = section_planes(app);
-    let kept = |p: Vec3| crate::view_pick::section_keeps(&section, p);
+    let scopes = section_scopes(app);
+    let kept = |body: &str, p: Vec3| crate::view_pick::body_keeps(&scopes, &section, body, p);
     let walk_eps = 1e-6 * (1.0 + scene_radius(app));
     // Nearest face along the ray (hides what is behind it); with `all`, every body's nearest.
     let mut bestf: Option<(f64, Hit)> = None;
@@ -7756,7 +7781,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 for crossing in crossings {
                     let t = crossing.distance;
                     let point = motion.as_ref().map_or(crossing.point, |m| solidcraft_kernel::affine::apply_point(m, crossing.point)).into();
-                    if kept(point) && wanted(crossing.face) {
+                    if kept(&b.name, point) && wanted(crossing.face) {
                         let hit = Hit::Face { body: b.name.clone(), index: crossing.face, point };
                         if best.as_ref().is_none_or(|(depth, _)| t < *depth) {
                             *best = Some((t, hit.clone()));
@@ -7777,7 +7802,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         // The nearest kept face: past any the section removes, or that is no member end while ends
         // are picked (a bounded walk along the ray; an end face is flat, so its triangles lie on it).
         let nearest = first_kept_mesh_face(&m, index.as_deref(), &place, (o, d), f64::INFINITY, walk_eps, |t, ti| {
-            kept(o + d * t) && wanted(m.tri_face.get(ti).copied().unwrap_or(0) as usize)
+            kept(&b.name, o + d * t) && wanted(m.tri_face.get(ti).copied().unwrap_or(0) as usize)
         });
         if let Some((t, ti)) = nearest {
             let fi = m.tri_face.get(ti).copied().unwrap_or(0) as usize;
@@ -7802,11 +7827,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // The cut cap, where a plane crosses a body, found independently of the faces: a face within
     // the clipping tolerance may lie just ahead of it. That face stays selectable, but cannot
     // expose edges behind the cap, and the cap is no face itself.
-    let cap = crate::view_pick::section_entry(&section, o, d).and_then(|(t_cap, _)| {
-        let replaced = app.preview.effective_replaced();
-        let shown_bodies = &None;
-        crate::view_pick::body_cut_at(app, &st, &bounds, o, d, t_cap, true, replaced, shown_bodies).is_some().then_some(t_cap)
-    });
+    let cap = crate::view_pick::body_cut_at(app, &st, &bounds, o, d, &section, true, app.preview.effective_replaced(), &None).map(|cap| cap.t);
     if let Some(t_cap) = cap {
         if bestf.as_ref().is_some_and(|(t, _)| t_cap < *t) {
             bestf = None;
@@ -7819,7 +7840,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // what counts as lying on the face in front depends on how coarsely that body is meshed.
     let wireframe = app.ui.visual_style == 2;
     let hidden_edges = app.preferences.select_hidden_edges;
-    let visible = |p: Vec3, slack: f64| kept(p) && (through || wireframe || hidden_from.is_none_or(|t| (p - o).dot(d) <= t + slack));
+    let in_front = |p: Vec3, slack: f64| through || wireframe || hidden_from.is_none_or(|t| (p - o).dot(d) <= t + slack);
+    let visible = |p: Vec3, slack: f64| crate::view_pick::section_keeps(&section, p) && in_front(p, slack);
     if !crate::render_workspace::active(app) && !app.ui.pick_off.iter().any(|x| x == "sketch" || x == "sketch_curves") {
         let visible = |point| visible(point, slack);
         if all {
@@ -7843,6 +7865,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     };
     for i in edge_bodies {
         let Some(b) = st.bodies.get(i) else { continue };
+        let visible = |p, slack| kept(&b.name, p) && in_front(p, slack);
         // A bead is picked by its face alone: the lines between its strips are not shown, and
         // one of them was always nearer the pointer than the face.
         if passed_over(&b.name) || is_bead(app, &b.name) {
@@ -7907,7 +7930,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             let seen = visible(point, body_slack);
             let key = (dd, !seen);
             // A section cap still hides kept material; only ordinary faces permit hidden edges.
-            let hidden = hidden_edges && kept(point) && cap.is_none_or(|t| (point - o).dot(d) <= t + body_slack);
+            let hidden = hidden_edges && kept(&b.name, point) && cap.is_none_or(|t| (point - o).dot(d) <= t + body_slack);
             if dd < edge_reach && beste.wants(key) && (seen || hidden) {
                 beste.offer(key, Hit::Edge { body: b.name.clone(), index: ei, mid: at(polyline_mid(e)), point });
             }
@@ -7951,8 +7974,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         .filter(|(dd, h, kind)| {
             *dd < other_vertex
                 && (*dd < crate::snap_wake::ON || *dd < edge_near)
-                && matches!(h, Hit::Vertex { body, point } if visible(*point, point_slack(body))
-                    || (kept(*point) && own_face_in_front && *kind == solidcraft_engine::snap::SnapKind::Centre))
+                && matches!(h, Hit::Vertex { body, point } if kept(body,*point) && (in_front(*point, point_slack(body))
+                    || (own_face_in_front && *kind == solidcraft_engine::snap::SnapKind::Centre)))
         })
         // A sketch or construction point as near (within a point) comes first: a sketch point
         // on a line's middle stays the sketch point.
@@ -8121,7 +8144,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     {
         let t = (point - o).dot(d);
         let front_depth = cover.body.planar_face(*index).and_then(|p| p.intersect_ray(o, d)).map_or(*depth, |p| (p - o).dot(d));
-        if t > front_depth + cover.body.tolerance() && kept(point) && cap.is_none_or(|c| t <= c) {
+        if t > front_depth + cover.body.tolerance() && cap.is_none_or(|c| t <= c) {
             let contains = |bb: &solidcraft_engine::geom::Aabb3| bb.inflated(bb.diagonal() * 1e-6 + 1e-9).contains(point);
             for i in body_tree(app, &bounds).candidates(&bounds, contains) {
                 let Some(b) = st.bodies.get(i) else { continue };
@@ -8134,7 +8157,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 {
                     continue;
                 }
-                if let Ok(Some(index)) = b.body.face_at_point(point)
+                if kept(&b.name, point)
+                    && let Ok(Some(index)) = b.body.face_at_point(point)
                     && b.body.planar_face(index).is_some_and(|face| solidcraft_kernel::planar::same_plane(&plane, &face))
                 {
                     surf.push((t, Hit::Face { body: b.name.clone(), index, point }));
@@ -8208,6 +8232,14 @@ pub fn section_planes(app: &SolveApp) -> Vec<SectionPlane> {
         Some((origin, normal)) => vec![SectionPlane { id: 0, origin, normal }],
         None => app.session.section_cuts(),
     }
+}
+
+/// The body choices that go with [`section_planes`], including an unapplied dialog edit.
+pub(crate) fn section_scopes(app: &SolveApp) -> std::borrow::Cow<'_, solidcraft_engine::SectionScopes> {
+    if let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. })) {
+        return std::borrow::Cow::Owned(section_preview_state(app, d).scopes);
+    }
+    std::borrow::Cow::Borrowed(&app.session.section_scopes)
 }
 
 /// The planes a Section Analysis dialog `d` would cut with if OK were pressed now.
@@ -9196,6 +9228,7 @@ fn trim_preview_covered(app: &SolveApp, (o, d): (Vec3, Vec3), depth: f64, feedba
     let bounds = body_bounds(app, &st);
     let active = active_body_names(app);
     let section = section_planes(app);
+    let scopes = section_scopes(app);
     let replaced = app.preview.effective_replaced();
     let step = 1e-6 * (1.0 + scene_radius(app));
     let limit = depth - step;
@@ -9218,7 +9251,7 @@ fn trim_preview_covered(app: &SolveApp, (o, d): (Vec3, Vec3), depth: f64, feedba
         }
         let hit = first_kept_mesh_face(&mesh, index.as_deref(), &place, (o, d), limit, step, |t, ti| {
             let class = mesh.tri_face.get(ti).and_then(|face| classes.get(*face as usize)).copied().unwrap_or(TriClass::Opaque);
-            class == TriClass::Opaque && crate::view_pick::section_keeps(&section, o + d * t)
+            class == TriClass::Opaque && crate::view_pick::body_keeps(&scopes, &section, &b.name, o + d * t)
         });
         if hit.is_some() {
             return true;
@@ -10886,9 +10919,12 @@ fn light_whole_body(
         // the highlight colour (as the copy it replaces was drawn).
         if !opaque && let Some(slots) = body_slots.slots(&b.name) {
             let palette = std::sync::Arc::make_mut(&mut feedback.palette);
+            let skip = solidcraft_engine::section_clip_skip(&section_scopes(app), &section_planes(app), &b.name);
             palette.set(slots.body, lit.colour);
+            palette.set_clip_skip(slots.body, skip);
             for f in 0..b.body.face_count() {
                 palette.set(slots.face(f), lit.colour);
+                palette.set_clip_skip(slots.face(f), skip);
             }
             feedback.recoloured.push(tris);
             return true;
@@ -10900,7 +10936,8 @@ fn light_whole_body(
     }
     // In the entry for the body's motion slot, so its lit placements move with the body.
     let slot = body_slots.slots(&b.name).map_or(crate::gpu::UNMOVED_SLOT, |s| s.motion);
-    let colour = std::sync::Arc::make_mut(&mut feedback.palette).intern_moved(lit.colour, slot);
+    let skip = solidcraft_engine::section_clip_skip(&section_scopes(app), &section_planes(app), &b.name);
+    let colour = std::sync::Arc::make_mut(&mut feedback.palette).intern_scoped(lit.colour, slot, skip);
     if instances.add(app, b, colour) {
         return true;
     }
@@ -15431,7 +15468,9 @@ fn origin_hidden_key(app: &SolveApp, proj: &Proj) -> u64 {
     app.session.visibility.disabled_occurrences.hash(&mut h);
     app.session.visibility.hidden_folders.hash(&mut h);
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
+    section_scopes(app).hash(&mut h);
     for c in section_planes(app) {
+        c.id.hash(&mut h);
         [c.origin.x, c.origin.y, c.origin.z, c.normal.x, c.normal.y, c.normal.z].map(f64::to_bits).hash(&mut h);
     }
     joint_motions::key(app).hash(&mut h);
@@ -15503,7 +15542,8 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
     // A section hides the material its planes point at: removed material does not hide the
     // point, as when picking a vertex behind a section (#6328).
     let section = section_planes(app);
-    let kept = |p: Vec3| crate::view_pick::section_keeps(&section, p);
+    let scopes = section_scopes(app);
+    let kept = |body: &str, p: Vec3| crate::view_pick::body_keeps(&scopes, &section, body, p);
     let walk_eps = 1e-6 * (1.0 + scene_radius(app));
     // Bodies whose box the ray misses, or that lie completely behind the camera or behind the
     // origin along the ray, cannot cover the origin: prune them at the BVH level and test the
@@ -15559,7 +15599,7 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
             if t >= t_origin - slack {
                 break;
             }
-            if kept(o + d * t) {
+            if kept(&b.name, o + d * t) {
                 return true;
             }
             from = t + walk_eps;

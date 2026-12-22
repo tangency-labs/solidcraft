@@ -1070,6 +1070,22 @@ fn view_dxf_exports_the_view_as_the_section_cuts_it() {
     assert!(refused(&mut s, json!([{"origin":[0,0,0]}])).contains("each with an origin and a normal"));
 }
 
+#[test]
+fn view_dxf_keeps_bodies_outside_the_section_scope() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 30)] {
+        run(&mut s, "solid.box", json!({"body_name":name,"length":20,"width":20,"height":20,"corner":[x,0,0]}));
+    }
+    run(&mut s, "inspect.section", json!({"plane":"YZ","at":10,"scope":{"include":["A"]}}));
+    let view = export(&mut s, camera(StandardView::Top), "omit");
+    // Seen from above the cut box spans x=0..10 and the second still spans x=30..50.
+    let xs: Vec<f64> = lines(&view).iter().flat_map(|(a, b)| [a.x, b.x]).collect();
+    let left = xs.iter().copied().fold(f64::INFINITY, f64::min);
+    for x in [10., 30., 50.] {
+        assert!(xs.iter().any(|u| (u - left - x).abs() < 1e-3), "{xs:?}");
+    }
+}
+
 /// #28635: `sectioned` cuts the shown bodies side by side. The bodies it leaves, their lines, the
 /// cuts it makes and its errors are those of the loop that cut them one at a time.
 mod sectioned_side_by_side {
@@ -1186,7 +1202,7 @@ mod sectioned_side_by_side {
         let counted = [Counted::default(), Counted::default()];
         let (old_planes, new_planes) = (planes(&a, section.clone()), planes(&b, section.clone()));
         let old = one_at_a_time(a.world_state().unwrap(), &old_planes, |body| shown(&a, body), |body, plane| counted[0].cut(body, plane));
-        let new = sectioned(b.world_state().unwrap(), &new_planes, |body| shown(&b, body), |body, plane| counted[1].cut(body, plane));
+        let new = sectioned(b.world_state().unwrap(), &new_planes, |body| shown(&b, body), |_| 0, |body, plane| counted[1].cut(body, plane));
         (outcome(&a, old), outcome(&b, new), counted)
     }
 
@@ -1229,7 +1245,7 @@ mod sectioned_side_by_side {
         // No planes: the world as it is.
         let s = row(2);
         let world = s.world_state().unwrap();
-        let (same, meshes) = sectioned(world.clone(), &[], |b| visible(&s, b), ModelBody::section).unwrap();
+        let (same, meshes) = sectioned(world.clone(), &[], |b| visible(&s, b), |_| 0, ModelBody::section).unwrap();
         assert!(Arc::ptr_eq(&world, &same) && meshes == 0);
     }
 
@@ -1244,7 +1260,7 @@ mod sectioned_side_by_side {
         }
         let (a, b) = (row(8), row(8));
         let old = one_at_a_time(a.world_state().unwrap(), &planes(&a, through.clone()), |body| visible(&a, body), fails).unwrap_err().to_string();
-        let new = sectioned(b.world_state().unwrap(), &planes(&b, through), |body| visible(&b, body), fails).unwrap_err().to_string();
+        let new = sectioned(b.world_state().unwrap(), &planes(&b, through), |body| visible(&b, body), |_| 0, fails).unwrap_err().to_string();
         assert_eq!(old, new);
         assert!(new.contains("the section can't cut Block 4: ") && new.contains("no cut for Block 4"), "{new}");
         // Cancelled: every cut stops, on the workers too, and the first body's error is the one given.
@@ -1263,7 +1279,7 @@ mod sectioned_side_by_side {
             one_at_a_time(old_world, &old_planes, |body| visible(&a, body), ModelBody::section).map(|_| ())
         });
         let new = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || {
-            sectioned(new_world, &new_planes, |body| visible(&b, body), ModelBody::section).map(|_| ())
+            sectioned(new_world, &new_planes, |body| visible(&b, body), |_| 0, ModelBody::section).map(|_| ())
         });
         let (old, new) = (old.unwrap_err().to_string(), new.unwrap_err().to_string());
         assert_eq!(old, new);

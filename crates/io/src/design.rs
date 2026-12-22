@@ -7374,11 +7374,22 @@ mod tests {
         use cad_values::Vec3;
         let mut doc = Document::new("Sections");
         assert!(!String::from_utf8_lossy(&crate::write_design(&doc).unwrap()).contains("saved_sections"), "none saved, nothing written");
-        let plane = solidcraft_doc::SavedSectionPlane { id: 1, origin: Vec3::new(0.0, 15.0, 0.0), normal: Vec3::Y, hidden: false, slice: None };
+        let plane = solidcraft_doc::SavedSectionPlane {
+            id: 1,
+            origin: Vec3::new(0.0, 15.0, 0.0),
+            normal: Vec3::Y,
+            hidden: false,
+            slice: None,
+            scope: Default::default(),
+        };
         doc.saved_sections.push(solidcraft_doc::SavedSection { name: "Wall".into(), planes: vec![plane.clone()], hatch: true });
         doc.saved_sections.push(solidcraft_doc::SavedSection {
             name: "Hidden".into(),
-            planes: vec![solidcraft_doc::SavedSectionPlane { hidden: true, ..plane }],
+            planes: vec![solidcraft_doc::SavedSectionPlane {
+                hidden: true,
+                scope: solidcraft_doc::saved_sections::SectionScope::Exclude(["Pin".into()].into()),
+                ..plane
+            }],
             hatch: false,
         });
         let back = crate::read_design(&crate::write_design(&doc).unwrap()).unwrap();

@@ -2631,7 +2631,7 @@ fn component_rows_inner(
         // assembly (56,100 names, and a world lookup each, for nothing).
         // An arrow key moves the Browser's selection: it never hands bodies to the dialog.
         let took = !r.keyed && dialog_takes_bodies(app) && {
-            let names = bodies_of_component(app, id);
+            let names = if pick_children(app) { bodies_of_component(app, id) } else { direct_bodies(app, id) };
             offer_bodies(app, &names, Take::Toggle)
         };
         if !took {
@@ -2659,7 +2659,11 @@ fn component_rows_inner(
     }
     inline_rename(app, rows.ui(), r.name_at(), name);
     if r.hovered {
-        acts.hover(bodies.iter());
+        if pick_children(app) {
+            acts.hover(bodies.iter());
+        } else {
+            acts.hover(direct_bodies(app, id).iter());
+        }
     }
     if let Some(p) = r.secondary {
         acts.menu = Some((p, Target::Component { id }));
@@ -2825,7 +2829,7 @@ fn component_level(
             let took = dialog_takes_bodies(app) && {
                 let mut names = Vec::new();
                 for p in group.placements() {
-                    names.extend(app.session.occurrence_bodies(p, true).unwrap_or_default());
+                    names.extend(app.session.occurrence_bodies(p, pick_children(app)).unwrap_or_default());
                 }
                 offer_bodies(app, &names, Take::Toggle)
             };
@@ -2845,7 +2849,7 @@ fn component_level(
         if r.hovered {
             let mut names = Vec::new();
             for p in group.placements() {
-                names.extend(app.session.occurrence_bodies(p, true).unwrap_or_default());
+                names.extend(app.session.occurrence_bodies(p, pick_children(app)).unwrap_or_default());
             }
             acts.hover(names.iter());
         }
@@ -3230,7 +3234,7 @@ fn occurrence_rows_inner(
             app.dialog = Some(d);
         }
     } else if r.clicked && !r.double && !rename_here {
-        let names = app.session.occurrence_bodies(path, true).unwrap_or_default();
+        let names = app.session.occurrence_bodies(path, pick_children(app)).unwrap_or_default();
         let offered = crate::dialogs_assembly::row_picks_bodies(app, path, &names, |app, bodies, add| {
             offer_bodies(app, bodies, if add { Take::Add } else { Take::Toggle })
         });
@@ -3243,8 +3247,12 @@ fn occurrence_rows_inner(
     }
     inline_rename(app, rows.ui(), r.name_at(), &placement.label);
     if r.hovered {
-        let bodies = placement.hover_bodies.get_or_insert_with(|| app.session.occurrence_bodies(path, true).unwrap_or_default());
-        acts.hover(bodies.iter());
+        if pick_children(app) {
+            let bodies = placement.hover_bodies.get_or_insert_with(|| app.session.occurrence_bodies(path, true).unwrap_or_default());
+            acts.hover(bodies.iter());
+        } else if let Ok(bodies) = app.session.occurrence_bodies_shared(path, false) {
+            acts.hover(bodies.iter());
+        }
     }
     if let Some(p) = r.secondary {
         if !selected {
@@ -5037,6 +5045,17 @@ impl CanvasPanel {
 /// is every body of the design (56,100 names on a large assembly), and nothing uses it otherwise.
 fn dialog_takes_bodies(app: &SolveApp) -> bool {
     app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|i| i.accept & crate::selection::BODIES != 0))
+}
+
+/// Section Analysis can take only the bodies owned by a clicked component. This applies
+/// to the next pick and its hover, never to the row's eye or the picks already made.
+fn pick_children(app: &SolveApp) -> bool {
+    !app.dialog.as_ref().is_some_and(|d| d.extra.contains_key("section_direct_only"))
+}
+
+/// The design row has no occurrence path. Its own bodies keep their model names.
+fn direct_bodies(app: &SolveApp, id: u64) -> Vec<String> {
+    app.session.model.state().bodies.iter().filter(|b| app.session.doc.model_body_component(b) == id).map(|b| b.name.clone()).collect()
 }
 
 /// Does the open dialog's active input take bodies (Combine's target and tools, #4452;

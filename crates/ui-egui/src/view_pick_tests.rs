@@ -106,6 +106,25 @@ fn a_section_pick_lands_on_the_cap_not_the_removed_face() {
     assert_eq!(r["hits"].as_array().map(Vec::len), Some(1));
 }
 
+/// Looking down through two stacked boxes, the upper one hides the lower one's cap.
+/// Cutting the upper box too gives its own plane as the nearest cap.
+#[test]
+fn section_pick_follows_the_front_bodys_own_planes() {
+    let mut h = top_view();
+    h.app.run("solid.box", json!({"body_name":"Cover","length":10,"width":10,"height":10,"corner":[0,0,12]})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":5,"scope":{"exclude":["Cover"]}})).unwrap();
+    let centre = json!({"pixels":[[480,300]]});
+    let hit = &pick(&mut h, centre.clone())["hits"][0];
+    assert_eq!(hit["body"], "Cover", "{hit}");
+    assert!(hit["face"].is_u64(), "{hit}");
+    assert_eq!(hit["point"][2].as_f64(), Some(22.0), "{hit}");
+    h.app.run("inspect.section", json!({"plane":"XY","at":17,"add":true,"scope":{"include":["Cover"]}})).unwrap();
+    let hit = &pick(&mut h, centre)["hits"][0];
+    assert_eq!(hit["body"], "Cover", "{hit}");
+    assert_eq!(hit["section_plane"], 2, "{hit}");
+    assert_eq!(hit["point"][2].as_f64(), Some(17.0), "{hit}");
+}
+
 /// A sheet has no inside, so one crossed in the removed half is not a cut: the pick looks
 /// through the section to the sheet behind it instead of stopping on a cap (#17177).
 #[test]

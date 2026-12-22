@@ -852,6 +852,7 @@ pub(crate) fn view_scene_for(
 struct ViewLook {
     palette: solidcraft_engine::view::Palette,
     section: Vec<solidcraft_engine::SectionPlane>,
+    scopes: solidcraft_engine::SectionScopes,
     plain_cap: bool,
     one_hatch: bool,
     guides: solidcraft_engine::view::Guides,
@@ -861,7 +862,14 @@ impl ViewLook {
     /// The active design's look, as the viewport shows it.
     fn of(app: &SolveApp, guides: solidcraft_engine::view::Guides) -> ViewLook {
         let section = crate::viewport::section_planes(app);
-        ViewLook::with(app.viewport_dark(), &app.preferences, section, !crate::viewport::section_hatch(app), guides)
+        ViewLook::with(
+            app.viewport_dark(),
+            &app.preferences,
+            section,
+            crate::viewport::section_scopes(app).into_owned(),
+            !crate::viewport::section_hatch(app),
+            guides,
+        )
     }
 
     /// A background design tab's look (its own section state).
@@ -871,13 +879,14 @@ impl ViewLook {
         dark: bool,
         guides: solidcraft_engine::view::Guides,
     ) -> ViewLook {
-        ViewLook::with(dark, preferences, session.section_cuts(), !session.section_hatch, guides)
+        ViewLook::with(dark, preferences, session.section_cuts(), session.section_scopes.clone(), !session.section_hatch, guides)
     }
 
     fn with(
         dark: bool,
         preferences: &crate::prefs::Prefs,
         section: Vec<solidcraft_engine::SectionPlane>,
+        scopes: solidcraft_engine::SectionScopes,
         plain_cap: bool,
         guides: solidcraft_engine::view::Guides,
     ) -> ViewLook {
@@ -888,11 +897,20 @@ impl ViewLook {
             palette.background_middle = middle.map(|[r, g, b]| solidcraft_viewport::Rgb(r, g, b));
         }
         let one_hatch = preferences.section_hatch == crate::prefs::SectionHatch::One;
-        ViewLook { palette, section, plain_cap, one_hatch, guides }
+        ViewLook { palette, section, scopes, plain_cap, one_hatch, guides }
     }
 
     /// `session` seen by `cam` in this look.
     fn scene(&self, session: &solidcraft_engine::Session, cam: &Camera) -> Result<solidcraft_viewport::Scene, String> {
+        // A live preview can give a plane different bodies without touching the design.
+        let mut preview;
+        let session = if session.section_scopes == self.scopes {
+            session
+        } else {
+            preview = session.drawn_copy();
+            preview.section_scopes.clone_from(&self.scopes);
+            &preview
+        };
         let mut scene = solidcraft_engine::view::scene_with_thread_markings(
             session,
             cam,

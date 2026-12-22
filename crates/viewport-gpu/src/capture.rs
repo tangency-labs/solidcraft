@@ -830,23 +830,25 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
     let by_part = scene.part_hatch.is_some() && !scene.clip.is_empty();
     let slot_of = |slot: u32| if slot < crate::view::MAX_MOTIONS { slot } else { crate::view::UNMOVED_SLOT };
     // Per body, its colours' stable entries (by part), and the stable palette they make.
-    let mut own: Vec<HashMap<([u8; 4], Option<FinishKey>, u32), PaletteIndex>> = Vec::new();
+    type FaceKey = ([u8; 4], Option<FinishKey>, u32, u8);
+    let mut own: Vec<HashMap<FaceKey, PaletteIndex>> = Vec::new();
     let mut stable: Vec<[u8; 4]> = Vec::new();
-    let mut hatches: Vec<(PaletteIndex, Hatch, u32)> = Vec::new();
+    let mut hatches: Vec<(PaletteIndex, Hatch, u32, u8)> = Vec::new();
     // The finishes the stable entries carry.
     let mut finishes: Vec<(PaletteIndex, &OpaqueSurface)> = Vec::new();
     if by_part {
-        for m in &scene.meshes {
+        for (mi, m) in scene.meshes.iter().enumerate() {
             let slot = slot_of(m.motion_slot);
+            let skip = scene.mesh_clip_skip.get(mi).copied().unwrap_or_default();
             let mut map = HashMap::new();
             for (rgba, finish) in slots(m) {
-                let key = (rgba, finish.map(finish_key), slot);
+                let key = (rgba, finish.map(finish_key), slot, skip);
                 if map.contains_key(&key) {
                     continue;
                 }
                 let i = PaletteIndex(u32::try_from(stable.len()).unwrap_or(0));
                 stable.push(rgba);
-                hatches.push((i, m.hatch, slot));
+                hatches.push((i, m.hatch, slot, skip));
                 if let Some(surface) = finish {
                     finishes.push((i, surface));
                 }
@@ -856,8 +858,9 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         }
     }
     let mut palette = Palette::with_stable(stable);
-    for (i, h, slot) in hatches {
+    for (i, h, slot, skip) in hatches {
         palette.set_hatch(i, h);
+        palette.set_clip_skip(i, skip);
         if slot != crate::view::UNMOVED_SLOT {
             palette.set_motion(i, slot);
         }
@@ -867,9 +870,10 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
     }
     let mut sc = GpuScene::with_palette(palette);
     // The entries the colours with a finish take: the same colour and finish share one.
-    let mut finished: HashMap<([u8; 4], Option<FinishKey>, u32), PaletteIndex> = HashMap::new();
+    let mut finished: HashMap<FaceKey, PaletteIndex> = HashMap::new();
     for (mi, m) in scene.meshes.iter().enumerate() {
         let slot = slot_of(m.motion_slot);
+        let skip = scene.mesh_clip_skip.get(mi).copied().unwrap_or_default();
         // Each face with a look of its own: its colour and its finish (a face without one takes
         // the body's).
         let faces: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
@@ -877,12 +881,11 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         for (ti, t) in mesh.triangles.iter().enumerate() {
             let (colour, finish) = mesh.tri_face.get(ti).copied().and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
             let rgba = palette_colour(m, colour);
-            let key = (rgba, finish.map(finish_key), slot);
+            let key = (rgba, finish.map(finish_key), slot, skip);
             let col = match own.get(mi).and_then(|o| o.get(&key)) {
                 Some(i) => *i,
                 None => match finish {
-                    None if slot != crate::view::UNMOVED_SLOT => Arc::make_mut(&mut sc.palette).intern_moved(rgba, slot),
-                    None => sc.color(rgba),
+                    None => Arc::make_mut(&mut sc.palette).intern_scoped(rgba, slot, skip),
                     Some(surface) => match finished.get(&key) {
                         Some(i) => *i,
                         None => {
@@ -891,6 +894,7 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
                             match i {
                                 Some(i) => {
                                     palette.set_material(i, Material::of(surface));
+                                    palette.set_clip_skip(i, skip);
                                     if slot != crate::view::UNMOVED_SLOT {
                                         palette.set_motion(i, slot);
                                     }
@@ -900,8 +904,7 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
                                 // The palette is full: the face is drawn with the entry its
                                 // colour already has, as `intern` does, and no other entry's
                                 // finish is written.
-                                None if slot != crate::view::UNMOVED_SLOT => palette.intern_moved(rgba, slot),
-                                None => sc.color(rgba),
+                                None => palette.intern_scoped(rgba, slot, skip),
                             }
                         }
                     },
@@ -938,10 +941,11 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
             sc.under_line(w[0].to_f32(), w[1].to_f32(), col, l.width as f32);
         }
     }
-    for l in &scene.lines {
+    for (li, l) in scene.lines.iter().enumerate() {
         let slot = slot_of(l.motion_slot);
         let rgba = [l.color.0, l.color.1, l.color.2, alpha(l.alpha)];
-        let col = if slot != crate::view::UNMOVED_SLOT { Arc::make_mut(&mut sc.palette).intern_moved(rgba, slot) } else { sc.color(rgba) };
+        let skip = scene.line_clip_skip.get(li).copied().unwrap_or_default();
+        let col = Arc::make_mut(&mut sc.palette).intern_scoped(rgba, slot, skip);
         for w in l.points.windows(2) {
             sc.line(w[0].to_f32(), w[1].to_f32(), col, l.width as f32, l.on_top);
         }
@@ -1092,6 +1096,33 @@ mod tests {
     fn color(scene: &GpuScene, bytes: &[u8]) -> Option<[u8; 4]> {
         let index = bytes.get(TRI_COLOR_AT..TRI_COLOR_AT + 4)?.try_into().ok().map(u32::from_le_bytes)?;
         scene.palette.get(crate::view::PaletteIndex(index))
+    }
+
+    #[test]
+    fn scoped_sections_separate_identical_mesh_and_edge_colours() {
+        let color = Rgb(100, 110, 120);
+        let scene = Scene {
+            meshes: vec![SceneMesh::solid(sheet(), color), SceneMesh::solid(sheet(), color)],
+            lines: vec![solidcraft_viewport::SceneLine {
+                points: vec![Vec3::ZERO, Vec3::X],
+                color,
+                width: 1.0,
+                alpha: 1.0,
+                on_top: false,
+                motion_slot: 0,
+            }],
+            clip: vec![(Vec3::X, 0.0), (Vec3::Y, 0.0)],
+            mesh_clip_skip: vec![2, 1],
+            line_clip_skip: vec![3],
+            ..Default::default()
+        };
+        let gpu = scene_geometry(&scene);
+        let skip = |bytes: &[u8]| {
+            let index = u32::from_le_bytes(bytes[TRI_COLOR_AT..TRI_COLOR_AT + 4].try_into().unwrap());
+            gpu.palette.clip_skip(PaletteIndex(index))
+        };
+        assert_eq!(gpu.tris.as_chunks::<{ 3 * TRI_SIZE }>().0.iter().map(|tri| skip(tri)).collect::<Vec<_>>(), vec![2, 1]);
+        assert_eq!(skip(&gpu.lines), 3);
     }
 
     /// A body the design draws see-through goes into the scene's glass, at its own alpha, and

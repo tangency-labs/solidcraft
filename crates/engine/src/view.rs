@@ -1605,7 +1605,7 @@ fn build_scene(
             let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;
             if opacity * shown >= solidcraft_viewport::SEE_THROUGH { look.flatten() } else { None }
         };
-        let cut_solid = !section.is_empty() && body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH;
+        let first_line = sc.lines.len();
         let thickness = matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
             .then(|| s.thickness_map(body))
             .flatten()
@@ -1643,18 +1643,25 @@ fn build_scene(
             }
             sc.lines.push(SceneLine { points: e.clone(), color: p.edge, alpha: shown, width: 1.2, on_top: false, motion_slot });
         }
-        // The outline of the body where each section plane cuts what the section keeps, and
-        // where two planes' cuts meet.
+        // Only this body's planes can trim its cut outline or form creases on it.
+        let planes = crate::section_for_body(&s.section_scopes, &section, &body.name);
         let mut segments = Vec::new();
-        for (i, c) in section.iter().enumerate() {
+        for (i, c) in planes.iter().enumerate() {
             let cut = section_segments(&mesh, c.origin, c.normal);
-            let creases = if section.len() > 1 { section_creases(&cut, &section, i, section_nudge(&mesh)) } else { Vec::new() };
-            for (a, b) in cut.into_iter().filter_map(|(a, b)| outline_part(a, b, &section, i)).chain(creases) {
+            let creases = if planes.len() > 1 { section_creases(&cut, &planes, i, section_nudge(&mesh)) } else { Vec::new() };
+            for (a, b) in cut.into_iter().filter_map(|(a, b)| outline_part(a, b, &planes, i)).chain(creases) {
                 sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: shown, width: 1.6, on_top: false, motion_slot: 0 });
                 segments.push((a, b));
             }
         }
-        if cut_solid && !segments.is_empty() {
+        let skip = crate::section_clip_skip(&s.section_scopes, &section, &body.name);
+        if skip != 0 {
+            sc.mesh_clip_skip.resize(at, 0);
+            sc.mesh_clip_skip.push(skip);
+            sc.line_clip_skip.resize(first_line, 0);
+            sc.line_clip_skip.resize(sc.lines.len(), skip);
+        }
+        if !segments.is_empty() && body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH {
             cuts.push((at, solidcraft_viewport::hatch::seed(&body.name), segments));
         }
     }
@@ -2493,6 +2500,32 @@ mod tests {
         for l in &both {
             assert!(on(l, |p| p.y < 10.0 + 1e-2 && p.z < 10.0 + 1e-2), "outside what is kept: {:?}", l.points);
         }
+    }
+
+    #[test]
+    fn scoped_sections_cut_only_their_own_bodies_and_edges() {
+        let mut s = Session::default();
+        for (x, name) in [(0, "A"), (30, "B")] {
+            s.execute("solid.box", &json!({"length":20, "width":20, "height":20, "corner":[x,0,0], "operation":"new", "body_name":name})).unwrap();
+        }
+        s.execute("inspect.section", &json!({"plane":"XY", "at":10, "scope":{"include":["A"]}})).unwrap();
+        s.execute("inspect.section", &json!({"plane":"XY", "at":5, "add":true, "scope":{"exclude":["A"]}})).unwrap();
+        let cam = home_camera(&s).unwrap();
+        let sc = scene(&s, &cam).unwrap();
+        assert_eq!(sc.mesh_clip_skip, [2, 1]);
+        let mut outlines = [false; 2];
+        for (i, line) in sc.lines.iter().enumerate().filter(|(_, l)| l.color == colors::EDGE) {
+            let body = usize::from(line.points[0].x > 25.0);
+            assert_eq!(sc.line_clip_skip[i], sc.mesh_clip_skip[body]);
+            if line.width == 1.6 {
+                let z = [10.0, 5.0][body];
+                assert!(line.points.iter().all(|p| (p.z - z).abs() < 1e-2), "{:?}", line.points);
+                outlines[body] = true;
+            }
+        }
+        assert_eq!(outlines, [true; 2]);
+        let copy = picture_shown(&s, &json!({"hide":["A"]})).unwrap().unwrap();
+        assert_eq!(scene_with_section(&copy, &cam, &s.section_cuts()).unwrap().mesh_clip_skip, [1]);
     }
 
     /// The surface analysis shades the headless scene too, in the palette's colours.

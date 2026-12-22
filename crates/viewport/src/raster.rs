@@ -174,9 +174,9 @@ fn render_over<const DRAW: bool>(
     let ray = |at: Vec3| if perspective { at - cam.eye() } else { -view_dir };
     // The cut on the view ray through `at` when `at` lies past it: its screen depth and the
     // plane it lies on.
-    let cut_at = |at: Vec3| -> Option<(Option<f32>, usize)> {
+    let cut_at = |at: Vec3, skip: u8| -> Option<(Option<f32>, usize)> {
         let dir = ray(at);
-        let s = kept_span(at, dir, &scene.clip, 1e-3 * (1.0 + radius)).filter(|s| s.past_entry(perspective))?;
+        let s = kept_span(at, dir, &scene.clip, skip, 1e-3 * (1.0 + radius)).filter(|s| s.past_entry(perspective))?;
         Some((project(at + dir * s.lo).map(|q| q[2] as f32), s.by?))
     };
     let hatch: Vec<[f64; 2]> = scene
@@ -187,7 +187,11 @@ fn render_over<const DRAW: bool>(
         .collect();
     let cap_slope =
         scene.clip.iter().filter_map(|(n, d)| cap_plane(cam, *n, *d, radius, &project)).map(|[a, b, _]| a.hypot(b) as f32).fold(0.0, f32::max);
-    let mut cap_depth = if scene.clip.is_empty() { Vec::new() } else { vec![f32::INFINITY; samples] };
+    // With different cuts, each body has its own entry point on the ray. Resolve its cap at
+    // that depth before drawing the next body. Visit only the samples the body touched.
+    let scoped = !scene.clip.is_empty() && scene.mesh_clip_skip.iter().any(|&skip| skip != 0);
+    let mut touched = Vec::new();
+    let mut cap_depth = if scene.clip.is_empty() || scoped { Vec::new() } else { vec![f32::INFINITY; samples] };
     // As the viewport's stencil does: per pixel, how many bodies the point where its view ray
     // comes into what the section keeps is inside (back faces past it count up, front faces
     // down), and the nearest hidden back face past it, which shows the cap where no kept one
@@ -238,6 +242,11 @@ fn render_over<const DRAW: bool>(
             meshes.sort_by_key(|(_, m)| !m.closed);
         }
         for (mesh_index, sm) in meshes {
+            let skip = scene.mesh_clip_skip.get(mesh_index).copied().unwrap_or_default();
+            let clipped = active_planes(&scene.clip, skip).next().is_some();
+            if !pass.glass() && sm.glass() && !clipped {
+                continue;
+            }
             let alpha = sm.alpha();
             let m = &sm.mesh;
             let body = sm.color.f();
@@ -304,20 +313,24 @@ fn render_over<const DRAW: bool>(
                         // through the cut and the other's top are the same plane, a rounding
                         // apart (the viewport settles it without depth, by counting the faces
                         // behind the cut in the stencil: `Cut::count`).
-                        if inside && !scene.clip.is_empty() && !pass.glass() {
+                        if inside && clipped && !pass.glass() {
                             z -= z.abs() * DEPTH_EPS as f32;
                         }
                         let i = (y - first_row) * sw + x;
-                        let hid = hidden(at, &scene.clip, slack);
+                        let hid = clipped && hidden(at, &scene.clip, skip, slack);
                         if !pass.glass()
+                            && clipped
                             && sm.closed
-                            && let Some(span) = kept_span(at, ray(at), &scene.clip, slack).filter(|s| s.past_entry(perspective))
+                            && let Some(span) = kept_span(at, ray(at), &scene.clip, skip, slack).filter(|s| s.past_entry(perspective))
                         {
                             if let Some(n) = count.get_mut(i) {
+                                if scoped && *n == 0 && hole.get(i).is_some_and(Option::is_none) {
+                                    touched.push(i);
+                                }
                                 *n += if inside { 1 } else { -1 };
                             }
-                            if let Some(h) = hole.get_mut(i).filter(|h| (hid || sm.glass()) && inside && h.is_none_or(|(d, ..)| z < d)) {
-                                let cz = cut_at(at).and_then(|(cz, _)| cz).map_or(z, |cz| cz.min(z));
+                            if let Some(h) = hole.get_mut(i).filter(|h| (scoped || hid || sm.glass()) && inside && h.is_none_or(|(d, ..)| z < d)) {
+                                let cz = cut_at(at, skip).and_then(|(cz, _)| cz).map_or(z, |cz| cz.min(z));
                                 *h = Some((z, base, span.by.unwrap_or(0), cz, (tint, turned)));
                                 if !DRAW && let Some(tile) = coverage.as_deref_mut() {
                                     tile.cut(i, mesh_index);
@@ -329,7 +342,7 @@ fn render_over<const DRAW: bool>(
                         }
                         // A see-through body in the solid pass only counts and offers its cut
                         // face (above); the cap is drawn after the pass, where the count says so.
-                        if !pass.glass() && sm.glass() {
+                        if !pass.glass() && (sm.glass() || (scoped && clipped && sm.closed && inside)) {
                             continue;
                         }
                         // Where the cut lies inside a body, the cap hides all the section keeps
@@ -354,8 +367,8 @@ fn render_over<const DRAW: bool>(
                             // in the solid pass. An open body has none: its back face is its
                             // other side, lit as it is without a section (the viewport's
                             // `fs_solid_open`).
-                            let cut = !pass.glass() && sm.closed && !scene.clip.is_empty() && inside;
-                            let exit = if cut { cut_at(at) } else { None };
+                            let cut = !pass.glass() && sm.closed && clipped && inside;
+                            let exit = if cut { cut_at(at, skip) } else { None };
                             if let Some(d) = cap_depth.get_mut(i).filter(|_| !pass.glass()) {
                                 *d = exit.and_then(|(cz, _)| cz).map_or(f32::INFINITY, |c| c.min(z));
                             }
@@ -383,6 +396,23 @@ fn render_over<const DRAW: bool>(
                     }
                 }
             }
+            // A different body may lie in front of this cap, or between the cap and its back
+            // face. Test the cut itself against the depth buffer and reset this body's count.
+            for i in touched.drain(..) {
+                let (Some(n), Some(h)) = (count.get_mut(i), hole.get_mut(i)) else { continue };
+                let inside = std::mem::take(n) > 0;
+                let Some((_, base, k, cz, part)) = h.take() else { continue };
+                let Some(depth) = c.depth.get_mut(i).filter(|d| inside && cz < **d) else { continue };
+                *depth = cz;
+                if DRAW {
+                    c.put(i % sw, i / sw, cap_color(i % sw, i / sw, base, k, part), 1.0);
+                    if let Some(s) = slope.get_mut(i) {
+                        *s = cap_slope;
+                    }
+                } else if let Some(tile) = coverage.as_deref_mut() {
+                    tile.show_cut(i);
+                }
+            }
             if !DRAW
                 && pass.glass()
                 && let Some(tile) = coverage.as_deref_mut()
@@ -390,7 +420,7 @@ fn render_over<const DRAW: bool>(
                 tile.finish_glass(mesh_index);
             }
         }
-        if pass == Pass::Solid {
+        if pass == Pass::Solid && !scoped {
             // The caps no kept back face shows, and see-through bodies' caps, where the cut lies
             // inside a body and nothing kept is nearer.
             for (i, h) in hole.iter().enumerate() {
@@ -420,17 +450,21 @@ fn render_over<const DRAW: bool>(
                     }
                 }
             }
-            if !DRAW && let Some(tile) = coverage.as_deref_mut() {
-                tile.finish_opaque();
-            }
+        }
+        if pass == Pass::Solid
+            && !DRAW
+            && let Some(tile) = coverage.as_deref_mut()
+        {
+            tile.finish_opaque();
         }
     }
     if !DRAW {
         return c;
     }
     // The section cuts the model's lines, not the grid (as in the viewport).
-    let grid = scene.grid.iter().map(|l| (l, &[][..]));
-    for (l, clip) in grid.chain(scene.lines.iter().map(|l| (l, &scene.clip[..]))) {
+    let grid = scene.grid.iter().map(|l| (l, &[][..], 0));
+    let lines = scene.lines.iter().enumerate().map(|(i, l)| (l, &scene.clip[..], scene.line_clip_skip.get(i).copied().unwrap_or_default()));
+    for (l, clip, skip) in grid.chain(lines) {
         let col = l.color.f();
         // A line that is not opaque is blended with what is under it (the grid fading out).
         let alpha = f64::from(l.alpha).clamp(0.0, 1.0);
@@ -439,7 +473,7 @@ fn render_over<const DRAW: bool>(
             let (Some(&p), Some(&q)) = (seg.first(), seg.get(1)) else { continue };
             // The section cuts the segment in 3D (screen space is not linear in depth in
             // perspective views).
-            if let Some((p, q)) = clip_segment(p, q, clip, slack) {
+            if let Some((p, q)) = clip_segment(p, q, active_planes(clip, skip).map(|(_, plane)| plane), slack) {
                 let (Some(a), Some(b)) = (project(p), project(q)) else { continue };
                 let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
                 let steps = (len.ceil() as usize).clamp(1, 20_000);
@@ -549,10 +583,15 @@ impl Edge {
 /// a face lying on a plane stays whole (the viewport's `clip_slack`).
 const CLIP_SLACK: f64 = 1e-6;
 
+/// Keep the original index of each plane for its hatch, even when earlier planes are skipped.
+fn active_planes(clip: &[(Vec3, f64)], skip: u8) -> impl Iterator<Item = (usize, &(Vec3, f64))> {
+    clip.iter().enumerate().filter(move |&(k, _)| k >= u8::BITS as usize || skip & (1 << k) == 0)
+}
+
 /// Whether the section hides `p`: it lies on the positive side (normal·p > d) of any plane, by
 /// more than `slack`.
-fn hidden(p: Vec3, clip: &[(Vec3, f64)], slack: f64) -> bool {
-    clip.iter().any(|(n, d)| n.dot(p) > d + slack)
+fn hidden(p: Vec3, clip: &[(Vec3, f64)], skip: u8, slack: f64) -> bool {
+    active_planes(clip, skip).any(|(_, (n, d))| n.dot(p) > d + slack)
 }
 
 /// The stretch `lo < t < hi` of the ray `at + dir·t` the section keeps (inside every plane,
@@ -574,12 +613,12 @@ impl Span {
 
 /// [`Span`] of the ray `at + dir·t`; None when the section has no planes or the ray runs
 /// alongside a plane on its hidden side.
-fn kept_span(at: Vec3, dir: Vec3, clip: &[(Vec3, f64)], margin: f64) -> Option<Span> {
+fn kept_span(at: Vec3, dir: Vec3, clip: &[(Vec3, f64)], skip: u8, margin: f64) -> Option<Span> {
     if clip.is_empty() {
         return None;
     }
     let mut s = Span { lo: f64::NEG_INFINITY, hi: f64::INFINITY, by: None };
-    for (k, (n, d)) in clip.iter().enumerate() {
+    for (k, (n, d)) in active_planes(clip, skip) {
         // n·(at + dir·t) <= d + margin: t·dn <= r.
         let (dn, r) = (n.dot(dir), d + margin - n.dot(at));
         if dn.abs() < 1e-12 {
@@ -597,7 +636,7 @@ fn kept_span(at: Vec3, dir: Vec3, clip: &[(Vec3, f64)], margin: f64) -> Option<S
 
 /// The part of segment `p`–`q` the section keeps: what lies inside every plane (within
 /// `slack`), one piece at most.
-fn clip_segment(p: Vec3, q: Vec3, clip: &[(Vec3, f64)], slack: f64) -> Option<(Vec3, Vec3)> {
+fn clip_segment<'a>(p: Vec3, q: Vec3, clip: impl IntoIterator<Item = &'a (Vec3, f64)>, slack: f64) -> Option<(Vec3, Vec3)> {
     let (mut lo, mut hi) = (0.0f64, 1.0f64);
     for (n, d) in clip {
         let (dp, dq) = (n.dot(p) - d - slack, n.dot(q) - d - slack);
@@ -1092,6 +1131,64 @@ mod tests {
     fn cut_block(clip: Vec<(Vec3, f64)>) -> Scene {
         let body = SceneMesh::solid(Arc::new(block(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 20.0))), Rgb(150, 160, 175));
         Scene { meshes: vec![body], radius: 40.0, clip, ..Default::default() }
+    }
+
+    #[test]
+    fn scoped_sections_keep_the_hatch_of_the_remaining_plane() {
+        let mut cam = Camera { distance: 120.0, ..Default::default() };
+        cam.set_view(StandardView::Top);
+        let mut scoped = cut_block(vec![(Vec3::X, 0.0), (Vec3::Z, 10.0)]);
+        scoped.mesh_clip_skip = vec![1];
+        let mut alone = cut_block(vec![(Vec3::Z, 10.0)]);
+        alone.clip_hatch = vec![1];
+        for fov in [0.0, 0.5] {
+            cam.fov = fov;
+            let a = render(&scoped, &cam, 120, 120);
+            let b = render(&alone, &cam, 120, 120);
+            assert!(a.rgba == b.rgba, "the second plane keeps its full cap and its hatch at fov {fov}");
+        }
+    }
+
+    #[test]
+    fn scoped_sections_compare_cap_depths_and_leave_foreground_details_whole() {
+        let mut cam = Camera { distance: 120.0, ..Default::default() };
+        cam.set_view(StandardView::Top);
+        let blue = Rgb(20, 40, 240);
+        // The large block's back face is nearer, but the small block's cut is nearer.
+        let mut scene = cut_block(vec![(Vec3::Z, 10.0), (Vec3::Z, 15.0)]);
+        scene.meshes.push(SceneMesh::solid(Arc::new(block(Vec3::new(-8.0, -8.0, -5.0), Vec3::new(8.0, 8.0, 20.0))), blue));
+        scene.mesh_clip_skip = vec![2, 1];
+        scene.plain_cap = true;
+        for _ in 0..2 {
+            let image = render(&scene, &cam, 120, 120);
+            assert_eq!(pixel_at(&image, &cam, Vec3::ZERO), [20, 40, 240]);
+            assert_eq!(pixel_at(&image, &cam, Vec3::new(12.0, 0.0, 0.0)), [150, 160, 175]);
+            scene.meshes.reverse();
+            scene.mesh_clip_skip.reverse();
+        }
+        // A whole sheet and its edge are both in front of the cap.
+        let mut sheet = panel(0.0);
+        for p in &mut sheet.positions {
+            *p = Vec3::new(p.x, p.z, 18.0);
+        }
+        scene.meshes.push(SceneMesh::sheet(Arc::new(sheet), Rgb(0, 230, 0)));
+        scene.mesh_clip_skip.push(3);
+        scene.lines.push(SceneLine {
+            points: vec![Vec3::new(-10.0, 0.0, 18.0), Vec3::new(10.0, 0.0, 18.0)],
+            color: Rgb(255, 0, 0),
+            alpha: 1.0,
+            width: 3.0,
+            on_top: false,
+            motion_slot: 0,
+        });
+        scene.line_clip_skip.push(3);
+        let image = render(&scene, &cam, 120, 120);
+        assert_eq!(pixel_at(&image, &cam, Vec3::ZERO), [255, 0, 0]);
+        let [r, g, b] = pixel_at(&image, &cam, Vec3::new(0.0, 5.0, 0.0));
+        assert!(g > r && g > b);
+        let coverage = mesh_visibility(&scene, &cam, 120, 120).unwrap();
+        assert_eq!(coverage[1].pixels, 0);
+        assert!(coverage[2].pixels > 0);
     }
 
     #[test]

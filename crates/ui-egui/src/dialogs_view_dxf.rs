@@ -80,13 +80,19 @@ pub fn run(app: &mut SolveApp, dashed: bool, tolerance: f64, zero_origin: bool) 
     }
     let camera = export_camera(app);
     // The view as it is shown: cut by Section Analysis, or by a sketch's Slice (#22913).
-    let section: Vec<_> = crate::viewport::section_planes(app)
+    let cuts = crate::viewport::section_planes(app);
+    let session_scope = cuts.iter().any(|c| app.session.section_scopes.contains_key(&c.id));
+    let section: Vec<_> = cuts
         .iter()
         .map(|plane| json!({"origin": [plane.origin.x, plane.origin.y, plane.origin.z], "normal": [plane.normal.x, plane.normal.y, plane.normal.z]}))
         .collect();
     app.pick_save(&format!("{}-view.dxf", app.session.doc.name), &["dxf"], move |app, path| {
         if let Some(path) = path {
-            let params = json!({"camera":camera,"hidden":if dashed {"dashed"} else {"omit"},"tolerance":tolerance,"zero":if zero_origin {"origin"} else {"target"},"curves":"arcs","section":section,"path":path});
+            let mut params = json!({"camera":camera,"hidden":if dashed {"dashed"} else {"omit"},"tolerance":tolerance,"zero":if zero_origin {"origin"} else {"target"},"curves":"arcs","path":path});
+            // The export session already carries the section with its per-body choices.
+            if !session_scope {
+                params["section"] = json!(section);
+            }
             let mut request = crate::file_load::Request::new(&path, crate::file_load::Kind::ExportDxf);
             request.options = params.as_object().cloned().unwrap_or_default();
             let _ = crate::file_load::begin_request(app, request);

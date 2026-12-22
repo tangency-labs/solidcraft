@@ -5329,6 +5329,60 @@ fn saved_sections_are_kept_switched_and_saved_with_the_design() {
     assert!(!serde_json::to_string(&*again.doc).unwrap().contains("saved_sections"));
 }
 
+/// A plane through two cubes leaves one cube whole. The saved cut, its edits and the exact
+/// pick all use the same bodies, including after the plane takes a different id.
+#[test]
+fn section_scope_follows_the_plane() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 30)] {
+        run(&mut s, "solid.box", json!({"body_name":name, "length":20, "width":20, "height":20, "corner":[x,0,0]}));
+    }
+    let check = |s: &mut Session, left: f64, right: f64| {
+        let ray = |x| json!({"origin":[x,10,50],"dir":[0,0,-1]});
+        let hits = run(s, "view.pick", json!({"rays":[ray(10),ray(40)]}));
+        for (i, z) in [left, right].into_iter().enumerate() {
+            let hit = &hits["hits"][i];
+            assert_eq!(hit["point"][2].as_f64(), Some(z), "{hits}");
+            assert_eq!(hit["section_cap"] == true, z < 20.0, "{hits}");
+        }
+    };
+    run(&mut s, "inspect.section", json!({"plane":"XY","at":10,"scope":{"include":["A"]},"save":"Middle"}));
+    check(&mut s, 10.0, 20.0);
+    run(&mut s, "body.rename", json!({"body":"A","name":"Housing"}));
+    check(&mut s, 10.0, 20.0);
+    assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], "Middle");
+    run(&mut s, "edit.undo", json!({}));
+    check(&mut s, 10.0, 20.0);
+    run(&mut s, "inspect.section", json!({"plane":"XY","at":8,"replace":1}));
+    check(&mut s, 8.0, 20.0);
+    run(&mut s, "inspect.section", json!({"hide":1}));
+    check(&mut s, 20.0, 20.0);
+    run(&mut s, "inspect.section", json!({"show":1}));
+    check(&mut s, 8.0, 20.0);
+    run(&mut s, "inspect.section", json!({"plane":"XY","at":10,"scope":{"exclude":["A"]}}));
+    check(&mut s, 20.0, 10.0);
+    assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], Value::Null);
+    run(&mut s, "edit.undo", json!({}));
+    check(&mut s, 8.0, 20.0);
+    let mut s = Session::new(serde_json::from_str(&serde_json::to_string(&*s.doc).unwrap()).unwrap());
+    run(&mut s, "inspect.section", json!({"plane":"XY","at":12,"scope":{"exclude":["A"]}}));
+    let shown = run(&mut s, "inspect.section.show", json!({"section":"Middle","add":true}));
+    assert_eq!(shown["planes"][1]["scope"], json!({"include":["A"]}));
+    check(&mut s, 10.0, 12.0);
+    run(&mut s, "inspect.section.save", json!({"name":"Both"}));
+    run(&mut s, "inspect.section", json!({"clear":true}));
+    run(&mut s, "inspect.section.show", json!({"section":"Both"}));
+    check(&mut s, 10.0, 12.0);
+    run(&mut s, "inspect.section.delete", json!({"section":"Middle"}));
+    check(&mut s, 20.0, 12.0);
+    run(&mut s, "inspect.section", json!({"plane":"XY","at":10,"scope":"all","replace":1}));
+    check(&mut s, 10.0, 10.0);
+    for scope in [json!({"include":[]}), json!({"exclude":["missing"]}), json!({"include":["A"],"exclude":["B"]}), json!("none")] {
+        assert!(s.execute("inspect.section", &json!({"plane":"XZ","scope":scope})).is_err(), "{scope}");
+    }
+    check(&mut s, 10.0, 10.0);
+}
+
 /// Two cuts far from the origin that differ by 0.05 are told apart: only the one on show is shown.
 #[test]
 fn saved_sections_far_from_the_origin_are_told_apart() {
@@ -5355,6 +5409,7 @@ fn saved_section_with_a_bad_plane_is_not_shown() {
         normal,
         hidden: false,
         slice: None,
+        scope: Default::default(),
     };
     for (name, planes) in [
         ("zero normal", vec![plane(1, cad_values::Vec3::ZERO)]),

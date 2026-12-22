@@ -3,6 +3,15 @@ use super::{AxisDir, LengthExpr, Point3, present};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// Which placed bodies the plane cuts. Names refer to individual bodies in the world state.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    All,
+    Include(Vec<String>),
+    Exclude(Vec<String>),
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Plane {
@@ -17,6 +26,8 @@ pub struct SectionParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Plane")]
     pub plane: Option<Plane>,
+    /// Omit to keep the current choice on replace, or cut all bodies for a new plane.
+    pub scope: Option<Scope>,
     /// Signed distance against the original plane normal (positive cuts more away), in design units or an expression.
     pub offset: Option<LengthExpr>,
     /// World coordinate on a named plane's normal axis; mutually exclusive with offset.
@@ -63,6 +74,9 @@ pub struct Section {
     /// A slice's thickness.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slice: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Scope>")]
+    pub scope: Option<solidcraft_doc::saved_sections::SectionScope>,
 }
 #[derive(Serialize, JsonSchema)]
 pub struct SectionResult {
@@ -83,6 +97,9 @@ pub struct SectionPlaneState {
     /// A slice's thickness.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slice: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Scope>")]
+    pub scope: Option<solidcraft_doc::saved_sections::SectionScope>,
 }
 
 /// Keep the Section Analysis on show as a named one of the design (`inspect.section.save`). One

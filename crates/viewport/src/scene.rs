@@ -132,6 +132,10 @@ pub struct Scene {
     /// A section cut by up to [`MAX_SECTION_PLANES`] planes, each (normal, d): what lies where
     /// normal·p > d for any one of them is cut away, and the inside shows as a hatched cap.
     pub clip: Vec<(Vec3, f64)>,
+    /// Per mesh, bit k skips plane `clip[k]`. A missing entry applies all the planes.
+    pub mesh_clip_skip: Vec<u8>,
+    /// The same mask for each model line, including edges and section outlines.
+    pub line_clip_skip: Vec<u8>,
     /// Each clip plane's hatch, an index into [`SECTION_HATCH_ANGLES`] ([`section_hatch_of`]);
     /// one missing: its place in `clip`.
     pub clip_hatch: Vec<usize>,

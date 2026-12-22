@@ -903,6 +903,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
         .ok_or_else(|| bad(cmd, "`name` must be 1…128 characters"))?;
     let st = s.model.state();
     let placed = s.doc.body_frames_with_source(&st);
+    let previous = s.doc.clone();
     let d = s.doc_mut();
     if id == 0 {
         d.name = name.to_string();
@@ -911,6 +912,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
         rename_placements(d, id, &old, name);
         // A sketch projecting a body of one of those placements keeps it.
         super::sketch_project::follow_placed_renames(d, &st, &placed, None);
+        s.remap_section_bodies(&previous, &st, &Default::default());
     }
     reply(RenameResult { component: id, name: name.to_string(), param_warnings: Vec::new() })
 }

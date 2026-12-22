@@ -79,7 +79,10 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let planes = section_planes(s, p)?;
     let started = web_time::Instant::now();
     Stage::new("dxf_meshes", 1).check().map_err(|e| bad(CMD, refused(e)))?;
-    let (world, uncut_meshes) = sectioned(s.world_state()?, &planes, |b| s.body_visible(&b.name), ModelBody::section)?;
+    // Explicit DXF planes replace the session's section, including its body choices.
+    let cuts = if p.get("section").is_none() { s.section_cuts() } else { Vec::new() };
+    let skip = |body: &ModelBody| crate::section_clip_skip(&s.section_scopes, &cuts, &body.name);
+    let (world, uncut_meshes) = sectioned(s.world_state()?, &planes, |b| s.body_visible(&b.name), skip, ModelBody::section)?;
     let meshes = mesh_lines::prepare(s, &world, CMD, tolerance, mesh_lines::Ask::default(), |b| s.body_visible(&b.name), refused)?;
     let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
     // The sketch runs (up to 4,000,000 points) go once the lines are made, not through writing.
@@ -201,7 +204,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 /// section plane's normal side is hidden, as in the viewport.
 fn section_planes(s: &Session, p: &Value) -> Result<Vec<Plane>> {
     let given: Vec<(Vec3, Vec3)> = match p.get("section") {
-        None => s.section.iter().map(|plane| (plane.origin, plane.normal)).collect(),
+        None => s.section_cuts().iter().map(|plane| (plane.origin, plane.normal)).collect(),
         Some(v) => {
             let planes: Vec<DxfSectionPlane> =
                 serde_json::from_value(v.clone()).map_err(|_| bad(CMD, "section must be a list of planes, each with an origin and a normal"))?;
@@ -232,23 +235,32 @@ fn sectioned(
     world: Arc<ModelState>,
     planes: &[Plane],
     shown: impl Fn(&ModelBody) -> bool,
+    skip: impl Fn(&ModelBody) -> u8,
     cut: impl Fn(&ModelBody, &Plane) -> solidcraft_doc::Result<Option<ModelBody>> + Sync,
 ) -> Result<(Arc<ModelState>, usize)> {
-    let Some((first, rest)) = planes.split_first() else { return Ok((world, 0)) };
+    if planes.is_empty() {
+        return Ok((world, 0));
+    }
+    let mut left = 0;
     let mut meshes = 0;
     let mut to_cut = Vec::new();
     for (index, body) in world.bodies.iter().enumerate() {
         if !shown(body) {
             continue;
         }
-        if body.body.is_mesh() {
+        let mask = skip(body);
+        if mask.count_ones() as usize == planes.len() {
+            left += 1;
+        } else if body.body.is_mesh() {
             meshes += 1;
         } else {
-            to_cut.push((index, body));
+            to_cut.push((index, body, mask));
         }
     }
     // A body is cut where it lies, not cloned first: each cut makes a new body.
-    let cut_one = |body: &ModelBody| -> std::result::Result<Option<ModelBody>, String> {
+    let cut_one = |body: &ModelBody, mask: u8| -> std::result::Result<Option<ModelBody>, String> {
+        let mut rest = planes.iter().enumerate().filter_map(|(i, plane)| (mask & (1 << i) == 0).then_some(plane));
+        let Some(first) = rest.next() else { return Ok(Some(body.clone())) };
         let says = |e: solidcraft_doc::DocError| format!("the section can't cut {}: {e}", body.name);
         let mut kept = cut(body, first).map_err(says)?;
         for plane in rest {
@@ -258,17 +270,16 @@ fn sectioned(
         Ok(kept)
     };
     let outcomes: Vec<Result<Option<ModelBody>>> = if to_cut.len() > 1 {
-        solidcraft_kernel::map_with_local_pools(&to_cut, mesh_lines::WORKERS, |&(_, body)| Ok(cut_one(body)))
+        solidcraft_kernel::map_with_local_pools(&to_cut, mesh_lines::WORKERS, |&(_, body, mask)| Ok(cut_one(body, mask)))
             .into_iter()
             .map(|outcome| outcome.map_err(crate::EngineError::from).and_then(|kept| kept.map_err(|e| bad(CMD, e))))
             .collect()
     } else {
-        to_cut.iter().map(|&(_, body)| cut_one(body).map_err(|e| bad(CMD, e))).collect()
+        to_cut.iter().map(|&(_, body, mask)| cut_one(body, mask).map_err(|e| bad(CMD, e))).collect()
     };
     let mut state = ModelState::clone(&world);
     let mut keep = vec![true; state.bodies.len()];
-    let mut left = 0;
-    for (&(index, _), outcome) in to_cut.iter().zip(outcomes) {
+    for (&(index, _, _), outcome) in to_cut.iter().zip(outcomes) {
         let kept = outcome?;
         left += usize::from(kept.is_some());
         if let Some(slot) = keep.get_mut(index) {

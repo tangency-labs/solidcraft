@@ -3734,6 +3734,7 @@ fn apply_feature_body_renames(
         })
         .collect();
 
+    let previous = s.doc.clone();
     let d = s.doc_mut();
     for ((id, made, kept, left_out, layout), pins) in later.iter().zip(later_pins) {
         if let Some(f) = d.feature_mut(*id) {
@@ -3872,6 +3873,7 @@ fn apply_feature_body_renames(
     logged.extend(pairs.iter().cloned());
     logged.extend(renamed_copies);
     d.note_body_renames(logged);
+    s.remap_section_bodies(&previous, st, renames);
     Ok(())
 }
 

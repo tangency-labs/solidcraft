@@ -580,6 +580,42 @@ impl Session {
         }
     }
 
+    /// Keep a section on the same placements through a rename, before the command records
+    /// its undo step. Apply the whole map at once so a swap does not lose either body.
+    pub(crate) fn remap_section_bodies(
+        &mut self,
+        previous: &solidcraft_doc::Document,
+        state: &solidcraft_doc::ModelState,
+        renames: &std::collections::BTreeMap<String, String>,
+    ) {
+        use solidcraft_doc::saved_sections::SectionScope;
+        let saved = self.doc.saved_sections.iter().flat_map(|s| &s.planes).map(|p| &p.scope);
+        let wanted = self
+            .section_scopes
+            .values()
+            .chain(saved)
+            .filter_map(|scope| match scope {
+                SectionScope::All => None,
+                SectionScope::Include(bodies) | SectionScope::Exclude(bodies) => Some(bodies),
+            })
+            .flatten()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        if wanted.is_empty() {
+            return;
+        }
+        let (names, _) = self.placed_body_renames(previous, state, renames, &wanted);
+        let remap = |scope: &mut SectionScope| {
+            if let SectionScope::Include(bodies) | SectionScope::Exclude(bodies) = scope {
+                *bodies = std::mem::take(bodies).into_iter().map(|n| names.get(&n).cloned().unwrap_or(n)).collect();
+            }
+        };
+        self.section_scopes.values_mut().for_each(remap);
+        for plane in self.doc_mut().saved_sections.iter_mut().flat_map(|s| &mut s.planes) {
+            remap(&mut plane.scope);
+        }
+    }
+
     fn placed_body_renames(
         &self,
         previous: &solidcraft_doc::Document,
