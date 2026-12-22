@@ -2092,7 +2092,7 @@ fn round_the_seam(sewn: &Traced, round: SeamBlend<'_>) -> Result<Traced> {
 /// surfaces (a wall standing on a larger floor, #32433), which the blend refuses as it is: the
 /// faces that run on past the seam's ends split there and set aside, the rest blended, and the
 /// pieces sewn back and joined again ([`kernel::seam_ends_set_apart`]). `None` where no face runs
-/// on past a seam's end. Tried only once the blend of `sewn` as it is has failed, so a seam that
+/// on past a seam's end, or a split would cross a seam. Tried only once the blend of `sewn` as it is has failed, so a seam that
 /// blends as it is keeps its result.
 fn with_seam_ends_apart(sewn: &kernel::Body, round: SeamBlend<'_>, picks: &[Vec<Vec3>]) -> Result<Option<kernel::Body>> {
     let Some(apart) = kernel::seam_ends_set_apart(sewn)? else { return Ok(None) };

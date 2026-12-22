@@ -2206,6 +2206,72 @@ mod tests {
         one_surface(&s, &made[0], 1, 20.0 * pi, "none");
     }
 
+    /// The wall of `surface_fillet_rounds_a_wall_ending_inside_a_larger_floor` chamfered (#32433).
+    /// Equal 2 mm: the wall keeps 20 x 8, the floor 1050 less 20 x 2, the bevel is 2 sqrt 2 wide.
+    /// 2 and 3 (`distance` along the floor, which looks most upward; along the wall with `flip`):
+    /// 20 x 7 and 1050 - 20 x 2, or 20 x 8 and 1050 - 20 x 3, both 1150, and a bevel sqrt 13 wide.
+    #[test]
+    fn surface_chamfer_bevels_a_wall_ending_inside_a_larger_floor() {
+        let ends = json!({"a": {"body": "Wall", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "distance": 2});
+        let two = |flip: bool| {
+            let mut p = ends.clone();
+            p["distance2"] = json!(3);
+            p["flip"] = json!(flip);
+            p
+        };
+        let uneven = 1150.0 + 20.0 * 13f64.sqrt();
+        for (what, p, want) in
+            [("equal", ends.clone(), 160.0 + 1010.0 + 40.0 * 2f64.sqrt()), ("2 and 3", two(false), uneven), ("flipped", two(true), uneven)]
+        {
+            let mut s = Session::default();
+            polyline_wall(&mut s, "Wall", &[[0.0, 0.0], [20.0, 0.0]], 0.0, 10.0);
+            sheet(&mut s, "XY", "Floor", [-5.0, -5.0], [30.0, 30.0]);
+            run(&mut s, "surface.chamfer", p);
+            assert!(s.world_state().unwrap().body("Floor").is_none(), "{what}");
+            one_surface(&s, "Wall", 3, want, what);
+        }
+    }
+
+    /// An arc wall ending inside a floor (#32433): radius 10 about the origin, 10 high, on a floor
+    /// x and y -30..30, rounded with radius 2. The wall's cylinder, continued, cuts the floor all
+    /// round: 3600 - 100 pi outside it, 100 pi inside. Over a quarter turn the wall keeps
+    /// 5 pi x 8, the floor loses a quarter of the ring between radius 10 and 12 (11 pi) or 8 (9 pi),
+    /// and the round is a quarter of a torus's quarter: 2 (pi / 2) (12 pi / 2 - 2) outside, 2 (pi / 2)
+    /// (8 pi / 2 + 2) inside. Over 200 degrees the square end of the round, continued, crosses
+    /// the seam again: refused by the round itself, not as wrong picks, both surfaces as they were.
+    #[test]
+    fn surface_fillet_rounds_an_arc_wall_ending_inside_a_larger_floor() {
+        let pi = std::f64::consts::PI;
+        let rounded = |degrees: f64, floor: [f64; 3]| {
+            let mut s = Session::default();
+            let at = |a: f64| [10.0 * a.to_radians().det_cos(), 10.0 * a.to_radians().det_sin()];
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
+            let arc = run(&mut s, "sketch.arc.three_point", json!({"start": at(0.0), "through": at(degrees / 2.0), "end": at(degrees)}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Arc", "curves": arc["created"]["curves"], "distance": 10, "body_name": "Wall"}));
+            sheet(&mut s, "XY", "Floor", [-30.0, -30.0], [30.0, 30.0]);
+            let on = at(degrees / 2.0);
+            let made = s.execute(
+                "surface.fillet",
+                &json!({"a": {"body": "Wall", "point": [on[0], on[1], 7]}, "b": {"body": "Floor", "point": floor}, "radius": 2}),
+            );
+            (s, made)
+        };
+        for (what, floor, disc, ring, torus) in [
+            ("outside", [25.0, 25.0, 0.0], 3600.0 - 100.0 * pi, 11.0 * pi, pi * (6.0 * pi - 2.0)),
+            ("inside", [0.0, 0.0, 0.0], 100.0 * pi, 9.0 * pi, pi * (4.0 * pi + 2.0)),
+        ] {
+            let (s, made) = rounded(90.0, floor);
+            made.unwrap_or_else(|e| panic!("{what}: {e}"));
+            one_surface(&s, "Wall", 3, 40.0 * pi + disc - ring + torus, what);
+        }
+        let (s, made) = rounded(200.0, [0.0, 0.0, 0.0]);
+        let e = made.expect_err("over a half turn").to_string();
+        assert!(!e.contains("pick a point") && !e.contains("not two surfaces"), "{e}");
+        one_surface(&s, "Wall", 1, 100.0 * pi * 200.0 / 180.0, "refused");
+        one_surface(&s, "Floor", 1, 3600.0, "refused");
+    }
+
     /// Surface Fillet's `trim`: `first` cuts back and sews only the first surface, `none` leaves
     /// both as they were and makes the round alone.
     #[test]

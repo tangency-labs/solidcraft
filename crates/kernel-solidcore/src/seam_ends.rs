@@ -86,7 +86,8 @@ fn over(body: &Body, inner: &History) -> Result<History> {
 /// foot of a wall standing on it, or the wall's running on past the floor's end) split square to
 /// the seam at that end, and the pieces that hold no seam set aside: what is kept has every seam
 /// ending on open edges, as on a floor that ends where the wall does. `None` where no face runs on
-/// past a seam's end. Each split is by the plane through the end square to the seam there.
+/// past a seam's end, and where a cut would cross a seam. Each split is by the plane through the
+/// end square to the seam there.
 ///
 /// # Errors
 /// The seams' reading ([`crate::sewn_seams`]), a split that fails, or a step that leaves no
@@ -119,6 +120,11 @@ pub fn seam_ends_set_apart(sewn: &Body) -> Result<Option<SeamEndsSetApart>> {
     }
     // The pieces of the split faces that hold no seam edge are set aside.
     let here = edges_from(&h, &seams);
+    // A cut that crosses a seam again (the foot of an arc wall over a half turn) parts one of its
+    // edges, and a blend picked by the edges' middles would round only some of the parts.
+    if here.len() != seams.len() {
+        return Ok(None);
+    }
     let r = body.record();
     let on_seam: BTreeSet<usize> = here.iter().flat_map(|&e| faces_of(r, e)).collect();
     let aside: Vec<usize> =
