@@ -218,7 +218,7 @@ use crate::geom::global_solver::{
 };
 use crate::geom::object::{NotifyOperation, ObjectRef};
 use crate::geom::solution_array::{ParameterDomains, Solution, SolutionObject, SolutionType};
-use crate::geom::tol::{xsect_tol_3d, SmallTopoType};
+use crate::geom::tol::{xsect_tol_3d, zone_tol_3d, SmallTopoType};
 use crate::geom::tree::{AuxDataType, NodeData, Tree, TreeNode};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{acos, Point3, Vec3};
@@ -2357,7 +2357,7 @@ impl Curve {
             k,
             trim_interval,
             mode,
-            crate::geom::tol::zone_tol_3d(k, crate::geom::tol::SmallTopoType::NormalSize),
+            zone_tol_3d(k, SmallTopoType::NormalSize),
         )
     }
 
@@ -2384,7 +2384,7 @@ impl Curve {
             k,
             trim_interval,
             mode,
-            crate::geom::tol::zone_tol_3d(k, crate::geom::tol::SmallTopoType::NormalSize),
+            zone_tol_3d(k, SmallTopoType::NormalSize),
             true,
         )
     }
