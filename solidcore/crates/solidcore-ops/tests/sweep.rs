@@ -29,7 +29,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcore_ops::sweep::{
     arcs_on_one_circle, curve_sweep, curves_meet, extrude, face_section, join_arcs,
-    join_profile_arcs, loft, loft_sheet, loft_to_point, loft_to_point_tangent,
+    join_profile_arcs, loft, loft_row_params, loft_sheet, loft_to_point, loft_to_point_tangent,
     loft_to_point_through, planar_faces, project_curves, revolve, screw_sweep, sweep_placed,
     sweep_stations, Affine, CornerRefusal, Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame,
     SweepRoute, Verdict,
@@ -1032,6 +1032,97 @@ fn screw_sweep_of_turns_that_overlap_cuts_their_union() {
     let want = PI * 95.0 * 10.0 - (TAU / 1.6) * 10.0 * r_integral(7.0, 8.0);
     let got = cut.volume(1e-10).unwrap();
     assert!((got - want).abs() <= 1e-9 * want, "{got} vs {want}");
+}
+
+/// Regression for #34613: a 3 x H rectangular section (r in [6, 9], z in [0, H]) coiled
+/// 3 turns about Z must build as a single valid manifold solid with the exact volume whether
+/// the pitch sits just under or just over the section's height (including within 2e-5 of H
+/// and right on the 1e-5 arrangement/stitch boundary).
+#[test]
+fn screw_sweep_pitch_within_tolerance_of_section_height_builds() {
+    let section = polygon(&[
+        [6.0, 0.0, 0.0],
+        [9.0, 0.0, 0.0],
+        [9.0, 0.0, 1.0],
+        [6.0, 0.0, 1.0],
+    ]);
+    for &walls in &[ScrewWalls::Pieces, ScrewWalls::Joined] {
+        for &pitch in &[
+            0.9_f64, 0.999, 0.9999, 0.99998, 0.999985, 0.9999899, 0.99999, 0.999995, 1.0, 1.000005,
+            1.00001, 1.000015, 1.00002, 1.1,
+        ] {
+            let tol = (pitch * 1e-4).clamp(1e-6, 1e-2);
+            let options = ScrewSweepOptions {
+                law: None,
+                tolerance: tol,
+                walls,
+            };
+            let (body, curves) =
+                screw_sweep_faces_with(&section, [0.0; 3], Z, pitch, 3.0, &options).unwrap_or_else(
+                    |e| panic!("{walls:?} pitch {pitch}: screw_sweep_faces_with failed: {e:?}"),
+                );
+            assert!(
+                body.is_manifold_solid().unwrap(),
+                "{walls:?} pitch {pitch}: coil is not a manifold solid"
+            );
+            assert_eq!(
+                body.solid_count().unwrap(),
+                1,
+                "{walls:?} pitch {pitch}: expected 1 solid"
+            );
+            assert_eq!(
+                curves.len(),
+                body.counts().unwrap()[0],
+                "{walls:?} pitch {pitch}: face-to-curve map length mismatch"
+            );
+            // Turns within B-rep tolerance (1e-5) fuse into one solid of axial height H + 2*pitch;
+            // turns past 1e-5 stay separate with total swept height 3*H.
+            let want = if pitch - 1.0 <= 1e-5 {
+                45.0 * (1.0 + 2.0 * pitch) * PI
+            } else {
+                135.0 * PI
+            };
+            let got = body.volume(1e-9).unwrap();
+            assert!(
+                (got - want).abs() <= 1e-7 * want,
+                "{walls:?} pitch {pitch}: volume {got} vs expected {want}"
+            );
+        }
+    }
+
+    // Section height 0.5 exercises multi-turn shift rounding right on the 1e-5 boundary (0.49999).
+    let half = polygon(&[
+        [6.0, 0.0, 0.0],
+        [9.0, 0.0, 0.0],
+        [9.0, 0.0, 0.5],
+        [6.0, 0.0, 0.5],
+    ]);
+    for &pitch in &[0.49998_f64, 0.49999, 0.5, 0.50001, 0.50002] {
+        let tol = (pitch * 1e-4).clamp(1e-6, 1e-2);
+        let options = ScrewSweepOptions {
+            law: None,
+            tolerance: tol,
+            walls: ScrewWalls::Pieces,
+        };
+        let (body, curves) = screw_sweep_faces_with(&half, [0.0; 3], Z, pitch, 3.0, &options)
+            .unwrap_or_else(|e| panic!("H=0.5 pitch {pitch}: failed: {e:?}"));
+        assert!(
+            body.is_manifold_solid().unwrap(),
+            "H=0.5 pitch {pitch}: coil is not a manifold solid"
+        );
+        assert_eq!(body.solid_count().unwrap(), 1);
+        assert_eq!(curves.len(), body.counts().unwrap()[0]);
+        let want = if pitch - 0.5 <= 1e-5 {
+            45.0 * (0.5 + 2.0 * pitch) * PI
+        } else {
+            67.5 * PI
+        };
+        let got = body.volume(1e-9).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-7 * want,
+            "H=0.5 pitch {pitch}: volume {got} vs expected {want}"
+        );
+    }
 }
 
 macro_rules! cases {
@@ -3316,6 +3407,87 @@ fn loft_to_point_through_a_bulge_and_its_refusals() {
     ] {
         assert!(refused(&bulge, apex, params), "{params:?}");
     }
+}
+
+/// #15860: the rows of a loft to a point are placed by the distances between their centres and
+/// the apex. Two squares centred on the z axis at heights 0 and 10 (their corners' mean), apex at
+/// z 30: the lengths 10 and 20 give 0, 1/3, 1. A row centred off the axis counts its slanted
+/// distance: centres (0, 0, 0), (3, 0, 4), apex (3, 0, 9) give lengths 5 and 5, so 0, 1/2, 1.
+/// No row, an empty row, an apex at the last centre (a zero length) and a non-finite coordinate
+/// are refused.
+/// Rows far from the origin keep their spacing (#34991 review): two rows of 8192 points at
+/// z = M + d and M + 2 d and the apex at M + 3 d, with M = 2^29 mm and d = 2^-12 mm, are evenly
+/// spaced, so 0, 1/2, 1. A centre summed in world coordinates rounds the first row to M + d/2
+/// and gives about 0, 0.6, 1.
+#[test]
+fn loft_rows_far_from_the_origin_keep_their_spacing() {
+    let m = 536_870_912.0;
+    let d = 1.0 / 4096.0;
+    let row = |z: f64| vec![[0.0, 0.0, z]; 8192];
+    let params = loft_row_params(&[row(m + d), row(m + 2.0 * d)], [0.0, 0.0, m + 3.0 * d]).unwrap();
+    assert_eq!(params, vec![0.0, 0.5, 1.0]);
+}
+
+/// Rows whose distances differ only in their last bits are refused, not given one parameter
+/// twice (#34991 review): single points at z = 0, 0.8249422188897616 and 0.8249422188897617 and
+/// the apex at z = 1.5449414806032167 are strictly apart, but both inner rows divide to
+/// 0.5339634084830618.
+#[test]
+fn loft_rows_that_round_to_one_parameter_are_refused() {
+    let row = |z: f64| vec![[0.0, 0.0, z]];
+    let params = loft_row_params(
+        &[
+            row(0.0),
+            row(0.824_942_218_889_761_6),
+            row(0.824_942_218_889_761_7),
+        ],
+        [0.0, 0.0, 1.544_941_480_603_216_7],
+    );
+    assert!(params.is_err(), "{params:?}");
+}
+
+#[test]
+fn loft_rows_are_spaced_by_the_distances_between_their_centres() {
+    let square = |c: [f64; 3], h: f64| -> Vec<[f64; 3]> {
+        [(-h, -h), (h, -h), (h, h), (-h, h)]
+            .iter()
+            .map(|&(x, y)| [c[0] + x, c[1] + y, c[2]])
+            .collect()
+    };
+    let near = |got: &[f64], want: &[f64]| {
+        got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 1e-15)
+    };
+    let cone = loft_row_params(
+        &[square([0.0; 3], 15.0), square([0.0, 0.0, 10.0], 10.0)],
+        [0.0, 0.0, 30.0],
+    )
+    .unwrap();
+    assert!(near(&cone, &[0.0, 1.0 / 3.0, 1.0]), "{cone:?}");
+    let slant = loft_row_params(
+        &[square([0.0; 3], 4.0), square([3.0, 0.0, 4.0], 2.0)],
+        [3.0, 0.0, 9.0],
+    )
+    .unwrap();
+    assert!(near(&slant, &[0.0, 0.5, 1.0]), "{slant:?}");
+    let refused = |rows: &[Vec<[f64; 3]>], apex: [f64; 3]| {
+        loft_row_params(rows, apex).err() == Some(Error::Argument)
+    };
+    assert!(refused(&[], [0.0, 0.0, 1.0]), "no row");
+    assert!(
+        refused(&[square([0.0; 3], 1.0), vec![]], [0.0, 0.0, 1.0]),
+        "an empty row"
+    );
+    assert!(
+        refused(
+            &[square([0.0; 3], 1.0), square([0.0, 0.0, 5.0], 1.0)],
+            [0.0, 0.0, 5.0]
+        ),
+        "apex at the last centre"
+    );
+    assert!(
+        refused(&[square([0.0; 3], 1.0)], [0.0, 0.0, f64::NAN]),
+        "non-finite apex"
+    );
 }
 
 /// A square whose corners take different weights from the two lines that meet there (each line
@@ -6302,6 +6474,42 @@ fn open_arc_and_circle_extrude_walls_follow_tangent_cross_sweep_direction() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// #31048. The tangents at the join point in different directions for both a right
+/// angle and a turn of atan(1/10). The same corner can be inside one degree-one spline.
+#[test]
+fn a_sweep_turning_with_a_bent_linear_path_is_refused_by_name() {
+    rig_fixes();
+    let join = [10.0, 0.0, 0.0];
+    let right = [line([0.0; 3], join), line(join, [10.0, 10.0, 0.0])];
+    let shallow = [line([0.0; 3], join), line(join, [20.0, 1.0, 0.0])];
+    let spline = [Curve::Nurbs {
+        degree: 1,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 1.0],
+            [10.0, 10.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+    }];
+    let straight = [line([0.0; 3], join), line(join, [20.0, 0.0, 0.0])];
+    for frame in [SweepFrame::Follow, SweepFrame::Upright(Z)] {
+        sweep_placed(&rod(), &straight, frame, true).unwrap();
+    }
+    for path in [&right[..], &shallow[..], &spline[..]] {
+        for frame in [SweepFrame::Follow, SweepFrame::Upright(Z)] {
+            let e = sweep_placed(&rod(), path, frame, true).unwrap_err();
+            assert!(!e.is_generic_kernel_failure(), "{frame:?} {path:?}: {e:?}");
+            assert!(
+                matches!(e, Error::Refused { reason, .. } if reason.contains("straight path")),
+                "{frame:?} {path:?}: {e}"
+            );
+            let code = solidcore_ops::session::take_failure_code().unwrap();
+            assert_eq!(code.call, "sweep");
+            assert_ne!(code.kind, solidcore_ops::FailureCode::OPS);
         }
     }
 }

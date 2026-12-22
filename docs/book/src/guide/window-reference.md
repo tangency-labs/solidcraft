@@ -138,10 +138,10 @@ its own eye is on: its row is faded, and the eye's tooltip names the folder to s
 
 Alt-click a group's eye (Option-click on macOS) to show everything in the group, the groups inside
 it included. When all of it already shows, the same click hides it all. **Show Group Contents** and
-**Hide Group Contents** in the group's menu do the same. Alt-click the eye of a Bodies or Sketches
-folder to show every body or sketch in it, or to hide them all when all of them show; **Show All
-Bodies** / **Hide All Bodies** and **Show All Sketches** / **Hide All Sketches** in the folder's menu
-do the same.
+**Hide Group Contents** in the group's menu do the same. Alt-click the eye of a Bodies, Sketches
+or Canvases folder to show every body, sketch or canvas in it, or to hide them all when all of them
+show; **Show All Bodies** / **Hide All Bodies**, **Show All Sketches** / **Hide All Sketches** and
+**Show All Canvases** / **Hide All Canvases** in the folder's menu do the same.
 
 ### Opening and closing rows
 
