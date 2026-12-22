@@ -477,13 +477,17 @@ pub async fn unused_save_path(files: &Files, name: &str, own: &[String]) -> Resu
 }
 
 /// Give a design brought in from the computer an unused path in the browser's storage, then
-/// queue it again under that path.
+/// queue it again under that path. Storage that can't be asked costs the stored copy, never the
+/// open: the design then opens from memory, and Save As is how to keep it.
 pub fn keep_arrival(files: &Rc<Files>, name: String, bytes: Vec<u8>) {
     let files = files.clone();
     spawn_local(async move {
         match unused_save_path(&files, &name, &[]).await {
             Ok(path) => files.arrive(path, bytes, Intent::Kept),
-            Err(e) => files.say(format!("{name}: {e}"), true),
+            Err(e) => {
+                files.say(format!("{name}: not kept in this browser: {e}"), true);
+                files.arrive(format!("{UPLOAD}{name}"), bytes, Intent::Kept);
+            }
         }
     });
 }
