@@ -191,8 +191,11 @@ The Model tab's Move/Copy moves bodies. In scripts, `sketch.insert_svg` and
 A DXF from a 3D scanner or a survey has points at different heights. The Insert DXF window
 flattens it onto the sketch plane unless you tick **Keep Z (3D sketch)**. Then lines, points and
 polylines keep their Z and come in as 3D lines in a 3D sketch, one sketch per layer. Arcs, circles
-and polyline bulges come in as 3D arcs. The file's units apply. Splines, text and block inserts are
-left out, and the reply counts them. Insert as group and Simplify do not
+and polyline bulges come in as 3D arcs. The file's units apply. **Place by: Middle** puts the middle of the drawing at the origin in X and Y, and **File
+origin** keeps the file's own X and Y; both keep the file's heights. The **Z** box (`at_z` in
+scripts, in millimetres) moves the placed heights up or down, as X and Y move them across, so a
+floor surveyed at -1978 comes in at 0 with Z set to 1978.
+Splines, text and block inserts are left out, and the reply counts them. Insert as group and Simplify do not
 apply. In scripts, pass `three_d: true` to `sketch.insert_dxf`. Three more keys apply then:
 `layers` reads only the named layers, `by_layer: false` puts everything in one sketch, and
 `flatten: 2` snaps each closed loop that lies within 2 mm of a plane (measured after the drawing is
