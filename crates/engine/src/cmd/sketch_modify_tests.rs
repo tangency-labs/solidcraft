@@ -959,7 +959,7 @@ fn trim_path_to_construction_previews_two_pieces_and_undo_restores_both() {
         let ci = sk.curve_index(id).unwrap();
         assert!(sk.curves[ci].construction);
         let Shape::Line { a, b } = sk.shape(ci).unwrap() else { panic!("expected a line") };
-        assert!(a.dist(Vec2::new(0.0, y)) < 1e-6 && b.dist(Vec2::new(10.0, y)) < 1e-6, "{a:?} to {b:?}");
+        assert!(close(a.x, 0.0) && close(a.y, y) && close(b.x, 10.0) && close(b.y, y), "{a:?} to {b:?}");
     }
     assert_eq!(s.undo.len(), undo + 1);
     run(&mut s, "edit.undo", json!({}));
