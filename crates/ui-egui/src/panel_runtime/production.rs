@@ -190,7 +190,11 @@ impl Product {
             Self::Assistant => crate::agent_chat::shown(app) && !app.preferences.agent_chat_popped,
             Self::RenderBrowser | Self::RenderLibrary | Self::RenderInspector | Self::RenderShots => render && !crate::render_ui::focused(app),
             Self::SketchOptions => {
-                !render && (crate::sketch_palette::editing(app) || crate::sketch_palette::image_tool(app) || crate::assemble_snap::bar_shown(app))
+                !render
+                    && (crate::sketch_palette::editing(app)
+                        || crate::sketch_palette::image_tool(app)
+                        || crate::forms_prototype::card_shown(app)
+                        || crate::assemble_snap::bar_shown(app))
             }
             Self::Bom => crate::bom_panel::available(app),
             Self::DrawingSheets => {
@@ -1200,6 +1204,8 @@ fn open_bom(integration: &AppPanelRuntime, layout: &Layout, instance: InstanceId
 
 /// The owner key the panel opens once for while Assemble mode runs (no sketch has this id).
 const ASSEMBLE_OWNER: u64 = u64::MAX;
+/// The owner key the panel opens once for while a Form is edited (no sketch has this id).
+const FORM_OWNER: u64 = u64::MAX - 1;
 
 fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     if !crate::plugin_workspaces::builtin_available(app, Product::SketchOptions.id()) {
@@ -1209,7 +1215,13 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     let Some(state) = integration.production.clone() else { return Ok(()) };
     let mut snapshot = state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "application panel visibility is borrowed"))?;
     // Assemble mode shows its snap bar in the same panel, opened once per mode as for a sketch.
-    let Some(sketch) = app.session.active_sketch.or_else(|| crate::assemble_snap::bar_shown(app).then_some(ASSEMBLE_OWNER)) else {
+    // Form mode's rows too.
+    let Some(sketch) = app
+        .session
+        .active_sketch
+        .or_else(|| crate::forms_prototype::card_shown(app).then_some(FORM_OWNER))
+        .or_else(|| crate::assemble_snap::bar_shown(app).then_some(ASSEMBLE_OWNER))
+    else {
         snapshot.sketch_owner = None;
         snapshot.sketch_placement_attempt = None;
         return Ok(());

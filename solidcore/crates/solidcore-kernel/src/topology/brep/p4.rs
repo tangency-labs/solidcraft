@@ -2065,6 +2065,33 @@ pub(crate) fn stitch_faces_exact_sweep(
     do_stitching(k, b, &mut stitch, None, None)
 }
 
+/// Sew at an explicitly requested gap limit. Unlike construction stitching, entity
+/// tolerances do not widen the distance at which vertices and edges can be paired.
+///
+/// # Errors
+/// Those of [`stitch_faces`].
+pub fn stitch_faces_at_requested_tolerance(
+    k: &mut Kernel,
+    b: &mut Brep,
+    tolerance: f64,
+    allow_spine_edges: bool,
+) -> Result<StitchOutcome> {
+    let mut callback = DefaultStitchCallback::new();
+    stitch_faces_configured(
+        k,
+        b,
+        tolerance,
+        None,
+        allow_spine_edges,
+        None,
+        None,
+        &mut callback,
+        None,
+        false,
+        true,
+    )
+}
+
 /// [`stitch_faces_with_identity`] of every face of a B-rep that holds one solid's faces
 /// and nothing else, of which `outside` is a face use on the solid's outside: the glue
 /// that closes the shell fires no ray ([`crate::heal::stitch::p1::Stitch::outside`]).
@@ -2087,6 +2114,7 @@ pub(crate) fn stitch_one_solid_with_identity(
         None,
         &mut callback,
         Some(outside),
+        false,
         false,
     )
 }
@@ -2140,6 +2168,7 @@ pub fn stitch_faces_splitting_candidates_with_context<'a>(
         &mut callback,
         None,
         true,
+        false,
     )
 }
 
@@ -2173,6 +2202,7 @@ pub fn stitch_faces_with_callback<'a, C: StitchCallback>(
         callback,
         None,
         false,
+        false,
     )
 }
 
@@ -2190,6 +2220,7 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
     callback: &mut C,
     outside: Option<FaceuseId>,
     per_entity_candidate_split: bool,
+    strict_tolerance: bool,
 ) -> Result<StitchOutcome> {
     // lock brep bounding box, until goes out of scope
     let mut lockit = LockBrepBox::new(k, b)?;
@@ -2208,6 +2239,7 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
     stitch.making_manifold_solid = !allow_spine_edges;
     stitch.remove_laminar_slivers = true;
     stitch.per_entity_candidate_split = per_entity_candidate_split;
+    stitch.strict_tolerance = strict_tolerance;
 
     let mut lists = None;
     if let Some(faces) = faces {

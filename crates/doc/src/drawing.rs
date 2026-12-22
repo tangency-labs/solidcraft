@@ -117,7 +117,7 @@ use by_id::ById;
 use centre_circle::CentreCircle;
 use centre_line::CentreLine;
 use centre_mark::CentreMark;
-use dimension::Dimension;
+use dimension::{Dimension, DimensionSpacing};
 use image::{ImageFile, SheetImage};
 use length_format::LengthFormat;
 use note::{Anchor, Note};
@@ -216,6 +216,11 @@ pub struct Drawing {
     /// every drawing made from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tangent_edges: Option<crate::drawing_view::TangentEdges>,
+    /// How far a new dimension sits from what it measures ([`Drawing::dimension_spacing`]). None: the
+    /// default, the 10 mm every new dimension has always taken. Saved only when set, so a drawing with
+    /// none saves as before, and a template can carry a spacing into every drawing made from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension_spacing: Option<DimensionSpacing>,
     /// How its views' letters are given ([`Drawing::give_letter`]). Saved only when it isn't the default.
     #[serde(default, skip_serializing_if = "ViewLetters::is_default")]
     pub view_letters: ViewLetters,
@@ -303,6 +308,7 @@ const RECORD_FIELDS: &[&str] = &[
     "line_group",
     "text_height",
     "tangent_edges",
+    "dimension_spacing",
     "view_letters",
     "sheets",
     "views",
@@ -604,6 +610,7 @@ impl Drawing {
             line_group: LineGroup::DEFAULT,
             text_height: DEFAULT_TEXT_MM,
             tangent_edges: None,
+            dimension_spacing: None,
             view_letters: ViewLetters::default(),
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
@@ -1133,6 +1140,7 @@ impl Drawing {
             "a revision tag is on one of the drawing's sheets".into()
         })?;
         self.check_views()?;
+        self.check_dimension_spacing()?;
         self.check_dimensions()?;
         self.check_tables()?;
         self.check_balloons()?;
@@ -1429,6 +1437,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     tangent_edges: Option<crate::drawing_view::TangentEdges>,
     #[serde(default)]
+    dimension_spacing: Option<DimensionSpacing>,
+    #[serde(default)]
     view_letters: ViewLetters,
     sheets: Vec<Arc<Sheet>>,
     #[serde(default)]
@@ -1496,6 +1506,7 @@ impl DrawingWire<'_> {
             line_group: self.line_group,
             text_height: self.text_height,
             tangent_edges: self.tangent_edges,
+            dimension_spacing: self.dimension_spacing,
             view_letters: self.view_letters,
             sheets: self.sheets,
             views: self.views,
@@ -1556,42 +1567,42 @@ impl crate::Document {
 }
 
 impl Drawing {
-    /// Follow a body rename in every saved model reference, including closed drawings.
+    /// Follow simultaneous body renames in every saved model reference, including closed drawings.
     /// A view's hidden bodies (#22107) and a flat view's body stay as saved: neither follows a
     /// rename.
-    pub(crate) fn rename_body(&mut self, old: &str, new: &str) {
+    pub(crate) fn rename_bodies(&mut self, renames: &std::collections::HashMap<&str, &str>) {
         use dimension::{DimensionKind as K, ModelLine, ModelPoint};
         use note::{Anchor, Branch};
-        fn name(body: &mut String, old: &str, new: &str) {
-            if body == old {
+        fn name(body: &mut String, renames: &std::collections::HashMap<&str, &str>) {
+            if let Some(&new) = renames.get(body.as_str()) {
                 *body = new.to_string();
             }
         }
-        fn point(p: &mut ModelPoint, old: &str, new: &str) {
+        fn point(p: &mut ModelPoint, renames: &std::collections::HashMap<&str, &str>) {
             match p {
-                ModelPoint::Body(p) => name(&mut p.body, old, new),
+                ModelPoint::Body(p) => name(&mut p.body, renames),
                 ModelPoint::Intersection(p) => {
                     for line in [&mut p.intersection.a, &mut p.intersection.b] {
                         match line {
-                            ModelLine::Edge(e) => name(&mut e.body, old, new),
-                            ModelLine::Axis(f) => name(&mut f.body, old, new),
+                            ModelLine::Edge(e) => name(&mut e.body, renames),
+                            ModelLine::Axis(f) => name(&mut f.body, renames),
                         }
                     }
                 }
-                ModelPoint::Crossing(p) => name(&mut p.crossing.edge.body, old, new),
+                ModelPoint::Crossing(p) => name(&mut p.crossing.edge.body, renames),
             }
         }
-        fn anchor(a: &mut Anchor, old: &str, new: &str) {
+        fn anchor(a: &mut Anchor, renames: &std::collections::HashMap<&str, &str>) {
             match a {
-                Anchor::Edge { edge, .. } => name(&mut edge.body, old, new),
-                Anchor::Corner { point: p, .. } => point(p, old, new),
+                Anchor::Edge { edge, .. } => name(&mut edge.body, renames),
+                Anchor::Corner { point: p, .. } => point(p, renames),
                 Anchor::Sheet(_) | Anchor::View(_) => {}
             }
         }
-        fn controls(c: &mut gdt::Controls, old: &str, new: &str) {
+        fn controls(c: &mut gdt::Controls, renames: &std::collections::HashMap<&str, &str>) {
             match c {
-                gdt::Controls::Edge { edge, .. } => name(&mut edge.body, old, new),
-                gdt::Controls::Face { face, .. } => name(&mut face.body, old, new),
+                gdt::Controls::Edge { edge, .. } => name(&mut edge.body, renames),
+                gdt::Controls::Face { face, .. } => name(&mut face.body, renames),
                 gdt::Controls::Dimension(_) => {}
             }
         }
@@ -1599,78 +1610,78 @@ impl Drawing {
             let v = Arc::make_mut(view);
             if let Some(marks) = &mut v.centre_marks {
                 for e in &mut marks.exclude {
-                    name(&mut e.body, old, new);
+                    name(&mut e.body, renames);
                 }
             }
         }
         for d in &mut self.dimensions {
             match &mut Arc::make_mut(d).kind {
                 K::Linear { a, b, .. } => {
-                    point(a, old, new);
-                    point(b, old, new);
+                    point(a, renames);
+                    point(b, renames);
                 }
-                K::Length { edge, .. } | K::Radial { edge, .. } => name(&mut edge.body, old, new),
+                K::Length { edge, .. } | K::Radial { edge, .. } => name(&mut edge.body, renames),
                 K::Angle { a, b, .. } => {
-                    name(a.body_mut(), old, new);
-                    name(b.body_mut(), old, new);
+                    name(a.body_mut(), renames);
+                    name(b.body_mut(), renames);
                 }
                 K::Chain { points, .. } => {
                     for p in points {
-                        point(p, old, new);
+                        point(p, renames);
                     }
                 }
                 K::Baseline { origin, targets, .. } | K::Ordinate { origin, targets, .. } => {
-                    point(origin, old, new);
+                    point(origin, renames);
                     for p in targets {
-                        point(p, old, new);
+                        point(p, renames);
                     }
                 }
-                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } | K::Torus { face } => name(&mut face.body, old, new),
+                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } | K::Torus { face } => name(&mut face.body, renames),
                 K::Faces { a, b, .. } => {
-                    name(&mut a.body, old, new);
-                    name(&mut b.body, old, new);
+                    name(&mut a.body, renames);
+                    name(&mut b.body, renames);
                 }
                 K::Silhouettes { a, b, .. } => {
-                    name(&mut a.face.body, old, new);
-                    name(&mut b.face.body, old, new);
+                    name(&mut a.face.body, renames);
+                    name(&mut b.face.body, renames);
                 }
-                K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => name(body, old, new),
+                K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => name(body, renames),
             }
         }
         for b in self.balloons.iter_mut() {
-            name(&mut Arc::make_mut(b).edge.body, old, new);
+            name(&mut Arc::make_mut(b).edge.body, renames);
         }
         for m in self.centre_marks.iter_mut() {
-            name(&mut Arc::make_mut(m).edge.body, old, new);
+            name(&mut Arc::make_mut(m).edge.body, renames);
         }
         for c in self.centre_circles.iter_mut() {
             for hole in &mut Arc::make_mut(c).holes {
-                name(&mut hole.body, old, new);
+                name(&mut hole.body, renames);
             }
         }
         for l in self.centre_lines.iter_mut() {
             let l = Arc::make_mut(l);
-            point(&mut l.a, old, new);
-            point(&mut l.b, old, new);
+            point(&mut l.a, renames);
+            point(&mut l.b, renames);
         }
         for n in self.notes.iter_mut() {
             let n = Arc::make_mut(n);
-            anchor(&mut n.anchor, old, new);
+            anchor(&mut n.anchor, renames);
             for b in &mut n.branches {
                 match b {
-                    Branch::Edge(e) => name(&mut e.body, old, new),
-                    Branch::Corner(p) => point(p, old, new),
+                    Branch::Edge(e) => name(&mut e.body, renames),
+                    Branch::Corner(p) => point(p, renames),
                 }
             }
         }
         for s in self.placed_symbols.iter_mut() {
-            anchor(&mut Arc::make_mut(s).anchor, old, new);
+            anchor(&mut Arc::make_mut(s).anchor, renames);
         }
         for f in self.feature_frames.iter_mut() {
-            controls(&mut Arc::make_mut(f).controls, old, new);
+            controls(&mut Arc::make_mut(f).controls, renames);
         }
         for d in self.datum_features.iter_mut() {
-            controls(&mut Arc::make_mut(d).controls, old, new);
+            controls(&mut Arc::make_mut(d).controls, renames);
         }
     }
 }
@@ -1678,14 +1689,12 @@ impl Drawing {
 /// `drawing` with the bodies of `renames` (name to new name) renamed in its model references, all
 /// at once, so names may chain or swap. `None` when it refers to none of them.
 pub(crate) fn with_bodies_renamed(drawing: &Drawing, renames: &[(&str, &str)]) -> Option<Drawing> {
+    if renames.is_empty() {
+        return None;
+    }
+    let map: std::collections::HashMap<&str, &str> = renames.iter().copied().collect();
     let mut out = drawing.clone();
-    // A name no body can have holds each body while the others move.
-    for (i, (old, _)) in renames.iter().enumerate() {
-        out.rename_body(old, &format!("\0{i}"));
-    }
-    for (i, (_, new)) in renames.iter().enumerate() {
-        out.rename_body(&format!("\0{i}"), new);
-    }
+    out.rename_bodies(&map);
     (out != *drawing).then_some(out)
 }
 

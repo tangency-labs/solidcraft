@@ -581,6 +581,16 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// One session of queries on the body ([`crate::BodyProbe`]: where rays meet it, a face's
+    /// outward normal, whether a point lies on a face, which side of its material a point is on,
+    /// a mating wall's scan), answered by this kernel on its own form: `f` is called once with
+    /// the session. What `Probes::probe` asks for a body this kernel holds. `None`: this kernel
+    /// gives no probe session, and the probe is refused as not supported by it; the router
+    /// never reads the body back as another kernel's form to probe it.
+    fn probe(&self, _call: &'static str, _f: &mut dyn FnMut(&mut dyn crate::BodyProbe)) -> Option<Result<(), BackendError>> {
+        None
+    }
+
     /// The faces the ray from `origin` along `direction` meets, nearest first. A kernel that
     /// gives its topology ([`HeldBody::topology`]) names each face by its id there, which the
     /// router numbers; one that gives none, by its index in the record it exports. `None`: the
@@ -1202,6 +1212,13 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _rails: &[Vec<crate::Vec3>],
         _fit: crate::RailFit,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// `body`'s faces as a surface body (a closed solid a closed surface, no shell bounding a
+    /// region), held by this kernel, with its history over `[body]` (each face and edge the
+    /// body's). `None`: the router runs solidcore's.
+    fn as_surface(&self, _body: &dyn HeldBody) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
 

@@ -32,8 +32,10 @@ fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension 
         first_end: None,
         second_end: None,
         tolerance: None,
+        role: Default::default(),
         last_good: None,
         from_model: None,
+        extension_from_point: false,
     }
 }
 
@@ -2391,6 +2393,39 @@ fn a_dimensions_text_and_set_spacing_follow_the_text_height() {
     assert!(close(stack_mm_for(2.0 * TEXT_MM), 2.0 * stack_mm_for(TEXT_MM)));
 }
 
+/// An exact (basic) dimension's number is drawn in a closed box, a little larger than its text and
+/// at the dimension's line width; a normal one has no box.
+#[test]
+fn an_exact_dimension_draws_its_number_in_a_box() {
+    let normal = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
+    let exact = Dimension { role: DimensionRole::Exact, ..normal.clone() };
+    let r = read(&[[0.0, 0.0], [40.0, 0.0]], "40.00");
+    let closed = |on: &OnPaper| -> Vec<Vec<Vec2>> {
+        on.group
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Stroke { path, closed: true, .. } => {
+                    Some(path.iter().filter_map(|s| if let Seg2::Line { a, .. } = s { Some(*a) } else { None }).collect())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let plain = laid(&normal, &r, &view_at("1:1")).unwrap();
+    assert!(closed(&plain).is_empty());
+    let on = laid(&exact, &r, &view_at("1:1")).unwrap();
+    let boxes = closed(&on);
+    assert_eq!(boxes.len(), 1, "{boxes:?}");
+    let around = &on.layout.text_boxes[0];
+    assert_eq!(boxes[0].as_slice(), around.as_slice(), "the box is the text's box");
+    let width = |corners: &[Vec2; 4]| corners[0].dist(corners[1]);
+    assert!(width(around) > width(&plain.layout.text_boxes[0]), "{around:?} wider than {:?}", plain.layout.text_boxes[0]);
+    let mut scene = Scene::new(Vec2::new(420.0, 297.0), vec![on.group]);
+    scene.add_fonts(on.fonts);
+    scene.validate().unwrap();
+}
+
 /// Linear extension lines for edge-on circular rims start `SIZES.gap` past the outer rim endpoint
 /// on the dimension's side instead of from the circle's centre inside the part, on both
 /// unturned and rotated views (aligned ISO and unidirectional ASME text); a reach segment that is
@@ -2484,6 +2519,106 @@ fn linear_extension_lines_clear_edge_on_rim_reach_with_gap() {
     .unwrap();
     let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
     assert!(close(exts[0][0].y, SIZES.gap), "parallel reach ignored: {:?}", exts[0][0]);
+}
+
+/// The view's lines as one stroke of `seg`, `width_mm` wide, dashed by `pattern` when it has one.
+fn one_stroke(seg: Seg2, width_mm: f64, pattern: Option<solidcraft_geom::paper::Dashes>) -> Group {
+    Group { object: 8, kind: ObjectKind::View, items: vec![Item::Stroke { path: vec![seg], closed: false, width_mm, pattern }] }
+}
+
+/// Each extension line's start in `on`'s layout, lowest first.
+fn extension_starts(on: &OnPaper) -> Vec<Vec2> {
+    let mut starts: Vec<Vec2> = lines_as(&on.layout, LineRole::Extension).iter().map(|line| line[0]).collect();
+    starts.sort_by(|a, b| a.y.total_cmp(&b.y));
+    starts
+}
+
+/// An extension line starts a gap past the outer end of a visible edge it is in line with (#32542): a
+/// riser 30 high from (0, 0), its length's line 20 to its right, and the base's top edge from (0, 0) to
+/// (10, 0) drawn as a visible edge: the lower extension line starts at (11, 0), not (1, 0). The same
+/// edge drawn dashed (hidden), as thin as a hatch line, or 0.5 off the line isn't in line: (1, 0), as
+/// with no lines at all. Nothing is in line with the upper end: (1, 30) every time.
+#[test]
+fn an_extension_line_starts_past_a_visible_edge_in_line_and_not_a_hidden_or_thin_one() {
+    let d = dimension(length(LinearDirection::Aligned), -20.0, TextPlace::Centred);
+    let r = read(&[[0.0, 0.0], [0.0, 30.0]], "30.00");
+    let fonts = PaperFonts::new("", "en", true);
+    let (wide, thin) = (LineKind::Visible.width_mm(LineGroup::DEFAULT), LineKind::Thin.width_mm(LineGroup::DEFAULT));
+    let starts_of = |d: &Dimension, lines: Option<Group>| {
+        let shape = ViewShape { boundary: None, lines: lines.as_ref(), neighbours: &[], centre_strokes: &[] };
+        extension_starts(
+            &paper_group(
+                d,
+                &r,
+                &view_at("1:1"),
+                0.0,
+                None,
+                LineGroup::DEFAULT,
+                [EndStyle::default(); 2],
+                TextDirection::Aligned,
+                &fonts,
+                shape,
+                TEXT_MM,
+            )
+            .unwrap(),
+        )
+    };
+    let starts = |lines: Option<Group>| starts_of(&d, lines);
+    let base = |y: f64| Seg2::Line { a: Vec2::new(0.0, y), b: Vec2::new(10.0, y) };
+    let from = |x: f64| [Vec2::new(x, 0.0), Vec2::new(1.0, 30.0)];
+    let visible = starts(Some(one_stroke(base(0.0), wide, None)));
+    assert!(same_points(&visible, &from(11.0)), "{visible:?}");
+    // A dimension from an older drawing keeps starting at its point (1, 0), as it did before #32542.
+    let older = Dimension { extension_from_point: true, ..d.clone() };
+    let kept = starts_of(&older, Some(one_stroke(base(0.0), wide, None)));
+    assert!(same_points(&kept, &from(1.0)), "an older drawing's dimension: {kept:?}");
+    let hidden = Some(solidcraft_geom::paper::Dashes { lengths_mm: vec![3.0, 1.5], phase_mm: 0.0 });
+    let not_in_line = [
+        ("no lines", None),
+        ("dashed", Some(one_stroke(base(0.0), wide, hidden))),
+        ("thin", Some(one_stroke(base(0.0), thin, None))),
+        ("beside", Some(one_stroke(base(0.5), wide, None))),
+    ];
+    for (what, lines) in not_in_line {
+        let got = starts(lines);
+        assert!(same_points(&got, &from(1.0)), "{what}: {got:?}");
+    }
+}
+
+/// The same riser and edge on a view turned 30 degrees, both drawn turned on paper: the edge is still
+/// in line after the turn (parallel within 1e-9), so the lower extension line starts at (11, 0) on the
+/// view's own axes, turned onto paper with it, and the upper one at (1, 30) turned.
+#[test]
+fn an_in_line_edge_on_a_view_turned_30_degrees_is_found() {
+    let (sin, cos) = solidcraft_doc::drawing::view::turn_sin_cos(30.0);
+    let turned = |x: f64, y: f64| Vec2::new(cos * x - sin * y, sin * x + cos * y);
+    let at = |x: f64, y: f64| {
+        let p = turned(x, y);
+        [p.x, p.y]
+    };
+    let d = dimension(length(LinearDirection::Aligned), -20.0, TextPlace::Centred);
+    let r = read(&[at(0.0, 0.0), at(0.0, 30.0)], "30.00");
+    let lines = one_stroke(Seg2::Line { a: turned(0.0, 0.0), b: turned(10.0, 0.0) }, LineKind::Visible.width_mm(LineGroup::DEFAULT), None);
+    let shape = ViewShape { boundary: None, lines: Some(&lines), neighbours: &[], centre_strokes: &[] };
+    let fonts = PaperFonts::new("", "en", true);
+    let on = paper_group(
+        &d,
+        &r,
+        &view_at("1:1"),
+        30.0,
+        None,
+        LineGroup::DEFAULT,
+        [EndStyle::default(); 2],
+        TextDirection::Aligned,
+        &fonts,
+        shape,
+        TEXT_MM,
+    )
+    .unwrap();
+    let starts = extension_starts(&on);
+    for want in [turned(11.0, 0.0), turned(1.0, 30.0)] {
+        assert!(starts.iter().any(|p| p.dist(want) < 1e-9), "{want:?} in {starts:?}");
+    }
 }
 
 /// Linear extension lines anchored to a hole's centre start `SIZES.gap` past the end of the hole's
