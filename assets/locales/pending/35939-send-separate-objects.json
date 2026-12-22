@@ -18,5 +18,25 @@
   "es": {
     "ui.send_separate_objects": "Cada cuerpo como objeto propio",
     "ui.send_separate_objects_help": "El laminador recibe cada cuerpo como un objeto propio, para colocarlos por separado. Desactivado: los cuerpos de un componente siguen siendo un solo objeto, en su posición relativa."
+  },
+  "ar": {
+    "ui.send_separate_objects": "كل جسم ككائن مستقل",
+    "ui.send_separate_objects_help": "يتلقى برنامج التقطيع كل جسم ككائن مستقل لترتيبه منفصلًا. عند الإيقاف: تبقى أجسام المكوّن الواحد كائنًا واحدًا، في مواضعها بعضها من بعض."
+  },
+  "he": {
+    "ui.send_separate_objects": "כל גוף כאובייקט נפרד",
+    "ui.send_separate_objects_help": "הסלייסר מקבל כל גוף כאובייקט נפרד, לסידור בנפרד. כבוי: הגופים של רכיב אחד נשארים אובייקט אחד, במקומם זה ביחס לזה."
+  },
+  "ja": {
+    "ui.send_separate_objects": "各ボディを個別のオブジェクトにする",
+    "ui.send_separate_objects_help": "スライサーは各ボディを個別のオブジェクトとして受け取り、別々に配置できます。オフ: 1つのコンポーネントのボディは、互いの位置を保ったまま1つのオブジェクトになります。"
+  },
+  "vi": {
+    "ui.send_separate_objects": "Mỗi thân khối là một đối tượng riêng",
+    "ui.send_separate_objects_help": "Phần mềm cắt lớp nhận mỗi thân khối là một đối tượng riêng, để sắp xếp riêng. Tắt: các thân khối của một thành phần vẫn là một đối tượng, giữ nguyên vị trí tương đối."
+  },
+  "zh": {
+    "ui.send_separate_objects": "每个实体作为单独的对象",
+    "ui.send_separate_objects_help": "切片软件将每个实体作为单独的对象接收，可分别摆放。关闭：一个组件的实体保持为一个对象，彼此位置不变。"
   }
 }
