@@ -867,15 +867,24 @@ fn the_point_on_the_surface_is_weighed_as_the_form_weighs_it() {
 #[test]
 fn a_curve_on_the_axis_is_no_profile_and_points_reach_from_the_axis_by_their_radius() {
     // A curve is on the axis when every point of it is: within 0.0000001, or a millionth of
-    // its own length of 28, 0.000028.
+    // how far the profile reaches from the axis, 0.00002 for a profile 20 from it.
     let line = [m(0.0, 2.0), m(0.0, 5.0), m(0.0, 30.0)];
-    assert!(on_axis(&line, Vec3::ZERO, Vec3::Z * 2.0));
-    assert!(on_axis(&[m(2e-5, 2.0), m(0.0, 30.0)], Vec3::ZERO, Vec3::Z));
-    assert!(!on_axis(&[m(4e-5, 2.0), m(0.0, 30.0)], Vec3::ZERO, Vec3::Z));
-    assert!(!on_axis(&line, Vec3::ZERO, Vec3::X));
-    assert!(!on_axis(&line, Vec3::X, Vec3::Z));
-    assert!(!on_axis(&line, Vec3::ZERO, Vec3::ZERO));
-    assert!(!on_axis(&[], Vec3::ZERO, Vec3::Z));
+    assert!(on_axis(&line, Vec3::ZERO, Vec3::Z * 2.0, 20.0));
+    let leaning = |off: f64| [m(off, 2.0), m(0.0, 30.0)];
+    assert!(on_axis(&leaning(1.5e-5), Vec3::ZERO, Vec3::Z, 20.0));
+    assert!(!on_axis(&leaning(2.5e-5), Vec3::ZERO, Vec3::Z, 20.0));
+    assert!(on_axis(&[m(5e-8, 2.0)], Vec3::ZERO, Vec3::Z, 0.0));
+    assert!(!on_axis(&[m(2e-7, 2.0)], Vec3::ZERO, Vec3::Z, 0.0));
+    // The curve's own length does not count: a line 10000 long at 0.005 from the axis lies on
+    // it only for a profile that reaches 5000 or more from it.
+    let long = [m(0.005, 0.0), m(0.005, 10000.0)];
+    assert!(!on_axis(&long, Vec3::ZERO, Vec3::Z, 0.005));
+    assert!(!on_axis(&long, Vec3::ZERO, Vec3::Z, 4900.0));
+    assert!(on_axis(&long, Vec3::ZERO, Vec3::Z, 5100.0));
+    assert!(!on_axis(&line, Vec3::ZERO, Vec3::X, 20.0));
+    assert!(!on_axis(&line, Vec3::X, Vec3::Z, 20.0));
+    assert!(!on_axis(&line, Vec3::ZERO, Vec3::ZERO, 20.0));
+    assert!(!on_axis(&[], Vec3::ZERO, Vec3::Z, 20.0));
     // How far points reach from an axis: (3, 4, 7) lies 5 from the Z axis and (1, 0, -2) lies
     // 1 from it; from the line along Z through (3, 4, 0) the second lies sqrt(4 + 16) = 4.472136.
     let points = [Vec3::new(3.0, 4.0, 7.0), Vec3::new(1.0, 0.0, -2.0)];

@@ -179,16 +179,16 @@ impl Turn {
 }
 
 /// Whether every one of `points` lies on the axis through `origin` along `direction`, of any
-/// length: within [`JOIN_TOLERANCE`], or a millionth of how far they reach from the first of
-/// them. A curve that does is the axis drawn beside the profile, and no part of the profile.
-/// Never without points or without a direction.
+/// length: within [`JOIN_TOLERANCE`], or a millionth of `reach`, how far the profile reaches
+/// from the axis ([`reach_from_axis`]), within which [`revolved`] moves a point of the profile
+/// onto the axis. A curve that does is the axis drawn beside the profile, and no part of the
+/// profile. Never without points or without a direction.
 #[must_use]
-pub fn on_axis(points: &[Vec3], origin: Vec3, direction: Vec3) -> bool {
-    let (Some(_), Some(&first)) = (direction.normalized(), points.first()) else {
+pub fn on_axis(points: &[Vec3], origin: Vec3, direction: Vec3, reach: f64) -> bool {
+    if direction.normalized().is_none() || points.is_empty() {
         return false;
-    };
-    let reach = points.iter().map(|point| point.dist(first));
-    let capture = JOIN_TOLERANCE.max(AXIS_CAPTURE * reach.fold(0.0, f64::max));
+    }
+    let capture = JOIN_TOLERANCE.max(AXIS_CAPTURE * reach);
     let off = |point: &Vec3| line_point_distance(origin, direction, *point);
     points.iter().all(|point| off(point) <= capture)
 }
