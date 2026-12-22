@@ -3153,6 +3153,11 @@ pub(crate) fn run_panel(app: &mut SolveApp, command: String, params: Value) -> R
     Ok(())
 }
 
+/// Whether a request is a run the user started from the Plugins menu, not an agent's.
+pub(crate) fn is_menu_run(app: &SolveApp, serial: u64) -> bool {
+    app.plugin_menu.pending.iter().any(|(s, _)| *s == serial)
+}
+
 /// A queued run is for the design its dialog was opened on: refused, when its turn comes, if
 /// another design tab is active by then.
 pub(crate) fn check_dispatch(app: &mut SolveApp, req: &solidcraft_control::ControlRequest) -> Result<(), String> {
