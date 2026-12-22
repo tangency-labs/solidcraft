@@ -545,10 +545,12 @@ Extrude, which makes an exact solid from a profile; a Form Extrude makes a cage 
 
 ### Form Loft
 
-A command that starts a Form from two or more closed, flat sections by passing through them in
-their order.
+A command that starts a Form from two or more closed, flat sections by joining them in their
+order.
 
-Every section has as many sharp corners, and the corners of one pair with those of the next. The
+The Form's surface passes through points set on every section, as a Form Extrude's passes through
+points set on its profile, so more segments around follow a curved section more closely. Every
+section has as many sharp corners, and the corners of one pair with those of the next. The
 Form's cage follows its sections until it is sculpted, as a Form Pipe follows its path. Compare
 Loft, which makes an exact solid through profiles; a Form Loft makes a cage to sculpt.
 

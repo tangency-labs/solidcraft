@@ -22,9 +22,10 @@
 //!
 //! Plain maths on points, with no kernel.
 use super::{
-    Chain, JOIN_TOLERANCE, MAX_LAYERS, MAX_SEGMENTS, Path, ProfileCage, REPEAT, Refused, Section,
-    closed_chain, length, outlined, shares, spans, stack,
+    Chain, JOIN_TOLERANCE, MAX_LAYERS, MAX_SEGMENTS, Path, ProfileCage, REPEAT, Refused, Search,
+    Section, closed_chain, length, outlined, revolve::dips, shares, spans, stack,
 };
+use crate::Aabb3;
 use crate::polyline::Measured;
 use crate::prelude::*;
 use crate::ring::Ring;
@@ -95,12 +96,20 @@ pub enum LoftRefused {
     /// This section lies along the loft: within 5 degrees of the way from the section before
     /// it to the one after it.
     Edgewise(usize),
+    /// The loft turns back at this section and would pass it backwards: the natural cubic
+    /// spline through the sections' middles runs through it against its normal, which points
+    /// from the section before it towards the one after it.
+    Backward(usize),
     /// This section and the next meet: two neighbouring rings from one to the other share a
     /// point the surface passes through, or a control.
     Touching(usize),
     /// The sections lie so unevenly for the segments along the loft that the cage runs back
     /// along it.
     Uneven,
+    /// Between this section and the next the loft folds through itself: two columns of the
+    /// cage come together or pass one another between two of its rings, as where the spline
+    /// through the sections swings past a narrow one and comes out inside out.
+    Folded(usize),
 }
 
 /// A section as it is read: running anticlockwise about its normal, which points along the
@@ -259,6 +268,48 @@ fn bends(gaps: &[f64]) -> Vec<Vec<f64>> {
     rows
 }
 
+/// The way the loft runs through each section between the first and the last: the first
+/// derivative there of the natural cubic spline through the sections' `middles`, whose knots
+/// lie `gaps` apart. Where the loft turns at a section, that leans towards the way of the
+/// shorter of the two gaps beside it, and the way from the section before to the one after
+/// towards that of the longer: through the second of three sections at heights 0, 10 and 5 the
+/// spline runs downward, and the third lies above the first.
+///
+/// With `h` the gap before a knot, `m` the second derivatives ([`bends`]) and `y` the values,
+/// the spline arrives at knot `j` with `(y[j] - y[j-1]) / h + h (m[j-1] + 2 m[j]) / 6`.
+pub(super) fn headings(middles: &[(Vec3, f64)], gaps: &[f64]) -> Vec<Vec3> {
+    // A bend weighs straight-line data to nothing, so the middles are taken from the first of
+    // them: sections far from the origin keep their digits.
+    let origin = middles.first().map_or(Vec3::ZERO, |(first, _)| *first);
+    let bend = |row: &Vec<f64>| {
+        let shares = row.iter().zip(middles);
+        shares.fold(Vec3::ZERO, |sum, (&weight, (middle, _))| {
+            sum + (*middle - origin) * weight
+        })
+    };
+    let steps = middles.iter().zip(middles.iter().skip(1)).zip(gaps);
+    let mut before = Vec3::ZERO;
+    let mut headings = Vec::new();
+    for ((((from, _), (to, _)), &gap), bend) in steps.zip(bends(gaps).iter().map(bend)) {
+        headings.push((*to - *from) / gap + (before + bend * 2.0) * (gap / 6.0));
+        before = bend;
+    }
+    headings
+}
+
+/// How far `points` reach along the axis X, Y or Z along which they reach furthest: the nominal
+/// size of a loft, from the controls of its cage. Zero for no points; a point that is not
+/// finite is left out.
+#[must_use]
+pub fn largest_extent(points: &[Vec3]) -> f64 {
+    let mut bounds = Aabb3::EMPTY;
+    for &point in points {
+        bounds.add(point);
+    }
+    let size = bounds.size();
+    size.x.max(size.y).max(size.z)
+}
+
 /// For each ring of a loft, how much of each section it takes. The sections lie `gaps` apart,
 /// and `counts` segments lie between each two of them, so that a ring lies on every section. A
 /// ring between two sections lies at an even share of the way from one to the other and takes
@@ -294,6 +345,67 @@ fn ring_weights(gaps: &[f64], counts: &[usize]) -> Vec<Vec<f64>> {
     rings
 }
 
+/// The first section after which the loft folds through itself before the next: where two
+/// columns of the cage come together or pass one another between the two. `controls` are the
+/// cage's rings of `around` controls, solved along the columns, with `counts` segments from
+/// each section to the next.
+///
+/// Along the loft the curve of a column is a uniform cubic B-spline, so the way from one
+/// column's curve to another's is the same spline over the ways between their controls, ring
+/// by ring, and so is how far it reaches along any one direction. Beside the first and the
+/// last ring, whose controls are held, a span takes the mirror image of its neighbour for the
+/// control beyond. From one section to the next every pair of columns is measured along the
+/// direction midway between its way on the one and on the other: at each ring, and in each
+/// span where it reaches least between two rings ([`dips`]). Two columns whose way reaches no
+/// further than [`JOIN_TOLERANCE`] there have met, or turned over: a loft that narrows to
+/// nothing and comes out inside out, or one whose walls pass through each other.
+pub(super) fn folds(controls: &[Vec3], around: usize, counts: &[usize]) -> Option<usize> {
+    let last = (controls.len().checked_div(around).unwrap_or(0)).saturating_sub(1);
+    let at = |ring: usize, column: usize| controls.get(ring * around + column).copied();
+    // From one column to another in a ring of controls.
+    let across = |ring: usize, [from, to]: [usize; 2]| {
+        at(ring, to).zip(at(ring, from)).map(|(to, from)| to - from)
+    };
+    // The ways between the controls of the span from `ring` to the next, and from where that
+    // span starts on the two curves.
+    let span = |ring: usize, pair: [usize; 2]| {
+        let (near, far) = across(ring, pair).zip(across(ring + 1, pair))?;
+        let before = ring.checked_sub(1).and_then(|ring| across(ring, pair));
+        let before = before.unwrap_or(near * 2.0 - far);
+        let after = across(ring + 2, pair).unwrap_or(far * 2.0 - near);
+        Some((
+            [before, near, far, after],
+            (before + near * 4.0 + far) / 6.0,
+        ))
+    };
+    let folded = |first: usize, count: usize, pair: [usize; 2]| {
+        // The last ring is its own control.
+        let on = |ring: usize| match span(ring, pair) {
+            Some((_, start)) => Some(start),
+            None => across(ring, pair),
+        };
+        let units = |(here, there): (Vec3, Vec3)| here.normalized().zip(there.normalized());
+        let ends = on(first).zip(on(first + count)).and_then(units);
+        // Two ways that point against each other have turned over between the sections.
+        let Some(way) = ends.and_then(|(here, there)| (here + there).normalized()) else {
+            return true;
+        };
+        let short = |reach: f64| reach <= JOIN_TOLERANCE;
+        (first..first + count).any(|ring| {
+            span(ring, pair).is_some_and(|(ways, start)| {
+                short(start.dot(way)) || dips(ways.map(|across| across.dot(way)), JOIN_TOLERANCE)
+            })
+        })
+    };
+    let pairs = (0..around).flat_map(|from| (from + 1..around).map(move |to| [from, to]));
+    let mut first = 0;
+    counts.iter().position(|&count| {
+        let folds = first + count <= last && pairs.clone().any(|pair| folded(first, count, pair));
+        first += count;
+        folds
+    })
+}
+
 /// The cage of the loft through `sections` in their order. Each is one closed chain of paths,
 /// as [`super::extruded`] takes one, in a plane of its own that the loft passes through.
 pub fn lofted(sections: &[Vec<Path>], loft: &Loft) -> Result<ProfileCage, LoftRefused> {
@@ -318,10 +430,11 @@ pub fn lofted(sections: &[Vec<Path>], loft: &Loft) -> Result<ProfileCage, LoftRe
         let way = apart(*from, *to).ok_or(LoftRefused::Coincident(section, section + 1))?;
         gaps.push(way.len());
     }
+    let headings = headings(&middles, &gaps);
     let mut outlines = Vec::new();
     // One budget for whether the sections meet themselves, shared by all of them, so that a
     // loft takes no longer to read than one section can.
-    let mut measured = 0;
+    let mut search = Search::default();
     for (section, (chain, paths)) in chains.into_iter().zip(sections).enumerate() {
         // The loft passes a section on its way from the one before it to the one after it, and
         // leaves its first and arrives at its last on the way between the two at that end.
@@ -330,9 +443,18 @@ pub fn lofted(sections: &[Vec<Path>], loft: &Loft) -> Result<ProfileCage, LoftRe
         let way = ends.and_then(|(from, to)| apart(*from, *to));
         let way = way.ok_or(LoftRefused::Coincident(before, after))?;
         let (source, turns, normal) =
-            outlined(chain, paths, Some(way), &mut measured).map_err(of(section))?;
+            outlined(chain, paths, Some(way), &mut search).map_err(of(section))?;
         if normal.dot(way) < EDGEWISE * way.len() {
             return Err(LoftRefused::Edgewise(section));
+        }
+        // Where the loft turns back, it runs through a section against the way from the one
+        // before it to the one after it. The first and the last section are turned along the
+        // gap beside them. A heading that is not a number counts as running back.
+        let heading = section.checked_sub(1).and_then(|inner| headings.get(inner));
+        let backward =
+            |heading: &Vec3| normal.dot(*heading).partial_cmp(&0.0) != Some(Ordering::Greater);
+        if heading.is_some_and(backward) {
+            return Err(LoftRefused::Backward(section));
         }
         let (spans, smooth) = spans(&source, &turns, true, loft.corner_angle.to_radians());
         outlines.push(Outline {
@@ -435,6 +557,9 @@ pub fn lofted(sections: &[Vec<Path>], loft: &Loft) -> Result<ProfileCage, LoftRe
         .any(|(control, point)| control.dot(*point).partial_cmp(&0.0) != Some(Ordering::Greater))
     {
         return Err(LoftRefused::Uneven);
+    }
+    if let Some(gap) = folds(&cage.points, segments, &counts) {
+        return Err(LoftRefused::Folded(gap));
     }
     if loft.caps {
         // A section's grid runs anticlockwise about its normal, which points along the loft:

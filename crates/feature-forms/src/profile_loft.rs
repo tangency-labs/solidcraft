@@ -107,8 +107,18 @@ impl LoftSettings {
                 "section {} lies along the loft rather than across it: its plane is within 5 degrees of the way to its neighbours",
                 index + 1
             )),
+            LoftRefused::Backward(index) => bad(&format!(
+                "the loft would turn back at section {} and pass through it backwards: Form Loft needs the sections in the order in which the loft passes them",
+                index + 1
+            )),
             LoftRefused::Touching(gap) => bad(&format!(
                 "sections {} and {} meet, or the loft between them narrows to a point: move them apart along the loft",
+                gap + 1,
+                gap + 2
+            )),
+            LoftRefused::Folded(gap) => bad(&format!(
+                "the loft would fold through itself between sections {} and {}: the curve through the sections swings past them there and turns inside out. \
+                 Add a section between them, or make the sections beside them less different",
                 gap + 1,
                 gap + 2
             )),
@@ -270,6 +280,17 @@ mod tests {
         assert!(refused.contains("too unevenly for 2 segments along the loft"), "{refused}");
         let one = LoftSettings { layers: 1, ..Default::default() };
         assert!(message(one.build(&[section(&low), section(&near), section(&far)])).contains("3 sections need at least 2 segments along the loft"));
+        // Sections at 0, 100 and 50 mm: the loft would come back down through the second.
+        let between = rectangle(40.0, 30.0, 50.0);
+        let refused = message(settings.build(&[section(&low), section(&far), section(&between)]));
+        assert!(refused.contains("the loft would turn back at section 2 and pass through it backwards"), "{refused}");
+        assert!(settings.build(&[section(&low), section(&between), section(&far)]).is_ok());
+        // Rectangles 40 by 30, 4 by 3, 4 by 3 and 40 by 30, 10 mm apart: between the small ones
+        // the spline through 1, 0.1, 0.1 and 1 comes to 1.15 x 0.1 - 0.15 = -0.035 of the first.
+        let small = |z: f64| rectangle(4.0, 3.0, z);
+        let (second, third, fourth) = (small(10.0), small(20.0), rectangle(40.0, 30.0, 30.0));
+        let refused = message(settings.build(&[section(&low), section(&second), section(&third), section(&fourth)]));
+        assert!(refused.contains("the loft would fold through itself between sections 2 and 3"), "{refused}");
         let flat = rectangle(20.0, 10.0, 0.0);
         assert!(message(settings.build(&[section(&low), section(&flat)])).contains("sections 1 and 2 lie at the same place"));
         for wrong in [
@@ -305,8 +326,10 @@ mod tests {
         assert!(message(LoftRefused::Sections(33)).contains("joins 2 to 32 sections, and 33 were given"));
         assert!(message(LoftRefused::Coincident(1, 3)).contains("sections 2 and 4 lie at the same place, and the loft would turn back at section 3"));
         assert!(message(LoftRefused::Edgewise(0)).contains("section 1 lies along the loft rather than across it"));
+        assert!(message(LoftRefused::Backward(1)).contains("the loft would turn back at section 2 and pass through it backwards"));
         assert!(message(LoftRefused::Touching(1)).contains("sections 2 and 3 meet"));
         assert!(message(LoftRefused::Uneven).contains("too unevenly for 5 segments along the loft"));
+        assert!(message(LoftRefused::Folded(2)).contains("the loft would fold through itself between sections 3 and 4"));
     }
 
     #[test]

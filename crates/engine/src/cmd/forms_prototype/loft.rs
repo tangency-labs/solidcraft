@@ -72,13 +72,8 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let pipe = Pipe { source, settings: PipeSettings::default(), follow_path: true, generator: Some(Generator::Loft(loft)) };
     let built = pipe.rebuild(&authoring.model(s))?;
     // The nominal size of the Form: the largest extent of its controls.
-    let extent = |axis: usize| {
-        let values = built.cage.points.iter().map(|point| [point.x, point.y, point.z][axis]);
-        let (low, high) = values.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), value| (low.min(value), high.max(value)));
-        high - low
-    };
-    let size = extent(0).max(extent(1)).max(extent(2));
-    install(s, &authoring.frame, pipe, built, if size.is_finite() { size.max(0.1) } else { 0.1 })
+    let size = cad_geom::cage_profile::largest_extent(&built.cage.points);
+    install(s, &authoring.frame, pipe, built, size.max(0.1))
 }
 
 #[cfg(test)]
@@ -253,6 +248,10 @@ mod tests {
         assert!(refused(&mut s, json!({"sections":[{"sketch":low},{"sketch":high}],"layers":0})).contains("3 to 256 segments around the sections"));
         let three = json!({"sections":[{"sketch":low},{"sketch":high},{"sketch":low}],"layers":4});
         assert!(refused(&mut s, three).contains("sections 1 and 3 lie at the same place, and the loft would turn back at section 2"));
+        // Rectangles at 0, 90 and 30 mm: the loft would come back down through the one at 90.
+        let far = sketched(&mut s, json!(90), "Far", &[("sketch.rectangle.two_point", json!({"p0":[-10,-20],"p1":[10,20]}))]);
+        let back = refused(&mut s, json!({"sections":[{"sketch":low},{"sketch":far},{"sketch":high}],"layers":4}));
+        assert!(back.contains("the loft would turn back at section 2 and pass through it backwards"), "{back}");
     }
 
     #[test]
