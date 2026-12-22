@@ -2285,3 +2285,61 @@ fn a_corner_of_rounds_does_not_swallow_a_cut_its_ball_would_reach() {
         assert!((b.volume(1e-12).unwrap() - before).abs() < 1e-9 * before);
     }
 }
+
+/// A chamfer of a low step's top edge wider than the step is high, both ways a blend wider than
+/// its wall is asked to go. Keeping edges, it runs from its distance `d` back on the step's top to
+/// the step's foot: the side face is swallowed, the triangle of the edge, that contact and the
+/// foot is taken off, `d h / 2` per length, and the chamfer meets the floor along the foot (8
+/// faces, 18 edges, 12 vertices, as before). Rolled past, it is main's (`docs/generic-blend.md`
+/// section 3.4, #27668): the step's side carried on under it, `d^2 / 2` per length taken, the
+/// block beyond keeping a shelf at the floor's height (9 faces, 21 edges, 14 vertices).
+#[test]
+fn a_chamfer_wider_than_a_low_step_keeps_its_foot_or_keeps_main_s_shelf_rolled_past() {
+    all_fixes();
+    for (h, d) in [(0.2, 1.0), (0.5, 2.0)] {
+        for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+            let b = prism(
+                &[
+                    (0.0, 0.0),
+                    (20.0, 0.0),
+                    (20.0, 10.0),
+                    (10.0, 10.0),
+                    (10.0, 10.0 + h),
+                    (0.0, 10.0 + h),
+                ],
+                20.0,
+            );
+            let before = b.volume(1e-12).unwrap();
+            let e = edge_at(&b, [10.0, 10.0 + h, 10.0]);
+            let label = format!("h {h} d {d} {overflow:?}");
+            let options = BlendOptions {
+                edge_overflow: overflow,
+                ..BlendOptions::default()
+            };
+            blend_with(
+                &b,
+                Blend::Chamfer,
+                &[e],
+                &[d],
+                &[],
+                Corners::Filled,
+                options,
+            )
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            let (counts, taken) = if overflow == EdgeOverflow::KeepEdges {
+                ([8, 18, 12], 0.5 * d * h)
+            } else {
+                ([9, 21, 14], 0.5 * d * d)
+            };
+            assert_eq!(b.counts().unwrap(), counts, "{label}");
+            let want = before - 20.0 * taken;
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "{label}: volume {got} vs {want}"
+            );
+        }
+    }
+}
