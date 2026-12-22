@@ -1,0 +1,1 @@
+boolean: a curve dropped onto a face near a pole, and a vertex beside a pole, are on the pole only within the tolerance, so a cone's apex a hair inside a face joins and intersects (#32208)

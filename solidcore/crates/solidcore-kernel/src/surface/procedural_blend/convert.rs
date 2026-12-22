@@ -1564,6 +1564,7 @@ pub fn corner_to_record(k: &Kernel, surface: &Surface) -> Result<CornerRecord> {
                 convex: fill.convex,
                 containment: fill.containment,
                 certified: fill.certified,
+                spring_lifts: fill.spring_lifts.clone(),
                 patch: to_u32(d.patch)?,
                 net: surface_record(&form)?,
             })
@@ -1704,7 +1705,8 @@ pub fn corner_from_record(k: &Kernel, rec: &CornerRecord) -> Result<Surface> {
                 r.convex,
                 r.containment,
                 r.certified,
-            )?;
+            )?
+            .with_spring_lifts(r.spring_lifts.clone())?;
             let mut net = Surface::from(surface_of(&r.net)?);
             net.set_corner_definition(CornerDefinition::setback(
                 std::sync::Arc::new(fill),
