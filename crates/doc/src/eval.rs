@@ -17078,6 +17078,15 @@ fn hole_on_surface_hit(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], fr
     hole_on_surface_hit_by(st, p, dir, scope, from_inside, |_, b| hole_point_class(b, p))
 }
 
+/// What [`hole_on_surface_hit_info_by`] found for a spot along a drill axis.
+#[derive(Clone, Copy, Debug)]
+struct SurfaceHit {
+    at: Vec3,
+    on_boundary: bool,
+    /// True when the spot classified strictly inside a body and moved back onto an entry face.
+    moved_from_inside: bool,
+}
+
 /// [`hole_on_surface_hit`], with `class` saying where `p` lies against each body it asks about
 /// (given with its index in `st.bodies`), so a caller that already has the answer reuses it.
 fn hole_on_surface_hit_by(
@@ -17086,10 +17095,25 @@ fn hole_on_surface_hit_by(
     dir: Vec3,
     scope: &[String],
     from_inside: bool,
-    mut class: impl FnMut(usize, &ModelBody) -> kernel::Result<kernel::PointClass>,
+    class: impl FnMut(usize, &ModelBody) -> kernel::Result<kernel::PointClass>,
 ) -> (Vec3, bool) {
+    let hit = hole_on_surface_hit_info_by(st, p, dir, scope, from_inside, class);
+    (hit.at, hit.on_boundary)
+}
+
+/// [`hole_on_surface_hit_by`], also reporting whether an interior spot moved back onto an entry
+/// face (only possible when `from_inside` is true).
+fn hole_on_surface_hit_info_by(
+    st: &ModelState,
+    p: Vec3,
+    dir: Vec3,
+    scope: &[String],
+    from_inside: bool,
+    mut class: impl FnMut(usize, &ModelBody) -> kernel::Result<kernel::PointClass>,
+) -> SurfaceHit {
     let eps = hole_surface_eps(st);
     let mut best: Option<Vec3> = None;
+    let mut inside_hit = false;
     for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| in_hole_scope(scope, b)) {
         if hole_axis_misses(b, p, dir, eps) {
             continue;
@@ -17098,9 +17122,12 @@ fn hole_on_surface_hit_by(
             // Within the body's boundary tolerance of a face: snap along the drill axis onto the
             // exact surface so a sub-tolerance offset off a curved face does not leave a
             // countersink rim slicing a microscopic sliver of that face.
-            Ok(kernel::PointClass::OnBoundary) => return (snap_on_boundary(b, p, dir), true),
-            Ok(kernel::PointClass::Inside) if !from_inside => return (p, false),
-            Ok(kernel::PointClass::Inside) => true,
+            Ok(kernel::PointClass::OnBoundary) => return SurfaceHit { at: snap_on_boundary(b, p, dir), on_boundary: true, moved_from_inside: false },
+            Ok(kernel::PointClass::Inside) if !from_inside => return SurfaceHit { at: p, on_boundary: false, moved_from_inside: false },
+            Ok(kernel::PointClass::Inside) => {
+                inside_hit = true;
+                true
+            }
             Ok(kernel::PointClass::Outside) => false,
             // A body the kernel cannot classify the spot against does not move it.
             Err(_) => continue,
@@ -17114,7 +17141,7 @@ fn hole_on_surface_hit_by(
             best = Some(h.point);
         }
     }
-    (best.unwrap_or(p), false)
+    SurfaceHit { at: best.unwrap_or(p), on_boundary: false, moved_from_inside: inside_hit && best.is_some() }
 }
 
 /// The model's scale for [`hole_axis_misses`]: a millionth of the size of its largest body (taken
@@ -17137,11 +17164,19 @@ fn hole_point_class(b: &ModelBody, p: Vec3) -> kernel::Result<kernel::PointClass
     b.body.classify_point(p)
 }
 
+/// Test helper returning only the start positions from [`holes_on_surface_hits`].
+#[cfg(test)]
+fn holes_on_surface(st: &ModelState, points: &[Vec3], dir: Vec3, scope: &[String], from_inside: bool) -> Vec<Vec3> {
+    holes_on_surface_hits(st, points, dir, scope, from_inside).into_iter().map(|h| h.at).collect()
+}
+
 /// [`hole_on_surface_in`] for each of `points`, in order. A body is classified against all the
 /// points whose axis meets it in one [`kernel::Body::classify_points`] call, made when a point
 /// first asks it, where each point made its own call (#28828). The same classes from the same
 /// kernel, so the same starts; a body that call fails for answers a point at a time, as before.
-fn holes_on_surface(st: &ModelState, points: &[Vec3], dir: Vec3, scope: &[String], from_inside: bool) -> Vec<Vec3> {
+/// Returns each spot's [`SurfaceHit`] so callers can detect interior points moved back onto an
+/// entry face with no extra classification calls.
+fn holes_on_surface_hits(st: &ModelState, points: &[Vec3], dir: Vec3, scope: &[String], from_inside: bool) -> Vec<SurfaceHit> {
     let eps = hole_surface_eps(st);
     let mut known: Vec<Option<Vec<Option<kernel::PointClass>>>> = st.bodies.iter().map(|_| None).collect();
     let mut on = Vec::new();
@@ -17150,7 +17185,7 @@ fn holes_on_surface(st: &ModelState, points: &[Vec3], dir: Vec3, scope: &[String
             let kept = known.get_mut(i).and_then(|slot| slot.get_or_insert_with(|| hole_points_classes(b, points, k, dir, eps)).get_mut(k)?.take());
             kept.map_or_else(|| hole_point_class(b, p), Ok)
         };
-        on.push(hole_on_surface_hit_by(st, p, dir, scope, from_inside, class).0);
+        on.push(hole_on_surface_hit_info_by(st, p, dir, scope, from_inside, class));
     }
     on
 }
@@ -19157,37 +19192,115 @@ fn ray_face(b: &ModelBody, o: Vec3, d: Vec3) -> Option<(f64, usize)> {
 }
 
 /// The side hole centres on a sketch drill to: into the material, whichever way the sketch plane
-/// faces. Material that touches a spot (the drill starts in it) wins over material further away,
-/// so a sketch on a plate's face drills that plate rather than one across an air gap: `-n` (away
-/// from the plane's normal) if any spot touches material that way, else `+n` if any spot touches
-/// material that way. With no touching on either side it goes by the bodies ahead: `-n` if any
-/// spot has a body ahead that way, else `+n` if any has, else `-n`.
+/// faces. Material that touches a spot on one side only (a surface touch) wins over buried spots
+/// (material on both sides) and over material further away, keeping `-n` ahead of `+n` among
+/// unambiguous surface touches and look-ahead hits. When every touching spot is buried inside
+/// material, callers either keep the seed hole's direction (pattern copies), enter from the nearer
+/// face along `±n` (when `nearest_when_buried` is true, ties keeping `-n`), or keep `-n` (derived
+/// planes that start inside material).
 /// The way holes at these points of a sketch drill (see [`sketch_hole_dir`]), flipped or not.
 /// None when the sketch or a point is not there.
 pub fn sketch_hole_direction(st: &ModelState, sketch: u64, ids: &[String], flip: bool) -> Option<Vec3> {
     let ss = st.sketch(sketch)?;
     let spots: Vec<Vec3> = ids.iter().map(|id| ss.sketch.point_by_ref(id).map(|p| ss.plane.to_world(p.pos))).collect::<Option<_>>()?;
-    let dir = sketch_hole_dir(st, spots.iter().copied(), ss.plane.normal(), &[]);
+    let dir = sketch_hole_dir(st, spots.iter().copied(), ss.plane.normal(), &[], false);
     Some(if flip { -dir } else { dir })
 }
 
-fn sketch_hole_dir(st: &ModelState, spots: impl Iterator<Item = Vec3> + Clone, n: Vec3, scope: &[String]) -> Vec3 {
+/// What the bodies in `scope` say about which way a sketch-point hole should drill across the
+/// plane with unit normal `n`.
+enum SketchHoleSide {
+    /// An unambiguous direction (`-n` or `+n`) from a single-sided surface touch or look-ahead.
+    Dir(Vec3),
+    /// No spot has a single-sided surface touch, and at least one spot lies inside material on both
+    /// sides (`negative && positive`).
+    Buried,
+}
+
+fn classify_sketch_hole_side(st: &ModelState, spots: impl Iterator<Item = Vec3> + Clone, n: Vec3, scope: &[String]) -> SketchHoleSide {
     let down = -n;
-    let mut any_touch_up = false;
+    let mut any_surface_up = false;
+    let mut any_buried = false;
     for p in spots.clone() {
         for b in st.bodies.iter().filter(|b| in_hole_scope(scope, b)) {
             let sides = spot_touch_sides(b, p, n);
-            if sides.negative {
-                return down;
+            match (sides.negative, sides.positive) {
+                (true, false) => return SketchHoleSide::Dir(down),
+                (false, true) => any_surface_up = true,
+                (true, true) => any_buried = true,
+                (false, false) => {}
             }
-            any_touch_up |= sides.positive;
         }
     }
-    if any_touch_up {
-        return n;
+    if any_surface_up {
+        return SketchHoleSide::Dir(n);
+    }
+    if any_buried {
+        return SketchHoleSide::Buried;
     }
     let any_ahead = |d: Vec3| spots.clone().any(|p| spot_has_body_ahead(st, p, d, scope));
-    if any_ahead(down) || !any_ahead(n) { down } else { n }
+    SketchHoleSide::Dir(if any_ahead(down) || !any_ahead(n) { down } else { n })
+}
+
+/// For buried sketch spots that pull back to an entry face, pick the drill direction entering from
+/// the nearer face along `±n`: if `-n` meets a face strictly closer than `+n`, drill `+n` (entering
+/// from that `-n` face); ties keep `-n`.
+fn nearest_buried_exit_dir(st: &ModelState, spots: impl Iterator<Item = Vec3> + Clone, n: Vec3, scope: &[String]) -> Vec3 {
+    let down = -n;
+    let (mut min_neg, mut min_pos): (Option<f64>, Option<f64>) = (None, None);
+    let update = |best: &mut Option<f64>, dist: f64| {
+        if dist.is_finite() && dist >= 0.0 && best.is_none_or(|b| dist < b) {
+            *best = Some(dist);
+        }
+    };
+    for p in spots {
+        for b in st.bodies.iter().filter(|b| !b.is_surface() && in_hole_scope(scope, b)) {
+            let sides = spot_touch_sides(b, p, n);
+            if !(sides.negative && sides.positive) {
+                continue;
+            }
+            if let Ok(Some(h)) = b.body.fire_ray(p, down) {
+                update(&mut min_neg, h.point.dist(p));
+            }
+            if let Ok(Some(h)) = b.body.fire_ray(p, n) {
+                update(&mut min_pos, h.point.dist(p));
+            }
+        }
+    }
+    match (min_neg, min_pos) {
+        (Some(dn), Some(dp)) => {
+            let tol = 1e-6 * dn.max(dp).max(1.0);
+            if dn + tol < dp { n } else { down }
+        }
+        (Some(_), None) => n,
+        _ => down,
+    }
+}
+
+fn sketch_hole_dir(st: &ModelState, spots: impl Iterator<Item = Vec3> + Clone, n: Vec3, scope: &[String], nearest_when_buried: bool) -> Vec3 {
+    match classify_sketch_hole_side(st, spots.clone(), n, scope) {
+        SketchHoleSide::Dir(d) => d,
+        SketchHoleSide::Buried if nearest_when_buried => nearest_buried_exit_dir(st, spots, n, scope),
+        SketchHoleSide::Buried => -n,
+    }
+}
+
+fn buried_sketch_warning(buried: usize, total: usize) -> String {
+    if total <= 1 {
+        "the hole's sketch point is inside the body, not on a face: it starts on the entry face".into()
+    } else if buried == 1 {
+        format!("1 of {total} sketch points is inside the body, not on a face: that hole starts on the entry face")
+    } else {
+        format!("{buried} of {total} sketch points are inside the body, not on a face: those holes start on the entry face")
+    }
+}
+
+fn buried_copies_warning(buried: usize) -> String {
+    if buried == 1 {
+        "1 hole copy starts inside the body, not on a face: it starts on the entry face".into()
+    } else {
+        format!("{buried} hole copies start inside the body, not on a face: they start on the entry face")
+    }
 }
 
 /// The bodies a hole at sketch points finds its side and its faces on: the bodies it cuts when it
@@ -19728,22 +19841,23 @@ pub(crate) fn hole_spots<'a>(
 ) -> Result<(Vec<HoleSpot<'a>>, Vec3, StartReport)> {
     #[cfg(test)]
     hole_start_tests::spots_once::count();
-    let FeatureKind::Hole { position, at, direction, points, from_position, position_in_component, to, references, .. } = &f.kind else {
+    let FeatureKind::Hole { position, at, direction, depth, points, from_position, position_in_component, to, references, .. } = &f.kind else {
         return Err(DocError::Invalid("not a hole".into()));
     };
     if *from_position && (to.is_some() || points.is_some() || !references.is_empty()) {
         return Err(DocError::Invalid("from_position needs a position without to, sketch points or reference edges".into()));
     }
-    let (mut spots, dir) = match points {
+    let (mut spots, dir, from_inside) = match points {
         Some(sp) if !sp.single => {
             let ss = require_sketch(doc, st, sp.sketch.0, "sketch")?;
             let v = sketch_hole_spots(sp, ss, 10_001);
             if v.is_empty() && !sp.ids.is_empty() {
                 return Err(DocError::Unknown(format!("sketch point(s) {} (none of the hole's points is left in its sketch)", backticked(&sp.ids))));
             }
-            let dir = sketch_hole_dir(st, v.iter().map(|spot| spot.at), ss.plane.normal(), hole_scope(f));
+            let from_inside = hole_from_inside(doc, f);
+            let dir = sketch_hole_dir(st, v.iter().map(|spot| spot.at), ss.plane.normal(), hole_scope(f), from_inside);
             let dir = if sp.flip { -dir } else { dir };
-            (v, dir)
+            (v, dir, from_inside)
         }
         _ => {
             let dir = self::direction(vals, direction, "direction")?;
@@ -19778,18 +19892,23 @@ pub(crate) fn hole_spots<'a>(
             } else {
                 None
             };
-            return Ok((vec![HoleSpot { at: start, point: None }], dir, StartReport { moved, problem, shallow: 0 }));
+            return Ok((vec![HoleSpot { at: start, point: None }], dir, StartReport { moved, problem, shallow: 0, buried: None }));
         }
     };
     if spots.is_empty() || spots.len() > 10_000 {
         return Err(DocError::Invalid("a hole needs 1…10000 points".into()));
     }
-    let from_inside = hole_from_inside(doc, f);
     let given: Vec<Vec3> = spots.iter().map(|spot| spot.at).collect();
-    for (spot, at) in spots.iter_mut().zip(holes_on_surface(st, &given, dir, hole_scope(f), from_inside)) {
-        spot.at = at;
+    let mut buried = 0usize;
+    for (spot, hit) in spots.iter_mut().zip(holes_on_surface_hits(st, &given, dir, hole_scope(f), from_inside)) {
+        spot.at = hit.at;
+        buried += usize::from(hit.moved_from_inside);
     }
-    Ok((spots, dir, StartReport::default()))
+    // Warn when a blind sketch-point hole starts inside a body and pulls back onto an entry face,
+    // because its depth is then measured from that outer face rather than the sketch plane;
+    // through holes pulled back from a plane inside a body still cut cleanly without truncation.
+    let buried = (buried > 0 && depth.is_some()).then(|| buried_sketch_warning(buried, spots.len()));
+    Ok((spots, dir, StartReport { buried, ..StartReport::default() }))
 }
 
 /// What a hole's evaluation says about where it starts, beyond the geometry.
@@ -19799,6 +19918,8 @@ pub(crate) struct StartReport {
     moved: Option<f64>,
     /// Why a free start stays off every face (inside a body, on an edge, past the part).
     problem: Option<String>,
+    /// Warning when sketch points lie inside a body and move back to its entry face.
+    buried: Option<String>,
     /// How many spots have a depth too small to cut anything.
     shallow: usize,
 }
@@ -20020,7 +20141,8 @@ fn hole_spots_raw<'a>(
         Some(sp) if !sp.single => {
             let ss = require_sketch(doc, st, sp.sketch.0, "sketch")?;
             let v = sketch_hole_spots(sp, ss, 10_000);
-            let dir = sketch_hole_dir(st, v.iter().map(|spot| spot.at), ss.plane.normal(), hole_scope(f));
+            let from_inside = hole_from_inside(doc, f);
+            let dir = sketch_hole_dir(st, v.iter().map(|spot| spot.at), ss.plane.normal(), hole_scope(f), from_inside);
             let dir = if sp.flip { -dir } else { dir };
             Ok((v, dir))
         }
@@ -29410,8 +29532,10 @@ fn pattern_hole_direction(
     let moved_dir = |n| crate::unit_direction(crate::apply_vector(transform, n)).ok_or_else(|| DocError::Invalid("hole direction".into()));
     let Some((normal, flip)) = sketch_side else { return moved_dir(dir) };
     let moved = spots.iter().map(|p| crate::apply_point(transform, p.at));
-    let side = sketch_hole_dir(st, moved, moved_dir(normal)?, hole_scope(src));
-    Ok(if flip { -side } else { side })
+    match classify_sketch_hole_side(st, moved, moved_dir(normal)?, hole_scope(src)) {
+        SketchHoleSide::Dir(side) => Ok(if flip { -side } else { side }),
+        SketchHoleSide::Buried => moved_dir(dir),
+    }
 }
 
 /// The tools source `src` of a pattern or mirror builds, where it built them, in `st` (an
@@ -29772,6 +29896,8 @@ struct ReplayBuilt {
     probe_boxes: Vec<Option<solidcraft_geom::Aabb3>>,
     /// Rays along a sketch normal used by [`sketch_hole_dir`]: must stay clear of pending cuts.
     probe_rays: Vec<(Vec3, Vec3)>,
+    /// Number of hole copies whose spot started inside a body and moved back onto an entry face.
+    buried_copies: usize,
 }
 
 /// The fewest copies worth blending together: one is blended on its own first, to learn how many
@@ -29944,6 +30070,7 @@ struct ReplayCutEntry<'a> {
     instances: Vec<std::ops::Range<usize>>,
     axes: Vec<Vec<(Vec3, Vec3)>>,
     reaches: Vec<Vec<f64>>,
+    buried_copies: usize,
 }
 
 /// Consecutive mutually-disjoint cut sources in [`replay`] sharing the same tool frame and target
@@ -30377,6 +30504,7 @@ fn replay_planned(
         let mut reaches: Vec<Vec<f64>> = Vec::new();
         let mut probe_boxes = Vec::new();
         let mut probe_rays = Vec::new();
+        let mut buried_copies = 0usize;
         if let FeatureKind::Hole { diameter, depth, hole, measure_from, far, .. } = &src.kind {
             let from_position = *measure_from == crate::HoleMeasure::Position;
             let diameter = hole_diameter(doc, vals, src, diameter)?;
@@ -30476,6 +30604,21 @@ fn replay_planned(
             let named = |b: &ModelBody, q: Vec3| (scope.is_empty() || scope.contains(&b.name)).then(|| box_dist(b, q));
             let keys = if placements.iter().any(|p| !p.skipped.is_empty()) { pattern_members::hole_keys(st, src) } else { Vec::new() };
             let mut slot_stride: Option<usize> = None;
+            let seed_dir_cell: std::cell::OnceCell<Option<Vec3>> = std::cell::OnceCell::new();
+            let seed_dir_for = |m: &Mat| -> Result<Vec3> {
+                // Re-derive the seed's direction from before it ran so a through hole whose bore
+                // is already open in `st` still passes its original direction to a buried copy.
+                let base_dir = (*seed_dir_cell.get_or_init(|| {
+                    let (stepper, before, _) = inputs.history.seed_inputs(vals, src)?;
+                    let seed_doc = stepper.as_ref().map_or(inputs.history.doc, CaptureStepper::doc);
+                    let _seed_frames = ToolFrames::install(seed_doc, src, before);
+                    let before_shown = targets_as_shown(before, src, &[]).ok()?;
+                    let (_, raw_dir) = hole_spots_raw(seed_doc, vals, &before_shown, src, None).ok()?;
+                    Some(carried_to.as_ref().map_or(raw_dir, |c| crate::apply_vector(c, raw_dir)))
+                }))
+                .unwrap_or(dir);
+                crate::unit_direction(crate::apply_vector(m, base_dir)).ok_or_else(|| DocError::Invalid("hole direction".into()))
+            };
             let mut frame_and_dir = |placement: &PatternPlacement| -> Result<(Mat, Vec3)> {
                 let base = carried_frames
                     .as_ref()
@@ -30494,8 +30637,16 @@ fn replay_planned(
                         if record_probes {
                             probe_rays.extend(moved.clone().map(|q| (q, n)));
                         }
-                        let side = sketch_hole_dir(st, moved, n, hole_scope(src));
-                        if flip { -side } else { side }
+                        match classify_sketch_hole_side(st, moved, n, hole_scope(src)) {
+                            SketchHoleSide::Dir(side) => {
+                                if flip {
+                                    -side
+                                } else {
+                                    side
+                                }
+                            }
+                            SketchHoleSide::Buried => seed_dir_for(m)?,
+                        }
                     }
                     None => crate::apply_vector(m, dir).normalized().ok_or_else(|| DocError::Invalid("hole direction".into()))?,
                 };
@@ -30527,7 +30678,7 @@ fn replay_planned(
                     && placed.iter().all(|&(_, _, d, _)| d == axis)
                 {
                     for group in points.chunks(BATCH) {
-                        starts.extend(holes_on_surface(st, group, axis, hole_scope(src), from_inside));
+                        starts.extend(holes_on_surface_hits(st, group, axis, hole_scope(src), from_inside));
                     }
                 }
                 let mut starts = starts.into_iter();
@@ -30537,8 +30688,13 @@ fn replay_planned(
                     let start = copies.len();
                     let mut on = Vec::with_capacity(count);
                     let mut reach_of = Vec::with_capacity(count);
+                    let mut placement_buried = false;
                     for (moved_spot, prefix) in moved.by_ref().take(count) {
-                        let at = starts.next().unwrap_or_else(|| hole_on_surface_in(st, moved_spot, d, hole_scope(src), from_inside));
+                        let hit = starts.next().unwrap_or_else(|| {
+                            hole_on_surface_hit_info_by(st, moved_spot, d, hole_scope(src), from_inside, |_, b| hole_point_class(b, moved_spot))
+                        });
+                        let at = hit.at;
+                        placement_buried |= hit.moved_from_inside;
                         if record_probes && moved_spot != at {
                             let mut seg = solidcraft_geom::Aabb3::EMPTY;
                             seg.add(moved_spot);
@@ -30596,6 +30752,9 @@ fn replay_planned(
                     instances.push(start..copies.len());
                     axes.push(on);
                     reaches.push(reach_of);
+                    if placement_buried {
+                        buried_copies += 1;
+                    }
                 }
             }
             cut_slots = slot_stride.unwrap_or(1);
@@ -30660,7 +30819,19 @@ fn replay_planned(
                 instances.push(start..copies.len());
             }
         }
-        Ok(ReplayBuilt { copies, output_slots, output_seeds, tools_per_placement, cut_slots, instances, axes, reaches, probe_boxes, probe_rays })
+        Ok(ReplayBuilt {
+            copies,
+            output_slots,
+            output_seeds,
+            tools_per_placement,
+            cut_slots,
+            instances,
+            axes,
+            reaches,
+            probe_boxes,
+            probe_rays,
+            buried_copies,
+        })
     }
 
     /// Resolve the operation, present targets and scope for `src` against `st`.
@@ -30719,7 +30890,7 @@ fn replay_planned(
         }
         let _frames = ToolFrames::install(doc, src, st);
         let f = &scoped;
-        let ReplayBuilt { copies, output_seeds, cut_slots, instances, axes, reaches, .. } = built;
+        let ReplayBuilt { copies, output_seeds, cut_slots, instances, axes, reaches, buried_copies, .. } = built;
         // A Combine whose tools are all left out (their features are suppressed) changes nothing,
         // and neither do its copies.
         if copies.is_empty() && matches!(src.kind, FeatureKind::Combine { .. }) {
@@ -30783,6 +30954,9 @@ fn replay_planned(
             append_warning(warning, format!("{unthreaded} hole copies are not threaded: their walls cannot take the thread"));
         }
         warn_short_thread(warning, short.get());
+        if buried_copies > 0 {
+            append_warning(warning, buried_copies_warning(buried_copies));
+        }
         Ok(())
     }
 
@@ -30846,6 +31020,9 @@ fn replay_planned(
                 append_warning(warning, format!("{unthreaded} hole copies are not threaded: their walls cannot take the thread"));
             }
             warn_short_thread(warning, short.get());
+            if entry.buried_copies > 0 {
+                append_warning(warning, buried_copies_warning(entry.buried_copies));
+            }
         }
         Ok(())
     }
@@ -31763,7 +31940,14 @@ fn replay_planned(
                 if let Some(bs) = new_boxes {
                     batch.tool_boxes.extend(bs);
                 }
-                batch.entries.push(ReplayCutEntry { src, mats, instances: shifted, axes: built.axes, reaches: built.reaches });
+                batch.entries.push(ReplayCutEntry {
+                    src,
+                    mats,
+                    instances: shifted,
+                    axes: built.axes,
+                    reaches: built.reaches,
+                    buried_copies: built.buried_copies,
+                });
                 continue;
             }
             if let Some(batch) = pending.take() {
@@ -31806,7 +31990,14 @@ fn replay_planned(
                     targets,
                     copies: built.copies,
                     tool_boxes: bs,
-                    entries: vec![ReplayCutEntry { src, mats, instances: built.instances, axes: built.axes, reaches: built.reaches }],
+                    entries: vec![ReplayCutEntry {
+                        src,
+                        mats,
+                        instances: built.instances,
+                        axes: built.axes,
+                        reaches: built.reaches,
+                        buried_copies: built.buried_copies,
+                    }],
                 });
                 continue;
             }
@@ -35053,6 +35244,7 @@ fn eval_feature_kind(
             let spotted = *position_in_component || targets_shown_in_place(st, f, &[]);
             report.moved = found.moved;
             report.problem = found.problem;
+            report.buried = found.buried;
             let points_gone = hole_points_gone(st, f);
             if !points_gone.is_empty() {
                 append_warning(
@@ -35127,6 +35319,9 @@ fn eval_feature_kind(
                 }
             }
             if let Some(why) = &report.problem {
+                append_warning(warning, why.clone());
+            }
+            if let Some(why) = &report.buried {
                 append_warning(warning, why.clone());
             }
             // A tapped hole that removed nothing (a direction pointing away from the part, a spot
