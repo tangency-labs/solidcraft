@@ -548,16 +548,35 @@ pub(crate) fn edge_pipe_between(
 /// piece that rides an edge partway the recovery's `ride_carried`).
 pub(crate) const PIPE_FIT: f64 = 0.01;
 
-/// Whether the direction `to` lies in the fan between the unit normals `n0` and `n1`, each
-/// at least `tol` radians from it.
+/// Whether a ball centred at `centre` that touches a sharp convex edge at its point `on`, where
+/// the edge's two faces have the outward unit normals `n0` and `n1`, is held by the edge there
+/// and clear of both faces, its centre known to within `reach`.
+///
+/// A ball on the edge is clear of a face where its centre is not past the plane through `on`,
+/// along the edge, that holds the face's normal: past it, the ball cuts into the face. The two
+/// planes bound the closed fan between the normals. On its bound the ball touches the edge and
+/// the face at once: the crossing a ride starts and ends at. So the fan is closed, with no
+/// margin inside it, and a centre known to within `reach` is refused only where it is past a
+/// plane by more than that. `false` where the normals are parallel: the edge is not sharp there.
 ///
 /// # Errors
-/// Those of the unit direction of `to` (a zero vector).
-pub(crate) fn in_fan(to: Vec3, n0: Vec3, n1: Vec3, tol: f64) -> Result<bool> {
-    let d = to.unitize()?;
-    let angle = |a: Vec3, b: Vec3| det::acos(a.dot(b).clamp(-1.0, 1.0));
-    let (a0, a1, a01) = (angle(d, n0), angle(d, n1), angle(n0, n1));
-    Ok(a0 >= tol && a1 >= tol && (a0 + a1 - a01).abs() <= tol)
+/// None but those of the unit direction of the edge, for normals that are not finite.
+pub(crate) fn held_by_edge(
+    centre: Point3,
+    on: Point3,
+    n0: Vec3,
+    n1: Vec3,
+    reach: f64,
+) -> Result<bool> {
+    let cross = n0.cross(n1);
+    if cross.length() <= 0.0 {
+        return Ok(false);
+    }
+    let along = cross.unitize()?;
+    let to = centre - on;
+    // the directions across the edge from each normal toward the other
+    let (from0, from1) = (along.cross(n0), n1.cross(along));
+    Ok(to.dot(from0) >= -reach && to.dot(from1) >= -reach)
 }
 
 #[cfg(test)]
@@ -638,6 +657,28 @@ mod tests {
         let dist = |q: Point3| (det::powi(q.x - 1.5, 2) + q.y * q.y).sqrt();
         let in_fan = |q: Point3| q.x >= 1.5 - 1e-12 && q.y >= -1e-12;
         check_support(&k, &e, 3.0, dist, in_fan);
+    }
+
+    /// A ball of radius 9 on the edge along y between a face with normal +x and one with +z: held
+    /// all over the closed fan, on its two bounds too (there it touches a face as well), and past
+    /// a bound only as far as its centre is known.
+    #[test]
+    fn a_ball_is_held_by_an_edge_over_its_closed_fan() {
+        let (on, r, reach) = (Point3::new(2.0, 5.0, 11.0), 9.0, 1e-4);
+        let held = |degrees: f64| {
+            let a = degrees.to_radians();
+            let centre = on + (Vec3::X * det::cos(a) + Vec3::Z * det::sin(a)) * r;
+            held_by_edge(centre, on, Vec3::X, Vec3::Z, reach).unwrap()
+        };
+        // 1e-4 at the radius 9 is 6.4e-4 degrees
+        for inside in [0.0, 0.07, 45.0, 89.93, 90.0, -6e-4, 90.0006] {
+            assert!(held(inside), "{inside}");
+        }
+        for past in [-7e-4, -0.07, 90.0007, 90.07, 180.0, 225.0, 270.0] {
+            assert!(!held(past), "{past}");
+        }
+        let centre = on + Vec3::X * r;
+        assert!(!held_by_edge(centre, on, Vec3::X, Vec3::X, reach).unwrap());
     }
 
     /// A line support's domain corners lie along the edge, over its whole length.

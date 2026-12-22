@@ -37,8 +37,7 @@
 use super::ball_regular::{ball_section_at, set_ball_radius};
 use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
 use crate::blend::edge_support::{
-    edge_pipe_between, in_fan, outward_normal_near, EdgeSupport, FanParameter, CURVE_TOL,
-    LINE_SAMPLES,
+    edge_pipe_between, outward_normal_near, EdgeSupport, FanParameter, CURVE_TOL, LINE_SAMPLES,
 };
 use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId};
@@ -1403,6 +1402,18 @@ fn edge_pipe_support(
         offset.abs(),
         proved_at,
     )
+}
+
+/// Whether the direction `to` lies in the fan between the unit normals `n0` and `n1`, each
+/// at least `tol` radians from it.
+///
+/// # Errors
+/// Those of the unit direction of `to` (a zero vector).
+fn in_fan(to: Vec3, n0: Vec3, n1: Vec3, tol: f64) -> Result<bool> {
+    let d = to.unitize()?;
+    let angle = |a: Vec3, b: Vec3| crate::math::det::acos(a.dot(b).clamp(-1.0, 1.0));
+    let (a0, a1, a01) = (angle(d, n0), angle(d, n1), angle(n0, n1));
+    Ok(a0 >= tol && a1 >= tol && (a0 + a1 - a01).abs() <= tol)
 }
 
 /// [`carried`]'s trial, which leaves the solver rolled on the faces beyond. A face beyond

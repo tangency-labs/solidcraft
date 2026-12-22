@@ -30,7 +30,7 @@ use super::{
     FilletCornerId, FilletCornerType, FilletGeomId, FilletGeomType, Kernel, PointClassType, Result,
     RolloverOwnership, SolidError, SurfOfRevolution, OP,
 };
-use crate::blend::edge_support::{in_fan, outward_normal_near};
+use crate::blend::edge_support::{held_by_edge, outward_normal_near};
 use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
 use crate::blend::fillet_geom::p1::{
@@ -46,7 +46,6 @@ use crate::error::blend::NoRoomReason;
 use crate::error::blend::{BlendFailure, CrossingInput, FilletSetUp, SolverFailure as Solver};
 use crate::error::{Failure, SM_ERR_NULL_POINTER};
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::tol::ANG_TOL_RAD;
 use crate::intersect::point_class::PointClassification;
 use crate::intersect::surface_intersector::p1::TsectPnt;
 use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
@@ -1050,9 +1049,11 @@ impl Recovery<'_> {
     /// at nine points inside the other rail, the ball's centre `r` from the other rail's face
     /// along its outward normal lies `r` from `side` (within the solver's fit and twice the
     /// edge's tolerance, the bound a rail rolled onto an edge is accepted on), and the
-    /// direction from the edge to it lies in the fan between the two faces' outward normals at
-    /// that point of the edge ([`in_fan`]): the ball touches the edge and neither face beside it.
-    /// The pipe's fan is taken at the edge's middle; this holds it where the ball is.
+    /// ball lies in the closed fan between the two faces' outward normals at that point of the
+    /// edge, to within the same bound its centre is known to ([`held_by_edge`]). The pipe's fan is
+    /// taken at the edge's middle; this holds it where the ball is. At the piece's two ends the
+    /// ball touches `rolled_off` as well, on the fan's bound, and a point near an end lies as near
+    /// it as the edge crosses the rail flatly, so no angle inside the fan is asked for.
     ///
     /// # Errors
     /// `SM_ERR_NULL_POINTER` for a missing rail, curve or offset surface; those of the drops,
@@ -1105,7 +1106,7 @@ impl Recovery<'_> {
             ) else {
                 return Ok(false);
             };
-            if !in_fan(centre - on.point, n0, n1, ANG_TOL_RAD)? {
+            if !held_by_edge(centre, on.point, n0, n1, bound)? {
                 return Ok(false);
             }
         }

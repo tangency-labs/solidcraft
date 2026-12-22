@@ -5632,6 +5632,21 @@ fn a_round_rolls_partway_on_a_dipping_arch_drawn_the_other_way_round() {
     }
 }
 
+/// [`a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`] where the arch dips only 0.2
+/// and 0.05 under the rail: seen from the edge, the ball's centre turns off the wall's normal by
+/// at most asin(0.2 / 9) = 1.27 degrees and asin(0.05 / 9) = 0.32 degrees, at the middle, and by
+/// less toward the crossings, where the ball touches the wall as well. It rides the edge there as
+/// it does over a deeper dip.
+#[test]
+fn a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail() {
+    fixes();
+    for bump in [-1.2, -1.05] {
+        for reversed in [false, true] {
+            dipping_arch_round(bump, 9.0, reversed);
+        }
+    }
+}
+
 /// Rounds `edges` of `b` by `r` rolling on the sharp edge the rail leaves its face across
 /// ([`EdgeOverflow::RideEdges`]), after checking that this is asked for: without it the round is
 /// refused, the body stays as it is, and [`edge_rides_left`] says that a ride was left out.
@@ -5743,7 +5758,12 @@ fn dipping_arch_round(bump: f64, r: f64, reversed: bool) {
         let surface = brep.face(ridden).unwrap().surface.as_ref().unwrap();
         let hit = surface_closest_point(&k, surface, expected).unwrap();
         let gap = hit.closest.distance;
-        assert!(gap < FIT, "R{r}, s={s}: arc midpoint misses by {gap}");
+        // both contacts are within the fit; an arc of radius r over at most 90 degrees whose
+        // ends move by that moves at its middle by at most the fit over cos 45
+        assert!(
+            gap < FIT * std::f64::consts::SQRT_2,
+            "R{r}, s={s}: arc midpoint misses by {gap}"
+        );
         assert_eq!(
             face_classify_uv(&k, &mut brep, ridden, hit.uvs[0]).unwrap(),
             PointClassType::Face,

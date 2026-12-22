@@ -1026,10 +1026,12 @@ crossings. A round rides only where its caller asks for it (`EdgeOverflow::RideE
 (`edge_rides_left`): SolidCraft asks once every other way of building the round was refused, so a
 round that builds without it keeps its result (#16948). The run's piece of the round has the edge's pipe as its support on that side, the
 pieces before and after keep the face, and the rail meets the edge where the ball touches both
-(`fillet_solver/p5/edge_ride.rs`). After the trace each ball of the piece is held to the fan of
-the two faces' normals where it touches the edge; a ride that does not hold, or does not build,
-is refused as the run was before. Test: `tangent_rollover.rs`
-`a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`.
+(`fillet_solver/p5/edge_ride.rs`). After the trace each ball of the piece is held to the closed
+fan of the two faces' normals where it touches the edge, its centre within the fit of the fan's
+bounding planes (at a crossing it lies in one: the ball touches the face too); a ride that does
+not hold, or does not build, is refused as the run was before. Tests: `tangent_rollover.rs`
+`a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`,
+`a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 
 A convex round bigger than the wall it rolls on keeps the wall's far edge: the default for new
