@@ -2875,6 +2875,48 @@ mod tests {
         }
     }
 
+    /// A sheet that ends just past a split line, or just on it, is rounded over all its length,
+    /// whichever half is picked (#32434). A sheet at y = 6 from x = 0.5 to 10 + `past`, 10 tall,
+    /// on a box 20 x 20 x 10 with its top split at x = 10, radius 0.4: the sheet keeps
+    /// 10 - 0.4 of its height beside a quarter cylinder, 9.6 + 0.2 pi a mm. The last is the same on
+    /// a box 1000 wide split at x = 500, the sheet from x = 25, 500 tall, radius 5: 495 + 2.5 pi.
+    #[test]
+    fn surface_fillet_rounds_a_sheet_that_ends_just_past_a_split_line() {
+        let pi = std::f64::consts::PI;
+        for (scale, x0, tall, radius) in [(1.0, 0.5, 10.0, 0.4), (50.0, 25.0, 500.0, 5.0)] {
+            for past in [0.0, 1e-5, 6e-5, 2e-4, 1e-3, 0.01, 0.024, 0.06, 0.3].map(|p: f64| p * scale) {
+                for picked in [8.0, 12.0] {
+                    for foot in [0.0, -1.0] {
+                        let (half, x1) = (10.0 * scale, 10.0 * scale + past);
+                        let what = format!("scale {scale}, {past} past the line, foot at {foot}, picked at x = {picked}");
+                        let mut s = Session::default();
+                        run(
+                            &mut s,
+                            "solid.box",
+                            json!({"length": 2.0 * half, "width": 2.0 * half, "height": half, "corner": [0, 0, -half], "body_name": "Box"}),
+                        );
+                        run(
+                            &mut s,
+                            "solid.split_face",
+                            json!({"body": "Box", "faces": [[scale, scale, 0]], "plane": {"origin": [half, 0, 0], "normal": [1, 0, 0]}}),
+                        );
+                        run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 6.0 * scale, "name": "Six"}));
+                        // the plane's y is -z
+                        sheet(&mut s, "Six", "S", [x0, -tall], [x1, -foot]);
+                        run(
+                            &mut s,
+                            "surface.fillet",
+                            json!({"a": {"body": "S", "point": [8.0 * scale, 6.0 * scale, 0.9 * tall]},
+                                   "b": {"body": "Box", "point": [picked * scale, 19.0 * scale, 0]}, "radius": radius}),
+                        );
+                        let want = (x1 - x0) * (tall - radius + radius * pi / 2.0);
+                        assert!((area(&s, "S") - want).abs() < 1e-3 * scale, "{what}: {} vs {want}", area(&s, "S"));
+                    }
+                }
+            }
+        }
+    }
+
     /// A sheet standing on a split face whose sides only rest on the walls beside it, or lie in the
     /// solid's own sides (#32434): the round runs along the split face alone, as on one that is not
     /// split, never up the walls. A block 40 x 20 x 10 (its top at z = 0) with a pocket 30 x 14 x 6

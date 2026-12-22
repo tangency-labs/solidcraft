@@ -1156,8 +1156,11 @@ pub fn faces_crossed_from(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, exte
     for e in crate::surface_kind::face_edge_indices(solid, start) {
         met = met || seam.runs_into(e, None, start)?;
     }
+    // Where the seam only comes up to the picked face's edge (it ends on a split line, or within
+    // the touch distance past it), it is the seam of the face it runs straight on into from there:
+    // the picked face alone would take a round of no length to speak of.
     if !met {
-        return Ok(None);
+        cut.fill(false);
     }
     let mut faces = vec![start];
     let mut next = 0;
@@ -1199,8 +1202,9 @@ struct Seam<'a> {
     /// 1 where the sheet's kept part stands outside the solid, -1 where it lies inside.
     side: f64,
     touch: f64,
-    /// How far into a face the seam is followed.
-    step: f64,
+    /// How far into a face the seam is followed: the longest step first, then shorter ones, for a
+    /// sheet that ends just past the edge.
+    steps: Vec<f64>,
 }
 
 impl<'a> Seam<'a> {
@@ -1209,8 +1213,14 @@ impl<'a> Seam<'a> {
         use crate::distance::{Members, point_closest};
         let foot = point_closest(kept, solid, Members::Faces(&[start]))?.map_or(kept, |c| c.to);
         let inside = Self::normal(solid, start, foot)?.is_some_and(|n| solidcore_ops::seam_ends::lies_behind(kept, foot, n));
-        let step = solid.size().min(sheet.size()) * 1e-3;
-        Ok(Seam { solid, sheet, side: if inside { -1.0 } else { 1.0 }, touch, step })
+        let mut steps = vec![solid.size().min(sheet.size()) * 1e-3];
+        while let Some(shorter) = steps.last().map(|s| s * 0.25).filter(|s| *s > touch) {
+            steps.push(shorter);
+        }
+        if steps.last().is_some_and(|s| *s > touch) {
+            steps.push(touch);
+        }
+        Ok(Seam { solid, sheet, side: if inside { -1.0 } else { 1.0 }, touch, steps })
     }
 
     /// The normal of a face at a point of it; none where it has none (an apex).
@@ -1223,7 +1233,8 @@ impl<'a> Seam<'a> {
 
     /// Whether the seam runs from where the sheet meets the edge `edge` on into `face` beside it:
     /// a step on from there along both surfaces is a point of the face, off its edges, and of
-    /// the sheet, and the sheet stands there on the side it is kept on (or passes through). A
+    /// the sheet, and the sheet stands there on the side it is kept on (or passes through). The
+    /// step is tried down to the touch distance, so a sheet that ends just past the edge counts. A
     /// sheet as wide as the solid touches the solid's sides too, from the side cut away. Coming
     /// from the face `from`, the seam must run straight on across the edge ([`STRAIGHT`]): at a
     /// corner of the solid a sheet that does not cut the next face only rests its side on it.
@@ -1242,7 +1253,6 @@ impl<'a> Seam<'a> {
             None => None,
         };
         let bounds = crate::surface_kind::face_edge_indices(self.solid, face);
-        let near = 0.05 * self.step;
         let apart = |p: Vec3, of: &Body, to: Members| -> Result<f64> { Ok(point_closest(p, of, to)?.map_or(f64::INFINITY, |c| c.distance)) };
         for &f in &all {
             if apart(meet.from, self.sheet, Members::Faces(&[f]))? > self.touch {
@@ -1253,15 +1263,17 @@ impl<'a> Seam<'a> {
             if left.is_some_and(|n| !solidcore_ops::seam_ends::seam_runs_straight_on(across, n, normal, STRAIGHT)) {
                 continue;
             }
-            for way in [self.step, -self.step] {
+            for (step, way) in self.steps.iter().flat_map(|&s| [(s, s), (s, -s)]) {
+                let near = 0.05 * step;
                 let p = meet.from + along * way;
+                // The sheet may stand off the edge by the distance it meets it within.
                 if apart(p, self.solid, Members::Faces(&[face]))? > near
                     || apart(p, self.solid, Members::Edges(&bounds))? <= near
-                    || apart(p, self.sheet, Members::Faces(&all))? > near
+                    || apart(p, self.sheet, Members::Faces(&all))? > near + meet.distance
                 {
                     continue;
                 }
-                let out = normal * (self.side * self.step);
+                let out = normal * (self.side * step);
                 if apart(p + out, self.sheet, Members::Faces(&all))? <= apart(p - out, self.sheet, Members::Faces(&all))? + near {
                     return Ok(true);
                 }
