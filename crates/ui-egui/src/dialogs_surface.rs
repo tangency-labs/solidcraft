@@ -1249,13 +1249,16 @@ fn patch_3d_loops(app: &SolveApp, picks: &[Sel]) -> Result<Option<(u64, Vec<usiz
     let sk = crate::dialogs::picks_sketch(app, picks, None).ok_or("the curves must be in one sketch")?;
     let st = crate::open_meshing::session_world(&app.session);
     let Some(ss) = st.sketch(sk) else { return Err("the curves are not in a sketch any more".into()) };
-    let loops: Vec<usize> = ss
-        .profiles_3d
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| ids.iter().any(|id| p.outer_curves.contains(id) || p.hole_curves.iter().any(|h| h.contains(id))))
-        .map(|(i, _)| i)
-        .collect();
+    // In the order the curves were picked, not the sketch's: a Patch taken back into the dialog lists
+    // its loops as stored, and confirming it unchanged must store them as they were (#35243).
+    let mut loops: Vec<usize> = Vec::new();
+    for id in &ids {
+        for (i, p) in ss.profiles_3d.iter().enumerate() {
+            if (p.outer_curves.contains(id) || p.hole_curves.iter().any(|h| h.contains(id))) && !loops.contains(&i) {
+                loops.push(i);
+            }
+        }
+    }
     if loops.is_empty() {
         return Err("the curve must bound a loop of 3D curves".into());
     }
@@ -1320,14 +1323,17 @@ pub(crate) fn grouped(s: &solidcraft_engine::Session, picks: &[Sel]) -> Result<V
                 let sketch = crate::dialogs::picks_sketch_in(s, std::slice::from_ref(x), None).ok_or("a picked curve is no longer in a sketch")?;
                 let ss = st.sketch(sketch).ok_or("a picked curve's sketch has not been solved")?;
                 let ends = if let Some(ci) = ss.sketch.curve_index(id) {
-                    let segs = ss.sketch.segs(ci);
+                    let segs = ss.sketch.exact_pieces(ci);
                     match (segs.first(), segs.last()) {
                         (Some(a), Some(b)) => [ss.plane.to_world(a.start()), ss.plane.to_world(b.end())],
                         _ => return Err(format!("curve `{id}` has no geometry")),
                     }
                 } else {
                     let w = ss.sketch.wire_index(id).and_then(|wi| ss.sketch.wires.get(wi)).ok_or("a picked curve is no longer in a sketch")?;
-                    match (w.pts.first(), w.pts.last()) {
+                    // A drawn line, arc or spline passes through its first and last defining
+                    // points. Included wires store their ends in the placed polyline.
+                    let ends = if w.fit.is_empty() { &w.pts } else { &w.fit };
+                    match (ends.first(), ends.last()) {
                         (Some(a), Some(b)) => [*a, *b],
                         _ => return Err(format!("curve `{id}` has no geometry")),
                     }
@@ -1605,7 +1611,12 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             let profiles: Vec<(u64, usize)> = picks.profiles();
             if let Some((sk, _)) = profiles.first() {
                 let idx: Vec<usize> = profiles.iter().filter(|(s, _)| s == sk).map(|(_, i)| *i).collect();
-                ("surface.patch", json!({"sketch": sk, "profiles": idx}))
+                let mut p = json!({"sketch": sk, "profiles": idx});
+                // A Patch with sketch-plane profiles and 3D loops keeps both (#35243).
+                if let Some((_, loops)) = patch_3d_loops(app, picks).ok().flatten().filter(|(loops_sketch, _)| loops_sketch == sk) {
+                    p["profiles_3d"] = json!(loops);
+                }
+                ("surface.patch", p)
             } else if let Some((sk, loops)) = patch_3d_loops(app, picks)? {
                 ("surface.patch", json!({"sketch": sk, "profiles_3d": loops}))
             } else {
@@ -2242,7 +2253,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::Patch { sketch, profiles_3d, edges, crown, continuity, points, .. } => {
+        FeatureKind::Patch { sketch, profiles, profiles_3d, edges, crown, continuity, points, .. } => {
             let mut sels: Vec<Sel> = edges.iter().filter_map(edge).collect();
             if let Some(sk) = sketch {
                 let st = crate::open_meshing::session_world(s);
@@ -2250,8 +2261,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     if profiles_3d.is_empty() {
                         sels.extend((0..ss.profiles.len()).map(|index| Sel::Profile { sketch: sk.0, index }));
                     } else {
-                        // A patch on 3D loops shows the curves of those loops (#16186): the loops
-                        // are what it took, and the sketch's own profiles took no part in it.
+                        // A patch on 3D loops shows the curves of those loops (#16186), after the
+                        // sketch-plane profiles it also took, if any (#35243).
+                        sels.extend(crate::dialogs::profile_indices(ss, profiles).into_iter().map(|index| Sel::Profile { sketch: sk.0, index }));
                         for &i in profiles_3d {
                             if let Some(p) = ss.profiles_3d.get(i) {
                                 sels.extend(p.outer_curves.iter().map(|id| crate::selection::curve_pick(id, sk.0, s.active_sketch)));

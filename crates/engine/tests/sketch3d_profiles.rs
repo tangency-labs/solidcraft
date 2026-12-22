@@ -528,3 +528,20 @@ fn a_closed_loft_through_curves_known_only_as_points_saved_by_0_69_0_comes_out_t
     run(&mut opened, "surface.loft", json!({ "sections": sections, "body_name": "Again" }));
     assert_eq!(walls(&mut opened, "Again"), (4, 4), "built here");
 }
+
+/// A plate with a hole of two 3D arcs, the rectangle drawn first: loop 0 stays the plate, as a
+/// Patch saved by 0.69.0 has it, and does not turn into the plug that fits the hole (#36574).
+#[test]
+fn a_patch_of_the_first_loop_stays_on_the_plate_beside_an_arc_hole() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create3d", json!({ "name": "A" }));
+    run(&mut s, "sketch.line3d", json!({ "points": [[-20, -20, 0], [20, -20, 0], [20, 20, 0], [-20, 20, 0], [-20, -20, 0]] }));
+    run(&mut s, "sketch.arc3d", json!({ "start": [5, 0, 0], "through": [0, 5, 0], "end": [-5, 0, 0] }));
+    run(&mut s, "sketch.arc3d", json!({ "start": [-5, 0, 0], "through": [0, -5, 0], "end": [5, 0, 0] }));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0], "body_name": "P" }));
+    let (area, edges) = patched(&mut s);
+    // 40 × 40 less the disc of radius 5.
+    assert!((area - (1600.0 - 25.0 * std::f64::consts::PI)).abs() < 1e-9, "{area}");
+    assert_eq!(edges, 6, "four lines and two arcs");
+}

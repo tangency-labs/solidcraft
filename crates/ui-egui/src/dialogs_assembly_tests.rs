@@ -7331,3 +7331,89 @@ fn intended_pairs_stay_in_the_pair_choice_beside_many_clashes() {
         "the intended pair is offered"
     );
 }
+
+/// Regression test for #35034: while the Joint tool waits for its Component picks, the Angle field
+/// must not steal keyboard focus so the visibility shortcut (`V`) hides and shows the selected
+/// body/component instead of typing into `Angle`. After both Components are picked, selecting a
+/// component in the Browser to toggle visibility for Alignments also releases `Angle` focus.
+#[test]
+fn joint_tool_keeps_angle_unfocused_and_allows_visibility_shortcut_on_selected_body() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 30, 0], "operation": "new", "body_name": "Cover"})).unwrap();
+    h.app.run("select.set", json!({"items": [Sel::Body { name: "Cover".into() }]})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.app.fit_view();
+    h.settle();
+
+    let angle_text = |h: &crate::scenario::Harness| -> String {
+        match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Assembly(Asm::Joint(f))) => f.angle.clone(),
+            other => panic!("expected Joint dialog, got {other:?}"),
+        }
+    };
+    let focused = |h: &crate::scenario::Harness| h.ctx.memory(|m| m.focused());
+
+    // 1. Open Joint with on-canvas value boxes off: Angle must not steal focus while picks are empty.
+    //    Clicking a component row in the Browser selects it, and V toggles its visibility without
+    //    typing into Angle; the same holds for a selected body.
+    h.app.preferences.value_boxes_in_view = false;
+    h.step(&json!({"start": "joint.create"})).unwrap();
+    h.frames(4);
+    assert_eq!(focused(&h), None, "Joint must not focus Angle before required picks are made");
+    assert!(h.app.dialog.as_ref().unwrap().awaits_required_pick());
+    let occ_a = occ(&h.app, "A");
+    h.step(&json!({"click": {"browser": "A:1"}})).unwrap();
+    h.frames(3);
+    assert!(
+        h.app.session.selection.contains(&Sel::Occurrence { path: vec![occ_a] }),
+        "clicking A:1 in Browser during Joint selects the occurrence: {:?}",
+        h.app.session.selection
+    );
+    h.step(&json!({"key": "v"})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.occurrence_hidden(&[occ_a]), "V must hide A:1 while Joint is open");
+    assert_eq!(angle_text(&h), "0 deg", "Angle must not absorb V");
+    h.step(&json!({"key": "v"})).unwrap();
+    h.frames(2);
+    assert!(!h.app.session.occurrence_hidden(&[occ_a]), "V must show A:1 again");
+
+    // 2. Pick Component 1 in the 3D view (Component 2 still missing): Angle must still not steal focus.
+    h.app.preferences.value_boxes_in_view = true;
+    h.app.run("select.set", json!({"items": [Sel::Body { name: "Cover".into() }]})).unwrap();
+    h.step(&json!({"click": {"world": [10, 10, 10]}})).unwrap();
+    h.frames(6);
+    assert!(!h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty(), "Component 1 was picked");
+    assert!(h.app.dialog.as_ref().unwrap().inputs[1].items.is_empty(), "Component 2 is still empty");
+    assert!(h.app.dialog.as_ref().unwrap().awaits_required_pick());
+    assert_eq!(focused(&h), None, "Angle must not steal focus while Component 2 is still missing");
+    h.step(&json!({"key": "v"})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.visibility.hidden_bodies.contains(&"Cover".to_string()), "V must hide Cover after picking Component 1");
+    assert_eq!(angle_text(&h), "0 deg", "Angle must not absorb V after picking Component 1");
+    h.step(&json!({"key": "v"})).unwrap();
+    h.frames(2);
+    assert!(!h.app.session.visibility.hidden_bodies.contains(&"Cover".to_string()), "V must show Cover again");
+
+    // 3. Pick Component 2 in the 3D view: both required picks are now in, so Angle may focus.
+    //    Then clicking a component row in the Browser to toggle visibility before selecting
+    //    Alignments releases Angle focus so V hides that component instead of typing into Angle.
+    h.step(&json!({"click": {"world": [40, 10, 10]}})).unwrap();
+    h.frames(6);
+    assert!(!h.app.dialog.as_ref().unwrap().inputs[1].items.is_empty(), "Component 2 was picked");
+    assert!(!h.app.dialog.as_ref().unwrap().awaits_required_pick());
+    assert!(focused(&h).is_some(), "both required picks are in: Angle may take focus");
+    h.step(&json!({"click": {"browser": "A:1"}})).unwrap();
+    h.frames(3);
+    assert!(
+        h.app.session.selection.contains(&Sel::Occurrence { path: vec![occ_a] }),
+        "clicking A:1 in Browser selects the occurrence: {:?}",
+        h.app.session.selection
+    );
+    h.step(&json!({"key": "v"})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.occurrence_hidden(&[occ_a]), "V must hide A:1 after selecting it in Browser with both components picked");
+    assert_eq!(angle_text(&h), "0 deg", "Angle must stay 0 deg when toggling visibility for Alignments");
+}
