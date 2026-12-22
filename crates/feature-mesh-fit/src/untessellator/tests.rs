@@ -306,8 +306,9 @@ fn a_step_its_surface_presses_onto_a_line_stays_facets() {
     // every corner of a planar face is on its plane
     for f in &b.faces {
         let FaceSurface::Plane { frame } = f.surface else { panic!("a face off a plane") };
-        for &(e, _) in f.loops.iter().flatten() {
-            let off = geom::dot(geom::sub(b.vertices[b.edges[e].start], frame.origin), frame.axis);
+        for &(e, forward) in f.loops.iter().flatten() {
+            let corner = if forward { b.edges[e].start } else { b.edges[e].end };
+            let off = geom::dot(geom::sub(b.vertices[corner], frame.origin), frame.axis);
             assert!(off.abs() < 1e-9, "a corner {off} mm off its plane");
         }
     }
