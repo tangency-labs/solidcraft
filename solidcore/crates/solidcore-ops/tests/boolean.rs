@@ -14263,6 +14263,99 @@ fn issue_31718_notch_through_cone_apex_and_axis() {
     );
 }
 
+/// #34987: a block's underside 0.0001 or 0.00015 below the apex of a cone leaning 5 or 20
+/// degrees cuts a small ellipse round the apex, which the ellipse's own start and the
+/// cone's seam cut into two arcs between the same two vertices. The two arcs were taken
+/// for one edge (the midpoint of one lies within ten reaches of the other), the second made
+/// no edge, and the loop stayed open: the join was refused with "no radial sector of the
+/// edge takes the new edge use" and the intersect with `LoopLeftOpen(SectorsDisagree)`,
+/// for every underside less than 1.8e-4 below the apex.
+///
+/// The cone (base radius 15, height 20: sin a = 3/5, cos a = 4/5) has its apex at
+/// (30, 20, 20) and its axis turned by the lean t about x. The plane a depth d below the apex
+/// cuts the ellipse of semi-axes d sin a cos a / K and d sin a / sqrt(K), K = cos^2 t -
+/// sin^2 a, so the tip above it is pi d^3 sin^2 a cos a / (3 K^(3/2)) = pi d^3 (12/125) /
+/// K^(3/2) (3/16 pi d^3 for t = 0, the right cone of radius 3d/4). The intersect is that tip,
+/// compared squared; the join is the block's 60000 and the cone's 1500 pi less the tip, which
+/// at under 3e-12 is below what the join's measure resolves.
+#[test]
+fn issue_34987_leaning_cone_apex_under_a_block_face_keeps_both_arcs() {
+    all_fixes();
+    let mut failures = Vec::new();
+    // the leans of the issue's axes, 5 and 20 degrees, with their sines and cosines
+    for (lean, s, c) in [
+        (5, 0.087_155_742_747_658_17_f64, 0.996_194_698_091_745_5_f64),
+        (20, 0.342_020_143_325_668_7, 0.939_692_620_785_908_4),
+    ] {
+        for depth in [0.0001_f64, 0.00015] {
+            for (op, name) in [
+                (BooleanOp::Union, "join"),
+                (BooleanOp::Intersect, "intersect"),
+            ] {
+                let label = format!("{name} lean {lean} depth {depth}");
+                // the apex at the origin, turned about x (rows: the images of x, y and z),
+                // then moved to (30, 20, 20)
+                let cone = make_cone([0.0, 0.0, -20.0], 15.0, 0.0, 20.0).unwrap();
+                cone.transform(&[
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, c, s, 0.0],
+                    [0.0, -s, c, 0.0],
+                    [30.0, 20.0, 20.0, 1.0],
+                ])
+                .unwrap();
+                let block = make_box([0.0, 0.0, 20.0 - depth], [60.0, 40.0, 25.0]).unwrap();
+                // the tip is `tip_k` over K^(3/2)
+                let k = c * c - 9.0 / 25.0;
+                let tip_k = PI * depth * depth * depth * (12.0 / 125.0);
+                let whole = 60_000.0 + 1500.0 * PI;
+                let want_faces = if op == BooleanOp::Union { 8 } else { 2 };
+                match boolean(cone, block, op) {
+                    Ok(Some(res)) => {
+                        let chk = res.check(CheckLevel::All).unwrap();
+                        if !chk.is_valid() {
+                            failures.push(format!("{label}: invalid:\n{}", chk.text));
+                            continue;
+                        }
+                        if !res.is_manifold_solid().unwrap() {
+                            failures.push(format!("{label}: not a manifold solid"));
+                            continue;
+                        }
+                        let counts = res.counts().unwrap();
+                        if counts[0] != want_faces {
+                            failures.push(format!("{label}: counts {counts:?}"));
+                        }
+                        let (_, brep) = common::kernel_copy(&res);
+                        let widest = brep
+                            .edges()
+                            .iter()
+                            .map(|(_, e)| e.tolerance)
+                            .fold(0.0_f64, f64::max);
+                        if widest > 2.0 * res.tolerance().unwrap() {
+                            failures.push(format!("{label}: an edge's tolerance is {widest:e}"));
+                        }
+                        match (op, res.volume(1e-9)) {
+                            (BooleanOp::Union, Ok(got)) if (got - whole).abs() <= 1e-9 * whole => {}
+                            // the tip's volume squared, so that the closed form needs no root
+                            (BooleanOp::Intersect, Ok(got))
+                                if (got * got * k * k * k - tip_k * tip_k).abs()
+                                    <= 2e-6 * tip_k * tip_k => {}
+                            (_, got) => failures.push(format!("{label}: volume {got:?}")),
+                        }
+                    }
+                    Ok(None) => failures.push(format!("{label}: empty result")),
+                    Err(e) => failures.push(format!("{label}: err={e:?}")),
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "#34987 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// #31833: two orthogonal crossing cylinders far from the origin whose intersection curve meets
 /// a cylinder seam must place the seam intersection vertex and its incident edge ends accurately
 /// so `CheckLevel::All` (specifically face test 36, seam near-miss) accepts the valid solid and
