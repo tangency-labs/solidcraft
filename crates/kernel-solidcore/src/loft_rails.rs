@@ -508,7 +508,7 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
             let f = at(s);
             let Guided { station, pairs, gs, normal } = guided(f, &mut cursors)?;
             if many {
-                out.push(warped(&station, &gs, &pairs, normal, size)?);
+                out.push(warped(&station, &gs, &pairs, normal, size, fit)?);
             } else {
                 out.push(moved(&station, &pairs, middle(v0 + f * (v1 - v0))?, fit, size, &planes)?);
             }
@@ -551,10 +551,11 @@ fn refined_for_rails(sections: &[Section], rails: usize) -> Result<Vec<Section>>
 /// `station` warped so that its points guided by three or more rails (`pairs`, at wire
 /// parameters `gs`) land on the rails, by solidcore's warp (`warp_rail_station`), as its own
 /// loft along three or more rails warps its stations.
-fn warped(station: &[CurveN<4>], gs: &[f64], pairs: &[(Vec3, Vec3)], normal: Vec3, size: f64) -> Result<Vec<CurveN<4>>> {
+fn warped(station: &[CurveN<4>], gs: &[f64], pairs: &[(Vec3, Vec3)], normal: Vec3, size: f64, fit: RailFit) -> Result<Vec<CurveN<4>>> {
+    let leaning = fit == RailFit::LeaningWarp;
     let curves: Vec<solidcore_ops::sweep::LoftCurve> = station.iter().map(loft_curve).collect();
     let pairs: Vec<([f64; 3], [f64; 3])> = pairs.iter().map(|(p, q)| ([p.x, p.y, p.z], [q.x, q.y, q.z])).collect();
-    let moved = solidcore_ops::sweep::railed::warp_rail_station(&curves, gs, &pairs, [normal.x, normal.y, normal.z], size)
+    let moved = solidcore_ops::sweep::railed::warp_rail_station(&curves, gs, &pairs, [normal.x, normal.y, normal.z], size, leaning)
         .map_err(|e| KernelError::Invalid(format!("loft along guide rails: {e}")))?;
     Ok(moved.into_iter().map(curve_n).collect())
 }
@@ -585,7 +586,7 @@ fn moved(
     let curves: Vec<solidcore_ops::sweep::LoftCurve> = station.iter().map(loft_curve).collect();
     let pairs: Vec<([f64; 3], [f64; 3])> = pairs.iter().map(|(p, q)| ([p.x, p.y, p.z], [q.x, q.y, q.z])).collect();
     let fit = match fit {
-        RailFit::Scale => solidcore_ops::sweep::railed::RailFit::Scale,
+        RailFit::Scale | RailFit::LeaningWarp => solidcore_ops::sweep::railed::RailFit::Scale,
         RailFit::Stretch => solidcore_ops::sweep::railed::RailFit::Stretch,
     };
     let moved =
