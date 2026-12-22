@@ -378,7 +378,12 @@ pub(super) fn carries_round(k: &Kernel, b: &Brep, moved: &[FaceId]) -> Result<bo
 /// # Errors
 ///
 /// Those of the evaluations and drops.
-fn meet_at_an_angle(k: &Kernel, b: &Brep, e: EdgeId, faces: [FaceId; 2]) -> Result<bool> {
+fn meet_at_an_angle(
+    k: &Kernel,
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    faces: [FaceId; 2],
+) -> Result<bool> {
     use crate::surface::surface::p4::NoObject;
     use crate::surface::surface::p5::DropPointOptions;
     let limit = det::cos(SMOOTH_DEG.to_radians());
@@ -398,17 +403,14 @@ fn meet_at_an_angle(k: &Kernel, b: &Brep, e: EdgeId, faces: [FaceId; 2]) -> Resu
             if !on.success {
                 return Ok(false);
             }
-            normals.push(
-                surface
-                    .evaluate_normal(k, on.result_uv, Side::Left, Side::Left)?
-                    .unitize()?,
-            );
+            normals.push(surface.evaluate_normal(k, on.result_uv, Side::Left, Side::Left)?);
         }
         let [a, c] = normals.as_slice() else {
             return Ok(false);
         };
         // (a cosine that is not a number is not an angle)
-        if !(a.dot(*c).abs() < limit) {
+        let cos = a.dot(*c).abs() / (a.length() * c.length());
+        if cos.is_nan() || cos >= limit {
             return Ok(false);
         }
     }

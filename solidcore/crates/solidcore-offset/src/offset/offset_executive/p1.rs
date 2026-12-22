@@ -275,6 +275,12 @@ pub struct OffsetExecutive {
     extension_reaches: BTreeMap<FaceId, f64>,
     thread_reach: Option<crate::offset::screw_reach::ThreadReach>,
     rounded_thread_seam_joined: bool,
+    /// Not upstream (tangency-labs/solidcraft#36673): whether a local operation ends a moved
+    /// edge on the kept edge of two faces that meet nearly tangentially
+    /// ([`Self::set_exact_blunt_ends`]).
+    exact_blunt_ends: bool,
+    /// Whether an edge was ended so.
+    blunt_end_made: bool,
     faceuse_extension_reaches: BTreeMap<FaceuseId, f64>,
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
@@ -320,6 +326,10 @@ pub struct OffsetExecutive {
     /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
     /// rails: the edges their neighbours' offsets are mated across.
     pub(super) eliminated_strips: BTreeMap<FaceId, [EdgeId; 2]>,
+    /// Extra rail edges from seam-split rails on eliminated spherical strips (`#34026`),
+    /// stored as `(kept_rail, extra_rail)` pairs in consecutive squeeze order so each
+    /// redundant two-valent seam vertex on the unmated offset sheet is collapsed before mating.
+    pub(super) eliminated_strip_extras: Vec<(EdgeId, EdgeId)>,
     /// Not upstream (solidcraft#19904): in a local operation, the bands the move closes
     /// (`set_eliminated_bands`), each with its two neighbours, also among
     /// [`Self::collapsed_faces`].
@@ -444,6 +454,8 @@ impl OffsetExecutive {
             extension_reaches: BTreeMap::new(),
             thread_reach: None,
             rounded_thread_seam_joined: false,
+            exact_blunt_ends: false,
+            blunt_end_made: false,
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
@@ -457,6 +469,7 @@ impl OffsetExecutive {
             collapsed_displacements: Vec::new(),
             open_collapsed_faces: Vec::new(),
             eliminated_strips: BTreeMap::new(),
+            eliminated_strip_extras: Vec::new(),
             eliminated_bands: Vec::new(),
             band_opposites: BTreeMap::new(),
             inverted_faces: BTreeSet::new(),
@@ -1133,6 +1146,26 @@ impl OffsetExecutive {
     ) {
         self.thread_reach = Some(reach);
         self.rounded_thread_seam_joined = rounded_seam_joined;
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#36673): a local operation's moved edges end on the
+    /// kept edge of two faces that meet nearly tangentially there, as they do where the two are
+    /// tangent (`OffsetGeometryCreation::end_on_kept_tangent_edge`).
+    pub(crate) fn set_exact_blunt_ends(&mut self) {
+        self.exact_blunt_ends = true;
+    }
+
+    pub(super) fn exact_blunt_ends(&self) -> bool {
+        self.exact_blunt_ends
+    }
+
+    pub(super) fn note_blunt_end(&mut self) {
+        self.blunt_end_made = true;
+    }
+
+    /// Whether [`Self::set_exact_blunt_ends`] gave an edge an end.
+    pub(crate) fn blunt_end_made(&self) -> bool {
+        self.blunt_end_made
     }
 
     pub(super) fn refined_rounded_thread_corners(&self) -> bool {
@@ -5864,8 +5897,9 @@ fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
 /// The extension [`OffsetExecutive::get_create_extended_surface`] makes of `base` on a
 /// miss other than a thread's support: `base` itself for a margin of zero, else `base`
 /// (a blend as its net) extended `margin` past every side
-/// ([`super::reach::carried_on_by_margin`], `round` its flag, the executive's `carries_round`). It reads nothing but its arguments, so a worker
-/// making a mate's intersection ahead makes the same one.
+/// ([`super::reach::carried_on_by_margin`], `round` its flag, the executive's
+/// `carries_round`). It reads nothing but its arguments, so a worker making a mate's
+/// intersection ahead makes the same one.
 ///
 /// # Errors
 ///

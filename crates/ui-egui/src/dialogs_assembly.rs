@@ -485,6 +485,23 @@ impl JointForm {
         self.side_len(0) + self.side_len(1)
     }
 
+    /// Whether a required primary pick (Component 1 / Component 2, or both faces in Between Two
+    /// Faces mode) is still missing. While a required side is missing, no value field (such as
+    /// Angle) takes keyboard focus (#35034).
+    pub(crate) fn awaits_required_pick(&self, inputs: &[SelInput]) -> bool {
+        if self.as_built {
+            return false;
+        }
+        (0..2).any(|row| {
+            let start = self.side_start(row);
+            if self.between_faces[row] {
+                sel_items(inputs, start).is_empty() || sel_items(inputs, start + 1).is_empty()
+            } else {
+                sel_items(inputs, start).is_empty()
+            }
+        })
+    }
+
     /// Assembly constraints keep their reference geometry until converted to a plain joint.
     fn lateral_offsets(&self, doc: &solidcraft_engine::doc::Document) -> bool {
         self.editing
@@ -1676,7 +1693,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
                 Some(n) => (body.as_str(), SnapPt { at: f.centroid, z: n, kind: SnapKind::FaceCenter, param: json!({"face": pt(*point)}) }),
                 None => {
                     let (at, z) = solidcraft_engine::doc::joints::round_face_end_near(&b.body, *index, *point).or_else(|| {
-                        let c = solidcraft_engine::kernel::cylinder_face(&b.body, &b.mesh(), *index)
+                        let c = solidcraft_engine::kernel::cylinder_face(&b.body, *index)
                             .or_else(|| solidcraft_engine::kernel::cylinder_face_at(&b.body, *point))?;
                         let sv = (*point - c.axis_point).dot(c.axis);
                         let (at, dir) = if (sv - c.start).abs() <= (c.end - sv).abs() { (c.start, -1.0) } else { (c.end, 1.0) };
