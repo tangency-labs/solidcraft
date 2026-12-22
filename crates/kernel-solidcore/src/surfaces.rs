@@ -1323,7 +1323,7 @@ pub(crate) fn faces_taken_away(body: &Body, faces: &[usize]) -> Result<Body> {
     let r = body.kernel_record();
     let left: Vec<(usize, bool)> = (0..r.faces.len()).filter(|f| !faces.contains(f)).map(|f| (f, false)).collect();
     if left.is_empty() {
-        return Err(invalid("that would delete every face of the body"));
+        return Err(invalid("that would delete every face of the body: to remove the body, select the body itself (not its faces) and delete it"));
     }
     taken(body, r, &left)
 }
