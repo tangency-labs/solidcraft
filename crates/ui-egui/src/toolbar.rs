@@ -1638,10 +1638,13 @@ fn pop_out_ribbon_id(ctx: &egui::Context) -> egui::Id {
     egui::Id::unique((POP_OUT_RIBBON, ctx.viewport_id()))
 }
 
+/// The layer a view window's ribbon is drawn on, over its view.
+pub(crate) fn pop_out_ribbon_layer(ctx: &egui::Context) -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Middle, pop_out_ribbon_id(ctx))
+}
+
 pub(crate) fn pop_out_ribbon_focus(ctx: &egui::Context) -> bool {
-    ctx.memory(|m| m.focused())
-        .and_then(|id| ctx.read_response(id))
-        .is_some_and(|response| response.layer_id == egui::LayerId::new(egui::Order::Middle, pop_out_ribbon_id(ctx)))
+    ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|response| response.layer_id == pop_out_ribbon_layer(ctx))
 }
 
 /// The usual full ribbon, painted in its own clipped layer. Its bounding box is an
