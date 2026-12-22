@@ -5,7 +5,7 @@ use super::*;
 /// less a cone ring revolved about the X axis through the origin that cuts its six corners at
 /// one end. 0.69.0 built it (2655.983705552186 mm³ by its CLI when saving the fixture), but on
 /// one of the four flats that lie 2.386e-10 inside the ring's rim it put the cut's vertex at a
-/// crossing of the rim, (0, -6.928172, -4.000054), 3.6e-5 from the touch at the chord's
+/// crossing of the rim, (0, -6.928172, -4.000054), 6.2e-5 from the touch at the chord's
 /// midpoint (0, -6.928203, -4.000000) where it put the other three (docs/booleans.md §6, a
 /// line a hair inside a circle touches it there). This build reads every flat as that touch
 /// (the boolean family's pending result version, `boolean-line-a-hair-inside-a-rim.txt`), so

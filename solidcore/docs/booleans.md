@@ -1221,11 +1221,15 @@ What the port does today:
   lens, and each edge met it wherever the rounding put the solve: a hexagonal prism whose
   flats lie 2.4e-10 inside a cone ring's rim of radius 8 had the line edge met at a
   crossing and the rim 2e-5 further on, or both at the touch, as the revolve's axis origin
-  moved along the axis (#36333). The section is taken instead with the cone moved along
-  its axis by `lens / tan(a)` (`section_touching_a_rim`, `surface/cone/p3.rs`): on the
-  plane exactly, `lens` inside the wall, its vertex the touch both edges read, the foot of
-  the axis on the plane at the rim, where the branch is split in two, so each edge meets it
-  at a piece's end.
+  moved along the axis (#36333). Where the touch lies within the contact tolerance of a
+  side of the plane's domain (a line edge of the plane's face runs through it,
+  `touch_on_a_side`), the section is taken instead with the cone moved along its axis by
+  `lens / tan(a)` (`section_touching_a_rim`, `surface/cone/p3.rs`): on the plane exactly,
+  `lens` inside the wall, its vertex the touch both edges read, the foot of the axis on
+  the plane at the rim, where the branch is split in two, so each edge meets it at a
+  piece's end. A plane face that runs on past the rim keeps the exact section in one
+  piece: a vertex there, at an exact tangency with the face's own curve, is one the face
+  narrows to (a chamfer between walls tangent to a round shoulder).
   A plane that leans a hair off a cylinder's axis direction, past the parallel test's angle
   (3.6e-8 rad), is read as a cone's generator is: where a face's wall and the plane meet and
   both ends of the wall's generator under the normal lie within the zone tolerance of the
