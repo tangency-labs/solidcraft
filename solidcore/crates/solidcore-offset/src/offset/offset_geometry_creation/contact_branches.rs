@@ -521,14 +521,14 @@ mod tests {
         }
         for (i, c) in turned.curves_3d.iter().enumerate() {
             assert!(turned.deviations[i] <= tol, "{:?}", turned.deviations);
-            // one knot vector: the three curves correspond at every parameter
-            let knots = |c: &Curve| b_spline_part(c).unwrap().unwrap().knots(None).unwrap();
-            for uvs in [&turned.surface1_uv_curves, &turned.surface2_uv_curves] {
-                assert_eq!(knots(uvs[i].as_ref().unwrap()), knots(c));
-            }
+            // one parameter: the three curves correspond at each of its values
             let ivl = c.natural_interval();
-            for j in 0..=16 {
-                let t = ivl.evaluate(f64::from(j) / 16.0);
+            for uvs in [&turned.surface1_uv_curves, &turned.surface2_uv_curves] {
+                let uv = uvs[i].as_ref().unwrap().natural_interval();
+                assert_eq!([uv.min(), uv.max()], [ivl.min(), ivl.max()]);
+            }
+            for j in 0..=64 {
+                let t = ivl.evaluate(f64::from(j) / 64.0);
                 let at = c.evaluate_point(&k, t).unwrap();
                 for (surface, uvs) in [
                     (&saddle, &turned.surface1_uv_curves),
