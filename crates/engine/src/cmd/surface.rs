@@ -9558,6 +9558,13 @@ mod tests {
         let was = volume(&s, "Wall");
         let said = s.settle_recheck(true).join(" ");
         assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+        // where the rebuild came out differently the saved solid is shown again: Undo gives the rebuilt
+        // one, so what is checked below is always the rebuild
+        if said.contains("came out differently") {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "the rebuild fails: {errors:?}");
         assert!((volume(&s, "Wall") - was).abs() < 1e-6 * was, "{} vs {was}", volume(&s, "Wall"));
         assert!(shell(&s).is_manifold_solid().unwrap());
     }
