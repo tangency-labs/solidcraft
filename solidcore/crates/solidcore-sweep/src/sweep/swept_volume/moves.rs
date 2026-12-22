@@ -152,6 +152,18 @@ impl Moves {
         self.steps.iter().fold(p, |q, m| m.at(q, t))
     }
 
+    /// The largest number the steps are given by: how far their axes and slides reach, together.
+    pub(super) fn largest(&self) -> f64 {
+        self.steps
+            .iter()
+            .map(|m| match *m {
+                Motion::Slide { by } => norm(by),
+                Motion::Turn { point, .. } => norm(point),
+                Motion::Screw { point, rise, .. } => norm(point) + rise.abs(),
+            })
+            .sum()
+    }
+
     /// `p` moved by the fraction `t` of the motion, and its velocity there (per unit `t`): each
     /// step carries the velocity so far by its turn and adds its own.
     #[must_use]
