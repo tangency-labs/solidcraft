@@ -92,7 +92,7 @@ pub fn closed_curve(c: &super::EvalCurve) -> bool {
 
 /// Whether the tensor spline closes on itself along each direction: its knots clamped at both
 /// ends of that direction (so its boundary rows are its edges) and its first and last control
-/// rows the same points with the same weights. Control point `(i, j)` is `ctrl[j·count[0] + i]`.
+/// rows the same points with proportional weights. Control point `(i, j)` is `ctrl[j·count[0] + i]`.
 pub fn closed(
     degree: [usize; 2],
     knots: &[Vec<f64>; 2],
@@ -107,9 +107,70 @@ pub fn closed(
         return [false; 2];
     };
     let same = |a, b| same_point(ctrl.get(a), ctrl.get(b), extent);
-    let u = clamped(degree[0], nu, &knots[0]) && (0..nv).all(|j| same(j * nu, j * nu + nu - 1));
-    let v = clamped(degree[1], nv, &knots[1]) && (0..nu).all(|i| same(i, (nv - 1) * nu + i));
+    let rows = ctrl.chunks_exact(nu);
+    let tolerance = CLOSED * extent;
+    let u = clamped(degree[0], nu, &knots[0])
+        && ((0..nv).all(|j| same(j * nu, j * nu + nu - 1))
+            || same_rational_boundary(
+                rows.clone().filter_map(|row| row.first()),
+                rows.clone().filter_map(|row| row.last()),
+                tolerance,
+            ));
+    let v = clamped(degree[1], nv, &knots[1])
+        && ((0..nu).all(|i| same(i, (nv - 1) * nu + i))
+            || same_rational_boundary(
+                rows.clone().next().into_iter().flatten(),
+                rows.clone().next_back().into_iter().flatten(),
+                tolerance,
+            ));
     [u, v]
+}
+
+/// Whether two clamped rational boundary rows agree up to roundoff and within `tol` in space.
+/// Each row's largest weight sets its scale for comparison. The surface controls stay as given.
+pub fn same_rational_boundary<'a>(
+    first: impl Iterator<Item = &'a [f64; 4]> + Clone,
+    last: impl Iterator<Item = &'a [f64; 4]> + Clone,
+    tol: f64,
+) -> bool {
+    let weight = |h: &[f64; 4]| h[3];
+    let first_scale = first.clone().map(weight).fold(0.0_f64, f64::max);
+    let last_scale = last.clone().map(weight).fold(0.0_f64, f64::max);
+    let Some(origin) = first.clone().next().and_then(cartesian) else {
+        return false;
+    };
+    if !first_scale.is_finite()
+        || !last_scale.is_finite()
+        || first.clone().count() != last.clone().count()
+    {
+        return false;
+    }
+    // Allow roundoff from forming and projecting the homogeneous controls.
+    let agrees = |a: f64, b: f64| {
+        a.is_finite() && b.is_finite() && (a - b).abs() <= 4.0 * f64::EPSILON * a.abs().max(b.abs())
+    };
+    let (mut gap, mut reach, mut weight_error) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for (a, b) in first.zip(last) {
+        let Some((p, q)) = cartesian(a).zip(cartesian(b)) else {
+            return false;
+        };
+        let (wa, wb) = (a[3] / first_scale, b[3] / last_scale);
+        if !(wa > 0.0
+            && wb > 0.0
+            && agrees(wa, wb)
+            && agrees(p.x, q.x)
+            && agrees(p.y, q.y)
+            && agrees(p.z, q.z))
+        {
+            return false;
+        }
+        gap = gap.max(p.dist(q));
+        reach = reach.max(p.dist(origin));
+        weight_error = weight_error.max((wa - wb).abs() / wa.min(wb));
+    }
+    // Moving the points adds at most the largest gap. Changing the weights adds at most
+    // their relative error times the boundary net's diameter, which is at most twice its reach.
+    gap + (2.0 * weight_error) * reach <= tol
 }
 
 fn cartesian(c: &[f64; 4]) -> Option<Vec3> {
@@ -148,11 +209,14 @@ fn same_point(a: Option<&[f64; 4]>, b: Option<&[f64; 4]>, extent: f64) -> bool {
 /// spline over its interval, so they need not repeat: a periodic quadratic circle written with
 /// knot multiplicities `1, 2, …, 2, 1` (as OpenCascade writes one) is clamped.
 fn clamped(p: usize, n: usize, k: &[f64]) -> bool {
+    let Some(last) = n.checked_add(p) else {
+        return false;
+    };
     let ends = |r: std::ops::RangeInclusive<usize>| {
         k.get(r)
             .is_some_and(|s| s.windows(2).all(|w| w.first() == w.get(1)))
     };
-    p >= 1 && k.len() == n + p + 1 && ends(1..=p) && ends(n..=n + p - 1)
+    p >= 1 && last.checked_add(1) == Some(k.len()) && ends(1..=p) && ends(n..=last - 1)
 }
 
 /// How far past an end of the interval, relative to its size, a parameter is still that end:
@@ -555,7 +619,7 @@ mod tests {
                         c[0] + last[0],
                         c[1] + last[1],
                         c[2] + last[2],
-                        c[3] + last[3],
+                        c[3] + if z == 0.0 { last[3] } else { 0.0 },
                     ]
                 } else {
                     *c

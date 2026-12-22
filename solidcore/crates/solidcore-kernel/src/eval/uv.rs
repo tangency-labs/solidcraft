@@ -78,28 +78,7 @@ pub fn closed_curve(c: &EvalCurve) -> bool {
         && same_point(ctrl.first(), ctrl.last(), extent)
 }
 
-/// Whether the tensor spline closes on itself along each direction: its knots clamped at both
-/// ends of that direction (so its boundary rows are its edges) and its first and last control
-/// rows the same points with the same weights. Control point `(i, j)` is `ctrl[j·count[0] + i]`.
-/// A degree whose required knot count overflows cannot close in that direction.
-pub fn closed(
-    degree: [usize; 2],
-    knots: &[Vec<f64>; 2],
-    count: [usize; 2],
-    ctrl: &[[f64; 4]],
-) -> [bool; 2] {
-    let [nu, nv] = count;
-    if nu.checked_mul(nv) != Some(ctrl.len()) || nu < 2 || nv < 2 {
-        return [false; 2];
-    }
-    let Some(extent) = net_extent(ctrl) else {
-        return [false; 2];
-    };
-    let same = |a, b| same_point(ctrl.get(a), ctrl.get(b), extent);
-    let u = clamped(degree[0], nu, &knots[0]) && (0..nv).all(|j| same(j * nu, j * nu + nu - 1));
-    let v = clamped(degree[1], nv, &knots[1]) && (0..nu).all(|i| same(i, (nv - 1) * nu + i));
-    [u, v]
-}
+pub use solidcore_nurbs::plan::uv::closed;
 
 fn cartesian(c: &[f64; 4]) -> Option<Vec3> {
     (c[3] != 0.0).then(|| Vec3::new(c[0] / c[3], c[1] / c[3], c[2] / c[3]))
@@ -603,7 +582,7 @@ mod tests {
                         c[0] + last[0],
                         c[1] + last[1],
                         c[2] + last[2],
-                        c[3] + last[3],
+                        c[3] + if z == 0.0 { last[3] } else { 0.0 },
                     ]
                 } else {
                     *c

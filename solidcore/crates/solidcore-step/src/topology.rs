@@ -1728,11 +1728,17 @@ impl<'b, 'a> Builder<'b, 'a> {
             (s, flag(p.get(3), "face same_sense")?)
         };
         let has_edge_loop = loops.iter().any(|l| matches!(l, Bound::Edges(_)));
-        if !has_edge_loop {
-            loops = self.whole_surface(&step_surface, &loops).map_err(|m| format!("face #{id}: {m}"))?;
-        }
+        let repaired = if has_edge_loop {
+            None
+        } else {
+            let (bounds, repaired) = self.whole_surface(&step_surface, &loops).map_err(|m| format!("face #{id}: {m}"))?;
+            loops = bounds;
+            repaired
+        };
         let extent = self.asm.extent(&loops)?;
-        let (surface, reversed) = if let Some(ball) = swept::turned_ball(&step_surface, &extent, self.asm.tol) {
+        let (surface, reversed) = if let Some(surface) = repaired {
+            (surface, false)
+        } else if let Some(ball) = swept::turned_ball(&step_surface, &extent, self.asm.tol) {
             ball
         } else {
             swept::map_surface(&step_surface, &extent, self.asm.tol, self.asm.cone_simplification).map_err(|m| format!("face #{id}: {m}"))?
@@ -1755,19 +1761,19 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// An untrimmed ring torus needs both periodic seams. A sphere can also have vertex
     /// bounds at its poles, and so can a spline closed on itself with a pole at each side
     /// ([`Assembly::whole_spline`]). Other surfaces need an edge loop to determine their extent.
-    fn whole_surface(&mut self, surface: &crate::geom::Surface, loops: &[Bound]) -> R<Vec<Bound>> {
+    fn whole_surface(&mut self, surface: &crate::geom::Surface, loops: &[Bound]) -> R<(Vec<Bound>, Option<BSurface>)> {
         if loops.is_empty()
             && let crate::geom::Surface::Torus { position, major_radius, minor_radius } = surface
             && major_radius > minor_radius
             && *minor_radius > 0.0
         {
-            return Ok(vec![self.asm.torus_seams(&frame(position), *major_radius, *minor_radius, 0.0, 0.0)?]);
+            return Ok((vec![self.asm.torus_seams(&frame(position), *major_radius, *minor_radius, 0.0, 0.0)?], None));
         }
         // Each pole vertex as its joined set's root ([`Builder::meet`]).
         let loops: Vec<Bound> = loops.iter().map(|l| if let &Bound::Vertex(v) = l { Bound::Vertex(self.find(v)) } else { l.clone() }).collect();
         match surface {
             crate::geom::Surface::Sphere { position, radius } => {
-                self.asm.whole_sphere(position.origin, position.axis, position.ref_direction, *radius, &loops)
+                Ok((self.asm.whole_sphere(position.origin, position.axis, position.ref_direction, *radius, &loops)?, None))
             }
             crate::geom::Surface::BSpline(b) => self.asm.whole_spline(&map_bspline_surface(b)?, &loops),
             _ => Err(unsupported("a face without an edge loop")),
@@ -2014,6 +2020,12 @@ fn map_bspline_surface(b: &BSplineSurface) -> R<BSurface> {
 /// weights included. A surface no wider than a few `tol` across that parameter, one meeting
 /// itself both ways, or one the kernel already takes as closed is left as it is (`None`).
 pub(crate) fn closed_within(s: &BSurface, tol: f64) -> Option<BSurface> {
+    close_spline_within(s, tol, None).map(|(surface, _)| surface)
+}
+
+/// A known seam may also use main's weight-ratio check when its repair exceeds file tolerance.
+/// Return the repaired patch and a conservative bound on its displacement in millimetres.
+pub(crate) fn close_spline_within(s: &BSurface, tol: f64, seam: Option<(usize, bool)>) -> Option<(BSurface, f64)> {
     let (u_knots, v_knots, rows, rational): (&Vec<f64>, &Vec<f64>, Vec<Vec<[f64; 4]>>, bool) = match s {
         BSurface::Spline { u_knots, v_knots, points } => {
             (u_knots, v_knots, points.iter().map(|r| r.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()).collect(), false)
@@ -2048,62 +2060,72 @@ pub(crate) fn closed_within(s: &BSurface, tol: f64) -> Option<BSurface> {
         let set = if d == 0 { &rows } else { &columns };
         Some((set.first()?, set.get(set.len() / 2)?, set.last()?))
     };
-    let meets = |d: usize| -> Option<bool> {
+    let mean = |x: &[f64; 4], y: &[f64; 4]| [0.5 * (x[0] + y[0]), 0.5 * (x[1] + y[1]), 0.5 * (x[2] + y[2]), 0.5 * (x[3] + y[3])];
+    let repair = |d: usize, compatible: bool| {
         let (a, mid, b) = lines(d)?;
         if a.len() != b.len() || a.is_empty() || !ends_clamped.get(d).copied().unwrap_or(false) {
-            return Some(false);
+            return None;
         }
-        let (mut gap, mut width, mut weights) = (0.0_f64, 0.0_f64, 0.0_f64);
+        // For a known seam, average at a common homogeneous scale, then put each row
+        // back at its own scale. A row's scale matters to the surface away from the seam.
+        let weight_scale = |line: &[[f64; 4]]| line.iter().map(|h| h[3]).fold(0.0_f64, f64::max);
+        let scale = if seam.is_some() { weight_scale(b) / weight_scale(a) } else { 1.0 };
+        if !(scale > 0.0 && scale.is_finite()) {
+            return None;
+        }
+        let (mut gap, mut moved, mut width, mut weights) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let mut first = Vec::with_capacity(a.len());
+        let mut last = Vec::with_capacity(b.len());
         for ((x, y), m) in a.iter().zip(b).zip(mid) {
             let (p, q, r) = (point(x)?, point(y)?, point(m)?);
+            let left = mean(x, &y.map(|v| v / scale));
+            let right = left.map(|v| v * scale);
+            if !left.iter().chain(&right).all(|v| v.is_finite()) {
+                return None;
+            }
             gap = gap.max(p.dist(q));
+            moved = moved.max(point(&left)?.dist(p)).max(point(&right)?.dist(q));
             width = width.max(p.dist(r));
-            weights = weights.max((x[3] - y[3]).abs());
+            weights = weights.max((x[3] - left[3]).abs()).max((y[3] - right[3]).abs());
+            first.push(left);
+            last.push(right);
         }
-        // The mean moves each control point by half the gap, so the surface by no more (its
-        // points are convex combinations of them); halving a weight difference δ moves it by at
-        // most δ / 2 × the net's size / its least weight. Together within the tolerance.
-        let by_weights = 0.5 * weights * size / least_weight;
-        Some(gap > 0.0 && gap <= tol && width > 10.0 * tol && 0.5 * gap + by_weights <= tol)
+        // Keeping the old points, changing the weights shifts their convex blend by at
+        // most the relative weight change times the net's diameter. Then moving the
+        // points contributes at most the largest point displacement.
+        let least_weight = first.iter().chain(&last).map(|h| h[3]).fold(least_weight, f64::min);
+        let movement = moved + (weights / least_weight) * size;
+        let bounded = (gap > 0.0 || (seam.is_some() && weights > 0.0)) && width > 10.0 * tol && movement <= tol;
+        (gap <= tol && movement.is_finite() && (bounded || compatible)).then_some((d, first, last, movement))
     };
-    let d = match (meets(0)?, meets(1)?) {
-        (true, false) => 0,
-        (false, true) => 1,
-        _ => return None,
+    let (d, first, last, movement) = match seam {
+        Some((d, compatible)) => repair(d, compatible)?,
+        None => match (repair(0, false), repair(1, false)) {
+            (Some(repaired), None) | (None, Some(repaired)) => repaired,
+            _ => return None,
+        },
     };
     // Already closed as the kernel takes it (its ends the same to rounding).
-    if SurfaceEval::new(s).ok()?.domain().period.get(d).copied().flatten().is_some() {
+    if seam.is_none() && SurfaceEval::new(s).ok()?.domain().period.get(d).copied().flatten().is_some() {
         return None;
     }
-    let mean = |x: &[f64; 4], y: &[f64; 4]| [0.5 * (x[0] + y[0]), 0.5 * (x[1] + y[1]), 0.5 * (x[2] + y[2]), 0.5 * (x[3] + y[3])];
     let mut rows = rows;
     if d == 0 {
-        let (Some(a), Some(b)) = (rows.first().cloned(), rows.last().cloned()) else { return None };
-        let m: Vec<[f64; 4]> = a.iter().zip(&b).map(|(x, y)| mean(x, y)).collect();
-        if let Some(r) = rows.first_mut() {
-            r.clone_from(&m);
-        }
-        if let Some(r) = rows.last_mut() {
-            *r = m;
-        }
+        *rows.first_mut()? = first;
+        *rows.last_mut()? = last;
     } else {
-        for r in &mut rows {
-            let (Some(x), Some(y)) = (r.first().copied(), r.last().copied()) else { return None };
-            let m = mean(&x, &y);
-            if let Some(p) = r.first_mut() {
-                *p = m;
-            }
-            if let Some(p) = r.last_mut() {
-                *p = m;
-            }
+        for ((row, a), b) in rows.iter_mut().zip(first).zip(last) {
+            *row.first_mut()? = a;
+            *row.last_mut()? = b;
         }
     }
     let (u_knots, v_knots) = (u_knots.clone(), v_knots.clone());
-    Some(if rational {
+    let surface = if rational {
         BSurface::RationalSpline { u_knots, v_knots, homogeneous: rows }
     } else {
         BSurface::Spline { u_knots, v_knots, points: rows.iter().map(|r| r.iter().map(|h| [h[0], h[1], h[2]]).collect()).collect() }
-    })
+    };
+    Some((surface, movement))
 }
 
 /// The angle (degrees) past which the kernel's check takes a control polygon's step as turning

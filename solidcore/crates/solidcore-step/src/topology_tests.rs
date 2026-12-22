@@ -1399,7 +1399,7 @@ fn a_closed_spline_bounded_by_a_vertex_at_its_pole_is_the_whole_surface() {
     let around = [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [-1.0, 1.0], [-1.0, 0.0], [-1.0, -1.0], [0.0, -1.0], [1.0, -1.0], [1.0, 0.0]];
     let up = [[0.0, -1.0], [1.0, -1.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     let weight = |k: usize| if k.is_multiple_of(2) { 1.0 } else { FRAC_1_SQRT_2 };
-    let solid_weighted = |at: &[V], swap: bool, row_weight: &dyn Fn(usize, usize) -> f64| {
+    let fixture = |at: &[V], swap: bool, (scale, uncertainty, seam_offset), row_weight: &dyn Fn(usize, usize) -> f64| {
         let mut w = W::default();
         let mut rows = Vec::new();
         let mut weights = Vec::new();
@@ -1415,7 +1415,8 @@ fn a_closed_spline_bounded_by_a_vertex_at_its_pole_is_the_whole_surface() {
                 let (i, j) = if swap { (v, u) } else { (u, v) };
                 let [x, y] = around[i];
                 let [r, z] = up[j];
-                pts.push(w.pt([a * x * r, a * y * r, c * z]));
+                let offset = if i == around.len() - 1 { seam_offset } else { 0.0 };
+                pts.push(w.pt([scale * a * x * r + offset, scale * a * y * r, scale * c * z]));
                 ws.push(real(row_weight(i, j)));
             }
             rows.push(format!("({})", list(&pts)));
@@ -1437,11 +1438,11 @@ fn a_closed_spline_bounded_by_a_vertex_at_its_pole_is_the_whole_surface() {
         let face = w.face(&bounds, surface, !swap);
         let shell = closed_shell(&mut w, &[face]);
         let solid = w.add(format!("MANIFOLD_SOLID_BREP('ellipsoid',#{shell})"));
-        w.file(&[solid])
+        w.file_with_uncertainty(&[solid], uncertainty)
     };
     let (south, north) = ([0.0, 0.0, -c], [0.0, 0.0, c]);
     for swap in [false, true] {
-        let solid = |at: &[V]| solid_weighted(at, swap, &|i, j| weight(i) * weight(j));
+        let solid = |at: &[V]| fixture(at, swap, (1.0, 1e-7, 0.0), &|i, j| weight(i) * weight(j));
         let expected = 4.0 / 3.0 * PI * a * a * c;
         for at in [vec![south], vec![north], vec![south, north], vec![]] {
             let s = one_solid(&solid(&at));
@@ -1467,9 +1468,55 @@ fn a_closed_spline_bounded_by_a_vertex_at_its_pole_is_the_whole_surface() {
         }
         _ => weight(i) * weight(j),
     };
-    let r = read_solids(&solid_weighted(&[south], false, &apart));
+    let r = read_solids(&fixture(&[south], false, (1.0, 1e-7, 0.0), &apart));
     assert!(r.solids.is_empty(), "a surface whose ends' weights are in no common ratio is not closed");
     assert!(r.failures.iter().any(|f| f.message.contains("a face without an edge loop")), "{:?}", r.failures);
+
+    let base_weights = |i, j| weight(i) * weight(j);
+    let scaled_weights = |i, j| base_weights(i, j) * if i == 8 { 2.1 } else { 1.0 };
+    let perturbed_weights = |i, j| base_weights(i, j) * if (i, j) == (8, 1) { 1.0 + 5e-10 } else { 1.0 };
+    // The remaining volume is the integral of the annular sections between the heights
+    // where the ellipsoid meets the drill cylinder.
+    let check_hole = |import: &Solid, scale: f64| {
+        use solidcore_ops::boolean::{BooleanOp, boolean};
+        let (a, c) = (scale * a, scale * c);
+        let (body, _) = solidcore_ops::Body::from_record(&import.brep, true).unwrap();
+        let radius = a / 4.0;
+        let drill = solidcore_ops::make_cylinder([0.0, 0.0, -2.0 * c], radius, 4.0 * c).unwrap();
+        let cut = boolean(body, drill, BooleanOp::Subtract).unwrap_or_else(|error| panic!("hole at scale {scale}: {error}")).unwrap();
+        let volume = cut.mass_properties(1e-9).unwrap().volume;
+        let expected = 4.0 / 3.0 * PI * a * a * c * (1.0 - (radius / a).powi(2)).powf(1.5);
+        assert!((volume - expected).abs() < 1e-8 * expected, "hole at scale {scale}: {volume} against {expected}");
+    };
+    for swap in [false, true] {
+        let scaled = one_solid(&fixture(&[south], swap, (1.0, 1e-7, 0.0), &scaled_weights));
+        assert!(!scaled.notes.iter().any(|n| n.contains("spline surfaces whose ends meet") || n.contains("repaired spline seams")));
+        assert!(volume_and_check(&scaled).1.is_valid());
+        for (scale, uncertainty, beyond) in [(0.5, 1e-7, false), (10.0, 1e-7, true), (100.0, 1e-7, true), (100.0, 1e-5, true)] {
+            let poles = [[0.0, 0.0, -scale * c]];
+            let body = one_solid(&fixture(&poles, swap, (scale, uncertainty, 0.0), &perturbed_weights));
+            let (volume, check) = volume_and_check(&body);
+            let expected = 4.0 / 3.0 * PI * (scale * a).powi(2) * scale * c;
+            assert!((volume - expected).abs() < 1e-8 * expected, "{swap} {scale} {uncertainty}: {volume} against {expected}");
+            assert!(check.is_valid(), "{swap} {scale} {uncertainty}: {check:?}");
+            let message = if beyond {
+                "repaired spline seams whose displacement bound exceeds the file uncertainty"
+            } else {
+                "spline surfaces whose ends meet"
+            };
+            assert!(body.notes.iter().any(|n| n.contains(message)), "{swap} {scale} {uncertainty}: {:?}", body.notes);
+            if !swap && uncertainty == 1e-7 && beyond {
+                check_hole(&body, scale);
+            }
+        }
+    }
+    let mismatch = |i, j| base_weights(i, j) * if (i, j) == (8, 1) { 1.0 + 2e-9 } else { 1.0 };
+    let open = read_solids(&fixture(&[south], false, (1.0, 1e-7, 0.0), &mismatch));
+    assert!(open.solids.is_empty(), "the seam meets neither the file tolerance nor the previous weight-ratio check");
+
+    let (scale, uncertainty) = (10.0, 1e-7);
+    let offset = one_solid(&fixture(&[[0.0, 0.0, -scale * c]], false, (scale, uncertainty, 0.3 * uncertainty), &base_weights));
+    check_hole(&offset, scale);
 }
 
 #[test]
