@@ -94,6 +94,7 @@ fn schemas_and_the_key_check_agree() {
         &[
             "body_index",
             "color",
+            "component_bodies",
             "components",
             "copper",
             "folder",
