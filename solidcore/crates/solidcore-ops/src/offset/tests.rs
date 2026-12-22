@@ -10000,7 +10000,13 @@ mod drafts {
     /// vertices. The top's region is simply connected (the rim touches its outer
     /// boundary), so its boundary is one loop through T twice, of seven edge uses: three whole
     /// edges, the two pieces of the side's top edge and the rim's two pieces between T and the
-    /// seam. With the bottom's two loops, V - E + F - (L - F) = 11 - 17 + 7 - 1 = 0, genus 1.
+    /// seam; four of the seven have an end at T. With the bottom's two loops,
+    /// V - E + F - (L - F) = 11 - 17 + 7 - 1 = 0, genus 1. The faces stay six planes and the
+    /// hole's cylinder.
+    ///
+    /// The same holds at 1 and 3 degrees, with the hole at 5 s inside the side's top edge,
+    /// x = (60 - 25 tan) s: there a hair between the edge and the rim is a dip under the top 57
+    /// and 19 times as deep, where it is 5 times at atan 0.2.
     ///
     /// A rigid move changes none of this. The hole's axis 0.00002 nearer the side or farther
     /// from it (scale 1) builds as before: the rim crosses the top edge twice (7, 18, 12, as
@@ -10013,7 +10019,10 @@ mod drafts {
     #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
     fn a_wall_drafted_until_it_touches_a_hole_at_one_point_of_the_top_builds_in_every_pose() {
         all_fixes();
-        let atan_fifth = 0.197_395_559_849_880_78;
+        // each angle with its tangent (the doubles nearest them; atan 0.2's tangent rounds to 0.2)
+        let fifth = (0.197_395_559_849_880_78, 0.2);
+        let one_degree = (0.017_453_292_519_943_295, 0.017_455_064_928_217_585);
+        let three_degrees = (0.052_359_877_559_829_89, 0.052_407_779_283_041_196);
         // a rotation about a general axis, in Body::transform's row-vector convention
         let turn = [
             [0.6, 0.8, 0.0, 0.0],
@@ -10030,7 +10039,6 @@ mod drafts {
             ("far", Some(far)),
             ("turned+far", Some(turned_far)),
         ];
-        // (scale, how far the rim reaches past the side's top edge, faces, edges, vertices)
         // the hole's tool, about the z axis, is turned by this before it is put in place
         let (seam_cos, seam_sin) = (det::cos(0.6131), det::sin(0.6131));
         let seam = [
@@ -10039,18 +10047,25 @@ mod drafts {
             [0.0, 0.0, 1.0, 0.0],
             [0.0, 0.0, 0.0, 1.0],
         ];
+        // (scale, how far the rim reaches past the side's top edge, the draft, faces, edges,
+        // vertices)
         let rows = [
-            (0.01, 0.0, [7, 17, 11]),
-            (1.0, 0.0, [7, 17, 11]),
-            (1000.0, 0.0, [7, 17, 11]),
-            (1.0, 2e-5, [7, 18, 12]),
-            (1.0, -2e-5, [7, 15, 10]),
+            (0.01, 0.0, fifth, [7, 17, 11]),
+            (1.0, 0.0, fifth, [7, 17, 11]),
+            (1000.0, 0.0, fifth, [7, 17, 11]),
+            (1.0, 2e-5, fifth, [7, 18, 12]),
+            (1.0, -2e-5, fifth, [7, 15, 10]),
+            (1.0, 0.0, one_degree, [7, 17, 11]),
+            (1.0, 0.0, three_degrees, [7, 17, 11]),
+            (1000.0, 0.0, one_degree, [7, 17, 11]),
         ];
-        for (s, e, counts) in rows {
+        for (s, e, (angle, tan), counts) in rows {
             let (l, w, h, r) = (60.0 * s, 40.0 * s, 25.0 * s, 5.0 * s);
-            let want = l * w * h - h * h * 0.2 / 2.0 * w - PI * r * r * h;
+            let want = l * w * h - h * h * tan / 2.0 * w - PI * r * r * h;
+            // where the side's top edge comes to lie, in the block's units
+            let edge = 60.0 - 25.0 * tan;
             for (pose, matrix) in poses {
-                let case = format!("scale {s}, past {e}, {pose}");
+                let case = format!("scale {s}, past {e}, tan {tan}, {pose}");
                 let placed = |p: [f64; 3]| match &matrix {
                     Some(m) => crate::affine::apply_point(m, p),
                     None => p,
@@ -10061,7 +10076,8 @@ mod drafts {
                 let block = make_box([0.0; 3], [l, w, h]).unwrap();
                 let hole = make_cylinder([0.0; 3], r, h).unwrap();
                 hole.transform(&seam).unwrap();
-                let place = crate::affine::translation([50.0 * s + e, 20.0 * s, 0.0]).unwrap();
+                let axis = [(edge - 5.0) * s + e, 20.0 * s, 0.0];
+                let place = crate::affine::translation(axis).unwrap();
                 hole.transform(&place).unwrap();
                 let b = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
                     .unwrap()
@@ -10069,7 +10085,7 @@ mod drafts {
                 if let Some(m) = &matrix {
                     b.transform(m).unwrap_or_else(|err| panic!("{case}: {err}"));
                 }
-                let touch = placed([55.0 * s, 20.0 * s, h]);
+                let touch = placed([edge * s, 20.0 * s, h]);
                 let at_touch = |b: &crate::Body| {
                     let tol = b.tolerance().unwrap();
                     let (record, _) = b.to_record().unwrap();
@@ -10087,7 +10103,7 @@ mod drafts {
                 assert_eq!(at_touch(&b), 0, "{case}: the input at {touch:?}");
                 let o = order(&b);
                 let wall = super::through(&b, &o, placed([l, 20.0 * s, h / 2.0]));
-                draft(&b, &o, &[wall], origin, pull, pull, atan_fifth)
+                draft(&b, &o, &[wall], origin, pull, pull, angle)
                     .unwrap_or_else(|err| panic!("{case}: {err:?}"));
                 assert_eq!(b.counts().unwrap(), counts, "{case}");
                 assert!(b.is_manifold_solid().unwrap(), "{case}");
@@ -10107,11 +10123,34 @@ mod drafts {
                 if e != 0.0 {
                     continue;
                 }
-                // one vertex at the touch, and the top one loop through it twice
+                // one vertex at the touch, and the top one loop through it twice: of its seven
+                // edges, two end there and two start there
                 assert_eq!(at_touch(&b), 1, "{case}: vertices at {touch:?}");
+                let tol = b.tolerance().unwrap();
+                let near = |v: u32| {
+                    let d = [0, 1, 2].map(|i| record.vertices[v as usize].point[i] - touch[i]);
+                    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() <= tol
+                };
                 let top = super::through(&b, &o, placed([10.0 * s, 10.0 * s, h]));
-                let loops = &record.faces[top].loops;
-                let uses: Vec<usize> = loops
+                let ends: Vec<usize> = record.faces[top]
+                    .loops
+                    .iter()
+                    .map(|bound| match bound {
+                        solidcore_record::brep::Loop::Edges { edges } => edges
+                            .iter()
+                            .flat_map(|used| record.edges[used.edge as usize].vertices)
+                            .filter(|&v| near(v))
+                            .count(),
+                        solidcore_record::brep::Loop::Vertex { .. } => 0,
+                    })
+                    .collect();
+                assert_eq!(
+                    ends,
+                    [4],
+                    "{case}: edge ends at the touch, by loop of the top"
+                );
+                let uses: Vec<usize> = record.faces[top]
+                    .loops
                     .iter()
                     .map(|bound| match bound {
                         solidcore_record::brep::Loop::Edges { edges } => edges.len(),
@@ -10119,6 +10158,23 @@ mod drafts {
                     })
                     .collect();
                 assert_eq!(uses, [7], "{case}: the top's loops");
+                let kinds = |plane: bool| {
+                    record
+                        .faces
+                        .iter()
+                        .filter(|f| match f.surface {
+                            solidcore_record::brep::Surface::Plane { .. }
+                            | solidcore_record::brep::Surface::PlaneThrough { .. } => plane,
+                            solidcore_record::brep::Surface::Cylinder { .. } => !plane,
+                            _ => false,
+                        })
+                        .count()
+                };
+                assert_eq!(
+                    [kinds(true), kinds(false)],
+                    [6, 1],
+                    "{case}: planes, cylinders"
+                );
             }
         }
     }
