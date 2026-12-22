@@ -216,20 +216,35 @@ fn thread_cylinder_extension_trims(
 /// Whether the trims of `face`, on its extended surface, pass its original domain `original` by
 /// no more than its coordinates' rounding: each control point of a trim that lies outside is, on
 /// the surface, within [`ROUNDING_ULPS`] of the face's largest coordinate of the nearest point of
-/// the domain. `false` for a trim that is no polynomial B-spline.
+/// the domain. `false` for a trim that is no polynomial B-spline, and where no trim passes a side
+/// across which the net of `own`, the face's surface before it was extended, is curved.
 ///
 /// Such a trim is on the side: far from the origin the curve is stored no closer. Kept on the
 /// extension it would run in the first strip past the side, 1e-5 of the domain wide, whose
 /// derivatives are differences of points stored to the same rounding: at 2e5 they are off by 4e-4
 /// of their size there, and the body's volume, though right, did not converge at the 1e-8 the
 /// applications ask (solidcraft#32235). The distance is taken at the points themselves, as one
-/// rounding is many more parameters beside a ball's pole than away from it.
+/// rounding is many more parameters beside a ball's pole than away from it. Across a side where the
+/// net is of degree 1 (a plane's, a cylinder's ends) the extension is the same line made longer,
+/// with no such strip, and the face stays on it.
 ///
 /// # Errors
 ///
 /// Those of the face's trims, its surface and its evaluation.
-fn passes_by_rounding(k: &Kernel, b: &Brep, face: FaceId, original: &Extent2d) -> Result<bool> {
+fn passes_by_rounding(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    own: &crate::surface::surface::Surface,
+    original: &Extent2d,
+) -> Result<bool> {
     use crate::math::Point2;
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    let curved = [
+        own.degree_with_nurb(k, SurfParamType::U)? > 1,
+        own.degree_with_nurb(k, SurfParamType::V)? > 1,
+    ];
+    let mut on_a_curved_side = false;
     let surface = present(
         b.face(face)?.surface.as_ref(),
         OP_EXTENDED,
@@ -255,6 +270,7 @@ fn passes_by_rounding(k: &Kernel, b: &Brep, face: FaceId, original: &Extent2d) -
             if past == side {
                 continue;
             }
+            on_a_curved_side |= (curved[0] && past.x != side.x) || (curved[1] && past.y != side.y);
             let (p, q) = (
                 surface.evaluate_point(k, side)?,
                 surface.evaluate_point(k, past)?,
@@ -266,7 +282,7 @@ fn passes_by_rounding(k: &Kernel, b: &Brep, face: FaceId, original: &Extent2d) -
             }
         }
     }
-    Ok(true)
+    Ok(on_a_curved_side)
 }
 
 /// The rounding [`passes_by_rounding`] allows, in units of the largest coordinate's last place:
@@ -4810,7 +4826,13 @@ impl OffsetExecutive {
                     Some(trims) => (&original_domain, trims),
                     None if trim_domain
                         .is_contained_by(&extension_domain, crate::math::EFF_ZERO)
-                        && passes_by_rounding(kernel, &temporary, id, &original_domain)? =>
+                        && passes_by_rounding(
+                            kernel,
+                            &temporary,
+                            id,
+                            &original_surface,
+                            &original_domain,
+                        )? =>
                     {
                         (&original_domain, &kept_trims)
                     }
