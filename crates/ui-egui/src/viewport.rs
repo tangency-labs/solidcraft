@@ -2057,9 +2057,12 @@ pub(crate) fn frame_ghosted(app: &SolveApp, body: &solidcraft_engine::doc::Model
 
 /// A weld's bead: drawn after the bodies but not one of them (`Session::drawn_world_state`), so a
 /// `view.pick` of it is not a pick of a body no command knows; it goes through to what is behind.
-/// No feature makes a bead (its `feature` is 0): a body a feature made is none, whatever its name.
+/// Welds and features take their ids from one counter, so a bead's `feature` (its weld's id)
+/// is no feature's; a hand-edited design where a weld shares a feature's id keeps that feature's
+/// bodies pickable.
 pub(crate) fn weld_bead(app: &SolveApp, body: &solidcraft_engine::doc::ModelBody) -> bool {
-    body.feature == 0 && app.session.weld_of_body(&body.name).is_some()
+    let doc = &app.session.doc;
+    doc.welds.iter().any(|w| w.id == body.feature) && doc.feature(body.feature).is_none()
 }
 
 /// Whether `view.pick` (and the profile plane behind a cover) goes through this body to what is
@@ -2139,13 +2142,13 @@ pub(crate) fn body_faded(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, 
 /// bead is in no component, so each was drawn see-through once a component was active, the parts
 /// it lies on lit (W131): it fades only with every part its weld was picked on.
 fn bead_in_work(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bodies: &Option<ActiveBodyNames>) -> bool {
-    if b.feature != 0 {
-        return false;
-    }
-    if crate::dialogs_weld::is_preview(app, &b.name) {
+    if b.feature == 0 && crate::dialogs_weld::is_preview(app, &b.name) {
         return true;
     }
-    let weld = app.session.weld_of_body(&b.name).and_then(|id| app.session.doc.welds.iter().find(|w| w.id == id));
+    if !weld_bead(app, b) {
+        return false;
+    }
+    let weld = app.session.doc.welds.iter().find(|w| w.id == b.feature);
     let (Some(weld), Ok(world)) = (weld, app.session.world_state()) else { return false };
     let mut parts = weld.settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).peekable();
     // (a weld along a sketch is on no part)
