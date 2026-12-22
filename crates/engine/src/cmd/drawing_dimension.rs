@@ -580,11 +580,30 @@ pub(crate) fn placed(
     if new.clear_of_others
         && new.offset_mm.is_none()
         && let Some(r) = read.first()
-        && let Some(offset) = clear_offset(s, record, &dimension, r, fit_sheet, cmd)
+        && let Some(offset) = clear_offset(s, record, &dimension, r, fit_sheet, new.clear_face_ends, cmd)
     {
         dimension.offset_mm = offset;
     }
     Ok(Ok((dimension, read.into_iter().next())))
+}
+
+/// The clearance a new faces dimension keeps from its farther end, on the negative and positive side,
+/// when it is to ([`crate::drawing_dimension_paper::face_end_clearance`]); none for any other.
+fn face_clearance(on: &crate::drawing_view::ViewOnSheet, dimension: &Dimension, resolved: &Resolved, clear_face_ends: bool) -> Option<[f64; 2]> {
+    if !clear_face_ends {
+        return None;
+    }
+    crate::drawing_dimension_paper::face_end_clearance(dimension, resolved, &on.frame, on.rotation, on.breaks.as_ref())
+}
+
+/// The offset a line `plain` mm out from the midpoint, on the side of its sign, is stored as: past
+/// that side's `extra` clearance ([`face_clearance`]), or as it is with none.
+fn stored_offset(extra: Option<[f64; 2]>, plain: f64) -> f64 {
+    match extra {
+        Some([negative, _]) if plain < 0.0 => plain - negative,
+        Some([_, positive]) => plain + positive,
+        None => plain,
+    }
 }
 
 /// Encode a new offset before checking its paper layout. If only the other side fits,
@@ -599,16 +618,8 @@ fn placement_offset(
     clear_face_ends: bool,
 ) -> Option<f64> {
     let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, dimension.kind.flat_body().is_none(), cmd).ok()?;
-    let extra = if clear_face_ends {
-        crate::drawing_dimension_paper::face_end_clearance(dimension, resolved, &on.frame, on.rotation, on.breaks.as_ref())
-    } else {
-        None
-    };
-    let stored = |offset: f64| match extra {
-        Some([negative, _]) if offset < 0.0 => offset - negative,
-        Some([_, positive]) => offset + positive,
-        None => offset,
-    };
+    let extra = face_clearance(&on, dimension, resolved, clear_face_ends);
+    let stored = |offset: f64| stored_offset(extra, offset);
     let offset = dimension.offset_mm;
     let default = stored(offset);
     if !fit_sheet {
@@ -749,7 +760,15 @@ const CROSSING_STEPS: u32 = 2;
 /// one of the first [`CROSSING_STEPS`] places is clear of that too, and otherwise left: a dimension
 /// doesn't go far for it, so Check Drawing may still list it. One that fits in its sheet's room must still fit there; one that keeps to it by
 /// default (`fit_sheet`) tries the other side when its own has no clear place that fits.
-fn clear_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Resolved, fit_sheet: bool, cmd: &str) -> Option<f64> {
+fn clear_offset(
+    s: &Session,
+    d: &Drawing,
+    dimension: &Dimension,
+    resolved: &Resolved,
+    fit_sheet: bool,
+    clear_face_ends: bool,
+    cmd: &str,
+) -> Option<f64> {
     if !matches!(
         dimension.kind,
         DimensionKind::Linear { .. }
@@ -811,12 +830,20 @@ fn clear_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Reso
     if near.is_some() || clear(dimension, false)? {
         return near;
     }
-    // Only one that keeps to its sheet's room by default turns to the other side, as [`fitting_offset`] does.
-    let sides: &[f64] = if fit_sheet && keep_in_room { &[1.0, -1.0] } else { &[1.0] };
-    for turn in sides {
-        let first = if *turn > 0.0 { 1 } else { 0 };
-        for k in first..=CLEAR_STEPS {
-            let at = side * turn * (offset.abs() + step * f64::from(k));
+    for k in 1..=CLEAR_STEPS {
+        let at = side * (offset.abs() + step * f64::from(k));
+        if clear_at(at, false) {
+            return Some(at);
+        }
+    }
+    // Only one that keeps to its sheet's room by default turns to the other side, as [`placement_offset`] does.
+    if fit_sheet && keep_in_room {
+        // A faces dimension's stored offset holds its own side's clearance from its farther end, and the
+        // other side has its own: step the plain distance and store it for the side tried.
+        let extra = face_clearance(&on_view.on, dimension, resolved, clear_face_ends);
+        let plain = offset.abs() - extra.map_or(0.0, |[negative, positive]| if side < 0.0 { negative } else { positive });
+        for k in 0..=CLEAR_STEPS {
+            let at = stored_offset(extra, -side * (plain + step * f64::from(k)));
             if clear_at(at, false) {
                 return Some(at);
             }

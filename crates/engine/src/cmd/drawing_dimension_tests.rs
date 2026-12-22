@@ -2270,9 +2270,11 @@ fn new_face_dimensions_clear_the_farther_end_on_either_side() {
             let (a, b) = if reverse { (b, a) } else { (a, b) };
             json!({"faces":{"a":a, "b":b}})
         };
-        // Sharing the boss face must not put either line inside the plate. Separating colliding
-        // texts is a different layout decision; this correction does not stagger the lines.
+        // Sharing the boss face must not put either line inside the plate. Each default add is on a
+        // view of its own: a second one on the same view steps out past the first (#29387), which
+        // is not what this checks.
         for z in [0, 8] {
+            let (mut s, view) = unequal_width_faces(scale, 40.0);
             let added = add(&mut s, view, kind(z, false));
             let value = (22 - z) as f64;
             reads(&added, value, &format!("{value:.2}"));
@@ -2294,15 +2296,42 @@ fn new_face_dimensions_clear_the_farther_end_on_either_side() {
                 );
             }
         }
+        let (mut s, view) = unequal_width_faces(scale, 40.0);
         let equal = add(&mut s, view, json!({"faces":{"a":[5,5,0], "b":[5,5,8]}}));
         reads(&equal, 8.0, "8.00");
         dimension_line_at_x(&equal, 200.0 - 40.0 * factor - 10.0);
         assert_eq!(equal["record"]["offset_mm"], json!(10.0), "equal ends need no conversion");
+        let (mut s, view) = unequal_width_faces(scale, 40.0);
         let overall = add(&mut s, view, json!({"overall":{"body":"Plate", "direction":"vertical"}}));
         reads(&overall, 22.0, "22.00");
         assert!(overall["record"]["kind"]["faces"].is_object());
         dimension_line_at_x(&overall, 200.0 - 40.0 * factor - 10.0);
     }
+}
+
+/// A second default overall dimension, on a view with room for one line on its left: the left side has no
+/// place left that fits, so it turns to the right, and keeps the clearance the right side needs
+/// (#29387). At 2:1 the plate runs 80 mm each way of the view's centre and the boss's top face from -44
+/// to +4. Left, the line stands from the midpoint of the ends at -80 and -44 (-62), so 10 past the plate's
+/// end is offset 28; right, the midpoint of the ends at 80 and 4 is 42, so 10 past the plate's end
+/// (x 90) is offset 48. The stored left offset 28, mirrored, would put the line at 42 + 28 = 70 from the
+/// centre, 10 mm inside the plate's right end.
+#[test]
+fn a_second_overall_face_dimension_turns_to_the_right_with_the_right_sides_clearance() {
+    let (mut s, view) = unequal_width_faces("2:1", 30.0);
+    let room = s.drawing("test").unwrap().sheets[0].drawing_space().unwrap();
+    // The first line, 90 left of the centre, is 8 from the room's edge: its text and extension lines fit
+    // there, and one step (7 mm) further out does not.
+    let centre_x = room.min.x + 98.0;
+    run(&mut s, "drawing.view.edit", json!({"view":ids::encode(view),"set":{"place":{"at":[centre_x,150.0]}}}));
+    let overall_kind = json!({"overall":{"body":"Plate","direction":"vertical"}});
+    let first = add(&mut s, view, overall_kind.clone());
+    dimension_line_at_x(&first, centre_x - 90.0);
+    assert!((first["record"]["offset_mm"].as_f64().unwrap() - (28.0)).abs() < 1e-6, "{first}");
+    let second = add(&mut s, view, overall_kind);
+    reads(&second, 22.0, "22.00");
+    dimension_line_at_x(&second, centre_x + 90.0);
+    assert!((second["record"]["offset_mm"].as_f64().unwrap() - (-48.0)).abs() < 1e-6, "{second}");
 }
 
 #[test]
