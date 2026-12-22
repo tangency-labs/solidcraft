@@ -282,7 +282,7 @@ impl Wall {
     /// the loft starts at its first section and ends at its last, at the two ends of the wall, and
     /// passes the others in turn, one way or the other.
     fn in_order(&self, sections: &Sections<'_>, keep: [usize; 2], held: usize) -> Result<[f64; 2]> {
-        let mut all = Vec::with_capacity(sections.count);
+        let mut all = Vec::new();
         for i in 0..sections.count {
             let lines = self.lines(sections, i)?;
             if lines.held != held {
@@ -494,7 +494,7 @@ enum Order {
 fn settled(lines: &[Vec<f64>], [lo, hi]: [f64; 2], keep: [usize; 2]) -> Order {
     let last = lines.len().saturating_sub(1);
     let fits = |i: usize, t: f64| (i != 0 || t == lo) && (i != last || t == hi);
-    let mut least: Vec<f64> = Vec::with_capacity(lines.len());
+    let mut least: Vec<f64> = Vec::new();
     for (i, at) in lines.iter().enumerate() {
         let past = least.last().copied();
         let next = at
@@ -504,7 +504,7 @@ fn settled(lines: &[Vec<f64>], [lo, hi]: [f64; 2], keep: [usize; 2]) -> Order {
         let Some(t) = next else { return Order::None };
         least.push(t);
     }
-    let mut greatest: Vec<f64> = Vec::with_capacity(lines.len());
+    let mut greatest: Vec<f64> = Vec::new();
     for (i, at) in lines.iter().enumerate().rev() {
         let short = greatest.last().copied();
         let next = at

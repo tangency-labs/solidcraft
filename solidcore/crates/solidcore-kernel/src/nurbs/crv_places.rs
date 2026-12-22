@@ -95,7 +95,7 @@ impl Curve {
             parts.push((left, a, mid));
         }
         // A stretch's box may reach the point where the curve does not: only its foot tells.
-        let mut places = Vec::with_capacity(stretches.len());
+        let mut places = Vec::new();
         for (a, b) in stretches {
             let mid = 0.5 * (a + b);
             let found = self.closest_pt_search(p, mid, MET, SQUARE, 32)?;
