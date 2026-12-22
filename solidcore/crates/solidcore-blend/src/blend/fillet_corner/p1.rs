@@ -1280,6 +1280,79 @@ fn analytic_surface_of_face(target: &Brep, face: FaceId) -> Result<Option<Surfac
         .cloned())
 }
 
+/// What an End may do with an arc wall's cylinder, on the thread building a blend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndWalls {
+    /// Open it to a full turn.
+    Open,
+    /// As [`EndWalls::Open`], and an End has found a wall to open it for.
+    Opened,
+    /// Leave it: the wall is continued as a spline copy.
+    Spline,
+}
+
+thread_local! {
+    static END_WALLS: std::cell::Cell<EndWalls> = const { std::cell::Cell::new(EndWalls::Open) };
+}
+
+fn end_walls() -> EndWalls {
+    END_WALLS
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(EndWalls::Open)
+}
+
+fn set_end_walls(state: EndWalls) {
+    let _ = END_WALLS.try_with(|c| c.set(state));
+}
+
+/// Puts the state back where the builds end, also by a panic.
+struct PutBack(EndWalls);
+
+impl Drop for PutBack {
+    fn drop(&mut self) {
+        set_end_walls(self.0);
+    }
+}
+
+/// `build`, and `build` once more with every wall continued as a spline copy where its Ends
+/// opened a wall's cylinder and `unsound` says what came of it is no good: the second result
+/// is then the answer. So the cylinder stays wherever the blend builds with it, and a blend
+/// that builds on the spline copy is not refused for the cylinder.
+pub fn with_spline_end_walls_fallback<T>(
+    mut build: impl FnMut() -> T,
+    unsound: impl FnOnce(&T) -> bool,
+) -> T {
+    let was = end_walls();
+    if was == EndWalls::Spline {
+        return build();
+    }
+    let _put_back = PutBack(was);
+    set_end_walls(EndWalls::Open);
+    let first = build();
+    if end_walls() != EndWalls::Opened || !unsound(&first) {
+        return first;
+    }
+    set_end_walls(EndWalls::Spline);
+    build()
+}
+
+/// Whether an End opens its face's cylinder: where `is_wall` says the face is a wall, unless
+/// this build keeps the spline copies ([`with_spline_end_walls_fallback`]).
+///
+/// # Errors
+///
+/// Those of `is_wall`.
+fn opens_wall(is_wall: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    if end_walls() == EndWalls::Spline {
+        return Ok(false);
+    }
+    let wall = is_wall()?;
+    if wall {
+        set_end_walls(EndWalls::Opened);
+    }
+    Ok(wall)
+}
+
 /// The points [`end_patch_surface`] takes along each boundary curve of an End's patch, less one.
 const END_PATCH_SAMPLES: usize = 8;
 
@@ -1298,7 +1371,8 @@ const END_PATCH_SAMPLES: usize = 8;
 /// cylinder is opened to a full turn, its seam opposite the face, or, where the patch reaches
 /// past that, in the middle of the widest turn neither takes ([`seam_clear_of`]), before the
 /// boundary checks and the trim construction. An earlier round, tangent to its supports, keeps
-/// the copy. Anything else is `copy` as it came.
+/// the copy, as does every face in a build that fell back to the copies
+/// ([`with_spline_end_walls_fallback`]). Anything else is `copy` as it came.
 ///
 /// # Errors
 ///
@@ -1355,7 +1429,7 @@ fn analytic_holding_patch(
     };
     // Only a wall is widened. A face that can't be read is held to its own domain.
     let widen = certified
-        && match is_wall() {
+        && match opens_wall(is_wall) {
             Ok(wall) => wall,
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(_) => false,
@@ -4330,6 +4404,29 @@ mod tests {
         // a second arc on to the face's start leaves no turn free
         let rest = (20.0, 70.0);
         assert_eq!(seam_clear_of(&[face, past, rest], 0.0, 67.5), None);
+    }
+
+    /// #31632 beside #33590: a blend whose opened wall leaves no sound body is built once more
+    /// on the spline copy; one that is sound, or that opened no wall, is built once.
+    #[test]
+    fn a_blend_falls_back_to_the_spline_wall_only_after_an_unsound_opened_one() {
+        let run = |wall: bool, unsound: bool| {
+            let mut opened = Vec::new();
+            let last = with_spline_end_walls_fallback(
+                || {
+                    opened.push(opens_wall(|| Ok(wall)).unwrap());
+                    opened.len()
+                },
+                |_| unsound,
+            );
+            assert_eq!(last, opened.len());
+            opened
+        };
+        assert_eq!(run(true, false), [true]);
+        assert_eq!(run(false, true), [false]);
+        assert_eq!(run(true, true), [true, false]);
+        // the next blend opens the wall again
+        assert_eq!(run(true, false), [true]);
     }
 
     /// tangency-labs/scx#79, krev: an End's patch is built on its face's analytic only where

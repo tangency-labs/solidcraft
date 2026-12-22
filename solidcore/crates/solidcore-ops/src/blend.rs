@@ -67,6 +67,7 @@ use solidcore::blend::chamfer_side::{
 };
 use solidcore::blend::contact_crossings::{may_cross_seams, split_at_contact_crossings};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
+use solidcore::blend::fillet_corner::p1::with_spline_end_walls_fallback;
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
@@ -1408,16 +1409,29 @@ impl ConcaveTrim {
     /// untouched body so the caller gets the pre-trim refusal (a named size, not a bare corner
     /// failure).
     fn run_or_retry<T>(f: impl Fn(&Self) -> Result<T>) -> Result<T> {
-        let trim = Self::on();
-        match f(&trim) {
-            Err(e)
-                if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
-            {
-                f(&Self::with(false))
+        or_spline_end_walls(|| {
+            let trim = Self::on();
+            match f(&trim) {
+                Err(e)
+                    if trim.taken.get()
+                        && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+                {
+                    f(&Self::with(false))
+                }
+                other => other,
             }
-            other => other,
-        }
+        })
     }
+}
+
+/// (not upstream, #31632) `build`, and where an End in it opened an arc wall's cylinder to a
+/// full turn and it left no closed solid, `build` once more with every wall continued as a
+/// spline copy: that result or refusal is then the answer. `build` leaves its body as it was
+/// where it refuses.
+fn or_spline_end_walls<T>(build: impl FnMut() -> Result<T>) -> Result<T> {
+    with_spline_end_walls_fallback(build, |made| {
+        matches!(made, Err(Error::NotSolid | Error::NotSolidBecause(_)))
+    })
 }
 
 /// A pass's part in the blend corner's Roll-over (#10876,
@@ -3477,9 +3491,11 @@ fn blend_impl(
             &mut op, body, order, kind, edges, sizes, edge_turns, setbacks, corners,
         );
     }
-    let made = blend_impl_tried(
-        body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
-    );
+    let made = or_spline_end_walls(|| {
+        blend_impl_tried(
+            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+        )
+    });
     op.end(&made);
     made
 }
