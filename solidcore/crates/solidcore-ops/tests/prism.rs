@@ -14,16 +14,17 @@ mod common;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 
 use solidcore::math::det;
+use solidcore_ops::boolean::boolean;
 use solidcore_ops::prism::bridge_walls;
+use solidcore_ops::prism::section_measure;
 use solidcore_ops::prism::{
     extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_distance,
     loop_holds, planar_faces_on, planar_regions_boolean, plane_section_regions, prism_equivalent,
-    prism_section, region_area, region_place, regions_overlap, section_measure, segment_crossings,
-    Contour, FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
+    prism_section, region_area, region_place, regions_overlap, segment_crossings, Contour,
+    FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
 };
 use solidcore_ops::{
-    blend, boolean::boolean, make_box, make_cylinder, session, Blend, Body, BooleanOp, CheckLevel,
-    Corners, Error,
+    blend, make_box, make_cylinder, session, Blend, Body, BooleanOp, CheckLevel, Corners, Error,
 };
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
