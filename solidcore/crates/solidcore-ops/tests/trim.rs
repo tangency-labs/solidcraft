@@ -959,23 +959,108 @@ fn a_solid_trims_a_sheet_of_several_faces() {
 }
 
 /// A sheet that closes on itself, here the whole boundary of the cube [0, 20]^3, is cut by the
-/// block [5, 30] x [-5, 25]^2: across x = 5 only. Outside it is the face x = 0 and four walls
+/// block [5, 35] x [-5, 25]^2: across x = 5 only. Outside it is the face x = 0 and four walls
 /// 5 long, 400 + 4 * 5 * 20 = 800; inside, the face x = 20 and four walls 15 long,
 /// 400 + 4 * 15 * 20 = 1600. Five faces each, open where they were cut.
+///
+/// The block [5, 35] x [-5, 20]^2 ends flush with two of the cube's walls: their 15 * 20 past
+/// x = 5 lie on its boundary and are on neither side of it, so a side is refused. Picked by a
+/// point, the part it leaves out is the same 800.
 #[test]
 fn a_solid_trims_a_closed_sheet_open() {
     let shell = solidcore_ops::make_box([0.0; 3], [20.0; 3]).unwrap();
-    let block = solidcore_ops::make_box([5.0, -5.0, -5.0], [30.0, 25.0, 25.0]).unwrap();
-    for (p, expected) in [([0.0, 10.0, 10.0], 800.0), ([20.0, 10.0, 10.0], 1600.0)] {
-        let kept = trim_sheet_by_solid(&shell, &block, SolidKeep::Side(p)).unwrap();
+    let block = solidcore_ops::make_box([5.0, -5.0, -5.0], [30.0; 3]).unwrap();
+    let flush = solidcore_ops::make_box([5.0, -5.0, -5.0], [30.0, 25.0, 25.0]).unwrap();
+    let (out, within) = ([0.0, 10.0, 10.0], [20.0, 10.0, 10.0]);
+    for (solid, keep, expected) in [
+        (&block, SolidKeep::Side(out), 800.0),
+        (&block, SolidKeep::Side(within), 1600.0),
+        (&flush, SolidKeep::Regions(&[out]), 800.0),
+    ] {
+        let kept = trim_sheet_by_solid(&shell, solid, keep).unwrap();
         assert!(
             rel(area(&kept), expected) < 1e-9,
-            "{p:?}: {} vs {expected}",
+            "{keep:?}: {} vs {expected}",
             area(&kept)
         );
-        assert_eq!(kept.counts().unwrap()[0], 5, "{p:?}");
-        assert!(!kept.is_manifold_solid().unwrap(), "{p:?}: open");
+        assert_eq!(kept.counts().unwrap()[0], 5, "{keep:?}");
+        assert!(!kept.is_manifold_solid().unwrap(), "{keep:?}: open");
     }
+    for p in [out, within] {
+        assert_eq!(
+            trim_sheet_by_solid(&shell, &flush, SolidKeep::Side(p)).err(),
+            Some(Error::Unsupported(SHEET_ON_THE_SOLID_BOUNDARY)),
+            "{p:?}"
+        );
+    }
+}
+
+/// Where the solid's boundary runs along the seam of a face that closes on itself, the seam is
+/// a cut like any other: only a line of the sheet is on the boundary, no area of it.
+///
+/// The faces, all centred on the origin and closed about Z with their seam in the half plane
+/// y = 0, x > 0: the wall of a cylinder (radius 10, z in [-10, 10], 2 pi 10 * 20 = 400 pi), open
+/// at its ends or closed by them (2 * 100 pi more); a sphere of radius 10, 400 pi; and a torus of
+/// radii 10 and 4, 4 pi^2 * 10 * 4 = 160 pi^2, whose other seam is a circle in z = 0. The blocks
+/// reach past them all from planes through the origin. Each is mirror symmetric in the three
+/// coordinate planes, so a block over y > 0 (its wall along the seam) holds half, as does one
+/// over x > 0 (the seam inside what it keeps) or z > 0 (along the torus's other seam), and one
+/// over a quarter turn (two walls that meet on the axis, one along the seam), or over y > 0 and z > 0, a
+/// quarter. The rest is outside.
+///
+/// A block over x > 10 only touches the wall and the sphere, on the seam: it parts nothing.
+#[test]
+fn a_seam_on_the_solids_boundary_is_cut_like_any_line() {
+    let can = solidcore_ops::make_cylinder([0.0, 0.0, -10.0], 10.0, 20.0).unwrap();
+    let (_, order) = can.to_record().unwrap();
+    let ends: Vec<usize> = (0..3)
+        .filter(|&f| rel(can.face_area(&order, f, 1e-8).unwrap(), 100.0 * PI) < 1e-6)
+        .collect();
+    assert_eq!(ends.len(), 2, "two flat ends");
+    let wall = remove_faces(&can, &order, &ends).unwrap();
+    let sphere = solidcore_ops::make_sphere([0.0; 3], 10.0).unwrap();
+    let torus = solidcore_ops::make_torus([0.0; 3], 10.0, 4.0).unwrap();
+    let over = |lo: [f64; 3]| {
+        solidcore_ops::make_box(lo, lo.map(|x| if x < 0.0 { 60.0 } else { 30.0 })).unwrap()
+    };
+    let mut wrong = Vec::new();
+    for (name, sheet, whole) in [
+        ("wall", &wall, 400.0 * PI),
+        ("can", &can, 600.0 * PI),
+        ("sphere", &sphere, 400.0 * PI),
+        ("torus", &torus, 160.0 * PI * PI),
+    ] {
+        for (lo, part) in [
+            ([-30.0, 0.0, -30.0], 0.5),
+            ([0.0, -30.0, -30.0], 0.5),
+            ([-30.0, -30.0, 0.0], 0.5),
+            ([0.0, 0.0, -30.0], 0.25),
+            ([-30.0, 0.0, 0.0], 0.25),
+        ] {
+            let solid = over(lo);
+            for (p, share) in [([5.0; 3], part), ([-5.0; 3], 1.0 - part)] {
+                match trim_sheet_by_solid(sheet, &solid, SolidKeep::Side(p)) {
+                    Ok(kept) if rel(area(&kept), whole * share) < 1e-6 => {}
+                    Ok(kept) => wrong.push(format!(
+                        "{name}, block from {lo:?}, {p:?}: {} vs {}",
+                        area(&kept),
+                        whole * share
+                    )),
+                    Err(e) => wrong.push(format!("{name}, block from {lo:?}, {p:?}: {e}")),
+                }
+            }
+        }
+    }
+    let beside = solidcore_ops::make_box([10.0, -5.0, -5.0], [20.0, 10.0, 10.0]).unwrap();
+    for (name, sheet) in [("wall", &wall), ("sphere", &sphere)] {
+        for p in [[15.0, 0.0, 0.0], [0.0; 3]] {
+            let e = trim_sheet_by_solid(sheet, &beside, SolidKeep::Side(p)).err();
+            if e != Some(Error::CurveDoesNotCut) {
+                wrong.push(format!("{name}, touched at its seam, {p:?}: {e:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// What a trim by a solid refuses: a side picked on the solid's boundary; a sheet the solid
