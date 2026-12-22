@@ -154,6 +154,23 @@ fn enabled_flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error
     }
 }
 
+/// Apply saved body styles or temporarily draw every body in the view's visual style.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BodyStylesParams {
+    /// True uses the styles saved in the design. False leaves them saved but ignores them.
+    #[serde(deserialize_with = "enabled_flag")]
+    pub enabled: bool,
+}
+
+/// The window applies this setting without changing the design or the view's visual style.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyStylesResult {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `view.angle_readout` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct AngleReadoutResult {

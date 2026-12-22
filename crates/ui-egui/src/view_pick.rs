@@ -172,7 +172,7 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     }
     let replaced: &[String] = &skipped;
     let section = crate::viewport::section_planes(app);
-    let wireframe = app.ui.visual_style == 2;
+    let wireframe = crate::viewport::uniform_wireframe(app);
     let slack = crate::viewport::scene_pick_slack(app);
     let occ = occurrence_map(app);
     let comps = component_names(app);
@@ -325,7 +325,7 @@ fn face_candidates(
         // does an Isolate's wireframe: only its edges are drawn.
         if (ghosted && !include_ghosted)
             || crate::viewport::frame_ghosted(app, b)
-            || crate::viewport::wire_ghost(app, b)
+            || crate::viewport::wire_faces_absent(app, b)
             || crate::viewport::bead_passes_click(app, b)
         {
             continue;
@@ -514,7 +514,7 @@ pub(crate) fn body_cut_at(
         }
         // Ghost Frame Members lets picks through a member, its cut too, as `face_candidates` does;
         // an Isolate's wireframe has no faces to cut.
-        if crate::viewport::frame_ghosted(app, b) || crate::viewport::wire_ghost(app, b) || crate::viewport::bead_passes_click(app, b) {
+        if crate::viewport::frame_ghosted(app, b) || crate::viewport::wire_faces_absent(app, b) || crate::viewport::bead_passes_click(app, b) {
             continue;
         }
         // A sheet or an open shell has no inside to cut: a ray crossing it once is not within

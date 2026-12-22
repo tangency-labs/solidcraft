@@ -178,6 +178,7 @@ struct ViewState {
     pick_mode: solidcraft_engine::PickMode,
     drag_scope: solidcraft_engine::schema::drag_scope::DragScope,
     visual_style: u8,
+    use_body_styles: bool,
     projection_locked: bool,
     perspective: bool,
     perspective_setting: bool,
@@ -231,6 +232,7 @@ impl ViewState {
             pick_mode: app.ui.pick_mode,
             drag_scope: app.ui.drag_scope,
             visual_style: app.ui.visual_style,
+            use_body_styles: app.ui.use_body_styles,
             projection_locked: projection_locked(app),
             perspective: app.perspective_view(),
             perspective_setting: app.ui.perspective,
@@ -431,6 +433,9 @@ impl Module<SolveApp> for ViewNavigation {
         match (&target.kind, intent.act) {
             (NodeKind::Action(a), Act::Activate) if a.availability == Availability::Enabled => run(app, &a.action),
             (NodeKind::Value(ValueNode { ty: ValueType::Bool, .. }), Act::Set(ValueData::Bool(on))) => match target.id.as_str() {
+                "navigation/visual_style/body_styles" => {
+                    let _ = app.run("view.body_styles", json!({"enabled": on}));
+                }
                 "navigation/display/auto_ortho_faces" => app.ui.auto_ortho_faces = on,
                 "navigation/display/tool_cursor" => app.ui.tool_cursor = on,
                 "navigation/display/agent_cursor" => app.ui.agent_cursor.show = on,

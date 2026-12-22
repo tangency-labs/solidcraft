@@ -564,6 +564,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         print_faces,
         plugin_screens,
         collision_shapes,
+        body_visual_styles,
         edgeless_bodies,
         triangle_edge_bodies,
         massless_bodies,

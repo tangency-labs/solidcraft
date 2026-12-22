@@ -14,6 +14,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
+    assert_keys(input_schema_for::<super::BodyStylesParams>(), &["enabled"]);
     assert_keys(input_schema_for::<AngleReadoutParams>(), &["enabled"]);
     assert_keys(input_schema_for::<super::OriginAxesAcrossViewParams>(), &["enabled"]);
     assert_keys(input_schema_for::<super::ScaleBarParams>(), &["enabled"]);
@@ -734,6 +735,30 @@ fn call(pairs: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
         p.insert(key.to_string(), value);
     }
     Value::Object(p)
+}
+
+#[test]
+fn view_body_styles_requires_a_boolean_and_leaves_saved_styles_alone() {
+    let cmd = "view.body_styles";
+    assert!(!crate::find_command(cmd).unwrap().undoable);
+    for level in ParamCheck::ALL {
+        let mut s = crate::schema::tests::session_at(level);
+        s.execute("solid.box", &json!({"length":10,"width":8,"height":3,"body_name":"Plate"})).unwrap();
+        s.execute("body.visual_style", &json!({"body":"Plate","style":"wireframe"})).unwrap();
+        let before = (s.doc.to_json(), s.undo.len());
+        let described = s.execute("engine.describe", &json!({"command":cmd})).unwrap();
+        assert_eq!(described["input"]["required"], json!(["enabled"]));
+        for enabled in [false, true] {
+            let params = json!({"enabled":enabled});
+            let reply = s.execute(cmd, &params).unwrap();
+            assert_eq!(reply, params);
+            assert!(conforms(&described["output"], &described["output"], &reply));
+            assert_eq!((s.doc.to_json(), s.undo.len()), before);
+        }
+        for bad in [json!({}), json!({"enabled":null}), json!({"enabled":1}), json!({"enabled":"true"}), json!({"enabled":true,"other":true})] {
+            assert!(s.execute(cmd, &bad).is_err(), "{bad}");
+        }
+    }
 }
 
 /// The four viewport display toggles read their one optional flag the same way

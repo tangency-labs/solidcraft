@@ -669,6 +669,8 @@ pub struct UiState {
     pub pick_mode: solidcraft_engine::PickMode,
     /// 0: shaded with edges, 1: shaded, 2: wireframe, 3: shaded with hidden edges.
     pub visual_style: u8,
+    /// Use the visual styles saved on individual bodies. This switch lasts for the session.
+    pub use_body_styles: bool,
     /// What a left drag on a part moves (`assembly.drag_scope`, the Navigation Bar's Drag): kept
     /// for the session.
     pub drag_scope: solidcraft_engine::schema::drag_scope::DragScope,
@@ -744,6 +746,7 @@ impl Default for UiState {
             lasso_select: false,
             pick_mode: Default::default(),
             visual_style: 0,
+            use_body_styles: true,
             drag_scope: Default::default(),
             ground_shadow: true,
             up_axis: Default::default(),
@@ -2862,6 +2865,11 @@ impl SolveApp {
                         self.ui.visual_style = index;
                     }
                 }
+                "view.body_styles" => {
+                    if let Some(enabled) = v.get("enabled").and_then(Value::as_bool) {
+                        self.ui.use_body_styles = enabled;
+                    }
+                }
                 // The command and the preference are one setting.
                 "diagnostics.validation" => self.preferences.validation = self.session.validation(),
                 "view.grid" => {
@@ -3853,6 +3861,10 @@ impl SolveApp {
                 return;
             }
             _ => {}
+        }
+        if id == "view.body_styles" {
+            let _ = self.run(id, json!({"enabled": !self.ui.use_body_styles}));
+            return;
         }
         // A display toggle leaves the current modelling tool and camera in place, and the ribbon
         // where it is: F6, the navigation bar and the navigator never went through `start`, so
@@ -7748,6 +7760,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "tab.view.move_to_window",
     "view.ambient_occlusion",
     "view.angle_readout",
+    "view.body_styles",
     "view.layout",
     "view.origin_axes_across_view",
     "view.perspective",

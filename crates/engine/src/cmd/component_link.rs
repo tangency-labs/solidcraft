@@ -7372,6 +7372,7 @@ fn remove_stale_body_properties(doc: &mut Document, feature: u64, removed: &[Str
     doc.appearances.bodies.retain(|name, _| !stale.contains(name.as_str()));
     doc.appearances.faces.retain(|face| !stale.contains(face.body.as_str()));
     doc.collision_shapes.retain(|name, _| !stale.contains(name.as_str()));
+    doc.body_visual_styles.retain(|name, _| !stale.contains(name.as_str()));
     doc.massless_bodies.retain(|name| !stale.contains(name.as_str()));
     doc.print_faces.retain(|name, _| !stale.contains(name.as_str()));
     doc.plastic.assigned.retain(|name, _| !stale.contains(name.as_str()));

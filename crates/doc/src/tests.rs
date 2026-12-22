@@ -10206,6 +10206,33 @@ fn a_patterned_hole_that_cuts_every_body_keeps_its_run_on_clear() {
 }
 
 #[test]
+fn body_visual_styles_round_trip_and_follow_body_names() {
+    use BodyVisualStyle::{Shaded, ShadedWithEdges, ShadedWithHiddenEdges, Wireframe};
+
+    let mut doc = Document::new("Styles");
+    let plain = doc.to_json();
+    assert!(!plain.contains(r#""body_visual_styles""#));
+    assert!(Document::from_json(&plain).unwrap().body_visual_styles.is_empty());
+
+    let styles = [("Plate", ShadedWithEdges), ("Pin", Shaded), ("Cover", Wireframe), ("Bolt", ShadedWithHiddenEdges)];
+    let before = doc.clone();
+    for (index, (body, style)) in styles.into_iter().enumerate() {
+        assert_eq!(style.index() as usize, index);
+        assert_eq!(serde_json::to_value(style).unwrap(), style.name());
+        doc.body_visual_styles.insert(body.into(), style);
+    }
+    assert_ne!(before, doc);
+    let mut reopened = Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(reopened.body_visual_styles, doc.body_visual_styles);
+    reopened.rename_body_keys_batch(&[("Pin".into(), "Cover".into()), ("Cover".into(), "Pin".into())]);
+    assert_eq!(reopened.body_visual_styles["Cover"], Shaded);
+    assert_eq!(reopened.body_visual_styles["Pin"], Wireframe);
+    reopened.forget_bodies(&["Pin".into()].into());
+    assert!(!reopened.body_visual_styles.contains_key("Pin"));
+    assert_eq!(reopened.body_visual_styles.len(), 3);
+}
+
+#[test]
 fn rename_body_keys_batch_swaps_and_rotates_cycles_simultaneously() {
     use crate::appearance::{FaceLook, Look};
     use crate::config::ConfigFaceTarget;

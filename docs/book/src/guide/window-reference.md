@@ -143,6 +143,17 @@ folder to show every body or sketch in it, or to hide them all when all of them 
 Bodies** / **Hide All Bodies** and **Show All Sketches** / **Hide All Sketches** in the folder's menu
 do the same.
 
+### Visual styles for individual bodies
+
+To see a shaft inside a housing, right-click the housing in the Browser and choose
+**Visual style** → **Wireframe**. The shaft stays shaded and you can pick its faces
+through the housing. To set several bodies at once, select them before opening the menu.
+
+The design remembers these choices. Choose **Use view style** to clear a body's
+assignment. To compare the whole design in one style, turn off **Use body styles**
+in the navigation bar's **Visual Style** menu. Turn it back on to restore the mix.
+This switch starts on. Bodies without a saved choice always follow the view.
+
 ### Opening and closing rows
 
 Right-click the design or a component and choose

@@ -53,6 +53,19 @@ fn the_centre_pixel_of_a_box_hits_its_facing_face() {
     assert_eq!(r["hits"][1], serde_json::Value::Null);
 }
 
+#[test]
+fn body_visual_style_lets_a_pick_through_a_wireframe_cover() {
+    let mut h = top_view();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":1,"corner":[0,0,15],"operation":"new","body_name":"Cover"})).unwrap();
+    let ray = json!({"rays":[{"origin":[5,5,50],"dir":[0,0,-1]}]});
+    let front = |h: &mut Harness| pick(h, ray.clone())["hits"][0]["point"][2].as_f64().unwrap();
+    assert!((front(&mut h) - 16.).abs() < 1e-8);
+    h.app.run("body.visual_style", json!({"body":"Cover","style":"wireframe"})).unwrap();
+    assert!((front(&mut h) - 10.).abs() < 1e-8);
+    h.app.run("view.body_styles", json!({"enabled":false})).unwrap();
+    assert!((front(&mut h) - 16.).abs() < 1e-8);
+}
+
 /// Perspective and orthographic agree on the centre pixel's face and point.
 #[test]
 fn perspective_and_orthographic_agree_on_the_centre_pixel() {

@@ -1351,6 +1351,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Read only by robot exports: no feature's geometry depends on it.
         collision_shapes: _,
         // Display only: no feature's geometry depends on it.
+        body_visual_styles: _,
         edgeless_bodies: _,
         triangle_edge_bodies: _,
         // Read only where mass is worked out: no feature's geometry depends on it.

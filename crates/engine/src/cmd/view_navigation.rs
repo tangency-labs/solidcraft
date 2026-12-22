@@ -42,6 +42,7 @@ const ISOLATE_OTHERS_CONTRACT: TypedContract<crate::schema::view_navigation::Iso
 const PERSPECTIVE_CONTRACT: TypedContract<PerspectiveParams> = TypedContract::new();
 const NAVIGATE_CONTRACT: TypedContract<NavigateParams> = TypedContract::new();
 const TOOL_CONTRACT: TypedContract<ToolParams> = TypedContract::new();
+const BODY_STYLES_CONTRACT: TypedContract<crate::schema::view_navigation::BodyStylesParams> = TypedContract::new();
 const VISUAL_STYLE_CONTRACT: TypedContract<VisualStyleParams> = TypedContract::new();
 const ORIGIN_AXES_ACROSS_VIEW_CONTRACT: TypedContract<crate::schema::view_navigation::OriginAxesAcrossViewParams> = TypedContract::new();
 const SCALE_BAR_CONTRACT: TypedContract<crate::schema::view_navigation::ScaleBarParams> = TypedContract::new();
@@ -126,6 +127,10 @@ CommandSpec::new("view.visual_style", "Visual Style", crate::checked!("view.visu
     .icon("style").noundo().doc_only()
     .contract(&VISUAL_STYLE_CONTRACT).output(output_schema_for::<VisualStyleResult>)
     .params("style: shaded_with_edges|shaded|wireframe|shaded_with_hidden_edges → style, index (0..3 in that order)"),
+CommandSpec::new("view.body_styles", "Use Body Styles", crate::checked!("view.body_styles", body_styles))
+    .icon("style").noundo().doc_only()
+    .contract(&BODY_STYLES_CONTRACT).output(output_schema_for::<crate::schema::view_navigation::BodyStylesResult>)
+    .params("enabled: bool → enabled. Use saved body styles when true. False applies the view style to every body without clearing saved styles"),
 CommandSpec::new("view.grid", "Grid", crate::checked!("view.grid", grid))
     .icon("style").noundo().doc_only()
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
@@ -429,6 +434,14 @@ fn visual_style(_s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(cmd, "style must be shaded_with_edges, shaded, wireframe or shaded_with_hidden_edges")),
     };
     typed_reply(cmd, VisualStyleResult { style, index: style.index(), param_warnings: Vec::new() })
+}
+
+fn body_styles(_s: &mut Session, p: &Value) -> Result<Value> {
+    use crate::schema::view_navigation::{BodyStylesParams, BodyStylesResult};
+    let cmd = "view.body_styles";
+    view_params(p, cmd, &["enabled"])?;
+    let BodyStylesParams { enabled } = crate::schema::read(cmd, p)?;
+    typed_reply(cmd, BodyStylesResult { enabled, param_warnings: Vec::new() })
 }
 
 fn view_toggle(p: &Value, cmd: &str, key: &str) -> Result<Value> {

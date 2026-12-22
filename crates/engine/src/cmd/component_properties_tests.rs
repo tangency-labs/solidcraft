@@ -1150,6 +1150,57 @@ fn parallel_component_properties_matches_sequential_bit_for_bit() {
     assert_eq!(par, seq, "parallel component.properties must match sequential output bit-for-bit");
 }
 
+#[test]
+fn body_visual_style_applies_and_clears_a_selection_in_one_undo_step() {
+    use solidcraft_doc::BodyVisualStyle::{Shaded, Wireframe};
+    let mut s = Session::default();
+    for (name, x) in [("Plate", 0), ("Cover", 20)] {
+        run(&mut s, "solid.box", json!({"length":10,"width":8,"height":3,"corner":[x,0,0],"body_name":name,"operation":"new"}));
+    }
+    let cmd = "body.visual_style";
+    run(&mut s, cmd, json!({"body":"Cover","style":"shaded"}));
+    assert_eq!(s.doc.body_visual_styles.len(), 1);
+    let before = s.undo.len();
+    let both = json!({"bodies":["Cover","Plate"],"style":"wireframe"});
+    assert_eq!(run(&mut s, cmd, both.clone()), both);
+    assert_eq!(s.doc.body_visual_styles["Cover"], Wireframe);
+    assert_eq!(s.doc.body_visual_styles["Plate"], Wireframe);
+    assert_eq!(s.undo.len(), before + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body_visual_styles["Cover"], Shaded);
+    assert!(!s.doc.body_visual_styles.contains_key("Plate"));
+    run(&mut s, "edit.redo", json!({}));
+    let clear = json!({"bodies":["Cover","Plate"],"style":"inherit"});
+    assert_eq!(run(&mut s, cmd, clear.clone()), clear);
+    assert!(s.doc.body_visual_styles.is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body_visual_styles["Cover"], Wireframe);
+    assert_eq!(s.doc.body_visual_styles["Plate"], Wireframe);
+}
+
+#[test]
+fn body_visual_style_rejects_bad_names_and_styles_before_any_change() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":8,"height":3,"body_name":"Plate"}));
+    let cmd = "body.visual_style";
+    run(&mut s, cmd, json!({"body":"Plate","style":"wireframe"}));
+    let before = (s.doc.to_json(), s.undo.len());
+    for bad in [
+        json!({"body":"Plate"}),
+        json!({"body":"Plate","style":null}),
+        json!({"body":"Plate","style":"ghost"}),
+        json!({"style":"inherit"}),
+        json!({"bodies":[],"style":"inherit"}),
+        json!({"body":"Plate","bodies":["Plate"],"style":"inherit"}),
+        json!({"body":false,"bodies":["Plate"],"style":"inherit"}),
+        json!({"bodies":["Plate",2],"style":"inherit"}),
+        json!({"bodies":["Plate","Missing"],"style":"inherit"}),
+    ] {
+        assert!(s.execute(cmd, &bad).is_err(), "{bad}");
+        assert_eq!((s.doc.to_json(), s.undo.len()), before, "{bad}");
+    }
+}
+
 /// Edge Lines (#21975): one body, an overlay label on a plate, is drawn without its edge lines
 /// while the plate keeps its own. The setting is saved, follows a rename, is undone in one step
 /// and is refused for a body that isn't there.

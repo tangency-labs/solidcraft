@@ -488,10 +488,13 @@ pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned
     Ok(())
 }
 
-/// What the body `old` is drawn with (`body.edge_lines`, `body.triangle_edges`) and its plastic
+/// The visual style and edge settings of the body `old` and its plastic
 /// rule, for its copy `new`. A rule the source design made or edited comes along where this
 /// design has none of its name, naming the parameters by their names here.
 fn copy_body_settings(scratch: &mut Session, source: &Document, old: &str, new: &str, parameters: &BTreeMap<String, String>) {
+    if let Some(&style) = source.body_visual_styles.get(old) {
+        scratch.doc_mut().body_visual_styles.insert(new.to_string(), style);
+    }
     if source.edgeless_bodies.contains(old) {
         scratch.doc_mut().edgeless_bodies.insert(new.to_string());
     }

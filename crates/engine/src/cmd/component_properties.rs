@@ -373,6 +373,45 @@ pub(super) fn body_mass(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"bodies": bodies, "include": include}))
 }
 
+pub(super) const BODY_VISUAL_STYLE_CONTRACT: crate::schema::TypedContract<crate::schema::component::BodyVisualStyleParams> =
+    crate::schema::TypedContract::new();
+
+pub(super) fn body_visual_style(s: &mut Session, p: &Value) -> Result<Value> {
+    use crate::schema::component::{BodyVisualStyleParams, BodyVisualStyleResult};
+    let cmd = "body.visual_style";
+    let request: BodyVisualStyleParams = crate::schema::read(cmd, p)?;
+    let bodies = match (request.body, request.bodies) {
+        (Some(name), None) => vec![name],
+        (None, Some(names)) => names,
+        _ => return Err(bad(cmd, "give exactly one of `body` or `bodies`")),
+    };
+    check_display_bodies(s, cmd, &bodies)?;
+    let styles = &mut s.doc_mut().body_visual_styles;
+    for body in &bodies {
+        if let Some(style) = request.style {
+            styles.insert(body.clone(), style);
+        } else {
+            styles.remove(body);
+        }
+    }
+    let style = request.style.map_or("inherit", solidcraft_doc::BodyVisualStyle::name);
+    super::reply(BodyVisualStyleResult { bodies, style, param_warnings: Vec::new() })
+}
+
+/// Check the whole selection before changing any body's display settings.
+fn check_display_bodies(s: &Session, cmd: &str, bodies: &[String]) -> Result<()> {
+    if bodies.is_empty() {
+        return Err(bad(cmd, "`bodies` is empty"));
+    }
+    // One set of the model's names: a Select All can send tens of thousands of bodies.
+    let state = s.model.state();
+    let known: HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    if let Some(name) = bodies.iter().find(|name| !known.contains(name.as_str())) {
+        return Err(bad(cmd, format!("no body `{name}`")));
+    }
+    Ok(())
+}
+
 pub(super) const BODY_EDGE_LINES_CONTRACT: crate::schema::TypedContract<crate::schema::component::BodyEdgeLinesParams> =
     crate::schema::TypedContract::new();
 
@@ -390,15 +429,7 @@ pub(super) fn body_edge_lines(s: &mut Session, p: &Value) -> Result<Value> {
                 .collect::<Result<_>>()?
         }
     };
-    if bodies.is_empty() {
-        return Err(bad(cmd, "`bodies` is empty"));
-    }
-    // One set of the model's names: a Select All can send tens of thousands of bodies.
-    let state = s.model.state();
-    let known: std::collections::HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
-    if let Some(name) = bodies.iter().find(|name| !known.contains(name.as_str())) {
-        return Err(bad(cmd, format!("no body `{name}`")));
-    }
+    check_display_bodies(s, cmd, &bodies)?;
     let show = match p.get("show").filter(|v| !v.is_null()) {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`show` must be true or false"))?,
