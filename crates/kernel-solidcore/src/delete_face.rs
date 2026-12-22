@@ -1493,6 +1493,10 @@ fn heal_by_cone(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     let Some(mut result) = own_faces(&tool, result)? else { return Ok(None) };
     if let Some(cut) = &run.plug.cut {
         let Some(cone) = run.turned(cut)? else { return Ok(None) };
+        let cone_rec = crate::native::brep_record(&cone)?;
+        let Some(own) = (0..cone.face_count()).filter_map(|g| surf_of(&cone_rec, g)).find(|s| matches!(s, Surf::Cone { .. })) else {
+            return Ok(None);
+        };
         let Some(under) = run.under_the_floor(body, cone, cut)? else { return Ok(None) };
         for piece in &under {
             let step = match crate::boolean(&result, piece, crate::BoolOp::Cut) {
@@ -1507,10 +1511,8 @@ fn heal_by_cone(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
             });
             let piece_rec = crate::native::brep_record(piece)?;
             let tol = body.size().max(1e-9) * 1e-6;
-            let step = on_neighbours(&result, step, |g| match surf_of(&piece_rec, g) {
-                Some(Surf::Cone { v, .. }) if v.distance(Vec3::from(run.plug.origin)) <= tol => grown,
-                _ => None,
-            })?;
+            let of_cone = |g: usize| surf_of(&piece_rec, g).is_some_and(|s| s.same(&own, tol));
+            let step = on_neighbours(&result, step, |g| if of_cone(g) { grown } else { None })?;
             let Some(step) = step else { return Ok(None) };
             result = crate::record::after(step, &result, &crate::record::counts(&[body]));
         }
