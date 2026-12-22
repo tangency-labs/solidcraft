@@ -625,7 +625,9 @@ fn rib_tool(
             // Drop borrowed overlap at a plate corner only for a run to the next face
             // (#22902). A requested depth is independent of the supporting plate.
             if depth.is_none() && (i == 0 || i == samples) && h > tol {
-                let probes = cad_geom::plane_geom::EdgeRunProbes::new(&ss.plane, *q, from, n, h, tol);
+                // The ray tolerance can still be inside the body's boundary tolerance.
+                // Probe on the same scale as the inset, at most halfway along this run.
+                let probes = cad_geom::plane_geom::EdgeRunProbes::new(&ss.plane, *q, from, n, h, nudge.min(0.5 * h));
                 let solids = st.bodies.iter().map(|b| &b.body).filter(|b| !b.is_mesh() && !b.is_surface());
                 if kernel::leaves_support_edge(solids, probes)? {
                     h = 0.0;
