@@ -31628,7 +31628,9 @@ fn replay_planned(
                     .map(|b| Ok(moved_copy(b, transform_pattern_copy(&f.kind, &b.body, m)?, placement.instance)))
                     .collect::<Result<_>>()?;
                 let refs: Vec<&kernel::Body> = std::iter::once(&mb.body).chain(copies.iter().map(|c| &c.body)).collect();
-                let made = kernel::stitch(&refs, tol)?;
+                // A copy kept a surface is sewn by solidcore, as the Stitch's own result is (another
+                // kernel's stitch has no closed surface to keep: it makes the solid).
+                let made = if *stays_surface { kernel::stitch_as_surface(&refs, tol, false)? } else { kernel::stitch(&refs, tol)? };
                 let onto = mb.traced();
                 let operands: Vec<&Traced> = std::iter::once(&onto).chain(&copies).collect();
                 let mut sewn_copy = Traced::step(made, &operands);

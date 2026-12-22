@@ -1,5 +1,6 @@
 //! IGES 5.3 export, written from the published specification: each body's record as manifold
-//! solid B-reps (186, one per material region, with its voids) and open shells (514 form 2),
+//! solid B-reps (186, one per material region, with its voids), open shells (514 form 2) and
+//! closed shells that bound nothing (514 form 1, a closed surface no solid holds),
 //! with their faces, loops, edge and vertex lists, on analytic surfaces (planes, cylinders,
 //! cones, spheres, tori), surfaces of revolution and rational B-splines, with body names (406
 //! name properties) and colours (314). Geometry is the record's, exact, in the same STEP form
@@ -422,6 +423,10 @@ pub fn iges_export_bodies(bodies: &[ExportBody], header: &StepHeader) -> Result<
         for &si in &items.sheets {
             let params = shell(&mut w, b, si, &paint)?;
             top_level(&mut w, 514, 2, params, &eb.name, eb.color);
+        }
+        for &si in &items.closed_sheets {
+            let params = shell(&mut w, b, si, &paint)?;
+            top_level(&mut w, 514, 1, params, &eb.name, eb.color);
         }
     }
     if w.ents.is_empty() {

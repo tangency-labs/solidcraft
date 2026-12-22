@@ -1,0 +1,1 @@
+exchange: a closed surface with nothing inside is written to STEP as a closed shell of a surface model, and to IGES as a closed shell no solid holds, where the file left it out (#34050)
