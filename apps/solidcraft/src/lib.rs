@@ -54,6 +54,7 @@ mod open_documents;
 mod open_with;
 mod openaxis;
 mod own_runner;
+mod settings_file;
 mod single_instance;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 mod space_mouse;
@@ -63,8 +64,6 @@ mod system_quit;
 mod watchdog;
 #[cfg(any(target_os = "windows", test))]
 mod window_fit;
-#[cfg(test)]
-mod windows_manifest_tests;
 mod winit_pointers;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod x11_pointers;

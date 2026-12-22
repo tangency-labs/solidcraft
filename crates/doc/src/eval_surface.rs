@@ -368,12 +368,36 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             round_seam(doc, st, f, [a, b], *trim, *extend, &bevel)
         }
-        FeatureKind::SurfaceTrim { body, plane, tool, tool_body, keep, keep_more, curves, with, keep_with, stitch, extend } => {
+        FeatureKind::SurfaceTrim {
+            body,
+            plane,
+            tool,
+            tool_body,
+            keep,
+            keep_more,
+            curves,
+            with,
+            keep_with,
+            with_more,
+            keep_with_more,
+            stitch,
+            extend,
+        } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let picks: Vec<Vec3> = std::iter::once(keep.0).chain(keep_more.iter().map(|p| p.0)).collect();
             let keeps = if keep_more.is_empty() { kernel::TrimKeep::Side(keep.0) } else { kernel::TrimKeep::Regions(&picks) };
             if let Some(other) = with {
+                if !with_more.is_empty() {
+                    let picks_with: Vec<Vec<Vec3>> =
+                        std::iter::once(crate::plain(keep_with)).chain(keep_with_more.iter().map(|k| crate::plain(k))).collect();
+                    let others: Vec<(&str, &[Vec3])> = std::iter::once(other)
+                        .chain(with_more)
+                        .map(|n| &**n)
+                        .zip(picks_with.iter().map(Vec::as_slice).chain(std::iter::repeat(&[][..])))
+                        .collect();
+                    return several_trim(doc, st, i, &picks, &others, *stitch, *extend);
+                }
                 return mutual_trim(doc, st, i, other, keeps, &crate::plain(keep_with), *stitch, *extend);
             }
             // A tool face, a cutting sheet and curves are read where they are shown from this
@@ -2272,6 +2296,153 @@ fn mutual_trim(
         }
     }
     Ok(())
+}
+
+/// What a mutual trim keeps of a surface, by its points: the side of one, the regions of several.
+fn keep_of(picks: &[Vec3]) -> kernel::TrimKeep<'_> {
+    match picks {
+        [p] => kernel::TrimKeep::Side(*p),
+        ps => kernel::TrimKeep::Regions(ps),
+    }
+}
+
+/// Mutual Trim of three or more surfaces (#34049): the body at `i` (keeping `keep`) and each of
+/// `others` (keeping its points) trimmed by every other, as [`mutual_trim`] trims two. Each is
+/// cut in turn by each other surface as it was before the feature, never by one already cut, so
+/// no order between them is chosen: three sheets meeting at a corner each keep their quarter.
+/// One point keeps its side of every cut. Several keep the regions they are in after all the
+/// cuts ([`kept_cells`]), not after each one alone. With `stitch`, the kept pieces are sewn
+/// into the first, and the others are then gone; refused unless every surface joins the rest
+/// along an edge ([`all_joined`]). Each other surface is cut where it is shown from the first's
+/// body, and its kept piece goes back where it was.
+fn several_trim(doc: &Document, st: &mut ModelState, i: usize, keep: &[Vec3], others: &[(&str, &[Vec3])], stitch: bool, extend: bool) -> Result<()> {
+    let Some(a) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+    // Every surface: its slot, the body, where it is shown from the first (none: in place), the
+    // body as shown, and its points to keep.
+    let mut members = vec![(i, a.clone(), None, a.traced(), keep)];
+    for (name, picks) in others {
+        let j = st.bodies.iter().position(|b| b.name == *name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+        if members.iter().any(|m| m.0 == j) {
+            return Err(DocError::Invalid(format!("`{name}` is named twice: a surface can't trim itself")));
+        }
+        if picks.is_empty() {
+            return Err(DocError::Invalid(format!("pick the side of `{name}` to keep")));
+        }
+        let Some(b) = st.bodies.get(j).cloned() else { return Err(DocError::Invalid("body".into())) };
+        let placed = shown_from(doc, &a, &b, false)?;
+        let shown = match placed {
+            Some(m) => Traced::step(kernel::transform_matrix(&b.body, m)?, &[&b.traced()]),
+            None => b.traced(),
+        };
+        members.push((j, b, placed, shown, *picks));
+    }
+    let mut trimmed = Vec::with_capacity(members.len());
+    for (k, (_, _, _, shown, picks)) in members.iter().enumerate() {
+        let tools: Vec<(&Traced, &[Vec3])> = members.iter().enumerate().filter(|(l, _)| *l != k).map(|(_, m)| (&m.3, m.4)).collect();
+        trimmed.push(kept_cells(shown, picks, &tools, extend)?);
+    }
+    if stitch {
+        if !all_joined(&trimmed)? {
+            return Err(DocError::Invalid("the trimmed surfaces don't all meet along edges: they can't be stitched into one".into()));
+        }
+        let bodies: Vec<&kernel::Body> = trimmed.iter().map(|t| &t.body).collect();
+        let sewn = kernel::stitch(&bodies, 0.0)?;
+        let parts: Vec<&Traced> = trimmed.iter().collect();
+        let sewn = Traced::step(sewn, &parts);
+        if let Some(slot) = st.bodies.get_mut(i) {
+            *slot = ModelBody::traced_new(a.name.clone(), sewn, a.feature);
+        }
+        let gone: Vec<String> = members.iter().skip(1).map(|m| m.1.name.clone()).collect();
+        st.bodies.retain(|x| !gone.contains(&x.name));
+        return Ok(());
+    }
+    for ((j, b, placed, _, _), cut) in members.into_iter().zip(trimmed) {
+        let cut = match placed {
+            Some(m) => {
+                let back = crate::mat_inverse(&m).ok_or_else(|| DocError::Invalid(format!("body `{}`'s placement cannot be inverted", b.name)))?;
+                Traced::step(kernel::transform_matrix(&cut.body, back)?, &[&cut])
+            }
+            None => cut,
+        };
+        if let Some(slot) = st.bodies.get_mut(j) {
+            *slot = ModelBody::traced_new(b.name, cut, b.feature);
+        }
+    }
+    Ok(())
+}
+
+/// `shown` cut by each of `tools` (each with the points it keeps), keeping `picks` of it. One
+/// point keeps its side of each cut. Several keep the regions they lie in once every cut is
+/// made: a region is parted only where one cut runs (the kernel's mutual trim), so cutting all
+/// of `shown` in turn with every point would join again, at the next cut, the pieces an earlier
+/// cut parted. Instead each point is carried through all the cuts alone, keeping only its own
+/// region each time, and the pieces the points end on are sewn into one body. A point on a
+/// piece another point already ended on adds nothing.
+fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], extend: bool) -> Result<Traced> {
+    let cut_through = |mut cut: Traced, keep: kernel::TrimKeep<'_>| -> Result<Traced> {
+        for (tool, tool_picks) in tools {
+            let (kept, _) = kernel::mutual_trim(&cut.body, &tool.body, keep, keep_of(tool_picks), extend)?;
+            cut = Traced::step(kept, &[&cut]);
+        }
+        Ok(cut)
+    };
+    if picks.len() <= 1 {
+        return cut_through(shown.clone(), keep_of(picks));
+    }
+    // Within a few millionths of the surface's size, a point lies on a piece already kept.
+    let tolerance = 4e-6 * shown.body.size().max(1e-9);
+    let mut cells: Vec<Traced> = Vec::new();
+    for p in picks {
+        let on_a_cell = cells.iter().any(|c| (0..c.body.face_count()).any(|f| matches!(c.body.point_lies_on_face(f, *p, tolerance), Ok(Some(_)))));
+        if !on_a_cell {
+            cells.push(cut_through(shown.clone(), kernel::TrimKeep::Regions(std::slice::from_ref(p)))?);
+        }
+    }
+    match cells.len() {
+        0 => Err(DocError::Invalid("pick the side of the surface to keep".into())),
+        1 => cells.pop().ok_or_else(|| DocError::Invalid("pick the side of the surface to keep".into())),
+        _ => {
+            let bodies: Vec<&kernel::Body> = cells.iter().map(|c| &c.body).collect();
+            let sewn = kernel::stitch(&bodies, 0.0)?;
+            let parts: Vec<&Traced> = cells.iter().collect();
+            Ok(Traced::step(sewn, &parts))
+        }
+    }
+}
+
+/// Whether the trimmed surfaces `trimmed` all join into one by their edges: two join when the
+/// stitch of those two alone has a seam between them ([`kernel::sewn_seams`]; a drop in the edge
+/// count where its history can't say, as [`mutual_trim`] decides for two). Every surface must be
+/// reached from the first through such joins. A seam count over all of them at once can't say
+/// this: seams that meet at a corner (three sheets closing it) are one seam there, and several
+/// seams between the same two leave the rest unjoined.
+fn all_joined(trimmed: &[Traced]) -> Result<bool> {
+    let n = trimmed.len();
+    let mut reached = vec![false; n];
+    let mut queue = vec![0];
+    if let Some(r) = reached.first_mut() {
+        *r = true;
+    }
+    while let Some(k) = queue.pop() {
+        for l in 0..n {
+            if reached.get(l).copied().unwrap_or(true) {
+                continue;
+            }
+            let (Some(a), Some(b)) = (trimmed.get(k), trimmed.get(l)) else { continue };
+            let sewn = kernel::stitch(&[&a.body, &b.body], 0.0)?;
+            let met = match kernel::sewn_seams(&sewn) {
+                Ok(seams) => !seams.is_empty(),
+                Err(_) => sewn.edge_count() < a.body.edge_count() + b.body.edge_count(),
+            };
+            if met {
+                if let Some(r) = reached.get_mut(l) {
+                    *r = true;
+                }
+                queue.push(l);
+            }
+        }
+    }
+    Ok(reached.iter().all(|r| *r))
 }
 
 /// Builds a new sheet from the model its picks were made in: with `shown_pick`, the bodies where
