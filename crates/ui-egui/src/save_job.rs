@@ -1948,9 +1948,9 @@ mod tests {
         }
 
         // Export toasts strip `/downloads/` while keeping native paths intact.
-        crate::toolbar::exported(&mut h.app, "/downloads/Flute key.step", &json!({}));
+        crate::toolbar::exported(&mut h.app, "/downloads/Flute key.step", &json!({}), false);
         assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some(("Exported Flute key.step", false)));
-        crate::toolbar::exported(&mut h.app, r"D:\Downloads\Flute key.step", &json!({}));
+        crate::toolbar::exported(&mut h.app, r"D:\Downloads\Flute key.step", &json!({}), false);
         assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some((r"Exported D:\Downloads\Flute key.step", false)));
     }
 
