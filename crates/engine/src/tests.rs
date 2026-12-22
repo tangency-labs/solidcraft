@@ -2264,6 +2264,7 @@ mod blend_fit;
 mod blend_surface_seam_saved;
 mod chamfer_open_rim_saved;
 mod chamfer_two_distance_saved;
+mod coil_touches_rod_saved;
 mod component_frames;
 mod countersink_seat_saved;
 mod curvature_mitre_saved;
