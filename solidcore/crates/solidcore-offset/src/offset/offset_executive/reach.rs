@@ -2847,6 +2847,56 @@ fn quadric_net_piece(
     })
 }
 
+/// The certified upper bound of the reach over a piece of an edge that two nets join along,
+/// each running on into the other (`rows`, [`net::joined_rows`]): their new surfaces hold one
+/// row, the new edge, so every point `p(t)` of the piece is within
+/// `|row − p(t_m)| + |p(t) − p(t_m)|` of it, the second term by the mean-value form. The first
+/// term alone steers the halving. `None` where the nets share no row at the piece's middle:
+/// one of them moved without the other, or they meet at an angle. `rows` carries the rows
+/// from piece to piece, so they are proved one curve once.
+///
+/// # Errors
+///
+/// A cancel.
+fn joined_nets_piece(
+    over: (Dv, Dv),
+    mid: (Dv, Dv),
+    dt: Ivl,
+    (a, b): (&net::Net, &net::Net),
+    rows: &std::cell::Cell<Option<[usize; 2]>>,
+    tolerance: f64,
+) -> Result<Option<PieceBound>> {
+    let (p, at_middle) = (over.0, mid.0);
+    let at = Vec3::new(
+        at_middle.x.v.mid(),
+        at_middle.y.v.mid(),
+        at_middle.z.v.mid(),
+    );
+    let joined = match rows.get() {
+        Some(joined) => joined,
+        None => {
+            let Some(joined) = net::joined_rows(a, b, at, tolerance)? else {
+                return Ok(None);
+            };
+            rows.set(Some(joined));
+            joined
+        }
+    };
+    let Some(distance) = net::joined_row_distance(a, b, joined, at)? else {
+        return Ok(Some(PieceBound::Unknown));
+    };
+    let along = net::length_bound([
+        at_middle.x.v - Ivl::from(at.x) + p.x.d * dt,
+        at_middle.y.v - Ivl::from(at.y) + p.y.d * dt,
+        at_middle.z.v - Ivl::from(at.z) + p.z.d * dt,
+    ]);
+    Ok(Some(PieceBound::Value {
+        upper: round_up(distance + along),
+        lower: distance,
+        crosses: false,
+    }))
+}
+
 /// Two quadrics met in every normal section of an edge piece, proved by the shared
 /// three-equation certificate. The midpoint's root only guides refinement; an unproved
 /// section stays unknown and is subdivided, never classified as apart.
@@ -4141,6 +4191,11 @@ fn kept_straight_edge_corner(
 /// are one surface or parallel (a thread's root cylinder in half-turn pieces) meet a net
 /// in no one point, and the edges' meetings stand.
 ///
+/// Two nets that run on into each other across an edge (a helical wall stored in half-turn
+/// pieces): both hold the row they join along, so where both moved alike the new edge is that
+/// row ([`net::joined_rows`], [`joined_nets_piece`]), and at the edge's end a quadric meets
+/// them where the row, continued, crosses it ([`net::quadric_and_joined_nets_meet`]).
+///
 /// A quadric and a net: the edge's normal section, the plane through `p` across the edge's
 /// tangent, meets both at a point proved by Krawczyk's operator for every section of a piece
 /// of the edge's parameters, on the quadric's own nappe and on the net as built
@@ -4163,7 +4218,7 @@ fn kept_straight_edge_corner(
 /// mean-value form ([`quadric_distance_piece`], [`torus_distance`]).
 ///
 /// Anything else beside an edge or at a vertex where something moves (two curved
-/// quadrics without a certified meeting, a net beside a net, any
+/// quadrics without a certified meeting, a net beside a net it shares no boundary row with, any
 /// three faces at the vertex but those above, even three that all stay, a net
 /// [`net::Net::of`] turns away, a torus beside a net or tangent to its neighbour, moved and
 /// not a ring, or at a vertex with a net, a blend or sweep, a plane not proved on its label,
@@ -4609,8 +4664,37 @@ pub fn local_extension_reach_across(
                     // to within a part of the reach ([`Slack::Part`])
                     pieces_to(&piece, Slack::Part, bounds, pair, surfaces.as_deref())?
                 }
-                (Exact::Torus(_) | Exact::Net(_), Exact::Net(_))
-                | (Exact::Net(_), Exact::Torus(_)) => return Err(uncertified()),
+                (Exact::Torus(_), Exact::Net(_)) | (Exact::Net(_), Exact::Torus(_)) => {
+                    return Err(uncertified())
+                }
+                // two nets that run on into each other across the edge (a helical wall stored
+                // in half-turn pieces, every piece moved): the row they share; two nets that
+                // share none have no certified meeting
+                (Exact::Net(m), Exact::Net(n)) => {
+                    // on the faces in id order: the same from either face
+                    let (m, n) = if own_face <= other_face {
+                        (m, n)
+                    } else {
+                        (n, m)
+                    };
+                    let rows = std::cell::Cell::new(None);
+                    let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                        joined_nets_piece(over, mid, dt, (&**m, &**n), &rows, tolerance)?
+                            .ok_or_else(uncertified)
+                    };
+                    let pair =
+                        EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
+                    let mut surfaces = m.bits();
+                    surfaces.extend(n.bits());
+                    // a moved net's reach to within the move ([`Slack::Attained`])
+                    pieces_to(
+                        &piece,
+                        Slack::Attained,
+                        bounds,
+                        pair,
+                        Some(surfaces.as_slice()),
+                    )?
+                }
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
                     let guess = std::cell::Cell::new(None);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
@@ -5250,7 +5334,8 @@ struct Corner {
 /// The reach and the move at a vertex of the face ([`local_extension_reach`]): where a face
 /// there moves, every face there must be of a class (`class_of`), and the meetings of the
 /// face's surface with every two others (three planes; two planes and a quadric or a net; a
-/// plane, a quadric and a net; a plane and two nets; two quadrics and a net, nowhere for
+/// plane, a quadric and a net; a plane and two nets; a quadric and two nets that share a
+/// boundary row; two quadrics and a net, nowhere for
 /// one or parallel quadrics; a plane and two quadrics, on a kept
 /// straight edge where present and its third's new surface a plane, nowhere for parallel
 /// quadrics, on the radical plane of two
@@ -5506,6 +5591,14 @@ fn corner(
                 }
                 (&[x], [], [m, n]) => {
                     let meeting = net::plane_and_nets_meet(m, n, x.point, x.raw, p)?;
+                    Some(meeting.ok_or_else(refuse)?)
+                }
+                // a quadric and two nets that run on into each other (solidcraft#11377: a
+                // spring's helical walls, stored in half-turn pieces, at the seam between two
+                // of them): where the row the nets share crosses the quadric; nets that share
+                // no row at the vertex stay refused
+                (&[], [q], [m, n]) => {
+                    let meeting = net::quadric_and_joined_nets_meet(m, n, q, p, at.tolerance)?;
                     Some(meeting.ok_or_else(refuse)?)
                 }
                 // two quadrics and a net: where the net crosses the quadrics' meeting; one
