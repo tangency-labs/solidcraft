@@ -10765,6 +10765,117 @@ mod drafts {
         }
     }
 
+    /// 1.5 degrees, radians.
+    const ONE_AND_A_HALF: f64 = 0.026_179_938_779_914_945;
+
+    /// The half x >= 0 of a 40 x 30 profile centred on the origin, extruded from z = -10 to 10,
+    /// its corner at (20, 15) rounded R 3 between the end x = 20 and the wall y = 15: drawn as
+    /// the profile's arc (`drawn`), or sharp and rounded after by a fillet. One half of a block
+    /// parted on the plane x = 0. All of it moved by `at` (the profile's plane through
+    /// (at x, at y, 0), the extrusion about z = at z).
+    fn corner_half(drawn: bool, at: [f64; 3]) -> crate::Body {
+        use crate::prism::extrude_planar_regions;
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+        let v = |x: f64, y: f64| Vec2::new(x, y);
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let segs = if drawn {
+            vec![
+                line(v(0.0, -15.0), v(20.0, -15.0)),
+                line(v(20.0, -15.0), v(20.0, 12.0)),
+                Seg2::Arc {
+                    center: v(17.0, 12.0),
+                    radius: 3.0,
+                    start: 0.0,
+                    sweep: PI / 2.0,
+                },
+                line(v(17.0, 15.0), v(0.0, 15.0)),
+                line(v(0.0, 15.0), v(0.0, -15.0)),
+            ]
+        } else {
+            Loop2::polygon(&[v(0.0, -15.0), v(20.0, -15.0), v(20.0, 15.0), v(0.0, 15.0)]).segs
+        };
+        let region = Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        };
+        let plane = Plane {
+            origin: Vec3::new(at[0], at[1], 0.0),
+            ..Plane::XY
+        };
+        let b = extrude_planar_regions(&plane, &[region], at[2] - 10.0, at[2] + 10.0).unwrap();
+        if !drawn {
+            let corner = super::edge_at(&b, [at[0] + 20.0, at[1] + 15.0, at[2]]);
+            crate::blend::blend(
+                &b,
+                crate::blend::Blend::Round,
+                &[corner],
+                &[3.0],
+                &[],
+                crate::blend::Corners::Filled,
+            )
+            .unwrap();
+        }
+        b
+    }
+
+    /// [`corner_half`]'s walls y = ±15 and z = ±10 drafted by `a` along +x about the plane
+    /// x = n, leaning in going along x (Shrink: n = 0; Enlarge: n = 20), the round put back at
+    /// R 3 against the drafted wall: `(a, n, volume)`, the doubles nearest the closed forms.
+    ///
+    /// With t = tan a and s(x) = (x - n) t, the sharp half's section at x is
+    /// (30 - 2 s)(20 - 2 s), so it is 12000 - 100 S1 + 4 S2 with S1 = t ((20 - n)^2 - n^2) / 2
+    /// and S2 = t^2 ((20 - n)^3 + n^3) / 3. The round runs along z between x = 20 and the wall
+    /// y = 15 - s(x), 90 + a degrees apart inside, and takes off the kite r L (L = r cot(45 + a/2))
+    /// less the sector r^2 (90 - a) / 2: A = 9 (cot(45 + a/2) - (90 - a) / 2) (the angle in
+    /// radians), over the height 2 (10 - s(xbar)) at its centroid's xbar (the height is linear in x).
+    /// The same corner made as a box with its edge filleted drafts to these to about 1e-15
+    /// (the `drawn = false` cases of the test below).
+    const CORNER_HALF_DRAFTED: [(f64, f64, f64); 4] = [
+        (ONE_AND_A_HALF, 0.0, 11_449.103_931_279_513),
+        (ONE_AND_A_HALF, 20.0, 12_494.637_980_342_884),
+        (THREE, 0.0, 10_950.453_969_360_347),
+        (THREE, 20.0, 13_043.185_234_292_092),
+    ];
+
+    /// A corner R 3 drawn as the profile's arc follows its drafted wall as the same corner made
+    /// by a fillet does: [`corner_half`]'s four walls drafted along x, Shrink and Enlarge, 1.5
+    /// and 3 degrees, each body the closed form ([`CORNER_HALF_DRAFTED`]), valid at every check
+    /// level, seven faces; the same far from the origin (moved by (1e4, -2e4, 5e3), which moves
+    /// no volume). The drawn wall's plane is made only as far as the arc (x = 17), so taking the
+    /// round off grows the wall past its plane's extent, and the drafted plane, a copy of it
+    /// turned about its hinge, stopped there too: the move was refused ("its offset's loops
+    /// cross" at the wall; "not a manifold solid"). The fillet's wall keeps the plane the
+    /// profile's sharp corner made.
+    #[test]
+    fn a_corner_drawn_in_the_profile_follows_its_drafted_wall_as_a_fillet_does() {
+        all_fixes();
+        let x = [1.0, 0.0, 0.0];
+        for at in [[0.0; 3], [1e4, -2e4, 5e3]] {
+            for (angle, n, want) in CORNER_HALF_DRAFTED {
+                for drawn in [false, true] {
+                    let b = corner_half(drawn, at);
+                    let o = order(&b);
+                    let walls = [
+                        [10.0, 15.0, 0.0],
+                        [10.0, -15.0, 0.0],
+                        [10.0, 0.0, 10.0],
+                        [10.0, 0.0, -10.0],
+                    ]
+                    .map(|p| super::through(&b, &o, [at[0] + p[0], at[1] + p[1], at[2] + p[2]]));
+                    let what = format!("drawn {drawn}, {angle} about x = {n}, at {at:?}");
+                    let neutral = [at[0] + n, at[1], at[2]];
+                    draft(&b, &o, &walls, neutral, x, x, angle)
+                        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                    let got = volume(&b);
+                    assert!(rel(got, want) < 1e-9, "{what}: {got} {want}");
+                    let report = b.check(crate::CheckLevel::All).unwrap();
+                    assert_eq!(report.failures, 0, "{what}: {}", report.text);
+                    assert_eq!(b.counts().unwrap()[0], 7, "{what}");
+                }
+            }
+        }
+    }
+
     /// solidcraft#33729 (found by SCX's truth catalogue, brett19): the block 20 x 20 x 10 with a
     /// boss r 4 standing on its side x = 20, along x out to x = 23 about (y, z) = (10, 5), the
     /// side drafted by a about z = 0. Drafted, the side is the plane x = 20 - z tan a (positive a
@@ -11714,6 +11825,51 @@ mod drafts {
         let want = 6000.0 - 1000.0 * s;
         assert!((want - 5947.592220717).abs() < 1e-8, "{want}");
         assert!(rel(volume(&ledge), want) < 1e-9, "{}", volume(&ledge));
+    }
+
+    /// The ledge of the test above drawn in the profile: the section 30 x 10 in x and z less the
+    /// 0.02 x 0.02 corner at (30, 10), extruded 20 along y. The side x = 30 is then a face of
+    /// the extrusion, its plane made only as far as the ledge (z = 9.98), where the cut ledge's
+    /// side lies on the block's whole plane. Drafted 3 degrees about z = 0 leaning in, it comes
+    /// in 9.98 s = 0.523 at the ledge, past it, so the ledge comes off whole first and the side
+    /// grows over its place to the top: the body is the cut ledge's, the block with that side
+    /// drafted to its top, 6000 - 1000 s = 5947.592220717 (s = tan 3 degrees).
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+    fn a_side_drafted_past_a_ledge_drawn_in_its_profile_builds_as_past_a_cut_ledge() {
+        use crate::prism::extrude_planar_regions;
+        use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+        all_fixes();
+        let v = |x: f64, z: f64| Vec2::new(x, z);
+        // sketch x = +X, sketch y = +Z: the normal X x Z is -Y, so -20 to 0 along it is y 0 to 20
+        let xz = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::X,
+            y: Vec3::Z,
+        };
+        let section = Region2 {
+            outer: Loop2::polygon(&[
+                v(0.0, 0.0),
+                v(30.0, 0.0),
+                v(30.0, 9.98),
+                v(29.98, 9.98),
+                v(29.98, 10.0),
+                v(0.0, 10.0),
+            ]),
+            holes: vec![],
+        };
+        let ledge = extrude_planar_regions(&xz, &[section], -20.0, 0.0).unwrap();
+        let drawn = volume(&ledge);
+        assert!(rel(drawn, 6000.0 - 0.02 * 0.02 * 20.0) < 1e-12, "{drawn}");
+        let o = order(&ledge);
+        let x30 = super::through(&ledge, &o, [30.0, 10.0, 5.0]);
+        draft(&ledge, &o, &[x30], [0.0; 3], Z, Z, THREE).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(ledge.is_manifold_solid().unwrap());
+        let want = 6000.0 - 1000.0 * TAN_THREE;
+        assert!((want - 5947.592220717).abs() < 1e-8, "{want}");
+        assert!(rel(volume(&ledge), want) < 1e-9, "{}", volume(&ledge));
+        let report = ledge.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{}", report.text);
     }
 
     /// #18252 (stress corpus S3289's pins on a block): a 4 x 3 x 2 block, two pins r 0.145,
