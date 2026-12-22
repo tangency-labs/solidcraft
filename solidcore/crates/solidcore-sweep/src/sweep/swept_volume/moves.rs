@@ -14,8 +14,18 @@ use super::{add, cross, dot, finite, mul, norm, sub, turn, unit, Motion, Refusal
 use crate::eval::geometry::Curve;
 use crate::eval::spline::EvalCurve;
 
-/// Samples of a [`Framed`] curve, for its checks and how fast its frame turns.
-const FRAME_SAMPLES: usize = 1024;
+/// The most turn, radians, one interval of a motion makes ([`Rigid::intervals`]): short enough
+/// that an edge's sweep over it is one-to-one away from its envelope.
+const TURN_PER_INTERVAL: f64 = core::f64::consts::PI / 12.0;
+/// The cosine of half of it.
+const HALF_TURN_COSINE: f64 = 0.991_444_861_373_810_4;
+/// The fewest intervals.
+const LEAST_INTERVALS: usize = 8;
+/// The most intervals.
+const MOST_INTERVALS: usize = 4096;
+/// The largest sine of the angle a [`Framed`] curve's tangent may jump by at a knot, and the
+/// largest gap there as a fraction of the curve's size: rounding's.
+const JUMP: f64 = 1e-8;
 
 /// A rigid motion over the fraction `t` from 0 to 1, as the region a polygon sweeps in its
 /// plane is built from ([`super::planar`]): [`Moves`], or a [`Framed`] curve.
@@ -26,8 +36,15 @@ pub trait Rigid {
     fn back(&self, p: V, t: f64) -> V;
     /// `p` moved by the fraction `t`, and its velocity there (per unit `t`).
     fn at_with_velocity(&self, p: V, t: f64) -> (V, V);
-    /// A bound on how fast it turns, radians per unit `t`.
-    fn turn_rate(&self) -> f64;
+    /// The fractions it is cut at, from 0 to 1, so that between two of them it is smooth and
+    /// turns through at most [`TURN_PER_INTERVAL`]: a bound, not samples. `None` where that
+    /// takes more than [`MOST_INTERVALS`].
+    fn intervals(&self) -> Option<Vec<f64>>;
+    /// The fractions strictly between 0 and 1, each one of [`Rigid::intervals`], where its
+    /// velocity may jump.
+    fn breaks(&self) -> &[f64] {
+        &[]
+    }
     /// Whether it keeps every plane square to `n` on itself: every turn about an axis along
     /// `n`, no move along it.
     fn keeps_plane(&self, n: V) -> bool;
@@ -218,16 +235,27 @@ impl Rigid for CheckedMoves {
     fn at_with_velocity(&self, p: V, t: f64) -> (V, V) {
         self.0.at_with_velocity(p, t)
     }
-    /// Each step turns at its own steady rate, so their sum bounds it.
-    fn turn_rate(&self) -> f64 {
-        self.0
+    /// Each step turns at its own steady rate, so their sum bounds it: even intervals.
+    fn intervals(&self) -> Option<Vec<f64>> {
+        let turning: f64 = self
+            .0
             .steps
             .iter()
             .map(|m| match *m {
                 Motion::Turn { angle, .. } | Motion::Screw { angle, .. } => angle.abs(),
                 Motion::Slide { .. } => 0.0,
             })
-            .sum()
+            .sum();
+        #[allow(clippy::cast_precision_loss)] // a small count
+        let most = MOST_INTERVALS as f64;
+        let needed = (turning / TURN_PER_INTERVAL).ceil();
+        if !needed.is_finite() || needed > most {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // within 0..=most
+        let count = (needed.max(0.0) as usize).max(LEAST_INTERVALS);
+        #[allow(clippy::cast_precision_loss)]
+        Some((0..=count).map(|k| k as f64 / count as f64).collect())
     }
     fn keeps_plane(&self, n: V) -> bool {
         let along = |a: V| norm(cross(a, n)) <= 1e-12 * norm(a);
@@ -252,7 +280,10 @@ pub struct Framed {
     up: V,
     start: V,
     tangent: V,
-    rate: f64,
+    /// Where it is cut ([`Rigid::intervals`]).
+    grid: Vec<f64>,
+    /// Its knots strictly inside the range, as fractions of it.
+    breaks: Vec<f64>,
 }
 
 impl Framed {
@@ -262,8 +293,10 @@ impl Framed {
     /// # Errors
     /// [`Refusal::Motion`] for a curve that is malformed (its knots decreasing among them), has
     /// a weight not above zero, does not lie in a plane square to `up`, or whose tangent
-    /// vanishes anywhere or cannot be shown not to ([`tangent_never_vanishes`]); for an `up` of
-    /// no length.
+    /// vanishes anywhere or cannot be shown not to ([`tangent_never_vanishes`]); for one with a
+    /// gap or a corner at a knot (the frame would jump there, and what the tool sweeps turning
+    /// from one side to the other is not in the motion), or that turns too much to be cut into
+    /// [`MOST_INTERVALS`] intervals ([`turning_grid`]); for an `up` of no length.
     pub fn new(
         degree: usize,
         knots: &[f64],
@@ -308,7 +341,7 @@ impl Framed {
             .map(|p| [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]])
             .collect();
         let curve = EvalCurve::new(degree, knots.to_vec(), ctrl);
-        // the tangent never vanishes anywhere, not only at the samples below
+        // the tangent never vanishes anywhere
         let homogeneous: Vec<[f64; 4]> = points
             .iter()
             .map(|p| {
@@ -324,36 +357,24 @@ impl Framed {
         if !tangent_never_vanishes(&curve, degree, knots, &homogeneous) {
             return Err(Refusal::Motion);
         }
+        if !joins_smoothly(&curve, degree, knots, [r0, r1]) {
+            return Err(Refusal::Motion);
+        }
+        // about a point of its own, so its place far from the origin costs no digits
+        let near = EvalCurve::new(degree, knots.to_vec(), homogeneous);
+        let (grid, breaks) = turning_grid(&near, [r0, r1], up).ok_or(Refusal::Motion)?;
         let mut f = Framed {
             curve,
             range: [r0, r1],
             up,
             start: [0.0; 3],
             tangent: [0.0; 3],
-            rate: 0.0,
+            grid,
+            breaks,
         };
         let (c, d1, _) = f.frame(0.0).ok_or(Refusal::Motion)?;
         f.start = c;
         f.tangent = unit(d1).ok_or(Refusal::Motion)?;
-        // the tangent never vanishes, and how fast the frame turns, from samples
-        let mut rate = 0.0f64;
-        let mut longest = 0.0f64;
-        let mut shortest = f64::INFINITY;
-        for k in 0..=FRAME_SAMPLES {
-            #[allow(clippy::cast_precision_loss)]
-            let t = k as f64 / FRAME_SAMPLES as f64;
-            let (_, d1, d2) = f.frame(t).ok_or(Refusal::Motion)?;
-            let l2 = dot(d1, d1);
-            longest = longest.max(l2);
-            shortest = shortest.min(l2);
-            if l2 > 0.0 {
-                rate = rate.max(dot(cross(d1, d2), up).abs() / l2);
-            }
-        }
-        if !shortest.is_finite() || shortest <= 1e-18 * longest || !rate.is_finite() {
-            return Err(Refusal::Motion);
-        }
-        f.rate = rate;
         Ok(f)
     }
 
@@ -417,12 +438,161 @@ impl Rigid for Framed {
         };
         (q, add(d1, mul(cross(self.up, sub(q, c)), omega)))
     }
-    fn turn_rate(&self) -> f64 {
-        self.rate
+    fn intervals(&self) -> Option<Vec<f64>> {
+        Some(self.grid.clone())
+    }
+    fn breaks(&self) -> &[f64] {
+        &self.breaks
     }
     fn keeps_plane(&self, n: V) -> bool {
         norm(cross(n, self.up)) <= 1e-12 * norm(n)
     }
+}
+
+/// Whether `curve` runs on at every knot strictly inside `range`: no knot there taken more than
+/// `degree` times (the curve may have a gap at one), and its tangents' directions either side
+/// within [`JUMP`] of each other.
+fn joins_smoothly(curve: &EvalCurve, degree: usize, knots: &[f64], range: [f64; 2]) -> bool {
+    let inner: Vec<f64> = knots
+        .iter()
+        .copied()
+        .filter(|&k| k > range[0] && k < range[1])
+        .collect();
+    // the knots do not decrease, so those equal are together
+    if inner
+        .iter()
+        .zip(inner.iter().skip(degree))
+        .any(|(a, b)| a == b)
+    {
+        return false;
+    }
+    inner.iter().all(|&k| {
+        let Some((l, r)) = curve.sides(k) else {
+            return false;
+        };
+        let (Some(a), Some(b)) = (unit([l.x, l.y, l.z]), unit([r.x, r.y, r.z])) else {
+            return false;
+        };
+        dot(a, b) > 0.0 && norm(cross(a, b)) <= JUMP
+    })
+}
+
+/// Whether the tangent of the rational Bézier curve through `pts` (homogeneous, each with a
+/// bound on its coordinates' rounding, as [`EvalCurve::bezier`] gives) stays within
+/// half of [`TURN_PER_INTERVAL`] of one direction, shown by its control points: `c′ = g / w²`
+/// with `g = w A′ − w′ A`, a polynomial whose Bernstein coefficients the products of `A`'s and
+/// `A′`'s make, and `g` is everywhere a mean of those, so it lies in any cone they all lie in.
+/// A coefficient not well clear of rounding shows nothing.
+fn turns_little(pts: &[([f64; 4], [f64; 4])], up: V) -> bool {
+    let largest = |v: &mut dyn Iterator<Item = f64>| v.fold(0.0f64, |m, x| m.max(x.abs()));
+    let rounding = largest(&mut pts.iter().flat_map(|(_, e)| e.iter().copied()));
+    let size = largest(&mut pts.iter().flat_map(|(a, _)| a.iter().copied()));
+    let pts: Vec<[f64; 4]> = pts.iter().map(|(a, _)| *a).collect();
+    let p = pts.len().saturating_sub(1);
+    if p == 0 {
+        return false;
+    }
+    // the binomial coefficients of one row
+    let row = |n: usize| -> Vec<f64> {
+        let mut out = vec![1.0];
+        for _ in 0..n {
+            let mut next = vec![1.0];
+            next.extend(out.windows(2).map(|w| w.iter().sum::<f64>()));
+            next.push(1.0);
+            out = next;
+        }
+        out
+    };
+    let (of_a, of_d, of_g) = (row(p), row(p - 1), row(2 * p - 1));
+    let mut g = vec![[0.0f64; 3]; 2 * p];
+    for ((i, a), ca) in pts.iter().enumerate().zip(&of_a) {
+        for ((j, w), cd) in pts.windows(2).enumerate().zip(&of_d) {
+            let (Some(&from), Some(&to)) = (w.first(), w.get(1)) else {
+                return false;
+            };
+            let (Some(sum), Some(cg)) = (g.get_mut(i + j), of_g.get(i + j)) else {
+                return false;
+            };
+            let weight = to[3] - from[3];
+            let by = ca * cd / cg;
+            for ((s, x), (y, z)) in sum.iter_mut().zip(a).zip(from.iter().zip(&to)) {
+                *s += by * (a[3] * (z - y) - weight * x);
+            }
+        }
+    }
+    // in the curve's plane: what lies along `up` is rounding
+    let g: Vec<V> = g.iter().map(|&v| sub(v, mul(up, dot(v, up)))).collect();
+    let (Some(first), Some(last)) = (
+        g.first().and_then(|&v| unit(v)),
+        g.last().and_then(|&v| unit(v)),
+    ) else {
+        return false;
+    };
+    let Some(middle) = unit(add(first, last)) else {
+        return false;
+    };
+    // each coefficient is a mean of `w (b − a) − (w_b − w_a) a`: eight products, each off by at
+    // most the size times the rounding, and a thousandth of that in direction is let pass
+    let least = 8e3 * size * rounding;
+    g.iter()
+        .all(|&v| norm(v) > least && dot(v, middle) >= HALF_TURN_COSINE * norm(v))
+}
+
+/// The fractions of `range` the `curve` is cut at so that its tangent turns through at most
+/// [`TURN_PER_INTERVAL`] between two of them, and those of them that are knots inside the
+/// range. Every knot span is cut on its own (what one span turns through says nothing of the
+/// next) and its pieces halved until [`turns_little`] shows it of each. `None` past
+/// [`MOST_INTERVALS`].
+fn turning_grid(curve: &EvalCurve, range: [f64; 2], up: V) -> Option<(Vec<f64>, Vec<f64>)> {
+    let spans: Vec<(f64, f64)> = curve
+        .knots()
+        .windows(2)
+        .filter_map(|w| Some((*w.first()?, *w.get(1)?)))
+        .filter(|&(a, b)| b > a && a >= range[0] && b <= range[1])
+        .collect();
+    let whole = range[1] - range[0];
+    let fraction = |u: f64| (u - range[0]) / whole;
+    // the fewest pieces of a span, so that they are at least the fewest in all
+    let mut least = 1usize;
+    while least.saturating_mul(spans.len()) < LEAST_INTERVALS {
+        least += 1;
+    }
+    let mut grid = vec![0.0];
+    let mut breaks = Vec::new();
+    for (index, &(a, b)) in spans.iter().enumerate() {
+        if index > 0 {
+            breaks.push(fraction(a));
+        }
+        #[allow(clippy::cast_precision_loss)] // small counts
+        let at = |k: usize| {
+            if k == least {
+                b
+            } else {
+                a + (b - a) * (k as f64 / least as f64)
+            }
+        };
+        // pieces to do, last first
+        let mut todo: Vec<(f64, f64)> = (0..least).rev().map(|k| (at(k), at(k + 1))).collect();
+        while let Some((lo, hi)) = todo.pop() {
+            if grid.len() + todo.len() > MOST_INTERVALS {
+                return None;
+            }
+            if turns_little(&curve.bezier(lo, hi)?, up) {
+                grid.push(if hi >= range[1] { 1.0 } else { fraction(hi) });
+                continue;
+            }
+            let m = 0.5 * (lo + hi);
+            if !(lo < m && m < hi) {
+                return None;
+            }
+            todo.push((m, hi));
+            todo.push((lo, m));
+        }
+    }
+    // fractions that rounding brings together are no intervals
+    grid.windows(2)
+        .all(|w| matches!(w, [x, y] if x < y))
+        .then_some((grid, breaks))
 }
 
 /// The most samples of one knot span [`tangent_never_vanishes`] takes.
@@ -600,7 +770,7 @@ pub fn path(moves: &Moves, p: V, tolerance: f64) -> Result<(Curve, f64), Refusal
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A point turned half a turn about z while slid 25 along x (brep-bench
@@ -777,6 +947,87 @@ mod tests {
             [u0 * u0, -2.0 * u0, 1.0, 0.0],
         ]);
         assert!(Framed::new(3, &knots, &smooth, [0.0, 0.0, 1.0]).is_ok());
+    }
+
+    /// Four quarter arcs of a circle of `radius` from the origin, x their first tangent, after a
+    /// line of 2 and before one of `run`: degree 2, its knots by length.
+    pub(crate) fn line_loop_line(radius: f64, run: f64) -> (Vec<f64>, Vec<[f64; 4]>) {
+        let w = crate::math::det::sqrt(0.5);
+        let line = |a: f64, b: f64| [[0.5 * (a + b), 0.0, 0.0, 1.0], [b, 0.0, 0.0, 1.0]];
+        let mut points = vec![[-2.0, 0.0, 0.0, 1.0]];
+        points.extend(line(-2.0, 0.0));
+        for [x, y, k] in [
+            [1.0, 0.0, w],
+            [1.0, 1.0, 1.0],
+            [1.0, 2.0, w],
+            [0.0, 2.0, 1.0],
+            [-1.0, 2.0, w],
+            [-1.0, 1.0, 1.0],
+            [-1.0, 0.0, w],
+            [0.0, 0.0, 1.0],
+        ] {
+            points.push([x * radius, y * radius, 0.0, k]);
+        }
+        points.extend(line(0.0, run));
+        let quarter = 0.5 * core::f64::consts::PI * radius;
+        let mut at = 0.0;
+        let mut knots = vec![0.0; 3];
+        for l in [2.0, quarter, quarter, quarter, quarter, run] {
+            at += l;
+            knots.extend([at, at]);
+        }
+        knots.push(at);
+        (knots, points)
+    }
+
+    /// Between two of a frame's intervals its tangent turns through at most 15°, however short
+    /// the stretch it turns in: here a whole turn in a 13 000th of the path, between two of
+    /// 1024 even samples, which saw no turn at all. Each quarter arc needs six.
+    #[test]
+    fn a_frame_s_intervals_bound_its_turn_in_a_short_loop() {
+        for (radius, run) in [(0.05, 4000.0), (0.01, 1000.0), (0.02, 1000.0), (3.0, 2.0)] {
+            let (knots, points) = line_loop_line(radius, run);
+            let f = Framed::new(2, &knots, &points, [0.0, 0.0, 1.0]).unwrap();
+            let grid = f.intervals().unwrap();
+            assert_eq!((grid[0], grid[grid.len() - 1]), (0.0, 1.0));
+            assert_eq!(f.breaks().len(), 5);
+            assert!(f.breaks().iter().all(|b| grid.contains(b)));
+            let mut whole = 0.0;
+            for w in grid.windows(2) {
+                let end = w[1] - 1e-9 * (w[1] - w[0]);
+                let (a, b) = (f.frame(w[0]).unwrap().1, f.frame(end).unwrap().1);
+                let (a, b) = (unit(a).unwrap(), unit(b).unwrap());
+                let turned = crate::math::det::asin(dot(cross(a, b), f.up));
+                assert!(turned.abs() <= TURN_PER_INTERVAL + 1e-9, "{turned}");
+                assert!(dot(a, b) > 0.9);
+                whole += turned;
+            }
+            let round = 2.0 * core::f64::consts::PI;
+            assert!((whole - round).abs() <= 1e-6, "{radius}: {whole}");
+        }
+    }
+
+    /// A path with a corner (two lines square to each other) would make its frame jump: refused.
+    /// One whose lines run on is not.
+    #[test]
+    fn a_path_with_a_corner_is_refused() {
+        let knots = [0.0, 0.0, 0.5, 1.0, 1.0];
+        let to = |end: [f64; 4]| {
+            let points = [[0.0, 0.0, 0.0, 1.0], [5.0, 0.0, 0.0, 1.0], end];
+            Framed::new(1, &knots, &points, [0.0, 0.0, 1.0]).err()
+        };
+        assert_eq!(to([5.0, 5.0, 0.0, 1.0]), Some(Refusal::Motion));
+        assert_eq!(to([5.0, 1e-3, 0.0, 1.0]), Some(Refusal::Motion));
+        assert_eq!(to([0.0, 0.0, 0.0, 1.0]), Some(Refusal::Motion));
+        assert_eq!(to([9.0, 0.0, 0.0, 1.0]), None);
+        // a gap: the knot between taken more often than the degree
+        let points =
+            [[0.0, 1.0], [5.0, 1.0], [6.0, 1.0], [9.0, 1.0]].map(|[x, w]| [x, 0.0, 0.0, w]);
+        let knots = [0.0, 0.0, 0.5, 0.5, 1.0, 1.0];
+        assert_eq!(
+            Framed::new(1, &knots, &points, [0.0, 0.0, 1.0]).err(),
+            Some(Refusal::Motion)
+        );
     }
 
     /// A screw's axis is made unit too, so its rise is along the unit axis.

@@ -25,13 +25,8 @@ use super::{cross, dot, norm, sub, Refusal, V};
 const VANISHING: f64 = 1e-9;
 /// The step either side of a time where an edge's Jacobians vanish together.
 const LIMIT_STEP: f64 = 1e-6;
-/// The most turn, radians, one interval of the motion makes (summed over its turning steps):
-/// short enough that an edge's sweep over it is one-to-one away from its envelope.
-const TURN_PER_INTERVAL: f64 = core::f64::consts::PI / 12.0;
-/// The fewest intervals.
-const LEAST_INTERVALS: usize = 8;
-/// The most intervals.
-const MOST_INTERVALS: usize = 4096;
+/// How long before a break of the motion a stretch that ends at it is looked at.
+const BEFORE_BREAK: f64 = 1e-14;
 /// Samples of an edge's `e × v` at its ends over one interval, before each sign change is
 /// bisected.
 const SIGN_SAMPLES: usize = 64;
@@ -93,6 +88,15 @@ impl Plane {
     }
     fn flat_vector(&self, v: V) -> P2 {
         [dot(v, self.x), dot(v, self.y)]
+    }
+}
+
+/// The index after `i` round a loop of `n`.
+pub(super) fn after(i: usize, n: usize) -> usize {
+    if i + 1 < n {
+        i + 1
+    } else {
+        0
     }
 }
 
@@ -308,28 +312,18 @@ pub fn region_loops_of(
         return Err(Refusal::Motion);
     }
     let flat = Flat { moves, plane };
-    let turning = moves.turn_rate();
-    // past the most intervals, one would turn further than its edges' sweeps stay one-to-one:
-    // refused, not cut into too few
-    #[allow(clippy::cast_precision_loss)] // a small count
-    let most = MOST_INTERVALS as f64;
-    let needed = (turning / TURN_PER_INTERVAL).ceil();
-    if !needed.is_finite() || needed > most {
-        return Err(Refusal::Motion);
-    }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // within 0..=most
-    let count = (needed.max(0.0) as usize).clamp(LEAST_INTERVALS, MOST_INTERVALS);
-    #[allow(clippy::cast_precision_loss)]
-    let grid: Vec<f64> = (0..=count).map(|k| k as f64 / count as f64).collect();
+    // refused past the most intervals: one would turn further than its edges' sweeps stay
+    // one-to-one
+    let grid = moves.intervals().ok_or(Refusal::Motion)?;
     let corners = polygon.len();
     let mut error = 0.0f64;
     let mut curves: Vec<Vec<Seg>> = Vec::new();
     // each edge's cuts: where its envelope reaches either end
-    let mut edge_cuts: Vec<Vec<f64>> = Vec::with_capacity(corners);
+    let mut edge_cuts: Vec<Vec<f64>> = Vec::new();
     for i in 0..corners {
         let (a, b) = (
             *polygon.get(i).ok_or(Refusal::SurfaceKind)?,
-            *polygon.get((i + 1) % corners).ok_or(Refusal::SurfaceKind)?,
+            *polygon.get(after(i, corners)).ok_or(Refusal::SurfaceKind)?,
         );
         let mut cuts = Vec::new();
         for end in 0..2 {
@@ -343,7 +337,7 @@ pub fn region_loops_of(
     for i in 0..corners {
         let (a, b) = (
             *polygon.get(i).ok_or(Refusal::SurfaceKind)?,
-            *polygon.get((i + 1) % corners).ok_or(Refusal::SurfaceKind)?,
+            *polygon.get(after(i, corners)).ok_or(Refusal::SurfaceKind)?,
         );
         // a motion that ends where it starts (a planet's whole turn) leaves the polygon where it
         // began: its end is its start, taken once
@@ -357,7 +351,7 @@ pub fn region_loops_of(
             // it back onto itself, its corners changed round) is that edge, taken once
             let on_start = |p: P2| {
                 (0..corners).any(|k| {
-                    let (Some(&c), Some(&d)) = (polygon.get(k), polygon.get((k + 1) % corners))
+                    let (Some(&c), Some(&d)) = (polygon.get(k), polygon.get(after(k, corners)))
                     else {
                         return false;
                     };
@@ -380,6 +374,39 @@ pub fn region_loops_of(
             }
         }
     }
+    // where the motion's velocity jumps, an edge's envelope may jump along it: what lies between
+    // is swept by the edge at that instant alone, and may bound the region
+    for &t in moves.breaks() {
+        for i in 0..corners {
+            let (a, b) = (
+                *polygon.get(i).ok_or(Refusal::SurfaceKind)?,
+                *polygon.get(after(i, corners)).ok_or(Refusal::SurfaceKind)?,
+            );
+            let feet = [
+                flat.envelope(a, b, t - BEFORE_BREAK),
+                flat.envelope(a, b, t),
+            ];
+            let jumps = match feet {
+                [Some(l), Some(r)] => (l - r).abs() * dist2(a, b) > tolerance,
+                [None, None] => false,
+                _ => true,
+            };
+            if !jumps {
+                continue;
+            }
+            let mut stops = vec![0.0, 1.0];
+            stops.extend(feet.iter().flatten().copied());
+            stops.sort_by(f64::total_cmp);
+            let points: Vec<P2> = stops.iter().map(|&s| flat.at(lerp2(a, b, s), t)).collect();
+            curves.push(
+                points
+                    .windows(2)
+                    .filter_map(|w| Some(Seg::Line(*w.first()?, *w.get(1)?)))
+                    .filter(|s| !matches!(s, Seg::Line(p, q) if dist2(*p, *q) <= tolerance))
+                    .collect(),
+            );
+        }
+    }
     // each corner's path, broken at the grid and where an envelope reaches it
     for v in 0..corners {
         let q = *polygon.get(v).ok_or(Refusal::SurfaceKind)?;
@@ -387,7 +414,7 @@ pub fn region_loops_of(
         breaks.extend(edge_cuts.get(v).into_iter().flatten().copied());
         breaks.extend(
             edge_cuts
-                .get((v + corners - 1) % corners)
+                .get(if v == 0 { corners - 1 } else { v - 1 })
                 .into_iter()
                 .flatten()
                 .copied(),
@@ -414,11 +441,14 @@ pub fn region_loops_of(
     for (i, cuts) in edge_cuts.iter().enumerate() {
         let (a, b) = (
             *polygon.get(i).ok_or(Refusal::SurfaceKind)?,
-            *polygon.get((i + 1) % corners).ok_or(Refusal::SurfaceKind)?,
+            *polygon.get(after(i, corners)).ok_or(Refusal::SurfaceKind)?,
         );
         let mut stops = vec![0.0];
         stops.extend(cuts.iter().copied());
+        // where the motion's velocity jumps the envelope may too, or start or end
+        stops.extend(moves.breaks().iter().copied());
         stops.push(1.0);
+        stops.sort_by(f64::total_cmp);
         // the Jacobians' difference at its largest over the motion, the scale below which
         // the fraction along the edge is a ratio of two vanishing numbers
         let scale = grid.iter().fold(0.0f64, |m, &t| {
@@ -474,7 +504,14 @@ pub fn region_loops_of(
                     *m.first().ok_or(Refusal::Motion)?,
                     *m.get(1).ok_or(Refusal::Motion)?,
                 );
-                let (c, e) = fitted(&env, s0, s1, tolerance).ok_or(Refusal::Motion)?;
+                // up to a break, not at it: there the motion is already the next stretch's
+                let last = if moves.breaks().contains(&s1) {
+                    s1 - BEFORE_BREAK
+                } else {
+                    s1
+                };
+                let up_to = |t: f64| env(t.min(last));
+                let (c, e) = fitted(&up_to, s0, s1, tolerance).ok_or(Refusal::Motion)?;
                 error = error.max(e);
                 curve.extend(c);
             }
@@ -485,7 +522,7 @@ pub fn region_loops_of(
         &flat,
         polygon,
         &curves,
-        count,
+        &grid,
         100.0 * tolerance,
         20.0 * tolerance,
     )
@@ -526,7 +563,7 @@ pub fn regions_of(loops: &[Vec<Seg>]) -> Result<Vec<(usize, Vec<usize>)>, Refusa
     let area = |p: &[P2]| -> f64 {
         let mut a = 0.0;
         for (i, q) in p.iter().enumerate() {
-            if let Some(r) = p.get((i + 1) % p.len()) {
+            if let Some(r) = p.get(after(i, p.len())) {
                 a += cross2(*q, *r);
             }
         }
@@ -535,7 +572,7 @@ pub fn regions_of(loops: &[Vec<Seg>]) -> Result<Vec<(usize, Vec<usize>)>, Refusa
     let contains = |p: &[P2], q: P2| -> bool {
         let mut inside = false;
         for (i, a) in p.iter().enumerate() {
-            let Some(b) = p.get((i + 1) % p.len()) else {
+            let Some(b) = p.get(after(i, p.len())) else {
                 continue;
             };
             if (a[1] > q[1]) != (b[1] > q[1]) {
@@ -710,6 +747,45 @@ mod tests {
         (moves, plane, square)
     }
 
+    /// A square [d, d + 2] × [−1, 1] turned a whole turn about the origin sweeps the annulus
+    /// between d and √((d + 2)² + 1), its area π(4d + 5). The hole is cut into pieces each some
+    /// d/15 long: from shorter than the joining tolerance (`100 × 4.5e-7`), through shorter than
+    /// the gap a join may have (ten of it), to longer. It is built or the region refused, never
+    /// filled in; from a hole whose pieces are longer than the joining tolerance on, built.
+    #[test]
+    fn a_small_hole_is_built_or_refused_never_filled_in() {
+        let (tolerance, eps) = (4.5e-7, 4.5e-5);
+        let moves = Moves {
+            steps: vec![Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                angle: 2.0 * core::f64::consts::PI,
+            }],
+        };
+        let (_, plane, _) = square_turned();
+        for k in [3.0, 8.0, 14.0, 17.0, 25.0, 44.0, 100.0, 150.0, 160.0, 400.0] {
+            let d = k * eps;
+            let square = [[d, -1.0], [d + 2.0, -1.0], [d + 2.0, 1.0], [d, 1.0]];
+            match region_loops(&moves, plane, &square, tolerance) {
+                Ok((loops, _)) => {
+                    assert_eq!(loops.len(), 2, "{k}");
+                    // the holes' area alone, so a small one is not lost in the whole's rounding
+                    let hole: f64 = loops
+                        .iter()
+                        .map(|lp| loops_area(std::slice::from_ref(lp)))
+                        .filter(|a| *a < 0.0)
+                        .sum();
+                    let exact = -core::f64::consts::PI * d * d;
+                    assert!((hole / exact - 1.0).abs() <= 0.05, "{k}: {hole} {exact}");
+                }
+                Err(e) => {
+                    assert_eq!(e, Refusal::Region, "{k}");
+                    assert!(k < 20.0, "{k} refused");
+                }
+            }
+        }
+    }
+
     /// A plane whose axes are not unit (skewing `flat` and `lift`), or nearly parallel (its
     /// normal near zero, so any motion would pass as keeping it), is refused, not built from.
     #[test]
@@ -818,5 +894,66 @@ mod tests {
             region_loops(&spun, plane, &square, 1e-7).err(),
             Some(Refusal::Motion)
         );
+    }
+
+    /// A 3 × 1.6 key carried along a line of 2, a whole tangent loop of radius `r` and a line of
+    /// `run`: in the loop it turns right round, so its region reaches past the strip
+    /// `(2 + run + 3) × 1.6` it fills without the loop. That a turn too quick for even samples was
+    /// missed gave the strip: the region has the turn in it, or is refused. For `r` 0.05 and
+    /// `run` 6 it is built, its area by an independent count of cell centres (cells of 0.005 and
+    /// 0.0025, 8000 and 16000 places round the loop) 21.6290 and 21.6283.
+    #[test]
+    fn a_key_turned_in_a_short_loop_is_never_the_plain_strip() {
+        let (_, plane, _) = square_turned();
+        let key = [[-3.5, -0.8], [-0.5, -0.8], [-0.5, 0.8], [-3.5, 0.8]];
+        for (r, run) in [(0.05, 4000.0), (0.01, 1000.0), (0.02, 1000.0), (0.05, 6.0)] {
+            let (knots, points) = super::super::moves::tests::line_loop_line(r, run);
+            let f = super::super::moves::Framed::new(2, &knots, &points, [0.0, 0.0, 1.0]).unwrap();
+            match region_loops_of(&f, plane, &key, 1e-7 * run) {
+                Ok((loops, _)) => {
+                    let over = loops_area(&loops) - (run + 5.0) * 1.6;
+                    assert!((over - 4.0287).abs() <= 2e-3, "{r} {run}: {over}");
+                }
+                Err(e) => {
+                    assert_eq!(e, Refusal::Region, "{r} {run}");
+                    assert!(run > 6.0, "{r} {run} refused");
+                }
+            }
+        }
+    }
+
+    /// The same key carried along a line of 8, a quarter arc of radius `r` tangent to it and a
+    /// line of 8. The lines add 8 × 1.6 each to what the arc sweeps, `∫ ρ (π/2 + 2 asin(x(ρ)/ρ))
+    /// dρ` from `r − 0.8` to `√(1.5² + (r + 0.8)²)`, `x(ρ) = min(1.5, √(ρ² − (r − 0.8)²))`, by
+    /// Simpson's rule. The near edge's envelope starts and ends at the arc's knots, where the
+    /// frame's turning does.
+    #[test]
+    fn a_key_carried_along_a_line_an_arc_and_a_line() {
+        let (_, plane, _) = square_turned();
+        let key = [[-1.5, -0.8], [1.5, -0.8], [1.5, 0.8], [-1.5, 0.8]];
+        let w = crate::math::det::sqrt(0.5);
+        for (r, area) in [
+            (10.0, 57.507_423_2),
+            (3.0, 40.281_756_6),
+            (1.0, 35.794_533_1),
+        ] {
+            let quarter = 0.5 * core::f64::consts::PI * r;
+            let points = [
+                [0.0, 0.0, 0.0, 1.0],
+                [4.0, 0.0, 0.0, 1.0],
+                [8.0, 0.0, 0.0, 1.0],
+                [8.0 + r, 0.0, 0.0, w],
+                [8.0 + r, r, 0.0, 1.0],
+                [8.0 + r, r + 4.0, 0.0, 1.0],
+                [8.0 + r, r + 8.0, 0.0, 1.0],
+            ];
+            let (a, b, c) = (8.0, 8.0 + quarter, 16.0 + quarter);
+            let knots = [0.0, 0.0, 0.0, a, a, b, b, c, c, c];
+            let f = super::super::moves::Framed::new(2, &knots, &points, [0.0, 0.0, 1.0]).unwrap();
+            let (loops, _) = region_loops_of(&f, plane, &key, 1e-6).unwrap();
+            assert_eq!(loops.len(), 1, "{r}");
+            let got = loops_area(&loops);
+            assert!((got - area).abs() <= 1e-5, "{r}: {got}");
+        }
     }
 }

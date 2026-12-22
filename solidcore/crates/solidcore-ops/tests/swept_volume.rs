@@ -2129,6 +2129,33 @@ fn a_square_bar_turned_a_whole_turn_sweeps_an_annulus() {
     );
 }
 
+/// The same bar 0.002 and 0.01 from the axis: the hole the turn leaves is far smaller than the
+/// bar, its boundary cut into pieces shorter than the gap a join may have, and is kept. With
+/// `d` its radius, volume `2π (4d + 5)` and area that plus `4π (√((d + 2)² + 1) + d)`: filled
+/// in, the area would be `4πd + 2πd²` off, over 1e-4 of it.
+#[test]
+fn a_bar_turned_close_to_its_axis_keeps_the_small_hole() {
+    for d in [0.002, 0.01] {
+        let bar = make_box([d, -1.0, 0.0], [2.0, 2.0, 2.0]).unwrap();
+        let moves = Moves {
+            steps: vec![Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                angle: TAU,
+            }],
+        };
+        let swept = swept_volume_moved(&bar, &moves).unwrap();
+        let ends = 2.0 * PI * (4.0 * d + 5.0);
+        let outer = det::sqrt((d + 2.0) * (d + 2.0) + 1.0);
+        matches(
+            "square bar turned close to its axis",
+            &swept,
+            ends,
+            ends + 4.0 * PI * (outer + d),
+        );
+    }
+}
+
 /// swept/plus-cut-wheel: a wheel (radius 40 about the vertical line through (−50, 0), z from −8
 /// to −2) cut by a plus (four arms 30 long and 8 wide, z from −10 to 0) turning about the z axis
 /// while the wheel turns two thirds as fast the other way: seen from the wheel, the plus turns
