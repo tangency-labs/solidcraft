@@ -1737,6 +1737,29 @@ fn bodies_of_one_component_get_components_first() {
     assert!(near(place(&s, "Body2", Vec3::new(25.0, 5.0, 0.0)), Vec3::new(5.0, 5.0, 10.0)));
 }
 
+/// A joint refused as it is made says which command was called: `joint.as_built` and
+/// `assembly.constraint.create` make theirs the way `joint.create` does, and their refusals read
+/// "invalid parameters for `joint.create`".
+#[test]
+fn a_joint_refused_as_it_is_made_names_the_command_that_made_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]}));
+    let faces = json!({"type": "mate", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}});
+    let e = s.execute("assembly.constraint.create", &faces).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("`assembly.constraint.create`") && !e.contains("joint.create"), "{e}");
+    run(&mut s, "component.from_bodies", json!({"bodies": ["Body1", "Body2"]}));
+    let one = occ(&s, "Body1");
+    let e = s.execute("joint.as_built", &json!({"type": "rigid", "a": one, "b": one})).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("`joint.as_built`") && e.contains("two different occurrences") && !e.contains("joint.create"), "{e}");
+    let e = s.execute(
+        "joint.create",
+        &json!({"type": "rigid", "a": {"occurrence": one, "point": [0, 0, 0]}, "b": {"occurrence": one, "point": [1, 0, 0]}}),
+    );
+    let e = e.map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("`joint.create`") && e.contains("two different occurrences"), "{e}");
+}
+
 /// #26373: a joint between two parts nothing fixed reaches still places them when another,
 /// anchored, joint exists: each joined group no fixed part reaches keeps its own first joint's
 /// A side, so the joint is enforced instead of silently holding nothing while looking solved.
@@ -2781,6 +2804,32 @@ fn a_loop_through_a_ball_joint_at_rest_drives() {
     }
 }
 
+/// `joint.list` and `joint.inspect` give what they report for reading as the joints' values are
+/// given (#10747): a tilt of 30 degrees, and a link's offset of 30 degrees, read 30 and not
+/// 29.999999999999996.
+#[test]
+fn a_tilt_and_a_links_offset_are_read_back_as_they_were_typed() {
+    let mut s = Session::default();
+    part(&mut s, "Ground", [-1.0, -1.0, 0.0]);
+    let g = occ(&s, "Ground");
+    run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+    for (name, x) in [("Dial", 10.0), ("Rocker", 20.0), ("Lean", 30.0)] {
+        part(&mut s, name, [x - 1.0, -1.0, 0.0]);
+    }
+    pin(&mut s, "revolute", "Dial", "Ground", "Dial", Vec3::new(10.0, 0.0, 0.0), Vec3::Z);
+    pin(&mut s, "revolute", "Rocker", "Ground", "Rocker", Vec3::new(20.0, 0.0, 0.0), Vec3::Z);
+    run(&mut s, "joint.motion_link", json!({"a": "Dial", "b": "Rocker", "ratio": 0.3, "offset": 30}));
+    let at = |o: &str| json!({"occurrence": o, "point": [30, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]});
+    run(&mut s, "joint.create", json!({"type": "angle", "name": "Tilt", "a": at("Ground"), "b": at("Lean"), "angle": 30, "flip": true}));
+    let list = run(&mut s, "joint.list", json!({}));
+    assert_eq!(list["links"][0]["offset"], json!(30.0), "{list}");
+    assert_eq!(list["links"][0]["ratio"], json!(0.3), "{list}");
+    let r = run(&mut s, "joint.inspect", json!({"joint": "Tilt"}));
+    assert_eq!(r["joints"][0]["angle"], json!(30.0), "{r}");
+    let r = run(&mut s, "joint.inspect", json!({"joint": "Rocker"}));
+    assert_eq!(r["joints"][0]["links"][0]["offset"], json!(30.0), "{r}");
+}
+
 /// A link that turns the rocker 100 times as far as its dial: a small turn of the dial is a full
 /// turn of the rocker, which it can't make.
 #[test]
@@ -2871,6 +2920,7 @@ fn a_turn_carried_in_by_any_link_is_followed() {
         coupling: None,
         lift: Vec::new(),
         carried_cam: false,
+        offset_expr: None,
     });
     let r = run(&mut s, "joint.drive", json!({"joint": "A", "value": 720}));
     assert!(r["stopped_by_loop"].is_object(), "{r}");
@@ -2900,6 +2950,7 @@ fn a_loop_value_moves_through_whichever_link_carries_it() {
         coupling: None,
         lift: Vec::new(),
         carried_cam: false,
+        offset_expr: None,
     });
     let r = run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 60}));
     assert!(r["stopped_by_loop"].is_null() && r["conflicts"].as_array().map(Vec::len) == Some(0), "{r}");
@@ -3102,6 +3153,134 @@ fn hinged() -> Session {
 
 fn joint(s: &Session, name: &str) -> u64 {
     s.doc.assembly.joints.iter().find(|j| j.name == name).map(|j| j.id).unwrap()
+}
+
+/// #32824: even with no joints, the Joints folder controls the named origins. Their own eyes
+/// survive saving and undo independently of the folder and of the construction geometry.
+#[test]
+fn joint_origin_visibility_is_saved_undone_and_cleared_on_delete() {
+    let (dir, path) = temp_design("origins", "json");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20, "width":20, "height":10}));
+    let name = "Joint Origin1";
+    run(&mut s, "joint.origin", json!({"face":[0,0,10]}));
+    assert!(s.doc.assembly.joints.is_empty() && s.joint_origin_visible(name));
+
+    let show = "browser.visibility";
+    let undo = s.undo.len();
+    let hidden = run(&mut s, show, json!({"folder":"joints", "visible":false}));
+    assert_eq!(hidden["changed"], 1);
+    assert_eq!(hidden["visibility"]["hidden_joint_origins"], json!([name]));
+    assert!(!s.joint_origin_visible(name));
+    let again = run(&mut s, show, json!({"items":[name], "visible":false}));
+    assert_eq!(again["changed"], 0);
+    assert_eq!(s.undo.len(), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.joint_origin_visible(name));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(!s.joint_origin_visible(name));
+
+    run(&mut s, "file.save", json!({"path":path}));
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "doc.open", json!({"path":path}));
+    assert!(!s.joint_origin_visible(name));
+    assert_eq!(run(&mut s, show, json!({"joints":[name], "visible":true}))["changed"], 1);
+    run(&mut s, show, json!({"folder":"all", "visible":false}));
+    assert!(!s.joint_origin_visible(name));
+    run(&mut s, show, json!({"folder":"all", "visible":true}));
+    assert!(s.joint_origin_visible(name));
+
+    run(&mut s, show, json!({"items":[name], "visible":false}));
+    s.selection.push(crate::Sel::JointOrigin { name: name.into() });
+    run(&mut s, "joint.delete", json!({"origin":name}));
+    assert!(s.visibility.hidden_joint_origins.is_empty() && s.selection.is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.joint_origin_visible(name));
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "joint.origin", json!({"face":[0,0,10]}));
+    assert!(s.joint_origin_visible(name));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn joint_origin_visibility_distinguishes_names_and_checks_the_whole_request() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part", "grounded":false}));
+    let joint = json!({"type":"revolute", "a":0, "b":"Part", "name":"Hinge"});
+    let id = run(&mut s, "joint.as_built", joint.clone())["joint"].as_u64().unwrap();
+    for name in ["Hinge", "XY"] {
+        run(&mut s, "joint.origin", json!({"occurrence":0, "point":[0,0,0], "name":name}));
+    }
+    let show = "browser.visibility";
+    run(&mut s, show, json!({"items":["Hinge", "XY"], "visible":false}));
+    assert!(!s.joint_visible(id) && s.visibility.hidden_origin == ["XY"]);
+    assert!(s.joint_origin_visible("Hinge") && s.joint_origin_visible("XY"));
+    run(&mut s, show, json!({"joints":["Hinge"], "visible":true}));
+    assert!(s.joint_visible(id));
+    let origins = json!([{"origin":"Hinge"}, {"origin":"XY"}, {"origin":"Hinge"}]);
+    s.param_check = crate::schema::ParamCheck::Strict;
+    assert_eq!(run(&mut s, show, json!({"joints":origins, "visible":false}))["changed"], 2);
+    assert!(!s.joint_origin_visible("Hinge") && !s.joint_origin_visible("XY") && s.joint_visible(id));
+    assert_eq!(run(&mut s, show, json!({"folder":"joints", "visible":true}))["changed"], 2);
+    assert_eq!(s.visibility.hidden_origin, ["XY"]);
+
+    run(&mut s, "joint.as_built", joint);
+    let before = s.visibility.clone();
+    for mode in crate::schema::ParamCheck::ALL {
+        s.param_check = mode;
+        for invalid in [json!("Hinge"), json!({"origin":"unknown"}), json!({"origin":0}), json!({"origin":"XY", "extra":true})] {
+            let p = json!({"joints":[{"origin":"XY"}, invalid], "visible":false});
+            assert!(s.execute(show, &p).is_err(), "{p}");
+            assert_eq!(s.visibility, before);
+        }
+    }
+}
+
+/// A part with a joint origin on it, the origin selected, and what `selection.get` says of it.
+fn selected_seat(s: &mut Session) -> u64 {
+    run(s, "component.create", json!({"name":"Part", "grounded":false}));
+    run(s, "solid.box", json!({"length":10, "width":10, "height":10}));
+    run(s, "component.activate", json!({"component":"root"}));
+    let part = occ(s, "Part");
+    run(s, "joint.origin", json!({"name":"Seat", "occurrence":part, "point":[1,2,3]}));
+    run(s, "select.set", json!({"items":[{"type":"joint_origin", "name":"Seat"}]}));
+    part
+}
+
+fn seat(s: &mut Session) -> Value {
+    run(s, "selection.get", json!({}))["items"][0].clone()
+}
+
+/// #32824: `selection.get` says a joint origin is shown only while its triad is drawn: its own
+/// eye, its part and the Joints folders of the design and of its placement can each hide it.
+#[test]
+fn a_selected_joint_origin_is_reported_shown_only_while_its_triad_is_drawn() {
+    let mut s = Session::default();
+    let part = selected_seat(&mut s);
+    assert_eq!(seat(&mut s)["visible"], true);
+    for hide in [json!({"joints":[{"origin":"Seat"}]}), json!({"paths":[[part]]}), json!({"tree_folders":["c0/joints"]})] {
+        let mut p = hide.clone();
+        p["visible"] = json!(false);
+        run(&mut s, "browser.visibility", p.clone());
+        assert_eq!(seat(&mut s)["visible"], false, "{hide}");
+        p["visible"] = json!(true);
+        run(&mut s, "browser.visibility", p);
+        assert_eq!(seat(&mut s)["visible"], true, "{hide}");
+    }
+    s.visibility.hidden_folders.push(format!("{}/joints", Session::folder_scope(&[part])));
+    assert_eq!(seat(&mut s)["visible"], false);
+}
+
+/// #32824: `selection.get` puts a joint origin where its triad is drawn, which is with its part
+/// while that has a move not captured yet.
+#[test]
+fn a_selected_joint_origin_is_reported_where_its_moved_part_shows_it() {
+    let mut s = Session::default();
+    let part = selected_seat(&mut s);
+    assert_eq!(seat(&mut s)["position"], json!([1.0, 2.0, 3.0]));
+    run(&mut s, "occurrence.move", json!({"occurrence":part, "translate":[10,0,0], "capture":false}));
+    assert_eq!(s.doc.occurrences[0].transform, solidcraft_doc::IDENTITY);
+    assert_eq!(seat(&mut s)["position"], json!([11.0, 2.0, 3.0]));
 }
 
 /// #1160: hiding a joint hides only its glyph. It is saved with the design and is an undo step
@@ -4689,6 +4868,49 @@ fn new_joints_generate_type_prefixed_names_or_keep_custom_name() {
     assert_eq!(r3["name"], "CustomRigid");
 }
 
+/// A pick on a part inside a sub-assembly, given with the sub-assembly's occurrence: Frame (a
+/// grounded 40 x 40 x 5 plate) holds Bar, an r4 rod standing on (100, 0, 0), 20 mm tall. The
+/// joint was refused with "no cylindrical face there" alone, and with Bar's path and Frame's
+/// occurrence, with "path and occurrence disagree" alone: neither said which occurrence and path
+/// take the rod. Both say it now; the joint is still refused, then made with them.
+#[test]
+fn a_pick_inside_a_sub_assembly_names_the_occurrence_and_path_that_take_it() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Frame", "parent": "root"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Bar", "parent": "Frame"}));
+    run(&mut s, "solid.cylinder", json!({"base": [100, 0, 0], "axis": [0, 0, 1], "radius": 4, "height": 20, "operation": "new", "body_name": "Rod"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Block", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "body_name": "BlockBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (frame, bar) = (occ(&s, "Frame"), occ(&s, "Bar"));
+    run(&mut s, "occurrence.ground", json!({"occurrence": frame, "grounded": true}));
+    let joint = |a: Value| json!({"type": "rigid", "name": "Seat", "a": a, "b": {"occurrence": "Block", "face": [205, 5, 10]}});
+    let before = s.doc.clone();
+    let error = s.execute("joint.create", &joint(json!({"occurrence": frame, "circle": [104, 0, 20]}))).unwrap_err().to_string();
+    assert!(error.contains(&format!("is on occurrence {bar} (")), "{error}");
+    assert!(error.contains(&format!("inside occurrence {frame}")), "{error}");
+    assert!(error.contains(&format!("pass `occurrence: {bar}, path: [{frame}, {bar}]`")), "{error}");
+    assert_eq!(s.doc, before);
+    let error =
+        s.execute("joint.create", &joint(json!({"occurrence": frame, "path": [frame, bar], "circle": [104, 0, 20]}))).unwrap_err().to_string();
+    assert!(error.contains(&format!("`occurrence` is the last entry of `path` (here {bar})")), "{error}");
+    assert_eq!(s.doc, before);
+    let aligned = s
+        .execute(
+            "joint.create",
+            &joint(json!({"occurrence": frame, "circle": [104, 0, 20], "x": {"reference": {"type": "origin_axis", "axis": "X"}}})),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(!aligned.contains("pass `occurrence:"), "persistent alignment on nested path stays refused without unreachable hint: {aligned}");
+    assert_eq!(s.doc, before);
+    let r = run(&mut s, "joint.create", joint(json!({"occurrence": bar, "path": [frame, bar], "circle": [104, 0, 20]})));
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert_eq!(s.doc.assembly.joints.len(), 1);
+}
+
 /// A sub-assembly placed twice: Board (holding Header, a 10 mm cube from the origin, turned 90
 /// degrees about Z and moved 20 mm along Y in Board, so its top's centre is at (-5, 25, 10)) at
 /// the origin and again at +100 mm X, both grounded, and a free 2 mm Probe cube from the origin.
@@ -4706,6 +4928,48 @@ fn board_twice(s: &mut Session) -> (u64, u64, u64) {
     run(s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "ProbeBox"}));
     run(s, "component.activate", json!({"component": "root"}));
     (occ(s, "Board"), second, occ(s, "Header"))
+}
+
+/// A weld between the same part in two copies of a sub-assembly (Pin in Header, Board placed
+/// twice) ties the two copies: the two placements share Header's occurrence, so keyed by it alone
+/// they were one, and no joint was made. The joint's second side is on the second Board, inside
+/// it Header, as a joint origin picked there is (#11426).
+#[test]
+fn a_weld_between_two_copies_of_a_sub_assembly_ties_them() {
+    let mut s = Session::default();
+    let (first, second, header) = board_twice(&mut s);
+    let world = s.world_state().unwrap();
+    let pins: Vec<String> = world.bodies.iter().filter(|b| b.definition_name() == "Pin").map(|b| b.name.clone()).collect();
+    assert_eq!(pins.len(), 2, "{pins:?}");
+    let pick = |body: &str| solidcraft_doc::weld::WeldPick {
+        point: None,
+        edge: None,
+        face: Some([0.0, 0.0, 0.0]),
+        body: Some(body.into()),
+        index: Some(0),
+        name: None,
+        from_edges: None,
+        source: None,
+    };
+    let mut settings = solidcraft_doc::weld::WeldSettings::default();
+    settings.picks.insert("line".into(), pins.iter().map(|p| pick(p)).collect());
+    s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
+        id: 900,
+        number: 1,
+        label: None,
+        settings,
+        symbol: None,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+    });
+    let joints = s.doc.weld_joints(&s.model.state(), &[]);
+    let [joint] = joints.as_slice() else { panic!("one joint: {joints:?}") };
+    let mut sides = [(joint.a.occurrence, joint.a.inside.clone()), (joint.b.occurrence, joint.b.inside.clone())];
+    sides.sort();
+    let mut want = [(header, Vec::new()), (second, vec![header])];
+    want.sort();
+    assert_eq!(sides, want, "first copy {first}: {joint:?}");
 }
 
 #[test]
@@ -4884,6 +5148,25 @@ fn removing_the_part_inside_a_joint_origin_removes_its_joints() {
     run(&mut s, "component.delete", json!({"component": "Header"}));
     assert!(s.doc.assembly.origins.is_empty(), "{:?}", s.doc.assembly.origins);
     assert!(s.doc.assembly.joints.is_empty(), "{:?}", s.doc.assembly.joints);
+}
+
+/// #32824: an origin that goes with its part takes its hide and its selection along, so a later
+/// origin of that name starts shown; undo brings the origin back hidden, as it was.
+#[test]
+fn a_hidden_joint_origin_removed_with_its_part_leaves_no_hide_or_selection_behind() {
+    let mut s = Session::default();
+    let (_, second, header) = board_twice(&mut s);
+    run(&mut s, "joint.origin", json!({"name": "Top", "occurrence": header, "path": [second, header], "face": [95, 25, 10]}));
+    run(&mut s, "browser.visibility", json!({"joints": [{"origin": "Top"}], "visible": false}));
+    run(&mut s, "select.set", json!({"items": [{"type": "joint_origin", "name": "Top"}]}));
+    assert!(!s.joint_origin_visible("Top") && s.selection.len() == 1);
+    run(&mut s, "component.delete", json!({"component": "Header"}));
+    assert!(s.doc.assembly.origins.is_empty(), "{:?}", s.doc.assembly.origins);
+    assert!(s.visibility.hidden_joint_origins.is_empty(), "{:?}", s.visibility.hidden_joint_origins);
+    assert!(s.selection.is_empty(), "{:?}", s.selection);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.assembly.origins.len(), 1);
+    assert!(!s.joint_origin_visible("Top"));
 }
 
 #[test]
@@ -5518,6 +5801,133 @@ fn a_joint_between_two_grounded_parts_says_it_moves_neither() {
         json!({"type": "rigid", "name": "Base", "a": {"occurrence": "root", "face": [5, 45, 10]}, "b": {"occurrence": "A", "face": [5, 5, 10]}}),
     );
     assert_eq!(r["conflicts"][0]["why"], "both its parts are held in place (the root, A:1), so it can move neither", "{r}");
+}
+
+/// Welded parts act as one fixed joint (#24180). Plate (100 x 60 x 8) and Stem (100 x 8 x 40,
+/// standing on it) are parts of their own, neither grounded, welded by a fillet along the stem's
+/// front foot (W1): a drag of the stem takes the plate; with the plate grounded the stem cannot
+/// be dragged, and a joint that would lay the stem flat on the plate is refused, naming the weld.
+#[test]
+fn welded_parts_drag_as_one_and_a_joint_pulling_them_apart_is_refused() {
+    let mut s = Session::default();
+    for (name, corner, size) in [("Plate", [-50, -30, -8], [100, 60, 8]), ("Stem", [-50, -4, 0], [100, 8, 40])] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        let [length, width, height] = size;
+        run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let world = s.world_state().unwrap();
+    let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+        let body = &world.body(name).unwrap_or_else(|| panic!("no {name}")).body;
+        let index =
+            (0..body.face_count()).find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+        json!({"face": p, "body": name, "index": index})
+    };
+    let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+    run(&mut s, "weld.create", json!({"weld_type": "fillet", "size": {"a": 4}, "picks": {"line": line}}));
+    let (plate, stem) = (occ(&s, "Plate"), occ(&s, "Stem"));
+
+    let group = s.drag_group(&[stem]).unwrap();
+    assert!(group.iter().any(|p| p.last() == Some(&plate)), "the plate goes with the stem: {group:?}");
+
+    run(&mut s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
+    let why = s.drag_group(&[stem]).unwrap_err().to_string();
+    assert!(why.contains("W1 weld"), "{why}");
+
+    let before = s.doc.clone();
+    let flat =
+        json!({"type": "rigid", "name": "Flat", "a": {"occurrence": "Plate", "face": [0, -20, 0]}, "b": {"occurrence": "Stem", "face": [0, -4, 20]}});
+    let err = s.execute("joint.create", &flat).unwrap_err().to_string();
+    assert!(err.contains("Flat would pull apart the parts W1 welds"), "{err}");
+    assert_eq!(s.doc, before, "the design is as it was");
+
+    // WW3 (18 Dec): a slider from the plate's top to the stem's foot, driven 25 up, never lifts
+    // the stem off the plate it is welded to, and says why (the weld's joint), at the slider's
+    // creation or at its drive
+    let probe = Vec3::new(0.0, 0.0, 20.0);
+    let stood = place(&s, "Stem", probe);
+    let slider =
+        json!({"type": "slider", "name": "Lift", "a": {"occurrence": "Plate", "face": [0, -20, 0]}, "b": {"occurrence": "Stem", "face": [0, 0, 0]}});
+    let told = match s.execute("joint.create", &slider) {
+        Err(e) => e.to_string(),
+        Ok(created) => match s.execute("joint.drive", &json!({"joint": "Lift", "value": 25})) {
+            Err(e) => e.to_string(),
+            Ok(driven) => format!("{created} {driven}"),
+        },
+    };
+    assert!(near(place(&s, "Stem", probe), stood), "the stem stays on the plate: {told}");
+    assert!(told.contains("W1 weld"), "the weld is named: {told}");
+
+    // suppressed, the weld holds nothing: the stem drags alone and the Flat joint is made, as the
+    // refusal above told the user to do
+    let id = s.doc.welds[0].id;
+    s.doc_mut().assembly.joints.retain(|j| j.name != "Lift");
+    run(&mut s, "weld.suppress", json!({"ids": [id], "suppressed": true}));
+    let group = s.drag_group(&[stem]).unwrap();
+    assert!(!group.iter().any(|p| p.last() == Some(&plate)), "the stem goes alone: {group:?}");
+    s.execute("joint.create", &flat).unwrap();
+}
+
+/// A spot weld holds its sheets together although it is picked on the top sheet only (18 Dec):
+/// Bottom (60 x 40 x 1.5) and Top (60 x 40 x 1) lie flat on each other, parts of their own,
+/// neither grounded; a 5 mm spot picked on Top's upper face ties the sheet its bead reaches
+/// under it, also with no view to build the bead (the CLI): a drag of Bottom takes Top, and with
+/// Bottom grounded Top cannot be dragged.
+#[test]
+fn a_spot_picked_on_its_top_sheet_only_ties_the_sheet_under_it() {
+    let mut s = Session::default();
+    for (name, corner, size) in [("Bottom", [-30.0, -20.0, -1.5], [60.0, 40.0, 1.5]), ("Top", [-30.0, -20.0, 0.0], [60.0, 40.0, 1.0])] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        let [length, width, height] = size;
+        run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let world = s.world_state().unwrap();
+    let top = &world.body("Top").unwrap().body;
+    let p = [0.0, 0.0, 1.0];
+    let index = (0..top.face_count())
+        .find(|&f| top.face_square_level(f, [0.0, 0.0, 1.0].into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+        .unwrap();
+    run(&mut s, "weld.create", json!({"weld_type": "spot", "size": {"d": 5}, "picks": {"point": [{"face": p, "body": "Top", "index": index}]}}));
+    // no view builds the beads here (as in the CLI): a command that solves parts builds them first
+    run(&mut s, "joint.solve", json!({}));
+    let (bottom, top) = (occ(&s, "Bottom"), occ(&s, "Top"));
+
+    let group = s.drag_group(&[bottom]).unwrap();
+    assert!(group.iter().any(|p| p.last() == Some(&top)), "the top sheet goes with the bottom one: {group:?}");
+
+    run(&mut s, "occurrence.ground", json!({"occurrence": bottom, "grounded": true}));
+    let why = s.drag_group(&[top]).unwrap_err().to_string();
+    assert!(why.contains("W1 weld"), "{why}");
+}
+
+/// The sheet under a spot is tied before any edit that solves the assembly, not only before the
+/// moves and joint commands (the CLI has no view to build the bead): a parameter added right after
+/// the spot, then a drag of the bottom sheet takes the top one.
+#[test]
+fn a_spot_ties_the_sheet_under_it_before_an_edit_solves_the_assembly() {
+    let mut s = Session::default();
+    for (name, corner, size) in [("Bottom", [-30.0, -20.0, -1.5], [60.0, 40.0, 1.5]), ("Top", [-30.0, -20.0, 0.0], [60.0, 40.0, 1.0])] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        let [length, width, height] = size;
+        run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let world = s.world_state().unwrap();
+    let top = &world.body("Top").unwrap().body;
+    let p = [0.0, 0.0, 1.0];
+    let index = (0..top.face_count())
+        .find(|&f| top.face_square_level(f, [0.0, 0.0, 1.0].into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+        .unwrap();
+    run(&mut s, "weld.create", json!({"weld_type": "spot", "size": {"d": 5}, "picks": {"point": [{"face": p, "body": "Top", "index": index}]}}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "1 mm"}));
+    assert!(s.doc.weld_touches.lock().unwrap().values().any(|t| t.contains("Bottom")), "the spot's bead reaches the bottom sheet");
+    let (bottom, top) = (occ(&s, "Bottom"), occ(&s, "Top"));
+    let group = s.drag_group(&[bottom]).unwrap();
+    assert!(group.iter().any(|p| p.last() == Some(&top)), "the top sheet goes with the bottom one: {group:?}");
 }
 
 /// A rigid joint whose origin face is gone (its sketch circle replaced) still holds its part at
@@ -7488,6 +7898,70 @@ fn joint_edit_keep_in_place_rigid_preserves_poses_while_default_moves() {
 }
 
 #[test]
+fn joint_edit_with_new_faces_warns_when_it_keeps_flip() {
+    let stack = |flip: bool| {
+        let mut s = two_cubes();
+        run(&mut s, "joint.create", json!({"type": "rigid", "name": "Stack", "flip": flip, "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+        s
+    };
+    // A's +X face and B's -X face, wherever B now is.
+    let edit = |s: &mut Session, flip: Option<bool>| {
+        let b_side = place(s, "B", Vec3::new(20.0, 5.0, 5.0));
+        let mut req =
+            json!({"joint": "Stack", "a": {"occurrence": "A", "face": [10, 5, 5]}, "b": {"occurrence": "B", "face": [b_side.x, b_side.y, b_side.z]}});
+        if let Some(f) = flip {
+            req["flip"] = json!(f);
+        }
+        run(s, "joint.edit", req)
+    };
+
+    // New faces a and b, flip left out: the kept flip: true is named, and kept.
+    let mut s = stack(true);
+    let r = edit(&mut s, None);
+    let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings.len() == 1 && warnings[0].as_str().is_some_and(|w| w.starts_with("Stack:") && w.contains("flip: true") && w.contains("flip: false")),
+        "{r}"
+    );
+    assert!(s.doc.assembly.joints[0].flip, "the edit keeps the joint's flip");
+
+    // The flip given, either way: nothing to say.
+    for flip in [true, false] {
+        let mut s = stack(true);
+        let r = edit(&mut s, Some(flip));
+        assert!(r.get("warnings").is_none(), "{r}");
+        assert_eq!(s.doc.assembly.joints[0].flip, flip);
+    }
+    // A kept flip: false is joint.create's default: nothing to say.
+    let mut s = stack(false);
+    let r = edit(&mut s, None);
+    assert!(r.get("warnings").is_none(), "{r}");
+    // Only the offset, or only side b, changes: the flip still fits the faces it was set for.
+    let mut s = stack(true);
+    let r = run(&mut s, "joint.edit", json!({"joint": "Stack", "offset": 2}));
+    assert!(r.get("warnings").is_none(), "{r}");
+    let b_top = place(&s, "B", Vec3::new(25.0, 5.0, 10.0));
+    let r = run(&mut s, "joint.edit", json!({"joint": "Stack", "b": {"occurrence": "B", "face": [b_top.x, b_top.y, b_top.z]}}));
+    assert!(r.get("warnings").is_none(), "{r}");
+    // Alignment-only edits keep the saved faces and do not warn about kept flip.
+    let mut s = stack(true);
+    let r = run(
+        &mut s,
+        "joint.edit",
+        json!({
+            "joint": "Stack",
+            "a_alignment": {"reference": {"type": "origin_axis", "axis": "X"}},
+            "b_alignment": {"reference": {"type": "origin_axis", "axis": "X"}}
+        }),
+    );
+    assert!(r.get("warnings").is_none(), "{r}");
+    assert!(s.doc.assembly.joints[0].flip, "the edit keeps the joint's flip");
+    // The output schema describes the warnings.
+    let schema = crate::schema::output_schema_for::<crate::schema::joints::EditJointResult>().as_value().to_string();
+    assert!(schema.contains("\"warnings\""), "{schema}");
+}
+
+#[test]
 fn joint_edit_keep_in_place_revolute_slider_cylindrical_preserve_poses_and_drive() {
     // Revolute driven to 35 deg, then re-pointed along its axis.
     {
@@ -8564,4 +9038,21 @@ fn joint_origin_body_picks_its_placement_and_refuses_a_body_not_there() {
     let why = s.execute("joint.origin", &elsewhere).unwrap_err().to_string();
     assert!(why.contains("not on that occurrence"), "{why}");
     assert!(on(&s, "BadMissing").is_none() && on(&s, "BadElsewhere").is_none());
+}
+
+/// A number of 1e9 or more for a joint's value index or a motion link's number names nothing: it
+/// is refused as no such value or link, not read as left out (index 0, or a delete naming no link).
+#[test]
+fn a_huge_joint_index_or_link_number_names_nothing_and_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Part", "name": "Joint", "limits": [[-90, 90]]}));
+    let before = s.doc.to_json();
+    for huge in [serde_json::json!(1e9), serde_json::json!(1e12), serde_json::json!(1e300)] {
+        let e = s.execute("joint.limits", &serde_json::json!({"joint": "Joint", "index": huge, "min": -10, "max": 10})).unwrap_err().to_string();
+        assert!(e.contains("no such value"), "index {huge}: {e}");
+        let e = s.execute("joint.delete", &serde_json::json!({"link": huge})).unwrap_err().to_string();
+        assert!(e.contains("no such motion link"), "link {huge}: {e}");
+    }
+    assert_eq!(s.doc.to_json(), before, "nothing changed");
 }

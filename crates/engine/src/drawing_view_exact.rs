@@ -29,7 +29,7 @@ use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
 use solidcraft_kernel::hlr::{self, HlrError, Source, Visibility};
 
-use super::lines::{LineRequest, Piece, ViewLine, continues, joined_sweep, on_arc, within};
+use super::lines::{LineRequest, Piece, ViewLine, continues, flatten_paper_arc, joined_sweep, on_arc, paper_arc_fits, within};
 use super::{SectionEdges, ShownSet};
 use crate::mesh_lines::{self, Index, KeptMeshes, Placed, Scene, Stage};
 
@@ -351,18 +351,10 @@ pub(super) fn options() -> hlr::Options {
 }
 
 /// The threads hidden lines and preparing bodies for them run on: every core the process may use
-/// (at most `hlr`'s own cap). Their work is curves, rays and trims, with no mesh of its own, so
-/// unlike meshing ([`mesh_lines::WORKERS`]) it needs no cap for memory; the drawing is the same on
-/// any number of threads. The browser build keeps the meshes' count.
+/// ([`mesh_lines::every_core`]), at most `hlr`'s own cap. Their work is curves, rays and trims;
+/// the drawing is the same on any number of threads.
 fn hlr_workers() -> usize {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::thread::available_parallelism().map_or(1, usize::from).clamp(1, hlr::MAX_THREADS)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        mesh_lines::WORKERS
-    }
+    mesh_lines::every_core().min(hlr::MAX_THREADS)
 }
 
 /// The exact lines of the bodies `placed` holds, one per shown body of `shown` and in its order, in
@@ -401,7 +393,7 @@ pub(super) fn lines(
         let boxes = || {
             boxes
                 .get_or_init(|| {
-                    solidcraft_kernel::map_on_threads(placed, mesh_lines::WORKERS, |item| view_box(item, &basis))
+                    solidcraft_kernel::map_on_threads(placed, mesh_lines::every_core(), |item| view_box(item, &basis))
                         .into_iter()
                         .map(Option::flatten)
                         .collect::<Vec<ViewBox>>()
@@ -796,7 +788,7 @@ fn prepare(
     let ready = |i| index_of(i).and_then(|index| prepared.bodies.get(&index)).filter(|body| !matches!(body, Ok(Group { def: None, .. })));
     // Classify drawn and tangent edges side by side: on a many-body assembly with cold display
     // meshes, calling `edges(item)` serially tessellates every unique body on one thread (#20484).
-    let results = solidcraft_kernel::map_on_threads(&firsts, mesh_lines::WORKERS, |(i, item)| {
+    let results = solidcraft_kernel::map_on_threads(&firsts, mesh_lines::every_core(), |(i, item)| {
         if cancel() {
             return None;
         }
@@ -843,7 +835,11 @@ fn prepare(
             Some(((!item.body.body.is_mesh()).then_some(&item.body.body), omit, left_out))
         })
         .collect();
-    let mut made = solidcraft_kernel::map_on_threads(&wanted, hlr_workers(), |(body, omit, left_out)| {
+    // The bodies with the most faces start first: one large body prepared last would keep the
+    // view waiting on it alone while the other workers have finished.
+    let order = mesh_lines::heaviest_first(wanted.iter().map(|(body, ..)| body.map_or(0, |b| b.face_count())));
+    let jobs: Vec<_> = order.iter().filter_map(|&k| wanted.get(k)).collect();
+    let in_order = solidcraft_kernel::map_on_threads(&jobs, hlr_workers(), |(body, omit, left_out)| {
         // A body not started by the time of a cancel is not prepared at all: the workers take
         // every queued body, and preparing one reads and copies it before the kernel looks.
         if cancel() {
@@ -855,8 +851,15 @@ fn prepare(
             done();
         }
         made
-    })
-    .into_iter();
+    });
+    // Back in the bodies' order.
+    let mut made: Vec<Option<Option<Made>>> = (0..wanted.len()).map(|_| None).collect();
+    for (k, result) in order.into_iter().zip(in_order) {
+        if let Some(slot) = made.get_mut(k) {
+            *slot = result;
+        }
+    }
+    let mut made = made.into_iter();
     let mut cancelled = false;
     let mut groups = Vec::with_capacity(firsts.len());
     // Groups are numbered in the order of their first bodies.
@@ -997,14 +1000,21 @@ fn on_paper(geometry: &[Seg2], accuracy: CurveAccuracy, frame: &ViewFrame, chord
     let (mut flattened, mut proven) = (chorded, !chorded);
     for seg in geometry {
         match frame.seg_to_paper(seg) {
-            seg @ (Seg2::Line { .. } | Seg2::Arc { .. }) => joined(&mut path, seg),
-            Seg2::Conic { a, apex, b, w } => match circular(a, apex, b, w).map(|arc| vec![arc]).or_else(|| edge_on(a, apex, b, w)) {
-                Some(segs) => segs.into_iter().for_each(|seg| joined(&mut path, seg)),
-                None => {
-                    flattened = true;
-                    proven &= chords(Seg2::Conic { a, apex, b, w }, chord, 0, &mut path);
+            seg @ Seg2::Line { .. } => joined(&mut path, seg),
+            seg @ Seg2::Arc { .. } if paper_arc_fits(&seg) => joined(&mut path, seg),
+            seg @ Seg2::Arc { .. } => {
+                flattened = true;
+                proven &= flatten_paper_arc(seg, chord, &mut path);
+            }
+            Seg2::Conic { a, apex, b, w } => {
+                match circular(a, apex, b, w).filter(paper_arc_fits).map(|arc| vec![arc]).or_else(|| edge_on(a, apex, b, w)) {
+                    Some(segs) => segs.into_iter().for_each(|seg| joined(&mut path, seg)),
+                    None => {
+                        flattened = true;
+                        proven &= chords(Seg2::Conic { a, apex, b, w }, chord, 0, &mut path);
+                    }
                 }
-            },
+            }
             other => {
                 (flattened, proven) = (true, false);
                 path.extend(other.polyline(chord).windows(2).filter_map(|w| Some(Seg2::Line { a: *w.first()?, b: *w.get(1)? })));
@@ -1393,6 +1403,29 @@ mod tests {
         let chord = frame.seg_to_paper(&Seg2::Line { a, b });
         assert!(path.first().is_some_and(|s| s.start().dist(chord.start()) < 1e-9), "{path:?}");
         assert!(path.last().is_some_and(|s| s.end().dist(chord.end()) < 1e-9), "{path:?}");
+    }
+
+    /// A genuine circular arc (or circular conic) whose paper centre or radius lies past the paper
+    /// scene's coordinate limit (#34580) is drawn as chords so the sheet accepts it.
+    #[test]
+    fn a_huge_radius_arc_or_circular_conic_draws_as_chords_on_paper() {
+        let basis = solidcraft_geom::drawing_view::NamedView::Front.basis();
+        let frame = ViewFrame::new(basis, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+        let r = 200_000.0;
+        let sweep = 20.0 / r;
+        let arc = Seg2::Arc { center: Vec2::new(-r, 0.0), radius: r, start: -sweep / 2.0, sweep };
+        let (path, _) = on_paper(&[arc], CurveAccuracy::Analytic, &frame, 0.01, false);
+        assert!(solidcraft_geom::paper::check_path(&path, false).is_ok(), "{path:?}");
+        assert!(path.iter().all(|s| matches!(s, Seg2::Line { .. })), "{path:?}");
+
+        let half = sweep / 2.0;
+        let a = arc.start();
+        let b = arc.end();
+        let apex = Vec2::new(r * (1.0 / half.det_cos() - 1.0), 0.0);
+        let conic = Seg2::Conic { a, apex, b, w: half.det_cos() };
+        let (cpath, _) = on_paper(&[conic], CurveAccuracy::Analytic, &frame, 0.01, false);
+        assert!(solidcraft_geom::paper::check_path(&cpath, false).is_ok(), "{cpath:?}");
+        assert!(cpath.iter().all(|s| matches!(s, Seg2::Line { .. })), "{cpath:?}");
     }
 
     /// A circle of radius 2 seen edge-on, cut into quarters 20 degrees out of phase with the view

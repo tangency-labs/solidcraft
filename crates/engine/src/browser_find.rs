@@ -1,5 +1,5 @@
 //! Finding things in the browser by name (#1413): every placement of a component, and the
-//! bodies, sketches, construction planes, axes and points, joints, canvases, features and groups,
+//! bodies, sketches, construction planes, axes and points, joints, named joint origins, canvases, features and groups,
 //! as the browser lists them. The browser's search field and the `browser.find` command both use
 //! it, so they always agree.
 
@@ -166,7 +166,8 @@ pub struct Found {
     /// The name it is listed under.
     pub name: String,
     /// The browser's key for it: a body's name in its component, a sketch's or construction
-    /// feature's id, a placement's occurrence id, a joint's id, or a canvas's id.
+    /// feature's id, a placement's occurrence id, a joint's id, `joint-origin:<name>` for a named
+    /// joint origin, or a canvas's id.
     pub key: String,
     /// The placement it is listed in, or a component's own placement (empty: the design itself).
     pub path: Vec<u64>,
@@ -174,7 +175,7 @@ pub struct Found {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<u64>")]
     pub groups: Vec<ObjectId>,
-    /// What `select.set` takes for it (none for a joint or a canvas).
+    /// What `select.set` takes for it (named joint origins have an item, joints and canvases do not).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
     pub item: Option<Sel>,
@@ -246,6 +247,10 @@ pub(crate) fn find_within(s: &Session, pattern: Option<&Pattern>, kinds: &[Kind]
     walk.folders(0, &[], None);
     for j in &s.doc.assembly.joints {
         walk.hit(Kind::Joint, &j.name, || (j.id.to_string(), None), &[]);
+    }
+    for origin in &s.doc.assembly.origins {
+        let name = &origin.name;
+        walk.hit(Kind::Joint, name, || (format!("joint-origin:{name}"), Some(Sel::JointOrigin { name: name.clone() })), &[]);
     }
     walk.placements(&[], 0);
     walk.out
@@ -326,8 +331,11 @@ impl Walk<'_> {
                 self.hit(Kind::Feature, &f.name, || (f.id.to_string(), Some(Sel::Feature { id: f.id })), path);
             }
         }
-        for g in
-            s.doc.browser_groups.iter().filter(|g| g.component == component && matches!(g.folder.as_str(), "bodies" | "sketches" | "construction"))
+        for g in s
+            .doc
+            .browser_groups
+            .iter()
+            .filter(|g| g.component == component && matches!(g.folder.as_str(), "bodies" | "sketches" | "construction" | "components"))
         {
             self.hit(Kind::Group, &g.name, || (g.id.to_string(), None), path);
         }

@@ -52,18 +52,22 @@
 use crate::curve::curve::Curve;
 use crate::error::sweep::SweepFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError};
+use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
 use crate::nurbs::knots::MAX_DEGREE;
+use crate::nurbs::nurbs_srf::split_srf;
+use crate::nurbs::srf_basic::Direction;
 use crate::primitive::primitive_creation::model::PrimitiveModel;
 use crate::primitive::primitive_creation::p3::skin_sources::SkinTrace;
 pub use crate::primitive::primitive_creation::p3::skin_sources::{NotTraced, SkinSources};
 use crate::primitive::primitive_creation::p3::RepeatedSweepOptions;
+use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
-use crate::sweep::skin_ends::SkinEnd;
+use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
 use crate::topology::{Brep, FaceId};
 
 const OP_SKIN_PRIMITIVE: &str = "sweep::api_surfaces::create_skin_primitive";
@@ -185,7 +189,7 @@ pub fn create_skin_primitive(
         degree,
         cap_ends,
         [SkinEnd::Free; 2],
-        false,
+        SkinStarts::default(),
         None,
     )
 }
@@ -198,15 +202,18 @@ pub fn create_skin_primitive(
 ///
 /// # Errors
 ///
-/// Those of [`create_skin_primitive`]; for a square end, `InvalidInput` for profiles that
-/// are not closed planar loops, a weight that is not a number above 0, and an end whose
-/// neighbouring profile's centre lies in its plane (no side to leave to).
+/// Those of [`create_skin_primitive`]; for a square end, `InvalidInput` for an end profile or
+/// its neighbour that does not span a unique plane (non-planar curves or straight lines), a
+/// weight that is not a number above 0, and an end whose neighbouring profile's centre lies in
+/// its plane (no side to leave to).
 ///
-/// `matched` says the profiles come matched and started alike
+/// `starts` says where each closed profile starts ([`SkinStarts`]). With `starts.matched` the
+/// profiles come matched and started alike
 /// ([`crate::sweep::loft_sections::match_loft_section_runs`]): the skin then keeps each closed
 /// profile's start as given where its plane turns from the one before (it only winds it the way
 /// the one before winds), where it otherwise moves the start to the one nearest the profile
-/// before it. With `matched` false and both ends free the skin is `create_skin_primitive`'s.
+/// before it. With `align_circle_seams` false a full circle keeps the start it was drawn from.
+/// With [`SkinStarts::default`] and both ends free the skin is `create_skin_primitive`'s.
 pub fn create_skin_primitive_with_ends(
     k: &mut Kernel,
     curves_in_each_profile: &[usize],
@@ -214,7 +221,7 @@ pub fn create_skin_primitive_with_ends(
     degree: usize,
     cap_ends: bool,
     ends: [SkinEnd; 2],
-    matched: bool,
+    starts: SkinStarts,
 ) -> Result<SkinPrimitive> {
     skin_primitive(
         k,
@@ -223,9 +230,235 @@ pub fn create_skin_primitive_with_ends(
         degree,
         cap_ends,
         ends,
-        matched,
+        starts,
         None,
     )
+}
+
+/// Build a Loft skin and refuse one whose walls pass through each other where a straight wall
+/// between them reverses. General skin constructors retain their geometry and acceptance rules.
+///
+/// # Errors
+/// Those of [`create_skin_primitive_with_ends`], or `InvalidInput` when walls cross.
+pub fn create_loft_primitive(
+    k: &mut Kernel,
+    curves_in_each_profile: &[usize],
+    curves_3d: &[Option<&Curve>],
+    degree: usize,
+    cap_ends: bool,
+    ends: [SkinEnd; 2],
+    starts: SkinStarts,
+) -> Result<SkinPrimitive> {
+    let mut skin = spline_skin_primitive(
+        k,
+        curves_in_each_profile,
+        curves_3d,
+        degree,
+        cap_ends,
+        ends,
+        starts,
+        None,
+    )?;
+    // Every wall as the spline it was made, so that a flat one still has its profile rows.
+    let mut nets = Vec::new();
+    for &face in &skin.side_faces {
+        if let Some(surface) = crate::topology::face::p2::surface(&skin.brep, face)? {
+            if let SurfaceKind::BSpline(net) = surface.kind() {
+                nets.push(net.copy());
+            }
+        }
+    }
+    crate::sweep::skin_flat_walls::flat_walls_as_planes(k, &mut skin.brep, &skin.side_faces)?;
+    let near = skin.brep.tolerance();
+    for &face in &skin.side_faces {
+        if let Some(surface) = crate::topology::face::p2::surface(&skin.brep, face)? {
+            if let SurfaceKind::BSpline(net) = surface.kind() {
+                refuse_crossing_walls(k, net, &nets, near)?;
+            }
+        }
+    }
+    Ok(skin)
+}
+
+/// The stations between the first and the last section at which a straight wall is measured.
+const WALL_STATIONS: i32 = 32;
+
+/// The coordinate of `p` along `axis`, and the other two.
+fn along_and_across(p: &Vec3, axis: usize) -> (f64, [f64; 2]) {
+    match axis {
+        0 => (p.x, [p.y, p.z]),
+        1 => (p.y, [p.x, p.z]),
+        _ => (p.z, [p.x, p.y]),
+    }
+}
+
+/// The ranges between the knots of `s` along the profile.
+fn profile_spans(s: &BSplineSurface) -> Result<Vec<(f64, f64)>> {
+    let (knots, _) = s.knots(SurfParamType::V, None)?;
+    Ok(knots
+        .windows(2)
+        .filter_map(|pair| Some((*pair.first()?, *pair.get(1)?)))
+        .filter(|(v0, v1)| v0 < v1)
+        .collect())
+}
+
+/// The control points of the profile curve of `s` over the range `v` at `station` of
+/// [`WALL_STATIONS`], and their coordinates' error bound.
+fn station_row(s: &BSplineSurface, v: (f64, f64), station: i32) -> Option<(Vec<Vec3>, f64)> {
+    let domain = s.natural_uv_domain();
+    let (lo, hi) = (domain.min().x, domain.max().x);
+    let at = |i: i32| lo + (hi - lo) * f64::from(i) / f64::from(WALL_STATIONS);
+    let (rows, slack) = s.piece_points(&Extent2d::from_bounds(
+        at(station),
+        v.0,
+        at(station + 1),
+        v.1,
+    ))?;
+    Some((rows.into_iter().next()?, slack))
+}
+
+/// Which way the wall next to the straight wall `s` over `v` leaves it at `corner`, an end of
+/// that wall at `station`: the offset, square to `axis`, of the first control point of the next
+/// wall's profile curve that is off the straight wall's line. That point is the curve's leading
+/// term there, so the curve starts to that side also where it is tangent to the wall. `None`
+/// unless just one wall of `nets` ends within `near` of the corner and leaves the line.
+fn leaves_to(
+    nets: &[(&BSplineSurface, (f64, f64))],
+    s: &BSplineSurface,
+    v: (f64, f64),
+    station: i32,
+    (corner, slack): (&Vec3, f64),
+    axis: usize,
+    near: f64,
+) -> Option<[f64; 2]> {
+    let (_, [b, c]) = along_and_across(corner, axis);
+    let own = station_row(s, v, station)?.0;
+    let mut found = None;
+    for (net, span) in nets {
+        let Some((mut row, off)) = station_row(net, *span, station) else {
+            continue;
+        };
+        if row == own {
+            continue;
+        }
+        let ends_here = |p: Option<&Vec3>| p.is_some_and(|p| (*p - *corner).length() <= near);
+        match (ends_here(row.first()), ends_here(row.last())) {
+            (true, false) => {}
+            (false, true) => row.reverse(),
+            (false, false) => continue,
+            (true, true) => return None,
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(row.iter().find_map(|p| {
+            let (_, [y, z]) = along_and_across(p, axis);
+            let (y, z) = (y - b, z - c);
+            (y.abs().max(z.abs()) > 4.0 * (slack + off)).then_some([y, z])
+        })?);
+    }
+    found
+}
+
+/// Refuse the skin when two walls pass through each other where the straight wall between them,
+/// a span of `s`, reverses.
+///
+/// A span is straight and parallel to an axis when all controls in each row share the other two
+/// coordinates exactly: it is then a line, also between rows. Opposite endpoint orders at two
+/// evaluated stations prove by continuity that its ends meet between them; a control polygon
+/// that merely turns back proves nothing. Where they meet, the walls on either side of it leave
+/// one point. If both leave to the same side of the line, their order along it swaps there, so
+/// they pass through each other. If they leave to opposite sides, as at a step whose corner
+/// moves past the wall below it, the outline stays free of crossings and the skin is kept.
+fn refuse_crossing_walls(
+    k: &Kernel,
+    s: &BSplineSurface,
+    nets: &[BSplineSurface],
+    near: f64,
+) -> Result<()> {
+    let domain = s.natural_uv_domain();
+    let (lo, hi) = (domain.min(), domain.max());
+    for (v0, v1) in profile_spans(s)? {
+        k.check_cancelled(OP_SKIN_PRIMITIVE)?;
+        // With weights constant along each profile row, blending rows cannot
+        // move a straight span sideways as its profile parameter changes.
+        let Some(net) = s.gw_nurb() else { continue };
+        let mut piece = net.clone();
+        if v0 > lo.y {
+            let Ok((_, right)) = split_srf(&piece, v0, Direction::V) else {
+                continue;
+            };
+            piece = right;
+        }
+        if v1 < hi.y {
+            let Ok((left, _)) = split_srf(&piece, v1, Direction::V) else {
+                continue;
+            };
+            piece = left;
+        }
+        if !piece.rows().all(|row| {
+            row.first()
+                .is_some_and(|first| row.iter().all(|p| p.w == first.w))
+        }) {
+            continue;
+        }
+        let box_uv = Extent2d::from_bounds(lo.x, v0, hi.x, v1);
+        let Some((rows, _)) = s.piece_points(&box_uv) else {
+            continue;
+        };
+        for axis in 0..3 {
+            let straight = rows.iter().all(|row| {
+                row.first().is_some_and(|first| {
+                    let (_, across) = along_and_across(first, axis);
+                    row.iter().all(|p| along_and_across(p, axis).1 == across)
+                })
+            });
+            if !straight {
+                continue;
+            }
+            // Whether the walls beside this one leave it to the same side at `station`.
+            let same_side = |station: i32| -> Result<bool> {
+                let mut walls = Vec::new();
+                for net in nets {
+                    walls.extend(profile_spans(net)?.into_iter().map(|span| (net, span)));
+                }
+                let Some((row, slack)) = station_row(s, (v0, v1), station) else {
+                    return Ok(false);
+                };
+                let to = |corner: Option<&Vec3>| {
+                    leaves_to(&walls, s, (v0, v1), station, (corner?, slack), axis, near)
+                };
+                Ok(to(row.first())
+                    .zip(to(row.last()))
+                    .is_some_and(|([a, b], [c, d])| a * c + b * d > 0.0))
+            };
+            // The last station with a clear width, and whether that width was positive.
+            let mut before: Option<(i32, bool)> = None;
+            for station in 0..WALL_STATIONS {
+                let Some((row, slack)) = station_row(s, (v0, v1), station) else {
+                    continue;
+                };
+                let Some((first, last)) = row.first().zip(row.last()) else {
+                    continue;
+                };
+                let width = along_and_across(last, axis).0 - along_and_across(first, axis).0;
+                if width.abs() <= 4.0 * slack {
+                    continue;
+                }
+                let forward = width > 0.0;
+                if let Some((earlier, was)) = before {
+                    if was != forward && same_side(earlier)? && same_side(station)? {
+                        return Err(SolidError::invalid_input(
+                            OP_SKIN_PRIMITIVE,
+                            "loft walls cross between sections: widen the narrow section or add an intermediate section to keep the walls apart",
+                        ));
+                    }
+                }
+                before = Some((station, forward));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// [`create_skin_primitive`], also returning which of `curves_3d` each side face was
@@ -262,14 +495,14 @@ pub fn create_skin_primitive_with_sources(
         degree,
         cap_ends,
         [SkinEnd::Free; 2],
-        false,
+        SkinStarts::default(),
     )
 }
 
 /// [`create_skin_primitive_with_sources`] with how the skin leaves its first profile and
 /// arrives at its last, as [`create_skin_primitive_with_ends`] takes them (not upstream). With
 /// both ends [`SkinEnd::Free`] the skin and its sources are
-/// [`create_skin_primitive_with_sources`]'s; `matched` as [`create_skin_primitive_with_ends`]
+/// [`create_skin_primitive_with_sources`]'s; `starts` as [`create_skin_primitive_with_ends`]
 /// takes it.
 ///
 /// # Errors
@@ -282,7 +515,7 @@ pub fn create_skin_primitive_with_sources_and_ends(
     degree: usize,
     cap_ends: bool,
     ends: [SkinEnd; 2],
-    matched: bool,
+    starts: SkinStarts,
 ) -> Result<(SkinPrimitive, SkinSources)> {
     let mut trace = SkinTrace::default();
     let skin = skin_primitive(
@@ -292,7 +525,7 @@ pub fn create_skin_primitive_with_sources_and_ends(
         degree,
         cap_ends,
         ends,
-        matched,
+        starts,
         Some(&mut trace),
     )?;
     Ok((skin, trace.into_sources()))
@@ -306,7 +539,33 @@ fn skin_primitive(
     degree: usize,
     cap_ends: bool,
     ends: [SkinEnd; 2],
-    matched: bool,
+    starts: SkinStarts,
+    trace: Option<&mut SkinTrace>,
+) -> Result<SkinPrimitive> {
+    let mut skin = spline_skin_primitive(
+        k,
+        curves_in_each_profile,
+        curves_3d,
+        degree,
+        cap_ends,
+        ends,
+        starts,
+        trace,
+    )?;
+    // Not upstream: the flat side walls are their planes (WR-782).
+    crate::sweep::skin_flat_walls::flat_walls_as_planes(k, &mut skin.brep, &skin.side_faces)?;
+    Ok(skin)
+}
+
+/// [`skin_primitive`] with every side wall still the B-spline it is made as.
+fn spline_skin_primitive(
+    k: &mut Kernel,
+    curves_in_each_profile: &[usize],
+    curves_3d: &[Option<&Curve>],
+    degree: usize,
+    cap_ends: bool,
+    ends: [SkinEnd; 2],
+    starts: SkinStarts,
     trace: Option<&mut SkinTrace>,
 ) -> Result<SkinPrimitive> {
     validate_skin_primitive_inputs(curves_in_each_profile, curves_3d, degree)?;
@@ -320,7 +579,7 @@ fn skin_primitive(
         |pc, model| {
             let (mut start, mut side, mut end) = (Vec::new(), Vec::new(), Vec::new());
             let mut transferred = Vec::new();
-            let free = ends == [SkinEnd::Free; 2] && !matched;
+            let free = ends == [SkinEnd::Free; 2] && starts == SkinStarts::default();
             let status = match trace {
                 trace if !free => pc.create_skin_primitive_with_ends(
                     model,
@@ -333,7 +592,7 @@ fn skin_primitive(
                     [&mut start, &mut side, &mut end],
                     &mut transferred,
                     ends,
-                    matched,
+                    starts,
                     trace,
                 ),
                 None => pc.create_skin_primitive(
@@ -383,9 +642,6 @@ fn skin_primitive(
             Ok((start, side, end))
         },
     )?;
-    // Not upstream: the flat side walls are their planes (WR-782).
-    let mut brep = brep;
-    crate::sweep::skin_flat_walls::flat_walls_as_planes(k, &mut brep, &side_faces)?;
     Ok(SkinPrimitive {
         brep,
         start_faces,
@@ -565,6 +821,7 @@ pub fn create_skin(k: &Kernel, profiles: &[BSplineCurve]) -> Result<BSplineSurfa
             deriv_surfs: Some([None, None]), // derivative surfaces
             degree: 3,
             section_params: None,
+            homogeneous_spacing: false,
         },
     )
 }
