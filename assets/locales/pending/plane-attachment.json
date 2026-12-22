@@ -1,0 +1,74 @@
+{
+  "en": {
+    "attachment.align": "Align axis",
+    "attachment.empty": "Pick a reference or enter a local offset or rotation.",
+    "attachment.enable": "Set attachment",
+    "attachment.help": "Pick an origin point. Aim X or Y along a line or toward a second point. Both picks are optional.",
+    "attachment.keep": "Leave the plane unchanged to edit only the attachment.",
+    "attachment.offset": "Local offset",
+    "attachment.rotation": "Local rotation"
+  },
+  "ar": {
+    "attachment.align": "محاذاة المحور",
+    "attachment.empty": "اختر مرجعًا أو أدخل إزاحة محلية أو دورانًا محليًا.",
+    "attachment.enable": "ضبط الارتباط",
+    "attachment.help": "اختر نقطة الأصل. وجّه X أو Y على طول خط أو نحو نقطة ثانية. كلا الاختيارين اختياري.",
+    "attachment.keep": "اترك المستوى كما هو لتعديل الارتباط فقط.",
+    "attachment.offset": "إزاحة محلية",
+    "attachment.rotation": "دوران محلي"
+  },
+  "de": {
+    "attachment.align": "Achse ausrichten",
+    "attachment.empty": "Wähle eine Referenz oder gib einen lokalen Versatz oder eine Drehung ein.",
+    "attachment.enable": "Anbindung festlegen",
+    "attachment.help": "Wähle einen Ursprungspunkt. Richte X oder Y entlang einer Linie oder auf einen zweiten Punkt aus. Beide Angaben sind optional.",
+    "attachment.keep": "Lass die Ebene unverändert, um nur die Anbindung zu bearbeiten.",
+    "attachment.offset": "Lokaler Versatz",
+    "attachment.rotation": "Lokale Drehung"
+  },
+  "he": {
+    "attachment.align": "יישור ציר",
+    "attachment.empty": "יש לבחור ייחוס או להזין היסט או סיבוב מקומי.",
+    "attachment.enable": "הגדרת הצמדה",
+    "attachment.help": "ניתן לבחור נקודת ראשית ולכוון את X או Y לאורך קו או לעבר נקודה שנייה. שתי הבחירות הן רשות.",
+    "attachment.keep": "כדי לערוך את ההצמדה בלבד יש להשאיר את המישור ללא שינוי.",
+    "attachment.offset": "היסט מקומי",
+    "attachment.rotation": "סיבוב מקומי"
+  },
+  "ja": {
+    "attachment.align": "軸を整列",
+    "attachment.empty": "参照を選択するか、ローカルのオフセットまたは回転を入力してください。",
+    "attachment.enable": "アタッチメントを設定",
+    "attachment.help": "原点を選択し、X または Y を線に沿って、または 2 点目に向けて配置します。どちらの選択も省略できます。",
+    "attachment.keep": "アタッチメントだけを編集するには平面を変更しないでください。",
+    "attachment.offset": "ローカルオフセット",
+    "attachment.rotation": "ローカル回転"
+  },
+  "ko": {
+    "attachment.align": "축 정렬",
+    "attachment.empty": "참조를 선택하거나 로컬 오프셋 또는 회전을 입력하세요.",
+    "attachment.enable": "부착 설정",
+    "attachment.help": "원점을 선택하고 선을 따라 또는 두 번째 점을 향해 X 또는 Y축을 맞춥니다. 두 선택 모두 생략할 수 있습니다.",
+    "attachment.keep": "부착만 편집하려면 평면을 변경하지 마세요.",
+    "attachment.offset": "로컬 오프셋",
+    "attachment.rotation": "로컬 회전"
+  },
+  "vi": {
+    "attachment.align": "Căn trục",
+    "attachment.empty": "Chọn một tham chiếu hoặc nhập độ lệch hay góc xoay cục bộ.",
+    "attachment.enable": "Thiết lập liên kết",
+    "attachment.help": "Chọn điểm gốc. Hướng trục X hoặc Y dọc theo đường thẳng hoặc về phía điểm thứ hai. Cả hai lựa chọn đều không bắt buộc.",
+    "attachment.keep": "Giữ nguyên mặt phẳng để chỉ chỉnh sửa liên kết.",
+    "attachment.offset": "Độ lệch cục bộ",
+    "attachment.rotation": "Góc xoay cục bộ"
+  },
+  "zh": {
+    "attachment.align": "对齐轴",
+    "attachment.empty": "请选择参照，或输入局部偏移量或旋转角度。",
+    "attachment.enable": "设置附着",
+    "attachment.help": "选择原点。使 X 轴或 Y 轴沿直线或指向第二个点。两项均可选。",
+    "attachment.keep": "如需仅编辑附着，请保持平面不变。",
+    "attachment.offset": "局部偏移",
+    "attachment.rotation": "局部旋转"
+  }
+}
