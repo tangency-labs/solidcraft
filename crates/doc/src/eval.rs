@@ -3647,8 +3647,9 @@ impl<V: Clone> Store<V> {
 
     /// Keep `value`, which took `ms` to compute and holds `bytes`. One value is always kept, so
     /// a single model larger than the budget cannot empty the cache and force a full recompute
-    /// on every undo.
-    fn put(&mut self, key: u64, value: V, bytes: usize, ms: f64) {
+    /// on every undo. Returns whether `key` is still held after the values dropped for the
+    /// budget: a value worth less than every other one goes at once (#34422 review).
+    fn put(&mut self, key: u64, value: V, bytes: usize, ms: f64) -> bool {
         let worth = self.worth(ms, bytes);
         if let Some(old) = self.map.insert(key, Stored { value, bytes, ms, worth }) {
             self.bytes = self.bytes.saturating_sub(old.bytes);
@@ -3663,6 +3664,7 @@ impl<V: Clone> Store<V> {
                 self.floor = f64::from_bits(bits);
             }
         }
+        self.map.contains_key(&key)
     }
 }
 

@@ -2793,8 +2793,11 @@ fn cache_adopted_result(
             cache.changes.put(k, whole.with(change), bytes, r.ms);
         }
     }
-    cache.states.put(key.whole, whole, r.state.retained_bytes(), r.ms);
-    (key.reached, true)
+    // Charged only while the cache holds it: a state worth less than every other one is dropped
+    // at once, and a row no entry holds must stay for the next checkpoint to charge (#34422
+    // review).
+    let stored = cache.states.put(key.whole, whole, r.state.retained_bytes(), r.ms);
+    (key.reached, stored)
 }
 
 /// Whether `doc` has an in-place Move whose record a later Mirror or Pattern of features reads

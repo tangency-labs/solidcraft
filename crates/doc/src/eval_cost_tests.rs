@@ -21779,3 +21779,18 @@ fn a_refused_state_owes_its_bytes_only_to_a_state_charged_from_it() {
     assert_eq!(super::take_owed(&mut owed, &Arc::downgrade(&before)), 0);
     assert!(owed.is_empty(), "the debt of a state nothing holds is dropped");
 }
+
+/// (#34422 review) The store says whether it still holds what it was given, and adopting a saved
+/// model marks a row charged only then. Past the budget, a value worth less than every other one
+/// is dropped at once and reported not kept; one worth more is kept and the other dropped. Before
+/// the review adoption marked every stored row charged, so a reused walk moved the charged
+/// baseline past a row no cache entry paid for, and a later checkpoint was charged too little.
+#[test]
+fn a_value_the_store_drops_at_once_is_reported_as_not_kept() {
+    let mut store = super::Store::new(1000);
+    assert!(store.put(1, 1u8, 600, 500.0), "a value within the budget is kept");
+    assert!(!store.put(2, 2u8, 600, 0.0), "worth less than the value held, past the budget: dropped at once");
+    assert!(store.get(1).is_some() && store.get(2).is_none());
+    assert!(store.put(3, 3u8, 600, 5000.0), "worth more: kept, the other dropped");
+    assert!(store.get(1).is_none() && store.get(3).is_some());
+}
