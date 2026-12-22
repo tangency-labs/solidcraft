@@ -51,6 +51,17 @@ pub enum EdgeEnd {
     Midpoint,
 }
 
+/// Which outermost point of a circle or an arc a point is, along the direction its dimension
+/// measures (the view's width, its height, or the direction given).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Extreme {
+    /// The point that lies least far along the direction: on the left of a horizontal dimension.
+    Low,
+    /// The point that lies farthest along the direction: on the right of a horizontal dimension.
+    High,
+}
+
 /// A corner's `end_of_first` as saved: `start` or `end`, or `true` or `false` as the first
 /// version of it wrote, where `true` was the end the first edge runs to.
 fn end_of_first<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<EdgeEnd>, D::Error> {
@@ -158,8 +169,9 @@ impl From<ModelLine> for AngleArm {
 }
 
 /// A point of one body: a corner, the end its named edges share, with `centre` the centre of the
-/// circle or arc its one named edge is, or with `end_of_first` midpoint the middle of its one named
-/// straight edge.
+/// circle or arc its one named edge is, with `end_of_first` midpoint the middle of its one named
+/// straight edge, or with `extreme` that circle's or arc's outermost point along the direction its
+/// dimension measures.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BodyPoint {
@@ -177,6 +189,12 @@ pub struct BodyPoint {
     /// [`EdgeEnd::Alone`]: the end of it no other edge reaches, or [`EdgeEnd::Midpoint`]: its middle.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "end_of_first")]
     pub end_of_first: Option<EdgeEnd>,
+    /// The outermost point of the circle or arc its one named edge is, the least or the farthest
+    /// along the direction its dimension measures: where a dimension across a round edge seen face
+    /// on ends, which no corner marks (#28247). Only a dimension with a direction of its own
+    /// (horizontal, vertical or along one) has such a point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extreme: Option<Extreme>,
     /// As [`ModelEdge::path`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<u64>,

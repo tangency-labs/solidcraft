@@ -120,13 +120,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CHECKPOINT_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::CheckpointResult>)
-        .params("→ {checkpoint: id}: remember the design, active editors and undo history (restore with edit.restore_checkpoint; the last 16 are kept, the oldest dropped first)"),
+        .params("internal?: bool (true = temporary internal checkpoint that does not count toward or evict the 16 user slots) → {checkpoint: id}: remember the design, active editors and undo history (restore with edit.restore_checkpoint; the last 16 user checkpoints are kept, the oldest dropped first)"),
     CommandSpec::new("edit.restore_checkpoint", "Restore Checkpoint", crate::checked!("edit.restore_checkpoint", restore_checkpoint)).any_part().icon("restore")
         .noundo()
         .doc_only()
         .contract(&RESTORE_CHECKPOINT_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::CheckpointResult>)
-        .params("checkpoint: id; forget?: bool (true = drop it without going back); keep?: bool (true = it and the later checkpoints stay, to go back to again). Goes back to it, undo history included. Without keep, restoring uses it and every later checkpoint up: take a new one to go back again. Forgetting drops only it"),
+        .params("checkpoint: id; forget?: bool (true = drop it without going back); keep?: bool (true = it and the later checkpoints stay, to go back to again); expected_revision?: integer (refuse the restore if document.revision moved). Goes back to it, undo history included. Without keep, restoring uses it and every later checkpoint up: take a new one to go back again. Forgetting drops only it"),
     CommandSpec::new("timeline.compute_all", "Compute All", crate::checked!("timeline.compute_all", compute_all))
         .at("SOLID", "MODIFY")
         .icon("compute")
@@ -152,7 +152,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .key("Delete")
         .contract(&DELETE_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineDeleteResult>)
-        .params("feature: id|name | features: [id|name] | groups: [timeline folder ids] (a folder goes with all its features, joints and nested folders; one undo step; a sketch takes its dependent features with it) → deleted: [feature ids]; joints?: [joint ids]; groups?: [folder ids deleted]; failing?: [{feature, error}] (later features that worked and now fail)"),
+        .params("feature: id|name | features: [id|name] | groups: [timeline folder ids] (a folder goes with all its features, joints and nested folders; one undo step; a sketch takes its dependent features with it) → deleted: [feature ids]; joints?: [joint ids]; groups?: [folder ids deleted]; failing?: [{feature, error}] (later features that worked and now fail); failing_joints?: [{joint, name, why}] (joints and mates that solved and now cannot, a lost face or origin)"),
     CommandSpec::new("timeline.rename", "Rename", crate::checked!("timeline.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -698,8 +698,8 @@ fn drawings_from(mut step: Arc<Document>, now: &Document, explicit: &[(&str, &st
     step
 }
 
-fn checkpoint(s: &mut Session, _p: &Value) -> Result<Value> {
-    let checkpoint = s.checkpoint();
+fn checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
+    let checkpoint = if bool_(p, "internal") == Some(true) { s.internal_checkpoint() } else { s.checkpoint() };
     reply("edit.checkpoint", crate::schema::edit::CheckpointResult { checkpoint, restored: None, form_restored: None, param_warnings: Vec::new() })
 }
 
@@ -718,12 +718,25 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
         )
     };
     let keep = bool_(p, "keep") == Some(true);
+    let expected_revision = p.get("expected_revision").and_then(Value::as_u64);
     if bool_(p, "forget") == Some(true) {
         if keep {
             return Err(bad(cmd, "`forget` drops the checkpoint and `keep` keeps it: give one of them"));
         }
+        if expected_revision.is_some() {
+            return Err(bad(cmd, "`expected_revision` applies to restoring a checkpoint, not `forget`"));
+        }
         s.drop_checkpoint(id);
         return done(false, false);
+    }
+    if let Some(expected) = expected_revision {
+        let current = s.design_revision();
+        if current != expected {
+            return Err(bad(
+                cmd,
+                format!("refused to restore checkpoint {id}: design revision moved from {expected} to {current} (external edit detected)"),
+            ));
+        }
     }
     let form_restored = s.restore_checkpoint_keeping(id, keep)?;
     done(true, form_restored)
@@ -812,6 +825,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // Features that work now; any of them failing after the delete is reported (a later
     // feature that names a deleted body, #267).
     let worked = super::working_features(s);
+    let joints_failing = super::failing_joint_ids(s);
     // With the history rolled back, the features after the marker are not built, so they are
     // checked on the whole history (#3471, as `selection.delete` checks them).
     let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
@@ -872,11 +886,13 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
         None => super::newly_failing_features(s, &worked),
     };
+    let failing_joints = super::newly_failing_joints(s, &joints_failing);
     let out = TimelineDeleteResult {
         deleted: gone,
         joints: (!joints.is_empty()).then_some(joints),
         groups: (!folders.is_empty()).then(|| folders.into_iter().collect()),
         failing: (!failing.is_empty()).then_some(failing),
+        failing_joints: Some(failing_joints).filter(|f| !f.is_empty()),
         param_warnings: Vec::new(),
     };
     reply(cmd, out)
@@ -3025,17 +3041,22 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     tangent_chain: *tangent_chain,
                     // Made now, so measured as a new chamfer is.
                     measure: solidcraft_doc::ChamferMeasure::NEW,
+                    corner: solidcraft_doc::ChamferCorner::Mitre,
                 },
                 warnings,
             ))
         }
-        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _ } => {
+        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _, corner } => {
             let to = target.unwrap_or(BlendTarget::Fillet);
             if to == BlendTarget::Chamfer {
                 return Err("feature is already a chamfer".into());
             }
             if angle.is_some() {
                 return Err("cannot convert a distance-and-angle chamfer to a fillet".into());
+            }
+            let mut warnings = Vec::new();
+            if *corner == solidcraft_doc::ChamferCorner::Chamfer {
+                warnings.push("dropped chamfer corner setting (`chamfer`), which fillet does not support".into());
             }
             let style = match distance2 {
                 Some(d2) => FilletStyle::TwoDistance { distance2: d2.clone(), flip: *flip },
@@ -3058,7 +3079,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     edge_radii: Vec::new(),
                     overflow: FilletOverflow::NEW,
                 },
-                Vec::new(),
+                warnings,
             ))
         }
         _ => Err("only Fillet and Chamfer features can be converted".into()),
@@ -4880,6 +4901,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::parting_draft::COMMANDS)
         .chain(super::cell_grid::COMMANDS)
         .chain(super::living_hinge::COMMANDS)
+        .chain(super::solid_sweep::COMMANDS)
         .chain(super::tab_slot::COMMANDS)
         .chain(super::shaft_spline::COMMANDS)
         .chain(super::vertex_chamfer::COMMANDS)
@@ -4888,6 +4910,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::surface_boundary::COMMANDS)
         .chain(super::surface_morph::COMMANDS)
         .chain(super::surface_match::COMMANDS)
+        .chain(super::net_edits::COMMANDS)
         .any(|candidate| candidate.id == spec.id)
         || matches!(
             spec.id,
@@ -4941,6 +4964,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             | ("solid.cone", FeatureKind::Cone { .. })
             | ("solid.wedge", FeatureKind::Wedge { .. })
             | ("solid.pipe", FeatureKind::Pipe { .. })
+            | ("solid.solid_sweep", FeatureKind::SolidSweep { .. })
             | ("solid.boundary_fill", FeatureKind::BoundaryFill { .. })
             | ("surface.thicken", FeatureKind::Thicken { .. })
             | ("solid.coil", FeatureKind::Coil { .. })
@@ -5581,10 +5605,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     trial.construct_only = blend;
     let r = {
         // Offset Plane and Trim have no parameter mapping in `frames::map_local`: their constructors
-        // map a world plane themselves, or capture a face directly in the authoring frame.
+        // map a world plane themselves, or capture a face directly in the authoring frame. Surface
+        // from Net neither: a `world` net is taken into the component's frame by its constructor,
+        // as a new one is (a `component` net is kept as given).
         // The surface commands and Pipe take their picks in the world, as a new one does, and no
         // table row maps them: their constructors take them into the component's frame.
-        let _world = (matches!(spec.id, "construct.plane.offset" | "frame.trim") || crate::frames::picks_stay_world(spec.id))
+        let _world = (matches!(spec.id, "construct.plane.offset" | "frame.trim" | "surface.from_net") || crate::frames::picks_stay_world(spec.id))
             .then(crate::frames::world_geometry);
         spec.run_nested_continuing(&mut trial, &params)
     };

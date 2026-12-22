@@ -178,8 +178,8 @@ pub(super) fn ends_in_view(lookup: &mut Lookup<'_>, runs: &LineEnds, basis: &Pla
 pub(super) fn ends_found(lookup: &mut Lookup<'_>, runs: &LineEnds, basis: &Plane) -> std::result::Result<([Vec3; 2], [bool; 2], bool), Status> {
     match runs {
         LineEnds::Points { a, b } => {
-            let a = lookup.point(a, Some(basis), None)?;
-            let b = lookup.point(b, Some(basis), None)?;
+            let a = lookup.point(a, Some(basis), None, None)?;
+            let b = lookup.point(b, Some(basis), None, None)?;
             Ok(([a.at, b.at], [a.in_3d, b.in_3d], a.exact && b.exact))
         }
         LineEnds::Between { a, b } => {

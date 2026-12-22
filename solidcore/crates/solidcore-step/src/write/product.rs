@@ -103,7 +103,8 @@ pub struct Exported {
     /// An unreachable product has no body maps; a face used by no shell has id 0.
     pub face_ids: Vec<Vec<Vec<u64>>>,
     /// `EDGE_CURVE` entity ids, indexed as `face_ids` by product and body, then record edge.
-    /// An edge used by no written face has id 0.
+    /// An edge used by no written face has id 0, and so has a whole sphere's seam, unless it was
+    /// asked for ([`bodies_keeping_edges`]).
     pub edge_ids: Vec<Vec<Vec<u64>>>,
     /// `VERTEX_POINT` entity ids, indexed as `face_ids` by product and body, then record vertex.
     /// A vertex no written edge ends at has id 0.
@@ -273,6 +274,19 @@ pub fn products_with_face_names(
     header: &Header,
     face_name: impl Fn(usize, usize, usize) -> String,
 ) -> Result<Exported> {
+    products_naming(products, root, header, face_name, |_, _, _| false)
+}
+
+/// [`products_with_face_names`], writing as an EDGE_CURVE each edge `keep_edge` picks (by product,
+/// body and record edge index) because something added to the file refers to it: a whole sphere's
+/// seam is otherwise left out ([`topology`]).
+fn products_naming(
+    products: &[ExportProduct],
+    root: usize,
+    header: &Header,
+    face_name: impl Fn(usize, usize, usize) -> String,
+    keep_edge: impl Fn(usize, usize, usize) -> bool,
+) -> Result<Exported> {
     if products.is_empty() || root >= products.len() {
         return Err(ExportError::Nothing);
     }
@@ -418,8 +432,10 @@ pub fn products_with_face_names(
         let mut product_vertices = Vec::new();
         for (bi, b) in p.bodies.iter().enumerate() {
             let before = w.non_finite();
-            let written = topology::brep_with_face_names(&mut GeomWriter::new(&mut w), b.record, &b.name, &|fi| face_name(pi, bi, fi))
-                .map_err(|reason| ExportError::Body { name: b.name.clone(), reason })?;
+            let written = topology::brep_with_face_names(&mut GeomWriter::new(&mut w), b.record, &b.name, &|fi| face_name(pi, bi, fi), &|e| {
+                keep_edge(pi, bi, e)
+            })
+            .map_err(|reason| ExportError::Body { name: b.name.clone(), reason })?;
             if w.non_finite() != before {
                 return Err(ExportError::NotFinite { name: b.name.clone() });
             }
@@ -718,10 +734,26 @@ pub fn bodies_with_face_ids(bodies: Vec<ExportBody<'_>>, header: &Header) -> Res
 ///
 /// As [`products`].
 pub fn bodies_with_face_names(bodies: Vec<ExportBody<'_>>, header: &Header, face_name: impl Fn(usize, usize) -> String) -> Result<Exported> {
+    bodies_keeping_edges(bodies, header, face_name, |_, _| false)
+}
+
+/// [`bodies_with_face_names`], with each edge `keep_edge` picks (by body and record edge index)
+/// written as an EDGE_CURVE even where it is a whole sphere's seam, for a caller that adds
+/// something to the file that refers to it (a dimension, a datum).
+///
+/// # Errors
+///
+/// As [`products`].
+pub fn bodies_keeping_edges(
+    bodies: Vec<ExportBody<'_>>,
+    header: &Header,
+    face_name: impl Fn(usize, usize) -> String,
+    keep_edge: impl Fn(usize, usize) -> bool,
+) -> Result<Exported> {
     let name =
         if header.file_name.is_empty() { "Part".to_string() } else { strip_suffix(strip_suffix(&header.file_name, ".step"), ".stp").to_string() };
     let p = ExportProduct { part_number: header.part_number.clone(), revision: header.revision.clone(), name, bodies, children: Vec::new() };
-    products_with_face_names(&[p], 0, header, |_, body, face| face_name(body, face))
+    products_naming(&[p], 0, header, |_, body, face| face_name(body, face), |_, body, edge| keep_edge(body, edge))
 }
 
 /// `name` without every trailing `suffix`, compared without regard to ASCII case.

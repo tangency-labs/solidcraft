@@ -4201,6 +4201,25 @@ const REGULARITY_RUN: usize = 64;
 /// patches gives each the same room, the proof's patch budget capping the whole.
 const MAX_COLLAPSED_SPLITS: usize = 32;
 
+/// How many steps of the parameters across, in each direction, a box of [`certify_regular_on`]
+/// is at most to count as a few ([`within_few_steps`]).
+const FEW_STEPS: f64 = 16.0;
+
+/// How many boxes a few steps of the parameters across ([`within_few_steps`])
+/// [`certify_regular_on`] searches, once a box has been left uncertified, before it gives up as
+/// on a spent budget: the room [`MAX_COLLAPSED_SPLITS`] gives one narrow patch.
+const MAX_FEW_STEP_BOXES: usize = 4 * MAX_COLLAPSED_SPLITS;
+
+/// Whether the parameter box `[u0, u1, v0, v1]` is at most [`FEW_STEPS`] steps of the
+/// parameters (units in the last place at its larger end) across in both directions.
+fn within_few_steps([u0, u1, v0, v1]: [f64; 4]) -> bool {
+    let few = |a: f64, b: f64| {
+        let step = f64::EPSILON * a.abs().max(b.abs()).max(f64::MIN_POSITIVE);
+        b - a <= FEW_STEPS * step
+    };
+    few(u0, u1) && few(v0, v1)
+}
+
 /// [`certify_regular_knowing`] over the part of the parameter box `uv_box` that `face`
 /// covers: the patches proved off the face are left out, a fold counts only at a point
 /// proved on the face, and the largest wall is the smallest radius of curvature on the face
@@ -4313,6 +4332,8 @@ fn certify_regular_counted(
     let mut unsplittable = false;
     // each narrow patch's count of splits, its halves naming it by index
     let mut narrow_splits: Vec<usize> = Vec::new();
+    // the boxes a few steps of the parameters across searched since a box was left uncertified
+    let mut few_steps_searched = 0usize;
     while let Some(((middle, forms, local_net, geometry, range, inside, scale, patch), certified)) =
         stack.pop()
     {
@@ -4338,6 +4359,20 @@ fn certify_regular_counted(
         if *examined > budget {
             // the budget spent: not certified, and no fold proved
             return Ok(Regularity::NotCertified);
+        }
+        // #3767: once a box has been left uncertified the face is not proved regular, whatever the
+        // rest of the search finds, and only a fold could still be named. Next to a point where
+        // the normal vanishes, every box for thousands of steps of the parameters about it is too
+        // small for its forms to part the normal's length from zero, and none proves a fold: split
+        // down to single steps they spent the whole budget, 2-7 s a proof. Once a narrow patch's
+        // worth of boxes a few steps across ([`MAX_FEW_STEP_BOXES`]) has been searched with
+        // nothing found, the search is making no progress, and its answer is the one a spent
+        // budget gives.
+        if unsplittable && within_few_steps(range) {
+            few_steps_searched += 1;
+            if few_steps_searched > MAX_FEW_STEP_BOXES {
+                return Ok(Regularity::NotCertified);
+            }
         }
         let (split_u, split_v) = (u0 < um && um < u1, v0 < vm && vm < v1);
         // A box the parameters cannot split in one direction or in both is narrow: its forms
@@ -6527,6 +6562,43 @@ mod tests {
             examined <= 1 + 4 * MAX_COLLAPSED_SPLITS,
             "{examined} boxes examined"
         );
+    }
+
+    /// #3767: the plane patch above whose normal vanishes at its corner, over the whole unit
+    /// square of parameters from 1 (a round's corner blend in the issue: the normal vanishes
+    /// where the net repeats its end tangents). Every box within some steps of the parameters of
+    /// the corner is too small for its forms to part the normal's length from zero, so the
+    /// search split them all down to single steps and spent its 20,000-box budget before giving
+    /// the answer, `NotCertified`. It now gives that answer once a narrow patch's worth of boxes
+    /// a few steps across has been searched with nothing found.
+    #[test]
+    fn a_vanishing_normal_inside_the_domain_is_not_searched_down_to_single_steps() {
+        let square = [0.0, 0.0, 1.0];
+        let linear = [0.0, 0.5, 1.0];
+        let net = (0..3)
+            .map(|i| {
+                (0..3)
+                    .map(|j| {
+                        CPoint::new(square[i] - square[j], 2.0 * linear[i] * linear[j], 0.0, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let knots = vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+        let patch = Nurb::new(net, 2, 2, knots.clone(), knots).unwrap();
+        let k = Kernel::default();
+        for d in [0.5, -0.5] {
+            let mut examined = 0;
+            let started = std::time::Instant::now();
+            let got = certify_regular_counted(&k, &patch, d, None, &WholeBox, None, &mut examined)
+                .unwrap();
+            println!("d {d}: {got:?}, {examined} boxes, {:?}", started.elapsed());
+            assert_eq!(got, Regularity::NotCertified, "d {d}");
+            assert!(
+                examined < MAX_REGULARITY_PATCHES / 4,
+                "d {d}: {examined} boxes examined"
+            );
+        }
     }
 
     /// #3447 review (bherbruck): a patch one parameter step wide in v whose offset is regular

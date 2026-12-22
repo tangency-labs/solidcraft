@@ -105,17 +105,6 @@ fn free_rect_search(view: Rect, obstacles: &[Rect]) -> Rect {
 impl Layout {
     /// Place independent controls within the whole contour. No placement step
     /// changes camera state or reduces the rendering/picking domain.
-    #[cfg(test)]
-    pub fn host(
-        viewport: Rect,
-        usable: &crate::panel_runtime::HostUsableRegion,
-        style: crate::prefs::NavigatorStyle,
-        corner: egui::Vec2,
-        navigation: Rect,
-    ) -> Self {
-        Self::host_with_axis_at(viewport, usable, style, crate::prefs::NavigatorPosition::TopRight, corner, navigation, true)
-    }
-
     pub(crate) fn host_at(
         viewport: Rect,
         usable: &crate::panel_runtime::HostUsableRegion,
