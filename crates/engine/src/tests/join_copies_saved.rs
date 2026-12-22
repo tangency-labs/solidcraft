@@ -67,7 +67,7 @@ fn a_spoke_pattern_on_a_split_wheel_saved_by_0_69_0_says_it_came_out_differently
 #[test]
 fn a_bored_ring_shelled_by_0_69_0_takes_a_thicker_wall() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ring-bored-shell-0.69.0.sc");
-    let mut s = Session::default();
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     assert!(rel(volume(&mut s), 927.623_349_815_4) < 1e-9, "as saved: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
