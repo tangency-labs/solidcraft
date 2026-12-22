@@ -207,18 +207,20 @@ impl Takes {
             .then_some(false)
     }
 
-    /// Whether `volume` of the part's material between the end faces is what the blend takes:
+    /// Whether the pieces of the part's material between the end faces, of these `volumes`, are
+    /// together what the blend takes:
     /// the closed form ([`TAKES_WITHIN`]), or less where an opening goes down into it or
     /// (`hollow`) the part has a void that may lie there.
     #[must_use]
-    pub fn is(&self, volume: f64, hollow: bool) -> bool {
+    pub fn are(&self, volumes: &[f64], hollow: bool) -> bool {
+        let volume: f64 = volumes.iter().sum();
         (volume - self.volume).abs() <= TAKES_WITHIN * self.volume
             || (volume > 0.0 && volume < self.volume && (!self.plain || hollow))
     }
 }
 
 /// How near its closed form the volume of a cut's piece must be, relative to it
-/// ([`Takes::is`]): the piece's faces are planes and a cylinder, so the difference
+/// ([`Takes::are`]): the piece's faces are planes and a cylinder, so the difference
 /// is the body's own tolerance over the section's size.
 const TAKES_WITHIN: f64 = 1e-7;
 

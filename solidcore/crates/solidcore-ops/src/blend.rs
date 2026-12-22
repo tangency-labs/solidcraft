@@ -8545,7 +8545,7 @@ fn pieces_between_ends(
 ) -> Result<Option<Vec<Body>>> {
     let (record, _) = within.to_record()?;
     let mut pieces = Vec::new();
-    let mut volume = 0.0;
+    let mut volumes = Vec::new();
     for region in record.material_regions() {
         let part = record.part(&[region]).map_err(|_| Error::Exception)?;
         let corners: Vec<Vec3> = part
@@ -8560,11 +8560,11 @@ fn pieces_between_ends(
             None => return Ok(None),
         }
         let (piece, _) = Body::from_record(&part.brep, true)?;
-        volume += piece.volume(1e-10)?;
+        volumes.push(piece.volume(1e-10)?);
         pieces.push(piece);
     }
     let hollow = solids_and_shells(of)?.1 > 1;
-    Ok(takes.is(volume, hollow).then_some(pieces))
+    Ok(takes.are(&volumes, hollow).then_some(pieces))
 }
 
 /// [`blend_running_out`]'s cut of one convex edge: `out` less the pieces of its material
