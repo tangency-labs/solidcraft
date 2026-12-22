@@ -213,6 +213,7 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
         return Err(two_edges());
     }
     let record = crate::native::brep_record(body)?;
+    let at = &off_seams(&record, body.size(), at)?;
     if let ExtendLimit::EachOther = opts.limit {
         // The usual refusals: edges between two faces, edges of holes.
         let picked = picked_edges(&record, body.size(), at)?;
@@ -345,6 +346,42 @@ fn plain_planar(record: &brep::Brep) -> bool {
     let [brep::Loop::Edges { edges }] = face.loops.as_slice() else { return false };
     matches!(face.surface, brep::Surface::Plane { .. } | brep::Surface::PlaneThrough { .. })
         && edges.iter().all(|u| record.edges.get(u.edge as usize).is_some_and(|e| matches!(e.curve, brep::Curve::Line { .. })))
+}
+
+/// The picks `at`, one moved where it lies on a vertex that an edge between two faces shares
+/// with the outline and that edge would be taken (where a full cylinder's seam meets its rim,
+/// [r, 0, h]): to the middle of the outline edge there, so that every later pick from the point
+/// finds that edge.
+fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
+    let on = size * 1e-9 + 1e-9;
+    let curves: Vec<ExactCurve> = record
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(i, e)| ExactCurve::read(e.parameters()).map_err(|err| failed("edge", format!("edge {i}'s curve: {err}"))))
+        .collect::<std::result::Result<_, _>>()?;
+    let mut out = at.to_vec();
+    for p in &mut out {
+        // The first edge through the point is the one [`picked_edges`] takes.
+        let mut first = None;
+        for (i, (e, c)) in record.edges.iter().zip(&curves).enumerate() {
+            let [t0, t1] = e.interval;
+            if ![t0, t1].into_iter().filter_map(|t| c.point(t)).any(|q| q.dist(*p) <= on) {
+                continue;
+            }
+            let outline = matches!(e.uses.as_slice(), [only] if only.r#loop == 0);
+            match (first, outline) {
+                (None, true) => break,
+                (None, false) => first = Some(i),
+                (Some(_), true) => {
+                    *p = edge_middle(record, i)?;
+                    break;
+                }
+                (Some(_), false) => {}
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The boundary edges the points pick, each with its face: for each point, the record edge
