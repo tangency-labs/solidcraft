@@ -673,6 +673,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 followed_accepted,
                 &wall_poses,
                 &guide_poses,
+                ShapeOptions::default(),
                 cmd,
             )?;
             (Some(shape), Some(solved))
@@ -762,6 +763,7 @@ fn shapes(
     followed_accepted: Option<bool>,
     walls: &[Option<Wall>],
     guides: &[Option<GuideProfile>],
+    options: ShapeOptions,
     cmd: &str,
 ) -> Result<(RouteShape, Vec<PoseSolved>)> {
     let world = |v: Vec3| [v.x, v.y, v.z];
@@ -787,20 +789,20 @@ fn shapes(
         // The leaning surface, one a pose: a guide or a wall, never both (the handler
         // refuses the call that gives both) - the guide read first for the same reason.
         let solved = match guides.get(sample).filter(|g| g.is_some()) {
-            Some(Some(guide)) => match shape_along_guide(&anchors, lengths, seed.as_ref(), *guide, ShapeOptions::default()) {
+            Some(Some(guide)) => match shape_along_guide(&anchors, lengths, seed.as_ref(), *guide, options) {
                 Ok(leaned) => PoseSolved::Leaned { shape: leaned.shape, contact: leaned.contact },
                 Err(WallError::Free(e)) => PoseSolved::Failed(e),
                 Err(WallError::Unsupported(why)) => PoseSolved::Refused(why),
                 Err(WallError::Unsettled { iterations, residual_mm }) => PoseSolved::Failed(ShapeError::Unsettled { iterations, residual_mm }),
             },
             _ => match walls.get(sample).filter(|w| w.is_some()) {
-                Some(Some(wall)) => match shape_with_wall(&anchors, lengths, seed.as_ref(), wall, ShapeOptions::default()) {
+                Some(Some(wall)) => match shape_with_wall(&anchors, lengths, seed.as_ref(), wall, options) {
                     Ok(leaned) => PoseSolved::Leaned { shape: leaned.shape, contact: leaned.contact },
                     Err(WallError::Free(e)) => PoseSolved::Failed(e),
                     Err(WallError::Unsupported(why)) => PoseSolved::Refused(why),
                     Err(WallError::Unsettled { iterations, residual_mm }) => PoseSolved::Failed(ShapeError::Unsettled { iterations, residual_mm }),
                 },
-                _ => match shape(&anchors, lengths, seed.as_ref(), ShapeOptions::default()) {
+                _ => match shape(&anchors, lengths, seed.as_ref(), options) {
                     Ok(shape) => PoseSolved::Leaned { shape, contact: None },
                     Err(e) => PoseSolved::Failed(e),
                 },
@@ -911,6 +913,34 @@ fn shapes(
         },
         solved_at,
     ))
+}
+
+#[test]
+fn a_capped_wall_solve_reports_no_contact_or_bend() {
+    // The free R20 quarter circle bulges 5.86 mm past its chord. Three steps settle
+    // that arc, but not the extra bend needed to clear the wall at 5.5 mm.
+    let offset = 5.5 / std::f64::consts::SQRT_2;
+    let wall = Wall::Plane { point: Vec3::new(offset, 20.0 - offset, 12.0), normal: Vec3::new(-1.0, 1.0, 0.0) };
+    let (shape, solved_at) = shapes(
+        &[vec![Vec3::new(-10.0, 10.0, 12.0), Vec3::new(10.0, 30.0, 12.0)]],
+        &[vec![Some(Vec3::new(1.0, 0.0, 0.0)), Some(Vec3::new(0.0, 1.0, 0.0))]],
+        &[(false, false); 2],
+        &[10.0 * std::f64::consts::PI],
+        None,
+        Some(2.0),
+        None,
+        None,
+        &[Some(wall)],
+        &[None],
+        ShapeOptions { max_iterations: 3, ..ShapeOptions::default() },
+        "route.check",
+    )
+    .unwrap();
+    let reply = serde_json::to_value(shape).unwrap();
+    assert_eq!(reply["samples"][0]["result"], "unsettled");
+    assert_eq!(reply["wall"][0], json!({"sample": 0, "result": "not_solved"}));
+    assert_eq!(reply.get("tightest"), Some(&Value::Null));
+    assert!(matches!(solved_at.as_slice(), [PoseSolved::Failed(ShapeError::Unsettled { iterations: 3, .. })]));
 }
 
 /// Why no cable body stands at a pose, from the shape that did not solve. The same failure is in
