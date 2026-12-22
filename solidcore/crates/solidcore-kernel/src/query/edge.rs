@@ -1034,6 +1034,22 @@ fn parting_step(last: (f64, f64), this: (f64, f64), tolerance: f64) -> Option<f6
     }
 }
 
+/// Whether the side of a sector face that the classified face is on is read from their step
+/// points, `gap` apart, not from their binormals, `angle` apart ([`sector_classify`], not
+/// upstream): the two leave the edge close together, and their points are apart by more than
+/// their rounding, 16 units in the last place of `size`, the largest coordinate there, over
+/// [`EFF_ZERO`].
+///
+/// Two faces that cross again run parallel where they are farthest apart, and turn back towards
+/// each other past it. There their binormals show no side, then the wrong one, while the points
+/// are still on the side the faces parted to. A ball of radius 40 dipped 2e-5 into a plane is
+/// the tolerance itself below it at its lowest point, so [`parting_step`] aims there: the
+/// binormals are 1e-7 rad apart or less and their side is rounding, where the points are 2e-5
+/// apart, far above theirs (7e-10 at 200,000 from the origin; solidcraft#29915).
+fn side_by_points(angle: f64, gap: f64, size: f64) -> bool {
+    angle < SECTOR_CLEAR_ANGLE && gap > EFF_ZERO + 16.0 * f64::EPSILON * size
+}
+
 /// The body of [`radial_sector_classify_between`] (`step` set) and
 /// [`radial_sector_classify_at_edge`] (`step` clear: `None` instead of the first step).
 #[allow(clippy::too_many_arguments)] // upstream's arguments and the step choice
@@ -1259,19 +1275,32 @@ fn sector_classify(
             }));
         }
 
+        // distances between the stepOff points
+        let diff2 = s1.point.distance(s3.point);
+        let diff3 = s2.point.distance(s3.point);
+        min_dist = diff2.min(diff3);
+
         // classify the binormal vector set
         inside = if lamina_edge {
             true
         } else {
-            bin3.is_inside_sector(s1.binormal, norm1, s2.binormal)
+            let beside = if diff2 <= diff3 { s1 } else { s2 };
+            let angle = beside.binormal.angle_between(bin3);
+            let size = start_point
+                .x
+                .abs()
+                .max(start_point.y.abs())
+                .max(start_point.z.abs());
+            if angle.is_ok_and(|angle| side_by_points(angle, min_dist, size)) {
+                // the directions from the edge to the step points, square to the edge as `bin3`
+                let to = |p: Point3| s1.tangent.cross(p - start_point).cross(s1.tangent);
+                to(s3.point).is_inside_sector(to(s1.point), norm1, to(s2.point))
+            } else {
+                bin3.is_inside_sector(s1.binormal, norm1, s2.binormal)
+            }
         };
 
         done = true;
-
-        // check distances between stepOff points to detect coincidence
-        let diff2 = s1.point.distance(s3.point);
-        let diff3 = s2.point.distance(s3.point);
-        min_dist = diff2.min(diff3);
 
         // after 2 iterations and given nicely separated stepoff points
         if count > 2 && min_dist > tolerance {
@@ -1980,6 +2009,30 @@ mod tests {
         );
         assert_eq!(RadialSectorClass::ZeroSectorMate.code(), 7);
         assert_eq!(CurveSectorClass::CoincidentRadial.code(), 3);
+    }
+
+    /// solidcraft#29915: a ball of radius R dipped d into a plane crosses it in a circle of
+    /// radius a = √(d (2R + d)). At s inside the circle the two are |a − s| / R off parallel (the
+    /// angle's sine) and s (2a − s) / (2R) apart, to second order: at the ball's lowest point,
+    /// s = a, no angle and d apart; past it still nearly d apart, the binormals turned back.
+    #[test]
+    fn a_balls_side_of_a_plane_is_read_where_its_point_is() {
+        let (r, d) = (40.0_f64, 2e-5);
+        let a = (d * (2.0 * r + d)).sqrt();
+        let angle = |s: f64| (a - s).abs() / r;
+        let gap = |s: f64| s * (2.0 * a - s) / (2.0 * r);
+        assert!((gap(a) - d).abs() < 1e-11);
+        for s in [0.02916, a, 1.1 * a, 1.5 * a] {
+            assert!(side_by_points(angle(s), gap(s), 2e5), "{s}");
+        }
+        // at the edge, or on one surface, the points are together and show nothing
+        assert!(!side_by_points(angle(0.0), 0.0, 0.0));
+        assert!(!side_by_points(0.0, 1e-13, 0.0));
+        // a gap of a few roundings of a far point shows nothing there, and a side at the origin
+        assert!(!side_by_points(0.0, 3e-10, 2e5));
+        assert!(side_by_points(0.0, 3e-10, 0.0));
+        // faces well apart in direction keep their binormals' reading
+        assert!(!side_by_points(0.5, 1e-3, 0.0));
     }
 
     #[test]
