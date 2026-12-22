@@ -1698,7 +1698,7 @@ fn a_slot_rim_round_wider_than_the_strip_to_the_bore_floor_ends_on_the_floor() {
     assert!((taken - 6.23072).abs() < 5e-5, "{taken}");
 }
 
-/// The two shapes above, saved by SolidCraft 0.69.0 (`solidcraft-cli run --out --allow-errors`):
+/// The two shapes above, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save --allow-errors`):
 /// each round built narrow and was then widened past the face beside it, which that release
 /// refused, so the file keeps the edge sharp. Opening shows it as saved. The rebuild now makes
 /// the round, says the body came out differently, and keeps the saved one; Undo shows it rounded,
