@@ -729,14 +729,14 @@ fn rib_tool(
             }
         };
         let (ahead, behind) = (side(wall, n), side(back, n * -1.0));
-        let run_on = |a: Option<&Vec2>, b: Option<&Vec2>, run: Option<Vec2>| -> Vec<Vec2> {
+        let (dir0, dir1) = cad_geom::vec_geom::end_directions(&along, chord);
+        let run_on = |a: Option<&Vec2>, b: Option<&Vec2>, dir: Vec2, run: Option<Vec2>| -> Vec<Vec2> {
             let (Some(a), Some(b), Some(run)) = (a, b, run) else { return Vec::new() };
-            let Some(dir) = run.normalized() else { return Vec::new() };
             let whole = (0..=PARTS).all(|i| runs_on(a.lerp(*b, i as f64 / PARTS as f64), dir, a.dist(*b), run));
             if whole { vec![*a + run, *b + run] } else { Vec::new() }
         };
-        let last = run_on(ahead.last(), behind.last(), runs.1);
-        let first = run_on(behind.first(), ahead.first(), runs.0);
+        let last = run_on(ahead.last(), behind.last(), dir1, runs.1);
+        let first = run_on(behind.first(), ahead.first(), dir0, runs.0);
         let mut poly = ahead;
         poly.extend(last);
         poly.extend(behind.into_iter().rev());
