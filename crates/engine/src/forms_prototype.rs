@@ -202,8 +202,13 @@ impl Form {
         tolerance: f64,
         mut evaluate: impl FnMut(&crate::doc::forms::Definition) -> Result<DimensionShape>,
     ) -> Result<()> {
-        if self.pipe.is_some() {
-            return Err(error("use Pipe settings to regenerate its source path"));
+        if let Some(pipe) = &self.pipe {
+            let settings = if pipe.generator.is_some() {
+                "use Extrude settings to regenerate from its source profile"
+            } else {
+                "use Pipe settings to regenerate its source path"
+            };
+            return Err(error(settings));
         }
         if self.profile.is_some() {
             return Err(error("Form Surface resolution changes require a new source grid"));

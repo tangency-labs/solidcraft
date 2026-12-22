@@ -3036,6 +3036,7 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
         });
         d.configs.columns = vec![Column::SuppressJoint(joint_id)];
@@ -3047,6 +3048,32 @@ mod tests {
         let opened = read(&d.to_json()).unwrap();
         assert_eq!(opened, d);
         assert!(opened.joint(joint_id).unwrap().suppressed);
+        assert!(opened.configuration_matches());
+    }
+
+    /// #33176: the column is saved as `{"suppress_occurrence": id}`, and the occurrences the active
+    /// row suppresses in `configs.suppressed_occurrences`, which is left out while there are none.
+    #[test]
+    fn configuration_occurrence_suppression_roundtrips() {
+        use crate::config::{Column, ConfigRow};
+        let mut d = Document::new("configured occurrence");
+        let part = d.add_component(Some("Part"), 0).unwrap();
+        let first = d.occurrence_of(part).unwrap().id;
+        let spare = d.add_occurrence(part, 0, crate::IDENTITY).unwrap();
+        d.configs.columns = vec![Column::SuppressOccurrence(spare)];
+        d.configs.rows = vec![
+            std::sync::Arc::new(ConfigRow { id: d.allocate_id().unwrap(), name: "With the spare".into(), cells: vec!["false".into()] }),
+            std::sync::Arc::new(ConfigRow { id: d.allocate_id().unwrap(), name: "Without".into(), cells: vec!["true".into()] }),
+        ];
+        let saved: serde_json::Value = serde_json::from_str(&d.to_json()).unwrap();
+        assert_eq!(saved["configs"]["columns"], serde_json::json!([{"suppress_occurrence": spare}]));
+        assert!(saved["configs"].get("suppressed_occurrences").is_none(), "{}", saved["configs"]);
+        d.apply_configuration("Without").unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&d.to_json()).unwrap();
+        assert_eq!(saved["configs"]["suppressed_occurrences"], serde_json::json!([spare]));
+        let opened = read(&d.to_json()).unwrap();
+        assert_eq!(opened.configs, d.configs);
+        assert_eq!(opened.active_occurrences().map(|o| o.id).collect::<Vec<_>>(), [first]);
         assert!(opened.configuration_matches());
     }
 
