@@ -19,12 +19,20 @@
 //! curve's span is made the same way, and where its surface's parameters are singular at the
 //! end (moving the end's `u` or `v` to the station's leaves its point where it is), the end takes
 //! the station's `u` (or `v`): the branch's, not the inversion's, and the span leaves that
-//! parameter line along the other parameter alone (a pole's meridian: no u-rate at the pole). The new family is kept only
-//! where each of its spans' sampled points lies within the trace's tolerance of both surfaces
+//! parameter line along the other parameter alone (a pole's meridian: no u-rate at the pole). The new family is kept
+//! only where each of its spans' sampled points lies within the trace's tolerance of both surfaces
 //! (the 3D curve) or of the 3D curve (each UV image), and where the check passes all three
 //! curves; anywhere else, and wherever building or measuring the span fails (for any cause but
 //! cancellation), the curve stays as traced. The ends stay where they are: the edges'
 //! vertices do not move.
+//!
+//! An offset joins the pieces of a branch that runs through a node by their directions there.
+//! Where patches of a surface join at the node, a traced end can bend tens of degrees onto its
+//! branch's line in its last step; the new span arrives without that bend, so two pieces that
+//! ran on into each other no longer do, or a third does (solidcraft#36869). Under
+//! [`NodeEnds::Paired`] such an end stays as traced ([`keeps_pairs`]); under
+//! [`NodeEnds::Straight`], the default, it is noted, so a caller whose operation is refused can
+//! try the other.
 //!
 //! Upstream: none.
 
@@ -33,7 +41,7 @@ use crate::error::Result;
 use crate::geom::assert_array::ObjectKey;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, NodeEnds};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::Surface;
@@ -44,6 +52,15 @@ const CRAWL_SHARE: f64 = 1e-3;
 
 /// The points along the new span at which [`end_at_nodes`] measures it.
 const SAMPLES: usize = 16;
+
+/// The sine of the angle within which two ends at a node run straight on into each other
+/// ([`runs_on`]): half a degree, the angle an offset's join of two pieces through a tangent
+/// point allows them.
+const RUNS_ON: f64 = 8.7e-3;
+
+/// The sine of the largest angle by which the new span turns an end that another runs on from:
+/// under half of [`RUNS_ON`], so two such ends, each turned, still run on into each other.
+const KEPT_TURN: f64 = 4.3e-3;
 
 /// `r` with every error but a cancellation as `None`: this step is a cleanup of curves the
 /// trace has already made, so whatever stops it (an unported evaluation, a preparation a
@@ -277,6 +294,67 @@ fn branch_end(
     Ok((uv_end, None))
 }
 
+/// One end of a crossing curve as traced: the curve, which end (`start`: its first), its point
+/// and its unit direction out of the curve (`None` where its derivative is zero there).
+struct End {
+    curve: usize,
+    start: bool,
+    point: Point3,
+    outward: Option<Vec3>,
+}
+
+impl End {
+    /// The end of `c`, the curve `curve`, that `start` names.
+    fn of(k: &Kernel, c: &Curve, curve: usize, start: bool) -> Result<Self> {
+        let ivl = c.natural_interval();
+        let t = if start { ivl.min() } else { ivl.max() };
+        let (point, d) = point_and_tangent(k, c, t, start)?;
+        let out = if start { -d } else { d };
+        Ok(Self {
+            curve,
+            start,
+            point,
+            outward: out.length_and_unit().map(|(_, unit)| unit),
+        })
+    }
+
+    /// Whether `other` is this same end of this same curve.
+    fn is(&self, other: &Self) -> bool {
+        (self.curve, self.start) == (other.curve, other.start)
+    }
+}
+
+/// Whether the ends `a` and `b` run straight on into each other: two ends within `tol_3d`, their
+/// directions out of their curves opposite within an angle of sine `sine`.
+fn runs_on(a: &End, b: &End, tol_3d: f64, sine: f64) -> bool {
+    !a.is(b)
+        && a.point.distance(b.point) <= tol_3d
+        && a.outward
+            .zip(b.outward)
+            .is_some_and(|(a, b)| a.dot(b) < 0.0 && a.cross(b).length() <= sine)
+}
+
+/// Whether the ends of `ends` (as traced) that run on into each other still do, and no other end
+/// into them, with the end `new` in place of its traced one: an end that another runs on from
+/// keeps its direction within [`KEPT_TURN`], and one that none does is not turned onto the line
+/// of two that do. One turned to meet an end that had none is what the new span is for.
+fn keeps_pairs(new: &End, ends: &[End], tol_3d: f64) -> bool {
+    let paired = |e: &End| ends.iter().any(|o| runs_on(e, o, tol_3d, RUNS_ON));
+    let Some(traced) = ends.iter().find(|e| e.is(new)) else {
+        return true;
+    };
+    if paired(traced) {
+        return traced
+            .outward
+            .zip(new.outward)
+            .is_some_and(|(a, b)| a.dot(b) > 0.0 && a.cross(b).length() <= KEPT_TURN);
+    }
+    // (an end of the pair may itself be turned)
+    !ends
+        .iter()
+        .any(|e| runs_on(new, e, tol_3d, RUNS_ON + KEPT_TURN) && paired(e))
+}
+
 /// Whether the check passes `c` (on `surface` for a UV curve); a check that cannot run for any
 /// cause but cancellation does not verify it ([`verified`]), so it does not pass.
 fn passes(k: &Kernel, c: &Curve, surface: Option<&Surface>) -> Result<bool> {
@@ -295,7 +373,7 @@ fn new_end(
     srf2: &Surface,
     tol_3d: f64,
     (c3, u1, u2): (&Curve, &Curve, &Curve),
-    ends: &[(usize, Point3)],
+    ends: &[End],
     ii: usize,
     start: bool,
 ) -> Result<Option<(Curve, Curve, Curve, f64)>> {
@@ -321,7 +399,7 @@ fn new_end(
     // a node: another crossing curve's end meets this one
     if !ends
         .iter()
-        .any(|&(j, p)| p.distance(end3) <= tol_3d && !(j == ii && p == end3))
+        .any(|e| e.point.distance(end3) <= tol_3d && !(e.curve == ii && e.point == end3))
     {
         return Ok(None);
     }
@@ -342,6 +420,11 @@ fn new_end(
         return Ok(None);
     };
     let c3n = curve_of(3, &n3.knots, &n3.points)?;
+    let turns_a_pair = !keeps_pairs(&End::of(k, &c3n, ii, start)?, ends, tol_3d);
+    let readings = k.contact_readings();
+    if turns_a_pair && readings.node_ends() == NodeEnds::Paired {
+        return Ok(None);
+    }
     let u1n = curve_of(2, &n1.knots, &n1.points)?;
     let u2n = curve_of(2, &n2.knots, &n2.points)?;
     // the new span measured: its 3D points on both surfaces' images of its UV points
@@ -369,6 +452,9 @@ fn new_end(
     }
     if !passes(k, &c3n, None)? || !passes(k, &u1n, Some(srf1))? || !passes(k, &u2n, Some(srf2))? {
         return Ok(None);
+    }
+    if turns_a_pair {
+        readings.note_pair_turned();
     }
     Ok(Some((c3n, u1n, u2n, worst)))
 }
@@ -404,18 +490,16 @@ pub(crate) fn end_at_nodes(
     };
     // every crossing curve's two end points, to find the ends another curve meets (a curve
     // whose ends do not evaluate takes no part)
-    let mut ends: Vec<(usize, Point3)> = Vec::new();
+    let mut ends: Vec<End> = Vec::new();
     for (i, c) in curves_3d.iter().enumerate() {
         if !crossing(i) || !matches!(c.kind(), CurveKind::BSpline(_)) {
             continue;
         }
-        let ivl = c.natural_interval();
         if let (Some(a), Some(b)) = (
-            soft(c.evaluate_point(k, ivl.min()))?,
-            soft(c.evaluate_point(k, ivl.max()))?,
+            soft(End::of(k, c, i, true))?,
+            soft(End::of(k, c, i, false))?,
         ) {
-            ends.push((i, a));
-            ends.push((i, b));
+            ends.extend([a, b]);
         }
     }
     for ii in 0..curves_3d.len() {
@@ -502,5 +586,40 @@ mod tests {
         assert!(verified(Ok(true)).unwrap());
         assert!(!verified(Ok(false)).unwrap());
         assert!(verified(Err(SolidError::cancelled("a stop"))).is_err());
+    }
+
+    /// solidcraft#36869: at a node where two ends run on into each other, a new end keeps the
+    /// pair (what [`NodeEnds::Paired`] asks): one of the two may not turn off the other, and a third end may not turn onto their
+    /// line. A lone end may turn, also to meet another lone end (solidcore#3774: a trace whose
+    /// last step points anywhere). An end elsewhere counts for nothing.
+    #[test]
+    fn a_new_end_leaves_the_pairs_at_a_node_as_they_were() {
+        let end = |curve: usize, x: f64, degrees: f64| {
+            let a = degrees.to_radians();
+            End {
+                curve,
+                start: false,
+                point: Point3::new(x, 0.0, 0.0),
+                outward: Some(Vec3::new(
+                    crate::math::det::cos(a),
+                    crate::math::det::sin(a),
+                    0.0,
+                )),
+            }
+        };
+        let tol = 1e-6;
+        // 0 and 1 run on into each other; 2 and 3 are alone; 4 is elsewhere, opposite to 2
+        let ends = [
+            end(0, 0.0, 0.0),
+            end(1, 0.0, 180.4),
+            end(2, 0.0, 60.0),
+            end(3, 0.0, 265.0),
+            end(4, 1.0, 240.0),
+        ];
+        let keeps = |curve, degrees| keeps_pairs(&end(curve, 0.0, degrees), &ends, tol);
+        assert!(keeps(0, 0.2) && keeps(1, 180.2));
+        assert!(!keeps(0, 0.3) && !keeps(1, 160.0) && !keeps(0, 180.0));
+        assert!(!keeps(2, 0.0) && !keeps(2, 180.0) && !keeps(3, 359.7));
+        assert!(keeps(2, 60.0) && keeps(2, 85.0) && keeps(3, 240.0));
     }
 }

@@ -299,15 +299,27 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     // builds is one SMLib's check accepts, so the first wall stands or falls by it and a thinner
     // wall the refusal names does build. The kernel's shell gives its result by the topology test
     // alone (the plain call's contract), so this check is the one the result gets.
-    let attempt = |t: f64| {
-        crate::validation::validating(crate::Validation::EachStep, || {
+    let once = |t: f64| {
+        let mut failure = None;
+        let done = crate::validation::validating(crate::Validation::EachStep, || {
             let result = tagged.shell_faces(&opened, -t).map_err(|e| {
-                *seen.borrow_mut() = Some(e.clone());
+                failure = Some(e.clone());
                 refused("shell", Some(t), e)
             })?;
             finish_run("shell", b, &sb, order.clone(), result)
         })
-        .0
+        .0;
+        (done, failure)
+    };
+    // A refused wall whose intersections could be drawn otherwise where two faces touch is tried
+    // with that drawing (#36869); the refusal shown is the first.
+    let attempt = |t: f64| {
+        let stands = |(done, _): &(Result<_>, _)| done.as_ref().err().is_none_or(crate::smlib_boolean::stopped);
+        let (done, failure) = solidcore_ops::session::settling_contacts(|| once(t), stands);
+        if failure.is_some() {
+            *seen.borrow_mut() = failure;
+        }
+        done
     };
     let (r, h) = match attempt(thickness) {
         Ok(done) => done,

@@ -145,26 +145,65 @@ pub enum ContactReading {
     Touching,
 }
 
-/// The [`ContactReading`] an operation's intersections use, and which readings
-/// [`ContactReading::Measured`] gave. A clone notes into the same record, so what an
+/// How an intersection draws the last span of a crossing curve into a node, a point where the two
+/// surfaces touch and crossing curves meet (not upstream, tangency-labs/solidcraft#36869). An
+/// offset joins the pieces of a branch that runs through a node by their directions there. Where
+/// patches of a surface join at the node, a traced piece bends onto its branch's line in its last
+/// step, and drawn without that step it can arrive tens of degrees off it: a shell may build from
+/// one drawing and not from the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NodeEnds {
+    /// Along the direction the curve has clear of the node.
+    #[default]
+    Straight,
+    /// As traced where drawing it straight would turn two pieces that run on into each other
+    /// apart, or a third onto their line; straight elsewhere.
+    Paired,
+}
+
+/// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
+/// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
+/// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so what an
 /// operation's worker threads read is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
+    node_ends: NodeEnds,
     given: Arc<AtomicU8>,
 }
 
 impl ContactReadings {
     const COINCIDENT: u8 = 1;
     const TOUCHING: u8 = 2;
+    const PAIR_TURNED: u8 = 4;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
     pub fn by(reading: ContactReading) -> Self {
         Self {
             reading,
-            given: Arc::default(),
+            ..Self::default()
         }
+    }
+
+    /// Readings with the ends at nodes drawn by `node_ends`, with none given yet.
+    #[must_use]
+    pub fn drawing(node_ends: NodeEnds) -> Self {
+        Self {
+            node_ends,
+            ..Self::default()
+        }
+    }
+
+    /// How ends at nodes are drawn.
+    #[must_use]
+    pub const fn node_ends(&self) -> NodeEnds {
+        self.node_ends
+    }
+
+    /// Notes that an end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
+    pub(crate) fn note_pair_turned(&self) {
+        self.given.fetch_or(Self::PAIR_TURNED, Ordering::Relaxed);
     }
 
     /// How contacts are read.
@@ -194,6 +233,15 @@ impl ContactReadings {
         .into_iter()
         .filter(move |(bit, _)| given & bit != 0)
         .map(|(_, other)| other)
+    }
+
+    /// The readings an operation that failed with these may succeed with: [`Self::others`], and
+    /// the other [`NodeEnds`] where they draw an end otherwise.
+    pub fn retries(&self) -> impl Iterator<Item = Self> {
+        let turned = self.given.load(Ordering::Relaxed) & Self::PAIR_TURNED != 0;
+        self.others()
+            .map(Self::by)
+            .chain(turned.then(|| Self::drawing(NodeEnds::Paired)))
     }
 }
 

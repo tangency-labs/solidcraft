@@ -239,7 +239,8 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480). Near the tolerance
 /// the two cannot always be told apart, so where the first answer does not stand (`stands`) and
 /// some contact was in doubt, the operation runs again with every such contact read the other
-/// way. The first answer that stands is returned, and the first of all where none does, with
+/// way. The same holds for a curve's end drawn at a point where two surfaces touch
+/// ([`solidcore::kernel::NodeEnds`], tangency-labs/solidcraft#36869). The first answer that stands is returned, and the first of all where none does, with
 /// its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
 ///
 /// `stands` is asked of an answer only where a contact was in doubt. It is to be `true` for
@@ -247,13 +248,13 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     let readings = ContactReadings::default();
     let first = reading_contacts(readings.clone(), &mut attempt);
-    let mut others = readings.others().peekable();
+    let mut others = readings.retries().peekable();
     if others.peek().is_none() || stands(&first) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
     for other in others {
-        let answer = reading_contacts(ContactReadings::by(other), &mut attempt);
+        let answer = reading_contacts(other, &mut attempt);
         if stands(&answer) {
             return answer;
         }
