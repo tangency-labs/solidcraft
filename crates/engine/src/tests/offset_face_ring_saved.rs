@@ -24,7 +24,7 @@ fn ring_with_a_flat() -> Session {
 /// 0.65.0 to 0.69.1. The flat is at z 1, moved to `1 - d`.
 #[test]
 fn a_revolved_rings_flat_moved_out_stays_on_the_ring() {
-    for d in [-1.0, 0.5, 1.0, 3.0] {
+    for d in [-1.0, 0.5, 1.0, 3.0, 4.8] {
         let mut offset = ring_with_a_flat();
         run(&mut offset, "solid.offset_face", json!({"faces": [[10, 0, 1]], "distance": d}));
         let mut moved = ring_with_a_flat();
@@ -41,7 +41,7 @@ fn a_revolved_rings_flat_moved_out_stays_on_the_ring() {
 /// 2659.559 (a cone from the first move's end), by 0.5 six times to 2584.549, against 2540.827.
 #[test]
 fn a_ring_moved_in_several_steps_stays_on_the_ring() {
-    for steps in [vec![0.1, 2.9], vec![1.0, 2.0], vec![0.5; 6], vec![2.0, -1.5, 2.5]] {
+    for steps in [vec![0.1, 2.9], vec![1.0, 2.0], vec![0.5; 6], vec![2.4, 2.4], vec![2.0, -1.5, 2.5]] {
         for transform in [false, true] {
             let mut s = ring_with_a_flat();
             let mut z = 1.0;
