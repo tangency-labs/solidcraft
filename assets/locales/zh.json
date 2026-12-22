@@ -3251,7 +3251,7 @@
   "help.sketch.polygon.edge": "根据一条边的两个端点绘制正多边形。适用于已知边的长度和位置的情况。",
   "help.sketch.polygon.inscribed": "在圆内绘制正多边形，大小由中心到顶点的距离决定。适用于已知对角距的情况。",
   "help.sketch.project": "把模型的边、面、顶点和其他草图的曲线投影到本草图的平面上并引入。它们保持关联，并随模型变化。",
-  "help.sketch.project_to_surface": "把其他草图的曲线沿本草图的法线方向投影到面上，生成关联的三维曲线。用于把标志、分割线或路径放到曲面上。",
+  "help.sketch.project_to_surface": "将曲线、整个草图、轮廓、边或面的边界投影到一个或多个面上，生成关联的三维曲线。使用“目标面”可一次将路径放置在多个面上。",
   "help.sketch.rectangle.center": "根据中心和一个角点绘制矩形。用于以某点（如原点）为中心的轮廓。",
   "help.sketch.rectangle.edge_center": "根据一条边的中点、该边的一个端点和宽度绘制矩形。用于以某点或某条线的中点为中心的槽、凸片或支架。",
   "help.sketch.rectangle.rounded": "绘制四个角都倒成同一半径圆角的矩形。用于带圆角的板、盖和开口。",

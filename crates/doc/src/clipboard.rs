@@ -525,7 +525,11 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
                 *sketch = *new;
             }
         }
-        LinkSource::OnSurface { sketch, body, .. } => {
+        LinkSource::EdgeOnSurface { source_body, body, .. } => {
+            mapped_name(source_body, bodies);
+            mapped_name(body, bodies);
+        }
+        LinkSource::OnSurface { sketch, body, .. } | LinkSource::ProfileOnSurface { sketch, body, .. } => {
             if let Some(new) = ids.get(sketch) {
                 *sketch = *new;
             }
@@ -745,6 +749,9 @@ impl crate::Feature {
                 }
                 for link in &mut sketch.links {
                     remap_link(&mut link.source, ids, bodies, 0);
+                    if let solidcraft_sketch::LinkSource::EdgeOnSurface { edge, .. } = &mut link.source {
+                        *edge = remap_topology_faces(edge, ids, bodies, frozen_faces)?;
+                    }
                     for pin in &mut link.sketch_placements {
                         if let Some(id) = ids.get(&pin.sketch) {
                             pin.sketch = *id;

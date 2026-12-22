@@ -81,8 +81,8 @@ pub(crate) struct Draft {
 pub(crate) use imp::{
     body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft,
     loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point, loft_sections_to_point_with_rails,
-    loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin,
-    revolve, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
+    loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve, project_curves, project_onto_face, rail_curves,
+    railed_skin, revolve, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -413,9 +413,19 @@ mod imp {
         direction: Vec3,
     ) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
         let c = segs.iter().map(|s| curve(plane, s)).collect::<Result<Vec<_>>>()?;
+        project_curves(body, face_at, &c, direction)
+    }
+
+    /// The common projection of sketch segments and exact model edges onto one trimmed face.
+    pub(crate) fn project_curves(
+        body: &Body,
+        face_at: Vec3,
+        curves: &[Curve],
+        direction: Vec3,
+    ) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
         let out = body
             .smlib()?
-            .project_curves(p(face_at), pick_reach(body), &c, p(direction), curve_tolerance(body))
+            .project_curves(p(face_at), pick_reach(body), curves, p(direction), curve_tolerance(body))
             .map_err(|e| curves_error("curve projection", e))?;
         record_curves(out, "curve projection")
     }

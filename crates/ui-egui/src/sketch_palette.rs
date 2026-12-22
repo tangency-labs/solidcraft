@@ -547,6 +547,45 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     })
 }
 
+/// Keep the two pick lists on the tool while changing the source filter or direction.
+fn surface_picks(ui: &mut egui::Ui, tool: &crate::tools::Tool) -> Option<(crate::sketch_tools::SurfaceSource, bool, bool)> {
+    use crate::sketch_tools::SurfaceSource;
+    let picks = &tool.surface;
+    let counts = [crate::sketch_tools::surface_source_count(tool), picks.targets.len()];
+    let mut list = usize::from(picks.picking_targets);
+    let lists = [tr!("sketch.surface.sources"), tr!("sketch.surface.targets")];
+    let switched = crate::ui_kit::PageSwitch::new("project_surface", &lists)
+        .counts(&counts)
+        .targets(&["sketch_palette:project_surface:sources", "sketch_palette:project_surface:targets"])
+        .show(ui, &mut list);
+    let mut source = picks.source;
+    if list == 0 {
+        let options = [
+            (SurfaceSource::Curve, tr!("sketch.surface.curve")),
+            (SurfaceSource::Sketch, tr!("sketch.surface.whole")),
+            (SurfaceSource::Profile, tr!("ui.profile")),
+            (SurfaceSource::Edge, tr!("Edge")),
+            (SurfaceSource::Face, tr!("sketch.surface.boundary")),
+        ];
+        let mut selected = options.iter().position(|(kind, _)| *kind == source).unwrap_or_default();
+        let response =
+            crate::ui_kit::choice_row(ui, tr!("sketch.surface.source"), "project_surface_source", &mut selected, &options.map(|(_, label)| label));
+        crate::scenario::publish_target("sketch_palette:project_surface:source", response.rect.intersect(ui.clip_rect()));
+        if let Some((kind, _)) = options.get(selected) {
+            source = *kind;
+        }
+    }
+    let apply = if list == 1 || !picks.targets.is_empty() {
+        let button = crate::ui_kit::button(ui, tr!("ui.apply"), crate::ui_kit::Button::Enabled(counts.iter().all(|n| *n > 0)));
+        crate::panel_runtime::register_content_focus(ui.ctx(), &button);
+        crate::scenario::publish_target("sketch_palette:project_surface:apply", button.rect.intersect(ui.clip_rect()));
+        button.clicked()
+    } else {
+        false
+    };
+    (switched || source != picks.source || apply).then_some((source, list == 1, apply))
+}
+
 pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
@@ -658,6 +697,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
     let mut chosen_surface_along = None;
+    let mut surface_action = None;
     let framing = app.preferences.frame_images_in_sketch;
     let mut frame_image = false;
     // The 3-Point Arc's tangent snap (#20719): a mode of that tool, so it is here and not in
@@ -791,8 +831,14 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             section_alias("sketch_palette:feature_fold", "Feature Options");
             ui.add_space(t.space_6);
         }
-        if let Some(along_curves) = surface_along {
+        if let Some(along_curves) = surface_along
+            && let Some(tool) = &app.tool
+        {
             crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
+                surface_action = surface_picks(ui, tool);
+                if along_curves && tool.surface.sources.iter().any(|s| matches!(s, Sel::Edge { .. } | Sel::Face { .. })) {
+                    crate::ui_kit::caption(ui, "", tr!("sketch.surface.model_direction"));
+                }
                 let options = [tr!(app, "ui.project_surface_along_sketch").to_string(), tr!(app, "ui.project_surface_along_curves").to_string()];
                 let options: Vec<&str> = options.iter().map(String::as_str).collect();
                 let mut selected = usize::from(along_curves);
@@ -1048,6 +1094,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if let Some(along_curves) = chosen_surface_along {
         crate::sketch_tools::set_surface_along_curves(along_curves);
+    }
+    if let Some((source, picking_targets, apply)) = surface_action {
+        crate::sketch_tools::surface_options(app, source, picking_targets, apply);
     }
     if let Some(id) = start {
         app.start(id);

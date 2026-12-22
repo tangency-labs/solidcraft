@@ -177,6 +177,19 @@ pub enum LinkSource {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole: bool,
     },
+    /// The trimmed outline of one profile, including holes. Its sorted, unique boundary
+    /// curve ids identify the region even when its position in the sketch changes.
+    ProfileOnSurface {
+        sketch: u64,
+        boundary: Vec<String>,
+        body: String,
+        at: Vec3,
+        #[serde(default, skip_serializing_if = "SurfaceDirection::is_sketch")]
+        direction: SurfaceDirection,
+    },
+    /// A named edge of a model body projected onto the target face along the receiving
+    /// sketch's normal. The link's face name follows the target when the body changes.
+    EdgeOnSurface { source_body: String, edge: String, body: String, at: Vec3 },
     /// Where two bodies or faces (`Body` / `Face` sources) meet: 3D curves.
     Intersection { a: Box<LinkSource>, b: Box<LinkSource> },
     /// An isoparametric curve of the face through `at`: `dir` is `u` (around a curved face),
@@ -301,6 +314,8 @@ impl LinkSource {
             LinkSource::Plane { name } => format!("{name} plane"),
             LinkSource::ConstructionPlane { feature: id } => format!("{} plane", feature(*id)),
             LinkSource::OnSurface { curve, .. } => format!("{curve} on a face"),
+            LinkSource::ProfileOnSurface { sketch, .. } => format!("profile of {} on a face", feature(*sketch)),
+            LinkSource::EdgeOnSurface { source_body, body, .. } => format!("edge of {source_body} on a face of {body}"),
             LinkSource::Intersection { a, b } => format!("intersection of {} and {}", a.describe_with(feature), b.describe_with(feature)),
             LinkSource::Spun { body, .. } => of_body("spun profile", body),
             LinkSource::Iso { body, .. } => of_body("isoparametric curve", body),
@@ -318,10 +333,13 @@ impl LinkSource {
             | LinkSource::Body { body }
             | LinkSource::Vertex { body, .. }
             | LinkSource::OnSurface { body, .. }
+            | LinkSource::ProfileOnSurface { body, .. }
             | LinkSource::Iso { body, .. }
             | LinkSource::Helix { body, .. }
             | LinkSource::Spun { body, .. }
             | LinkSource::ViewEdge { body, .. } => vec![body.as_str()],
+            LinkSource::EdgeOnSurface { source_body, body, .. } if source_body == body => vec![body],
+            LinkSource::EdgeOnSurface { source_body, body, .. } => vec![source_body, body],
             LinkSource::Intersection { a, b } => {
                 let mut bodies = a.bodies();
                 bodies.extend(b.bodies());

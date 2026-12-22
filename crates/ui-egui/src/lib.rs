@@ -5187,6 +5187,9 @@ impl SolveApp {
         }
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
         v.extend(agent_chat::model_changes_targets(self));
+        if let Some(t) = self.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface") {
+            v.extend(t.surface.sources.iter().chain(&t.surface.targets).cloned());
+        }
         v.extend(sketch_text::highlighted(self));
         v.extend(sketch_text_move::highlighted(self));
         // Redefine Sketch Plane lights the face or plane the sketch is on now (#30297).

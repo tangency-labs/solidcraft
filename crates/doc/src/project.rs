@@ -47,7 +47,10 @@ pub fn source_sketches(source: &LinkSource) -> Result<std::collections::BTreeSet
             return Err(DocError::Invalid("too many nested sketch projection references".into()));
         }
         match source {
-            LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } | LinkSource::OnSurface { sketch, .. } => {
+            LinkSource::SketchCurve { sketch, .. }
+            | LinkSource::SketchPoint { sketch, .. }
+            | LinkSource::OnSurface { sketch, .. }
+            | LinkSource::ProfileOnSurface { sketch, .. } => {
                 sketches.insert(*sketch);
             }
             LinkSource::Intersection { a, b } => pending.extend([(a.as_ref(), depth + 1), (b.as_ref(), depth + 1)]),
@@ -1204,34 +1207,54 @@ fn resolve_uncached(
                 return Err(lost(&format!("sketch curve {curve}")));
             }
         }
-        LinkSource::OnSurface { sketch, curve, body, at, direction, whole } => {
-            let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
-            let ci = ss.sketch.curve_index(curve).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
-            let pts: Vec<Vec3> = ss.sketch.polyline(ci).iter().map(|p| ss.plane.to_world(*p)).collect();
-            let (bi, mesh) = body_mesh(st, body, *at)?;
-            let (f, q, d) = nearest_face(&mesh, *at).ok_or_else(|| lost("the face"))?;
-            let size = mesh.bounds().diagonal().max(1e-9);
-            if d > size * 0.25 {
+        LinkSource::OnSurface { body, at, .. } | LinkSource::ProfileOnSurface { body, at, .. } | LinkSource::EdgeOnSurface { body, at, .. } => {
+            // An unnamed target is the nearest face. Only a mesh body's faces are triangles.
+            let (target, f, d) = st
+                .bodies
+                .iter()
+                .filter(|b| body.is_empty() || b.name == *body)
+                .filter_map(|b| {
+                    let (d, f) = if b.body.is_mesh() {
+                        let (f, _, d) = nearest_face(&b.mesh(), *at)?;
+                        (d, f as usize)
+                    } else {
+                        b.body.nearest_face(*at)?
+                    };
+                    Some((b, f, d))
+                })
+                .min_by(|a, b| a.2.total_cmp(&b.2))
+                .ok_or_else(|| lost("the face"))?;
+            let size = target.body.size().max(1e-9);
+            let reach = size * 0.25;
+            if d > reach {
                 return Err(lost("the face"));
             }
-            let name = st.bodies.get(bi).map(|b| b.name.clone()).unwrap_or_else(|| body.clone());
-            source = LinkSource::OnSurface { sketch: *sketch, curve: curve.clone(), body: name, at: q, direction: *direction, whole: *whole };
-            // Along the normal of the sketch holding the link, or of the curve's own sketch.
-            let along = match direction {
-                SurfaceDirection::Sketch => plane.normal(),
-                SurfaceDirection::Curve => ss.plane.normal(),
+            let q = if target.body.is_mesh() {
+                let LinkSource::OnSurface { sketch, curve, direction, .. } = src else {
+                    return Err(DocError::Invalid("projecting a profile or model edge needs an exact target face".into()));
+                };
+                let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
+                let ci = ss.sketch.curve_index(curve).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
+                let pts: Vec<Vec3> = ss.sketch.polyline(ci).iter().map(|p| ss.plane.to_world(*p)).collect();
+                let along = if *direction == SurfaceDirection::Sketch { plane.normal() } else { ss.plane.normal() };
+                let mesh = target.mesh();
+                let (f, q, _) = nearest_face(&mesh, *at).ok_or_else(|| lost("the face"))?;
+                wires = crate::project3d::onto_face(&mesh, f, &pts, along);
+                exact = vec![Vec::new(); wires.len()];
+                q
+            } else {
+                let q = target.body.point_lies_on_face(f, *at, reach)?.ok_or_else(|| lost("the face"))?;
+                face_index = Some(f);
+                let input = SurfaceInput::read(st, src)?;
+                (wires, exact) = projected_wires(target, f, q, &input, plane.normal())?;
+                q
             };
-            match st.bodies.get(bi).filter(|b| !b.body.is_mesh()) {
-                // A solid's face: SMLib's projection of the sketch curve itself.
-                Some(target) => {
-                    let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
-                    (wires, exact) = projected_wires(target, f, q, ss, &segs, along, size, *whole)?;
-                }
-                // A mesh body has only its triangles: the curve projected onto them.
-                None => {
-                    wires = crate::project3d::onto_face(&mesh, f, &pts, along);
-                    exact = vec![Vec::new(); wires.len()];
-                }
+            if let LinkSource::OnSurface { body, at, .. }
+            | LinkSource::ProfileOnSurface { body, at, .. }
+            | LinkSource::EdgeOnSurface { body, at, .. } = &mut source
+            {
+                body.clone_from(&target.name);
+                *at = q;
             }
             Vec::new()
         }
@@ -1584,41 +1607,102 @@ fn edge_section(body: &crate::ModelBody, e: usize, plane: &Plane) -> Result<Edge
     Ok(EdgeSection::Meets(geom))
 }
 
-/// The sketch segments `segs` of `ss` projected along `normal`, a sketch normal (turned toward
-/// the face) onto the face of `target` at `at` (face `face` of its mesh): SMLib's projection, the side of the face the
-/// projection meets first ([`first_hits`]), the pieces that meet end to end joined into one wire
-/// each, every wire its points (for display) and its exact curves. `whole`: as [`first_hits`] reads it.
-#[allow(clippy::too_many_arguments)]
+/// A surface projection reads a sketch's exact spans or a model edge on its own interval.
+/// Projecting a region cut out by crossings uses just those spans inside its boundary.
+enum SurfaceInput<'a> {
+    Sketch { plane: &'a Plane, segs: Vec<Seg2>, direction: SurfaceDirection, whole: bool },
+    Edge(Box<solidcraft_kernel::api::EdgeExact>),
+}
+
+impl<'a> SurfaceInput<'a> {
+    fn read(st: &'a ModelState, src: &LinkSource) -> Result<Self> {
+        match src {
+            LinkSource::OnSurface { sketch, curve, direction, whole, .. } => {
+                let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
+                let ci = ss.sketch.curve_index(curve).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
+                let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
+                Ok(Self::Sketch { plane: &ss.plane, segs, direction: *direction, whole: *whole })
+            }
+            LinkSource::ProfileOnSurface { sketch, boundary, direction, .. } => {
+                let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
+                let mut matches = ss.profiles.iter().filter(|profile| {
+                    let mut ids: Vec<_> = profile.outer_curves.iter().chain(profile.hole_curves.iter().flatten()).collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    ids.into_iter().eq(boundary)
+                });
+                let profile = matches.next().ok_or_else(|| lost(&format!("profile of {}", ss.name)))?;
+                if matches.next().is_some() {
+                    return Err(DocError::Invalid(format!("several profiles of {} have those boundary curves", ss.name)));
+                }
+                let region = &profile.region;
+                // The projection accepts up to 4096 spans. One more lets it report a larger input.
+                let segs = std::iter::once(&region.outer).chain(&region.holes).flat_map(|lp| lp.segs.iter()).take(4097).copied().collect();
+                Ok(Self::Sketch { plane: &ss.plane, segs, direction: *direction, whole: false })
+            }
+            LinkSource::EdgeOnSurface { source_body, edge, .. } => {
+                let b = st.body(source_body).filter(|b| !b.body.is_mesh()).ok_or_else(|| lost("the source body"))?;
+                let index = crate::naming::edge_name_index(b).find_exact(edge).ok_or_else(|| lost("the source edge"))?;
+                let mut exact = b.body.edge_exact(index).ok_or_else(|| lost("the source edge"))?;
+                // The closest-to-ray query reads a line from 0 to 1. Give it the finite edge,
+                // even for an imported line whose end parameters differ from those values.
+                if matches!(exact.parameters(), solidcraft_kernel::api::record::brep::Curve::Line { .. })
+                    && let Some(line) = b.body.edge_line(index)
+                {
+                    exact = solidcraft_kernel::api::EdgeExact {
+                        curve: solidcraft_kernel::api::record::brep::Curve::Line { start: line.start.into(), end: line.end.into() },
+                        form: None,
+                        interval: [0., 1.],
+                    };
+                }
+                Ok(Self::Edge(Box::new(exact)))
+            }
+            _ => Err(DocError::Invalid("expected a curve, profile or edge to project onto a face".into())),
+        }
+    }
+}
+
+/// Project along the chosen normal toward the selected face. Keep the near pieces
+/// ([`first_hits`]) and join those that meet end to end into a wire with its exact curves.
 fn projected_wires(
     target: &crate::ModelBody,
-    face: u32,
+    face: usize,
     at: Vec3,
-    ss: &crate::eval::SolvedSketch,
-    segs: &[Seg2],
+    input: &SurfaceInput<'_>,
     normal: Vec3,
-    size: f64,
-    whole: bool,
 ) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
-    let from = segs.first().map(|s| ss.plane.to_world(s.start())).unwrap_or(at);
+    let size = target.body.size().max(1e-9);
+    let (from, normal, whole) = match input {
+        SurfaceInput::Sketch { plane, segs, direction, whole } => {
+            let from = segs.first().map(|s| plane.to_world(s.start())).unwrap_or(at);
+            let along = if *direction == SurfaceDirection::Sketch { normal } else { plane.normal() };
+            (from, along, *whole)
+        }
+        SurfaceInput::Edge(edge) => {
+            let from = solidcraft_kernel::curves::curve_point(edge.parameters(), edge.interval[0]).ok_or_else(|| lost("the edge start"))?;
+            (from, normal, false)
+        }
+    };
     let toward = if (at - from).dot(normal) < 0.0 { normal * -1.0 } else { normal };
-    let curves = crate::kernel::project_onto_face(&target.body, at, &ss.plane, segs, toward)?;
+    let curves = match input {
+        SurfaceInput::Sketch { plane, segs, .. } => crate::kernel::project_onto_face(&target.body, at, plane, segs, toward)?,
+        SurfaceInput::Edge(edge) => crate::kernel::project_edge_onto_face(&target.body, at, edge, toward)?,
+    };
     // Each curve without the joints it runs through smoothly: the same curve on fewer control
     // points (the projection gives its rational pieces in Bézier form), the moves within rounding
     // of the body's size, as an intersection curve's pieces are.
     let tolerance = 1e-9 * size.max(1.0);
     let curves = curves.into_iter().map(|(c, interval)| (crate::project3d::without_smooth_joints(&c, tolerance), interval)).collect();
-    joined_wires(first_hits(target, face, curves, toward, &ss.plane, whole)?, size * 1e-6)
+    joined_wires(first_hits(target, face, curves, toward, input, whole)?, size * 1e-6)
 }
 
 /// Of the curves a parallel projection along `toward` made on a face of `target`, the ones the
 /// projection meets first: SMLib gives every curve where the projecting lines cross the face
 /// (both sides of a sphere), and a projection onto a surface is where they first hit it, going
-/// on from the projected curve. The line through a curve's middle starts where it crosses
-/// `source`, the plane of the sketch the projected curve is drawn in. A curve is kept when it
-/// lies ahead of that start and the first hit from there, on the body's mesh, is the curve
-/// itself (within the mesh's chord tolerance, a few times over), not a point of the body
-/// between. A source on the body or inside it (a sketch on a pocket's floor, projected onto a
-/// face beyond it) is not hidden by the body behind it. A face of the mesh other than `face` (the
+/// on from the projected curve. The ray through a piece's middle starts at the source edge
+/// or on its sketch plane. A piece is kept when it is ahead of that start and no face is
+/// between them. A source on the body or inside it (a sketch on a pocket's floor, projected onto a
+/// face beyond it) is not hidden by the body behind it. A face other than `face` (the
 /// picked one) met at the source is the face the source lies on, and the line goes on through it;
 /// the picked face met there is the projection's first hit, so a source just outside a wall keeps
 /// only that wall's curve. A line that runs in the source's plane has no start there: it is
@@ -1631,23 +1715,32 @@ fn projected_wires(
 /// every curve whole, as a link saved before curves were cut was made.
 fn first_hits(
     target: &crate::ModelBody,
-    face: u32,
+    face: usize,
     curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
     toward: Vec3,
-    source: &Plane,
+    source: &SurfaceInput<'_>,
     whole: bool,
 ) -> Result<Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>> {
     let Some(dir) = toward.normalized() else { return Ok(curves) };
-    let mesh = target.mesh();
-    let reach = 2.0 * mesh.bounds().diagonal().max(1e-9);
-    let slack = 4.0 * target.display_tol();
+    let reach = 2.0 * target.body.size().max(1e-9);
+    // The projected curves lie on the face within a millionth of the body size.
+    let slack = 4.0 * (target.body.size() * 1e-6).max(1e-6);
     // Whether the projection meets `curve` first, over `interval`, judged by its middle.
     let first = |curve: &solidcraft_kernel::api::record::brep::Curve, interval: [f64; 2]| -> Result<bool> {
         let eval = solidcraft_kernel::record_eval().curve(curve).map_err(|e| DocError::Invalid(format!("projected curve: {e}")))?;
         let mid = eval.point(0.5 * (interval[0] + interval[1])).ok_or_else(|| DocError::Invalid("projected curve: no middle point".into()))?;
         // How far the curve lies past the source along the projection; from outside the body when
         // the line runs in the source's plane or the source is out of the body's reach.
-        let distance = match solidcraft_kernel::points::line_plane_point(source, mid, dir) {
+        let start = match source {
+            SurfaceInput::Sketch { plane, .. } => solidcraft_kernel::points::line_plane_point(plane, mid, dir),
+            SurfaceInput::Edge(edge) => {
+                let hit = solidcraft_kernel::curves::closest_to_ray(edge.parameters(), mid.into(), (-dir).into(), slack)
+                    .map_err(|e| DocError::Invalid(format!("projected edge: {e}")))?;
+                let Some(hit) = hit.filter(|h| h.distance <= slack) else { return Ok(false) };
+                Some(Vec3::from(hit.on_ray))
+            }
+        };
+        let distance = match start {
             Some(start) => {
                 let apart = solidcraft_kernel::points::point_distance(start.into(), mid.into())
                     .map_err(|e| DocError::Invalid(format!("projected curve: {e}")))?
@@ -1664,9 +1757,9 @@ fn first_hits(
         // The line is followed from just before the source, or from just past it when the source
         // lies on another face than the picked one; `back` is how far before the source it starts.
         let start = mid - dir * distance;
-        let on_other_face = nearest_face(&mesh, start).is_some_and(|(f, _, d)| d < slack && f != face);
+        let on_other_face = target.body.face_within(start, slack)?.is_some_and(|f| f != face);
         let back = if on_other_face { -slack } else { slack };
-        Ok(mesh.raycast(start - dir * back, dir).is_none_or(|(t, _)| t >= distance + back - slack))
+        Ok(target.body.fire_ray(start - dir * back, dir)?.is_none_or(|hit| hit.depth >= distance + back - slack))
     };
     let mut kept = Vec::with_capacity(curves.len());
     // A curve that runs on round the face, past its outline seen along the projection (a line
@@ -3601,6 +3694,25 @@ pub(crate) fn refresh_sketch_links_with(
         };
         let st = framed.as_ref();
         let plane = &plane;
+        if let LinkSource::EdgeOnSurface { source_body, edge, .. } = &source
+            && st.body(source_body).and_then(|b| crate::naming::edge_name_index(b).find_exact(edge)).is_none()
+        {
+            lost_by_name.push(lose_named(doc, sk, l, edge, lost_names, &mut warn));
+            continue;
+        }
+        // Surface links keep the target face by name without projecting the face's own
+        // outline. Its saved point may no longer be on the face after an upstream edit.
+        if let Some(name) = &l.face_name
+            && let (LinkSource::OnSurface { body, at, .. }
+            | LinkSource::ProfileOnSurface { body, at, .. }
+            | LinkSource::EdgeOnSurface { body, at, .. }) = &mut source
+        {
+            let Some((_, point)) = st.body(body).and_then(|b| crate::name_lookup::locate_projected_face(b, name, *at)) else {
+                lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
+                continue;
+            };
+            *at = point;
+        }
         let mut named_face = None;
         if !l.auto_face
             && let (Some(name), LinkSource::Face { body, at }) = (&l.face_name, &mut source)

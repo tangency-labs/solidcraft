@@ -6971,7 +6971,11 @@ impl PlacementReads {
                     self.sketch(doc, *sketch);
                 }
             }
-            L::OnSurface { sketch, body, .. } => {
+            L::EdgeOnSurface { source_body, body, .. } => {
+                self.body(doc, st, source_body);
+                self.body(doc, st, body);
+            }
+            L::OnSurface { sketch, body, .. } | L::ProfileOnSurface { sketch, body, .. } => {
                 if pinned_sketches.contains(sketch) {
                     if doc.sketch(*sketch).is_ok_and(|sk| sk.wires.iter().any(|w| w.space == solidcraft_sketch::WireSpace::World)) {
                         self.components.insert(0);
@@ -7568,7 +7572,11 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
             read.sketches.push(*sketch);
             Some(())
         }
-        L::OnSurface { sketch, body: b, .. } => {
+        L::EdgeOnSurface { source_body, body: b, .. } => {
+            body(source_body, read)?;
+            body(b, read)
+        }
+        L::OnSurface { sketch, body: b, .. } | L::ProfileOnSurface { sketch, body: b, .. } => {
             read.sketches.push(*sketch);
             body(b, read)
         }

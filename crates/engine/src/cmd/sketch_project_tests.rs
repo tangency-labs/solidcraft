@@ -8438,3 +8438,136 @@ fn intersect_freeform_hull_by_face_and_body_reaches_its_source_profiles() {
         }
     }
 }
+
+#[test]
+fn project_to_surface_crosses_selected_faces_once_and_undoes_together() {
+    let mut s = Session::default();
+    for (x, name) in [(0, "Left"), (10, "Right"), (20, "Far")] {
+        run(&mut s, "solid.box", json!({"corner":[x,0,0],"length":10,"width":10,"height":5,"operation":"new","body_name":name}));
+    }
+    run(&mut s, "sketch.create", json!({"name":"Path","plane":"XY","offset":12}));
+    run(&mut s, "sketch.line", json!({"points":[[2,5],[18,5]],"ids":["across"]}));
+    run(&mut s, "sketch.line", json!({"points":[[2,15],[18,15]],"ids":["outside"]}));
+    run(&mut s, "sketch.line", json!({"points":[[2,3],[18,3]],"ids":["guide"],"construction":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let id = run(&mut s, "sketch.create", json!({"plane":"XY","offset":14}))["sketch"].as_u64().unwrap();
+    let sources = json!([{"sketch":"Path"},{"sketch":"Path","curve":"across"}]);
+    let faces = json!([{"body":"Left","face":[4,3,5]},{"body":"Right","face":[16,3,5]},
+        {"body":"Left","face":[6,7,5]},{"body":"Far","face":[23,3,5]}]);
+    let result = run(&mut s, "sketch.project_to_surface", json!({"sources":sources,"faces":faces}));
+    assert_eq!(result["links"].as_array().unwrap().len(), 2, "{result}");
+    assert_eq!(result["skipped"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(result["skipped"][0]["curve"], "outside");
+    let check = |s: &Session| {
+        let st = s.model.state();
+        let sketch = &st.sketch(id).unwrap().sketch;
+        assert_eq!(sketch.wires.len(), 2);
+        // The segment crosses the common seam at x=10. Each side is 8 mm long.
+        for (wire, ends) in sketch.wires.iter().zip([[2., 10.], [10., 18.]]) {
+            assert!(!wire.exact.is_empty());
+            let mut x = [wire.pts.first().unwrap().x, wire.pts.last().unwrap().x];
+            x.sort_by(f64::total_cmp);
+            assert!((x[0] - ends[0]).abs() < 2e-5 && (x[1] - ends[1]).abs() < 2e-5, "{x:?}");
+            assert!(wire.pts.iter().all(|p| (p.y - 5.).abs() < 2e-5 && (p.z - 5.).abs() < 2e-5));
+        }
+    };
+    check(&s);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.state().sketch(id).unwrap().sketch.wires.is_empty());
+    run(&mut s, "edit.redo", json!({}));
+    check(&s);
+    run(&mut s, "sketch.finish", json!({}));
+    check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+}
+
+#[test]
+fn project_to_surface_selects_a_profile_with_its_hole_or_a_whole_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":30,"width":20,"height":5,"body_name":"Plate"}));
+    let src = run(&mut s, "sketch.create", json!({"plane":"XY","offset":10}))["sketch"].as_u64().unwrap();
+    for r in [6, 2] {
+        run(&mut s, "sketch.circle.center", json!({"center":[10,10],"radius":r}));
+    }
+    run(&mut s, "sketch.line", json!({"points":[[21,3],[21,15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let annulus = s.model.state().sketch(src).unwrap().profiles.iter().position(|p| !p.hole_curves.is_empty()).unwrap();
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":15}));
+    let cmd = "sketch.project_to_surface";
+    let profile = run(&mut s, cmd, json!({"sources":[{"sketch":src,"profile":annulus}],"body":"Plate","face":[4,6,5]}));
+    assert_eq!(profile["links"].as_array().unwrap().len(), 2, "{profile}");
+    run(&mut s, "edit.undo", json!({}));
+    let all = run(&mut s, cmd, json!({"sources":[{"sketch":src}],"body":"Plate","face":[4,6,5]}));
+    assert_eq!(all["links"].as_array().unwrap().len(), 3, "{all}");
+    let before = s.doc.to_json();
+    for params in [
+        json!({"sources":[{"sketch":src,"profile":999}],"body":"Plate","face":[4,6,5]}),
+        json!({"sources":[{"sketch":src}],"faces":[{"body":"Plate","face":[4,6,5]},{"body":"Plate","face":[0,0,999]}]}),
+        json!({"sources":[{"sketch":src}],"faces":[{"body":"Plate","face":[4,6,5]},{"body":"Gone","face":[4,6,5]}]}),
+        json!({"sources":[{"sketch":src}],"curves":[{"sketch":src,"curve":"c1"}],"face":[4,6,5]}),
+    ] {
+        assert!(s.execute(cmd, &params).is_err(), "{params}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+#[test]
+fn project_to_surface_uses_a_model_edge_and_all_rims_of_a_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":30,"width":20,"height":5,"body_name":"Base"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":10}));
+    for r in [6, 2] {
+        run(&mut s, "sketch.circle.center", json!({"center":[10,10],"radius":r}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":3,"operation":"new","body_name":"Ring","profiles":[{"point":[14,10]}]}));
+    let id = run(&mut s, "sketch.create", json!({"plane":"XY","offset":15}))["sketch"].as_u64().unwrap();
+    let edge = json!({"body":"Ring","edge":[16,10,13]});
+    let face = json!({"body":"Ring","face":[14,10,13]});
+    let cmd = "sketch.project_to_surface";
+    let one = run(&mut s, cmd, json!({"sources":[edge],"body":"Base","face":[4,6,5]}));
+    assert_eq!(one["links"].as_array().unwrap().len(), 1, "{one}");
+    run(&mut s, "edit.undo", json!({}));
+    let both = run(&mut s, cmd, json!({"sources":[face,edge],"faces":[{"body":"Base","face":[4,6,5]}]}));
+    assert_eq!(both["links"].as_array().unwrap().len(), 2, "{both}");
+    run(&mut s, "sketch.finish", json!({}));
+    let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for model in [&s, &opened] {
+        let state = model.model.state();
+        let sketch = &state.sketch(id).unwrap().sketch;
+        assert_eq!(sketch.wires.len(), 2);
+        assert!(sketch.links.iter().all(|link| !link.lost));
+        let mut radii = Vec::new();
+        for wire in &sketch.wires {
+            let p = wire.pts.first().unwrap();
+            assert!((p.z - 5.).abs() < 4e-5 && !wire.exact.is_empty());
+            radii.push((p.x - 10.).det_hypot(p.y - 10.));
+        }
+        radii.sort_by(f64::total_cmp);
+        assert!((radii[0] - 2.).abs() < 4e-5 && (radii[1] - 6.).abs() < 4e-5, "{radii:?}");
+    }
+}
+
+#[test]
+fn project_to_surface_uses_only_the_picked_side_of_a_split_profile() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":30,"width":20,"height":5,"body_name":"Plate"}));
+    let src = run(&mut s, "sketch.create", json!({"plane":"XY","offset":10}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points":[[2,3],[18,3],[18,13],[2,13]],"closed":true}));
+    run(&mut s, "sketch.line", json!({"points":[[10,1],[10,15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let left = s.model.state().sketch(src).unwrap().profiles.iter().position(|p| p.centroid.x < 10.).unwrap();
+    let id = run(&mut s, "sketch.create", json!({"plane":"XY","offset":15}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project_to_surface", json!({"sources":[{"sketch":src,"profile":left}],"body":"Plate","face":[4,6,5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for model in [&s, &opened] {
+        let state = model.model.state();
+        let sk = &state.sketch(id).unwrap().sketch;
+        assert!(sk.links.iter().all(|l| !l.lost));
+        let points: Vec<_> = sk.wires.iter().flat_map(|w| &w.pts).collect();
+        for (x, y) in [(2., 3.), (2., 13.), (10., 3.), (10., 13.)] {
+            assert!(points.iter().any(|p| (p.x - x).abs() < 4e-5 && (p.y - y).abs() < 4e-5), "{points:?}");
+        }
+        assert!(points.iter().all(|p| p.x <= 10. + 4e-5 && p.y >= 3. - 4e-5 && p.y <= 13. + 4e-5 && (p.z - 5.).abs() < 4e-5), "{points:?}");
+    }
+}

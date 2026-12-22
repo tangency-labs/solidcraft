@@ -586,6 +586,7 @@ pub use point_path::path_segs;
 pub use point_path::piece_points;
 pub use point_path::piece_spans;
 pub use point_path::point_path_points;
+pub use point_path::project_edge_onto_face;
 pub use point_path::project_onto_face;
 pub use point_path::projection_folds;
 pub use point_path::sketch_record_curve;
