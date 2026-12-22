@@ -54,6 +54,7 @@ use solidcore::surface::side::BoxSide;
 
 mod edit;
 mod field;
+pub mod relief;
 pub use edit::{
     edit_faces, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport, FaceEdited, FaceRebuild,
     NetShape, EDIT_MAX_SAMPLES,
@@ -664,12 +665,18 @@ fn sided_loop(face: &Face) -> Result<Vec<(&OrientedEdge, Boundary)>> {
 /// the face's order (the kernel's `editable_sheet`): each use takes the side of the sheet's use at
 /// its place in the loop. Any other face's sheet is on the face's own surface's parameters
 /// (its exact NURBS form, or the spline itself), so each use keeps its own side ([`sided_loop`]).
+/// With `in_order` ([`Edit::in_loop_order`]) the sheet is on parameters of its own, its edges in the
+/// face's order, whatever the face lies on.
 ///
 /// # Errors
 /// As [`sided_loop`]; [`Error::Unsupported`] for a planar face whose loop and its sheet's differ
 /// in length.
-fn sheet_sided_loop<'a>(face: &'a Face, sheet: &Face) -> Result<Vec<(&'a OrientedEdge, Boundary)>> {
-    if !planar(face) {
+fn sheet_sided_loop<'a>(
+    face: &'a Face,
+    sheet: &Face,
+    in_order: bool,
+) -> Result<Vec<(&'a OrientedEdge, Boundary)>> {
+    if !in_order && !planar(face) {
         return sided_loop(face);
     }
     let [Loop::Edges { edges }] = face.loops.as_slice() else {
@@ -1061,14 +1068,16 @@ pub fn move_face_net(
 }
 
 /// One face's part of an edit: the face, its one-face sheet moved, the sides of its box whose
-/// edges the moved sheet gives, the corner points of its net that moved, and the net's rows and
-/// columns.
+/// edges the moved sheet gives, the corner points of its net that moved, the net's rows and
+/// columns, and whether the sheet is on parameters of its own, its edges in the face's order
+/// ([`sheet_sided_loop`]).
 struct Edit {
     face: usize,
     moved: Brep,
     changed: Vec<Boundary>,
     corners: Vec<(usize, usize)>,
     dims: (usize, usize),
+    in_order: bool,
 }
 
 impl Edit {
@@ -1087,6 +1096,16 @@ impl Edit {
                 .filter(|&(i, j)| (i == 0 || i == last_i) && (j == 0 || j == last_j))
                 .collect(),
             dims,
+            in_order: false,
+        }
+    }
+
+    /// The edit that puts face `face` on the surface of `sheet`, whose edges are the face's own, in
+    /// the face's order: no edge moves.
+    fn in_loop_order(face: usize, sheet: Brep, dims: (usize, usize)) -> Self {
+        Self {
+            in_order: true,
+            ..Self::moving(face, sheet, &[], dims)
         }
     }
 
@@ -1140,7 +1159,7 @@ fn follow_and_splice(
         face,
         NetFace {
             surface: kernel_surface(u, v, net)?,
-            sides: edge_sides(sheet_sided_loop(old_face, sheet_face)?)?,
+            sides: edge_sides(sheet_sided_loop(old_face, sheet_face, false)?)?,
         },
     );
     let mut moves = follow(body, &faces, seeds)?;
@@ -1218,7 +1237,7 @@ fn splice_judged(
             return Err(Error::Argument);
         };
         let old_face = body.faces.get(edit.face).ok_or(Error::Argument)?;
-        let old_loop = sheet_sided_loop(old_face, new_face)?;
+        let old_loop = sheet_sided_loop(old_face, new_face, edit.in_order)?;
         let new_loop = sided_loop(new_face)?;
         let changed = &edit.changed;
         for (old_use, side) in &old_loop {
@@ -1296,7 +1315,7 @@ fn splice_judged(
             return Err(Error::Argument);
         };
         let old_face = body.faces.get(edit.face).ok_or(Error::Argument)?;
-        let old_loop = sheet_sided_loop(old_face, new_face)?;
+        let old_loop = sheet_sided_loop(old_face, new_face, edit.in_order)?;
         let new_loop = sided_loop(new_face)?;
         let mut kept = Vec::new();
         let f = out.faces.get_mut(edit.face).ok_or(Error::Argument)?;
@@ -1330,7 +1349,7 @@ fn splice_judged(
             return Err(Error::Argument);
         };
         let old_face = body.faces.get(edit.face).ok_or(Error::Argument)?;
-        let old_loop = sheet_sided_loop(old_face, new_face)?;
+        let old_loop = sheet_sided_loop(old_face, new_face, edit.in_order)?;
         for ((u, a), (_, b)) in old_loop.iter().zip(old_loop.iter().cycle().skip(1)) {
             if a == b || !edit.corner_moved(*a, *b) {
                 continue;
@@ -1986,14 +2005,14 @@ pub(crate) enum RecordNet<'a> {
 }
 
 impl RecordNet<'_> {
-    fn rows(self) -> usize {
+    pub(crate) fn rows(self) -> usize {
         match self {
             Self::Plain(n) => n.len(),
             Self::Rational(n) => n.len(),
         }
     }
 
-    fn cols(self) -> usize {
+    pub(crate) fn cols(self) -> usize {
         match self {
             Self::Plain(n) => n.first().map_or(0, Vec::len),
             Self::Rational(n) => n.first().map_or(0, Vec::len),
@@ -2009,7 +2028,7 @@ impl RecordNet<'_> {
 ///
 /// # Errors
 /// [`Error::Argument`] for knots that do not fit the net.
-fn kernel_surface(u: &[f64], v: &[f64], net: RecordNet<'_>) -> Result<NurbSurface> {
+pub(crate) fn kernel_surface(u: &[f64], v: &[f64], net: RecordNet<'_>) -> Result<NurbSurface> {
     let p = u.len().checked_sub(net.rows() + 1).ok_or(Error::Argument)?;
     let q = v.len().checked_sub(net.cols() + 1).ok_or(Error::Argument)?;
     let pw = match net {
