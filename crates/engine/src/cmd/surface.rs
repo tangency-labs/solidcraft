@@ -8332,6 +8332,22 @@ mod tests {
         assert!(s.world_state().unwrap().body("Floor").is_some_and(|b| b.body.is_surface()), "{out}");
     }
 
+    /// The lopsided arch of [`floor_and_lopsided_arch`] over the floor y 0…10, longer than the
+    /// arch: Surface Fillet with `extend` is refused today, naming the corner it can't round. The
+    /// trim under it is main's (grown at the near end, the far end left short, as
+    /// [`mutual_trim_warns_when_it_cant_bring_an_arch_down_at_both_ends`]); the floor's cut is
+    /// longer than the seam, and the fillet can't compute the corner where the round would end
+    /// partway along it. Main refuses it the same way. Kept as what it does today, so a change
+    /// to either shows here.
+    #[test]
+    fn surface_fillet_of_the_lopsided_arch_over_a_longer_floor_is_refused_at_its_corner() {
+        let mut s = Session::default();
+        floor_and_lopsided_arch(&mut s, 0.0);
+        let fillet = json!({"a": {"body": "Floor", "point": [0, 5, 0]}, "b": {"body": "Wall", "point": [0, 5, 9]}, "radius": 0.5, "extend": true});
+        let e = s.execute("surface.fillet", &fillet).unwrap_err().to_string();
+        assert!(e.contains("Corner Edge Computation Failure"), "{e}");
+    }
+
     /// The issue's loft (#32917): a sheet through four fit-point splines (x 0…100, y 0…120)
     /// and a flat wall at x = 50 longer than it (y −10…130, z ±30). The sheet is continued
     /// straight past y = 0 and y = 120 to cut the wall, which keeps its whole length below the
