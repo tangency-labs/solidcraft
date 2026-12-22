@@ -936,13 +936,13 @@ fn guarded_preview_validates_the_highlight_instead_of_the_empty_font() {
     let dialog = h.app.plugin_menu.dialog().unwrap();
     let highlight = ("font".to_owned(), "Arial".to_owned());
     assert!(dialog.ready(&h.app).is_err());
-    let _ = dialog.ready_with_font_preview(&h.app, Some(&highlight));
+    let _ = dialog.ready_for_preview(&h.app, Some(&highlight), None);
     let mut validation = dialog.preview_validation.lock().unwrap();
     let running = validation.running.take().unwrap();
     let errors = running.reply.recv().unwrap();
     validation.cached = Some(CachedValidation { key: running.key.clone(), errors });
     drop(validation);
-    assert_eq!(dialog.ready_with_font_preview(&h.app, Some(&highlight)), Ok(json!({"font":"Arial"})));
+    assert_eq!(dialog.ready_for_preview(&h.app, Some(&highlight), None), Ok(json!({"font":"Arial"})));
     assert!(dialog.ready(&h.app).is_err());
 }
 
@@ -2669,6 +2669,18 @@ fn annotated_and_reserved_lists_become_selection_fields() {
     let one = json!({"type":"object","properties":{"at":{"type":"array","maxItems":1,
         "x-solidcraft-selection":{"version":1,"accept":["vertex"]}}}});
     assert!(!selection_input(&form(&one).unwrap()[0].0, &[]).ordered_points, "one vertex is no route");
+    // A route that needs two points previews its first segment with the point under the pointer,
+    // while Run still needs the second click.
+    let two = json!({"type":"object","required":["route"],"properties":{"route":{"type":"array","minItems":2,
+        "x-solidcraft-selection":{"version":1,"accept":["vertex"]}}}});
+    let mut fields = form(&two).unwrap();
+    let start = Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(0.0, 0.0, 0.0) };
+    fields[0].1 = Input::Selection(vec![start]);
+    assert!(params(&fields).is_err(), "one clicked point is not a route yet");
+    let hover = Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(9.0, 0.0, 0.0) };
+    let preview = fields_with_next_point(&fields, "route", &hover).unwrap();
+    assert_eq!(params(&preview).unwrap()["route"].as_array().map(Vec::len), Some(2), "the point under the pointer completes the previewed route");
+    assert!(matches!(&fields[0].1, Input::Selection(picks) if picks.len() == 1), "the field keeps what was clicked");
     // The lists the manifest reserves are selection fields without the annotation.
     let reserved = |key: &str, items: Value| {
         let mut property = json!({"type":"array"});

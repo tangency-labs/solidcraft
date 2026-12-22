@@ -2832,10 +2832,14 @@ impl EntryDialog {
 
     /// The parameters to run with, or why Run is off (in words for the dialog).
     pub(crate) fn ready(&self, app: &SolveApp) -> Result<Value, String> {
-        self.ready_with_font_preview(app, None)
+        self.ready_for_preview(app, None, None)
     }
 
-    fn ready_with_font_preview(&self, app: &SolveApp, font_preview: Option<&(String, String)>) -> Result<Value, String> {
+    /// The parameters of a run, as [`Self::ready`], for a preview that tries `font_preview` (a
+    /// font field's key and the font under the pointer) and adds `next` (a route's field key and
+    /// the point under the pointer). The route is checked with that point, so a route that needs
+    /// two points previews its first segment before the second click.
+    fn ready_for_preview(&self, app: &SolveApp, font_preview: Option<&(String, String)>, next: Option<&(String, Sel)>) -> Result<Value, String> {
         if self.sketch_faces.is_some() {
             return Err(tr!(app, "ui.plugin_dialog_finish_tool").into());
         }
@@ -2876,7 +2880,8 @@ impl EntryDialog {
         {
             return Err(error.clone());
         }
-        let mut values = params(fields).map_err(|problem| match problem {
+        let routed = next.and_then(|(key, point)| fields_with_next_point(fields, key, point));
+        let mut values = params(routed.as_deref().unwrap_or(fields)).map_err(|problem| match problem {
             Problem::Missing(label) => tr!("ui.plugin_dialog_missing", field = &label),
             Problem::Invalid(label) => tr!("ui.plugin_dialog_invalid", field = &label),
         })?;
@@ -2962,38 +2967,42 @@ pub(crate) fn preview_commands(app: &SolveApp) -> Option<(u64, String, Vec<(Stri
     if dialog.hook.as_ref().is_some_and(|hook| hook.pending.is_some() || hook.submitted != Some(hook.generation)) {
         return None;
     }
-    let mut params = dialog.ready_with_font_preview(app, dialog.font_preview.as_ref()).ok()?;
-    follow_pointer(app, dialog, &mut params);
+    let next = next_point(app, dialog);
+    let params = dialog.ready_for_preview(app, dialog.font_preview.as_ref(), next.as_ref()).ok()?;
     let run = json!({"path": dialog.plugin.path, "approval": dialog.plugin.approval, "entry": dialog.entry, "params": params});
     Some((dialog.id, dialog.plugin.id.clone(), vec![("plugin.run".to_owned(), run)]))
 }
 
 /// While a route of points is being picked (a list of vertex picks), the point under the pointer
-/// is previewed as its next one, so the result follows the pointer before the click. Only the
-/// preview's parameters: the field keeps what was clicked.
-fn follow_pointer(app: &SolveApp, dialog: &EntryDialog, params: &mut Value) {
-    let Some(picker) = app.dialog.as_ref().filter(|d| matches!(d.kind, crate::dialogs::Kind::PluginPick { dialog: id } if id == dialog.id)) else {
-        return;
-    };
-    let Some(input) = picker.inputs.get(picker.active).filter(|input| input.ordered_points) else { return };
-    let Some(key) = dialog.picker_fields.get(picker.active) else { return };
-    let Some(hit) = app.viewport.hover.as_ref() else { return };
-    let Some(next) = input.accepts(hit, None, |_, _| false).filter(|sel| matches!(sel, Sel::Vertex { .. })) else { return };
+/// is previewed as its next one, so the result follows the pointer before the click: the key of
+/// the route's field and that point. Only the preview uses it: the field keeps what was clicked.
+fn next_point(app: &SolveApp, dialog: &EntryDialog) -> Option<(String, Sel)> {
+    let picker = app.dialog.as_ref().filter(|d| matches!(d.kind, crate::dialogs::Kind::PluginPick { dialog: id } if id == dialog.id))?;
+    let input = picker.inputs.get(picker.active).filter(|input| input.ordered_points)?;
+    let key = dialog.picker_fields.get(picker.active)?;
+    let hit = app.viewport.hover.as_ref()?;
+    let next = input.accepts(hit, None, |_, _| false).filter(|sel| matches!(sel, Sel::Vertex { .. }))?;
     // Under the last point clicked: nothing new to show.
     if input.items.last() == Some(&next) {
-        return;
+        return None;
     }
-    let Some(field) = dialog.fields.as_ref().and_then(|fields| fields.iter().find(|(field, _)| &field.key == key)) else { return };
-    if let Kind::Selection { max: Some(max), .. } = field.0.kind
+    let (field, _) = dialog.fields.as_ref()?.iter().find(|(field, _)| &field.key == key)?;
+    if let Kind::Selection { max: Some(max), .. } = field.kind
         && input.items.len() >= max
     {
-        return;
+        return None;
     }
-    let Some(object) = params.as_object_mut() else { return };
-    let route = object.entry(key.clone()).or_insert_with(|| Value::Array(Vec::new()));
-    if let (Value::Array(points), Ok(point)) = (route, serde_json::to_value(&next)) {
-        points.push(point);
+    Some((key.clone(), next))
+}
+
+/// `fields` with `point` added after the picks of the selection field `key`.
+fn fields_with_next_point(fields: &[(Field, Input)], key: &str, point: &Sel) -> Option<Vec<(Field, Input)>> {
+    let index = fields.iter().position(|(field, input)| field.key == key && matches!(input, Input::Selection(_)))?;
+    let mut preview = fields.to_vec();
+    if let Some((_, Input::Selection(picks))) = preview.get_mut(index) {
+        picks.push(point.clone());
     }
+    Some(preview)
 }
 
 /// Why the preview of `dialog` failed: the error of the run for its current inputs, while the
