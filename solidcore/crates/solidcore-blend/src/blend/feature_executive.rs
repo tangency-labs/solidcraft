@@ -92,6 +92,8 @@
 //!   (`SM_NO_COPY`), as upstream's live on the objects.
 //! - No recursion.
 
+use std::collections::BTreeMap;
+
 use crate::boolean::merge::p3::BooleanDriver;
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
@@ -2929,16 +2931,16 @@ pub fn fix_edge_chain_list(
     };
     // SER_MSG(SM_ERR, "Edge chains cannot intersect (e.g., no figure-8 allowed)")
     let figure8 = |vertex| SolidError::blend(OP, BlendFailure::LoopEdgesBranch { vertex });
-    let common = |unused: &[EdgeId], local: &[EdgeId]| -> Vec<EdgeId> {
+    let common = |unused: &UnusedEdges, local: &[EdgeId]| -> Vec<EdgeId> {
         local
             .iter()
             .copied()
-            .filter(|e| unused.contains(e))
+            .filter(|&e| unused.contains(e))
             .collect()
     };
 
     let mut chain_start_count = 0usize;
-    let mut unused = edges.clone();
+    let mut unused = UnusedEdges::new(edges.clone());
     let mut e = first; // Arbitrary starting edge
     let (start_vertex, mut v) = edge_vertices(b, e)?;
 
@@ -2972,10 +2974,7 @@ pub fn fix_edge_chain_list(
         }
 
         // Remove Edge from list sUnusedEdges
-        let id = unused.iter().position(|&x| x == e).unwrap_or(0);
-        if id < unused.len() {
-            unused.remove(id);
-        }
+        unused.take(e);
 
         // Add to output
         edges.push(e);
@@ -2993,7 +2992,7 @@ pub fn fix_edge_chain_list(
         }
 
         // Start a new chain if needed
-        if let Some(&first) = unused.first() {
+        if let Some(first) = unused.first() {
             e = first;
             let (sv, nv) = edge_vertices(b, e)?;
             v = nv;
@@ -3007,6 +3006,85 @@ pub fn fix_edge_chain_list(
         }
     }
     Ok(())
+}
+
+/// The edges `fix_edge_chain_list` has not chained yet, in their input order. Asking for
+/// an edge, taking one and finding the first one left cost a map lookup each, not a walk
+/// of the list, so ordering E edges is no longer quadratic in E (#35835). An id given
+/// more than once counts once per copy, and taking an id takes its earliest copy left,
+/// as removing it from the list did.
+struct UnusedEdges {
+    /// The input edges, in order.
+    order: Vec<EdgeId>,
+    /// For each input position, how many copies of its edge come before it.
+    copy: Vec<usize>,
+    /// For each edge, how many of its copies have been taken.
+    taken: BTreeMap<EdgeId, usize>,
+    /// For each edge, how many of its copies are left.
+    left: BTreeMap<EdgeId, usize>,
+    /// How many copies are left in all.
+    count: usize,
+    /// No position before this one is left.
+    next: usize,
+}
+
+impl UnusedEdges {
+    fn new(order: Vec<EdgeId>) -> Self {
+        let mut left = BTreeMap::new();
+        let copy = order
+            .iter()
+            .map(|&e| {
+                let seen = left.entry(e).or_insert(0usize);
+                *seen += 1;
+                *seen - 1
+            })
+            .collect();
+        Self {
+            count: order.len(),
+            order,
+            copy,
+            taken: BTreeMap::new(),
+            left,
+            next: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn contains(&self, e: EdgeId) -> bool {
+        self.left.get(&e).is_some_and(|&n| n > 0)
+    }
+
+    /// The first edge left in input order.
+    fn first(&mut self) -> Option<EdgeId> {
+        while let (Some(&e), Some(&copy)) = (self.order.get(self.next), self.copy.get(self.next)) {
+            if copy >= self.taken.get(&e).copied().unwrap_or(0) {
+                return Some(e);
+            }
+            self.next += 1;
+        }
+        None
+    }
+
+    /// Takes the earliest copy of `e` left. When none is left this takes the first edge
+    /// left instead, as `FindElement`'s index 0 did.
+    fn take(&mut self, e: EdgeId) {
+        let e = if self.contains(e) {
+            e
+        } else {
+            match self.first() {
+                Some(first) => first,
+                None => return,
+            }
+        };
+        if let Some(n) = self.left.get_mut(&e) {
+            *n -= 1;
+        }
+        *self.taken.entry(e).or_insert(0) += 1;
+        self.count -= 1;
+    }
 }
 
 /// `SmEdge::GetEdgeNumberInBrep` (CO-PORTED): the index of `e` in its B-rep's
@@ -3342,6 +3420,120 @@ mod tests {
         fix_edge_chain_list(&b, &mut edges, &mut starts).unwrap();
         assert_eq!(edges, closed);
         assert_eq!(starts, vec![0, 1]);
+    }
+
+    /// `fix_edge_chain_list` as it was before #35835, walking a list of the unused edges.
+    fn fix_edge_chain_list_by_list(
+        b: &Brep,
+        edges: &mut Vec<EdgeId>,
+        chain_start: &mut Vec<usize>,
+    ) -> Result<()> {
+        let Some(&first) = edges.first() else {
+            chain_start.clear();
+            return Ok(());
+        };
+        let figure8 = |vertex| SolidError::blend(OP, BlendFailure::LoopEdgesBranch { vertex });
+        let common = |unused: &[EdgeId], local: &[EdgeId]| -> Vec<EdgeId> {
+            local
+                .iter()
+                .copied()
+                .filter(|e| unused.contains(e))
+                .collect()
+        };
+        let mut chain_start_count = 0usize;
+        let mut unused = edges.clone();
+        let mut e = first;
+        let (start_vertex, mut v) = edge_vertices(b, e)?;
+        edges.clear();
+        chain_start.clear();
+        chain_start.push(0);
+        let local = vertex::edges(b, start_vertex, None)?;
+        if common(&unused, &local).len() > 2 {
+            return Err(figure8(start_vertex));
+        }
+        while !unused.is_empty() {
+            chain_start_count += 1;
+            let mut local = vertex::edges(b, v, None)?;
+            let id = local.iter().position(|&x| x == e).unwrap_or(0);
+            if id < local.len() {
+                local.remove(id);
+            }
+            let connected = common(&unused, &local);
+            if connected.len() > 1 {
+                return Err(figure8(v));
+            }
+            let id = unused.iter().position(|&x| x == e).unwrap_or(0);
+            if id < unused.len() {
+                unused.remove(id);
+            }
+            edges.push(e);
+            if let [next] = connected.as_slice() {
+                e = *next;
+                v = edge::other_vertex(b, e, Some(v))?.unwrap();
+                continue;
+            }
+            if let Some(&first) = unused.first() {
+                e = first;
+                let (sv, nv) = edge_vertices(b, e)?;
+                v = nv;
+                chain_start.push(chain_start_count);
+                let local = vertex::edges(b, sv, None)?;
+                if common(&unused, &local).len() > 2 {
+                    return Err(figure8(sv));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The edge sets tracked by id give the same chains, chain starts and refusals as the
+    /// list they replace (#35835): two face loops of a box, shuffled, with repeated ids,
+    /// and every edge of the box (three meet at each corner, a figure 8).
+    #[test]
+    fn fix_edge_chain_list_matches_the_list_it_replaces() {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0).unwrap();
+        let faces = bp1::faces(&b, None).unwrap();
+        let loops: Vec<Vec<EdgeId>> = faces
+            .iter()
+            .map(|&f| face_edges(&b, f, false).unwrap())
+            .collect();
+        // Two faces that share no edge.
+        let other = loops[1..]
+            .iter()
+            .find(|l| l.iter().all(|e| !loops[0].contains(e)))
+            .unwrap();
+        let two: Vec<EdgeId> = loops[0].iter().chain(other).copied().collect();
+        let mut cases = vec![
+            loops[0].clone(),
+            two.clone(),
+            bp1::edges(&b, None).unwrap(),
+            vec![two[0], two[0]],
+            vec![two[0], two[1], two[0], two[5], two[1]],
+            vec![two[2], two[6], two[2], two[4], two[0], two[6]],
+        ];
+        // Deterministic shuffles of the two loops.
+        for step in [3usize, 5, 7] {
+            let n = two.len();
+            cases.push((0..n).map(|i| two[(i * step) % n]).collect());
+        }
+        // The refusals differ only in the line that made them.
+        let shown = |result: Result<()>| {
+            let text = format!("{result:?}");
+            text.split(", origin:")
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        for case in cases {
+            let (mut new, mut new_starts) = (case.clone(), vec![9]);
+            let (mut old, mut old_starts) = (case.clone(), vec![9]);
+            let new_result = fix_edge_chain_list(&b, &mut new, &mut new_starts);
+            let old_result = fix_edge_chain_list_by_list(&b, &mut old, &mut old_starts);
+            assert_eq!(shown(new_result), shown(old_result), "{case:?}");
+            assert_eq!(new, old, "{case:?}");
+            assert_eq!(new_starts, old_starts, "{case:?}");
+        }
     }
 
     #[test]

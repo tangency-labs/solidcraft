@@ -3757,3 +3757,22 @@ fn every_body_key_of_the_frames_table_is_looked_up_without_its_spaces() {
         }
     }
 }
+
+/// #34092: a turned barrel's side, an arc of radius 50 whose centre lies 30 past the axis, is read
+/// as a torus with a negative ring radius (a lemon) where before it had no analytic surface. A
+/// construction axis through it or a point at its centre is still refused, as it was then.
+#[test]
+fn a_barrels_side_gives_no_construction_axis_or_centre_as_before_it_was_a_torus() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -15], [17.69696, -15]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [17.69696, -15], "through": [20, 0], "end": [17.69696, 15]}));
+    run(&mut s, "sketch.line", json!({"points": [[17.69696, 15], [0, 15], [0, -15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Barrel"}));
+    let axis = s.execute("construct.axis.through_cylinder", &json!({"face": {"face": [20, 0, 0]}, "name": "Spin"}));
+    assert!(axis.is_err(), "{axis:?}");
+    let centre = s.execute("construct.point.center", &json!({"of": {"face": [20, 0, 0]}, "name": "Middle"}));
+    assert!(centre.is_err(), "{centre:?}");
+    eprintln!("barrel side: axis {:?}; centre {:?}", axis.err().map(|e| e.to_string()), centre.err().map(|e| e.to_string()));
+}

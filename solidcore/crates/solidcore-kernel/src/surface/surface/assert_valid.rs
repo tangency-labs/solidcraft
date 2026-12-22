@@ -2046,7 +2046,11 @@ fn revolution_generator_samples(
         };
         let raw = gen_b.evaluate_point(ivl.evaluate(param))?;
         let (d_r, _) = line_point_distance(o, z, raw);
-        let p = raw - d_r * x + d_r * (cos * x + sin * y);
+        // the generator turned about the axis from where it lies, as the evaluation turns it
+        // (not upstream, which takes it to lie along the placement's X axis)
+        let (along_x, along_y) = ((raw - o).dot(x), (raw - o).dot(y));
+        let p = raw - (along_x * x + along_y * y)
+            + (along_x * (cos * x + sin * y) + along_y * (cos * y - sin * x));
         *slot = p;
         if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && d_r.is_finite() {
             if ii == 0 {
