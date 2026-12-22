@@ -2531,15 +2531,28 @@ fn c3_trace_start(
     // toward the next through point (the chord between their points on the first offset
     // surface): the offsets touch there and the edge's end tangent can be the line along
     // which they touch to second order.
+    //
+    // Not upstream (T-7758): where the next point is a tangent point too (a round that fades
+    // out at both ends of its edge, as along a chamfer that pinches out at each end where
+    // its faces meet tangentially), the chord joins the two ends where the offsets touch and
+    // can run square to the edge (the ends of a half loop round a pipe); a trace started
+    // along it leaves the offsets at once and nothing is traced. There the chord is taken
+    // only within 60 degrees of the edge's own tangent at the end; otherwise that tangent.
     if let (Some(&first), Some(&next)) = (st.tsect_pnts.first(), st.tsect_pnts.get(1)) {
         let first = st.store.get(cx.fillets, first)?;
         if first.point_type == IntersectionPointType::TangentPoint {
+            let next = st.store.get(cx.fillets, next)?;
+            let next_tangent = next.point_type == IntersectionPointType::TangentPoint;
             let uv_from = first.uv_pos(SrfIndex::First);
-            let uv_to = st.store.get(cx.fillets, next)?.uv_pos(SrfIndex::First);
+            let uv_to = next.uv_pos(SrfIndex::First);
             let from = offset_evaluate_point(cx.k, ops, 0, uv_from)?;
             let to = offset_evaluate_point(cx.k, ops, 0, uv_to)?;
             let chord = to - from;
-            if chord.length() > st.trace.approx_tol_3d {
+            let along_the_edge = || -> bool {
+                let (c, d) = (chord.length(), st.trace.dir.length());
+                d > 0.0 && chord.dot(st.trace.dir) >= 0.5 * c * d
+            };
+            if chord.length() > st.trace.approx_tol_3d && (!next_tangent || along_the_edge()) {
                 st.trace.dir = chord;
             }
         }
@@ -4549,11 +4562,21 @@ fn c6_compute_point_values(
             let norm2 = offset_evaluate_normal(k, ops, 1, uv1)?;
             let mut curve_direction = norm1.cross(norm2);
             if curve_direction.length_squared() < EFF_ZERO_SQ {
-                return Err(fail(SolverFailure::OffsetNormalsParallel));
-            }
-            curve_direction *= curve_trace_direction;
-            if curve_direction.dot(point.crv_deriv()) < 0.0 {
-                *point.crv_deriv_mut() = -point.crv_deriv();
+                // Not upstream (T-7758): at a degenerate corner where a face pinches out
+                // (its boundary collapsed to the corner point), the step off it stays on the
+                // collapsed boundary, so the offsets' normals there are the corner's own and
+                // parallel: they give no direction. The previous point's tangent, the trace's
+                // start direction (the edge's end tangent), does: the curve leaves along it.
+                let Some(prev) = previous else {
+                    return Err(fail(SolverFailure::OffsetNormalsParallel));
+                };
+                *point.crv_deriv_mut() = prev.crv_deriv();
+                c6_unitize(point.crv_deriv_mut())?;
+            } else {
+                curve_direction *= curve_trace_direction;
+                if curve_direction.dot(point.crv_deriv()) < 0.0 {
+                    *point.crv_deriv_mut() = -point.crv_deriv();
+                }
             }
         }
     }
@@ -5537,7 +5560,7 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
             };
         // a chamfer's chord and sizes, for the linear generator's definition (#2486)
         let chord = if solver_type == crate::blend::fillet_solver::p1::FilletSolverType::ConstDist
-            && self.ops.solver().station_setback().is_none()
+            && self.ops.solver().station_setbacks().is_none()
         {
             self.ops.constant_distance().ok()
         } else {
@@ -5596,7 +5619,11 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
             Some(crate::blend::fillet_solver::p1::FilletSurfaceGenerator::Circular(g))
                 if !g.approximate_arcs && !g.mirror
         );
-        Ok(exact_circles && self.ops.solver_type()?.ball_radius_varies())
+        // (a round square to its edge is the circles in the stations' planes: no ball's
+        // touch circle to hold the skin to)
+        Ok(exact_circles
+            && self.ops.solver_type()?.ball_radius_varies()
+            && self.ops.round_section() == crate::blend::fillet_law::RoundSection::RollingBall)
     }
 
     fn set_fillet_surface(

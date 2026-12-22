@@ -342,7 +342,7 @@ constrain and dimension the sketch's own geometry to it. The constraint tools an
 take a model edge or vertex directly, and another sketch's curve too: the click projects it
 into the sketch first (the status line says so) and uses the projection. Projected points
 carry their projection or lost colours, Break Link sits with the projection's actions, and
-projections are listed under their sketch in the browser and history.
+projections are listed under their sketch in the browser; the history lists them too with "Show sketch contents" in its ⋯ menu.
 A consistent constraint only between projections is kept and reported as redundant, as on
 other fixed geometry. Commands can request `if_redundant: "refuse"` to refuse it instead.
 A conflicting constraint is always refused. A dimension on projected geometry alone can
@@ -585,6 +585,14 @@ asks for no plane, turns 3D Sketch on and starts 3D Line, and the view stays as 
 rests on the XY origin plane of the active component, so a click in empty space lands there. To
 leave that plane, snap to a vertex, edge or face of the model or to a point already drawn in 3D,
 or finish the line, click one of its points and drag the X, Y or Z arrow.
+
+**3D Line** draws in a plane. A click that snaps to nothing lands on that plane, at any angle,
+as a line does in a flat sketch. The plane starts parallel to the sketch plane and passes
+through the last point you clicked, or through the sketch origin before the first. Press Tab to
+step it through XY, YZ and ZX: draw the segments that lie in one plane, press Tab where the path
+turns into the next, and carry on. The status bar and a label beside the cursor name the plane.
+It stays as it is after each point and while you orbit, pan or zoom, until you press Tab again
+or start the tool again. In a flat sketch, and in every other tool, Tab does what it did before.
 
 **Fillet** rounds the corner where two 3D lines share an end point, for the bends of a tube or
 pipe path: pick the two lines and give the radius. Both lines are shortened and a 3D arc in

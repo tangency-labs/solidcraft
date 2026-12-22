@@ -305,6 +305,22 @@ fn a_rip_curve_not_finite_inside_is_refused() {
     assert_eq!(develop(&sheet, &[(0, Rigid2::IDENTITY)]), Err(Refusal::Joint { joint: 0, why: JointRefusal::RipNotFinite }));
 }
 
+/// A rip whose edge on a panel runs the opposite way to the panel's outline there (its material
+/// on the wrong side) is refused as running against the outline (#33844): the rip of
+/// `a_rip_lays_its_panels_out_apart_and_bad_joints_are_refused` with its base's points reversed.
+#[test]
+fn a_rip_against_its_panels_outline_is_refused() {
+    let mut sheet = bracket(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)));
+    if let Some(j) = sheet.joints.get_mut(0) {
+        let mut kind = rip_along(j, 100.0, FRAC_PI_2, Lap::Cut(0.5, 0.25));
+        if let JointKind::Rip(rip) = &mut kind {
+            rip.edges.0.reverse();
+        }
+        j.kind = kind;
+    }
+    assert_eq!(develop(&sheet, &[(0, Rigid2::IDENTITY)]), Err(Refusal::Joint { joint: 0, why: JointRefusal::RipAgainstOutline }));
+}
+
 /// A cut that took part of a rip's edge out to the rip's line leaves the panel's outline along the
 /// line in stretches, and each is cut back on its own; the cut keeps its shape. The base of the
 /// rip of `a_rip_lays_its_panels_out_apart_and_bad_joints_are_refused` (cut back 0.5 along y = 0)
@@ -777,6 +793,20 @@ fn a_mitered_rip_keeps_both_panels_off_the_plane_between_them() {
     assert!(close(Lap::Cut(1.0, 2.0).cuts(0.3, T), (1.0, 2.0)));
 }
 
+#[test]
+fn a_butt_rip_meets_one_panel_square_to_the_other() {
+    let gap = 0.5;
+    let thickness = 2.0;
+    for (turn, expected) in [(FRAC_PI_2, (thickness, thickness + gap)), (-FRAC_PI_2, (0.0, gap))] {
+        for covering_a in [true, false] {
+            let lap = Lap::Overlap { covering_a, amount: Some(0.0), gap };
+            let want = if covering_a { expected } else { (expected.1, expected.0) };
+            let got = lap.cuts(turn, thickness);
+            assert!((got.0 - want.0).abs() < 1e-12 && (got.1 - want.1).abs() < 1e-12, "{got:?} vs {want:?}");
+        }
+    }
+}
+
 /// A lapped rip cuts each panel square to the edge on its own surface: the covering panel to
 /// `amount` past the other's near face, the covered one to `gap` short of the covering one's. At
 /// a square corner toward the material those are T - amount and T + gap; away from it the
@@ -888,9 +918,9 @@ fn a_lapped_rip_moves_each_panels_own_edge() {
     }
 }
 
-/// A lap is refused, saying which, where its gap is not more than 0, where it covers nothing or
-/// more than the sheet's thickness, and where the sheet runs straight on or turns a half turn
-/// and so has no corner to lap.
+/// A lap is refused, saying which, where its gap is not more than 0, where it covers a negative
+/// amount or more than the sheet's thickness, and where the sheet runs straight on or turns a half
+/// turn and so has no corner to lap. Zero overlap is the valid butt representation.
 #[test]
 fn a_lapped_rip_out_of_range_is_refused() {
     let lapped = |amount: f64, gap: f64| Lap::Overlap { covering_a: true, amount: Some(amount), gap };
@@ -902,8 +932,8 @@ fn a_lapped_rip_out_of_range_is_refused() {
         develop(&sheet, &[(0, Rigid2::IDENTITY)])
     };
     let refused = |why: JointRefusal| Err(Refusal::Joint { joint: 0, why });
+    assert!(laid(FRAC_PI_2, lapped(0.0, 0.5)).is_ok(), "zero overlap is a valid butt rip");
     for lap in [
-        lapped(0.0, 0.5),
         lapped(-1.0, 0.5),
         lapped(T + 1.0, 0.5),
         lapped(f64::INFINITY, 0.5),

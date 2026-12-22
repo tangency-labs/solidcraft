@@ -7,7 +7,7 @@ use solidcraft_geom::cell::{Content, Format, Part, Source};
 use solidcraft_geom::title_block::{CellKind, default_block};
 
 use super::*;
-use crate::drawing_scene::tests::{reopened, with_the_model};
+use crate::drawing_scene::tests::{front_and_top, reopened, with_the_model};
 use crate::schema::tests::conforms;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -802,6 +802,98 @@ fn default_radial_and_overall_dimensions_fit_inside_the_sheet_border() {
         let reply = checked(&mut s, json!({"sheet": sheet}));
         assert_eq!(of_kind(&reply, "outside_sheet"), [named("dimension", &explicit["dimension"])], "{kind}: {reply}");
     }
+}
+
+#[test]
+fn an_automatic_view_label_crossing_the_frame_names_its_view() {
+    let (mut s, sheet, [_, top]) = front_and_top();
+    let view = json!(ids::encode(top));
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"place": {"at": [300.0, 220.0]}}}));
+    let shown = |s: &mut Session| {
+        let drawing = s.drawing(CHECK).unwrap().clone();
+        crate::drawing_scene::as_shown(s, &drawing, sheet).unwrap()
+    };
+    let label_box =
+        |scene: &SheetScene| scene.objects.iter().find(|item| item.kind == ObjectKind::ViewLabel && item.object == top).unwrap().bounds_mm;
+    let drawing = s.drawing(CHECK).unwrap();
+    let record = crate::drawing_view::sheet(drawing, sheet, CHECK).unwrap();
+    let room = Room::on(record, CHECK).unwrap();
+    let paper_top = record.sheet.size_mm().unwrap().y;
+    let centre = drawing.view_centre(top).unwrap();
+    let inside = label_box(&shown(&mut s));
+    assert!(room.holds(&inside));
+    assert!(of_kind(&checked(&mut s, json!({})), "outside_sheet").is_empty());
+
+    // Place the view so the automatic label crosses the frame but stays on the paper.
+    let y = centre.y + room.space.max.y + 1.0 - inside.max.y;
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"place": {"at": [centre.x, y]}}}));
+    let scene = shown(&mut s);
+    let outside = label_box(&scene);
+    let boundary = scene.objects.iter().find(|item| item.kind == ObjectKind::View && item.object == top).unwrap().boundary_mm.unwrap();
+    assert!(room.holds(&boundary), "{boundary:?}");
+    assert!(outside.max.y > room.space.max.y && outside.max.y < paper_top, "{outside:?}");
+    assert_eq!(of_kind(&checked(&mut s, json!({})), "outside_sheet"), [named("view_label", &view)]);
+
+    // A manual position in the margin remains legal; one off the paper is still reported.
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"label": {"offset": [0, 0]}}}));
+    let offset = room.space.max.y + 1.0 - label_box(&shown(&mut s)).max.y;
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"label": {"offset": [0.0, offset]}}}));
+    let manual = label_box(&shown(&mut s));
+    assert!(manual.max.y > room.space.max.y && manual.max.y < paper_top, "{manual:?}");
+    assert!(of_kind(&checked(&mut s, json!({})), "outside_sheet").is_empty());
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"label": {"offset": [0.0, offset + 25.0]}}}));
+    assert_eq!(of_kind(&checked(&mut s, json!({})), "outside_sheet"), [named("view_label", &view)]);
+}
+
+#[test]
+fn a_detail_outline_in_the_margin_is_not_an_automatic_view_label_finding() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let parent = ids::encode(front);
+    let detail = run(
+        &mut s,
+        "drawing.view.detail",
+        json!({"parent": parent, "boundary": {"circle": {"centre": [100.0, 20.0], "radius": 10.0}}, "place": {"at": [300.0, 100.0]}}),
+    )["view"]
+        .clone();
+    let detail_id = id(&detail);
+    let boxes = |s: &mut Session| {
+        let drawing = s.drawing(CHECK).unwrap().clone();
+        let scene = crate::drawing_scene::as_shown(s, &drawing, sheet).unwrap();
+        let mut objects = scene.objects.iter().filter(|item| item.kind == ObjectKind::ViewLabel && item.object == detail_id);
+        let outline = objects.clone().find_map(|item| item.boundary_mm).unwrap();
+        let text = objects.find(|item| item.boundary_mm.is_none()).unwrap().bounds_mm;
+        (outline, text)
+    };
+    let drawing = s.drawing(CHECK).unwrap();
+    let record = crate::drawing_view::sheet(drawing, sheet, CHECK).unwrap();
+    let room = Room::on(record, CHECK).unwrap();
+    let paper_top = record.sheet.size_mm().unwrap().y;
+    let parent_centre = drawing.view_centre(front).unwrap();
+    assert!(drawing.view(detail_id).unwrap().label.as_ref().unwrap().offset.is_none());
+    let (outline, _) = boxes(&mut s);
+    let detail_label = named("view_label", &detail);
+    let findings = |s: &mut Session| {
+        of_kind(&checked(s, json!({"sheet": ids::encode(sheet)})), "outside_sheet")
+            .into_iter()
+            .filter(|finding| finding == &detail_label)
+            .collect::<Vec<_>>()
+    };
+
+    // Move the mark with its parent. The detail and its automatic text stay where they are.
+    let into_margin = parent_centre.y + room.space.max.y + 1.0 - outline.max.y;
+    run(&mut s, "drawing.view.edit", json!({"view": parent, "set": {"place": {"at": [parent_centre.x, into_margin]}}}));
+    let (mark, label) = boxes(&mut s);
+    assert!(mark.max.y > room.space.max.y && mark.max.y < paper_top, "{mark:?}");
+    assert!(room.holds(&label), "{label:?}");
+    assert!(findings(&mut s).is_empty());
+
+    // The existing paper-edge rule still applies to the very same mark.
+    let off_paper = into_margin + paper_top + 1.0 - mark.max.y;
+    run(&mut s, "drawing.view.edit", json!({"view": parent, "set": {"place": {"at": [parent_centre.x, off_paper]}}}));
+    let (mark, label) = boxes(&mut s);
+    assert!(mark.max.y > paper_top, "{mark:?}");
+    assert!(room.holds(&label), "{label:?}");
+    assert_eq!(findings(&mut s), [detail_label]);
 }
 
 /// The check changes nothing: the design and the undo steps are as they were. Its answer is the

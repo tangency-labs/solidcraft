@@ -1,0 +1,1 @@
+make: a Midsurface sheet ends where its halfway plane meets the wall or face that closes it, at any angle the walls meet at, not where the two faces of its wall end (#24285)

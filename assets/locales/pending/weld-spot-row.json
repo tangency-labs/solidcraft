@@ -1,0 +1,37 @@
+{
+  "ar": {
+    "ui.weld.notice.row_end_gap": "تقع نقطة طرفية في الصف على بعد {value} مم من نهاية الحافة، وهذا أقل من {passes} مم (1.25 d، {source}).",
+    "ui.weld.notice.row_inset": "تقع نقاط الصف على بعد {value} مم من الحافة، وهذا أقل من {passes} مم (1.25 d، {source}).",
+    "ui.weld.notice.row_spacing": "تتباعد نقاط الصف {value} مم، وهذا أقل من {passes} مم (16 t، {source})."
+  },
+  "de": {
+    "ui.weld.notice.row_end_gap": "Ein Endpunkt der Reihe liegt {value} mm vom Ende der Kante, unter {passes} mm (1,25 d, {source}).",
+    "ui.weld.notice.row_inset": "Die Punkte der Reihe liegen {value} mm vom Rand, unter {passes} mm (1,25 d, {source}).",
+    "ui.weld.notice.row_spacing": "Die Punkte der Reihe liegen {value} mm auseinander, unter {passes} mm (16 t, {source})."
+  },
+  "en": {
+    "ui.weld.notice.row_end_gap": "An end spot of the row lies {value} mm from the end of its edge, under {passes} mm (1.25 d, {source}).",
+    "ui.weld.notice.row_inset": "The row's spots lie {value} mm in from the edge, under {passes} mm (1.25 d, {source}).",
+    "ui.weld.notice.row_spacing": "The row's spots are {value} mm apart, under {passes} mm (16 t, {source})."
+  },
+  "he": {
+    "ui.weld.notice.row_end_gap": "נקודת קצה בשורה נמצאת {value} מ\"מ מקצה השפה, פחות מ-{passes} מ\"מ (1.25 d, {source}).",
+    "ui.weld.notice.row_inset": "נקודות השורה נמצאות {value} מ\"מ פנימה מהשפה, פחות מ-{passes} מ\"מ (1.25 d, {source}).",
+    "ui.weld.notice.row_spacing": "נקודות השורה מרוחקות {value} מ\"מ זו מזו, פחות מ-{passes} מ\"מ (16 t, {source})."
+  },
+  "ja": {
+    "ui.weld.notice.row_end_gap": "列の端のスポットはエッジの端から{value} mmで、{passes} mm（1.25 d、{source}）未満です。",
+    "ui.weld.notice.row_inset": "列のスポットはエッジから{value} mm内側で、{passes} mm（1.25 d、{source}）未満です。",
+    "ui.weld.notice.row_spacing": "列のスポットの間隔は{value} mmで、{passes} mm（16 t、{source}）未満です。"
+  },
+  "vi": {
+    "ui.weld.notice.row_end_gap": "Một điểm đầu mút của hàng cách đầu cạnh {value} mm, dưới {passes} mm (1,25 d, {source}).",
+    "ui.weld.notice.row_inset": "Các điểm của hàng cách mép vào trong {value} mm, dưới {passes} mm (1,25 d, {source}).",
+    "ui.weld.notice.row_spacing": "Các điểm của hàng cách nhau {value} mm, dưới {passes} mm (16 t, {source})."
+  },
+  "zh": {
+    "ui.weld.notice.row_end_gap": "该排的端部焊点距边的端部 {value} mm，小于 {passes} mm（1.25 d，{source}）。",
+    "ui.weld.notice.row_inset": "该排焊点距边向内 {value} mm，小于 {passes} mm（1.25 d，{source}）。",
+    "ui.weld.notice.row_spacing": "该排焊点间距 {value} mm，小于 {passes} mm（16 t，{source}）。"
+  }
+}

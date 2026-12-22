@@ -585,6 +585,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         ui_kit::Panel::feature_frame(ctx, app.ui.layout, side),
     )
     .wide()
+    .pinned_top()
     // A reset asked for while drawing (a view switch, a parameter chosen in a Used by list) is
     // kept for the next frame's panel; this frame's is used up here.
     .reset_scroll(std::mem::take(&mut d.reset_scroll));
@@ -628,7 +629,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::text(ui, notice, ui_kit::Text::Hint("parameters_notice"));
                 }
                 let filter = d.filter.to_ascii_lowercase();
-                let visible: Vec<_> = all.iter().filter(|r| r.matches(&filter)).collect();
+                let visible: Vec<_> = all.iter().filter(|r| d.lists(r, &filter)).collect();
                 // One Name-column floor for every table in this dialog so Favorites, User and
                 // Model sections stay lined up when only some lists hold a long name (#8551 review).
                 let name_floor = visible
@@ -802,6 +803,12 @@ const EXPRESSION: usize = 3;
 const VALUE: usize = 4;
 const COMMENT: usize = 5;
 
+/// A name drag belongs to one section of this opening of Change Parameters.
+struct ParameterDrag {
+    grid: egui::Id,
+    name: String,
+}
+
 /// One section's parameters as a [`ui_kit::Grid`]: the cells show the design (or an edit held for
 /// Apply), and each gesture on them comes back as one edit list, applied as one undo step.
 struct ParamGrid<'a> {
@@ -823,6 +830,38 @@ impl ParamGrid<'_> {
     }
     fn row(&self, row: usize) -> Option<&Row> {
         self.rows.get(row).copied()
+    }
+
+    fn can_drag(&self, r: &Row) -> bool {
+        r.source == "user"
+            && self.d.sort == ui_kit::Sort::Listed
+            && !self.d.redesign.ranges
+            && self.rows.iter().any(|other| other.source == "user" && other.name != r.name)
+    }
+
+    fn drop_on_row(&mut self, ui: &egui::Ui, row: usize, response: &egui::Response) {
+        if !response.container_contains_pointer() {
+            return;
+        }
+        let Some(drag) = egui::DragAndDrop::payload::<ParameterDrag>(ui.ctx()) else { return };
+        let Some(target) = self.rows.get(row) else { return };
+        if drag.grid != grid_state(self.d, self.salt) || !self.can_drag(target) || drag.name == target.name {
+            return;
+        }
+        let Some(at) = ui.ctx().pointer_interact_pos() else { return };
+        let before = at.y < response.rect.center().y;
+        // A drop back in the same gap must not create an undo step or move hidden rows.
+        let Some(from) = self.rows.iter().position(|r| r.name == drag.name) else { return };
+        if (before && from + 1 == row) || (!before && row + 1 == from) {
+            return;
+        }
+        let y = if before { response.rect.top() } else { response.rect.bottom() };
+        ui.painter().hline(response.rect.x_range(), y, egui::Stroke::new(2.0, solidcraft_theme::Tokens::get().accent));
+        if ui.input(|i| i.pointer.primary_released()) {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+            let side = if before { "before" } else { "after" };
+            self.d.error = self.app.run("parameters.move", json!({"name": drag.name, side: target.name})).err();
+        }
     }
 
     /// The expression a row shows: an edit held for Apply or being typed, else one still being
@@ -975,7 +1014,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 // Keep long identifiers readable (#8533) without stacking the cell's own tooltip.
                 let shown = if r.unnamed.is_some() { tr!("parameters.redesign.unnamed_driven") } else { r.name.as_str() };
                 // The comment says what the parameter is for, so it comes before the rename hint (#26577).
-                let rename = solidcraft_ui_text::tr_label("Double-click to rename");
+                let rename = if self.can_drag(r) { tr!("parameters.drag_name") } else { solidcraft_ui_text::tr_label("Double-click to rename") };
                 let comment = self.d.comments.get(&r.name).unwrap_or(&r.comment).trim();
                 let hint =
                     if comment.is_empty() { std::borrow::Cow::Borrowed(rename) } else { std::borrow::Cow::Owned(format!("{comment}\n{rename}")) };
@@ -1074,6 +1113,14 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             COMMENT => crate::scenario::publish_handle(&format!("param:comment:{}", r.name), response.rect.center()),
             _ => {}
         }
+        if col == NAME && !editing && self.can_drag(r) {
+            if response.hovered() && !response.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                response.dnd_set_drag_payload(ParameterDrag { grid: grid_state(self.d, self.salt), name: r.name.clone() });
+            }
+        }
         if matches!(col, NAME | VALUE) && !editing {
             redesign::select_row(ui, self.d, self.rows, row, response);
         }
@@ -1084,6 +1131,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
     }
     fn row_drawn(&mut self, ui: &egui::Ui, row: usize, response: &egui::Response) {
         redesign::select_row(ui, self.d, self.rows, row, response);
+        self.drop_on_row(ui, row, response);
     }
 }
 
@@ -1165,6 +1213,12 @@ fn visible_bands<'a>(d: &ParamsDialog, sections: &Sections<'a>) -> Vec<NamedBand
 
 /// One shared card and header; each band keeps the upstream grid's editing and virtualization.
 fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: &Sections<'_>, name_floor: f32, all: &[Row]) {
+    if egui::DragAndDrop::has_payload_of_type::<ParameterDrag>(ui.ctx())
+        && let Some(at) = ui.ctx().pointer_interact_pos()
+        && ui_kit::in_held_drag_reach(ui, at)
+    {
+        ui_kit::held_drag_scroll(ui, at, true);
+    }
     let t = solidcraft_theme::Tokens::get();
     let units: Vec<_> = UNITS.iter().map(|unit| unit_label(unit)).collect();
     let unit_width = ui_kit::ContentWidth::dropdown(ui, &units).max(t.space_24 * 3.0 + t.space_6);
@@ -1175,6 +1229,7 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
     let manual: Vec<Option<f32>> = ui.ctx().data_mut(|m| m.get_persisted(column_state)).unwrap_or_default();
     let layout: Vec<_> = columns.iter().enumerate().map(|(i, c)| c.layout(manual.get(i).copied().flatten())).collect();
     ui_kit::table_custom(ui, "parameters", &layout, tr!("manage.empty"), |ui, table| {
+        table.reveal_below(redesign::bar_cover(ui));
         redesign::bulk(app, ui, d, all);
         table.headers_resizable(ui, column_state, |ui, index| {
             if cols.get(index) != Some(&NAME) {
@@ -1469,6 +1524,7 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
         d.error = held_error;
         return;
     }
+    let adds = all.iter().any(|(command, _)| *command == "parameters.add");
     let ran = match all.as_slice() {
         [("parameters.change", params)] => change(app, d, params.clone()),
         _ => app.run_as_one(&all),
@@ -1477,6 +1533,10 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
         Ok(()) => {
             redesign::renamed_batch(app, d, &renamed);
             d.error = held_error;
+            if adds {
+                // An export's hint that the design has no user parameters is out of date (#28815).
+                d.notice = None;
+            }
             // Listed once, right after the edit, before anything else can change it (#15377).
             let listed = if applied.is_empty() { Vec::new() } else { self::rows(app) };
             for name in applied {
@@ -1700,6 +1760,8 @@ fn commit_pending(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], live: 
                 d.new_comment.clear();
                 d.new_expr.clear();
                 d.error = None;
+                // An export's hint that the design has no user parameters is out of date (#28815).
+                d.notice = None;
                 d.new_refused = None;
             }
             Err(error) => {
@@ -1971,6 +2033,8 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
                 d.new_expr.clear();
                 d.error = None;
                 d.new_refused = None;
+                // An export's hint that the design has no user parameters is out of date (#28815).
+                d.notice = None;
                 d.adding = true;
                 d.focus_new = submit;
             }
@@ -2240,8 +2304,8 @@ impl ui_kit::Expressions for DocExpressions {
         complete(ui, response, text)
     }
 
-    fn wheel_steps(&self, ui: &egui::Ui, id: egui::Id, hovered: bool) -> i64 {
-        crate::value_step::drag_notches(ui, id, hovered)
+    fn numeric_step_delta(&self, ui: &egui::Ui, id: egui::Id, hovered: bool) -> f64 {
+        crate::value_step::numeric_delta(ui, id, hovered)
     }
 
     fn unit_scale(&self, units: &str) -> (f64, &'static str) {
@@ -2338,6 +2402,46 @@ mod tests {
         h.frames(2);
         assert!(std::fs::read_to_string(&path).unwrap().contains("gap,mm,2 mm"));
         assert!(h.app.params.as_ref().is_some_and(|d| d.notice.is_none() && d.error.is_none()));
+    }
+
+    /// #28815: the export's hint that a design has no user parameters goes as soon as one is
+    /// added in the window, before any export.
+    #[test]
+    fn adding_a_parameter_in_the_window_clears_the_export_hint() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+            ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 10, "body_name": "Block"})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        let path = h.dir.join("p.csv");
+        let chosen = path.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        h.app.start("parameters.change");
+        h.frames(4);
+        h.step(&json!({"click": {"handle": "params:export_csv"}})).unwrap();
+        h.settle();
+        h.frames(2);
+        assert!(h.app.params.as_ref().is_some_and(|d| d.notice.is_some()), "the export left its hint");
+
+        let d = h.app.params.as_mut().unwrap();
+        d.adding = true;
+        d.focus_new = true;
+        d.new_name = "gap".into();
+        d.new_expr = "2 mm".into();
+        h.frames(6);
+        h.step(&json!({"click":{"handle":"param:new:comment"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        assert!(h.app.session.doc.param("gap").is_some(), "added in the window");
+        let d = h.app.params.as_ref().expect("the window stays open");
+        assert!(d.notice.is_none(), "{:?}", d.notice);
     }
 
     #[test]
@@ -2573,6 +2677,60 @@ mod tests {
         assert!(h.app.params.as_ref().unwrap().error.is_none());
     }
 
+    /// #28574: the filter and export bar stays put while the rows scroll under it.
+    #[test]
+    fn params_filter_bar_stays_at_the_top_while_the_rows_scroll() {
+        let mut h = redesign_model();
+        h.ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("sc_params_height"), 240.0_f32));
+        for index in 0..30 {
+            h.app.run("parameters.add", json!({"name":format!("size_{index}"),"expression":"5 mm"})).unwrap();
+        }
+        h.frames(6);
+        let bar = |name| crate::scenario::rect_of(name).unwrap();
+        let (filter, export) = (bar("dialog:Filter"), bar("params:export_csv"));
+        let viewport = bar("dialog:body:viewport");
+        h.call("ui.scroll", json!({"x":viewport.center().x,"y":viewport.center().y,"delta":-100_000}));
+        h.frames(40);
+        assert!(crate::scenario::count_of("dialog:body:scroll_y").unwrap() > f64::from(filter.height()) * 2.0);
+        let viewport = bar("dialog:body:viewport");
+        for (before, now) in [(filter, bar("dialog:Filter")), (export, bar("params:export_csv"))] {
+            assert!(viewport.contains_rect(now), "{viewport:?} {now:?}");
+            assert!(now.top() <= before.top(), "{before:?} {now:?}");
+        }
+        // It still takes the keyboard there.
+        h.step(&json!({"click":{"handle":"dialog:Filter"}})).unwrap();
+        h.call("ui.text", json!({"text":"size_29"}));
+        h.frames(6);
+        assert_eq!(h.app.params.as_ref().unwrap().filter, "size_29");
+    }
+
+    /// #28574: moving up with the keyboard leaves the focused row clear of the pinned bar.
+    #[test]
+    fn params_keyboard_moves_up_without_hiding_under_the_pinned_bar() {
+        let mut h = redesign_model();
+        h.ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("sc_params_height"), 240.0_f32));
+        for index in 0..30 {
+            h.app.run("parameters.add", json!({"name":format!("size_{index:02}"),"expression":"5 mm"})).unwrap();
+        }
+        h.frames(6);
+        let viewport = crate::scenario::rect_of("dialog:body:viewport").unwrap();
+        h.call("ui.scroll", json!({"x":viewport.center().x,"y":viewport.center().y,"delta":-100_000}));
+        h.frames(40);
+        let cell = |index: usize| crate::scenario::rect_of(&format!("dialog:table:parameters:user:size_{index:02}:cell:Value"));
+        let last = cell(29).expect("the last row shows").center();
+        h.step(&json!({"click":[last.x, last.y]})).unwrap();
+        h.frames(3);
+        let start = crate::scenario::count_of("dialog:body:scroll_y").unwrap();
+        for index in (5..29).rev() {
+            h.call("ui.key", json!({"key":"ArrowUp"}));
+            h.frames(20);
+            let bar = crate::scenario::rect_of("dialog:Filter").unwrap();
+            let row = cell(index).expect("the focused row is drawn");
+            assert!(row.top() >= bar.bottom() - 0.5, "size_{index:02}: {row:?} under {bar:?}");
+        }
+        assert!(crate::scenario::count_of("dialog:body:scroll_y").unwrap() < start, "the list scrolled");
+    }
+
     #[test]
     fn params_redesign_promote_and_star_are_one_undo_step() {
         let mut h = redesign_model();
@@ -2684,6 +2842,36 @@ mod tests {
         assert_eq!(counts["width"], ["Feature:Box1", "height"]);
         assert_eq!(counts["wall"], ["d1"]);
         assert!(!counts.contains_key("height"));
+    }
+
+    /// #34311: "Only unused parameters" lists the user parameters nothing reads, and the step
+    /// beside it deletes them as one undo step; one another parameter reads stays.
+    #[test]
+    fn only_unused_lists_the_parameters_nothing_reads_and_deletes_them_in_one_undo() {
+        let mut h = redesign_model();
+        for (name, expression) in [("spare", "5 mm"), ("base", "8 mm"), ("twice", "base * 2")] {
+            h.app.run("parameters.add", json!({"name":name,"expression":expression})).unwrap();
+        }
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"params:header:actions"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"params:only_unused"}})).unwrap();
+        h.frames(3);
+        let mut d = h.app.params.take().unwrap();
+        assert!(d.redesign.unused_only);
+        let all = redesign::listed(&mut h.app, &mut d);
+        let mut listed: Vec<_> = all.iter().filter(|r| d.lists(r, "")).map(|r| r.name.as_str()).collect();
+        listed.sort_unstable();
+        assert_eq!(listed, ["spare", "twice"], "base is read by twice");
+        h.app.params = Some(d);
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"click":{"handle":"params:delete_unused"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.session.doc.param("spare").is_none() && h.app.session.doc.param("twice").is_none());
+        assert!(h.app.session.doc.param("base").is_some());
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for both");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.param("spare").is_some() && h.app.session.doc.param("twice").is_some());
     }
 
     #[test]

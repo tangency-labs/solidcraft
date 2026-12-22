@@ -2506,6 +2506,31 @@ fn completed_image_decoder_preserves_alpha_and_rejects_invalid_sizes_and_pngs() 
 }
 
 #[test]
+fn raw_live_preview_image_equals_the_decoded_png_of_the_same_pixels_and_checks_its_size() {
+    let limits = RenderLimits::default();
+    let mut pixels = Vec::new();
+    for index in 0..(5 * 3) {
+        let value = (index * 17) as u8;
+        pixels.extend_from_slice(&[value, 255 - value, value / 2, if index % 4 == 0 { 255 } else { value }]);
+    }
+    for opaque in [true, false] {
+        let mut rgba = pixels.clone();
+        if opaque {
+            rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|pixel| pixel[3] = 255);
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_raw(5, 3, rgba.clone()).unwrap().write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let decoded = decode_render_image(png.get_ref(), 5, 3, limits, 4096).unwrap();
+        assert_eq!(raw_render_image(&rgba, 5, 3, limits, 4096).unwrap().pixels, decoded.pixels, "opaque {opaque}");
+        // A display cache smaller than the image resizes exactly like the PNG route.
+        let reduced = decode_render_image(png.get_ref(), 5, 3, limits, 3).unwrap();
+        assert_eq!(raw_render_image(&rgba, 5, 3, limits, 3).unwrap().pixels, reduced.pixels, "reduced, opaque {opaque}");
+    }
+    assert!(raw_render_image(&pixels[..pixels.len() - 4], 5, 3, limits, 4096).is_err());
+    assert!(raw_render_image(&pixels, 5, 3, limits, 0).is_err());
+}
+
+#[test]
 fn only_penumbra_accepts_proportional_tiled_checkpoint_dimensions() {
     let penumbra = solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID;
     for (sensor, checkpoint) in [([1920, 1080], [240, 135]), ([1921, 1081], [480, 270]), ([1, 8192], [1, 256])] {
@@ -9197,7 +9222,7 @@ fn live_navigation_uses_the_shaded_preview_with_custom_environment_lighting() {
     let mut frame = h.ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| show(&mut h.app, ui));
     frame.textures_delta.clear();
     assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Callback(cb)
-        if cb.callback.downcast_ref::<egui_wgpu::Callback>().and_then(|cb| cb.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>()).is_some())));
+        if solidcraft_viewport_egui::picture(&cb.callback).is_some_and(|p| p.kind == solidcraft_viewport_egui::PictureKind::Viewport))));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -9391,10 +9416,10 @@ fn current_live_pixels_use_only_the_depth_correct_feedback_callback_and_stale_pi
         let mut model = 0;
         for shape in shapes {
             if let egui::Shape::Callback(callback) = &shape.shape
-                && let Some(callback) = callback.callback.downcast_ref::<egui_wgpu::Callback>()
+                && let Some(picture) = solidcraft_viewport_egui::picture(&callback.callback)
             {
-                feedback += usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ProductHighlightCallback>().is_some());
-                model += usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>().is_some());
+                feedback += usize::from(picture.kind == solidcraft_viewport_egui::PictureKind::ProductHighlight);
+                model += usize::from(picture.kind == solidcraft_viewport_egui::PictureKind::Viewport);
             }
         }
         (feedback, model)
@@ -9411,10 +9436,8 @@ fn current_live_pixels_use_only_the_depth_correct_feedback_callback_and_stale_pi
         .iter()
         .find_map(|shape| {
             if let egui::Shape::Callback(callback) = &shape.shape {
-                callback
-                    .callback
-                    .downcast_ref::<egui_wgpu::Callback>()
-                    .and_then(|callback| callback.downcast_ref::<solidcraft_viewport_egui::ProductHighlightCallback>())
+                solidcraft_viewport_egui::picture(&callback.callback)
+                    .and_then(|picture| picture.get::<solidcraft_viewport_egui::ProductHighlightCallback>())
             } else {
                 None
             }
