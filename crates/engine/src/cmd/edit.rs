@@ -5208,6 +5208,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // A redefine keeps what the feature's result was (#21969): a surface body where it closes,
     // or a solid there in a feature saved before `stays_surface`.
     let stays = match &old.kind {
+        // Saved before a sweep along a body's edges followed the setting (#36288), it made a solid
+        // there; moved onto a sketch's curves, it follows what it says, as it always did.
+        FeatureKind::SurfaceSweep { path_body: Some(_), edge_path_stays: false, .. }
+            if cid == "surface.sweep" && params.get("path_body").is_some_and(|b| !b.is_null()) =>
+        {
+            Some(false)
+        }
         FeatureKind::SurfaceSweep { stays_surface, .. } if cid == "surface.sweep" => Some(*stays_surface),
         FeatureKind::SurfaceLoft { stays_surface, .. } if cid == "surface.loft" => Some(*stays_surface),
         FeatureKind::SurfaceOffset { stays_surface, .. } if cid == "surface.offset" => Some(*stays_surface),

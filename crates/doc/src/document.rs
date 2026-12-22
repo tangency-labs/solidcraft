@@ -4097,6 +4097,11 @@ pub enum FeatureKind {
         /// span, so their stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
+        /// `stays_surface` is followed along a body's edges (`path_body`) too (#36288). Sweeps
+        /// saved before it say `stays_surface` there and made a solid of a result that closes
+        /// all the same: without this they still do, so what is built on them keeps its result.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        edge_path_stays: bool,
     },
     /// A surface body lofted through sections in order, each one open or closed chain of
     /// sketch curves: walls only, no caps.

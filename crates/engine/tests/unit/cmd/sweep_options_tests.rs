@@ -497,10 +497,21 @@ fn a_closed_surface_sweep_along_an_edge_stays_a_surface() {
         let area = measure(&s, name).area;
         assert!((area - 160.0 * PI).abs() < 160.0 * PI * 1e-6, "{name}: {area}");
     }
-    // A design this build saves keeps what each sweep was asked for when it opens again.
-    let again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-    for (name, want) in [("Default", (true, false)), ("Asked", (true, false)), ("Solid", (false, true))] {
-        assert_eq!(kind(&again, name), want, "{name} reopened");
+    // A design this build saves keeps what each sweep was asked for when it opens again. A sweep
+    // 0.69.0 adds to that design says `stays_surface` without `edge_path_stays` (the file keeps
+    // its newer format number), and is the solid 0.69.0 showed.
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for (asked_as_0_69_0, asked) in [(false, (true, false)), (true, (false, true))] {
+        if asked_as_0_69_0 {
+            let of_asked = |f: &&mut Value| f["body_names"].as_array().is_some_and(|n| n.contains(&json!("Asked")));
+            let f = saved["features"].as_array_mut().unwrap().iter_mut().find(of_asked).unwrap();
+            assert_eq!(f.as_object_mut().unwrap().remove("edge_path_stays"), Some(json!(true)));
+            assert_eq!(f["stays_surface"], true);
+        }
+        let again = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        for (name, want) in [("Default", (true, false)), ("Asked", asked), ("Solid", (false, true))] {
+            assert_eq!(kind(&again, name), want, "{name} reopened, as 0.69.0 adds it: {asked_as_0_69_0}");
+        }
     }
     let volume = measure(&s, "Solid").volume;
     assert!((volume - 80.0 * PI).abs() < 80.0 * PI * 1e-6, "{volume}");
@@ -553,6 +564,34 @@ fn a_closed_sweep_along_an_edge_saved_by_0_69_0_keeps_its_solid() {
         Err(e) => e.to_string(),
     };
     assert!(error.contains("Ring is a surface body: Stitch it into a solid first."), "{error}");
+}
+
+/// The same 0.69.0 design, its sweep moved onto a sketch's circle of radius 10 at the same
+/// height: along a sketch's curves the saved `stays_surface: true` was always followed, so the
+/// ring is a surface body, as 0.69.0 makes it, of the same 160π mm².
+#[test]
+fn a_sweep_along_an_edge_saved_by_0_69_0_moved_onto_a_sketch_follows_its_setting() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edge-path-closed-sweep-0.69.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "timeline.delete", json!({"feature": "Groove"}));
+    run(&mut s, "timeline.delete", json!({"feature": "RingSweep"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Path"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    // The sweep again as 0.69.0 saved it, now after the sketch it moves onto.
+    let ring = json!({"sketch": "Prof", "path_body": "Cyl", "path_edges": [[10, 0, 20]], "name": "RingSweep", "body_name": "Ring"});
+    run(&mut s, "surface.sweep", ring);
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let f = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
+    assert_eq!(f.as_object_mut().unwrap().remove("edge_path_stays"), Some(json!(true)));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert_eq!(kind(&s, "Ring"), (false, true));
+    let onto = json!({"sketch": "Prof", "path_sketch": "Path", "path": ["c"]});
+    run(&mut s, "timeline.redefine", json!({"feature": "RingSweep", "command": "surface.sweep", "params": onto}));
+    assert_eq!(kind(&s, "Ring"), (true, false));
+    let area = measure(&s, "Ring").area;
+    assert!((area - 160.0 * PI).abs() < 160.0 * PI * 1e-6, "{area}");
 }
 
 /// A 40 x 30 x 10 block with an elliptical hole through it (half-axes 12 along X and 5 along Y,
