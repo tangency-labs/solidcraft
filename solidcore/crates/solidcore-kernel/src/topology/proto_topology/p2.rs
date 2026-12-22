@@ -122,6 +122,9 @@
 //!   crossing (a crossing 4.8e-5 from a vertex definition with 1e-5 tolerances, the
 //!   flange-corner case; a line 7.5e-5 from another, `wr_614`). Definitions an inexact
 //!   solve placed keep upstream's factor.
+//!   A crossing of two edges at a corner both operands have, one of them coincident with the
+//!   other's neighbour, is that corner at any distance along the edges (#31189,
+//!   `ProtoTopologyManager::crossing_at_shared_corner`).
 //! - **Not upstream: ends fitted to proto vertices (WR-452, WR-453, #435, #410).**
 //!   [`ProtoTopologyManager::imprint_edge_definition`] first fits each end of the definition's
 //!   interval to its proto vertex where `imprint_ends`'s checks pass (the SMLib fork's
@@ -2012,7 +2015,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                             (d2.position(), d2.tolerance(k))
                         };
                         let dist = p1.distance(p2);
-                        if dist > factor * (t1 + t2) {
+                        // (a shared corner is a vertex of each B-rep: its points are fixed,
+                        // there is nothing to centre)
+                        if dist > factor * (t1 + t2)
+                            && !self.crossing_at_shared_corner(brep, vd1, vd2)?
+                        {
                             let (keep, drop) = if which == 1 { (vd2, vd1) } else { (vd1, vd2) };
                             let (old_pts, _) = self.absorbed_points_of(k, brep, keep);
                             let old_tol = self.vd_ref(keep).map_or(f64::NAN, |d| d.tolerance(k));
@@ -4450,6 +4457,73 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(if new_only && !old_only { 2 } else { 0 })
     }
 
+    /// Not upstream (#31189): whether one of two exactly placed definitions of one proto
+    /// vertex is a corner both operands have (a vertex `v1` of B-rep 1 on a vertex `v2` of
+    /// B-rep 2) and the other the crossing of two line edges `e1`, `e2` that end there,
+    /// which can only be that corner.
+    ///
+    /// The proof is on B-rep 2's own lines. Let `e1` be coincident with another edge `e3` of
+    /// B-rep 2 that also ends at `v2` ([`ProtoTopologyManager::set_coincident_edges`]: end
+    /// for end within their intersection tolerance, so everywhere). `e2` and `e3` are two
+    /// lines through `v2`, and two lines meet once. The result has one edge for `e1` and
+    /// `e3`, so `e2` meets that edge at `v2` and nowhere else. The computed crossing of `e2`
+    /// with `e1` lies off the corner only because `e1` lies a gap `g` within the tolerance
+    /// off `e3`: at `g / sin θ` along it, for edges at the angle `θ`, which passes the summed
+    /// tolerances for a shallow `θ` (2.2e-5 for 3.5e-6 at 9 degrees). Kept as a second place
+    /// it splits `e1` and `e2` beside the corner and not `e3`, which leaves `e3` two mates.
+    /// The same holds with the B-reps' roles swapped.
+    ///
+    /// Without such an `e3` the crossing is kept: two edges that leave a corner at a shallow
+    /// angle and cross beyond it are one edge up to the crossing and two past it. So is a
+    /// crossing too far off for a vertex to cover within the check's limit.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`are_connected`]; [`SolidError::InvalidInput`] for deleted definitions.
+    fn crossing_at_shared_corner(
+        &self,
+        topology: &impl ProtoTopology<O>,
+        vd1: VertexDefId,
+        vd2: VertexDefId,
+    ) -> Result<bool> {
+        let (d1, d2) = (self.vd_ref(vd1)?, self.vd_ref(vd2)?);
+        if d1.proto_vertex().is_none() || d1.proto_vertex() != d2.proto_vertex() {
+            return Ok(false);
+        }
+        let on = |d: &VertexDefinition<O>, kind: ClassObjectKind| {
+            let (a, b) = (d.src_topo(1)?, d.src_topo(2)?);
+            (a.class_kind() == kind && b.class_kind() == kind).then_some((a, b))
+        };
+        let corner_and_crossing = |c: &VertexDefinition<O>, x: &VertexDefinition<O>| {
+            Some((
+                on(c, ClassObjectKind::Vertex)?,
+                on(x, ClassObjectKind::Edge)?,
+            ))
+        };
+        let Some(((v1, v2), (e1, e2))) =
+            corner_and_crossing(d1, d2).or_else(|| corner_and_crossing(d2, d1))
+        else {
+            return Ok(false);
+        };
+        let gap = d1.position().distance(d2.position());
+        let cover = crate::geom::tol::vertex_tol_covering_gap(gap, d1.position());
+        let coverable = cover < self.wide_vertex_limit();
+        if !coverable
+            || !are_connected(topology, Some(v1), Some(e1))?
+            || !are_connected(topology, Some(v2), Some(e2))?
+        {
+            return Ok(false);
+        }
+        for &(a, b) in self.coincident_edge_pairs() {
+            if (a == e1 && b != e2 && are_connected(topology, Some(v2), Some(b))?)
+                || (b == e2 && a != e1 && are_connected(topology, Some(v1), Some(a))?)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether two vertex definitions can be combined, and which to delete
     /// (`CanCombineVertexDefinitions`; 0 neither, 1 the first, 2 the second): for
     /// connected source pairs within five times their tolerances of each other, the
@@ -4528,10 +4602,16 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // already connect distinct crossings along the edge; on a face without a self-loop,
         // leaving both definitions uncombined imprints two isolated vertices in the face
         // interior so attached edges dangle as unsplit spurs.
+        // Not upstream (#31189): nor can two definitions be two places when one is a corner
+        // both operands have and the other a crossing of two edges that end there, one of
+        // them coincident with the other's neighbour (`crossing_at_shared_corner`).
         let dist = v1.position().distance(v2.position());
         let mut tol = v1.tolerance(k) + v2.tolerance(k);
         tol *= factor;
-        if dist > tol {
+        if dist > tol
+            && !(factor <= EXACT_TOL_FACTOR
+                && self.crossing_at_shared_corner(topology, vd1, vd2)?)
+        {
             let on_face = t11.class_kind() == ClassObjectKind::Face
                 || t12.class_kind() == ClassObjectKind::Face;
             let same_contact = if on_face && t11 == t21 && t12 == t22 {
@@ -5377,6 +5457,74 @@ mod tests {
             m2.can_combine_vertex_definitions(&k, &geo, a2, b2).unwrap(),
             2
         );
+    }
+
+    /// solidcraft#31189: at a corner both operands have (vertices 0 and 1), B-rep 1's edge
+    /// `e1` crosses B-rep 2's `e2` 4e-5 along it, past the two tolerances' sum. `e1` is
+    /// coincident with `e3`, B-rep 2's other edge at the corner, and `e2` and `e3` are two
+    /// lines through it, so the crossing is the corner and goes. With no coincident pair, or
+    /// with one whose edge ends elsewhere, it is a crossing of its own and stays.
+    #[test]
+    fn a_crossing_beside_a_shared_corner_is_the_corner_only_with_a_coincident_neighbour() {
+        let k = Kernel::default();
+        let edge = |i| H(i, ClassObjectKind::Edge);
+        let (e1, e2, e3, e4, elsewhere) = (edge(30), edge(31), edge(32), edge(33), edge(34));
+        let unit = Extent1d::from_min_max(0.0, 1.0);
+        let geo = Geo {
+            curves: vec![line([0.0, 0.0, 0.0], [-4.0, 0.0, 0.0])],
+            edge_ivl: vec![(30, unit, 1e-5, 0), (31, unit, 1e-5, 0)],
+            points: vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.0, -3.5e-6, 0.0),
+                Point3::new(-4.0, -0.6, 0.0),
+                Point3::new(-4.0, -3.5e-6, 0.0),
+            ],
+            edge_verts: vec![(30, 0, 2), (31, 1, 3), (32, 2, 1), (33, 0, 3), (34, 2, 3)],
+            ..Geo::default()
+        };
+        let on = |class: PointClassType, o: H| {
+            let mut pc = PointClassification::new(1e-5);
+            pc.set_class_object(class, Some(o));
+            pc.set_t_param(0.5, false);
+            pc
+        };
+        let decide = |pairs: Vec<(H, H)>, swapped: bool| {
+            let mut m = manager();
+            m.set_coincident_edges(pairs);
+            let vertex = |i| on(PointClassType::Vertex, H(i, ClassObjectKind::Vertex));
+            let mut define = |pc1: PointClassification<H>, pc2: PointClassification<H>, x: f64| {
+                let at = Point3::new(x, -1.75e-6, 0.0);
+                let d = VertexDefinition::new(&k, &geo, &pc1, &pc2, at, 1e-5, 1e-6, None).unwrap();
+                m.insert_vertex_definition(d).unwrap()
+            };
+            let corner = define(vertex(0), vertex(1), 0.0);
+            let crossing = define(
+                on(PointClassType::Edge, e1),
+                on(PointClassType::Edge, e2),
+                -4e-5,
+            );
+            let pv = m
+                .new_proto_vertex(Point3::new(0.0, 0.0, 0.0), 1e-5)
+                .unwrap();
+            m.add_proto_vertex(pv);
+            m.add_vertex_definition(pv, corner).unwrap();
+            m.add_vertex_definition(pv, crossing).unwrap();
+            let (a, b) = if swapped {
+                (crossing, corner)
+            } else {
+                (corner, crossing)
+            };
+            m.can_combine_vertex_definitions_within(&k, &geo, a, b, EXACT_TOL_FACTOR)
+                .unwrap()
+        };
+        // the crossing goes, whichever comes first
+        assert_eq!(decide(vec![(e1, e3)], false), 2);
+        assert_eq!(decide(vec![(e1, e3)], true), 1);
+        // the same with the B-reps' roles swapped: `e2` coincident with B-rep 1's `e4`
+        assert_eq!(decide(vec![(e4, e2)], false), 2);
+        // two edges that only cross, and a coincident edge that ends elsewhere
+        assert_eq!(decide(Vec::new(), false), 0);
+        assert_eq!(decide(vec![(e1, elsewhere)], false), 0);
     }
 
     /// solidcraft#29332: a self-loop proto edge at a proto vertex whose single vertex

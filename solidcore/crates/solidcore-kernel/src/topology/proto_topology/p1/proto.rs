@@ -3031,6 +3031,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         self.coincident_edges.contains(&(edge1, edge2))
     }
 
+    /// The coincident line edge pairs, `(B-rep 1's edge, B-rep 2's edge)`
+    /// ([`ProtoTopologyManager::set_coincident_edges`]). Not upstream.
+    #[must_use]
+    pub(crate) fn coincident_edge_pairs(&self) -> &[(O, O)] {
+        &self.coincident_edges
+    }
+
     /// Final vertices `(vertex, max_gap, speck_start, speck_end)` whose collapsed speck
     /// definition `SmEdgeDefinition::Imprint` skipped (WR-619). Not upstream.
     #[must_use]
