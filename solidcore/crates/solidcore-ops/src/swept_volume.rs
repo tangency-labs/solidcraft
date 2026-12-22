@@ -1126,8 +1126,8 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
 /// everything it passes through. `body` is unchanged.
 ///
 /// A ball keeps no orientation, so what it sweeps is its canal along its centre's path: that
-/// path (a trochoid, transcendental) is the kernel's fit within a ten-millionth of the motion's
-/// size, the exact point at the middle and quarters of every span measured against it
+/// path (a trochoid, transcendental) is the kernel's fit, shown by a bound on the motion's
+/// derivatives to lie within a ten-millionth of the motion's size of it
 /// ([`kernel::moves::path`]), and the canal is [`swept_volume_along_curve`]'s.
 ///
 /// # Errors

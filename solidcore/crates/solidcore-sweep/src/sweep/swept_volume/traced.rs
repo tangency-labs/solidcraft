@@ -544,13 +544,13 @@ fn on_characteristic(t: &Traceable<'_>, a: [f64; 2], b: [f64; 2]) -> Option<[f64
 
 /// The parameters a fit through `pts` passes through them at (centripetal: square roots of the
 /// chords, so uneven spacing does not make the cubic swing).
-pub(super) fn parameters(pts: &[V]) -> Option<Vec<f64>> {
+fn parameters(pts: &[V]) -> Option<Vec<f64>> {
     let data: Vec<Vec3> = pts.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
     param_values(&data, ParamMethod::Centripetal).ok()
 }
 
 /// A cubic through `pts` at [`parameters`], as knots and control points.
-pub(super) fn fit(pts: &[V]) -> Option<(Vec<f64>, Vec<V>)> {
+fn fit(pts: &[V]) -> Option<(Vec<f64>, Vec<V>)> {
     let data: Vec<Vec3> = pts.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
     let degree = DEGREE.min(pts.len().saturating_sub(1)).max(1);
     let c = interp(&data, degree, ParamMethod::Centripetal).ok()?;
@@ -633,7 +633,7 @@ const GOLDEN_STEPS: usize = 80;
 /// The distance from `q` to the spline over the parameters `[a, b]`: the nearest of a few even
 /// samples, refined by golden section about it (the distance has one minimum there once the
 /// span is short against the curve's turning).
-pub(super) fn nearest_on_span(knots: &[f64], points: &[V], [a, b]: [f64; 2], q: V) -> Option<f64> {
+fn nearest_on_span(knots: &[f64], points: &[V], [a, b]: [f64; 2], q: V) -> Option<f64> {
     const SAMPLES: usize = 8;
     let d = |t: f64| spline_at(knots, points, t).map(|p| norm(sub(p, q)));
     #[allow(clippy::cast_precision_loss)] // a small fixed count
