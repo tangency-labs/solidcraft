@@ -6495,13 +6495,13 @@ mod tests {
             for (plane, name, points) in [("XZ", "First", first), ("Far", "Last", last)] {
                 let points = points.map(|[x, z]| [x, -z]);
                 run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
-                run(&mut s, "sketch.spline.fit_point", json!({"points": points, "ids": ["s"]}));
+                run(&mut s, "sketch.spline.fit_point", json!({"points": points, "ids": ["s1"]}));
                 run(&mut s, "sketch.finish", json!({}));
             }
             run(
                 &mut s,
                 "surface.loft",
-                json!({"sections": [{"sketch": "First", "curves": ["s"]}, {"sketch": "Last", "curves": ["s"]}], "body_name": "Sheet"}),
+                json!({"sections": [{"sketch": "First", "curves": ["s1"]}, {"sketch": "Last", "curves": ["s1"]}], "body_name": "Sheet"}),
             );
             s
         };
