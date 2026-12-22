@@ -1171,8 +1171,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let mut secs = Vec::with_capacity(sections.len());
                 let mut sketches = Vec::with_capacity(sections.len());
                 let mut joins = Vec::with_capacity(sections.len());
-                for sec in sections {
-                    let (ss, chain) = planar_loft_section(doc, loft_section_sketch(doc, st, sec)?, f, sec)?;
+                for (i, sec) in sections.iter().enumerate() {
+                    let raw = loft_section_sketch(doc, st, sec)?;
+                    let (ss, chain) = planar_loft_section(doc, raw, f, sec).map_err(|e| in_loft_section(e, i, raw))?;
                     joins.push(section_joins(&ss, &chain));
                     secs.push((ss.plane, chain));
                     sketches.push(ss);
@@ -1261,8 +1262,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let mut secs = Vec::with_capacity(sections.len());
             let mut sketches = Vec::with_capacity(sections.len());
             let mut joins = Vec::with_capacity(sections.len());
-            for sec in sections {
-                let (ss, chain) = planar_loft_section(doc, loft_section_sketch(doc, st, sec)?, f, sec)?;
+            for (i, sec) in sections.iter().enumerate() {
+                let raw = loft_section_sketch(doc, st, sec)?;
+                let (ss, chain) = planar_loft_section(doc, raw, f, sec).map_err(|e| in_loft_section(e, i, raw))?;
                 joins.push(section_joins(&ss, &chain));
                 secs.push((ss.plane, chain));
                 sketches.push(ss);
@@ -2628,7 +2630,16 @@ pub(super) fn loft_section_sketch<'a>(doc: &Document, st: &'a ModelState, sec: &
 }
 
 fn loft_section_chain_error() -> DocError {
-    DocError::Invalid("each loft section must be one chain: one profile without holes, or curves meeting end to end".into())
+    DocError::Invalid("its curves do not form one chain: pick one profile, or curves that meet end to end".into())
+}
+
+/// The refusal `e` of a surface loft's section, saying which one it is: `i`, its place in the
+/// list from 0, shown from 1, and its sketch `ss`.
+pub(super) fn in_loft_section(e: DocError, i: usize, ss: &SolvedSketch) -> DocError {
+    match e {
+        DocError::Invalid(why) => DocError::Invalid(format!("loft section {} (sketch `{}`): {why}", i.saturating_add(1), ss.name)),
+        e => e,
+    }
 }
 
 /// Which pieces of a section's chain come from the same drawn sketch curve as the piece before
@@ -2663,7 +2674,17 @@ pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, compone
         (p, _) => p.as_ref(),
     };
     let mut chains = sheet_chains(&ss, profiles, &sec.curves)?.into_iter();
-    let (Some(chain), None) = (chains.next(), chains.next()) else { return Err(loft_section_chain_error()) };
+    let (Some(chain), None) = (chains.next(), chains.next()) else {
+        // One profile and nothing else is more than one chain only by its holes.
+        if let (Some(sel), true) = (profiles, sec.curves.is_empty())
+            && solidcraft_sketch::merge_regions(&select_profiles(&ss, sel)?).len() == 1
+        {
+            return Err(DocError::Invalid(
+                "its profile has a hole: pick a profile without a hole, or use Loft, which makes a solid and takes profiles with holes".into(),
+            ));
+        }
+        return Err(loft_section_chain_error());
+    };
     Ok((ss, chain))
 }
 
@@ -2718,7 +2739,7 @@ fn loft_blend(
     }
     let mut pieces = Vec::with_capacity(sections.len());
     let mut centres = Vec::with_capacity(sections.len());
-    for sec in sections {
+    for (i, sec) in sections.iter().enumerate() {
         if let Some(name) = sec.body.as_deref() {
             if sec.edges.is_empty() {
                 return Err(DocError::Invalid("a loft section picked from a body needs a chain of its edges".into()));
@@ -2733,14 +2754,15 @@ fn loft_blend(
             // 3D sketch curves are followed through their points, as a boundary surface's u and v
             // curves are.
             if sec.profiles.is_some() {
-                return Err(loft_section_chain_error());
+                return Err(in_loft_section(loft_section_chain_error(), i, raw));
             }
             let mapped = path_in_frame(doc, raw, f.component)?;
-            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
-                .ok_or_else(loft_section_chain_error)?;
+            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))
+                .and_then(|path| path.ok_or_else(loft_section_chain_error))
+                .map_err(|e| in_loft_section(e, i, raw))?;
             kernel::point_path_points(&path)
         } else {
-            let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
+            let (ss, chain) = planar_loft_section(doc, raw, f, sec).map_err(|e| in_loft_section(e, i, raw))?;
             chain.iter().flat_map(|s| s.polyline(1e-2)).map(|p| ss.plane.to_world(p)).collect()
         };
         centres.push(pts.iter().fold(cad_values::Vec3::ZERO, |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
@@ -2818,19 +2840,20 @@ fn space_loft_sections(
 ) -> Result<(Vec<kernel::SpaceLoftSection>, Vec<Vec<bool>>)> {
     let mut secs = Vec::with_capacity(sections.len());
     let mut joins = Vec::with_capacity(sections.len());
-    for sec in sections {
+    for (i, sec) in sections.iter().enumerate() {
         let raw = loft_section_sketch(doc, st, sec)?;
         if section_in_space(st, sec) {
             if sec.profiles.is_some() {
-                return Err(loft_section_chain_error());
+                return Err(in_loft_section(loft_section_chain_error(), i, raw));
             }
             let mapped = path_in_frame(doc, raw, f.component)?;
-            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
-                .ok_or_else(loft_section_chain_error)?;
+            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))
+                .and_then(|path| path.ok_or_else(loft_section_chain_error))
+                .map_err(|e| in_loft_section(e, i, raw))?;
             secs.push(kernel::SpaceLoftSection::Space(path));
             joins.push(Vec::new());
         } else {
-            let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
+            let (ss, chain) = planar_loft_section(doc, raw, f, sec).map_err(|e| in_loft_section(e, i, raw))?;
             joins.push(section_joins(&ss, &chain));
             secs.push(kernel::SpaceLoftSection::Planar { plane: ss.plane, segs: chain });
         }
