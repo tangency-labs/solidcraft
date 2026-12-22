@@ -450,6 +450,9 @@ pub enum Accessory<'a> {
     Readouts {
         namespace: &'a str,
         secondary_label: Option<&'a str>,
+        /// Rows stacked one under another, each wrapping to the width, instead of a table: for
+        /// names too long to cut short (a refusal's faces).
+        wrapped: bool,
         rows: Vec<Readout>,
         chosen: &'a mut Option<usize>,
         hovered: &'a mut Option<usize>,
@@ -679,6 +682,9 @@ pub struct Readout {
     pub copy_text: String,
     pub selected: Option<bool>,
     pub copy: bool,
+    /// Drawn in the error colour: a row standing for something refused (a face the view rings
+    /// in that colour while the row is under the pointer).
+    pub flagged: bool,
 }
 
 /// Compound controls for selection, value groups, text formatting and tool options.

@@ -955,6 +955,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     s.pin_body_names();
     let imported = imported_body_owners(s);
     let made = s.made_bodies();
+    let (placed_doc, placed_state) = (s.doc.clone(), s.model.state());
     let body_owners: Vec<(String, u64, u64)> =
         s.model.state().bodies.iter().map(|b| (b.name.clone(), b.feature, s.doc.model_body_component(b))).collect();
     let prev_links: Vec<(u64, Vec<String>)> =
@@ -1044,12 +1045,13 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     // The configuration columns of the deleted bodies go too: a new body may take their names.
     let surviving: std::collections::BTreeSet<&str> =
         d.features.iter().flat_map(|f| &f.body_names).chain(d.body_components.keys()).map(String::as_str).collect();
-    let deleted: std::collections::BTreeSet<String> = feature_bodies
+    let gone_bodies: Vec<(u64, String)> = feature_bodies
         .into_iter()
         .filter(|(feature, _)| removed.deleted.contains(feature))
-        .flat_map(|(_, names)| names)
-        .filter(|name| !surviving.contains(name.as_str()))
+        .flat_map(|(feature, names)| names.into_iter().filter(|name| !name.is_empty()).map(move |name| (feature, name)))
+        .filter(|(_, name)| !surviving.contains(name.as_str()))
         .collect();
+    let deleted: std::collections::BTreeSet<String> = gone_bodies.iter().map(|(_, name)| name.clone()).collect();
     d.remove_configuration_bodies(&deleted);
     let gone = removed.components;
     // Features elsewhere built on the component's sketches go with it.
@@ -1057,7 +1059,8 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     let dead = made.into_iter().chain(body_owners.iter().map(|(name, feature, _)| (*feature, name.clone())));
     let dead = dead.filter(|(feature, _)| taken(feature)).map(|(_, name)| name);
     // With the names each gone feature saved for its bodies, a suppressed one's included.
-    let dead: std::collections::BTreeSet<String> = dead.chain(deleted).collect();
+    let mut dead: std::collections::BTreeSet<String> = dead.chain(deleted).collect();
+    dead.extend(s.placed_names_of_deleted((&placed_doc, &placed_state), &gone_bodies));
     // The names no body holds any more are looked for in the model as it is now.
     s.refresh();
     s.forget_deleted_bodies(dead);
@@ -1797,7 +1800,7 @@ fn place_occurrence(
         let doc_transform = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform).unwrap_or(solidcraft_doc::IDENTITY);
         let prior_uncaptured = s.uncaptured_moves().get(&id).copied();
         let base_opt = p.get("base_transform").map(base_transform).transpose().map_err(|message| bad(cmd, message))?;
-        s.pending_moves.insert(id, next);
+        s.set_pending_move(id, next);
         if let Some(step) = pending_step {
             s.record_pending_move(id, doc_transform, prior_uncaptured, base_opt, next, step);
         }
@@ -2218,8 +2221,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let n = uncaptured.len();
-    s.pending_moves.retain(|id, _| !uncaptured.contains_key(id));
-    s.pending_move_records.retain(|r| !uncaptured.contains_key(&r.occurrence));
+    s.clear_pending_moves_of(|id| uncaptured.contains_key(&id));
     for (&id, &m) in &uncaptured {
         if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == id) {
             o.base_transform.get_or_insert(o.transform);
