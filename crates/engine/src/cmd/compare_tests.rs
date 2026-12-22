@@ -522,7 +522,14 @@ fn a_cancelled_cut_does_not_fall_back_to_sampled() {
     assert_eq!(c.regions.len(), 2, "{:?}", c.regions);
     let stop = solidcraft_kernel::Stop::new();
     stop.stop();
-    let (measures, notes) = stop.within(|| super::exact_regions(&a.body, &b.body, &c, c.spacing.max(0.01), &|_| None));
+    let asked = std::cell::Cell::new(0);
+    let (measures, notes) = stop.within(|| {
+        super::exact_regions(&a.body, &b.body, &c, c.spacing.max(0.01), &|_| {
+            asked.set(asked.get() + 1);
+            None
+        })
+    });
+    assert_eq!(asked.get(), 0, "a cancelled cut asked for a sampled volume");
     assert_eq!(measures.len(), 2);
     assert!(measures.iter().all(|m| matches!(m, super::RegionMeasure::Unmeasured)), "{measures:?}");
     assert_eq!(notes.iter().filter(|n| n.contains("was cancelled: its regions' volumes are not measured")).count(), 2, "{notes:?}");
@@ -572,6 +579,46 @@ fn a_rod_and_its_copy_turned_about_its_own_axis_are_identical() {
     assert_eq!(r["identical"], true, "{r}");
     assert!(f(&r["deviation"]["max_mm"]) <= 0.001, "{}", r["deviation"]);
     assert!(f(&r["difference"]["volume_mm3"]).abs() <= 1e-9 * std::f64::consts::PI * 0.25 * 5000.0, "{}", r["difference"]);
+}
+
+/// A 10 mm cube and its copy moved 5000 mm along X share no material: each is a region of its
+/// own, its volume 1000 mm³ from the cut (a − b is all of a), and every point of a cube's near
+/// side lies 4990 mm from the other cube, every point of its far side 5000 mm, the largest
+/// deviation. The other cube lies beyond the reach the kernel's batched distance search takes
+/// (100 times a body's size, under 2000 mm for a 10 mm cube), so the unbounded closest-point
+/// solve measures it.
+#[test]
+fn cubes_far_apart_are_each_a_region_of_their_own() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [5000, 0, 0], "copy": true}));
+    let r = run(&mut s, "inspect.compare", json!({"a": "A", "b": "A (2)"}));
+    let rs = regions(&r);
+    assert_eq!(rs.len(), 2, "{r}");
+    for g in &rs {
+        assert_eq!(g["measured_by"], "boolean", "{g}");
+        assert!(close(f(&g["volume_mm3"]), 1000.0, 1e-9), "{g}");
+    }
+    assert_ne!(rs[0]["side"], rs[1]["side"]);
+    assert!((f(&r["deviation"]["max_mm"]) - 5000.0).abs() < 1e-6, "{}", r["deviation"]);
+    assert_eq!(r["identical"], false);
+}
+
+/// A 10 mm cube and its copy moved 0.008 mm along each axis differ by more than the default
+/// tolerance (0.01 mm) only near their corners: a point of a face lies 0.008 mm from the other
+/// cube's matching face, a point of an edge up to 0.008 √2 = 0.0113 mm from its matching edge, a
+/// vertex 0.008 √3 = 0.01386 mm from its matching vertex. The comparison reads the faces' edges
+/// and vertices too, so it finds the difference and its largest value at a vertex.
+#[test]
+fn a_cube_moved_a_hair_differs_at_its_edges_and_corners() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [0.008, 0.008, 0.008], "copy": true}));
+    let r = run(&mut s, "inspect.compare", json!({"a": "A", "b": "A (2)"}));
+    assert_eq!(r["identical"], false, "{r}");
+    assert!(!regions(&r).is_empty(), "{r}");
+    let corner = 0.008 * 3f64.sqrt();
+    assert!((f(&r["deviation"]["max_mm"]) - corner).abs() < 1e-9, "{}", r["deviation"]);
 }
 
 /// A body some faces of which the comparison could not read (the kernel could not open, cut or
