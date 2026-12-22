@@ -434,9 +434,15 @@ enum Fit {
     Exact,
 }
 
+/// The stretch of the plain offset a curve covers: `(piece, from, to)` in local parameters. It
+/// does not depend on the distance, so it says which curve is which across a change of it.
+type Run = Vec<(usize, f64, f64)>;
+
 /// A fitted kept arc: its curves in order, and what is at its ends.
 struct Fitted {
     outs: Vec<Out>,
+    /// What each of `outs` covers.
+    runs: Vec<Run>,
     start: End,
     end: End,
 }
@@ -978,6 +984,7 @@ fn fit_arc(raw: &Raw, arc: &Arc, crossings: &[Crossing], mode: Fit, held: &[Curv
     let kind = |p: &(usize, f64, f64)| raw.kinds.get(p.0).copied().unwrap_or(Kind::Free);
     let splits = |a: &(usize, f64, f64), b: &(usize, f64, f64)| mode == Fit::Exact && (kind(a) != kind(b) || (kind(a) == Kind::Line && a.0 != b.0));
     let mut outs = Vec::new();
+    let mut runs = Vec::new();
     let mut start = 0;
     let mut node = first;
     while start < pieces.len() {
@@ -992,6 +999,7 @@ fn fit_arc(raw: &Raw, arc: &Arc, crossings: &[Crossing], mode: Fit, held: &[Curv
         }
         let run = pieces.get(start..end).ok_or_else(|| bad("offset run out of range"))?;
         let (piece, from, to) = run.last().copied().ok_or_else(|| bad("empty offset run"))?;
+        runs.push(run.to_vec());
         // Runs share their boundary node: the start of the following run, which for a
         // corner lies exactly on its arc. Two runs that meet without a corner share the point
         // midway between their ends, as two pieces of one run do (`fit_run`).
@@ -1055,7 +1063,7 @@ fn fit_arc(raw: &Raw, arc: &Arc, crossings: &[Crossing], mode: Fit, held: &[Curv
         node = next;
         start = end;
     }
-    Ok(Fitted { outs, start: arc.start, end: arc.end })
+    Ok(Fitted { outs, runs, start: arc.start, end: arc.end })
 }
 
 /// A run of the plain offset as one cubic B-spline on the source's own pieces (#4590 on the
@@ -1737,6 +1745,19 @@ fn explain(raw: &Raw, us: &[f64], distance: f64, error: crate::SketchError) -> c
     }
 }
 
+/// How a rebuild's fit matched the curves it holds.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// One open smooth run, fitted whole.
+    Smooth,
+    Exact,
+    Legacy,
+}
+
+fn shape_changed() -> crate::SketchError {
+    bad("the offset's shape changed at this distance; break the offset and make it again")
+}
+
 impl Sketch {
     /// Offset a free-form curve. An open smooth curve whose plain offset neither folds nor
     /// crosses itself gets that offset as one compact spline ([`hermite_run`], #26663's fit: a
@@ -1918,7 +1939,12 @@ impl Sketch {
 
     /// Rebuild a trimmed chain offset at its distance, keeping the curves it made: their ids
     /// stay, so a profile that uses them still finds them after the rebuild (#12294).
-    pub(crate) fn rebuild_freeform_chain_offset(&mut self, record: &crate::freeform_offset::FreeformChainOffset) -> Result<()> {
+    /// `previous`: the distance its curves were made at, where that is not the record's.
+    pub(crate) fn rebuild_freeform_chain_offset(
+        &mut self,
+        record: &crate::freeform_offset::FreeformChainOffset,
+        previous: Option<f64>,
+    ) -> Result<()> {
         let mut order = Vec::with_capacity(record.sources.len());
         for (id, forward) in &record.sources {
             let index = self.curve_index(id).ok_or_else(|| bad("an offset source vanished"))?;
@@ -1941,7 +1967,10 @@ impl Sketch {
         }
         #[cfg(test)]
         rebuilt::FITS.with(|fits| fits.set(fits.get() + 1));
-        let (fitted, settled) = self.rebuild_fit(&raw, &order, &held)?;
+        let Some((fitted, settled, _)) = self.rebuild_fit(&raw, &order, &held)? else {
+            // The offset has other curves at this distance.
+            return self.reshape_chain_offset(record, &raw, &order, &held, previous);
+        };
         let fitted = std::sync::Arc::new(fitted);
         rebuilt::put(key, &fitted);
         self.move_chain_outputs(record, &fitted)?;
@@ -1970,8 +1999,8 @@ impl Sketch {
     /// smooth curve fitted whole: its fit tries the held form first and keeps it when it is
     /// certified (else the other form, certified), and a rebuild holding the result tries the
     /// result's form first, which gives the same fit again. A legacy fit, or a trimmed chain's
-    /// curves, are not claimed.
-    fn rebuild_fit(&self, raw: &Raw, sources: &[(usize, bool)], held: &[CurveKind]) -> Result<(Vec<Fitted>, bool)> {
+    /// curves, are not claimed. `None`: no fit gives curves of the held number and kinds.
+    fn rebuild_fit(&self, raw: &Raw, sources: &[(usize, bool)], held: &[CurveKind]) -> Result<Option<(Vec<Fitted>, bool, Mode)>> {
         // Whether `fitted` gives the held curves back in kind, and with the very points.
         let matches = |fitted: &[Fitted], points: bool| {
             let outs: Vec<&Out> = fitted.iter().flat_map(|arc| arc.outs.iter()).collect();
@@ -1995,27 +2024,27 @@ impl Sketch {
             // tracker holds a chain offset only where its offset was trimmed (a single smooth
             // curve's offset was linked then), so never one open curve with nothing to trim.
             if matches(&exact, false) {
-                return Ok((exact, true));
+                return Ok(Some((exact, true, Mode::Smooth)));
             }
         }
         let us = samples(raw);
         let pts = us.iter().map(|u| raw.point(*u)).collect::<Result<Vec<_>>>()?;
         let crossings = crossings(raw, &us, &pts)?;
         let exact = self.kept_curves(raw, &us, &crossings, Fit::Exact, held);
-        let fitted = match exact {
-            Ok(fitted) if matches(&fitted, true) => fitted,
+        let (fitted, mode) = match exact {
+            Ok(fitted) if matches(&fitted, true) => (fitted, Mode::Exact),
             exact => {
                 let legacy = self.kept_curves(raw, &us, &crossings, Fit::Legacy, &[]);
                 match (exact, legacy) {
-                    (_, Ok(legacy)) if matches(&legacy, true) => legacy,
-                    (Ok(exact), _) if matches(&exact, false) => exact,
-                    (_, Ok(legacy)) if matches(&legacy, false) => legacy,
-                    (_, Err(error)) => return Err(error),
-                    _ => return Err(bad("the offset's shape changed at this distance; break the offset and make it again")),
+                    (_, Ok(legacy)) if matches(&legacy, true) => (legacy, Mode::Legacy),
+                    (Ok(exact), _) if matches(&exact, false) => (exact, Mode::Exact),
+                    (_, Ok(legacy)) if matches(&legacy, false) => (legacy, Mode::Legacy),
+                    (Err(_), Err(error)) => return Err(error),
+                    _ => return Ok(None),
                 }
             }
         };
-        Ok((fitted, false))
+        Ok(Some((fitted, false, mode)))
     }
 
     /// Move the curves of a chain offset to its rebuilt `fitted` curves, in order.
@@ -2111,7 +2140,7 @@ impl Sketch {
                 }
                 Ok(())
             }
-            _ => Err(bad("the offset's shape changed at this distance; break the offset and make it again")),
+            _ => Err(shape_changed()),
         }
     }
 
@@ -2123,6 +2152,9 @@ impl Sketch {
         }
     }
 }
+
+#[path = "reshape.rs"]
+mod reshape;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]

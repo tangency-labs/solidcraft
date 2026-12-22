@@ -185,8 +185,10 @@ pub fn profile_selection_indices_lenient(ss: &SolvedSketch, selection: &ProfileS
 /// What a feature's profile selection falls back to when evaluated: one note per curve loop that
 /// no longer bounds a profile exactly; empty when everything matched exactly (or nothing did).
 pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<String> {
-    if !matches!(selection, ProfileSel::Curves { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. })
-        || profile_selection_indices(ss, selection).is_ok()
+    if !matches!(
+        selection,
+        ProfileSel::Curves { .. } | ProfileSel::WholeBoundaries { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. }
+    ) || profile_selection_indices(ss, selection).is_ok()
     {
         return Vec::new();
     }
@@ -460,6 +462,9 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
     if stored.is_empty() || stored.len() != curves.len() || curves.len() > 512 || ss.profiles.len() > 10_000 {
         return None;
     }
+    if let Some((index, now)) = reshaped_offset_loop(ss, &stored) {
+        return Some((vec![index], reshaped_offset_note(ss, curves, now)));
+    }
     if stored.iter().any(|id| is_freeform_offset_output(sketch, id)) {
         return None;
     }
@@ -522,6 +527,102 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
         curves.len()
     );
     Some((vec![index], note))
+}
+
+/// Whether the loop `now` is the loop `stored` after the chain offset it runs along was rebuilt
+/// with other curves (#31417): it keeps some of those curves, all its curves are outputs of that
+/// one offset, and every stored curve it lacks is gone from the sketch.
+fn follows_reshaped_offset(ss: &SolvedSketch, stored: &BTreeSet<&str>, now: &BTreeSet<&str>) -> bool {
+    let Some(first) = now.intersection(stored).next() else { return false };
+    let Some(record) = ss.sketch.freeform_chain_offsets.iter().find(|record| record.outputs.iter().any(|id| id == first)) else {
+        return false;
+    };
+    let outputs: BTreeSet<&str> = record.outputs.iter().map(String::as_str).collect();
+    now.is_subset(&outputs) && stored.difference(now).all(|id| ss.sketch.curve_index(id).is_none())
+}
+
+fn id_set(ids: &[String]) -> BTreeSet<&str> {
+    ids.iter().map(String::as_str).collect()
+}
+
+/// The one profile whose outer loop is `stored` after its offset was rebuilt with other curves
+/// ([`follows_reshaped_offset`]), and that loop's curves now. `None` when none or several qualify.
+fn reshaped_offset_loop(ss: &SolvedSketch, stored: &BTreeSet<&str>) -> Option<(usize, Vec<String>)> {
+    let mut hits = ss.profiles.iter().enumerate().filter(|(_, profile)| follows_reshaped_offset(ss, stored, &id_set(&profile.outer_curves)));
+    let (index, profile) = hits.next()?;
+    hits.next().is_none().then(|| (index, solidcraft_sketch::distinct_curves(&profile.outer_curves)))
+}
+
+/// Whether the whole boundary `now` is `stored` where each loop is as saved or follows its rebuilt
+/// offset ([`follows_reshaped_offset`]): an offset inwards is a hole of the wall it leaves.
+fn follows_whole_boundary(ss: &SolvedSketch, stored: &WholeProfileBoundary, now: &WholeProfileBoundary) -> bool {
+    let follows = |a: &[String], b: &[String]| a == b || follows_reshaped_offset(ss, &id_set(a), &id_set(b));
+    if stored.holes.len() != now.holes.len() || !follows(&stored.outer, &now.outer) {
+        return false;
+    }
+    let mut taken = BTreeSet::new();
+    stored.holes.iter().all(|hole| {
+        let mut hits = now.holes.iter().enumerate().filter(|(_, other)| follows(hole, other));
+        matches!((hits.next(), hits.next()), (Some((index, _)), None) if taken.insert(index))
+    })
+}
+
+/// The note for the curves `stored` of a pick that are the curves `now` after a rebuild of the
+/// offset they are on, in the wording of a loop matched by the curves it shares.
+fn reshaped_offset_note(ss: &SolvedSketch, stored: &[String], now: Vec<String>) -> String {
+    let (kept, gone): (Vec<String>, Vec<String>) = stored.iter().cloned().partition(|id| now.contains(id));
+    let new: Vec<String> = now.into_iter().filter(|id| !stored.contains(id)).collect();
+    let mut changes = Vec::new();
+    if !gone.is_empty() {
+        changes.push(format!("{} no longer on it", quoted(&gone)));
+    }
+    if !new.is_empty() {
+        changes.push(format!("{} new", quoted(&new)));
+    }
+    format!(
+        "no profile of {} is bounded by exactly {} any more ({}); using the profile that shares {} of its {} curves",
+        ss.name,
+        quoted(stored),
+        changes.join(", "),
+        kept.len(),
+        stored.len()
+    )
+}
+
+/// [`whole_profile_indices`] for evaluating a feature: a boundary that ran along a chain offset
+/// rebuilt with other curves follows it ([`follows_whole_boundary`]).
+fn whole_profile_indices_lenient(ss: &SolvedSketch, profiles: &[WholeProfileBoundary], notes: &mut Vec<String>) -> Result<Vec<usize>> {
+    let error = match whole_profile_indices(ss, profiles) {
+        Ok(indices) => return Ok(indices),
+        Err(error) => error,
+    };
+    if ss.sketch.freeform_chain_offsets.is_empty() {
+        return Err(error);
+    }
+    validate_whole(profiles)?;
+    let current = ss.profiles.iter().map(whole_boundary).collect::<Vec<_>>();
+    let curves = |boundary: &WholeProfileBoundary| {
+        let all: Vec<String> = std::iter::once(&boundary.outer).chain(&boundary.holes).flatten().cloned().collect();
+        solidcraft_sketch::distinct_curves(&all)
+    };
+    let mut found = Vec::with_capacity(profiles.len());
+    for identity in profiles {
+        let exact = current.iter().filter(|now| now.as_ref() == Some(identity)).count() == 1;
+        let mut hits = current
+            .iter()
+            .enumerate()
+            .filter_map(|(index, now)| Some((index, now.as_ref()?)))
+            .filter(|(_, now)| if exact { *now == identity } else { follows_whole_boundary(ss, identity, now) });
+        let (Some((index, now)), None) = (hits.next(), hits.next()) else { return Err(error) };
+        if found.contains(&index) {
+            return Err(error);
+        }
+        if !exact {
+            notes.push(reshaped_offset_note(ss, &curves(identity), curves(now)));
+        }
+        found.push(index);
+    }
+    Ok(found)
 }
 
 /// The curves of a loop as runs: consecutive pieces of one curve counted once, read round the
@@ -763,7 +864,10 @@ fn selection_indices_in(
             }
             associations.iter().map(|id| unique_profile(ss, &ss.sketch.offset_boundary(id)?)).collect::<Result<Vec<_>>>()?
         }
-        ProfileSel::WholeBoundaries { profiles } => whole_profile_indices(ss, profiles)?,
+        ProfileSel::WholeBoundaries { profiles } => match notes.as_deref_mut() {
+            Some(notes) => whole_profile_indices_lenient(ss, profiles, notes)?,
+            None => whole_profile_indices(ss, profiles)?,
+        },
         ProfileSel::TextRegions { links } => text_region_indices(ss, links)?,
         ProfileSel::SidedCurves { loops } => sided_indices(ss, loops, notes)?,
         ProfileSel::LinkedFaces { links } => linked_face_indices(ss, links)?,
