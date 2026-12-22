@@ -597,3 +597,91 @@ fn a_view_window_draws_its_own_search_box_and_leaves_the_main_windows_in_place()
     }
     assert!(BOX_SHAPES.with(|b| b.borrow().last().copied()).unwrap_or(0) > 0, "the revealed ribbon draws the view window's own box");
 }
+
+/// Whether `ctx`'s current window shows the opened Search commands box, which floats over the rest
+/// (closed, it is part of the ribbon, in the background).
+fn search_is_open_in(ctx: &egui::Context) -> bool {
+    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("sc_sbox"));
+    ctx.graphics(|g| g.get(layer).is_some_and(|list| list.next_idx().0 > 0))
+}
+
+/// Search commands belongs to the window its key was pressed in: it opens, takes the typing and
+/// closes there, and the other window's stays as it is.
+#[test]
+fn search_commands_opens_types_and_closes_only_in_the_window_with_the_keyboard() {
+    thread_local! {
+        static OPEN_IN_CHILD: RefCell<bool> = const { RefCell::new(false) };
+    }
+    let (mut h, children) = windows(1);
+    let child = children[0];
+    egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+        let id = viewport.ids.this;
+        let focused = FOCUSED.with(|f| *f.borrow()) == Some(id);
+        let mut raw = egui::RawInput {
+            viewport_id: id,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+            time: Some(ctx.input(|i| i.time)),
+            focused,
+            events: PENDING.with(|p| p.borrow_mut().remove(&id).unwrap_or_default()),
+            ..Default::default()
+        };
+        raw.viewports.insert(id, info(focused));
+        let mut cb = viewport.viewport_ui_cb;
+        let mut out = ctx.run_ui(raw, |ui| {
+            cb(ui);
+            let open = search_is_open_in(ui.ctx());
+            OPEN_IN_CHILD.with(|o| *o.borrow_mut() = open);
+        });
+        out.textures_delta.clear();
+    });
+    // Long enough for the box to finish opening or closing.
+    let settle = |h: &mut Harness| (0..20).for_each(|_| frame(h, Vec::new()));
+    let open = |h: &Harness| (h.app.ui.palette_open, OPEN_IN_CHILD.with(|o| *o.borrow()));
+    let type_in = |h: &mut Harness, window: Option<egui::ViewportId>, events: Vec<egui::Event>| {
+        FOCUSED.with(|f| *f.borrow_mut() = window);
+        frame(h, Vec::new());
+        match window {
+            Some(id) => {
+                send(id, events);
+                frame(h, Vec::new());
+            }
+            None => frame(h, events),
+        }
+        settle(h);
+    };
+    settle(&mut h);
+    assert_eq!(open(&h), (false, false), "closed in both windows at first");
+
+    type_in(&mut h, Some(child), type_key(egui::Key::S, "s"));
+    assert_eq!(open(&h), (false, true), "S in the view window opens it there only");
+    type_in(&mut h, Some(child), type_key(egui::Key::B, "b"));
+    assert_eq!(h.app.sbox.text, "", "what is typed in the view window stays out of the main window's box");
+
+    type_in(&mut h, None, type_key(egui::Key::S, "s"));
+    assert_eq!(open(&h), (true, true), "S in the main window opens its own box and leaves the other open");
+    for (key, text) in [(egui::Key::B, "b"), (egui::Key::O, "o"), (egui::Key::X, "x")] {
+        type_in(&mut h, None, type_key(key, text));
+    }
+    assert_eq!(h.app.sbox.text, "box", "the main window's box takes its typing in order");
+
+    type_in(&mut h, Some(child), type_key(egui::Key::Escape, ""));
+    assert_eq!(open(&h), (true, false), "one Esc in the view window closes its box only");
+    type_in(&mut h, None, type_key(egui::Key::Escape, ""));
+    assert_eq!(open(&h), (false, false), "one Esc in the main window closes its box");
+    type_in(&mut h, None, type_key(egui::Key::S, "s"));
+    assert_eq!(open(&h), (true, false), "S in the main window does not open the view window's box");
+}
+
+/// Two windows with their boxes in different states each keep still: neither pushes the other's
+/// opening animation back, which kept both windows repainting.
+#[test]
+fn an_open_search_box_in_one_window_leaves_the_other_at_rest() {
+    let (mut h, children) = windows(1);
+    FOCUSED.with(|f| *f.borrow_mut() = Some(children[0]));
+    send(children[0], type_key(egui::Key::S, "s"));
+    for _ in 0..20 {
+        frame(&mut h, Vec::new());
+    }
+    let progress = |h: &Harness, id: egui::Id| h.ctx.animate_bool_with_time(id, false, 0.12);
+    assert_eq!(progress(&h, egui::Id::unique("sc_search_expansion")), 0.0, "the main window's box stays closed");
+}
