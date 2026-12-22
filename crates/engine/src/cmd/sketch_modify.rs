@@ -6913,7 +6913,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
         let c = if p.get("center").is_some() { point_or_ref(sk, p, "center", cmd)? } else { Vec2::ZERO };
         let rot = rotate(c, ang);
         let f = move |q: Vec2| rot(q) + t;
-        let links = take_texts(sk, &planar, &mut cs, &mut ps);
+        let (links, _) = take_texts(sk, &planar, &mut cs, &mut ps);
         let mut text_curves = Vec::new();
         for link in links {
             text_curves.extend(super::sketch_create::move_text(sk, &link, t, ang, c, copy)?);
@@ -7003,9 +7003,9 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
-/// The texts that `picked` names, by any of their outline curves or points. Their geometry is
-/// taken out of `cs` and `ps`: a text is transformed as a unit, from its source.
-fn take_texts(sk: &Sketch, picked: &[String], cs: &mut Vec<usize>, ps: &mut Vec<usize>) -> Vec<String> {
+/// The texts that `picked` names, by any of their outline curves or points, and all their points.
+/// Their geometry is taken out of `cs` and `ps`: a text is transformed as a unit, from its source.
+fn take_texts(sk: &Sketch, picked: &[String], cs: &mut Vec<usize>, ps: &mut Vec<usize>) -> (Vec<String>, Vec<usize>) {
     let mut links: Vec<String> = Vec::new();
     for entity in picked {
         if let Some(link) = super::sketch_create::text_link(sk, entity)
@@ -7016,7 +7016,8 @@ fn take_texts(sk: &Sketch, picked: &[String], cs: &mut Vec<usize>, ps: &mut Vec<
     }
     cs.retain(|&i| !sk.curves.get(i).and_then(|c| c.link.as_ref()).is_some_and(|link| links.contains(link)));
     ps.retain(|&i| !sk.points.get(i).and_then(|p| p.link.as_ref()).is_some_and(|link| links.contains(link)));
-    links
+    let points = sk.points.iter().enumerate().filter(|(_, p)| p.link.as_ref().is_some_and(|link| links.contains(link))).map(|(i, _)| i).collect();
+    (links, points)
 }
 
 /// Scale, turn and move the entities in one step: scaled about `center` (by `scale_x` and
@@ -7049,13 +7050,9 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // A text's outline points follow its source: the text turns, scales and moves as a
         // unit, as Move turns it, instead of its points being refused as projected (#17315).
-        let links = take_texts(sk, &string_list(cmd, p, "entities")?, &mut cs, &mut ps);
+        let (links, text_points) = take_texts(sk, &string_list(cmd, p, "entities")?, &mut cs, &mut ps);
         if stretched && !links.is_empty() {
             return Err(bad(cmd, "a different width and height cannot keep a text; scale it evenly with `factor`"));
-        }
-        let mut text_curves = Vec::new();
-        for link in links {
-            text_curves.extend(super::sketch_create::transform_text(sk, cmd, &link, &f, ang, k, false)?);
         }
         let mut groups = with_groups(sk, &mut cs, &ps, true);
         with_ellipse_axes(sk, &mut cs);
@@ -7070,12 +7067,17 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // As Move does (#2980): what ties the picked geometry to what stays and no longer holds
         // after the turn is let go, else the solve drags the shape back and bends it (#15697).
-        let held = holding(sk, &involved_points(sk, &cs, &ps), stretched);
+        // A text's points move with it. What holds is read before the text is placed.
+        let held = holding(sk, &[involved_points(sk, &cs, &ps), text_points.clone()].concat(), stretched);
+        let mut text_curves = Vec::new();
+        for link in links {
+            text_curves.extend(super::sketch_create::transform_text(sk, cmd, &link, &f, ang, k, false)?);
+        }
         let axes = stretched_ellipse_axes(sk, &ellipses, &f, cmd)?;
         transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
         place_stretched_ellipses(sk, axes);
         sk.scale_group_lengths(&groups, k)?;
-        let moved = involved_points(sk, &cs, &ps);
+        let moved = [involved_points(sk, &cs, &ps), text_points].concat();
         let before: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).collect();
         let _ = rotate_axis_constraints(sk, doc, &moved, ang)?;
         sk.hold_added(&groups, &before);
@@ -7377,22 +7379,23 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         let f = move |q: Vec2| b + (q - b) * k;
         // A text scales from its source, as Transform scales it, instead of its outline points
         // being refused as projected.
-        let links = take_texts(sk, &string_list(cmd, p, "entities")?, &mut cs, &mut ps);
-        let mut text_curves = Vec::new();
-        for link in links {
-            text_curves.extend(super::sketch_create::transform_text(sk, cmd, &link, &f, 0.0, k, false)?);
-        }
+        let (links, text_points) = take_texts(sk, &string_list(cmd, p, "entities")?, &mut cs, &mut ps);
         let mut groups = with_groups(sk, &mut cs, &ps, true);
         with_ellipse_axes(sk, &mut cs);
         groups.extend(with_groups(sk, &mut cs, &ps, true));
         // A constraint tying the selection to a point that stays (a fillet's virtual corner on
         // the curves' extensions, the sketch origin) is let go when the scale moves the selection
         // away from it, else the solve bends the profile back toward it (#16611).
-        let held = holding(sk, &involved_points(sk, &cs, &ps), false);
+        // A text's points move with it. What holds is read before the text is placed.
+        let held = holding(sk, &[involved_points(sk, &cs, &ps), text_points.clone()].concat(), false);
+        let mut text_curves = Vec::new();
+        for link in links {
+            text_curves.extend(super::sketch_create::transform_text(sk, cmd, &link, &f, 0.0, k, false)?);
+        }
         transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
         sk.scale_group_lengths(&groups, k)?;
         // The dimensions go with the geometry, else the solve pulls it back to the old sizes (#14411).
-        let moved = involved_points(sk, &cs, &ps);
+        let moved = [involved_points(sk, &cs, &ps), text_points].concat();
         scale_dimensions(sk, doc, &cs, &moved, k)?;
         release_broken(sk, &held);
         cs.extend(text_curves);
