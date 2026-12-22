@@ -301,6 +301,8 @@ fn every_selection_kind_is_taken() {
         json!({"type": "sketch_curve", "id": "c1", "sketch": 2}),
         json!({"type": "sketch_curve", "id": "c1", "sketch": null}),
         json!({"type": "sketch_point", "id": "p1"}),
+        json!({"type": "sketch_point", "id": "p1", "sketch": 2}),
+        json!({"type": "sketch_point", "id": "p1", "sketch": null}),
         json!({"type": "sketch_midpoint", "id": "l1"}),
         json!({"type": "external_sketch_curve", "sketch": 2, "id": "c1"}),
         json!({"type": "external_sketch_point", "sketch": 2, "id": "p1"}),
