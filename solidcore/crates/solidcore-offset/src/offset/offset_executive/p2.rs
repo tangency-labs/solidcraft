@@ -1428,7 +1428,9 @@ fn collapsed_face_radius(
 
 /// Not upstream (WR-346): the extended offset's refusal of collapsed face `face`, whose
 /// offset by `distance` is no surface and which the offset cannot close across:
-/// [`OffsetFailure::Collapses`] with the radius [`collapsed_face_radius`] reports.
+/// [`OffsetFailure::Collapses`] with the radius [`collapsed_face_radius`] reports, or
+/// (solidcore#3772) for a plane, which has no radius to report,
+/// [`OffsetFailure::NarrowerThanWall`].
 fn collapses(
     kernel: &Kernel,
     original: &Brep,
@@ -1436,6 +1438,18 @@ fn collapses(
     distance: f64,
     displacement: Option<f64>,
 ) -> SolidError {
+    let planar = original
+        .face(face)
+        .ok()
+        .and_then(|f| f.surface.as_ref())
+        .is_some_and(|s| matches!(s.kind(), crate::surface::surface::SurfaceKind::Plane(_)));
+    if planar {
+        return Failure::new(
+            OP_EXTENDED,
+            OffsetFailure::NarrowerThanWall { face, distance },
+        )
+        .into_error();
+    }
     let radius = collapsed_face_radius(kernel, original, face, distance, displacement);
     Failure::new(
         OP_EXTENDED,
@@ -1946,6 +1960,22 @@ impl OffsetExecutive {
                 None => &mut *original,
             };
             let mut shell = run_shell_offset(kernel, source, options, faces, notifications)?;
+            // (not upstream, solidcore#3762) a sharp inward shell that is no manifold solid
+            // where a neck narrower than two walls joins two heads (the neck's faces' insets
+            // run back over the heads' faces): the cavity is made again from the body with
+            // the neck cut out (`consumed::bridge_cut`), the wall keeping the neck solid
+            if options.offset.distance < 0.0
+                && options.offset.extend_convex_edges
+                && input_is_manifold
+                && bp1::num_faces(&shell) > 0
+                && !brep_is_manifold_solid(&shell)?
+            {
+                if let Some(again) =
+                    shell_cutting_necks(kernel, source, options, faces, notifications)?
+                {
+                    shell = again;
+                }
+            }
             // Not upstream (WR-454, #380; tangency-labs/smlib@fbe43bb): an inset of a solid
             // whose offset leaves nothing has no cavity to take away (the difference would
             // hand the input back unhollowed). Its non-empty non-manifold case is the shell
@@ -2418,6 +2448,17 @@ impl OffsetExecutive {
             // TrimExtendedEdge, which also looks across collapsed faces).
             // the first collapsed face the mating could not bridge
             let mut unbridged: Option<FaceId> = None;
+            let mut squeezed_extras: BTreeSet<EdgeuseId> = BTreeSet::new();
+            if !self.eliminated_strip_extras.is_empty() {
+                self.squeeze_eliminated_strip_extras(
+                    kernel,
+                    original,
+                    &mapped,
+                    &mut marked,
+                    &mut squeezed_extras,
+                    notifications,
+                )?;
+            }
             if !self.collapsed_faces.is_empty() {
                 for &edgeuse in &mapped {
                     kernel.check_cancelled(OP_EXTENDED)?;
@@ -2707,6 +2748,7 @@ impl OffsetExecutive {
                         continue;
                     };
                     if strip_ends.contains(&edgeuse)
+                        || squeezed_extras.contains(&edgeuse)
                         || self.is_collapsed_rail(kernel, original, radial)?
                     {
                         continue;
@@ -3279,6 +3321,98 @@ impl OffsetExecutive {
             offset_edgeuse,
             notifications,
         );
+        self.set_offset_brep(offset);
+        status
+    }
+
+    /// Collapses redundant seam-split rail edges on unmated offset sheets for eliminated
+    /// spherical strips (`#34026`), merging each two-valent seam vertex into the adjacent
+    /// corner vertex so the kept rail spans the full side before mating across the strip.
+    fn squeeze_eliminated_strip_extras(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &Brep,
+        mapped: &[EdgeuseId],
+        marked: &mut BTreeSet<EdgeuseId>,
+        squeezed: &mut BTreeSet<EdgeuseId>,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        let extras = self.eliminated_strip_extras.clone();
+        let mut offset = present(self.take_offset_brep(), OP_EXTENDED, NO_OFFSET)?;
+        let status: Result<()> = (|| {
+            for (kept_orig, extra_orig) in extras {
+                kernel.check_cancelled(OP_EXTENDED)?;
+                let mut kept_eu = None;
+                let mut extra_eu = None;
+                for &u in mapped {
+                    let Some(e) = eu::edge(original, u)? else {
+                        continue;
+                    };
+                    if e == kept_orig {
+                        kept_eu = Some(u);
+                    } else if e == extra_orig {
+                        extra_eu = Some(u);
+                    }
+                }
+                let (Some(kept_eu), Some(extra_eu)) = (kept_eu, extra_eu) else {
+                    continue;
+                };
+                let (Some(off_kept_eu), Some(off_extra_eu)) =
+                    (self.offset_edgeuse(kept_eu), self.offset_edgeuse(extra_eu))
+                else {
+                    continue;
+                };
+                let (Some(off_kept_e), Some(off_extra_e)) = (
+                    eu::edge(&offset, off_kept_eu)?,
+                    eu::edge(&offset, off_extra_eu)?,
+                ) else {
+                    continue;
+                };
+                let k0 = crate::topology::edge::start_vertex(&offset, off_kept_e)?;
+                let k1 = crate::topology::edge::end_vertex(&offset, off_kept_e)?;
+                let Some(e0) = crate::topology::edge::start_vertex(&offset, off_extra_e)? else {
+                    continue;
+                };
+                let Some(e1) = crate::topology::edge::end_vertex(&offset, off_extra_e)? else {
+                    continue;
+                };
+                if e0 == e1 {
+                    continue;
+                }
+                // Keep the vertex NOT shared with the kept rail edge (the outer corner vertex),
+                // collapsing the intermediate 2-valent seam vertex into it.
+                let keep_vertex = if k0 == Some(e0) || k1 == Some(e0) {
+                    e1
+                } else if k0 == Some(e1) || k1 == Some(e1) {
+                    e0
+                } else {
+                    continue;
+                };
+                self.edgeuse_to_edgeuses
+                    .remove_pair(extra_eu, off_extra_eu)?;
+                let mut stores = NotificationStores {
+                    records: &mut *notifications.records,
+                    attributes: &mut *notifications.attributes,
+                    key_of: notifications.result_key_of,
+                };
+                NotifyState::from_kernel_stores(&mut stores).with_kernel_env(
+                    kernel,
+                    |kernel, env| {
+                        crate::topology::brep::p3::squeeze_edge(
+                            kernel,
+                            &mut offset,
+                            env,
+                            off_extra_e,
+                            keep_vertex,
+                        )
+                    },
+                )?;
+                squeezed.insert(extra_eu);
+                marked.insert(extra_eu);
+                marked.insert(input_edgeuse_mate(original, extra_eu, OP_EXTENDED)?);
+            }
+            Ok(())
+        })();
         self.set_offset_brep(offset);
         status
     }
@@ -4071,8 +4205,15 @@ impl OffsetExecutive {
                 self.merge_results(),
             )? {
                 self.collapsed_faces.push(id);
-                if let super::eliminated_strip::Eliminated::Mated(rails) = eliminated {
-                    self.eliminated_strips.insert(id, rails);
+                match eliminated {
+                    super::eliminated_strip::Eliminated::Mated(rails) => {
+                        self.eliminated_strips.insert(id, rails);
+                    }
+                    super::eliminated_strip::Eliminated::MatedSplit { rails, extras } => {
+                        self.eliminated_strips.insert(id, rails);
+                        self.eliminated_strip_extras.extend(extras);
+                    }
+                    super::eliminated_strip::Eliminated::WithItsCylinder => {}
                 }
                 return Ok(());
             }
@@ -5497,6 +5638,71 @@ pub(super) fn configured_shell_executive(
     executive
 }
 
+/// Not upstream (solidcore#3762): the sharp inset of the solid `b` (`options` an inward
+/// offset with its convex edges extended) made from `b` with every neck narrower than two
+/// insets cut out ([`super::consumed::bridge_cut`]): each head's inset, the neck holding
+/// none. `None` where `options` is no sharp inset or `b` has no such neck. For a caller
+/// whose plain inset of `b` was refused.
+///
+/// # Errors
+///
+/// Those of the cut and of the offset of what is left.
+pub fn inset_cutting_necks(
+    kernel: &mut Kernel,
+    b: &Brep,
+    options: OffsetOptions,
+) -> Result<Option<Brep>> {
+    if !(options.distance < 0.0 && options.extend_convex_edges) {
+        return Ok(None);
+    }
+    let t = -options.distance;
+    // keeping the faces' definitions: every face the inset keeps is offset by its own
+    // definition (a round by its radius), as the plain inset offsets `b` itself
+    let mut source = b.clone_standing_for_self_keeping_definitions()?;
+    let mut cut_any = false;
+    for _ in 0..b.face_list().len() {
+        let Some(cut) = super::consumed::bridge_cut(kernel, &source, &[], t)? else {
+            break;
+        };
+        source = cut;
+        cut_any = true;
+    }
+    if !cut_any {
+        return Ok(None);
+    }
+    offset_brep_simple(kernel, &mut source, options).map(Some)
+}
+
+/// Not upstream (solidcore#3762): the cavity of the sharp inward shell of `original` made
+/// from `original` with its necks narrower than two walls cut out
+/// ([`super::consumed::regularize_with`]), the openings `faces` found again on their planes;
+/// `None` where it has no such neck or that offset fails too (the caller keeps its own).
+fn shell_cutting_necks(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<Option<Brep>> {
+    let t = -options.offset.distance;
+    let mut attributed = original.clone_standing_for_self_keeping_definitions()?;
+    attributes::write_back_attributes(
+        &mut attributed,
+        notifications.original_key_of,
+        notifications.attributes,
+    )?;
+    let Some((mut source, open)) =
+        super::consumed::regularize_with(kernel, &attributed, faces, t, true)?
+    else {
+        return Ok(None);
+    };
+    match super::isolated::shell_offset(kernel, &mut source, options, &open, false, notifications) {
+        Ok(made) if brep_is_manifold_solid(&made)? => Ok(Some(made)),
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Ok(None),
+    }
+}
+
 fn run_shell_offset(
     kernel: &mut Kernel,
     original: &mut Brep,
@@ -5671,10 +5877,7 @@ fn shell_difference_with(
         // original on error remains in its caller slot; other may already have
         // been consumed before a late cache/inverse-transform error (p4).
         Ok(true) => present(primary.take(), OP_SHELL, DIFFERENCE_RESULT_MISSING),
-        Ok(false) => Err(SolidError::invalid_input(
-            OP_SHELL,
-            "Difference did not assign its result",
-        )),
+        Ok(false) => Err(defect(OP_SHELL, DIFFERENCE_RESULT_UNASSIGNED, SM_ERR)),
         Err(error) => Err(error),
     }
 }
@@ -6291,6 +6494,10 @@ const DIFFERENCE_OPERAND_MISSING: &str = "an operand of the shell's difference i
 const DIFFERENCE_RESULT_MISSING: &str = "the difference reported its result in its first \
                                          operand, which holds none, though it puts its result \
                                          there when it reports one";
+/// Why the difference that assigns no result is the kernel's fault.
+const DIFFERENCE_RESULT_UNASSIGNED: &str = "the shell's difference assigned no result, though \
+                                            the kernel's own Boolean is given both operands in \
+                                            place just before";
 
 /// `sm_OrderEdgeusesByBrep`: `edgeuses` ordered by `brep` (its faces, each face's
 /// two face uses, their edge uses), not by identity: the B-rep order is walked from
@@ -9966,6 +10173,29 @@ mod tests {
             "an operand of the shell's difference is not there",
         );
         defect(difference(Some(source_brep()), true), "which holds none");
+        let unassigned = {
+            let original = source_brep();
+            let mut fixture = NotificationFixture::new(&original);
+            let mut input = Some(original);
+            let shell = Brep::new();
+            let mut kernel = Kernel::default();
+            shell_difference_with(
+                &mut kernel,
+                &mut input,
+                shell,
+                0.25,
+                1.0e-6,
+                &mut fixture.context(),
+                |_, _, _, _, _| Ok(false),
+            )
+            .unwrap_err()
+        };
+        assert!(unassigned.is_defect(), "{unassigned}");
+        assert_eq!(unassigned.sm_status(), Some(SM_ERR));
+        assert!(
+            unassigned.to_string().contains("assigned no result"),
+            "{unassigned}"
+        );
         // squeezing a collapsed face's end edge out of an offset B-rep that is not there
         let mut kernel = Kernel::default();
         let original = source_brep();

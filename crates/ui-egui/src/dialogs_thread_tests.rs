@@ -1263,6 +1263,22 @@ fn grouped_thread_dialog_preserves_coincident_body_identities_and_missing_slots(
     assert!(apply_commands(&app, &d).is_err());
 }
 
+/// End can be chosen with or without an offset, and stays End when both ends become free.
+#[test]
+fn thread_end_chamfer_is_available_with_and_without_offset() {
+    let mut h = shaft();
+    choose(&mut h, "Chamfer", "End");
+    assert_eq!(params(&h)["tip"], "end");
+    assert!(shown("Chamfer Angle") && shown("Chamfer Depth"));
+    choose(&mut h, "Chamfer", "None");
+    type_in(&mut h, "Offset", "2 mm");
+    choose(&mut h, "Chamfer", "End");
+    let p = params(&h);
+    assert_eq!((&p["tip"], &p["offset"]), (&json!("end"), &json!("2 mm")));
+    type_in(&mut h, "Offset", "0 mm");
+    assert_eq!(params(&h)["tip"], "end");
+}
+
 /// A stud is chamfered at both ends: the Chamfer row's Both sends the command's `tip: both`, and
 /// its Start goes back to the start alone (#20629). Both is a choice of the row, not a check box.
 #[test]
@@ -1307,8 +1323,8 @@ fn an_offset_is_sent_only_when_typed_and_asks_for_the_start_end() {
 }
 
 /// Review of #23145: with an offset the start lies inside the face, which no chamfer reaches, so
-/// the Chamfer row offers no Start, and its Both is the command's `tip: both`, the far end, as the
-/// refusal of `tip: start` advises. The stud it makes builds, the far end its free one. An offset
+/// the Chamfer row offers no Start. Both still sends `tip: both`, which chamfers the free
+/// far end on this stud. An offset
 /// of 0 is none: the start-end pick stays away and Start chamfers the start again.
 #[test]
 fn a_chamfer_with_an_offset_is_the_far_ends_and_a_zero_offset_is_none() {
@@ -1322,7 +1338,7 @@ fn a_chamfer_with_an_offset_is_the_far_ends_and_a_zero_offset_is_none() {
     type_in(&mut h, "Offset", "2 mm");
     assert_eq!(inputs(&h), ["Cylindrical face", START_END], "an offset starts at an end");
     click(&mut h, &["dialog:Chamfer"]);
-    for (choice, offered) in [("None", true), ("Start", false), ("Both", true)] {
+    for (choice, offered) in [("None", true), ("Start", false), ("End", true), ("Both", true)] {
         assert_eq!(scenario::handle_at(&format!("dialog:Chamfer:{choice}")).is_some(), offered, "{choice} with an offset");
     }
     click(&mut h, &["dialog:Chamfer:Both"]);
@@ -2015,4 +2031,199 @@ fn the_thread_and_hole_dialogs_offer_camera_filter() {
     let hp = params(&hole);
     assert_eq!(hp["thread"], "M52x0.75");
     assert!(hole.widget("51.2 mm").is_some(), "ISO 2306 drill 51.2 mm for M52x0.75");
+}
+
+/// Picking the saved thread size already picked brings its rows back after a failed row edit
+/// (#6134 review): with `Ten` picked, the Diameter row is given an unknown parameter, which leaves
+/// the designation as it was; picking `Ten` again must put `10 mm` back in the row. Before the fix
+/// a pick of the size already picked was ignored, and the broken text stayed.
+#[test]
+fn picking_a_saved_size_restores_rows_a_failed_edit_left_broken() {
+    let mut h = tapped_hole();
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 10x1.5x60"}])).unwrap();
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    click(&mut h, &["dialog:section:thread.saved_sizes.title"]);
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    type_in(&mut h, "thread.diameter", "no_such_parameter");
+    let rows = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Hole { opts, .. } => opts.custom_rows.clone().expect("the Custom series' rows"),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(rows(&h).diameter, "no_such_parameter", "the failed edit is in the row");
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    let r = rows(&h);
+    assert_eq!((r.diameter.as_str(), r.pitch.as_str()), ("10 mm", "1.5 mm"), "the saved size's rows are back");
+    assert_eq!(params(&h)["thread"], "Custom 10x1.5x60");
+}
+
+/// A saved size changed elsewhere is taken, never overwritten with the rows' older value (#6134
+/// review): with `Ten` picked and its rows untouched, another tab saves `Ten` as 12 x 1.75. The
+/// rows must take 12 mm and the dialog's thread follow it, and the size must not count as
+/// modified, so Overwrite stays off. Before the fix the rows kept 10 mm, counted as modified
+/// against the new value, and Overwrite wrote 10 x 1.5 back. An edit made here is still offered
+/// to overwrite the size.
+#[test]
+fn a_saved_size_changed_elsewhere_fills_untouched_rows_instead_of_being_overwritten() {
+    let mut h = tapped_hole();
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 10x1.5x60"}])).unwrap();
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    click(&mut h, &["dialog:section:thread.saved_sizes.title"]);
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    let rows = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Hole { opts, .. } => opts.custom_rows.clone().expect("the Custom series' rows"),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(rows(&h).diameter, "10 mm");
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 12x1.75x60"}])).unwrap();
+    h.frames(2);
+    let r = rows(&h);
+    assert_eq!((r.diameter.as_str(), r.pitch.as_str()), ("12 mm", "1.75 mm"), "the newer value fills the untouched rows");
+    assert_eq!(params(&h)["thread"], "Custom 12x1.75x60");
+    assert_eq!(r.saved_as.as_deref(), Some("Custom 12x1.75x60"), "the size is not modified here");
+    type_in(&mut h, "thread.diameter", "14 mm");
+    h.frames(2);
+    assert_eq!(rows(&h).diameter, "14 mm", "an edit made here stays");
+    assert_ne!(rows(&h).saved_as.as_deref(), Some("Custom 14x1.75x60"), "and is still an edit to offer to overwrite");
+}
+
+/// The three follow-ups of CodeRabbit's review of the stale-size fix (#6134 review). Each picks
+/// `Ten`, lets another tab save `Ten` as 12 x 1.75, and checks what the dialog does.
+fn ten_picked(stored: &str) -> Harness {
+    let mut h = tapped_hole();
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": stored}])).unwrap();
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    click(&mut h, &["dialog:section:thread.saved_sizes.title"]);
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    h
+}
+
+fn custom_rows_of(h: &Harness) -> CustomRows {
+    match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Hole { opts, .. } => *opts.custom_rows.clone().expect("the Custom series' rows"),
+        k => panic!("{k:?}"),
+    }
+}
+
+fn saved_ten(h: &Harness) -> String {
+    let sizes = serde_json::to_value(&h.app.preferences.thread_sizes).unwrap();
+    sizes.as_array().into_iter().flatten().find(|s| s["name"] == "Ten").and_then(|s| s["designation"].as_str()).unwrap_or_default().to_string()
+}
+
+/// A parameter typed in a row is an edit even while it has the same value: the newer size must not
+/// replace it, and the dialog keeps the parameter (before the fix the rows' numbers matched the
+/// size's, so the refresh wrote 12 mm over `D`).
+#[test]
+fn a_parameter_in_a_row_is_kept_when_the_saved_size_changes_elsewhere() {
+    let mut h = ten_picked("Custom 10x1.5x60");
+    h.app.run("parameters.add", json!({"name": "D", "expression": "10 mm"})).unwrap();
+    type_in(&mut h, "thread.diameter", "D");
+    h.frames(2);
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 12x1.75x60"}])).unwrap();
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "D", "the parameter stays");
+}
+
+/// A size stored in another spelling (`custom  10 x 1.5 x 60`, which the library accepts) is the
+/// same size as the rows it fills: they count as untouched, take the newer value, and Overwrite
+/// writes nothing back (before the fix the spelling counted as an edit, and Overwrite wrote
+/// 10 x 1.5 over the newer size).
+#[test]
+fn a_size_saved_in_another_spelling_still_refreshes_and_is_not_overwritten() {
+    let mut h = ten_picked("custom  10 x 1.5 x 60");
+    assert_eq!(custom_rows_of(&h).diameter, "10 mm");
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 12x1.75x60"}])).unwrap();
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "12 mm", "the newer value fills the untouched rows");
+    h.step(&json!({"click": {"handle": "dialog:thread.saved_sizes:overwrite"}})).unwrap();
+    h.frames(2);
+    assert_eq!(saved_ten(&h), "Custom 12x1.75x60", "Overwrite writes nothing back");
+}
+
+/// A Designation typed that the rows can't show is an edit too: rows that still make the size's
+/// numbers must not let the newer size write over it (before the fix only the rows were
+/// compared, so the refresh replaced the typed Designation).
+#[test]
+fn a_designation_typed_over_a_picked_size_is_kept_when_the_size_changes_elsewhere() {
+    let mut h = ten_picked("Custom 10x1.5x60");
+    if let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        opts.thread = "Shop thread 7".into();
+    }
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "10 mm", "the rows can't show the typed Designation");
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 12x1.75x60"}])).unwrap();
+    h.frames(2);
+    let thread = match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Hole { opts, .. } => opts.thread.clone(),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(thread, "Shop thread 7", "the typed Designation stays");
+}
+
+/// A size deleted and saved again under the same name is another size: rows filled from the old
+/// one keep their numbers until it is picked (before the fix the refresh looked the name up and
+/// took the new size's 12 x 1.75).
+#[test]
+fn a_size_saved_again_after_a_delete_needs_a_new_pick() {
+    let mut h = ten_picked("Custom 10x1.5x60");
+    assert!(h.app.preferences.thread_sizes.remove("Ten"));
+    h.app.preferences.thread_sizes.save("Ten", Some("Custom 12x1.75x60".into())).unwrap();
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "10 mm", "the rows keep the size they were filled from");
+    assert_eq!(params(&h)["thread"], "Custom 10x1.5x60");
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "12 mm", "a new pick takes the new size");
+}
+
+/// Another tab deletes the size picked here and saves a different one under its name; this tab
+/// reloads the preference. The rows keep the size they were filled from: the new size has another
+/// stamp, which the reload keeps (with the round-4 counter held in memory, the reload reset it
+/// and the rows took 12 x 1.75).
+#[test]
+fn a_size_saved_again_in_another_tab_is_not_followed_after_a_reload() {
+    let mut h = ten_picked("Custom 10x1.5x60");
+    let mut other: crate::thread_sizes::Library = serde_json::from_value(serde_json::to_value(&h.app.preferences.thread_sizes).unwrap()).unwrap();
+    assert!(other.remove("Ten"));
+    other.save("Ten", Some("Custom 12x1.75x60".into())).unwrap();
+    h.app.preferences.thread_sizes = serde_json::from_value(serde_json::to_value(&other).unwrap()).unwrap();
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "10 mm", "the rows keep the size they were filled from");
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "12 mm", "a new pick takes the new size");
+}
+
+/// A size picked after an unrelated deletion here still follows an overwrite made in another tab
+/// and reloaded (with the round-4 counter, the pick remembered one deletion, the reload reset the
+/// library's count to none, and the rows never took the new value).
+#[test]
+fn a_size_picked_after_a_deletion_follows_an_overwrite_after_a_reload() {
+    let mut h = tapped_hole();
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([
+        {"name": "Ten", "designation": "Custom 10x1.5x60"},
+        {"name": "Eight", "designation": "Custom 8x1.25x60"}
+    ]))
+    .unwrap();
+    assert!(h.app.preferences.thread_sizes.remove("Eight"));
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    click(&mut h, &["dialog:section:thread.saved_sizes.title"]);
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "10 mm");
+    let mut stored = serde_json::to_value(&h.app.preferences.thread_sizes).unwrap();
+    stored[0]["designation"] = json!("Custom 12x1.75x60");
+    h.app.preferences.thread_sizes = serde_json::from_value(stored).unwrap();
+    h.frames(2);
+    assert_eq!(custom_rows_of(&h).diameter, "12 mm", "the overwrite made elsewhere is taken");
+}
+
+/// With Saved sizes collapsed, a size changed elsewhere still fills untouched rows, so OK applies
+/// the newer thread (before the fix the collapsed section returned before the check).
+#[test]
+fn a_collapsed_saved_sizes_section_still_takes_a_size_changed_elsewhere() {
+    let mut h = ten_picked("Custom 10x1.5x60");
+    click(&mut h, &["dialog:section:thread.saved_sizes.title"]);
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 12x1.75x60"}])).unwrap();
+    h.frames(2);
+    assert_eq!(params(&h)["thread"], "Custom 12x1.75x60");
 }
