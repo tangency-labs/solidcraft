@@ -1,11 +1,11 @@
 {
   "en": {
     "refused_faces.undercut": "Undercuts (negative draft)",
-    "refused_faces.undercut_advice": "Keep them undrafted if the mold won't lock the pattern, or check the parting plane.",
-    "refused_faces.kept_tangent": "Faces tangent to a drafted wall cannot be kept undrafted",
+    "refused_faces.undercut_advice": "Keep undrafted if cored, or if the mold won't lock the pattern. Otherwise check the parting plane.",
+    "refused_faces.kept_tangent": "Faces tangent to a drafted wall can't be kept undrafted",
     "refused_faces.kept_tangent_advice": "Remove the listed faces from Keep undrafted, or add the walls next to the listed faces to Keep undrafted.",
-    "refused_faces.hole_across": "Holes and inside rounds not square to the parting plane",
-    "refused_faces.hole_across_advice": "Keep them undrafted.",
+    "refused_faces.hole_across": "Holes and inside rounds that may need a core",
+    "refused_faces.hole_across_advice": "Keep undrafted.",
     "refused_faces.drafted_less": "Faces tilted less than the angle",
     "refused_faces.drafted_less_advice": "Give them at least {angle} where they're made: their sketch or an earlier draft.",
     "refused_faces.nearly_square": "Walls almost, but not exactly, along the pull",
@@ -31,11 +31,11 @@
   },
   "de": {
     "refused_faces.undercut": "Hinterschneidungen (negative Formschräge)",
-    "refused_faces.undercut_advice": "Lassen Sie sie ohne Formschräge, wenn die Form das Modell nicht festhält, oder prüfen Sie die Trennebene.",
+    "refused_faces.undercut_advice": "Lassen Sie sie ohne Formschräge, wenn ein Kern sie formt oder die Form das Modell nicht festhält. Prüfen Sie sonst die Trennebene.",
     "refused_faces.kept_tangent": "Flächen tangential zu einer Wand mit Formschräge können nicht ohne Formschräge bleiben",
     "refused_faces.kept_tangent_advice": "Entfernen Sie die aufgeführten Flächen aus „Ohne Formschräge lassen“ oder fügen Sie die Wände neben den aufgeführten Flächen zu „Ohne Formschräge lassen“ hinzu.",
-    "refused_faces.hole_across": "Bohrungen und Innenrundungen nicht senkrecht zur Trennebene",
-    "refused_faces.hole_across_advice": "Lassen Sie sie ohne Formschräge.",
+    "refused_faces.hole_across": "Bohrungen und Innenrundungen, die einen Kern brauchen können",
+    "refused_faces.hole_across_advice": "Ohne Formschräge lassen.",
     "refused_faces.drafted_less": "Flächen, die weniger als der Winkel geneigt sind",
     "refused_faces.drafted_less_advice": "Geben Sie ihnen dort, wo sie entstehen, mindestens {angle}: in ihrer Skizze oder einer früheren Formschräge.",
     "refused_faces.nearly_square": "Wände fast, aber nicht genau in Entformungsrichtung",
@@ -61,11 +61,11 @@
   },
   "ja": {
     "refused_faces.undercut": "アンダーカット（逆勾配）",
-    "refused_faces.undercut_advice": "型が模型を拘束しない場合は抜き勾配を付けずに残すか、パーティング面を確認してください。",
+    "refused_faces.undercut_advice": "中子で成形する場合、または型が模型を拘束しない場合は、抜き勾配を付けずに残してください。それ以外の場合はパーティング面を確認してください。",
     "refused_faces.kept_tangent": "抜き勾配を付けた壁に接する面は抜き勾配なしのままにできません",
     "refused_faces.kept_tangent_advice": "一覧の面を「抜き勾配を付けない」から外すか、一覧の面の隣の壁を「抜き勾配を付けない」に追加してください。",
-    "refused_faces.hole_across": "パーティング面に垂直でない穴と内側の丸み",
-    "refused_faces.hole_across_advice": "抜き勾配を付けないでください。",
+    "refused_faces.hole_across": "中子が必要な場合がある穴と内側の丸み",
+    "refused_faces.hole_across_advice": "抜き勾配を付けずに残してください。",
     "refused_faces.drafted_less": "傾きが角度より小さい面",
     "refused_faces.drafted_less_advice": "作成元（スケッチまたは前の抜き勾配）で少なくとも{angle}の傾きを付けてください。",
     "refused_faces.nearly_square": "抜き方向にほぼ沿っているが正確ではない壁",
@@ -91,10 +91,10 @@
   },
   "zh": {
     "refused_faces.undercut": "倒扣（负拔模）",
-    "refused_faces.undercut_advice": "如果模具不会卡住模型，请保持不拔模，或检查分型面。",
+    "refused_faces.undercut_advice": "如果由型芯成形，或模具不会卡住模型，请保持不拔模。否则请检查分型面。",
     "refused_faces.kept_tangent": "与拔模壁相切的面无法保持不拔模",
     "refused_faces.kept_tangent_advice": "将列出的面移出“保持不拔模”，或将列出的面旁边的壁加入“保持不拔模”。",
-    "refused_faces.hole_across": "不垂直于分型面的孔和内圆角",
+    "refused_faces.hole_across": "可能需要型芯的孔和内圆角",
     "refused_faces.hole_across_advice": "保持不拔模。",
     "refused_faces.drafted_less": "倾斜小于该角度的面",
     "refused_faces.drafted_less_advice": "在创建它们的位置（草图或之前的拔模）给它们至少{angle}的拔模角。",
@@ -121,10 +121,10 @@
   },
   "ko": {
     "refused_faces.undercut": "언더컷(역구배)",
-    "refused_faces.undercut_advice": "금형이 패턴을 잡지 않는다면 구배 없이 유지하거나, 파팅 평면을 확인하세요.",
+    "refused_faces.undercut_advice": "코어로 성형하거나 금형이 패턴을 잡지 않는다면 구배 없이 유지하세요. 그렇지 않으면 파팅 평면을 확인하세요.",
     "refused_faces.kept_tangent": "구배 벽에 접하는 면은 구배 없이 유지할 수 없음",
     "refused_faces.kept_tangent_advice": "나열된 면을 '구배 없이 유지'에서 빼거나, 나열된 면 옆의 벽을 '구배 없이 유지'에 추가하세요.",
-    "refused_faces.hole_across": "파팅 평면에 수직이 아닌 구멍과 안쪽 라운드",
+    "refused_faces.hole_across": "코어가 필요할 수 있는 구멍과 안쪽 라운드",
     "refused_faces.hole_across_advice": "구배 없이 유지하세요.",
     "refused_faces.drafted_less": "각도보다 덜 기울어진 면",
     "refused_faces.drafted_less_advice": "만들어지는 곳(스케치나 이전 구배)에서 최소 {angle}를 주세요.",
@@ -151,11 +151,11 @@
   },
   "vi": {
     "refused_faces.undercut": "Phần lẹm (góc thoát âm)",
-    "refused_faces.undercut_advice": "Giữ chúng không vát góc thoát nếu khuôn không giữ chặt mẫu, hoặc kiểm tra mặt phân khuôn.",
+    "refused_faces.undercut_advice": "Giữ không vát góc thoát nếu được tạo bằng lõi, hoặc nếu khuôn không giữ chặt mẫu. Nếu không, hãy kiểm tra mặt phân khuôn.",
     "refused_faces.kept_tangent": "Không thể giữ không vát các mặt tiếp xúc với thành đã vát",
     "refused_faces.kept_tangent_advice": "Bỏ các mặt được liệt kê khỏi Giữ không vát góc thoát, hoặc thêm các thành bên cạnh các mặt được liệt kê vào Giữ không vát góc thoát.",
-    "refused_faces.hole_across": "Lỗ và bo tròn trong không vuông góc với mặt phân khuôn",
-    "refused_faces.hole_across_advice": "Giữ chúng không vát góc thoát.",
+    "refused_faces.hole_across": "Lỗ và bo tròn trong có thể cần lõi",
+    "refused_faces.hole_across_advice": "Giữ không vát góc thoát.",
     "refused_faces.drafted_less": "Mặt nghiêng ít hơn góc",
     "refused_faces.drafted_less_advice": "Cho chúng ít nhất {angle} ở nơi chúng được tạo: bản phác thảo hoặc lần vát trước.",
     "refused_faces.nearly_square": "Thành gần như nhưng không hẳn dọc theo hướng rút khuôn",
@@ -181,10 +181,10 @@
   },
   "ar": {
     "refused_faces.undercut": "قطوع سفلية (سحب سالب)",
-    "refused_faces.undercut_advice": "أبقها دون سحب إن كان القالب لن يُحكم على النموذج، أو تحقق من مستوى الفصل.",
+    "refused_faces.undercut_advice": "أبقها دون سحب إن كانت تُشكَّل بقلب، أو إن كان القالب لن يُحكم على النموذج. وإلا فتحقق من مستوى الفصل.",
     "refused_faces.kept_tangent": "لا يمكن إبقاء الوجوه المماسة لجدار مسحوب دون سحب",
     "refused_faces.kept_tangent_advice": "أزِل الوجوه المدرجة من «الإبقاء دون سحب»، أو أضف الجدران المجاورة للوجوه المدرجة إلى «الإبقاء دون سحب».",
-    "refused_faces.hole_across": "ثقوب وتقويسات داخلية غير متعامدة مع مستوى الفصل",
+    "refused_faces.hole_across": "ثقوب وتقويسات داخلية قد تحتاج إلى قلب",
     "refused_faces.hole_across_advice": "أبقها دون سحب.",
     "refused_faces.drafted_less": "وجوه مائلة بأقل من الزاوية",
     "refused_faces.drafted_less_advice": "امنحها {angle} على الأقل حيث تُنشأ: في رسمها أو في ميل سحب سابق.",
@@ -211,11 +211,11 @@
   },
   "he": {
     "refused_faces.undercut": "אנדרקאטים (שיפוע שלילי)",
-    "refused_faces.undercut_advice": "השאירו אותן ללא שיפוע אם התבנית לא תנעל את הדגם, או בדקו את מישור החלוקה.",
+    "refused_faces.undercut_advice": "השאירו ללא שיפוע אם הן נוצרות בליבה, או אם התבנית לא תנעל את הדגם. אחרת בדקו את מישור החלוקה.",
     "refused_faces.kept_tangent": "לא ניתן להשאיר ללא שיפוע פאות המשיקות לדופן עם שיפוע",
     "refused_faces.kept_tangent_advice": "הסירו את הפאות המופיעות ברשימה מ„השאר ללא שיפוע”, או הוסיפו את הדפנות הסמוכות לפאות שברשימה ל„השאר ללא שיפוע”.",
-    "refused_faces.hole_across": "חורים ועיגולים פנימיים שאינם ניצבים למישור החלוקה",
-    "refused_faces.hole_across_advice": "השאירו אותם ללא שיפוע.",
+    "refused_faces.hole_across": "חורים ועיגולים פנימיים שייתכן שיצטרכו ליבה",
+    "refused_faces.hole_across_advice": "השאירו ללא שיפוע.",
     "refused_faces.drafted_less": "פאות שנוטות פחות מהזווית",
     "refused_faces.drafted_less_advice": "תנו להן לפחות {angle} במקום שבו הן נוצרות: בסקיצה שלהן או בשיפוע קודם.",
     "refused_faces.nearly_square": "דפנות כמעט, אבל לא בדיוק, לאורך כיוון השליפה",
@@ -240,6 +240,6 @@
     "refused_faces.sentence_separator": " "
   },
   "en-GB": {
-    "refused_faces.undercut_advice": "Keep them undrafted if the mould won't lock the pattern, or check the parting plane."
+    "refused_faces.undercut_advice": "Keep undrafted if cored, or if the mould won't lock the pattern. Otherwise check the parting plane."
   }
 }

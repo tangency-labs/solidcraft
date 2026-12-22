@@ -7121,6 +7121,22 @@ pub(crate) fn refused_advice(group: &solidcraft_engine::doc::RefusedGroup, head:
             tr!("refused_faces.drafted_less_advice", angle = &angle).to_string()
         }
         (W::DraftedLess, _) => solidcraft_ui_text::tr_by_id("refused_faces.other_advice").to_string(),
+        // the feature to build draft into, named where one feature made every face listed
+        (W::FreeformLess, _) => {
+            let mut made: Vec<&str> = Vec::new();
+            let mut unnamed = false;
+            for face in &group.faces {
+                match face.feature.as_deref() {
+                    Some(feature) if !made.contains(&feature) => made.push(feature),
+                    Some(_) => {}
+                    None => unnamed = true,
+                }
+            }
+            match made.as_slice() {
+                [one] if !unnamed => tr!("refused_faces.freeform_less_advice", feature = *one).to_string(),
+                _ => solidcraft_ui_text::tr_by_id("refused_faces.freeform_less_advice_many").to_string(),
+            }
+        }
         (why, _) => solidcraft_ui_text::tr_by_id(refused_why_ids(why).1).to_string(),
     }
 }

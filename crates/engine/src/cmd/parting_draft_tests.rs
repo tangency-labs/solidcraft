@@ -131,7 +131,8 @@ fn a_kept_wall_the_other_side_grows_past_is_refused_as_a_step() {
     match s.execute("solid.parting_draft", &p) {
         Err(e) => {
             let e = e.to_string();
-            assert!(e.contains("don't meet on the same outline"), "{e}");
+            // The 12-22 wording review (#32671) reworded this; it read "the two sides don't meet on the same outline at the parting line: …"
+            assert!(e.contains("Enlarge leaves a step at the parting line. Try Shrink."), "{e}");
             assert_eq!(s.doc.features.len(), features, "nothing was added");
             assert_eq!(measure(&mut s).0, before);
         }
@@ -399,7 +400,11 @@ fn a_face_leaning_back_toward_the_parting_plane_is_refused_as_an_undercut() {
     let features = s.doc.features.len();
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
     // C55 (#35612) reworded this advice; it read "keep them undrafted, or check the parting plane"
-    assert!(e.contains("undercut") && e.contains("keep them undrafted if the mold won't lock the pattern, or check the parting plane"), "{e}");
+    // The 12-22 wording review (#32671) reworded this; it read "keep them undrafted if the mold won't lock the pattern, or check the parting plane"
+    assert!(
+        e.contains("undercut") && e.contains("keep undrafted if cored, or if the mold won't lock the pattern; otherwise check the parting plane"),
+        "{e}"
+    );
     assert_eq!(s.doc.features.len(), features, "nothing was added");
 }
 
@@ -511,10 +516,9 @@ fn a_hole_across_the_pull_is_refused_as_a_hole() {
     let mut s = block(-10.0, 10.0);
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 50, "base": [-25, 0, 5], "axis": "X", "operation": "cut", "targets": ["Part"]}));
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
+    // The 12-22 wording review (#32671) reworded this; it read "is a hole or inside round not square to the parting plane (…): keep them undrafted"
     assert!(
-        e.contains("is a hole or inside round not square to the parting plane (")
-            && e.contains("): keep them undrafted")
-            && !e.contains("rounds come after"),
+        e.contains("is a hole or inside round that may need a core (") && e.contains("): keep undrafted") && !e.contains("rounds come after"),
         "{e}"
     );
 }
@@ -531,10 +535,8 @@ fn a_hole_across_the_pull_is_listed_as_hole_walls_to_keep_undrafted() {
     let cut = s.doc.features.last().map(|f| f.name.clone()).expect("the cut");
     let features = s.doc.features.len();
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
-    assert!(
-        e.to_string().contains("is a hole or inside round not square to the parting plane (") && e.to_string().contains("): keep them undrafted"),
-        "{e}"
-    );
+    // The 12-22 wording review (#32671) reworded this; it read "is a hole or inside round not square to the parting plane (…): keep them undrafted"
+    assert!(e.to_string().contains("is a hole or inside round that may need a core (") && e.to_string().contains("): keep undrafted"), "{e}");
     let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
     assert_eq!(refused.body, "Part");
     let RefusedHead::Draft { degrees } = refused.head else { panic!("{:?}", refused.head) };
@@ -599,7 +601,8 @@ fn a_group_mixing_the_body_s_own_hole_and_a_later_one_names_no_feature_to_move_b
     assert!(group.move_before.is_empty(), "{:?}", group.move_before);
     // the error's words give the list's advice: keep them undrafted, no feature to move before
     let words = e.to_string();
-    assert!(!words.contains("before") && words.contains("): keep them undrafted"), "{words}");
+    // The 12-22 wording review (#32671) reworded this; it read "…): keep them undrafted"
+    assert!(!words.contains("before") && words.contains("): keep undrafted"), "{words}");
 }
 
 /// A boss standing on a plate away from the parting plane, its axis across the pull: the half of
@@ -670,7 +673,8 @@ fn a_hole_from_the_feature_that_made_the_body_gets_advice_it_can_follow() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 30, "direction": "symmetric", "name": "Plate", "operation": "new"}));
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
-    assert!(e.contains("(1 from Plate: ") && e.contains("): keep them undrafted") && !e.contains("before Plate"), "{e}");
+    // The 12-22 wording review (#32671) reworded this; it read "…): keep them undrafted"
+    assert!(e.contains("(1 from Plate: ") && e.contains("): keep undrafted") && !e.contains("before Plate"), "{e}");
 }
 
 /// Full-round ends drawn in the sketch that made the body: a full round must get smaller to
@@ -731,7 +735,9 @@ fn a_step_at_the_parting_line_names_the_round_and_suggests_shrink() {
     let mut s =
         plate_with_arc(json!([[-20, 20], [-20, -20], [20, -20], [20, 0]]), [[20.0, 0.0], [0.0, 20.0], [0.0, 0.0]], json!([[0, 20], [-20, 20]]));
     let e = s.execute("solid.parting_draft", &json!({"plane": "XZ", "angle": 1.5})).expect_err("refused").to_string();
-    assert!(e.contains("step") && e.contains("left alone") && e.contains("Try Shrink"), "{e}");
+    // The 12-22 wording review (#32671) reworded this; it read "… would leave a step, where F2:side:a1 (left alone: axis in the parting plane) meets a wall
+    // drafted on the other side. Try Shrink, which keeps the walls' size at the parting line, or check the parting plane"
+    assert!(e.contains("Enlarge leaves a step at the parting line beside ") && e.contains(". Try Shrink.") && !e.contains("left alone"), "{e}");
 }
 
 /// A short boss on a flange 0.66 mm from a taller housing, flat back: Enlarge grows both by the
@@ -1105,7 +1111,8 @@ fn a_kept_round_tangent_to_a_drafted_wall_is_refused() {
     // #31696 reworded this refusal; it read "is kept undrafted but is tangent to a drafted wall, so it can't stay as drawn",
     // with the advice "take them out of Keep undrafted, or keep the walls they touch too"
     assert!(
-        e.contains("is tangent to a drafted wall and cannot be kept undrafted")
+        // and the 12-22 wording review (#32671) "cannot" to "can't"
+        e.contains("is tangent to a drafted wall and can't be kept undrafted")
             && e.contains("remove the listed face from Keep undrafted, or add the walls next to the listed face to Keep undrafted"),
         "{e}"
     );
@@ -1357,7 +1364,8 @@ fn a_hole_cut_before_a_split_is_never_named_to_draft_before() {
     assert_eq!(group.why, RefusedWhy::HoleAcross);
     assert!(group.move_before.is_empty(), "{:?}", group.move_before);
     let words = e.to_string();
-    assert!(words.contains("): keep them undrafted") && !words.contains("before"), "{words}");
+    // The 12-22 wording review (#32671) reworded this; it read "…): keep them undrafted"
+    assert!(words.contains("): keep undrafted") && !words.contains("before"), "{words}");
 }
 
 /// A flat back (the plane on the block's bottom) refuses a hole across the pull through its own
@@ -1453,7 +1461,8 @@ fn an_angled_hole_is_refused_as_a_hole() {
         json!({"radius": 2, "height": 45, "base": [-20, 0, -15], "axis": [1, 0, 1], "operation": "cut", "targets": ["Part"], "name": "AngledHole"}),
     );
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
-    assert!(e.contains("not square to the parting plane") && e.contains("from AngledHole") && e.contains("keep them undrafted"), "{e}");
+    // The 12-22 wording review (#32671) reworded this; it read "… not square to the parting plane (…): keep them undrafted"
+    assert!(e.contains("that may need a core") && e.contains("from AngledHole") && e.contains("keep undrafted"), "{e}");
     assert!(!e.contains("undercut"), "{e}");
 }
 
@@ -1684,13 +1693,10 @@ fn assert_refused_as_freeform(s: &mut Session, params: Value, feature: &str) {
     use solidcraft_doc::RefusedWhy;
     let e = s.execute("solid.parting_draft", &params).expect_err("refused");
     let words = e.to_string();
-    assert!(
-        words.contains("freeform face")
-            && words.contains(feature)
-            && words.contains("Parting Draft can't tilt freeform faces: shape them with draft in their own feature, or keep them undrafted")
-            && !words.contains("undercut"),
-        "{words}"
-    );
+    // The 12-22 wording review (#32671) reworded this; it read "Parting Draft can't tilt freeform faces: shape them with draft in their own
+    // feature, or keep them undrafted"
+    let advice = format!("Parting Draft can't tilt freeform faces: keep undrafted if they draw from the mold, otherwise build draft into {feature}");
+    assert!(words.contains("freeform face") && words.contains(feature) && words.contains(&advice) && !words.contains("undercut"), "{words}");
     let refused = e.refused_faces().expect("listed");
     assert!(refused.groups.iter().any(|g| g.why == RefusedWhy::FreeformLess && !g.faces.is_empty()), "{refused:?}");
     assert!(refused.groups.iter().all(|g| g.why != RefusedWhy::Undercut), "{refused:?}");
@@ -1750,7 +1756,9 @@ fn a_freeform_face_leaning_back_past_a_hundredth_of_a_degree_is_an_undercut() {
             e.contains("undercut")
                 && e.contains("Loft1")
                 && e.contains("negative draft")
-                && e.contains("keep them undrafted if the mold won't lock the pattern, or check the parting plane"),
+                // the 12-22 wording review (#32671) reworded this advice; it read "keep them undrafted if the
+                // mold won't lock the pattern, or check the parting plane"
+                && e.contains("keep undrafted if cored, or if the mold won't lock the pattern; otherwise check the parting plane"),
             "{lean}°: {e}"
         );
     }
@@ -1931,7 +1939,8 @@ fn a_hole_parted_through_its_axis_is_refused_as_off_it() {
             .execute("solid.parting_draft", &json!({"plane": {"origin": [0, y, 0], "normal": [0, 1, 0]}, "angle": 1}))
             .expect_err("refused")
             .to_string();
-        assert!(e.contains("is a hole or inside round") && e.contains("Bore") && e.contains("keep them undrafted"), "y = {y}: {e}");
+        // The 12-22 wording review (#32671) reworded this; it read "…: keep them undrafted"
+        assert!(e.contains("is a hole or inside round") && e.contains("Bore") && e.contains("keep undrafted"), "y = {y}: {e}");
     }
 }
 

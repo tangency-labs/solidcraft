@@ -496,12 +496,12 @@ Parting Draft drafts every wall of a body away from a parting plane, on both sid
 need to pick faces. It is meant for a pattern or a casting that splits at a parting line. Walls
 are the faces that run along the direction of pull, which is square to the parting plane: flat
 sides, and the round sides of bosses and holes whose axis runs along the pull. Tops and bottoms,
-which face along the pull, are left alone, and so are outside rounds the parting plane cuts
-through their axis (a boss's side, a bent tube parted through its middle), which have natural
-draft. A hole or inside round the plane cuts through its axis has none: each half of it leans
-back at the parting plane, so it needs a core, and it's refused like one off the plane.
+which face along the pull, are left alone. Outside rounds the parting plane cuts through the
+middle (a boss's side, a bent tube, a ring lying in the plane) already draw from the sand, so
+Parting Draft leaves them as they are. A hole or inside round the plane cuts through the middle
+doesn't: each half of it leans back at the parting plane, so it's refused like one off the plane.
 Certain shapes are refused, including a face with negative draft
-(an undercut: it widens away from the parting plane, so the mold half can't pull off), a hole or inside round not square to the parting plane,
+(an undercut: it widens away from the parting plane, so the mold half can't pull off), a hole or inside round that may need a core (one across the pull, or one the plane cuts through the middle),
 and a round that can't follow the drafted walls. The refusal, shown in the dialog, names the faces
 and says how to deal with them. **Keep undrafted** leaves a face exactly
 as drawn, which suits a cored bore or a machined face.

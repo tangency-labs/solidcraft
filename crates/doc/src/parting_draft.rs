@@ -513,15 +513,31 @@ fn advice(doc: &Document, mb: &ModelBody, why: Why, faces: &[(String, bool)], an
     let names: Vec<String> = faces.iter().map(|(n, _)| n.clone()).collect();
     let rounds = names.iter().all(|n| crate::naming::blend_sides(n).is_some());
     match why {
-        Why::Undercut => "keep them undrafted if the mold won't lock the pattern, or check the parting plane".into(),
+        Why::Undercut => "keep undrafted if cored, or if the mold won't lock the pattern; otherwise check the parting plane".into(),
         Why::KeptTangent => {
             let listed = if faces.len() == 1 { "the listed face" } else { "the listed faces" };
             format!("remove {listed} from Keep undrafted, or add the walls next to {listed} to Keep undrafted")
         }
-        Why::HoleAcross => "keep them undrafted".into(),
+        Why::HoleAcross => "keep undrafted".into(),
         Why::DraftedLess => format!("give them at least {} where they're made: their sketch or an earlier draft", degrees(angle)),
         Why::NearlySquare => "make them exactly along the pull where they're made".into(),
-        Why::Freeform => "Parting Draft can't tilt freeform faces: shape them with draft in their own feature, or keep them undrafted".into(),
+        // the feature to build draft into, named where one feature made every face listed
+        Why::Freeform => {
+            let mut made: Vec<String> = Vec::new();
+            let mut unnamed = false;
+            for name in &names {
+                match made_by(doc, mb, name) {
+                    Some((_, feature, _)) if !made.contains(&feature) => made.push(feature),
+                    Some(_) => {}
+                    None => unnamed = true,
+                }
+            }
+            let into = match made.as_slice() {
+                [one] if !unnamed => one.clone(),
+                _ => "the features that made them".to_string(),
+            };
+            format!("Parting Draft can't tilt freeform faces: keep undrafted if they draw from the mold, otherwise build draft into {into}")
+        }
         Why::TooLittle => rounds_words(&rounds_advice(doc, mb, faces)),
         // Faces of later rounds (a Fillet's) that can't be checked get the advice the rounds'
         // other faces get.
@@ -740,9 +756,9 @@ fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], ang
             }
             Why::HoleAcross => {
                 if one {
-                    "is a hole or inside round not square to the parting plane"
+                    "is a hole or inside round that may need a core"
                 } else {
-                    "are holes or inside rounds not square to the parting plane"
+                    "are holes or inside rounds that may need a core"
                 }
             }
             Why::DraftedLess => {
@@ -768,9 +784,9 @@ fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], ang
             }
             Why::KeptTangent => {
                 if one {
-                    "is tangent to a drafted wall and cannot be kept undrafted"
+                    "is tangent to a drafted wall and can't be kept undrafted"
                 } else {
-                    "are tangent to a drafted wall and cannot be kept undrafted"
+                    "are tangent to a drafted wall and can't be kept undrafted"
                 }
             }
             Why::NearlySquare => {
@@ -1405,19 +1421,13 @@ pub(crate) fn evaluate(
             .filter(|(_, d)| **d == Done::NaturalDraft)
             .map(|(&k, _)| short_name(&names.get(k).cloned().unwrap_or_else(|| format!("face {k}"))))
             .collect();
-        let at = if still.is_empty() {
-            String::new()
-        } else {
-            format!(", where {} (left alone: axis in the parting plane) meets a wall drafted on the other side", still.join(", "))
-        };
-        // With Shrink there's nothing to try: the message names the cause and stops there.
-        let try_this = match method {
-            PartingMethod::Enlarge => ". Try Shrink, which keeps the walls' size at the parting line, or check the parting plane",
-            PartingMethod::Shrink => "",
-        };
-        return Err(DocError::Invalid(format!(
-            "the two sides don't meet on the same outline at the parting line: the draft would leave a step{at}{try_this}"
-        )));
+        let beside = if still.is_empty() { String::new() } else { format!(" beside {}", and_list(&still)) };
+        // Shrink keeps every wall's size at the parting line, so it clears a step Enlarge's growth
+        // leaves there; with Shrink itself there's nothing to try: the message names the cause.
+        return Err(DocError::Invalid(match method {
+            PartingMethod::Enlarge => format!("Enlarge leaves a step at the parting line{beside}. Try Shrink."),
+            PartingMethod::Shrink => format!("Leaves a step at the parting line{beside}."),
+        }));
     }
     if let Some(slot) = st.bodies.get_mut(i) {
         *slot = mb.remade(joined);

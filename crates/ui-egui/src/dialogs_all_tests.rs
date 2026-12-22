@@ -6982,6 +6982,30 @@ fn kept_faces_that_cannot_stay_as_drawn_head_the_list_as_kept_undrafted() {
     assert_eq!(crate::dialogs::refused_head(&RefusedHead::Keep, 2), "Can't keep 2 faces undrafted.");
 }
 
+/// A freeform face's advice names the feature to build draft into, where one feature made every
+/// face listed, and says "the features that made them" where several did, or one is unknown.
+#[test]
+fn freeform_advice_names_the_feature_to_build_draft_into() {
+    use solidcraft_engine::doc::{RefusedFace, RefusedGroup, RefusedHead, RefusedKind, RefusedWhy};
+    crate::i18n::install();
+    let face = |face: usize, feature: Option<&str>| RefusedFace {
+        face,
+        feature: feature.map(str::to_string),
+        kind: RefusedKind::Face,
+        name: format!("F{face}"),
+    };
+    let advice = |faces: Vec<RefusedFace>| {
+        let group = RefusedGroup { why: RefusedWhy::FreeformLess, faces, move_before: Vec::new(), draw_square: Vec::new(), cannot_follow: None };
+        crate::dialogs::refused_advice(&group, &RefusedHead::Draft { degrees: 3.0 })
+    };
+    let one = "Parting Draft can't tilt freeform faces. Keep undrafted if it draws from the mold; otherwise build draft into Sweep.";
+    assert_eq!(advice(vec![face(3, Some("Sweep")), face(4, Some("Sweep"))]), one);
+    let many =
+        "Parting Draft can't tilt freeform faces. Keep undrafted if it draws from the mold; otherwise build draft into the features that made them.";
+    assert_eq!(advice(vec![face(3, Some("Sweep")), face(5, Some("Loft2"))]), many);
+    assert_eq!(advice(vec![face(3, Some("Sweep")), face(6, None)]), many);
+}
+
 /// Parting Draft's advice names the features to move it before, as the agreed design shows it
 /// ("move Parting Draft before Fillet1 and Fillet2 in the History"), or to draw square, says a
 /// full round can't follow yet, gives the hole group's and the undercuts' plain advice, and tells
@@ -7001,9 +7025,14 @@ fn parting_draft_s_advice_names_the_features_to_move_it_before() {
     };
     let plain = |why| RefusedGroup { why, faces: Vec::new(), move_before: Vec::new(), draw_square: Vec::new(), cannot_follow: None };
     let advice = |g: RefusedGroup| crate::dialogs::refused_advice(&g, &head);
-    assert_eq!(advice(plain(RefusedWhy::HoleAcross)), "Keep them undrafted.");
-    // C55 (#35612) reworded this advice; it read "Keep them undrafted, or check the parting plane."
-    assert_eq!(advice(plain(RefusedWhy::Undercut)), "Keep them undrafted if the mold won't lock the pattern, or check the parting plane.");
+    // The 12-22 wording review (#32671) reworded these two; they read "Keep them undrafted." and "Keep them
+    // undrafted if the mold won't lock the pattern, or check the parting plane." (C55, #35612: before that,
+    // "Keep them undrafted, or check the parting plane.")
+    assert_eq!(advice(plain(RefusedWhy::HoleAcross)), "Keep undrafted.");
+    assert_eq!(
+        advice(plain(RefusedWhy::Undercut)),
+        "Keep undrafted if cored, or if the mold won't lock the pattern. Otherwise check the parting plane."
+    );
     assert_eq!(advice(plain(RefusedWhy::DraftedLess)), "Give them at least 3° where they're made: their sketch or an earlier draft.");
     assert_eq!(advice(rounds(&["Fillet1"], &[], None)), "Move Parting Draft before Fillet1 in the History, so the rounds come after it.");
     assert_eq!(
