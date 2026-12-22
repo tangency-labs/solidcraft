@@ -386,7 +386,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.pointCloudDeviation" => {
-            if let Some(c) = id_of(p, "cloud") {
+            if let Some(c) = p.get("cloud").and_then(ObjectId::from_json) {
                 app.tree.deviation_card = Some(crate::point_cloud_deviation::DeviationCard::new(c));
             }
         }
