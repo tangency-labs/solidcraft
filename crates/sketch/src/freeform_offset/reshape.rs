@@ -192,7 +192,7 @@ impl Sketch {
         let removed: Vec<usize> = curves.iter().copied().filter(|c| !kept.contains(c)).collect();
         let gone: BTreeSet<usize> =
             curves.iter().filter_map(|c| self.curves.get(*c)).flat_map(|c| c.kind.point_ids()).filter(|p| *p != 0 && !taken.contains(p)).collect();
-        self.check_offset_loses_nothing_used(record, &curves, &removed, &gone)?;
+        self.check_offset_loses_nothing_used(&record.outputs, &curves, &removed, &gone, "at this distance")?;
 
         // Construction and centreline curves of the offset are added as such, where all agree.
         let all = |is: fn(&crate::Curve) -> bool| curves.iter().filter_map(|c| self.curves.get(*c)).all(is);
@@ -277,17 +277,17 @@ impl Sketch {
     }
 
     /// Refuse, naming it, when something uses a curve (`removed`) or point (`gone`) that the
-    /// offset `record`, of the curves `curves`, is about to lose.
-    fn check_offset_loses_nothing_used(
+    /// offset of `outputs`, the curves `curves`, is about to lose; `cause` says why.
+    pub(crate) fn check_offset_loses_nothing_used(
         &self,
-        record: &FreeformChainOffset,
+        outputs: &[String],
         curves: &[usize],
         removed: &[usize],
         gone: &BTreeSet<usize>,
+        cause: &str,
     ) -> Result<()> {
-        let refuse = |lost: String, user: String| {
-            Err(bad(&format!("at this distance the offset loses {lost}, which {user}; remove that or break the offset")))
-        };
+        let refuse =
+            |lost: String, user: String| Err(bad(&format!("{cause} the offset loses {lost}, which {user}; remove that or break the offset")));
         // Every lost curve and point by id, as it is named in the refusal.
         let lost: BTreeMap<&str, String> = removed
             .iter()
@@ -299,7 +299,7 @@ impl Sketch {
         let curve_name = |c: usize| removed.contains(&c).then(|| self.curves.get(c).and_then(|c| named(&c.id))).flatten();
         let point_name = |p: usize| self.points.get(p).filter(|_| gone.contains(&p)).and_then(|p| named(&p.id));
         for constraint in &self.constraints {
-            if matches!(&constraint.kind, ConstraintKind::OffsetDistance { output, .. } if record.outputs.contains(output)) {
+            if matches!(&constraint.kind, ConstraintKind::OffsetDistance { output, .. } if outputs.contains(output)) {
                 continue;
             }
             let (points, lines) = constraint.kind.indices();

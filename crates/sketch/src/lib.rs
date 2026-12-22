@@ -34,6 +34,7 @@ mod model;
 mod nurbs;
 mod offset;
 mod offset_copy;
+mod offset_outline;
 mod offset_topology;
 mod paper_text;
 mod pattern;

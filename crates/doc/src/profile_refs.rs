@@ -440,7 +440,8 @@ fn quoted(ids: &[String]) -> String {
 /// circle was cut into when the loop was saved; the repeats are one curve here, since a sketch
 /// edit changes how many pieces a curve has but not the region it bounds. The outputs of an
 /// analytic offset (`sketch.offsets`) in a loop of lines, arcs and circles take step 1 only: their
-/// loop closes on its own or the pick is lost, a partial match by identifiers never stands for it.
+/// loop closes on its own or the pick is lost, a partial match by identifiers never stands for it,
+/// unless that offset itself was rebuilt with other curves ([`follows_reshaped_offset`]).
 /// Loops with free-form offset outputs, loops with a free curve (a spline, an ellipse, a conic)
 /// and an analytic offset output, and graph-span multisets of free curves keep their exact
 /// meaning and never fall back (a multiset that lost only hairline spans resolves in
@@ -512,16 +513,20 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
     Some((vec![index], shared_curves_note(ss, curves, solidcraft_sketch::distinct_curves(&profile.outer_curves))))
 }
 
-/// Whether the loop `now` is the loop `stored` after the chain offset it runs along was rebuilt
-/// with other curves (#31417): it keeps some of those curves, all its curves are outputs of that
-/// one offset, and every stored curve it lacks is gone from the sketch.
+/// Whether the loop `now` is the loop `stored` after the offset it runs along was rebuilt with
+/// other curves (a chain offset #31417, one of a projected outline #7146): it keeps some of those
+/// curves, all its curves are outputs of that one offset, and every stored curve it lacks is gone
+/// from the sketch. An offset that keeps the roles of its corners (`topology`) is not rebuilt so:
+/// a part of its curves never stands for its boundary.
 fn follows_reshaped_offset(ss: &SolvedSketch, stored: &BTreeSet<&str>, now: &BTreeSet<&str>) -> bool {
     let Some(first) = now.intersection(stored).next() else { return false };
-    let Some(record) = ss.sketch.freeform_chain_offsets.iter().find(|record| record.outputs.iter().any(|id| id == first)) else {
-        return false;
+    let chain = ss.sketch.freeform_chain_offsets.iter().find(|record| record.outputs.iter().any(|id| id == first));
+    let one_offset = match (chain, ss.sketch.offsets.iter().find(|record| record.topology.is_none() && record.owns_output(first))) {
+        (Some(record), _) => now.iter().all(|id| record.outputs.iter().any(|output| output == id)),
+        (None, Some(record)) => now.iter().all(|id| record.owns_output(id)),
+        (None, None) => false,
     };
-    let outputs: BTreeSet<&str> = record.outputs.iter().map(String::as_str).collect();
-    now.is_subset(&outputs) && stored.difference(now).all(|id| ss.sketch.curve_index(id).is_none())
+    one_offset && stored.difference(now).all(|id| ss.sketch.curve_index(id).is_none())
 }
 
 fn id_set(ids: &[String]) -> BTreeSet<&str> {
@@ -572,14 +577,14 @@ fn shared_curves_note(ss: &SolvedSketch, stored: &[String], now: Vec<String>) ->
     )
 }
 
-/// [`whole_profile_indices`] for evaluating a feature: a boundary that ran along a chain offset
+/// [`whole_profile_indices`] for evaluating a feature: a boundary that ran along an offset
 /// rebuilt with other curves follows it ([`follows_whole_boundary`]).
 fn whole_profile_indices_lenient(ss: &SolvedSketch, profiles: &[WholeProfileBoundary], notes: &mut Vec<String>) -> Result<Vec<usize>> {
     let error = match whole_profile_indices(ss, profiles) {
         Ok(indices) => return Ok(indices),
         Err(error) => error,
     };
-    if ss.sketch.freeform_chain_offsets.is_empty() {
+    if ss.sketch.freeform_chain_offsets.is_empty() && ss.sketch.offsets.is_empty() {
         return Err(error);
     }
     validate_whole(profiles)?;
