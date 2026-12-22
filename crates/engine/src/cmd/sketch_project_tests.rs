@@ -3594,6 +3594,30 @@ fn a_ring_projected_onto_a_drum_saved_by_0_69_0_stays_a_ring() {
     ring(&mut reopened, "saved by this build");
 }
 
+/// `projected-circle-over-seam-0.69.0.sc` was saved by SolidCraft 0.69.0: the circle of radius 7
+/// about x = 16, z = 25 on the Cylinder command's wall, whose part past the seam 0.69.0 left out
+/// ([`project_to_surface_takes_a_circle_over_the_seam_to_the_outline`]), so it ends at the seam,
+/// x = 16.357. Opened, and projected again after its cylinder is made taller, it still does.
+#[test]
+fn a_circle_projected_over_the_seam_saved_by_0_69_0_stays_as_saved() {
+    let ends_at_the_seam = |s: &Session, what: &str| {
+        let st = s.model.state();
+        let wires = &st.sketches.iter().find(|k| k.name == "Sketch2").unwrap().sketch.wires;
+        assert_eq!(wires.len(), 1, "{what}");
+        let far = wires[0].pts.iter().map(|p| p.x).fold(f64::MIN, f64::max);
+        assert!((far - 16.357).abs() < 2e-3, "{what}: it runs to x = {far}");
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/projected-circle-over-seam-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    ends_at_the_seam(&s, "opened");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "nothing came out differently: {said:?}");
+    ends_at_the_seam(&s, "rebuilt");
+    run(&mut s, "timeline.edit", json!({"feature": "Cylinder1", "set": {"height": "60"}}));
+    ends_at_the_seam(&s, "projected again");
+}
+
 /// Project to Surface of a fitted spline across a sphere's top: SMLib gives its projection as a
 /// fitted curve of many knot spans, whose part across the projection is fit noise, not the zero
 /// an exact circle's is. The search for where it turns back (it never does: it stays on the
