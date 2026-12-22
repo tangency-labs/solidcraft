@@ -19791,6 +19791,18 @@ fn over_a_mouth_of(b: &ModelBody, p: Vec3, class: impl FnOnce() -> kernel::Resul
     matches!(class(), Ok(kernel::PointClass::Outside)) && over_a_mouth(&b.body, p)
 }
 
+/// Whether hole `f` keeps a start over an opening in a flat face in that face's plane, as
+/// [`hole_surface_start`] does: a hole placed at a position, or snapped to one sketch point. Holes
+/// at sketch points and free starts go on along the axis to the material instead.
+fn keeps_a_start_over_a_mouth(f: &Feature) -> bool {
+    match &f.kind {
+        FeatureKind::Hole { from_position, position_in_component, points, .. } => {
+            !from_position && !position_in_component && points.as_ref().is_none_or(|sp| sp.single)
+        }
+        _ => false,
+    }
+}
+
 /// How far from the exact box of `b` a point over one of its mouths may lie. [`over_a_mouth`]
 /// takes a point within the body's tolerance of its drop onto a flat face, the drop lying inside
 /// the face's outer loop (so in the box) or on that loop, within the loop's own tolerance of an
@@ -30695,6 +30707,22 @@ fn replay_planned(
                 None => None,
             };
             let (spots, dir) = hole_spots_raw(doc, vals, &from, src, placed_in.as_deref())?;
+            // Whether the hole started over an opening in a flat face (a bore drilled before it),
+            // in that face's plane (#23613), seen in the model before it ran, where it was drawn.
+            // Its copies over an opening start in the plane too, not on the floor (#36915). Asked
+            // only for a copy that would move.
+            let drawn = spots.first().map(|spot| spot.at).filter(|p| p.is_finite() && keeps_a_start_over_a_mouth(src));
+            let started_over_a_mouth = std::cell::OnceCell::new();
+            let source_over_a_mouth = || {
+                *started_over_a_mouth.get_or_init(|| {
+                    // (a model before the hole that can't be read leaves the copy as it is)
+                    let Some(p) = drawn else { return false };
+                    let Ok(before) = inputs.before(sources, src).and_then(|before| targets_as_shown(before, src, targets)) else {
+                        return false;
+                    };
+                    hole_targets(&before, src).into_iter().any(|b| over_a_mouth_of(b, p, || hole_point_class(b, p)))
+                })
+            };
             // A body transfer between the hole and this pattern has baked its frame change into
             // the body: the copies are seeded from the hole as carried, not from its authored
             // spot, where the body no longer is.
@@ -30715,6 +30743,7 @@ fn replay_planned(
             let prefixes: Vec<_> = spots.iter().map(|spot| spot.point.map(hole_point_role)).collect();
             let shown = if inputs.named_from.is_some() { targets_as_shown(st, src, targets)? } else { from };
             let st: &ModelState = &shown;
+            let spot_eps = hole_surface_eps(st);
             let to_at = hole_to_at(doc, vals, st, src)?;
             let mesh_scope = hole_mesh_scope(st, if targets.is_empty() { hole_drill_scope(f) } else { targets });
             // The bodies the copies cut, as their cut reads them: their targets with each
@@ -30844,6 +30873,13 @@ fn replay_planned(
                             seg.add(at);
                             probe_boxes.push(Some(seg.inflated(extra_tol + 1e-6)));
                         }
+                        // Rounding in a turned copy's spot is no move: nothing more is asked for it.
+                        let went_on = kernel::affine::distance_along(moved_spot.into(), d.into(), at.into()) > spot_eps;
+                        let over_a_mouth = |b: &ModelBody| {
+                            (cut.is_empty() || cut.contains(&b.name)) && over_a_mouth_of(b, moved_spot, || hole_point_class(b, moved_spot))
+                        };
+                        let stays = drawn.is_some() && went_on && st.bodies.iter().any(over_a_mouth) && source_over_a_mouth();
+                        let at = if stays { moved_spot } else { at };
                         on.push((at, d));
                         let to = to_at.as_ref().map(|t| moved_object(t, m, carried_to.as_ref())).transpose()?;
                         let depth = hole_depth_to(st, &at, d, to.as_ref(), depth)?;
