@@ -19620,3 +19620,167 @@ fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
         );
     }
 }
+
+/// A degree 4 side of a loft section through `p`, (y, z, weight) in the plane at `x`, taken in
+/// order or, `back`, from its other end: one span of 5 points, or three of 11 (knots 0^5,
+/// 1/4^3, 3/4^3, 1^5).
+fn quartic_side(x: f64, p: &[[f64; 3]], back: bool) -> crate::sweep::Curve {
+    let mut points: Vec<[f64; 4]> = p.iter().map(|&[y, z, w]| [x, y, z, w]).collect();
+    if back {
+        points.reverse();
+    }
+    let mut knots = vec![0.0; 5];
+    if points.len() > 5 {
+        knots.extend([0.25, 0.25, 0.25, 0.75, 0.75, 0.75]);
+    }
+    knots.extend([1.0; 5]);
+    crate::sweep::Curve::Nurbs {
+        points,
+        knots,
+        degree: 4,
+    }
+}
+
+/// solidcore#3776's part, from its commands: a loft (degree 1) from the rectangle y 0..47, z
+/// 0..54 on x = 0 to the circle r 21 about the x axis on x = 30, the circle cut at the angles
+/// of the rectangle's corners seen from its middle, +-atan2(54, 47) and their supplements; the
+/// rectangle's block 20 back to x = -20 and the circle's cylinder 50 on to x = 80, joined to
+/// it. Every side is a quartic, as SolidCraft hands it over. The circle stands off
+/// the rectangle's middle, so two of the loft's walls are tangent to the cylinder at a point
+/// inside a rim edge each: `[30, y, z]` with (y, z) = (10.790907, -18.015447) and
+/// (-18.344065, 10.222294), where the rim turns from convex to concave.
+fn block_lofted_to_an_offset_cylinder() -> Body {
+    use crate::sweep::{extrude, loft, Curve, DraftCorner};
+    // each side's points: along the rectangle's, and half of the circle's, (y, z, weight),
+    // the other half its mirror image
+    let heights = [
+        0.0, 3.375, 6.75, 10.125, 20.25, 27.0, 33.75, 43.875, 47.25, 50.625, 54.0,
+    ];
+    let long = [
+        [13.787_014_038_491_474, -15.840_399_108_054_035, 1.0],
+        [
+            15.465_865_835_508_987,
+            -14.379_176_247_686_942,
+            0.977_522_284_487_105_4,
+        ],
+        [
+            16.955_227_666_856_775,
+            -12.670_398_880_889_685,
+            0.965_946_594_934_205_8,
+        ],
+        [
+            18.198_551_896_394_676,
+            -10.734_917_760_879_87,
+            0.965_525_555_188_640_2,
+        ],
+        [21.0, -4.503_162_992_254_408, 0.998_863_192_686_973_3],
+        [21.595_541_812_521_592, 0.0, 1.009_303_042_743_563_2],
+    ];
+    let short = [
+        [-13.787_014_038_491_474, -15.840_399_108_054_035, 1.0],
+        [-7.858_961_949_872_703, -21.0, 0.877_152_359_715_572_3],
+        [0.0, -23.056_757_346_127_974, 0.836_203_146_287_429_5],
+    ];
+    let line = |y: f64| heights.map(|z| [y, z, 1.0]);
+    let floor = |z: f64| [0.0, 11.75, 23.5, 35.25, 47.0].map(|y| [y, z, 1.0]);
+    let mut wide = [[0.0; 3]; 11];
+    for (i, p) in wide.iter_mut().enumerate() {
+        let [y, z, w] = long[i.min(10 - i)];
+        *p = [y, if i > 5 { -z } else { z }, w];
+    }
+    let mut low = [[0.0; 3]; 5];
+    for (i, p) in low.iter_mut().enumerate() {
+        let [y, z, w] = short[i.min(4 - i)];
+        *p = [if i > 2 { -y } else { y }, z, w];
+    }
+    let square = vec![
+        quartic_side(0.0, &floor(0.0), false),
+        quartic_side(0.0, &line(47.0), false),
+        quartic_side(0.0, &floor(54.0), true),
+        quartic_side(0.0, &line(0.0), true),
+    ];
+    let circle = vec![
+        quartic_side(30.0, &low, false),
+        quartic_side(30.0, &wide, false),
+        quartic_side(30.0, &low.map(|[y, z, w]| [y, -z, w]), true),
+        quartic_side(30.0, &wide.map(|[y, z, w]| [-y, z, w]), true),
+    ];
+    let neck = loft(&[square, circle], 1, true).unwrap();
+    let block = make_box([-20.0, 0.0, 0.0], [20.0, 47.0, 54.0]).unwrap();
+    let pipe = extrude(
+        &[Curve::Arc {
+            center: [30.0, 0.0, 0.0],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 1.0, 0.0],
+            radius: 21.0,
+            start: 0.0,
+            end: 2.0 * PI,
+        }],
+        [1.0, 0.0, 0.0],
+        50.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    [block, pipe].into_iter().fold(neck, |b, tool| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    })
+}
+
+/// solidcore#3776: that part shelled 2 inward, closed and open at the block's top (z = 54). It
+/// was refused at every wall ("the body built is not a manifold solid, as its input was").
+///
+/// The shell has the body's 11 faces and their offsets (with the top open, 10 and 10 and the
+/// top's rim), and the body's 25 edges and 16 vertices again inside, where each of the
+/// rectangle's four corners, a vertex of four faces, opens into two vertices and an edge
+/// between them. The offsets of the walls and of the cylinder still touch, at 2 along the
+/// normal from where the walls are tangent to it: both points are on the cavity.
+///
+/// The cavity's volume is the integral of `x n_x` over the offsets that bound it, `S + 2 n` of
+/// each wall trimmed by the others' and by the planes 2 inside and the cylinder r 19, by
+/// Green's theorem along each trimmed boundary (Gauss-Legendre, 10 and 16 points a span agree
+/// to 2e-4); the same integral with no wall gives the body's volume.
+#[test]
+fn a_block_lofted_to_a_cylinder_its_walls_touch_shells_closed_and_open() {
+    all_fixes();
+    let solid = 178_301.215_9;
+    for (open, counts, cavity) in [
+        (false, [22, 54, 36], 139_112.892_7),
+        (true, [21, 54, 36], 140_507.665_8),
+    ] {
+        let b = block_lofted_to_an_offset_cylinder();
+        assert_eq!(b.counts().unwrap(), [11, 25, 16]);
+        assert!(rel(volume(&b), solid) < 1e-6, "{}", volume(&b));
+        let o = order(&b);
+        let top = if open {
+            vec![through(&b, &o, [-10.0, 23.0, 54.0])]
+        } else {
+            Vec::new()
+        };
+        shell(&b, &o, &top, -2.0).unwrap_or_else(|e| panic!("open {open}: {e:?}"));
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "open {open}: {}", report.text);
+        assert!(b.is_manifold_solid().unwrap(), "open {open}");
+        assert_eq!(b.counts().unwrap(), counts, "open {open}");
+        let v = volume(&b);
+        assert!(
+            rel(v, solid - cavity) < 1e-6,
+            "open {open}: {v} {}",
+            solid - cavity
+        );
+        let touching = [[30.0, 9.763_2, -16.299_69], [30.0, -16.597_01, 9.248_74]];
+        let rows = b
+            .face_distances_within(&order(&b), &touching, 1e-3)
+            .unwrap();
+        for (j, p) in touching.iter().enumerate() {
+            let on = rows
+                .iter()
+                .filter(|row| row.get(j).copied().flatten().is_some_and(|d| d < 1e-4))
+                .count();
+            assert_eq!(on, 2, "open {open}: {p:?}");
+        }
+    }
+}
