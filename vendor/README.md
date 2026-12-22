@@ -4,6 +4,25 @@ Copies of third-party crates that SolidCraft builds with local fixes, wired in w
 `[patch.crates-io]` in the workspace `Cargo.toml`. They keep their own licence; changed lines
 are marked `SolidCraft:` in the source.
 
+## gerber_parser 0.5.0 and gerber-types 0.7.0 (MIT OR Apache-2.0, Nemo Andrea, Dominic Clifton, Danilo Bargen)
+
+`vendor/gerber_parser` and `vendor/gerber-types` are the two crates as published on crates.io
+(https://github.com/MakerPnP/gerber-parser, https://github.com/MakerPnP/gerber-types), the Gerber
+reader behind PCB import (`crates/io/src/gerber.rs`). `crates/io` depends on them by path, so they
+are ours to fix; changed lines are marked `SolidCraft:`. Both licence texts are in each folder.
+
+Changes from the published crates:
+- No lazy-regex: the patterns are `std::sync::LazyLock<regex::Regex>` (`src/parser.rs`), and
+  `every_pattern_compiles` builds each one; crates/io's tests call it.
+- No strum or strum_macros: gerber-types writes out the names the derives gave
+  (`variant_names!`, `src/names.rs`), and its `VariantArray` and `VariantNames` traits stand in for
+  strum's in the parser's `build_enum_map!` (`src/macros.rs`).
+- Line endings are LF throughout (some upstream files had CRLF), and a `rustfmt.toml` in each
+  crate keeps upstream's formatting (rustfmt's defaults) rather than the workspace's.
+- Left out: the examples, the playground binary, and the tests that read upstream's reference
+  files, which the published crate does not include. `tests/component_tests.rs` runs with
+  `cargo test --manifest-path vendor/gerber_parser/Cargo.toml`.
+
 ## egui 0.37.0 (MIT OR Apache-2.0, Emil Ernerfeldt and contributors)
 
 `vendor/egui` is egui's whole repository at tag 0.37.0 (commit `841a328ba2`, https://github.com/emilk/egui),
