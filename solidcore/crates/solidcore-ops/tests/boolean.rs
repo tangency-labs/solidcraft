@@ -16134,6 +16134,145 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
     }
 }
 
+/// #32208: a cone (base radius 15, height 20, apex up) whose apex sits 0.00002 or 0.00005 inside
+/// a block's underside, joined to or intersected with the block, at sizes 1 and 1000. The
+/// underside cuts the cone in a circle of radius 15/20 times the depth (1.5e-5 at 0.00002),
+/// about 9.4e-5 round, nine body tolerances: a short edge, still longer than its tolerance.
+///
+/// The join keeps the block with the cone below it: the block's six faces, its underside with
+/// the circle as a hole, the cone's side up to the circle and its base. Faces 8; edges 15 (the
+/// block's 12, the circle, the cone's seam, its base circle); vertices 10 (the block's 8, one on
+/// each circle). Volume: the block's plus the cone's, π/3·15²·20 = 1500π scaled, less the
+/// tip π/3·r²·d above the underside. The intersect keeps the tip: the cone's side from the circle
+/// to the apex and the disc of the underside inside the circle. Faces 2, edges 2 (the circle,
+/// the seam), vertices 2 (the circle's, the apex); volume π/3·r²·d.
+///
+/// Every edge is exact on both its faces (lines, and circles of the cone and the plane), so no
+/// edge needs more tolerance than two zone tolerances, the intersection tolerance; the circle
+/// was given 9.79e-5 when it was dropped to a generator.
+///
+/// Each case is built as the issue's poses are: as above, turned by an exact rotation, and
+/// turned and moved by (100000, -200000, 50000). The tip at size 1000 and every body far from
+/// the origin are not measured: the volume integral takes each face's term about the origin,
+/// and the measure refuses the tip, 4.7e-15 at 2e4 from it, at every accuracy up to 1e-6
+/// (status 1001). Measuring such bodies is #29866's; here they must be valid solids of the
+/// right topology.
+#[test]
+fn issue_32208_cone_apex_a_hair_inside_a_block_face_joins_and_intersects() {
+    // the issue's poses: as built, turned by an exact rotation, and turned and moved far
+    let rot = [
+        [1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0, 0.0],
+        [2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 0.0],
+        [2.0 / 3.0, -2.0 / 3.0, -1.0 / 3.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mut far = rot;
+    far[3] = [100_000.0, -200_000.0, 50_000.0, 1.0];
+    let poses = [
+        ("origin", None),
+        ("turned", Some(rot)),
+        ("turned+far", Some(far)),
+    ];
+    let mut failures = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names().iter().copied())
+                .unwrap();
+        }
+        for scale in [1.0_f64, 1000.0] {
+            for depth in [0.00002_f64, 0.00005] {
+                for (op, name) in [
+                    (BooleanOp::Union, "join"),
+                    (BooleanOp::Intersect, "intersect"),
+                ] {
+                    for (pose, xform) in poses {
+                        // (the issue's intersects are 0.00002 deep; turned, the tip 0.00005 deep
+                        // fails the check's Brep test 8, its infinite region, another defect)
+                        if op == BooleanOp::Intersect && depth > 0.00002 && pose != "origin" {
+                            continue;
+                        }
+                        let label =
+                            format!("{name} scale {scale} depth {depth} {pose} all_on={all_on}");
+                        let (r0, h) = (15.0 * scale, 20.0 * scale);
+                        let cone =
+                            make_cone([30.0 * scale, 20.0 * scale, 0.0], r0, 0.0, h).unwrap();
+                        let block = make_box(
+                            [0.0, 0.0, h - depth],
+                            [60.0 * scale, 40.0 * scale, 25.0 * scale],
+                        )
+                        .unwrap();
+                        if let Some(m) = xform {
+                            cone.transform(&m).unwrap();
+                            block.transform(&m).unwrap();
+                        }
+                        let r = r0 / h * depth;
+                        let tip = PI / 3.0 * r * r * depth;
+                        let block_volume = 60.0 * scale * 40.0 * scale * 25.0 * scale;
+                        let (want_counts, want_volume) = match op {
+                            BooleanOp::Union => {
+                                ([8, 15, 10], block_volume + PI / 3.0 * r0 * r0 * h - tip)
+                            }
+                            _ => ([2, 2, 2], tip),
+                        };
+                        match boolean(cone, block, op) {
+                            Ok(Some(res)) => {
+                                let chk = res.check(CheckLevel::All).unwrap();
+                                if !chk.is_valid() {
+                                    failures.push(format!("{label}: invalid:\n{}", chk.text));
+                                    continue;
+                                }
+                                if !res.is_manifold_solid().unwrap() {
+                                    failures.push(format!("{label}: not a manifold solid"));
+                                    continue;
+                                }
+                                let counts = res.counts().unwrap();
+                                if counts != want_counts {
+                                    failures.push(format!(
+                                        "{label}: counts {counts:?}, want {want_counts:?}"
+                                    ));
+                                }
+                                let (_, brep) = common::kernel_copy(&res);
+                                let widest = brep
+                                    .edges()
+                                    .iter()
+                                    .map(|(_, e)| e.tolerance)
+                                    .fold(0.0_f64, f64::max);
+                                if widest > 2.0 * res.tolerance().unwrap() {
+                                    failures.push(format!(
+                                        "{label}: an edge's tolerance is {widest:e}"
+                                    ));
+                                }
+                                if pose == "turned+far"
+                                    || (op == BooleanOp::Intersect && scale > 1.0)
+                                {
+                                    continue;
+                                }
+                                match res.volume(1e-9) {
+                                    Ok(got) if (got - want_volume).abs() <= 1e-6 * want_volume => {}
+                                    got => failures.push(format!(
+                                        "{label}: volume {got:?}, want {want_volume:e}"
+                                    )),
+                                }
+                            }
+                            Ok(None) => failures.push(format!("{label}: empty result")),
+                            Err(e) => failures.push(format!("{label}: err={e:?}")),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    all_fixes();
+    assert!(
+        failures.is_empty(),
+        "#32208 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// Forms QA's join: a thickened Form surfaced on a box's top face (box 60 x 40 x 20 about
 /// z = 10, the Form's cage raised 10-18 mm inside, thickened 3 mm) united with the box, both as
 /// SolidCraft hands them over (records). The Form's rim is the limit curve of its cage's edge:

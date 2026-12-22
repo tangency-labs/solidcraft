@@ -288,6 +288,17 @@ pub fn half_space(body: &Body, plane: &Plane, positive: bool) -> Result<(Option<
     solidcraft_kernel_solidcore::half_space(body, plane, positive)
 }
 
+/// [`solidcraft_kernel_solidcore::half_space_part`], marking the Boolean operation's family
+/// used. For a body another kernel holds, the intersection with the box is the router's boolean
+/// ([`crate::boolean`]), which that kernel makes; the box is solidcore's.
+pub fn half_space_part(body: &Body, plane: &Plane, positive: bool) -> Result<Option<Body>> {
+    let _ = which(OpKind::Boolean);
+    if body.held_body().is_some() {
+        return solidcraft_kernel_solidcore::half_space_part_with(body, plane, positive, |body, tool| crate::boolean(body, tool, BoolOp::Intersect));
+    }
+    solidcraft_kernel_solidcore::half_space_part(body, plane, positive)
+}
+
 /// [`solidcraft_kernel_solidcore::half_space_body_sized`], marking the Boolean operation's family
 /// used. For a body another kernel holds, the intersection with the box is the router's boolean
 /// ([`crate::boolean`]), which that kernel makes; the box is solidcore's.

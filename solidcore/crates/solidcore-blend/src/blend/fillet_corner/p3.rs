@@ -1479,6 +1479,28 @@ impl FilletCorner {
                                     tan_tol_deg,
                                     join_deg,
                                 )?;
+                                // Not the fork's: two blends rolled over (the whole edge,
+                                // `session/tangent_rollover.rs`) onto the faces the other runs
+                                // on, so that once rolled both run on the same two faces and
+                                // continue each other at the vertex, are one round there: their
+                                // spines are the one curve where those faces' offsets meet, and
+                                // a section through the vertex is each one's ball. The edge
+                                // between their faces as given (a sliver beside the face
+                                // beyond, a quarter of a degree off it) no longer stands
+                                // between them: a Join, its section's end on the face both
+                                // roll on (`join::rolled_sides`).
+                                if !blend.is_join()
+                                    && rolled_onto_one_pair(
+                                        k,
+                                        b,
+                                        vertex,
+                                        solver_eus,
+                                        &solver_of,
+                                        tan_tol_deg,
+                                    )?
+                                {
+                                    blend.event = BlendCornerEvent::Join;
+                                }
                                 if can_join_at_cliff && !blend.is_join() {
                                     if let Some(event) = super::topology::join::tangent_cliff_join(
                                         k, b, vertex, solver_eus, &all_eus, join_deg,
@@ -3068,6 +3090,58 @@ pub fn face_closes_to_a_point(
             return Ok(false);
         }
     }
+}
+
+/// Whether the two blends of `solver_eus` at `vertex` continue each other (G1 within
+/// `ang_tol_deg`) and run, each rail read on the face it rolled onto where its solver rolled
+/// over (`FilletSolver::rolled_faces`), on the same two faces, one of them rolled. Other than
+/// two blended edge uses: `false`.
+///
+/// # Errors
+/// Those of the solver lookups, the rail and topology queries and the continuity test.
+fn rolled_onto_one_pair<'s>(
+    k: &Kernel,
+    b: &Brep,
+    vertex: VertexId,
+    solver_eus: &[EdgeuseId],
+    solver_of: &impl Fn(EdgeuseId) -> Result<&'s FilletSolver>,
+    ang_tol_deg: f64,
+) -> Result<bool> {
+    let &[eu_a, eu_b] = solver_eus else {
+        return Ok(false);
+    };
+    let mut pairs = [[None; 2]; 2];
+    let mut rolled = false;
+    for (pair, &eu) in pairs.iter_mut().zip([eu_a, eu_b].iter()) {
+        let solver = solver_of(eu)?;
+        // only the pieces of an edge split at a tangent seam meet so
+        // (`FilletSolver::seam_split`); every other corner is classified as before
+        if !solver.seam_split {
+            return Ok(false);
+        }
+        for (rail, slot) in pair.iter_mut().enumerate() {
+            let own = match solver.edgeuse(rail)? {
+                Some(rail_eu) => eu1::face(b, rail_eu)?,
+                None => None,
+            };
+            let onto = solver.rolled_faces.get(rail).copied().flatten();
+            if onto.is_some() && solver.rolled_edges.get(rail).is_some_and(Option::is_none) {
+                rolled = true;
+                *slot = onto;
+            } else {
+                *slot = own;
+            }
+        }
+        pair.sort();
+    }
+    let [first, second] = pairs;
+    if !rolled || first != second || first.iter().any(Option::is_none) {
+        return Ok(false);
+    }
+    let (Some(e1), Some(e2)) = (eu1::edge(b, eu_a)?, eu1::edge(b, eu_b)?) else {
+        return Ok(false);
+    };
+    test_g1_continuity(k, b, vertex, e1, e2, ang_tol_deg)
 }
 
 /// `sm_TestG1Continuity` (unit `blend.fillet_corner_p1`).
