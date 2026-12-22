@@ -513,6 +513,33 @@ impl Session {
         self.forget_display_of(&gone);
     }
 
+    /// The names the design before a delete (`doc`, with its model `state`) placed the bodies `gone`
+    /// under, each given with the deleted feature that made it, for [`Session::forget_deleted_bodies`]. Found from the
+    /// placements, as [`Session::made_bodies`] has no body that was not in the model at the delete
+    /// (its feature suppressed, say). A body whose name a feature still holds is left out.
+    pub(crate) fn placed_names_of_deleted(
+        &self,
+        (doc, state): (&solidcraft_doc::Document, &solidcraft_doc::ModelState),
+        gone: &[(u64, String)],
+    ) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        if gone.is_empty() || doc.occurrences.is_empty() {
+            return out;
+        }
+        let held: std::collections::HashSet<&String> = self.doc.features.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names)).collect();
+        let mut by_component: std::collections::HashMap<u64, Vec<&str>> = std::collections::HashMap::new();
+        for (feature, name) in gone.iter().filter(|(_, name)| !held.contains(name)) {
+            by_component.entry(doc.body_component(name, *feature)).or_default().push(name);
+        }
+        let names = solidcraft_doc::WorldNames::new(doc, state);
+        for (component, path, _) in doc.placements() {
+            for body in by_component.get(&component).into_iter().flatten() {
+                out.insert(names.name(body, component, &path));
+            }
+        }
+        out
+    }
+
     /// The same for bodies a Remove took out and placements a delete took, whose names their own
     /// features or components still list: only a body that is there now keeps its name.
     pub(crate) fn forget_removed_bodies(&mut self, mut gone: std::collections::BTreeSet<String>) {

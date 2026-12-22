@@ -45,6 +45,7 @@ pub mod forms;
 pub mod frame;
 pub mod hash;
 pub mod helix;
+pub mod helix_mesh;
 pub mod in_line;
 pub mod interval;
 pub mod junction;
