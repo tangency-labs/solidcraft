@@ -130,8 +130,14 @@ pub enum PointDef {
     ThreePlanes { a: GeoRef, b: GeoRef, c: GeoRef },
     /// The centre of a circular edge, a sphere or a torus.
     Center { of: GeoRef },
-    /// Where an edge (line) crosses a plane.
-    EdgeAndPlane { edge: GeoRef, plane: GeoRef },
+    /// Where an edge or curve crosses a plane. Where it crosses at two points, as a round edge
+    /// does, `other_side` takes the second (`edge_plane_points` puts them in order, #33741).
+    EdgeAndPlane {
+        edge: GeoRef,
+        plane: GeoRef,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        other_side: bool,
+    },
     /// At a fraction `t` (0…1) of the way along an edge or sketch curve. With `chain`, an edge
     /// brings the edges that continue it tangentially and `t` runs along all of them (#26900).
     AlongPath {
@@ -883,7 +889,9 @@ fn snap_point(st: &ModelState, of: &GeoRef, kind: SnapAt, at: Vec3, end: Option<
                 .ok_or_else(|| bad("the snap point is gone"));
             }
             if let Ok((b, fi, _)) = face_of(st, *face_at, name, body)
-                && let Some(FaceSurface::Sphere { center, .. } | FaceSurface::Torus { center, .. }) = kernel::face_surface(&b.body, fi)
+                // A lemon (a turned barrel's side, #34092) snaps to its end circles, as before it
+                // was read as a torus.
+                && let Some(FaceSurface::Sphere { center, .. } | FaceSurface::Torus { center, .. }) = kernel::face_surface(&b.body, fi).filter(|s| !s.is_lemon())
             {
                 return Ok(center);
             }
@@ -1001,7 +1009,8 @@ fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
                 let (body, face, _) = face_of(st, *at, name, body)?;
                 (body, face)
             };
-            match kernel::face_surface(&b.body, fi) {
+            // A lemon (a turned barrel's side, #34092) is refused, as before it was read as a torus.
+            match kernel::face_surface(&b.body, fi).filter(|s| !s.is_lemon()) {
                 Some(s) => kernel::datum::surface_axis(s).map_err(|e| worded(Asked::FaceAxis, e)),
                 None => Err(bad("the face is not a cylinder, cone or torus")),
             }
@@ -1376,7 +1385,8 @@ fn centre(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
         }
         GeoRef::Face { at, name, body } => {
             let (b, fi, _) = face_of(ctx.st, *at, name, body)?;
-            match kernel::face_surface(&b.body, fi) {
+            // A lemon (a turned barrel's side, #34092) is refused, as before it was read as a torus.
+            match kernel::face_surface(&b.body, fi).filter(|s| !s.is_lemon()) {
                 Some(s) => kernel::datum::surface_centre(s).map_err(|e| worded(Asked::CentreFace, e)),
                 None => Err(bad("the face is not a sphere or torus")),
             }
@@ -1759,7 +1769,9 @@ fn touched<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     match g {
         GeoRef::Face { at, name, body } => {
             let (b, fi, _) = face_of(ctx.st, *at, name, body)?;
-            Ok(kernel::face_surface(&b.body, fi).map_or(Touched::Face(b, fi), Touched::Surface))
+            // A lemon (a turned barrel's side, #34092) is a face with no analytic surface, as
+            // before it was read as a torus.
+            Ok(kernel::face_surface(&b.body, fi).filter(|s| !s.is_lemon()).map_or(Touched::Face(b, fi), Touched::Surface))
         }
         // A construction or origin plane, or a component's origin plane (#23006).
         GeoRef::Plane { .. } | GeoRef::Datum { .. } => {
@@ -1785,7 +1797,7 @@ fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
                 .or_else(|| crate::name_lookup::coplanar_level_face(ctx.st, n, *at))
                 .ok_or_else(|| DocError::reselect(n.as_str()))?;
             let b = ctx.st.bodies.get(hit.body).filter(|b| hit.face < b.body.face_count()).ok_or_else(|| DocError::reselect(n.as_str()))?;
-            Ok(kernel::face_surface(&b.body, hit.face).map_or(Touched::Face(b, hit.face), Touched::Surface))
+            Ok(kernel::face_surface(&b.body, hit.face).filter(|s| !s.is_lemon()).map_or(Touched::Face(b, hit.face), Touched::Surface))
         }
         other => other,
     }
@@ -1921,13 +1933,11 @@ pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
             let (pa, pb, pc) = (plane(ctx, a)?, plane(ctx, b)?, plane(ctx, c)?);
             kernel::datum::three_planes(&pa, &pb, &pc).map_err(|e| worded(Asked::ThreePlanes, e))
         }
-        PointDef::EdgeAndPlane { edge, plane: p } => match line(ctx, edge) {
-            Ok(l) => kernel::datum::line_meets_plane(l, &plane(ctx, p)?).map_err(|e| worded(Asked::EdgeAndPlane, e)),
-            // A sketch curve or model edge that is no line and has no axis meets the plane itself.
-            Err(e) => match curve_pieces(ctx, edge)? {
-                pieces if pieces.is_empty() => Err(e),
-                pieces => curve_plane(&pieces, &plane(ctx, p)?),
-            },
+        PointDef::EdgeAndPlane { edge, plane: p, other_side } => match edge_plane_points(ctx, edge, p)?.as_slice() {
+            [] => Err(bad("the curve does not cross the plane")),
+            [q] => Ok(*q),
+            [first, second] => Ok(if *other_side { *second } else { *first }),
+            _ => Err(bad("the curve crosses the plane more than twice")),
         },
         PointDef::AlongPath { path, t, chain } => {
             let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
@@ -1966,8 +1976,45 @@ fn curve_pieces(ctx: &Ctx, g: &GeoRef) -> Result<Vec<solidcraft_sketch::WireCurv
     })
 }
 
-/// Where a curve crosses or touches a plane, when it does so at one point only.
-fn curve_plane(pieces: &[solidcraft_sketch::WireCurve], p: &Plane) -> Result<Vec3> {
+/// Where a picked edge or curve crosses or touches a plane. A line, or a round edge whose axis
+/// meets the plane, gives the one point where the line or axis does.
+fn edge_plane_points(ctx: &Ctx, edge: &GeoRef, p: &GeoRef) -> Result<Vec<Vec3>> {
+    let l = line(ctx, edge);
+    if let Ok(l) = &l {
+        match kernel::datum::line_meets_plane(*l, &plane(ctx, p)?) {
+            // The axis of a round edge is parallel to a plane that the edge itself can cross (#33741).
+            Err(kernel::KernelError::Datum(DatumRefusal::LineParallelToPlane)) if is_round_edge(ctx.st, edge) => {}
+            met => return met.map(|q| vec![q]).map_err(|e| worded(Asked::EdgeAndPlane, e)),
+        }
+    }
+    // A sketch curve or model edge that is no line meets the plane itself.
+    let pieces = curve_pieces(ctx, edge)?;
+    if pieces.is_empty() {
+        return Err(l.err().unwrap_or_else(|| bad("the edge has no exact curve to cross the plane")));
+    }
+    let circle = l.ok().or_else(|| pieces.first().and_then(|piece| kernel::datum::curve_circle(&piece.curve).ok()).map(|(c, axis, _)| (c, axis)));
+    curve_plane(&pieces, circle, &plane(ctx, p)?)
+}
+
+/// Whether a reference is a circular edge of a body.
+fn is_round_edge(st: &ModelState, g: &GeoRef) -> bool {
+    let GeoRef::Edge { at, name } = g else { return false };
+    edge_pick(st, *at, name).is_ok_and(|(b, i, _)| kernel::datum::edge_circle(&b.body, i).is_ok())
+}
+
+/// Whether `def` is a point at an edge and a plane with two crossings to choose from: whether a
+/// dialog shows Other side (#33741). `def` and `st` are in the frame of `component`, the point's
+/// own, where YZ is the component's plane.
+pub fn has_other_side(doc: &Document, st: &ModelState, component: u64, def: &PointDef) -> bool {
+    let PointDef::EdgeAndPlane { edge, plane, .. } = def else { return false };
+    let (vals, _) = doc.param_values();
+    edge_plane_points(&Ctx { doc, vals: &vals, st, depth: 0, component }, edge, plane).is_ok_and(|points| points.len() == 2)
+}
+
+/// Where a curve crosses or touches a plane. The two points of a `circle` (centre, axis) are in
+/// order along the line where its own plane meets `p`: where the circle's curve starts can change
+/// when the model does, and the order must not. Other curves keep the order of the crossings.
+fn curve_plane(pieces: &[solidcraft_sketch::WireCurve], circle: Option<(Vec3, Vec3)>, p: &Plane) -> Result<Vec<Vec3>> {
     let failed = |e: kernel::curves::CurveRefused| bad(e.to_string());
     for piece in pieces {
         match kernel::curves::plane_section(&piece.curve, piece.interval, p).map_err(failed)? {
@@ -1976,11 +2023,15 @@ fn curve_plane(pieces: &[solidcraft_sketch::WireCurve], p: &Plane) -> Result<Vec
         }
     }
     let refs: Vec<_> = pieces.iter().map(|piece| (&piece.curve, piece.interval)).collect();
-    match kernel::curves::piece_plane_crossings(&refs, p).map_err(failed)?.as_slice() {
-        [q] => Ok(p.to_world(*q)),
-        [] => Err(bad("the curve does not cross the plane")),
-        _ => Err(bad("the curve crosses the plane more than once")),
+    let mut points: Vec<Vec3> = kernel::curves::piece_plane_crossings(&refs, p).map_err(failed)?.into_iter().map(|q| p.to_world(q)).collect();
+    if let Some((centre, axis)) = circle
+        && let Some(own) = Plane::from_normal(centre, axis)
+        && let Ok((from, along)) = kernel::datum::planes_meet(&own, p)
+    {
+        let place = |q: &Vec3| kernel::affine::distance_along(from.into(), along.into(), (*q).into());
+        points.sort_by(|a, b| place(a).total_cmp(&place(b)));
     }
+    Ok(points)
 }
 
 /// Drop `at` onto the plane midway between two parallel planes. `None` when they are not
@@ -2292,7 +2343,7 @@ impl PointDef {
             PointDef::TwoEdges { a, b } => vec![a, b],
             PointDef::Average { points } => points.iter().collect(),
             PointDef::ThreePlanes { a, b, c } => vec![a, b, c],
-            PointDef::EdgeAndPlane { edge, plane } => vec![edge, plane],
+            PointDef::EdgeAndPlane { edge, plane, .. } => vec![edge, plane],
             PointDef::AlongPath { path, .. } => vec![path],
         }
     }
@@ -2304,7 +2355,7 @@ impl PointDef {
             PointDef::TwoEdges { a, b } => vec![a, b],
             PointDef::Average { points } => points.iter_mut().collect(),
             PointDef::ThreePlanes { a, b, c } => vec![a, b, c],
-            PointDef::EdgeAndPlane { edge, plane } => vec![edge, plane],
+            PointDef::EdgeAndPlane { edge, plane, .. } => vec![edge, plane],
             PointDef::AlongPath { path, .. } => vec![path],
         }
     }
