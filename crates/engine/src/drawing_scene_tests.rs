@@ -6378,7 +6378,7 @@ fn automatic_marks_share_manual_strokes_and_refresh_the_cached_scene() {
     assert_eq!(initial.len(), 4);
     let shown = settled(&mut s, sheet);
     assert_eq!(automatic(&shown.scene), initial);
-    let middles: Vec<Vec2> = initial.iter().map(|group| reach(group)).map(|(lo, hi, _)| (lo + hi) * 0.5).collect();
+    let middles: Vec<Vec2> = initial.iter().map(reach).map(|(lo, hi, _)| (lo + hi) * 0.5).collect();
     assert_eq!(shown.mark_middles.len(), 4);
     assert!(middles.iter().all(|middle| shown.mark_middles.iter().any(|one| one.dist(*middle) < 1e-9)), "{:?}", shown.mark_middles);
     assert_eq!(built(&s, sheet).mark_middles, shown.mark_middles);

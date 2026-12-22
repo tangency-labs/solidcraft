@@ -2407,7 +2407,7 @@ fn an_older_section_with_its_letter_hidden_exports_as_it_did_until_its_line_is_s
     let drawn = |s: &mut Session| {
         let mut text = |format: &str| run(s, CMD, json!({"sheet": ids::encode(sheet), "format": format}))[format].as_str().unwrap().to_owned();
         let texts = (text("svg"), text("dxf"));
-        (texts, pdf_pages(&exported(s, json!({"sheet": ids::encode(sheet), "format": "pdf"}))))
+        (texts, pdf_pages(&exported(s, json!({"sheet": ids::encode(sheet), "format": "pdf", "stamp": false}))))
     };
     label(&mut s, json!({"shown": false}));
     let before = drawn(&mut s);
