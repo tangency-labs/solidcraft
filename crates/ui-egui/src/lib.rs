@@ -4571,7 +4571,10 @@ impl SolveApp {
         // The command either runs or starts nothing: a refusal (a missing parameter, nothing to
         // work on) leaves the ribbon on the tab it was started from, as a disabled command does
         // (#10540).
-        if self.run(id, json!({})).is_err() {
+        // Nothing reads the reply here. Create Drawing's full one weighs the title block's mass
+        // on this thread (#36128).
+        let params = if id == "drawing.create" { json!({"reply": "short"}) } else { json!({}) };
+        if self.run(id, params).is_err() {
             self.restore_command_tab();
         }
     }
