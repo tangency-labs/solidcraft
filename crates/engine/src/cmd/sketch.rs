@@ -145,7 +145,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("sketch_cancel")
         .enabled(super::has_sketch_edit)
         .contract(&EXIT_CONTRACT).output(output_schema_for::<crate::schema::drawing_sketch::CancelResult>)
-        .params("Leaves the sketch without keeping what changed since it was created or opened for editing: the design goes back to how it was then (a new sketch is removed), as one step that Undo brings back. Refused when the undo history no longer leads back to that point (use Undo instead). restore_marker?: bool (default true); false transfers the temporary marker to another editor"),
+        .params("Leaves the sketch without keeping what changed since it was created or opened for editing: the design goes back to how it was then (a new sketch is removed), as one step that Undo brings back. Refused when the undo history no longer leads back to that point (use Finish Sketch instead: it leaves the sketch as it is now, and removes one opened in the window that has nothing in it). restore_marker?: bool (default true); false transfers the temporary marker to another editor"),
     CommandSpec::new("sketch.line", "Line", crate::checked!("sketch.line", draw_line))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -2012,7 +2012,7 @@ fn restore_on_exit(cmd: &str, p: &Value) -> Result<bool> {
 /// Cancel Sketch (#3838): the design as it was when the open sketch was entered. The entry is
 /// used only while the undo history still runs through it: the same steps before it, and every
 /// step since taken in this sketch. Otherwise the steps since can't be told apart from others,
-/// and Undo is the way back.
+/// and Finish Sketch is the way out.
 fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     if s.sheet_sketching() {
         return super::drawing_sketch::cancel(s, p);
@@ -2063,7 +2063,12 @@ fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
             && since.iter().enumerate().all(|(i, snap)| snap.active_sketch == Some(id) || (i == 0 && entry_state(&snap.doc)))
     });
     let Some(entry) = current else {
-        return Err(bad(cmd, "the undo history no longer leads back to where this sketch was opened: use Undo to go back"));
+        let way_out = if goes_when_finished(s, id) {
+            "use Finish Sketch to leave it, which removes the sketch because it is empty now"
+        } else {
+            "use Finish Sketch to leave it as it is now"
+        };
+        return Err(bad(cmd, format!("the undo history no longer leads back to where this sketch was opened: {way_out}")));
     };
     let created = entry.doc.feature(id).is_none();
     let marker = if restore { entry.restore_marker.unwrap_or(entry.doc.marker) } else { s.doc.marker };
@@ -2088,6 +2093,13 @@ fn finish_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         return super::drawing_sketch::finish(s, p);
     }
     finish_model_edit(s, restore, true)
+}
+
+/// Whether Finish Sketch removes the sketch `id` instead of keeping it. Only a sketch a person
+/// entered from the UI goes when nothing was drawn in it; one a script or an agent made stays, so
+/// a command that creates it and edits it later still finds it.
+fn goes_when_finished(s: &Session, id: u64) -> bool {
+    s.sketch_by_person == Some(id) && sketch_store::read(&s.doc, id).is_ok_and(crate::edit_start::empty_geometry)
 }
 
 /// Finish the model receiver even when another window has a drawing open. `fold` groups the
@@ -2118,13 +2130,9 @@ pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> R
     } else if let Some(sketch) = id {
         qualify_selected_sketch_points(s, sketch);
     }
-    // Only a sketch a person entered from the UI goes when nothing was drawn in it; one a script or an
-    // agent made stays, so a command that creates it and edits it later still finds it.
-    let by_person = s.sketch_by_person.take();
-    if let Some(id) = id
-        && by_person == Some(id)
-        && sketch_store::read(&s.doc, id).is_ok_and(crate::edit_start::empty_geometry)
-    {
+    let goes = id.filter(|id| goes_when_finished(s, *id));
+    s.sketch_by_person = None;
+    if let Some(id) = goes {
         s.doc_mut().delete_feature(id)?;
     }
     s.revision += 1;
