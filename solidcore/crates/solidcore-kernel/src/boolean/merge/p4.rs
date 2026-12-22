@@ -755,13 +755,17 @@ fn face_gap_to_plane(
                 | crate::surface::surface::SurfaceKind::SurfOfRevolution(_)
         ) && !surface.net_is_fitted()
     }) {
-        let Some(domain) = crate::topology::face::p1::certified_uv_trim_domain(k, b, f)? else {
+        // A query that cannot be answered gives no bound, not a refusal.
+        let Some(Some(domain)) =
+            ignored(crate::topology::face::p1::certified_uv_trim_domain(k, b, f))?
+        else {
             return Ok(None);
         };
         let Some(surface) = b.face(f)?.surface.as_ref() else {
             return Ok(None);
         };
-        return spline_patch_gap_to_plane(k, surface, &domain, plane_origin, normal);
+        let gap = spline_patch_gap_to_plane(k, surface, &domain, plane_origin, normal);
+        return Ok(ignored(gap)?.flatten());
     }
     let Some(Implicit::Cone {
         origin,
@@ -1035,7 +1039,10 @@ fn within_partner(
     if !face_gap_to_plane(sk, sb, sf, pb, ppf)?.is_some_and(|g| g <= tol) {
         return Ok(false);
     }
-    points_in_face(pk, pb, ppf, &face_boundary_points(sk, sb, sf)?, tol)
+    let Some(points) = ignored(face_boundary_points(sk, sb, sf))? else {
+        return Ok(false);
+    };
+    Ok(ignored(points_in_face(pk, pb, ppf, &points, tol))? == Some(true))
 }
 
 fn region_pair(b: &Brep, fu: FaceuseId) -> Result<(RegionId, RegionId)> {
@@ -2453,6 +2460,9 @@ fn classify_remaining(
 /// Complete only components the remaining-face pass attempted: boundary-only
 /// edge samples can leave its flood component marked but undecided. Faces marked
 /// by earlier construction/classification stages are deliberately excluded.
+/// Differences only: a union or an intersection keeps the earlier passes'
+/// selection, where an undecided face of the primary stays and one of the other
+/// operand is not copied.
 fn decide_live_faces(
     kernels: &BooleanKernels<'_>,
     primary: &mut Brep,
@@ -2461,10 +2471,7 @@ fn decide_live_faces(
     faces: &mut Faces,
     candidates: &[Vec<FaceId>; 2],
 ) -> Result<()> {
-    if !matches!(
-        operation,
-        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
-    ) {
+    if operation != BooleanOperation::Difference {
         return Ok(());
     }
     for (pending, reverse) in candidates.iter().zip([false, true]) {
@@ -2520,10 +2527,13 @@ fn decide_live_faces(
                         continue;
                     };
                     let decision = match located.object() {
-                        Some(EntityRef::Region(r)) => decided_void(opposite, r)?
+                        Some(EntityRef::Region(r)) => ignored(decided_void(opposite, r))?
+                            .flatten()
                             .and_then(|is_void| region_keep(operation, reverse, is_void, None)),
                         Some(EntityRef::Face(partner)) => {
-                            if !p1::faces_coincide(source_k, source, f, opposite, partner)? {
+                            if ignored(p1::faces_coincide(source_k, source, f, opposite, partner))?
+                                != Some(true)
+                            {
                                 continue;
                             }
                             // Align the two pairs of region sides by their oriented normals,
@@ -2538,14 +2548,21 @@ fn decide_live_faces(
                             else {
                                 continue;
                             };
-                            if an.dot(bn) < 0.0 {
+                            // `faces_coincide` expects a pair a radial sector found
+                            // coincident, and reads any spline pair as one. Faces that
+                            // cross at this point are not one.
+                            let along = an.unitize_or_z().dot(bn.unitize_or_z());
+                            if along.abs() < det::cos(crate::query::edge::SECTOR_CLEAR_ANGLE) {
+                                continue;
+                            }
+                            if along < 0.0 {
                                 b = (b.1, b.0);
                             }
                             let (Some(a0), Some(a1), Some(b0), Some(b1)) = (
-                                decided_void(source, a.0)?,
-                                decided_void(source, a.1)?,
-                                decided_void(opposite, b.0)?,
-                                decided_void(opposite, b.1)?,
+                                ignored(decided_void(source, a.0))?.flatten(),
+                                ignored(decided_void(source, a.1))?.flatten(),
+                                ignored(decided_void(opposite, b.0))?.flatten(),
+                                ignored(decided_void(opposite, b.1))?.flatten(),
                             ) else {
                                 continue;
                             };
@@ -4198,6 +4215,8 @@ mod tests {
         // Construction merges keep their existing policy, even with candidates.
         let mut construction = Faces::default();
         for operation in [
+            BooleanOperation::Union,
+            BooleanOperation::Intersection,
             BooleanOperation::Merge,
             BooleanOperation::PartialMerge,
             BooleanOperation::Slice,
