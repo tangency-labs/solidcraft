@@ -4500,13 +4500,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 on(x, ClassObjectKind::Edge)?,
             ))
         };
-        let Some(((v1, v2), (e1, e2))) =
-            corner_and_crossing(d1, d2).or_else(|| corner_and_crossing(d2, d1))
+        let Some((corner, ((v1, v2), (e1, e2)))) = corner_and_crossing(d1, d2)
+            .map(|found| (d1, found))
+            .or_else(|| corner_and_crossing(d2, d1).map(|found| (d2, found)))
         else {
             return Ok(false);
         };
         let gap = d1.position().distance(d2.position());
-        let cover = crate::geom::tol::vertex_tol_covering_gap(gap, d1.position());
+        // the corner stays, so the cover is measured there, whichever definition came first
+        let cover = crate::geom::tol::vertex_tol_covering_gap(gap, corner.position());
         let coverable = cover < self.wide_vertex_limit();
         if !coverable
             || !are_connected(topology, Some(v1), Some(e1))?
