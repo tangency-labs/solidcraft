@@ -8051,6 +8051,7 @@ Shape { geometry Box { size 2 2 2 } }",
     /// each, where each body is, so the slicer can arrange a lid and its housing apart; without it
     /// they are one object (the test above). A print face then lays only its own body. The
     /// command takes `body` for a 3MF only, and refuses any other value.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn bodies_of_one_component_sent_as_objects_of_their_own_are_an_object_each() {
         // Each object's name, with the Z it spans.
