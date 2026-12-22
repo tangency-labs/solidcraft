@@ -30317,6 +30317,51 @@ mod grid_plane_tests {
         assert_eq!(origin_planes(&app).len(), 3, "Create Sketch still reveals origin planes");
     }
 
+    /// #35040: opening the Joint Origin tool while the Origin is hidden must not force the Origin
+    /// (planes, axes or point) visible, in either Simple or Between Two Faces mode; when the
+    /// Origin is shown it remains visible as before.
+    #[test]
+    fn joint_origin_tool_keeps_hidden_origin_hidden() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.run("solid.box", json!({"length":40,"width":40,"height":40})).unwrap();
+        app.set_origin_shown(false);
+
+        app.start("joint.origin");
+        assert!(app.dialog.is_some(), "Joint Origin dialog opens");
+        assert!(app.picking_plane() && app.picking_axis(), "Simple mode Snap still accepts planes and axes from the browser");
+        assert!(!app.origin_visible(), "#35040: hidden origin stays hidden in Joint Origin Simple mode");
+        assert!(origin_planes(&app).is_empty(), "hidden origin planes stay hidden in Joint Origin Simple mode");
+        assert!(origin_axes(&app).is_empty(), "hidden origin axes stay hidden in Joint Origin Simple mode");
+        assert!(!origin_point_shown(&app), "hidden origin point stays hidden in Joint Origin Simple mode");
+
+        // Between Two Faces mode: all three inputs (Face 1, Face 2, and optional Snap) keep a
+        // hidden Origin hidden.
+        let d = app.dialog.as_mut().unwrap();
+        let crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::JointOrigin { between_faces, .. }) = &mut d.kind else {
+            panic!("expected JointOrigin dialog");
+        };
+        *between_faces = true;
+        d.inputs = vec![
+            crate::selection::SelInput::new("joint_origin.face_1", crate::selection::PLANAR_FACES, false),
+            crate::selection::SelInput::new("joint_origin.face_2", crate::selection::PLANAR_FACES, false),
+            crate::selection::SelInput::new("joint_origin.snap_optional", crate::dialogs_assembly::SNAPS, false),
+        ];
+        for input in 0..3 {
+            app.dialog.as_mut().unwrap().active = input;
+            assert!(!app.origin_visible(), "#35040: hidden origin stays hidden on Joint Origin Between Two Faces input {input}");
+            assert!(origin_planes(&app).is_empty(), "hidden origin planes stay hidden on input {input}");
+            assert!(origin_axes(&app).is_empty(), "hidden origin axes stay hidden on input {input}");
+            assert!(!origin_point_shown(&app), "hidden origin point stays hidden on input {input}");
+        }
+
+        // When Origin is shown, Joint Origin respects it and leaves planes, axes and point visible.
+        app.set_origin_shown(true);
+        assert!(app.origin_visible(), "shown origin stays visible in Joint Origin");
+        assert_eq!(origin_planes(&app).len(), 3);
+        assert_eq!(origin_axes(&app).len(), 3);
+        assert!(origin_point_shown(&app));
+    }
+
     /// A view from the top, orthographic, 800 × 600, its middle at `target`, `distance` away.
     fn top_view(target: Vec3, distance: f64, fov: f64) -> Camera {
         Camera { target, yaw: 0.0, pitch: std::f64::consts::FRAC_PI_2, roll: 0.0, distance, fov, ..Default::default() }
