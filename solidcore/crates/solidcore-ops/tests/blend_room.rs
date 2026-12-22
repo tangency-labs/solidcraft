@@ -3236,7 +3236,7 @@ fn a_strip_with_something_on_it_is_still_refused() {
                 assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
                 // the part of the other edge that was not picked is as sharp as it was
                 let edge = b.classify_point([3.001, 19.998, 16.0]).unwrap();
-                assert_eq!(edge, solidcore_ops::PointClass::Inside);
+                assert_eq!(edge, PointClass::Inside);
                 continue;
             }
             assert!(made.is_err(), "{what}, {kind:?}: {made:?}");
