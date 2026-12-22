@@ -6583,6 +6583,85 @@ mod tests {
         }
     }
 
+    /// A triangle through `points`, on `plane` moved `offset` along its normal, patched as `name`.
+    fn untrim_triangle(s: &mut Session, name: &str, plane: &str, offset: f64, points: Value) {
+        run(s, "sketch.create", json!({"plane": plane, "offset": offset, "name": format!("S{name}")}));
+        run(s, "sketch.line", json!({"points": points, "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": format!("S{name}"), "body_name": name}));
+    }
+
+    /// A wall `height` high standing on the line `points` of z = 0, as the sheet `name`.
+    fn untrim_wall(s: &mut Session, name: &str, points: Value, height: f64) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": format!("S{name}")}));
+        run(s, "sketch.line", json!({"points": points, "ids": ["side"]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": format!("S{name}"), "curves": ["side"], "distance": height, "body_name": name}));
+    }
+
+    /// #34052: a pick is followed to its own face, not to one an earlier pick's untrim grew over
+    /// its point. The 20 × 20 square cut along its diagonal into two triangles sewn together, with
+    /// a wall 5 high standing on the side x = 0: each triangle's span is the whole square, so
+    /// untrimming the first with its outer boundary restored covers the second, which is still
+    /// untrimmed: 2 · 400 and the wall's 100, picked in either order.
+    #[test]
+    fn untrim_in_place_follows_each_pick_to_its_own_face() {
+        for flip in [false, true] {
+            let mut s = Session::default();
+            untrim_triangle(&mut s, "A", "XY", 0.0, json!([[0, 0], [20, 0], [20, 20]]));
+            untrim_triangle(&mut s, "B", "XY", 0.0, json!([[0, 0], [20, 20], [0, 20]]));
+            untrim_wall(&mut s, "W", json!([[0, 0], [0, 20]]), 5.0);
+            run(&mut s, "surface.stitch", json!({"bodies": ["A", "B", "W"], "allow_open": true}));
+            let st = s.world_state().unwrap();
+            assert_eq!((st.bodies.len(), st.body("A").unwrap().body.face_count()), (1, 3));
+            assert!((area(&s, "A") - 500.0).abs() < 1e-6, "{}", area(&s, "A"));
+            let mut faces = vec![json!({"body": "A", "point": [15, 5, 0]}), json!({"body": "A", "point": [5, 15, 0]})];
+            if flip {
+                faces.reverse();
+            }
+            let reply = run(&mut s, "surface.untrim", json!({"faces": faces, "in_place": true, "outer": true}));
+            assert!(reply["warning"].is_null(), "flip {flip}: {reply}");
+            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 3, "flip {flip}");
+            assert!((area(&s, "A") - 900.0).abs() < 1e-6, "flip {flip}: {}", area(&s, "A"));
+        }
+    }
+
+    /// #34052: three picks, the first one's face growing over the second's point. A step: the
+    /// triangle under the square's diagonal at z = 0 (A, 200), the one over it at z = 0.5 (B, 200),
+    /// a riser between them (20√2 · 0.5 = 10√2), and a triangle C hanging from A's side y = 0,
+    /// 20 · 10 / 2 = 100, sewn into one sheet of 500 + 10√2. A and B are each picked a little off
+    /// their plane, 0.4 off their own and 0.1 off the other's (a pick takes the nearest face within
+    /// a twentieth of the body's size): on the sheet as picked the other triangle is over 7 away,
+    /// but once grown to its span, the whole square, it is the nearer one. Each of the three is still
+    /// untrimmed, to its span: 400, 400 and 20 · 10 = 200, and the riser, 1000 + 10√2, in any
+    /// order. Found again by its point, the second of A and B was skipped without a word, 200 short.
+    /// The same after a reopen.
+    #[test]
+    fn untrim_in_place_follows_a_pick_an_earlier_face_grew_over() {
+        let riser = 10.0 * std::f64::consts::SQRT_2;
+        let (a, b, c) = ([15.0, 5.0, 0.4], [5.0, 15.0, 0.1], [15.0, 0.0, -3.0]);
+        for picks in [[a, b, c], [b, a, c], [a, c, b], [c, b, a]] {
+            let mut s = Session::default();
+            untrim_triangle(&mut s, "A", "XY", 0.0, json!([[0, 0], [20, 0], [20, 20]]));
+            untrim_triangle(&mut s, "B", "XY", 0.5, json!([[0, 0], [20, 20], [0, 20]]));
+            untrim_triangle(&mut s, "C", "XZ", 0.0, json!([[0, 0], [20, 0], [20, 10]])); // (XZ's v is -z)
+            untrim_wall(&mut s, "R", json!([[0, 0], [20, 20]]), 0.5);
+            run(&mut s, "surface.stitch", json!({"bodies": ["A", "B", "R", "C"], "allow_open": true}));
+            let st = s.world_state().unwrap();
+            assert_eq!((st.bodies.len(), st.body("A").unwrap().body.face_count()), (1, 4));
+            assert!((area(&s, "A") - 500.0 - riser).abs() < 1e-6, "{}", area(&s, "A"));
+            let faces: Vec<Value> = picks.iter().map(|p| json!({"body": "A", "point": p})).collect();
+            let reply = run(&mut s, "surface.untrim", json!({"faces": faces, "in_place": true, "outer": true}));
+            assert!(reply["warning"].is_null(), "{picks:?}: {reply}");
+            let check = |s: &Session, when: &str| {
+                assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 4, "{picks:?}, {when}");
+                assert!((area(s, "A") - 1000.0 - riser).abs() < 1e-6, "{picks:?}, {when}: {}", area(s, "A"));
+            };
+            check(&s, "made");
+            check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), "reopened");
+        }
+    }
+
     /// Two picks on one face untrim it once and say so: two points on sheet A's face, in place,
     /// leave A the whole 400; two on the plate's top make one copy (800), not two; with A's face
     /// too, two copies, whose names the reopened design keeps.

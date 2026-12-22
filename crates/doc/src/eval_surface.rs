@@ -1446,11 +1446,11 @@ struct UntrimAsk {
 
 /// Untrim's faces `picks` (its `face`, then its `additional_faces`, #34052), each untrimmed as
 /// [`UntrimAsk`] says. A surface body's faces are untrimmed where they are when asked, one after
-/// another on the body (each found again by its name, else its point, on the body as untrimmed
-/// so far), and the body replaced once; any other face is copied out as a new surface body of
-/// its own, named in pick order. A pick on a face already picked untrims it once, said so. Every result is made
-/// before the model changes: a face that can't be untrimmed fails the feature, named, and
-/// nothing of it is kept.
+/// another on the body (each followed by the kernel's history of the untrims so far, else found
+/// again by its point), and the body replaced once; any other face is copied out as a new
+/// surface body of its own, named in pick order. A pick on a face already picked untrims it once,
+/// said so. Every result is made before the model changes: a face that can't be untrimmed fails
+/// the feature, named, and nothing of it is kept.
 fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&FaceAt], ask: &UntrimAsk, warning: &mut Option<String>) -> Result<()> {
     let several = picks.len() > 1;
     // A face's failure, with several faces, says which face, keeping its kind (a refusal stays a
@@ -1475,7 +1475,7 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
     // said so (#34053).
     let mut span_only: Vec<FaceAt> = Vec::new();
     let mut again: Vec<&FaceAt> = Vec::new();
-    let mut one = |mb: &ModelBody, fi: usize, pick: &FaceAt, replace: bool| -> Result<Traced> {
+    let mut one = |mb: &ModelBody, fi: usize, pick: &FaceAt, replace: bool| -> Result<kernel::Body> {
         if ask.outer == kernel::UntrimOuter::Full {
             // as the kernel decides: a face held as its analytic cylinder, cone, sphere or
             // torus, not a spline found to be one
@@ -1490,7 +1490,7 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
             None => kernel::UntrimHoles::All,
             Some(points) => kernel::UntrimHoles::At(points),
         };
-        Ok(mb.traced().then(kernel::untrim(&mb.body, fi, which, ask.outer, replace)?))
+        Ok(kernel::untrim(&mb.body, fi, which, ask.outer, replace)?)
     };
     // The surface bodies untrimmed where they are, in the order first picked, each with its
     // picks; every other pick is copied out.
@@ -1510,48 +1510,67 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
     let mut remade: Vec<(usize, ModelBody)> = Vec::new();
     for (i, on) in &in_place {
         let Some(mb) = st.bodies.get(*i) else { return Err(DocError::Invalid("body".into())) };
-        // Which picks are on one face is told on the body before any is untrimmed.
-        let mut kept = on.clone();
-        if on.len() > 1 {
-            let mut seen = Vec::new();
-            kept.clear();
-            for &pick in on {
-                let fi = find(mb, pick).map_err(|e| named(pick, e))?;
-                if seen.contains(&fi) {
-                    again.push(pick);
-                } else {
-                    seen.push(fi);
-                    kept.push(pick);
-                }
+        // Which picks are on one face is told on the body before any is untrimmed: each kept pick
+        // with its face there.
+        let mut kept: Vec<(&FaceAt, usize)> = Vec::new();
+        for &pick in on {
+            let fi = find(mb, pick).map_err(|e| named(pick, e))?;
+            if kept.iter().any(|(_, k)| *k == fi) {
+                again.push(pick);
+            } else {
+                kept.push((pick, fi));
             }
         }
-        // Each face is found again by the name it had before any was untrimmed (Untrim keeps a
-        // face's name), so a face grown over a later pick's point never takes that pick; by its
-        // point where the name doesn't name one face.
-        let names: Vec<String> = if kept.len() > 1 {
-            let all = crate::naming::face_names(mb);
-            kept.iter().map(|pick| find(mb, pick).ok().and_then(|fi| all.get(fi).cloned()).unwrap_or_default()).collect()
-        } else {
-            vec![String::new(); kept.len()]
-        };
         let mut current = mb.clone();
-        for (pick, name) in kept.into_iter().zip(names) {
-            let by_name = if name.is_empty() {
-                None
-            } else {
-                let all = crate::naming::face_names(&current);
-                let mut on = all.iter().enumerate().filter(|(_, n)| **n == name).map(|(fi, _)| fi);
-                match (on.next(), on.next()) {
-                    (Some(fi), None) => Some(fi),
-                    _ => None,
-                }
+        // The faces of `mb` each face of `current` came from, by the history of the untrims so far
+        // (none: a kernel gave none). A pick's face is followed by it, never by the pick's point,
+        // which an outer boundary restored may have grown another face over; the bodies made on the
+        // way have no names yet.
+        let mut from: Option<Vec<Vec<usize>>> = Some((0..mb.body.face_count()).map(|k| vec![k]).collect());
+        // The face of `current` that `pick`'s face `at` of `mb` is now; none once it is gone.
+        let resolve = |current: &ModelBody, from: &Option<Vec<Vec<usize>>>, pick: &FaceAt, at: usize| -> Result<Option<usize>> {
+            match from {
+                Some(from) => Ok(from.iter().position(|faces| faces.contains(&at))),
+                None => find(current, pick).map(Some).map_err(|e| named(pick, e)),
+            }
+        };
+        // A pick whose face can't be followed is refused, never left out without a word.
+        let lost = |pick: &FaceAt| {
+            named(
+                pick,
+                DocError::Invalid("Untrim: the face can't be found again once the faces before it are untrimmed: untrim it on its own".into()),
+            )
+        };
+        // the picks untrimmed so far, with their faces
+        let mut done: Vec<(&FaceAt, usize)> = Vec::new();
+        for (pick, at) in kept {
+            let Some(fi) = resolve(&current, &from, pick, at)? else {
+                return Err(lost(pick));
             };
-            let fi = match by_name {
-                Some(fi) => fi,
-                None => find(&current, pick).map_err(|e| named(pick, e))?,
-            };
+            let mut earlier = false;
+            for (d, k) in &done {
+                earlier |= resolve(&current, &from, d, *k)? == Some(fi);
+            }
+            if earlier {
+                return Err(lost(pick));
+            }
             let made = one(&current, fi, pick, true).map_err(|e| named(pick, e))?;
-            current = current.remade(made);
+            from = from.as_ref().zip(made.history()).map(|(from, history)| {
+                let origins = |f: &kernel::history::FaceProv| -> Vec<usize> {
+                    f.origins
+                        .iter()
+                        .filter_map(|o| match *o {
+                            kernel::history::FaceOrigin::Face { operand: 0, face } => from.get(face),
+                            _ => None,
+                        })
+                        .flatten()
+                        .copied()
+                        .collect()
+                };
+                history.faces.iter().map(origins).collect()
+            });
+            current = current.remade(current.traced().then(made));
+            done.push((pick, at));
         }
         remade.push((*i, current));
     }
@@ -1570,7 +1589,8 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
                     continue;
                 }
                 seen.push((pick.body.as_ref(), fi));
-                made.push(one(mb, fi, pick, false).map_err(|e| named(pick, e))?);
+                let copy = one(mb, fi, pick, false).map_err(|e| named(pick, e))?;
+                made.push(mb.traced().then(copy));
             }
             Ok(made)
         })?
