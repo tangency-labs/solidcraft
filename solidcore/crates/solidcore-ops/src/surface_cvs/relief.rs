@@ -4,18 +4,17 @@
 //! Two steps, each on a copy. [`cut`] draws the rectangle on the face and cuts it out as a face of
 //! its own ([`split_face_by_curves`]); the rest of the face stays on its own surface.
 //! [`raise`] fits the heights as an offset field and puts the raised surface in that face's place
-//! ([`solidcore::nurbs::relief_field`]). Its four edges and every other face stay as they are, and
+//! ([`solidcore::surface::relief_field`]). Its four edges and every other face stay as they are, and
 //! the relief leaves them with the face's own tangent plane and curvature. Ops sequences the
 //! kernel's calls; the outline, the fit and what each is checked against are the kernel's.
 
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
-pub use solidcore::nurbs::relief_field::MIN_SPANS;
-use solidcore::nurbs::relief_field::{
-    outline, relief, Ground, Outline, OutlineSide, Relief, ReliefBase, ReliefFit,
-};
-use solidcore::nurbs::srf_basic::Surface as KernelSurface;
 use solidcore::query::moved_face::moved_face_meets;
 use solidcore::surface::cylinder_circle::Cylinder;
+pub use solidcore::surface::relief_field::MIN_SPANS;
+use solidcore::surface::relief_field::{
+    outline, relief, Ground, Outline, OutlineSide, Relief, ReliefBase, ReliefFit,
+};
 use solidcore::surface::side::BoxSide;
 use solidcore::topology::brep::seam_turn::turn_seam_away;
 use solidcore::topology::brep::sheet::cylinder_patch;
@@ -23,7 +22,7 @@ use solidcore::topology::FaceId;
 use solidcore::Vec3;
 use solidcore_record::brep::{Brep, Face, Loop, Surface};
 
-use super::{face_sheet, follow_and_splice, kernel_surface, untrimmed};
+use super::{control_net, face_sheet, kernel_surface, splice, untrimmed, Edit};
 use crate::body::Body;
 use crate::error::status;
 use crate::order::Order;
@@ -324,13 +323,14 @@ pub fn raise(
     })? {
         return Err(ReliefRefused::NotSolid);
     }
-    // both sheets list their edges in the face's order: from v min, the loop's first edge
-    let on = |s: &KernelSurface| {
-        record(run("relief::raise", |k| {
-            sheet_starting(k, BSplineSurface::from_gw_nurb(s), Some(BoxSide::VMin))
-        }))
-    };
-    match follow_and_splice(body, face, &on(&from)?, on(&raised)?, &[]) {
+    // the sheet lists its edges in the face's order: from v min, the loop's first edge
+    let sheet = record(run("relief::raise", |k| {
+        let raised = BSplineSurface::from_gw_nurb(&raised);
+        sheet_starting(k, raised, Some(BoxSide::VMin))
+    }))?;
+    let net = control_net(&sheet)?;
+    let edit = Edit::in_loop_order(face, sheet, (net.rows, net.cols));
+    match splice(body, &[edit], false) {
         Ok(out) => Ok((out, Raised { spans, deviation })),
         Err(e) if e.not_solid_test().is_some() => Err(ReliefRefused::NotSolid),
         Err(e) => Err(e.into()),
