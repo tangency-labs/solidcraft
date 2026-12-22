@@ -5617,7 +5617,7 @@ fn the_dip_fill_oracle_is_the_square_corner_s_closed_form() {
 fn a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there() {
     fixes();
     for r in [9.0, 8.5] {
-        dipping_arch_round(-2.0, r, false);
+        dipping_arch_round(arched_l(12.0, -2.0), -2.0, r);
     }
 }
 
@@ -5628,7 +5628,21 @@ fn a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there() {
 fn a_round_rolls_partway_on_a_dipping_arch_drawn_the_other_way_round() {
     fixes();
     for r in [9.0, 8.5] {
-        dipping_arch_round(-2.0, r, true);
+        dipping_arch_round(arched_l_run(12.0, -2.0, true), -2.0, r);
+    }
+}
+
+/// [`a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`] on the same solid written to a
+/// record and read back, as the app hands a body from one step to the next: a line edge is then
+/// an unbounded line cut to the edge's interval. The rail's crossings with the arch's edge are
+/// told apart by the edge's length, not the line's.
+#[test]
+fn a_round_past_a_dipping_arch_read_from_a_record_rolls_partway_on_its_edge() {
+    fixes();
+    let (record, _) = arched_l(12.0, -2.0).to_record().unwrap();
+    for r in [9.0, 8.5] {
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        dipping_arch_round(b, -2.0, r);
     }
 }
 
@@ -5642,7 +5656,7 @@ fn a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail() {
     fixes();
     for bump in [-1.2, -1.05] {
         for reversed in [false, true] {
-            dipping_arch_round(bump, 9.0, reversed);
+            dipping_arch_round(arched_l_run(12.0, bump, reversed), bump, 9.0);
         }
     }
 }
@@ -5773,9 +5787,9 @@ fn ride_after_refusal(b: &Body, edges: &[usize], r: f64) {
         .unwrap_or_else(|err| panic!("R{r}: {err:?}"));
 }
 
-/// [`a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`] at radius `r`, on the arch
-/// that dips by `-bump`, its wall drawn the other way round where `reversed`.
-fn dipping_arch_round(bump: f64, r: f64, reversed: bool) {
+/// [`a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`] at radius `r` on `b`, an
+/// [`arched_l`] 12 high whose arch dips by `-bump`.
+fn dipping_arch_round(b: Body, bump: f64, r: f64) {
     use solidcore::intersect::point_class::PointClassType;
     use solidcore::query::api_queries::{
         edge_closest_point, face_bounding_box, face_classify_uv, surface_closest_point,
@@ -5784,7 +5798,6 @@ fn dipping_arch_round(bump: f64, r: f64, reversed: bool) {
 
     const FIT: f64 = 1e-5;
     let z0 = 12.0;
-    let b = arched_l_run(z0, bump, reversed);
     let before = b.volume(1e-10).unwrap();
     // the L of `a_round_wider_than_an_arched_wall_rolls_on_its_curved_top_edge`
     assert_eq!(b.counts().unwrap(), [8, 18, 12]);
