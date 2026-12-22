@@ -10813,6 +10813,23 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(DesignContainerReader::new(Cursor::new(current.as_slice())).unwrap().has_model_cache());
         assert!(solidcraft_io::read_stale_model(&current).is_none());
 
+        // A mesh body has its volumes in the line once: 10 x 20 x 40 saved, 10 x 20 x 30 rebuilt.
+        let mesh = |height: f64| {
+            let stl = dir.path().join("Cast.stl");
+            let mut solid = Session::default();
+            solid.execute("solid.box", &json!({"body_name": "Cast", "length": 10, "width": 20, "height": height})).unwrap();
+            solid.execute("file.export", &json!({"path": stl})).unwrap();
+            let mut s = Session::default();
+            s.execute("file.insert_mesh", &json!({"path": stl})).unwrap();
+            assert!(s.model.state().bodies.iter().all(|b| b.body.is_mesh()) && s.model.state().bodies.len() == 1);
+            s
+        };
+        let (rebuilt, saved) = (mesh(30.0), mesh(40.0));
+        let lines = rebuilt.rebuilt_differently(&saved.model.saved(&saved.doc).unwrap());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("volume 8000.000 mm³ saved, 6000.000 mm³ rebuilt"), "{lines:?}");
+        assert_eq!(lines[0].matches("volume").count(), 1, "{lines:?}");
+
         let taller = block(20.0, 10.0);
         let mut unchecked = taller.model.saved(&taller.doc).unwrap();
         unchecked.records["unchecked"] = json!(true);

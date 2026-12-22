@@ -1274,8 +1274,8 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         self.cache_or_stale_manifest()?.ok().map(|(model, _)| model)
     }
 
-    /// The model cache another build wrote for exactly this document, and never one this build
-    /// takes, whose bodies are left undecoded. `None` for a signed file.
+    /// The model cache another build wrote for exactly this document, decoded. `None` for a signed
+    /// file, and for a cache this build takes, which is told by its manifest and not decoded.
     fn stale_geometry(&mut self) -> Option<solidcraft_doc::SavedModel> {
         if self.has_provenance() || !self.has_model_cache() {
             return None;

@@ -69,7 +69,7 @@ A design file usually keeps the model it was saved with. When another version of
 (The app, and a `doc.open` step in a script, keep a body as it was saved when its rebuild differs,
 except one from a linked design.) When a body came out differently, stderr has a line for it: what
 differs, both volumes, and that the rebuilt body is used. Nothing is compared when the file keeps no
-model or is signed.
+model, is signed, or was saved by the version that reads it.
 
 ```text
 part.sc: warning: L came out differently when this version of SolidCraft rebuilt the design (…; volume 337166.154 mm³ saved, 337190.318 mm³ rebuilt): the rebuilt body is used
