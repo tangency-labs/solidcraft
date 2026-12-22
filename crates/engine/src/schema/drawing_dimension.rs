@@ -674,7 +674,8 @@ pub struct AddParams {
     pub view: ViewIdParam,
     pub kind: KindParam,
     /// The dimension line's distance on paper from what it measures, in millimetres; the sign says
-    /// on which side.
+    /// on which side. New `faces` dimensions (including `overall` measured between faces)
+    /// clear the farther end on that side. The saved offset is measured from the ends' midpoint.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub offset_mm: Option<f64>,
