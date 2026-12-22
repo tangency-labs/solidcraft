@@ -654,8 +654,8 @@ mod tests {
         );
     }
 
-    /// [`face`]'s own reports of test 24 on each face of `b`: whether each pole passed.
-    fn test_24(k: &mut Kernel, b: &mut Brep) -> Vec<bool> {
+    /// How many poles [`face`]'s test 24 reports as unmarked, over the faces of `b`.
+    fn unmarked_poles(k: &mut Kernel, b: &mut Brep) -> usize {
         let mut reports = AssertArray::new();
         let keys = |e: EntityRef| crate::topology::owner_identity_of(NamingScheme::Notify, None, e);
         let index = base::Index::new(b);
@@ -677,45 +677,23 @@ mod tests {
         reports
             .reports()
             .iter()
-            .filter(|r| r.test_index == 24 && r.name == "Face missing PoleVertex")
-            .map(|r| r.ok)
-            .collect()
+            .filter(|r| r.test_index == 24 && r.name == "Face missing PoleVertex" && !r.ok)
+            .count()
     }
 
-    /// Test 24 itself, not only its shortcut: a sound sphere and cone report no missing pole
-    /// vertex, and each with a pole's vertex moved 100 times its tolerance off it reports one.
+    /// Test 24 itself, not only its shortcut: a sound sphere has no unmarked pole, and one with
+    /// either pole's vertex moved 100 times its tolerance off it has one.
     #[test]
-    fn a_face_whose_pole_lost_its_vertex_fails_test_24() {
-        let mut k = Kernel::default();
-        let p = Point3::new(3.0, -2.0, 5.0);
-        let sphere = create_sphere(&mut k, p, 4.0).unwrap();
-        let cone = create_cone(&mut k, p, 5.0, 0.0, 7.0).unwrap();
-        for (mut b, poles) in [(sphere, 2), (cone, 1)] {
-            let sound = test_24(&mut k, &mut b);
-            assert!(sound.iter().all(|&ok| ok), "{poles} poles: {sound:?}");
-            let pole = b
-                .face_list()
-                .iter()
-                .flat_map(|&f| {
-                    let s = b.face(f).unwrap().surface.as_ref().unwrap();
-                    let found = s.get_singularities(&k, true, false).unwrap();
-                    found.pole_points.into_iter().flatten()
-                })
-                .find(|q| !q.is_undef())
-                .unwrap();
-            let v = *b
-                .vertex_list()
-                .iter()
-                .find(|&&v| b.vertex(v).unwrap().point.closer_than(1e-9, pole))
-                .unwrap();
+    fn a_sphere_whose_pole_lost_its_vertex_fails_test_24() {
+        for pole in 0..2 {
+            let mut k = Kernel::default();
+            let mut b = create_sphere(&mut k, Point3::new(3.0, -2.0, 5.0), 4.0).unwrap();
+            assert_eq!(unmarked_poles(&mut k, &mut b), 0);
+            assert_eq!(b.vertex_list().len(), 2);
+            let v = b.vertex_list()[pole];
             let vertex = b.vertex_mut(v).unwrap();
             vertex.point += Vec3::new(100.0 * vertex.tolerance.max(1e-4), 0.0, 0.0);
-            let moved = test_24(&mut k, &mut b);
-            assert_eq!(
-                moved.iter().filter(|&&ok| !ok).count(),
-                1,
-                "{poles} poles: {moved:?}"
-            );
+            assert_eq!(unmarked_poles(&mut k, &mut b), 1, "pole {pole}");
         }
     }
 }

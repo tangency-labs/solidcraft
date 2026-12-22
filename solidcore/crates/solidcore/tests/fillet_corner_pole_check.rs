@@ -139,24 +139,25 @@ fn a_corner_whose_vertex_left_its_pole_is_refused() {
     assert!(!check("vertex moved", &mut b).is_empty());
 }
 
-/// A pole vertex moved by shares of its tolerance, on both sides of where the check stops taking
-/// it as marking the pole: printed for the comparison, and never worse than the 0.05 move.
+/// A pole vertex moved by a tenth of its tolerance or less is still sound, on both sides of the
+/// hundredth where the check stops taking it as marking the pole and classifies the pole instead.
 #[test]
-fn a_vertex_within_its_tolerance_of_the_pole_is_checked() {
-    for share in [0.001, 0.005, 0.02, 0.1, 0.5, 0.9, 2.0] {
+fn a_vertex_well_within_its_tolerance_of_the_pole_passes() {
+    for share in [0.001, 0.005, 0.02, 0.1] {
         let mut k = Kernel::default();
         let mut b = rounded_box(&mut k);
         let (_, v) = corners(&k, &b)[0];
         let vertex = b.vertex_mut(v).unwrap();
         vertex.point += Vec3::new(share * vertex.tolerance, 0.0, 0.0);
-        check(&format!("vertex moved {share} of its tolerance"), &mut b);
+        assert!(check(&format!("vertex moved {share} of its tolerance"), &mut b).is_empty());
     }
 }
 
 /// A corner patch turned on its own ball by a small angle, towards the patch's middle and away
-/// from it: its points stay on the ball, and its pole leaves the vertex by the arc.
+/// from it: its pole leaves the vertex by the arc. Within the vertex's tolerance the box is sound;
+/// at five times the tolerance and more it is refused.
 #[test]
-fn a_corner_turned_on_its_ball_is_checked() {
+fn a_corner_turned_past_its_tolerance_is_refused() {
     for arc in [1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 0.1] {
         for way in [1.0, -1.0] {
             let mut k = Kernel::default();
@@ -183,7 +184,8 @@ fn a_corner_turned_on_its_ball_is_checked() {
             );
             let surface = b.face_mut(f).unwrap().surface.as_mut().unwrap();
             surface.transform(&k, &place, None).unwrap();
-            check(&format!("patch turned {}", way * arc), &mut b);
+            let lines = check(&format!("patch turned {}", way * arc), &mut b);
+            assert_eq!(lines.is_empty(), arc < 5e-5, "{}: {lines:?}", way * arc);
         }
     }
 }
