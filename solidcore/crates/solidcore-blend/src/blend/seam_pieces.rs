@@ -116,12 +116,13 @@
 //! picked where it ends in such a cusp and the session runs the picked edge on into it
 //! (`runs_on_across_seams`, #2864): it is blended at that edge's size along its side, and the
 //! gap the seam is turned into is the one it leaves with the chain. An unpicked piece that ends
-//! in no cusp is left, short or not: no edge of the chain meets it there, and the round of a fin's
-//! top edge on a tube, the tube's seam in the plane of the fin's side, is the Roll-over's, which
-//! turns the seam and puts it back (#19505). A post joined to a rounded bar in a second boolean, its seam
-//! ending on its foot 35.13 degrees from where a top rim runs tangentially into the foot, had
-//! the foot blended in two pieces there, the piece between the seam and the rim not picked:
-//! the chamfers came out with four faces more or were refused (solidcraft#36264). A boss's
+//! in no cusp is left, short or not: no edge of the chain meets it there, and the round of a
+//! fin's top edge on a tube, the tube's seam in the plane of the fin's side, is the Roll-over's,
+//! which turns the seam and puts it back (#19505). A post joined to a rounded bar in a second
+//! boolean, its seam ending on its foot 35.13 degrees from where a top rim runs tangentially into
+//! the foot, had the foot blended in two pieces there, the piece between the seam and the rim not
+//! picked: the chamfers came out with four faces more or were refused (solidcraft#36264). A
+//! boss's
 //! seam 0.70 mm short of a pocket's side wall, the boss's floor edge meeting the wall's at
 //! 48.19 degrees, lies within the corner's reach from a round of 0.313: the corner's round runs
 //! on past the seam into the piece across it, which the piece's own round does not reach, and
