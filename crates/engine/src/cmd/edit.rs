@@ -5007,12 +5007,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The Thicken window has no control for a thickness that varies (#34045): an edit that names
     // no `taper` keeps the stored one (its end thickness as a stored length); `"taper": null`
-    // takes it away.
+    // takes it away. The stored points are in the feature's component's frame, as `frames` leaves
+    // points the edit names, so they go in as they are.
     if let FeatureKind::Thicken { taper: Some(taper), .. } = &old.kind
         && cid == "surface.thicken"
         && let Some(parameters) = params.as_object_mut()
     {
-        parameters.entry("taper").or_insert_with(|| json!({"from": *taper.from, "to": *taper.to, "to_thickness": stored_length(&taper.to_thickness)}));
+        parameters
+            .entry("taper")
+            .or_insert_with(|| json!({"from": *taper.from, "to": *taper.to, "to_thickness": stored_length(&taper.to_thickness)}));
     }
     // The Extrude windows have no control for how a taper closes sharp corners, and the Surface
     // Extrude window none for a second side: an edit that names neither keeps the stored ones,

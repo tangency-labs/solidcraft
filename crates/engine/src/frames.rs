@@ -31,6 +31,9 @@ enum K {
     ActiveTool,
     /// A point that places new geometry: into the active component's frame.
     Make,
+    /// A Thicken's `taper` (#34045): its points `from` and `to`, each into the active component's
+    /// frame, where the slab is made; its end thickness stays.
+    Taper,
     /// A point on the object an extrude or a revolve runs to or from: as `Make`, after a point
     /// on a part whose move is not captured goes from where the part is shown to where the design
     /// has it ([`pending_pick_frame`]), which is where the feature measures to it.
@@ -269,6 +272,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "surface.trim" => &[("keep", Picks), ("keep_with", Picks), ("plane", Plane), ("tool", ActiveTool), ("curves", ActiveTool)],
         // An extension grows its sheet in the sheet's own frame, as a trim cuts it (#32918): the
         // edges go there, and what it runs up to is read from there (`K::UpTo`).
+        "surface.thicken" => &[("taper", Taper)],
         "surface.extend" => &[("edges", Picks), ("body", Body), ("up_to", UpTo)],
         // A mirror keeps the placement its bodies were picked at (`cmd::features::placed_bodies`);
         // its plane is in the active component, where the copies go.
@@ -872,6 +876,20 @@ impl Mapper<'_> {
         if let Some(turned) = o.get("direction").filter(|d| d.is_array() || d.is_object()).and_then(|d| self.local_dir(&frame, d)) {
             out.insert("direction".into(), turned);
             changed = true;
+        }
+        changed.then_some(Value::Object(out))
+    }
+
+    /// [`K::Taper`]: a Thicken's taper with its two points read in the active component's frame.
+    fn taper(&mut self, v: &Value) -> Option<Value> {
+        let frame = self.f.active;
+        let mut out = v.as_object()?.clone();
+        let mut changed = false;
+        for key in ["from", "to"] {
+            if let Some(mapped) = out.get(key).and_then(vec3).and_then(|p| self.local_point(&frame, p)) {
+                out.insert(key.into(), mapped);
+                changed = true;
+            }
         }
         changed.then_some(Value::Object(out))
     }
@@ -1888,14 +1906,14 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     if !picks || (!placed(s) && !axis_edit && grouped_thread.is_none() && !copying && !copy_edit) {
         return Ok(None);
     }
-    // Commands whose entries only map into the active component's frame (Make, Dir, PrimitiveAxis,
-    // ActivePicks) never read world geometry: an identity active frame needs no mapping at all,
+    // Commands whose entries only map into the active component's frame (Make, Taper, Dir,
+    // PrimitiveAxis, ActivePicks) never read world geometry: an identity active frame needs no mapping at all,
     // and a moved active frame needs no `world_state()` build.
     let active_only = !table(id).is_empty()
         && !matches!(id, "library.apply" | "timeline.redefine" | "sketch.redefine" | "solid.move")
         && !PICKED_PLANES.contains(&id)
         && grouped_thread.is_none()
-        && table(id).iter().all(|(_, k)| matches!(k, Make | Dir | PrimitiveAxis | ActivePicks));
+        && table(id).iter().all(|(_, k)| matches!(k, Make | Taper | Dir | PrimitiveAxis | ActivePicks));
     if active_only && is_identity(&s.active_component_frame()) {
         return Ok(None);
     }
@@ -2517,6 +2535,7 @@ fn map_local_with_input(
                 // A new box's corner or centre went with its sizes.
                 Make if box_done => None,
                 Make => m.make(v),
+                Taper => m.taper(v),
                 Object if face_profile(obj) => m.object_point(v, true),
                 Object => m.object_point(v, false),
                 SheetPoints => m.sheet_points(v, body.as_deref()),

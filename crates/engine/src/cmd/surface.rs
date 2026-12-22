@@ -10060,6 +10060,40 @@ mod tests {
         assert!((volume(&s, "Wedge") - 400.0).abs() < 1e-6, "taken away: {}", volume(&s, "Wedge"));
     }
 
+    /// The issue's sheet in a part moved 7 mm along x, shown at x 7…27. The taper's points are given
+    /// where the sheet is shown: 1 at x = 7 rising to 3 at x = 27 is t = 1 + x/10 where the sheet
+    /// is drawn (0…20), so 800 (read as drawn, it would be 1 at x = 7: t = 0.3 + x/10 and 520).
+    /// A redefine that names no taper keeps the saved points as they are (800), and one that
+    /// names another gives its points where the sheet is shown too: to 5 at x = 27, 1200.
+    #[test]
+    fn a_thicken_taper_in_a_moved_part_is_read_where_the_sheet_is_shown() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        square_sheet_20(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [7, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": "Part"}));
+        let taper = |end: u32| json!({"from": [7, 0, 0], "to": [27, 0, 0], "to_thickness": end});
+        let mut p = rising_1_to_3();
+        p["taper"] = taper(3);
+        run(&mut s, "surface.thicken", p);
+        let saved = |s: &Session| match &s.doc.find_feature("Thicken").unwrap().kind {
+            FeatureKind::Thicken { taper: Some(taper), .. } => (*taper.from, *taper.to),
+            other => panic!("{other:?}"),
+        };
+        let drawn = (cad_values::Vec3::ZERO, cad_values::Vec3::new(20.0, 0.0, 0.0));
+        assert_eq!(saved(&s), drawn);
+        assert!((volume(&s, "Wedge") - 800.0).abs() < 1e-6, "{}", volume(&s, "Wedge"));
+        let mut params = json!({"bodies": ["Sheet"], "thickness": 1, "body_name": "Wedge"});
+        run(&mut s, "timeline.redefine", json!({"feature": "Thicken", "command": "surface.thicken", "params": params}));
+        assert_eq!(saved(&s), drawn, "kept as saved");
+        assert!((volume(&s, "Wedge") - 800.0).abs() < 1e-6, "kept: {}", volume(&s, "Wedge"));
+        params["taper"] = taper(5);
+        run(&mut s, "timeline.redefine", json!({"feature": "Thicken", "command": "surface.thicken", "params": params}));
+        assert_eq!(saved(&s), drawn, "given where it is shown");
+        assert!((volume(&s, "Wedge") - 1200.0).abs() < 1e-6, "to 5: {}", volume(&s, "Wedge"));
+    }
+
     /// A taper needs two different points; one whose thickness crosses zero on the sheet (−1 at
     /// x = 0 to 3 at x = 20 is 0 at x = 5) is the kernel's refusal, naming its range.
     #[test]
