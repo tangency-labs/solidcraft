@@ -96,8 +96,9 @@ fn validate_node(node: &Value, depth: usize, ids: &mut BTreeSet<String>, nodes: 
     }
     let Some(object) = node.as_object() else { return Err(invalid(FIELD, "each node is an object")) };
     let control = object.get("control").and_then(Value::as_str).unwrap_or_default();
-    // A control is a kit function's name: snake_case, like a prop.
-    if !prop_name(control) {
+    // A control is a kit function's name: snake_case, like a prop. Version 2 also took a `-` here:
+    // the app says which control it doesn't know in place of that panel, and the rest installs.
+    if !prop_name(control) && !valid_id(control) {
         return Err(invalid(FIELD, "each node names its control in lowercase snake_case"));
     }
     let id = object.get("id").and_then(Value::as_str).unwrap_or_default();

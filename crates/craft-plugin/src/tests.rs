@@ -1184,6 +1184,8 @@ fn a_controls_panel_is_a_bounded_tree_whose_events_name_declared_entries() {
     ] {
         assert!(parse(&root(refused.clone())).is_err(), "{refused}");
     }
+    // A control this app doesn't know installs, as before: only its panel says so.
+    assert!(parse(&root(json!({"control": "color-wheel", "id": "a"}))).is_ok());
     let mut deep = json!({"control": "label", "id": "leaf", "text": "x"});
     for level in 0..ui::CONTROLS_MAX_DEPTH {
         deep = json!({"control": "column", "id": format!("c{level}"), "children": [deep]});

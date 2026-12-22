@@ -122,22 +122,10 @@ impl std::fmt::Display for Refusal {
 /// Props every node may have, whatever its control.
 const NODE_KEYS: &[&str] = &["control", "id", "children", "enabled"];
 
-/// Check a tree's shape before it is drawn: each control is a kit function, each prop one of its
-/// parameters, every required parameter given and every `on_*` a declared entry. The values
-/// themselves are read by the kit's own types as the node is drawn.
-pub fn check(root: &Value, entry: &dyn Fn(&str) -> bool) -> Result<(), Refusal> {
-    let mut ids = std::collections::BTreeSet::new();
-    let mut count = 0;
-    check_node(root, 0, &mut ids, &mut count, entry)
-}
-
-fn check_node<'a>(
-    node: &'a Value,
-    depth: usize,
-    ids: &mut std::collections::BTreeSet<&'a str>,
-    count: &mut usize,
-    entry: &dyn Fn(&str) -> bool,
-) -> Result<(), Refusal> {
+/// Check a tree's size: at most [`MAX_NODES`] nodes and [`MAX_DEPTH`] levels. It is the tree as the
+/// plugin wrote it, before [`legacy`] rewrites it, so the rows added there never make a panel too
+/// large. Everything that walks a tree does so after this.
+fn check_size(node: &Value, depth: usize, count: &mut usize) -> Result<(), Refusal> {
     if depth >= MAX_DEPTH {
         return Err(Refusal::TooDeep);
     }
@@ -145,6 +133,18 @@ fn check_node<'a>(
     if *count > MAX_NODES {
         return Err(Refusal::TooMany);
     }
+    let children = node.get("children").and_then(Value::as_array);
+    children.into_iter().flatten().try_for_each(|child| check_size(child, depth + 1, count))
+}
+
+/// Check a tree's shape before it is drawn: each control is a kit function, each prop one of its
+/// parameters, every required parameter given and every `on_*` a declared entry. The values
+/// themselves are read by the kit's own types as the node is drawn.
+fn check(root: &Value, entry: &dyn Fn(&str) -> bool) -> Result<(), Refusal> {
+    check_node(root, &mut std::collections::BTreeSet::new(), entry)
+}
+
+fn check_node<'a>(node: &'a Value, ids: &mut std::collections::BTreeSet<&'a str>, entry: &dyn Fn(&str) -> bool) -> Result<(), Refusal> {
     let object = node.as_object().ok_or(Refusal::NotANode)?;
     let name = object.get("control").and_then(Value::as_str).ok_or(Refusal::NotANode)?;
     let id = object.get("id").and_then(Value::as_str).ok_or(Refusal::NotANode)?;
@@ -157,7 +157,7 @@ fn check_node<'a>(
             "children" if export.holds_children() => {
                 let bad = || Refusal::BadValue { control: name.into(), prop: key.clone(), why: "a list of nodes".into() };
                 for child in value.as_array().ok_or_else(bad)? {
-                    check_node(child, depth + 1, ids, count, entry)?;
+                    check_node(child, ids, entry)?;
                 }
             }
             "children" => return Err(Refusal::NoChildren { control: name.into() }),
@@ -253,9 +253,11 @@ impl IntoOutcome for egui::Response {
     fn outcome(&self) -> Outcome {
         // egui also marks a change it made itself (a slider clamping a value outside its range,
         // every frame): only a change under the user's pointer or keys counts, and having the
-        // keyboard is not using it.
+        // keyboard is not using it. A screen reader sets a control without giving it the keyboard.
+        let asked = |event: &egui::Event| matches!(event, egui::Event::AccessKitActionRequest(request) if request.target_node == self.id.accesskit_id());
         let used = || {
             self.is_pointer_button_down_on()
+                || self.ctx.input(|input| input.events.iter().any(asked))
                 || self.clicked()
                 || self.drag_stopped()
                 || ((self.has_focus() || self.lost_focus()) && !self.gained_focus() && self.ctx.input(|input| input.events.iter().any(is_edit)))
@@ -270,13 +272,12 @@ impl IntoOutcome for egui::Response {
     }
 }
 
-/// Input that can edit the control with the keyboard: a key, typed or pasted text, or a screen
-/// reader's request.
+/// Input that can edit the control with the keyboard: a key, typed or pasted text.
 fn is_edit(event: &egui::Event) -> bool {
     use egui::Event;
     matches!(
         event,
-        Event::Key { pressed: true, .. } | Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Ime(_) | Event::AccessKitActionRequest(_)
+        Event::Key { pressed: true, .. } | Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Ime(_)
     )
 }
 
@@ -333,7 +334,6 @@ pub struct Call<'a, 'h> {
     export: &'static Export,
     object: &'a Map<String, Value>,
     id: &'a str,
-    depth: usize,
     out: &'a mut Out<'h>,
     /// The value's source and what was shown, once the function read it.
     value: Option<(Value, Value)>,
@@ -394,7 +394,7 @@ impl Call<'_, '_> {
     /// Draw the node's children in the layout the kit function opened.
     pub fn children(&mut self, ui: &mut egui::Ui) {
         for child in self.object.get("children").and_then(Value::as_array).into_iter().flatten() {
-            draw_node(ui, child, self.depth + 1, self.out);
+            draw_node(ui, child, self.out);
         }
     }
 
@@ -507,17 +507,14 @@ fn self_prefix(ui: &egui::Ui) -> egui::Id {
     ui.ctx().data(|data| data.get_temp::<egui::Id>(egui::Id::unique("plugin-ui-panel"))).unwrap_or(egui::Id::NULL)
 }
 
-fn draw_node(ui: &mut egui::Ui, value: &Value, depth: usize, out: &mut Out<'_>) {
+fn draw_node(ui: &mut egui::Ui, value: &Value, out: &mut Out<'_>) {
     let Some(object) = value.as_object() else { return };
     let (Some(name), Some(id)) = (object.get("control").and_then(Value::as_str), object.get("id").and_then(Value::as_str)) else { return };
     let Some(export) = export(name) else { return };
-    if depth >= MAX_DEPTH {
-        return;
-    }
     let enabled = resolve_flag(object.get("enabled"), out.host.data, true, true);
     ui.push_id(id, |ui| {
         ui.add_enabled_ui(enabled, |ui| {
-            let mut call = Call { export, object, id, depth, out, value: None };
+            let mut call = Call { export, object, id, out, value: None };
             if let Err(refusal) = (export.call)(ui, &mut call) {
                 crate::text(ui, &refusal.to_string(), crate::Text::Hint(id));
                 out.refused.get_or_insert(refusal);
@@ -538,6 +535,7 @@ pub fn package_picture(ui: &egui::Ui, path: &str) -> Option<egui::TextureHandle>
 /// tree draws the refusal instead, in the panel's hint style, and sends nothing. `version` is the
 /// panel's UI version: version 2 trees are rewritten by [`legacy`] first.
 pub fn draw(ui: &mut egui::Ui, root: &Value, version: u32, host: &Host<'_>, entry: &dyn Fn(&str) -> bool) -> Result<Vec<Fired>, Refusal> {
+    check_size(root, 0, &mut 0)?;
     let upgraded;
     let root = if version < VERSION {
         upgraded = legacy::upgrade(root, host.prefix);
@@ -550,7 +548,7 @@ pub fn draw(ui: &mut egui::Ui, root: &Value, version: u32, host: &Host<'_>, entr
     ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("plugin-ui-panel"), panel));
     ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique(("plugin-ui-pictures", panel)), host.pictures.clone()));
     let mut out = Out { host, fired: Vec::new(), refused: None };
-    draw_node(ui, root, 0, &mut out);
+    draw_node(ui, root, &mut out);
     match out.refused {
         Some(refusal) => Err(refusal),
         None => Ok(out.fired),

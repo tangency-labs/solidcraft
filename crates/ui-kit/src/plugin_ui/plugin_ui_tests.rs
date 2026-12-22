@@ -113,11 +113,6 @@ fn a_tree_outside_the_kit_is_refused_by_name() {
         Refusal::NoChildren { control: "button".into() }
     );
     assert_eq!(refused(json!({"control": "line", "id": "a", "children": [{"control": "line", "id": "a"}]})), Refusal::DuplicateId { id: "a".into() });
-    let mut deep = json!({"control": "line", "id": "leaf"});
-    for level in 0..MAX_DEPTH {
-        deep = json!({"control": "column", "id": format!("c{level}"), "children": [deep]});
-    }
-    assert_eq!(refused(deep), Refusal::TooDeep);
 }
 
 #[test]
@@ -449,4 +444,90 @@ fn a_version_2_tree_outside_its_vocabulary_is_still_refused() {
         frame(&ctx, Vec::new(), |ui| result = Some(draw(ui, &tree, 2, &host("plugin-panel:x:y", &data), &entry)));
         assert!(matches!(result, Some(Err(Refusal::BadValue { .. }))), "{tree}: {result:?}");
     }
+}
+
+/// `leaf` under as many columns as leave it on level `level` (the root is level 1).
+fn on_level(leaf: Value, level: usize) -> Value {
+    (1..level).fold(leaf, |child, at| json!({"control": "column", "id": format!("c{at}"), "children": [child]}))
+}
+
+/// A column of `count` leaves made by `leaf`: `count` + 1 nodes.
+fn column_of(count: usize, leaf: impl Fn(usize) -> Value) -> Value {
+    json!({"control": "column", "id": "all", "children": (0..count).map(leaf).collect::<Vec<_>>()})
+}
+
+/// Draw `tree` once: the refusal, or how many of its handles were published.
+fn drawn(tree: &Value, version: u32) -> Result<usize, Refusal> {
+    let host = host("plugin-panel:size:main", &data);
+    let ctx = context();
+    let mut result = Ok(Vec::new());
+    solidcraft_ui_registry::clear_handles();
+    frame(&ctx, Vec::new(), |ui| result = draw(ui, tree, version, &host, &declared));
+    result.map(|_| solidcraft_ui_registry::rects("plugin-panel:size:main:").len())
+}
+
+/// The limits count the nodes a plugin wrote, as version 2 always did. Each version 2 slider is
+/// drawn in a row of its own, which is not one of them: a panel that drew in 0.69.1 still draws.
+#[test]
+fn the_size_limits_count_the_tree_the_plugin_wrote() {
+    let label = |index: usize| json!({"control": "label", "id": format!("n{index}"), "text": "x"});
+    let slider = |index: usize| json!({"control": "slider", "id": format!("n{index}"), "label": "x", "value": 0.5});
+    let button = |index: usize| json!({"control": "button", "id": format!("n{index}"), "label": "x"});
+    // With the column that holds them: 512 nodes at most.
+    for count in [255, 256, 510, 511] {
+        assert_eq!(drawn(&column_of(count, label), 2), Ok(count), "{count} labels");
+        assert_eq!(drawn(&column_of(count, slider), 2), Ok(count), "{count} sliders");
+    }
+    for count in [512, 513] {
+        assert_eq!(drawn(&column_of(count, label), 2), Err(Refusal::TooMany), "{count} labels");
+        assert_eq!(drawn(&column_of(count, slider), 2), Err(Refusal::TooMany), "{count} sliders");
+        assert_eq!(drawn(&column_of(count, button), VERSION), Err(Refusal::TooMany), "{count} kit buttons");
+    }
+    assert_eq!(drawn(&column_of(511, button), VERSION), Ok(511));
+    for level in [MAX_DEPTH - 1, MAX_DEPTH] {
+        assert_eq!(drawn(&on_level(label(0), level), 2), Ok(1), "a label on level {level}");
+        assert_eq!(drawn(&on_level(slider(0), level), 2), Ok(1), "a slider on level {level}");
+        assert_eq!(drawn(&on_level(button(0), level), VERSION), Ok(1), "a kit button on level {level}");
+    }
+    for leaf in [label(0), slider(0)] {
+        assert_eq!(drawn(&on_level(leaf, MAX_DEPTH + 1), 2), Err(Refusal::TooDeep));
+    }
+    assert_eq!(drawn(&on_level(button(0), MAX_DEPTH + 1), VERSION), Err(Refusal::TooDeep));
+}
+
+/// Text is limited to 4096 characters in both versions, as it was.
+#[test]
+fn a_text_of_the_longest_length_still_draws() {
+    let label = |length: usize| json!({"control": "label", "id": "a", "text": "x".repeat(length)});
+    for length in [MAX_TEXT - 1, MAX_TEXT] {
+        assert_eq!(drawn(&label(length), 2), Ok(1), "{length} characters");
+    }
+    assert!(matches!(drawn(&label(MAX_TEXT + 1), 2), Err(Refusal::BadValue { .. })));
+}
+
+/// A screen reader steps a slider that doesn't have the keyboard: the change is sent, as version 2
+/// sent it.
+#[test]
+fn a_screen_readers_step_is_sent_without_the_keyboard_focus() {
+    let tree = json!({"control": "slider", "id": "depth", "label": "Depth", "min": 0, "max": 10, "step": 0.5, "value": {"bind": "/depth"}, "on_change": "set-depth"});
+    let (ctx, host) = (context(), host("plugin-panel:drill:main", &data));
+    ctx.enable_accesskit();
+    let step = |events: Vec<egui::Event>| {
+        let mut fired = Vec::new();
+        let output = frame_output(&ctx, events, |ui| fired = draw(ui, &tree, 2, &host, &declared).unwrap());
+        (fired, output)
+    };
+    let (_, output) = step(Vec::new());
+    let update = output.platform_output.accesskit_update.expect("a tree for screen readers");
+    let (target_node, _) = update.nodes.iter().find(|(_, node)| node.role() == egui::accesskit::Role::Slider).expect("the slider in it");
+    let request = egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Increment,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: *target_node,
+        data: None,
+    };
+    let (fired, _) = step(vec![egui::Event::AccessKitActionRequest(request)]);
+    assert!(ctx.memory(|memory| memory.focused()).is_none());
+    assert_eq!(fired.len(), 1, "{fired:?}");
+    assert_eq!((fired[0].id.as_str(), fired[0].entry.as_str()), ("depth", "set-depth"));
 }
