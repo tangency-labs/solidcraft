@@ -36,6 +36,7 @@ mod graphics;
 #[path = "ground_shadow_settings_tests.rs"]
 mod ground_shadow_tests;
 mod interface;
+pub(crate) mod level_key;
 mod mouse3d;
 mod navbar;
 pub(crate) mod navigation;
@@ -2107,7 +2108,9 @@ pub struct Snapshot {
     tool_cursor: bool,
     shadow: bool,
     perspective: bool,
+    style_view: (u64, u64),
     style: u8,
+    last_shaded_style: u8,
     pick_mode: solidcraft_engine::PickMode,
     agent: crate::agent_cursor::Settings,
     autosave: f64,
@@ -2139,7 +2142,9 @@ impl Snapshot {
             tool_cursor: app.ui.tool_cursor,
             shadow: app.ui.ground_shadow,
             perspective: app.ui.perspective,
+            style_view: (app.docs.current_tab(), app.docs.views.active().id),
             style: app.ui.visual_style,
+            last_shaded_style: app.ui.last_shaded_style,
             pick_mode: app.ui.pick_mode,
             agent: app.ui.agent_cursor,
             autosave: app.autosave_minutes,
@@ -2171,6 +2176,9 @@ impl Snapshot {
         // Library places change through their commands, not the dialog: Cancel keeps them too.
         let library_places = std::mem::take(&mut app.preferences.library_places);
         let my_library_folder = std::mem::take(&mut app.preferences.my_library_folder);
+        // Saved thread sizes are saved from the Thread and Hole dialogs, not this one: Cancel
+        // keeps a size saved while it was open.
+        let thread_sizes = std::mem::take(&mut app.preferences.thread_sizes);
         // The Drawn name Add Drawing Revision remembers is written outside the dialog: Cancel keeps it.
         let revision_drawn_last = std::mem::take(&mut app.preferences.revision_drawn_last);
         let library_favorites = std::mem::take(&mut app.preferences.library_favorites);
@@ -2183,6 +2191,7 @@ impl Snapshot {
         app.preferences.view_window_setups = view_window_setups;
         app.preferences.library_places = library_places;
         app.preferences.my_library_folder = my_library_folder;
+        app.preferences.thread_sizes = thread_sizes;
         app.preferences.revision_drawn_last = revision_drawn_last;
         app.preferences.library_favorites = library_favorites;
         app.preferences.library_recent = library_recent;
@@ -2208,7 +2217,12 @@ impl Snapshot {
         app.ui.tool_cursor = self.tool_cursor;
         app.ui.ground_shadow = self.shadow;
         app.ui.perspective = self.perspective;
-        app.ui.visual_style = self.style;
+        // A command can switch views with Preferences open. Cancel must never
+        // put the first view's wireframe or its return style on another view.
+        if self.style_view == (app.docs.current_tab(), app.docs.views.active().id) {
+            app.ui.visual_style = self.style;
+            app.ui.last_shaded_style = self.last_shaded_style;
+        }
         app.ui.pick_mode = self.pick_mode;
         app.ui.agent_cursor = self.agent;
         app.autosave_minutes = self.autosave;
@@ -2243,7 +2257,9 @@ impl Snapshot {
             tool_cursor,
             shadow,
             perspective,
+            style_view,
             style,
+            last_shaded_style,
             pick_mode,
             agent,
             autosave,
@@ -2265,6 +2281,7 @@ impl Snapshot {
             held.view_window_setups.clone_from(&app.preferences.view_window_setups);
             held.library_places.clone_from(&app.preferences.library_places);
             held.my_library_folder.clone_from(&app.preferences.my_library_folder);
+            held.thread_sizes.clone_from(&app.preferences.thread_sizes);
             held.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
             held.library_favorites.clone_from(&app.preferences.library_favorites);
             held.library_recent.clone_from(&app.preferences.library_recent);
@@ -2282,7 +2299,8 @@ impl Snapshot {
             && *tool_cursor == app.ui.tool_cursor
             && *shadow == app.ui.ground_shadow
             && *perspective == app.ui.perspective
-            && *style == app.ui.visual_style
+            && (*style_view != (app.docs.current_tab(), app.docs.views.active().id)
+                || (*style == app.ui.visual_style && *last_shaded_style == app.ui.last_shaded_style))
             && *pick_mode == app.ui.pick_mode
             && *agent == app.ui.agent_cursor
             && *autosave == app.autosave_minutes
@@ -2311,6 +2329,7 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.view_window_setups.clone_from(&app.preferences.view_window_setups);
     prefs.library_places.clone_from(&app.preferences.library_places);
     prefs.my_library_folder.clone_from(&app.preferences.my_library_folder);
+    prefs.thread_sizes.clone_from(&app.preferences.thread_sizes);
     prefs.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
     prefs.library_favorites.clone_from(&app.preferences.library_favorites);
     prefs.library_recent.clone_from(&app.preferences.library_recent);
@@ -4103,6 +4122,9 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
     };
     let export = rest.remove("theme_export").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut new = prepare_preferences(app, &staged, followed_theme(&staged, &follow), &serde_json::Value::Object(rest.clone()))?;
+    if let Some(key) = rest.get("level_key") {
+        level_key::check_request(app, &new, &json!({ "level_key": key }))?;
+    }
     if let Some(hex) = &legacy_accent {
         fold_legacy_accent(&mut new, hex, app.prefs_window.system_theme_dark.unwrap_or(app.ui.dark));
     }
@@ -5680,6 +5702,11 @@ fn prepare_preferences(
     // Roll key does nothing (`decide_orbit_roll`), and Preferences greys the clash out.
     if FreeOrbitKey::parse(&new.roll_key).is_none() {
         return Err("`roll_key` must be none, alt or ctrl".into());
+    }
+    // Likewise a key something else has is allowed here: that one wins and the Keep level key does
+    // nothing (`level_key::active`). A request that names the key is refused (`check_request`).
+    if level_key::LevelKey::parse(&new.level_key).is_none() {
+        return Err("`level_key` must be none, alt, ctrl or the name of a key, such as K, 7 or Space".into());
     }
     if MiddleDoubleClick::parse(&new.middle_double_click).is_none() {
         return Err("`middle_double_click` must be home, fit or off".into());
@@ -12026,6 +12053,33 @@ mod tests {
         assert_eq!(super::lenient(&json!({"display_quality": "ultra"})).display_quality, "ultra");
         super::defaults(&mut app, super::PAGE_GRAPHICS);
         assert_eq!(app.preferences.display_quality, "normal");
+    }
+
+    #[test]
+    fn cancelling_preferences_keeps_each_views_wireframe_return_style() {
+        use serde_json::json;
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        let first = app.docs.views.active().id;
+        app.run("view.visual_style", json!({"style":"shaded"})).unwrap();
+        app.run("view.wireframe", json!({"on":true})).unwrap();
+        let second = crate::documents::view_duplicate(&mut app, first).unwrap();
+        app.run("view.visual_style", json!({"style":"shaded_with_hidden_edges"})).unwrap();
+        app.run("view.wireframe", json!({"on":true})).unwrap();
+        app.run("tab.view.activate", json!({"id":first})).unwrap();
+        let snapshot = super::Snapshot::take(&app);
+        app.run("tab.view.activate", json!({"id":second})).unwrap();
+        snapshot.restore_other_preferences(&mut app).unwrap();
+        assert_eq!(app.ui.visual_style, 2);
+        app.run("view.wireframe", json!({})).unwrap();
+        assert_eq!(app.ui.visual_style, 3);
+
+        app.run("tab.view.activate", json!({"id":first})).unwrap();
+        let snapshot = super::Snapshot::take(&app);
+        app.run("view.visual_style", json!({"style":"shaded_with_hidden_edges"})).unwrap();
+        app.run("view.wireframe", json!({"on":true})).unwrap();
+        snapshot.restore_other_preferences(&mut app).unwrap();
+        app.run("view.wireframe", json!({})).unwrap();
+        assert_eq!(app.ui.visual_style, 1);
     }
 
     /// #17689: the tolerance heal is on by default, a saved choice reads back as saved, and the

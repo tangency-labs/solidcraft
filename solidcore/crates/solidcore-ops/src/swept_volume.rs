@@ -68,6 +68,10 @@ fn stopped() -> Error {
     }
 }
 
+/// Why a body with an open side, or of several solids, is refused.
+const NOT_ONE_SOLID: &str =
+    "swept volume: the body is not one closed solid (as where a face of it is missing)";
+
 /// Why the kernel's extrusion of a swept region is refused, where it gives no reason itself.
 const NOT_EXTRUDED: &str = "swept volume: the kernel does not extrude the region the section sweeps (as where a hole or a gap in it is close to the tolerance)";
 
@@ -1145,12 +1149,15 @@ pub fn swept_volume_along(body: &Body, path: &[PathPiece]) -> Result<Body> {
     crate::boolean::union_all(swept)
 }
 
+/// Whether `record` holds one bounded region of material (a sheet bounds none).
+fn one_material(record: &Record) -> bool {
+    record.regions.iter().skip(1).filter(|r| !r.void).count() == 1
+}
+
 /// The ball a body is, if it is one: a solid (one bounded region of material) whose every face
 /// is on one sphere (the same centre and radius in the record), as its `(centre, radius)`.
 fn ball_of(record: &Record) -> Option<([f64; 3], f64)> {
-    // a solid: one bounded region of material (a spherical sheet bounds none)
-    let material = record.regions.iter().skip(1).filter(|r| !r.void).count();
-    if material != 1 {
+    if !one_material(record) {
         return None;
     }
     let mut found: Option<([f64; 3], f64)> = None;
@@ -1271,8 +1278,8 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
 /// some 1e-4 mm wide and 2e-4 mm deep). A caller such a slit matters to must look for it.
 ///
 /// # Errors
-/// - [`Error::Unsupported`] with the reason: a body other than a ball or such a prism (its
-///   envelope under such a motion is not built yet), a motion that does not move a ball, a
+/// - [`Error::Unsupported`] with the reason: a body that is not one closed solid, one other than
+///   a ball or such a prism (its envelope under such a motion is not built yet), a motion that does not move a ball, a
 ///   path that does not fit, a section the kernel refuses, loops not shown to bound what the
 ///   section sweeps, a region the kernel does not extrude (a hole in it close to the
 ///   tolerance), and those of [`swept_volume_along_curve`] (a prism the motion does not
@@ -1289,7 +1296,7 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
         return swept_volume_along_curve(body, &[sweep_curve(&path)?]);
     }
     // a prism moved in the plane of its section: that section's swept region, extruded
-    swept_prism(&record, &rigid, unsupported_moved)
+    swept_prism(body, &record, &rigid, unsupported_moved)
 }
 
 /// The swept volume of `body` carried rigidly by a frame along the plane curve `path` from its
@@ -1305,7 +1312,8 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
 /// region may be closed up without a refusal or any other sign, as there.
 ///
 /// # Errors
-/// - [`Error::Unsupported`] with the reason: a body other than such a prism, a curve that is not
+/// - [`Error::Unsupported`] with the reason: a body that is not one closed solid, one other than
+///   such a prism, a curve that is not
 ///   a line or NURBS, does not lie in a plane square to `up` or whose tangent vanishes, loops
 ///   that do not close;
 /// - those of [`Body::to_record`] and [`crate::prism::extrude_planar_regions`].
@@ -1328,7 +1336,7 @@ pub fn swept_volume_framed(body: &Body, path: &crate::sweep::Curve, up: [f64; 3]
     };
     let framed = kernel::moves::Framed::new(degree, &knots, &points, up).map_err(refused)?;
     let (record, _) = body.to_record()?;
-    swept_prism(&record, &framed, unsupported_framed)
+    swept_prism(body, &record, &framed, unsupported_framed)
 }
 
 fn unsupported_framed() -> Error {
@@ -1337,14 +1345,21 @@ fn unsupported_framed() -> Error {
     )
 }
 
-/// The swept volume of the prism `record` moved in the plane of its section by `moves`: the
+/// The swept volume of the prism `body`, its record `record`, moved in the plane of its section by `moves`: the
 /// section's swept region, its loops the kernel's ([`kernel::planar::region_loops_of`]),
-/// extruded between the prism's ends. `unsupported` for a body that is no such prism.
+/// extruded between the prism's ends. `unsupported` for a solid that is no such prism; a body that
+/// is not one closed solid is refused as that.
 fn swept_prism(
+    body: &Body,
     record: &Record,
     moves: &dyn kernel::moves::Rigid,
     unsupported: fn() -> Error,
 ) -> Result<Body> {
+    // the prism is read from its planes and one end's corners: with a wall missing they are the
+    // same, and it would be swept as if it were filled
+    if !(one_material(record) && body.is_manifold_solid()?) {
+        return Err(Error::Unsupported(NOT_ONE_SOLID));
+    }
     let mut faces = Vec::with_capacity(record.faces.len());
     for face in &record.faces {
         let Some(Loop::Edges { edges }) = face.loops.first() else {
