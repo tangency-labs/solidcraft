@@ -528,6 +528,7 @@ struct RibPath {
     points: Vec<Vec2>,
     adjusted: Option<Vec<(Seg2, usize)>>,
     extend: [bool; 2],
+    fill: [bool; 2],
 }
 
 fn exact_rib_segments(ss: &SolvedSketch, ids: &[String], link: f64) -> Option<Vec<(Seg2, usize)>> {
@@ -562,8 +563,11 @@ fn exact_rib_segments(ss: &SolvedSketch, ids: &[String], link: f64) -> Option<Ve
 
 fn rib_path(st: &ModelState, ss: &SolvedSketch, ids: &[String], ends: [(RibEndMode, f64); 2], extend: bool) -> Result<RibPath> {
     let extend = ends.map(|(mode, _)| extend && mode == RibEndMode::Auto);
+    // The wedge fill reaches past a tip to meet a nearby wall. Only Automatic
+    // and a support in contact allow it to move the chosen stop.
+    let fill = ends.map(|(mode, gap)| mode == RibEndMode::Auto || mode == RibEndMode::Support && gap == 0.);
     if ends.iter().all(|(mode, _)| matches!(mode, RibEndMode::Auto | RibEndMode::Sketch)) {
-        return Ok(RibPath { points: chain_points(ss, ids)?, adjusted: None, extend });
+        return Ok(RibPath { points: chain_points(ss, ids)?, adjusted: None, extend, fill });
     }
     let path = exact_rib_segments(ss, ids, 1e-5).ok_or_else(|| DocError::Invalid("the rib curves are not connected end to end".into()))?;
     let trim = |(mode, offset), start| -> Result<f64> {
@@ -586,7 +590,7 @@ fn rib_path(st: &ModelState, ss: &SolvedSketch, ids: &[String], ends: [(RibEndMo
     let adjusted = cad_geom::profile::trim_open_path(&path, [trim(start, true)?, trim(end, false)?])
         .ok_or_else(|| DocError::Invalid("the rib needs an open path longer than the two end trims".into()))?;
     let points = chain_samples(adjusted.iter().map(|(seg, _)| seg))?;
-    Ok(RibPath { points, adjusted: Some(adjusted), extend })
+    Ok(RibPath { points, adjusted: Some(adjusted), extend, fill })
 }
 
 /// A rib wall: the band swept from the curves across the plane by `depth` (or to the body),
@@ -603,7 +607,7 @@ fn rib_tool(
     whole_curves: bool,
     symmetric: bool,
 ) -> Result<Traced> {
-    let RibPath { points: mut pts, adjusted, extend: automatic } = path;
+    let RibPath { points: mut pts, adjusted, extend: automatic, fill: [fill_start, fill_end] } = path;
     let extend = automatic.contains(&true);
     // The curves as drawn, from where `pts` starts, before its ends are run on.
     let drawn = pts.first().copied().zip(pts.last().copied());
@@ -795,7 +799,9 @@ fn rib_tool(
     let ends = |wall: &[(Vec2, f64)]| -> (Vec<Vec2>, Vec<Vec2>) {
         let (Some(&(q0, h0)), Some(&(q1, h1))) = (wall.first(), wall.last()) else { return (Vec::new(), Vec::new()) };
         let (dir0, dir1) = cad_geom::vec_geom::end_directions(&along, chord);
-        (end_fill(q0, h0, dir0), end_fill(q1, h1, dir1))
+        let start = if fill_start { end_fill(q0, h0, dir0) } else { Vec::new() };
+        let end = if fill_end { end_fill(q1, h1, dir1) } else { Vec::new() };
+        (start, end)
     };
     if symmetric {
         // Both sides, each to its own next face: one band about the curves, its ends square. A

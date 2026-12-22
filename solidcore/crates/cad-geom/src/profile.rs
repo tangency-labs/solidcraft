@@ -1600,6 +1600,31 @@ pub fn path_end_ray(
     Some((plane.to_world(point), plane.dir_to_world(direction)))
 }
 
+/// A large conic weight concentrates almost all the motion near the endpoints,
+/// where a fixed quadrature can miss it. Splitting renormalizes the weights.
+/// Check the estimate against the two halves and the chord, bounding the work
+/// to eight levels even for degenerate inputs.
+fn trim_length(segment: &Seg2) -> f64 {
+    fn refine(s: &Seg2, estimate: f64, depth: u8) -> f64 {
+        if depth == 0 || !estimate.is_finite() {
+            return estimate;
+        }
+        let (a, b) = s.split_at(0.5);
+        let (left, right) = (a.length(), b.length());
+        let sum = left + right;
+        let tolerance = 1e-11 * sum.max(1.);
+        if (sum - estimate).abs() <= tolerance && sum + tolerance >= s.start().dist(s.end()) {
+            return sum;
+        }
+        refine(&a, left, depth - 1) + refine(&b, right, depth - 1)
+    }
+
+    match segment {
+        Seg2::Conic { .. } => refine(segment, segment.length(), 8),
+        _ => segment.length(),
+    }
+}
+
 /// Trim an open path by arc length at its two ends. A negative distance adds
 /// a straight tangent. The retained pieces keep their curve index. No path
 /// remains when the two inward trims consume its length.
@@ -1622,7 +1647,7 @@ pub fn trim_open_path(
         let (mut lo, mut hi) = (0., 1.);
         for _ in 0..52 {
             let mid = 0.5 * (lo + hi);
-            if s.part(0., mid).length() < distance {
+            if trim_length(&s.part(0., mid)) < distance {
                 lo = mid;
             } else {
                 hi = mid;
@@ -1636,15 +1661,15 @@ pub fn trim_open_path(
     if !start.is_finite() || !end.is_finite() || a.dist(b) <= 1e-6 {
         return None;
     }
-    let total: f64 = path.iter().map(|(seg, _)| seg.length()).sum();
+    let lengths: Vec<_> = path.iter().map(|(seg, _)| trim_length(seg)).collect();
+    let total: f64 = lengths.iter().sum();
     let (from, to) = (start.max(0.), total - end.max(0.));
     if !total.is_finite() || to - from <= crate::sketch::DIRECTION_EPS {
         return None;
     }
     let mut kept = Vec::new();
     let mut at = 0.;
-    for (segment, id) in path {
-        let length = segment.length();
+    for ((segment, id), length) in path.iter().zip(lengths) {
         let next = at + length;
         if next.min(to) > at.max(from) {
             let lo = if from <= at {
@@ -1685,6 +1710,26 @@ pub fn trim_open_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trim_open_path_resolves_a_heavily_weighted_conic() {
+        let curve = Seg2::Conic {
+            a: Vec2::ZERO,
+            apex: Vec2::new(0., 10.),
+            b: Vec2::new(10., 10.),
+            w: 1000.,
+        };
+        let path = [(curve, 0)];
+        // Each coordinate increases. Up to the midpoint (d, 10-d) the length
+        // lies between its vertical rise 10-d and its Manhattan distance 10.
+        // After 10 mm we have passed that point by at most d.
+        let d = 5. / 1001.;
+        let kept = trim_open_path(&path, [10., 0.]).unwrap();
+        let p = kept[0].0.start();
+        assert!((d..=2. * d).contains(&p.x) && p.y >= 10. - d, "{p:?}");
+        assert!(trim_open_path(&path, [9.99, 9.99]).is_some());
+        assert!(trim_open_path(&path, [10., 10.]).is_none());
+    }
 
     #[test]
     fn trim_open_path_crosses_spans_and_keeps_the_arc() {
