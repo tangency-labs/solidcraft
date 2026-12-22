@@ -2234,7 +2234,7 @@ mod tests {
 
     /// Saving and opening a design frame it by its bodies' boxes, read their edges and find the hole a
     /// point lies on: a held body answers each from its kernel (its tight box, its edges on the
-    /// exact curves it gives, the cylinder it gives with its side from the mesh) as solidcore
+    /// exact curves it gives, and the cylinder's boundary extent and side) as solidcore
     /// answers from the record, with no record made. Holes along z and along x (the axis turned
     /// to point the way solidcore's reading points it).
     #[test]
@@ -2257,6 +2257,11 @@ mod tests {
             assert_eq!(held.edge_faces_and_points(), solid.edge_faces_and_points(), "{what}");
             for p in probes {
                 assert_eq!(crate::cylinder_face_at(&held, p), crate::cylinder_face_at(&solid, p), "{what}: at {p:?}");
+            }
+            for face in 0..solid.face_count() {
+                let expected = crate::cylinder_face(&solid, face);
+                assert_eq!(expected.is_some(), matches!(crate::face_surface(&solid, face), Some(crate::FaceSurface::Cylinder { .. })));
+                assert_eq!(crate::cylinder_face(&held, face), expected, "{what}: face {face}");
             }
             assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
         }
