@@ -617,6 +617,76 @@ pub(super) fn clear_void_side_orientations(
     Ok(())
 }
 
+/// The orientation of the void-side face use of the offset of every face the operation does
+/// not move, for [`only_hollows_left`]: that of its source face use in `original`, as
+/// [`mark_void_side_orientations`] marks it for the winding.
+///
+/// # Errors
+/// Those of the face use queries.
+pub(super) fn void_sides_of_unmoved(
+    exec: &OffsetExecutive,
+    original: &Brep,
+) -> Result<BTreeMap<FaceId, OrientType>> {
+    let mut sides = BTreeMap::new();
+    for orig_fu in exec.faceuse_to_faces.all_firsts() {
+        let Some(face) = original.faceuse(orig_fu)?.face else {
+            continue;
+        };
+        if exec.moved_faces.contains(&face) {
+            continue;
+        }
+        let orient = eu::faceuse_orientation(original, orig_fu)?;
+        for off_face in exec.faceuse_to_faces.seconds(orig_fu) {
+            sides.entry(off_face).or_insert(orient);
+        }
+    }
+    Ok(sides)
+}
+
+/// Whether `result` is only hollows of the body turned inside out: every face it has is one the
+/// operation did not move, with its void side (`sides`, from [`void_sides_of_unmoved`]) in a
+/// region that is no void and its other side in one that is.
+///
+/// Where the offset's outer skin does not close, `make_manifold` drops all of it, since both
+/// sides of its faces are one region. A hollow of the body is closed on its own, so it is left
+/// alone, and with nothing round it its inside is the finite region that is kept: the body
+/// would be the hollow, filled, and the part gone. A hollow that a moved face passed whole is
+/// turned inside out too, but the body's own skin is still there beside it.
+///
+/// # Errors
+/// Those of the face, face use, shell and region queries.
+pub(super) fn only_hollows_left(
+    result: &Brep,
+    sides: &BTreeMap<FaceId, OrientType>,
+) -> Result<bool> {
+    let void = |shell| -> Result<Option<bool>> {
+        let Some(region) = result.shell(shell)?.region else {
+            return Ok(None);
+        };
+        Ok(Some(result.region(region)?.is_void != 0))
+    };
+    let faces = bp1::faces(result, None)?;
+    for &f in &faces {
+        let (Some(&side), (Some(a), Some(b))) = (sides.get(&f), face_p2::faceuses(result, f)?)
+        else {
+            return Ok(false);
+        };
+        let (a, b) = (result.faceuse(a)?, result.faceuse(b)?);
+        let (open, solid) = if a.orientation == side {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let (Some(open), Some(solid)) = (open.shell, solid.shell) else {
+            return Ok(false);
+        };
+        if void(open)? != Some(false) || void(solid)? != Some(true) {
+            return Ok(false);
+        }
+    }
+    Ok(!faces.is_empty())
+}
+
 /// Computes the exact integer winding number `W(R)` of every region of `result` from
 /// `infinite_region` (`W = 0`) using each face's carried [`ids::OFFSET_VOID_ORIENT`] tag, and
 /// returns the regions with `W(R) > 0` (material).
