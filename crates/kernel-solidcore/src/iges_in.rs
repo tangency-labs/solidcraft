@@ -1684,6 +1684,8 @@ fn note_free_wireframe(t: &mut Tr, seqs: &[usize]) {
             continue;
         }
         match de.typ {
+            // Copious data drawn on a view: centre lines, section hatching and witness lines.
+            106 if matches!(de.form, 20 | 21 | 31..=38 | 40) => notes += 1,
             100 | 102 | 104 | 106 | 110 | 112 | 126 | 130 => curves += 1,
             116 => points += 1,
             202..=230 => notes += 1,
@@ -1698,7 +1700,10 @@ fn note_free_wireframe(t: &mut Tr, seqs: &[usize]) {
             .into_iter()
             .flatten()
             .collect();
-    t.warn(format!("{} not read: IGES import reads solids and surfaces (the first is {})", parts.join(", "), t.describe(first)));
+    // One line for the whole file, kept past the cap on warnings: a file with that many is the one
+    // whose missing geometry most needs saying.
+    let note = format!("{} not read: IGES import reads solids and surfaces (the first is {})", parts.join(", "), t.describe(first));
+    t.warnings.push(note);
 }
 
 /// Sew surfaces within their owning group, keeping different parts separate.
