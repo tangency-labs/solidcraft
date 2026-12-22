@@ -8354,7 +8354,10 @@ fn multi_target_join_batches_same_target_apart_tools_and_keeps_sheet_identity() 
 /// Snapshot of a model's evaluated state for verifying cached incremental replay matches a cold
 /// `no_cache` evaluation identically (bodies, volume, exact bounds via `m.bbox`, face counts, face
 /// names, cosmetic threads, body counter, and resolved named face points).
-fn full_eval_snapshot(model: &Model) -> (Vec<(String, u64, i64, [i64; 6], usize, Vec<String>)>, Vec<ThreadInfo>, usize, Vec<(u64, Vec<[u64; 3]>)>) {
+/// What [`full_eval_snapshot`] compares of a model.
+type EvalSnapshot = (Vec<(String, u64, i64, [i64; 6], usize, Vec<String>)>, Vec<ThreadInfo>, usize, Vec<(u64, Vec<[u64; 3]>)>);
+
+fn full_eval_snapshot(model: &Model) -> EvalSnapshot {
     let st = model.state();
     let bodies = st
         .bodies
@@ -13061,6 +13064,7 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 leave: [None, None],
                 continuity: [kernel::Continuity::G0; 2],
                 rails_leaning: false,
+                measured_spacing: true,
             },
             None,
         )
@@ -13156,6 +13160,7 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 sampled_ends: false,
                 sampled_sections: false,
                 rails_leaning: false,
+                measured_spacing: true,
             },
             None,
         )
@@ -14300,6 +14305,7 @@ fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2])
                 leave,
                 continuity: [kernel::Continuity::G0; 2],
                 rails_leaning: false,
+                measured_spacing: true,
             },
             None,
         )
@@ -15429,6 +15435,7 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
         import_report: None,
         repair: None,
         lost_projections: None,
+        refused_faces: None,
         ms: 1.0,
         state: Change::Import(ImportChange {
             bodies: Arc::from(Vec::new()),
@@ -15467,6 +15474,7 @@ fn kept_results_are_bounded_by_bytes() {
         import_report: None,
         repair: None,
         lost_projections: None,
+        refused_faces: None,
         ms: 1.0,
         state: Arc::new(ModelState::default()),
         unchecked: None,
@@ -15497,6 +15505,7 @@ fn rebuilt_kept_results_share_one_byte_budget() {
         import_report: None,
         repair: None,
         lost_projections: None,
+        refused_faces: None,
         ms: 1.0,
         state: Arc::new(ModelState::default()),
         unchecked: None,
@@ -15534,6 +15543,7 @@ fn a_rename_gives_the_bytes_it_forgets_back_to_the_shared_budget() {
         import_report: None,
         repair: None,
         lost_projections: None,
+        refused_faces: None,
         ms: 1.0,
         state: Arc::new(ModelState::default()),
         unchecked: None,
@@ -15996,6 +16006,23 @@ fn eval_cut_join_and_certified_retry_stay_identical_without_quadratic_body_scans
         assert_eq!(notes(&fast), notes(&certified));
         assert!(fast.results.last().unwrap().error.is_some());
     });
+}
+
+/// A fast run's refusal that listed faces is the result in place of the certified run's only where
+/// the certified run failed and says less (no list of its own). A certified success, a list of its
+/// own, a panic the kernel caught, a run it stopped before answering (cancelled or out of fuel, the
+/// `Stopped` its error no longer says) and a cancelled job each stand: the stop is the reason the
+/// certified run gave no refusal, not a refusal that says less.
+#[test]
+fn a_fast_refusal_stands_in_only_for_a_certified_failure_that_says_less() {
+    let failed: std::result::Result<(), kernel::KernelError> = Err(kernel::KernelError::Failed("pull side: solidcore failed".into()));
+    assert!(super::fast_refusal_stands(&failed, false, false, false), "a failure with no list says less");
+    assert!(!super::fast_refusal_stands(&Ok::<(), kernel::KernelError>(()), false, false, false), "a certified success stands");
+    assert!(!super::fast_refusal_stands(&failed, true, false, false), "a certified list of its own stands");
+    let panicked: std::result::Result<(), kernel::KernelError> = Err(kernel::KernelError::Internal("caught".into()));
+    assert!(!super::fast_refusal_stands(&panicked, false, false, false), "a caught panic stands");
+    assert!(!super::fast_refusal_stands(&failed, false, true, false), "a stopped run stands");
+    assert!(!super::fast_refusal_stands(&failed, false, false, true), "a cancelled job stands");
 }
 
 #[test]
@@ -21244,23 +21271,40 @@ fn twin_edit(g: &TwinScene, what: &str) -> Document {
     d
 }
 
-/// The model takes `d` and is the one a fresh evaluation of `d` makes, notes and errors included.
-fn twin_step(label: &str, d: &Document, model: &mut Model) {
-    model.evaluate(d);
-    twin_same(label, d, model);
+/// The errors and warnings of a model's features: name, error, warning.
+type TwinNotes = Vec<(String, Option<String>, Option<String>)>;
+
+fn twin_notes(model: &Model) -> TwinNotes {
+    model.results.iter().filter(|r| r.error.is_some() || r.warning.is_some()).map(|r| (r.name.clone(), r.error.clone(), r.warning.clone())).collect()
+}
+
+/// What a fresh evaluation of a document makes. A test that comes back to a document it had
+/// before keeps this: the screws' modelled threads take seconds to evaluate.
+struct TwinFresh {
+    notes: TwinNotes,
+    snapshot: EvalSnapshot,
+}
+
+impl TwinFresh {
+    fn of(d: &Document) -> TwinFresh {
+        let cold = cold_model(d);
+        TwinFresh { notes: twin_notes(&cold), snapshot: full_eval_snapshot(&cold) }
+    }
+
+    /// The face names of the body `body`.
+    fn names(&self, body: &str) -> &[String] {
+        self.snapshot.0.iter().find(|b| b.0 == body).map(|b| b.5.as_slice()).unwrap_or_default()
+    }
+
+    /// `model` is the one the fresh evaluation made, notes and errors included.
+    fn same(&self, label: &str, model: &Model) {
+        assert_eq!(twin_notes(model), self.notes, "{label}: notes");
+        assert!(full_eval_snapshot(model) == self.snapshot, "{label}: the kept model differs from a fresh evaluation");
+    }
 }
 
 fn twin_same(label: &str, d: &Document, model: &Model) {
-    let cold = cold_model(d);
-    let notes = |m: &Model| {
-        m.results
-            .iter()
-            .filter(|r| r.error.is_some() || r.warning.is_some())
-            .map(|r| (r.name.clone(), r.error.clone(), r.warning.clone()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(notes(model), notes(&cold), "{label}: notes");
-    assert!(full_eval_snapshot(model) == full_eval_snapshot(&cold), "{label}: the kept model differs from a fresh evaluation");
+    TwinFresh::of(d).same(label, model);
 }
 
 /// Twin screws with the same thread in the same place, before the screw and the tube it stands in,
@@ -21271,28 +21315,38 @@ fn twin_same(label: &str, d: &Document, model: &Model) {
 #[test]
 fn a_thread_named_beside_twin_screws_matches_a_fresh_evaluation_after_each_change() {
     let g = twin_scene(2);
-    let names = |d: &Document| twin_names(d, "Screw");
+    let start = TwinFresh::of(&g.doc);
+    let swapped_doc = twin_edit(&g, "twins swapped");
+    let swapped = TwinFresh::of(&swapped_doc);
     // The neighbours do take part: other names without them, other names in the other order.
     let mut bare = g.doc.clone();
     for (screw, thread) in &g.twins {
         bare.feature_mut(*screw).unwrap().suppressed = true;
         bare.feature_mut(*thread).unwrap().suppressed = true;
     }
-    assert_ne!(names(&g.doc), names(&bare), "the twins name the thread's faces");
-    assert_ne!(names(&g.doc), names(&twin_edit(&g, "twins swapped")), "the order of the twins is what names them");
+    assert!(!start.names("Screw").is_empty(), "the screw has named faces");
+    assert_ne!(start.names("Screw"), twin_names(&bare, "Screw"), "the twins name the thread's faces");
+    assert_ne!(start.names("Screw"), swapped.names("Screw"), "the order of the twins is what names them");
 
     let mut model = Model::new();
-    twin_step("first evaluation", &g.doc, &mut model);
+    let step = |label: &str, d: &Document, fresh: &TwinFresh, model: &mut Model| {
+        model.evaluate(d);
+        fresh.same(label, model);
+    };
+    step("first evaluation", &g.doc, &start, &mut model);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
-    for what in ["twins swapped", "first twin thread changed", "first twin suppressed", "screw first", "tube suppressed"] {
-        twin_step(what, &twin_edit(&g, what), &mut model);
-        twin_step(&format!("{what}, and back"), &g.doc, &mut model);
+    step("twins swapped", &swapped_doc, &swapped, &mut model);
+    step("twins swapped, and back", &g.doc, &start, &mut model);
+    for what in ["first twin thread changed", "first twin suppressed", "screw first", "tube suppressed"] {
+        let d = twin_edit(&g, what);
+        step(what, &d, &TwinFresh::of(&d), &mut model);
+        step(&format!("{what}, and back"), &g.doc, &start, &mut model);
     }
     // Saved, opened, then changed.
     let saved = model.saved(&g.doc).unwrap();
     let mut reopened = Model::adopt(&g.doc, &saved).unwrap();
-    twin_step("opened", &g.doc, &mut reopened);
-    twin_step("opened, twins swapped", &twin_edit(&g, "twins swapped"), &mut reopened);
+    step("opened", &g.doc, &start, &mut reopened);
+    step("opened, twins swapped", &swapped_doc, &swapped, &mut reopened);
 }
 
 /// The same with the screw and its neighbours in different parts, on several cores: a first
