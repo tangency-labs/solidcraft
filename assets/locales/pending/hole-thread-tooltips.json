@@ -1,0 +1,11 @@
+{
+  "en": {
+    "thread.automatic_tip": "Keep the size in step with the hole: a designation made by this dialog follows the hole's diameter. Turn it off to keep the designation you typed.",
+    "thread.class_tip": "The tolerance class of the thread, such as 6H for an internal metric thread or 6g for an external one. None leaves it unspecified.",
+    "thread.designation_tip": "The thread's name as written on a drawing, such as M8, M8x1 or 1/4-20 UNC. Type it here or pick a size above; the series, size and pitch follow it.",
+    "thread.extent_tip": "How far along the hole the thread runs: a given length, the whole hole, or up to a chosen face.",
+    "thread.modeled_tip": "Cut the thread's helix into the body. Off, the hole is made at the thread's tap drill size and the thread is only noted on it, which is much quicker to rebuild.",
+    "thread.series_tip": "The standard the thread belongs to, such as ISO metric or UNC. The series decides which sizes the Size list offers.",
+    "thread.size_tip": "The nominal size of the thread in the chosen series, for example M8 for a metric thread. Its pitch and tap drill follow from it."
+  }
+}
