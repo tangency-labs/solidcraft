@@ -803,6 +803,11 @@ fn normal_web_extends_a_spline_on_the_rim_along_both_tangents() {
         let probes = [Vec3::new(x, y, 23.0), Vec3::new(x, y, 27.0), Vec3::new(x, y + 1.5, 23.0)];
         assert_eq!(tray.classify_points(&probes).unwrap(), [Inside, Inside, Outside]);
     }
+    // Both ends stand above the tray rim, where the end faces remain exposed.
+    let tips = [Vec3::new(-28.0, -3.0, 27.0), Vec3::new(28.0, 3.0, 27.0)];
+    let names = solidcraft_doc::naming::face_names_at(&state, &tips);
+    assert!(names[0].ends_with(":wall:s1:start"), "{names:?}");
+    assert!(names[1].ends_with(":wall:s1:end"), "{names:?}");
 }
 
 /// A rib meets a face that curves across its thickness along both of its faces, not only on its

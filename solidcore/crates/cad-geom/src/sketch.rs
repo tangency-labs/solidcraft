@@ -425,6 +425,8 @@ pub fn plane_dir_to_world(p: &Plane, d: Vec2) -> Vec3 {
 pub struct OpenEndRay {
     /// Origin and direction in space, for intersecting the ray with a solid.
     pub origin: Vec3,
+    /// True at the curve's drawn start, even when the chain traverses it backwards.
+    pub at_start: bool,
     /// The direction leading away from the original chain.
     pub direction: Vec3,
     plane: Plane,
@@ -440,7 +442,8 @@ impl OpenEndRay {
             return None;
         }
         let (head, tail) = (curve.first()?, curve.last()?);
-        let tangent = if len2d(seg_start(head) - tip) < len2d(seg_end(tail) - tip) {
+        let at_start = len2d(seg_start(head) - tip) < len2d(seg_end(tail) - tip);
+        let tangent = if at_start {
             seg_end_tangent(&seg_reversed(head))
         } else {
             seg_end_tangent(tail)
@@ -449,6 +452,7 @@ impl OpenEndRay {
         let direction = plane_dir_to_world(&plane, tangent);
         (origin.is_finite() && direction.is_finite()).then_some(Self {
             origin,
+            at_start,
             direction,
             plane,
             tip,
@@ -1030,6 +1034,8 @@ mod tests {
         let curve = [Seg2::Line { a, b }];
         assert!(OpenEndRay::new(plane, a, a, &curve).is_none());
         let mut ray = OpenEndRay::new(plane, a, b, &curve).unwrap();
+        assert!(ray.at_start);
+        assert!(!OpenEndRay::new(plane, b, a, &curve).unwrap().at_start);
         assert_eq!(ray.origin, Vec3::new(2., 4., 2.));
         assert_eq!(ray.direction, -Vec3::Z);
         for d in [5., 0., -1., 3., 4.] {

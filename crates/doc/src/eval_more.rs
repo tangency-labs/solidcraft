@@ -911,16 +911,21 @@ fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f
 /// Run each free end along its sketch tangent to the nearest solid face. Keep the
 /// extension as a line beside the original geometry so extending a spline does not
 /// replace its offsets with the sampled outline. Use the same ends for depth probes.
-fn normal_rib_extensions(st: &ModelState, ss: &SolvedSketch, ids: &[String], pts: &mut Vec<Vec2>) -> Result<Vec<Seg2>> {
+fn normal_rib_extensions(st: &ModelState, ss: &SolvedSketch, thin: &mut crate::lineage::ThinWallRoles, pts: &mut Vec<Vec2>) -> Result<Vec<Seg2>> {
     let mut extensions = Vec::new();
     let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else { return Ok(extensions) };
+    let ids = &thin.curves;
     for (start, tip, other, id) in [(true, first, last, ids.first()), (false, last, first, ids.last())] {
-        let Some(ci) = id.and_then(|id| ss.sketch.curve_index(id)) else { continue };
+        let Some(id) = id else { continue };
+        let Some(ci) = ss.sketch.curve_index(id) else { continue };
         let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
         let Some(ray) = cad_geom::sketch::OpenEndRay::new(ss.plane, tip, other, &segs) else { continue };
+        let at_start = ray.at_start;
         let solids = st.bodies.iter().map(|b| &b.body).filter(|b| !b.is_mesh() && !b.is_surface());
         if let Some(line) = kernel::open_end_extension(solids, ray)? {
             let end = line.end();
+            // The ray always points out. Face names follow the drawn curve instead.
+            thin.extensions.push((id.clone(), if at_start { line.reversed() } else { line }));
             extensions.push(line);
             if start {
                 pts.insert(0, end);
@@ -949,7 +954,9 @@ fn rib_tool_normal(
     symmetric: bool,
 ) -> Result<Traced> {
     let mut pts = chain_points(ss, ids)?;
-    let extensions = if extend { normal_rib_extensions(st, ss, ids, &mut pts)? } else { Vec::new() };
+    let half = t / 2.0;
+    let mut thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: [half, half], extensions: Vec::new(), owners: Vec::new() };
+    let extensions = if extend { normal_rib_extensions(st, ss, &mut thin, &mut pts)? } else { Vec::new() };
     let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
     if !(len > 1e-9) {
         return Err(DocError::Invalid("a zero-length rib curve".into()));
@@ -1033,10 +1040,8 @@ fn rib_tool_normal(
         };
         if sign > 0.0 { (0.0, h, probes) } else { (-h, 0.0, probes) }
     };
-    let half = t / 2.0;
     // Its walls lie half the thickness beside its curves: named as a thin extrude's are, by the
     // curve and the side (#20622). Its ends are the extrude's caps.
-    let mut thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: [half, half], owners: Vec::new() };
     if whole_curves && let Some((region, owners)) = exact_rib_band(ss, ids, half, &extensions) {
         // The offset pieces of one free-form curve on one side are one wall; lines and arcs
         // join as Extrude's do.

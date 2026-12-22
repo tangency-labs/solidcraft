@@ -566,7 +566,7 @@ impl ExactSketchCurves<'_> {
     /// curve under them. Every curve the side runs along and overlaps names it (the first its
     /// name, the others aliases), in the sketch's order; empty when it is parallel to none, or
     /// its distance is not one of the wall's.
-    pub(crate) fn find_offset(&self, generated: &Seg2, curves: &[String], distances: [f64; 2]) -> Vec<String> {
+    pub(crate) fn find_offset(&self, generated: &Seg2, curves: &[String], distances: [f64; 2], extensions: &[(String, Seg2)]) -> Vec<String> {
         let wanted = |offset: f64, scale: f64| {
             let tolerance = 1e-7 * scale.max(1.);
             offset.abs() > tolerance && distances.iter().any(|d| (d - offset.abs()).abs() <= tolerance)
@@ -574,6 +574,24 @@ impl ExactSketchCurves<'_> {
         let side = |offset: f64| if offset > 0. { "left" } else { "right" };
         let tau = std::f64::consts::TAU;
         let mut roles = Vec::new();
+        // The end of an open chain: a straight cut across the curve, through its end point.
+        let cap = |originals: &[Seg2]| {
+            let Seg2::Line { a: c, b: d } = *generated else { return None };
+            let width = (d - c).len();
+            if width <= 1e-12 || (width - (distances[0] + distances[1])).abs() > 1e-7 * width.max(1.) {
+                return None;
+            }
+            originals.iter().find_map(|original| {
+                [("start", original.start(), original.start_tangent()), ("end", original.end(), original.end_tangent())].into_iter().find_map(
+                    |(end, point, tangent)| {
+                        let across = (d - c) * (1. / width);
+                        let on_line = across.cross(point - c).abs() <= 1e-7 * width.max(1.);
+                        let along = (point - c).dot(across);
+                        (tangent.dot(across).abs() <= 1e-7 && on_line && (-1e-7..=width + 1e-7).contains(&along)).then_some(end)
+                    },
+                )
+            })
+        };
         for (id, _, originals) in &self.segments {
             if !curves.iter().any(|c| c == id) {
                 continue;
@@ -615,26 +633,17 @@ impl ExactSketchCurves<'_> {
                 }
                 _ => None,
             });
-            // The end of an open chain: a straight cut across the curve, through its end point.
-            let cap = || {
-                let Seg2::Line { a: c, b: d } = *generated else { return None };
-                let width = (d - c).len();
-                if width <= 1e-12 || (width - (distances[0] + distances[1])).abs() > 1e-7 * width.max(1.) {
-                    return None;
-                }
-                originals.iter().find_map(|original| {
-                    [("start", original.start(), original.start_tangent()), ("end", original.end(), original.end_tangent())].into_iter().find_map(
-                        |(end, point, tangent)| {
-                            let across = (d - c) * (1. / width);
-                            let on_line = across.cross(point - c).abs() <= 1e-7 * width.max(1.);
-                            let along = (point - c).dot(across);
-                            (tangent.dot(across).abs() <= 1e-7 && on_line && (-1e-7..=width + 1e-7).contains(&along)).then_some(end)
-                        },
-                    )
-                })
-            };
-            if let Some(side) = found.or_else(cap) {
+            if let Some(side) = found.or_else(|| cap(originals)) {
                 roles.push(format!("wall:{id}:{side}"));
+            }
+        }
+        // A wall that runs past the curve ends at the far tip of its extension.
+        // Look only for exposed ends here so the original side names stay unchanged.
+        if roles.is_empty() {
+            for (id, line) in extensions {
+                if let Some(end) = cap(std::slice::from_ref(line)) {
+                    roles.push(format!("wall:{id}:{end}"));
+                }
             }
         }
         roles
