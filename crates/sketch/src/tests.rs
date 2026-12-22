@@ -3203,6 +3203,85 @@ fn weights_at_any_degree_give_rational_pieces_and_weight_one_changes_nothing() {
     }
 }
 
+/// #34064: a spline marked [`Curve::chords`], one of a design saved before the rational pieces, is
+/// drawn as it was then, so the walls named after its chords stay: no exact pieces and 24 chords
+/// a knot span, each corner the spline's point at k / 24 of its span. That holds at degree 1
+/// too, and for a span that is a conic beside one that is not. Unmarked, each span is one piece.
+/// The mark changes nothing where there were exact pieces: weights all equal, or every span a
+/// conic.
+#[test]
+fn a_spline_marked_chords_is_drawn_as_before_it_had_rational_pieces() {
+    let open = |degree: usize, inner: &[f64], end: f64| [vec![0.0; degree + 1], inner.to_vec(), vec![end; degree + 1]].concat();
+    // The conic (0, 0), (0, 12), (12, 12) with weights 1, 2, 1 as a cubic: inner weights
+    // (1 + 2 * 2) / 3 and inner points (end + 4 apex) / 5.
+    let conic = [v(0.0, 0.0), v(0.0, 9.6), v(2.4, 12.0), v(12.0, 12.0)];
+    let raised = [1.0, 5.0 / 3.0, 5.0 / 3.0, 1.0];
+    let both = [&conic[..], &[v(22.0, 12.0), v(32.0, 16.0), v(40.0, 0.0)]].concat();
+    let cases = [
+        (3, conic.to_vec(), vec![1.0, 2.0, 2.5, 1.0], open(3, &[], 1.0), 1, 24),
+        (3, both, [&raised[..], &[2.0, 2.5, 1.0]].concat(), open(3, &[1.0, 1.0, 1.0], 2.0), 2, 48),
+        (1, vec![v(0.0, 0.0), v(4.0, 3.0), v(9.0, 3.0)], vec![1.0, 5.0, 2.0], open(1, &[1.0], 2.0), 2, 48),
+        (3, conic.to_vec(), raised.to_vec(), open(3, &[], 1.0), 1, 1),
+        (3, conic.to_vec(), vec![2.0; 4], open(3, &[], 1.0), 1, 1),
+    ];
+    for (degree, ctrl, weights, knots, spans, drawn) in cases {
+        let nurbs = Nurbs { knots, weights };
+        let mut sk = Sketch::new();
+        let pts: Vec<usize> = ctrl.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+        let kind = CurveKind::Spline { pts, control: true, degree, periodic: false, nurbs: Some(nurbs.clone()), handles: Vec::new() };
+        let ci = sk.add_curve(kind, None).unwrap();
+        assert!(!sk.curves[ci].chords, "a curve made now is not marked");
+        let exact = sk.exact_segs(ci).unwrap();
+        assert_eq!(exact.len(), spans, "{nurbs:?}");
+        sk.curves[ci].chords = true;
+        if drawn == spans {
+            // the marked conic ends within rounding of the span's last point, the other on it
+            let marked = sk.exact_segs(ci).unwrap();
+            assert_eq!(marked.len(), spans, "{nurbs:?}");
+            for (m, e) in marked.iter().zip(&exact) {
+                assert_eq!(std::mem::discriminant(m), std::mem::discriminant(e), "{nurbs:?}");
+                assert!((0..=8).map(|i| f64::from(i) / 8.0).all(|t| m.point_at(t).dist(e.point_at(t)) < 1e-12), "{m:?} {e:?}");
+            }
+            continue;
+        }
+        assert_eq!(sk.exact_segs(ci), None, "{nurbs:?}");
+        let segs = sk.segs(ci);
+        assert_eq!(segs.len(), drawn, "{nurbs:?}");
+        for (k, seg) in segs.iter().enumerate() {
+            let Seg2::Line { a, b } = *seg else { panic!("{seg:?}") };
+            let at = |k: usize| nurbs.point(&ctrl, degree, k as f64 / drawn as f64).unwrap();
+            assert!(a.dist(at(k)) < 1e-12 && b.dist(at(k + 1)) < 1e-12, "{nurbs:?} {k}: {a:?} {b:?}");
+        }
+    }
+}
+
+/// #34064: a marked spline is also held to being a conic as before, against the whole span's
+/// largest point and weight. The span (0, 0), (10, 10), (10, 10), (1, 0) with weights 2·10⁻¹², 1, 1,
+/// 2·10⁻¹² (see `a_span_is_its_conic_only_where_each_of_its_points_is`) misses the conic its
+/// first three points give by 2·10⁻¹² against 10, so it is that conic, which ends at (0, 0).
+#[test]
+fn a_spline_marked_chords_is_a_conic_where_it_was_one() {
+    let ctrl = [v(0.0, 0.0), v(10.0, 10.0), v(10.0, 10.0), v(1.0, 0.0)];
+    let nurbs = Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: vec![2e-12, 1.0, 1.0, 2e-12] };
+    let before = nurbs.segs_as(&ctrl, 3, true).unwrap();
+    let [Seg2::Conic { b, .. }] = before[..] else { panic!("{before:?}") };
+    assert!(b.dist(v(0.0, 0.0)) < 1e-2, "{b:?}");
+    let now = nurbs.segs(&ctrl, 3).unwrap();
+    assert!(matches!(now[..], [Seg2::Rational { n: 3, .. }]) && now[0].end().dist(v(1.0, 0.0)) < 1e-12, "{now:?}");
+}
+
+/// #34064: the mark is saved with the curve, and only where it is set.
+#[test]
+fn the_chords_mark_is_saved_only_where_it_is_set() {
+    let mut sk = Sketch::new();
+    let (a, b) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(1.0, 0.0), None).unwrap());
+    let line = sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+    assert!(!serde_json::to_string(&sk).unwrap().contains("chords"));
+    sk.curves[line].chords = true;
+    let back: Sketch = serde_json::from_str(&serde_json::to_string(&sk).unwrap()).unwrap();
+    assert!(back.curves[line].chords);
+}
+
 /// #34064: a rational piece keeps its spline's weights where they lie within the kernel's
 /// 10⁻⁹…10⁹ (1, 2, 2, 1 as given), and brings weights reaching outside it (1, 10¹⁰, 10¹⁰, 1, a
 /// ratio the spline check takes) within 10⁻⁶…10⁶ by a common factor, which leaves the curve: 1/√10¹⁰
@@ -6028,6 +6107,7 @@ mod chain_adjacency {
             spline_handle_of: None,
             spline_control_polygon_of: None,
             cut_from: None,
+            chords: false,
         });
         sk.curves.len() - 1
     }

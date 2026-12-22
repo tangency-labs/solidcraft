@@ -668,7 +668,7 @@ impl State<'_> {
                     return Vec::new();
                 }
                 if let Some(nurbs) = nurbs {
-                    nurbs.segs(&p, *degree).unwrap_or_default()
+                    nurbs.segs_as(&p, *degree, self.sk.curves.get(c).is_some_and(|c| c.chords)).unwrap_or_default()
                 } else if *control && *periodic {
                     let pieces = crate::nurbs::closed_control_beziers(&p, *degree).unwrap_or_default();
                     pieces.iter().filter_map(|span| solidcraft_geom::bezier(span)).collect()

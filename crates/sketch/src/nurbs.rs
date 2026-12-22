@@ -57,8 +57,10 @@ const RAISED_ROUNDOFF: f64 = 1e-12;
 /// (`P_i = i/n Q_(i-1) + (1 - i/n) Q_i`), when it is one to within [`RAISED_ROUNDOFF`]: the
 /// lower points solved from the first `n` and the raised curve checked against every point,
 /// the last too. `None` for a span below degree two, a weight that is not positive, or a span
-/// not raised from a lower degree.
-fn lowered_exactly(span: &[HPoint]) -> Option<Vec<HPoint>> {
+/// not raised from a lower degree. With `whole`, the miss is held against the whole span's
+/// largest point and weight instead of each point's own weight, and the weights are not looked
+/// at: how a curve drawn in chords ([`crate::Curve::chords`]) was read.
+fn lowered_exactly(span: &[HPoint], whole: bool) -> Option<Vec<HPoint>> {
     let n = span.len().checked_sub(1)?;
     if n < 2 {
         return None;
@@ -71,19 +73,21 @@ fn lowered_exactly(span: &[HPoint]) -> Option<Vec<HPoint>> {
         q.push((*span.get(i)? * nf - prev * fi) * (1.0 / (nf - fi)));
     }
     let size = |p: &HPoint| p.x.abs().max(p.y.abs()).max(p.z.abs());
-    let mut scale = 0.0_f64;
+    let (mut scale, mut top) = (0.0_f64, 0.0_f64);
     for p in span {
-        if !(p.w > 0.0 && p.w.is_finite()) {
+        if !whole && !(p.w > 0.0 && p.w.is_finite()) {
             return None;
         }
-        scale = scale.max(size(p) / p.w);
+        scale = scale.max(if whole { size(p) } else { size(p) / p.w });
+        top = top.max(p.w.abs());
     }
     for (i, p) in span.iter().enumerate() {
         let fi = i as f64;
         let left = if i == 0 { HPoint::ZERO } else { *q.get(i - 1)? * (fi / nf) };
         let right = if i == n { HPoint::ZERO } else { *q.get(i)? * (1.0 - fi / nf) };
         let miss = left + right - *p;
-        if !(size(&miss) <= RAISED_ROUNDOFF * scale * p.w && miss.w.abs() <= RAISED_ROUNDOFF * p.w) {
+        let (reach, weight) = if whole { (scale, top) } else { (scale * p.w, p.w) };
+        if !(size(&miss) <= RAISED_ROUNDOFF * reach && miss.w.abs() <= RAISED_ROUNDOFF * weight) {
             return None;
         }
     }
@@ -275,6 +279,13 @@ impl Nurbs {
     /// parameter along a straight span), and rational Béziers of the spline's degree otherwise
     /// (#34064). `None` for knots that do not fit the points.
     pub fn segs(&self, p: &[Vec2], degree: u8) -> Option<Vec<Seg2>> {
+        self.segs_as(p, degree, false)
+    }
+
+    /// [`Nurbs::segs`], or with `chords` ([`crate::Curve::chords`]) as designs saved before the
+    /// rational pieces read them: a rational spline has pieces only where every span is a conic,
+    /// and `None` leaves it to its polyline.
+    pub(crate) fn segs_as(&self, p: &[Vec2], degree: u8, chords: bool) -> Option<Vec<Seg2>> {
         let spans = self.spans(p, degree)?;
         let rational = self.weights.windows(2).any(|w| w[0] != w[1]);
         let scale = weight_scale(&self.weights);
@@ -287,18 +298,22 @@ impl Nurbs {
                     return solidcraft_geom::bezier(&pts);
                 }
                 if let [a, b] = span.as_slice() {
+                    if chords {
+                        return None;
+                    }
                     return Some(Seg2::Line { a: flat(a)?, b: flat(b)? });
                 }
                 let mut h = span.clone();
                 while h.len() > 3 {
-                    match lowered_exactly(&h) {
+                    match lowered_exactly(&h, chords) {
                         Some(lower) => h = lower,
+                        None if chords => return None,
                         None => return rational_piece(span, scale),
                     }
                 }
                 // The conic ends on the span's own last point: the check above holds the lowered
                 // one within rounding of it, and the next span starts on it exactly.
-                if let (Some(last), Some(end)) = (h.last_mut(), span.last()) {
+                if !chords && let (Some(last), Some(end)) = (h.last_mut(), span.last()) {
                     *last = *end;
                 }
                 let [a, apex, b] = h.as_slice() else { return None };

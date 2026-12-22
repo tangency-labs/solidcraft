@@ -10802,6 +10802,7 @@ fn copy_through_reference(
             spline_handle_of: cu.spline_handle_of,
             spline_control_polygon_of: cu.spline_control_polygon_of,
             cut_from: None,
+            chords: false,
         };
         curve_map.insert(cu.id, clone.id.clone());
         clones.push(clone);

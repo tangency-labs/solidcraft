@@ -1879,6 +1879,7 @@ impl Sketch {
                 spline_handle_of: None,
                 spline_control_polygon_of: None,
                 cut_from: None,
+                chords: false,
             });
         }
         for li in &lay.lone {

@@ -889,6 +889,39 @@ fn a_rebuilt_link_keeps_its_curves_set_to_construction() {
     assert!(rim.iter().all(|c| !sk.curves[*c].construction));
 }
 
+/// #34064: a projected weighted spline drawn in chords, as a design saved before its spans had
+/// rational pieces has it, stays in chords when the link is read again: its control points and
+/// weights changed (the curve is kept), and the face changed shape (a notch splits its straight
+/// edge, so the link is rebuilt and the new curve takes the old one's id). A projection made
+/// now is not in chords.
+#[test]
+fn a_projected_spline_in_chords_stays_so_when_its_link_is_read_again() {
+    let (left, right) = (Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0));
+    let spline = |top: f64, weight: f64| LinkGeom::Spline {
+        pts: vec![left, Vec2::new(10.0, 14.0), Vec2::new(25.0, top), right],
+        control: true,
+        degree: 3,
+        periodic: false,
+        nurbs: Some(crate::Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: vec![1.0, 2.0, weight, 1.0] }),
+    };
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &[LinkGeom::Line(right, left), spline(18.0, 2.5)]).unwrap();
+    let marked = |sk: &Sketch, id: &str| sk.curves.iter().find(|c| c.id == id).map(|c| c.chords);
+    assert_eq!(marked(&sk, "s1"), Some(false));
+    let s1 = sk.curve_index("s1").unwrap();
+    sk.curves[s1].chords = true;
+    assert_eq!(sk.segs(s1).len(), 24);
+
+    sk.update_link(&link, &[LinkGeom::Line(right, left), spline(20.0, 3.0)]).unwrap();
+    assert_eq!(marked(&sk, "s1"), Some(true));
+
+    let notch = Vec2::new(20.0, 0.0);
+    let now = [LinkGeom::Line(right, notch), LinkGeom::Line(notch, left), spline(20.0, 3.0)];
+    assert!(sk.update_link(&link, &now).unwrap());
+    assert_eq!(marked(&sk, "s1"), Some(true));
+    assert_eq!(sk.segs(sk.curve_index("s1").unwrap()).len(), 24);
+}
+
 /// #17172 made a fresh projection of a closed circular edge one circle, not its two halves. A
 /// saved sketch's halves stay halves when the edge is read again as that circle (#18250):
 /// others name each half by id. Both keep their ids, a dimension on the second half stays on
@@ -1874,6 +1907,7 @@ fn build_link_one_id_at_a_time(sk: &mut Sketch, id: &str, lay: &Layout) -> Resul
             spline_handle_of: None,
             spline_control_polygon_of: None,
             cut_from: None,
+            chords: false,
         });
     }
     for li in &lay.lone {
