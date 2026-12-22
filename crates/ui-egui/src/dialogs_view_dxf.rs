@@ -81,7 +81,9 @@ pub fn run(app: &mut SolveApp, dashed: bool, tolerance: f64, zero_origin: bool) 
     let camera = export_camera(app);
     // The view as it is shown: cut by Section Analysis, or by a sketch's Slice (#22913).
     let cuts = crate::viewport::section_planes(app);
-    let session_scope = cuts.iter().any(|c| app.session.section_scopes.contains_key(&c.id));
+    // The explicit plane list has no body choices. Keep a scoped section alongside the
+    // camera before opening the file picker, including both sides of any slice.
+    let scoped = cuts.iter().any(|c| app.session.section_scopes.contains_key(&c.id)).then(|| Box::new(app.session.section_state()));
     let section: Vec<_> = cuts
         .iter()
         .map(|plane| json!({"origin": [plane.origin.x, plane.origin.y, plane.origin.z], "normal": [plane.normal.x, plane.normal.y, plane.normal.z]}))
@@ -89,11 +91,11 @@ pub fn run(app: &mut SolveApp, dashed: bool, tolerance: f64, zero_origin: bool) 
     app.pick_save(&format!("{}-view.dxf", app.session.doc.name), &["dxf"], move |app, path| {
         if let Some(path) = path {
             let mut params = json!({"camera":camera,"hidden":if dashed {"dashed"} else {"omit"},"tolerance":tolerance,"zero":if zero_origin {"origin"} else {"target"},"curves":"arcs","path":path});
-            // The export session already carries the section with its per-body choices.
-            if !session_scope {
+            if scoped.is_none() {
                 params["section"] = json!(section);
             }
             let mut request = crate::file_load::Request::new(&path, crate::file_load::Kind::ExportDxf);
+            request.view_section = scoped;
             request.options = params.as_object().cloned().unwrap_or_default();
             let _ = crate::file_load::begin_request(app, request);
         }
@@ -253,6 +255,36 @@ mod tests {
         wait_for_export(&mut h);
         let (lo, hi) = entity_bounds(&std::fs::read_to_string(h.dir.join("script.dxf")).unwrap());
         assert!(near(lo, -20., -15.) && near(hi, 0., 15.), "half the plate: {lo:?} {hi:?}");
+    }
+
+    #[test]
+    fn view_dxf_keeps_the_scoped_cut_while_the_picker_or_file_queue_waits() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"body_name":"Plate","length":40,"width":30,"height":10})).unwrap();
+        h.app.run("solid.box", json!({"body_name":"Pin","corner":[25,40,0],"length":5,"width":10,"height":10})).unwrap();
+        h.app.cam.fov = 0.0;
+        h.app.cam.set_view(StandardView::Top);
+        h.frames(3);
+        for name in ["picker.dxf", "queued.dxf"] {
+            h.app.run("inspect.section", json!({"plane":"YZ","at":20,"scope":{"include":["Plate"]}})).unwrap();
+            let path = h.dir.join(name).to_string_lossy().into_owned();
+            if name == "picker.dxf" {
+                h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(path.clone())))));
+                run(&mut h.app, false, 0.1, true).unwrap();
+            } else {
+                // A control-channel export without explicit planes waits behind a file picker.
+                h.app.begin_file_task(std::future::ready(()), |_, ()| {});
+                let mut request = crate::file_load::Request::new(&path, crate::file_load::Kind::ExportDxf);
+                request.options = json!({"camera":h.app.cam,"zero":"origin","path":path}).as_object().cloned().unwrap();
+                crate::file_load::begin_request(&mut h.app, request).unwrap();
+            }
+            assert!(h.app.file_picker_busy());
+            h.app.session.execute("inspect.section", &json!({"clear":true})).unwrap();
+            wait_for_export(&mut h);
+            let (lo, hi) = entity_bounds(&std::fs::read_to_string(h.dir.join(name)).unwrap());
+            assert!(near(lo, 0., 0.) && near(hi, 30., 50.), "{name}: half the plate and the whole pin: {lo:?} {hi:?}");
+            assert!(h.app.session.section.is_empty());
+        }
     }
 
     /// #17917: the dialog writes a round hole as one `CIRCLE`, not as a ring of line chords, and has

@@ -7817,6 +7817,9 @@ impl Session {
         computed.control_nets = std::mem::take(&mut self.control_nets);
         computed.remap_hidden_bodies_map(&self.doc, &state, &renames);
         self.control_nets = std::mem::take(&mut computed.control_nets);
+        if !self.section_scopes.is_empty() && (!same_names || computed.undo.len() > 1) {
+            self.accept_section_renames(&mut computed, &state, &renames);
+        }
         computed.selection = selection;
         let started =
             if same_names { start.hidden_bodies.clone() } else { computed.remapped_hidden(start.hidden_bodies.clone(), &self.doc, &state, &renames) };

@@ -1660,8 +1660,8 @@ pub struct GpuImage {
     /// and up the left edge). A decal's face, without a hole cut after it (#25562). `None`: the
     /// whole quad.
     pub region: Option<Arc<Vec<[[f32; 5]; 3]>>>,
-    /// The motion slot of the body under each triangle of `region`, in their order: a picture on a
-    /// body the frame draws moved ([`Frame::motions`]) moves with it. Empty: none of it moves.
+    /// Per triangle of `region`, the owning body's motion in the low 16 bits and the section
+    /// planes to skip above it. Missing entries are stationary and cut by every plane.
     pub moved_by: Vec<u32>,
     /// The picture repeats along its width past `s` 0 to 1 (a weld bead's texture,
     /// [`bead_texture`]), drawn with mip levels so it fades, not shimmers, as it gets smaller.
@@ -1669,12 +1669,25 @@ pub struct GpuImage {
     pub tiled: bool,
 }
 
+impl GpuImage {
+    /// Bodies sharing a picture may move independently and be cut by different planes.
+    pub fn add_body_region(&mut self, mut triangles: Vec<[[f32; 5]; 3]>, motion: u32, skip: u8) {
+        let motion = if motion < MAX_MOTIONS { motion } else { UNMOVED_SLOT };
+        self.moved_by.resize(self.region.as_ref().map_or(0, |r| r.len()), 0);
+        self.moved_by.extend(std::iter::repeat_n(slot_key(motion, skip), triangles.len()));
+        match &mut self.region {
+            Some(r) => Arc::make_mut(r).append(&mut triangles),
+            None => self.region = Some(Arc::new(triangles)),
+        }
+    }
+}
+
 /// Texture dimensions are adapter limits, independently of the source image's tracing grid.
 fn canvas_image_bytes_fit([w, h]: [u32; 2], bytes: usize, limit: u32) -> bool {
     w != 0 && h != 0 && w <= limit && h <= limit && (w as usize).checked_mul(h as usize).and_then(|pixels| pixels.checked_mul(4)) == Some(bytes)
 }
 
-/// Image vertex: position (3 × f32), uv (2 × f32), opacity (f32), motion slot (u32).
+/// Image vertex: position (3 × f32), uv (2 × f32), opacity (f32), motion and section mask (u32).
 const IMG_SIZE: usize = 28;
 
 /// An image's triangles as vertices ([`IMG_SIZE`] bytes each): its whole quad on its four
@@ -8507,6 +8520,18 @@ mod tests {
         assert!(super::image_vertices(&img).is_empty(), "a decal whose face is gone from under it draws nothing");
     }
 
+    #[test]
+    fn scoped_sections_keep_each_textured_triangles_motion_and_cut() {
+        let mut img = image(1);
+        let tri = [[0.0; 5]; 3];
+        img.add_body_region(vec![tri], 9, 0);
+        img.add_body_region(vec![tri, tri], 65535, 2);
+        img.add_body_region(vec![tri], 0, 1);
+        let bytes = super::image_vertices(&img);
+        let words = bytes.chunks_exact(super::IMG_SIZE).map(|v| u32::from_le_bytes(v[24..].try_into().unwrap())).collect::<Vec<_>>();
+        assert_eq!(words, [[9; 3], [0x2ffff; 3], [0x2ffff; 3], [0x10000; 3]].concat());
+    }
+
     fn access(version: u64) -> super::AccessMap {
         super::AccessMap { version, size: 2, depth: std::sync::Arc::new(vec![0.0; 4]), u: [1.0, 0.0, 0.0, 0.0], v: [0.0, 1.0, 0.0, 0.0], scale: 1.0 }
     }
@@ -11123,6 +11148,24 @@ mod glass_tests {
             assert!(pixel(40)[1] > pixel(40)[2], "uncut sheet");
             solids.reverse();
         }
+        // The whole solid is behind both planes. At the middle pixel their crossings
+        // differ by 0.0001. Taking the tolerance at each wall put them in opposite
+        // orders, so the two walls counted in different passes and left a false cap.
+        let mut scene = GpuScene::default();
+        let body = Arc::make_mut(&mut scene.palette).intern_scoped(blue, 0, 2);
+        for p in [[-9.0, -9.0, -1.0], [9.0, -9.0, -1.0], [0.0, 9.0, -1.0]] {
+            scene.tri(p, [0.0, 0.0, 1.0], body);
+        }
+        for p in [[-9.0, -9.0, -20.0], [0.0, 9.0, -20.0], [9.0, -9.0, -20.0]] {
+            scene.tri(p, [0.0, 0.0, -1.0], body);
+        }
+        let mut frame = test_frame(scene, 1.0);
+        frame.key = 3;
+        frame.clip[0] = [0.0, 0.0, 1.0, 0.0];
+        let before = render_frame(&mut renderer, &device, &queue, &frame, true);
+        frame.clip[1] = [0.8660254, 0.0, 0.5, 0.8660254 * 0.15625 - 0.00005];
+        let after = render_frame(&mut renderer, &device, &queue, &frame, true);
+        assert_eq!(before, after, "a skipped plane cannot change the cap");
     }
 
     /// A section caps the cut of a closed see-through body the live preview draws as it caps the

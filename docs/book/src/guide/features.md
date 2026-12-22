@@ -706,6 +706,11 @@ delete one. They are saved with the design. Scripts use `inspect.section.save` (
 `inspect.section.show` and `inspect.section.delete` (each by `section`),
 `inspect.section.rename` (`section` and the new `name`) and `inspect.section.list`.
 
+If any saved section selects bodies, older versions warn that they cannot read
+`saved_sections` and keep the whole list out of view. Saving other work preserves the list.
+Saving a new section in an older version replaces the list, so use a version that supports
+**Cut** to edit saved sections.
+
 ## Comparing two bodies
 
 **Compare Bodies** (`inspect.compare`) lays two versions of one part over each other, such as a

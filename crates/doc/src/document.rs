@@ -7922,7 +7922,7 @@ pub struct Document {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_view: Option<NamedView>,
     /// Named Section Analyses: sets of cutting planes that can be shown again (#20649).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "crate::saved_sections::storage")]
     pub saved_sections: Vec<crate::saved_sections::SavedSection>,
     /// Construction planes dragged to a size of their own, by feature id: `[x0, y0, x1, y1]` in the
     /// plane's own coordinates, mm. Others are drawn at their automatic size. Display only.

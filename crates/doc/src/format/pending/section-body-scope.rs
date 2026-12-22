@@ -1,2 +1,3 @@
-//! A saved section plane can include or exclude named bodies. Older planes have no scope
-//! and keep cutting every body. The last release warns and preserves the unknown field.
+//! A saved section plane can include or exclude named bodies. Older planes still cut
+//! every body. A list containing scoped planes is stored as a group so the last release
+//! warns and keeps it intact, without offering edits that would detach the body lists.

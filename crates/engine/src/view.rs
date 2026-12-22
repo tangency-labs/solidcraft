@@ -1676,9 +1676,17 @@ fn build_scene(
         }
     }
     // Isocurve Analysis: the isoparametric curves of each face it shows, on the faces.
-    for line in s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().flat_map(|lines| lines.iter()) {
-        tracked_ok = false;
-        sc.lines.push(SceneLine { points: line.points.clone(), color: p.isocurve, alpha: 1.0, width: 1.4, on_top: false, motion_slot: 0 });
+    for (body, lines) in s.isocurve_lines_by_body(solidcraft_doc::display_quality::current()) {
+        let skip = crate::section_clip_skip(&s.section_scopes, &section, body);
+        let first = sc.lines.len();
+        for line in lines.iter() {
+            tracked_ok = false;
+            sc.lines.push(SceneLine { points: line.points.clone(), color: p.isocurve, alpha: 1.0, width: 1.4, on_top: false, motion_slot: 0 });
+        }
+        if skip != 0 {
+            sc.line_clip_skip.resize(first, 0);
+            sc.line_clip_skip.resize(sc.lines.len(), skip);
+        }
     }
     for ss in &st.sketches {
         let active = s.active_sketch == Some(ss.feature);
@@ -2500,6 +2508,18 @@ mod tests {
         for l in &both {
             assert!(on(l, |p| p.y < 10.0 + 1e-2 && p.z < 10.0 + 1e-2), "outside what is kept: {:?}", l.points);
         }
+    }
+
+    #[test]
+    fn scoped_sections_keep_the_curves_of_an_excluded_body() {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius":10, "height":40, "body_name":"Shaft"})).unwrap();
+        s.execute("inspect.isocurve", &json!({"faces":[[10,0,20]],"count":5})).unwrap();
+        s.execute("inspect.section", &json!({"plane":"XY","at":20,"scope":{"exclude":["Shaft"]}})).unwrap();
+        let sc = scene(&s, &home_camera(&s).unwrap()).unwrap();
+        let curves: Vec<_> = sc.lines.iter().enumerate().filter(|(_, l)| l.color == colors::ISOCURVE).collect();
+        assert_eq!(curves.len(), 10);
+        assert!(curves.iter().all(|(i, _)| sc.line_clip_skip.get(*i) == Some(&1)));
     }
 
     #[test]

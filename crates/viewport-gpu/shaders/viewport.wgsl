@@ -484,12 +484,27 @@ fn pushed(z: f32) -> f32 {
     return clamp(z - select(-push, push, reversed()), 0.0, 1.0);
 }
 
-fn view_ray(wp: vec3<f32>) -> vec3<f32> {
-    if (u.eye.w > 0.5) { return wp - u.eye.xyz; }
-    return -u.back.xyz;
+/// Measure crossings from the same point on the ray at both walls of a body. In
+/// orthographic views use its point closest to the world origin, in perspective the eye.
+struct SectionRay {
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+};
+
+fn view_ray(wp: vec3<f32>) -> SectionRay {
+    if (u.eye.w > 0.5) { return SectionRay(u.eye.xyz, normalize(wp - u.eye.xyz)); }
+    let dir = -u.back.xyz;
+    return SectionRay(wp - dot(wp, dir) * dir, dir);
 }
 
-/// The stretch `lo < t < hi` of the view ray `wp + view_ray(wp) * t` the section keeps (inside
+/// Take the rounding allowance at the crossing itself, so the two walls count it
+/// in the same pass even when two planes meet near the pixel.
+fn crossing(ray: SectionRay, c: vec4<f32>, dn: f32) -> f32 {
+    let t = (c.w - dot(c.xyz, ray.origin)) / dn;
+    return t + clip_slack(ray.origin + ray.dir * t, c) / dn;
+}
+
+/// The stretch `lo < t < hi` of the view ray `origin + dir * t` the section keeps (inside
 /// every plane), and the plane `k` it comes in through (6: none).
 struct Span {
     lo: f32,
@@ -498,21 +513,22 @@ struct Span {
 };
 
 fn kept_span(wp: vec3<f32>, skip: u32) -> Span {
-    let dir = view_ray(wp);
+    let ray = view_ray(wp);
     var s = Span(-1e30, 1e30, 6u);
     for (var k = 0u; k < 6u; k++) {
         if ((skip & (1u << k)) != 0u) { continue; }
         let c = u.clip[k];
         if (length(c.xyz) < 0.5) { continue; }
-        // Kept: n·(wp + dir·t) <= d + slack, t·dn <= r.
-        let dn = dot(c.xyz, dir);
-        let r = c.w + clip_slack(wp, c) - dot(c.xyz, wp);
+        let dn = dot(c.xyz, ray.dir);
         if (abs(dn) < 1e-9) {
-            if (r < 0.0) { return Span(1e30, -1e30, 6u); }
-        } else if (dn > 0.0) {
-            s.hi = min(s.hi, r / dn);
-        } else if (r / dn > s.lo) {
-            s.lo = r / dn;
+            if (dot(c.xyz, ray.origin) > c.w + clip_slack(ray.origin, c)) { return Span(1e30, -1e30, 6u); }
+            continue;
+        }
+        let t = crossing(ray, c, dn);
+        if (dn > 0.0) {
+            s.hi = min(s.hi, t);
+        } else if (t > s.lo) {
+            s.lo = t;
             s.k = k;
         }
     }
@@ -524,18 +540,18 @@ fn kept_span(wp: vec3<f32>, skip: u32) -> Span {
 @group(1) @binding(4) var<uniform> section_rank: u32;
 
 fn past_entry(wp: vec3<f32>, s: Span) -> bool {
-    if (!(s.k < 6u && s.lo < 0.0 && s.lo < s.hi && (u.eye.w < 0.5 || s.lo > -1.0))) { return false; }
+    let ray = view_ray(wp);
+    if (!(s.k < 6u && s.lo < dot(wp - ray.origin, ray.dir) && s.lo < s.hi && (u.eye.w < 0.5 || s.lo > 0.0))) { return false; }
     if (section_rank == 0u) { return true; }
-    let dir = view_ray(wp);
     var rank = 1u;
     for (var k = 0u; k < 6u; k++) {
         if (k == s.k) { continue; }
         let c = u.clip[k];
-        let dn = dot(c.xyz, dir);
+        let dn = dot(c.xyz, ray.dir);
         if (dn >= -1e-9) { continue; }
         // Even a plane skipped by this body can cut another one in front of it. Equal
         // depths use plane order, so only one entry plane contributes to each count.
-        let t = (c.w + clip_slack(wp, c) - dot(c.xyz, wp)) / dn;
+        let t = crossing(ray, c, dn);
         if (t < s.lo || (t == s.lo && k < s.k)) { rank++; }
     }
     return rank == section_rank;
@@ -545,7 +561,8 @@ fn past_entry(wp: vec3<f32>, s: Span) -> bool {
 /// behind the wall itself (`z`): where the ray comes into what the section keeps.
 fn cap_depth(wp: vec3<f32>, z: f32, s: Span) -> f32 {
     if (s.k >= 6u) { return z; }
-    let c = u.vp * vec4<f32>(wp + view_ray(wp) * s.lo, 1.0);
+    let ray = view_ray(wp);
+    let c = u.vp * vec4<f32>(ray.origin + ray.dir * s.lo, 1.0);
     if (c.w <= 0.0) { return z; }
     if (reversed()) { return clamp(c.z / c.w, z, 1.0); }
     return clamp(c.z / c.w, 0.0, z);
@@ -1541,6 +1558,7 @@ struct IOut {
     @location(0) uv: vec2<f32>,
     @location(1) a: f32,
     @location(2) wp: vec3<f32>,
+    @location(3) @interpolate(flat) skip: u32,
 };
 
 @group(1) @binding(0) var img_t: texture_2d<f32>;
@@ -1551,7 +1569,8 @@ fn vs_img(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) a:
     var o: IOut;
     // On a face it shows over it: the face is pushed back (`FACE_BIAS`). Moved with its body and
     // placed like its scene, as the face is (`placed_by`).
-    let w = placed_by(placement_motion(s, vec2<u32>(0u)), p);
+    let w = placed_by(placement_motion(s & 65535u, vec2<u32>(0u)), p);
+    o.skip = s >> 16u;
     o.pos = u.vp * vec4<f32>(w, 1.0);
     o.uv = uv;
     o.a = a;
@@ -1562,7 +1581,7 @@ fn vs_img(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) a:
 @fragment
 fn fs_img(i: IOut) -> @location(0) vec4<f32> {
     let c = textureSample(img_t, img_s, i.uv);
-    if (clipped(i.wp, 0u)) { discard; }
+    if (clipped(i.wp, i.skip)) { discard; }
     return out_color(vec4<f32>(c.rgb, c.a * i.a));
 }
 

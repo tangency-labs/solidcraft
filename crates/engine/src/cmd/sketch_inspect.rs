@@ -539,6 +539,15 @@ impl Session {
     /// [`solidcraft_doc::ModelBody::iso_lines`]), at display quality `quality` (the one the
     /// viewport's window draws at). A pick whose body or face is gone shows nothing.
     pub fn isocurve_lines(&self, quality: solidcraft_doc::display_quality::DisplayQuality) -> Vec<std::sync::Arc<[crate::kernel::IsoLine]>> {
+        self.isocurve_lines_by_body(quality).into_iter().map(|(_, lines)| lines).collect()
+    }
+
+    /// Keep each face's placed body beside its curves so a section clips them together.
+    /// A vanished or hidden face can leave a gap in the input picks.
+    pub fn isocurve_lines_by_body(
+        &self,
+        quality: solidcraft_doc::display_quality::DisplayQuality,
+    ) -> Vec<(&str, std::sync::Arc<[crate::kernel::IsoLine]>)> {
         if self.isocurves.is_empty() {
             return Vec::new();
         }
@@ -548,7 +557,7 @@ impl Session {
             .filter_map(|k| {
                 let b = st.body(&k.body).filter(|b| self.body_visible(&b.name) && self.display_opacity(&b.name) > 0.0)?;
                 let face = solidcraft_doc::appearance::face_index_at(b, k.at)?;
-                b.iso_lines(face, k.count, quality).ok()
+                Some((k.body.as_str(), b.iso_lines(face, k.count, quality).ok()?))
             })
             .collect()
     }

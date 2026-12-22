@@ -21,6 +21,14 @@ pub struct OccurrencePlacement {
     pub bodies: Vec<OccurrenceBody>,
 }
 
+/// Apply the map at once so a swap does not lose either body.
+fn rename_scope(scope: &mut solidcraft_doc::saved_sections::SectionScope, names: &std::collections::BTreeMap<String, String>) {
+    use solidcraft_doc::saved_sections::SectionScope;
+    if let SectionScope::Include(bodies) | SectionScope::Exclude(bodies) = scope {
+        *bodies = std::mem::take(bodies).into_iter().map(|n| names.get(&n).cloned().unwrap_or(n)).collect();
+    }
+}
+
 fn invalid(message: &str) -> EngineError {
     EngineError::Other(message.to_string())
 }
@@ -572,7 +580,7 @@ impl Session {
             return;
         }
         let wanted: std::collections::BTreeSet<&str> = self.control_nets.iter().map(|k| k.body.as_str()).collect();
-        let (names, _) = self.placed_body_renames(previous, state, renames, &wanted);
+        let (names, _) = Self::placed_body_renames(&self.doc, previous, state, renames, &wanted, false);
         for k in &mut self.control_nets {
             if let Some(new) = names.get(k.body.as_str()) {
                 k.body.clone_from(new);
@@ -580,20 +588,68 @@ impl Session {
         }
     }
 
-    /// Keep a section on the same placements through a rename, before the command records
-    /// its undo step. Apply the whole map at once so a swap does not lose either body.
+    /// Keep both the live cut and named sections on the same placements.
     pub(crate) fn remap_section_bodies(
         &mut self,
         previous: &solidcraft_doc::Document,
         state: &solidcraft_doc::ModelState,
         renames: &std::collections::BTreeMap<String, String>,
     ) {
-        use solidcraft_doc::saved_sections::SectionScope;
         let saved = self.doc.saved_sections.iter().flat_map(|s| &s.planes).map(|p| &p.scope);
-        let wanted = self
-            .section_scopes
-            .values()
-            .chain(saved)
+        let names = Self::section_renames(previous, &self.doc, state, renames, self.section_scopes.values().chain(saved));
+        if names.is_empty() {
+            return;
+        }
+        for scope in self.section_scopes.values_mut() {
+            rename_scope(scope, &names);
+        }
+        if !self.doc.saved_sections.is_empty() {
+            for plane in self.doc_mut().saved_sections.iter_mut().flat_map(|s| &mut s.planes) {
+                rename_scope(&mut plane.scope, &names);
+            }
+        }
+    }
+
+    /// The worker has no live section. Translate the cut as it stands at acceptance
+    /// into each step's names. Record only the steps that actually change its scope.
+    pub(crate) fn accept_section_renames(
+        &mut self,
+        computed: &mut Self,
+        state: &solidcraft_doc::ModelState,
+        renames: &std::collections::BTreeMap<String, String>,
+    ) {
+        let translated = |doc: &solidcraft_doc::Document, changes: &_| {
+            let names = Self::section_renames(&self.doc, doc, state, changes, self.section_scopes.values());
+            let mut scopes = self.section_scopes.clone();
+            for scope in scopes.values_mut() {
+                rename_scope(scope, &names);
+            }
+            scopes
+        };
+        let latest = translated(&computed.doc, renames);
+        let mut after = &latest;
+        for step in computed.undo.iter_mut().rev() {
+            if step.part.is_some() {
+                continue;
+            }
+            let scopes = translated(&step.doc, &self.doc.body_renames_to(&step.doc));
+            if &scopes != after {
+                let before = step.section.insert(crate::SectionState { scopes, ..self.section_state() });
+                after = &before.scopes;
+            }
+        }
+        self.section_scopes = latest;
+    }
+
+    fn section_renames<'a>(
+        previous: &solidcraft_doc::Document,
+        current: &solidcraft_doc::Document,
+        state: &solidcraft_doc::ModelState,
+        renames: &std::collections::BTreeMap<String, String>,
+        scopes: impl Iterator<Item = &'a solidcraft_doc::saved_sections::SectionScope>,
+    ) -> std::collections::BTreeMap<String, String> {
+        use solidcraft_doc::saved_sections::SectionScope;
+        let wanted = scopes
             .filter_map(|scope| match scope {
                 SectionScope::All => None,
                 SectionScope::Include(bodies) | SectionScope::Exclude(bodies) => Some(bodies),
@@ -602,33 +658,25 @@ impl Session {
             .map(String::as_str)
             .collect::<std::collections::BTreeSet<_>>();
         if wanted.is_empty() {
-            return;
+            return Default::default();
         }
-        let (names, _) = self.placed_body_renames(previous, state, renames, &wanted);
-        let remap = |scope: &mut SectionScope| {
-            if let SectionScope::Include(bodies) | SectionScope::Exclude(bodies) = scope {
-                *bodies = std::mem::take(bodies).into_iter().map(|n| names.get(&n).cloned().unwrap_or(n)).collect();
-            }
-        };
-        self.section_scopes.values_mut().for_each(remap);
-        for plane in self.doc_mut().saved_sections.iter_mut().flat_map(|s| &mut s.planes) {
-            remap(&mut plane.scope);
-        }
+        Self::placed_body_renames(current, previous, state, renames, &wanted, true).0
     }
 
     fn placed_body_renames(
-        &self,
+        current: &solidcraft_doc::Document,
         previous: &solidcraft_doc::Document,
         state: &solidcraft_doc::ModelState,
         renames: &std::collections::BTreeMap<String, String>,
         wanted: &std::collections::BTreeSet<&str>,
+        include_suppressed: bool,
     ) -> (std::collections::BTreeMap<String, String>, std::collections::BTreeSet<String>) {
         if renames.is_empty() {
-            if previous.occurrences == self.doc.occurrences {
+            if previous.occurrences == current.occurrences {
                 return (std::collections::BTreeMap::new(), std::collections::BTreeSet::new());
             }
             let old_names: std::collections::BTreeMap<_, _> = previous.occurrences.iter().map(|o| (o.id, &o.name)).collect();
-            if !self.doc.occurrences.iter().any(|o| old_names.get(&o.id).is_some_and(|name| **name != o.name)) {
+            if !current.occurrences.iter().any(|o| old_names.get(&o.id).is_some_and(|name| **name != o.name)) {
                 return (std::collections::BTreeMap::new(), std::collections::BTreeSet::new());
             }
         }
@@ -642,16 +690,30 @@ impl Session {
         }
         let mut names = std::collections::BTreeMap::new();
         let mut destinations = std::collections::BTreeSet::new();
-        let (before, after) = (solidcraft_doc::WorldNames::new(previous, state), solidcraft_doc::WorldNames::new(&self.doc, &renamed));
+        let (before, after) = (solidcraft_doc::WorldNames::new(previous, state), solidcraft_doc::WorldNames::new(current, &renamed));
         let owners = previous.model_body_components(state);
-        let mut by_component: std::collections::HashMap<u64, Vec<&solidcraft_doc::ModelBody>> = std::collections::HashMap::new();
+        let mut by_component: std::collections::HashMap<u64, Vec<&str>> = std::collections::HashMap::new();
         for (body, owner) in state.bodies.iter().zip(owners) {
-            by_component.entry(owner).or_default().push(body);
+            by_component.entry(owner).or_default().push(&body.name);
+        }
+        // A suppressed feature still owns its pinned names, but has no evaluated bodies.
+        // Use the same placement paths and canonical names as for a live body. A name in
+        // use by a live body always belongs to that body.
+        if include_suppressed && previous.occurrences != current.occurrences {
+            let live = state.bodies_by_name();
+            for feature in previous.features.iter().filter(|f| f.suppressed) {
+                for name in feature.body_names.iter().chain(&feature.kept_names) {
+                    if !name.is_empty() && !live.contains_key(name.as_str()) {
+                        let owner = previous.body_components.get(name).copied().unwrap_or(feature.component);
+                        by_component.entry(owner).or_default().push(name);
+                    }
+                }
+            }
         }
         for (component, path, _) in previous.placements() {
             for body in by_component.get(&component).into_iter().flatten().copied() {
-                let old = before.name(&body.name, component, &path);
-                let source = renames.get(body.name.as_str()).map_or(body.name.as_str(), String::as_str);
+                let old = before.name(body, component, &path);
+                let source = renames.get(body).map_or(body, String::as_str);
                 let new = after.name(source, component, &path);
                 if old != new {
                     destinations.insert(new.clone());
@@ -695,7 +757,7 @@ impl Session {
         if wanted.is_empty() {
             return;
         }
-        let (names, destinations) = self.placed_body_renames(previous, state, renames, &wanted);
+        let (names, destinations) = Self::placed_body_renames(&self.doc, previous, state, renames, &wanted, false);
         if names.is_empty() && destinations.is_empty() {
             return;
         }

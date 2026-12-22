@@ -95,6 +95,8 @@ pub struct Request {
     /// What that caller asked of an open or import besides its path (`up`, `names`, `matrix`,
     /// `name`, ...): the command gets them as given and checks them as it does run directly.
     pub options: serde_json::Map<String, Value>,
+    /// A view DXF with no explicit planes keeps the cut shown when export was requested.
+    pub(crate) view_section: Option<Box<solidcraft_engine::SectionState>>,
     /// Network servers the user allowed for this one request ("Allow once", `network_prompt`).
     pub allow_hosts: Vec<String>,
     /// The saved design this request is for, when it must not run on another: one shown in its
@@ -174,6 +176,7 @@ impl Request {
             reply: None,
             scope: solidcraft_engine::io::vfs::current_scope(),
             options: Default::default(),
+            view_section: None,
             allow_hosts: Vec::new(),
             design: None,
             chat_turn: None,
@@ -1210,6 +1213,10 @@ fn export_landed(app: &mut SolveApp, request: &Request, said: Vec<String>, r: Re
 /// Queue a file operation and start it when nothing runs (the desktop app).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn queue(app: &mut SolveApp, mut request: Request) -> Result<(), String> {
+    // A script can omit the planes too. Keep the dialog's earlier snapshot if it has one.
+    if request.kind == Kind::ExportDxf && !request.options.contains_key("section") && request.view_section.is_none() {
+        request.view_section = Some(Box::new(app.session.section_state()));
+    }
     // One for a given saved design (`design`) is dropped when that design isn't shown; the
     // others wait for their tab.
     if !matches!(request.kind, Kind::Open | Kind::Recover { .. }) && request.tab.is_none() && request.design.is_none() {
@@ -1410,6 +1417,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         reply: Some(req.reply.clone()),
         scope,
         options,
+        view_section: None,
         allow_hosts: Vec::new(),
         design: None,
         chat_turn: req.chat_turn,
@@ -1615,9 +1623,8 @@ fn start(app: &mut SolveApp) {
     if matches!(request.kind, Kind::ExportMesh | Kind::Export { .. }) {
         scratch.pending_poses.clone_from(&app.session.pending_poses);
     }
-    // A view DXF without planes of its own is cut by the Section Analysis on show (#22913).
-    if request.kind == Kind::ExportDxf {
-        scratch.set_section_state(app.session.section_state());
+    if let Some(section) = request.view_section.as_deref() {
+        scratch.set_section_state(section.clone());
     }
     // A design opened or recovered here is run through the host's pre-command check too, and
     // evaluated under the user's validation mode.

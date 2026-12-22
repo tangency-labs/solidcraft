@@ -187,6 +187,22 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         // A section hides the material on the side any plane's normal points at: faces there do
         // not stop a pick, and the cut cap answers where the cut crosses material.
         let mut kept: Vec<&Cand> = cands.iter().filter(|c| body_keeps(&scopes, &section, &c.body, c.point)).collect();
+        if all {
+            // Each body can have a different section entry. An earlier face or cap does not
+            // occlude later hits when the caller asks for the whole stack.
+            let mut rows = Vec::new();
+            walk_body_cuts(app, &st, &bounds, input.o, input.d, &section, include_ghosted, replaced, &active_bodies, true, |cap| {
+                rows.push((cap.t, cap_json(input, &cap)));
+            });
+            rows.extend(kept.iter().map(|c| (c.t, hit_json(input, c, &occ, &comps, None, None))));
+            if clouds_on {
+                let clouds = cloud_candidates(app, &proj, input, None, point_px, cloud_radius, &section, true);
+                rows.extend(clouds.into_iter().map(|(h, px)| (h.depth, cloud_json(input, &h, px, sketch_plane.as_ref()))));
+            }
+            rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+            hits.push(Value::Array(rows.into_iter().map(|(_, v)| v).collect()));
+            continue;
+        }
         let cap = section_cap(app, &st, &bounds, input, &section, kept.first().map(|c| c.t), include_ghosted, replaced, &active_bodies);
         // Only an enabled face hides edges and vertices: a disabled placement is see-through.
         let off = app.session.disabled_bodies();
@@ -228,28 +244,17 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
             (Some(f), Some(c)) => Some(f.min(c)),
             (f, c) => f.or(c),
         };
-        let cloud_max = if all || wireframe { None } else { cover_t.map(|t| t + slack) };
-        let cloud_hits = if clouds_on { cloud_candidates(app, &proj, input, cloud_max, point_px, cloud_radius, &section, all) } else { Vec::new() };
-        hits.push(match (all, cap, kept) {
-            (true, cap, kept) => {
-                let mut rows: Vec<(f64, Value)> = Vec::new();
-                if let Some(cap) = &cap {
-                    rows.push((cap.t, cap_json(input, cap)));
-                }
-                rows.extend(kept.iter().map(|c| (c.t, hit_json(input, c, &occ, &comps, None, None))));
-                rows.extend(cloud_hits.into_iter().map(|(h, px)| (h.depth, cloud_json(input, &h, px, sketch_plane.as_ref()))));
-                rows.sort_by(|a, b| a.0.total_cmp(&b.0));
-                Value::Array(rows.into_iter().map(|(_, v)| v).collect())
-            }
-            (false, _, _) if edge_only.is_some() => {
-                let body = edge_only.unwrap_or_default();
+        let cloud_max = if wireframe { None } else { cover_t.map(|t| t + slack) };
+        let cloud_hits = if clouds_on { cloud_candidates(app, &proj, input, cloud_max, point_px, cloud_radius, &section, false) } else { Vec::new() };
+        hits.push(match edge_only {
+            Some(body) => {
                 json!({
                     "pixel": input.raw, "body": body, "face": null,
                     "edge": edge.as_ref().filter(|e| e.body == body).map(edge_json),
                     "vertex": vertex.as_ref().filter(|v| v.body == body).map(vertex_json),
                 })
             }
-            (false, cap, kept) => {
+            None => {
                 let surface = match (cap, kept.first()) {
                     (Some(cap), Some(c)) if c.t < cap.t => Some((c.t, hit_json(input, c, &occ, &comps, edge.as_ref(), vertex.as_ref()))),
                     (Some(cap), _) => Some((cap.t, cap_json(input, &cap))),
@@ -508,15 +513,36 @@ pub(crate) fn body_cut_at(
     replaced: &[String],
     active_bodies: &Option<crate::viewport::ActiveBodyNames>,
 ) -> Option<CapHit> {
+    let mut best = None;
+    walk_body_cuts(app, st, bounds, o, d, planes, include_ghosted, replaced, active_bodies, false, |cap| best = Some(cap));
+    best
+}
+
+/// Visit each body's cap for an all-hit pick. For a nearest pick, visit only successively
+/// closer caps and stop at the first one when all bodies share the same cut.
+#[allow(clippy::too_many_arguments)]
+fn walk_body_cuts(
+    app: &SolveApp,
+    st: &solidcraft_engine::doc::ModelState,
+    bounds: &[(String, solidcraft_engine::geom::Aabb3)],
+    o: Vec3,
+    d: Vec3,
+    planes: &[SectionPlane],
+    include_ghosted: bool,
+    replaced: &[String],
+    active_bodies: &Option<crate::viewport::ActiveBodyNames>,
+    all: bool,
+    mut visit: impl FnMut(CapHit),
+) {
     if planes.is_empty() {
-        return None;
+        return;
     }
     let scopes = crate::viewport::section_scopes(app);
     let common = section_entry(planes, o, d);
     if scopes.is_empty() && common.is_none() {
-        return None;
+        return;
     }
-    let mut best: Option<CapHit> = None;
+    let mut nearest = f64::INFINITY;
     let walk_eps = 1e-6 * (1.0 + crate::viewport::scene_radius(app));
     for (i, b) in st.bodies.iter().enumerate() {
         if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) {
@@ -538,7 +564,7 @@ pub(crate) fn body_cut_at(
         let cuts = solidcraft_engine::section_for_body(&scopes, planes, &b.name);
         let entry = if scopes.is_empty() { common } else { section_entry(&cuts, o, d) };
         let Some((t_cap, k)) = entry else { continue };
-        if best.as_ref().is_some_and(|hit| hit.t <= t_cap) {
+        if !all && nearest <= t_cap {
             continue;
         }
         if let Some((_, bb)) = bounds.get(i) {
@@ -564,14 +590,16 @@ pub(crate) fn body_cut_at(
                 break;
             }
         }
-        if crossings % 2 == 1 {
-            best = Some(CapHit { t: t_cap, body: b.name.clone(), plane: *cuts.get(k)? });
-            if scopes.is_empty() {
+        if crossings % 2 == 1
+            && let Some(&plane) = cuts.get(k)
+        {
+            visit(CapHit { t: t_cap, body: b.name.clone(), plane });
+            nearest = t_cap;
+            if !all && scopes.is_empty() {
                 break;
             }
         }
     }
-    best
 }
 
 /// The edge and vertex nearest the pixel, within `edge_px`, hidden geometry excluded the way

@@ -4320,10 +4320,17 @@ fn section_outlines(sc: &mut GpuScene, app: &SolveApp, st: &solidcraft_engine::d
 /// tested, as edges are).
 fn isocurves(sc: &mut GpuScene, app: &SolveApp) {
     // At the quality this window draws at, which the scene key holds, not the process-wide one.
-    let iso = app.session.isocurve_lines(crate::prefs::drawn_quality(app));
-    if !iso.is_empty() {
-        let col = sc.color(c4(Tokens::get().accent));
-        for line in iso.iter().flat_map(|lines| lines.iter()) {
+    let iso = app.session.isocurve_lines_by_body(crate::prefs::drawn_quality(app));
+    if iso.is_empty() {
+        return;
+    }
+    let planes = section_planes(app);
+    let scopes = section_scopes(app);
+    let accent = c4(Tokens::get().accent);
+    for (body, lines) in iso {
+        let skip = solidcraft_engine::section_clip_skip(&scopes, &planes, body);
+        let col = std::sync::Arc::make_mut(&mut sc.palette).intern_scoped(accent, 0, skip);
+        for line in lines.iter() {
             for w in line.points.windows(2) {
                 if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
                     sc.line(a.to_f32(), b.to_f32(), col, 1.4, false);
@@ -4667,16 +4674,11 @@ fn body_scene(
     let mut thread_budget = solidcraft_engine::cosmetic_threads::Budget::default();
     let bead_looks = if app.preferences.process_textures && shaded { s.weld_bead_looks() } else { Default::default() };
     let mut bead_pictures = BeadPictures::new();
+    arena.clip_masks.clear();
     for (b, (faded, slots, copy, triangle_edge, resolved, skip)) in shown.into_iter().zip(keyed) {
         if skip != 0 {
-            let palette = std::sync::Arc::make_mut(&mut sc.palette);
-            for slot in (0..slots.face_capacity as usize)
-                .map(|f| slots.face(f))
-                .chain([slots.body, slots.instance, slots.edge, slots.hidden_edge])
-                .chain(triangle_edge)
-            {
-                palette.set_clip_skip(slot, skip);
-            }
+            apply_body_clip(&mut sc, slots, triangle_edge, skip);
+            arena.clip_masks.push((slots, triangle_edge, skip));
         }
         // What an Isolate hid, shown as its edges: faint edges, no faces, never from a plan or an
         // instance (whose faces those draw).
@@ -4740,7 +4742,7 @@ fn body_scene(
         // Its texture: a picture over each face that runs along the bead, as a decal lies on a
         // face, one picture per look the scene's beads share ([`crate::gpu::GpuImage::tiled`]).
         if let Some(((look, own), strips, mesh)) = &bead {
-            bead_images(&app.viewport.bead_tiles, &mut bead_pictures, mesh, strips, slots.motion, |f| {
+            bead_images(&app.viewport.bead_tiles, &mut bead_pictures, mesh, strips, slots.motion, skip, |f| {
                 // widths and lengths measured on the mesh, to 0.1 mm: beads alike share a picture
                 let measured = |mm: f64| (mm * 10.0).round().max(1.0) / 10.0;
                 let width = measured(*strips.widths.get(&f)?);
@@ -4975,6 +4977,18 @@ fn body_scene(
     (sc, made, published)
 }
 
+/// The model and its highlights draw from the same vertex slots, each in its own palette.
+fn apply_body_clip(sc: &mut GpuScene, slots: crate::scene_palette::BodySlots, triangle_edge: Option<crate::gpu::PaletteIndex>, skip: u8) {
+    let palette = std::sync::Arc::make_mut(&mut sc.palette);
+    for slot in (0..slots.face_capacity as usize)
+        .map(|f| slots.face(f))
+        .chain([slots.body, slots.instance, slots.edge, slots.hidden_edge])
+        .chain(triangle_edge)
+    {
+        palette.set_clip_skip(slot, skip);
+    }
+}
+
 /// The weld beads' baked textures by look ([`bead_texture::tile_key`]), each baked once.
 #[derive(Clone, Default)]
 struct BeadTiles(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<bead_texture::BeadTile>>>>);
@@ -5013,6 +5027,7 @@ fn bead_images(
     mesh: &solidcraft_engine::geom::Mesh,
     strips: &solidcraft_engine::weld_beads::Strips,
     motion: u32,
+    skip: u8,
     look: impl Fn(u32) -> Option<([f32; 12], [u8; 3], u8)>,
 ) {
     type Tile = Option<((u64, u8), std::sync::Arc<bead_texture::BeadTile>)>;
@@ -5045,13 +5060,9 @@ fn bead_images(
             tiled: true,
         });
     }
-    for (key, mut more) in tris {
+    for (key, more) in tris {
         if let Some(p) = pictures.get_mut(&key) {
-            p.moved_by.extend(std::iter::repeat_n(motion, more.len()));
-            match &mut p.region {
-                Some(r) => std::sync::Arc::make_mut(r).append(&mut more),
-                None => p.region = Some(std::sync::Arc::new(more)),
-            }
+            p.add_body_region(more, motion, skip);
         }
     }
 }
@@ -10919,12 +10930,9 @@ fn light_whole_body(
         // the highlight colour (as the copy it replaces was drawn).
         if !opaque && let Some(slots) = body_slots.slots(&b.name) {
             let palette = std::sync::Arc::make_mut(&mut feedback.palette);
-            let skip = solidcraft_engine::section_clip_skip(&section_scopes(app), &section_planes(app), &b.name);
             palette.set(slots.body, lit.colour);
-            palette.set_clip_skip(slots.body, skip);
             for f in 0..b.body.face_count() {
                 palette.set(slots.face(f), lit.colour);
-                palette.set_clip_skip(slots.face(f), skip);
             }
             feedback.recoloured.push(tris);
             return true;
@@ -11017,6 +11025,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let mut sc = GpuScene::with_palette(
         crate::gpu::Palette::with_stable(body_slots.entries()).with_materials(body_slots.materials()).with_motions(body_slots.motions()),
     );
+    // Highlighted block edges and selected hidden edges index the model's stable slots.
+    for &(slots, triangle_edge, skip) in &body_slots.clip_masks {
+        apply_body_clip(&mut sc, slots, triangle_edge, skip);
+    }
     let st = interaction_state(app);
     let s = &app.session;
     let active_bodies = active_body_names(app);
@@ -19462,6 +19474,30 @@ mod tests {
         assert!(h.app.session.isocurves.is_empty() && h.app.tool.is_none());
         let after = build_scene(&h.app);
         assert_eq!(accent(&after.lines, &after), 0, "the curves go with the analysis");
+    }
+
+    #[test]
+    fn scoped_sections_keep_highlight_edges_and_isocurves_on_an_excluded_body() {
+        let mut app = cylinder_app();
+        let name = crate::open_meshing::session_world(&app.session).bodies[0].name.clone();
+        app.session.execute("inspect.isocurve", &json!({"faces":[[10, 0, 10]], "count":5})).unwrap();
+        app.session.execute("inspect.section", &json!({"plane":"XY", "at":10, "scope":{"exclude":[name]}})).unwrap();
+        let model = build_scene(&app);
+        let slots = app.viewport.palette.lock().unwrap().slots(&name).unwrap();
+        app.viewport.hover_bodies = vec![name];
+        let highlight = build_highlight(&app);
+        assert!(!highlight.lit_edges.is_empty(), "the highlight reuses the model's edge lines");
+        for slot in [slots.edge, slots.hidden_edge, slots.face(0)] {
+            assert_eq!(model.palette.clip_skip(slot), 1);
+            assert_eq!(highlight.palette.clip_skip(slot), 1);
+        }
+        let mut curves = GpuScene::default();
+        isocurves(&mut curves, &app);
+        assert!(!curves.lines.is_empty());
+        for line in curves.lines.chunks_exact(32) {
+            let slot = crate::gpu::PaletteIndex(u32::from_le_bytes(line[24..28].try_into().unwrap()));
+            assert_eq!(curves.palette.clip_skip(slot), 1);
+        }
     }
 
     /// Control Net Analysis draws a face's control polygon and a marker at each control point over

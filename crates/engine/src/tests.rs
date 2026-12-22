@@ -5384,6 +5384,55 @@ fn section_scope_follows_the_plane() {
     check(&mut s, 10.0, 10.0);
 }
 
+#[test]
+fn section_scope_follows_a_computed_rename_through_undo() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name":"A","length":20,"width":20,"height":20}));
+    run(&mut s, "inspect.section", json!({"plane":"XY","at":10,"scope":{"include":["A"]},"save":"Middle"}));
+    let rename = [("body.rename".into(), json!({"body":"A","name":"Housing"}))];
+    let live = s.section_state();
+    s.set_section_state(Default::default());
+    let computed = s.scratch().compute_commands(&rename, None).unwrap();
+    // The operator shows the section while the rename is still on the worker.
+    s.set_section_state(live);
+    s.accept_commands(computed).unwrap();
+    for (command, name) in [(None, "Housing"), (Some("edit.undo"), "A"), (Some("edit.redo"), "Housing")] {
+        if let Some(command) = command {
+            run(&mut s, command, json!({}));
+        }
+        assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], "Middle");
+        assert_eq!(serde_json::to_value(&s.section_scopes[&1]).unwrap(), json!({"include":[name]}));
+        let hits = run(&mut s, "view.pick", json!({"rays":[{"origin":[10,10,50],"dir":[0,0,-1]}]}));
+        assert_eq!(hits["hits"][0]["point"][2].as_f64(), Some(10.0), "{hits}");
+    }
+}
+
+#[test]
+fn section_scope_follows_a_suppressed_body_in_its_own_placement() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Pin"}));
+    run(&mut s, "solid.box", json!({"name":"Stock","body_name":"Block","length":20,"width":20,"height":20}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component":"Pin","translate":[30,0,0]}))["occurrence"].as_u64().unwrap();
+    let before = s.occurrence_bodies(&[copy], false).unwrap();
+    assert_eq!(before.len(), 1);
+    run(&mut s, "inspect.section", json!({"plane":"XY","at":10,"scope":{"exclude":before},"save":"Middle"}));
+    run(&mut s, "timeline.suppress", json!({"feature":"Stock","suppressed":true}));
+    assert!(s.model.state().bodies.is_empty());
+    let rename = [("component.rename".into(), json!({"component":"Pin","name":"Post"}))];
+    let computed = s.scratch().compute_commands(&rename, None).unwrap();
+    s.accept_commands(computed).unwrap();
+    run(&mut s, "timeline.suppress", json!({"feature":"Stock","suppressed":false}));
+    let after = s.occurrence_bodies(&[copy], false).unwrap();
+    assert_ne!(before, after);
+    assert_eq!(serde_json::to_value(&s.section_scopes[&1]).unwrap(), json!({"exclude":after}));
+    assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], "Middle");
+    let ray = |x| json!({"origin":[x,10,50],"dir":[0,0,-1]});
+    let hits = run(&mut s, "view.pick", json!({"rays":[ray(10),ray(40)]}));
+    assert_eq!(hits["hits"][0]["point"][2].as_f64(), Some(10.0), "{hits}");
+    assert_eq!(hits["hits"][1]["point"][2].as_f64(), Some(20.0), "{hits}");
+}
+
 /// Two cuts far from the origin that differ by 0.05 are told apart: only the one on show is shown.
 #[test]
 fn saved_sections_far_from_the_origin_are_told_apart() {
