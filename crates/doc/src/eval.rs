@@ -35287,8 +35287,8 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::PartingDraft { plane, angle, method, split, normal, body, exclude } => {
-            crate::parting_draft::evaluate(doc, vals, st, f, plane, angle, *method, *split, normal.0, body, &crate::plain(exclude))
+        FeatureKind::PartingDraft { plane, angle, angle2, method, split, normal, body, exclude } => {
+            crate::parting_draft::evaluate(doc, vals, st, f, plane, angle, angle2.as_deref(), *method, *split, normal.0, body, &crate::plain(exclude))
         }
         FeatureKind::ConstructionPlane { plane } => {
             // On a body face: follow the face as it is now, as a sketch on that face does.

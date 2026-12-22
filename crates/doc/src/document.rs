@@ -1005,8 +1005,8 @@ impl DomeShape {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PartingMethod {
-    /// Enlarge at the parting line: both sides grow to one outline there, the taller side's height
-    /// times the tangent of the angle; the taller side's far end keeps its size. Adds material.
+    /// Enlarge at the parting line. Both sides grow by the larger of the two values of
+    /// height × tan(angle), adding material without a step where they meet.
     #[default]
     Enlarge,
     /// Shrink at the far ends: the walls keep their size at the parting line and get smaller away
@@ -2267,6 +2267,10 @@ pub enum FeatureKind {
         plane: PlaneRef,
         #[walk(angle = "Angle")]
         angle: Expr,
+        /// Opposite the recorded normal. Without a second angle both sides follow `angle`.
+        #[walk(angle = "Angle 2")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        angle2: Option<Expr>,
         #[serde(default, skip_serializing_if = "PartingMethod::is_enlarge")]
         method: PartingMethod,
         /// Split the part into two bodies at the parting plane, one for each side, instead of one.

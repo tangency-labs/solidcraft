@@ -26,10 +26,9 @@
 //!
 //! Methods:
 //! - Shrink: each side's walls keep their size at the parting line (neutral plane there).
-//! - Enlarge: both sides grow to one outline at the parting line, the taller side's height `H`
-//!   times tan(angle). Each side's neutral plane is `H` from the parting plane on its side: the
-//!   taller side's far end, and for the shorter side a plane beyond its end. The taller side's
-//!   far end keeps its size; the shorter side's end comes out oversize. There is never a step.
+//! - Enlarge: both sides grow to one outline at the parting line. The larger value of
+//!   height × tan(angle) sets the growth for both sides. With equal angles the taller side
+//!   sets it. Otherwise a steeper angle on the shorter side can set it.
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
@@ -783,11 +782,9 @@ fn refusal(e: kernel::KernelError, method: PartingMethod, which: &str, kept: &st
         PartingMethod::Enlarge if closes || matches!(cause, Cause::LoopGap | Cause::NotManifold) => DocError::Invalid(format!(
             "can't draft {which} with Enlarge: the kernel can't close the drafted walls around the faces kept beside them. Try Shrink"
         )),
-        // Enlarge grows every wall to the outline at the taller side's far end, so a short
-        // feature's walls grow by the whole body's height × tan(angle): beside a taller wall, the
-        // two can run into each other (a gearbox cover: a 5 mm boss 0.7 mm from the housing).
+        // A short feature can run into a wall beside it when both grow to the shared outline.
         PartingMethod::Enlarge if cause == Cause::LoopsCross => DocError::Invalid(format!(
-            "can't draft {which} with Enlarge: grown walls run into each other. Enlarge grows every wall by the taller side's height × tan(angle), so a short feature close to a taller wall (a boss beside a housing) can meet it. Use Shrink, or leave more room between them"
+            "can't draft {which} with Enlarge: grown walls run into each other. Enlarge uses the larger of the two sides' height × tan(angle), so a short feature close to a taller wall (a boss beside a housing) can meet it. Use Shrink, or leave more room between them"
         )),
         _ => DocError::Kernel(e),
     }
@@ -802,16 +799,23 @@ pub(crate) fn evaluate(
     f: &Feature,
     plane: &PlaneRef,
     angle: &str,
+    angle2: Option<&str>,
     method: PartingMethod,
     split: bool,
     normal: Vec3,
     body: &Option<BodyName>,
     exclude: &[Vec3],
 ) -> Result<()> {
-    let a = crate::eval::val(vals, angle, Kind::Angle)?;
-    if !(a > 0.0 && a < 45f64.to_radians()) {
-        return Err(DocError::Invalid("the draft angle must be more than 0 deg and less than 45 deg".into()));
-    }
+    let read_angle = |expr: &str, name: &str| {
+        let a = crate::eval::val(vals, expr, Kind::Angle)?;
+        if !(a > 0.0 && a < std::f64::consts::FRAC_PI_4) {
+            return Err(DocError::Invalid(format!("the {name} must be more than 0 deg and less than 45 deg")));
+        }
+        Ok(a)
+    };
+    let pos_angle = read_angle(angle, "draft angle")?;
+    let neg_angle = angle2.map(|expr| read_angle(expr, "opposite draft angle")).transpose()?.unwrap_or(pos_angle);
+    let angle_on = |side: f64| if side > 0.0 { pos_angle } else { neg_angle };
     // A construction plane of another (moved) component is where that component shows it, as
     // Split takes it.
     let framed = crate::eval::construction_planes_in_frame(doc, st, f.component, plane)?;
@@ -867,19 +871,20 @@ pub(crate) fn evaluate(
     if lo > on_plane || hi < -on_plane {
         return Err(DocError::Invalid("the parting plane doesn't reach the body: pick a plane through it, or on one of its faces".into()));
     }
-    let taller = hi.max(-lo);
+    let [pos_distance, neg_distance] = match method {
+        PartingMethod::Shrink => [0.0; 2],
+        PartingMethod::Enlarge => cad_geom::extrude::draft_neutral_distances([hi.max(0.0), (-lo).max(0.0)], [pos_angle, neg_angle])
+            .ok_or_else(|| DocError::Invalid("cannot place the neutral planes for these draft angles with Enlarge".into()))?,
+    };
     // Each side's neutral plane, facing away from the parting plane on that side.
     let neutral = |side: f64| {
-        let d = match method {
-            PartingMethod::Shrink => 0.0,
-            PartingMethod::Enlarge => taller,
-        };
+        let d = if side > 0.0 { pos_distance } else { neg_distance };
         facing(&Plane { origin: pl.origin + n * (side * d), ..pl }, side)
     };
     // How solidcore's sorting treats each face of one side `body` (pulled along `side` × `n`),
     // `kept` its faces kept as drawn.
     let side_of = |body: &kernel::Body, side: f64, kept: &BTreeSet<usize>| -> Result<Sorted> {
-        Ok(sort_side(&kernel::pull_side_facts(body, &pull(side))?, a, kept))
+        Ok(sort_side(&kernel::pull_side_facts(body, &pull(side))?, angle_on(side), kept))
     };
     // The walls of `cut` that `done` (its faces' treatment) drafts: not kept as drawn (Keep
     // undrafted), and not a cone that already leans away by the angle (it keeps its taper).
@@ -888,7 +893,8 @@ pub(crate) fn evaluate(
         if walls.is_empty() {
             return Ok(Side { drafted: cut.clone(), cut, did_draft: false });
         }
-        let drafted = kernel::draft_faces(&cut.body, &walls, &neutral(side), n * side, a).map_err(|e| refusal(e, method, which, kept))?;
+        let drafted =
+            kernel::draft_faces(&cut.body, &walls, &neutral(side), n * side, angle_on(side)).map_err(|e| refusal(e, method, which, kept))?;
         Ok(Side { drafted: Traced::step(drafted, &[&cut]), cut, did_draft: true })
     };
     let input = mb.traced();
@@ -898,7 +904,7 @@ pub(crate) fn evaluate(
         let side = if hi > on_plane { 1.0 } else { -1.0 };
         let sorted = side_of(&input.body, side, &kept_input)?;
         if !sorted.refused.is_empty() {
-            return Err(DocError::Invalid(refusal_message(doc, &mb, &sorted.refused, a, &mb_facts)));
+            return Err(DocError::Invalid(refusal_message(doc, &mb, &sorted.refused, angle_on(side), &mb_facts)));
         }
         let done: BTreeMap<usize, Done> = sorted.done.iter().copied().enumerate().collect();
         let faces = report(&mb, &done);
@@ -927,17 +933,26 @@ pub(crate) fn evaluate(
     // Each side's refusals, as faces of the body before the feature (a face the plane cuts is
     // named once, the worse of its two sides).
     let (pos_sorted, neg_sorted) = (side_of(&pos_cut.body, 1.0, &kept_on(&pos_cut))?, side_of(&neg_cut.body, -1.0, &kept_on(&neg_cut))?);
+    // When the two angles differ, keep the advice for each side with its own angle.
     let mut refused: BTreeMap<usize, Why> = BTreeMap::new();
-    for (piece, sorted) in [(&pos_cut, &pos_sorted), (&neg_cut, &neg_sorted)] {
+    let mut messages = Vec::new();
+    for (piece, sorted, angle, side) in [(&pos_cut, &pos_sorted, pos_angle, "pos"), (&neg_cut, &neg_sorted, neg_angle, "neg")] {
         for &(k, why) in &sorted.refused {
             let face = from_face(piece.body.history(), k, 0).unwrap_or(k);
             let worst = refused.get(&face).map_or(why, |&w| w.min(why));
             refused.insert(face, worst);
         }
+        if pos_angle != neg_angle && !refused.is_empty() {
+            let faces: Vec<_> = std::mem::take(&mut refused).into_iter().collect();
+            messages.push(format!("{side} side: {}", refusal_message(doc, &mb, &faces, angle, &mb_facts)));
+        }
+    }
+    if !messages.is_empty() {
+        return Err(DocError::Invalid(messages.join("; ")));
     }
     if !refused.is_empty() {
         let refused: Vec<(usize, Why)> = refused.into_iter().collect();
-        return Err(DocError::Invalid(refusal_message(doc, &mb, &refused, a, &mb_facts)));
+        return Err(DocError::Invalid(refusal_message(doc, &mb, &refused, pos_angle, &mb_facts)));
     }
     // What is done with each face, as faces of the body before the feature (the faces the cut
     // made, in the parting plane, are left out: they are no face of that body).

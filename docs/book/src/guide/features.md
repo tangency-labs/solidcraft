@@ -492,8 +492,8 @@ takes **Constant radius** and **Exact** fit. Its **Setback** is how far along ea
 corner the patch starts, one distance for every corner (`setbacks`); left empty, it is 1.5 × the
 radius.
 
-Parting Draft drafts every wall of a body away from a parting plane, on both sides, without the
-need to pick faces. It is meant for a pattern or a casting that splits at a parting line. Walls
+Use **Draft** to taper selected faces about a neutral plane. Use **Parting Draft** to taper the
+walls of a pattern or casting away from a parting plane on both sides. Walls
 are the faces that run along the direction of pull, which is square to the parting plane: flat
 sides, and the round sides of bosses and holes whose axis runs along the pull. Tops and bottoms,
 which face along the pull, are left alone, and so are rounds the parting plane cuts through their
@@ -503,19 +503,25 @@ and a round that can't follow the drafted walls. The refusal, shown in the dialo
 and says how to deal with them. **Keep undrafted** leaves a face exactly
 as drawn, which suits a cored bore or a machined face.
 
+**Angle** applies to both sides unless you enter a second angle in **Other side**.
+The first angle then applies on the side the plane normal points to. The second applies
+on the opposite side. Both angles must be greater than 0° and less than 45°.
+Clear **Other side** to use one angle again.
+
 **Method** sets where the walls keep the size you designed. **Enlarge at parting line** (the
-default) adds material: both sides grow to one outline at the parting line, H × tan(angle)
-larger, where H is the height of the taller side. The far end of the taller side keeps its size,
-and the far end of a shorter side comes out larger by (H − its height) × tan(angle). **Shrink at
-far ends** removes material: the walls keep their size at the parting line and get smaller
+default) adds material. Each side needs its height × tan(its angle) of growth at the parting
+line to keep its far end at full size. Both sides use the larger amount so they meet without
+a step. With one angle, the taller side sets that amount. **Shrink at
+far ends** removes material. The walls keep their size at the parting line and get smaller
 toward the far ends. **Split body** splits the part into two bodies at the parting plane, one for
 each side, named ‹body› (pos) and ‹body› (neg) unless you name them. It is not available when the
 parting plane lies on a face of the part (a flat-back pattern), since there is only one side to
 draft.
 
-Scripts and MCP use `solid.parting_draft`, for example a block parted on XY at 1°:
+Scripts and MCP use `solid.parting_draft`. This example drafts a block crossing XY at 3° above
+the plane and 12° below it. Omit `angle2` to use `angle` on both sides.
 ```json
-{"command": "solid.parting_draft", "params": {"plane": "XY", "angle": 1}}
+{"command": "solid.parting_draft", "params": {"plane": "XY", "angle": 3, "angle2": 12}}
 ```
 The reply lists the body's faces by what was done with each: `kept`, `drafted`, `kept_taper`,
 `natural_draft` and `left_alone`.
@@ -810,7 +816,7 @@ still be added through `set`. The fields of the common features:
 | Hole | `diameter`, `depth`, `position`, `direction`, `hole` (simple, drilled, counterbore, countersink), `thread`, `to`, `references` (an `edge` point and a `distance` each), `far` (a counterbore or countersink on the far side) |
 | Shell | `thickness`, `faces`, `direction`, `body`, `tangent_chain` |
 | Draft | `angle`, `faces`, `neutral`, `pull`, `body` |
-| Parting Draft | `plane`, `angle`, `method`: enlarge\|shrink, `split`, `body`, `exclude` (a point on each face to keep undrafted) |
+| Parting Draft | `plane`, `angle`, `angle2` (optional opposite angle), `method`: enlarge\|shrink, `split`, `body`, `exclude` (a point on each face to keep undrafted) |
 | Offset face | `distance`, `faces`, `body` |
 | Transform Face | `face`, `body`, `translate`, `rotate_axis`, `origin`, `angle` |
 | Pattern | `pattern` (its kind and counts/spacing), `features`, `bodies` |

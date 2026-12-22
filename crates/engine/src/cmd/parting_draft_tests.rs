@@ -115,6 +115,59 @@ fn unequal_halves_meet_on_one_outline_with_no_step() {
     assert!((top.3 - 1200.0).abs() < 1e-6, "the top keeps its size: {top:?}");
 }
 
+/// The shorter side needs more growth. Both halves must still meet at one outline.
+#[test]
+fn each_side_tapers_at_its_own_angle_without_a_step() {
+    let (a, b) = (t(3.0), t(12.0));
+    for (method, g) in [("shrink", 0.0), ("enlarge", 10.0 * b)] {
+        let mut s = block(-10.0, 20.0);
+        run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 3, "angle2": "12 deg", "method": method}));
+        let (v, _, max, n) = measure(&mut s);
+        let want = integrate(|h| section(g - h * a), 0.0, 20.0) + integrate(|h| section(g - h * b), 0.0, 10.0);
+        assert_eq!(n, 1);
+        assert!((v - want).abs() < 1e-3, "{method}: {v} against {want}");
+        assert!((max[0] - (20.0 + g)).abs() < 1e-6, "{method}: {max:?}");
+        let fs = faces(&mut s, "Part");
+        assert_eq!(fs.len(), 10, "eight walls and two ends, no ledge: {fs:?}");
+        for (z, area) in [(20.0, section(g - 20.0 * a)), (-10.0, section(g - 10.0 * b))] {
+            assert!(fs.iter().any(|(_, _, at, size)| (at - z).abs() < 1e-6 && (size - area).abs() < 1e-6), "{z}: {fs:?}");
+        }
+    }
+}
+
+#[test]
+fn the_opposite_angle_tracks_its_parameter_and_the_saved_plane_normal() {
+    let mut s = block(-10.0, 20.0);
+    run(&mut s, "parameters.add", json!({"name": "back", "expression": "7 deg"}));
+    let plane = json!({"origin": [0, 0, 0], "normal": [0, 0, -1]});
+    run(&mut s, "solid.parting_draft", json!({"plane": plane, "angle": 3, "angle2": "back", "method": "shrink", "split": true}));
+    let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
+    assert_eq!(saved["angle2"], "back");
+    let back: solidcraft_doc::FeatureKind = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(serde_json::to_value(back).unwrap(), saved);
+    run(&mut s, "parameters.change", json!({"name": "back", "expression": "12 deg"}));
+    assert_eq!(measure(&mut s).3, 2);
+    for (body, h, angle) in [("Part (pos)", -10.0_f64, 3.0), ("Part (neg)", 20.0, 12.0)] {
+        let fs = faces(&mut s, body);
+        let area = section(-h.abs() * t(angle));
+        assert!(fs.iter().any(|(_, _, z, a)| (z - h).abs() < 1e-6 && (a - area).abs() < 1e-6), "{body}: {fs:?}");
+    }
+}
+
+#[test]
+fn a_flat_back_on_the_negative_side_uses_the_second_angle() {
+    let mut s = block(-10.0, 0.0);
+    for angle in [json!(0), json!(45), json!("5 mm"), json!(true)] {
+        let p = json!({"plane": "XY", "angle": 3, "angle2": angle});
+        let e = s.execute("solid.parting_draft", &p).expect_err("refused").to_string();
+        assert!(e.contains("angle2"), "{p}: {e}");
+    }
+    run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 3, "angle2": 12}));
+    let (v, ..) = measure(&mut s);
+    let want = integrate(|h| section(h * t(12.0)), 0.0, 10.0);
+    assert!((v - want).abs() < 1e-3, "{v} against {want}");
+}
+
 /// Enlarge with a lower wall kept, under an upper side narrower than the lower in X (as wide in
 /// Y): the lower top shows as two strips in the parting plane, both looking up. The upper walls
 /// grow out past the kept wall, so on that side the upper would overhang it, a ledge looking down
@@ -476,6 +529,13 @@ fn drafted_block_with_a_new_hole() -> Session {
     run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1}));
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [8, 0, -15], "operation": "cut", "targets": ["Part"]}));
     s
+}
+
+#[test]
+fn a_refusal_names_the_angle_on_the_side_that_needs_more_draft() {
+    let mut s = drafted_block_with_a_new_hole();
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1, "angle2": 2})).expect_err("refused").to_string();
+    assert!(e.contains("neg") && e.contains("give them at least 2°"), "{e}");
 }
 
 /// A second Parting Draft at the same angle leaves the cones the first one made at their 1°

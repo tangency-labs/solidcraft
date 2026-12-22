@@ -330,10 +330,8 @@ crate::dialog_descriptor::dialog_descriptors! {
         ; custom {
             /// Pick a plane or planar face; the sketch starts on it at once.
             Sketch,
-            /// Parting Draft (#12626): the parting plane, the angle and the method
-            /// (enlarge at the parting line, or shrink at the far ends); the body is the only one
-            /// unless one is picked.
-            PartingDraft { angle: String, enlarge: bool, split: bool, pos_name: String, neg_name: String },
+            /// Parting Draft (#12626). An empty second angle keeps both sides linked.
+            PartingDraft { angle: String, angle2: String, enlarge: bool, split: bool, pos_name: String, neg_name: String },
             ScaleInk { strokes: Vec<Value>, factor: String },
             EditInk(crate::brush_3d::EditStroke),
             Extrude {
@@ -1634,7 +1632,14 @@ impl Dialog {
             "sketch.create" => Dialog::new(Kind::Sketch, vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)]),
             "solid.parting_draft" => {
                 let mut d = Dialog::new(
-                    Kind::PartingDraft { angle: "3 deg".into(), enlarge: true, split: false, pos_name: String::new(), neg_name: String::new() },
+                    Kind::PartingDraft {
+                        angle: "3 deg".into(),
+                        angle2: String::new(),
+                        enlarge: true,
+                        split: false,
+                        pos_name: String::new(),
+                        neg_name: String::new(),
+                    },
                     vec![
                         SelInput::new("Parting plane", PLANES | PLANAR_FACES, false).tip("ui.parting_draft.plane_tip"),
                         SelInput::new("Body", BODIES, false).tip("ui.parting_draft.body_tip"),
@@ -11475,7 +11480,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             };
             ("solid.draft", json!({"body": body, "faces": face_points(0), "neutral": neutral}))
         }
-        Kind::PartingDraft { angle, enlarge, split, pos_name, neg_name } => {
+        Kind::PartingDraft { angle, angle2, enlarge, split, pos_name, neg_name } => {
             // An explicit plane kept from the feature being edited, until another is picked.
             let plane = match d.extra.get("plane") {
                 Some(saved) => saved.clone(),
@@ -11486,6 +11491,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
             };
             let mut p = json!({"plane": plane, "angle": angle, "method": if *enlarge { "enlarge" } else { "shrink" }});
+            put(&mut p, &[("angle2", angle2)]);
             let target = sels(d, 1).body_names().first().cloned();
             if let Some(body) = &target {
                 p["body"] = json!(body);
@@ -14886,10 +14892,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::PartingDraft { plane, angle, method, split, body, exclude, .. } => {
+        FeatureKind::PartingDraft { plane, angle, angle2, method, split, body, exclude, .. } => {
             let mut d = start("solid.parting_draft")?;
             d.kind = Kind::PartingDraft {
                 angle: shown_expr(angle, ValueKind::Angle),
+                angle2: angle2.as_ref().map(|e| shown_expr(e, ValueKind::Angle)).unwrap_or_default(),
                 enlarge: method.is_enlarge(),
                 split: *split,
                 pos_name: f.body_names.first().cloned().unwrap_or_default(),
