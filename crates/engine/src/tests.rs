@@ -2287,6 +2287,7 @@ mod nudge_slivers;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
 mod path_scope;
+mod patterned_cut_saved;
 mod pleat_join;
 mod primitive_points;
 mod rim_blend_past_the_side_saved;
