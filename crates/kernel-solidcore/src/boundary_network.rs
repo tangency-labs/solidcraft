@@ -893,7 +893,10 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
         let tolerance = side_tolerance.get(k).copied().unwrap_or(base);
         let (curve, [t0, t1]) = spline_curve(&ctrl, knots)?;
         let eval = ExactCurve::read(&curve).map_err(|e| fail(&e.to_string()))?;
-        let cuts = cuts_on(&eval, [t0, t1], corners, SIDE_CUT_MARGIN, ring(k));
+        let mut cuts = cuts_on(&eval, [t0, t1], corners, SIDE_CUT_MARGIN, ring(k));
+        if ring(k) {
+            long_enough(&mut cuts, &curve, [t0, t1], tolerance);
+        }
         let mut breaks = vec![t0];
         breaks.extend(cuts.iter().map(|(t, _)| *t));
         breaks.push(t1);
@@ -969,6 +972,23 @@ fn cuts_on(c: &ExactCurve, [t0, t1]: [f64; 2], corners: &[Vec3], margin: f64, ri
     cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
     cuts.dedup_by(|x, y| (x.0 - y.0).abs() <= margin);
     cuts
+}
+
+/// Leaves out the `cuts` of a ring's `curve` over its interval that would make a piece no longer
+/// than `least`, the tolerance of its edges: the piece's two vertices are one point to the body,
+/// and a rim's vertex that near the seam is joined to the seam's. [`SIDE_CUT_MARGIN`] alone is a
+/// fraction of the ring, which on a ring of radius 0.05 let through a piece of 8.7e-7 mm against
+/// a tolerance of 2e-5 (#35147 review). A piece the kernel can't measure keeps its cut.
+fn long_enough(cuts: &mut Vec<(f64, Vec3)>, curve: &solidcore_record::brep::Curve, [t0, t1]: [f64; 2], least: f64) {
+    let short = |a: f64, z: f64| solidcore_ops::curve::arc_length(curve, Some([a, z])).is_ok_and(|l| l <= least);
+    let mut from = t0;
+    cuts.retain(|&(t, _)| {
+        let keep = !short(from, t) && !short(t, t1);
+        if keep {
+            from = t;
+        }
+        keep
+    });
 }
 
 /// How near an end of a side's curve (a fraction of its interval) a corner may be and not split
@@ -1954,9 +1974,11 @@ mod tests {
     /// seam is the line, so the rim's vertex lies on the tube's bottom ring `d` from the ring's
     /// ends, nearer them than any of the samples between ([`cuts_on`]: 256 a turn, 1.4° apart).
     /// The ring is split there all the same: a bottom ring in two, a top ring and a seam, four
-    /// edges on three vertices, one of them the rim's own point. (From 0.7° down the search began
-    /// at the wrong end of the ring for one side or both: three edges on two vertices, and the
-    /// join was refused as sharing no edge.)
+    /// edges on three vertices, one of them the rim's own point. Only at 0.001° (1.7e-4 mm of
+    /// arc) may that piece be within the ring's tolerance, a few times the fit's 1e-4: the ring is
+    /// then left whole ([`long_enough`]), three edges on two vertices. (From 0.7° down
+    /// the search began at the wrong end of the ring for one side or both: three edges on two
+    /// vertices, and the join was refused as sharing no edge.)
     ///
     /// Sewn, the rim is in two pieces both sheets share, six edges as above, open only at the
     /// pipe's bottom and the tube's top, and the kernel's check passes it. Where the line is
@@ -1980,8 +2002,11 @@ mod tests {
                 let across = line3("across", at(start + d, 0.0), at(start + d, 20.0));
                 let tube = boundary_surface(&[rim, sketch("top", Plane::XY.offset(20.0), vec![circle(0.0)])], &[across])
                     .unwrap_or_else(|e| panic!("{case}: {e}"));
-                assert_eq!((tube.edge_count(), tube.record().vertices.len()), (4, 3), "{case}: a bottom ring in two, a top ring, a seam");
-                for want in [at(start, 0.0), at(start + d, 0.0), at(start + d, 20.0)] {
+                let split = 10.0 * d.abs().to_radians() > widest(&tube);
+                assert!(split || d.abs() < 0.002, "{case}: a tolerance of {}", widest(&tube));
+                let made = (tube.edge_count(), tube.record().vertices.len());
+                assert_eq!(made, if split { (4, 3) } else { (3, 2) }, "{case}: a bottom ring in two where that is long enough, a top ring, a seam");
+                for want in [at(start, 0.0), at(start + d, 0.0), at(start + d, 20.0)].into_iter().skip(usize::from(!split)) {
                     let near = |v: &solidcore_record::brep::Vertex| Vec3::new(v.point[0], v.point[1], v.point[2]).dist(want);
                     let nearest = tube.record().vertices.iter().map(near).fold(f64::INFINITY, f64::min);
                     assert!(nearest <= 2.0 * FIT_TOLERANCE, "{case}: no vertex at {want:?}, the nearest {nearest} away");
