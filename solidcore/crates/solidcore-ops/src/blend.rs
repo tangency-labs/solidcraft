@@ -84,7 +84,9 @@ use solidcore::blend::pinched_wall::{
     plan as pinched_wall_plan, plan_run_on as run_on_step_plan, PinchedWall,
 };
 use solidcore::blend::round_room::rounds_cross;
-use solidcore::blend::seam_pieces::{chain_off_short_seam_pieces, short_seam_piece_faces};
+use solidcore::blend::seam_pieces::{
+    chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls, with_swept_walls,
+};
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
@@ -96,6 +98,7 @@ use solidcore::surface::procedural_blend::convert::{definition_surface_afresh, f
 use solidcore::topology::brep::p2::{is_manifold_solid, ArenaNotifyState};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped, delete_face, DeleteFaceOptions};
 use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
+use solidcore::topology::brep::seam_turn::{join_across_seam, swept_ruling_split};
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::face::p2::outer_faceuse;
 use solidcore::topology::face::p4 as face4;
@@ -3508,35 +3511,8 @@ fn blend_impl_tried(
         input_checked: false,
         ..options
     };
-    // a constant round over a hole or boss inside its band: refused where it would lose it
-    // ([`band_features`], solidcraft#33635-#33637)
-    let over = if kind == Blend::Round
-        && setbacks.is_empty()
-        && edge_turns.is_empty()
-        && sizes.iter().all(|&s| s.is_finite() && s > 0.0)
-    {
-        band_features::round_over(body, order, edges, sizes, |copy, copy_order| {
-            blend_impl_in(
-                copy,
-                Some(copy_order),
-                kind,
-                edges,
-                sizes,
-                &[],
-                &[],
-                corners,
-                options,
-                InTurn::No,
-                SplitEnds::No,
-            )
-        })
-    } else {
-        Ok(None)
-    };
-    let made = match over {
-        Ok(Some(made)) => Ok(made),
-        Err(e) => Err(e),
-        Ok(None) => held_or_one_offset(body, || {
+    let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
+        or_with_swept_walls(body, order, edges, || {
             blend_impl_in(
                 body,
                 order,
@@ -3550,7 +3526,27 @@ fn blend_impl_tried(
                 InTurn::No,
                 SplitEnds::No,
             )
-        }),
+        })
+    };
+    // a constant round over a hole or boss inside its band: refused where it would lose it
+    // ([`band_features`], solidcraft#33635-#33637)
+    let over = if kind == Blend::Round
+        && setbacks.is_empty()
+        && edge_turns.is_empty()
+        && sizes.iter().all(|&s| s.is_finite() && s > 0.0)
+    {
+        // the same split-rim retry as the plain path ([`or_with_swept_walls`], #32012): the
+        // guard leaves `edge_turns` and `setbacks` empty, so `build` passes what main did
+        band_features::round_over(body, order, edges, sizes, |copy, copy_order| {
+            build(copy, Some(copy_order), sizes)
+        })
+    } else {
+        Ok(None)
+    };
+    let made = match over {
+        Ok(Some(made)) => Ok(made),
+        Err(e) => Err(e),
+        Ok(None) => held_or_one_offset(body, || build(body, order, sizes)),
     };
     let made = match made {
         // a round of one radius whose corner could not be built: refused as too large, naming
@@ -3652,19 +3648,7 @@ fn blend_impl_tried(
         let each = vec![size; sizes.len()];
         let mut tried = crate::attempts::begin("ops.blend.estimate_verify");
         tried.note("size", &size);
-        let verified = blend_impl_in(
-            &copy,
-            mapped.as_ref(),
-            kind,
-            edges,
-            &each,
-            edge_turns,
-            setbacks,
-            corners,
-            options,
-            InTurn::No,
-            SplitEnds::No,
-        );
+        let verified = build(&copy, mapped.as_ref(), &each);
         tried.end(&verified);
         match verified {
             Ok(_) => return Err(too_large(size, true)),
@@ -3717,6 +3701,70 @@ fn chain_runs_on(
         })
         .ok()
         .flatten(),
+    }
+}
+
+/// What `build` makes of the blend of `edges` of `body`, and where it is refused and a wall beside
+/// them is two faces that each have their own part of the turn ([`beside_swept_walls`]), what it
+/// makes with such walls joined ([`with_swept_walls`], #32012). Refused both times: the first
+/// refusal, or of two size refusals the one whose largest fit is larger.
+fn or_with_swept_walls<T>(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    build: impl Fn() -> Result<T>,
+) -> Result<T> {
+    let refused = match build() {
+        Err(
+            e @ (Error::Argument
+            | Error::Cancelled
+            | Error::OutOfFuel { .. }
+            | Error::ChangedMeanwhile),
+        ) => return Err(e),
+        Err(e) if !swept_walls() && beside_swept_walls(body, order, edges)? => e,
+        made => return made,
+    };
+    match with_swept_walls(build) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(e) => Err(larger_fit(refused, e)),
+        made => made,
+    }
+}
+
+/// Whether an edge at an end of one of `edges` splits a wall whose two faces each have their own
+/// part of the turn ([`swept_ruling_split`]). `false` where the question cannot be asked: asked
+/// only of a blend that has been refused, it decides whether that is built once more, and the
+/// refusal stands.
+///
+/// # Errors
+/// A cancellation, or the fuel run out.
+fn beside_swept_walls(body: &Body, order: Option<&crate::Order>, edges: &[usize]) -> Result<bool> {
+    let run = |k: &mut Kernel, b: &mut Brep, list: &[EdgeId]| {
+        let picked: Vec<EdgeId> = edges.iter().filter_map(|&i| list.get(i).copied()).collect();
+        for &e in &picked {
+            let (s, z) = edge::start_end_vertices(b, e)?;
+            for v in [s, z].into_iter().flatten() {
+                for x in vertex::edges(b, v, None)? {
+                    if !picked.contains(&x) && swept_ruling_split(k, b, x)?.is_some() {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    };
+    let asked = match order {
+        Some(order) => body.copy_with_order(order).and_then(|(copy, mapped)| {
+            with_body("beside_swept_walls", &copy, |k, b| run(k, b, &mapped.edges))
+        }),
+        None => measure_body("beside_swept_walls", body, |k, b| {
+            let list = b.edge_list().to_vec();
+            run(k, b, &list)
+        }),
+    };
+    match asked {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        asked => Ok(asked.unwrap_or(false)),
     }
 }
 
@@ -7122,6 +7170,21 @@ fn splits_out_at(
                 .filter(|e| !picks.contains(e) && !stays.contains(e)),
         );
     }
+    // a wall whose pieces each have their own part of the turn, as a reader of a file leaves one:
+    // joined with its seam in the gap the pieces leave, and the picks beside it with it. Joined
+    // as below it would take the first piece's seam, which can cross the picks again (#32012).
+    // Only for a blend refused without it ([`or_with_swept_walls`])
+    let mut walls: Vec<EdgeId> = free.iter().copied().filter(|_| swept_walls()).collect();
+    walls.sort_unstable();
+    for e in walls {
+        // a join before can have taken it out
+        if c.edge(e).is_err() {
+            continue;
+        }
+        if let Some(split) = swept_ruling_split(k, &mut c, e)? {
+            join_across_seam(k, &mut c, e, split.faces, split.ends, &split.turned)?;
+        }
+    }
     let keep_edges: Vec<EdgeId> = c
         .edge_list()
         .iter()
@@ -8846,9 +8909,29 @@ enum Along<'a> {
 }
 
 /// [`chamfer_sides`]' work, `in_turn` saying whether it builds a turn of
-/// [`sides_turned_over_in_turns`].
+/// [`sides_turned_over_in_turns`]; refused, built once more as [`or_with_swept_walls`] does.
 #[allow(clippy::too_many_arguments)]
 fn chamfer_sides_impl(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    along: Along<'_>,
+    distance: f64,
+    second: ChamferSecond,
+    contract: Contract,
+    in_turn: InTurn,
+) -> Result<()> {
+    or_with_swept_walls(body, order, edges, || {
+        chamfer_sides_impl_in(
+            body, order, edges, along, distance, second, contract, in_turn,
+        )
+    })
+}
+
+/// [`chamfer_sides_impl`] built once: [`chamfer_sides_once`], outside a turn held or with
+/// one offset ([`held_or_one_offset`]).
+#[allow(clippy::too_many_arguments)]
+fn chamfer_sides_impl_in(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],
