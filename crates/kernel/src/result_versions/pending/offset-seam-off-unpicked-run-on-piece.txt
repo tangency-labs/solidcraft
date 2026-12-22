@@ -1,1 +1,1 @@
-offset: a chamfer or round whose chain runs on across a post's seam into an unpicked piece of the foot, beside a tangent corner, has the seam turned off the chain first (#36264)
+offset: a Delete Face that puts a later round back runs that round as Fillet does, which turns a post's seam off a chain that runs on across it into an unpicked piece ending in a tangent corner (#36264)

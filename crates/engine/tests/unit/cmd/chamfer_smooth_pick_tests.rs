@@ -136,3 +136,24 @@ fn a_blend_beside_a_post_joined_in_a_second_combine_ignores_its_seam() {
     same(1.0, "solid.fillet", json!({"radius": 2}), false);
     same(1.0 / 50.0, "solid.chamfer", json!({"distance": 0.02}), false);
 }
+
+/// #36264, not fixed: turned 55 degrees the post's seam ends on its foot 0.13 degrees past the
+/// point where the `y = 10` rim runs tangentially into it, 2.6e-5 mm off that rim, and the second
+/// Combine splits the rim there too, 0.022 mm before the point. Every blend of the four edges is
+/// refused, as 0.69.0 refuses it, with and without the tangent chain. When one builds, move it to
+/// [`a_blend_beside_a_post_joined_in_a_second_combine_ignores_its_seam`].
+#[test]
+fn a_blend_beside_a_post_whose_seam_ends_0_13_degrees_past_the_rim_is_still_refused() {
+    for (op, params) in [
+        ("solid.chamfer", json!({"distance": 1})),
+        ("solid.chamfer", json!({"distance": 1, "distance2": 0.5})),
+        ("solid.chamfer", json!({"distance": 2})),
+        ("solid.fillet", json!({"radius": 1})),
+        ("solid.fillet", json!({"radius": 2})),
+    ] {
+        for chain in [false, true] {
+            let got = post_joined_second(1.0, 55.0, op, params.clone(), chain);
+            assert!(got.is_err(), "{op} {params}, tangent chain {chain}: {got:?}");
+        }
+    }
+}

@@ -113,9 +113,12 @@
 //! running tangentially into an arc of radius R, the face between them narrowing to nothing,
 //! cross R acos((R - d) / (R + d)) from the tangent point, about 2 sqrt(d R) for a small d, which
 //! no multiple of the size bounds). The next piece across a seam's own vertex need not be
-//! picked where the session runs the picked edge on into it (`runs_on_across_seams`, #2864):
-//! it is blended at that edge's size along its side, and the gap the seam is turned into is the
-//! one it leaves with the chain. A post joined to a rounded bar in a second boolean, its seam
+//! picked where it ends in such a cusp and the session runs the picked edge on into it
+//! (`runs_on_across_seams`, #2864): it is blended at that edge's size along its side, and the
+//! gap the seam is turned into is the one it leaves with the chain. An unpicked piece that ends
+//! in no cusp is left, short or not: no edge of the chain meets it there, and the round of a fin's
+//! top edge on a tube, the tube's seam in the plane of the fin's side, is the Roll-over's, which
+//! turns the seam and puts it back (#19505). A post joined to a rounded bar in a second boolean, its seam
 //! ending on its foot 35.13 degrees from where a top rim runs tangentially into the foot, had
 //! the foot blended in two pieces there, the piece between the seam and the rim not picked:
 //! the chamfers came out with four faces more or were refused (solidcraft#36264). A boss's
@@ -746,11 +749,17 @@ fn pieces(
                 },
             };
             // two pieces joined are one edge, which takes one size; past a seam that touches
-            // the chain or ends on it, the next piece may be one the session runs a picked edge
-            // on into, which takes that edge's size and side
+            // the chain, or ends on it with a cusp of the chain at the next piece's other end,
+            // the next piece may be one the session runs a picked edge on into, which takes that
+            // edge's size and side
             let j = match edges.iter().position(|&x| x == n) {
                 Some(j) => j,
                 None if touch.is_some() || own_seam => {
+                    // across the seam's own vertex only a piece that ends in a cusp with the
+                    // chain: any other is blended past the seam as before
+                    if own_seam && !ends_in_cusp(k, b, n, at, edges, tol_deg)? {
+                        continue;
+                    }
                     if run_ons.is_none() {
                         run_ons = Some(runs_on_across_seams(k, b, edges, tol_deg)?);
                     }
@@ -1793,7 +1802,7 @@ fn no_longer_than(k: &Kernel, b: &Brep, e: EdgeId, limit: f64) -> Result<bool> {
 /// seam, which the piece's solver does not reach (solidcraft#30374).
 ///
 /// A piece whose other end is a cusp with another edge of the chain on a face of both (the two
-/// leave that vertex within the kernel's angular tolerance of one direction, [`cusp_at`]) is
+/// leave that vertex within the kernel's angular tolerance of one direction, [`ends_in_cusp`]) is
 /// within reach whatever its length: the face between them narrows to nothing, and the two
 /// blends cross only where it is as wide as both bands, R acos((R - d) / (R + d)) from the
 /// tangent point for a line into an arc of radius R, a distance no multiple of the size bounds
@@ -1810,13 +1819,13 @@ fn within_corner_reach(
     edges: &[EdgeId],
     reach: f64,
 ) -> Result<bool> {
+    if ends_in_cusp(k, b, piece, at, edges, k.tolerances.ang_tol_deg)? {
+        return Ok(true);
+    }
     let (s, z) = edge::start_end_vertices(b, piece)?;
     let far = if s == Some(at) { z } else { s };
     let factor = match far {
         Some(far) if far != at => {
-            if cusp_at(k, b, piece, far, edges, k.tolerances.ang_tol_deg)? {
-                return Ok(true);
-            }
             corner_reach_factor(k, b, piece, far, edges, k.tolerances.ang_tol_deg)?
         }
         _ => 1.0,
@@ -1824,20 +1833,23 @@ fn within_corner_reach(
     no_longer_than(k, b, piece, reach * factor)
 }
 
-/// Whether edge `e` of the chain `edges` meets another edge of the chain at its end `v` in a
-/// cusp: the other edge, on a face of `e`'s, leaves `v` along `e` within `ang_tol_deg`
+/// Whether edge `e`, one end at `at`, meets an edge of the chain `edges` at its other end in a
+/// cusp: that edge, on a face of `e`'s, leaves the vertex along `e` within `ang_tol_deg`
 /// ([`corner_reach_factor`]'s cusp). An edge whose tangent there cannot be evaluated is none.
 ///
 /// # Errors
 /// Those of the topology walks and an evaluation's cancellation.
-fn cusp_at(
+fn ends_in_cusp(
     k: &Kernel,
     b: &Brep,
     e: EdgeId,
-    v: VertexId,
+    at: VertexId,
     edges: &[EdgeId],
     ang_tol_deg: f64,
 ) -> Result<bool> {
+    let Some(v) = far_end(b, e, at)? else {
+        return Ok(false);
+    };
     let cusp = det::cos(ang_tol_deg.to_radians());
     let Some(te) = leaving(k, b, e, v)? else {
         return Ok(false);
