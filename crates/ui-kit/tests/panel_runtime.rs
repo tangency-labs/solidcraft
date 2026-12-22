@@ -565,8 +565,7 @@ fn native_popout_and_headless_capability_handling() {
         let landing = desktop.landing(&ctx, &pop_instance, egui::pos2(1150.0, 620.0), Size { width: 320.0, height: 280.0 }, (min, max)).unwrap();
         assert!(monitor.contains_rect(landing), "landing rect {landing:?} must clamp inside monitor {monitor:?}");
 
-        let builder =
-            desktop.builder(&pop_host, &pop_instance, "Desktop Panel".into(), Size { width: 320.0, height: 280.0 }, (min, max)).unwrap();
+        let builder = desktop.builder(&pop_host, &pop_instance, "Desktop Panel".into(), Size { width: 320.0, height: 280.0 }, (min, max)).unwrap();
         assert!(builder.inner_size.is_some());
 
         // Redock releases the native host registration cleanly.

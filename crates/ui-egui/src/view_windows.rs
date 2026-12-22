@@ -1876,8 +1876,7 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
         let custom = os_title_bar_is_custom(cfg!(target_os = "macos"));
         let level = if window.options.keep_on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
         let chrome = crate::window_chrome::viewport("SolidCraft", solidcraft_engine::io::APP_ID, custom);
-        let mut builder =
-            chrome.with_min_inner_size([640.0, 420.0]).with_window_level(level);
+        let mut builder = chrome.with_min_inner_size([640.0, 420.0]).with_window_level(level);
         if cfg!(target_os = "macos") {
             builder = builder.with_titlebar_buttons_shown(!custom);
         }
