@@ -926,7 +926,7 @@ crates/solidcore-kernel/src/offset/construction/sheets/revolution.rs	turned	Ord:
 crates/solidcore-kernel/src/offset/construction/sheets/revolution.rs	turned	with_capacity	1	proven	Vec::with_capacity(gp.len())	the length of a Vec that already exists, so the capacity cannot overflow
 crates/solidcore-offset/src/offset/offset_executive/consumed.rs	hull	Ord::clamp	1	proven	clamp(1, MAX_PIECES)	constant bounds 1 <= MAX_PIECES (8)
 crates/solidcore-offset/src/offset/offset_executive/p1.rs	sort_edgeuses	swap	1	open	swap(i - 1, i)	
-crates/solidcore-offset/src/offset/offset_executive/p2.rs	api_shell_brep_full	with_capacity	1	open	Vec::with_capacity(faces.len())	
+crates/solidcore-offset/src/offset/offset_executive/p2.rs	api_shell_brep_full_as	with_capacity	1	open	Vec::with_capacity(faces.len())	
 crates/solidcore-offset/src/offset/offset_executive/step_gaps.rs	OffsetExecutive::split_corner_vertices	int-rem	1	open	(kk + 1) % num	
 crates/solidcore-offset/src/offset/offset_faces.rs	OffsetFacesExecutive::join_across_closed_walls	Vec::remove	1	proven	remove(at)	at comes from position() over the same Vec just above
 crates/solidcore-offset/src/offset/offset_geometry_creation.rs	OffsetGeometryCreation::create_step_wall	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
