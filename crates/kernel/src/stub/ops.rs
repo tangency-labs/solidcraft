@@ -844,7 +844,7 @@ pub fn helix_curve(_placement: &cad_geom::helix::HelixPlacement) -> Result<(soli
 }
 
 /// A loft through `sections` (2…50 closed loops, in order) that follows `centerline`, a chain
-/// of lines and arcs meeting tangent that crosses the plane of every section once, in the
+/// of lines, arcs and splines meeting tangent that crosses the plane of every section once, in the
 /// sections' order.
 ///
 /// # Errors

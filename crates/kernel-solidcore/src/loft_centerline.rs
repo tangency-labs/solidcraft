@@ -41,7 +41,7 @@ fn piece(seg: &PathSeg) -> Result<Piece> {
 }
 
 /// A loft through `sections` (2…50 closed loops, in order) that follows `centerline`, a chain
-/// of lines and arcs meeting tangent that crosses the plane of every section once, in the
+/// of lines, arcs and splines meeting tangent that crosses the plane of every section once, in the
 /// sections' order.
 pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "loft_along_centerline");
