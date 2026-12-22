@@ -1962,7 +1962,12 @@ pub fn loft_sheet_space_with_rails_joined(_sections: &[SpaceLoftSection], _joins
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_sheet_space_connected(_sections: &[SpaceLoftSection], _joins: &[Vec<bool>], _connectors: &[Vec<Vec3>], _faced: bool) -> Result<Body> {
+pub fn loft_sheet_space_connected(
+    _sections: &[SpaceLoftSection],
+    _joins: &[Vec<bool>],
+    _connectors: &[Vec<SpaceLoftPoint>],
+    _faced: bool,
+) -> Result<Body> {
     refused("loft sheet space connected")
 }
 
@@ -1981,7 +1986,7 @@ pub fn space_loft_curve_point(_path: &PointPath, _fraction: f64) -> Result<Optio
 pub fn loft_space_shown(
     _sections: &[SpaceLoftSection],
     _joins: &[Vec<bool>],
-    _connectors: &[Vec<Vec3>],
+    _connectors: &[Vec<SpaceLoftPoint>],
 ) -> Result<Vec<(Option<usize>, Vec<SpaceLoftPoint>)>> {
     refused("loft space shown")
 }
@@ -1993,7 +1998,7 @@ pub fn loft_space_shown(
 pub fn loft_space_paired(
     _sections: &[SpaceLoftSection],
     _joins: &[Vec<bool>],
-    _connectors: &[Vec<Vec3>],
+    _connectors: &[Vec<SpaceLoftPoint>],
     _on: (usize, usize, f64),
 ) -> Result<Option<Vec<SpaceLoftPoint>>> {
     refused("loft space paired")

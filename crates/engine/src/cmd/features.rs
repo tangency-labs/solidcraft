@@ -9350,7 +9350,7 @@ pub(crate) fn loft_connectors_form(v: &Value) -> std::result::Result<Vec<LoftCon
                 .enumerate()
                 .map(|(s, point)| loft_connector_point(point).map_err(|why| format!("`connectors[{c}][{s}]` {why}")))
                 .collect::<std::result::Result<Vec<_>, String>>()?;
-            Ok(LoftConnector { points })
+            Ok(LoftConnector { points, nearest: false })
         })
         .collect()
 }

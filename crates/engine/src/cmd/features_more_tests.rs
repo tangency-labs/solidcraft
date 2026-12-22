@@ -8817,6 +8817,51 @@ fn a_connector_on_a_planar_curve_of_a_section_that_leaves_its_plane() {
     assert!(has_edge(&s, "Middle", [20.0, 0.0, 0.0], [25.0, 22.5, 3.0]));
 }
 
+/// A connector on a curve of a section that crosses itself exactly there is on that curve
+/// (#36244). A is the lines `w1` to `w4` through (0,0), (30,0), (30,20), (15,20) and (15,-20): `w4`
+/// crosses `w1` at (15,0), the middle of both. B is a section like it that does not cross. The
+/// loft pairs the middles of A's `w4` and B's already, so a connector between them changes
+/// nothing. It used to be taken on `w1`, and the walls came out 506 mm2 larger.
+///
+/// `loft-connector-crossing-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI, which made
+/// 3625.757921 mm2 of it. Opened now it keeps that shape, rebuilt too, until it is edited.
+#[test]
+fn a_connector_where_a_section_crosses_itself_is_on_the_curve_it_names() {
+    let area = |s: &mut Session, name: &str| run(s, "inspect.measure", json!({"bodies": [name]}))["bodies"][0]["area_mm2"].as_f64().unwrap();
+    let curves = json!(["w1", "w2", "w3", "w4"]);
+    let sections = json!([{"sketch": "A", "curves": curves}, {"sketch": "B", "curves": curves}]);
+    let connectors = json!([[{"curve": "w4", "at": 0.5}, {"curve": "w4", "at": 0.5}]]);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-connector-crossing-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 3625.7579206161267;
+    assert!((area(&mut s, "L") - saved).abs() < 1e-6 * saved, "opened: {}", area(&mut s, "L"));
+    s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((area(&mut s, "L") - saved).abs() < 1e-6 * saved, "rebuilt: {}", area(&mut s, "L"));
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Plain"}));
+    let plain = area(&mut s, "Plain");
+    assert!(saved - plain > 500.0, "0.69.0 took the point on `w1`: {plain}");
+    run(&mut s, "surface.loft", json!({"sections": sections, "connectors": connectors, "body_name": "Joined"}));
+    assert!((area(&mut s, "Joined") - plain).abs() < 1e-6 * plain, "{} vs {plain}", area(&mut s, "Joined"));
+    // An edit that says nothing of the connectors keeps them, on their curves.
+    run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": {"sections": sections, "body_name": "L"}}));
+    assert!((area(&mut s, "L") - plain).abs() < 1e-6 * plain, "edited: {} vs {plain}", area(&mut s, "L"));
+
+    // The same sections drawn in 3D sketches, and a planar one beside a 3D one.
+    for (name, y, x) in [("A3", 0.0, 15.0), ("B3", 20.0, 60.0)] {
+        run(&mut s, "sketch.create3d", json!({"name": name}));
+        run(&mut s, "sketch.line3d", json!({"points": [[0, y, 0], [30, y, 0], [30, y, 20], [x, y, 20], [x, y, -20]]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    // (B is on the other side of A than B3: the same loft, mirrored)
+    for (name, first) in [("Space", "A3"), ("Mixed", "A")] {
+        let sections = json!([{"sketch": first, "curves": curves}, {"sketch": "B3", "curves": curves}]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "connectors": connectors, "body_name": name}));
+        assert!((area(&mut s, name) - plain).abs() < 1e-6 * plain, "{name}: {} vs {plain}", area(&mut s, name));
+    }
+}
+
 /// What connectors on 3D sketch sections are refused with, as on planar sections: a curve the
 /// section does not have, not one point a section, and two connectors that come along the
 /// sections in opposite orders (the walls would cross).

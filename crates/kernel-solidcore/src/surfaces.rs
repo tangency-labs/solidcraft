@@ -3357,7 +3357,7 @@ struct SpaceMatchInput {
 
 /// [`space_connected_match`]'s sections and connectors as solidcore takes them, and its refusals
 /// of them.
-fn space_match_input(sections: &[SpaceLoftSection], joins: &[Vec<bool>], connectors: &[Vec<Vec3>]) -> Result<SpaceMatchInput> {
+fn space_match_input(sections: &[SpaceLoftSection], joins: &[Vec<bool>], connectors: &[Vec<SpaceLoftPoint>]) -> Result<SpaceMatchInput> {
     if sections.len() < 2 || sections.len() > 50 {
         return Err(invalid("a loft needs 2…50 sections"));
     }
@@ -3371,7 +3371,9 @@ fn space_match_input(sections: &[SpaceLoftSection], joins: &[Vec<bool>], connect
         given.push(solidcore_ops::sweep::LoftSpaceSection { spans });
         flags.push(joined);
     }
-    // Each connector's point on each section: the piece it is on and that piece's parameter.
+    // Each connector's point on each section: the piece it is on and that piece's parameter. A
+    // section can cross itself there, so the piece is the one the point names (#36244).
+    let places = space_span_places(sections, &given)?;
     let mut points: Vec<Vec<solidcore_ops::sweep::LoftSectionPoint>> = Vec::with_capacity(connectors.len());
     for (c, at) in connectors.iter().enumerate() {
         if at.len() != sections.len() {
@@ -3383,12 +3385,22 @@ fn space_match_input(sections: &[SpaceLoftSection], joins: &[Vec<bool>], connect
             )));
         }
         let mut these = Vec::with_capacity(at.len());
-        for (s, (p, sec)) in at.iter().zip(&given).enumerate() {
+        for (s, (p, (sec, places))) in at.iter().zip(given.iter().zip(&places)).enumerate() {
             let off = || invalid(format!("loft connector {}'s point is not on section {}", c + 1, s + 1));
-            let found = solidcore_ops::sweep::space_loft_section_point(sec, (*p).into()).map_err(|_| off())?;
             let length: f64 = sec.spans.iter().filter_map(crate::PathSeg::length).sum();
+            let near = space_connector_gap(length);
+            // The place the point says it is at, where that is the point; else the nearest one.
+            if let Some(point) = space_span_point(places, p.piece, p.fraction)
+                && let Some(span) = sec.spans.get(point.piece)
+                && let Some(there) = solidcore_ops::sweep::space_loft_curve_point(std::slice::from_ref(span), point.fraction)
+                && Vec3::from(there).dist(p.at) <= near
+            {
+                these.push(point);
+                continue;
+            }
+            let found = solidcore_ops::sweep::space_loft_section_point(sec, p.at.into()).map_err(|_| off())?;
             match found {
-                Some((point, gap)) if gap <= space_connector_gap(length) => these.push(point),
+                Some((point, gap)) if gap <= near => these.push(point),
                 _ => return Err(off()),
             }
         }
@@ -3406,7 +3418,7 @@ fn space_match_input(sections: &[SpaceLoftSection], joins: &[Vec<bool>], connect
 fn space_connected_match(
     sections: &[SpaceLoftSection],
     joins: &[Vec<bool>],
-    connectors: &[Vec<Vec3>],
+    connectors: &[Vec<SpaceLoftPoint>],
 ) -> Result<(Vec<solidcore_ops::sweep::LoftSpaceSection>, solidcore_ops::sweep::LoftSpaceMatch)> {
     let SpaceMatchInput { given, flags, points } = space_match_input(sections, joins, connectors)?;
     let matched = match solidcore_ops::sweep::match_open_space_loft_sections(&given, &flags, &points, crate::build::MAX_SEGS) {
@@ -3437,6 +3449,17 @@ fn space_span_places(sections: &[SpaceLoftSection], given: &[solidcore_ops::swee
         .collect()
 }
 
+/// The point at the fraction `fraction` of piece `piece` of a section whose spans have the
+/// `places` of [`space_span_places`], as solidcore takes it: the piece's spans take equal shares
+/// of its fraction. `None` for a piece the section does not have.
+fn space_span_point(places: &[(usize, usize, usize)], piece: usize, fraction: f64) -> Option<solidcore_ops::sweep::LoftSectionPoint> {
+    let first = places.iter().position(|(k, _, _)| *k == piece)?;
+    let (_, _, count) = places.get(first)?;
+    let along = fraction.clamp(0.0, 1.0) * *count as f64;
+    let i = (along.floor() as usize).min(count.saturating_sub(1));
+    Some(solidcore_ops::sweep::LoftSectionPoint { piece: first + i, fraction: (along - i as f64).clamp(0.0, 1.0) })
+}
+
 /// solidcore's `points`, one on every section, in space and as pieces of the sections' paths.
 fn space_loft_points(
     points: &[solidcore_ops::sweep::LoftSectionPoint],
@@ -3459,7 +3482,7 @@ fn space_loft_points(
 }
 
 /// The connectors a surface loft through open 3D sketch sections shows (#34055), as the loft
-/// with `connectors` (points in space, one on every section in order) pairs its sections: each
+/// with `connectors` (one point on every section in order) pairs its sections: each
 /// given one (its place in `connectors`) and each pair of vertices between the sections' ends the
 /// match finds by itself (`None`), with its point on every section in loft order: in space, and as
 /// the piece of the section's path (of a planar section, the segment) and the fraction of it. The
@@ -3470,7 +3493,7 @@ fn space_loft_points(
 pub fn loft_space_shown(
     sections: &[SpaceLoftSection],
     joins: &[Vec<bool>],
-    connectors: &[Vec<Vec3>],
+    connectors: &[Vec<SpaceLoftPoint>],
 ) -> Result<Vec<(Option<usize>, Vec<SpaceLoftPoint>)>> {
     let (given, matched) = space_connected_match(sections, joins, connectors)?;
     let places = space_span_places(sections, &given)?;
@@ -3492,17 +3515,12 @@ pub fn loft_space_shown(
 pub fn loft_space_paired(
     sections: &[SpaceLoftSection],
     joins: &[Vec<bool>],
-    connectors: &[Vec<Vec3>],
+    connectors: &[Vec<SpaceLoftPoint>],
     (section, piece, fraction): (usize, usize, f64),
 ) -> Result<Option<Vec<SpaceLoftPoint>>> {
     let SpaceMatchInput { given, flags, points } = space_match_input(sections, joins, connectors)?;
     let places = space_span_places(sections, &given)?;
-    let spans: Vec<usize> = places.get(section).into_iter().flatten().enumerate().filter(|(_, (k, _, _))| *k == piece).map(|(i, _)| i).collect();
-    // A piece's spans take equal shares of its fraction.
-    let along = fraction.clamp(0.0, 1.0) * spans.len() as f64;
-    let i = (along.floor() as usize).min(spans.len().saturating_sub(1));
-    let Some(span) = spans.get(i) else { return Ok(None) };
-    let at = solidcore_ops::sweep::LoftSectionPoint { piece: *span, fraction: (along - i as f64).clamp(0.0, 1.0) };
+    let Some(at) = places.get(section).and_then(|places| space_span_point(places, piece, fraction)) else { return Ok(None) };
     solidcore_ops::sweep::space_loft_paired_points(&given, &flags, &points, section, at, crate::build::MAX_SEGS)
         .map_err(|e| crate::body::ops_failure("loft pairing", e))?
         .map(|pair| space_loft_points(&pair, &given, &places))
@@ -3510,7 +3528,7 @@ pub fn loft_space_paired(
 }
 
 /// [`loft_sheet_space_with_rails_joined`] without rails, with `connectors` (#34055): each a point
-/// in space on every section, in order, pairing those points as connectors pair the points of
+/// on every section, in order, pairing those points as connectors pair the points of
 /// planar sketch sections. The open sections are matched by solidcore's 3D section matcher
 /// (`solidcore_ops::sweep::match_open_space_loft_sections`): each turned to run the way the one
 /// before it does, cut at its connector points, and given as many runs in every strip between
@@ -3522,7 +3540,12 @@ pub fn loft_space_paired(
 /// (more than a millionth of the section's length away) or with not one point a section; the connector refusals of planar
 /// sections (crossing, meeting on one section only) as sentences; not supported yet
 /// ([`KernelError::Failed`]) for closed sections.
-pub fn loft_sheet_space_connected(sections: &[SpaceLoftSection], joins: &[Vec<bool>], connectors: &[Vec<Vec3>], faced: bool) -> Result<Body> {
+pub fn loft_sheet_space_connected(
+    sections: &[SpaceLoftSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<SpaceLoftPoint>],
+    faced: bool,
+) -> Result<Body> {
     let (given, matched) = space_connected_match(sections, joins, connectors)?;
     // The matched pieces as exact curves, each numbered by the given piece it is part of
     // (section after section), and joined to the piece before as solidcore says.

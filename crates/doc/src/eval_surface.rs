@@ -2825,7 +2825,8 @@ pub(super) fn space_section_path(
     Ok((path, curves))
 }
 
-/// Each of a surface loft's `connectors` as a point in space on every section (#34055), for
+/// Each of a surface loft's `connectors` as a point on every section (#34055), in space and as the
+/// piece of the section it is on and the fraction of that piece (#36244), for
 /// [`kernel::loft_sheet_space_connected`]: on a section drawn in a 3D sketch, the point of its
 /// curve at the fraction `at` of that curve's parameter, in the curve's drawn direction (each
 /// span of the curve an equal share, as on a planar curve of several pieces); on a sketch curve
@@ -2840,7 +2841,7 @@ fn space_connector_points(
     f: &Feature,
     sections: &[SheetSection],
     connectors: &[crate::LoftConnector],
-) -> Result<Vec<Vec<Vec3>>> {
+) -> Result<Vec<Vec<kernel::SpaceLoftPoint>>> {
     let mut out = Vec::with_capacity(connectors.len());
     for (c, connector) in connectors.iter().enumerate() {
         if connector.points.len() != sections.len() {
@@ -2867,20 +2868,27 @@ fn space_connector_points(
                 let p = super::loft_shape::on_curve(&super::loft_shape::curve_pieces(ss, ci), point.at).ok_or_else(lost)?;
                 Ok::<_, DocError>(ss.plane.to_world(p))
             };
-            let at = if section_in_space(st, sec) {
+            let placed = if section_in_space(st, sec) {
                 let mapped = path_in_frame(doc, raw, f.component)?;
                 // A section in space can run on over curves drawn on its sketch's own plane.
-                if mapped.sketch.wire_index(id).is_some() {
+                let at = if mapped.sketch.wire_index(id).is_some() {
                     let path = path_points(&curves_in(mapped.as_ref(), std::slice::from_ref(id)), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
                         .ok_or_else(lost)?;
                     kernel::space_loft_curve_point(&path, point.at)?.ok_or_else(lost)?
                 } else {
                     on_plane(mapped.as_ref())?
-                }
+                };
+                let (_, curves) = space_section_path(doc, st, f.component, sec)?;
+                let piece = curves.iter().position(|(k, _)| k == id).ok_or_else(lost)?;
+                let against = curves.get(piece).is_some_and(|(_, against)| *against);
+                kernel::SpaceLoftPoint { at, piece, fraction: if against { 1.0 - point.at } else { point.at } }
             } else {
-                on_plane(&planar_loft_section(doc, raw, f, sec)?.0)?
+                let (ss, segs) = planar_loft_section(doc, raw, f, sec)?;
+                let at = on_plane(&ss)?;
+                let place = super::loft_shape::resolved(c, s, point, &super::loft_shape::ShapeSection { ss: &ss, segs: &segs }, connector.nearest)?;
+                kernel::SpaceLoftPoint { at, piece: place.piece, fraction: place.fraction }
             };
-            points.push(at);
+            points.push(placed);
         }
         out.push(points);
     }
