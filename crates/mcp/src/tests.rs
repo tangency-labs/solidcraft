@@ -7857,35 +7857,77 @@ fn prompts_list_and_get_cover_cad_workflows_and_validate_arguments() {
     assert_eq!(bad_arg["error"]["code"], -32602, "{bad_arg}");
 }
 
+/// The names in the `code` spans of a prompt that an agent cannot use: a word with a dot that is no
+/// command, and any other word that is neither a listed tool nor a field or value the prompts write
+/// in backticks. The ids inside a call example (`"id":"…"`, `"command":"…"`) are read too.
+fn unusable_prompt_names(text: &str, listed: &[String]) -> Vec<String> {
+    const FIELDS: &[&str] = &["conflicts", "delta", "dof", "error", "fixed", "floating", "set", "warning"];
+    let mut named: Vec<String> = Vec::new();
+    for span in text.split('`').skip(1).step_by(2) {
+        let head = span.split([' ', '{']).next().unwrap_or_default();
+        if !head.is_empty() && head.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.') {
+            named.push(head.to_owned());
+        }
+        let compact: String = span.chars().filter(|c| !c.is_whitespace()).collect();
+        for key in ["\"id\":\"", "\"command\":\""] {
+            named.extend(compact.split(key).skip(1).filter_map(|rest| rest.split('"').next()).map(str::to_owned));
+        }
+    }
+    named.retain(|n| {
+        let usable =
+            if n.contains('.') { solidcraft_engine_app::find_command(n).is_some() } else { listed.contains(n) || FIELDS.contains(&n.as_str()) };
+        !usable
+    });
+    named
+}
+
 /// An agent sees only the tools a server lists, and a client such as Claude Code calls only those.
 /// So every tool a workflow prompt names is listed next to it, and every command id it names is real.
 #[test]
 fn workflow_prompts_name_only_listed_tools_and_real_commands() {
-    let names = |s: &mut Server| -> Vec<String> {
-        let listed = call(s, 1, "tools/list", json!({}));
-        listed["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).map(str::to_owned).collect()
-    };
-    let every_tool = names(&mut server());
     let core = server().with_options(crate::Options { core_tools: true, ..Default::default() });
     for mut s in [core, conjure_server(false)] {
-        let listed = names(&mut s);
+        let tools = call(&mut s, 1, "tools/list", json!({}));
+        let listed: Vec<String> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).map(str::to_owned).collect();
         let prompts = call(&mut s, 2, "prompts/list", json!({}))["result"]["prompts"].as_array().unwrap().clone();
-        for prompt in prompts {
-            let name = prompt["name"].as_str().unwrap();
-            let got = call(&mut s, 3, "prompts/get", json!({"name": name, "arguments": {}}));
-            let text = got["result"]["messages"][0]["content"]["text"].as_str().unwrap().to_owned();
-            // Each word of a `code` span is a tool, a command id, or something else (a field, a value).
-            let words =
-                text.split('`').skip(1).step_by(2).flat_map(|span| span.split([' ', '{', '(', ')', ',']).map(str::to_owned).collect::<Vec<_>>());
-            for word in words.filter(|w| w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.')) {
-                if word.contains('.') {
-                    assert!(solidcraft_engine_app::find_command(&word).is_some(), "the `{name}` prompt names `{word}`, which is no command");
-                } else if every_tool.contains(&word) {
-                    assert!(listed.contains(&word), "the `{name}` prompt calls `{word}`, which this server does not list: {listed:?}");
-                }
-            }
+        let mut requests: Vec<(&str, Value)> = prompts.iter().map(|p| (p["name"].as_str().unwrap(), json!({}))).collect();
+        // Sheet metal adds text of its own.
+        requests.push(("model-part", json!({"material": "sheet metal"})));
+        for (name, args) in requests {
+            let got = call(&mut s, 3, "prompts/get", json!({"name": name, "arguments": args}));
+            let text = got["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+            assert_eq!(unusable_prompt_names(text, &listed), Vec::<String>::new(), "the `{name}` prompt names these; listed: {listed:?}");
+        }
+
+        // What the check is for: a hidden tool, a misspelled tool, and a misspelled id, bare or in a call.
+        for (bad, name) in [
+            ("`execute parameters.list {}`", "execute"),
+            ("`inspect_desgin`", "inspect_desgin"),
+            ("`parameters.lsit`", "parameters.lsit"),
+            (r#"`call_command {"id":"parameters.lsit","params":{}}`"#, "parameters.lsit"),
+            (r#"`batch {"commands": [{"command": "mesure"}]}`"#, "mesure"),
+        ] {
+            assert_eq!(unusable_prompt_names(bad, &listed), [name], "{bad}");
         }
     }
+}
+
+/// The call `check-parameters` shows runs as written. It reports what the prompt then asks for, the
+/// bounding box and each feature's error and warning at the tried value, and changes nothing.
+#[test]
+fn check_parameters_prompt_example_reports_the_tried_value_and_keeps_the_design() {
+    let mut s = server();
+    tool(&mut s, "set_parameter", json!({"name": "width", "value": "40 mm"}));
+    tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": "width", "width": 30, "height": 20, "corner": [0, 0, 0]}}));
+    let got = call(&mut s, 1, "prompts/get", json!({"name": "check-parameters", "arguments": {}}));
+    let text = got["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+    let example = text.split('`').find_map(|span| span.strip_prefix("batch ")).expect("the prompt shows a `batch` call");
+    let r = tool(&mut s, "batch", serde_json::from_str(example).unwrap());
+    assert_eq!(r["rolled_back"], true, "{r}");
+    assert!(rel(r["results"][1]["bodies"][0]["bbox"]["max"][0].as_f64().unwrap(), 120.0) < 1e-6, "{r}");
+    let timeline = r["results"][2]["timeline"].as_array().unwrap();
+    assert!(!timeline.is_empty() && timeline.iter().all(|f| f.get("error").is_some() && f.get("warning").is_some()), "{r}");
+    assert!(rel(volume(&mut s), 40.0 * 30.0 * 20.0) < 1e-9, "width is back at 40");
 }
 
 #[test]

@@ -174,7 +174,7 @@ fn check_parameters_prompt(parameters: Option<&str>, ranges: Option<&str>) -> St
         "Workflow:\n\
          1. Run `inspect_design {\"measure\":false,\"sketches\":false}` to list all user parameters, sketch DOFs, and baseline timeline health. Flag any sketch with `dof > 0`.\n\
          2. Record baseline measurements with `measure {\"summary\":true}` and round-feature axes with `body_topology {\"faces\":\"cylinders\"}` where relevant.\n\
-         3. Sweep each driving parameter across its low and high bounds using `call_command {\"id\":\"inspect.parameter_variants\",\"params\":{\"variants\":[{\"name\":\"low\",\"set\":{...}}]}}` (several variants, or several parameters in one `set`, for combinations) so the open design is left unchanged. Check for `errors: []`, boolean-retry warnings, valid closed volumes, expected bbox shifts, and zero-distance sign flips.\n\
+         3. Try each driving parameter at its low and high bounds with a dry run, which measures the changed design and then puts it back: `batch {\"dry_run\":true,\"commands\":[{\"command\":\"parameters.change\",\"params\":{\"name\":\"width\",\"expression\":\"120 mm\"}},{\"command\":\"measure\",\"params\":{}},{\"command\":\"inspect_design\",\"params\":{\"measure\":false,\"sketches\":false}}]}`. Change several parameters in one dry run to test a combination. Check for feature errors, boolean-retry warnings, valid closed volumes, expected bbox shifts, and zero-distance sign flips.\n\
          4. Summarize every tested state (values, volume, bbox, errors/warnings) and call out any fragile expressions, hard-coded numbers that failed to follow parameters, or under-constrained sketches.",
     );
     out
