@@ -563,7 +563,7 @@ fn local_replayed_features(
             if tc != f.component {
                 return false;
             }
-            let (op, targets, scope) = super::copy_targets(before, f, src);
+            let (op, targets, scope) = super::copy_targets(doc, before, f, src);
             if scope.component != f.component || !boolean_targets_local(doc, components, before, &scope, op, &targets) {
                 return false;
             }
@@ -593,7 +593,9 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         // It reads its anchors' placements from the root.
         FeatureKind::CableBody { .. } => false,
         FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
-        | FeatureKind::MeshImport { file: _, meshes: _ } => no_attachments(f),
+        | FeatureKind::MeshImport { file: _, meshes: _ }
+        // A given net is stored in its component's frame and reads nothing of the model.
+        | FeatureKind::SurfaceFromNet { net: _ } => no_attachments(f),
         FeatureKind::Sketch { plane, sketch } => {
             no_attachments(f)
                 && sketch.links.is_empty()
@@ -733,6 +735,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             connectors: _,
             leave: _,
             continuity: _,
+            rails_leaning: _,
         } => {
             no_attachments(f)
                 && target_features.is_empty()
@@ -759,7 +762,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             edge_radii: _,
             overflow: _,
         }
-        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _, measure: _ } => {
+        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _, measure: _, corner: _ } => {
             no_face_attachments(f)
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
@@ -873,6 +876,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && modified_or_created_bodies_owned_by(doc, components, before, after, f.component, false)
         }
         FeatureKind::Pattern {
+            faces,
+            faces_body: _,
             body_name_template: _,
             body_name_start: _,
             features,
@@ -885,7 +890,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             join: _,
             blend_copies_together: _,
         } => {
-            if !no_attachments(f) || !pat_components.is_empty() || doc.is_component_pattern(f.id) || !placements.is_empty() {
+            // A pattern of picked faces is not reused across placements.
+            if !faces.is_empty() || !no_attachments(f) || !pat_components.is_empty() || doc.is_component_pattern(f.id) || !placements.is_empty() {
                 return false;
             }
             if !local_pattern_kind(doc, before, components, pattern, f.component) {
@@ -1246,6 +1252,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::Align { .. }
         | FeatureKind::CellGrid { .. }
         | FeatureKind::LivingHinge { .. }
+        | FeatureKind::SolidSweep { .. }
         | FeatureKind::TabSlot { .. }
         | FeatureKind::ShaftSpline { .. }
         | FeatureKind::SheetCornerJoin { .. }
@@ -1296,6 +1303,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
 fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
+        // Which parts the built beads touch: read from the beads, never an input.
+        weld_touches: _,
         body_name_log: _,
         newer_file: _,
         render,
@@ -1382,6 +1391,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Weld graphics and their sequence do not feed feature evaluation.
         weld_sequence: _,
         welds: _,
+        weld_bodies: _,
+        weld_symbol_look: _,
         weld_execution_class: _,
         bend_notes: _,
         // The names of deleted features only label error messages.
