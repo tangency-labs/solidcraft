@@ -2257,22 +2257,31 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+mod ball_corner_delete_saved;
 mod barrel_join;
 mod blend_fit;
+mod blend_surface_seam_saved;
 mod chamfer_open_rim_saved;
 mod chamfer_two_distance_saved;
 mod component_frames;
+mod countersink_seat_saved;
+mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
+mod delete_face_cone_saved;
 mod drafted_off_xy_saved;
+mod fillet_cone_run_out_saved;
 mod flush_join_loft;
 mod gltf_import;
+mod graze_side_saved;
 mod import_component;
+mod join_copies_saved;
 mod kernel_pool;
 mod kicad_import;
 mod large_step_import;
 mod loft_ring;
 mod loft_spacing;
+mod midsurface_blend_pairs_saved;
 mod mirror_placed;
 mod mirror_planes;
 #[cfg(not(target_arch = "wasm32"))]
@@ -2281,15 +2290,22 @@ mod nudge_slivers;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
 mod path_scope;
+mod patterned_cut_saved;
 mod pleat_join;
 mod primitive_points;
+mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
 mod rounded_loft_face;
 mod sphere_lens;
 mod spiral_join;
+mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod sweep_into_itself;
+mod thin_lens_saved;
+mod torus_junction_saved;
+mod torus_round_used_saved;
+mod transform_face_through_saved;
 mod xz_plane;
 
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and
@@ -4541,6 +4557,44 @@ fn hole_direction_accepts_numeric_vectors_and_the_default() {
     }
 }
 
+/// #34092: a barrel turned from an arc of radius 50 through (20, 0) and (17.69696, ±15), its
+/// centre 30 past the axis: its side is the lemon of a torus of ring radius 30 and tube radius 50.
+/// Read as that torus or not, a hole placed on the side drills as it did before (by the facet
+/// there, within its chord of the outward normal (48, 0, 14) / 50 = (0.96, 0, 0.28) off the
+/// middle) and its entry is found on the side's exact surface as before: the same directions and
+/// the same volume as on main.
+#[test]
+fn a_hole_off_a_barrels_middle_drills_as_it_did_before_the_side_was_a_torus() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -15], [17.69696, -15]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [17.69696, -15], "through": [20, 0], "end": [17.69696, 15]}));
+    run(&mut s, "sketch.line", json!({"points": [[17.69696, 15], [0, 15], [0, -15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Barrel"}));
+    // What main (1fd6504826) drills and removes, where the side had no analytic surface.
+    let on_main_dirs = [
+        [-0.959999997699, 0.000000000000, -0.280000007888],
+        [-0.959999997699, -0.000000000000, 0.280000007888],
+        [-1.000000000000, -0.000000000000, 0.000000000000],
+    ];
+    let on_main_volume = 59.344694442;
+    let st = s.model.state();
+    let points = [([18.0, 0.0, 14.0], [-0.96, 0.0, -0.28]), ([18.0, 0.0, -14.0], [-0.96, 0.0, 0.28]), ([20.0, 0.0, 0.0], [-1.0, 0.0, 0.0])];
+    for ((at, want), main) in points.into_iter().zip(on_main_dirs) {
+        let got = solidcraft_doc::hole_direction_at(&st, cad_values::Vec3::new(at[0], at[1], at[2]), &[]).unwrap();
+        eprintln!("barrel hole at {at:?} drills ({:.12}, {:.12}, {:.12})", got.x, got.y, got.z);
+        let off = |w: [f64; 3]| (got.x - w[0]).abs().max((got.y - w[1]).abs()).max((got.z - w[2]).abs());
+        assert!(off(want) < 1e-2, "at {at:?}: drills {got:?}, want {want:?}");
+        assert!(off(main) < 1e-9, "at {at:?}: drills {got:?}, main {main:?}");
+    }
+    let before = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [18, 0, 14], "diameter": 4, "depth": 5, "name": "Side"}));
+    let removed = before - volume(&mut s);
+    eprintln!("barrel hole removes {removed:.9} mm³");
+    assert!(removed > 0.0 && (removed - on_main_volume).abs() <= 1e-6 * on_main_volume, "removed {removed}, main {on_main_volume}");
+}
+
 /// Sketch-point holes ignore `direction` unless they use the Single hole mode.
 #[test]
 fn hole_direction_is_checked_for_single_sketch_holes() {
@@ -5417,6 +5471,66 @@ fn face_kernel_info_names_a_face_s_kind_data_and_the_feature_that_made_it() {
     assert!(s.execute("inspect.face_kernel_info", &json!({"body": "Rod", "face": -1})).is_err());
 }
 
+/// The kernel's kinds of `body`'s faces made by a fillet, with their areas, in face order.
+fn fillet_face_kinds(s: &mut Session, body: &str) -> Vec<(String, f64)> {
+    let n = run(s, "model.faces", json!({"body": body}))["faces"].as_array().map_or(0, Vec::len);
+    (0..n)
+        .map(|face| run(s, "inspect.face_kernel_info", json!({"body": body, "face": face})))
+        .filter(|f| f["made_by"]["name"].as_str().is_some_and(|n| n.starts_with("Fillet")))
+        .map(|f| (f["kind"].as_str().unwrap_or_default().to_owned(), f["area"].as_f64().unwrap_or(f64::NAN)))
+        .collect()
+}
+
+/// Tickets #8049: a 40 × 20 × 4 plate with a boss of radius 4, 6 tall, and a hole of radius 3
+/// through it, the boss's foot and the hole's top rim rounded 1. Each round rolls on a plane
+/// square to a cylinder about the cylinder's circle, so it is a torus of tube 1 about that
+/// axis: the foot's centre circle has radius 5, its tube from the boss (in) down to the plate,
+/// area 2π · 1 · (5 · π/2 − 1); the rim's has radius 4, its tube from the top in to the hole,
+/// 2π · 1 · (4 · π/2 − 1). The volume is the plate, the boss and the hole, plus the foot's
+/// spandrel turned about the axis at its centroid less the rim's (Pappus): the spandrel is
+/// (1 − π/4) r², its centroid (5/6 − π/4) / (1 − π/4) out from the corner.
+///
+/// SolidCraft 0.69.0 stored those rounds as blends by their definition (a revolved arc), and
+/// saved `torus-rounds-0.69.0.sc` so. This build stores them as the tori they are (the blend
+/// family's pending result version, `blend-circle-round-is-a-torus.txt`): the shape is the same,
+/// so opened, the rebuild is taken with nothing said, and the rounds are tori.
+#[test]
+fn a_round_about_a_hole_or_a_boss_on_a_flat_face_is_a_torus_also_when_saved_by_0_69_0() {
+    let pi = std::f64::consts::PI;
+    let spandrel = 1.0 - pi / 4.0;
+    let out = (5.0 / 6.0 - pi / 4.0) / spandrel;
+    let volume_now = 3200.0 + 16.0 * pi * 6.0 - 9.0 * pi * 4.0 + 2.0 * pi * (4.0 + out) * spandrel - 2.0 * pi * (3.0 + out) * spandrel;
+    let mut want = [2.0 * pi * (5.0 * pi / 2.0 - 1.0), 2.0 * pi * (4.0 * pi / 2.0 - 1.0)];
+    want.sort_by(f64::total_cmp);
+    let check = |s: &mut Session, kind: &str, what: &str| {
+        let mut rounds = fillet_face_kinds(s, "Plate");
+        rounds.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert_eq!(rounds.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), [kind; 2], "{what}: {rounds:?}");
+        for ((_, area), want) in rounds.iter().zip(want) {
+            assert!((area - want).abs() < 1e-6, "{what}: {area} != {want}");
+        }
+        let v = volume(s);
+        assert!((v - volume_now).abs() < 1e-6, "{what}: {v} != {volume_now}");
+    };
+
+    let mut fresh = Session::default();
+    run(&mut fresh, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 20, "height": 4, "body_name": "Plate"}));
+    run(&mut fresh, "solid.cylinder", json!({"base": [12, 10, 0], "radius": 4, "height": 10, "operation": "join", "targets": ["Plate"]}));
+    run(&mut fresh, "solid.cylinder", json!({"base": [30, 10, -1], "radius": 3, "height": 6, "operation": "cut", "targets": ["Plate"]}));
+    run(&mut fresh, "solid.fillet", json!({"edges": [[16, 10, 4]], "radius": 1, "body": "Plate"}));
+    run(&mut fresh, "solid.fillet", json!({"edges": [[33, 10, 4]], "radius": 1, "body": "Plate"}));
+    check(&mut fresh, "torus", "built here");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/torus-rounds-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    check(&mut opened, "blend", "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty(), "the same shape: nothing to say: {said:?}");
+    check(&mut opened, "torus", "rebuilt here");
+    assert!(opened.undo.is_empty(), "nothing kept as saved, nothing to undo");
+}
+
 /// Switching linked views restores every section plane, its hidden-folder state and hatch,
 /// without turning a passive paint swap into a model, history or display edit.
 #[test]
@@ -6072,6 +6186,37 @@ fn a_pipe_wall_that_is_not_a_thickness_says_what_a_wall_is() {
     let e = s.execute("solid.pipe", &json!({"path_sketch": "Path", "path": ["l1"], "diameter": 8, "wall": "hollow"})).unwrap_err().to_string();
     assert!(e.contains("must be a thickness"), "{e}");
     assert!(!e.contains("unknown parameter"), "{e}");
+}
+
+/// A pipe wall of zero or less was refused with "thinner than the radius", a cause it does not have.
+/// It is now refused as not a positive thickness, and a wall as thick as the radius keeps the old words.
+#[test]
+fn a_pipe_wall_of_zero_or_less_is_refused_as_not_positive() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut wrong = Vec::new();
+    // The diameter 8 makes the radius 4.
+    for (wall, says, not) in [
+        (json!(0), "positive thickness", "thinner than the radius"),
+        (json!(-1), "positive thickness", "thinner than the radius"),
+        (json!("-0.5 mm"), "positive thickness", "thinner than the radius"),
+        (json!(4), "thinner than the radius", "positive thickness"),
+        (json!(5), "thinner than the radius", "positive thickness"),
+    ] {
+        match s.execute("solid.pipe", &json!({"path_sketch": "Path", "path": ["l1"], "diameter": 8, "wall": wall})) {
+            Ok(_) => wrong.push(format!("wall {wall}: was accepted")),
+            Err(e) => {
+                let e = e.to_string();
+                if !e.contains(says) || e.contains(not) {
+                    wrong.push(format!("wall {wall}: {e}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(s.model.state().bodies.is_empty(), "a refused pipe leaves no body");
 }
 
 /// A Bounding Solid of listed bodies (no `contents`), as every saved design has it, keeps the box
@@ -9171,6 +9316,81 @@ fn unequal_chamfers() {
     let d2 = 3.0 * (30f64).to_radians().det_tan();
     assert!(rel(volume(&mut s), 24000.0 - 160.0 - 0.5 * 3.0 * d2 * 40.0) < 1e-6, "{}", volume(&mut s));
     assert!(s.execute("solid.chamfer", &json!({"edges": [[0, 15, 20]], "distance": 1, "distance2": 2, "angle": "30 deg"})).is_err());
+}
+
+/// #14244: where every edge at a corner is chamfered, the chamfers meet in a mitre unless
+/// `corner: chamfer` asks for the corner cut off flat. A 10 mm cube's three edges at (10, 10, 10)
+/// chamfered d = 2 (planes x + y = 18, x + z = 18, y + z = 18): the three chamfers of length
+/// L = 10 take 3 (d^2 / 2) L less the overlap at the corner, 3 d^3 / 4, so the mitre, meeting in
+/// (9, 9, 9), leaves 1000 - (60 - 6) = 946 in 9 faces. The chamfered corner is the plane
+/// x + y + z = 26 through the chamfers' edge crossings (10, 8, 8), (8, 10, 8) and (8, 8, 10): it
+/// cuts off the tetrahedron from those to (9, 9, 9), base 2 sqrt(3) (sides 2 sqrt(2)) and height
+/// 1 / sqrt(3), so 2/3 = d^3 / 12 more, and adds a tenth face.
+#[test]
+fn a_chamfers_corner_is_mitred_or_chamfered() {
+    let corner = |p: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]}));
+        let mut c = json!({"edges": [[10, 10, 5], [10, 5, 10], [5, 10, 10]], "distance": 2, "tangent_chain": false});
+        c.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
+        run(&mut s, "solid.chamfer", c);
+        let m = run(&mut s, "inspect.measure", json!({}));
+        (s, m["total"]["volume_mm3"].as_f64().unwrap(), m["bodies"][0]["faces"].as_u64())
+    };
+    for p in [json!({}), json!({"corner": "mitre"}), json!({"corner": "miter"})] {
+        let (s, v, faces) = corner(p.clone());
+        assert!(rel(v, 946.0) < 1e-6, "{p}: {v}");
+        assert_eq!(faces, Some(9), "{p}");
+        // The default is not saved: a design reads as before without it.
+        let saved = serde_json::to_value(&s.doc.features[1]).unwrap();
+        assert!(saved.get("corner").is_none(), "{p}: {saved}");
+    }
+    let (s, v, faces) = corner(json!({"corner": "chamfer"}));
+    assert!(rel(v, 946.0 - 8.0 / 12.0) < 1e-6, "{v}");
+    assert_eq!(faces, Some(10));
+    // Saved as `corner: chamfer`; a chamfer saved without it reads as the mitre.
+    let mut saved = serde_json::to_value(&s.doc.features[1]).unwrap();
+    assert_eq!(saved["corner"], "chamfer", "{saved}");
+    let read: solidcraft_doc::Feature = serde_json::from_value(saved.clone()).unwrap();
+    assert!(matches!(read.kind, solidcraft_doc::FeatureKind::Chamfer { corner: solidcraft_doc::ChamferCorner::Chamfer, .. }), "{:?}", read.kind);
+    saved.as_object_mut().unwrap().remove("corner");
+    let read: solidcraft_doc::Feature = serde_json::from_value(saved).unwrap();
+    assert!(matches!(read.kind, solidcraft_doc::FeatureKind::Chamfer { corner: solidcraft_doc::ChamferCorner::Mitre, .. }), "{:?}", read.kind);
+    // Equal-distance chamfers only, and only the words it knows.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let edges = json!([[10, 10, 5], [10, 5, 10], [5, 10, 10]]);
+    for extra in [json!({"distance2": 1}), json!({"angle": "30 deg"})] {
+        let mut c = json!({"edges": edges, "distance": 2, "corner": "chamfer"});
+        c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let e = s.execute("solid.chamfer", &c).expect_err("built").to_string();
+        assert!(e.contains("equal-distance chamfers only"), "{extra}: {e}");
+    }
+    let e = s.execute("solid.chamfer", &json!({"edges": edges, "distance": 2, "corner": "round"})).expect_err("built").to_string();
+    assert!(e.contains("unknown corner `round`"), "{e}");
+    assert_eq!(s.doc.features.len(), 1, "nothing added");
+    // An unequal chamfer given a chamfered corner by an edit builds mitred, as before, and says so.
+    run(&mut s, "solid.chamfer", json!({"edges": [[10, 10, 5]], "distance": 2, "distance2": 1, "name": "Bevel"}));
+    let before = volume(&mut s);
+    let bevel = s.doc.features.last().unwrap().id;
+    assert!(s.model.result(bevel).and_then(|r| r.warning.clone()).is_none());
+    run(&mut s, "timeline.edit", json!({"feature": "Bevel", "set": {"corner": "chamfer"}}));
+    assert!(rel(volume(&mut s), before) < 1e-9, "mitred as before");
+    let warning = s.model.result(bevel).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("equal-distance chamfers only"), "{warning}");
+    // Each body of a chamfer over two bodies (blended on worker threads) and each corner of a
+    // mirror's copy of it (built after the chamfer's own scope ends) is chamfered too: a mitred
+    // corner would leave 2/3 mm³ more.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new", "body_name": "B"}));
+    let edges = json!([[10, 10, 5], [10, 5, 10], [5, 10, 10], [25, 0, 0], [30, 5, 0], [30, 0, 5]]);
+    run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": 2, "tangent_chain": false, "corner": "chamfer", "name": "Corners"}));
+    let corner_cut = 54.0 + 8.0 / 12.0;
+    assert!(rel(volume(&mut s), 2000.0 - 2.0 * corner_cut) < 1e-6, "{}", volume(&mut s));
+    // Across x = 15: A's corner at (10, 10, 10) to B's at (20, 10, 10), B's at (30, 0, 0) to A's at the origin.
+    run(&mut s, "solid.mirror", json!({"features": ["Corners"], "plane": {"origin": [15, 0, 0], "normal": [1, 0, 0]}, "name": "Twin"}));
+    assert!(rel(volume(&mut s), 2000.0 - 4.0 * corner_cut) < 1e-6, "{}", volume(&mut s));
 }
 
 /// #15772: a 70 x 48 x 45 block, its top long edges chamfered 4 mm, the chamfers' edges with the
@@ -13581,6 +13801,46 @@ fn multi_profile_extrude_names_every_body_after_body_name() {
     let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
     assert!(names.iter().all(|n| n.starts_with("Ribs")), "{names:?}");
     assert!(rel(volume(&mut s), 4500.0) < 1e-6);
+}
+
+/// A `body_name` another body already has numbers every new body after it, the first one too:
+/// not a generic BodyN for the first while the rest are `Black (3)`, `Black (4)` (#33207).
+#[test]
+fn multi_profile_extrude_numbers_every_body_when_the_body_name_is_taken() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 50, 0], "operation": "new_body", "body_name": "Black"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    for x in [0, 10, 20] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 5, 30]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10", "operation": "new_body", "body_name": "Black"}));
+    let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["Black", "Black (2)", "Black (3)", "Black (4)"], "no generic BodyN among them");
+}
+
+/// With the names stored as ["Black", "Black (2)"] and "Black" already another body's, the first
+/// output is numbered past the name the second output keeps: the second stays "Black (2)" and
+/// the first takes "Black (3)", not "Black (2)" twice.
+#[test]
+fn a_taken_first_name_is_numbered_past_the_names_stored_for_later_outputs() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 50, 0], "operation": "new_body", "body_name": "Black"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    for x in [0, 10] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 5, 30]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "solid.extrude", json!({"distance": "10", "operation": "new_body", "body_names": ["Black", "Black (2)"]}));
+    let feature = made["feature"].as_u64().unwrap();
+    let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["Black", "Black (2)", "Black (3)"], "three bodies, three names");
+    // The second profile (x from 10 to 15) is the second output: it keeps its stored name.
+    let state = s.model.state();
+    let second = state.bodies.iter().filter(|b| b.feature == feature).find(|b| b.mesh().bounds().min.x > 9.0).expect("the second profile's body");
+    assert_eq!(second.name, "Black (2)", "the second output keeps the name stored for it");
 }
 
 /// Renaming one pattern copy leaves the other copies' names alone (#265).
