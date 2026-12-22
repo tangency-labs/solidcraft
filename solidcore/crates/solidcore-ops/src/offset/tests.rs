@@ -19765,6 +19765,9 @@ fn a_block_lofted_to_a_cylinder_its_walls_touch_shells_closed_and_open() {
         assert!(report.is_valid(), "open {open}: {}", report.text);
         assert!(b.is_manifold_solid().unwrap(), "open {open}");
         assert_eq!(b.counts().unwrap(), counts, "open {open}");
+        // the cavity's boundary is a shell of its own, joined to the outer one at an open top
+        let shells = b.to_record().unwrap().0.shells.len();
+        assert_eq!(shells, if open { 1 } else { 2 }, "open {open}");
         let v = volume(&b);
         assert!(
             rel(v, solid - cavity) < 1e-6,
