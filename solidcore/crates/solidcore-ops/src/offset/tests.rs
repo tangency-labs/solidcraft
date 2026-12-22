@@ -19734,7 +19734,7 @@ fn block_lofted_to_an_offset_cylinder() -> Body {
 /// was refused at every wall ("the body built is not a manifold solid, as its input was").
 ///
 /// The shell has the body's 11 faces and their offsets (with the top open, 10 and 10 and the
-/// top's rim), and the body's 25 edges and 16 vertices again inside, where each of the
+/// top's rim), and the body's 23 edges and 14 vertices again inside, where each of the
 /// rectangle's four corners, a vertex of four faces, opens into two vertices and an edge
 /// between them. The offsets of the walls and of the cylinder still touch, at 2 along the
 /// normal from where the walls are tangent to it: both points are on the cavity.
@@ -19748,11 +19748,11 @@ fn a_block_lofted_to_a_cylinder_its_walls_touch_shells_closed_and_open() {
     all_fixes();
     let solid = 178_301.215_9;
     for (open, counts, cavity) in [
-        (false, [22, 54, 36], 139_112.892_7),
-        (true, [21, 54, 36], 140_507.665_8),
+        (false, [22, 50, 32], 139_112.892_7),
+        (true, [21, 50, 32], 140_507.665_8),
     ] {
         let b = block_lofted_to_an_offset_cylinder();
-        assert_eq!(b.counts().unwrap(), [11, 25, 16]);
+        assert_eq!(b.counts().unwrap(), [11, 23, 14]);
         assert!(rel(volume(&b), solid) < 1e-6, "{}", volume(&b));
         let o = order(&b);
         let top = if open {
