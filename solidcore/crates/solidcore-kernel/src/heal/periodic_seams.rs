@@ -65,6 +65,7 @@ use crate::topology::face::p4::{
     HasSeamProblemOptions,
 };
 use crate::topology::proto_topology::p1::CopyBrepMap;
+use crate::topology::trimming_tools::singular_at_both_ends;
 use crate::topology::{
     vertexuse as tvu, Brep, EdgeId, EdgeuseId, FaceId, NamingScheme, VertexId, VertexuseId,
 };
@@ -424,10 +425,14 @@ fn face_seam_problem_dirs(
 
     // A merged intersection can end on the opposite sheet from its neighbour
     // without crossing the seam within either trim (#32499). The seam classifier
-    // then sees no defect. Include discontinuities between consecutive trims;
-    // candidate construction still has to pass every geometric and local check.
+    // then sees no defect. Include discontinuities between consecutive trims, other
+    // than along a direction singular at both of them; candidate construction still
+    // has to pass every geometric and local check.
     if !(prob_u && prob_v) {
         let snap = detect_snap.get_or_insert_with(|| b.clone_sharing_surface_caches());
+        let periodic_u = surface.is_periodic(k, &domain, SurfParamType::U)?;
+        let periodic_v = surface.is_periodic(k, &domain, SurfParamType::V)?;
+        let tolerance = b.face(f)?.tolerance;
         if let Some(fu) = fp2::upward_faceuse(snap, f)? {
             for lu in snap.faceuse(fu)?.loopuses.clone() {
                 if matches!(
@@ -447,10 +452,19 @@ fn face_seam_problem_dirs(
                     .zip(ends.iter().cycle().skip(1))
                     .take(ends.len())
                 {
-                    prob_u |= surface.is_periodic(k, &domain, SurfParamType::U)?
+                    let jump_u = periodic_u
                         && (previous.end.x - current.start.x).abs() > domain.x_length() * 0.5;
-                    prob_v |= surface.is_periodic(k, &domain, SurfParamType::V)?
+                    let jump_v = periodic_v
                         && (previous.end.y - current.start.y).abs() > domain.y_length() * 0.5;
+                    if !(jump_u || jump_v) {
+                        continue;
+                    }
+                    let end = surface.is_singularity(k, previous.end, tolerance, false)?;
+                    let start = surface.is_singularity(k, current.start, tolerance, false)?;
+                    let (singular_u, singular_v) =
+                        singular_at_both_ends(end.direction, start.direction);
+                    prob_u |= jump_u && !singular_u;
+                    prob_v |= jump_v && !singular_v;
                 }
             }
         }
@@ -2224,6 +2238,71 @@ mod tests {
         introduce_near_miss_seam(&mut k, &mut b, SurfParamType::U, seam_angle, 0.02);
         let healed = assert_heals_cleanly(&mut k, &mut b);
         assert_eq!(healed.healed_faces.len(), 1);
+    }
+
+    #[test]
+    fn meridians_far_apart_in_u_at_a_pole_are_no_seam_problem() {
+        let mut k = Kernel::default();
+        let mut b = create_partial_sphere(&mut k, Point3::ZERO, 10.0, 25.0, 295.0).unwrap();
+        // The whole sphere, its seam in the 90 deg gap the face leaves.
+        introduce_near_miss_seam(
+            &mut k,
+            &mut b,
+            SurfParamType::U,
+            (-20.0_f64).to_radians(),
+            1e-5,
+        );
+        let face = b
+            .face_list()
+            .iter()
+            .copied()
+            .find(|&f| {
+                matches!(
+                    b.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Sphere(_))
+                )
+            })
+            .unwrap();
+        let surface = b.face(face).unwrap().surface.as_ref().unwrap();
+        let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        assert!(surface.is_periodic(&k, &domain, SurfParamType::U).unwrap());
+
+        // The face has the junction in question: trim ends over half a turn apart.
+        let mut snap = b.clone_sharing_surface_caches();
+        let fu = fp2::upward_faceuse(&snap, face).unwrap().unwrap();
+        let mut jumps = false;
+        for lu in snap.faceuse(fu).unwrap().loopuses.clone() {
+            let mut ends = Vec::new();
+            for eu in eu1::loopuse_edgeuses(&snap, lu).unwrap() {
+                ends.push(
+                    crate::topology::trimming_tools::edge_uv_extremes(&k, &mut snap, eu).unwrap(),
+                );
+            }
+            jumps |= ends
+                .iter()
+                .zip(ends.iter().cycle().skip(1))
+                .any(|(previous, current)| {
+                    (previous.end.x - current.start.x).abs() > domain.x_length() * 0.5
+                });
+        }
+        assert!(jumps);
+
+        let dirs = face_seam_problem_dirs(
+            &k,
+            &b,
+            face,
+            &mut CurveOnClassifyCache::default(),
+            &mut None,
+        )
+        .unwrap();
+        assert_eq!(dirs, None);
+        let healed = heal_periodic_seams(&mut k, &mut b).unwrap();
+        assert!(healed.healed_faces.is_empty(), "{:?}", healed.healed_faces);
+        assert!(
+            healed.refused_faces.is_empty(),
+            "{:?}",
+            healed.refused_faces
+        );
     }
 
     #[test]

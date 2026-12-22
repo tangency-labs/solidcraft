@@ -2923,10 +2923,7 @@ pub fn check_loop(
                 .direction;
             let large_u = (gap_start.x - gap_end.x).abs() > dom.x_length() * 0.10;
             let large_v = (gap_start.y - gap_end.y).abs() > dom.y_length() * 0.10;
-            let is_u = |d: SurfParamType| d == SurfParamType::U || d == SurfParamType::Both;
-            let is_v = |d: SurfParamType| d == SurfParamType::V || d == SurfParamType::Both;
-            let singular_u = is_u(sing1) && is_u(sing2);
-            let singular_v = is_v(sing1) && is_v(sing2);
+            let (singular_u, singular_v) = singular_at_both_ends(sing1, sing2);
             let mut bounded = false;
             if end_start_dist <= xsect
                 && ((large_u && !singular_u) || (large_v && !singular_v))
@@ -2982,6 +2979,17 @@ pub fn check_loop(
         }
     }
     Ok(closure)
+}
+
+/// The directions, as `(u, v)`, in which both trim ends of a loop junction are singular,
+/// from their [`Surface::is_singularity`] directions. A UV jump along such a direction stays
+/// at one point of the surface, as where two meridians meet at a sphere's pole.
+pub(crate) fn singular_at_both_ends(end: SurfParamType, start: SurfParamType) -> (bool, bool) {
+    let along = |d: SurfParamType, dir: SurfParamType| d == dir || d == SurfParamType::Both;
+    (
+        along(end, SurfParamType::U) && along(start, SurfParamType::U),
+        along(end, SurfParamType::V) && along(start, SurfParamType::V),
+    )
 }
 
 // ---- surface and iso-curve tests ----------------------------------------------------------
