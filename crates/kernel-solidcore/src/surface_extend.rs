@@ -3106,10 +3106,12 @@ const PROBE_HALVINGS: usize = 8;
 /// curved edge) is halved while its inside stays clear of its edge by more than the tolerance:
 /// one that never builds proves nothing, and the strip asked for answers for itself.
 ///
-/// A face narrower than half the probe is passed over by it, so a strip `distance` long, shorter
-/// than the probe, is asked itself too, within the body's own modelling tolerance
-/// ([`Body::tolerance`]) and built as closely ([`law_strip_within`]): one on the face is found
-/// within it, and a wider one would take in short strips that leave the face at a small angle.
+/// A face narrower than the probe reaches is passed over by it, so a strip `distance` long,
+/// shorter than the probe, is asked itself too, within the body's own modelling tolerance
+/// ([`Body::tolerance`]) and built as closely ([`law_strip_within`]). The point inside it lies
+/// near its edge, where a strip that leaves the face at a small angle is still within the
+/// tolerance of it: it lies on the face only where it would not have left it by its far edge
+/// either ([`runs_along`]).
 fn off_the_body(body: &Body, picks: &LawChains, chain: &LawChain, rule: &Ruled, distance: Option<f64>) -> Result<()> {
     let mut reach = body.size().max(1e-6) * PROBE_REACH;
     let tol = far_tolerance(body.size(), reach);
@@ -3121,29 +3123,49 @@ fn off_the_body(body: &Body, picks: &LawChains, chain: &LawChain, rule: &Ruled, 
         reach /= 2.0;
         built = law_strip(body, picks, chain, rule, reach);
     }
-    let on_a_face = |strip: &Body, tol: f64| -> Result<bool> {
-        for f in 0..strip.face_count() {
-            if body.face_at(strip.point_inside_face(f)?, tol).is_some() {
-                return Ok(true);
-            }
+    let mut lies = false;
+    if let Ok(probe) = &built {
+        for f in 0..probe.face_count() {
+            lies |= body.face_at(probe.point_inside_face(f)?, tol).is_some();
         }
-        Ok(false)
-    };
-    let mut lies = match &built {
-        Ok(probe) => on_a_face(probe, tol)?,
-        Err(_) => false,
-    };
+    }
     let near = body.tolerance();
     if let Some(d) = distance.filter(|d| !lies && *d < reach && d / 2.0 > PROBE_CLEARANCE * near)
         && let Ok(strip) = law_strip_within(body, picks, chain, rule, d, near)
     {
-        lies = on_a_face(&strip, near)?;
+        for f in 0..strip.face_count() {
+            lies |= runs_along(body, chain, strip.point_inside_face(f)?, d, near)?;
+        }
     }
     if lies {
         let other = if matches!(rule.mode, RuledMode::Direction(_)) { "direction" } else { "angle or reference face" };
         return Err(KernelError::Invalid(format!("the law strip would lie on a face of the body beside the picked edges: use another {other}")));
     }
     Ok(())
+}
+
+/// Whether a law strip `length` long off `chain`, `p` a point inside it, runs along a face of
+/// `body`: `p` lies within `tol` of the face, and what it has risen off it from the edges, `rise`
+/// over `out`, carried on to the strip's far edge is within `tol` too. The rulings are straight
+/// and start on the edges, so a strip on the face whose far edge passes within `tol` of the
+/// rulings' ends ([`law_strip_within`]) has risen no more than that share of `tol` at `p`. The
+/// edge's own distance from the face (an imported edge may lie off it, within the body's
+/// tolerance) is no rise.
+fn runs_along(body: &Body, chain: &LawChain, p: Vec3, length: f64, tol: f64) -> Result<bool> {
+    let Some((off, face)) = body.face_and_dist_at(p, tol) else { return Ok(false) };
+    let form = body.ops_body().ok_or_else(|| failed("law strip", "the body has no solidcore form"))?;
+    let (ops, order) = &*form;
+    let mut start: Option<(f64, Vec3)> = None;
+    for &e in &chain.edges {
+        let near = ops.edge_closest_point(order, e, [p.x, p.y, p.z]).map_err(|e| failed("law strip", e.to_string()))?;
+        if let Some(c) = near.filter(|c| start.is_none_or(|(d, _)| c.distance < d)) {
+            start = Some((c.distance, Vec3::new(c.point[0], c.point[1], c.point[2])));
+        }
+    }
+    let Some((out, at)) = start else { return Ok(true) };
+    let edge_off = body.point_lies_on_face(face, at, tol)?.map_or(0.0, |foot| foot.dist(at));
+    let rise = (off - edge_off).max(0.0);
+    Ok(rise * length <= tol * out)
 }
 
 /// How a law extension's strips are ruled, as `opts` says: along its direction, else at its angle
@@ -3287,7 +3309,8 @@ fn law_up_to_tools(
         let long = law_strip(body, picks, chain, rule, length)?;
         let mut cut = long.clone();
         for tool in tools {
-            cut = match crate::surface_trim::trim_keep_if_crossed(&cut, tool, TrimKeep::Regions(&on_edges)) {
+            // A round corner has no picked edge of its own: it is kept as joined to its strips.
+            cut = match crate::surface_trim::trim_keep_at_cut(&cut, tool, &on_edges) {
                 Ok(Some(next)) => crate::record::after(next, &cut, &counts),
                 // One of several tools misses the strip: another cut it shorter.
                 Ok(None) if tools.len() > 1 => cut,
@@ -5365,7 +5388,9 @@ mod tests {
     /// and y = 20, two strips 4 high, 400 + 2 · 80 = 560 mm²; along (0.6, 0, 0.8) the strip off x = 20 is
     /// 5 long: 400 + 100 alone. At 30° with round corners both strips and the quarter
     /// cone are 8 long: 400 + 320 + π · 8 cos 30° · 8 / 4. The slab over the middle of the strips
-    /// only (its bottom's plane extended) cuts them alike.
+    /// only (its bottom's plane extended) cuts them alike; the strips it cuts are 50 body sizes
+    /// long, the cone's side rulings then ending at the cut nearer it than a five-hundredth of
+    /// that, and the cone stays.
     #[test]
     fn law_strips_along_a_direction_and_with_round_corners_go_up_to_a_body() {
         let s = square20();
@@ -5384,16 +5409,41 @@ mod tests {
         }
     }
 
+    /// The round corner between two long edges, cut 4 mm up: the 2000 mm square's corner at 30° up
+    /// to z = 4, by the plane, by a face on it and by a slab whose bottom it is, is 8 long:
+    /// 4 000 000 + 2 · 2000 · 8 + π · 8 cos 30° · 8 / 4 = 4 032 043.531 mm², four faces. The cone
+    /// stands on no picked edge, and its side rulings all lie within 0.002 of the size of the
+    /// target.
+    #[test]
+    fn a_round_corner_off_long_edges_up_to_a_near_target_is_kept() {
+        let l = 2000.0;
+        let outer = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(l, 0.0), Vec2::new(l, l), Vec2::new(0.0, l)]);
+        let sheet = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+        let corner = [Vec3::new(l, l / 2.0, 0.0), Vec3::new(l / 2.0, l, 0.0)];
+        let slab = crate::box_solid(Vec3::new(-20.0, -20.0, 4.0), Vec3::new(l + 40.0, l + 40.0, 5.0)).unwrap();
+        let bottom = slab.face_at(Vec3::new(l / 2.0, l / 2.0, 4.0), 1e-6).unwrap();
+        let (plane, face) =
+            (SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 4.0), Vec3::Z).unwrap()), SplitTool::Face { body: &slab, face: bottom });
+        let want = l * l + 2.0 * l * 8.0 + PI * 16.0 * 30f64.to_radians().det_cos();
+        for (name, to) in [("plane", ExtendLimit::UpTo(&plane)), ("face", ExtendLimit::UpTo(&face)), ("body", ExtendLimit::UpToBody(&slab))] {
+            let out = extend_surface(&sheet, &corner, &law_round(30.0, to)).unwrap();
+            assert_eq!(out.face_count(), 4, "{name}");
+            assert!((area(&out) - want).abs() < 1e-3, "{name}: {} vs {want}", area(&out));
+        }
+    }
+
     /// On a face narrower than the probe: off the top edge y = 20 of a plate 20 × 20 × 0.01, 0.005
-    /// long, at −90° from the top, or straight down: on the side face, refused. At 90° it stands
-    /// up off the plate, 20 × 0.005 = 0.1 mm²; at −89° it leaves the side face, the same area.
+    /// long, at −90° from the top, or straight down: on the side face, refused, and so is one 0.1
+    /// long, past the side face. At 90° it stands up off the plate, 20 × 0.005 = 0.1 mm²; at −89°
+    /// it leaves the side face, the same area, its far edge 0.005 sin 1° = 8.7e-5 off it, over
+    /// four times the plate's tolerance (2e-5).
     #[test]
     fn a_law_strip_on_a_face_narrower_than_the_probe_refused() {
         let plate = crate::box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 0.01)).unwrap();
         let at = [Vec3::new(10.0, 20.0, 0.01)];
         let top = Some(Vec3::new(10.0, 10.0, 0.01));
         let short = ExtendLimit::Distance(0.005);
-        for opts in [law_from(-90.0, short, top), law_along(Vec3::new(0.0, 0.0, -1.0), short)] {
+        for opts in [law_from(-90.0, short, top), law_along(Vec3::new(0.0, 0.0, -1.0), short), law_from(-90.0, ExtendLimit::Distance(0.1), top)] {
             let e = extend_surface_noted(&plate, &at, &opts).unwrap_err();
             assert!(e.to_string().contains("would lie on a face"), "{e}");
         }

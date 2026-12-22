@@ -6655,6 +6655,93 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// #34043, the steps that come next on the new sheets, off the 20 mm square's edges, 10 mm.
+    /// Straight up off x = 20 and y = 20, thickened 1 mm (half a side): the floor 20 and 20.5
+    /// square, the walls on it 9.5 and 10 high, 0.5 (20² + 20.5²) + 9.5 (20² − 19.5²) +
+    /// 10 (20.5² − 20²) = 800.25 mm³. Then, each from there: Offset Face, its outer wall
+    /// (20.5 × 10.5) out by 1; Draft, that wall 5° in from its foot, less 20.5 · 10.5² tan 5° / 2;
+    /// a box cut off its corner from (19, 19, 5), 5 · (1.5² − 0.5²) = 10 mm³ of it.
+    ///
+    /// At 30° off the opposite edges, thickened alike: 40 · 20 · 1 = 800 mm³ (at each bend the
+    /// half inside loses what the one outside gains). Offset Face, its end y = 20 out by 1: 840. A
+    /// box cut from x = 25 over 10 mm of the width takes 10 (10 − 5 / cos 30°).
+    ///
+    /// Extended again, the two upright strips' top edges by 5: 1000 mm². The round-cornered
+    /// sheet trimmed at z = 2.5, half way up: 400 + 200 + π · 5 cos 30° · 5 / 4 = 617.004 mm².
+    #[test]
+    fn law_strips_off_several_chains_and_along_a_direction_are_built_on() {
+        let extended = |params: Value| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+            let mut p = params;
+            for (k, v) in [("body", json!("Sheet")), ("mode", json!("law")), ("distance", json!(10))] {
+                p[k] = v;
+            }
+            run(&mut s, "surface.extend", p);
+            s
+        };
+        let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Slab").unwrap().body).unwrap().volume;
+        let thickened = |params: Value, want: f64, next: &[(&str, Value, f64)]| {
+            let mut s = extended(params);
+            run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 1, "symmetric": true, "body_name": "Slab"}));
+            assert!((volume(&s) - want).abs() < 1e-6, "{} vs {want}", volume(&s));
+            for (command, p, change) in next {
+                let cuts = *command == "solid.combine";
+                if cuts {
+                    let mut b = p.clone();
+                    b["body_name"] = json!("Cutter");
+                    b["operation"] = json!("new");
+                    run(&mut s, "solid.box", b);
+                    run(&mut s, "solid.combine", json!({"target": "Slab", "tools": ["Cutter"], "operation": "cut"}));
+                } else {
+                    run(&mut s, command, p.clone());
+                }
+                assert!((volume(&s) - want - change).abs() < 1e-6, "{command}: {} vs {}", volume(&s), want + change);
+                if cuts {
+                    run(&mut s, "edit.undo", json!({}));
+                }
+                run(&mut s, "edit.undo", json!({}));
+            }
+        };
+        let (c30, t5) = (30f64.to_radians().det_cos(), 5f64.to_radians().det_tan());
+        let corner = json!([[20, 10, 0], [10, 20, 0]]);
+        let wall = json!([[20.5, 10, 5]]);
+        let foot = json!({"origin": [0, 0, -0.5], "normal": [0, 0, 1]});
+        thickened(
+            json!({"edges": corner, "direction": [0, 0, 1]}),
+            800.25,
+            &[
+                ("solid.offset_face", json!({"body": "Slab", "faces": wall, "distance": 1}), 20.5 * 10.5),
+                (
+                    "solid.draft",
+                    json!({"body": "Slab", "faces": wall, "angle": "5 deg", "neutral": foot, "pull": [0, 0, 1]}),
+                    -20.5 * 10.5 * 10.5 * t5 / 2.0,
+                ),
+                ("solid.combine", json!({"corner": [19, 19, 5], "length": 11, "width": 11, "height": 15}), -10.0),
+            ],
+        );
+        thickened(
+            json!({"edges": [[20, 10, 0], [0, 10, 0]], "angle": 30}),
+            800.0,
+            &[
+                ("solid.offset_face", json!({"body": "Slab", "faces": [[10, 20, 0]], "distance": 1}), 40.0),
+                ("solid.combine", json!({"corner": [25, 5, -5], "length": 15, "width": 10, "height": 25}), -10.0 * (10.0 - 5.0 / c30)),
+            ],
+        );
+
+        let mut s = extended(json!({"edges": corner, "direction": [0, 0, 1]}));
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 10], [10, 20, 10]], "distance": 5}));
+        assert!((area(&s, "Sheet") - 1000.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
+        let mut s = extended(json!({"edges": corner, "angle": 30, "corners": "round"}));
+        run(&mut s, "surface.trim", json!({"body": "Sheet", "plane": {"origin": [0, 0, 2.5], "normal": [0, 0, 1]}, "keep": [10, 10, 0]}));
+        let want = 600.0 + std::f64::consts::PI * 25.0 * c30 / 4.0;
+        assert!((area(&s, "Sheet") - want).abs() < 1e-4, "{} vs {want}", area(&s, "Sheet"));
+    }
+
+    #[cfg(feature = "solidcore")]
     /// #34043: 0.69.0 opens a design with a direction, cannot read it and keeps it; an angle given
     /// there is saved beside it, and stands: the 10 mm square's strip at 30°, 5 long, is 2.5 high
     /// (along the kept +Z it would be 5), as that release showed it.
