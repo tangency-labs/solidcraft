@@ -11066,7 +11066,7 @@ fn mirrored_chamfer_with_uncheckable_intersection_blends_and_warns() {
     run(&mut original, "solid.box", json!({"length":40,"width":20,"height":10,"corner":[0,0,0]}));
     let state = original.model.state();
     let body = &state.bodies[0].body;
-    let mut record = body.record().clone();
+    let mut record = body.try_record().unwrap().clone();
     let edge = record
         .edges
         .iter()
