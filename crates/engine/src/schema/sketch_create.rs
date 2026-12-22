@@ -368,7 +368,9 @@ pub struct PointXY(pub Vec2);
 
 impl<'de> Deserialize<'de> for PointXY {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::vec2(&Value::deserialize(d)?).map(PointXY).ok_or_else(|| D::Error::custom("must be a point [x, y]"))
+        params::vec2(&Value::deserialize(d)?)
+            .map(PointXY)
+            .ok_or_else(|| D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
     }
 }
 
@@ -659,7 +661,7 @@ impl<'de> Deserialize<'de> for ArcEnd {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
             Value::String(id) => Ok(ArcEnd::Point(id)),
-            v => params::vec2(&v).map(ArcEnd::At).ok_or_else(|| D::Error::custom("must be a point [x, y]")),
+            v => params::vec2(&v).map(ArcEnd::At).ok_or_else(|| D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)")),
         }
     }
 }
@@ -1043,12 +1045,13 @@ pub struct EllipseKeys {
     #[schemars(with = "CornerPoint")]
     pub major: Option<CornerPoint>,
     /// The minor radius in mm: a number, or an expression over the design's parameters, which
-    /// makes it a dimension driven by them. Wins over `minor`, which is then not read.
+    /// makes it a dimension driven by them. With `minor` too, both must describe the same ellipse
+    /// (to 1e-4 of the size), else the command is refused.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MinorRadius")]
     pub minor_radius: Option<MinorRadius>,
-    /// Without `minor_radius`: a point [x, y] in mm the ellipse passes through on its minor side;
-    /// it must lie within the span of the major axis.
+    /// A point [x, y] in mm the ellipse passes through on its minor side; it must lie within the
+    /// span of the major axis.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MinorPoint")]
     pub minor: Option<MinorPoint>,
@@ -1071,9 +1074,9 @@ fn ellipse_required(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"required": ["minor"]}, {"required": ["minor_radius"]}]));
 }
 
-/// `sketch.ellipse`'s parameters: [`EllipseKeys`], with `minor` left unread when there is a
-/// `minor_radius`, and a `minor_radius` that is neither a number nor text left unread, as the
-/// handler does.
+/// `sketch.ellipse`'s parameters: [`EllipseKeys`]. `minor` isn't checked here when there is a
+/// `minor_radius`: the handler compares the two. A `minor_radius` that is neither a number nor
+/// text is left unread, as the handler does.
 #[derive(Debug)]
 pub struct EllipseParams(pub EllipseKeys);
 

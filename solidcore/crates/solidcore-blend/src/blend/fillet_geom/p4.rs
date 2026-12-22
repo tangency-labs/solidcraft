@@ -169,6 +169,7 @@ const OP_UV: &str = "blend::fillet_geom::p4::create_uv_curve";
 const OP_NX2: &str = "blend::fillet_geom::p4::FilletBrep::calc_nx2_vert_fillet_x_fillet";
 const OP_INT2: &str = "blend::fillet_geom::p4::FilletBrep::calc_fillet_int_2_fillets";
 const OP_EXT: &str = "blend::fillet_geom::p4::FilletBrep::calc_rail_int_extended_edgeuse";
+const OP_RAIL_END: &str = "blend::fillet_geom::p4::FilletBrep::calc_rail_int_end_surface";
 const OP_FACE: &str = "blend::fillet_geom::p4::FilletBrep::make_face_brep";
 const OP_RAIL_IDX: &str = "blend::fillet_geom::p4::FilletBrep::rail_index_of_vertex";
 const OP_INSERT: &str = "blend::fillet_geom::p4::FilletBrep::insert_intersection_topology";
@@ -248,7 +249,41 @@ pub(crate) fn rail_crossing_nearest(
     near: Point3,
     tol: f64,
 ) -> Result<Option<(f64, Point3)>> {
-    let interval = rail.natural_interval();
+    let mut best = None;
+    let mut best_dist = BIG_DOUBLE;
+    for (t, pnt) in rail_crossings(k, rail, surface, tol)? {
+        let dist = pnt.distance(near);
+        if dist < best_dist {
+            best_dist = dist;
+            best = Some((t, pnt));
+        }
+    }
+    Ok(best)
+}
+
+/// Every crossing of the rail curve `rail` with `surface`, its parameter and point, in the
+/// order the intersection finds them.
+///
+/// # Errors
+///
+/// Those of the intersection and evaluations.
+pub(crate) fn rail_crossings(
+    k: &Kernel,
+    rail: &Curve,
+    surface: &Surface,
+    tol: f64,
+) -> Result<Vec<(f64, Point3)>> {
+    rail_crossings_in(k, rail, surface, &rail.natural_interval(), tol)
+}
+
+/// Rail crossings on a specified part of the rail.
+pub(crate) fn rail_crossings_in(
+    k: &Kernel,
+    rail: &Curve,
+    surface: &Surface,
+    interval: &Extent1d,
+    tol: f64,
+) -> Result<Vec<(f64, Point3)>> {
     let solutions = surface.global_curve_intersect(
         k,
         [
@@ -257,21 +292,18 @@ pub(crate) fn rail_crossing_nearest(
         ],
         &surface.natural_uv_domain_with_nurb(k)?,
         rail,
-        &interval,
+        interval,
         tol,
     )?;
-    let mut best = None;
-    let mut best_dist = BIG_DOUBLE;
-    for sol in solutions.as_slice() {
-        let t = sol.start.param(0)?;
-        let pnt = rail.evaluate_point(k, t)?;
-        let dist = pnt.distance(near);
-        if dist < best_dist {
-            best_dist = dist;
-            best = Some((t, pnt));
-        }
-    }
-    Ok(best)
+    solutions
+        .as_slice()
+        .iter()
+        .map(|sol| {
+            k.check_cancelled("blend::fillet_geom::p4::rail_crossings")?;
+            let t = sol.start.param(0)?;
+            Ok((t, rail.evaluate_point(k, t)?))
+        })
+        .collect()
 }
 
 /// `SmPoint3d(SmPoint2d)`: `z = 0`.
@@ -2148,40 +2180,14 @@ impl FilletBrep {
         context: &(impl super::p5::FilletEdgeContext + ?Sized),
         target: &Brep,
     ) -> Result<()> {
-        const OP: &str = "blend::fillet_geom::p4::FilletBrep::calc_rail_int_end_surface";
+        const OP: &str = OP_RAIL_END;
         let corner_id = self
             .fillet_vertex(v)?
             .fillet_corner()
             .ok_or_else(|| without_corner(OP, v))?;
         let corner = corners.corner(corner_id)?;
 
-        // the end rib and this vertex's rail
-        let mut rib = None;
-        let mut rail = None;
-        for e in vertex::edges(self.brep(), v, None)? {
-            let edge_type = self.fillet_edge(e)?.fillet_edge_type();
-            if edge_type == FilletEdgeType::FilletXSideFace && rib.is_none() {
-                rib = Some(e);
-            } else if edge_type == FilletEdgeType::Rail && rail.is_none() {
-                rail = Some(e);
-            }
-        }
-        let rib =
-            rib.ok_or_else(|| set_up(OP, FilletSetUp::VertexEndRib, Some(EntityRef::Vertex(v))))?;
-        let rail =
-            rail.ok_or_else(|| set_up(OP, FilletSetUp::VertexRail, Some(EntityRef::Vertex(v))))?;
-        let rib_eu = primary_edgeuse(self.brep(), rib)?
-            .ok_or_else(|| set_up(OP, FilletSetUp::PrimaryEdgeUse, Some(EntityRef::Edge(rib))))?;
-        let fillet_geom = self.fillet_edgeuse(rib_eu)?.fillet_geom().ok_or_else(|| {
-            set_up(
-                OP,
-                FilletSetUp::EdgeUseGeom,
-                Some(EntityRef::Edgeuse(rib_eu)),
-            )
-        })?;
-        let rail_curve = edge::curve(self.brep(), rail)?.cloned();
-        let (true, Some(rail_curve)) = (self.geom(fillet_geom)?.has_fillet_surface(), rail_curve)
-        else {
+        let Some((rib, fillet_geom, rail_curve)) = self.rail_to_end_rib(v)? else {
             // not traced yet: the corner's second pass finds it
             return Ok(());
         };
@@ -2232,6 +2238,49 @@ impl FilletBrep {
         set_vertex_point(self.brep_mut(), v, best)?;
         self.fillet_vertex_mut(v)?.set_status(FilStatus::Processed);
         Ok(())
+    }
+
+    /// The end rib at the rail end `v` of an End, the rib's fillet geometry and the traced rail
+    /// that ends at `v`; `None` before the blend is traced (no fillet surface or rail curve
+    /// yet).
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR_NULL_POINTER` without end rib, rail, primary edge use or fillet geometry.
+    pub(crate) fn rail_to_end_rib(
+        &self,
+        v: VertexId,
+    ) -> Result<Option<(EdgeId, FilletGeomId, Curve)>> {
+        const OP: &str = OP_RAIL_END;
+        let mut rib = None;
+        let mut rail = None;
+        for e in vertex::edges(self.brep(), v, None)? {
+            let edge_type = self.fillet_edge(e)?.fillet_edge_type();
+            if edge_type == FilletEdgeType::FilletXSideFace && rib.is_none() {
+                rib = Some(e);
+            } else if edge_type == FilletEdgeType::Rail && rail.is_none() {
+                rail = Some(e);
+            }
+        }
+        let rib =
+            rib.ok_or_else(|| set_up(OP, FilletSetUp::VertexEndRib, Some(EntityRef::Vertex(v))))?;
+        let rail =
+            rail.ok_or_else(|| set_up(OP, FilletSetUp::VertexRail, Some(EntityRef::Vertex(v))))?;
+        let rib_eu = primary_edgeuse(self.brep(), rib)?
+            .ok_or_else(|| set_up(OP, FilletSetUp::PrimaryEdgeUse, Some(EntityRef::Edge(rib))))?;
+        let fillet_geom = self.fillet_edgeuse(rib_eu)?.fillet_geom().ok_or_else(|| {
+            set_up(
+                OP,
+                FilletSetUp::EdgeUseGeom,
+                Some(EntityRef::Edgeuse(rib_eu)),
+            )
+        })?;
+        if !self.geom(fillet_geom)?.has_fillet_surface() {
+            return Ok(None);
+        }
+        Ok(edge::curve(self.brep(), rail)?
+            .cloned()
+            .map(|curve| (rib, fillet_geom, curve)))
     }
 
     // ---- SmFilletGeom ----------------------------------------------------------------

@@ -1,1 +1,0 @@
-offset: a sampled (Certify geometry off) offset net judges its patches with the candidate and the base evaluated on each patch's sample grid at once, the same values to a few ULPs (t3530 Thicken1 one-core instructions -32%)
