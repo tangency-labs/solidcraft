@@ -236,6 +236,41 @@ fn a_profile_names_the_feature_and_step_part_of_each_span() {
     }
 }
 
+/// Both export paths should attribute the work before the format writer in a CLI trace.
+#[cfg(feature = "profile")]
+#[test]
+fn a_profile_shows_the_preparation_and_writer_of_each_export() {
+    let dir = Scratch::new();
+    let script = dir.script();
+    for (ext, writer) in [("step", "step_export_bodies"), ("stl", "export_mesh")] {
+        let path = dir.0.join(format!("box.{ext}"));
+        let trace_path = dir.0.join(format!("{ext}.json"));
+        let output = cli().arg("run").arg(&script).arg("--out").arg(&path).arg("--profile-out").arg(&trace_path).output().unwrap();
+        assert!(output.status.success(), "{ext}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(std::fs::metadata(path).unwrap().len() > 0);
+        let trace: Value = serde_json::from_slice(&std::fs::read(trace_path).unwrap()).unwrap();
+        let events = trace["traceEvents"].as_array().unwrap();
+        let span = |category: &str, name: &str| {
+            events
+                .iter()
+                .find(|e| e["ph"] == "X" && e["cat"] == category && e["name"] == name)
+                .unwrap_or_else(|| panic!("{ext}: missing {category} {name} in {trace}"))
+        };
+        let contains = |outer: &Value, inner: &Value| {
+            let start = |s: &Value| s["ts"].as_f64().unwrap();
+            let end = |s: &Value| start(s) + s["dur"].as_f64().unwrap();
+            assert_eq!(outer["tid"], inner["tid"], "{ext}: {outer} and {inner}");
+            assert!(start(outer) <= start(inner) && end(inner) <= end(outer), "{ext}: expected {inner} inside {outer}");
+        };
+        let command = span("command", "file.export");
+        let write = span("export", "write");
+        for stage in [span("export", "world_state"), span("export", "painted"), write] {
+            contains(command, stage);
+        }
+        contains(write, span("kernel", writer));
+    }
+}
+
 #[test]
 fn run_rejects_invalid_options_before_script_execution_or_output_writes() {
     let dir = Scratch::new();
@@ -671,8 +706,10 @@ fn eval_rejects_unknown_options_and_missing_input_values_before_writing_a_report
 #[test]
 fn results_propagate_output_errors() {
     let dir = Scratch::new();
+    let blocked = dir.0.join("blocked");
+    std::fs::write(&blocked, b"not a folder").unwrap();
     for flag in ["--save", "--out"] {
-        let path = dir.0.join("missing").join(if flag == "--save" { "box.solidcraft" } else { "box.stl" });
+        let path = blocked.join(if flag == "--save" { "box.solidcraft" } else { "box.stl" });
         let output = cli().arg("run").arg(dir.script()).arg("--results").arg(flag).arg(&path).output().unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(!output.stderr.is_empty());
@@ -1507,4 +1544,26 @@ fn pulled_form_acceptance_reopens_as_the_same_editable_solid() {
     assert_eq!(edit["editing_feature"], feature);
     assert_eq!(edit["points"].as_array().unwrap(), pulled);
     assert_eq!(edit["faces"].as_array().unwrap(), faces);
+}
+
+#[test]
+fn eval_reports_line_contact_notice_for_cylinders_overlapping_by_one_tolerance() {
+    let dir = Scratch::new();
+    let script = dir.0.join("script.json");
+    std::fs::write(
+        &script,
+        json!({"commands": [
+            {"command": "solid.cylinder", "params": {"radius": 5, "height": 60, "base": [26, 0, -30], "operation": "new", "body_name": "Cyl"}},
+            {"command": "solid.cylinder", "params": {"radius": 5, "height": 60, "base": [35.99999, 0, -30], "operation": "join", "targets": ["Cyl"]}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let evaluated = json_output(cli().arg("eval").arg(&script).output().unwrap());
+    assert_eq!(evaluated["body_count"], 2, "{evaluated}");
+    let row = &evaluated["timeline"][1];
+    assert_eq!(row["notice"]["contact"], "along_line", "{row}");
+    assert_eq!(row["notice"]["message"], "These bodies only touch along a line, so they were kept as separate bodies.", "{row}");
+    assert_eq!(row["notice"]["action"]["params"]["set"], json!({"touching": "one_body"}), "{row}");
+    assert!(evaluated["timeline"][0].get("notice").is_none(), "{evaluated}");
 }

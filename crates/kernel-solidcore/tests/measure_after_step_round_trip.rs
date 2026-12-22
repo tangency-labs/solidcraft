@@ -56,3 +56,15 @@ fn tiny_ellipsoid_step_round_trip_far_from_origin() {
         assert!((mass.volume - expected).abs() <= expected * 1e-9);
     }
 }
+
+#[test]
+fn touches_within_finds_a_shared_box_face_and_rejects_a_one_mm_gap() {
+    use solidcraft_kernel::box_solid;
+
+    let a = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let touching = box_solid(Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 10.0)).unwrap();
+    let apart = box_solid(Vec3::new(11.0, 0.0, 0.0), Vec3::new(21.0, 10.0, 10.0)).unwrap();
+    let tol = a.tolerance().max(touching.tolerance());
+    assert_eq!(a.touches_within(&touching, tol).unwrap(), Some(true));
+    assert_eq!(a.touches_within(&apart, tol).unwrap(), Some(false));
+}

@@ -688,6 +688,34 @@ fn standard_parts_carry_a_part_number_that_follows_a_resize() {
     assert_eq!((m["part_number"].as_str(), m["description"].as_str()), (Some("ISO 4762 M8x25"), Some("Cap screw, A2")));
 }
 
+/// A pan head screw is listed by its standard and size, a shielded miniature bearing by its
+/// designation, as the other standard parts are.
+#[test]
+fn pan_head_screws_and_shielded_bearings_have_their_own_rows() {
+    let mut s = Session::default();
+    run(&mut s, "parts.insert", json!({"family": "pan_head_screw", "size": "M2", "length": 6}));
+    run(&mut s, "parts.insert", json!({"family": "pan_head_screw", "size": "M2", "length": 6, "point": [20, 0, 0]}));
+    run(&mut s, "parts.insert", json!({"family": "bearing", "size": "683ZZ", "point": [40, 0, 0]}));
+    run(&mut s, "parts.insert", json!({"family": "bearing", "size": "683", "point": [60, 0, 0]}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let rows: Vec<(String, String, u64)> = r["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["part_number"].as_str().unwrap().into(), r["description"].as_str().unwrap().into(), r["count"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("683".into(), "Deep groove ball bearing (envelope) 683".into(), 1),
+            ("683ZZ".into(), "Deep groove ball bearing (envelope) 683ZZ".into(), 1),
+            ("ISO 7045 M2x6".into(), "Pan head screw, cross recess M2x6".into(), 2)
+        ]
+    );
+    let screws = r["rows"].as_array().unwrap().iter().find(|r| r["count"] == 2).cloned().unwrap();
+    assert_eq!(screws["definition"], "Pan Head M2x6");
+}
+
 #[test]
 fn hostile_part_properties_are_refused_without_a_change() {
     let mut s = assembly();
@@ -1913,7 +1941,13 @@ fn a_row_names_the_material_its_mass_is_worked_out_with() {
     assert_eq!(row(&mut s, "Spacer"), Some(weight("Spacer", "Walnut", Some(0.65))));
     s.doc_mut().materials.insert("Spacer".into(), "Unobtainium".into());
     assert_eq!(row(&mut s, "Spacer"), Some(weight("Spacer", "Default", Some(1.29))), "a material the design doesn't have");
-    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial { name: "Broken".into(), density: -3.0, appearance: None, physical_card: None });
+    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
+        name: "Broken".into(),
+        origin: None,
+        density: -3.0,
+        appearance: None,
+        physical_card: None,
+    });
     s.doc_mut().materials.insert("Spacer".into(), "Broken".into());
     assert_eq!(row(&mut s, "Spacer"), Some(weight("Spacer", "Default", Some(1.29))), "a design material with an unusable density");
     // The bracket's plate stored as "steel" beside its cube in "Steel": one material, and both
@@ -2663,6 +2697,48 @@ fn hostile_quantities_are_refused_without_a_change() {
     }
     assert_eq!(s.doc.to_json(), design);
     assert_eq!(s.undo.len(), undo);
+}
+
+/// Each row of a reply as `assembly.bom` gives it: item, definition, and its numbering flags.
+fn items(r: &Value) -> Vec<(String, String, String)> {
+    let named = |row: &Value| row["definition"].as_str().unwrap().to_string();
+    numbers(r).into_iter().zip(r["rows"].as_array().unwrap()).map(|((item, _, flags), row)| (item, named(row), flags)).collect()
+}
+
+fn item_row(item: &str, definition: &str) -> (String, String, String) {
+    (item.into(), definition.into(), String::new())
+}
+
+/// Parts and a virtual component added to a numbered view, with no row removed, number it 1 to n with no gap (#3874).
+#[test]
+fn rows_added_to_a_numbered_view_with_none_removed_leave_no_gap() {
+    for (levels, first) in [("top", ["Plate", "Hinge"]), ("flat", ["Plate", "Pin"])] {
+        let mut s = assembly();
+        run(&mut s, "assembly.bom.renumber", json!({"levels": levels}));
+        // Partway through, as @sshwarts did: a part, then a virtual component, then another part.
+        part(&mut s, "Bracket", "BR-001", "");
+        run(&mut s, "component.create", json!({"name": "Grease", "virtual": true}));
+        part(&mut s, "Clip", "CL-001", "");
+        let r = run(&mut s, "assembly.bom", json!({"levels": levels}));
+        let want = [item_row("1", first[0]), item_row("2", first[1]), item_row("3", "Bracket"), item_row("4", "Grease"), item_row("5", "Clip")];
+        assert_eq!(items(&r), want, "{levels}: {r}");
+    }
+}
+
+/// A row removed from a numbered view leaves a gap a later row doesn't fill (1, 2, 4, 5), by design, until a renumber closes it.
+#[test]
+fn a_removed_row_leaves_a_gap_until_a_renumber() {
+    let mut s = assembly();
+    part(&mut s, "Bracket", "BR-001", "");
+    part(&mut s, "Clip", "CL-001", "");
+    let r = run(&mut s, "assembly.bom.renumber", json!({"levels": "top"}));
+    assert_eq!(items(&r), [item_row("1", "Bracket"), item_row("2", "Clip"), item_row("3", "Plate"), item_row("4", "Hinge")]);
+    run(&mut s, "component.delete", json!({"component": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Grease", "virtual": true}));
+    let r = run(&mut s, "assembly.bom", json!({"levels": "top"}));
+    assert_eq!(items(&r), [item_row("1", "Bracket"), item_row("2", "Clip"), item_row("4", "Hinge"), item_row("5", "Grease")], "{r}");
+    let r = run(&mut s, "assembly.bom.renumber", json!({"levels": "top", "order": "item"}));
+    assert_eq!(items(&r), [item_row("1", "Bracket"), item_row("2", "Clip"), item_row("3", "Hinge"), item_row("4", "Grease")], "the same order");
 }
 
 /// With `mass`, the CSV ends in a `mass_g` column carrying each row's mass as JSON gives it, an

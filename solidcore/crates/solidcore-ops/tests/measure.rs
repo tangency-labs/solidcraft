@@ -79,6 +79,65 @@ fn a_notched_rim_chamfered_body_measures_the_same_moved_far_from_the_origin() {
     }
 }
 
+/// #33013: a ring 30000 across cut out of a cone base, 0.001 and 0.00002 wide, has the same
+/// volume and centroid turned off its axis as on it. Measured along z, a turned ring's face
+/// volumes are its extent times its area and cancel to its volume: 5% of it was lost, and a
+/// thinner ring could not be measured (a negative volume).
+#[test]
+fn a_thin_ring_measures_the_same_turned_off_its_axis() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_cone, BooleanOp};
+    all_fixes();
+    let turns: [[[f64; 3]; 3]; 3] = [
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [[1.0, 0.0, 0.0], [0.0, 0.6, -0.8], [0.0, 0.8, 0.6]],
+        [
+            [0.6, -0.224, 0.768],
+            [0.8, 0.168, -0.576],
+            [0.0, 0.96, 0.28],
+        ],
+    ];
+    for d in [0.001, 0.00002] {
+        // pi times the integral of (30000 - 3z/4)^2 - r^2 for z up to 4d/3, r = 30000 - d: with
+        // s = d - 3z/4 the integrand is s (2r + s), whose integral is 4 r d^2 / 3 + 4 d^3 / 9
+        let r = 30000.0 - d;
+        let exact = PI * (4.0 * r * d * d / 3.0 + 4.0 * d * d * d / 9.0);
+        let mut on_axis = None;
+        for rows in turns {
+            let cone = make_cone([0.0, 0.0, 0.0], 30000.0, 0.0, 40000.0).unwrap();
+            let cut = make_cylinder([0.0, 0.0, -10000.0], r, 60000.0).unwrap();
+            let ring = boolean(cone, cut, BooleanOp::Subtract).unwrap().unwrap();
+            let [a, b, c] = rows;
+            ring.transform(&[
+                [a[0], a[1], a[2], 0.0],
+                [b[0], b[1], b[2], 0.0],
+                [c[0], c[1], c[2], 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+            let m = ring
+                .mass_properties(1e-8)
+                .unwrap_or_else(|e| panic!("d {d} turned {rows:?}: {e:?}"));
+            // (relative to the volume itself: `near` floors its scale at 1, which for the
+            // smaller ring, 5e-5, would let a percent through)
+            assert!(
+                (m.volume - exact).abs() <= 1e-6 * exact,
+                "d {d} turned {rows:?}: volume {} where it is {exact}",
+                m.volume
+            );
+            // the centroid's height along the axis, z's image `c` (across the ring its place
+            // is the small difference of points 30000 apart, as far off on the axis)
+            let height = m.centroid[0] * c[0] + m.centroid[1] * c[1] + m.centroid[2] * c[2];
+            let &mut on = on_axis.get_or_insert(height);
+            assert!(
+                (height - on).abs() <= 1e-3 * on,
+                "d {d} turned {rows:?}: centroid {:?}, {height} up the axis where it is {on}",
+                m.centroid
+            );
+        }
+    }
+}
+
 #[test]
 fn a_box_mass_properties_are_its_closed_form() {
     all_fixes();
@@ -1866,6 +1925,231 @@ fn curve_face_gap_bound_bounds_splines_and_conics_and_honours_cancel() {
     assert_eq!(b.counts().unwrap(), [6, 12, 8]);
 }
 
+/// `GapFace::same_parameter_gap` bounds a record pcurve's gap from its edge at equal parameters
+/// on a plane whose u axis is 2 mm long, so the record's (u, v) are not the kernel's: the line
+/// from (0, 0, 0) to (4, 2, 0) is the pcurve (2t, 2t), here a quadratic spline. Its middle point
+/// moved 0.1 along u puts the pcurve at u = 2t + 0.2 t (1 - t), whose image is 0.4 t (1 - t) mm
+/// from the line's point at t along x: 0.1 at t = 1/2. An analytic label (a cylinder, whose
+/// trims the kernel builds itself) has no `GapFace`; bad numbers are refused.
+#[test]
+fn same_parameter_gap_bounds_a_record_pcurve_on_its_face() {
+    use solidcore_ops::curve_gap::GapFace;
+    use solidcore_record::brep::{Curve2, Frame};
+
+    let plane = Surface::Plane {
+        origin: [0.0; 3],
+        u_axis: [2.0, 0.0, 0.0],
+        v_axis: [0.0, 1.0, 0.0],
+    };
+    let face = GapFace::new(&plane, [[-1.0, 3.0], [-1.0, 3.0]])
+        .unwrap()
+        .unwrap();
+    let line = Curve::Line {
+        start: [0.0; 3],
+        end: [4.0, 2.0, 0.0],
+    };
+    let pcurve = |middle: [f64; 2]| Curve2::Spline {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        points: vec![[0.0, 0.0], middle, [2.0, 2.0]],
+    };
+    let gap =
+        |pc: &Curve2, over: f64| face.same_parameter_gap(&line, [0.0, 1.0], pc, 1e-9, [0.0, over]);
+    let exact = gap(&pcurve([1.0, 1.0]), f64::INFINITY).unwrap().unwrap();
+    // (no gap: what the bound carries is the enclosure's slack, the rounding it counts, far below
+    // the micrometre a file's tolerance starts at)
+    assert!(exact < 1e-6, "the exact pcurve: {exact}");
+    let moved = gap(&pcurve([1.1, 1.0]), f64::INFINITY).unwrap().unwrap();
+    // (pieces close at a thousandth of their end values, as in the test above)
+    assert!(
+        (0.1..=0.1 * (1.0 + 2e-3)).contains(&moved),
+        "the moved pcurve: {moved}"
+    );
+    assert_eq!(
+        gap(&pcurve([1.1, 1.0]), 0.05).unwrap(),
+        Some(f64::INFINITY),
+        "past over"
+    );
+
+    let cylinder = Surface::Cylinder {
+        frame: Frame {
+            origin: [0.0; 3],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        },
+        radius: 1.0,
+    };
+    assert!(GapFace::new(&cylinder, [[0.0, 1.0], [0.0, 1.0]])
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        GapFace::new(&plane, [[f64::NAN, 1.0], [0.0, 1.0]]).err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        gap(&pcurve([1.0, 1.0]), f64::NAN).err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        face.same_parameter_gap(&line, [1.0, 0.0], &pcurve([1.0, 1.0]), 1e-9, [0.0, 1.0])
+            .err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        face.same_parameter_gap(&line, [0.0, 1.0], &pcurve([1.0, 1.0]), -1.0, [0.0, 1.0])
+            .err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        face.same_parameter_gap(
+            &line,
+            [0.0, 1.0],
+            &pcurve([1.0, 1.0]),
+            1e-9,
+            [f64::NAN, 1.0]
+        )
+        .err(),
+        Some(Error::Argument)
+    );
+    let no_curve = Curve::Spline {
+        knots: vec![0.0, 1.0],
+        points: vec![[0.0; 3], [1.0, 0.0, 0.0]],
+    };
+    assert_eq!(
+        face.same_parameter_gap(&no_curve, [0.0, 1.0], &pcurve([1.0, 1.0]), 1e-9, [0.0, 1.0])
+            .err(),
+        Some(Error::Argument)
+    );
+    // A plane's box of no area is the kernel's refusal: no face to bound on.
+    assert!(GapFace::new(&plane, [[0.0, 0.0], [0.0, 1.0]])
+        .unwrap()
+        .is_none());
+    // A cancelled call stops: the face is not made, and no bound is proved.
+    let token = solidcore_ops::cancel::CancelToken::new();
+    token.cancel();
+    assert_eq!(
+        solidcore_ops::cancel::within(&token, || GapFace::new(&plane, [[-1.0, 3.0], [-1.0, 3.0]]))
+            .err(),
+        Some(Error::Cancelled)
+    );
+    assert_eq!(
+        solidcore_ops::cancel::within(&token, || gap(&pcurve([1.1, 1.0]), f64::INFINITY)),
+        Err(Error::Cancelled)
+    );
+
+    // The same plane, line and pcurves 1e4 mm from the origin: the bound of the exact pcurve
+    // stays far below a tolerance, and the moved one's is its gap.
+    let far = Surface::Plane {
+        origin: [1e4, 1e4, 0.0],
+        u_axis: [2.0, 0.0, 0.0],
+        v_axis: [0.0, 1.0, 0.0],
+    };
+    let far_face = GapFace::new(&far, [[-1.0, 3.0], [-1.0, 3.0]])
+        .unwrap()
+        .unwrap();
+    let far_line = Curve::Line {
+        start: [1e4, 1e4, 0.0],
+        end: [1e4 + 4.0, 1e4 + 2.0, 0.0],
+    };
+    let far_gap = |pc: &Curve2| {
+        far_face
+            .same_parameter_gap(&far_line, [0.0, 1.0], pc, 1e-9, [0.0, f64::INFINITY])
+            .unwrap()
+            .unwrap()
+    };
+    let far_exact = far_gap(&pcurve([1.0, 1.0]));
+    assert!(far_exact < 1e-6, "the exact pcurve far out: {far_exact}");
+    let far_moved = far_gap(&pcurve([1.1, 1.0]));
+    assert!(
+        (0.1..=0.1 * (1.0 + 2e-3) + 1e-6).contains(&far_moved),
+        "the moved pcurve far out: {far_moved}"
+    );
+}
+
+/// #17740: a STEP cylinder written as its rational spline, the radius-5 circle about z at z = 0
+/// and z = 10 ruled along v (the rows of [`tube`]'s rings), and its rim circle at z = 0 with the
+/// pcurve from (0, 0) to (1, 0) along that row: the circle is the row, so the gap at equal
+/// parameters is rounding only. The kernel takes such a surface for its cylinder, whose evaluation
+/// snaps an angle just short of the seam onto it (up to about 1.05e-7 mm off the spline at the
+/// default zone tolerance), but the record's face is the spline the file wrote, and the bound is
+/// the spline's: within the 5e-8 mm it is asked for, half a 1e-7 mm tolerance, so an exact rim
+/// keeps the file's tolerance. So does its seam, also on a radius-10 cylinder 30 mm tall (below).
+#[test]
+fn same_parameter_gap_of_a_rim_on_a_rational_cylinder_is_the_splines() {
+    use solidcore_ops::curve_gap::GapFace;
+    use solidcore_record::brep::Curve2;
+
+    for (r, h) in [(5.0, 10.0), (10.0, 30.0)] {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let knots = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        let square = [
+            (r, 0.0, 1.0),
+            (r, r, w),
+            (0.0, r, 1.0),
+            (-r, r, w),
+            (-r, 0.0, 1.0),
+            (-r, -r, w),
+            (0.0, -r, 1.0),
+            (r, -r, w),
+            (r, 0.0, 1.0),
+        ];
+        let at = |z: f64| square.map(|(x, y, w)| [x * w, y * w, z * w, w]);
+        let (bottom, top) = (at(0.0), at(h));
+        let cylinder = Surface::RationalSpline {
+            u_knots: knots.clone(),
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous: bottom.iter().zip(top).map(|(b, t)| vec![*b, t]).collect(),
+        };
+        let rim = Curve::RationalSpline {
+            knots,
+            homogeneous: bottom.to_vec(),
+        };
+        let row = Curve2::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, 0.0], [1.0, 0.0]],
+        };
+        let face = GapFace::new(&cylinder, [[0.0, 1.0], [0.0, 1.0]])
+            .unwrap()
+            .unwrap();
+        let bound = face
+            .same_parameter_gap(&rim, [0.0, 1.0], &row, 1e-9, [5e-8, f64::INFINITY])
+            .unwrap()
+            .unwrap();
+        assert!(bound <= 5e-8, "the rim on its row (r = {r}): {bound}");
+
+        // The seam, a line on the column at u = 0: the bound is the segment's, with its ends'
+        // rounding, not the kernel's line data, whose slack (about 4.3e-8 mm on the 30 mm seam, as
+        // the conformance parts' NURBS cylinder's) kept it at about 1.02e-7 mm (#17740).
+        let seam = Curve::Line {
+            start: [r, 0.0, 0.0],
+            end: [r, 0.0, h],
+        };
+        let column = Curve2::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, 0.0], [0.0, 1.0]],
+        };
+        let bound = face
+            .same_parameter_gap(&seam, [0.0, 1.0], &column, 1e-9, [5e-8, f64::INFINITY])
+            .unwrap()
+            .unwrap();
+        assert!(bound <= 5e-8, "the seam on its column (r = {r}): {bound}");
+        // A seam 1 mm off the column is bounded past its gap, as before.
+        let off = Curve::Line {
+            start: [r + 1.0, 0.0, 0.0],
+            end: [r + 1.0, 0.0, h],
+        };
+        let bound = face
+            .same_parameter_gap(&off, [0.0, 1.0], &column, 1e-9, [5e-8, f64::INFINITY])
+            .unwrap()
+            .unwrap();
+        assert!(
+            (1.0..1.01).contains(&bound),
+            "a seam 1 mm off (r = {r}): {bound}"
+        );
+    }
+}
+
 /// `Body::face_internal_point` and `Body::face_internal_points` return a point strictly inside
 /// each face of a box and of a holed plate, match per-face calls bit for bit, reject bad indices,
 /// handle empty orders, and stop mid-loop when cancelled.
@@ -2435,4 +2719,126 @@ fn closest_points_of_a_large_circle_and_a_large_sheet_are_the_closest() {
             assert!((got - want).abs() < 1e-6, "{at}");
         }
     }
+}
+
+/// `Body::face_point_clear_of_edges` on a slab 40 by 30 by 0.5: the face's point nearest the
+/// pick when that is clear of its edges; a pick past the top face's edge comes back square
+/// across from it, `reach` in from that edge; one past a corner comes back at the clear region's
+/// corner, also when the pick is already partly in from one of its edges; on the narrow end face
+/// (0.5 across) the margin is half the room its middle has, a quarter of the thickness. Each
+/// answer to a double's precision, as the straight edges allow (the clearance runs straight
+/// along each stretch). Bad input is refused.
+#[test]
+fn a_face_point_clear_of_edges_keeps_the_margin_from_the_exact_edges() {
+    all_fixes();
+    let b = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 0.5]).unwrap();
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+    let order = b.own_order();
+    let face_at = |p: [f64; 3]| {
+        (0..6)
+            .find(|&f| b.point_on_face(&order, f, p, 1e-9).unwrap().is_some())
+            .unwrap()
+    };
+    let top = face_at([20.0, 15.0, 0.5]);
+    let end = face_at([40.0, 15.0, 0.25]);
+    let reach = 1.0;
+    let clear = |f: usize, near: [f64; 3]| {
+        b.face_point_clear_of_edges(&order, f, near, reach)
+            .unwrap()
+            .unwrap()
+    };
+
+    // Clear already: the point itself.
+    let q = clear(top, [20.0, 15.0, 0.5]);
+    assert!(
+        q.iter()
+            .zip([20.0, 15.0, 0.5])
+            .all(|(a, b)| (a - b).abs() < 1e-9),
+        "{q:?}"
+    );
+    // Above the face, clear of its edges: dropped straight onto it.
+    let q = clear(top, [12.0, 7.0, 9.0]);
+    assert!(
+        q.iter()
+            .zip([12.0, 7.0, 0.5])
+            .all(|(a, b)| (a - b).abs() < 1e-9),
+        "{q:?}"
+    );
+
+    let at = |q: [f64; 3], want: [f64; 3]| {
+        assert!(
+            q.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9),
+            "{q:?}, want {want:?}"
+        );
+    };
+
+    // 5 past the edge x = 40: back to x = 40 - reach, square across from the pick.
+    at(clear(top, [45.0, 15.0, 0.5]), [40.0 - reach, 15.0, 0.5]);
+    // Past the corner (40, 30): the corner of the clear region (39, 29).
+    at(clear(top, [45.0, 35.0, 0.5]), [39.0, 29.0, 0.5]);
+    // Past the edge x = 40 but already half of `reach` in from the edge y = 30: the nearest clear
+    // point is still (39, 29), a full `reach` in from the first edge and only half of it further
+    // from the second, not a full `reach` further along that one too.
+    at(clear(top, [45.0, 29.5, 0.5]), [39.0, 29.0, 0.5]);
+
+    // The end face x = 40 is 0.5 across: its margin is a quarter of that, 0.125, from z = 0.5.
+    at(clear(end, [40.0, 15.0, 3.0]), [40.0, 15.0, 0.375]);
+
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            b.face_point_clear_of_edges(&order, top, [0.0; 3], bad),
+            Err(Error::Argument)
+        );
+    }
+    assert_eq!(
+        b.face_point_clear_of_edges(&order, 6, [0.0; 3], reach),
+        Err(Error::Argument)
+    );
+    assert_eq!(
+        b.face_point_clear_of_edges(&order, top, [f64::NAN, 0.0, 0.0], reach),
+        Err(Error::Argument)
+    );
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+}
+
+/// `Body::face_point_clear_of_edges` on the wall of a cylinder (radius 5, height 10, its seam
+/// at +x): the seam runs between two sides of the wall itself, so a pick on it is clear and
+/// stays, and a pick near the top rim on the seam comes back `reach` below the rim, still on the
+/// seam line. Picks every 1/64 turn round the wall's middle stay where they are.
+#[test]
+#[allow(clippy::disallowed_methods)] // the picks' closed form, not ops geometry
+fn a_face_point_clear_of_edges_keeps_no_margin_from_a_seam() {
+    all_fixes();
+    let c = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    assert_eq!(c.counts().unwrap(), [3, 3, 2]);
+    let order = c.own_order();
+    let wall = (0..3)
+        .find(|&f| {
+            c.point_on_face(&order, f, [0.0, 5.0, 5.0], 1e-9)
+                .unwrap()
+                .is_some()
+        })
+        .unwrap();
+    let reach = 1.0;
+    let clear = |near: [f64; 3]| {
+        c.face_point_clear_of_edges(&order, wall, near, reach)
+            .unwrap()
+            .unwrap()
+    };
+    for k in 0..64 {
+        let (s, co) = (f64::from(k) * std::f64::consts::TAU / 64.0).sin_cos();
+        let near = [5.0 * co, 5.0 * s, 5.0];
+        let q = clear(near);
+        assert!(
+            q.iter().zip(near).all(|(a, b)| (a - b).abs() < 1e-9),
+            "{k}: {q:?}"
+        );
+    }
+    let q = clear([5.0, 0.0, 9.5]);
+    assert!(
+        (10.0 - reach - reach / 8.0..=10.0 - reach).contains(&q[2]),
+        "{q:?}"
+    );
+    assert!((q[0] - 5.0).abs() < 1e-6 && q[1].abs() < 1e-6, "{q:?}");
+    assert_eq!(c.counts().unwrap(), [3, 3, 2]);
 }

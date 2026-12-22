@@ -145,6 +145,51 @@ pub use scale::{certified_scale, CertifiedScale};
 
 const OP: &str = "blend::blend_setback";
 
+std::thread_local! {
+    /// The stop flag of the search attempt this thread works on ([`with_attempt_stop`]).
+    static ATTEMPT_STOP: core::cell::RefCell<Option<std::sync::Arc<core::sync::atomic::AtomicBool>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// `f` with `stop` as this thread's attempt stop flag ([`attempt_stopped`]), the one before
+/// put back after. [`certified_scale`]'s search runs an attempt it may not need so (a
+/// node of its look-ahead whose ancestors' verdicts have turned the path away from it): the
+/// attempt's programmes and degrees poll the flag and give up with
+/// [`SolidError::Cancelled`], an answer nobody reads.
+pub(crate) fn with_attempt_stop<R>(
+    stop: std::sync::Arc<core::sync::atomic::AtomicBool>,
+    f: impl FnOnce() -> R,
+) -> R {
+    /// Puts the flag before back when dropped: on return and on a panic out of `f` alike, so
+    /// a later fill on this thread never reads a stopped attempt's flag.
+    struct Restore(Option<std::sync::Arc<core::sync::atomic::AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            ATTEMPT_STOP.with(|s| *s.borrow_mut() = before);
+        }
+    }
+    let _restore = Restore(ATTEMPT_STOP.with(|s| s.replace(Some(stop))));
+    f()
+}
+
+/// Whether this thread's attempt has been told to stop ([`with_attempt_stop`]); false where
+/// no attempt flag is set (every fill but a look-ahead attempt of the scale search).
+pub(crate) fn attempt_stopped() -> bool {
+    ATTEMPT_STOP.with(|s| {
+        s.borrow()
+            .as_ref()
+            .is_some_and(|f| f.load(core::sync::atomic::Ordering::Relaxed))
+    })
+}
+
+/// The error of an attempt told to stop ([`attempt_stopped`]).
+fn attempt_stop_error() -> SolidError {
+    SolidError::Cancelled {
+        operation: "blend::blend_setback: a search attempt off the search's path",
+    }
+}
+
 /// An index or size past a table of the setback fill ([`WHY_TABLE`], status `SM_ERR`): one
 /// condition at every index helper and size step of the fill and its child modules. Cold
 /// and out of line, so that the helpers ([`el`], [`el_ref`], [`el_mut`]) stay small enough to
@@ -2536,6 +2581,7 @@ pub fn fill_hole_to(
         tol,
         None,
         true,
+        &[],
         &mut FillStats::default(),
     )
 }
@@ -2554,6 +2600,34 @@ pub fn fill_hole_counted(
     certify_convexity: bool,
     stats: &mut FillStats,
 ) -> core::result::Result<Fill, Refusal> {
+    fill_hole_with_spring_lifts(
+        kernel,
+        faces,
+        rounds,
+        order,
+        tol,
+        certify_convexity,
+        &[],
+        stats,
+    )
+}
+
+/// Build the fill with the axial changes certified on its cylindrical faces, in input face
+/// order. An empty slice means the unshifted spring curves.
+///
+/// # Errors
+/// As [`fill_hole`]'s, or a non-finite lift or a lift assigned to a non-cylindrical face.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_hole_with_spring_lifts(
+    kernel: &Kernel,
+    faces: &[Face],
+    rounds: &[Round<'_>],
+    order: usize,
+    tol: f64,
+    certify_convexity: bool,
+    spring_lifts: &[f64],
+    stats: &mut FillStats,
+) -> core::result::Result<Fill, Refusal> {
     let orders = FillOrders {
         rounds: order,
         faces: order,
@@ -2566,6 +2640,7 @@ pub fn fill_hole_counted(
         tol,
         None,
         certify_convexity,
+        spring_lifts,
         stats,
     )
 }
@@ -2676,11 +2751,37 @@ pub fn fill_hole_probe(
     probe: &mut Probe,
     stats: &mut FillStats,
 ) -> core::result::Result<Fill, Refusal> {
+    fill_hole_probe_with_spring_lifts(kernel, faces, rounds, tol, probe, &[], stats)
+}
+
+/// Probe the G1 fill using the selected cylindrical spring lifts in input face order.
+///
+/// # Errors
+/// As [`fill_hole_with_spring_lifts`]'s.
+pub fn fill_hole_probe_with_spring_lifts(
+    kernel: &Kernel,
+    faces: &[Face],
+    rounds: &[Round<'_>],
+    tol: f64,
+    probe: &mut Probe,
+    lifts: &[f64],
+    stats: &mut FillStats,
+) -> core::result::Result<Fill, Refusal> {
     let g1 = FillOrders {
         rounds: 1,
         faces: 1,
     };
-    fill_hole_probe_orders(kernel, faces, rounds, g1, tol, probe, stats)
+    fill_hole_with(
+        kernel,
+        faces,
+        rounds,
+        g1,
+        tol,
+        Some(probe),
+        true,
+        lifts,
+        stats,
+    )
 }
 
 /// [`fill_hole_probe`] to `orders` (a corner's growth tries its own fill's order, not only
@@ -2694,10 +2795,29 @@ pub fn fill_hole_probe_orders(
     probe: &mut Probe,
     stats: &mut FillStats,
 ) -> core::result::Result<Fill, Refusal> {
-    fill_hole_with(kernel, faces, rounds, orders, tol, Some(probe), true, stats)
+    fill_hole_with(
+        kernel,
+        faces,
+        rounds,
+        orders,
+        tol,
+        Some(probe),
+        true,
+        &[],
+        stats,
+    )
+}
+
+pub(crate) fn valid_spring_lifts(faces: &[Face], lifts: &[f64]) -> bool {
+    lifts.is_empty()
+        || (lifts.len() == faces.len()
+            && lifts.iter().zip(faces).all(|(&lift, face)| {
+                lift.is_finite() && (lift == 0.0 || face.kind == FaceKind::Cylinder)
+            }))
 }
 
 /// `sm_SbFillHole`: [`fill_hole`] with the probe and the statistics.
+#[allow(clippy::too_many_arguments)]
 fn fill_hole_with(
     kernel: &Kernel,
     faces: &[Face],
@@ -2706,6 +2826,7 @@ fn fill_hole_with(
     tol: f64,
     probe: Option<&mut Probe>,
     certify_convexity: bool,
+    spring_lifts: &[f64],
     stats: &mut FillStats,
 ) -> core::result::Result<Fill, Refusal> {
     *stats = FillStats::default();
@@ -2723,6 +2844,11 @@ fn fill_hole_with(
     if !(tol > 0.0) || rounds.len() < 3 || faces.len() != rounds.len() {
         return Err(Refusal::invalid(
             "SmBlendSetback: a setback fill needs three or more rounds, as many faces, and a positive tolerance",
+        ));
+    }
+    if !valid_spring_lifts(faces, spring_lifts) {
+        return Err(Refusal::invalid(
+            "a setback needs one finite spring lift per face, zero off cylinders",
         ));
     }
     let n = rounds.len();
@@ -2839,6 +2965,7 @@ fn fill_hole_with(
                 round: &cycle_round,
                 face: &cycle_face,
                 rev: &cycle_rev,
+                spring_lifts,
                 tol,
                 margin,
             },

@@ -1,0 +1,23 @@
+{
+  "en": {
+    "forms.prototype.create_primitive_locked": "A new primitive would replace your edits. Undo them, or Cancel Form, to start from another primitive."
+  },
+  "ar": {
+    "forms.prototype.create_primitive_locked": "سيحل مجسم أولي جديد محل تعديلاتك. تراجع عنها، أو ألغِ الشكل، للبدء من مجسم أولي آخر."
+  },
+  "he": {
+    "forms.prototype.create_primitive_locked": "גוף בסיסי חדש יחליף את העריכות שלך. בטל אותן, או בטל את הצורה, כדי להתחיל מגוף בסיסי אחר."
+  },
+  "ja": {
+    "forms.prototype.create_primitive_locked": "新しい基本形状は編集内容を置き換えます。別の基本形状から始めるには、編集を元に戻すか、フォームをキャンセルしてください。"
+  },
+  "vi": {
+    "forms.prototype.create_primitive_locked": "Một hình cơ sở mới sẽ thay thế các chỉnh sửa của bạn. Hãy hoàn tác chúng, hoặc hủy Form, để bắt đầu từ một hình cơ sở khác."
+  },
+  "zh": {
+    "forms.prototype.create_primitive_locked": "新的基本形状会替换您的编辑。请撤销这些编辑，或取消造型，以从其他基本形状开始。"
+  },
+  "de": {
+    "forms.prototype.create_primitive_locked": "Ein neuer Grundkörper würde Ihre Änderungen ersetzen. Machen Sie sie rückgängig oder brechen Sie die Form ab, um mit einem anderen Grundkörper zu beginnen."
+  }
+}

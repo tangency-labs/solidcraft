@@ -1348,6 +1348,43 @@ impl Cone {
             .is_some_and(|bound| bound > tolerance + 1.0e-9 * size)
     }
 
+    /// Where the line through `origin` along unit `direction` crosses this cylinder, in closed
+    /// form, as distances along it, nearest first: `Some(vec![])` when the line passes farther
+    /// than `reach` from the whole cylinder, `Some([s, t])` when it crosses its side at two clearly
+    /// apart points. `None` (decide by a solve) for a cone that is not a cylinder or has no
+    /// square axes, a line within about 3° of the axis, one passing within `reach` of tangency
+    /// (grazing the side), and anything not finite.
+    #[must_use]
+    pub fn line_crossings(&self, origin: Point3, direction: Vec3, reach: f64) -> Option<Vec<f64>> {
+        if !self.is_cylinder() {
+            return None;
+        }
+        let (x, y, _) = self.orthonormal_axes()?;
+        let r = self.radius(0.0).abs();
+        let p = origin - self.rev.position.origin();
+        let (px, py, dx, dy) = (p.dot(x), p.dot(y), direction.dot(x), direction.dot(y));
+        // the square of the sine of the angle to the axis
+        let a = dx * dx + dy * dy;
+        if a.is_nan() || a < 0.003 {
+            return None;
+        }
+        // the line's nearest distance from the axis, and where along it
+        let at = -(px * dx + py * dy) / a;
+        let (qx, qy) = (px + at * dx, py + at * dy);
+        let nearest = det::hypot(qx, qy);
+        if !(nearest.is_finite() && r.is_finite() && at.is_finite()) {
+            return None;
+        }
+        if nearest > r + reach {
+            return Some(Vec::new());
+        }
+        if nearest > r - reach {
+            return None;
+        }
+        let half = (r * r - nearest * nearest).sqrt() / a.sqrt();
+        Some(vec![at - half, at + half])
+    }
+
     /// Not upstream: whether every point of the segment from `a` to `b` lies farther than
     /// `tolerance` from the cylinder carried on past its domain both ways along the axis, past
     /// the margin [`Self::misses_by`] allows for rounding. `false` for a cone that is not a
