@@ -8607,6 +8607,46 @@ fn project_to_surface_does_not_extrude_a_clipped_profile_as_a_full_circle() {
 }
 
 #[test]
+fn project_to_surface_refresh_keeps_the_named_face_when_its_pick_moves_past_a_rim() {
+    let mut s = Session::default();
+    box_part(&mut s);
+    let name = s.model.state().bodies[0].name.clone();
+    let src = run(&mut s, "sketch.create", json!({"plane":"XY","offset":25}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center":[10,10],"radius":3}));
+    run(&mut s, "sketch.finish", json!({}));
+    let dst = run(&mut s, "sketch.create", json!({"plane":"XY","offset":30}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project_to_surface", json!({"sources":[{"sketch":src,"profile":0}],"body":name,"face":[35,10,20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let saved = s.doc.sketch(dst).unwrap().links[0].face_name.clone().unwrap();
+    run(&mut s, "parameters.change", json!({"name":"width","expression":"20 mm"}));
+    let state = s.model.state();
+    let sketch = &state.sketch(dst).unwrap().sketch;
+    assert!(!sketch.links[0].lost);
+    assert_eq!(sketch.links[0].face_name.as_ref(), Some(&saved));
+    let solidcraft_sketch::LinkSource::OnSurface { at, .. } = &sketch.links[0].source else { panic!("expected the circle link") };
+    assert!(at.x < 20.0 && (at.z - 20.).abs() < 1e-6, "{at:?}");
+    assert_eq!(sketch.wires.len(), 1);
+    assert!(sketch.wires[0].pts.iter().all(|p| (p.z - 20.).abs() < 1e-5));
+}
+
+#[test]
+fn project_to_surface_ray_checks_only_the_selected_half_of_a_circular_edge() {
+    use cad_values::Vec3;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"sweep":180}));
+    run(&mut s, "sketch.line", json!({"points":[[-10,0],[10,0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":3,"body_name":"Half"}));
+    let st = s.model.state();
+    let body = &st.body("Half").unwrap().body;
+    let (_, edge) = solidcraft_kernel::comb_edge_near(body, Vec3::new(0., 10., 3.)).unwrap().unwrap();
+    // A ray in the plane of the rim crosses the full circle twice. Only +Y is on this edge.
+    let (point, distance) = body.ray_point_near_edge(edge, Vec3::new(0., -15., 3.), Vec3::Y).unwrap().unwrap();
+    assert!(distance < 1e-5 && (point.y - 10.).abs() < 1e-5, "{point:?}");
+}
+
+#[test]
 fn project_to_surface_uses_a_model_edge_and_all_rims_of_a_face() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length":30,"width":20,"height":5,"body_name":"Base"}));
@@ -8626,6 +8666,19 @@ fn project_to_surface_uses_a_model_edge_and_all_rims_of_a_face() {
     let both = run(&mut s, cmd, json!({"sources":[face,edge],"faces":[{"body":"Base","face":[4,6,5]}]}));
     assert_eq!(both["links"].as_array().unwrap().len(), 2, "{both}");
     run(&mut s, "sketch.finish", json!({}));
+    // A frozen sibling can carry a face name inherited from the edge's source. Only
+    // references to the frozen body itself should need that snapshot's correspondence.
+    let mut copy = s.doc.feature(id).unwrap().clone();
+    let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut copy.kind else { panic!("expected the receiver") };
+    let solidcraft_sketch::LinkSource::EdgeOnSurface { edge, .. } = &mut sketch.links[0].source else { panic!("expected an edge") };
+    *edge = "F101:+z|F101:-y".into();
+    let empty = std::collections::BTreeMap::new();
+    let features = std::collections::BTreeMap::new();
+    let faces = std::collections::BTreeMap::from([("F101:+z".to_string(), None)]);
+    let frozen = std::collections::BTreeMap::from([("Sibling".to_string(), 9)]);
+    copy.remap_clone_with_frozen(&features, &empty, &empty, &empty, None, &frozen, &faces).unwrap();
+    let frozen = std::collections::BTreeMap::from([("Ring".to_string(), 9)]);
+    assert!(copy.remap_clone_with_frozen(&features, &empty, &empty, &empty, None, &frozen, &faces).is_err());
     let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     for model in [&s, &opened] {
         let state = model.model.state();

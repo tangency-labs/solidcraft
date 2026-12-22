@@ -748,10 +748,16 @@ impl crate::Feature {
                     }
                 }
                 for link in &mut sketch.links {
-                    remap_link(&mut link.source, ids, bodies, 0);
-                    if let solidcraft_sketch::LinkSource::EdgeOnSurface { edge, .. } = &mut link.source {
-                        *edge = remap_topology_faces(edge, ids, bodies, frozen_faces)?;
+                    if let solidcraft_sketch::LinkSource::EdgeOnSurface { source_body, edge, .. } = &mut link.source {
+                        // Test the original owner before remap_link renames bodies. A split
+                        // sibling can share the frozen body's face names without being copied.
+                        *edge = if frozen_body_imports.contains_key(source_body) {
+                            remap_topology_faces(edge, ids, bodies, frozen_faces)?
+                        } else {
+                            remap_topology(edge, ids, bodies)
+                        };
                     }
+                    remap_link(&mut link.source, ids, bodies, 0);
                     for pin in &mut link.sketch_placements {
                         if let Some(id) = ids.get(&pin.sketch) {
                             pin.sketch = *id;

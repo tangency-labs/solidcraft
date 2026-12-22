@@ -5261,6 +5261,18 @@ impl Body {
         self.ops_body_result(what, || KernelError::Failed(format!("{what}: exact face form unavailable")))
     }
 
+    /// The point on a ray closest to the trimmed edge, and its distance from the edge.
+    /// The underlying curve may extend past either endpoint.
+    ///
+    /// # Errors
+    /// The exact body or the edge query is unavailable.
+    pub fn ray_point_near_edge(&self, edge: usize, origin: Vec3, direction: Vec3) -> Result<Option<(Vec3, f64)>> {
+        let form = self.exact_form("edge along a ray")?;
+        let (body, order) = &*form;
+        let hit = body.edge_closest_to_ray(order, edge, origin.into(), direction.into()).map_err(|e| ops_failure("edge along a ray", e))?;
+        Ok(hit.map(|h| (Vec3::from(h.on_ray), h.distance)))
+    }
+
     /// Every point where the ray from `origin` along `direction` meets a face, nearest first, a
     /// tie (one point, one distance: a ray through an edge) in record face order
     /// ([`solidcore_ops::Body::face_hits_by_ray`]): exact, no mesh. A face the ray crosses twice

@@ -893,6 +893,14 @@ impl Body {
         Ok(self)
     }
 
+    /// The point on a ray closest to the trimmed edge, and its distance from the edge.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn ray_point_near_edge(&self, _edge: usize, _origin: Vec3, _direction: Vec3) -> Result<Option<(Vec3, f64)>> {
+        refused("edge along a ray")
+    }
+
     /// The faces the ray from `origin` along `direction` meets, nearest first.
     ///
     /// # Errors

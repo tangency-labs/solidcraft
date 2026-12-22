@@ -1775,7 +1775,7 @@ pub fn projected_profile(st: &ModelState, receiver: u64, picks: &[&str]) -> Opti
 /// Projecting a region cut out by crossings uses just those spans inside its boundary.
 enum SurfaceInput<'a> {
     Sketch { plane: &'a Plane, segs: Vec<Seg2>, direction: SurfaceDirection, whole: bool },
-    Edge(Box<solidcraft_kernel::api::EdgeExact>),
+    Edge { body: &'a crate::ModelBody, index: usize, edge: Box<solidcraft_kernel::api::EdgeExact> },
 }
 
 impl<'a> SurfaceInput<'a> {
@@ -1799,19 +1799,8 @@ impl<'a> SurfaceInput<'a> {
             LinkSource::EdgeOnSurface { source_body, edge, .. } => {
                 let b = st.body(source_body).filter(|b| !b.body.is_mesh()).ok_or_else(|| lost("the source body"))?;
                 let index = crate::naming::edge_name_index(b).find_exact(edge).ok_or_else(|| lost("the source edge"))?;
-                let mut exact = b.body.edge_exact(index).ok_or_else(|| lost("the source edge"))?;
-                // The closest-to-ray query reads a line from 0 to 1. Give it the finite edge,
-                // even for an imported line whose end parameters differ from those values.
-                if matches!(exact.parameters(), solidcraft_kernel::api::record::brep::Curve::Line { .. })
-                    && let Some(line) = b.body.edge_line(index)
-                {
-                    exact = solidcraft_kernel::api::EdgeExact {
-                        curve: solidcraft_kernel::api::record::brep::Curve::Line { start: line.start.into(), end: line.end.into() },
-                        form: None,
-                        interval: [0., 1.],
-                    };
-                }
-                Ok(Self::Edge(Box::new(exact)))
+                let edge = b.body.edge_exact(index).ok_or_else(|| lost("the source edge"))?;
+                Ok(Self::Edge { body: b, index, edge: Box::new(edge) })
             }
             _ => Err(DocError::Invalid("expected a curve, profile or edge to project onto a face".into())),
         }
@@ -1834,7 +1823,7 @@ fn projected_wires(
             let along = if *direction == SurfaceDirection::Sketch { normal } else { plane.normal() };
             (from, along, *whole)
         }
-        SurfaceInput::Edge(edge) => {
+        SurfaceInput::Edge { edge, .. } => {
             let from = solidcraft_kernel::curves::curve_point(edge.parameters(), edge.interval[0]).ok_or_else(|| lost("the edge start"))?;
             (from, normal, false)
         }
@@ -1842,7 +1831,7 @@ fn projected_wires(
     let toward = if (at - from).dot(normal) < 0.0 { normal * -1.0 } else { normal };
     let curves = match input {
         SurfaceInput::Sketch { plane, segs, .. } => crate::kernel::project_onto_face(&target.body, at, plane, segs, toward)?,
-        SurfaceInput::Edge(edge) => crate::kernel::project_edge_onto_face(&target.body, at, edge, toward)?,
+        SurfaceInput::Edge { edge, .. } => crate::kernel::project_edge_onto_face(&target.body, at, edge, toward)?,
     };
     // Each curve without the joints it runs through smoothly: the same curve on fewer control
     // points (the projection gives its rational pieces in Bézier form), the moves within rounding
@@ -1889,11 +1878,13 @@ fn first_hits(
         // the line runs in the source's plane or the source is out of the body's reach.
         let start = match source {
             SurfaceInput::Sketch { plane, .. } => solidcraft_kernel::points::line_plane_point(plane, mid, dir),
-            SurfaceInput::Edge(edge) => {
-                let hit = solidcraft_kernel::curves::closest_to_ray(edge.parameters(), mid.into(), (-dir).into(), slack)
-                    .map_err(|e| DocError::Invalid(format!("projected edge: {e}")))?;
-                let Some(hit) = hit.filter(|h| h.distance <= slack) else { return Ok(false) };
-                Some(Vec3::from(hit.on_ray))
+            SurfaceInput::Edge { body, index, .. } => {
+                // A circle or spline can cross this ray again outside the selected edge.
+                let Some((on_ray, distance)) = body.body.ray_point_near_edge(*index, mid, -dir)? else { return Ok(false) };
+                if distance > slack {
+                    return Ok(false);
+                }
+                Some(on_ray)
             }
         };
         let distance = match start {
@@ -3862,7 +3853,30 @@ pub(crate) fn refresh_sketch_links_with(
             && let LinkSource::OnSurface { body, at, .. } | LinkSource::ProfileOnSurface { body, at, .. } | LinkSource::EdgeOnSurface { body, at, .. } =
                 &mut source
         {
-            let Some((_, point)) = st.body(body).and_then(|b| crate::name_lookup::locate_projected_face(b, name, *at)) else {
+            // Projection takes a point. A moved pick can now land on a shared edge, where
+            // the nearest face may be its neighbour. Pick inside the named trim and verify
+            // the same lookup the projection will use, or retain the last good geometry.
+            let target = st.body(body);
+            let named = target.and_then(|b| crate::name_lookup::locate_projected_face(b, name, *at));
+            let point = match (target, named) {
+                (Some(b), Some((index, point))) => {
+                    let unique = |p| -> Result<bool> {
+                        let found = b.body.faces_within(p, b.body.tolerance())?;
+                        Ok(matches!(found.as_slice(), [(face, _)] if *face == index))
+                    };
+                    if unique(point)? {
+                        Some(point)
+                    } else if let Some(clear) = b.body.face_point_clear_of_edges(index, point, crate::pick_reach(b))?
+                        && unique(clear)?
+                    {
+                        Some(clear)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let Some(point) = point else {
                 lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
                 continue;
             };
