@@ -33,14 +33,22 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             if *axis >= axes.len() {
                 *axis = 2;
             }
-            vec![
-                Field::choice("ss_motion", "Motion", motion, &super::SOLID_SWEEP_MOTION_LABELS),
-                Field::choice("ss_axis", if m == 1 { "Direction" } else { "Axis" }, axis, axes).enabled(m != 0),
-                Field::expr("ss_distance", "Distance", distance, "").with_quantity(Quantity::Length).enabled(m == 1),
-                Field::expr("ss_angle", "Angle", angle, "").with_quantity(Quantity::Angle).enabled(m >= 2),
-                Field::expr("ss_pitch", "Pitch", pitch, "").with_quantity(Quantity::Length).enabled(m == 3),
-                Field::choice("ss_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[super::targets::TARGETS]),
-            ]
+            // Only the rows the motion uses, so the card has room for its message.
+            let mut fields = vec![Field::choice("ss_motion", "Motion", motion, &super::SOLID_SWEEP_MOTION_LABELS)];
+            if m != 0 {
+                fields.push(Field::choice("ss_axis", if m == 1 { "Direction" } else { "Axis" }, axis, axes));
+            }
+            if m == 1 {
+                fields.push(Field::expr("ss_distance", "Distance", distance, "").with_quantity(Quantity::Length));
+            }
+            if m >= 2 {
+                fields.push(Field::expr("ss_angle", "Angle", angle, "").with_quantity(Quantity::Angle));
+            }
+            if m == 3 {
+                fields.push(Field::expr("ss_pitch", "Pitch", pitch, "").with_quantity(Quantity::Length));
+            }
+            fields.push(Field::choice("ss_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[super::targets::TARGETS]));
+            fields
         }
         Kind::Scale { factor, per_axis, factor_x, factor_y, factor_z } => {
             let separate = *per_axis;

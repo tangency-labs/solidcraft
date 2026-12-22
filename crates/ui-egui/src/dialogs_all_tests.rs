@@ -1120,6 +1120,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
     use egui::accesskit::Role;
     Some(match label {
         "Type" if matches!(command, "sheet.flange" | "sheet.hem" | "solid.revolve" | "solid.emboss" | "solid.scale") => return None,
+        "Motion" | "Axis" | "Direction" if command == "solid.solid_sweep" => Role::ComboBox,
         "Direction" | "pattern.start_point" => return None, // segmented buttons, labelled by each choice
         "ui.pattern_distance_type" if command == "solid.pattern.path" => return None, // Spacing | Extent
         "Target" if command == "mesh.reduce" => return None, // segmented target modes
@@ -1135,7 +1136,6 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Thickness Placement" if command == "frame.gusset" => return None, // icon buttons, checked by the gusset interaction test
         "Outline" => Role::ComboBox,
         "Style" if command == "solid.dogbone" => Role::ComboBox,
-        "Motion" | "Axis" if command == "solid.solid_sweep" => Role::ComboBox,
         "ui.living_hinge.bend_axis" | "ui.living_hinge.clip" => Role::ComboBox,
         "Radius" if command == "joint.rack_pinion" => Role::Label,
         "thread.series" | "Hand" | "thread.interleaved_grooves" | "Extent" | "Chamfer" | "End" if command == "solid.thread" => Role::ComboBox,
@@ -2203,7 +2203,22 @@ fn pipe_type_governs_the_command_and_keeps_the_inactive_wall_draft() {
         assert_eq!(apply_commands(&h.app, d).unwrap()[0].1.get("wall").and_then(Value::as_str), (mode == "Hollow").then_some("2 mm"));
     }
 }
-form_case!(solid_sweep, "solid.solid_sweep", ["Motion", "Axis", "Distance", "Angle", "Pitch", "Operation"]);
+/// Each motion shows the rows it uses and no others.
+#[test]
+fn solid_sweep() {
+    let cases: [(&[&str], &[&str]); 4] = [
+        (&["Motion", "Operation"], &["Direction", "Axis", "Distance", "Angle", "Pitch"]),
+        (&["Motion", "Direction", "Distance", "Operation"], &["Axis", "Angle", "Pitch"]),
+        (&["Motion", "Axis", "Angle", "Operation"], &["Direction", "Distance", "Pitch"]),
+        (&["Motion", "Axis", "Angle", "Pitch", "Operation"], &["Direction", "Distance"]),
+    ];
+    for (i, (labels, absent)) in cases.into_iter().enumerate() {
+        check_form_with("solid.solid_sweep", labels, absent, |d| {
+            let Kind::SolidSweep { motion, .. } = &mut d.kind else { panic!("no solid sweep") };
+            *motion = i;
+        });
+    }
+}
 
 /// The Solid Sweep window sends the motion its rows hold: a slide along the axis picked by the
 /// distance typed, a screw about it by the angle and pitch, the tool picked as `tool`.
@@ -2224,11 +2239,19 @@ fn solid_sweep_sends_the_motion_its_rows_hold() {
     assert_eq!((p["motion"].as_str(), p["axis"].clone(), p["pitch"].as_str()), (Some("screw"), json!([1, 0, 0]), Some("2 mm")), "{p}");
     assert!(p.get("angle").is_some() && p.get("direction").is_none(), "{p}");
 }
-/// Edit Feature on a Solid Sweep slid along -X shows Axis at X, and OK with Axis left there sends
-/// the saved direction, never the window's +X: editing another row does not reverse the slide.
-/// A new axis picked is sent as the world's.
+/// The parameters OK sends for an edited Solid Sweep with its motion and axis rows set.
+fn solid_sweep_sent(h: &Harness, d: &mut Dialog, rows: (usize, usize)) -> Value {
+    let Kind::SolidSweep { motion, axis, .. } = &mut d.kind else { panic!("no solid sweep") };
+    (*motion, *axis) = rows;
+    // An edit sends `timeline.redefine` with the command's parameters.
+    apply_commands(&h.app, d).unwrap()[0].1["params"].clone()
+}
+/// Edit Feature on a Solid Sweep slid along -X shows Saved direction, and OK there sends -X:
+/// editing another row does not reverse the slide. X, Y and Z are the world's own axes, picked
+/// in any order and for a slide and a turn alike.
 #[test]
 fn edited_solid_sweep_keeps_its_saved_direction() {
+    use crate::dialogs::SAVED_AXIS;
     let mut h = Harness::new();
     h.app.run("solid.cylinder", json!({"base": [50, 30, 0], "radius": 3, "height": 6, "body_name": "Mill"})).unwrap();
     h.app.run("solid.solid_sweep", json!({"tool": "Mill", "motion": "slide", "direction": [-1, 0, 0], "distance": 30})).unwrap();
@@ -2236,19 +2259,46 @@ fn edited_solid_sweep_keeps_its_saved_direction() {
     let mut d = crate::dialogs::for_feature(&h.app, id, None).expect("the solid sweep opens for editing");
     assert!(matches!(d.inputs[0].items.as_slice(), [Sel::Body { name }] if name == "Mill"), "{:?}", d.inputs[0].items);
     let Kind::SolidSweep { motion, axis, distance, .. } = &mut d.kind else { panic!("no solid sweep") };
-    assert_eq!((*motion, *axis), (1, 0));
+    assert_eq!((*motion, *axis), (1, SAVED_AXIS), "-X is not shown as X");
     *distance = "20 mm".into();
-    // An edit sends `timeline.redefine` with the command's parameters.
-    let p = &apply_commands(&h.app, &d).unwrap()[0].1["params"];
+    let p = solid_sweep_sent(&h, &mut d, (1, SAVED_AXIS));
     assert_eq!((p["direction"].clone(), p["distance"].as_str()), (json!([-1.0, 0.0, 0.0]), Some("20 mm")), "{p}");
-    let Kind::SolidSweep { axis, .. } = &mut d.kind else { panic!("no solid sweep") };
-    *axis = 1;
-    let p = &apply_commands(&h.app, &d).unwrap()[0].1["params"];
-    assert_eq!(p["direction"], json!([0, 1, 0]), "{p}");
+    for (axis, world) in [(1, json!([0, 1, 0])), (0, json!([1, 0, 0])), (2, json!([0, 0, 1]))] {
+        let p = solid_sweep_sent(&h, &mut d, (1, axis));
+        assert_eq!(p["direction"], world, "{p}");
+        let p = solid_sweep_sent(&h, &mut d, (2, axis));
+        assert_eq!((p["axis"].clone(), p.get("origin")), (world, None), "{p}");
+    }
+    let p = solid_sweep_sent(&h, &mut d, (1, SAVED_AXIS));
+    assert_eq!(p["direction"], json!([-1.0, 0.0, 0.0]), "{p}");
+}
+/// A turn about Z through (50, 0, 0) shows Saved direction and keeps its axis there; Z is the
+/// axis through the origin. A sweep along +X, +Y or +Z shows that axis and has no saved one.
+#[test]
+fn edited_solid_sweep_shows_an_axis_beside_the_origin_as_saved() {
+    use crate::dialogs::{SAVED_AXIS, solid_sweep_has_saved_axis};
+    let mut h = Harness::new();
+    h.app.run("solid.sphere", json!({"center": [10, 5, 5], "radius": 2, "body_name": "Cutter"})).unwrap();
+    let mut open = |params: Value| {
+        h.app.run("solid.solid_sweep", params).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        crate::dialogs::for_feature(&h.app, id, None).expect("the solid sweep opens for editing")
+    };
+    let mut beside = open(json!({"tool": "Cutter", "motion": "turn", "axis": [0, 0, 1], "origin": [50, 0, 0], "angle": "30 deg"}));
+    let through = open(json!({"tool": "Cutter", "motion": "turn", "axis": [0, 0, 1], "angle": "30 deg"}));
+    let slide = open(json!({"tool": "Cutter", "motion": "slide", "direction": [0, 1, 0], "distance": 5}));
+    assert!(solid_sweep_has_saved_axis(&beside));
+    assert!(matches!(beside.kind, Kind::SolidSweep { axis: SAVED_AXIS, .. }));
+    let p = solid_sweep_sent(&h, &mut beside, (2, SAVED_AXIS));
+    assert_eq!((p["axis"].clone(), p["origin"].clone()), (json!([0.0, 0.0, 1.0]), json!([50.0, 0.0, 0.0])), "{p}");
+    let p = solid_sweep_sent(&h, &mut beside, (2, 2));
+    assert_eq!((p["axis"].clone(), p.get("origin")), (json!([0, 0, 1]), None), "{p}");
+    assert!(!solid_sweep_has_saved_axis(&through) && matches!(through.kind, Kind::SolidSweep { axis: 2, .. }));
+    assert!(!solid_sweep_has_saved_axis(&slide) && matches!(slide.kind, Kind::SolidSweep { axis: 1, .. }));
 }
 /// An edited turn about an axis along no world axis shows Saved direction, not Z: the row offers
 /// it beside X, Y and Z, OK sends the saved axis and point, and picking Saved direction again
-/// after Y brings them back. A sweep along a world axis is offered X, Y and Z only.
+/// after Y brings them back.
 #[test]
 fn edited_solid_sweep_shows_an_off_axis_direction_as_saved() {
     let mut h = Harness::new();
@@ -2277,8 +2327,8 @@ fn edited_solid_sweep_shows_an_off_axis_direction_as_saved() {
     h.app.run("solid.solid_sweep", json!({"tool": "Cutter", "motion": "slide", "direction": [0, -1, 0], "distance": 5})).unwrap();
     let id = h.app.session.doc.features.last().unwrap().id;
     let d = crate::dialogs::for_feature(&h.app, id, None).expect("the slide opens for editing");
-    assert!(!crate::dialogs::solid_sweep_has_saved_axis(&d), "a world axis needs no Saved direction");
-    assert!(matches!(d.kind, Kind::SolidSweep { axis: 1, .. }));
+    assert!(crate::dialogs::solid_sweep_has_saved_axis(&d), "-Y is not Y");
+    assert!(matches!(d.kind, Kind::SolidSweep { axis: crate::dialogs::SAVED_AXIS, .. }));
 }
 form_case!(stock, "solid.bounding_solid", ["Margin"]);
 form_case!(frame_plate, "frame.plate", ["Shape", "Width", "Height", "Thickness", "Offset", "Bolt Pattern"]);

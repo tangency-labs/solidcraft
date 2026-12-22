@@ -193,10 +193,10 @@ pub(crate) const SOLID_SWEEP_MOTIONS: [&str; 4] = ["path", "slide", "turn", "scr
 pub(crate) const SOLID_SWEEP_MOTION_LABELS: [&str; 4] = ["Path", "Slide", "Turn", "Screw"];
 /// The world axes a Solid Sweep's window offers for a slide's direction or a turn's axis.
 pub(crate) const WORLD_AXES: [&str; 3] = ["X", "Y", "Z"];
-/// [`WORLD_AXES`] and, for an edited Solid Sweep whose direction or axis lies along none of
+/// [`WORLD_AXES`] and, for an edited Solid Sweep whose direction or axis is none of
 /// them, that saved direction, so the row shows the axis the sweep uses.
 pub(crate) const WORLD_AXES_OR_SAVED: [&str; 4] = ["X", "Y", "Z", "ui.solid_sweep_saved_direction"];
-/// The Axis row's place for a saved direction along no world axis, in [`WORLD_AXES_OR_SAVED`].
+/// The Axis row's place for a saved direction that is not a world axis, in [`WORLD_AXES_OR_SAVED`].
 pub(crate) const SAVED_AXIS: usize = 3;
 
 /// A saved motion's place in [`SOLID_SWEEP_MOTIONS`].
@@ -210,26 +210,29 @@ fn solid_sweep_motion_index(m: solidcraft_engine::doc::SolidSweepMotion) -> usiz
     }
 }
 
-/// The world axis a saved direction lies along (0 X, 1 Y, 2 Z), either way; [`SAVED_AXIS`] for
-/// any other, or a direction given by expressions.
-fn world_axis_index(d: &solidcraft_engine::doc::DirExpr) -> usize {
-    match solidcraft_engine::doc::literal_dir(d).map(|v| [v.x.abs(), v.y.abs(), v.z.abs()]) {
-        Some([x, _, _]) if x > 0.999_999 => 0,
-        Some([_, y, _]) if y > 0.999_999 => 1,
-        Some([_, _, z]) if z > 0.999_999 => 2,
-        _ => SAVED_AXIS,
+/// The Axis row's place for a saved sweep: 0, 1 or 2 where its direction is exactly +X, +Y or +Z
+/// and, for a turn or a screw, its axis passes through the origin; [`SAVED_AXIS`] for any other
+/// (-X, [1, 1, 0], an axis beside the origin, expressions). So X, Y and Z in that row always
+/// mean the world's own axes.
+fn world_axis_index(motion: usize, d: &solidcraft_engine::doc::DirExpr, origin: &solidcraft_engine::doc::PointExpr) -> usize {
+    let turns = motion >= 2;
+    if turns && !origin.iter().all(|c| c.as_str().trim().parse::<f64>().is_ok_and(|v| v.abs() <= 0.0)) {
+        return SAVED_AXIS;
     }
+    let Some(v) = solidcraft_engine::doc::literal_dir(d) else { return SAVED_AXIS };
+    let is = |c: f64, want: f64| (c - want).abs() <= 0.0;
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].iter().position(|[x, y, z]| is(v.x, *x) && is(v.y, *y) && is(v.z, *z)).unwrap_or(SAVED_AXIS)
 }
 
-/// Whether the dialog `d` edits a Solid Sweep whose saved direction lies along no world axis:
-/// its Axis row then offers that direction as well as the world axes.
+/// Whether the dialog `d` edits a Solid Sweep whose saved direction or axis is not one of the
+/// world's: its Axis row then offers that one as well.
 pub(crate) fn solid_sweep_has_saved_axis(d: &Dialog) -> bool {
-    d.extra.get(SOLID_SWEEP_SAVED_AXIS).and_then(|v| v.get("index")).and_then(Value::as_u64) == Some(SAVED_AXIS as u64)
+    d.extra.contains_key(SOLID_SWEEP_SAVED_AXIS)
 }
 
-/// An edited Solid Sweep's saved direction or axis and its point: the window shows the world axis
-/// it lies along, or "Saved direction" for any other, and while Axis stays on it, OK sends these as saved, so a slide along -X or a turn
-/// about an axis off the origin is not changed by editing its other rows.
+/// An edited Solid Sweep's saved direction or axis and its point, kept where X, Y and Z do not
+/// say it ([`world_axis_index`]). While the row stands on "Saved direction", OK sends these, so
+/// editing another row does not change a slide along -X or a turn about an axis off the origin.
 const SOLID_SWEEP_SAVED_AXIS: &str = "solid_sweep_saved_axis";
 
 /// Three expressions as a command takes them: numbers where they are plain numbers.
@@ -373,9 +376,9 @@ crate::dialog_descriptor::dialog_descriptors! {
         // A tool body carried along a path, a slide, a turn or a screw; the axis is one of the
         // world's, through the origin, in this window (the command takes any).
         SolidSweep("solid.solid_sweep", "SOLID SWEEP", [("Tool", BODIES, false), ("Path", CURVES, true)],
-            FeatureKind::SolidSweep { motion, axis, distance, angle, pitch, operation, .. }) {
+            FeatureKind::SolidSweep { motion, axis, origin, distance, angle, pitch, operation, .. }) {
             motion: usize = 0 => solid_sweep_motion_index(*motion),
-            axis: usize = 2 => world_axis_index(axis),
+            axis: usize = 2 => world_axis_index(solid_sweep_motion_index(*motion), axis, origin),
             distance: String = "10 mm".into() => distance.as_deref().map_or_else(|| "10 mm".into(), |e| shown_expr(e, ValueKind::Length)),
             angle: String = "90 deg".into() => angle.as_deref().map_or_else(|| "90 deg".into(), |e| shown_expr(e, ValueKind::Angle)),
             pitch: String = "5 mm".into() => pitch.as_deref().map_or_else(|| "5 mm".into(), |e| shown_expr(e, ValueKind::Length)),
@@ -12250,9 +12253,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 // Z, and Saved direction, which the saved axis below replaces.
                 _ => json!([0, 0, 1]),
             };
-            // Axis left where an edited feature had it (or put back on Saved direction): its own
-            // direction and point, as saved.
-            let saved = d.extra.get(SOLID_SWEEP_SAVED_AXIS).filter(|v| v.get("index").and_then(Value::as_u64) == Some(*axis as u64));
+            // On Saved direction: the edited feature's own direction and point, as saved.
+            let saved = d.extra.get(SOLID_SWEEP_SAVED_AXIS).filter(|_| *axis == SAVED_AXIS);
             let dir = saved.and_then(|v| v.get("axis")).cloned().unwrap_or(dir);
             let mut p = json!({"tool": tool, "motion": named});
             match named {
@@ -16578,12 +16580,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::SolidSweep { tool, path_sketch, path, axis, origin, .. } => {
+        FeatureKind::SolidSweep { tool, path_sketch, path, motion, axis, origin, .. } => {
             let mut d = start("solid.solid_sweep")?;
             d.kind = Kind::simple_restore(&f.kind)?;
-            let index = world_axis_index(axis);
-            d.extra
-                .insert(SOLID_SWEEP_SAVED_AXIS.into(), json!({"index": index, "axis": expr_triple_json(axis), "origin": expr_triple_json(origin)}));
+            if world_axis_index(solid_sweep_motion_index(*motion), axis, origin) == SAVED_AXIS {
+                d.extra.insert(SOLID_SWEEP_SAVED_AXIS.into(), json!({"axis": expr_triple_json(axis), "origin": expr_triple_json(origin)}));
+            }
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = vec![Sel::Body { name: tool.0.clone() }];
             }
