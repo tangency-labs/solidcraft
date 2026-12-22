@@ -2791,6 +2791,120 @@ fn sheet_editor_existing_tools_make_paper_geometry_without_evaluating_the_model(
     assert_eq!(s.evaluations, count);
 }
 
+const SHEET_DXF_LINE: &str = "0\nLINE\n8\n0\n10\n10\n20\n20\n11\n40\n21\n20\n";
+
+fn sheet_dxf(entities: &str) -> String {
+    format!("0\nSECTION\n2\nENTITIES\n{entities}0\nENDSEC\n0\nEOF\n")
+}
+
+#[test]
+fn sheet_editor_inserts_dxf_in_paper_mm_with_one_drawing_undo() {
+    use cad_values::Vec2;
+    use solidcraft_sketch::{ConstraintKind, CurveKind};
+
+    let (mut s, drawing, sketch, made) = sheet_editor();
+    run(&mut s, "sketch.line", json!({"points": [[7, 8], [9, 8]]}));
+    let source = s.doc.clone();
+    let model = s.model.state();
+    let (steps, evaluations) = (s.undo.len(), s.evaluations);
+    let reply = run(&mut s, "sketch.insert_dxf", json!({"text": sheet_dxf(SHEET_DXF_LINE), "at": [3, 4], "fixed": true}));
+    assert_eq!(reply["sketch"], made["sketch"]);
+    assert_eq!(reply["created_sketch"], Value::Null);
+    assert_eq!((reply["curves"].as_u64(), reply["fixed"].as_u64(), reply["texts"].as_u64()), (Some(1), Some(2), Some(0)));
+    assert_eq!(reply["created"]["curves"].as_array().unwrap().len(), 1);
+
+    let sheet = &s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch;
+    assert_eq!(sheet.curves.len(), 2);
+    let CurveKind::Line { a, b } = &sheet.curves[1].kind else { panic!("the DXF line was not imported") };
+    assert_eq!((sheet.points[*a].pos, sheet.points[*b].pos), (Vec2::new(13.0, 24.0), Vec2::new(43.0, 24.0)));
+    let fixes: Vec<_> = sheet
+        .constraints
+        .iter()
+        .filter_map(|constraint| match constraint.kind {
+            ConstraintKind::Fix { p } => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fixes, [*a, *b]);
+    assert_eq!(s.active_sheet_sketch.as_ref().unwrap().sketch, sketch);
+    assert!(s.active_sketch.is_none());
+    assert_eq!((&s.doc.features, &s.doc.params), (&source.features, &source.params));
+    assert!(Arc::ptr_eq(&model, &s.model.state()));
+    assert_eq!((s.undo.len(), s.evaluations), (steps + 1, evaluations));
+    assert_eq!(s.undo.last().unwrap().part, Some(drawing));
+
+    assert_eq!(run(&mut s, "edit.undo", json!({}))["undone"], "Insert DXF");
+    let before = source.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap();
+    assert_eq!(s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap(), before);
+    assert_eq!(run(&mut s, "edit.redo", json!({}))["redone"], "Insert DXF");
+    assert_eq!(s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch.curves.len(), 2);
+
+    let explicit = run(&mut s, "sketch.insert_dxf", json!({"text": sheet_dxf(SHEET_DXF_LINE), "at": [0, 50], "sketch": made["sketch"]}));
+    assert_eq!(explicit["sketch"], made["sketch"]);
+    assert_eq!(explicit["created_sketch"], Value::Null);
+}
+
+#[test]
+fn sheet_editor_refuses_unsupported_dxf_contents_and_wrong_targets_atomically() {
+    let (mut s, _, sketch, _) = sheet_editor();
+    let source = s.doc.clone();
+    let model = s.model.state();
+    let history = (s.undo.len(), s.redo.len(), s.evaluations);
+    let text = "0\nTEXT\n8\n0\n10\n15\n20\n25\n40\n3\n1\nLabel\n";
+    let out_of_range = "0\nLINE\n8\n0\n10\n1000000010\n20\n20\n11\n1000000040\n21\n20\n";
+    for (params, reason) in [
+        (json!({"text": sheet_dxf(&format!("{SHEET_DXF_LINE}{text}"))}), "DXF text in a drawing sketch"),
+        (json!({"text": sheet_dxf(SHEET_DXF_LINE), "sketch": sketch ^ 1}), "finish or cancel before selecting a different sheet sketch"),
+        (json!({"text": sheet_dxf(&format!("{SHEET_DXF_LINE}{out_of_range}"))}), "point"),
+    ] {
+        let error = refused(&mut s, "sketch.insert_dxf", params);
+        assert!(error.contains(reason), "{error}");
+        assert!(Arc::ptr_eq(&s.doc, &source) && Arc::ptr_eq(&model, &s.model.state()));
+        assert_eq!((s.undo.len(), s.redo.len(), s.evaluations), history);
+        assert_eq!(s.active_sheet_sketch.as_ref().unwrap().sketch, sketch);
+        assert!(s.active_sketch.is_none());
+    }
+}
+
+#[test]
+fn sheet_editor_inserts_grouped_dxf_with_a_fixed_axis_and_drawing_undo() {
+    use solidcraft_sketch::{ConstraintKind, CurveKind};
+
+    let (mut s, drawing, sketch, _) = sheet_editor();
+    let source = s.doc.clone();
+    let model = s.model.state();
+    let (steps, evaluations) = (s.undo.len(), s.evaluations);
+    let reply = run(&mut s, "sketch.insert_dxf", json!({"text": sheet_dxf(SHEET_DXF_LINE), "at": [3, 4], "group": true, "fixed": true}));
+    assert_eq!(reply["curves"], 1);
+    assert_eq!(reply["fixed"], 2);
+    let stored = &s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch;
+    assert_eq!(stored.groups.len(), 1);
+    assert_eq!(reply["group"]["id"], stored.groups[0].id);
+    assert_eq!(reply["group"]["axis"], stored.groups[0].axis);
+    assert_eq!(stored.curves.len(), 2, "imported line and its group axis");
+    let axis = stored.curve_index(reply["group"]["axis"].as_str().unwrap()).unwrap();
+    let CurveKind::Line { a, b } = stored.curves[axis].kind else { panic!("the group's axis is not a line") };
+    let fixes: Vec<_> = stored
+        .constraints
+        .iter()
+        .filter_map(|c| match c.kind {
+            ConstraintKind::Fix { p } => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fixes, [a, b], "only the group axis endpoints are fixed");
+    assert_eq!((s.undo.len(), s.evaluations), (steps + 1, evaluations));
+    assert!(Arc::ptr_eq(&model, &s.model.state()));
+    assert_eq!(s.undo.last().unwrap().part, Some(drawing));
+    let imported_sheet = s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().clone();
+    assert_eq!(run(&mut s, "edit.undo", json!({}))["undone"], "Insert DXF");
+    assert_eq!(s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap(), source.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap());
+    assert_eq!(run(&mut s, "edit.redo", json!({}))["redone"], "Insert DXF");
+    let restored = &s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch;
+    assert_eq!((restored.curves.len(), restored.groups.len()), (2, 1));
+    assert_eq!(s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap(), &imported_sheet);
+}
+
 #[test]
 fn sheet_editor_point_and_line_expressions_keep_paper_defaults_and_read_only_source() {
     let (mut s, d, sk, _) = sheet_editor();

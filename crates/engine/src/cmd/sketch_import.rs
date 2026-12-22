@@ -15,8 +15,9 @@ use super::sketch::{Left, edit_solved, ids_of};
 use super::sketch_store;
 use crate::params::{bad, bool_, num, num_any, opt_vec2, str_};
 use crate::schema::sketch_import::{
-    AirfoilInserted, DrawingBoundsParams, DrawingBoundsResult, DrawingBox, DrawingInserted, DxfExported, ExportDxfParams, ExportDxfResult,
-    ExportSvgParams, ExportSvgResult, InsertAirfoilParams, InsertDxfParams, InsertSvgParams, InsertedGroup, SketchSolve, SvgExported,
+    AirfoilInserted, DrawingBoundsParams, DrawingBoundsResult, DrawingBox, DrawingInserted, DxfExported, DxfSketchId, ExportDxfParams,
+    ExportDxfResult, ExportSvgParams, ExportSvgResult, InsertAirfoilParams, InsertDxfParams, InsertSvgParams, InsertedGroup, SketchSolve,
+    SvgExported,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -36,11 +37,12 @@ fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("sketch.insert_dxf", "Insert DXF", crate::checked!("sketch.insert_dxf", insert_dxf))
+        .in_sketch_part()
         .at("SKETCH", "INSERT")
         .icon("sketch_dxf")
         .contract(&INSERT_DXF_CONTRACT)
-        .output(output_schema_for::<DrawingInserted>)
-        .params(concat!("path | text: DXF, ASCII or (by `path`) binary (blocks expanded); at?: [x,y] offset, scale? | width? | height?: mm, the size of the drawn geometry's bounds before rotation, aspect kept (win over scale); angle?: degrees, about the drawing's origin (or its centre); align?: \"origin\" (default: `at` is where the file's origin goes) | \"center\" (`at` is where the drawing's middle goes and it turns and scales about it); tolerance?: mm within which ends join (default 0.0001); simplify?: mm on the drawing as it is drawn, at any scale, 0 to 100 (default 0: every edge as drawn) — runs of lines that meet end to end are replaced by fewer lines that follow them within this distance, so a dense drawing comes in with fewer curves (arcs, circles, splines and text stay as drawn); group?: bool (default false: the curves it adds become one group, as sketch.group.make makes one, with Fixed scale: its origin where `at` puts the file's origin (or the drawing's middle with align center), its axis along `angle` and about the drawing's size; text stays outside the group; the reply's `group` gives its id, axis and origin); fixed?: bool (a Fix constraint on every point the drawing adds, as sketch.constraint.fix puts one; a circle's or ellipse's radius stays free; with group, only the group's two axis ends and the points no curve holds, so Ungroup then leaves its curves free and only the axis line fixed; default false); plane?: (when no sketch is active, a new sketch on it; default XY)", created_doc!())),
+        .output(output_schema_for::<DrawingInserted<DxfSketchId>>)
+        .params(concat!("path | text: DXF, ASCII or (by `path`) binary (blocks expanded); sketch?: model sketch id or name, or the exact id of the active drawing sketch (default: active sketch); a sketch on a drawing sheet takes paper mm and refuses an import that would add DXF text; at?: [x,y] offset, scale? | width? | height?: mm, the size of the drawn geometry's bounds before rotation, aspect kept (win over scale); angle?: degrees, about the drawing's origin (or its centre); align?: \"origin\" (default: `at` is where the file's origin goes) | \"center\" (`at` is where the drawing's middle goes and it turns and scales about it); tolerance?: mm within which ends join (default 0.0001); simplify?: mm on the drawing as it is drawn, at any scale, 0 to 100 (default 0: every edge as drawn) — runs of lines that meet end to end are replaced by fewer lines that follow them within this distance, so a dense drawing comes in with fewer curves (arcs, circles, splines and text stay as drawn); group?: bool (default false: the curves it adds become one group, as sketch.group.make makes one, with Fixed scale: its origin where `at` puts the file's origin (or the drawing's middle with align center), its axis along `angle` and about the drawing's size; text stays outside the group; the reply's `group` gives its id, axis and origin); fixed?: bool (a Fix constraint on every point the drawing adds, as sketch.constraint.fix puts one; a circle's or ellipse's radius stays free; with group, only the group's two axis ends and the points no curve holds, so Ungroup then leaves its curves free and only the axis line fixed; default false); plane?: (when no sketch is active, a new sketch on it; default XY)", created_doc!())),
     CommandSpec::new("sketch.insert_svg", "Insert SVG", crate::checked!("sketch.insert_svg", insert_svg))
         .at("SKETCH", "INSERT")
         .icon("svg")
@@ -644,10 +646,17 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     if !svg && let Some(key) = ["layers", "by_layer", "flatten"].into_iter().find(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
         return Err(bad(cmd, format!("`{key}` needs `three_d: true`: a flat import reads every layer as one drawing")));
     }
+    let on_sheet = !svg && s.sheet_sketching();
+    if on_sheet {
+        sketch_store::sheet_target(s, p, cmd)?;
+    }
     let (geom, (lo, hi), text, mut warnings) = read_drawing(p, cmd, svg)?;
     if !svg && solidcraft_io::read_dxf_3d(&text).is_ok_and(|g| solidcraft_io::spans_z(&g, 1e-6)) {
         warnings
             .push("the drawing leaves one plane; it was flattened onto the sketch plane. Pass `three_d: true` to keep its Z in a 3D sketch".into());
+    }
+    if on_sheet && geom.iter().any(|g| matches!(g, Geom2::Text { .. })) {
+        return Err(bad(cmd, "DXF text in a drawing sketch is not supported yet"));
     }
     // The drawing's own span, for `simplify`'s cap: `size_from` below may replace `lo` and `hi`
     // with the SVG's sheet, which is not what is simplified.
@@ -684,7 +693,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     };
     let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
     let mut created = None;
-    if s.active_sketch.is_none() {
+    if !on_sheet && s.active_sketch.is_none() {
         let mut cp = json!({"plane": p.get("plane").cloned().unwrap_or(json!("XY")), "project_edges": false});
         if let Some(n) = str_(p, "name") {
             cp["name"] = json!(n);
@@ -726,9 +735,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         )));
     }
     let fixed = bool_(p, "fixed").unwrap_or(false);
-    // `sketch::edit`, but keeping the solve as a typed value for the reply.
-    let target = sketch_store::target(s, p, cmd)?;
-    let ((curves, texts, n_fixed, made), report) = edit_solved(s, target, false, Analysis::Freedom, |sk, _| {
+    let add = |sk: &mut Sketch| {
         let first = sk.points.len();
         let (cs, texts) = add_geometry(sk, &geom, &f, k, tol)?;
         let added = first..sk.points.len();
@@ -776,22 +783,47 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                 batch.add_constraint(ConstraintKind::Fix { p: *q }, None)?;
             }
         }
-        Ok(((ids, texts, to_fix.len(), made), Left::Unsolved))
-    })?;
+        Ok((ids, texts, to_fix.len(), made))
+    };
+    if on_sheet {
+        let entry = sketch_store::sheet_target(s, p, cmd)?;
+        let ((curves, _, n_fixed, made), report) = sketch_store::edit_sheet(s, p, cmd, |sk, _| add(sk))?;
+        if group && made.is_none() {
+            warnings.push("the drawing has no curves to make a group of; nothing was made a group".into());
+        }
+        return reply(
+            cmd,
+            DrawingInserted {
+                sketch: DxfSketchId::Drawing(solidcraft_doc::ids::encode(entry.sketch)),
+                created_sketch: None,
+                curves: curves.len(),
+                texts: 0,
+                fixed: fixed.then_some(n_fixed),
+                group: made.map(|m| InsertedGroup { id: m.group, axis: m.axis, origin: m.origin }),
+                info: report.map(|rep| SketchSolve { solved: rep.solved, dof: rep.dof }),
+                created: None,
+                layers: Vec::new(),
+                warnings,
+                param_warnings: Vec::new(),
+            },
+        );
+    }
+    // `sketch::edit`, preserving the model's solve, grouping and text path.
+    let target = sketch_store::target(s, p, cmd)?;
+    let ((curves, texts, n_fixed, made), report) = edit_solved(s, target, false, Analysis::Freedom, |sk, _| Ok((add(sk)?, Left::Unsolved)))?;
     if group && made.is_none() {
         warnings.push("the drawing has no curves to make a group of; nothing was made a group".into());
     }
     let info = report.map(|rep| SketchSolve { solved: rep.keeps_orientation(), dof: rep.shown_dof() });
     // Text becomes sketch text.
-    let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch"))?;
-    let n_text = add_texts(s, id, texts, angle)?;
+    let n_text = add_texts(s, target, texts, angle)?;
     if made.is_some() && n_text > 0 {
         warnings.push(format!("the drawing's text ({n_text}) is not part of the group: groups of text are not supported yet"));
     }
     reply(
         cmd,
         DrawingInserted {
-            sketch: id,
+            sketch: DxfSketchId::Model(target),
             created_sketch: created,
             curves: curves.len(),
             texts: n_text,
@@ -1676,16 +1708,21 @@ mod tests {
         // Insert it again as a new sketch, offset: same profiles.
         let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "at": [100, 0]})).unwrap();
         assert_eq!(r["curves"], 5, "{r}");
+        assert_eq!(r["created_sketch"], r["sketch"], "{r}");
         let id = r["sketch"].as_u64().unwrap();
         let ss = s.model.state().sketch(id).unwrap().clone();
         let mut areas: Vec<f64> = ss.profiles.iter().map(|p| p.area).collect();
         areas.sort_by(|a, b| a.total_cmp(b));
         assert_eq!(areas.len(), 2, "{areas:?}");
         assert!((areas[1] - (600.0 - std::f64::consts::PI * 16.0)).abs() < 1e-6, "{areas:?}");
+        let named = s.execute("sketch.insert_dxf", &json!({"text": dxf, "at": [200, 0], "sketch": id})).unwrap();
+        assert_eq!(named["sketch"], id, "{named}");
+        assert!(named["created_sketch"].is_null(), "{named}");
         // SVG with a path and text, into the active sketch.
         let svg =
             r#"<svg width="40mm" height="40mm" viewBox="0 0 40 40"><path d="M0 0 H40 V40 H0 Z"/><text x="5" y="20" font-size="10">Hi</text></svg>"#;
         let r = s.execute("sketch.insert_svg", &json!({"text": svg})).unwrap();
+        assert_eq!(r["sketch"], id, "{r}");
         assert_eq!(r["curves"], 4, "{r}");
         assert_eq!(r["texts"], 1, "{r}");
         assert!(s.execute("sketch.insert_svg", &json!({"text": "<svg></svg>"})).is_err());
@@ -2708,6 +2745,34 @@ EOF
         assert_eq!(sk.groups[0].curves.len(), curves, "every curve kept is a member");
         assert_eq!(sk.curves.len(), curves + 1, "and the axis");
         assert_eq!(r["info"]["dof"], json!(3), "{r}");
+    }
+
+    #[test]
+    fn dxf_geometry_and_text_go_to_the_requested_model_sketch() {
+        let dxf = concat!(
+            "0\nSECTION\n2\nENTITIES\n",
+            "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n40\n21\n0\n",
+            "0\nTEXT\n8\n0\n10\n5\n20\n12\n40\n5\n1\nDXF\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "DXF target"})).unwrap();
+        let target = s.active_sketch.unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [0, -10]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "Other sketch"})).unwrap();
+        let active = s.active_sketch.unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [-10, 0]]})).unwrap();
+        let untouched = s.doc.sketch(active).unwrap().clone();
+
+        let reply = s.execute("sketch.insert_dxf", &json!({"text": dxf, "sketch": "DXF target"})).unwrap();
+        assert_eq!((reply["curves"].as_u64(), reply["texts"].as_u64()), (Some(1), Some(1)), "{reply}");
+        assert_eq!(reply["sketch"].as_u64(), Some(target), "{reply}");
+        assert_eq!(s.active_sketch, Some(active));
+        assert_eq!(s.doc.sketch(active).unwrap(), &untouched);
+        let sketch = s.doc.sketch(target).unwrap();
+        assert_eq!((0..sketch.curves.len()).filter(|&i| !sketch.is_text_curve(i)).count(), 2);
+        assert!((0..sketch.curves.len()).any(|i| sketch.is_text_curve(i)));
     }
 
     /// The drawing's text is not part of its group (groups of text are not supported yet): it

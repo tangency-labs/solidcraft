@@ -145,8 +145,9 @@ pub struct InsertDrawingKeys {
     /// while a sketch is being edited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<Value>,
-    /// The sketch to insert into: its feature id or its name. Default: the one being edited (a
-    /// new one when none is).
+    /// The sketch to insert into: its model feature id or name, or the exact id of the active
+    /// drawing sketch for a DXF insert. Default: the sketch being edited (a new model sketch
+    /// when none is).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
 }
@@ -175,7 +176,8 @@ fn read_keys<'de, D: Deserializer<'de>>(d: D) -> Result<InsertDrawingKeys, D::Er
 /// Insert a DXF drawing into a sketch as curves: the active sketch, or a new one when none is
 /// being edited. Give the drawing as `path` (an ASCII or a binary DXF file) or as `text` (ASCII
 /// DXF). Blocks are expanded. It can be
-/// sized, turned and placed. Text in the drawing becomes sketch text. One undo step.
+/// sized, turned and placed. Text becomes sketch text in a model sketch. A drawing sketch
+/// refuses the whole import when the imported geometry includes text. One undo step.
 #[derive(Debug)]
 pub struct InsertDxfParams(pub InsertDrawingKeys);
 
@@ -196,7 +198,7 @@ impl JsonSchema for InsertDxfParams {
     }
 }
 
-const INSERT_DXF: &str = "Insert a DXF drawing into a sketch as curves: the active sketch, or a new one when none is being edited. Give the drawing as `path` (an ASCII or a binary DXF file) or as `text` (ASCII DXF). Blocks are expanded. It can be sized, turned and placed. Text in the drawing becomes sketch text. One undo step.";
+const INSERT_DXF: &str = "Insert a DXF drawing into the active model or drawing sketch, or into a new model sketch when none is being edited. Give the drawing as `path` (an ASCII or a binary DXF file) or as `text` (ASCII DXF). Blocks are expanded. It can be sized, turned and placed. A sketch on a drawing sheet takes paper millimetres. Text becomes sketch text in a model sketch. A drawing sketch refuses the whole import when the imported geometry includes text. One undo step.";
 
 /// Insert an SVG drawing into a sketch as curves: the active sketch, or a new one when none is
 /// being edited. Give the drawing as `path` or as `text`. It can be sized, turned and placed.
@@ -625,9 +627,10 @@ pub struct AirfoilInserted {
 
 /// What `sketch.insert_dxf` and `sketch.insert_svg` return.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct DrawingInserted {
-    /// The sketch the drawing went into, by feature id.
-    pub sketch: u64,
+#[schemars(rename = "DrawingInserted")]
+pub struct DrawingInserted<Id = u64> {
+    /// The sketch the drawing went into.
+    pub sketch: Id,
     /// The new sketch's id when no sketch was being edited and one was made; else null.
     pub created_sketch: Option<u64>,
     /// How many curves were added.
@@ -682,6 +685,16 @@ pub struct InsertedGroup {
     pub axis: String,
     /// The group's origin, the axis start: constrain it to place the group.
     pub origin: String,
+}
+
+/// The sketch addressed by a DXF insert.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum DxfSketchId {
+    /// A model sketch's numeric feature id.
+    Model(u64),
+    /// A drawing sketch's encoded id, as returned by `drawing.sketch.inspect`.
+    Drawing(String),
 }
 
 /// A sketch's solve, as the sketch commands report it.
