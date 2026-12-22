@@ -123,7 +123,8 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
 }
 
 /// Whether the envelope shell of the cut body is certified embedded: a convex solid slid, or
-/// turned where each circle meets it once ([`kernel::turn_meets_once`]).
+/// turned where each circle meets it once ([`kernel::turn_meets_once`], or slice by slice off its
+/// silhouette, [`kernel::turn_meets_once_by_slices`]).
 fn envelope_embeds(cut: &Body, s: &Sorted, motion: &Motion) -> Result<bool> {
     if !convex(cut, s)? {
         return Ok(false);
@@ -139,7 +140,35 @@ fn envelope_embeds(cut: &Body, s: &Sorted, motion: &Motion) -> Result<bool> {
                 .map(|f| surface_of(&f.surface))
                 .collect::<Result<Vec<_>>>()?;
             let points: Vec<[f64; 3]> = s.record.vertices.iter().map(|v| v.point).collect();
-            Ok(kernel::turn_meets_once(&surfaces, &points, motion))
+            if kernel::turn_meets_once(&surfaces, &points, motion) {
+                return Ok(true);
+            }
+            // otherwise slice by slice, off the edges between front and back faces
+            let Ok(curves) = s
+                .record
+                .edges
+                .iter()
+                .map(|e| solidcore_convert::curve(e.nurbs.as_ref().unwrap_or(&e.curve)))
+                .collect::<std::result::Result<Vec<_>, _>>()
+            else {
+                return Ok(false);
+            };
+            let front = |f: u32| s.front.get(f as usize).copied().ok_or(Error::Exception);
+            let mut edges = Vec::new();
+            for (e, curve) in s.record.edges.iter().zip(&curves) {
+                let [a, b] = e.uses.as_slice() else {
+                    return Ok(false);
+                };
+                edges.push(kernel::SliceEdge {
+                    curve,
+                    interval: e.interval,
+                    vertices: [e.vertices[0] as usize, e.vertices[1] as usize],
+                    silhouette: front(a.face)? != front(b.face)?,
+                });
+            }
+            Ok(kernel::turn_meets_once_by_slices(
+                &surfaces, &points, &edges, motion,
+            ))
         }
     }
 }

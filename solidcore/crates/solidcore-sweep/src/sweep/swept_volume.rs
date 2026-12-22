@@ -2375,6 +2375,355 @@ pub fn turn_meets_once(surfaces: &[Surface], points: &[V], motion: &Motion) -> b
     angle + 2.0 * det::asin(widest / d) < 2.0 * core::f64::consts::PI * (1.0 - 1e-9)
 }
 
+/// An edge of a solid as [`turn_meets_once_by_slices`] reads it: its curve in the parameter it is
+/// modelled on, the interval it spans there, its two vertices (indices into the solid's vertices,
+/// at the interval's start and end), and whether it lies between a face that leaves the solid
+/// under the turn and one that enters it (on the silhouette).
+#[derive(Clone, Copy, Debug)]
+pub struct SliceEdge<'a> {
+    /// The curve in the edge's own parameter.
+    pub curve: &'a Curve,
+    /// The modelled interval, min < max.
+    pub interval: [f64; 2],
+    /// The vertices at the interval's start and end.
+    pub vertices: [usize; 2],
+    /// Whether the edge lies between a front face and a back face.
+    pub silhouette: bool,
+}
+
+/// Whether every circle a turn moves points on meets a convex solid in one arc, read slice by
+/// slice off the solid's silhouette, and the turn is short enough that no point leaving the solid
+/// comes round to it again. Then, as for [`turn_meets_once`], the solid's envelope shell under the
+/// turn is embedded. Unlike [`turn_meets_once`], the solid's faces need not turn about a line
+/// parallel to the turn's axis: a drum leaning to it is certified too.
+///
+/// The solid is convex (the caller's premise, as for [`turn_meets_once`]), cut at its
+/// characteristics, so each face leaves the solid all over (front) or enters it all over (back),
+/// none moves along itself; its faces lie on `surfaces`, its vertices at `points`, its edges are
+/// `edges`.
+///
+/// Each circle meets the solid in one arc:
+/// - Take the slice of the solid by a plane square to the axis, a convex region the axis misses
+///   (below), and the distance `ρ` from the axis round its boundary. Along the boundary `ρ`
+///   changes at the rate `t · r̂` (`t` the unit tangent, `r̂` the unit radius), which is
+///   `-(n · v) / |v|` up to the boundary's sense (`n` the boundary's outward normal in the plane,
+///   `v = a × (p − o)` the turn's velocity, square to `r̂` and to the axis): `ρ` falls along a run
+///   of front points and rises along a run of back points, or the other way round. So it turns
+///   (from rising to falling or back) just where the boundary passes from a front face to a back
+///   face, on a silhouette edge; nowhere else, since no face moves along itself.
+/// - A circle of radius `c` about the axis in the plane meets the region in one arc when `c` is
+///   met at two points round the boundary, so when `ρ` turns twice: one maximum and one minimum.
+///   It turns at least twice on any slice with an inside (a closed boundary has both).
+/// - So it is enough that every plane square to the axis crosses the silhouette at most twice.
+///   The silhouette edges must make one closed loop (every vertex on two of them) whose height
+///   along the axis, read round the loop as a sequence, climbs once and falls once: each edge's
+///   height as a sequence of values between which it is monotone (a line's ends; an arc's ends
+///   and its highest and lowest angles within it; a B-spline's Bézier control points over the
+///   interval, rational with positive weights, as such a curve crosses a plane no more often
+///   than its control polygon), no piece level all along. A step within rounding of level (an
+///   arc's end at its highest) neither climbs nor falls. A plane then crosses the loop at most
+///   twice, but at the loop's highest and lowest heights, where it touches it.
+///
+/// The turn is short enough: each face lies on a plane, cylinder or cone, whose line through a
+/// point of the face leaves the face at its boundary on both sides, so each face lies in the
+/// convex hull of its edges, and the convex solid in that of all its edges. Each edge lies in a
+/// ball (a segment's about its middle, an arc's about its centre, a B-spline's about its control
+/// points' centroid over the interval), and these in one ball of radius `r` about a point at
+/// distance `d` from the axis. With `d > r` the axis misses the solid, which spans at most
+/// `2 asin(r / d)` about it; the turn and that span short of a whole revolution keep each
+/// circle's arc, carried round, from coming back to its start.
+///
+/// Any other face or curve, a silhouette that is not one loop, a piece of it level all along, or
+/// a bound the numbers do not give is not certified.
+#[must_use]
+pub fn turn_meets_once_by_slices(
+    surfaces: &[Surface],
+    points: &[V],
+    edges: &[SliceEdge<'_>],
+    motion: &Motion,
+) -> bool {
+    let Motion::Turn { point, axis, angle } = *motion else {
+        return false;
+    };
+    let Some(a) = unit(axis) else { return false };
+    // faces on planes, cylinders and cones
+    let still = Reach {
+        points: &[],
+        bulge: 0.0,
+    };
+    for s in surfaces {
+        if !matches!(
+            s,
+            Surface::Plane { .. }
+                | Surface::PlaneThrough { .. }
+                | Surface::Cylinder { .. }
+                | Surface::Cone { .. }
+        ) {
+            return false;
+        }
+        // none carried along itself: a closed-form characteristic, or one traced (no closed
+        // form) where the face was cut along it
+        match characteristic(s, motion, still) {
+            Ok(Characteristic::None | Characteristic::Cut(_))
+            | Err(
+                Refusal::SurfaceKind
+                | Refusal::SkewAxes
+                | Refusal::ScrewOffAxis
+                | Refusal::TorusSlidAslant,
+            ) => {}
+            _ => return false,
+        }
+    }
+    let Some(ball) = edges_ball(edges) else {
+        return false;
+    };
+    let (centre, r) = ball;
+    let d = norm(cross(sub(centre, point), a));
+    if !(d.is_finite() && r.is_finite()) || d <= r * (1.0 + 1e-9) {
+        return false;
+    }
+    let span = angle + 2.0 * det::asin(r / d);
+    if span.partial_cmp(&(2.0 * core::f64::consts::PI * (1.0 - 1e-9)))
+        != Some(core::cmp::Ordering::Less)
+    {
+        return false;
+    }
+    let height = |p: V| dot(sub(p, point), a);
+    // a step within rounding of level climbs nor falls (an arc's end where it is highest)
+    let level = 1e-9 * r.max(norm(sub(centre, point)));
+    let Some(heights) = silhouette_heights(points, edges, &height, level) else {
+        return false;
+    };
+    let steps: Vec<f64> = heights
+        .iter()
+        .zip(heights.iter().cycle().skip(1))
+        .map(|(h0, h1)| h1 - h0)
+        .filter(|s| s.abs() > level)
+        .collect();
+    let turns = steps
+        .iter()
+        .zip(steps.iter().cycle().skip(1))
+        .filter(|(s0, s1)| (**s0 > 0.0) != (**s1 > 0.0))
+        .count();
+    turns == 2
+}
+
+/// The points an edge's curve passes through over its interval are within: the ends' middle and
+/// half their distance for a segment, the centre and largest radius for an arc, and the
+/// centroid of a B-spline's Bézier control points over the interval (positive weights) and the
+/// farthest of them; `None` for any other curve.
+fn edge_ball(e: &SliceEdge<'_>) -> Option<(V, f64)> {
+    match e.curve {
+        Curve::Line { .. } => {
+            let eval = crate::eval::CurveEval::new(e.curve).ok()?;
+            let p0 = eval.point(e.interval[0])?;
+            let p1 = eval.point(e.interval[1])?;
+            let (p0, p1) = ([p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z]);
+            Some((mul(add(p0, p1), 0.5), 0.5 * norm(sub(p1, p0))))
+        }
+        Curve::Circle { frame, radius } => Some((frame.origin, radius.abs())),
+        Curve::Ellipse { frame, radii } => Some((frame.origin, radii[0].abs().max(radii[1].abs()))),
+        Curve::Spline { .. } | Curve::RationalSpline { .. } => {
+            let controls: Vec<V> = bezier_controls(e.curve, e.interval)?
+                .into_iter()
+                .flatten()
+                .collect();
+            if controls.is_empty() {
+                return None;
+            }
+            let n = controls.len() as f64;
+            let centre = mul(controls.iter().fold([0.0; 3], |s, p| add(s, *p)), 1.0 / n);
+            let r = controls
+                .iter()
+                .map(|p| norm(sub(*p, centre)))
+                .fold(0.0, f64::max);
+            Some((centre, r))
+        }
+        _ => None,
+    }
+}
+
+/// One ball holding every edge's ([`edge_ball`]): about the centres' centroid, out to the
+/// farthest edge ball.
+fn edges_ball(edges: &[SliceEdge<'_>]) -> Option<(V, f64)> {
+    let balls = edges.iter().map(edge_ball).collect::<Option<Vec<_>>>()?;
+    if balls.is_empty() {
+        return None;
+    }
+    let n = balls.len() as f64;
+    let centre = mul(balls.iter().fold([0.0; 3], |s, (c, _)| add(s, *c)), 1.0 / n);
+    let r = balls
+        .iter()
+        .map(|(c, r)| norm(sub(*c, centre)) + r)
+        .fold(0.0, f64::max);
+    (finite(centre) && r.is_finite()).then_some((centre, r))
+}
+
+/// The Bézier pieces of a B-spline curve over `interval`, each as its control points
+/// ([`crate::eval::query::bezier_spans`]); `None` where a weight is not positive or a point not
+/// finite.
+fn bezier_controls(curve: &Curve, interval: [f64; 2]) -> Option<Vec<Vec<V>>> {
+    let (knots, homogeneous): (&[f64], Vec<[f64; 4]>) = match curve {
+        Curve::Spline { knots, points } => (
+            knots,
+            points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect(),
+        ),
+        Curve::RationalSpline { knots, homogeneous } => (knots, homogeneous.clone()),
+        _ => return None,
+    };
+    let spans = crate::eval::query::bezier_spans(knots, &homogeneous, interval)?;
+    spans
+        .into_iter()
+        .map(|(_, piece)| {
+            piece
+                .into_iter()
+                .map(|h| {
+                    let p = [h[0] / h[3], h[1] / h[3], h[2] / h[3]];
+                    (h[3] > 0.0 && finite(p)).then_some(p)
+                })
+                .collect::<Option<Vec<V>>>()
+        })
+        .collect()
+}
+
+/// An edge's height as a sequence from its start to its end, monotone between each value and
+/// the next ([`turn_meets_once_by_slices`]); `None` for a curve it does not read or a piece of it
+/// level all along (heights within `level`: a line square to the axis, an arc in a plane square
+/// to it, a Bézier piece whose control points are). A piece not level all along is level over no
+/// stretch: its height is a rational function of its parameter, constant on a stretch only where
+/// it is constant, so where its control heights all are.
+fn edge_heights(e: &SliceEdge<'_>, height: &dyn Fn(V) -> f64, level: f64) -> Option<Vec<f64>> {
+    let flat = |hs: &[f64]| {
+        let (lo, hi) = hs
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| {
+                (lo.min(*h), hi.max(*h))
+            });
+        (hi - lo).partial_cmp(&level) != Some(core::cmp::Ordering::Greater)
+    };
+    let [t0, t1] = e.interval;
+    if t0.partial_cmp(&t1) != Some(core::cmp::Ordering::Less) {
+        return None;
+    }
+    match e.curve {
+        Curve::Line { .. } => {
+            let eval = crate::eval::CurveEval::new(e.curve).ok()?;
+            let at = |t: f64| eval.point(t).map(|p| height([p.x, p.y, p.z]));
+            let hs = vec![at(t0)?, at(t1)?];
+            (!flat(&hs)).then_some(hs)
+        }
+        Curve::Circle { frame, .. } | Curve::Ellipse { frame, .. } => {
+            let eval = crate::eval::CurveEval::new(e.curve).ok()?;
+            let at = |t: f64| eval.point(t).map(|p| height([p.x, p.y, p.z]));
+            // height(t) = h0 + A cos t + B sin t: level where -A sin t + B cos t = 0
+            let radii = match e.curve {
+                Curve::Circle { radius, .. } => [*radius; 2],
+                Curve::Ellipse { radii, .. } => *radii,
+                _ => return None,
+            };
+            let o = height(frame.origin);
+            let ca = height(add(frame.origin, mul(frame.x_axis, radii[0]))) - o;
+            let cb = height(add(frame.origin, mul(frame.y_axis, radii[1]))) - o;
+            if det::hypot(ca, cb).partial_cmp(&level) != Some(core::cmp::Ordering::Greater) {
+                return None;
+            }
+            let mut out = vec![at(t0)?];
+            {
+                let top = det::atan2(cb, ca);
+                let pi = core::f64::consts::PI;
+                // the levels within (t0, t1): top + k pi
+                let mut k = ((t0 - top) / pi).floor();
+                loop {
+                    let t = top + k * pi;
+                    if t >= t1 {
+                        break;
+                    }
+                    if t > t0 {
+                        out.push(at(t)?);
+                    }
+                    k += 1.0;
+                    if k > ((t1 - top) / pi).ceil() + 1.0 {
+                        break;
+                    }
+                }
+            }
+            out.push(at(t1)?);
+            Some(out)
+        }
+        Curve::Spline { .. } | Curve::RationalSpline { .. } => {
+            let pieces = bezier_controls(e.curve, e.interval)?;
+            let mut out: Vec<f64> = Vec::new();
+            for piece in pieces {
+                let hs: Vec<f64> = piece.iter().map(|p| height(*p)).collect();
+                if flat(&hs) {
+                    return None;
+                }
+                let skip = usize::from(!out.is_empty());
+                out.extend(hs.into_iter().skip(skip));
+            }
+            (out.len() >= 2).then_some(out)
+        }
+        _ => None,
+    }
+}
+
+/// The heights round the silhouette loop as one cyclic sequence, each vertex once
+/// ([`turn_meets_once_by_slices`]); `None` when the silhouette edges are not one closed loop or
+/// an edge's curve is not read.
+fn silhouette_heights(
+    points: &[V],
+    edges: &[SliceEdge<'_>],
+    height: &dyn Fn(V) -> f64,
+    level: f64,
+) -> Option<Vec<f64>> {
+    let silhouette: Vec<&SliceEdge<'_>> = edges.iter().filter(|e| e.silhouette).collect();
+    let first = *silhouette.first()?;
+    // every vertex on two silhouette edge ends
+    let mut ends: Vec<(usize, usize)> = Vec::new();
+    for (i, e) in silhouette.iter().enumerate() {
+        ends.push((e.vertices[0], i));
+        ends.push((e.vertices[1], i));
+    }
+    for &(v, _) in &ends {
+        if ends.iter().filter(|(w, _)| *w == v).count() != 2 {
+            return None;
+        }
+    }
+    let mut used = vec![false; silhouette.len()];
+    let mut out: Vec<f64> = Vec::new();
+    let (mut edge, mut forward) = (0usize, true);
+    let start = first.vertices[0];
+    loop {
+        let e = *silhouette.get(edge)?;
+        if std::mem::replace(used.get_mut(edge)?, true) {
+            return None;
+        }
+        let mut hs = edge_heights(e, height, level)?;
+        if !forward {
+            hs.reverse();
+        }
+        // each vertex once: the edge's last value is the next edge's first
+        let (from, to) = if forward {
+            (e.vertices[0], e.vertices[1])
+        } else {
+            (e.vertices[1], e.vertices[0])
+        };
+        // the vertices' own heights at the joints
+        if let Some(h) = hs.first_mut() {
+            *h = height(*points.get(from)?);
+        }
+        hs.pop();
+        out.extend(hs);
+        if to == start {
+            break;
+        }
+        let &(_, next) = ends.iter().find(|&&(v, i)| v == to && i != edge)?;
+        forward = silhouette.get(next)?.vertices[0] == to;
+        edge = next;
+    }
+    used.iter().all(|u| *u).then_some(out)
+}
+
 /// Whether a face of `surface` bulges out of the solid where its outward normal at `p` is `n`:
 /// a plane, or a cylinder, cone or sphere with the solid inside it. Any other kind is not
 /// certified.
@@ -2772,6 +3121,91 @@ mod tests {
             piece(1e-9, 0.0, Some(3), Some(1)),
         ];
         assert_eq!(link_shadow_pieces(&near), None);
+    }
+
+    /// The slice certificate reads the silhouette's heights round its loop: a loop that climbs
+    /// once and falls once is certified; one that climbs, falls back, climbs again and falls (a
+    /// plane between crosses it four times, so some circle meets the solid twice) is not, nor a
+    /// silhouette whose vertex three of its edges meet, nor one with a piece level all along, nor a
+    /// turn that would carry the solid round onto itself.
+    #[test]
+    fn the_slice_certificate_counts_the_silhouettes_turns() {
+        let surfaces = [Surface::Plane {
+            origin: [5.0, 0.0, 0.0],
+            u_axis: [0.0, 1.0, 0.0],
+            v_axis: [0.3, 0.0, 1.0],
+        }];
+        let turn = |angle: f64| Motion::Turn {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle,
+        };
+        let check = |points: &[V], pairs: &[[usize; 2]], angle: f64| {
+            let lines: Vec<Curve> = pairs
+                .iter()
+                .map(|&[a, b]| Curve::Line {
+                    start: points[a],
+                    end: points[b],
+                })
+                .collect();
+            let edges: Vec<SliceEdge<'_>> = lines
+                .iter()
+                .zip(pairs)
+                .map(|(curve, &vertices)| SliceEdge {
+                    curve,
+                    interval: [0.0, 1.0],
+                    vertices,
+                    silhouette: true,
+                })
+                .collect();
+            turn_meets_once_by_slices(&surfaces, points, &edges, &turn(angle))
+        };
+        let once = [
+            [5.0, 0.0, 0.0],
+            [5.5, 0.3, 1.0],
+            [5.0, 0.6, 2.0],
+            [4.5, 0.3, 1.0],
+        ];
+        let ring = [[0, 1], [1, 2], [2, 3], [3, 0]];
+        assert!(check(&once, &ring, 1.0));
+        // run the other way round, or from another vertex: the same loop
+        assert!(check(&once, &[[1, 0], [2, 1], [3, 2], [0, 3]], 1.0));
+        assert!(check(&once, &[[2, 3], [0, 1], [3, 0], [1, 2]], 1.0));
+        // nearly a whole revolution with the solid's span
+        assert!(!check(&once, &ring, 6.2));
+        let twice = [
+            [5.0, 0.0, 0.0],
+            [5.5, 0.2, 1.0],
+            [5.4, 0.4, 0.5],
+            [5.2, 0.6, 2.0],
+            [4.6, 0.3, 1.0],
+        ];
+        assert!(!check(
+            &twice,
+            &[[0, 1], [1, 2], [2, 3], [3, 4], [4, 0]],
+            1.0
+        ));
+        // a fifth edge from a vertex of the loop: not one loop
+        let spur = [
+            [5.0, 0.0, 0.0],
+            [5.5, 0.3, 1.0],
+            [5.0, 0.6, 2.0],
+            [4.5, 0.3, 1.0],
+            [5.2, 0.3, 1.5],
+        ];
+        assert!(!check(
+            &spur,
+            &[[0, 1], [1, 2], [2, 3], [3, 0], [1, 4]],
+            1.0
+        ));
+        // an edge level all along
+        let level = [
+            [5.0, 0.0, 0.0],
+            [5.5, 0.3, 1.0],
+            [5.0, 0.6, 1.0],
+            [4.5, 0.3, 0.5],
+        ];
+        assert!(!check(&level, &ring, 1.0));
     }
 
     /// A degree-1 spline from (0, 0, 0) to (0, 0, 4) between two planes turns between them as the
