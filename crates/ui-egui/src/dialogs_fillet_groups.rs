@@ -177,12 +177,15 @@ fn radius_mut(kind: &mut Kind) -> Option<&mut String> {
     }
 }
 
-/// Add a group and make it the active one. The first time, the picks so far are the first group's
-/// and Tangent Chain is switched off: groups round the picked edges alone. False when the window
-/// cannot have groups ([`blocker`]).
+/// Add a group and make it the active one. The first time, the picks so far are the first group's,
+/// and Tangent Chain and Sheet corners are switched off: groups round the picked edges alone. False
+/// when the window cannot have groups ([`blocker`]).
 pub(crate) fn add_group(d: &mut Dialog, s: &Session) -> bool {
     if blocker(d).is_some() {
         return false;
+    }
+    if !d.fillet_groups.on() {
+        d.keep_sheet_corners(s);
     }
     let Kind::Fillet { radius, chain, .. } = &mut d.kind else { return false };
     let first = radius.clone();

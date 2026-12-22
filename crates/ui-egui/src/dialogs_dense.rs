@@ -1433,8 +1433,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let mut sheet_corners = d.sheet_corners;
             let mut options = vec![Field::toggle("tangent_chain", "Tangent Chain", chain).enabled(!group_on).with_help(tr!("ui.fillet_options_tip"))];
             if cfg!(feature = "solidcore") && !app.session.model.state().surface_sheets.is_empty() {
-                options
-                    .push(Field::toggle("sheet_corners", "ui.sheet_panel_corners", &mut sheet_corners).with_help(tr!("ui.sheet_panel_corners_tip")));
+                let corners = Field::toggle("sheet_corners", "ui.sheet_panel_corners", &mut sheet_corners).enabled(!group_on);
+                options.push(corners.with_help(tr!("ui.sheet_panel_corners_tip")));
             }
             if !*chamfer {
                 // Greyed where it has no effect yet: a fillet other than a constant round of the

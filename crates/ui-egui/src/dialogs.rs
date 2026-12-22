@@ -1032,8 +1032,9 @@ pub struct Dialog {
     pub then_start: Option<&'static str>,
     /// Edges and faces picked in Fillet or Chamfer, before expanding chains or sheet corners.
     pub(crate) picked_edges: Vec<Sel>,
-    /// This dialog's selection mode only. The feature saves ordinary edge picks.
-    sheet_corners: bool,
+    /// This dialog's selection mode only. The feature saves ordinary edge picks. Off while a
+    /// Fillet has groups ([`Dialog::keep_sheet_corners`]).
+    pub(crate) sheet_corners: bool,
     /// The saved edges of an edited Fillet or Chamfer that no longer exist, at the points they were
     /// picked at (#26245). They are not in `inputs[0]` and are never sent: the Edges list shows them
     /// first, in red, each removable, and OK asks to drop them before it applies.
@@ -4068,6 +4069,25 @@ impl Dialog {
             self.sheet_corners = enabled;
             self.rebuild_fillet_picks(s);
         }
+    }
+
+    /// Make each corner a picked sheet panel stands for a pick of its own, and switch Sheet corners
+    /// off: a Fillet's groups hold edges, and a panel left among the picks would bring its corners
+    /// back into whichever group is active, or after their group was removed.
+    pub(crate) fn keep_sheet_corners(&mut self, s: &Session) {
+        if !self.sheet_corners {
+            return;
+        }
+        let mut picks: Vec<Sel> = Vec::new();
+        for pick in std::mem::take(&mut self.picked_edges) {
+            for x in sheet_face_corners(s, &pick).unwrap_or_else(|| vec![pick]) {
+                if !picks.iter().any(|y| selection::same_item(y, &x)) {
+                    picks.push(x);
+                }
+            }
+        }
+        self.picked_edges = picks;
+        self.sheet_corners = false;
     }
 
     fn rebuild_fillet_picks(&mut self, s: &Session) {
@@ -19019,6 +19039,85 @@ mod fillet_chain_pick_tests {
             assert_eq!(d.inputs[0].items.len(), 3);
             assert!(d.inputs[0].items.iter().all(|x| matches!(x, Sel::Edge { .. }) && !selection::same_item(x, &first)));
         }
+    }
+
+    /// The Fillet window on the plate, Sheet corners ticked and the top panel picked.
+    fn fillet_on_panel_corners() -> Harness {
+        let mut h = plate();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        h.step(&json!({"start":"solid.fillet"})).unwrap();
+        h.frames(4);
+        let top = face_at(&h, Vec3::new(50., 30., 2.));
+        let d = h.app.dialog.as_mut().unwrap();
+        assert!(matches!(d.kind, Kind::Fillet { chain: true, .. }), "Tangent Chain starts on");
+        d.set_sheet_corners(&h.app.session, true);
+        d.pick(&h.app.session, top);
+        assert_eq!(d.inputs[0].items.len(), 4);
+        h.frames(4);
+        h
+    }
+
+    fn add_fillet_group(h: &mut Harness) {
+        assert!(crate::dialogs_fillet_groups::add_group(h.app.dialog.as_mut().unwrap(), &h.app.session));
+    }
+
+    /// With groups on, a panel's corners are picks of their own and the box is greyed, so ticking it
+    /// cannot move them to the active group and its radius (#30473).
+    #[test]
+    fn sheet_face_corners_stay_in_their_group_and_the_box_is_greyed() {
+        let mut h = fillet_on_panel_corners();
+        let greyed = |h: &Harness| {
+            let label = tr!("ui.sheet_panel_corners");
+            let tree = h.output.accesskit_update.as_ref().unwrap();
+            let node = tree.nodes.iter().find(|(_, n)| n.label() == Some(label));
+            node.expect("the Sheet corners box is shown").1.is_disabled()
+        };
+        assert!(!greyed(&h), "one group: the box is live");
+        add_fillet_group(&mut h);
+        h.frames(4);
+        assert!(greyed(&h), "groups: the box is greyed");
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(!d.sheet_corners);
+        assert!(d.picked_edges.iter().all(|x| matches!(x, Sel::Edge { .. })), "{:?}", d.picked_edges);
+        let groups: Vec<_> = d.inputs[0].items.iter().map(|x| d.fillet_groups.group_of(x)).collect();
+        assert_eq!(groups, vec![Some(0); 4]);
+    }
+
+    /// Removing the group a panel's corners are in removes them for good, also once the window is
+    /// back to one group and Tangent Chain, on again, rebuilds the picks (#30473).
+    #[test]
+    fn sheet_face_corners_of_a_removed_group_stay_away() {
+        let mut h = fillet_on_panel_corners();
+        add_fillet_group(&mut h);
+        let edge = edge_sel(&h.app.session, Vec3::new(50., 0., 2.)).unwrap();
+        h.app.dialog.as_mut().unwrap().pick(&h.app.session, edge.clone());
+        h.frames(4);
+        crate::dialogs_fillet_groups::remove_group(h.app.dialog.as_mut().unwrap(), 0);
+        h.frames(4);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(!d.fillet_groups.on() && matches!(d.kind, Kind::Fillet { chain: true, .. }), "the window is back to one group");
+        assert_eq!(d.inputs[0].items.len(), 1, "{:?}", d.inputs[0].items);
+        assert!(selection::same_item(&d.inputs[0].items[0], &edge));
+    }
+
+    /// Undo back past Add Group gives the picked panel back with Sheet corners on, so the next
+    /// rebuild still makes corners of it, not a face (#30473).
+    #[test]
+    fn sheet_face_corners_come_back_with_undo_past_add_group() {
+        let mut h = fillet_on_panel_corners();
+        let d = h.app.dialog.as_mut().unwrap();
+        let extra = d.extra.clone();
+        crate::dialog_drag_undo::record(d, extra);
+        add_fillet_group(&mut h);
+        assert!(!h.app.dialog.as_ref().unwrap().sheet_corners);
+        h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+        h.frames(4);
+        let d = h.app.dialog.as_mut().unwrap();
+        assert!(!d.fillet_groups.on(), "Add Group went back");
+        assert!(d.sheet_corners);
+        d.rebuild_fillet_picks(&h.app.session);
+        assert_eq!(d.inputs[0].items.len(), 4);
+        assert!(d.inputs[0].items.iter().all(|x| matches!(x, Sel::Edge { .. })));
     }
 
     #[test]
