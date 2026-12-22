@@ -29,8 +29,8 @@
 use super::{
     b_spline_part, contains, det, distance, ignore_soft, join_through_tangent_points, max2,
     BSplineCurve, ClassObject, Curve, CurveKind, Extent1d, Extent2d, Kernel, NoObject, OffsetBrep,
-    OffsetExecutive, OffsetGeometryCreation, Point3, Result, SolidError, SolutionObject,
-    SolverOperation, Surface, SurfaceIntersection, Vec3, OP_MATE, PI,
+    OffsetExecutive, OffsetGeometryCreation, Point3, Result, SolutionObject, SolverOperation,
+    Surface, SurfaceIntersection, Vec3, OP_MATE, PI,
 };
 use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
 use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
@@ -111,7 +111,7 @@ impl OffsetGeometryCreation {
 
 /// The value of a step of this module, `None` where it failed: the mate then goes on with the
 /// intersection as it was found. Cancellation and a defect (the kernel's fault,
-/// [`SolidError::is_defect`]) are passed on.
+/// [`crate::error::SolidError::is_defect`]) are passed on.
 pub(super) fn as_found_unless_defect<T>(r: Result<T>) -> Result<Option<T>> {
     match r {
         Err(e) if e.is_cancelled() || e.is_defect() => Err(e),
