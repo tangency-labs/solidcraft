@@ -867,15 +867,24 @@ fn the_point_on_the_surface_is_weighed_as_the_form_weighs_it() {
 #[test]
 fn a_curve_on_the_axis_is_no_profile_and_points_reach_from_the_axis_by_their_radius() {
     // A curve is on the axis when every point of it is: within 0.0000001, or a millionth of
-    // its own length of 28, 0.000028.
+    // how far the profile reaches from the axis, 0.00002 for a profile 20 from it.
     let line = [m(0.0, 2.0), m(0.0, 5.0), m(0.0, 30.0)];
-    assert!(on_axis(&line, Vec3::ZERO, Vec3::Z * 2.0));
-    assert!(on_axis(&[m(2e-5, 2.0), m(0.0, 30.0)], Vec3::ZERO, Vec3::Z));
-    assert!(!on_axis(&[m(4e-5, 2.0), m(0.0, 30.0)], Vec3::ZERO, Vec3::Z));
-    assert!(!on_axis(&line, Vec3::ZERO, Vec3::X));
-    assert!(!on_axis(&line, Vec3::X, Vec3::Z));
-    assert!(!on_axis(&line, Vec3::ZERO, Vec3::ZERO));
-    assert!(!on_axis(&[], Vec3::ZERO, Vec3::Z));
+    assert!(on_axis(&line, Vec3::ZERO, Vec3::Z * 2.0, 20.0));
+    let leaning = |off: f64| [m(off, 2.0), m(0.0, 30.0)];
+    assert!(on_axis(&leaning(1.5e-5), Vec3::ZERO, Vec3::Z, 20.0));
+    assert!(!on_axis(&leaning(2.5e-5), Vec3::ZERO, Vec3::Z, 20.0));
+    assert!(on_axis(&[m(5e-8, 2.0)], Vec3::ZERO, Vec3::Z, 0.0));
+    assert!(!on_axis(&[m(2e-7, 2.0)], Vec3::ZERO, Vec3::Z, 0.0));
+    // The curve's own length does not count: a line 10000 long at 0.005 from the axis lies on
+    // it only for a profile that reaches 5000 or more from it.
+    let long = [m(0.005, 0.0), m(0.005, 10000.0)];
+    assert!(!on_axis(&long, Vec3::ZERO, Vec3::Z, 0.005));
+    assert!(!on_axis(&long, Vec3::ZERO, Vec3::Z, 4900.0));
+    assert!(on_axis(&long, Vec3::ZERO, Vec3::Z, 5100.0));
+    assert!(!on_axis(&line, Vec3::ZERO, Vec3::X, 20.0));
+    assert!(!on_axis(&line, Vec3::X, Vec3::Z, 20.0));
+    assert!(!on_axis(&line, Vec3::ZERO, Vec3::ZERO, 20.0));
+    assert!(!on_axis(&[], Vec3::ZERO, Vec3::Z, 20.0));
     // How far points reach from an axis: (3, 4, 7) lies 5 from the Z axis and (1, 0, -2) lies
     // 1 from it; from the line along Z through (3, 4, 0) the second lies sqrt(4 + 16) = 4.472136.
     let points = [Vec3::new(3.0, 4.0, 7.0), Vec3::new(1.0, 0.0, -2.0)];
@@ -946,6 +955,35 @@ fn an_open_profile_that_crosses_or_touches_itself_is_refused() {
         m(10.0, 0.6),
     ];
     assert_eq!(refused(&tip, 0.5), Ok(0));
+}
+
+#[test]
+fn an_open_profile_that_runs_back_along_its_own_side_is_refused() {
+    let refused = |points: &[Vec3]| {
+        let path = Path {
+            points,
+            pieces: &[],
+            tolerance: 0.0,
+            forward: true,
+        };
+        revolved(&[path], None, &about_z(360.0, 2, 8)).map(|built| poles(&built))
+    };
+    // Out to (20, 10) and halfway back along the same side: the two sides share the stretch
+    // from (15, 5) to (20, 10), not only their corner.
+    let retraced = [m(10.0, 0.0), m(20.0, 10.0), m(15.0, 5.0)];
+    assert_eq!(refused(&retraced), Err(Refused::MeetsItself));
+    // Back past where it set out, to (5, -5): the start (10, 0) lies on the second side.
+    let overshot = [m(10.0, 0.0), m(20.0, 10.0), m(5.0, -5.0)];
+    assert_eq!(refused(&overshot), Err(Refused::MeetsItself));
+    // The same run back from the other end: the first side lies on the second.
+    let reversed = [m(15.0, 5.0), m(20.0, 10.0), m(10.0, 0.0)];
+    assert_eq!(refused(&reversed), Err(Refused::MeetsItself));
+    // A turn of 179 degrees is a tight corner and no more. The first side heads at 45 degrees,
+    // so the second, 10 long, heads at 224 degrees, along (-cos 44°, -sin 44°) =
+    // (-0.719340, -0.694658), and ends at (12.806602, 3.053416); that end lies
+    // 10 sin 1° = 0.174524 from the first side.
+    let tight = [m(10.0, 0.0), m(20.0, 10.0), m(12.806_602, 3.053_416)];
+    assert_eq!(refused(&tight), Ok(0));
 }
 
 /// The curve of the smooth `pieces` through `points`, its chords up to 0.35 from it.
@@ -1184,4 +1222,143 @@ fn the_cells_beside_a_pointed_tip_are_as_long_as_the_caller_chooses() {
     ] {
         assert_eq!(controls(tips), Err(Refused::Settings));
     }
+}
+
+/// The outline of a rectangle 10 wide from radius `inner` and 20 high from height 0, its
+/// corners rounded to radius 1, each quarter circle as eight chords of 11.25 degrees: a path
+/// to each side and each corner, anticlockwise from the bottom side, or from the outer side.
+fn rounded_rectangle(inner: f64, outer_first: bool) -> Vec<Vec<Vec3>> {
+    let (near, far) = (inner, inner + 10.0);
+    let quarter = |r: f64, z: f64, from: f64| -> Vec<Vec3> {
+        let point = |step: u32| {
+            let degrees = from + 11.25 * f64::from(step);
+            let (sin, cos) = det::sin_cos(degrees.to_radians());
+            m(r + cos, z + sin)
+        };
+        (0..=8).map(point).collect()
+    };
+    let mut paths = vec![
+        vec![m(near + 1.0, 0.0), m(far - 1.0, 0.0)],
+        quarter(far - 1.0, 1.0, -90.0),
+        vec![m(far, 1.0), m(far, 19.0)],
+        quarter(far - 1.0, 19.0, 0.0),
+        vec![m(far - 1.0, 20.0), m(near + 1.0, 20.0)],
+        quarter(near + 1.0, 19.0, 90.0),
+        vec![m(near, 19.0), m(near, 1.0)],
+        quarter(near + 1.0, 1.0, 180.0),
+    ];
+    if outer_first {
+        paths.rotate_left(2);
+    }
+    paths
+}
+
+/// How near the curve through the stations of the closed profile `paths` in `segments`
+/// segments comes to the Z axis, sampled at every thousandth of each span. The curve is the
+/// uniform cubic B-spline over the controls, with the weights (1 - t)^3, 3t^3 - 6t^2 + 4,
+/// -3t^3 + 3t^2 + 3t + 1 and t^3, each over 6, of four of them in a row.
+fn sampled_least_radius(paths: &[Vec<Vec3>], segments: usize) -> f64 {
+    let chain = joined(&polylines(paths, true)).unwrap();
+    let section = Section::new(&chain.points, &chain.turns, true, 0.5, segments).unwrap();
+    assert!(!section.sharp.contains(&true));
+    let radii: Vec<f64> = section.controls.iter().map(|control| control.x).collect();
+    let count = radii.len();
+    let mut least = f64::INFINITY;
+    for first in 0..count {
+        let p: Vec<f64> = (0..4).map(|k| radii[(first + k) % count]).collect();
+        for step in 0..1000 {
+            let t = f64::from(step) / 1000.0;
+            let (u, cube) = (1.0 - t, t * t * t);
+            let weights = [
+                u * u * u,
+                3.0 * cube - 6.0 * t * t + 4.0,
+                -3.0 * cube + 3.0 * t * t + 3.0 * t + 1.0,
+                cube,
+            ];
+            let radius: f64 = weights.iter().zip(&p).map(|(w, p)| w * p).sum::<f64>() / 6.0;
+            least = least.min(radius);
+        }
+    }
+    least
+}
+
+#[test]
+fn a_profile_whose_curve_swings_onto_the_axis_between_its_stations_is_refused() {
+    // The rounded rectangle in sixteen segments, as Forms take by default: its lines meet its
+    // arcs along them, so it has no sharp corner, and its stations lie 3.6 apart along 58.3 of
+    // outline. Drawn from the bottom side with the inner side 0.05 from the axis, the curve
+    // through them swings across the axis beside that side; drawn from the outer side it does
+    // even with the inner side 0.2 from the axis. The turn of either would pass through the
+    // axis: both are refused.
+    let ring = about_z(360.0, 16, 16);
+    for (inner, outer_first) in [(0.05, false), (0.2, true)] {
+        let paths = rounded_rectangle(inner, outer_first);
+        let least = sampled_least_radius(&paths, 16);
+        assert!(least < 0.0, "{inner} {outer_first}: {least}");
+        let refused = turn(&paths, &ring).map(|built| poles(&built));
+        assert_eq!(
+            refused,
+            Err(Refused::CurveMeetsAxis),
+            "{inner} {outer_first}"
+        );
+    }
+    // From 2 to 12 the curve stays well clear of the axis whichever way it is drawn, and so does
+    // the curve of the inner side at 0.2 drawn from the bottom side: they turn into rings.
+    for (inner, outer_first) in [(2.0, false), (2.0, true), (0.2, false)] {
+        let paths = rounded_rectangle(inner, outer_first);
+        assert!(sampled_least_radius(&paths, 16) > 0.05);
+        assert_eq!(turn(&paths, &ring).map(|built| poles(&built)), Ok(0));
+    }
+    // More segments keep the curve closer to the outline: in 64 the first one turns too.
+    let paths = rounded_rectangle(0.05, false);
+    assert!(sampled_least_radius(&paths, 64) > 0.0);
+    let finer = turn(&paths, &about_z(360.0, 64, 16)).map(|built| poles(&built));
+    assert_eq!(finer, Ok(0));
+}
+
+#[test]
+fn an_open_profile_whose_curve_swings_across_the_axis_at_a_narrow_neck_is_refused() {
+    // Three chords of 15 from radius 10 in to a neck at radius 1, up it and out again, in
+    // three segments with no sharp corner: the stations are the four points. The ends are
+    // their own controls, and the two between are c with 10 + 4c + c = 6, c = -0.8. Half way
+    // along the neck the curve lies at (10 + 23c + 23c + 10) / 48 = -0.35, across the axis.
+    let neck = |radius: f64, chord: f64| {
+        let across = 10.0 - radius;
+        let up = (chord * chord - across * across).sqrt();
+        assert!(across < chord);
+        vec![
+            m(10.0, 0.0),
+            m(radius, up),
+            m(radius, up + chord),
+            m(10.0, 2.0 * up + chord),
+        ]
+    };
+    let request = Turn {
+        corner_angle: 180.0,
+        ..about_z(360.0, 3, 16)
+    };
+    let narrow = turn(&[neck(1.0, 15.0)], &request).map(|built| poles(&built));
+    assert_eq!(narrow, Err(Refused::CurveMeetsAxis));
+    // At radius 1.5, with chords of 72.5, the controls are c = (9 - 10) / 5 = -0.2, behind the
+    // axis, but the curve comes no nearer than (20 - 46 x 0.2) / 48 = 0.225 to it: it turns.
+    let wider = turn(&[neck(1.5, 72.5)], &request).map(|built| poles(&built));
+    assert_eq!(wider, Ok(0));
+}
+
+#[test]
+fn a_span_of_the_curve_is_measured_where_it_comes_nearest() {
+    // Controls 1, 0, 0, 1: 1/6 - t/2 + t^2/2, at its least 1/24 = 0.041667 half way, where the
+    // two middle controls lie on the axis.
+    assert!(!revolve::dips([1.0, 0.0, 0.0, 1.0], 0.0));
+    assert!(!revolve::dips([1.0, 0.0, 0.0, 1.0], 0.0416));
+    assert!(revolve::dips([1.0, 0.0, 0.0, 1.0], 0.0417));
+    // Controls 1, -0.1, -0.1, 1: 1/12 - 0.55 t + 0.55 t^2, -0.054167 half way.
+    assert!(revolve::dips([1.0, -0.1, -0.1, 1.0], -0.054));
+    assert!(!revolve::dips([1.0, -0.1, -0.1, 1.0], -0.0542));
+    // Controls 2.5, -0.5, 0.5, 3.5: 1/6 - t + 2t^2 - t^3/3, from 1/6 at one station to 5/6 at
+    // the next, is least where 1 - 4t + t^2 = 0, at t = 2 - sqrt 3: 3.5 - 2 sqrt 3 = 0.035898.
+    assert!(!revolve::dips([2.5, -0.5, 0.5, 3.5], 0.0358));
+    assert!(revolve::dips([2.5, -0.5, 0.5, 3.5], 0.0359));
+    // Controls 0, 1, 2, 3: the line 1 + t, nearest at a station; between them it is not.
+    assert!(!revolve::dips([0.0, 1.0, 2.0, 3.0], 1.5));
 }

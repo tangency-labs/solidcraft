@@ -89,12 +89,11 @@ impl RevolveSettings {
         }
     }
 
+    /// Whether each setting is in its range. How many faces the cage has depends on the profile:
+    /// the grids at a pole take fewer than the rings they replace, and a pointed tip and closed
+    /// ends take more, so the cage's faces are counted when it is built.
     pub fn validate(&self) -> Result<()> {
-        if !self.turn(Vec3::ZERO, Vec3::Z).in_range() {
-            return Err(refusal(Refused::Settings));
-        }
-        let sides = self.segments.saturating_mul(self.around);
-        if sides > MAX_CAGE_FACES { Err(too_many("the turn of this profile has", sides)) } else { Ok(()) }
+        if self.turn(Vec3::ZERO, Vec3::Z).in_range() { Ok(()) } else { Err(refusal(Refused::Settings)) }
     }
 
     /// The cage of the profile that `chains` join from `edges`, a prepared source's edges and
@@ -112,8 +111,12 @@ impl RevolveSettings {
     ) -> Result<Cage> {
         self.validate()?;
         let TurnAxis { origin, direction, toward } = *axis;
+        // An edge lies on the axis by the profile's widest radius, as the profile's own points
+        // do, and not by its own length: how many edges draw a line does not matter.
+        let curves = chains.iter().flat_map(|chain| &chain.edges).filter_map(|&(edge, _)| edges.get(edge));
+        let reach = curves.map(|edge| cage_profile::reach_from_axis(&edge.points, origin, direction)).fold(0.0, f64::max);
         let on_axis = |chain: &&Chain| {
-            let lies = |&(edge, _): &(usize, bool)| edges.get(edge).is_some_and(|edge| cage_profile::on_axis(&edge.points, origin, direction));
+            let lies = |&(edge, _): &(usize, bool)| edges.get(edge).is_some_and(|edge| cage_profile::on_axis(&edge.points, origin, direction, reach));
             !chain.edges.is_empty() && chain.edges.iter().all(lies)
         };
         let beside: Vec<&Chain> = chains.iter().filter(|chain| !on_axis(chain)).collect();
@@ -127,12 +130,6 @@ impl RevolveSettings {
         let built = cage_profile::revolved(&paths, toward, &self.turn(origin, direction)).map_err(refusal)?;
         profile_cage::cage(built)
     }
-}
-
-fn too_many(what: &str, faces: usize) -> super::SubdivisionError {
-    bad(&format!(
-        "{what} {faces} cage faces and a Form Revolve takes at most {MAX_CAGE_FACES}: use fewer segments along the profile or around the axis"
-    ))
 }
 
 fn refusal(refused: Refused) -> super::SubdivisionError {
@@ -153,10 +150,13 @@ fn refusal(refused: Refused) -> super::SubdivisionError {
         Refused::OffPlane => bad("the profile must lie in one half-plane beside the axis: keep it on one side of the axis, in a plane through it"),
         Refused::NearAxis => bad("a profile end, or a closed profile, lies just off the axis: put it on the axis or move it clearly away from it"),
         Refused::Touches => bad("the profile may meet the axis only at its ends, or along one whole side of a closed profile"),
+        Refused::CurveMeetsAxis => bad("the curve through the profile's points swings onto or across the axis: use more segments along the profile"),
         Refused::TwoPoles => bad("a profile that meets the axis at both ends needs at least 3 segments"),
         Refused::PoleCaps => bad("closed ends need a profile that stays off the axis: turn Close ends off, or make a full turn"),
         Refused::Settle => bad("the controls near the axis did not settle: change the segment counts"),
-        Refused::Faces(faces) => too_many("this turn has", faces),
+        Refused::Faces(faces) => bad(&format!(
+            "this turn has {faces} cage faces and a Form Revolve takes at most {MAX_CAGE_FACES}: use fewer segments along the profile or around the axis"
+        )),
         other => profile_cage::refusal(other),
     }
 }
@@ -497,21 +497,49 @@ mod tests {
         let whole = chain(&[(0, true)], false);
         // A sleeve of 15 by 125 is 1875 faces, and of 15 by 126 is 1890.
         let sleeve = |segments, around| RevolveSettings { segments, around, ..Default::default() };
-        assert!(sleeve(15, 125).validate().is_ok());
         assert_eq!(about_z(&sleeve(15, 125), &line, std::slice::from_ref(&whole)).unwrap().faces.len(), 1875);
-        let refused = message(sleeve(15, 126).validate().map(|()| Cage::default()));
-        assert!(refused.contains("the turn of this profile has 1890 cage faces"), "{refused}");
+        let refused = message(about_z(&sleeve(15, 126), &line, std::slice::from_ref(&whole)));
+        assert!(refused.contains("this turn has 1890 cage faces"), "{refused}");
         assert!(
             refused.contains("a Form Revolve takes at most 1875") && refused.contains("fewer segments along the profile or around the axis"),
             "{refused}"
         );
-        assert_eq!(message(about_z(&sleeve(15, 126), &line, std::slice::from_ref(&whole))), refused);
         // A cone of 14 by 125: the profile meets the axis, so 125 around is raised to 128, and the
         // pointed tip takes more stations: more faces than the 1750 asked for.
         let cone = [edge("cone", &[[0.0, 0.0], [10.0, 0.0], [0.0, 20.0]])];
-        assert!(sleeve(14, 125).validate().is_ok());
-        let refused = message(about_z(&sleeve(14, 125), &cone, &[whole]));
+        let refused = message(about_z(&sleeve(14, 125), &cone, std::slice::from_ref(&whole)));
         assert!(refused.contains("this turn has") && refused.contains("at most 1875"), "{refused}");
+        // A ball of 32 by 64 has fewer faces than the 2048 asked for: the rings stop 8 stations
+        // short of each pole, 16 segments of 64 rings make 1024 quads, and each pole takes a
+        // grid of four quarters of 8 by 8, 256 quads: 1536 in all.
+        assert_eq!(about_z(&sleeve(32, 64), &[half_circle()], &[whole]).unwrap().faces.len(), 1536);
+    }
+
+    #[test]
+    fn a_profile_close_beside_the_axis_is_kept_however_many_edges_draw_it() {
+        // A line at radius 0.005 from height 0 to 10000, as one edge and as four in a row, with
+        // the axis drawn beside it from 5 below to 5 above: the line is the profile both ways,
+        // and the axis is left out. A curve lies on the axis within a millionth of the profile's
+        // widest radius, or 0.0000001 when that is less, as here; the line lies 50000 times as
+        // far from it.
+        let settings = RevolveSettings::default();
+        let line = |from: f64, to: f64| edge("line", &[[0.005, from], [0.005, to]]);
+        let drawn = edge("axis", &[[0.0, -5.0], [0.0, 10005.0]]);
+        let whole = [line(0.0, 10000.0), drawn.clone()];
+        let split = [line(0.0, 2500.0), line(2500.0, 5000.0), line(5000.0, 7500.0), line(7500.0, 10000.0), drawn];
+        let axis_line = chain(&[(1, true)], false);
+        let one = about_z(&settings, &whole, &[chain(&[(0, true)], false), axis_line]).unwrap();
+        let four = about_z(&settings, &split, &[chain(&[(0, true), (1, true), (2, true), (3, true)], false), chain(&[(4, true)], false)]).unwrap();
+        // Sixteen rings of the 17 stations of a sheet that goes once round.
+        assert_eq!((one.points.len(), one.faces.len()), (16 * 17, 16 * 16));
+        assert_eq!(four.faces, one.faces);
+        assert!(four.points.iter().zip(&one.points).all(|(a, b)| a.dist(*b) < 1e-9));
+        // Beside the half circle of radius 10 the axis may be drawn up to 0.00001 off: at
+        // 0.000005 it is left out, and at 0.00002 it is a second run beside the axis.
+        let beside = |off: f64| [half_circle(), edge("axis", &[[off, -5.0], [off, 25.0]])];
+        let arc_and_axis = [chain(&[(0, true)], false), chain(&[(1, true)], false)];
+        assert!(about_z(&settings, &beside(5e-6), &arc_and_axis).is_ok());
+        assert!(message(about_z(&settings, &beside(2e-5), &arc_and_axis)).contains("2 separate runs"));
     }
 
     #[test]
