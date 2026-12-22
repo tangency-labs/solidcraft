@@ -2483,6 +2483,57 @@ fn a_round_swallowing_a_split_strip_stops_at_the_picked_spans() {
     }
 }
 
+/// The two notches end at different heights, so one pick is longer. The cut
+/// takes all of the longer one, less what the other notch already took of
+/// its section, and the spans past the notches stay sharp.
+#[test]
+fn a_round_swallowing_a_strip_notched_unevenly_takes_the_longer_pick() {
+    use solidcore_ops::PointClass::{Inside, Outside};
+    use solidcore_ops::{boolean::boolean, BooleanOp::Subtract};
+    all_fixes();
+    // The areas of the side and the top notch in the block's section, both
+    // wholly within the part the round takes.
+    let notched = [0.0112, 0.0262];
+    for (longer, pick, reverse) in [
+        (0, 5., false),
+        (0, 5., true),
+        (1, 5., false),
+        (1, 5., true),
+        (0, 15., false),
+        (1, 15., true),
+    ] {
+        let mut z = [[8., 12.]; 2];
+        z[longer][usize::from(pick > 10.)] += if pick > 10. { -0.2 } else { 0.2 };
+        let [top, side] = z;
+        let b = prism(
+            &[(0., 0.), (20., 0.), (20., 20.), (0.2, 20.), (0., 19.8)],
+            20.,
+        );
+        let top = make_box([0.16, 19.91, top[0]], [0.3, 0.2, top[1] - top[0]]).unwrap();
+        let side = make_box([-0.08, 19.70, side[0]], [0.16, 0.2, side[1] - side[0]]).unwrap();
+        let b = boolean(b, top, Subtract).unwrap().unwrap();
+        let b = boolean(b, side, Subtract).unwrap().unwrap();
+        let before = b.volume(1e-12).unwrap();
+        let mut edges = [edge_at(&b, [0.2, 20., pick]), edge_at(&b, [0., 19.8, pick])];
+        if reverse {
+            edges.reverse();
+        }
+        let label = format!("longer {longer} pick {pick} reversed {reverse}");
+        blend(&b, Blend::Round, &edges, &[1., 1.], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{label}");
+        let at = |z| b.classify_point([0.2, 19.8, z]).unwrap();
+        assert_eq!([at(pick), at(20. - pick)], [Outside, Inside], "{label}");
+        let section = strip_blends_taken(0.2, 1., false);
+        let want = 8. * section + 0.2 * (section - notched[longer]);
+        let got = before - b.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-9 * want,
+            "{label} removed {got} vs {want}"
+        );
+    }
+}
+
 /// One cut over opposite picks would also take both unpicked spans, and no
 /// cut can take one pick without the other's strip. The round is refused
 /// and the solid kept.
@@ -2556,5 +2607,56 @@ fn a_chamfer_wider_than_a_low_step_keeps_its_foot_or_keeps_main_s_shelf_rolled_p
                 "{label}: volume {got} vs {want}"
             );
         }
+    }
+}
+
+/// The same chamfer keeping the foot of a low step, where a notch splits the
+/// step's top edge. It takes `d h / 2` along the picked span only, and the
+/// span past the notch stays sharp.
+#[test]
+fn a_chamfer_keeping_a_low_step_s_foot_stops_at_a_notch() {
+    use solidcore_ops::PointClass::{Inside, Outside};
+    use solidcore_ops::{boolean::boolean, BooleanOp::Subtract};
+    all_fixes();
+    let (h, d) = (0.2, 1.0);
+    for pick in [4., 16.] {
+        let b = prism(
+            &[
+                (0., 0.),
+                (20., 0.),
+                (20., 10.),
+                (10., 10.),
+                (10., 10. + h),
+                (0., 10. + h),
+            ],
+            20.,
+        );
+        let notch = make_box([9.5, 9.5, 8.], [1., 1., 4.]).unwrap();
+        let b = boolean(b, notch, Subtract).unwrap().unwrap();
+        let before = b.volume(1e-12).unwrap();
+        let e = edge_at(&b, [10., 10. + h, pick]);
+        let options = BlendOptions {
+            edge_overflow: EdgeOverflow::KeepEdges,
+            ..BlendOptions::default()
+        };
+        blend_with(
+            &b,
+            Blend::Chamfer,
+            &[e],
+            &[d],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap_or_else(|e| panic!("pick {pick}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "pick {pick}");
+        let at = |z| b.classify_point([9.9, 10.15, z]).unwrap();
+        assert_eq!([at(pick), at(20. - pick)], [Outside, Inside], "pick {pick}");
+        let want = 8. * 0.5 * d * h;
+        let got = before - b.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-9 * before,
+            "pick {pick} removed {got} vs {want}"
+        );
     }
 }

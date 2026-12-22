@@ -1546,25 +1546,43 @@ impl RunOut {
 
     /// The two picks on a strip need not run in the same direction. Put
     /// their limits in the frame of the corner's prism. It has to carry
-    /// both ([`RunOut::covers_picks`]).
+    /// both ([`RunOut::covers_picks`]), so an unpicked span past the longer
+    /// pick stops it at that pick's end, whichever line it is on.
     fn limit_to_strip(&mut self, edges: [&StraightWedge; 2], runs: [&Self; 2]) {
         let along = self.x.cross(self.y);
         let at = |p: Point3| (p - self.origin).dot(along);
-        self.strip_stops = Some(runs.map(|run| {
-            let mut line = run.line_stops();
-            for stop in line.stops.iter_mut().flatten() {
-                stop.end = at(line.origin) + line.along.dot(along) * stop.end;
-            }
-            if line.along.dot(along) < 0. {
-                line.stops.reverse();
-            }
-            line
-        }));
-        let ends = edges.map(|w| [at(w.start), at(w.end)]);
-        let [from, to] = &mut self.picks;
-        for t in ends.into_iter().flatten() {
-            (*from, *to) = (from.min(t), to.max(t));
+        let [mut from, mut to] = self.picks;
+        for t in edges.iter().flat_map(|w| [at(w.start), at(w.end)]) {
+            (from, to) = (from.min(t), to.max(t));
         }
+        let tolerance = self.tolerance;
+        let limited = |mut line: LineStops| {
+            let place = |t: f64| at(line.origin) + line.along.dot(along) * t;
+            // Each stop's end, and the near end of the span it is for.
+            let [before, after] = line.stops;
+            let mut ends = [
+                before.map(|s| (s, place(s.end), place(s.range[1]))),
+                after.map(|s| (s, place(s.end), place(s.range[0]))),
+            ];
+            if line.along.dot(along) < 0. {
+                ends.reverse();
+            }
+            let [before, after] = ends;
+            line.stops = [
+                before.map(|(s, end, near)| Stop {
+                    end: if near <= from + tolerance { from } else { end },
+                    ..s
+                }),
+                after.map(|(s, end, near)| Stop {
+                    end: if near >= to - tolerance { to } else { end },
+                    ..s
+                }),
+            ];
+            line
+        };
+        self.stops = limited(self.line_stops()).stops;
+        self.strip_stops = Some(runs.map(|run| limited(run.line_stops())));
+        self.picks = [from, to];
     }
 
     /// Whether the prism over `[from, to]` takes every pick it is for. Which
@@ -1584,8 +1602,9 @@ impl RunOut {
 
     /// The same run with the edges of loose solids on its line as stops
     /// too: for a fill whose through run was built and welds such a solid.
-    /// It still covers its whole pick. `None` where no such edge changes
-    /// its stops, and for a run already stopped so.
+    /// Where such an edge overlaps the pick it no longer covers it
+    /// ([`RunOut::covers_picks`]). `None` where no such edge changes its
+    /// stops, and for a run already stopped so.
     #[must_use]
     pub fn short_of_loose(&self) -> Option<Self> {
         self.loose_stops.map(|stops| Self {
