@@ -74,21 +74,25 @@ it with how long that feature took to build (the kernel keeps no time per face).
 its own setting, as with Component Colors. Scripts and agents use `inspect.surface_types` to turn
 it on or off and `inspect.face_kernel_info` for the same data.
 
-**Quick measurement** (off by default; turn it on under Preferences › Interface): with edges,
-faces, sketch curves or points selected, the view's bottom right corner, above History, shows
-what they measure: an edge's length (Ø and R for a round one), a face's area and perimeter, a point's
-position, two items' distance and angle, several edges' or faces' total. A click copies it. The Measure tool
-(I) does more. With its **Spacing of several holes** option ticked, three or more round edges or
+**Quick measurement** shows the size of your selection in the bottom right corner of the view,
+above History. It is off by default. To turn it on, open Measure (**I**), tick
+**Quick measurement on selection** and close Measure. You can also use **Display › Show › Quick measurement**
+on the navigation bar, press **S** and search for **Quick Measurement**, or use
+**Preferences › Graphics › In the view › Quick measurement**. All four controls change the same setting.
+
+Select an edge for its length, a circle for its diameter and radius, a face for its area and
+perimeter, or a point for its position. Select two items for their distance or angle. Click the
+readout to copy it. For a distance, the click also shows or hides the X, Y and Z offsets.
+
+The Measure tool (**I**) does more. With its **Spacing of several holes** option ticked, three or more round edges or
 holes measure together: the gap between each neighbouring pair in order along the row, the span,
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
 
-To measure the total length of a mixed chain of three or more lines, arcs or other sketch curves,
-turn on Quick measurement, then add the curves to the selection with Shift-click. The readout
-shows their count and combined length, including arc lengths, and updates as the selection changes.
-The curves need not be connected. Selecting only faces or sketch regions instead totals their area.
-For one or two items, use the readout or the Measure tool (I); two items show their distance and
-angle rather than a cumulative path length.
+With Quick measurement on, Shift-click two or more edges or sketch curves to see their count
+and combined length, including arc lengths. The curves need not be connected. Two edges also
+show their distance or angle when available. Selecting three or more faces or sketch regions
+shows their total area.
 
 **Scale bar** (off by default; turn it on in the View menu at the right end of the navigation bar): the view's
 bottom left corner shows a bar and the length it stands for, such as `20 mm`. The length is a round
