@@ -1205,11 +1205,7 @@ mod tests {
     #[test]
     fn a_closed_surface_body_round_trips_through_step_and_writes_iges_closed_shell() {
         let solid = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
-        let mut rec = solid.record().clone();
-        for reg in rec.regions.iter_mut().skip(1) {
-            reg.void = true;
-        }
-        let surface = Body::from_record(rec).unwrap();
+        let surface = solid.as_closed_surface().unwrap();
         assert!(surface.is_surface(), "all-void closed shell must be a surface");
 
         let step = step_export_bodies(&[ExportBody { name: "Hull".into(), body: &surface, color: None }], &StepHeader::default()).unwrap();
