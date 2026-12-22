@@ -9420,6 +9420,38 @@ pub fn fillet_variable_from_section(
     )
 }
 
+/// The path and law intervals of an open variable fillet, in order from the end
+/// nearest `start`. The input edges are record indices. Each span indexes `edges`.
+///
+/// # Errors
+/// [`Error::Argument`] for missing edges or a nonfinite start, [`Error::Unsupported`]
+/// for an unsuitable chain, or the kernel's measurement error.
+pub fn fillet_chain_spans(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    start: [f64; 3],
+) -> Result<Vec<solidcore::blend::fillet_law::RadiusSpan>> {
+    if edges.is_empty() || start.iter().any(|x| !x.is_finite()) {
+        return Err(Error::Argument);
+    }
+    read_body("fillet_chain_spans", body, |k, b| {
+        let mut ids = Vec::new();
+        for &i in edges {
+            let Some(&e) = order.edges.get(i).filter(|e| b.edge_list().contains(e)) else {
+                return Ok(Err(Error::Argument));
+            };
+            ids.push(e);
+        }
+        let [x, y, z] = start;
+        Ok(
+            FilletLaw::chain_spans(k, b, &ids, Vec3::new(x, y, z))?.ok_or(Error::Unsupported(
+                "a radius law needs one open tangent chain",
+            )),
+        )
+    })?
+}
+
 /// The edges of `body` at native edge-list indices `edges`, one tangent chain, rounded in one
 /// pass with one radius law along the whole chain: the law of [`fillet_variable`] running from
 /// the chain's end nearest `start` (0) to its other end (1), each edge taking the part of it

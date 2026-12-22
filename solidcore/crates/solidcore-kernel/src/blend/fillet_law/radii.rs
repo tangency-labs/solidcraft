@@ -5,7 +5,7 @@
 //! Not upstream: the fork's C API builds the same curve for its variable fillet
 //! (`law_along`). No recursion.
 
-use super::{FilletLaw, FilletLawKind};
+use super::{FilletLaw, FilletLawKind, RadiusSpan};
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
@@ -108,6 +108,37 @@ impl FilletLaw {
         knots: &[f64],
         radii: &[f64],
     ) -> Result<Option<Vec<Self>>> {
+        let Some(spans) = Self::chain_spans(k, b, edges, start)? else {
+            return Ok(None);
+        };
+        let mut laws: Vec<Option<Self>> = vec![None; edges.len()];
+        for RadiusSpan {
+            index: i,
+            reversed,
+            interval: [from, to],
+        } in spans
+        {
+            let mut law = Self::of_radii(degree, knots, radii, reversed)?;
+            law.edge_map = chain_law_map(from, to, reversed)?;
+            if let Some(slot) = laws.get_mut(i) {
+                *slot = Some(law);
+            }
+        }
+        Ok(laws.into_iter().collect())
+    }
+
+    /// The path and parameter intervals used by [`Self::chain_of_radii`]. A position
+    /// measured on an edge must use its share of the joined curve, which can differ
+    /// from its share of the physical length. Returns `None` for an unsuitable chain.
+    ///
+    /// # Errors
+    /// Those of reading the edges, their lengths and their endpoint speeds.
+    pub fn chain_spans(
+        k: &Kernel,
+        b: &Brep,
+        edges: &[EdgeId],
+        start: Vec3,
+    ) -> Result<Option<Vec<RadiusSpan>>> {
         let Some(path) = chain_path(b, edges, start)? else {
             return Ok(None);
         };
@@ -159,7 +190,7 @@ impl FilletLaw {
                 "chain parameter total is not finite and positive",
             ));
         }
-        let mut laws: Vec<Option<Self>> = vec![None; edges.len()];
+        let mut spans = Vec::new();
         let mut run = 0.0;
         for (n, (&(i, reversed), &length)) in path.iter().zip(&lengths).enumerate() {
             let from = run / total;
@@ -170,13 +201,13 @@ impl FilletLaw {
             } else {
                 run / total
             };
-            let mut law = Self::of_radii(degree, knots, radii, reversed)?;
-            law.edge_map = chain_law_map(from, to, reversed)?;
-            if let Some(slot) = laws.get_mut(i) {
-                *slot = Some(law);
-            }
+            spans.push(RadiusSpan {
+                index: i,
+                reversed,
+                interval: [from, to],
+            });
         }
-        Ok(laws.into_iter().collect())
+        Ok(Some(spans))
     }
 }
 

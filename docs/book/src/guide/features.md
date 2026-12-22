@@ -482,8 +482,16 @@ which end is the start. Click **Add Mid Radius** for each intermediate radius an
 - **Point** follows an earlier construction point. SolidCraft uses the nearest point
   on the edge, so the construction point can lie off the edge.
 
-Each radius needs a distinct position between the ends. For a tangent chain of several
-edges, use fractions or turn off **Tangent Chain** to measure each edge separately.
+With **Tangent Chain** on, distances follow the entire open chain from one end,
+including the lengths of any arcs. **Point** looks for the nearest place across all
+the edges. **Swap Ends** measures from the other end, even if you selected a middle
+edge. A radius can sit at a join. Each position must be distinct and between the two
+outer ends. On a closed loop the fillet uses just the selected edge.
+
+For example, after a 90 mm straight edge and a quarter circle of radius 10 mm,
+a distance of 120 mm places the radius about 14.29 mm along the next edge.
+Turn off **Tangent Chain** to measure each selected edge separately.
+
 **Smooth radius change** blends the changes in radius smoothly between positions.
 
 For a 10 × 20 × 30 mm box, this command rounds the top edge at x = 10 mm.

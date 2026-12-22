@@ -783,9 +783,34 @@ impl FilletStation {
 
 /// Keep adding halfway to the end while there is room. Near the end use the widest gap, so
 /// another click never silently puts two radii at the last editable fraction.
-fn next_fillet_fraction(stations: &[FilletStation]) -> f64 {
+fn next_fillet_fraction(session: &Session, picks: &[Sel], stations: &[FilletStation], chain: bool, swap: bool, smooth: bool) -> f64 {
     let mut positions = vec![0.0];
-    positions.extend(stations.iter().map(|s| s.fraction).filter(|t| *t > 0.0 && *t < 1.0));
+    let mut distances = Vec::new();
+    let mut guides = Vec::new();
+    for s in stations {
+        match s.by {
+            0 if s.fraction > 0.0 && s.fraction < 1.0 => positions.push(s.fraction),
+            1 => distances.extend(crate::length_input::eval(&session.doc, &s.distance, ValueKind::Length).ok()),
+            2 => guides.extend(point_of_pick(session, &s.point, s.point.parse().ok())),
+            _ => {}
+        }
+    }
+    // Only measure on Add, and only for active physical positions. As in the
+    // command, the first selected edge determines the start for the set.
+    if !distances.is_empty() || !guides.is_empty() {
+        let world = crate::open_meshing::session_world(session);
+        let mut start = None;
+        for pick in picks {
+            let Sel::Edge { body, index, point } = pick else { continue };
+            let Some(body) = world.body(body) else { continue };
+            if start.is_none() {
+                start = body.blend_ends(*index, *point, chain).map(|[a, b]| if swap { b } else { a });
+            }
+            if let Some(from) = start {
+                positions.extend(body.fillet_fractions(*point, from, chain, smooth, &distances, &guides));
+            }
+        }
+    }
     positions.sort_by(f64::total_cmp);
     let last = positions.last().copied().unwrap_or_default();
     let candidate = ((last + 1.0) * 0.5).min(0.99);
@@ -805,6 +830,8 @@ fn variable_fillet_rows(
     radius: &str,
     stations: &mut Vec<FilletStation>,
     editing: Option<u64>,
+    picks: &[Sel],
+    chain: bool,
 ) -> bool {
     let prior_swap = extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
     let mut swap = prior_swap;
@@ -889,7 +916,8 @@ fn variable_fillet_rows(
         stations.push(FilletStation { radius: radius.to_owned(), ..Default::default() });
     }
     if let Some(i) = stations.iter().position(|s| s.by == 0 && s.fraction == 0.0) {
-        let t = next_fillet_fraction(stations);
+        let along = extra.get("tangent_chain").and_then(Value::as_bool).unwrap_or(chain);
+        let t = next_fillet_fraction(session, picks, stations, along, swap, smooth);
         if let Some(s) = stations.get_mut(i) {
             s.fraction = t;
         }
@@ -1535,6 +1563,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     radius,
                     &mut d.mode_drafts.fillet_stations,
                     d.editing.map(|(id, _)| id),
+                    selection::items(&d.inputs, 0),
+                    *chain,
                 );
             }
         }
@@ -4613,6 +4643,24 @@ mod tests {
         assert_eq!(parameters(&h)["mid"], original["mid"]);
         choose(&mut h, "ui.fillet_position_by", "pattern.start_distance");
         assert_eq!(parameters(&h)["mid"][0][0], json!({"distance":"3 mm"}));
+    }
+
+    #[test]
+    fn variable_fillet_skips_a_midpoint_occupied_by_a_distance_or_guide() {
+        for position in [json!({"distance":"5 mm"}), json!({"construct_point":"Guide"})] {
+            let mut h = Harness::new();
+            h.call("ui.resize", json!({"width":1400,"height":1000}));
+            sample(&mut h);
+            h.app.run("construct.point.vertex", json!({"point":{"point":[5,0,5]},"name":"Guide"})).unwrap();
+            h.app.session.selection = vec![edge_sel(&h.app.session, Vec3::new(5.0, 0.0, 5.0)).unwrap()];
+            h.step(&json!({"start":"solid.fillet"})).unwrap();
+            h.frames(4);
+            choose(&mut h, "Type", "Variable radius");
+            h.app.dialog.as_mut().unwrap().extra.insert("mid".into(), json!([[position, "2 mm"]]));
+            h.frames(3);
+            h.step(&json!({"widget":"Add Mid Radius"})).unwrap();
+            assert_eq!(parameters(&h)["mid"][1][0], json!(0.75));
+        }
     }
 
     #[test]

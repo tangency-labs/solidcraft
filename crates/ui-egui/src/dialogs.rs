@@ -11365,9 +11365,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     return Err(tr!("ui.fillet_select_point").to_owned());
                 }
                 if matches!(style, Some("variable" | "spline")) {
-                    // The start radius goes at one end of the first edge (Swap Ends: the other).
+                    // Swap Ends uses the two outer ends of an open tangent chain.
+                    let along = d.extra.get("tangent_chain").and_then(Value::as_bool).unwrap_or(*chain);
                     let ends = sels(d, 0).iter().find_map(|x| match x {
-                        Sel::Edge { body, index, .. } => st.body(body)?.blend_ends(*index),
+                        Sel::Edge { body, index, point } => st.body(body)?.blend_ends(*index, *point, along),
                         _ => None,
                     });
                     let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
@@ -14704,7 +14705,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
             }
             // Non-constant fillets restore their section and sizing controls.
-            if let FeatureKind::Fillet { style, .. } = &f.kind {
+            if let FeatureKind::Fillet { style, tangent_chain, .. } = &f.kind {
                 match style {
                     FilletStyle::Constant => {}
                     FilletStyle::Curvature => {
@@ -14746,7 +14747,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         }
                         // The start is the nearer end even after the edge changes length.
                         let ends = edges.first().and_then(|p| edge_pick(0, p.0)).and_then(|x| match x {
-                            Sel::Edge { body, index, .. } => crate::open_meshing::session_world(s).body(&body)?.blend_ends(index),
+                            Sel::Edge { body, index, point } => {
+                                crate::open_meshing::session_world(s).body(&body)?.blend_ends(index, point, *tangent_chain)
+                            }
                             _ => None,
                         });
                         let swapped = ends.is_some_and(|[a, b]| b.dist(start.0) < a.dist(start.0));

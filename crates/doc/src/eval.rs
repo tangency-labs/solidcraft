@@ -820,8 +820,19 @@ impl ModelBody {
 
     /// The two possible starts of a variable fillet, in the same order used to
     /// locate a distance or construction point when the feature rebuilds.
-    pub fn blend_ends(&self, edge: usize) -> Option<[Vec3; 2]> {
-        blend_ends(&self.body.edge_exact(edge)?)
+    pub fn blend_ends(&self, edge: usize, pick: Vec3, chain: bool) -> Option<[Vec3; 2]> {
+        fillet_ends(&self.body, edge, pick, chain)
+    }
+
+    /// The spline positions already occupied by the dialog's distances and guides.
+    /// Ignore unfinished entries here. The feature validates them on submission.
+    pub fn fillet_fractions(&self, pick: Vec3, start: Vec3, chain: bool, smooth: bool, distances: &[f64], guides: &[Vec3]) -> Vec<f64> {
+        let along = chain
+            && kernel::tangent_chain_edges(&self.body, &[pick]).is_ok_and(|edges| edges.len() > 1)
+            && matches!(kernel::tangent_chain_closes(&self.body, pick), Ok(false));
+        let Ok((path, length)) = RadiusEdge::path(&self.body, pick, start, along) else { return Vec::new() };
+        let projected = guides.iter().filter_map(|&p| RadiusEdge::project(&path, &self.body, p).ok());
+        distances.iter().copied().chain(projected).filter_map(|d| RadiusEdge::fraction(&path, length, d, smooth).ok()).collect()
     }
 
     /// The display edges a Fillet or Chamfer with tangent propagation rounds from display edge
@@ -1604,6 +1615,24 @@ fn blend_ends(edge: &kernel::api::EdgeExact) -> Option<[Vec3; 2]> {
     Some([a?, b?])
 }
 
+/// Swap Ends must reach both ends even if the picked edge is in the middle.
+/// Keep the original start choice, the chain end nearest the picked curve's start.
+fn fillet_ends(body: &Body, edge: usize, pick: Vec3, chain: bool) -> Option<[Vec3; 2]> {
+    let ends = blend_ends(&body.edge_exact(edge)?)?;
+    if !chain {
+        return Some(ends);
+    }
+    let edges = kernel::tangent_chain_edges(body, &[pick]).ok()?;
+    if edges.len() < 2 || kernel::tangent_chain_closes(body, pick).ok()? {
+        return Some(ends);
+    }
+    let path = kernel::fillet_chain_spans(body, &edges, ends[0]).ok()?;
+    let (first, last) = (path.first()?, path.last()?);
+    let [a, b] = blend_ends(&body.edge_exact(first.edge)?)?;
+    let [c, d] = blend_ends(&body.edge_exact(last.edge)?)?;
+    Some([if first.reversed { b } else { a }, if last.reversed { c } else { d }])
+}
+
 /// A construction point follows its feature until the blend is evaluated. Copies
 /// then move the resolved point with the picked edge and the start end.
 #[derive(Clone, Copy)]
@@ -1660,7 +1689,7 @@ impl<'a> BlendInputs<'a> {
         let mut points = vec![(0.0, ends[0]), (1.0, ends[1])];
         for &(at, r) in &self.mid {
             let MidPosition::Fraction(t) = at else {
-                return Ok(RadiusLaw::PerEdge { mid: &self.mid, ends, smooth });
+                return Ok(RadiusLaw::Measured { mid: &self.mid, ends, smooth });
             };
             points.push((t, r));
         }
@@ -1669,78 +1698,135 @@ impl<'a> BlendInputs<'a> {
 }
 
 /// A law given by fractions or spline controls is shared. A physical distance
-/// or point needs each edge as it stands when the blend reaches it.
+/// or point needs the exact edge or chain as it stands when the blend reaches it.
 enum RadiusLaw<'a> {
     Shared(kernel::RadiusSpline),
-    PerEdge { mid: &'a [(MidPosition, f64)], ends: [f64; 2], smooth: bool },
+    Measured { mid: &'a [(MidPosition, f64)], ends: [f64; 2], smooth: bool },
+}
+
+/// A trimmed edge in traversal order. The physical distance along the chain
+/// and the parameter of its radius spline need not advance at the same rate.
+struct RadiusEdge {
+    span: kernel::api::op_values::FilletChainSpan,
+    exact: kernel::api::EdgeExact,
+    offset: f64,
+    length: f64,
+}
+
+fn unmeasured_radius() -> DocError {
+    DocError::Invalid("cannot measure the fillet path for an intermediate radius".into())
+}
+
+impl RadiusEdge {
+    fn path(body: &Body, pick: Vec3, start: Vec3, along_chain: bool) -> Result<(Vec<Self>, f64)> {
+        let spans = if along_chain {
+            kernel::fillet_chain_spans(body, &kernel::tangent_chain_edges(body, &[pick])?, start)?
+        } else {
+            let indices = kernel::blend_edges(body, &[pick])?;
+            let &[edge] = indices.as_slice() else { return Err(unmeasured_radius()) };
+            let [a, b] = body.edge_exact(edge).as_ref().and_then(blend_ends).ok_or_else(unmeasured_radius)?;
+            let reversed = cad_geom::vec_geom::nearest_point([(false, a), (true, b)], start).ok_or_else(unmeasured_radius)?;
+            vec![kernel::api::op_values::FilletChainSpan { edge, reversed, interval: [0.0, 1.0] }]
+        };
+        let mut path = Vec::new();
+        let mut offset = 0.0;
+        for span in spans {
+            let exact = body.edge_exact(span.edge).ok_or_else(unmeasured_radius)?;
+            let length = kernel::curves::arc_length(exact.parameters(), Some(exact.interval)).map_err(|_| unmeasured_radius())?;
+            if !(length.is_finite() && length > 0.0 && exact.interval[1] > exact.interval[0]) {
+                return Err(unmeasured_radius());
+            }
+            path.push(Self { span, exact, offset, length });
+            offset += length;
+        }
+        Ok((path, offset))
+    }
+
+    fn straight(&self) -> bool {
+        matches!(self.exact.parameters(), kernel::api::record::brep::Curve::Line { .. })
+    }
+
+    /// Compare the feet on all trimmed members, including their common vertices.
+    fn project(path: &[Self], body: &Body, point: Vec3) -> Result<f64> {
+        let mut feet = Vec::new();
+        for edge in path {
+            let foot = kernel::edge_closest_point(body, edge.span.edge, point)?.ok_or_else(unmeasured_radius)?;
+            feet.push(((edge, foot), foot));
+        }
+        let (edge, foot) = cad_geom::vec_geom::nearest_point(feet, point).ok_or_else(unmeasured_radius)?;
+        let [a, b] = blend_ends(&edge.exact).ok_or_else(unmeasured_radius)?;
+        let (first, last) = if edge.span.reversed { (b, a) } else { (a, b) };
+        let tol = solidcraft_geom::LINEAR_TOL;
+        let along = if foot.dist(first) <= tol {
+            0.0
+        } else if foot.dist(last) <= tol {
+            edge.length
+        } else if edge.straight() {
+            foot.dist(first)
+        } else {
+            let curve = edge.exact.parameters();
+            let [lo, hi] = edge.exact.interval;
+            let t = kernel::curves::closest_point(curve, foot.into(), tol)
+                .map_err(|_| unmeasured_radius())?
+                .filter(|q| q.distance <= tol && lo < q.parameter && q.parameter < hi)
+                .ok_or_else(unmeasured_radius)?
+                .parameter;
+            let interval = if edge.span.reversed { [t, hi] } else { [lo, t] };
+            kernel::curves::arc_length(curve, Some(interval)).map_err(|_| unmeasured_radius())?
+        };
+        Ok(edge.offset + along)
+    }
+
+    fn fraction(path: &[Self], length: f64, distance: f64, smooth: bool) -> Result<f64> {
+        if !(distance > 0.0 && distance < length) {
+            return Err(DocError::Invalid(format!("place each intermediate radius strictly between 0 and {} mm from the start", show_mm(length))));
+        }
+        let edge = path.iter().find(|e| distance <= e.offset + e.length).ok_or_else(unmeasured_radius)?;
+        edge.position(distance, smooth)
+    }
+
+    fn position(&self, distance: f64, smooth: bool) -> Result<f64> {
+        let [from, to] = self.span.interval;
+        if distance == self.offset + self.length {
+            return Ok(to);
+        }
+        // Smooth laws run by arc length. A slope break uses the edge's own
+        // parameter, which need not be uniform even on a circle.
+        let local = distance - self.offset;
+        let u = if smooth || self.straight() {
+            local / self.length
+        } else {
+            let [lo, hi] = self.exact.interval;
+            let t = kernel::curves::point_at_arc_length(self.exact.parameters(), Some([lo, hi]), self.span.reversed, local)
+                .map_err(|_| unmeasured_radius())?
+                .parameter;
+            if self.span.reversed { (hi - t) / (hi - lo) } else { (t - lo) / (hi - lo) }
+        };
+        Ok(from + (to - from) * u)
+    }
 }
 
 impl RadiusLaw<'_> {
-    fn on_edge(&self, body: &Body, pick: Vec3, start: Vec3, along_chain: bool) -> Result<std::borrow::Cow<'_, kernel::RadiusSpline>> {
-        use kernel::curves::{arc_length, closest_point, point_at_arc_length};
+    fn on_path(&self, body: &Body, pick: Vec3, start: Vec3, along_chain: bool) -> Result<std::borrow::Cow<'_, kernel::RadiusSpline>> {
         let (mid, ends, smooth) = match self {
             Self::Shared(law) => return Ok(std::borrow::Cow::Borrowed(law)),
-            Self::PerEdge { mid, ends, smooth } => (*mid, *ends, *smooth),
+            Self::Measured { mid, ends, smooth } => (*mid, *ends, *smooth),
         };
-        if along_chain {
-            return Err(DocError::Invalid(
-                "a distance or construction point needs one edge at a time: turn off Tangent Chain or use fractions".into(),
-            ));
-        }
-        let missing = || DocError::Invalid("cannot measure the picked edge for an intermediate radius".into());
-        let indices = kernel::blend_edges(body, &[pick])?;
-        let &[edge] = indices.as_slice() else { return Err(missing()) };
-        let exact = body.edge_exact(edge).ok_or_else(missing)?;
-        let curve = exact.parameters();
-        let straight = matches!(curve, kernel::api::record::brep::Curve::Line { .. });
-        let [lo, hi] = exact.interval;
-        let length = arc_length(curve, Some(exact.interval)).map_err(|_| missing())?;
-        if !(length.is_finite() && length > 0.0 && hi > lo) {
-            return Err(missing());
-        }
-        let [a, b] = blend_ends(&exact).ok_or_else(missing)?;
-        let reverse = cad_geom::vec_geom::nearest_point([(false, a), (true, b)], start).ok_or_else(missing)?;
+        let (path, length) = RadiusEdge::path(body, pick, start, along_chain)?;
         let mut points = vec![(0.0, ends[0]), (1.0, ends[1])];
         for &(at, radius) in mid {
-            let distance = match at {
-                MidPosition::Fraction(t) => t * length,
-                MidPosition::Distance(d) => d,
-                MidPosition::Point(p) => {
-                    let foot = kernel::edge_closest_point(body, edge, p)?.ok_or_else(missing)?;
-                    if foot.dist(a).min(foot.dist(b)) <= solidcraft_geom::LINEAR_TOL {
-                        return Err(DocError::Invalid("the construction point must project between the ends of the edge".into()));
-                    }
-                    if straight {
-                        foot.dist(if reverse { b } else { a })
-                    } else {
-                        let t = closest_point(curve, foot.into(), solidcraft_geom::LINEAR_TOL)
-                            .map_err(|_| missing())?
-                            .filter(|q| q.distance <= solidcraft_geom::LINEAR_TOL && lo < q.parameter && q.parameter < hi)
-                            .ok_or_else(missing)?
-                            .parameter;
-                        arc_length(curve, Some(if reverse { [t, hi] } else { [lo, t] })).map_err(|_| missing())?
-                    }
-                }
-            };
-            if !(distance > 0.0 && distance < length) {
-                return Err(DocError::Invalid(format!(
-                    "place each intermediate radius strictly between 0 and {} mm from the start",
-                    show_mm(length)
-                )));
-            }
-            // Smooth laws run by arc length. A law with slope breaks keeps the
-            // kernel curve's parameter, which need not be uniform even on a circle.
-            let fraction = if smooth || straight {
-                distance / length
-            } else {
-                let t = point_at_arc_length(curve, Some(exact.interval), reverse, distance).map_err(|_| missing())?.parameter;
-                if reverse { (hi - t) / (hi - lo) } else { (t - lo) / (hi - lo) }
+            // A fraction is already a spline coordinate. Mixing in a measured
+            // position must not move it on a non-uniformly parameterized edge.
+            let fraction = match at {
+                MidPosition::Fraction(t) => t,
+                MidPosition::Distance(d) => RadiusEdge::fraction(&path, length, d, smooth)?,
+                MidPosition::Point(p) => RadiusEdge::fraction(&path, length, RadiusEdge::project(&path, body, p)?, smooth)?,
             };
             points.push((fraction, radius));
         }
         points.sort_by(|a, b| a.0.total_cmp(&b.0));
         if points.array_windows().any(|[a, b]| b.0 - a.0 < 1e-9) {
-            return Err(DocError::Invalid("place each radius at a different position along the edge".into()));
+            return Err(DocError::Invalid("place each radius at a different position along the fillet".into()));
         }
         Ok(std::borrow::Cow::Owned(kernel::RadiusSpline::of_points(&points, smooth)?))
     }
@@ -1754,8 +1840,8 @@ impl RadiusLaw<'_> {
 /// chain an earlier pick took is that chain, rounded once. A pick whose chain closes on itself,
 /// which has no end for the law to start from, and every pick of a round without
 /// `tangent_chain` take the picked edge alone. A chain the kernel cannot round with the law
-/// (SMLib refuses some laws that vary along a chain through a curved edge) also takes the
-/// picked edge alone, as before chains were followed, and `warning` says so with the reason.
+/// can take the picked edge alone with a warning for a shared law. A distance
+/// or guide belongs to the whole path, so a failed chain must report its error.
 fn law_by_law(
     input: Traced,
     edges: &[Vec3],
@@ -1782,17 +1868,18 @@ fn law_by_law(
         if picked.iter().any(|e| taken.contains(e)) {
             continue;
         }
-        let law = law.on_edge(&b.body, p, start, along)?;
+        let resolved = law.on_path(&b.body, p, start, along)?;
         let chained =
-            if along { Some(kernel::fillet_variable_spline_chain(&b.body, &kernel::tangent_chain(&b.body, &[p])?, start, &law)) } else { None };
+            if along { Some(kernel::fillet_variable_spline_chain(&b.body, &kernel::tangent_chain(&b.body, &[p])?, start, &resolved)) } else { None };
         let made = match chained {
             Some(Ok(made)) => {
                 taken.extend(chain);
                 made
             }
             Some(Err(e @ kernel::KernelError::Internal(_))) => return Err(e.into()),
+            Some(Err(e)) if matches!(law, RadiusLaw::Measured { .. }) => return Err(e.into()),
             Some(Err(e)) => {
-                let made = kernel::fillet_variable_spline(&b.body, p, start, &law)?;
+                let made = kernel::fillet_variable_spline(&b.body, p, start, &resolved)?;
                 append_warning(
                     warning,
                     format!(
@@ -1802,7 +1889,7 @@ fn law_by_law(
                 );
                 made
             }
-            None => kernel::fillet_variable_spline(&b.body, p, start, &law)?,
+            None => kernel::fillet_variable_spline(&b.body, p, start, &resolved)?,
         };
         taken.extend(picked);
         let next = Traced::step(made, &[&b]);
@@ -40023,15 +40110,15 @@ mod chain_tests {
         // A 5 mm distance stays 5 mm on resize. The point projects to x=8
         // from either direction. A fraction moves with the end of the edge.
         let mid = [(MidPosition::Fraction(0.6), 2.0), (MidPosition::Distance(5.0), 3.0), (MidPosition::Point(Vec3::new(8.0, -3.0, 10.0)), 4.0)];
-        let law = RadiusLaw::PerEdge { mid: &mid, ends: [1.0, 1.0], smooth: false };
+        let law = RadiusLaw::Measured { mid: &mid, ends: [1.0, 1.0], smooth: false };
         let start = Vec3::new(0.0, 0.0, 10.0);
         let pick = Vec3::new(10.0, 0.0, 10.0);
         for length in [20.0, 40.0] {
             let body = kernel::box_solid(Vec3::ZERO, Vec3::new(length, 10.0, 10.0)).unwrap();
-            let forward = law.on_edge(&body, pick, start, false).unwrap();
+            let forward = law.on_path(&body, pick, start, false).unwrap();
             assert_eq!(forward.knots, [0.0, 0.0, 5.0 / length, 8.0 / length, 0.6, 1.0, 1.0]);
             assert_eq!(forward.radii, [1.0, 3.0, 4.0, 2.0, 1.0]);
-            let reversed = law.on_edge(&body, pick, Vec3::new(length, 0.0, 10.0), false);
+            let reversed = law.on_path(&body, pick, Vec3::new(length, 0.0, 10.0), false);
             if length == 20.0 {
                 // Both the point and the fraction now specify x=8.
                 assert!(reversed.is_err());
@@ -40054,13 +40141,96 @@ mod chain_tests {
         let [lo, hi] = exact.interval;
         let start = kernel::curves::curve_point(exact.parameters(), lo).unwrap();
         let mid = [(MidPosition::Distance(4.0 * std::f64::consts::PI), 2.0)];
-        let law = RadiusLaw::PerEdge { mid: &mid, ends: [1.0, 1.0], smooth: false };
-        let t = law.on_edge(&body, pick, start, false).unwrap().knots[2];
+        let law = RadiusLaw::Measured { mid: &mid, ends: [1.0, 1.0], smooth: false };
+        let t = law.on_path(&body, pick, start, false).unwrap().knots[2];
         let point = kernel::curves::curve_point(exact.parameters(), lo + t * (hi - lo)).unwrap();
         assert!((point.dist(start) - 12.0).abs() < 1e-6);
-        let law = RadiusLaw::PerEdge { mid: &mid, ends: [1.0, 1.0], smooth: true };
-        let t = law.on_edge(&body, pick, start, false).unwrap().knots[4];
+        let law = RadiusLaw::Measured { mid: &mid, ends: [1.0, 1.0], smooth: true };
+        let t = law.on_path(&body, pick, start, false).unwrap().knots[4];
         assert!((t - 1.0 / 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn variable_fillet_keeps_a_fraction_when_adding_a_distance_on_a_circle() {
+        let body = kernel::cylinder(Vec3::ZERO, Vec3::Z, 12.0, 10.0).unwrap();
+        let pick = Vec3::new(0.0, 12.0, 10.0);
+        let edge = kernel::blend_edges(&body, &[pick]).unwrap()[0];
+        let start = blend_ends(&body.edge_exact(edge).unwrap()).unwrap()[0];
+        let mid = [(MidPosition::Fraction(0.17), 2.0), (MidPosition::Distance(30.0), 3.0)];
+        let law = RadiusLaw::Measured { mid: &mid, ends: [1.0, 1.0], smooth: false };
+        assert_eq!(law.on_path(&body, pick, start, false).unwrap().knots[2], 0.17);
+    }
+
+    #[test]
+    fn variable_fillet_measures_the_whole_open_chain_from_either_end() {
+        // A 90 mm line, a quarter circle of radius 10, and a 50 mm line.
+        // Pick the middle arc. Its curve runs against the traversal from x=0.
+        let block = kernel::box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 30.0)).unwrap();
+        let body = kernel::fillet(&block, &[Vec3::new(100.0, 0.0, 15.0)], 10.0).unwrap();
+        let start = Vec3::new(0.0, 0.0, 30.0);
+        let end = Vec3::new(100.0, 60.0, 30.0);
+        let pick = Vec3::new(96.0, 2.0, 30.0);
+        let edge = kernel::blend_edges(&body, &[pick]).unwrap()[0];
+        let [a, b] = fillet_ends(&body, edge, pick, true).unwrap();
+        assert!((a == start && b == end) || (a == end && b == start));
+        let arc = 5.0 * std::f64::consts::PI;
+        let length = 140.0 + arc;
+        let resolve = |from, at, smooth| {
+            let mid = [(at, 2.0)];
+            let law = RadiusLaw::Measured { mid: &mid, ends: [1.0, 1.0], smooth };
+            law.on_path(&body, pick, from, true).map(|r| r.knots[if smooth { 4 } else { 2 }])
+        };
+        for smooth in [false, true] {
+            for (along, guide) in [
+                (25.0, Vec3::new(25.0, -2.0, 30.0)),
+                (90.0, Vec3::new(90.0, 0.0, 32.0)),
+                (90.0 + arc / 3.0, Vec3::new(95.0, 10.0 - 5.0 * 3.0_f64.sqrt(), 32.0)),
+                (110.0 + arc, Vec3::new(102.0, 30.0, 30.0)),
+            ] {
+                let t = resolve(start, MidPosition::Distance(along), smooth).unwrap();
+                let u = resolve(end, MidPosition::Distance(length - along), smooth).unwrap();
+                assert!((t + u - 1.0).abs() < 1e-8, "{along}: {t}, {u}");
+                assert!((t - resolve(start, MidPosition::Point(guide), smooth).unwrap()).abs() < 1e-8);
+                assert!((u - resolve(end, MidPosition::Point(guide), smooth).unwrap()).abs() < 1e-8);
+            }
+        }
+        // The last station is 20 mm into the 50 mm line, even though the
+        // bend's share of the spline is not its share of the path length.
+        let join = resolve(start, MidPosition::Point(Vec3::new(100.0, 10.0, 30.0)), false).unwrap();
+        let mid = [(MidPosition::Distance(110.0 + arc), 3.0), (MidPosition::Fraction(0.5), 2.0)];
+        let law = RadiusLaw::Measured { mid: &mid, ends: [1.0, 1.0], smooth: false };
+        let mixed = law.on_path(&body, pick, start, true).unwrap();
+        assert_eq!(mixed.knots[2], 0.5);
+        assert!(((mixed.knots[3] - join) / (1.0 - join) - 0.4).abs() < 1e-8);
+        assert!(resolve(start, MidPosition::Distance(length + 1.0), false).is_err());
+        assert!(resolve(start, MidPosition::Point(end), false).is_err());
+        let mid = [(MidPosition::Distance(90.0), 2.0), (MidPosition::Point(Vec3::new(90.0, 0.0, 30.0)), 3.0)];
+        let law = RadiusLaw::Measured { mid: &mid, ends: [1.0, 1.0], smooth: false };
+        assert!(law.on_path(&body, pick, start, true).is_err());
+    }
+
+    #[test]
+    fn variable_fillet_on_the_far_side_of_a_bend_follows_a_guide_or_distance() {
+        let block = kernel::box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 30.0)).unwrap();
+        let body = kernel::fillet(&block, &[Vec3::new(100.0, 0.0, 15.0)], 10.0).unwrap();
+        let start = Vec3::new(0.0, 0.0, 30.0);
+        let pick = Vec3::new(50.0, 0.0, 30.0);
+        let chain = kernel::tangent_chain(&body, &[pick]).unwrap();
+        assert_eq!(chain.len(), 3);
+        // Keep R2 through the bend, then grow to R3 over the last 30 mm.
+        let cut = |at| {
+            let mid = [(at, 2.0)];
+            let law = RadiusLaw::Measured { mid: &mid, ends: [2.0, 3.0], smooth: false };
+            let spline = law.on_path(&body, pick, start, true).unwrap();
+            let rounded = kernel::fillet_variable_spline_chain(&body, &chain, start, &spline).unwrap();
+            kernel::measure(&body).unwrap().volume - kernel::measure(&rounded).unwrap().volume
+        };
+        let distance = cut(MidPosition::Distance(110.0 + 5.0 * std::f64::consts::PI));
+        let guide = cut(MidPosition::Point(Vec3::new(102.0, 30.0, 30.0)));
+        assert!((distance - guide).abs() < 1e-6);
+        // Starting the ramp at the join instead makes the R3 end influence
+        // the full 50 mm line, so it must remove more material.
+        assert!(cut(MidPosition::Distance(90.0 + 5.0 * std::f64::consts::PI)) > distance);
     }
 
     fn fillet(at: Vec3, radius: &str, tangent_chain: bool) -> FeatureKind {

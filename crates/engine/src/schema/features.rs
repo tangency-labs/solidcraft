@@ -1482,8 +1482,8 @@ pub struct FilletParams {
     pub start: Option<Point3>,
     /// `type: variable` takes up to 98 distinct intermediate `[position, radius]` pairs (32 when smooth).
     /// Use a fraction from the start, `{distance: length}` or `{construct_point: name}`.
-    /// Distances and projected construction points apply to individual edges.
-    /// Set `tangent_chain` to false if the selected edge continues into other edges.
+    /// On an open tangent chain, distances follow the whole chain from the chosen
+    /// start and construction points project to the nearest place on any member.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<(FilletPositionParam, LengthExpr)>", length(max = 98))]
     pub mid: Option<Vec<(FilletPositionParam, LengthExpr)>>,

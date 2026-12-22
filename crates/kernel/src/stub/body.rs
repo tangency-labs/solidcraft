@@ -2094,6 +2094,14 @@ pub fn tangent_chain_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> 
     refused("a tangent chain")
 }
 
+/// Ordered edge directions and radius spline intervals for an open tangent chain.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn fillet_chain_spans(_body: &Body, _edges: &[usize], _start: Vec3) -> Result<Vec<solidcraft_kernel_api::op_values::FilletChainSpan>> {
+    refused("a tangent chain")
+}
+
 /// Whether the tangent chain of the edge at `pick` closes on itself.
 ///
 /// # Errors
