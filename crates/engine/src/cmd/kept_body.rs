@@ -367,33 +367,65 @@ pub(super) fn pin_hidden_names(doc: &Document, old: &Feature, new: &mut Feature)
     }
 }
 
-/// Whether anything in `doc` after the base feature `base`, or beside the history, names one of
-/// its faces.
-fn names_faces_of(doc: &Document, base: u64) -> Result<bool> {
+/// The faces of a base feature that a design names.
+enum NamedFaces {
+    /// Those of these numbers (`F5:face:2`).
+    Numbered(BTreeSet<usize>),
+    /// Any of them: a name was not read.
+    Any,
+}
+
+impl NamedFaces {
+    /// Whether the face called `name` is one; a name of another form always is.
+    fn has(&self, base: u64, name: &str) -> bool {
+        let number = name.strip_prefix(&format!("F{base}:face:")).and_then(face_number);
+        match (self, number) {
+            (NamedFaces::Numbered(numbers), Some(number)) => numbers.contains(&number),
+            _ => true,
+        }
+    }
+}
+
+/// The number `text` starts with.
+fn face_number(text: &str) -> Option<usize> {
+    text.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// The faces of the base feature `base` that anything in `doc` after it, or beside the history,
+/// names; `None` when nothing does.
+fn named_faces_of(doc: &Document, base: u64) -> Result<Option<NamedFaces>> {
     let at = doc.feature_index(base).unwrap_or(usize::MAX);
     let mut rest = doc.clone();
     rest.features = doc.features.iter().skip(at.saturating_add(1)).cloned().collect();
     let text = serde_json::to_string(&rest).map_err(|e| bad(CMD, e.to_string()))?;
-    Ok(text.contains(&format!("F{base}:face")))
+    if !text.contains(&format!("F{base}:face")) {
+        return Ok(None);
+    }
+    // Without the `F`, so that a face named in another spelling is not missed.
+    let numbers =
+        text.split(&format!("{base}:face")).skip(1).map(|after| after.strip_prefix(':').and_then(face_number)).collect::<Option<BTreeSet<usize>>>();
+    Ok(Some(numbers.map_or(NamedFaces::Any, NamedFaces::Numbered)))
 }
 
 /// The name each face of the saved body has on the rebuilt body `now`. An edit since may have moved
 /// the rebuilt faces off the saved ones, so they are matched by place on the rebuilt body from
 /// before it (`first`), and found by name on this one; by place on this one where that finds none.
-fn rebuilt_names(saved: &ModelBody, first: Option<&ModelBody>, now: &ModelBody) -> Vec<Option<String>> {
+/// Only the `wanted` faces are looked for: matching every face of a large body takes minutes.
+fn rebuilt_names(saved: &ModelBody, first: Option<&ModelBody>, now: &ModelBody, wanted: &[bool]) -> Vec<Option<String>> {
     let named = solidcraft_doc::naming::face_names(now);
     let mut out = vec![None; saved.body.face_count()];
     if let Some(first) = first {
         let before = solidcraft_doc::naming::face_names(first);
-        for (slot, j) in out.iter_mut().zip(same_faces(&saved.body, &first.body)) {
+        for (slot, j) in out.iter_mut().zip(same_faces(&saved.body, &first.body, wanted)) {
             let name = j.and_then(|j| before.get(j)).filter(|n| !n.is_empty());
             *slot = name.filter(|name| named.iter().filter(|n| n == name).count() == 1).cloned();
         }
-        if out.iter().all(Option::is_some) {
-            return out;
-        }
     }
-    for (slot, j) in out.iter_mut().zip(same_faces(&saved.body, &now.body)) {
+    let left: Vec<bool> = out.iter().zip(wanted).map(|(found, wanted)| *wanted && found.is_none()).collect();
+    if !left.contains(&true) {
+        return out;
+    }
+    for (slot, j) in out.iter_mut().zip(same_faces(&saved.body, &now.body, &left)) {
         if slot.is_none() {
             *slot = j.and_then(|j| named.get(j)).filter(|n| !n.is_empty()).cloned();
         }
@@ -492,12 +524,12 @@ fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
         let (Some(remove), Some(base)) = (k.remove, model.result(k.base)) else { continue };
         let before = model.state_before(remove);
         let (Some(saved), Some(rebuilt)) = (base.state.body(&k.body), before.body(&k.rebuilt)) else { continue };
-        if !names_faces_of(&doc, k.base)? {
-            continue;
-        }
+        let Some(named) = named_faces_of(&doc, k.base)? else { continue };
+        let faces = solidcraft_doc::naming::face_names(saved);
+        let wanted: Vec<bool> = faces.iter().map(|name| named.has(k.base, name)).collect();
         let mut map: BTreeMap<String, Option<String>> = BTreeMap::new();
-        let names = rebuilt_names(saved, s.kept_watch.first.get(&k.base), rebuilt);
-        for (old, new) in solidcraft_doc::naming::face_names(saved).iter().zip(names) {
+        let names = rebuilt_names(saved, s.kept_watch.first.get(&k.base), rebuilt, &wanted);
+        for (old, new) in faces.iter().zip(names) {
             if !old.is_empty() && new.is_some() {
                 map.entry(old.clone()).and_modify(|previous| *previous = None).or_insert(new);
             }
