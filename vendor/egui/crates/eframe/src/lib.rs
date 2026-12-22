@@ -198,6 +198,11 @@ mod native;
 #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
 pub use native::macos::WindowChromeMetrics;
 
+// SolidCraft: see its declaration.
+#[cfg(target_os = "macos")]
+#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+pub use native::macos::position_traffic_lights;
+
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
 pub use native::run::EframeWinitApplication;

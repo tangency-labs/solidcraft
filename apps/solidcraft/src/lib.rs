@@ -478,6 +478,8 @@ impl eframe::App for App {
         }
         #[cfg(target_os = "macos")]
         macos_fullscreen_title_bar();
+        #[cfg(target_os = "macos")]
+        macos_center_traffic_lights(ctx.zoom_factor());
         // Before the app's own hook, which adds the control channel's events.
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         let read = self.space_mouse.as_mut().map(|space_mouse| {
@@ -1271,6 +1273,37 @@ fn macos_fullscreen_title_bar() {
         if bar.ignoresMouseEvents() != ignore {
             bar.setIgnoresMouseEvents(ignore);
         }
+    }
+}
+
+/// macOS: center the traffic lights in the application bar. AppKit centers them in a title bar of
+/// its own height (28 points, 32 from macOS 26), which is less than the application bar's, so they
+/// sat above the bar's logo and text. Their size stays the system's. AppKit puts them back whenever
+/// it lays out the window, so this runs every frame and changes nothing while they are in place.
+/// Only windows whose title bar is the application bar: the main window and the pop-outs.
+#[cfg(target_os = "macos")]
+fn macos_center_traffic_lights(zoom: f32) {
+    use objc2_app_kit::{NSApplication, NSWindowButton, NSWindowStyleMask};
+    use raw_window_handle::{AppKitWindowHandle, RawWindowHandle};
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    let bar = solidcraft_ui_egui::app_bar::HEIGHT;
+    for window in NSApplication::sharedApplication(mtm).windows().iter() {
+        if !window.titlebarAppearsTransparent() || !window.styleMask().contains(NSWindowStyleMask::FullSizeContentView) {
+            continue;
+        }
+        let (Some(view), Some(first), Some(last)) =
+            (window.contentView(), window.standardWindowButton(NSWindowButton::CloseButton), window.standardWindowButton(NSWindowButton::ZoomButton))
+        else {
+            continue;
+        };
+        let [first, last] = [first.frame(), last.frame()].map(|r| {
+            let (at, size) = (r.origin, r.size);
+            egui::Rect::from_min_size(egui::pos2(at.x as f32, at.y as f32), egui::vec2(size.width as f32, size.height as f32))
+        });
+        let left = solidcraft_ui_egui::window_chrome::traffic_lights_left(first.union(last).size(), bar, zoom);
+        let handle = RawWindowHandle::AppKit(AppKitWindowHandle::new(std::ptr::NonNull::from(&*view).cast()));
+        // `None` only for a window without the buttons, which the check above leaves out.
+        let _ = eframe::position_traffic_lights(&handle, egui::Rangef::new(0.0, bar * zoom), left);
     }
 }
 

@@ -64,7 +64,8 @@ fn traffic_lights_metrics(ns_window: &NSWindow) -> Option<Vec2> {
 ///
 /// `AppKit` resets the position whenever it lays out the title bar again (e.g. on resize),
 /// so this needs to be called every frame.
-pub(crate) fn position_traffic_lights(
+// SolidCraft: public, for windows no `Frame` stands for (pop-outs, and our own window runner's).
+pub fn position_traffic_lights(
     window_handle: &RawWindowHandle,
     title_bar_y: Rangef,
     left_margin: f32,

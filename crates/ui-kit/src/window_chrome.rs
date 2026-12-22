@@ -41,8 +41,8 @@
 use crate::BackingTooltipExt as _;
 use crate::icons::glyphs::paint_glyph;
 use egui::{
-    Color32, CursorIcon, Id, LayerId, Order, PointerButton, Pos2, Rect, ResizeDirection, Sense, Stroke, Ui, ViewportBuilder, ViewportCommand, pos2,
-    vec2,
+    Color32, CursorIcon, Id, LayerId, Order, PointerButton, Pos2, Rect, ResizeDirection, Sense, Stroke, Ui, Vec2, ViewportBuilder, ViewportCommand,
+    pos2, vec2,
 };
 use solidcraft_theme::Tokens;
 
@@ -58,8 +58,9 @@ pub fn popout_viewport(builder: ViewportBuilder, owner: egui::ViewportId) -> Vie
 pub const BUTTON_WIDTH: f32 = 46.0;
 /// The three caption buttons together.
 pub const WIDTH: f32 = 3.0 * BUTTON_WIDTH;
-/// Room for the macOS traffic lights at the bar's left end.
-pub const TRAFFIC_LIGHTS: f32 = 76.0;
+/// Room for the macOS traffic lights at the bar's left end: macOS 26's larger buttons, 60 points
+/// wide together, with the same margin on both sides as above them in the application bar.
+pub const TRAFFIC_LIGHTS: f32 = 80.0;
 /// Windows' resize border at 100 % (96 DPI): `SM_CXSIZEFRAME` + `SM_CXPADDEDBORDER`, 4 + 4 px.
 pub const RESIZE_BORDER_AT_96_DPI: f32 = 8.0;
 /// The smallest the window can be made, in points: an app bar, a row of tabs and a view still
@@ -80,6 +81,16 @@ pub fn viewport(title: &str, app_id: &str, custom_titlebar: bool) -> ViewportBui
         .with_titlebar_shown(false)
         .with_title_shown(false)
         .with_app_id(app_id)
+}
+
+/// macOS: how far from the window's left edge the traffic lights start, in native points, when they
+/// are centered in the height of a bar `bar_height` points tall. `lights` is the size of the three
+/// buttons together, in native points: macOS decides it, and they don't grow with `zoom`. The margin
+/// left of them is the one above them, but never so wide that they leave [`TRAFFIC_LIGHTS`]' middle.
+pub fn traffic_lights_left(lights: Vec2, bar_height: f32, zoom: f32) -> f32 {
+    let above = (bar_height * zoom - lights.y) / 2.0;
+    let middle = (TRAFFIC_LIGHTS * zoom - lights.x) / 2.0;
+    above.min(middle).max(0.0)
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1383,6 +1394,22 @@ mod tests {
             assert_eq!(WindowAction::parse(a.name()), Ok(a));
         }
         assert_eq!(WindowAction::parse("shrink"), Err("unknown window action `shrink` (minimize, maximize, restore, toggle, close)".to_string()));
+    }
+
+    /// The traffic lights keep macOS's own size, so they must fit the room the bar leaves for them:
+    /// macOS 26's 14 point buttons, and the 12 point ones of older systems and SDKs.
+    #[test]
+    fn traffic_lights_sit_in_the_room_the_bar_leaves() {
+        let (new, old) = (vec2(60.0, 14.0), vec2(54.0, 16.0));
+        assert_eq!(traffic_lights_left(new, BAR, 1.0), 10.0, "as far from the left edge as from the top");
+        assert_eq!(traffic_lights_left(old, BAR, 1.0), 9.0);
+        for lights in [new, old] {
+            for zoom in [0.75, 0.8, 1.0, 1.25, 1.5, 2.5] {
+                let left = traffic_lights_left(lights, BAR, zoom);
+                assert!(left >= 0.0 && left + lights.x <= TRAFFIC_LIGHTS * zoom, "{lights:?} at {zoom}: {left}");
+            }
+            assert_eq!(traffic_lights_left(lights, BAR, 0.5), 0.0, "never outside the window");
+        }
     }
 
     #[test]
