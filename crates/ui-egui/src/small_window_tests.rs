@@ -157,6 +157,17 @@ fn a_narrow_window_hides_the_browser_and_its_button_shows_it_again() {
 }
 
 #[test]
+fn a_shortcut_works_right_after_a_click_on_a_hidden_panels_button() {
+    let mut h = sample(480.0, 720.0);
+    click(&mut h, "small_window:browser");
+    click(&mut h, "small_window:browser");
+    assert_eq!(h.ctx.memory(|m| m.focused()), None, "the click leaves the keyboard with the view");
+    h.step(&json!({"key": "E"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_some(), "E opens Extrude");
+}
+
+#[test]
 fn a_feature_card_too_wide_for_a_small_view_lies_along_its_bottom() {
     let mut h = sample(480.0, 600.0);
     h.app.start("solid.extrude");

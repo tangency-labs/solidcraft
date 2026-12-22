@@ -270,6 +270,11 @@ pub(crate) fn show_buttons(app: &mut SolveApp, ctx: &egui::Context) {
             if painted {
                 crate::scenario::publish_target(&key, at);
             }
+            // A pointer click leaves the keyboard with the view, as on the navigation bar, so a
+            // shortcut works right after it. Tab and Enter keep the button's focus.
+            if response.clicked_by(egui::PointerButton::Primary) {
+                response.surrender_focus();
+            }
             if response.clicked() {
                 clicked = Some(panel.id);
             }
