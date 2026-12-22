@@ -694,7 +694,7 @@ fn rib_growth_stops_at_a_sloping_plane_and_refuses_conflicting_ends() {
     let common = json!({"sketch":"Layout","curves":["l1"],"thickness":2,"direction":"normal","growth_offset":2});
     let mut p = common.clone();
     // At x = 5 the plane is Z = 7, at x = 25 it is 9. The wall's mean height is 10.
-    p["to"] = json!({"origin":[15,10,8],"normal":[-0.1,0,1]});
+    p["to"] = json!({"origin":[15,10,8],"x_dir":[1,0,0.1],"y_dir":[0,1,0]});
     let mut s = base.scratch();
     run(&mut s, "solid.rib", p);
     assert!(rel(volume(&mut s), 2700. + 40. * 10.) < 1e-6);

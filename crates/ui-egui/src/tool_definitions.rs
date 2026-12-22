@@ -42,6 +42,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         Kind::Rib { thickness, depth, growth_offset, clearance, depth2, clearance2, flip, normal, extend, symmetric, .. } => {
             let selected = |i: usize, k: &str| d.inputs.get(i).is_some_and(|input| !input.items.is_empty()) || d.extra.contains_key(k);
             let (to, to2) = (selected(1, "to"), selected(2, "to2"));
+            let in_plane = !*normal;
             let mut fields = vec![
                 Field::binary("direction", "Direction", normal, ["In plane", "Normal"]),
                 Field::positive("thickness", "Thickness", thickness, ""),
@@ -76,7 +77,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             if (!to && !to2) || *symmetric {
                 options.push(Field::toggle("symmetric", "ui.symmetric", symmetric));
             }
-            if !*normal {
+            if in_plane {
                 options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
             }
             if !options.is_empty() {

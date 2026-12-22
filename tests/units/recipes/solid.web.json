@@ -11,15 +11,20 @@
         "sketch": "Front",
         "thickness": "2 mm",
         "to": {
-          "normal": [
-            0,
-            1,
-            0
-          ],
           "origin": [
             0,
             "-35 mm",
             0
+          ],
+          "x_dir": [
+            1,
+            0,
+            0
+          ],
+          "y_dir": [
+            0,
+            0,
+            1
           ]
         }
       }
@@ -114,15 +119,20 @@
         "sketch": "Front",
         "thickness": "2 mm",
         "to2": {
-          "normal": [
-            0,
-            1,
-            0
-          ],
           "origin": [
             0,
             "-35 mm",
             0
+          ],
+          "x_dir": [
+            1,
+            0,
+            0
+          ],
+          "y_dir": [
+            0,
+            0,
+            1
           ]
         }
       }

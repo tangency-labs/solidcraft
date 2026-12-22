@@ -456,14 +456,9 @@ fn rib_growth_axis(
     to2: Option<Plane>,
 ) -> Result<(Plane, bool)> {
     let (&a, &b) = pts.first().zip(pts.last()).ok_or_else(|| DocError::Invalid("empty rib curve".into()))?;
-    let dir = if normal {
-        ss.plane.normal()
-    } else {
-        let chord = cad_geom::sketch::line_direction(a, b).ok_or_else(|| DocError::Invalid("a closed or zero-length rib curve".into()))?;
-        ss.plane.dir_to_world(chord.perp())
-    };
-    let centre = ss.plane.to_world(a.lerp(b, 0.5));
-    let axis = Plane::from_normal(centre, dir).ok_or_else(|| DocError::Invalid("invalid rib growth direction".into()))?;
+    let axis = cad_geom::extrude::wall_axis(ss.plane, a, b, normal).ok_or_else(|| DocError::Invalid("a closed or zero-length rib curve".into()))?;
+    let centre = axis.origin;
+    let dir = axis.normal();
     let reverse = if let Some(target) = to.or(to2) {
         let hit = target.intersect_ray(centre, dir).ok_or_else(|| DocError::Invalid("the rib grows parallel to its target".into()))?;
         (axis.height(hit) < 0.) != to.is_none()
@@ -482,38 +477,25 @@ fn rib_growth_axis(
     Ok((if reverse { axis.flipped(false) } else { axis }, reverse))
 }
 
-/// A square stop needs just one depth. For a slant or varying start, span the full wall
-/// and its projection on the target, then cut back with the exact plane.
 fn rib_stop_run(st: &ModelState, ss: &SolvedSketch, pts: &[Vec2], t: f64, extend: bool, axis: &Plane, stop: &Plane) -> Result<(f64, bool)> {
-    let mut bounds = Aabb3::EMPTY;
-    let mut square = cad_geom::vector::directions_aligned(axis.normal().into(), stop.normal().into(), 1. - 1e-12, true);
-    let mut run = 0.;
-    for q in pts {
-        let p = ss.plane.to_world(*q);
-        let ray = Plane { origin: p, ..*axis };
-        let hit = stop.intersect_ray(p, axis.normal()).ok_or_else(|| DocError::Invalid("the rib grows parallel to its target".into()))?;
-        run = ray.height(hit);
-        if !(run > 1e-9 && run <= 1e9) {
-            return Err(DocError::Invalid("the rib target must lie ahead of its start after applying the clearance".into()));
-        }
-        square &= axis.height(p).abs() <= 1e-9;
-        bounds.add(p);
-    }
-    if square {
-        return Ok((run, false));
-    }
+    use cad_geom::extrude::WallStopError;
+    let mut bounds: Option<Aabb3> = None;
     if extend {
         for body in &st.bodies {
-            bounds = bounds.union(&body.body.exact_bounds()?);
+            let b = body.body.exact_bounds()?;
+            bounds = Some(bounds.map_or(b, |a| a.union(&b)));
         }
     }
-    let bounds = bounds.inflated(t);
-    let projection = bounds.image_bounds(|p| stop.intersect_ray(p, axis.normal()).unwrap_or(p));
-    let far = bounds.union(&projection).diagonal();
-    if !(far > run && far <= 1e9) {
-        return Err(DocError::Invalid("the rib target is out of reach".into()));
-    }
-    Ok((far, true))
+    cad_geom::extrude::wall_stop_run(ss.plane, pts, t, bounds, axis, stop).map_err(|why| {
+        DocError::Invalid(
+            match why {
+                WallStopError::Parallel => "the rib grows parallel to its target",
+                WallStopError::Behind => "the rib target must lie ahead of its start after applying the clearance",
+                WallStopError::OutOfRange => "the rib target is out of reach",
+            }
+            .into(),
+        )
+    })
 }
 
 /// Unit outward normal of the planar face through `p`: of the planar faces whose plane runs
