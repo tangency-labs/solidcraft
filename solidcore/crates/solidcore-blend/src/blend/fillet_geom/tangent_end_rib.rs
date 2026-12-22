@@ -46,6 +46,7 @@ use crate::blend::fillet_solver::p1::{FilletSolver, FilletSurfaceGeneratorType};
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, RibPoint};
 use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::krawczyk::{inverse_of_columns3, newton, Linearised};
 use crate::geom::tol::within_contact_tol;
@@ -55,6 +56,7 @@ use crate::math::det;
 use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::p2::ControlPointForm;
 use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::nurbs::knots::Side;
@@ -1067,7 +1069,7 @@ fn tangent_end_rib_with(
         }
     }
     let [fil0, fil1] = fil_uv;
-    let [end0, end1] = end_uv;
+    let [mut end0, mut end1] = end_uv;
 
     // the section parameter: the rails bound the fillet surface across it, one end on each
     let u_ivl = fil_dom.u_interval();
@@ -1092,7 +1094,6 @@ fn tangent_end_rib_with(
         (fil0.y, fil1.y, fil0.x, fil1.x)
     };
     // Not upstream (#10876): the piece to `stop`, between the rails on the other rail's side
-    let mut end1 = end1;
     let mut last_point = other_end;
     if let Some(stop) = stop {
         let d =
@@ -1130,6 +1131,16 @@ fn tangent_end_rib_with(
         end1 = e.result_uv;
         last_point = stop;
     }
+    align_closed_end_uv(
+        k,
+        end,
+        &end_dom,
+        &mut end0,
+        &mut end1,
+        tangent_end,
+        last_point,
+        approx_tol,
+    )?;
     if (alpha1 - alpha0).abs() <= EFF_ZERO_SQRT * smax(1.0, alpha0.abs()) {
         // the rib's ends lie on one section
         return Err(defect(OP_RIB, ENDS_ON_ONE_SECTION));
@@ -1650,6 +1661,81 @@ fn tangent_end_rib_with(
             }
         },
     ))
+}
+
+/// Aligns a rib endpoint sitting on the seam of a closed `end` surface with the
+/// seam boundary nearest the other endpoint, keeping the rib's UV path inside
+/// `end_dom` without wrapping across the full period.
+#[allow(clippy::too_many_arguments)]
+fn align_closed_end_uv(
+    k: &Kernel,
+    end: &Surface,
+    end_dom: &Extent2d,
+    end0: &mut Point2,
+    end1: &mut Point2,
+    p0: Point3,
+    p1: Point3,
+    approx_tol: f64,
+) -> Result<()> {
+    for (param, is_u) in [(SurfParamType::U, true), (SurfParamType::V, false)] {
+        let (closed, _) = end.is_closed(k, end_dom, param, Some(approx_tol), false)?;
+        if !closed {
+            continue;
+        }
+        let ivl = if is_u {
+            end_dom.u_interval()
+        } else {
+            end_dom.v_interval()
+        };
+        let period = ivl.length();
+        if !(period.is_finite() && period > 0.0) {
+            continue;
+        }
+        let lo = ivl.min();
+        let hi = ivl.max();
+        let seam_tol = EFF_ZERO_SQRT * smax(1.0, period);
+        let half = 0.5 * period;
+
+        let get = |uv: Point2| if is_u { uv.x } else { uv.y };
+        let with_coord = |uv: Point2, coord: f64| {
+            if is_u {
+                Point2::new(coord, uv.y)
+            } else {
+                Point2::new(uv.x, coord)
+            }
+        };
+
+        let c0 = get(*end0);
+        let c1 = get(*end1);
+        if (c0 - lo).abs() <= seam_tol && c1 - lo > half {
+            let twin = with_coord(*end0, hi);
+            if end.evaluate_point(k, twin)?.distance(p0) <= approx_tol {
+                *end0 = twin;
+                continue;
+            }
+        }
+        if (c0 - hi).abs() <= seam_tol && hi - c1 > half {
+            let twin = with_coord(*end0, lo);
+            if end.evaluate_point(k, twin)?.distance(p0) <= approx_tol {
+                *end0 = twin;
+                continue;
+            }
+        }
+        if (c1 - lo).abs() <= seam_tol && c0 - lo > half {
+            let twin = with_coord(*end1, hi);
+            if end.evaluate_point(k, twin)?.distance(p1) <= approx_tol {
+                *end1 = twin;
+                continue;
+            }
+        }
+        if (c1 - hi).abs() <= seam_tol && hi - c0 > half {
+            let twin = with_coord(*end1, lo);
+            if end.evaluate_point(k, twin)?.distance(p1) <= approx_tol {
+                *end1 = twin;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The drop of the rib's `point` onto the fillet surface (or, `onto_end`, the end surface)
@@ -3122,5 +3208,67 @@ mod tests {
             let worst = farthest_off(&k, &rib, &fillet, &end);
             assert!(worst <= tol, "angle={angle_deg}: {worst:e}");
         }
+    }
+
+    /// A chamfer plane ending tangentially on a closed cylinder right at its seam
+    /// (`tangent_end` on `u = 0` while `other_end` lies near `u = 2*pi`) aligns `end0`
+    /// to the `u = 2*pi` seam twin and certifies cleanly on the short arc.
+    #[test]
+    fn tangent_end_rib_on_closed_cylinder_seam_uses_near_seam_twin() {
+        use crate::geom::vector2d::Vec2;
+        use crate::surface::cone::Cone;
+        use crate::surface::plane::Plane;
+
+        let k = Kernel::default();
+        // Cylinder of radius 10 about (25, 0, z), with seam along -y: (25, -10, z).
+        let end = Surface::from(
+            Cone::new_cylinder_unbounded(
+                &k,
+                Point3::new(25.0, 0.0, 0.0),
+                -Vec3::Y,
+                Vec3::X,
+                10.0,
+                false,
+                false,
+            )
+            .unwrap(),
+        );
+        // 45-degree chamfer plane along y = -10, z = 10: P(u, v) = (-25 + 50*v, -10 + u, 10 - u),
+        // with section u in [0, 1] and spine v in [0, 1].
+        let across = Vec3::new(0.0, 1.0, -1.0).unitize().unwrap();
+        let unit = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let plane = Plane::new(
+            Point3::new(-25.0, -10.0, 10.0),
+            across,
+            Vec3::X,
+            Vec2::new(2.0_f64.sqrt(), 50.0),
+            &unit,
+        );
+        let fillet = Surface::from(plane);
+
+        let start = Point3::new(25.0, -10.0, 10.0);
+        let other = Point3::new(25.0 - 19.0_f64.sqrt(), -9.0, 9.0);
+        let tol = 1e-5;
+        let rib = tangent_end_rib(&k, &fillet, &end, 1, start, other, None, false, tol, 0.0)
+            .expect("rib at cylinder seam must succeed");
+        // Verify the end-surface UV stays on the short arc near u = 2*pi*R (no wrap across period).
+        let ivl = rib.end_uv.natural_interval();
+        let u0 = rib.end_uv.evaluate_point(ivl.min()).unwrap().x;
+        let u1 = rib.end_uv.evaluate_point(ivl.max()).unwrap().x;
+        let expected_arc = 10.0 * det::acos(0.9);
+        assert!(
+            ((u0 - u1).abs() - expected_arc).abs() < 0.2,
+            "expected short UV arc ~{expected_arc} near seam, got u0={u0} u1={u1}"
+        );
+        let exact = |t: f64| {
+            let s = rib.fillet_uv.evaluate_point(t).unwrap().x;
+            let y = -10.0 + s;
+            let x = 25.0 - (100.0 - y * y).max(0.0).sqrt();
+            Point3::new(x, y, 10.0 - s)
+        };
+        let same = same_parameter_off(&k, &rib, &fillet, &end, &exact);
+        assert!(same <= tol, "same {same:e} > {tol:e}");
+        let worst = farthest_off(&k, &rib, &fillet, &end);
+        assert!(worst <= tol, "worst {worst:e} > {tol:e}");
     }
 }
