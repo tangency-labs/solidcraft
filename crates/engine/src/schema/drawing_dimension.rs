@@ -18,6 +18,7 @@ use solidcraft_geom::paper::annotate::EndStyle;
 
 use super::Point2;
 use super::drawing_view::{EndStyleParam, ViewIdParam};
+use super::sketch_dimension::RoleParam;
 use crate::drawing_dimension_paper::LineEnd;
 use crate::params;
 
@@ -29,9 +30,10 @@ const FACE: &str = "a face is a point on it [x, y, z], or {point} or {body, inde
 const LINE: &str = "a line is {edge: an edge} or {axis: a cylinder or cone face}";
 const INTERSECTION: &str = "an intersection is {a: line, b: line}, each line {edge} or {axis}";
 const ARM: &str = "an angle's line is an edge (a point on it [x, y, z], or {point} or {body, index}, with path?; also as {edge: an edge}) or {axis: a cylinder or cone face}";
-const CORNER: &str =
-    "a corner is a point [x, y, z], or {point}, {edges: [edges]}, {centre: a circle or an arc} or {intersection: {a, b}}, with path?";
+const CORNER: &str = "a corner is a point [x, y, z], or {point}, {edges: [edges]}, {centre: a circle or an arc}, {midpoint: a straight edge} \
+                      or {intersection: {a, b}}, with path?";
 const PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}; a candidate of the slot's kind passes as it stands";
+const ATTACH_PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}, each as add takes it, path? included";
 const SLOT: &str = "a slot is `a`, `b`, `edge`, `face`, `origin`, or a chain's point or a set's target by its number from 0";
 /// The most numbered slots a dimension has: a chain's points or a set's targets.
 const NUMBERED_SLOTS: usize = if MAX_CHAIN_POINTS > MAX_SET_TARGETS { MAX_CHAIN_POINTS } else { MAX_SET_TARGETS };
@@ -75,7 +77,16 @@ pub enum PickParam {
     Face(EdgePick),
 }
 
-/// Which reference of a dimension a repair is for.
+/// What an attach puts into a reference, by the reference's kind: as `drawing.dimension.add` picks
+/// one, path included, so an end can go onto another occurrence's part.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AttachPickParam {
+    Edge(EdgeParam),
+    Corner(CornerParam),
+    Face(FaceParam),
+}
+
+/// Which reference of a dimension a repair or an attach is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SlotParam {
     A,
@@ -139,6 +150,11 @@ fn edge_param(v: &Value) -> Result<EdgeParam, String> {
     Ok(EdgeParam { pick: edge_pick(v)?, path })
 }
 
+fn face_param(v: &Value) -> Result<FaceParam, String> {
+    let path = path(v.get("path"))?;
+    Ok(FaceParam { pick: pick(v, "a face", FACE)?, path })
+}
+
 fn line_pick(v: &Value, default_path: &[u64], has_outer_path: bool, for_repair: bool) -> Result<LinePick, String> {
     let o = keys(v, &["edge", "axis"], LINE)?;
     match (o.get("edge"), o.get("axis")) {
@@ -182,14 +198,16 @@ fn corner_param_inner(v: &Value, for_repair: bool) -> Result<CornerParam, String
     if let Some(p) = params::vec3(v) {
         return Ok(CornerParam { pick: CornerPick::Point(p), path: Vec::new() });
     }
-    let o = keys(v, &["point", "edges", "centre", "intersection", "path"], CORNER)?;
+    let o = keys(v, &["point", "edges", "centre", "intersection", "midpoint", "path"], CORNER)?;
     let has_outer_path = o.get("path").is_some();
     let path = path(o.get("path"))?;
-    let pick = match (o.get("point"), o.get("edges"), o.get("centre"), o.get("intersection")) {
-        (Some(p), None, None, None) => CornerPick::Point(params::vec3(p).ok_or(CORNER)?),
+    let pick = match (o.get("point"), o.get("edges"), o.get("centre"), o.get("intersection"), o.get("midpoint")) {
+        (Some(p), None, None, None, None) => CornerPick::Point(params::vec3(p).ok_or(CORNER)?),
         // The centre's edge is on the point's body, so it has no path of its own.
-        (None, None, Some(edge), None) if edge.get("path").is_none() => CornerPick::Centre(edge_pick(edge)?),
-        (None, Some(edges), None, None) => {
+        (None, None, Some(edge), None, None) if edge.get("path").is_none() => CornerPick::Centre(edge_pick(edge)?),
+        // So is a midpoint's edge (#32542).
+        (None, None, None, None, Some(edge)) if edge.get("path").is_none() => CornerPick::Midpoint(edge_pick(edge)?),
+        (None, Some(edges), None, None, None) => {
             let listed = || format!("a corner's `edges` lists 1 to {MAX_LISTED_EDGES} edges, each without a path of its own");
             let edges = edges.as_array().filter(|l| l.len() <= MAX_LISTED_EDGES).ok_or_else(listed)?;
             let own_path = edges.iter().any(|e| e.get("path").is_some());
@@ -198,7 +216,7 @@ fn corner_param_inner(v: &Value, for_repair: bool) -> Result<CornerParam, String
             }
             CornerPick::Edges(edges.iter().map(edge_pick).collect::<Result<_, _>>()?)
         }
-        (None, None, None, Some(int)) => {
+        (None, None, None, Some(int), None) => {
             let int_obj = keys(int, &["a", "b"], INTERSECTION)?;
             let (Some(a), Some(b)) = (int_obj.get("a"), int_obj.get("b")) else {
                 return Err(INTERSECTION.to_string());
@@ -229,6 +247,18 @@ fn pick_param(v: &Value) -> Result<PickParam, String> {
     }
 }
 
+/// An attach's pick: one kind, its own path kept, as add reads it.
+fn attach_pick(v: &Value) -> Result<AttachPickParam, String> {
+    let o = keys(v, &["edge", "corner", "face"], ATTACH_PICK)?;
+    let (kind, inner) = o.iter().next().filter(|_| o.len() == 1).ok_or_else(|| ATTACH_PICK.to_string())?;
+    match kind.as_str() {
+        "edge" => edge_param(inner).map(AttachPickParam::Edge),
+        "corner" => corner_param(inner).map(AttachPickParam::Corner),
+        "face" => face_param(inner).map(AttachPickParam::Face),
+        _ => Err(ATTACH_PICK.to_string()),
+    }
+}
+
 fn slot_param(v: &Value) -> Result<SlotParam, String> {
     match v {
         Value::String(s) => match s.as_str() {
@@ -246,6 +276,12 @@ fn slot_param(v: &Value) -> Result<SlotParam, String> {
 impl<'de> Deserialize<'de> for PickParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         pick_param(&Value::deserialize(d)?).map_err(D::Error::custom)
+    }
+}
+
+impl<'de> Deserialize<'de> for AttachPickParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        attach_pick(&Value::deserialize(d)?).map_err(D::Error::custom)
     }
 }
 
@@ -275,9 +311,7 @@ impl<'de> Deserialize<'de> for CornerParam {
 
 impl<'de> Deserialize<'de> for FaceParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let v = Value::deserialize(d)?;
-        let path = path(v.get("path")).map_err(D::Error::custom)?;
-        Ok(FaceParam { pick: pick(&v, "a face", FACE).map_err(D::Error::custom)?, path })
+        face_param(&Value::deserialize(d)?).map_err(D::Error::custom)
     }
 }
 
@@ -323,7 +357,7 @@ impl JsonSchema for CornerParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "A corner: a point [x, y, z] in the design's frame, or {point}, {edges: [2 to 16 edges that meet there, or one edge: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc} for its centre (a hole's), or {intersection: {a, b}} for the virtual sharp where two lines meet (each line {edge: an edge} or {axis: a cylinder or cone face}, with its own path?), with path? as an edge's.",
+            "description": "A corner: a point [x, y, z] in the design's frame, or {point} (on a dimension measured horizontally, vertically or along a direction, a point where no corner is can be the outermost point of a circle or an arc that way, or the other way, saved as that edge), {edges: [2 to 16 edges that meet there, or one edge: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc} for its centre (a hole's), {midpoint: a straight edge} for its middle, or {intersection: {a, b}} for the virtual sharp where two lines meet (each line {edge: an edge} or {axis: a cylinder or cone face}, with its own path?), with path? as an edge's.",
             "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
         })
     }
@@ -336,6 +370,18 @@ impl JsonSchema for PickParam {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "description": "What a reference names now: {edge: an edge}, {corner: a corner} or {face: a face}, each as drawing.dimension.add takes it but without path (the reference keeps its own); a candidate inspect lists is one as it stands.",
+            "type": "object"
+        })
+    }
+}
+
+impl JsonSchema for AttachPickParam {
+    fn schema_name() -> Cow<'static, str> {
+        "DrawingDimensionAttachPick".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "What a reference goes onto: {edge: an edge}, {corner: a corner} or {face: a face}, each as drawing.dimension.add takes it, with path?: the occurrences its body is placed through, from the top.",
             "type": "object"
         })
     }
@@ -628,7 +674,8 @@ pub struct AddParams {
     pub view: ViewIdParam,
     pub kind: KindParam,
     /// The dimension line's distance on paper from what it measures, in millimetres; the sign says
-    /// on which side.
+    /// on which side. New `faces` dimensions (including `overall` measured between faces)
+    /// clear the farther end on that side. The saved offset is measured from the ends' midpoint.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub offset_mm: Option<f64>,
@@ -664,6 +711,11 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ToleranceParam")]
     pub tolerance: Option<ToleranceParam>,
+    /// `normal` (the default), `auxiliary`, a reference dimension shown in parentheses, or `exact`, a
+    /// basic dimension shown in a box; not a chain's or a set's, and never with a tolerance.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "RoleParam")]
+    pub role: Option<RoleParam>,
     /// How its dimension lines end at the first thing it measures from, over its sheet's: by default
     /// as its sheet's do. A diameter's first end is the rim nearest its text.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
@@ -698,6 +750,59 @@ pub struct AddParams {
 #[schemars(deny_unknown_fields)]
 pub struct InspectParams {
     pub dimension: DimensionIdParam,
+}
+
+/// What `drawing.dimension.snaps` takes: the dimension being dragged.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct SnapsParams {
+    pub dimension: DimensionIdParam,
+    /// How far, `[x, y]` in millimetres of paper, a drag has taken its text without moving it yet (a
+    /// drag the sheet shows where it goes): the snaps are those it has once `drawing.object.move`
+    /// moves it that far. Left out, or `[0, 0]`: where it is.
+    #[serde(default)]
+    pub by_mm: Option<[f64; 2]>,
+}
+
+/// One place a dragged dimension's text snaps to (#29986).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SnapResult {
+    /// How far across its line (along `unit` turned a quarter left), or along it, from the sheet's
+    /// lower-left corner, in paper mm, for its text's centre.
+    pub at_mm: f64,
+    /// `part_offset`, `spacing`, `fraction` or `centre`.
+    pub kind: String,
+    /// A spacing's count of spacings from the parallel dimension beside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u8>,
+    /// A fraction's numerator and denominator, of the gap between two parallel dimensions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fraction: Option<[u8; 2]>,
+}
+
+/// What `drawing.dimension.snaps` answers: where a dimension's text snaps while it is dragged.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SnapsResult {
+    pub dimension: String,
+    /// The unit direction of its line on the sheet; none when it has no snaps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<[f64; 2]>,
+    /// The places across its line, in order.
+    pub across: Vec<SnapResult>,
+    /// The places along its line: the middle between its extension lines.
+    pub along: Vec<SnapResult>,
+    /// Its text's centre on the sheet now, which the places are for; none when it has no snaps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_mm: Option<[f64; 2]>,
+    /// Its dimension line on the sheet now, each piece its two ends (two when its text breaks it).
+    pub lines_mm: Vec<[[f64; 2]; 2]>,
+    /// Its extension lines on the sheet now, each its two ends.
+    pub extensions_mm: Vec<[[f64; 2]; 2]>,
+    /// The outermost point it measures on its line's side, across the line (along `unit` turned a
+    /// quarter anticlockwise), in paper mm: the places are for that side. None without extension lines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach_mm: Option<f64>,
 }
 
 /// What `drawing.dimension.edit` takes: the dimension, and what to change.
@@ -745,6 +850,11 @@ pub struct DimensionSet {
     /// `null` to remove it.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<Option<ToleranceParam>>,
+    /// `normal`, `auxiliary` (a reference dimension, in parentheses) or `exact` (a basic dimension,
+    /// boxed); an auxiliary or exact one takes no tolerance.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "RoleParam")]
+    pub role: Option<RoleParam>,
     /// How its dimension lines end at the first thing it measures from, or `null` to end them there
     /// as its sheet's do.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
@@ -805,6 +915,47 @@ pub struct RepairParams {
     pub dimension: DimensionIdParam,
     pub slot: SlotParam,
     pub pick: PickParam,
+}
+
+/// What `drawing.dimension.attach` takes: the dimension, which of its references, what that
+/// reference goes onto, and whether only to answer.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct AttachParams {
+    pub dimension: DimensionIdParam,
+    /// As a repair's, and a length's two ends `a` (its first as measured) and `b`.
+    pub slot: SlotParam,
+    pub pick: AttachPickParam,
+    /// True to answer what it would make, changing nothing: no undo step. Default: false.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub dry_run: Option<bool>,
+}
+
+/// What `drawing.dimension_spacing.set` takes: the drawing's dimension spacing, on paper, in
+/// millimetres. Left out, it keeps its value.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct SpacingParams {
+    /// How far a new dimension's line sits from what it measures when add is given no offset or
+    /// drag: more than 0, at most 5000.
+    #[serde(default)]
+    pub offset_mm: Option<f64>,
+}
+
+/// What `drawing.dimension_spacing.set` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SpacingResult {
+    /// The spacing the drawing places new dimensions at now, in millimetres.
+    pub spacing: Value,
+    /// Whether the drawing keeps a spacing of its own; false: the default, saved as nothing.
+    pub own: bool,
+    /// The fields this call changed.
+    pub changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// What `drawing.dimension.edit` returns.
