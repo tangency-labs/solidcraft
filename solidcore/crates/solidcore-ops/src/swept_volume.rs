@@ -19,14 +19,14 @@
 use std::collections::BTreeMap;
 
 use solidcore::sweep::swept_volume::{self as kernel, Characteristic, Reach, Refusal, Side};
-use solidcore_record::brep::Budget;
 use solidcore_record::brep::sweep::{SweepDefinition, SweepMap, SweepMotion};
+use solidcore_record::brep::Budget;
 use solidcore_record::brep::{
     Brep as Record, Curve2, Edge, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface,
 };
 
 use crate::body::Body;
-use crate::split::{Tool, split_faces};
+use crate::split::{split_faces, Tool};
 use crate::{Error, Result};
 
 pub use solidcore::sweep::swept_volume::Motion;
@@ -179,12 +179,34 @@ fn in_halves(body: &Body, cut: &Body, motion: &Motion) -> Result<Body> {
         let (half, _) = cut_at_characteristics(&half, motion)?;
         parts.push(swept_from_cut(&half, motion)?);
     }
+    // under each face of what the halves sweep: all of it is in what they sweep together
+    let mut within = Vec::new();
+    for part in &parts {
+        within.extend(part.material_points(usize::MAX)?);
+    }
     let swept = crate::boolean::union_all(parts)?;
-    if bounds_the_sweep(&swept, cut, motion)? {
+    if holds(&swept, &within)? && bounds_the_sweep(&swept, cut, motion)? {
         Ok(swept)
     } else {
         Err(Error::Unsupported(NOT_JOINED))
     }
+}
+
+/// Whether each of `points` is inside `swept`. One that cannot be placed is not: a union that lost
+/// a half leaves a body whose faces say nothing of it.
+///
+/// # Errors
+/// A cancel and spent fuel.
+fn holds(swept: &Body, points: &[[f64; 3]]) -> Result<bool> {
+    use crate::measure::PointClass;
+    for at in swept.classify_points(points)? {
+        match at {
+            Ok(PointClass::Inside) => {}
+            Err(e) if stops(&e) => return Err(e),
+            _ => return Ok(false),
+        }
+    }
+    Ok(!points.is_empty())
 }
 
 /// The parts [`swept_volume`] joins, apart: the body where it starts and the prism of each face
@@ -1524,7 +1546,7 @@ fn ball_along(
     tangent: [f64; 3],
     path: &[crate::sweep::Curve],
 ) -> Result<Body> {
-    use crate::sweep::{Curve, SweepFrame, curve_sweep, revolve};
+    use crate::sweep::{curve_sweep, revolve, Curve, SweepFrame};
     let [x, y] = crate::affine::frame_axes(tangent, [0.0, 0.0, 1.0])
         .or_else(|_| crate::affine::frame_axes(tangent, [1.0, 0.0, 0.0]))?;
     // the profile: the ball's great circle square to the path where it starts
@@ -1664,7 +1686,7 @@ fn upright_along(
     tangent: [f64; 3],
     path: &[crate::sweep::Curve],
 ) -> Result<Body> {
-    use crate::sweep::{Curve, SweepFrame, curve_sweep};
+    use crate::sweep::{curve_sweep, Curve, SweepFrame};
     let mut points = Vec::new();
     let mut arc_axes = Vec::new();
     for c in path {
