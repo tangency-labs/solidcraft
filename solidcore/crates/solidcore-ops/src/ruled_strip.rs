@@ -35,6 +35,13 @@ pub fn strip_folds(mut at: impl FnMut(f64) -> Option<([f64; 3], [f64; 3])>) -> O
     kernel::strip_folds(|f| at(f).map(|(a, b)| (vec(a), vec(b))))
 }
 
+/// Whether a strip along a fixed direction turns back over itself, `side(f)` giving its edge's
+/// unit tangent crossed with the unit direction at the parameter `f` from 0 to 1
+/// ([`kernel::turns_back`]). `None` where `side` cannot evaluate it.
+pub fn turns_back(mut side: impl FnMut(f64) -> Option<[f64; 3]>) -> Option<bool> {
+    kernel::turns_back(|f| side(f).map(vec))
+}
+
 /// Whether a far edge strays more than `tol` from its rulings' ends, `at(f)` giving the far
 /// edge's point and the ruling's end at the parameter `f` from 0 to 1 ([`kernel::strays`]).
 /// `None` where `at` cannot evaluate one. Measured at sample parameters only, not bounded
@@ -431,6 +438,8 @@ mod tests {
         let x = [1.0, 0.0, 0.0];
         assert_eq!(strip_folds(|_| Some((x, [-1.0, 0.0, 0.0]))), Some(true));
         assert_eq!(strip_folds(|_| Some((x, x))), Some(false));
+        assert_eq!(turns_back(|_| Some(x)), Some(false));
+        assert_eq!(turns_back(|f| Some([0.4 - f, 0.0, 0.0])), Some(true));
         assert_eq!(
             strays(1e-3, |f| Some(([f, 0.0, 0.0], [f, 0.0, 0.0]))),
             Some(false)

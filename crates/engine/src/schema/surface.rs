@@ -648,7 +648,7 @@ impl JsonSchema for ExtendDirection {
         let mut schema = generator.subschema_for::<Direction3>();
         schema.insert(
             "description".into(),
-            "Law mode only, instead of `angle`: the strips run along this fixed direction from every edge, `distance` long (or up to `up_to`). Not zero. Refused where a strip would lie on the surface or cross it.".into(),
+            "Law mode only, instead of `angle`: the strips run along this fixed direction from every edge, `distance` long (or up to `up_to`). Not zero. Refused where a strip would lie on the surface or, off its boundary, cross it or another strip.".into(),
         );
         schema
     }

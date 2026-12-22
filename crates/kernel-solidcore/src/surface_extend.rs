@@ -2921,7 +2921,7 @@ fn law_between(body: &Body, record: &brep::Brep, picks: &LawChains, rule: &Ruled
             }
         }
     })?;
-    strips_apart(&strips)?;
+    strips_apart(&strips, matches!(rule.mode, RuledMode::Direction(_)))?;
     let several = match <[Body; 1]>::try_from(strips) {
         Ok([strip]) => return Ok(strip),
         Err(several) => several,
@@ -2965,10 +2965,11 @@ fn law_on_boundary(body: &Body, record: &brep::Brep, picks: &LawChains, rule: &R
             return Err(KernelError::Invalid("a law extension builds a new strip off the edges, never two faces at each other".into()));
         }
     };
-    strips_apart(&strips)?;
+    strips_apart(&strips, along)?;
     if along {
+        let faces = single_faces(body)?;
         for (chain, strip) in picks.chains.iter().zip(&strips) {
-            clear_of_the_surface(body, record, chain, strip)?;
+            clear_of_the_surface(body, record, &faces, chain, strip)?;
         }
     }
     let count = picks.chains.iter().map(|c| c.edges.len()).sum();
@@ -3002,28 +3003,51 @@ fn strip_piece(strip: &Body) -> Result<(brep::Brep, Vec<FaceProv>)> {
     Ok((strip.record().clone(), made))
 }
 
-/// Refuses strips of different chains that meet ([`meet`]): sewn to one surface they would make
-/// a sheet that crosses itself. Chains share no vertex, so strips touch nowhere of themselves.
-/// Only strips whose bounds overlap are asked, found in order along x.
-fn strips_apart(strips: &[Body]) -> Result<()> {
-    if strips.len() < 2 {
-        return Ok(());
-    }
-    let mut boxes = Vec::with_capacity(strips.len());
-    for (i, strip) in strips.iter().enumerate() {
-        let form = strip.ops_body().ok_or_else(|| failed("strip", "a strip has no solidcore form"))?;
-        let (lo, hi) = form.0.bounds().map_err(|e| failed("strip bounds", e.to_string()))?;
-        let tol = on_tolerance(strip, strip);
-        boxes.push((i, lo.map(|x| x - tol), hi.map(|x| x + tol)));
-    }
-    boxes.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]).then(a.0.cmp(&b.0)));
-    for (k, (i, lo, hi)) in boxes.iter().enumerate() {
-        for (j, lo2, hi2) in boxes.iter().skip(k + 1).take_while(|(_, l, _)| l[0] <= hi[0]) {
-            let overlap = (1..3).all(|x| lo[x] <= hi2[x] && lo2[x] <= hi[x]);
-            let (Some(a), Some(b)) = (strips.get(*i), strips.get(*j)) else { continue };
-            if overlap && meet(a, None, b, None)? {
+/// Refuses strips that meet off the edges they share ([`meets_off_shared`], [`meet`]): sewn to one
+/// surface they would make a sheet that crosses or covers itself. Strips of different chains are
+/// always asked. Strips of one chain are asked `along` a fixed direction, where the chain may
+/// turn back beside itself as seen along it (at an angle each leaves its own edge, and corners
+/// that cut them away are refused as they are built). Bodies whose boxes are apart are not
+/// imprinted ([`crate::apart`]).
+fn strips_apart(strips: &[Body], along: bool) -> Result<()> {
+    for (i, a) in strips.iter().enumerate() {
+        for b in strips.iter().skip(i + 1) {
+            if !crate::apart(a, b)? && meet(a, None, b, None)? {
                 return Err(KernelError::Invalid(
                     "the strips off two of the chains would cross each other: use a shorter distance or another angle, or extend them in features of their own".into(),
+                ));
+            }
+        }
+        if along {
+            clear_of_itself(a)?;
+        }
+    }
+    Ok(())
+}
+
+/// The faces of `body`, each as a body of its own.
+fn single_faces(body: &Body) -> Result<Vec<Body>> {
+    (0..body.face_count()).map(|f| crate::surfaces::taken(body, body.record(), &[(f, false)])).collect()
+}
+
+/// Refuses `strip`, one chain's along a fixed direction, where one of its faces meets another
+/// anywhere but along the edges they share.
+fn clear_of_itself(strip: &Body) -> Result<()> {
+    if strip.face_count() < 2 {
+        return Ok(());
+    }
+    let r = strip.record();
+    let faces = single_faces(strip)?;
+    for (i, a) in faces.iter().enumerate() {
+        for (j, b) in faces.iter().enumerate().skip(i + 1) {
+            if crate::apart(a, b)? {
+                continue;
+            }
+            let shared = shared_edges(r, i, j);
+            let crosses = if shared.is_empty() { meet(a, None, b, None)? } else { meets_off_shared(a, strip, j, &shared)? };
+            if crosses {
+                return Err(KernelError::Invalid(
+                    "the strips off two of the edges would cross or cover each other along that direction: use another direction or a shorter distance".into(),
                 ));
             }
         }
@@ -3032,9 +3056,13 @@ fn strips_apart(strips: &[Body]) -> Result<()> {
 }
 
 /// Refuses `strip`, along a fixed direction off `chain` (edges of `record`, `body`'s), where it
-/// meets a face of `body` anywhere but along the edges it stands on ([`meets_off_shared`]).
-fn clear_of_the_surface(body: &Body, record: &brep::Brep, chain: &LawChain, strip: &Body) -> Result<()> {
-    for g in 0..record.faces.len() {
+/// meets a face of `body` (`faces`: each on its own) anywhere but along the edges it stands on
+/// ([`meets_off_shared`]).
+fn clear_of_the_surface(body: &Body, record: &brep::Brep, faces: &[Body], chain: &LawChain, strip: &Body) -> Result<()> {
+    for (g, face) in faces.iter().enumerate() {
+        if crate::apart(strip, face)? {
+            continue;
+        }
         let shared: Vec<usize> =
             chain.edges.iter().copied().filter(|e| record.edges.get(*e).is_some_and(|x| x.uses.iter().any(|u| u.face as usize == g))).collect();
         let crosses = if shared.is_empty() { meet(strip, None, body, Some(&[g]))? } else { meets_off_shared(strip, body, g, &shared)? };
@@ -3147,7 +3175,14 @@ fn sewn_to(body: &Body, strips: &[Body], count: usize) -> Result<Body> {
     let faces: usize = strips.iter().map(Body::face_count).sum();
     let edges: usize = strips.iter().map(Body::edge_count).sum();
     if out.face_count() != body.face_count() + faces || out.edge_count() + count != body.edge_count() + edges {
-        return Err(KernelError::Invalid("the extension can't be sewn to the surface along the picked edges".into()));
+        let why = if strips.len() > 1 {
+            // Strips of two chains are not refused where they only touch, edge to edge or edge to
+            // corner, which leaves the sheet a joint nobody picked.
+            "the strips off the picked chains can't be sewn to the surface along the picked edges alone (two of them may touch): use another distance, or extend them in features of their own"
+        } else {
+            "the extension can't be sewn to the surface along the picked edges"
+        };
+        return Err(KernelError::Invalid(why.into()));
     }
     Ok(out)
 }
@@ -5238,6 +5273,78 @@ mod tests {
         }
         let out = extend_surface(&notch(), &sides, &law(30.0, ExtendLimit::Distance(1.0))).unwrap();
         assert!(rel(area(&out), 100.0) < 1e-9, "{}", area(&out));
+    }
+
+    /// The same sides at 0°, 1 mm long: the strips meet edge to edge on y = 5, which joins them to
+    /// each other and not only to the square: refused, saying that they may touch.
+    #[test]
+    fn law_strips_of_two_chains_that_touch_refused() {
+        let e = extend_surface(&notch(), &[NOTCH[0], NOTCH[2]], &law(0.0, ExtendLimit::Distance(1.0))).unwrap_err();
+        assert!(e.to_string().contains("may touch"), "{e}");
+    }
+
+    /// One chain's own strips along a direction may cover each other: a floor and a wall on its
+    /// edge x = 0, their front edges (y = 0) a chain of two, along (−1, 0, 1): both strips lie in
+    /// the plane y = 0, the floor's over x from −z and the wall's from x = 0 on, both over the
+    /// triangle between: refused. Straight out of that plane, along −y, they are the floor and
+    /// the wall continued: 2 · 400 + 2 · 20 · 10 = 1200 mm². Off the outer edges x = 20 of the
+    /// floor and z = 20 of the wall (two chains) along (1, 0, 1), 10 long: 800 + 400.
+    #[test]
+    fn law_strips_of_one_chain_along_a_direction_that_cover_each_other_refused() {
+        let side = crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(0.0, 20.0) }]], 0.0, 20.0).unwrap();
+        let sheet = sewn_up(&floor(&FLOOR), &side);
+        let front = [Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 10.0)];
+        let e = extend_surface(&sheet, &front, &law_along(Vec3::new(-1.0, 0.0, 1.0), ExtendLimit::Distance(10.0))).unwrap_err();
+        assert!(e.to_string().contains("cross or cover each other"), "{e}");
+        let out = extend_surface(&sheet, &front, &law_along(Vec3::new(0.0, -1.0, 0.0), ExtendLimit::Distance(10.0))).unwrap();
+        assert!(rel(area(&out), 1200.0) < 1e-9, "{}", area(&out));
+        let outer = [Vec3::new(20.0, 10.0, 0.0), Vec3::new(0.0, 10.0, 20.0)];
+        let out = extend_surface(&sheet, &outer, &law_along(Vec3::new(1.0, 0.0, 1.0), ExtendLimit::Distance(10.0))).unwrap();
+        assert_eq!(out.face_count(), 4);
+        assert!(rel(area(&out), 1200.0) < 1e-9, "{}", area(&out));
+    }
+
+    /// An edge on a cylinder along the direction that turns back past it, not in a plane: the
+    /// curve (12t − 20t², (12t − 20t²)² / 10, 10t), whose x turns back at t = 0.3, swept 10 along
+    /// −y. Along z its strip would run up and back over itself: refused. Along +y the strip is
+    /// the sheet's own sweep, 10 the other way, so the area doubles, though the edge as seen
+    /// along y turns by atan 1.2 + atan 2.8 = 120.6°.
+    #[test]
+    fn a_law_strip_along_a_direction_its_edge_turns_past_refused() {
+        // Degree 4: t is i/4, t² i(i − 1)/12, t³ 0, 0, 0, 1/4, 1 and t⁴ 0, 0, 0, 0, 1; with
+        // y = 14.4t² − 48t³ + 40t⁴.
+        let curve = [[0.0, 0.0, 0.0], [3.0, 0.0, 2.5], [8.0 / 3.0, 2.4, 5.0], [-1.0, -4.8, 7.5], [-8.0, 6.4, 10.0]];
+        let points: Vec<Vec3> = [0.0, 10.0].iter().flat_map(|d| curve.iter().map(move |p| Vec3::new(p[0], p[1] - d, p[2]))).collect();
+        let knots = [vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        let sheet = crate::nurbs_sheet(&solidcraft_geom::bspline::NurbsSurface::new([4, 1], knots, &points, &[1.0; 10]).unwrap()).unwrap();
+        let at = [Vec3::new(1.0, 0.1, 5.0)];
+        let e = extend_surface(&sheet, &at, &law_along(Vec3::Z, ExtendLimit::Distance(5.0))).unwrap_err();
+        assert!(e.to_string().contains("turn back over itself"), "{e}");
+        let out = extend_surface(&sheet, &at, &law_along(Vec3::Y, ExtendLimit::Distance(10.0))).unwrap();
+        assert!(rel(area(&out), 2.0 * area(&sheet)) < 1e-6, "{} vs {}", area(&out), area(&sheet));
+    }
+
+    /// Up to a whole body, the slab whose bottom is z = 4: along +z off the adjacent edges x = 20
+    /// and y = 20, two strips 4 high, 400 + 2 · 80 = 560 mm²; along (0.6, 0, 0.8) the strip off x = 20 is
+    /// 5 long: 400 + 100 alone. At 30° with round corners both strips and the quarter
+    /// cone are 8 long: 400 + 320 + π · 8 cos 30° · 8 / 4. The slab over the middle of the strips
+    /// only (its bottom's plane extended) cuts them alike.
+    #[test]
+    fn law_strips_along_a_direction_and_with_round_corners_go_up_to_a_body() {
+        let s = square20();
+        let corner = [Vec3::new(20.0, 10.0, 0.0), Vec3::new(10.0, 20.0, 0.0)];
+        let cone = 720.0 + PI * 16.0 * 30f64.to_radians().det_cos();
+        for (lo, hi) in [(-20.0, 40.0), (8.0, 40.0)] {
+            let slab = crate::box_solid(Vec3::new(lo, lo, 4.0), Vec3::new(hi, hi, 5.0)).unwrap();
+            let to = ExtendLimit::UpToBody(&slab);
+            let up = extend_surface(&s, &corner, &law_along(Vec3::Z, to)).unwrap();
+            assert!(rel(area(&up), 560.0) < 1e-9, "{lo}: {}", area(&up));
+            let lean = extend_surface(&s, &corner[..1], &law_along(Vec3::new(0.6, 0.0, 0.8), to)).unwrap();
+            assert!(rel(area(&lean), 500.0) < 1e-9, "{lo}: {}", area(&lean));
+            let round = extend_surface(&s, &corner, &law_round(30.0, to)).unwrap();
+            assert_eq!(round.face_count(), 4, "{lo}");
+            assert!(rel(area(&round), cone) < 1e-6, "{lo}: {} vs {cone}", area(&round));
+        }
     }
 
     /// The issue's fixed direction: 10 mm along +Z off the adjacent edges x = 20 and y = 20, two

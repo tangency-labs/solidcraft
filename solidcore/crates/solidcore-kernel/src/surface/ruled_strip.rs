@@ -9,6 +9,9 @@
 //! - Folding: where the far edge runs against the edge (or stands still), the rulings between
 //!   have crossed and the strip overlaps itself ([`folds`], [`strip_folds`] at
 //!   [`FOLD_SAMPLES`] parameters).
+//! - Turning back: along a fixed direction the far edge is the edge moved, and never runs
+//!   against it; there the strip overlaps itself where the edge passes along the direction and
+//!   runs back beside it ([`turns_back`]).
 //! - Closeness: a free far edge is fitted to its rulings' ends; it strays when it passes more
 //!   than a tolerance ([`far_tolerance`]) from them at any of [`STRAY_SAMPLES`] parameters
 //!   ([`strays`]; sampled only, no whole-span bound: see its notes). The edge's spans are then
@@ -35,6 +38,14 @@ pub const FAR_TOLERANCE: f64 = 1e-5;
 /// Parameters along a strip, ends included, where [`strip_folds`] compares its far edge with
 /// its edge.
 pub const FOLD_SAMPLES: usize = 64;
+
+/// The sine of the angle between an edge and the fixed direction its strip runs along, at or under
+/// which the edge runs along the direction ([`turns_back`]).
+pub const ALONG_SINE: f64 = 1e-9;
+
+/// Most times [`turns_back`] halves the step between two samples: past it the step is a rounding
+/// of the parameter.
+pub const TURN_HALVINGS: usize = 40;
 
 /// Parameters along a free strip, ends included, where [`strays`] measures its far edge against
 /// its rulings' ends.
@@ -80,6 +91,49 @@ pub fn strip_folds(mut at: impl FnMut(f64) -> Option<(Vec3, Vec3)>) -> Option<bo
         if folds(along, far) {
             return Some(true);
         }
+    }
+    Some(false)
+}
+
+/// Whether a strip along the fixed direction `d` turns back over itself: whether its edge, seen
+/// along `d`, reverses. `side(f)` gives the edge's unit tangent crossed with the unit `d` at the
+/// parameter `f` from 0 to 1. `None` where `side` cannot evaluate it.
+///
+/// The edge reverses where it runs along `d` (the cross product vanishes, [`ALONG_SINE`]) and
+/// comes out of it the other way; an edge that only bends keeps clear of `d` while the product
+/// turns with it, by any amount. So between two of the [`FOLD_SAMPLES`]` + 1` parameters where
+/// the product turned a right angle or more, the step is halved: a bend soon turns less than a
+/// right angle in each half, a reversal never does. Two reversals between neighbouring samples
+/// (the edge back as it was) are not seen.
+pub fn turns_back(mut side: impl FnMut(f64) -> Option<Vec3>) -> Option<bool> {
+    let along = |s: Vec3| {
+        s.length_squared().partial_cmp(&(ALONG_SINE * ALONG_SINE))
+            != Some(std::cmp::Ordering::Greater)
+    };
+    let mut last = (0.0, side(0.0)?);
+    if along(last.1) {
+        return Some(true);
+    }
+    for i in 1..=FOLD_SAMPLES {
+        let f = i as f64 / FOLD_SAMPLES as f64;
+        let next = (f, side(f)?);
+        if along(next.1) {
+            return Some(true);
+        }
+        let mut steps = vec![(last, next, 0)];
+        while let Some((a, b, halvings)) = steps.pop() {
+            if a.1.dot(b.1) > 0.0 {
+                continue;
+            }
+            let f = f64::midpoint(a.0, b.0);
+            let mid = (f, side(f)?);
+            if halvings >= TURN_HALVINGS || along(mid.1) {
+                return Some(true);
+            }
+            steps.push((a, mid, halvings + 1));
+            steps.push((mid, b, halvings + 1));
+        }
+        last = next;
     }
     Some(false)
 }
@@ -207,6 +261,43 @@ mod tests {
         assert_eq!(strip(11.6), Some(true));
         assert_eq!(strip(15.0), Some(true));
         assert_eq!(strip_folds(|_| None), None);
+    }
+
+    /// Edges and the direction z. A circle's arc in the plane x = 0 (tangent (0, −sin φ, cos φ))
+    /// runs along z at φ = 0: from −1 to 2 rad the cross product reverses there, from
+    /// 0.1 to 3 rad it does not. The curve (12t − 20t², (12t − 20t²)²/10, 10t) lies on a cylinder
+    /// along z, not in a plane, and reverses at t = 0.3. A helix climbing at any slope never does,
+    /// turned 20 times round between the ends (112.5° a sample). A tangent passing z
+    /// 1e-4 rad off turns the product right round in one step and does not reverse. Running along
+    /// z, or not evaluated: turned back, and no answer.
+    #[test]
+    fn a_strip_along_a_direction_turns_back_where_its_edge_runs_along_it() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let seen = |t: Vec3| (t * (1.0 / t.length_squared().sqrt())).cross(z);
+        let arc = |from: f64, to: f64| {
+            turns_back(|f| {
+                let phi = from + (to - from) * f;
+                Some(seen(Vec3::new(0.0, -det::sin(phi), det::cos(phi))))
+            })
+        };
+        assert_eq!(arc(-1.0, 2.0), Some(true));
+        assert_eq!(arc(0.1, 3.0), Some(false));
+        let on_cylinder = |f: f64| {
+            let (x, dx) = (12.0 * f - 20.0 * f * f, 12.0 - 40.0 * f);
+            Vec3::new(dx, x * dx / 5.0, 10.0)
+        };
+        assert_eq!(turns_back(|f| Some(seen(on_cylinder(f)))), Some(true));
+        for climb in [0.0, 1.0, 100.0] {
+            let helix = |f: f64| {
+                let phi = f * 40.0 * std::f64::consts::PI;
+                Vec3::new(-det::sin(phi), det::cos(phi), climb)
+            };
+            assert_eq!(turns_back(|f| Some(seen(helix(f)))), Some(false), "{climb}");
+        }
+        let past = |f: f64| Vec3::new(f - 0.301, 1e-4, 1.0);
+        assert_eq!(turns_back(|f| Some(seen(past(f)))), Some(false));
+        assert_eq!(turns_back(|_| Some(seen(z))), Some(true));
+        assert_eq!(turns_back(|_| None), None);
     }
 
     /// A far edge 1e-4 off its rulings' ends in the middle only (f = 1/2): it strays past 5e-5,

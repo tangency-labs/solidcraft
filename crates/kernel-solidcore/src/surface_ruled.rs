@@ -407,12 +407,11 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
                 Some(false) => {}
             }
             // Rulings along a fixed direction carry the edge along unchanged, so its far edge
-            // never runs against it: in the edge's own plane the strip turns back over itself
-            // where the edge passes along the direction (a circle's rim pushed sideways in its
-            // plane), the side it lies on (edge × ruling) turning over there.
-            if let (RuledMode::Direction(v), true) = (mode, s.planar) {
-                let first = s.first.1.cross(v);
-                match solidcore_ops::ruled_strip::strip_folds(|f| Some((a3(first), a3(point_tangent(&base, f)?.1.normalized()?.cross(v))))) {
+            // never runs against it: the strip turns back over itself where the edge passes along
+            // the direction and runs back beside it (a circle's rim pushed sideways in its plane,
+            // a cylinder's edge turning past its axis; [`solidcore_ops::ruled_strip::turns_back`]).
+            if let RuledMode::Direction(v) = mode {
+                match solidcore_ops::ruled_strip::turns_back(|f| Some(a3(point_tangent(&base, f)?.1.normalized()?.cross(v)))) {
                     None => return Err(KernelError::Invalid("a strip's edge can't be evaluated".into())),
                     Some(true) => {
                         return Err(KernelError::Invalid(
