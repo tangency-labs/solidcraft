@@ -120,85 +120,74 @@ fn try_rounds_read(body: &Body) -> Result<Option<Body>> {
         else {
             continue;
         };
-        let torus = match FaceSurface::of(&record, i)?.exact() {
-            Exact::Torus {
-                centre,
-                axis,
-                major,
-                minor,
-            } => Some(torus_label(*centre, *axis, *major, *minor, form)?),
-            _ => None,
-        };
-        read.push((i, torus, form.clone()));
+        let tori = torus_labels(FaceSurface::of(&record, i)?.exact(), form);
+        read.push((i, tori, form.clone()));
     }
     if read.is_empty() {
         return Ok(None);
     }
-    let mut tori = Vec::new();
-    for (i, torus, form) in read {
+    let mut over = Vec::new();
+    for (i, tori, form) in read {
         let face = record.faces.get_mut(i).ok_or(Error::Exception)?;
-        (face.surface, face.nurbs) = match torus {
-            Some(torus) => {
-                tori.push(i);
-                (torus, Some(form))
+        (face.surface, face.nurbs) = match tori {
+            Some([with, against]) => {
+                over.push((i, against));
+                (with, Some(form))
             }
             None => (form, None),
         };
     }
     let (read, _) = Body::from_record_bare(&record, false, &[])?;
-    // a torus is kept only where its axis runs the way the form turns: the others are turned over
-    let is_torus = |f: &&Face| matches!(f.surface, Surface::Torus { .. });
+    // a torus is kept only where it turns the way its form does: the others are turned over
     let (kept, _) = read.to_record()?;
-    let lost: Vec<usize> = tori
-        .into_iter()
-        .filter(|&i| kept.faces.get(i).filter(is_torus).is_none())
-        .collect();
-    if lost.is_empty() {
+    over.retain(|&(i, _)| !kept.faces.get(i).is_some_and(is_torus));
+    if over.is_empty() {
         return Ok(Some(read));
     }
-    for i in lost {
-        if let Some(Surface::Torus { frame, .. }) = record.faces.get_mut(i).map(|f| &mut f.surface)
-        {
-            frame.y_axis = frame.y_axis.map(|y| -y);
-        }
+    for (i, against) in over {
+        record.faces.get_mut(i).ok_or(Error::Exception)?.surface = against;
     }
-    let (over, _) = Body::from_record_bare(&record, false, &[])?;
-    let count = |r: &Record| r.faces.iter().filter(is_torus).count();
-    if count(&over.to_record()?.0) < count(&kept) {
+    let (turned, _) = Body::from_record_bare(&record, false, &[])?;
+    let tori = |r: &Record| r.faces.iter().filter(|f| is_torus(f)).count();
+    if tori(&turned.to_record()?.0) < tori(&kept) {
         return Ok(Some(read));
     }
-    Ok(Some(over))
+    Ok(Some(turned))
 }
 
-/// The record's torus of these numbers, its longitude measured from the first corner of the NURBS
-/// form `form`, where that turns from.
-fn torus_label(
-    centre: [f64; 3],
-    axis: [f64; 3],
-    major: f64,
-    minor: f64,
-    form: &Surface,
-) -> Result<Surface> {
-    let Surface::RationalSpline { homogeneous, .. } = form else {
-        return Err(Error::Exception);
+/// Whether `face` is on a torus.
+fn is_torus(face: &Face) -> bool {
+    matches!(face.surface, Surface::Torus { .. })
+}
+
+/// The record's torus a round is ([`Exact::Torus`]), turning about its axis and against it, its
+/// longitude from the seam of `form`, its NURBS form ([`kernel::torus_frames_from_seam`]); `None`
+/// for a face that is no torus.
+fn torus_labels(exact: &Exact, form: &Surface) -> Option<[Surface; 2]> {
+    let (
+        &Exact::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        },
+        Surface::RationalSpline { homogeneous, .. },
+    ) = (exact, form)
+    else {
+        return None;
     };
-    let &[x, y, z, w] = homogeneous
-        .first()
-        .and_then(|row| row.first())
-        .ok_or(Error::Exception)?;
-    let corner = [x / w, y / w, z / w];
-    // `along` runs from the axis toward the corner, `across` square to it and the axis
-    let [across, along] = crate::affine::frame_axes(axis, kernel::slide_onto(centre, corner))?;
-    Ok(Surface::Torus {
+    let corner = *homogeneous.first()?.first()?;
+    let frames = kernel::torus_frames_from_seam(centre, axis, corner)?;
+    Some(frames.map(|f| Surface::Torus {
         frame: Frame {
-            origin: centre,
-            x_axis: along,
-            y_axis: across,
+            origin: f.origin,
+            x_axis: f.x_axis,
+            y_axis: f.y_axis,
         },
         major_radius: major,
         minor_radius: minor,
         tube_start: 0.0,
-    })
+    }))
 }
 
 /// [`swept_volume`] of the body cut at its characteristics, under the checked `motion`.
