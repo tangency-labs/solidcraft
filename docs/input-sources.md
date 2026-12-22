@@ -32,6 +32,7 @@ On X11 (and XWayland, the default on KDE and GNOME) the mouse and pen come from 
 - Pen selection uses the reported source, with Pencil mode on or off: taps toggle picks, empty taps clear, and double-taps select the whole body or sketch (`pencil.rs`, `viewport.rs`). Pencil mode controls finger navigation and double-taps. Pen presses and lifts, fingers going down and mirrored pen touches all come from the stream.
 - Palm rejection (Pencil mode only): one touch that lands while the pen tip is down is a palm. It doesn't click, it doesn't move the view, and it isn't a finger tap, until it lifts. If a second touch lands while that palm is still down, both become fingers of one gesture, so two fingers still pan and pinch-zoom the view while the pen stays down. A palm that landed on a panel can't take the view this way. With Pencil mode off nothing changes.
 - Sketch entry (`pencil::sketch_stroke`): with no tool or sketch open, a bare pen tip can start drawing on a picked planar face or visible plane. The pen starts drawing when egui recognizes a drag. Short taps still select. The first stroke becomes a line, and the view turns to face the sketch after lift. A stroke that starts in empty space still box-selects, even if it crosses a face later. This works without Pencil mode.
+- Pen buttons (`pen_buttons.rs`): Preferences > Pen & Touch gives the barrel button, the second barrel button, the eraser and the tip's hold a job each. The hold is for pens with no buttons: the tip held still for Select Other's hold, then moved on. With no job it draws a selection box from where it was held, as before. With a job, the job takes the press there instead (Right-click opens the pen wheel or the menu at that point). Held still and lifted still, it opens Select Other whatever the job is.
 - Mouse behaviour is the same as before. egui's events for the mouse are untouched.
 
 ## Adding a platform (iOS, Android, a native pen)
@@ -40,7 +41,7 @@ On X11 (and XWayland, the default on KDE and GNOME) the mouse and pen come from 
 2. Set `source` from the platform's own device type. Never infer it from position or timing. Use `Unknown` when the platform doesn't say.
 3. Leave readings the platform doesn't have as `None`. Don't pass a platform's default value off as a reading.
 4. Push each event into a `PointerFrame` (it sanitizes and caps). If the platform also turns contacts into egui touches, name their sources with `note_touch_source`. Set `lost` when contacts end without being heard.
-5. Hand the frame over before each frame: `SolveApp::raw_input_hook_with_input` (with Pencil mode's filtering) or `raw_input_hook_with_pointers` (without it).
+5. Hand the frame over before each frame: `SolveApp::raw_input_hook_with_input`. The web and desktop apps both use it, so Pencil mode, pen button jobs and the pen tip's click distance behave the same everywhere.
 6. Add conversion tests with synthetic platform events next to the platform's reader, as `pointer_stream.rs` and `winit_pointers.rs` do.
 
 ## Discovering pen buttons

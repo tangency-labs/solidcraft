@@ -131,7 +131,7 @@ fn joint_json(s: &Session, found: &Lookup, sol: &joints::Solution, j: &Joint, q:
         offset: j.offset,
         offset_xy: j.offset_xy,
         offset_axis_world,
-        angle: j.angle.to_degrees(),
+        angle: solidcraft_doc::expr::round_reported(j.angle.to_degrees()),
         values: named_value_list(j, q),
         dofs: j.kind.dofs().iter().map(|d| (*d).to_string()).collect(),
         a,
