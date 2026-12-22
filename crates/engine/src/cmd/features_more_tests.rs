@@ -634,6 +634,27 @@ fn rib_limits_choose_the_floor_past_an_insert_and_follow_its_changes() {
     }
 }
 
+#[test]
+fn rib_limits_identify_the_original_body_without_substituting_it_for_a_copy() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    run(&mut s, "solid.box", json!({"length":30,"width":30,"height":2,"body_name":"Floor"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.copy", json!({"component":"Part","translate":[0,0,10]}));
+    let world = s.world_state().unwrap();
+    let copy = &world.bodies.iter().find(|b| b.definition_name() == "Floor" && b.name != "Floor").unwrap().name;
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,10,20],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"R"}));
+    run(&mut s, "sketch.line", json!({"points":[[5,0],[25,0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let count = s.doc.features.len();
+    let p = json!({"sketch":"R","curves":["l1"],"direction":"normal","thickness":2,"limit_bodies":[copy]});
+    for cmd in ["solid.rib", "solid.web"] {
+        let err = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(err.contains(copy) && err.contains("select `Floor`"), "{err}");
+        assert_eq!(s.doc.features.len(), count);
+    }
+}
+
 /// The floor is 118 mm from the sketch, farther than twice its 43 mm diagonal. The join
 /// absorbs the floor or leaves its name on the merged solid, depending on creation order.
 /// Either way the copy must run past the insert just as the first wall did.

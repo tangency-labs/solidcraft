@@ -293,7 +293,14 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
         let slots: std::collections::HashMap<_, _> =
             s.doc.features.iter().flat_map(|f| f.body_names.iter().enumerate().map(move |(i, name)| ((f.id, name.as_str()), i))).collect();
         for name in names {
-            let body = bodies.get(name.as_str()).ok_or_else(|| bad(cmd, format!("unknown limiting body `{name}`")))?;
+            let Some(body) = bodies.get(name.as_str()) else {
+                // A stop stores a body and its output slot. Substituting the original
+                // for a placed copy could stop the wall at a different height.
+                if let Some(own) = s.own_body_name(&name) {
+                    return Err(bad(cmd, format!("a wall cannot stop at the placed copy `{name}`. To use the original, select `{own}`")));
+                }
+                return Err(bad(cmd, format!("unknown limiting body `{name}`")));
+            };
             let slot = slots.get(&(body.feature, name.as_str())).copied();
             limit_bodies.push(solidcraft_doc::RibLimit { body: BodyName(name), feature: solidcraft_doc::FeatureId(body.feature), slot });
         }
