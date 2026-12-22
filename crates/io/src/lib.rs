@@ -68,6 +68,7 @@ pub use design::read_design_file;
 pub use design::read_design_file_once;
 pub use design::read_design_file_to_open;
 pub use design::read_design_file_to_show;
+pub use design::read_design_for_rebuild;
 pub use design::read_design_geometry;
 pub use design::read_design_kept_links_bytes;
 pub use design::read_design_link_paths;
@@ -4317,6 +4318,7 @@ mod tests {
                 tangent_chain: true,
                 edge_radii: Vec::new(),
                 overflow: solidcraft_doc::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             None,
         )
@@ -4631,6 +4633,7 @@ mod tests {
                 tangent_chain: true,
                 edge_radii: Vec::new(),
                 overflow: solidcraft_doc::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             None,
         )

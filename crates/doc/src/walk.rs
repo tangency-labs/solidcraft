@@ -146,6 +146,7 @@ impl Walk for crate::document::FilletFit {}
 impl Walk for crate::document::FilletCorner {}
 impl Walk for crate::document::FilletTurn {}
 impl Walk for crate::document::FilletOverflow {}
+impl Walk for crate::SavedRadii {}
 impl Walk for crate::document::ChamferCorner {}
 impl Walk for crate::document::ChamferMeasure {}
 impl Walk for crate::dogbone::DogboneStyle {}

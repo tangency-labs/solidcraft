@@ -1295,6 +1295,12 @@ impl Body {
         unanswered("Body::face_and_dist_at", None)
     }
 
+    /// Batched face picks are unavailable in the stub build.
+    #[must_use]
+    pub fn try_faces_at(&self, _points: &[Vec3], _tol: f64) -> Option<Vec<Option<usize>>> {
+        unanswered("Body::try_faces_at", None)
+    }
+
     /// Each face's box: none in the stub build.
     #[must_use]
     pub fn face_boxes(&self) -> Option<Vec<cad_geom::Aabb3>> {
