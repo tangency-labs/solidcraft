@@ -1394,7 +1394,7 @@ fn ball_past_round(r: f64, d: f64, big: f64) -> f64 {
 /// came out differently and keeps it, and Undo shows the round of 10.
 #[test]
 fn a_reduced_round_beside_a_void_saved_by_0_69_0_says_it_came_out_differently() {
-    let voided = 64000.0 - 4.0 / 3.0 * PI * 1.5_f64.powi(3);
+    let voided = 64000.0 - 4.0 / 3.0 * PI * 1.5_f64.det_powi(3);
     let taken = |r: f64| 40.0 * (1.0 - PI / 4.0) * r * r;
     let saved_want = voided - taken(8.32);
     let past = ball_past_round(10.0, 6.5 * 2.0_f64.sqrt(), 1.5);
@@ -1420,4 +1420,47 @@ fn a_reduced_round_beside_a_void_saved_by_0_69_0_says_it_came_out_differently() 
     assert_eq!(feature_error(&opened, "Void round"), None);
     let round = opened.model.results.iter().find(|r| r.name == "Void round").expect("the round");
     assert!(round.warning.is_none(), "nothing reduced after Undo: {:?}", round.warning);
+}
+
+/// SolidCraft 0.69.0 saved two designs of a 40 x 20 x 20 block with a closed cavity 8 x 16 x 8 in
+/// it, 2 in from the block's top and its x = 40 face, the edge between them rounded 7 with fit
+/// reduce, and then a feature picked on the cavity's own faces: its floor moved up 1 (Floor), or
+/// the bottom edge of its x = 30 wall rounded 1 (Floor round). 0.69.0 reduced the round to
+/// 6.828, just short of the cavity's edge (it touches at `2 √2 / (√2 - 1)`). This build builds 7,
+/// open into the cavity, and the cavity's faces must keep their names through it: the later
+/// feature still finds its face or edge. Opened, the block is shown as saved, the rebuild says it
+/// came out differently and keeps it, and Undo shows it rebuilt with every feature made.
+///
+/// The round takes `(1 - π/4) r²` along the block's 20. At 7 its axis is 5 below and 5 in from
+/// the cavity's edge, so in each of the cavity's 16 the part of that section past the circle in
+/// `[√24, 5]²`, `∫ 5 - √(49 - x²) dx`, was cavity already. Neither later feature meets the
+/// round, whose lowest point is 13: the floor adds `8 · 16 · 1`, the inner round `(1 - π/4) 16`.
+#[test]
+fn a_feature_on_a_cavity_a_round_opens_into_saved_by_0_69_0_still_finds_its_face() {
+    let corner = 1.0 - PI / 4.0;
+    let under = |x: f64| (x * (49.0 - x * x).sqrt() + 49.0 * (x / 7.0).det_asin()) / 2.0;
+    let low = 24f64.sqrt();
+    let cavity_already = 16.0 * (5.0 * (5.0 - low) - (under(5.0) - under(low)));
+    let hollow = 16000.0 - 1024.0;
+    for (file, later, adds) in
+        [("round-into-cavity-floor-offset-0.69.0.sc", "Floor", 128.0), ("round-into-cavity-floor-round-0.69.0.sc", "Floor round", 16.0 * corner)]
+    {
+        let saved_want = hollow + adds - 20.0 * corner * 6.828 * 6.828;
+        let want = hollow + adds - 20.0 * corner * 49.0 + cavity_already;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+        let saved = volume(&mut opened);
+        assert!((saved - saved_want).abs() < 1e-6, "{file}, shown as 0.69.0 saved it: {saved} vs {saved_want}");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("Block came out differently") && said.contains("Undo"), "{file}: {said}");
+        let kept = volume(&mut opened);
+        assert!((kept - saved_want).abs() < 1e-6, "{file}, kept as saved: {kept} vs {saved_want}");
+        run(&mut opened, "edit.undo", json!({}));
+        for name in ["Round", later] {
+            assert_eq!(feature_error(&opened, name), None, "{file}: {name}");
+        }
+        let rebuilt = volume(&mut opened);
+        assert!((rebuilt - want).abs() < 1e-6, "{file}, rebuilt: {rebuilt} vs {want}");
+    }
 }
