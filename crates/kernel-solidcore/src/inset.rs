@@ -117,6 +117,45 @@ fn inset_unless_stopped(body: &Body, face: usize, distance: f64, keep: &[Vec3], 
     // An edge two faces share, or a seam one loop runs along both ways, is no boundary.
     let inner = inner_edges(r);
     let planar = r.faces.iter().all(|f| matches!(f.surface, brep::Surface::Plane { .. }));
+    let size = body.size().max(1e-9);
+    let mut checked = false;
+    let mut cut_at = |tolerance: f64| -> Result<Body> {
+        let chains = cut_lines(body, &inner, distance, tolerance)?;
+        if !std::mem::replace(&mut checked, true) {
+            keeps_inside(r, size, keep, distance, (!planar).then_some(body), &inner)?;
+        }
+        crate::surface_trim::trim_dropped_curves(NAME, body, &chains, keep, refusal)
+    };
+    let mut made = cut_at(tolerance);
+    let mut fit = tolerance;
+    for _ in 0..CLOSER_FITS {
+        if !made.as_ref().is_err_and(divides_nothing) {
+            break;
+        }
+        fit *= CLOSER;
+        match cut_at(fit) {
+            // An offset that can't be fitted so closely: the refusal stands.
+            Err(e) if !matches!(e, KernelError::Stopped(_)) && !divides_nothing(&e) => break,
+            again => made = again,
+        }
+    }
+    let cut = made?;
+    reaches_no_edge(r, size, cut.record(), distance, &inner)?;
+    Ok(cut)
+}
+
+/// How many times, and how much closer each time, the offsets are fitted again where the cut along
+/// them divides nothing: the kernel does not always cut a ring off a tube along a line close to
+/// the tube's own edge whose spans are long beside that distance, and a closer fit has shorter
+/// ones. (A fit [`CLOSER`] times closer has about twice the spans.)
+const CLOSER_FITS: usize = 2;
+const CLOSER: f64 = 1.0 / 16.0;
+
+/// The cut lines of every loop of the sheet `body` (`inner` its edges that are no boundary), the
+/// offsets fitted within `tolerance` ([`loop_chains`]).
+fn cut_lines(body: &Body, inner: &[usize], distance: f64, tolerance: f64) -> Result<Vec<Vec<Curve>>> {
+    const NAME: &str = "inset surface";
+    let r = body.record();
     let mut chains: Vec<Vec<Curve>> = Vec::new();
     let mut ends: Vec<Offset> = Vec::new();
     let mut edges = 0usize;
@@ -142,11 +181,7 @@ fn inset_unless_stopped(body: &Body, face: usize, distance: f64, keep: &[Vec3], 
     if chains.is_empty() {
         return Err(KernelError::Invalid(format!("{NAME}: the face has no edges to inset from")));
     }
-    let size = body.size().max(1e-9);
-    keeps_inside(r, size, keep, distance, (!planar).then_some(body), &inner)?;
-    let cut = crate::surface_trim::trim_dropped_curves(NAME, body, &chains, keep, refusal)?;
-    reaches_no_edge(r, size, cut.record(), distance, &inner)?;
-    Ok(cut)
+    Ok(chains)
 }
 
 /// The sheet's edges that are no boundary: those its faces' loops use more than once (an edge
@@ -506,13 +541,19 @@ fn too_far(distance: f64) -> KernelError {
     ))
 }
 
+/// The refusal of a cut whose lines divide nothing.
+const DIVIDES_NOTHING: &str = "inset surface: the offset of the face's edges doesn't divide the face; use a smaller distance";
+
+/// Whether `e` is that refusal.
+fn divides_nothing(e: &KernelError) -> bool {
+    matches!(e, KernelError::Invalid(why) if why == DIVIDES_NOTHING)
+}
+
 /// A cut's refusal in the user's words.
 fn refusal(e: solidcraft_smlib::Error) -> KernelError {
     use solidcore_ops::Error as Ops;
     match e {
-        solidcraft_smlib::Error::Refused(Ops::CurveDoesNotCut) => {
-            KernelError::Invalid("inset surface: the offset of the face's edges doesn't divide the face; use a smaller distance".into())
-        }
+        solidcraft_smlib::Error::Refused(Ops::CurveDoesNotCut) => KernelError::Invalid(DIVIDES_NOTHING.into()),
         solidcraft_smlib::Error::Refused(Ops::Unsupported(why)) => KernelError::Invalid(format!("inset surface: {why}")),
         e => crate::smlib_error("SMLib trim", e),
     }

@@ -14,6 +14,7 @@
 //! | [`join_across_seam`] | two faces a seam splits apart turned and joined into one    |
 //! | [`seam_split`], [`SeamSplit`] | an edge between two such faces, and the turned surface |
 //! | [`ruling_split`] | such an edge where neither face's own surface closes round the axis |
+//! | [`turn_seam_away`] | a cylinder's seam turned opposite a point          |
 //! | [`swept_ruling_split`] | such an edge at an end of both faces' own turns |
 //! | [`turned_by`] | a surface turned about its placement's axis                         |
 //! | [`edges_arc`], [`covering_arc`] | the arc of angles edges cover round an axis   |
@@ -917,6 +918,32 @@ pub fn turned_by(
     let mut placed = surface.clone();
     placed.transform(k, &Axis2Placement::from_to(position, &turned), None)?;
     Ok(placed)
+}
+
+/// Face `f` of `b`, on a cylinder, with its seam turned to the ruling opposite `from`
+/// ([`turn_seam`]), so that what is drawn round `from` does not cross it. Whether it was turned:
+/// not where the face lies on no cylinder or `from` is on the axis.
+///
+/// # Errors
+///
+/// Those of placing the surface and of [`turn_seam`].
+pub fn turn_seam_away(k: &mut Kernel, b: &mut Brep, f: FaceId, from: Point3) -> Result<bool> {
+    let Some(surface) = b.face(f)?.surface.clone() else {
+        return Ok(false);
+    };
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(false);
+    };
+    if !cone.is_cylinder() {
+        return Ok(false);
+    }
+    let position = *cone.rev().position();
+    let Some(at) = angle_about(&position, from) else {
+        return Ok(false);
+    };
+    let turned = turned_by(k, &surface, &position, at + PI)?;
+    turn_seam(k, b, f, turned)?;
+    Ok(true)
 }
 
 /// The shortest arc (start, width) round `position`'s axis that holds the angles of the edges
