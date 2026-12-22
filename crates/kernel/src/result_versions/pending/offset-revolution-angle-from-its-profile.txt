@@ -1,0 +1,1 @@
+offset: the offset of a surface of revolution whose profile crosses the axis or whose plane misses it converts its angles from the profile and not from its X axis (#33479)

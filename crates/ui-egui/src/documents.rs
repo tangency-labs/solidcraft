@@ -156,6 +156,8 @@ fn free_forms_off_window(forms: Vec<solidcraft_kernel::LetGoForm>) {
 /// preference the toolbar tab is still kept (`remember_toolbar_tab`), once the dialog and tool
 /// are gone, so it is a tab they leave behind.
 fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
+    // Points of a 3D curve half drawn stay in the design they were clicked in.
+    crate::sketch3d::clear_chain();
     let bom = app.bom.take();
     // Parameters and Design Properties hold no part of a feature still computing, so they follow
     // the preference alone. Without it they close as their close buttons close them: what was
@@ -962,8 +964,10 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     // A network question pending for the old design is about its links; its answer must not act
     // on this one.
     app.network_prompt = None;
+    crate::open_meshing::resume_if_cold(app, false);
     if fit && !app.docs.restore_views {
         app.fit_view();
+        crate::open_meshing::frame_on_finish(app);
     }
     let a = app.docs.active;
     if let Some(s) = app.docs.slots.get_mut(a) {
@@ -1142,6 +1146,7 @@ struct ViewOptions {
     up_axis: solidcraft_viewport::UpAxis,
     auto_ortho_faces: bool,
     visual_style: u8,
+    last_shaded_style: u8,
     view_angles_lock_yaw: bool,
     view_angles_lock_pitch: bool,
     view_angles_lock_roll: bool,
@@ -1164,6 +1169,7 @@ impl ViewOptions {
             up_axis: ui.up_axis,
             auto_ortho_faces: ui.auto_ortho_faces,
             visual_style: ui.visual_style,
+            last_shaded_style: ui.last_shaded_style,
             view_angles_lock_yaw: ui.view_angles_lock_yaw,
             view_angles_lock_pitch: ui.view_angles_lock_pitch,
             view_angles_lock_roll: ui.view_angles_lock_roll,
@@ -1179,6 +1185,7 @@ impl ViewOptions {
         std::mem::swap(&mut self.up_axis, &mut ui.up_axis);
         std::mem::swap(&mut self.auto_ortho_faces, &mut ui.auto_ortho_faces);
         std::mem::swap(&mut self.visual_style, &mut ui.visual_style);
+        std::mem::swap(&mut self.last_shaded_style, &mut ui.last_shaded_style);
         std::mem::swap(&mut self.view_angles_lock_yaw, &mut ui.view_angles_lock_yaw);
         std::mem::swap(&mut self.view_angles_lock_pitch, &mut ui.view_angles_lock_pitch);
         std::mem::swap(&mut self.view_angles_lock_roll, &mut ui.view_angles_lock_roll);
@@ -5013,13 +5020,9 @@ pub fn take_file_drops(app: &mut SolveApp, ctx: &egui::Context) {
 pub fn open_files_at(app: &mut SolveApp, paths: impl Iterator<Item = String>, at: usize) {
     let mut at = at;
     for path in paths.filter(|p| !p.is_empty()) {
-        let mut request = crate::file_load::Request::new(&path, crate::file_load::Kind::Open);
-        request.new_tab_at = Some(at);
         // The Verify preference checks a design opened this way too, as File > Open does.
-        if app.preferences.verify_opened_designs && solidcraft_engine::io::is_design_path(&path) {
-            request.options.insert("verify".into(), json!(true));
-            request.auto_verify = true;
-        }
+        let mut request = crate::file_load::open_request(app, &path);
+        request.new_tab_at = Some(at);
         at = at.saturating_add(1);
         let _ = crate::file_load::begin_request(app, request);
     }
