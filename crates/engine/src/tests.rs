@@ -2286,6 +2286,7 @@ mod loft_spacing;
 mod midsurface_blend_pairs_saved;
 mod mirror_placed;
 mod mirror_planes;
+mod mutual_trim_both_short_saved;
 mod mutual_trim_shelf_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;

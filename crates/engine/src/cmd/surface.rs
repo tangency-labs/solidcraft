@@ -8517,6 +8517,80 @@ mod tests {
         assert!((area(&s, "Floor") - want).abs() < 1e-6, "{} against {want}", area(&s, "Floor"));
     }
 
+    /// A sheet `name` 10 high on the fit-point spline through `points` of XY.
+    fn splined(s: &mut Session, name: &str, points: serde_json::Value) {
+        run(s, "sketch.create", json!({"name": format!("S{name}"), "plane": "XY"}));
+        run(s, "sketch.spline.fit_point", json!({"points": points}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": format!("S{name}"), "curves": ["s1"], "distance": 10, "body_name": name}));
+    }
+
+    /// `A` and `B` as `build` makes them, trimmed by each other: extended by hand first by
+    /// `by` (at each one's edge through the points `edges`), without `extend`; then as they are,
+    /// both short, with `extend`, `A` first and `B` first. All three stitched: one sheet of two
+    /// faces, of one area. Both naturally extended surfaces are the same surface however far
+    /// they run, so where they meet is the same line. The one asked to extend, `A` first.
+    fn met_as_by_hand(build: impl Fn(&mut Session), edges: [[f64; 3]; 2], by: f64, [on_a, on_b]: [[f64; 3]; 2]) -> Session {
+        let made = |hand: bool, [body, with]: [&str; 2], [keep, keep_with]: [[f64; 3]; 2]| {
+            let mut s = Session::default();
+            build(&mut s);
+            if hand {
+                for (name, edge) in ["A", "B"].iter().zip(edges) {
+                    run(&mut s, "surface.extend", json!({"body": name, "edges": [edge], "distance": by}));
+                }
+            }
+            let trim = json!({"body": body, "with": with, "keep": keep, "keep_with": keep_with, "extend": !hand, "stitch": true});
+            let out = run(&mut s, "surface.trim", trim);
+            assert!(out["warning"].is_null(), "{out}");
+            assert_eq!(s.world_state().unwrap().body(body).unwrap().body.face_count(), 2);
+            let whole = area(&s, body);
+            (s, whole)
+        };
+        let (_, by_hand) = made(true, ["A", "B"], [on_a, on_b]);
+        let (_, swapped) = made(false, ["B", "A"], [on_b, on_a]);
+        let (s, asked) = made(false, ["A", "B"], [on_a, on_b]);
+        for (what, got) in [("A first", asked), ("B first", swapped)] {
+            assert!((got - by_hand).abs() < 1e-6 * by_hand, "{what}: {got} against {by_hand} by hand");
+        }
+        s
+    }
+
+    /// #36989's script: two sheets on splines, each 5 short of the corner between them, trimmed by
+    /// each other with `extend` and stitched. Both are continued until they meet, as when both are
+    /// extended 8 by hand first, whichever is picked first; 7 edges, the corner's shared.
+    #[test]
+    fn mutual_trim_extends_two_spline_sheets_that_both_stop_short() {
+        let build = |s: &mut Session| {
+            splined(s, "A", json!([[5, 0], [10, 0.5], [15, 0]]));
+            splined(s, "B", json!([[0, 5], [0.5, 10], [0, 15]]));
+        };
+        let s = met_as_by_hand(build, [[5.0, 0.0, 5.0], [0.0, 5.0, 5.0]], 8.0, [[10.0, 0.5, 5.0], [0.5, 10.0, 5.0]]);
+        assert_eq!(s.world_state().unwrap().body("A").unwrap().body.edge_count(), 7);
+    }
+
+    /// #36989's second script: two sheets lofted through four splines each, curved both ways, each
+    /// 50 short of the corner. As when both are extended 80 by hand first.
+    #[test]
+    fn mutual_trim_extends_two_lofted_sheets_that_both_stop_short() {
+        let build = |s: &mut Session| {
+            for (name, mirrored) in [("A", false), ("B", true)] {
+                let mut sections = Vec::new();
+                for (k, (z, up)) in [(0.0, 0.0), (33.0, 5.3064), (67.0, 5.3064), (100.0, 0.0)].into_iter().enumerate() {
+                    let bow = 64.0 / 9.0;
+                    let row = [(50.0, 0.0), (250.0 / 3.0, bow), (350.0 / 3.0, bow), (150.0, 0.0)];
+                    let points: Vec<[f64; 2]> = row.iter().map(|(x, y)| if mirrored { [y + up, *x] } else { [*x, y + up] }).collect();
+                    let sketch = format!("{name}{k}");
+                    run(s, "sketch.create", json!({"name": sketch, "plane": "XY", "offset": z}));
+                    run(s, "sketch.spline.fit_point", json!({"points": points}));
+                    run(s, "sketch.finish", json!({}));
+                    sections.push(json!({"sketch": sketch, "curves": ["s1"]}));
+                }
+                run(s, "surface.loft", json!({"sections": sections, "body_name": name}));
+            }
+        };
+        met_as_by_hand(build, [[50.0, 4.0, 50.0], [4.0, 50.0, 50.0]], 80.0, [[100.0, 14.0, 50.0], [14.0, 100.0, 50.0]]);
+    }
+
     /// A floor (z = 0, x −10…10, y from `y0` to 10 − `y0`, as long as the arch with `y0` 2, else
     /// longer) and an arch whose ends stop short of it by very different amounts: radius 5 about
     /// z = 4, from −50° (z = 4 − 5 sin 50° ≈ 0.17) over the top to 150° (z = 6.5), along

@@ -2673,6 +2673,150 @@ fn closes_corner(body: &Body, r: &brep::Brep, out: &Body, faces: [usize; 2], cor
     Ok(())
 }
 
+// ---- Extended to meet -----------------------------------------------------------------------
+//
+// Two surfaces that both stop short of each other: neither can be extended up to the other as it
+// is, which ends before the first gets there. Both are continued, by one length, until each cuts
+// the other all along, and each ends where they meet. Unlike [`each_other`], the two are bodies
+// of their own, any number of faces each, sharing no corner.
+
+/// One of two surfaces extended until they meet ([`extend_to_meet`]): the surface, and points on
+/// the boundary edges it grows at (its side facing the other).
+pub(crate) struct Facing<'a> {
+    pub(crate) body: &'a Body,
+    pub(crate) at: &'a [Vec3],
+}
+
+/// A surface continued ([`Facing::continued`]): by how much, the faces that grew, and those with
+/// a side run on free past a corner ([`continued`]).
+struct Longer {
+    body: Body,
+    length: f64,
+    grown: Vec<usize>,
+    free: BTreeSet<usize>,
+}
+
+impl Facing<'_> {
+    /// The surface continued naturally `length` past its edges `picked`, or as far as the kernel
+    /// names it can be where that is less: the other may still come the rest of the way.
+    fn continued(&self, picked: &[(usize, usize)], length: f64) -> Attempted<Longer> {
+        let made = |length: f64| {
+            continued(self.body, self.at, picked, length, ExtendMode::Natural, false).map(|(body, grown, free, _)| Longer {
+                body,
+                length,
+                grown,
+                free,
+            })
+        };
+        match made(length) {
+            Err(Refusal::TooFar { largest: Some(l), .. }) if l > 0.0 && l < length => made(l),
+            made => made,
+        }
+    }
+
+    /// `long`, this surface continued, cut back where `other` (the other one, continued) meets it,
+    /// as an extension up to it is: by one face's surface ([`cut_back`]), or by a sheet of
+    /// several as it stands, or else by the faces of it met first ([`up_to_body`]'s two ways).
+    /// `None` unless `other` cuts it all along: no point of the far edge kept (where some is, one
+    /// of the two is still too short there), and all of the surface as it was. The history is
+    /// over `[self.body]`.
+    fn ended_at(&self, long: &Longer, other: &Body) -> Result<Option<Body>> {
+        let counts = crate::record::counts(&[self.body]);
+        let cut = if other.face_count() == 1 {
+            cut_back(self.body, &long.body, &long.grown, &SplitTool::Face { body: other, face: 0 })
+                .map(|cut| crate::record::after(cut, &long.body, &counts))
+        } else {
+            let inside = inside_points(self.body)?;
+            match crate::surface_trim::stop_extension(&long.body, self.body, &inside, other) {
+                Ok(cut) => Ok(crate::record::after(cut, &long.body, &counts)),
+                Err(e) if never_meets(&e) => met_first(self.body, &long.body, &long.grown, &inside, other, e).map(|(cut, _)| cut),
+                Err(e) => Err(e),
+            }
+        };
+        // A side run on free is checked as it is kept, after the cut.
+        let cut = match cut.and_then(|cut| crosses_nothing_now(&cut, &long.free).map(|()| cut)) {
+            Ok(cut) => cut,
+            Err(KernelError::Invalid(_)) if !stopped() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let tol = far_tolerance(self.body.size(), long.length);
+        let whole = !keeps_far_edge(self.body, &long.body, &grown_in(&long.body, &long.grown)?, &cut, tol)? && keeps_all_of(self.body, &cut, tol)?;
+        Ok(whole.then_some(cut))
+    }
+}
+
+/// Whether `cut`, an extension of `body` cut back, still holds all of `body`: every corner of it
+/// and the middle of every edge within `tol`. A surface that crosses `body` itself leaves some
+/// of it out, which is a trim, not an extension.
+fn keeps_all_of(body: &Body, cut: &Body, tol: f64) -> Result<bool> {
+    let ends = |e: &crate::EdgeInfo| e.points.first().into_iter().chain(e.points.last()).chain([&e.mid]).all(|p| cut.face_at(*p, tol).is_some());
+    Ok(body.edges(tol)?.iter().all(ends))
+}
+
+/// How two surfaces continued by one length meet ([`crossed`]).
+enum Crossed {
+    /// Each ends on the other: the two, cut back.
+    Met(Body, Body),
+    /// One doesn't cut the other all along: too short yet.
+    Apart,
+    /// Each is cut all along, but at two different crossings, so they end apart: too long.
+    Twice,
+}
+
+/// The surfaces of `a` and `b`, continued to `la` and `lb`, each ended at the other.
+fn crossed([a, b]: [&Facing; 2], la: &Longer, lb: &Longer) -> Result<Crossed> {
+    let (Some(ea), Some(eb)) = (a.ended_at(la, &lb.body)?, b.ended_at(lb, &la.body)?) else { return Ok(Crossed::Apart) };
+    let all = |x: &Body| (0..x.face_count()).collect::<Vec<usize>>();
+    let gap = crate::distance::faces_closest(&ea, &all(&ea), &eb, &all(&eb))?.map_or(f64::INFINITY, |c| c.distance);
+    Ok(if gap <= (ea.size() + eb.size()) * 1e-6 + 1e-9 { Crossed::Met(ea, eb) } else { Crossed::Twice })
+}
+
+/// How many times a length at which two surfaces cross twice is halved toward the last at which
+/// they were apart ([`extend_to_meet`]): to a sixty-fourth of the way between.
+const CROSSING_HALVINGS: usize = 6;
+
+/// The surfaces of `a` and `b`, both short of each other, each continued naturally past its edges
+/// until they meet, and ended there: `None` where they don't, however far they can be continued.
+/// Both are continued by the same length, searched for as an extension up to a target is
+/// ([`searched`]: from a little past the least that can reach the other's bounds, at most
+/// [`REACH`] sizes of the larger), so the answer is the same whichever is `a`. It is accepted
+/// only where each cuts the other all along ([`Facing::ended_at`]) and the two end on each
+/// other: continued far enough to cross twice, each could end at its own first crossing, and a
+/// length between that and the last at which they were apart has only the nearer one. The
+/// histories are over `[a.body]` and `[b.body]`.
+pub(crate) fn extend_to_meet(a: &Facing, b: &Facing) -> Result<Option<(Body, Body)>> {
+    let picks = |x: &Facing| picked_edges(&crate::native::brep_record(x.body)?, x.body.size(), x.at);
+    let (pa, pb) = (picks(a)?, picks(b)?);
+    let longest = a.body.size().max(b.body.size()).max(1e-6) * REACH;
+    let least = |x: &Facing, picked: &[(usize, usize)], other: &Facing| {
+        first_length(x.body, x.body.record(), picked.iter().map(|(e, _)| *e), toward_body(other.body), longest)
+    };
+    let first = least(a, &pa, b).max(least(b, &pb, a));
+    // the longest length at which they were still apart
+    let mut apart = 0.0_f64;
+    let attempt = |length: f64| -> Attempted<Option<(Body, Body)>> {
+        let (mut lo, mut hi, mut at) = (if apart < length { apart } else { 0.0 }, length, length);
+        for _ in 0..=CROSSING_HALVINGS {
+            let (la, lb) = (a.continued(&pa, at)?, b.continued(&pb, at)?);
+            match crossed([a, b], &la, &lb)? {
+                Crossed::Met(ea, eb) => return Ok(Some((ea, eb))),
+                Crossed::Apart if at >= length => {
+                    apart = apart.max(length);
+                    return Ok(None);
+                }
+                Crossed::Apart => lo = at,
+                Crossed::Twice => hi = at,
+            }
+            at = 0.5 * (lo + hi);
+        }
+        Ok(None)
+    };
+    Ok(match searched(first, longest, "other surface", attempt)? {
+        Reach::Cut(met) => Some(met),
+        Reach::Missed | Reach::Folded => None,
+    })
+}
+
 // ---- Law extension -------------------------------------------------------------------------
 //
 // The strip is built from the picked edges' own curves, never from the source surface's
