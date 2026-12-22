@@ -1415,6 +1415,12 @@ pub fn design_content_sha256(bytes: &[u8]) -> Result<String> {
 #[derive(serde::Deserialize)]
 struct LinkPath {
     path: String,
+    /// The fingerprint of the file as the design last read it (`DesignLink::file_sha256`).
+    #[serde(default)]
+    file_sha256: Option<String>,
+    /// Present when an importer read the file (`DesignLink::importer`).
+    #[serde(default)]
+    importer: Option<serde::de::IgnoredAny>,
 }
 
 /// Serde skips the rest of the document, including any inline geometry.
@@ -1424,6 +1430,22 @@ struct ComponentLinks {
     format: Option<String>,
     #[serde(default)]
     links: std::collections::BTreeMap<u64, LinkPath>,
+    /// The design was saved without its linked bodies (`Document::linked_bodies_left_out`).
+    #[serde(default)]
+    linked_bodies_left_out: bool,
+}
+
+/// A component link of a design that keeps its linked bodies in its own file
+/// ([`read_design_kept_links_bytes`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptLink {
+    /// The file the link names, as the design stores it (relative to its own folder once saved).
+    pub path: String,
+    /// The fingerprint of that file as the design last read it; `None` for a link made before
+    /// one was kept.
+    pub file_sha256: Option<String>,
+    /// An importer read the file, which then has no content fingerprint.
+    pub importer: bool,
 }
 
 fn design_format_tag<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Option<String>, D::Error> {
@@ -1431,12 +1453,16 @@ fn design_format_tag<'de, D: serde::Deserializer<'de>>(input: D) -> std::result:
 }
 
 impl ComponentLinks {
-    fn paths(self) -> Result<Vec<String>> {
+    fn checked(self) -> Result<Self> {
         // The design reader also accepts untagged format 1 documents.
         if self.format.as_deref().is_some_and(|tag| solidcraft_doc::format::version_of(tag).is_none_or(|n| n == 0)) {
             return Err(invalid("this file is not a SolidCraft design"));
         }
-        Ok(self.links.into_values().map(|link| link.path).collect())
+        Ok(self)
+    }
+
+    fn paths(self) -> Result<Vec<String>> {
+        Ok(self.checked()?.links.into_values().map(|link| link.path).collect())
     }
 }
 
@@ -1447,13 +1473,33 @@ fn read_package_component_links(reader: &mut PackageReader<impl Read + Seek>) ->
 /// Read only the component links from an already read design. There is no evaluation or blob
 /// hydration.
 pub fn read_design_link_paths_bytes(bytes: &[u8]) -> Result<Vec<String>> {
+    component_links_bytes(bytes)?.paths()
+}
+
+fn component_links_bytes(bytes: &[u8]) -> Result<ComponentLinks> {
     crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).map_err(invalid)?;
-    let links: ComponentLinks = if is_design_container(bytes) {
-        read_package_component_links(&mut PackageReader::new(Cursor::new(bytes))?)?
+    if is_design_container(bytes) {
+        read_package_component_links(&mut PackageReader::new(Cursor::new(bytes))?)
     } else {
-        serde_json::from_slice(bytes).map_err(invalid)?
-    };
-    links.paths()
+        serde_json::from_slice(bytes).map_err(invalid)
+    }
+}
+
+/// The component links of an already read design whose bodies the design holds in its own file,
+/// each with the fingerprint of the file it read them from, read from `document.json` alone. A
+/// design saved without its linked bodies reads them from their files again as it opens, so it
+/// gives none; so does a link to a design that came from the session (no file).
+pub fn read_design_kept_links_bytes(bytes: &[u8]) -> Result<Vec<KeptLink>> {
+    let links = component_links_bytes(bytes)?.checked()?;
+    if links.linked_bodies_left_out {
+        return Ok(Vec::new());
+    }
+    Ok(links
+        .links
+        .into_values()
+        .filter(|link| !link.path.is_empty())
+        .map(|link| KeptLink { path: link.path, file_sha256: link.file_sha256, importer: link.importer.is_some() })
+        .collect())
 }
 
 /// Inspect a design's component link paths and authored content SHA-256 fingerprint in a single
