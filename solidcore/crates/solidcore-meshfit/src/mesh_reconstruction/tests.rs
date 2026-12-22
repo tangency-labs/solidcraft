@@ -902,11 +902,42 @@ fn a_fin_of_two_opposite_triangles_is_removed() {
     );
 }
 
-/// A pyramid on a concave quadrilateral, its base split along the outside diagonal: the small
-/// triangle lies inside the large one and faces the other way, a fold in the base plane.
-/// Listed first, it must not join the large one: each keeps its own side as its own face.
+/// The solid's faces, edges, vertices and loops.
+fn topology_counts(body: &Brep) -> [usize; 4] {
+    let loops = body
+        .face_list()
+        .iter()
+        .map(|&id| body.face(id).unwrap().loops.len())
+        .sum();
+    [
+        body.face_list().len(),
+        body.edge_list().len(),
+        body.vertex_list().len(),
+        loops,
+    ]
+}
+
+/// The triangles from each starting point on, forwards and backwards: a fold's two sides come in
+/// either order, next to each other or apart.
+fn triangle_orders(triangles: &[[u32; 3]]) -> Vec<Vec<[u32; 3]>> {
+    let backwards: Vec<_> = triangles.iter().rev().copied().collect();
+    (0..triangles.len())
+        .flat_map(|first| {
+            [triangles, &backwards].map(|order| {
+                let mut order = order.to_vec();
+                order.rotate_left(first);
+                order
+            })
+        })
+        .collect()
+}
+
+/// A pyramid on a concave quadrilateral, its base split along the outside diagonal: the 10 mm2
+/// triangle lies on the 40 mm2 one and faces the other way. The two cancel to the concave
+/// quadrilateral of 30 mm2, one face (#33613). With the four sides and the apex 6 mm above, that
+/// is 5 faces on 8 edges and 5 vertices, and 30 * 6 / 3 = 60 mm3.
 #[test]
-fn coplanar_triangles_facing_opposite_ways_stay_separate_faces() {
+fn a_fold_in_a_flat_face_cancels_to_the_area_that_is_left() {
     let positions = vec![
         Vec3::ZERO,
         Vec3::new(5., 8., 0.),
@@ -914,7 +945,7 @@ fn coplanar_triangles_facing_opposite_ways_stay_separate_faces() {
         Vec3::new(5., 2., 0.),
         Vec3::new(5., 4., 6.),
     ];
-    let triangles = vec![
+    let triangles = [
         [0, 2, 3],
         [0, 1, 2],
         [1, 0, 4],
@@ -922,12 +953,91 @@ fn coplanar_triangles_facing_opposite_ways_stay_separate_faces() {
         [3, 2, 4],
         [0, 3, 4],
     ];
-    let mut k = Kernel::default();
-    let result = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap();
-    assert_eq!(result.kind, ReconstructionKind::Faceted);
-    assert_eq!(result.body.face_list().len(), 6);
-    // The base is the 40 mm2 triangle less the 10 mm2 one inside it; the apex is 6 mm above.
-    assert_volume(&mut k, &mut { result.body }, 30. * 6. / 3., 1e-7);
+    for order in triangle_orders(&triangles) {
+        let mut k = Kernel::default();
+        let result = reconstruct(&mut k, &positions, &order, 0.05).unwrap();
+        assert_eq!(result.kind, ReconstructionKind::Faceted, "{order:?}");
+        assert_eq!(topology_counts(&result.body), [5, 8, 5, 5], "{order:?}");
+        assert_volume(&mut k, &mut { result.body }, 60., 1e-7);
+    }
+}
+
+/// A pyramid 6 mm high on a 10 mm square whose base is a fan about one point of its plane. The
+/// fan's signed areas add up to the square wherever the point lies. Beside one side of the
+/// square one triangle of the fan folds back, beside a corner two do, and what sticks out is
+/// covered once each way. The base is the square, in any position: 5 faces, 8 edges, 5
+/// vertices, 200 mm3.
+#[test]
+fn a_flat_fan_about_a_point_outside_its_face_is_that_face() {
+    for (x, y) in [(3., 4.), (4., -3.), (13., 14.)] {
+        for (angle, offset) in [(0., Vec3::ZERO), (0.7, Vec3::new(20., -30., 40.))] {
+            let mut mesh = TriMesh {
+                positions: vec![
+                    Vec3::ZERO,
+                    Vec3::new(10., 0., 0.),
+                    Vec3::new(10., 10., 0.),
+                    Vec3::new(0., 10., 0.),
+                    Vec3::new(5., 5., 6.),
+                    Vec3::new(x, y, 0.),
+                ],
+                triangles: Vec::new(),
+            };
+            move_mesh(&mut mesh, angle, offset, false);
+            for i in 0..4 {
+                let j = (i + 1) % 4;
+                mesh.triangles.extend([[j, i, 5], [i, j, 4]]);
+            }
+            for order in triangle_orders(&mesh.triangles) {
+                let name = format!("({x}, {y}) turned {angle}: {order:?}");
+                let mut k = Kernel::default();
+                let result = reconstruct(&mut k, &mesh.positions, &order, 0.05)
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(result.kind, ReconstructionKind::Faceted, "{name}");
+                assert_eq!(topology_counts(&result.body), [5, 8, 5, 5], "{name}");
+                assert_volume(&mut k, &mut { result.body }, 200., 1e-7);
+            }
+        }
+    }
+}
+
+/// The pyramid with a pit in its base, 2 mm square and 1 mm deep, one side of the ring between
+/// them a fan about a point over the pit. The fan's triangle on the pit's side folds back over
+/// the pit, and the ring is one face with one hole: 9 faces, 16 edges, 10 vertices, 10 loops,
+/// 200 - 2 * 2 * 1 / 3 mm3.
+#[test]
+fn a_fold_over_a_hole_keeps_the_hole() {
+    let mut positions = Vec::new();
+    for (lo, hi) in [(0., 10.), (4., 6.)] {
+        positions.extend([
+            Vec3::new(lo, lo, 0.),
+            Vec3::new(hi, lo, 0.),
+            Vec3::new(hi, hi, 0.),
+            Vec3::new(lo, hi, 0.),
+        ]);
+    }
+    positions.extend([
+        Vec3::new(5., 5., 6.),
+        Vec3::new(5., 5., 1.),
+        Vec3::new(5., 4.5, 0.),
+    ]);
+    let (apex, pit, fan) = (8, 9, 10);
+    // The ring's first side as a fan, counterclockwise seen from below.
+    let mut triangles = vec![[1, 0, fan], [0, 4, fan], [4, 5, fan], [5, 1, fan]];
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        triangles.extend([[i, j, apex], [j + 4, i + 4, pit]]);
+        if i > 0 {
+            triangles.extend([[j, i, i + 4], [j, i + 4, j + 4]]);
+        }
+    }
+    for order in triangle_orders(&triangles) {
+        let mut k = Kernel::default();
+        let result = reconstruct(&mut k, &positions, &order, 0.05)
+            .unwrap_or_else(|e| panic!("{order:?}: {e}"));
+        assert_eq!(result.kind, ReconstructionKind::Faceted, "{order:?}");
+        assert_eq!(topology_counts(&result.body), [9, 16, 10, 10], "{order:?}");
+        assert_volume(&mut k, &mut { result.body }, 200. - 4. / 3., 1e-7);
+    }
 }
 
 /// A cube with one edge chamfered 5e-6 mm across: the chamfer is a face of its own, thinner than
@@ -2590,11 +2700,12 @@ fn the_faceted_flat_diamond_takes_a_boolean() {
     }
 }
 
-/// The diamond with d moved to b's side of a-c folds the top by half a nanometre. `reconstruct`
-/// still makes the analytic cube; the faceted path refuses the fold, whichever way the needle on d
-/// runs. Before #26884 both needles were dropped and the top was open.
+/// The diamond with d moved to b's side of a-c folds the top by half a nanometre. The needle on d
+/// cancels against the triangles it lies on, whichever way it runs, and the top is the cube's
+/// square: 6 faces, 12 edges, 8 vertices and 1000 mm3, through the faceted path as through the
+/// analytic one. Before #26884 both needles were dropped and the top was open.
 #[test]
-fn a_needle_folded_onto_its_neighbours_side_is_refused_as_facets() {
+fn a_needle_folded_onto_its_neighbours_side_cancels() {
     let h = 1e-6;
     let (mut positions, triangles) = cube_with_needle_diamond(h);
     positions[11] = Vec3::new(6., 5. + h / 2., 10.);
@@ -2606,14 +2717,9 @@ fn a_needle_folded_onto_its_neighbours_side_is_refused_as_facets() {
     for (name, triangles) in [("[a, d, c]", triangles), ("[a, c, d]", turned)] {
         let mut k = Kernel::default();
         let welded = weld(&positions, &triangles, 0.05).unwrap();
-        match faceted::build(&mut k, &welded) {
-            Err(ReconstructionError::FacetedValidity { check, detail }) => {
-                assert_eq!(check, "faceted solid failed topology validation", "{name}");
-                let detail = detail.unwrap_or_default();
-                assert!(detail.starts_with("Loop Orientation"), "{name}: {detail}");
-            }
-            other => panic!("{name}: {other:?}"),
-        }
+        let mut body = faceted::build(&mut k, &welded).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(topology_counts(&body), [6, 12, 8, 6], "{name}");
+        assert_volume(&mut k, &mut body, 1000., 1e-6);
         let result = reconstruct(&mut k, &positions, &triangles, 0.05)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(result.kind, ReconstructionKind::Analytic, "{name}");
