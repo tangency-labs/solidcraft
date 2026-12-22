@@ -323,6 +323,7 @@ mod boundary_dialog_tests;
 pub(crate) mod display_lod;
 mod drawing_balloon_tool_panel;
 mod drawing_center_line_tool_panel;
+mod drawing_check_job;
 mod drawing_detail_tool_panel;
 pub mod drawing_jobs;
 mod drawing_parts_list_tool_panel;
@@ -1087,6 +1088,10 @@ pub struct SolveApp {
     pub(crate) thickness_measuring: Option<thickness_job::Measuring>,
     /// A drawing view being drawn on a worker (see [`drawing_jobs`]).
     drawing_job: Option<drawing_jobs::Drawing>,
+    /// Check Drawing checking beside the window ([`drawing_check_job`]).
+    drawing_check: Option<drawing_check_job::Checking>,
+    /// A dropped check's worker, still running.
+    drawing_check_dropped: Option<std::sync::mpsc::Receiver<drawing_check_job::Checked>>,
     /// A drawing being read for the Insert SVG/DXF window, on a worker (see
     /// [`dialogs_insert_drawing`]); the operations panel shows it while it runs.
     pub(crate) insert_read: Option<dialogs_insert_drawing::InsertRead>,
@@ -1667,6 +1672,8 @@ impl SolveApp {
             verifying: None,
             thickness_measuring: None,
             drawing_job: None,
+            drawing_check: None,
+            drawing_check_dropped: None,
             insert_read: None,
             dropped_pick: None,
             starting_drop: false,
@@ -2120,6 +2127,7 @@ impl SolveApp {
     }
 
     fn prefs_with_panel_layout(&self, panel_layout: Option<Value>) -> String {
+        let (browser_collapsed, browser_expanded) = browser::saved_folds(self);
         let mut v = json!({
             "dark": self.ui.dark,
             "grid": self.ui.show_grid,
@@ -2131,8 +2139,8 @@ impl SolveApp {
             "auto_project": self.session.auto_project,
             "project_construction": self.session.project_construction,
             "visual_style": self.ui.visual_style,
-            "browser_collapsed": self.tree.collapsed,
-            "browser_expanded": self.tree.expanded,
+            "browser_collapsed": browser_collapsed,
+            "browser_expanded": browser_expanded,
             "history_folds": history_folds::prefs(self),
             "recent": self.home.recent,
             "recent_opened_at": self.home.opened_at,
@@ -2221,14 +2229,13 @@ impl SolveApp {
             self.ui.visual_style = u8::try_from(s.min(3)).unwrap_or(0);
         }
         // Browser folders the user opened or closed.
+        (self.tree.collapsed, self.tree.expanded) = browser::folds_from_prefs(&v);
         let keys = |k: &str| -> std::collections::BTreeSet<String> {
             v.get(k)
                 .and_then(Value::as_array)
                 .map(|a| a.iter().take(10_000).filter_map(|x| x.as_str().map(str::to_string)).collect())
                 .unwrap_or_default()
         };
-        self.tree.collapsed = keys("browser_collapsed");
-        self.tree.expanded = keys("browser_expanded");
         history_folds::load_prefs(self, &v);
         self.home.recent = v
             .get("recent")
@@ -2795,9 +2802,11 @@ impl SolveApp {
                         self.set_status(language.diagnostic(w).to_string(), false);
                     }
                 }
-                // A linked design that couldn't be read keeps its bodies without history: say which and why.
+                // A linked design that couldn't be read keeps its bodies without history, the joints
+                // a flexible occurrence had go, and the kept parts move on their own: say each, so
+                // every one is in Messages and the last is on the status line (#34020).
                 "component.break_link" => {
-                    if let Some(w) = v.get("warnings").and_then(Value::as_array).and_then(|w| w.first()).and_then(Value::as_str) {
+                    for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                         self.set_status(w.to_string(), false);
                     }
                 }
@@ -2967,20 +2976,20 @@ impl SolveApp {
                 self.ui.layout = layout;
             }
             if matches!(id, "browser.expand_all" | "browser.expand_visible" | "browser.collapse_all") {
-                let strings = |key: &str| -> Vec<String> {
-                    v.get(key)
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).take(10_000).collect())
-                        .unwrap_or_default()
-                };
+                // The engine bounds the lists together. Borrow every key in the
+                // accepted reply so no list is copied or silently cut short.
+                let strings = |key: &str| v.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
                 let open_by_default = strings("open_by_default");
                 let mut closed_by_default = strings("closed_by_default");
                 let mut close = strings("close");
                 if id == "browser.expand_visible" && !self.origin_shown() {
                     let before = closed_by_default.len();
-                    closed_by_default.retain(|k| k != "origin");
-                    if closed_by_default.len() != before && !close.iter().any(|k| k == "origin") {
-                        close.push("origin".into());
+                    closed_by_default.retain(|k| *k != "origin");
+                    // Keep `close` sorted: `apply_fold` searches it.
+                    if closed_by_default.len() != before
+                        && let Err(at) = close.binary_search(&"origin")
+                    {
+                        close.insert(at, "origin");
                     }
                 }
                 browser::apply_fold(
@@ -3186,6 +3195,9 @@ impl SolveApp {
                 }
                 if id == "sketch.move" {
                     released_status(self, language, v);
+                }
+                if id == "sketch.fillet" {
+                    used_up_status(self, language, v);
                 }
                 if id == "occurrence.ground" {
                     unground_joint_status(self, language, v);
@@ -3441,15 +3453,22 @@ impl SolveApp {
             return;
         }
         let mut broken: Vec<String> = Vec::new();
+        // A link broken with warnings leaves them on the status line, not the plain done (#34020).
+        let mut warned = false;
         for component in components {
             let name = self.session.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
-            if let Err(why) = self.run("component.break_link", json!({ "component": component })) {
-                self.set_status(why, true);
-                return;
+            match self.run("component.break_link", json!({ "component": component })) {
+                Ok(v) => warned |= v.get("warnings").and_then(Value::as_array).is_some_and(|w| !w.is_empty()),
+                Err(why) => {
+                    self.set_status(why, true);
+                    return;
+                }
             }
             broken.push(name);
         }
-        self.set_localized_status(tr!("ui.break_link_done", name = &broken.join(", ")), false);
+        if !warned {
+            self.set_localized_status(tr!("ui.break_link_done", name = &broken.join(", ")), false);
+        }
     }
 
     /// Ground (or, when every one is already grounded, unground) the selected placements, the
@@ -4393,10 +4412,6 @@ impl SolveApp {
                 // A person started it, so an empty one goes when it finishes, as after Create Sketch.
                 self.session.mark_sketch_entered_by_person();
                 self.start("sketch.line3d");
-                if self.tool.as_ref().is_some_and(|tool| tool.cmd == "sketch.line3d") {
-                    let hint = tr!(self, "sketch.hint.create3d").to_owned();
-                    self.set_tool_hint(hint);
-                }
             } else {
                 self.restore_command_tab();
             }
@@ -5325,6 +5340,20 @@ impl SolveApp {
         self.status_is_tool_hint = false;
         self.status_undo = false;
         self.status_save_sc = false;
+        self.notice_frame.status_history = self.undo_history();
+    }
+
+    /// The history Undo goes through now: the design's session and, in it, the open drawing or
+    /// the model ([`solidcraft_engine::Session::history_part`]).
+    fn undo_history(&self) -> (u64, Option<u64>) {
+        (self.session.uid, self.session.history_part())
+    }
+
+    /// Whether the status message offers Undo now. Undo takes back the last step of what is open,
+    /// so a message offers it only while the design and the drawing (or the model) it is about are:
+    /// opening another one changes no revision, which is what [`Self::drop_stale_undo`] goes by.
+    pub(crate) fn offers_undo(&self) -> bool {
+        self.status_undo && self.notice_frame.status_history == self.undo_history()
     }
 
     /// [`Self::set_status`] for a warning that must not be missed: it stays until dismissed.
@@ -6275,6 +6304,7 @@ impl SolveApp {
         also_export::tick(self, ctx);
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
+        drawing_check_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);
         timeline::tick_feature_checks(self, ctx);
@@ -7535,7 +7565,17 @@ const SYNTHETIC_STEP: f64 = 1.0 / 60.0;
 /// After a sketch Move that let go of constraints tying the moved geometry to what stays (a
 /// corner on the origin; #2980): the status line names them, and its Undo button undoes the move.
 fn released_status(app: &mut SolveApp, language: solidcraft_ui_text::Locale, v: &Value) {
-    let Some(released) = v.get("released").and_then(Value::as_array).filter(|r| !r.is_empty()) else { return };
+    let Some((released, names)) = released_names(language, v) else { return };
+    let id = if released == 1 { "sketch.move_released_one" } else { "sketch.move_released" };
+    let msg = language.format(id, &[("count", &released.to_string()), ("names", &names)]);
+    app.set_status(msg, false);
+    app.status_undo = true;
+}
+
+/// How many constraints a sketch command's reply says it let go (`released`), and their kinds in
+/// the app's language, each once. `None` when it let none go.
+fn released_names(language: solidcraft_ui_text::Locale, v: &Value) -> Option<(usize, String)> {
+    let released = v.get("released").and_then(Value::as_array).filter(|r| !r.is_empty())?;
     let mut names: Vec<&str> = Vec::new();
     for kind in released.iter().filter_map(|c| c.get("kind").and_then(Value::as_str)).take(64) {
         let name = language.label(if kind.ends_with("Dimension") { "Dimension" } else { kind });
@@ -7543,10 +7583,26 @@ fn released_status(app: &mut SolveApp, language: solidcraft_ui_text::Locale, v: 
             names.push(name);
         }
     }
-    let count = released.len().to_string();
-    let id = if released.len() == 1 { "sketch.move_released_one" } else { "sketch.move_released" };
-    let msg = language.format(id, &[("count", &count), ("names", &names.join(", "))]);
-    app.set_status(msg, false);
+    Some((released.len(), names.join(", ")))
+}
+
+/// After a sketch Fillet whose radius needed the whole length of a line (#35963): the status line
+/// names the lines removed and the kinds of constraint that went with them, and its Undo button
+/// brings them back, which a smaller radius does not.
+fn used_up_status(app: &mut SolveApp, language: solidcraft_ui_text::Locale, v: &Value) {
+    let lines: Vec<&str> =
+        v.get("used_up_lines").and_then(Value::as_array).into_iter().flatten().filter_map(|l| l.get("line").and_then(Value::as_str)).collect();
+    if lines.is_empty() {
+        return;
+    }
+    let id = if lines.len() == 1 { "sketch.fillet_used_up_one" } else { "sketch.fillet_used_up" };
+    let mut msg = language.format(id, &[("lines", &lines.join(", "))]);
+    if let Some((_, names)) = released_names(language, v) {
+        msg.push(' ');
+        msg.push_str(&language.format("sketch.fillet_used_up_released", &[("names", &names)]));
+    }
+    // Shown as built: it carries line ids, which can be any text.
+    app.set_localized_status(msg, false);
     app.status_undo = true;
 }
 
