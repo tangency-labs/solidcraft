@@ -222,6 +222,28 @@ pub fn projection_folds(curve: &brep::Curve, interval: [f64; 2], direction: Vec3
         .ok_or_else(|| KernelError::Invalid("projected curve: where it turns behind the face could not be found".into()))
 }
 
+/// Whether `body` hides the middle of `piece` (a curve [`project_past_face`] made on face `face`)
+/// from `source`, the plane of the curve projected along `direction`: the line through it meets
+/// the body between the two, decided on the exact faces. The curve's own meeting is the one on
+/// `face` nearest its middle. A meeting within `on_source` of the plane on another face is the face
+/// the source lies on, which the projection goes on through. A line that runs in the plane starts
+/// outside the body. `false` where the line misses `face`.
+pub fn projection_hidden(body: &Body, face: usize, source: &Plane, piece: &(brep::Curve, [f64; 2]), direction: Vec3, on_source: f64) -> Result<bool> {
+    let bad = |what: &str| KernelError::Invalid(format!("projected curve: {what}"));
+    let dir = direction.normalized().ok_or_else(|| bad("a direction of no length"))?;
+    let (curve, [a, b]) = piece;
+    let eval = solidcore_ops::eval_curve::ExactCurve::new(curve).map_err(|_| bad("it does not evaluate"))?;
+    let mid = eval.point(0.5 * (a + b)).ok_or_else(|| bad("no middle point"))?;
+    let size = body.size().max(1e-9);
+    let slope = source.normal().dot(dir);
+    let ahead = if slope.abs() > PARALLEL_ANGLE { (mid - source.origin).dot(source.normal()) / slope } else { 2.0 * size };
+    let hits = body.face_hits_by_ray((mid - dir * ahead).into(), dir.into())?;
+    let own = hits.iter().filter(|h| h.face == face).map(|h| h.distance).min_by(|p, q| (p - ahead).abs().total_cmp(&(q - ahead).abs()));
+    let Some(own) = own else { return Ok(false) };
+    let apart = size * 1e-6;
+    Ok(hits.iter().any(|h| h.distance < own - apart && (h.face == face || h.distance > on_source)))
+}
+
 /// The face `face` of `body` through `at` cut along `along` by the plane through `at` that holds
 /// the face's normal there (its exact normal from the record) and `along`: SMLib's section curves
 /// on that face, as record curves on their intervals.
