@@ -274,11 +274,20 @@ impl Motion {
 
     /// The motion's end as an affine matrix in the row form a body's transform takes: rows 0-2
     /// the images of x, y and z, row 3 the move of the origin (`p' = p·A + t`).
+    ///
+    /// The rows are the directions turned, not differences of moved points: those round at the
+    /// size of the axis's distance, and a body turned by axes that far off unit and square has
+    /// circles off their own frames.
     #[must_use]
     pub fn end_matrix(&self) -> [[f64; 4]; 4] {
         let o = self.at([0.0; 3], 1.0);
         let row = |e: V| {
-            let q = sub(self.at(e, 1.0), o);
+            let q = match *self {
+                Motion::Slide { .. } => e,
+                Motion::Turn { axis, angle, .. } | Motion::Screw { axis, angle, .. } => {
+                    turn([0.0; 3], axis, angle, e)
+                }
+            };
             [q[0], q[1], q[2], 0.0]
         };
         [
@@ -2725,6 +2734,49 @@ mod tests {
     }
 
     use super::*;
+
+    /// A turn's or a screw's end matrix is a rotation to rounding however far its axis is, and
+    /// moves a point where the motion does.
+    #[test]
+    fn an_end_matrix_far_from_its_axis_is_a_rotation() {
+        let axis = unit([0.48, -0.6, 0.64]).unwrap();
+        for (point, axis) in [
+            ([0.0, 29.4, 0.0], [0.0, 0.0, 1.0]),
+            ([-1300.0, 2100.0, 40_000.0], axis),
+        ] {
+            for k in 1..60_u8 {
+                let angle = 0.1 * f64::from(k);
+                for motion in [
+                    Motion::Turn { point, axis, angle },
+                    Motion::Screw {
+                        point,
+                        axis,
+                        angle,
+                        rise: 7.0,
+                    },
+                ] {
+                    let m = motion.end_matrix();
+                    let rows = [0, 1, 2].map(|i| [m[i][0], m[i][1], m[i][2]]);
+                    for (i, a) in rows.iter().enumerate() {
+                        for (j, b) in rows.iter().enumerate() {
+                            let expected = if i == j { 1.0 } else { 0.0 };
+                            let off = (dot(*a, *b) - expected).abs();
+                            assert!(off <= 8.0 * f64::EPSILON, "{motion:?}: {i} {j} {off:e}");
+                        }
+                    }
+                    let p = [3.0, -5.0, 11.0];
+                    let to = motion.at(p, 1.0);
+                    for c in 0..3 {
+                        let q = m[3][c] + (0..3).map(|i| p[i] * m[i][c]).sum::<f64>();
+                        assert!(
+                            (q - to[c]).abs() <= 1e-15 * 60_000.0,
+                            "{motion:?}: {q} {to:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// The outline's pieces linked by their corners and, where it leaves the reach, by turns along
     /// the reach's edge.

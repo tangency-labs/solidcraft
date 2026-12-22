@@ -202,7 +202,8 @@ pub fn straightened(
 
 /// The loft through `sections` (two or more, in order, each on its plane) that follows
 /// `centerline`, skinned cubic, capped into a solid when `cap` (module docs). A section's
-/// `origin` is any point of its plane; its middle is its curves'.
+/// `origin` is any point of its plane; its middle is its curves'. With `homogeneous_spacing` the
+/// wires are spaced as before #33625 ([`SkinStarts::homogeneous_spacing`]).
 ///
 /// # Errors
 ///
@@ -213,6 +214,7 @@ pub fn loft_centerline(
     sections: &[RailSection<'_>],
     centerline: &Path,
     cap: bool,
+    homogeneous_spacing: bool,
 ) -> Result<CenterlineLoft> {
     if !(2..=MAX_SECTIONS).contains(&sections.len()) {
         return Err(invalid(
@@ -303,7 +305,16 @@ pub fn loft_centerline(
         }
     }
     let refs: Vec<&[Plain]> = wires.iter().map(Vec::as_slice).collect();
-    let skin = skin_through(k, &refs, 3, cap, SkinStarts::default())?;
+    let skin = skin_through(
+        k,
+        &refs,
+        3,
+        cap,
+        SkinStarts {
+            homogeneous_spacing,
+            ..SkinStarts::default()
+        },
+    )?;
     Ok(CenterlineLoft {
         skin,
         wires: wires.len(),
