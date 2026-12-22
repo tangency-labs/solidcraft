@@ -264,3 +264,74 @@ fn version_compare_a_cancel_gives_no_answer() {
     // Two empty designs have no body to check between, only the end.
     assert_eq!(stop.within(|| compare_versions(&[], &[], None)).unwrap_err(), STOPPED);
 }
+
+/// Every triangle of `s`'s one body measured against that same body, past the quick answer two equal
+/// B-reps get: `(unchanged, changed, drawn)`.
+fn against_itself(s: &Session, tol: f64) -> (usize, usize, usize) {
+    let state = s.world_state().unwrap();
+    let (mut limited, mut warnings) = (false, Vec::new());
+    let all = bodies(&state.bodies, "A", &mut limited, &mut warnings).unwrap();
+    let body = &all[0];
+    let (mut budget, mut same, mut changed) = (MAX_OUTPUT, Vec::new(), Vec::new());
+    let other = Surface::of(body, tol);
+    let mut c = Classifier {
+        own: &body.models,
+        other: &other,
+        tol,
+        finest: 2.0 * tol,
+        subdivide: true,
+        budget: &mut budget,
+        limited: &mut limited,
+        seen: HashMap::new(),
+    };
+    c.run(&body.tris, &mut same, &mut changed).unwrap();
+    assert!(!limited && warnings.is_empty());
+    (same.len(), changed.len(), body.tris.len())
+}
+
+/// The flat triangles of a round body stand off it by more than the tolerance here. Its own faces
+/// are what is measured, so it is unchanged and no triangle is split.
+#[test]
+fn version_compare_a_round_body_matches_itself_at_any_tolerance() {
+    for (command, params, tol) in [
+        ("solid.cylinder", json!({"radius": 10, "height": 20}), 0.005),
+        ("solid.cylinder", json!({"radius": 3000, "height": 500}), 1.0),
+        ("solid.sphere", json!({"radius": 10}), 0.005),
+        ("solid.sphere", json!({"radius": 1000}), 1.0),
+    ] {
+        let mut s = Session::default();
+        s.execute(command, &params).unwrap();
+        let (same, changed, drawn) = against_itself(&s, tol);
+        assert_eq!((same, changed), (drawn, 0), "{command} {params} at {tol}");
+        assert_eq!(compare(&s, &s, Some(tol)).unwrap().bodies[0].change, Change::Unchanged);
+    }
+}
+
+/// A ball 0.02 mm bigger is changed at a tolerance below that, though its flat triangles stand off
+/// it by more, and unchanged at one above it.
+#[test]
+fn version_compare_a_slightly_bigger_ball() {
+    let ball = |radius: f64| {
+        let mut s = Session::default();
+        s.execute("solid.sphere", &json!({"radius": radius, "body_name": "Ball"})).unwrap();
+        s
+    };
+    let (a, b) = (ball(10.0), ball(10.02));
+    assert_eq!(compare(&a, &b, Some(0.01)).unwrap().bodies[0].change, Change::Changed);
+    assert_eq!(compare(&a, &b, Some(0.03)).unwrap().bodies[0].change, Change::Unchanged);
+}
+
+/// A change far smaller than the pieces its outline is drawn with is still found.
+#[test]
+fn version_compare_a_tiny_change_on_a_big_body_is_found() {
+    let plate = |hole: bool| {
+        let mut s = boxes(&[("Plate", [0.0; 3], [400.0, 300.0, 10.0])]);
+        if hole {
+            s.execute("solid.cylinder", &json!({"diameter": 0.4, "height": 10, "base": [101.3, 77.7, 0], "operation": "cut", "targets": ["Plate"]}))
+                .unwrap();
+        }
+        s
+    };
+    let r = compare(&plate(false), &plate(true), Some(0.01)).unwrap();
+    assert_eq!(r.bodies[0].change, Change::Changed, "{:?}", r.bodies);
+}

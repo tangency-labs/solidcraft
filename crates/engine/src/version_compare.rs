@@ -5,10 +5,10 @@
 //! design, one saved by another release or one in an older format compares too.
 //! Bodies are matched by name, then leftovers by a similarity score (volume, area, centre and box,
 //! measured on the exact faces). For a matched pair each side's display triangles, the pieces it
-//! is drawn with, are measured at their corners, edge midpoints and centre against the other
-//! side's exact faces: within the tolerance unchanged, beyond it changed (a pair with the very
+//! is drawn with, are measured at their corners, edge midpoints and centre, each moved onto its
+//! own body's exact face first, against the other side's exact faces: within the tolerance unchanged, beyond it changed (a pair with the very
 //! same B-rep is unchanged without measuring). Triangles that straddle
-//! the two are split into four, down to about twice the tolerance, so a thin change such as a
+//! the two are split into four, down to about twice the tolerance (or [`FINEST`]), so a thin change such as a
 //! chamfer along one edge is highlighted tightly instead of painting a whole flat face. A mesh
 //! body has no exact faces, so its triangles are its surface. No Booleans: two versions of one
 //! part share almost every surface, the case Booleans handle worst.
@@ -84,6 +84,9 @@ const MAX_SUBDIVIDE_INPUT: usize = 1_000_000;
 const MAX_OUTPUT: usize = 2_000_000;
 /// Times a triangle is split into four, at most.
 const MAX_DEPTH: u8 = 8;
+/// The finest a change's outline is followed, as a share of the body's box diagonal: twice the
+/// default tolerance's. A smaller tolerance finds smaller changes, but draws them no tighter.
+const FINEST: f64 = 0.002;
 /// Unmatched A × unmatched B pairs scored for similarity, at most.
 const MAX_PAIRS: usize = 1_000_000;
 /// The similarity a renamed pair needs to count as the same body.
@@ -95,12 +98,17 @@ const STOPPED: &str = "the comparison was stopped";
 
 type Tri = [Vec3; 3];
 
+/// A face of a group: its B-rep's place in the group, then the face's in the B-rep.
+type FaceOf = (usize, usize);
+/// A triangle and the face it is drawn for.
+type Facet = (Tri, FaceOf);
+
 /// One body of one version: its exact faces, which the other version is measured against, and
 /// the triangles it is drawn with, which become the coloured pieces.
 struct Body<'a> {
     name: String,
     models: Vec<&'a ModelBody>,
-    tris: Vec<Tri>,
+    tris: Vec<Facet>,
     /// Measured on the exact faces.
     volume: f64,
     area: f64,
@@ -108,15 +116,24 @@ struct Body<'a> {
     bbox: Aabb3,
 }
 
-/// The triangles `body` is drawn with, for the coloured pieces; nothing is decided with them.
-fn display_triangles(body: &ModelBody) -> Vec<Tri> {
+/// The triangles `body`, B-rep `k` of its group, is drawn with, for the coloured pieces; nothing is
+/// decided with them.
+fn display_triangles(k: usize, body: &ModelBody) -> Vec<Facet> {
     let mesh = body.mesh();
-    mesh.triangle_indices().iter().filter_map(|t| mesh.tri(t)).filter(|t| t.iter().all(|p| p.is_finite())).collect()
+    // A triangle with no face named (a mesh body's may have none) gets one no B-rep has.
+    let faces = mesh.tri_face.iter().map(|f| *f as usize).chain(std::iter::repeat(usize::MAX));
+    let corners = mesh.triangle_indices().iter().map(|t| mesh.tri(t));
+    corners.zip(faces).filter_map(|(t, f)| Some((t?, (k, f)))).filter(|(t, _)| t.iter().all(|p| p.is_finite())).collect()
+}
+
+/// The triangles alone.
+fn corners(facets: &[Facet]) -> Vec<Tri> {
+    facets.iter().map(|(t, _)| *t).collect()
 }
 
 /// The bodies of one version, grouped by name, each measured on its exact faces. `label` names
 /// the side in messages.
-fn bodies<'a>(models: &'a [ModelBody], label: &str, limited: &mut bool) -> Result<Vec<Body<'a>>, String> {
+fn bodies<'a>(models: &'a [ModelBody], label: &str, limited: &mut bool, warnings: &mut Vec<String>) -> Result<Vec<Body<'a>>, String> {
     let mut groups: BTreeMap<&str, Vec<&ModelBody>> = BTreeMap::new();
     for m in models {
         groups.entry(m.name.as_str()).or_default().push(m);
@@ -127,8 +144,9 @@ fn bodies<'a>(models: &'a [ModelBody], label: &str, limited: &mut bool) -> Resul
         if crate::cmd::caller_cancelled() {
             return Err(STOPPED.into());
         }
-        let tris: Vec<Tri> = models.iter().flat_map(|m| display_triangles(m)).collect();
+        let tris: Vec<Facet> = models.iter().enumerate().flat_map(|(k, m)| display_triangles(k, m)).collect();
         if tris.is_empty() {
+            warnings.push(format!("version {label}: body \"{name}\" has nothing to draw, so it is left out"));
             continue;
         }
         if used.saturating_add(tris.len()) > MAX_INPUT {
@@ -183,7 +201,7 @@ enum Surface<'a> {
 impl<'a> Surface<'a> {
     fn of(body: &Body<'a>, tol: f64) -> Surface<'a> {
         if body.models.iter().any(|m| m.body.is_mesh()) {
-            return Surface::Mesh(tree(&body.tris));
+            return Surface::Mesh(tree(&corners(&body.tris)));
         }
         Surface::Exact(body.models.iter().map(|m| &m.body).collect(), body.bbox.inflated(tol))
     }
@@ -212,17 +230,22 @@ impl<'a> Surface<'a> {
     }
 }
 
-/// Sorts one side's triangles into unchanged and changed by their distance to `other`.
+/// Sorts one side's triangles into unchanged and changed by how far their body's own surface there
+/// is from `other`.
 struct Classifier<'a, 'b> {
+    /// The side's own B-reps, as [`FaceOf`] numbers them.
+    own: &'a [&'b ModelBody],
     other: &'a Surface<'b>,
     tol: f64,
+    /// Triangles with no edge longer than this are not split.
+    finest: f64,
     subdivide: bool,
     /// Output triangles this side may still add by splitting.
     budget: &'a mut usize,
     limited: &'a mut bool,
-    /// Points already measured, and whether each is far: neighbouring triangles share corners and
-    /// edge midpoints.
-    seen: HashMap<[u64; 3], bool>,
+    /// Points already measured, and whether each is far: neighbouring triangles of a face share
+    /// corners and edge midpoints.
+    seen: HashMap<(FaceOf, [u64; 3]), bool>,
 }
 
 /// Where a triangle is measured: its corners, its edges' midpoints and its centre.
@@ -231,34 +254,51 @@ fn samples([a, b, c]: Tri) -> [Vec3; 7] {
 }
 
 impl Classifier<'_, '_> {
-    /// Measures the points of `tris` not measured yet.
-    fn measure(&mut self, tris: &[Tri]) -> Result<(), String> {
-        if crate::cmd::caller_cancelled() {
-            return Err(STOPPED.into());
-        }
-        // Far until measured, which also keeps a shared point from being asked twice.
-        let mut new = Vec::new();
-        for p in tris.iter().flat_map(|t| samples(*t)) {
-            if let Entry::Vacant(slot) = self.seen.entry(key(p)) {
-                slot.insert(true);
-                new.push(p);
+    /// Measures the points of `facets` not measured yet. A point of a flat triangle lies off the
+    /// round face it is drawn for, by more than a small tolerance, so each is first moved to the
+    /// nearest point of that face as it is trimmed: what is measured is the body, not its drawing.
+    fn measure(&mut self, facets: &[Facet]) -> Result<(), String> {
+        let mut new: BTreeMap<FaceOf, Vec<Vec3>> = BTreeMap::new();
+        for (t, face) in facets {
+            for p in samples(*t) {
+                if let Entry::Vacant(slot) = self.seen.entry((*face, key(p))) {
+                    // Far until measured, which also keeps a shared point from being asked twice.
+                    slot.insert(true);
+                    new.entry(*face).or_default().push(p);
+                }
             }
         }
-        let near = self.other.near(&new, self.tol)?;
-        self.seen.extend(new.into_iter().zip(near).map(|(p, near)| (key(p), !near)));
+        let (mut keys, mut points) = (Vec::new(), Vec::new());
+        for ((k, face), drawn) in new {
+            if crate::cmd::caller_cancelled() {
+                return Err(STOPPED.into());
+            }
+            keys.extend(drawn.iter().map(|p| ((k, face), key(*p))));
+            match self.own.get(k).filter(|m| !m.body.is_mesh()) {
+                Some(m) => {
+                    let asked: Vec<[f64; 3]> = drawn.iter().map(|p| (*p).into()).collect();
+                    let found = m.body.closest_to_points(&[face], &asked).map_err(|e| e.to_string())?;
+                    // A point the kernel finds no nearest for is measured where it is drawn.
+                    points.extend(drawn.into_iter().zip(found).map(|(p, at)| at.map_or(p, |at| Vec3::from(at.to))));
+                }
+                None => points.extend(drawn),
+            }
+        }
+        let near = self.other.near(&points, self.tol)?;
+        self.seen.extend(keys.into_iter().zip(near).map(|(k, near)| (k, !near)));
         Ok(())
     }
 
-    /// Every triangle of `tris` once, then the ones split off them, and so on.
-    fn run(&mut self, tris: &[Tri], same: &mut Vec<Tri>, changed: &mut Vec<Tri>) -> Result<(), String> {
-        let mut level = tris.to_vec();
+    /// Every triangle of `facets` once, then the ones split off them, and so on.
+    fn run(&mut self, facets: &[Facet], same: &mut Vec<Tri>, changed: &mut Vec<Tri>) -> Result<(), String> {
+        let mut level = facets.to_vec();
         for depth in 0..=MAX_DEPTH {
             let mut next = Vec::new();
             for part in level.chunks(ASK_EVERY) {
                 self.measure(part)?;
-                for &t in part {
+                for &(t, face) in part {
                     let points = samples(t);
-                    let far = points.map(|p| self.seen.get(&key(p)).copied().unwrap_or(true));
+                    let far = points.map(|p| self.seen.get(&(face, key(p))).copied().unwrap_or(true));
                     let n = far.iter().filter(|f| **f).count();
                     if n == 0 {
                         same.push(t);
@@ -268,17 +308,18 @@ impl Classifier<'_, '_> {
                         changed.push(t);
                         continue;
                     }
-                    if self.subdivide && depth < MAX_DEPTH && longest_edge(&t) > 2.0 * self.tol {
+                    if self.subdivide && depth < MAX_DEPTH && longest_edge(&t) > self.finest {
                         if *self.budget >= 3 {
                             *self.budget -= 3;
                             let [a, b, c, ab, bc, ca, _] = points;
-                            next.extend([[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]);
+                            next.extend([[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]].map(|t| (t, face)));
                             continue;
                         }
                         *self.limited = true;
                     }
-                    // Too small (or no budget) to split: the centre decides.
-                    if far[6] { changed.push(t) } else { same.push(t) }
+                    // Not split any further. At the tolerance's own size the centre decides; a bigger
+                    // one is changed, so that a small change in it is never lost.
+                    if far[6] || longest_edge(&t) > 2.0 * self.tol { changed.push(t) } else { same.push(t) }
                 }
             }
             level = next;
@@ -365,9 +406,9 @@ fn piece(side: Side, body: &str, change: Change, tris: &[Tri]) -> Piece {
 /// = 0.1% of the combined box diagonal, clamped to [0.001, 1.0] mm. Stops with an error when the
 /// work it runs under is stopped ([`compare_design_bytes`]'s time limit, or a cancel).
 pub fn compare_versions(a: &[ModelBody], b: &[ModelBody], tolerance: Option<f64>) -> Result<VersionCompare, String> {
-    let mut limited = false;
-    let bodies_a = bodies(a, "A", &mut limited)?;
-    let bodies_b = bodies(b, "B", &mut limited)?;
+    let (mut limited, mut warnings) = (false, Vec::new());
+    let bodies_a = bodies(a, "A", &mut limited, &mut warnings)?;
+    let bodies_b = bodies(b, "B", &mut limited, &mut warnings)?;
 
     let tol = match tolerance {
         Some(t) if t.is_finite() && t > 0.0 => t,
@@ -443,16 +484,17 @@ pub fn compare_versions(a: &[ModelBody], b: &[ModelBody], tolerance: Option<f64>
         let (mut same_a, mut changed_a, mut same_b, mut changed_b) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         // Most bodies of a revision are the very same B-rep: nothing to measure.
         if x.models.len() == y.models.len() && x.models.iter().zip(&y.models).all(|(m, n)| !m.body.is_mesh() && m.body.same_content(&n.body)) {
-            same_a.clone_from(&x.tris);
-            same_b.clone_from(&y.tris);
+            same_a = corners(&x.tris);
+            same_b = corners(&y.tris);
         } else {
             let (surface_a, surface_b) = (Surface::of(x, tol), Surface::of(y, tol));
-            for (tris, other, subdivide, budget, same, changed) in [
-                (&x.tris, &surface_b, sub_a, &mut budget_a, &mut same_a, &mut changed_a),
-                (&y.tris, &surface_a, sub_b, &mut budget_b, &mut same_b, &mut changed_b),
+            let finest = (2.0 * tol).max(FINEST * x.bbox.diagonal().max(y.bbox.diagonal()));
+            for (side, other, subdivide, budget, same, changed) in [
+                (x, &surface_b, sub_a, &mut budget_a, &mut same_a, &mut changed_a),
+                (y, &surface_a, sub_b, &mut budget_b, &mut same_b, &mut changed_b),
             ] {
-                let mut c = Classifier { other, tol, subdivide, budget, limited: &mut limited, seen: HashMap::new() };
-                c.run(tris, same, changed)?;
+                let mut c = Classifier { own: &side.models, other, tol, finest, subdivide, budget, limited: &mut limited, seen: HashMap::new() };
+                c.run(&side.tris, same, changed)?;
             }
         }
         for (side, name, change, tris) in [
@@ -474,11 +516,11 @@ pub fn compare_versions(a: &[ModelBody], b: &[ModelBody], tolerance: Option<f64>
         rows.push(BodyChange { body, change, volume_a: Some(x.volume), volume_b: Some(y.volume) });
     }
     for x in &left_a {
-        pieces.push(piece(Side::A, &x.name, Change::Removed, &x.tris));
+        pieces.push(piece(Side::A, &x.name, Change::Removed, &corners(&x.tris)));
         rows.push(BodyChange { body: x.name.clone(), change: Change::Removed, volume_a: Some(x.volume), volume_b: None });
     }
     for y in &left_b {
-        pieces.push(piece(Side::B, &y.name, Change::Added, &y.tris));
+        pieces.push(piece(Side::B, &y.name, Change::Added, &corners(&y.tris)));
         rows.push(BodyChange { body: y.name.clone(), change: Change::Added, volume_a: None, volume_b: Some(y.volume) });
     }
     let rank = |c: Change| match c {
@@ -491,7 +533,7 @@ pub fn compare_versions(a: &[ModelBody], b: &[ModelBody], tolerance: Option<f64>
     if crate::cmd::caller_cancelled() {
         return Err(STOPPED.into());
     }
-    Ok(VersionCompare { pieces, bodies: rows, tolerance: tol, limited, warnings: Vec::new() })
+    Ok(VersionCompare { pieces, bodies: rows, tolerance: tol, limited, warnings })
 }
 
 /// Compares two design files' bytes (containers or plain JSON designs) with
@@ -507,6 +549,7 @@ pub fn compare_design_bytes(a: &[u8], b: &[u8], tolerance: Option<f64>, time_lim
         let (state_b, more) = design_state(b, "B")?;
         warnings.extend(more);
         let mut r = compare_versions(&state_a.bodies, &state_b.bodies, tolerance)?;
+        warnings.append(&mut r.warnings);
         r.warnings = warnings;
         Ok(r)
     });
