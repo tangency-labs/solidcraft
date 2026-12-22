@@ -4917,6 +4917,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // edge read from either face) rebuild once.
         "recognize-start-face-rounding".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SheetRecognize { face: None, .. }) {
+        // Saved sheet-metal recognitions with no picked start face predating outer-outline and
+        // hole-count start-face ranking (#35292) rebuild once, with the features after them.
+        "recognize-start-face-outer-area-35292".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Patch { .. } | FeatureKind::Repair { .. } | FeatureKind::Form { .. }) {
         // Saved fills (Patch, Repair's patched holes, Form Surface) predating the fill solved
         // about a point of its own (#30233) rebuild once.
