@@ -1,8 +1,7 @@
 //! The agents the chat can use: the installed ones it finds by itself (Claude Code, Codex,
-//! Antigravity, OpenCode, …) and the ones the user adds (another ACP command, or an
-//! OpenAI-compatible endpoint such as Ollama, LM Studio or OpenAI, or an Anthropic-compatible
-//! one). Also the permission modes. Preferences only: no design data, no keys (those are in the
-//! system keychain).
+//! Antigravity, OpenCode, …) and the ones the user adds (another ACP command, or an API endpoint
+//! such as Ollama, LM Studio, OpenAI, Anthropic or OpenCode Go). Also the permission modes.
+//! Preferences only: no design data, no keys (those are in the system keychain).
 
 use serde::{Deserialize, Serialize};
 
@@ -105,6 +104,61 @@ impl Protocol {
     }
 }
 
+/// The API protocol an endpoint uses, as the Add agent dialog offers it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ApiProtocol {
+    /// `{base}/chat/completions`, as Ollama, LM Studio, OpenAI and their kin speak.
+    #[default]
+    OpenAiChat,
+    /// `{base}/responses`, for endpoints that support OpenAI's Responses API.
+    OpenAiResponses,
+    /// `{base}/v1/messages`, as the Anthropic Messages API and compatible endpoints speak.
+    AnthropicMessages,
+    /// OpenCode Go chooses Chat Completions, Responses, Anthropic Messages or Gemini per model.
+    OpenCodeGoAuto,
+}
+
+impl ApiProtocol {
+    pub const ALL: [ApiProtocol; 4] =
+        [ApiProtocol::OpenAiChat, ApiProtocol::OpenAiResponses, ApiProtocol::AnthropicMessages, ApiProtocol::OpenCodeGoAuto];
+
+    /// The id used in UI handles and tests.
+    pub fn id(self) -> &'static str {
+        match self {
+            ApiProtocol::OpenAiChat => "openai_chat",
+            ApiProtocol::OpenAiResponses => "openai_responses",
+            ApiProtocol::AnthropicMessages => "anthropic_messages",
+            ApiProtocol::OpenCodeGoAuto => "opencode_go_auto",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        solidcraft_ui_text::tr(match self {
+            ApiProtocol::OpenAiChat => msg!("ui.ai_protocol_openai_chat"),
+            ApiProtocol::OpenAiResponses => msg!("ui.ai_protocol_openai_responses"),
+            ApiProtocol::AnthropicMessages => msg!("ui.ai_protocol_anthropic_messages"),
+            ApiProtocol::OpenCodeGoAuto => msg!("ui.ai_protocol_opencode_go_auto"),
+        })
+    }
+
+    /// The wire protocol the API backend talks.
+    pub fn wire(self) -> Protocol {
+        match self {
+            ApiProtocol::AnthropicMessages => Protocol::Anthropic,
+            ApiProtocol::OpenAiChat | ApiProtocol::OpenAiResponses | ApiProtocol::OpenCodeGoAuto => Protocol::OpenAi,
+        }
+    }
+
+    pub fn kind(self) -> Kind {
+        self.wire().kind()
+    }
+
+    /// Whether the stored `openai_responses` flag is set for this protocol.
+    pub fn openai_responses(self) -> bool {
+        self == ApiProtocol::OpenAiResponses
+    }
+}
+
 const OPENAI_API_BASE: &str = "https://api.openai.com/v1";
 
 /// The service tier requested for an endpoint turn. Default lets the provider choose.
@@ -144,6 +198,19 @@ pub(super) fn is_opencode_go(base_url: &str) -> bool {
     u.starts_with("https://opencode.ai/") && u.contains("/go")
 }
 
+/// The API protocol a stored endpoint uses. Existing `kind` and `openai_responses` values map
+/// without being rewritten: `api` is Chat or Responses, `anthropic` is Messages, and OpenCode Go
+/// keeps its automatic per-model routing.
+pub(super) fn api_protocol_of(kind: Kind, base_url: &str, openai_responses: bool) -> Option<ApiProtocol> {
+    match kind {
+        Kind::Acp => None,
+        Kind::Anthropic => Some(ApiProtocol::AnthropicMessages),
+        Kind::Api if is_opencode_go(base_url) => Some(ApiProtocol::OpenCodeGoAuto),
+        Kind::Api if openai_responses => Some(ApiProtocol::OpenAiResponses),
+        Kind::Api => Some(ApiProtocol::OpenAiChat),
+    }
+}
+
 /// A model discovered for a harness/agent and persisted across restarts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -180,6 +247,13 @@ pub struct AgentConfig {
     pub reasoning_effort: String,
     /// OpenAI-compatible API: use Responses instead of Chat Completions.
     pub openai_responses: bool,
+}
+
+impl AgentConfig {
+    /// The API protocol this endpoint uses; `None` for an ACP agent.
+    pub fn api_protocol(&self) -> Option<ApiProtocol> {
+        api_protocol_of(self.kind, &self.base_url, self.openai_responses)
+    }
 }
 
 impl Default for AgentConfig {
@@ -281,6 +355,10 @@ impl Entry {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn service_tiers(&self) -> &'static [ServiceTier] {
         self.kind.protocol().map_or(&[], |protocol| protocol.service_tiers(&self.base_url, self.openai_responses))
+    }
+    /// The API protocol this endpoint uses; `None` for an ACP agent.
+    pub fn api_protocol(&self) -> Option<ApiProtocol> {
+        api_protocol_of(self.kind, &self.base_url, self.openai_responses)
     }
     /// A short line under the name: the version, the model, the command, or why it can't start.
     pub fn detail(&self) -> String {
@@ -403,53 +481,108 @@ pub fn new_id(p: &crate::prefs::Prefs, prefix: &str) -> String {
     (1..).map(|n| format!("{prefix}-{n}")).find(|id| !p.agents.iter().any(|a| &a.id == id)).unwrap_or_else(|| prefix.to_string())
 }
 
-/// An endpoint people commonly add, with the base URL to start from.
-pub struct ApiPreset {
-    pub name: &'static str,
+/// One API protocol a provider supports, with the base URL it starts from.
+#[derive(Clone, Copy, Debug)]
+pub struct ProviderProtocol {
+    pub protocol: ApiProtocol,
     pub base_url: &'static str,
 }
 
-/// OpenAI-compatible endpoints people use.
-pub const OPENAI_PRESETS: &[ApiPreset] = &[
-    ApiPreset { name: "Ollama", base_url: "http://localhost:11434/v1" },
-    ApiPreset { name: "LM Studio", base_url: "http://localhost:1234/v1" },
-    ApiPreset { name: "Rapid-MLX", base_url: "http://localhost:8000/v1" },
-    ApiPreset { name: "OpenClaw", base_url: "http://localhost:18789/v1" },
-    ApiPreset { name: "OpenAI", base_url: OPENAI_API_BASE },
-    ApiPreset { name: "Mistral AI", base_url: "https://api.mistral.ai/v1" },
-    ApiPreset { name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai" },
-    ApiPreset { name: "Mammouth AI", base_url: "https://api.mammouth.ai/v1" },
-    ApiPreset { name: "OpenCode Go", base_url: "https://opencode.ai/zen/go/v1" },
-    ApiPreset { name: "DeepSeek", base_url: "https://api.deepseek.com" },
-    ApiPreset { name: "Qwen", base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1" },
-    ApiPreset { name: "Cheaper Inference", base_url: "https://api.cheaperinference.com/v1" },
-    // UnoRouter serves OpenAI-compatible chat completions and GET /v1/models (#17068).
-    ApiPreset { name: "UnoRouter", base_url: "https://api.unorouter.com/v1" },
-    ApiPreset { name: "LLMTR", base_url: "https://llmtr.com/v1" },
-    ApiPreset { name: "Morse", base_url: "https://inference.trymorse.ai/v1" },
-    ApiPreset { name: "Atlas Cloud", base_url: "https://api.atlascloud.ai/v1" },
-    ApiPreset { name: "Atlara", base_url: "https://api.atlara.ai/v1" },
-    ApiPreset { name: "bf16.ai", base_url: "https://api.bf16.ai/v1" },
-    ApiPreset { name: "Hopscotch", base_url: "https://api.hopscotchlabs.ai/v1" },
-    // AI/ML API lists image, video and speech models too; the picker keeps the chat ones (#20006).
-    ApiPreset { name: "AI/ML API", base_url: "https://api.aimlapi.com/v1" },
-    ApiPreset { name: "OpenRouter", base_url: "https://openrouter.ai/api/v1" },
-];
+/// A provider people can add an API endpoint for. A provider declares every API protocol it
+/// offers, in the order the dialog defaults through them.
+#[derive(Clone, Copy, Debug)]
+pub struct ApiProvider {
+    pub name: &'static str,
+    pub protocols: &'static [ProviderProtocol],
+}
 
-/// Anthropic-compatible endpoints people use. The base URL is the one their documentation calls
-/// `ANTHROPIC_BASE_URL`: the `/v1` is added where needed.
-pub const ANTHROPIC_PRESETS: &[ApiPreset] = &[
-    ApiPreset { name: "Anthropic", base_url: "https://api.anthropic.com/v1" },
-    ApiPreset { name: "DeepSeek", base_url: "https://api.deepseek.com/anthropic" },
-    ApiPreset { name: "Qwen", base_url: "https://dashscope-intl.aliyuncs.com/apps/anthropic" },
-];
-
-/// The presets offered for an endpoint protocol.
-pub fn presets(protocol: Protocol) -> &'static [ApiPreset] {
-    match protocol {
-        Protocol::OpenAi => OPENAI_PRESETS,
-        Protocol::Anthropic => ANTHROPIC_PRESETS,
+impl ApiProvider {
+    pub fn protocol(&self, protocol: ApiProtocol) -> Option<&'static ProviderProtocol> {
+        self.protocols.iter().find(|p| p.protocol == protocol)
     }
+
+    pub fn default_protocol(&self) -> ApiProtocol {
+        self.protocols.first().map(|p| p.protocol).unwrap_or_default()
+    }
+}
+
+const fn on(protocol: ApiProtocol, base_url: &'static str) -> ProviderProtocol {
+    ProviderProtocol { protocol, base_url }
+}
+
+/// Every API provider, in one list. Ollama is first (the default in the Add agent dialog);
+/// OpenRouter is last.
+pub const PROVIDERS: &[ApiProvider] = &[
+    ApiProvider {
+        name: "Ollama",
+        protocols: &[on(ApiProtocol::OpenAiChat, "http://localhost:11434/v1"), on(ApiProtocol::OpenAiResponses, "http://localhost:11434/v1")],
+    },
+    ApiProvider {
+        name: "LM Studio",
+        protocols: &[on(ApiProtocol::OpenAiChat, "http://localhost:1234/v1"), on(ApiProtocol::OpenAiResponses, "http://localhost:1234/v1")],
+    },
+    ApiProvider { name: "Rapid-MLX", protocols: &[on(ApiProtocol::OpenAiChat, "http://localhost:8000/v1")] },
+    ApiProvider { name: "OpenClaw", protocols: &[on(ApiProtocol::OpenAiChat, "http://localhost:18789/v1")] },
+    ApiProvider { name: "OpenAI", protocols: &[on(ApiProtocol::OpenAiChat, OPENAI_API_BASE), on(ApiProtocol::OpenAiResponses, OPENAI_API_BASE)] },
+    ApiProvider { name: "Anthropic", protocols: &[on(ApiProtocol::AnthropicMessages, "https://api.anthropic.com/v1")] },
+    ApiProvider {
+        name: "Mistral AI",
+        protocols: &[on(ApiProtocol::OpenAiChat, "https://api.mistral.ai/v1"), on(ApiProtocol::OpenAiResponses, "https://api.mistral.ai/v1")],
+    },
+    ApiProvider { name: "Google Gemini", protocols: &[on(ApiProtocol::OpenAiChat, "https://generativelanguage.googleapis.com/v1beta/openai")] },
+    ApiProvider { name: "Mammouth AI", protocols: &[on(ApiProtocol::OpenAiChat, "https://api.mammouth.ai/v1")] },
+    ApiProvider { name: "OpenCode Go", protocols: &[on(ApiProtocol::OpenCodeGoAuto, "https://opencode.ai/zen/go/v1")] },
+    ApiProvider {
+        name: "DeepSeek",
+        protocols: &[
+            on(ApiProtocol::OpenAiChat, "https://api.deepseek.com"),
+            on(ApiProtocol::AnthropicMessages, "https://api.deepseek.com/anthropic"),
+        ],
+    },
+    ApiProvider {
+        name: "Qwen",
+        protocols: &[
+            on(ApiProtocol::OpenAiChat, "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
+            on(ApiProtocol::AnthropicMessages, "https://dashscope-intl.aliyuncs.com/apps/anthropic"),
+        ],
+    },
+    ApiProvider { name: "Cheaper Inference", protocols: &[on(ApiProtocol::OpenAiChat, "https://api.cheaperinference.com/v1")] },
+    // UnoRouter serves OpenAI-compatible chat completions and GET /v1/models (#17068).
+    ApiProvider { name: "UnoRouter", protocols: &[on(ApiProtocol::OpenAiChat, "https://api.unorouter.com/v1")] },
+    ApiProvider { name: "LLMTR", protocols: &[on(ApiProtocol::OpenAiChat, "https://llmtr.com/v1")] },
+    ApiProvider { name: "Morse", protocols: &[on(ApiProtocol::OpenAiChat, "https://inference.trymorse.ai/v1")] },
+    ApiProvider { name: "Atlas Cloud", protocols: &[on(ApiProtocol::OpenAiChat, "https://api.atlascloud.ai/v1")] },
+    ApiProvider { name: "Atlara", protocols: &[on(ApiProtocol::OpenAiChat, "https://api.atlara.ai/v1")] },
+    ApiProvider { name: "bf16.ai", protocols: &[on(ApiProtocol::OpenAiChat, "https://api.bf16.ai/v1")] },
+    ApiProvider { name: "Hopscotch", protocols: &[on(ApiProtocol::OpenAiChat, "https://api.hopscotchlabs.ai/v1")] },
+    // AI/ML API lists image, video and speech models too; the picker keeps the chat ones (#20006).
+    ApiProvider { name: "AI/ML API", protocols: &[on(ApiProtocol::OpenAiChat, "https://api.aimlapi.com/v1")] },
+    ApiProvider {
+        name: "OpenRouter",
+        protocols: &[on(ApiProtocol::OpenAiChat, "https://openrouter.ai/api/v1"), on(ApiProtocol::OpenAiResponses, "https://openrouter.ai/api/v1")],
+    },
+];
+
+/// The protocols a Custom URL can choose: OpenCode Go's automatic routing is tied to OpenCode Go.
+pub const CUSTOM_PROTOCOLS: &[ProviderProtocol] =
+    &[on(ApiProtocol::OpenAiChat, ""), on(ApiProtocol::OpenAiResponses, ""), on(ApiProtocol::AnthropicMessages, "")];
+
+/// The provider index that stands for a Custom URL.
+pub const CUSTOM_PROVIDER: usize = PROVIDERS.len();
+
+/// The protocol choices for `provider`: its own, or [`CUSTOM_PROTOCOLS`] for a Custom URL.
+pub fn provider_protocols(provider: usize) -> &'static [ProviderProtocol] {
+    PROVIDERS.get(provider).map_or(CUSTOM_PROTOCOLS, |p| p.protocols)
+}
+
+/// The preset base URL for `provider` and `protocol`; `None` for a Custom URL or a protocol the
+/// provider does not offer.
+pub fn provider_base_url(provider: usize, protocol: ApiProtocol) -> Option<&'static str> {
+    PROVIDERS.get(provider)?.protocol(protocol).map(|p| p.base_url)
+}
+
+pub fn provider_index(name: &str) -> Option<usize> {
+    PROVIDERS.iter().position(|p| p.name == name)
 }
 
 /// Whether a key may be sent to `url`: only over HTTPS, or to this computer.
@@ -609,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_kinds_keep_their_protocol_and_presets() {
+    fn endpoint_kinds_keep_their_protocol_and_providers() {
         assert_eq!(serde_json::to_string(&Kind::Api).unwrap(), "\"api\"");
         assert_eq!(serde_json::to_string(&Kind::Anthropic).unwrap(), "\"anthropic\"");
         assert_eq!(serde_json::from_str::<Kind>("\"anthropic\"").unwrap(), Kind::Anthropic);
@@ -619,62 +752,107 @@ mod tests {
         assert_eq!(Protocol::Anthropic.kind(), Kind::Anthropic);
         assert_eq!(Kind::Api.id(), "api");
         assert_eq!(Kind::Anthropic.id(), "anthropic");
-        assert!(presets(Protocol::OpenAi).iter().all(|p| !p.name.is_empty() && p.base_url.starts_with("http")));
-        assert!(
-            presets(Protocol::OpenAi).iter().any(|p| p.name == "Rapid-MLX" && p.base_url == "http://localhost:8000/v1" && key_safe_for(p.base_url))
-        );
-        assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Mammouth AI" && key_safe_for(p.base_url)));
-        assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Mistral AI" && p.base_url == "https://api.mistral.ai/v1"));
-        assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "LLMTR" && key_safe_for(p.base_url)));
-        assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Morse" && key_safe_for(p.base_url)));
-        assert!(
-            presets(Protocol::OpenAi)
-                .iter()
-                .any(|p| p.name == "Atlas Cloud" && p.base_url == "https://api.atlascloud.ai/v1" && key_safe_for(p.base_url))
-        );
-        assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Atlara" && p.base_url == "https://api.atlara.ai/v1" && key_safe_for(p.base_url)));
-        assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "bf16.ai" && p.base_url == "https://api.bf16.ai/v1" && key_safe_for(p.base_url)));
-        assert!(
-            presets(Protocol::OpenAi)
-                .iter()
-                .any(|p| p.name == "Hopscotch" && p.base_url == "https://api.hopscotchlabs.ai/v1" && key_safe_for(p.base_url))
-        );
-        // #11816: Google's OpenAI-compatible endpoint, with the key sent only over HTTPS.
-        assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Google Gemini"
-            && p.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
-            && key_safe_for(p.base_url)));
-        assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Cheaper Inference" && key_safe_for(p.base_url)));
-        assert!(
-            presets(Protocol::OpenAi)
-                .iter()
-                .any(|p| p.name == "UnoRouter" && p.base_url == "https://api.unorouter.com/v1" && key_safe_for(p.base_url))
-        );
-        assert!(!presets(Protocol::Anthropic).iter().any(|p| p.name == "UnoRouter"), "this preset uses OpenAI-compatible chat completions");
-        // #20006: AI/ML API, OpenAI-compatible over HTTPS, just before OpenRouter.
-        let at = |name: &str| OPENAI_PRESETS.iter().position(|p| p.name == name);
-        let aimlapi = at("AI/ML API").expect("AI/ML API preset");
-        assert_eq!(OPENAI_PRESETS[aimlapi].base_url, "https://api.aimlapi.com/v1");
-        assert!(key_safe_for(OPENAI_PRESETS[aimlapi].base_url));
-        assert_eq!(Some(aimlapi + 1), at("OpenRouter"));
-        assert!(!presets(Protocol::Anthropic).iter().any(|p| p.name == "AI/ML API"));
-        assert!(presets(Protocol::Anthropic).iter().any(|p| p.base_url == "https://api.anthropic.com/v1"));
-        for name in ["DeepSeek", "Qwen"] {
-            assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == name), "OpenAI-compatible preset for {name}");
-            assert!(presets(Protocol::Anthropic).iter().any(|p| p.name == name), "Anthropic-compatible preset for {name}");
+        assert_eq!(PROVIDERS.first().map(|p| p.name), Some("Ollama"), "the Add dialog opens with Ollama");
+        assert_eq!(PROVIDERS.last().map(|p| p.name), Some("OpenRouter"));
+        let provider = |name: &str| PROVIDERS.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("provider {name}"));
+        let url = |name: &str, protocol: ApiProtocol| {
+            provider(name).protocol(protocol).map(|p| p.base_url).unwrap_or_else(|| panic!("{name} offers {protocol:?}"))
+        };
+        for p in PROVIDERS {
+            assert!(!p.name.is_empty() && !p.protocols.is_empty(), "{}", p.name);
+            assert_eq!(PROVIDERS.iter().filter(|other| other.name == p.name).count(), 1, "one provider named {}", p.name);
+            for entry in p.protocols {
+                assert_eq!(normalize_url(entry.base_url).as_deref(), Ok(entry.base_url), "{} {:?}", p.name, entry.protocol);
+                assert!(key_safe_for(entry.base_url), "{} {:?}", p.name, entry.protocol);
+                assert_eq!(
+                    p.protocols.iter().filter(|other| other.protocol == entry.protocol).count(),
+                    1,
+                    "{} lists {:?} once",
+                    p.name,
+                    entry.protocol
+                );
+            }
         }
-        assert!(presets(Protocol::Anthropic).iter().any(|p| p.base_url == "https://api.deepseek.com/anthropic"));
-        assert!(presets(Protocol::Anthropic).iter().any(|p| p.base_url == "https://dashscope-intl.aliyuncs.com/apps/anthropic"));
+        assert_eq!(url("Rapid-MLX", ApiProtocol::OpenAiChat), "http://localhost:8000/v1");
+        assert_eq!(url("OpenClaw", ApiProtocol::OpenAiChat), "http://localhost:18789/v1");
+        assert_eq!(url("Mammouth AI", ApiProtocol::OpenAiChat), "https://api.mammouth.ai/v1");
+        assert_eq!(url("Mistral AI", ApiProtocol::OpenAiChat), "https://api.mistral.ai/v1");
+        assert_eq!(url("Mistral AI", ApiProtocol::OpenAiResponses), "https://api.mistral.ai/v1");
+        assert_eq!(url("LLMTR", ApiProtocol::OpenAiChat), "https://llmtr.com/v1");
+        assert_eq!(url("Morse", ApiProtocol::OpenAiChat), "https://inference.trymorse.ai/v1");
+        assert_eq!(url("Atlas Cloud", ApiProtocol::OpenAiChat), "https://api.atlascloud.ai/v1");
+        assert_eq!(url("Atlara", ApiProtocol::OpenAiChat), "https://api.atlara.ai/v1");
+        assert_eq!(url("bf16.ai", ApiProtocol::OpenAiChat), "https://api.bf16.ai/v1");
+        assert_eq!(url("Hopscotch", ApiProtocol::OpenAiChat), "https://api.hopscotchlabs.ai/v1");
+        // #11816: Google's OpenAI-compatible endpoint, with the key sent only over HTTPS.
+        assert_eq!(url("Google Gemini", ApiProtocol::OpenAiChat), "https://generativelanguage.googleapis.com/v1beta/openai");
+        assert_eq!(provider("Google Gemini").protocols.len(), 1, "native Gemini is a separate follow-up");
+        assert_eq!(url("Cheaper Inference", ApiProtocol::OpenAiChat), "https://api.cheaperinference.com/v1");
+        assert_eq!(url("UnoRouter", ApiProtocol::OpenAiChat), "https://api.unorouter.com/v1");
+        // #20006: AI/ML API, OpenAI-compatible over HTTPS, just before OpenRouter.
+        let at = |name: &str| PROVIDERS.iter().position(|p| p.name == name);
+        let aimlapi = at("AI/ML API").expect("AI/ML API provider");
+        assert_eq!(PROVIDERS[aimlapi].protocols[0].base_url, "https://api.aimlapi.com/v1");
+        assert_eq!(Some(aimlapi + 1), at("OpenRouter"));
+        assert_eq!(provider("OpenAI").default_protocol(), ApiProtocol::OpenAiChat);
+        assert_eq!(url("OpenAI", ApiProtocol::OpenAiResponses), OPENAI_API_BASE);
+        assert_eq!(url("Ollama", ApiProtocol::OpenAiChat), "http://localhost:11434/v1");
+        assert_eq!(url("Ollama", ApiProtocol::OpenAiResponses), "http://localhost:11434/v1");
+        assert_eq!(url("LM Studio", ApiProtocol::OpenAiResponses), "http://localhost:1234/v1");
+        assert_eq!(url("OpenRouter", ApiProtocol::OpenAiResponses), "https://openrouter.ai/api/v1");
+        assert_eq!(provider("Anthropic").protocols.len(), 1);
+        assert_eq!(provider("Anthropic").default_protocol(), ApiProtocol::AnthropicMessages);
+        assert_eq!(url("Anthropic", ApiProtocol::AnthropicMessages), "https://api.anthropic.com/v1");
+        for (name, chat, anthropic) in [
+            ("DeepSeek", "https://api.deepseek.com", "https://api.deepseek.com/anthropic"),
+            ("Qwen", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "https://dashscope-intl.aliyuncs.com/apps/anthropic"),
+        ] {
+            assert_eq!(provider(name).default_protocol(), ApiProtocol::OpenAiChat, "{name} defaults to OpenAI Chat Completions");
+            assert_eq!(url(name, ApiProtocol::OpenAiChat), chat);
+            assert_eq!(url(name, ApiProtocol::AnthropicMessages), anthropic);
+        }
+        assert_eq!(provider("OpenCode Go").protocols.len(), 1);
+        assert_eq!(provider("OpenCode Go").default_protocol(), ApiProtocol::OpenCodeGoAuto);
+        assert_eq!(url("OpenCode Go", ApiProtocol::OpenCodeGoAuto), "https://opencode.ai/zen/go/v1");
+        assert_eq!(
+            CUSTOM_PROTOCOLS.iter().map(|p| p.protocol).collect::<Vec<_>>(),
+            [ApiProtocol::OpenAiChat, ApiProtocol::OpenAiResponses, ApiProtocol::AnthropicMessages],
+            "a Custom URL chooses these protocols, not OpenCode Go's automatic routing"
+        );
+        assert!(CUSTOM_PROTOCOLS.iter().all(|p| p.base_url.is_empty()));
+        assert!(provider_base_url(CUSTOM_PROVIDER, ApiProtocol::OpenAiChat).is_none());
     }
 
-    /// The first preset is the one an Add dialog opens with, and the one taken for Ollama.
     #[test]
-    fn ollama_stays_the_first_preset_and_every_preset_can_take_a_key() {
-        assert_eq!(OPENAI_PRESETS.first().map(|p| p.name), Some("Ollama"));
-        assert_eq!(OPENAI_PRESETS.last().map(|p| p.name), Some("OpenRouter"));
-        assert!(OPENAI_PRESETS.iter().any(|p| p.name == "OpenClaw"));
-        for preset in OPENAI_PRESETS.iter().chain(ANTHROPIC_PRESETS) {
-            assert_eq!(normalize_url(preset.base_url).as_deref(), Ok(preset.base_url), "{}", preset.name);
-            assert!(key_safe_for(preset.base_url), "{}", preset.name);
+    fn stored_agents_keep_their_api_protocol_without_rewriting() {
+        let old_chat: AgentConfig =
+            serde_json::from_str(r#"{"id":"api-1","kind":"api","base_url":"https://api.openai.com/v1","model":"m"}"#).unwrap();
+        assert_eq!(old_chat.api_protocol(), Some(ApiProtocol::OpenAiChat));
+        let old_responses: AgentConfig =
+            serde_json::from_str(r#"{"id":"api-2","kind":"api","base_url":"https://api.openai.com/v1","model":"m","openai_responses":true}"#)
+                .unwrap();
+        assert_eq!(old_responses.api_protocol(), Some(ApiProtocol::OpenAiResponses));
+        assert!(old_responses.openai_responses, "the stored flag is not rewritten");
+        let old_anthropic: AgentConfig =
+            serde_json::from_str(r#"{"id":"anthropic-3","kind":"anthropic","base_url":"https://api.anthropic.com/v1","model":"m"}"#).unwrap();
+        assert_eq!(old_anthropic.api_protocol(), Some(ApiProtocol::AnthropicMessages));
+        let old_go: AgentConfig =
+            serde_json::from_str(r#"{"id":"api-4","kind":"api","base_url":"https://opencode.ai/zen/go/v1","model":"m","openai_responses":true}"#)
+                .unwrap();
+        assert_eq!(old_go.api_protocol(), Some(ApiProtocol::OpenCodeGoAuto));
+        let acp = AgentConfig { kind: Kind::Acp, ..Default::default() };
+        assert_eq!(acp.api_protocol(), None);
+        for protocol in ApiProtocol::ALL {
+            // Keep the enum exhaustive if a new protocol is added.
+            let config = AgentConfig {
+                kind: protocol.kind(),
+                base_url: "https://example.com/v1".into(),
+                openai_responses: protocol.openai_responses(),
+                ..Default::default()
+            };
+            if protocol != ApiProtocol::OpenCodeGoAuto {
+                assert_eq!(config.api_protocol(), Some(protocol));
+            }
         }
     }
 

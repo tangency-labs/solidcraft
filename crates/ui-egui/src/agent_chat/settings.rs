@@ -1,9 +1,9 @@
 //! Settings → AI: the master switch, the agents (found and added, each with Test, Default and,
 //! for added ones, Remove), permissions (global and per agent, and the "always allow" answers),
 //! and the panel. Plus the Add agent dialog: an installed ACP agent, a custom command, or an
-//! endpoint (OpenAI-compatible or Anthropic-compatible, whose key goes to the system keychain).
+//! endpoint (a provider with an API protocol, whose key goes to the system keychain).
 
-use super::agents::{self, AgentConfig, Kind, Mode, Protocol};
+use super::agents::{self, AgentConfig, ApiProtocol, Kind, Mode, Protocol};
 use super::backend::TestError;
 use super::*;
 use crate::ui_kit;
@@ -24,8 +24,9 @@ pub struct AddState {
     pub name: String,
     pub command: String,
     pub installed: usize,
-    pub preset: usize,
-    pub protocol: Protocol,
+    /// Index into [`agents::PROVIDERS`], or [`agents::CUSTOM_PROVIDER`] for a Custom URL.
+    pub provider: usize,
+    pub protocol: ApiProtocol,
     pub base_url: String,
     pub model: String,
     pub key: String,
@@ -33,7 +34,6 @@ pub struct AddState {
     pub request_timeout_s: u64,
     /// Optional reasoning effort sent as `reasoning_effort`; empty sends nothing.
     pub reasoning_effort: String,
-    pub openai_responses: bool,
     pub error: Option<String>,
     /// What the fields said when Add was refused: `error` stays only while they still say it.
     refused: Option<AddInputs>,
@@ -53,14 +53,14 @@ pub struct AddState {
 
 /// What the Add dialog's fields say, as far as a refusal can be about them: of the key only
 /// whether one is typed (`add_agent` reads nothing else of it, and no second copy is kept).
-type AddInputs = (AddKind, Protocol, usize, String, String, String, String, bool, u64, String, bool);
+type AddInputs = (AddKind, ApiProtocol, usize, String, String, String, String, bool, u64, String);
 
 impl AddState {
     fn inputs(&self) -> AddInputs {
         (
             self.kind,
             self.protocol,
-            self.preset,
+            self.provider,
             self.name.clone(),
             self.command.clone(),
             self.base_url.clone(),
@@ -68,7 +68,6 @@ impl AddState {
             !self.key.trim().is_empty(),
             self.request_timeout_s,
             self.reasoning_effort.clone(),
-            self.openai_responses,
         )
     }
 
@@ -80,7 +79,7 @@ impl AddState {
 
     fn insecure_http_endpoint(&self) -> Option<String> {
         let url = agents::normalize_url(&self.base_url).ok()?;
-        (self.kind == AddKind::Api && self.protocol == Protocol::OpenAi && !agents::key_safe_for(&url)).then_some(url)
+        (self.kind == AddKind::Api && self.protocol.wire() == Protocol::OpenAi && !agents::key_safe_for(&url)).then_some(url)
     }
 
     fn allow_insecure_http(&self) -> bool {
@@ -267,7 +266,7 @@ fn list_for_dialog(app: &mut SolveApp, ctx: &egui::Context) {
     // Editing an agent whose key is kept: the listing goes with that key, read on its thread.
     let stored = s.editing.clone().filter(|_| s.saved_key && typed.is_none());
     if std::mem::take(&mut s.list_again) {
-        s.listing = listing_key(s.protocol, &s.base_url, typed.is_some() || stored.is_some(), s.allow_insecure_http());
+        s.listing = listing_key(s.protocol.wire(), &s.base_url, typed.is_some() || stored.is_some(), s.allow_insecure_http());
         // Asked again: what failed may work now, with another key or the server back up.
         if let Some(key) = &s.listing
             && listing_wants_retry(state.endpoint_models.get(key))
@@ -369,12 +368,16 @@ fn capability_warning(model: &str, tools: Option<bool>) -> Option<String> {
     (tools == Some(false)).then(|| tr!("ui.agent_chat_model_no_tools", model = model))
 }
 
-/// Open the Add agent dialog.
+/// Open the Add agent dialog on the first provider (Ollama) and its first protocol.
 pub fn open_add(app: &mut SolveApp) {
-    let preset = agents::OPENAI_PRESETS.first();
+    let provider = 0;
+    let protocol = agents::PROVIDERS.first().map(agents::ApiProvider::default_protocol).unwrap_or_default();
+    let provider_entry = agents::PROVIDERS.first();
     app.agent_chat.settings.add = Some(AddState {
-        base_url: preset.map(|p| p.base_url.to_string()).unwrap_or_default(),
-        name: preset.map(|p| p.name.to_string()).unwrap_or_default(),
+        provider,
+        protocol,
+        base_url: agents::provider_base_url(provider, protocol).map(str::to_string).unwrap_or_default(),
+        name: provider_entry.map(|p| p.name.to_string()).unwrap_or_default(),
         request_timeout_s: agents::DEFAULT_REQUEST_TIMEOUT_S,
         list_again: true,
         ..Default::default()
@@ -390,23 +393,33 @@ pub fn open_edit(app: &mut SolveApp, id: &str) -> bool {
         name: c.name.clone(),
         request_timeout_s: c.request_timeout_s.clamp(agents::MIN_REQUEST_TIMEOUT_S, agents::MAX_REQUEST_TIMEOUT_S),
         reasoning_effort: c.reasoning_effort.clone(),
-        openai_responses: c.kind == Kind::Api && c.openai_responses,
         editing: Some(c.id.clone()),
         list_again: true,
         ..Default::default()
     };
     if c.kind.is_api() {
-        let protocol = if c.kind == Kind::Anthropic { Protocol::Anthropic } else { Protocol::OpenAi };
-        let presets = agents::presets(protocol);
-        // The Ollama preset stays chosen even if its URL was changed, as `ollama` records.
-        let preset = if protocol == Protocol::OpenAi && c.ollama {
-            Some(0)
+        let protocol = c.api_protocol().unwrap_or_default();
+        // The Ollama provider stays chosen even if its URL was changed, as `ollama` records.
+        // A stored protocol the provider no longer lists (for example Responses on an old
+        // OpenAI-compatible preset) opens as Custom with its URL and protocol unchanged.
+        let provider = if c.ollama {
+            agents::provider_index("Ollama")
+        } else if protocol == ApiProtocol::OpenCodeGoAuto {
+            agents::provider_index("OpenCode Go")
         } else {
-            presets.iter().position(|p| agents::normalize_url(p.base_url).ok().as_deref() == Some(c.base_url.as_str()))
+            agents::PROVIDERS.iter().position(|p| {
+                p.protocols
+                    .iter()
+                    .any(|entry| entry.protocol == protocol && agents::normalize_url(entry.base_url).ok().as_deref() == Some(c.base_url.as_str()))
+            })
         };
         s.kind = AddKind::Api;
-        s.protocol = protocol;
-        s.preset = preset.unwrap_or(presets.len());
+        s.provider = provider.unwrap_or(agents::CUSTOM_PROVIDER);
+        s.protocol = if s.provider == agents::CUSTOM_PROVIDER && !agents::CUSTOM_PROTOCOLS.iter().any(|p| p.protocol == protocol) {
+            ApiProtocol::OpenAiChat
+        } else {
+            protocol
+        };
         s.base_url = c.base_url.clone();
         s.model = c.model.clone();
         s.saved_key = c.key;
@@ -419,22 +432,60 @@ pub fn open_edit(app: &mut SolveApp, id: &str) -> bool {
     true
 }
 
-/// Take `index` from the protocol's presets, or make the URL empty for a custom endpoint.
-pub(super) fn choose_preset(s: &mut AddState, protocol: Protocol, index: usize) {
-    s.protocol = protocol;
-    s.preset = index;
-    s.openai_responses = false;
-    if let Some(preset) = agents::presets(protocol).get(index) {
-        s.base_url = preset.base_url.to_string();
-        s.name = preset.name.to_string();
-    } else {
-        s.base_url.clear();
+/// Whether `base_url` still equals the URL the selected provider and protocol put there.
+fn url_matches_selected_preset(s: &AddState) -> bool {
+    let Some(url) = agents::provider_base_url(s.provider, s.protocol) else { return false };
+    match (agents::normalize_url(&s.base_url), agents::normalize_url(url)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => s.base_url.trim().trim_end_matches('/') == url.trim().trim_end_matches('/'),
     }
+}
+
+fn reset_dialog_endpoint_state(s: &mut AddState) {
     s.error = None;
     s.test = None;
+    s.listing = None;
     s.list_again = true;
     s.insecure_http_url = None;
     s.confirm_insecure_http = None;
+}
+
+/// Choose `index` from the provider list, or [`agents::CUSTOM_PROVIDER`] for a Custom URL.
+/// The base URL changes only while it still matches the selected preset URL.
+pub(super) fn choose_provider(s: &mut AddState, index: usize) {
+    let was_preset = url_matches_selected_preset(s);
+    if let Some(provider) = agents::PROVIDERS.get(index) {
+        let protocol = provider.default_protocol();
+        s.provider = index;
+        s.protocol = protocol;
+        if was_preset || s.base_url.trim().is_empty() {
+            s.base_url = provider.protocol(protocol).map(|p| p.base_url.to_string()).unwrap_or_default();
+        }
+        s.name = provider.name.to_string();
+    } else {
+        s.provider = agents::CUSTOM_PROVIDER;
+        if !agents::CUSTOM_PROTOCOLS.iter().any(|p| p.protocol == s.protocol) {
+            s.protocol = ApiProtocol::OpenAiChat;
+        }
+        if was_preset || s.base_url.trim().is_empty() {
+            s.base_url.clear();
+        }
+    }
+    reset_dialog_endpoint_state(s);
+}
+
+/// Choose `protocol` for the current provider. The base URL changes only while it still matches
+/// the kept provider URL, so a URL the user typed is never replaced.
+pub(super) fn choose_protocol(s: &mut AddState, protocol: ApiProtocol) {
+    if !agents::provider_protocols(s.provider).iter().any(|p| p.protocol == protocol) {
+        return;
+    }
+    let was_preset = url_matches_selected_preset(s);
+    s.protocol = protocol;
+    if was_preset && let Some(url) = agents::provider_base_url(s.provider, protocol) {
+        s.base_url = url.to_string();
+    }
+    reset_dialog_endpoint_state(s);
 }
 
 /// The host and port of an address a user typed (scheme, path and credentials left out).
@@ -451,14 +502,14 @@ fn host_and_port(url: &str) -> (String, Option<u16>) {
     }
 }
 
-/// The address no longer says what the chosen preset does (the user edited it): the preset becomes
-/// Custom, and a name that was still the preset's own goes (the host is suggested), so "Ollama"
-/// does not stay on another endpoint. A name the user typed is never touched, and the Ollama
-/// preset stays for an address on Ollama's own port (another computer's Ollama, which `ollama`
-/// records).
+/// The address no longer says what the chosen provider does (the user edited it): the provider
+/// becomes Custom, and a name that was still the provider's own goes (the host is suggested), so
+/// "Ollama" does not stay on another endpoint. A name the user typed is never touched, and the
+/// Ollama provider stays for an address on Ollama's own port (another computer's Ollama, which
+/// `ollama` records).
 pub(super) fn follow_url_edit(s: &mut AddState) {
-    let presets = agents::presets(s.protocol);
-    let Some(preset) = presets.get(s.preset) else { return };
+    let Some(provider) = agents::PROVIDERS.get(s.provider) else { return };
+    let Some(preset) = provider.protocol(s.protocol) else { return };
     let same = |a: &str, b: &str| match (agents::normalize_url(a), agents::normalize_url(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/'),
@@ -466,11 +517,14 @@ pub(super) fn follow_url_edit(s: &mut AddState) {
     if same(&s.base_url, preset.base_url) {
         return;
     }
-    if s.protocol == Protocol::OpenAi && s.preset == 0 && host_and_port(&s.base_url).1 == host_and_port(preset.base_url).1 {
+    if provider.name == "Ollama" && host_and_port(&s.base_url).1 == host_and_port(preset.base_url).1 {
         return;
     }
-    s.preset = presets.len();
-    if s.name == preset.name {
+    s.provider = agents::CUSTOM_PROVIDER;
+    if !agents::CUSTOM_PROTOCOLS.iter().any(|p| p.protocol == s.protocol) {
+        s.protocol = ApiProtocol::OpenAiChat;
+    }
+    if s.name == provider.name {
         s.name = host_and_port(&s.base_url).0;
     }
 }
@@ -1673,34 +1727,40 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::text(ui, tr!("ui.agent_chat_custom_hint"), ui_kit::Text::Note("custom"));
                 }
                 AddKind::Api => {
-                    ui_kit::row(ui, tr!("ui.ai_protocol"), |ui| {
-                        let mut selected = if s.protocol == Protocol::Anthropic { 1 } else { 0 };
-                        let labels = [tr!("ui.ai_add_api"), tr!("ui.ai_add_anthropic")];
-                        if ui_kit::segmented(ui, &mut selected, &labels, ui_kit::Segments { compact: true, ..Default::default() })
-                            && let Some(protocol) = [Protocol::OpenAi, Protocol::Anthropic].get(selected)
-                        {
-                            choose_preset(s, *protocol, 0);
-                        }
-                        for (name, key) in [("openai", "ui.ai_add_api"), ("anthropic", "ui.ai_add_anthropic")] {
-                            if let Some(at) = solidcraft_ui_registry::handle_at(&format!("dialog:{}:{}", tr!("ui.ai_protocol"), tr_by_id(key))) {
-                                solidcraft_ui_registry::publish_handle(&format!("ai_add:protocol:{name}"), at);
-                            }
-                        }
-                    });
-                    let choices: Vec<&str> =
-                        agents::presets(s.protocol).iter().map(|p| p.name).chain(std::iter::once(tr!("ui.ai_custom_url"))).collect();
-                    ui_kit::row(ui, tr!("ui.ai_preset"), |ui| {
-                        let picker = ui_kit::dropdown_menu(ui, "sc_ai_add_preset", choices.get(s.preset).copied().unwrap_or_default(), |ui| {
-                            for (index, preset) in choices.iter().enumerate() {
-                                let response = ui_kit::list_picker(ui, preset, preset, s.preset == index);
-                                solidcraft_ui_registry::publish_handle(&format!("ai_add:preset:{preset}"), response.rect.center());
-                                if response.clicked() {
-                                    choose_preset(s, s.protocol, index);
+                    let provider_choices: Vec<&str> =
+                        agents::PROVIDERS.iter().map(|p| p.name).chain(std::iter::once(tr!("ui.ai_custom_url"))).collect();
+                    ui_kit::row(ui, tr!("ui.ai_provider"), |ui| {
+                        let picker =
+                            ui_kit::dropdown_menu(ui, "sc_ai_add_provider", provider_choices.get(s.provider).copied().unwrap_or_default(), |ui| {
+                                for (index, label) in provider_choices.iter().enumerate() {
+                                    let response = ui_kit::list_picker(ui, label, label, s.provider == index);
+                                    solidcraft_ui_registry::publish_handle(&format!("ai_add:provider:{label}"), response.rect.center());
+                                    if response.clicked() {
+                                        choose_provider(s, index);
+                                    }
                                 }
-                            }
-                        });
-                        solidcraft_ui_registry::publish_handle("ai_add:preset", picker.rect.center());
+                            });
+                        solidcraft_ui_registry::publish_handle("ai_add:provider", picker.rect.center());
                     });
+                    let protocols = agents::provider_protocols(s.provider);
+                    if protocols.len() > 1 {
+                        ui_kit::row(ui, tr!("ui.ai_api_protocol"), |ui| {
+                            let picker = ui_kit::dropdown_menu(ui, "sc_ai_add_protocol", s.protocol.label(), |ui| {
+                                for entry in protocols {
+                                    let label = entry.protocol.label();
+                                    let response = ui_kit::list_picker(ui, entry.protocol.id(), label, s.protocol == entry.protocol);
+                                    solidcraft_ui_registry::publish_handle(
+                                        &format!("ai_add:protocol:{}", entry.protocol.id()),
+                                        response.rect.center(),
+                                    );
+                                    if response.clicked() {
+                                        choose_protocol(s, entry.protocol);
+                                    }
+                                }
+                            });
+                            solidcraft_ui_registry::publish_handle("ai_add:protocol", picker.rect.center());
+                        });
+                    }
                     ui_kit::row(ui, tr!("ui.ai_name"), |ui| {
                         ui_kit::text_field(ui, &mut s.name, "");
                     });
@@ -1746,16 +1806,8 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                         timeout_field(ui, &mut s.request_timeout_s, "ai_add:request_timeout");
                     });
                     ui_kit::row(ui, tr!("ui.ai_reasoning_effort"), |ui| {
-                        effort_field(ui, &mut s.reasoning_effort, "ai_add:reasoning_effort", s.openai_responses);
+                        effort_field(ui, &mut s.reasoning_effort, "ai_add:reasoning_effort", s.protocol == ApiProtocol::OpenAiResponses);
                     });
-                    if s.protocol == Protocol::OpenAi && !agents::is_opencode_go(&s.base_url) {
-                        let response = ui_kit::checkbox(ui, tr!("ui.ai_openai_responses"), &mut s.openai_responses)
-                            .backing_on_hover_text(tr!("ui.ai_openai_responses_hint"));
-                        solidcraft_ui_registry::publish_target("ai_add:openai_responses", response.rect);
-                        if response.changed() {
-                            s.test = None;
-                        }
-                    }
                     ui_kit::row(ui, tr!("ui.ai_key"), |ui| {
                         ui.add_enabled_ui(has_keychain, |ui| {
                             let hint = tr_by_id(if s.saved_key { "ui.ai_key_keep_hint" } else { "ui.ai_key_hint" });
@@ -1817,7 +1869,7 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                 allow_insecure_http: s.allow_insecure_http(),
                 request_timeout_s: s.request_timeout_s,
                 reasoning_effort: agents::reasoning_effort(&s.reasoning_effort),
-                openai_responses: s.protocol == Protocol::OpenAi && s.openai_responses && !agents::is_opencode_go(&s.base_url),
+                openai_responses: s.protocol == ApiProtocol::OpenAiResponses && !agents::is_opencode_go(&s.base_url),
                 problem: None,
                 install: "",
             };
@@ -1880,13 +1932,13 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
         }
         AddKind::Api => {
             c.kind = s.protocol.kind();
-            c.ollama = s.protocol == Protocol::OpenAi && s.preset == 0;
+            c.ollama = agents::provider_index("Ollama") == Some(s.provider);
             c.base_url = agents::normalize_url(&s.base_url)?;
             c.allow_insecure_http = s.allow_insecure_http();
             c.model = s.model.trim().to_string();
             c.request_timeout_s = s.request_timeout_s.clamp(agents::MIN_REQUEST_TIMEOUT_S, agents::MAX_REQUEST_TIMEOUT_S);
             c.reasoning_effort = agents::reasoning_effort(&s.reasoning_effort);
-            c.openai_responses = c.kind == Kind::Api && s.openai_responses && !agents::is_opencode_go(&c.base_url);
+            c.openai_responses = s.protocol.openai_responses() && !agents::is_opencode_go(&c.base_url);
             if c.model.is_empty() {
                 return Err(tr!("ui.ai_need_model").to_string());
             }
@@ -1922,7 +1974,7 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
         None => return Err(tr!("ui.ai_edit_gone").to_string()),
         Some(old) => {
             let revoked = old.allow_insecure_http && !c.allow_insecure_http;
-            let changed_protocol = old.openai_responses != c.openai_responses;
+            let changed_protocol = old.api_protocol() != c.api_protocol();
             // An endpoint edited into a program (or one whose key was dropped) leaves no key behind.
             if old.key
                 && !c.key
@@ -2387,7 +2439,11 @@ mod card_tests {
         assert!(h.app.agent_chat.settings.add.is_some(), "nothing added");
         // An endpoint without a model: the same for its fields.
         h.step(&json!({"click":{"handle":"ai_add:ui.ai_add_endpoint"}})).unwrap();
-        h.step(&json!({"click":{"handle":"ai_add:protocol:anthropic"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"ai_add:provider"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"ai_add:provider:Anthropic"}})).unwrap();
+        h.frames(3);
         h.step(&json!({"click":{"handle":"ai_add:add"}})).unwrap();
         let refused = h.app.agent_chat.settings.add.as_ref().unwrap().error.clone();
         assert!(refused.is_some(), "an endpoint without a model is refused");
@@ -2427,13 +2483,18 @@ mod card_tests {
         h.step(&json!({"click":{"handle":"ai_add:ui.ai_add_endpoint"}})).unwrap();
         assert!(solidcraft_ui_registry::handle_at("ai_add:key").is_some());
         assert!(h.app.services.secrets.is_none(), "this fixture has no keychain");
-        h.step(&json!({"click":{"handle":"ai_add:protocol:anthropic"}})).unwrap();
+        h.step(&json!({"click":{"handle":"ai_add:provider"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"ai_add:provider:Anthropic"}})).unwrap();
         {
             let add = h.app.agent_chat.settings.add.as_ref().unwrap();
-            assert_eq!(add.protocol, Protocol::Anthropic);
+            assert_eq!(add.protocol, ApiProtocol::AnthropicMessages);
+            assert_eq!(add.provider, agents::provider_index("Anthropic").unwrap());
             assert_eq!(add.base_url, "https://api.anthropic.com/v1");
             assert_eq!(add.name, "Anthropic");
         }
+        h.frames(2);
+        assert!(solidcraft_ui_registry::handle_at("ai_add:protocol").is_none(), "Anthropic offers one protocol, so no control is shown");
         h.app.agent_chat.settings.add.as_mut().unwrap().model = "claude-opus-5-5".into();
         h.frames(3);
         h.step(&json!({"click":{"handle":"ai_add:add"}})).unwrap();
@@ -2539,7 +2600,7 @@ mod card_tests {
         h.app.agent_chat.settings.add.as_mut().unwrap().base_url = "http://192.168.1.100:8000/v1".into();
         assert!(!h.app.agent_chat.settings.add.as_ref().unwrap().allow_insecure_http());
         assert!(open_edit(&mut h.app, &id));
-        choose_preset(h.app.agent_chat.settings.add.as_mut().unwrap(), Protocol::OpenAi, 0);
+        choose_provider(h.app.agent_chat.settings.add.as_mut().unwrap(), 0);
         assert!(!h.app.agent_chat.settings.add.as_ref().unwrap().allow_insecure_http());
 
         // Revoking consent retains the key, stops this endpoint in every tab, and leaves an
@@ -2710,16 +2771,17 @@ mod card_tests {
             let s = h.app.agent_chat.settings.add.as_ref().unwrap();
             assert!(s.key.is_empty(), "the stored key is never read back into the dialog");
             assert!(s.saved_key);
-            assert_eq!((s.kind, s.protocol), (AddKind::Api, Protocol::OpenAi));
-            assert_eq!(agents::presets(Protocol::OpenAi).get(s.preset).map(|p| p.name), Some("OpenAI"));
+            assert_eq!((s.kind, s.protocol), (AddKind::Api, ApiProtocol::OpenAiChat));
+            assert_eq!(s.provider, agents::provider_index("OpenAI").unwrap());
             assert_eq!((s.base_url.as_str(), s.model.as_str(), s.request_timeout_s), ("https://api.openai.com/v1", "model-a", 600));
             assert_eq!(s.reasoning_effort, "high", "the chosen effort comes back into the dialog");
-            assert!(!s.openai_responses, "existing agents keep Chat Completions");
         }
         h.frames(4);
-        h.step(&json!({"click": {"handle": "ai_add:openai_responses"}})).unwrap();
+        h.step(&json!({"click": {"handle": "ai_add:protocol"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "ai_add:protocol:openai_responses"}})).unwrap();
         let draft = h.app.agent_chat.settings.add.as_mut().unwrap();
-        assert!(draft.openai_responses);
+        assert_eq!(draft.protocol, ApiProtocol::OpenAiResponses);
         draft.model = "model-b".into();
         add_agent(&mut h.app).unwrap();
         let saved = &h.app.preferences.agents[0];
@@ -2731,7 +2793,7 @@ mod card_tests {
         // A kept key does not go to a plain-HTTP address elsewhere.
         assert!(open_edit(&mut h.app, "api-1"));
         let draft = h.app.agent_chat.settings.add.as_mut().unwrap();
-        assert!(draft.openai_responses);
+        assert_eq!(draft.protocol, ApiProtocol::OpenAiResponses);
         draft.base_url = "http://example.com/v1".into();
         assert_eq!(add_agent(&mut h.app), Err(tr!("ui.ai_key_needs_https").to_string()));
         assert_eq!(h.app.preferences.agents[0].base_url, "https://api.openai.com/v1");
@@ -2758,12 +2820,12 @@ mod card_tests {
             ..Default::default()
         });
         assert!(open_edit(&mut h.app, "api-2"));
-        assert_eq!(h.app.agent_chat.settings.add.as_ref().map(|s| (s.preset, s.saved_key)), Some((0, false)));
+        assert_eq!(h.app.agent_chat.settings.add.as_ref().map(|s| (s.provider, s.protocol, s.saved_key)), Some((0, ApiProtocol::OpenAiChat, false)));
         add_agent(&mut h.app).unwrap();
         assert!(h.app.preferences.agents.iter().any(|c| c.id == "api-2" && c.ollama && c.base_url == "http://192.168.1.20:11434/v1"));
         assert!(open_edit(&mut h.app, "anthropic-1"));
         let s = h.app.agent_chat.settings.add.as_ref().unwrap();
-        assert_eq!((s.protocol, s.preset), (Protocol::Anthropic, agents::ANTHROPIC_PRESETS.len()), "a custom URL");
+        assert_eq!((s.protocol, s.provider), (ApiProtocol::AnthropicMessages, agents::CUSTOM_PROVIDER), "a custom URL");
         add_agent(&mut h.app).unwrap();
         assert!(h.app.preferences.agents.iter().any(|c| c.id == "anthropic-1" && c.kind == Kind::Anthropic));
         assert_eq!(h.app.preferences.agents.len(), 3);
@@ -2913,10 +2975,10 @@ mod card_tests {
         }
     }
 
-    /// UnoRouter is a normal OpenAI-compatible preset: one click sets its name and HTTPS
+    /// UnoRouter is a normal OpenAI-compatible provider: one click sets its name and HTTPS
     /// base URL, then the existing model picker fetches GET /v1/models (#17068).
     #[test]
-    fn unorouter_preset_populates_the_endpoint_and_lists_models() {
+    fn unorouter_provider_populates_the_endpoint_and_lists_models() {
         let mut h = Harness::new();
         h.call("ui.resize", json!({"width": 1500.0, "height": 900.0}));
         h.app.home.open = false;
@@ -2927,20 +2989,22 @@ mod card_tests {
         h.frames(3);
         h.step(&json!({"click":{"handle":"ai_add:ui.ai_add_endpoint"}})).unwrap();
         list_settled(&mut h);
-        h.step(&json!({"click":{"handle":"ai_add:preset"}})).unwrap();
+        h.step(&json!({"click":{"handle":"ai_add:provider"}})).unwrap();
         h.frames(3);
-        let top = solidcraft_ui_registry::handle_at("ai_add:preset:Ollama").expect("preset menu");
+        let top = solidcraft_ui_registry::handle_at("ai_add:provider:Ollama").expect("provider menu");
         h.call("ui.scroll", json!({"x":top.x,"y":top.y,"delta":-1000}));
         h.frames(10);
-        h.step(&json!({"click":{"handle":"ai_add:preset:UnoRouter"}})).unwrap();
+        h.step(&json!({"click":{"handle":"ai_add:provider:UnoRouter"}})).unwrap();
         list_settled(&mut h);
         let add = h.app.agent_chat.settings.add.as_ref().unwrap();
         assert_eq!(add.kind, AddKind::Api);
-        assert_eq!(add.protocol, Protocol::OpenAi);
+        assert_eq!(add.protocol, ApiProtocol::OpenAiChat);
+        assert_eq!(add.provider, agents::provider_index("UnoRouter").unwrap());
         assert_eq!(add.name, "UnoRouter");
         assert_eq!(add.base_url, "https://api.unorouter.com/v1");
         assert_eq!(seen.lock().unwrap().last().cloned(), Some(("https://api.unorouter.com/v1/models".into(), false)));
         assert!(solidcraft_ui_registry::handle_at("ai_add:model").is_some(), "existing model picker remains available");
+        assert!(solidcraft_ui_registry::handle_at("ai_add:protocol").is_none(), "UnoRouter offers one protocol, so no control is shown");
     }
 
     /// The dialog lists an endpoint's models off the window's thread, once per endpoint and key, of
@@ -2963,13 +3027,13 @@ mod card_tests {
         h.frames(5);
         assert_eq!(requests().len(), 1, "once");
 
-        h.step(&json!({"click":{"handle":"ai_add:preset"}})).unwrap();
+        h.step(&json!({"click":{"handle":"ai_add:provider"}})).unwrap();
         h.frames(3);
-        // The presets outgrow the popup's height: scroll its list to the end, where OpenRouter is.
-        let top = solidcraft_ui_registry::handle_at("ai_add:preset:Ollama").unwrap();
+        // The providers outgrow the popup's height: scroll its list to the end, where OpenRouter is.
+        let top = solidcraft_ui_registry::handle_at("ai_add:provider:Ollama").unwrap();
         h.call("ui.scroll", json!({"x":top.x,"y":top.y,"delta":-1000}));
         h.frames(10);
-        h.step(&json!({"click":{"handle":"ai_add:preset:OpenRouter"}})).unwrap();
+        h.step(&json!({"click":{"handle":"ai_add:provider:OpenRouter"}})).unwrap();
         list_settled(&mut h);
         assert_eq!(requests().last().cloned(), Some(("https://openrouter.ai/api/v1/models".to_string(), false)));
 
@@ -3093,33 +3157,145 @@ mod card_tests {
         assert_eq!(seen.lock().unwrap().len(), 1, "listed once");
     }
 
-    /// Editing the Base URL away from a preset's address makes the preset Custom, and a name that
-    /// was still the preset's own gives way to the host; a name the user typed stays.
+    /// Editing the Base URL away from a provider's address makes the provider Custom, and a name that
+    /// was still the provider's own gives way to the host; a name the user typed stays.
     #[test]
-    fn editing_the_url_away_from_a_preset_follows_it() {
-        let ollama =
-            |url: &str, name: &str| AddState { kind: AddKind::Api, preset: 0, name: name.into(), base_url: url.into(), ..Default::default() };
-        let custom = agents::presets(Protocol::OpenAi).len();
+    fn editing_the_url_away_from_a_provider_follows_it() {
+        let ollama = |url: &str, name: &str| AddState {
+            kind: AddKind::Api,
+            provider: 0,
+            protocol: ApiProtocol::OpenAiChat,
+            name: name.into(),
+            base_url: url.into(),
+            ..Default::default()
+        };
+        let custom = agents::CUSTOM_PROVIDER;
         let mut s = ollama("http://localhost:11434/v1", "Ollama");
         follow_url_edit(&mut s);
-        assert_eq!((s.preset, s.name.as_str()), (0, "Ollama"), "an unchanged address keeps the preset");
+        assert_eq!((s.provider, s.name.as_str()), (0, "Ollama"), "an unchanged address keeps the provider");
         s.base_url = "http://localhost:11434/v1/".into();
         follow_url_edit(&mut s);
-        assert_eq!(s.preset, 0, "a trailing slash is the same address");
+        assert_eq!(s.provider, 0, "a trailing slash is the same address");
         s.base_url = "https://api.example.com/v1".into();
         follow_url_edit(&mut s);
-        assert_eq!((s.preset, s.name.as_str()), (custom, "api.example.com"), "another endpoint is Custom, named by its host");
+        assert_eq!((s.provider, s.name.as_str()), (custom, "api.example.com"), "another endpoint is Custom, named by its host");
         let mut s = ollama("https://api.example.com/v1", "My server");
         follow_url_edit(&mut s);
-        assert_eq!((s.preset, s.name.as_str()), (custom, "My server"), "a typed name is never overwritten");
+        assert_eq!((s.provider, s.name.as_str()), (custom, "My server"), "a typed name is never overwritten");
         let mut s = ollama("http://192.168.1.20:11434/v1", "Ollama");
         follow_url_edit(&mut s);
-        assert_eq!((s.preset, s.name.as_str()), (0, "Ollama"), "another computer's Ollama is still Ollama");
+        assert_eq!((s.provider, s.name.as_str()), (0, "Ollama"), "another computer's Ollama is still Ollama");
         let mut s = ollama("", "Ollama");
         follow_url_edit(&mut s);
-        assert_eq!((s.preset, s.name.as_str()), (custom, ""), "an emptied address leaves no stale name");
+        assert_eq!((s.provider, s.name.as_str()), (custom, ""), "an emptied address leaves no stale name");
         follow_url_edit(&mut s);
-        assert_eq!(s.preset, custom, "Custom stays Custom");
+        assert_eq!(s.provider, custom, "Custom stays Custom");
+    }
+
+    /// #33209: one provider list with an API protocol choice shown only when the provider
+    /// offers more than one. DeepSeek defaults to Chat and switches to its Anthropic URL; a
+    /// typed URL is kept across protocol changes; OpenCode Go shows no protocol control.
+    #[test]
+    fn provider_and_api_protocol_choices_keep_typed_urls() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1280.0, "height": 720.0}));
+        h.app.home.open = false;
+        h.app.preferences.ai_features = true;
+        h.app.agent_chat.detection = Some(Default::default());
+        let _seen = listing_http(&mut h);
+        open_add(&mut h.app);
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"ai_add:ui.ai_add_endpoint"}})).unwrap();
+        h.frames(3);
+        assert!(solidcraft_ui_registry::handle_at("ai_add:provider").is_some());
+        assert!(solidcraft_ui_registry::handle_at("ai_add:protocol").is_some(), "Ollama offers Chat and Responses");
+
+        // The provider list opens as one dropdown and picks OpenAI near its top.
+        h.step(&json!({"click":{"handle":"ai_add:provider"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"ai_add:provider:OpenAI"}})).unwrap();
+        h.frames(3);
+        {
+            let add = h.app.agent_chat.settings.add.as_ref().unwrap();
+            assert_eq!(add.provider, agents::provider_index("OpenAI").unwrap());
+            assert_eq!(add.protocol, ApiProtocol::OpenAiChat);
+            assert_eq!(add.base_url, "https://api.openai.com/v1");
+        }
+        choose_provider(h.app.agent_chat.settings.add.as_mut().unwrap(), agents::provider_index("DeepSeek").unwrap());
+        h.frames(3);
+        {
+            let add = h.app.agent_chat.settings.add.as_ref().unwrap();
+            assert_eq!(add.provider, agents::provider_index("DeepSeek").unwrap());
+            assert_eq!(add.protocol, ApiProtocol::OpenAiChat, "DeepSeek defaults to OpenAI Chat Completions");
+            assert_eq!(add.base_url, "https://api.deepseek.com");
+            assert!(solidcraft_ui_registry::handle_at("ai_add:protocol").is_some(), "DeepSeek offers two protocols");
+        }
+        h.step(&json!({"click":{"handle":"ai_add:protocol"}})).unwrap();
+        h.frames(3);
+        assert!(solidcraft_ui_registry::handle_at("ai_add:protocol:anthropic_messages").is_some());
+        h.step(&json!({"click":{"handle":"ai_add:protocol:anthropic_messages"}})).unwrap();
+        h.frames(3);
+        {
+            let add = h.app.agent_chat.settings.add.as_ref().unwrap();
+            assert_eq!(add.protocol, ApiProtocol::AnthropicMessages);
+            assert_eq!(add.base_url, "https://api.deepseek.com/anthropic");
+        }
+
+        // Editing the URL by hand makes the provider Custom; changing protocol then keeps the
+        // typed URL.
+        let draft = h.app.agent_chat.settings.add.as_mut().unwrap();
+        draft.base_url = "https://proxy.example/v1".into();
+        follow_url_edit(draft);
+        draft.test = Some(Test::Done(Ok("ok".into())));
+        draft.list_again = false;
+        h.frames(3);
+        {
+            let add = h.app.agent_chat.settings.add.as_ref().unwrap();
+            assert_eq!(add.provider, agents::CUSTOM_PROVIDER);
+            assert!(solidcraft_ui_registry::handle_at("ai_add:protocol").is_some(), "Custom offers three protocols");
+        }
+        h.step(&json!({"click":{"handle":"ai_add:protocol"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"ai_add:protocol:openai_chat"}})).unwrap();
+        {
+            let add = h.app.agent_chat.settings.add.as_ref().unwrap();
+            assert_eq!(add.protocol, ApiProtocol::OpenAiChat);
+            assert_eq!(add.base_url, "https://proxy.example/v1", "a typed URL is never silently replaced");
+        }
+        let mut reset = AddState {
+            kind: AddKind::Api,
+            provider: agents::provider_index("DeepSeek").unwrap(),
+            protocol: ApiProtocol::OpenAiChat,
+            name: "DeepSeek".into(),
+            base_url: "https://api.deepseek.com".into(),
+            test: Some(Test::Done(Ok("ok".into()))),
+            ..Default::default()
+        };
+        choose_protocol(&mut reset, ApiProtocol::AnthropicMessages);
+        assert_eq!(reset.base_url, "https://api.deepseek.com/anthropic");
+        assert!(reset.test.is_none(), "changing protocol clears the connection test");
+        assert!(reset.list_again, "changing protocol refreshes model listing");
+        assert!(reset.listing.is_none());
+
+        // OpenCode Go has one automatic choice, so no protocol control appears.
+        open_add(&mut h.app);
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"ai_add:ui.ai_add_endpoint"}})).unwrap();
+        h.frames(3);
+        choose_provider(h.app.agent_chat.settings.add.as_mut().unwrap(), agents::provider_index("OpenCode Go").unwrap());
+        h.frames(3);
+        {
+            let add = h.app.agent_chat.settings.add.as_ref().unwrap();
+            assert_eq!(add.provider, agents::provider_index("OpenCode Go").unwrap());
+            assert_eq!(add.protocol, ApiProtocol::OpenCodeGoAuto);
+            assert_eq!(add.base_url, "https://opencode.ai/zen/go/v1");
+            assert!(solidcraft_ui_registry::handle_at("ai_add:protocol").is_none(), "one protocol, no control");
+        }
+        h.app.agent_chat.settings.add.as_mut().unwrap().model = "deepseek-v4.1-flash".into();
+        add_agent(&mut h.app).unwrap();
+        let saved = h.app.preferences.agents.last().unwrap();
+        assert_eq!((saved.kind, saved.openai_responses, saved.base_url.as_str()), (Kind::Api, false, "https://opencode.ai/zen/go/v1"));
+        assert_eq!(saved.api_protocol(), Some(ApiProtocol::OpenCodeGoAuto));
     }
 
     #[test]
