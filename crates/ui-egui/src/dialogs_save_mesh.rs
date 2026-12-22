@@ -927,14 +927,15 @@ pub fn button(k: &SaveMesh) -> &'static str {
 }
 
 /// Remember a Send's choices for the next Send window, each through
-/// [`crate::prefs::remember_send_choice`], so a Send while Preferences is open keeps them through
-/// its Cancel (#36109 review).
+/// [`crate::prefs::remember_send_choice`] (the slicer through
+/// [`crate::prefs::remember_send_slicer`], which also marks it as the person's choice for a
+/// policy), so a Send while Preferences is open keeps them through its Cancel (#36109 review).
 pub(crate) fn remember_choices(app: &mut SolveApp, k: &SaveMesh) {
     if k.app.on {
         crate::prefs::remember_send_choice(app, |p| p.send_app.clone_from(&k.slicer));
     } else {
         if !app.policy.locks("send_slicer") {
-            crate::prefs::remember_send_choice(app, |p| p.send_slicer.clone_from(&k.slicer));
+            crate::prefs::remember_send_slicer(app, &k.slicer);
         }
         // A format the organization set is not the user's pick, so it is not remembered as one.
         if k.slicer != EASYPRINT
@@ -1949,6 +1950,54 @@ mod tests {
         assert!(!h.app.prefs_window.shell.open && h.app.prefs_window.shell.snapshot().is_none(), "Cancel closed Preferences");
         assert_eq!(h.app.preferences.send_slicer, "orca");
         assert_eq!(saved(&h.app), json!("orca"), "and so does the save after Cancel");
+    }
+
+    /// #36109 review: a Send's slicer is the person's choice in the policy's bookkeeping, live and
+    /// in what Preferences' Cancel puts back. With a recommended slicer untouched and Preferences
+    /// open, a Send to another slicer leaves Apply off; with Preferences closed, a Send to the
+    /// recommended slicer itself is saved, so a later recommendation does not replace it. Before,
+    /// the next frame marked only the live slicer as chosen, which turned Apply on with nothing to
+    /// apply, and a Send to the recommended slicer was left out of the saved settings. Marking
+    /// only the live bookkeeping fails the first half, marking only the snapshot the second.
+    #[test]
+    fn a_send_marks_its_slicer_chosen_live_and_in_what_cancel_puts_back() {
+        use serde_json::json;
+        crate::i18n::install();
+        let saved =
+            |app: &SolveApp| serde_json::from_str::<serde_json::Value>(&app.prefs()).unwrap_or_default()["preferences"]["send_slicer"].clone();
+        let apply = |h: &mut crate::scenario::Harness| h.call("ui.prefs", json!({}))["result"]["apply_enabled"].clone();
+        let recommended = |h: &mut crate::scenario::Harness| {
+            h.app.policy = crate::policy::Policy::from_json(r#"{"Recommended":{"Slicer":"prusa"}}"#);
+            crate::policy::enforce(&mut h.app);
+            assert_eq!(h.app.preferences.send_slicer, "prusa", "the recommendation is in force");
+        };
+
+        let mut h = crate::scenario::Harness::new();
+        let mut k = send_window(&mut h);
+        recommended(&mut h);
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        assert_eq!(apply(&mut h), json!(false), "nothing to apply when Preferences opens");
+        k.app.on = false;
+        k.slicer = "orca".into();
+        remember_choices(&mut h.app, &k);
+        crate::policy::enforce(&mut h.app);
+        h.frames(1);
+        assert_eq!(h.app.preferences.send_slicer, "orca");
+        assert_eq!(apply(&mut h), json!(false), "the Send's slicer is no Preferences edit, so Apply stays off");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.send_slicer, "orca", "Cancel keeps the Send's slicer");
+
+        let mut h = crate::scenario::Harness::new();
+        let mut k = send_window(&mut h);
+        recommended(&mut h);
+        assert_eq!(saved(&h.app), serde_json::Value::Null, "the untouched recommendation is not saved");
+        k.app.on = false;
+        k.slicer = "prusa".into();
+        remember_choices(&mut h.app, &k);
+        crate::policy::enforce(&mut h.app);
+        assert_eq!(h.app.preferences.send_slicer, "prusa");
+        assert_eq!(saved(&h.app), json!("prusa"), "a Send to the recommended slicer is saved as the person's choice");
     }
 
     /// #35939: "Each body as its own object" sends `objects: "body"` with a 3MF, and nothing with
