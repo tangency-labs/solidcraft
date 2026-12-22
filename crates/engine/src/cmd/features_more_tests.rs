@@ -586,6 +586,81 @@ fn rib_to_the_next_face_fills_the_corner() {
     assert!(rel(volume(&mut s), 7500.0 + 400.0) < 1e-6);
 }
 
+/// A straight wall 20 long, from z = 15 down to a plate at z = 5. Each side inclines
+/// independently, with 2 mm at the sketch and 2 + 20 tan(a) at the root for a +Z pull.
+/// The ends stay square. A crossing web's overlap is the integral of the squared width.
+#[test]
+fn rib_draft_keeps_the_sketch_thickness_and_follows_the_pull() {
+    let slope = 2.0_f64.to_radians().det_tan();
+    for (command, normal, pull, sign) in [
+        ("solid.rib", false, Value::Null, 1.0),
+        ("solid.rib", true, json!([0, 0, -1]), -1.0),
+        ("solid.web", false, json!("Z"), 1.0),
+        ("solid.web", true, Value::Null, 1.0),
+    ] {
+        let grid = normal && command == "solid.web";
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0]}));
+        let plane = if normal {
+            json!({"origin": [0, 20, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]})
+        } else {
+            json!({"origin": [0, 20, 15], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]})
+        };
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "R"}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [30, 0]], "ids": ["l1"]}));
+        if grid {
+            run(&mut s, "sketch.line", json!({"points": [[20, -10], [20, 10]], "ids": ["l2"]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "draft": "2 deg"});
+        if normal {
+            params["direction"] = json!("normal");
+        }
+        if grid {
+            params["curves"] = json!(["l1", "l2"]);
+        }
+        if !pull.is_null() {
+            params["pull"] = pull;
+        }
+        run(&mut s, command, params.clone());
+        let bodies = &s.model.state().bodies;
+        assert_eq!(bodies.len(), 1);
+        let body = &bodies[0].body;
+        assert!(body.validity().is_empty());
+        // Check both sides at two heights, away from the join and the crossing wall.
+        for h in [1.0, 9.0] {
+            for side in [-1.0, 1.0] {
+                let at = Vec3::new(15.0, 20.0 + side * (1.0 + sign * h * slope), 15.0 - h);
+                assert!(body.face_within(at, 1e-6).unwrap().is_some(), "{command} {params} {at:?}");
+            }
+        }
+        let wall = 20.0 * 10.0 * (2.0 + sign * 10.0 * slope);
+        // Integral, 0 to 10, of (2 + 2 h tan(a))².
+        let overlap = 40.0 + 400.0 * slope + 4000.0 * slope * slope / 3.0;
+        let expected = 8000.0 + if grid { 2.0 * wall - overlap } else { wall };
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for actual in [volume(&mut s), volume(&mut reopened)] {
+            assert!(rel(actual, expected) < 1e-7, "{command} {params}: {actual} vs {expected}");
+        }
+        let angle = reopened.doc.features.last().unwrap().param_names.last().unwrap().clone();
+        run(&mut reopened, "parameters.change", json!({"name": angle, "expression": "0 deg"}));
+        assert!(rel(volume(&mut reopened), if grid { 8760.0 } else { 8400.0 }) < 1e-7);
+    }
+}
+
+#[test]
+fn rib_draft_refuses_bad_angles_and_directions_without_adding_a_wall() {
+    let mut s = bracket();
+    let before = s.doc.to_json();
+    for (angle, pull) in
+        [(Value::Null, json!("Z")), (json!("2 mm"), json!("Z")), (json!(true), json!("Z")), (json!(95), json!("Z")), (json!(2), json!([0, 0, 0]))]
+    {
+        let params = json!({"sketch": "RibSketch", "curves": ["l1"], "thickness": 2, "draft": angle, "pull": pull});
+        assert!(s.execute("solid.rib", &params).is_err(), "{params}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
 /// A rib's or a web's depth, or an Align's turn, given as no number or expression (a number past
 /// 1e9, `true`, a list) is refused naming it, never read as left out: before, a rib with
 /// `depth: 1e10` was built to the next face and an Align with `angle: true` moved without a turn,
