@@ -6243,7 +6243,9 @@ mod tests {
     /// inside the rim dips `e / 0.2` under the top: the walls pass through each other there,
     /// unless `e` is within the rounding of the surfaces (32 roundings of the largest
     /// coordinate, 2e-13 at 55), and a side that stops short of the rim does not reach the
-    /// wall under the top either. Leaning out, or with the body over
+    /// wall under the top either. At a lean of 1 degree the same hair is a dip 57 times as
+    /// deep, and the rounding allowed under the top grows with it, so the hair that is told
+    /// stays the same. Leaning out, or with the body over
     /// the top, the meeting lies in the body; a side along the axis is tangent to the wall,
     /// and one leaning less than the angle for parallel directions counts as tangent. The
     /// side kept as a bilinear net, as the local operation keeps a moved plane it has
@@ -6279,6 +6281,10 @@ mod tests {
         assert!(beyond(&side(-1e-6, 0.2), Vec3::Z));
         assert!(!beyond(&side(1e-9, 0.2), Vec3::Z));
         assert!(!beyond(&side(1e-6, 0.2), Vec3::Z));
+        let one_degree = 0.017_455_064_928_217_585;
+        assert!(beyond(&side(0.0, one_degree), Vec3::Z));
+        assert!(beyond(&side(5e-14, one_degree), Vec3::Z));
+        assert!(!beyond(&side(1e-9, one_degree), Vec3::Z));
         assert!(!beyond(&side(0.0, -0.2), Vec3::Z));
         assert!(!beyond(&side(0.0, 0.2), Vec3::Z * -1.0));
         assert!(!beyond(&side(0.0, 0.0), Vec3::Z));

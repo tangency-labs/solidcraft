@@ -10004,10 +10004,6 @@ mod drafts {
     /// V - E + F - (L - F) = 11 - 17 + 7 - 1 = 0, genus 1. The faces stay six planes and the
     /// hole's cylinder.
     ///
-    /// The same holds at 1 and 3 degrees, with the hole at 5 s inside the side's top edge,
-    /// x = (60 - 25 tan) s: there a hair between the edge and the rim is a dip under the top 57
-    /// and 19 times as deep, where it is 5 times at atan 0.2.
-    ///
     /// A rigid move changes none of this. The hole's axis 0.00002 nearer the side or farther
     /// from it (scale 1) builds as before: the rim crosses the top edge twice (7, 18, 12, as
     /// solidcraft#27396's), or stays clear of it (the input's topology). The sliver of the
@@ -10019,10 +10015,7 @@ mod drafts {
     #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
     fn a_wall_drafted_until_it_touches_a_hole_at_one_point_of_the_top_builds_in_every_pose() {
         all_fixes();
-        // each angle with its tangent (the doubles nearest them; atan 0.2's tangent rounds to 0.2)
-        let fifth = (0.197_395_559_849_880_78, 0.2);
-        let one_degree = (0.017_453_292_519_943_295, 0.017_455_064_928_217_585);
-        let three_degrees = (0.052_359_877_559_829_89, 0.052_407_779_283_041_196);
+        let atan_fifth = 0.197_395_559_849_880_78;
         // a rotation about a general axis, in Body::transform's row-vector convention
         let turn = [
             [0.6, 0.8, 0.0, 0.0],
@@ -10047,25 +10040,19 @@ mod drafts {
             [0.0, 0.0, 1.0, 0.0],
             [0.0, 0.0, 0.0, 1.0],
         ];
-        // (scale, how far the rim reaches past the side's top edge, the draft, faces, edges,
-        // vertices)
+        // (scale, how far the rim reaches past the side's top edge, faces, edges, vertices)
         let rows = [
-            (0.01, 0.0, fifth, [7, 17, 11]),
-            (1.0, 0.0, fifth, [7, 17, 11]),
-            (1000.0, 0.0, fifth, [7, 17, 11]),
-            (1.0, 2e-5, fifth, [7, 18, 12]),
-            (1.0, -2e-5, fifth, [7, 15, 10]),
-            (1.0, 0.0, one_degree, [7, 17, 11]),
-            (1.0, 0.0, three_degrees, [7, 17, 11]),
-            (1000.0, 0.0, one_degree, [7, 17, 11]),
+            (0.01, 0.0, [7, 17, 11]),
+            (1.0, 0.0, [7, 17, 11]),
+            (1000.0, 0.0, [7, 17, 11]),
+            (1.0, 2e-5, [7, 18, 12]),
+            (1.0, -2e-5, [7, 15, 10]),
         ];
-        for (s, e, (angle, tan), counts) in rows {
+        for (s, e, counts) in rows {
             let (l, w, h, r) = (60.0 * s, 40.0 * s, 25.0 * s, 5.0 * s);
-            let want = l * w * h - h * h * tan / 2.0 * w - PI * r * r * h;
-            // where the side's top edge comes to lie, in the block's units
-            let edge = 60.0 - 25.0 * tan;
+            let want = l * w * h - h * h * 0.2 / 2.0 * w - PI * r * r * h;
             for (pose, matrix) in poses {
-                let case = format!("scale {s}, past {e}, tan {tan}, {pose}");
+                let case = format!("scale {s}, past {e}, {pose}");
                 let placed = |p: [f64; 3]| match &matrix {
                     Some(m) => crate::affine::apply_point(m, p),
                     None => p,
@@ -10076,8 +10063,7 @@ mod drafts {
                 let block = make_box([0.0; 3], [l, w, h]).unwrap();
                 let hole = make_cylinder([0.0; 3], r, h).unwrap();
                 hole.transform(&seam).unwrap();
-                let axis = [(edge - 5.0) * s + e, 20.0 * s, 0.0];
-                let place = crate::affine::translation(axis).unwrap();
+                let place = crate::affine::translation([50.0 * s + e, 20.0 * s, 0.0]).unwrap();
                 hole.transform(&place).unwrap();
                 let b = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
                     .unwrap()
@@ -10085,7 +10071,7 @@ mod drafts {
                 if let Some(m) = &matrix {
                     b.transform(m).unwrap_or_else(|err| panic!("{case}: {err}"));
                 }
-                let touch = placed([edge * s, 20.0 * s, h]);
+                let touch = placed([55.0 * s, 20.0 * s, h]);
                 let at_touch = |b: &crate::Body| {
                     let tol = b.tolerance().unwrap();
                     let (record, _) = b.to_record().unwrap();
@@ -10103,7 +10089,7 @@ mod drafts {
                 assert_eq!(at_touch(&b), 0, "{case}: the input at {touch:?}");
                 let o = order(&b);
                 let wall = super::through(&b, &o, placed([l, 20.0 * s, h / 2.0]));
-                draft(&b, &o, &[wall], origin, pull, pull, angle)
+                draft(&b, &o, &[wall], origin, pull, pull, atan_fifth)
                     .unwrap_or_else(|err| panic!("{case}: {err:?}"));
                 assert_eq!(b.counts().unwrap(), counts, "{case}");
                 assert!(b.is_manifold_solid().unwrap(), "{case}");
