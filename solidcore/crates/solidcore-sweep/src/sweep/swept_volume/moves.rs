@@ -48,6 +48,35 @@ pub trait Rigid {
     /// Whether it keeps every plane square to `n` on itself: every turn about an axis along
     /// `n`, no move along it.
     fn keeps_plane(&self, n: V) -> bool;
+    /// `x` carried back by the fraction `t`, with its velocity and its acceleration in the body
+    /// there (per unit `t`), in closed form; `None` for a motion that gives none.
+    fn back_jet(&self, _x: V, _t: f64) -> Option<[V; 3]> {
+        None
+    }
+    /// Bounds over the whole motion on how the points within `radius` of `centre`, carried
+    /// back, move in the body: true bounds, not samples; `None` for a motion that gives none.
+    fn bounds(&self, _centre: V, _radius: f64) -> Option<Bounds> {
+        None
+    }
+    /// How far from `centre` a point within `radius` of it is ever carried, at most: a true
+    /// bound; `None` for a motion that gives none.
+    fn reach(&self, _centre: V, _radius: f64) -> Option<f64> {
+        None
+    }
+}
+
+/// Bounds on how a point held still moves in the body as a [`Rigid`] motion carries the body
+/// past it, per unit `t` ([`Rigid::bounds`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    /// On its speed.
+    pub speed: f64,
+    /// On its acceleration.
+    pub second: f64,
+    /// On the rate its acceleration changes at.
+    pub third: f64,
+    /// On how fast the body turns, radians.
+    pub turning: f64,
 }
 
 /// The pieces a [`Moves`] path is first fitted in.
@@ -182,6 +211,42 @@ impl Moves {
             .collect::<Option<Vec<_>>>()
             .ok_or(Refusal::Motion)?;
         Ok(Moves { steps })
+    }
+
+    /// The one simple motion that carries every point as these do, where they are plainly one: a
+    /// single step, or slides alone, which done together slide by their sum. A turn or screw the
+    /// other way about its axis is the same one about the axis reversed.
+    #[must_use]
+    pub fn single(&self) -> Option<Motion> {
+        if let [step] = self.steps.as_slice() {
+            return Some(match *step {
+                Motion::Turn { point, axis, angle } if angle < 0.0 => Motion::Turn {
+                    point,
+                    axis: mul(axis, -1.0),
+                    angle: -angle,
+                },
+                Motion::Screw {
+                    point,
+                    axis,
+                    angle,
+                    rise,
+                } if angle < 0.0 => Motion::Screw {
+                    point,
+                    axis: mul(axis, -1.0),
+                    angle: -angle,
+                    rise: -rise,
+                },
+                _ => step.clone(),
+            });
+        }
+        let mut by = [0.0; 3];
+        for step in &self.steps {
+            let Motion::Slide { by: more } = *step else {
+                return None;
+            };
+            by = add(by, more);
+        }
+        (!self.steps.is_empty()).then_some(Motion::Slide { by })
     }
 
     /// The motion checked ([`Moves::checked`]), as the [`Rigid`] motion the region a polygon
@@ -321,6 +386,96 @@ impl Rigid for CheckedMoves {
             Motion::Turn { axis, .. } => along(axis),
             Motion::Screw { axis, rise, .. } => along(axis) && rise == 0.0,
         })
+    }
+    /// Each step undone in turn from the last. Undoing a turn at the rate `w` about the unit
+    /// axis `a` through `c`, after the rise `r t` along it, sends `q` to `c + y`, `y = R u`,
+    /// `u = q - r t a - c` and `R` the turn by `-w t`, so with `m = -w a`:
+    /// `y' = R u' + m x y` and `y'' = R u'' + 2 m x R u' + m x (m x y)`.
+    fn back_jet(&self, x: V, t: f64) -> Option<[V; 3]> {
+        let mut jet = [x, [0.0; 3], [0.0; 3]];
+        for m in self.0.steps.iter().rev() {
+            let (point, axis, angle, rise) = match *m {
+                Motion::Slide { by } => {
+                    jet = [sub(jet[0], mul(by, t)), sub(jet[1], by), jet[2]];
+                    continue;
+                }
+                Motion::Turn { point, axis, angle } => (point, axis, angle, 0.0),
+                Motion::Screw {
+                    point,
+                    axis,
+                    angle,
+                    rise,
+                } => (point, axis, angle, rise),
+            };
+            let turned = |v: V| turn([0.0; 3], axis, -angle * t, v);
+            let spin = mul(axis, -angle);
+            let y = turned(sub(sub(jet[0], mul(axis, rise * t)), point));
+            let first = turned(sub(jet[1], mul(axis, rise)));
+            let spun = cross(spin, y);
+            jet = [
+                add(point, y),
+                add(first, spun),
+                add(
+                    turned(jet[2]),
+                    add(mul(cross(spin, first), 2.0), cross(spin, spun)),
+                ),
+            ];
+        }
+        jet.iter().all(|v| finite(*v)).then_some(jet)
+    }
+    /// The derivatives of [`Rigid::back_jet`]'s steps bounded term by term, each step's points
+    /// in a ball about the point of its axis nearest the ball before.
+    fn bounds(&self, centre: V, radius: f64) -> Option<Bounds> {
+        let (mut z, mut r) = (centre, radius);
+        let (mut d1, mut d2, mut d3) = (0.0f64, 0.0f64, 0.0f64);
+        let mut turning = 0.0;
+        for m in self.0.steps.iter().rev() {
+            let (point, axis, w, rise) = match *m {
+                Motion::Slide { by } => {
+                    r += norm(by);
+                    d1 += norm(by);
+                    continue;
+                }
+                Motion::Turn { point, axis, angle } => (point, axis, angle.abs(), 0.0),
+                Motion::Screw {
+                    point,
+                    axis,
+                    angle,
+                    rise,
+                } => (point, axis, angle.abs(), rise.abs()),
+            };
+            let near = add(point, mul(axis, dot(axis, sub(z, point))));
+            let u0 = norm(sub(z, near)) + r + rise;
+            let u1 = d1 + rise;
+            let y1 = u1 + w * u0;
+            let y2 = d2 + 2.0 * w * u1 + w * w * u0;
+            let y3 = d3 + 3.0 * w * d2 + 3.0 * w * w * u1 + w * w * w * u0;
+            (z, r, d1, d2, d3) = (near, u0, y1, y2, y3);
+            turning += w;
+        }
+        let all = [d1, d2, d3, turning, r];
+        all.iter().all(|x| x.is_finite()).then_some(Bounds {
+            speed: d1,
+            second: d2,
+            third: d3,
+            turning,
+        })
+    }
+    /// A turn keeps a point's distance from the point of its axis nearest `centre`.
+    fn reach(&self, centre: V, radius: f64) -> Option<f64> {
+        let mut r = radius;
+        for m in &self.0.steps {
+            match *m {
+                Motion::Slide { by } => r += norm(by),
+                Motion::Turn { point, axis, .. } => {
+                    r += 2.0 * norm(cross(axis, sub(centre, point)));
+                }
+                Motion::Screw {
+                    point, axis, rise, ..
+                } => r += 2.0 * norm(cross(axis, sub(centre, point))) + rise.abs(),
+            }
+        }
+        r.is_finite().then_some(r)
     }
 }
 
@@ -1424,5 +1579,34 @@ pub(crate) mod tests {
             }],
         };
         assert_eq!(nan_angle.checked(), Err(Refusal::Motion));
+    }
+
+    /// Slides done together are one slide by their sum, a turn backwards is one about the axis
+    /// reversed, and a turn with a slide is no simple motion.
+    #[test]
+    fn moves_that_are_one_motion() {
+        let slide = |by: V| Motion::Slide { by };
+        let moves = |steps: &[Motion]| Moves {
+            steps: steps.to_vec(),
+        };
+        assert_eq!(
+            moves(&[slide([1.0, 2.0, 3.0]), slide([4.0, -2.0, 0.5])]).single(),
+            Some(slide([5.0, 0.0, 3.5]))
+        );
+        let z = [0.0, 0.0, 1.0];
+        let screw = |axis: V, angle: f64, rise: f64| Motion::Screw {
+            point: [1.0, 0.0, 0.0],
+            axis,
+            angle,
+            rise,
+        };
+        let back = moves(&[screw(z, -0.7, 2.0)]);
+        assert_eq!(back.single(), Some(screw([0.0, 0.0, -1.0], 0.7, -2.0)));
+        let (p, one) = ([2.0, 3.0, 4.0], moves(&[back.single().unwrap()]));
+        for t in [0.3, 1.0] {
+            assert!(norm(sub(one.at(p, t), back.at(p, t))) < 1e-12);
+        }
+        assert_eq!(moves(&[screw(z, 1.0, 0.0), slide(z)]).single(), None);
+        assert_eq!(moves(&[]).single(), None);
     }
 }

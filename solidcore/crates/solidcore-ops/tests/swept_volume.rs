@@ -2432,3 +2432,156 @@ fn a_lofted_creased_bar_slid_is_its_envelope() {
         );
     }
 }
+
+/// A box slid aslant under moves sweeps the hull of its two places: its volume `abc + |dx| bc +
+/// |dy| ac + |dz| ab`, its area the box's and the six silhouette edges' parallelograms.
+#[test]
+fn a_box_slid_aslant_under_moves_is_the_hull_of_its_ends() {
+    let (a, b, c) = (1.0, 2.0, 3.0);
+    let d = [0.7, 0.4, 0.25];
+    let bx = make_box([0.0; 3], [a, b, c]).unwrap();
+    let moves = Moves {
+        steps: vec![Motion::Slide { by: d }],
+    };
+    let swept = swept_volume_moved(&bx, &moves).unwrap();
+    let volume = a * b * c + d[0] * b * c + d[1] * a * c + d[2] * a * b;
+    let area = 2.0 * (a * b + b * c + c * a)
+        + 2.0
+            * (a * det::sqrt(d[1] * d[1] + d[2] * d[2])
+                + b * det::sqrt(d[0] * d[0] + d[2] * d[2])
+                + c * det::sqrt(d[0] * d[0] + d[1] * d[1]));
+    matches("box slid aslant under moves", &swept, volume, area);
+}
+
+/// A box turned about a skew axis by one turn under moves: the general sweep against the
+/// exact envelope of [`swept_volume`] for that turn.
+#[test]
+fn a_box_turned_about_a_skew_axis_under_moves_matches_the_turn() {
+    let bx = make_box([1.0, -0.5, 0.2], [1.8, 0.7, 1.1]).unwrap();
+    let turn = Motion::Turn {
+        point: [0.0, 0.3, -0.4],
+        axis: [0.3, -0.2, 1.0],
+        angle: degrees(40.0),
+    };
+    let exact = swept_volume(&bx, &turn).unwrap();
+    let (v, a) = (exact.volume(1e-10).unwrap(), exact.area(1e-10).unwrap());
+    let moves = Moves { steps: vec![turn] };
+    let swept = swept_volume_moved(&bx, &moves).unwrap();
+    matches("box turned about a skew axis under moves", &swept, v, a);
+}
+
+/// A box screwed about an axis along its sides, alone under moves: its
+/// characteristics end at its corners, which the general envelope does not take, so it is swept
+/// as that screw.
+#[test]
+fn a_box_screwed_alone_under_moves_is_swept_as_the_screw() {
+    let bx = make_box([1.0, -0.5, 0.2], [1.8, 0.7, 1.1]).unwrap();
+    let screw = Motion::Screw {
+        point: [0.0, 0.3, -0.4],
+        axis: [0.0, 0.0, 1.0],
+        angle: degrees(60.0),
+        rise: 0.8,
+    };
+    let exact = swept_volume(&bx, &screw).unwrap();
+    let (v, a) = (exact.volume(1e-10).unwrap(), exact.area(1e-10).unwrap());
+    let moves = Moves { steps: vec![screw] };
+    let swept = swept_volume_moved(&bx, &moves).unwrap();
+    matches("box screwed under moves", &swept, v, a);
+}
+
+/// brep-bench swept/tumbling-cube: a cube turned by t/4 about the vertical line through
+/// (2, 0, 0) and seen from a frame turned by t about the line through (0, 0.5, 0.5) along x,
+/// t from −75° to 75°. No closed form; next.BREP and cadrs agree on it to 1.4e-9.
+#[test]
+fn a_tumbling_cube_matches_the_bench() {
+    let cube = make_box([2.4, -0.6, 1.4], [1.2, 1.2, 1.2]).unwrap();
+    let b_point = [0.0, 0.5, 0.5];
+    let x = [1.0, 0.0, 0.0];
+    let z = [0.0, 0.0, 1.0];
+    // its place at s in [0, 1] (t = −75° + 150° s) is R_B(75° − 150° s) R_A(−18.75° + 37.5° s):
+    // that is R_B(−150° s) R_A'(37.5° s) after R_B(75°) R_A(−18.75°), A' the line A turned by
+    // 75° about B
+    cube.transform(&affine::rotation([2.0, 0.0, 0.0], z, degrees(-18.75)).unwrap())
+        .unwrap();
+    cube.transform(&affine::rotation(b_point, x, degrees(75.0)).unwrap())
+        .unwrap();
+    // cos 75° and sin 75°
+    let (r6, r2) = (det::sqrt(6.0), det::sqrt(2.0));
+    let (c, s) = ((r6 - r2) / 4.0, (r6 + r2) / 4.0);
+    let (y0, z0) = (0.0 - b_point[1], 0.0 - b_point[2]);
+    let a_point = [
+        2.0,
+        b_point[1] + y0 * c - z0 * s,
+        b_point[2] + y0 * s + z0 * c,
+    ];
+    let a_axis = [0.0, -s, c];
+    let moves = Moves {
+        steps: vec![
+            Motion::Turn {
+                point: a_point,
+                axis: a_axis,
+                angle: degrees(37.5),
+            },
+            Motion::Turn {
+                point: b_point,
+                axis: x,
+                angle: degrees(-150.0),
+            },
+        ],
+    };
+    let swept = swept_volume_moved(&cube, &moves).unwrap();
+    matches(
+        "tumbling cube",
+        &swept,
+        11.099_319_388_249_999,
+        35.165_280_050_899_995,
+    );
+}
+
+/// A slid box comes back with its twelve planes however the slide is given: as a slide, as one
+/// step of [`Moves`], or as two slides done together ([`a_box_slid_aslant`]'s volume and area).
+/// A drum turned as one step keeps its cylinders and tori.
+#[test]
+fn moves_that_are_one_motion_keep_its_exact_surfaces() {
+    let slide = |by: [f64; 3]| Motion::Slide { by };
+    let b = make_box([0.0; 3], [10.0, 6.0, 4.0]).unwrap();
+    for steps in [
+        vec![slide([8.0, 5.0, 3.0])],
+        vec![slide([8.0, 0.0, 1.0]), slide([0.0, 5.0, 2.0])],
+    ] {
+        let swept = swept_volume_moved(&b, &Moves { steps }).unwrap();
+        matches("box moved aslant", &swept, 812.0, 542.618_931_897_169_2);
+        let (record, _) = swept.to_record().unwrap();
+        assert_eq!(record.faces.len(), 12);
+        for face in &record.faces {
+            assert!(
+                matches!(
+                    face.surface,
+                    solidcore_record::brep::Surface::Plane { .. }
+                        | solidcore_record::brep::Surface::PlaneThrough { .. }
+                ),
+                "{:?}",
+                face.surface
+            );
+        }
+    }
+    let turn = Motion::Turn {
+        point: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        angle: 1.0,
+    };
+    let drum = make_cylinder([10.0, 0.0, 0.0], 1.0, 2.0).unwrap();
+    let kinds = |body: &Body| -> Vec<_> {
+        let (record, _) = body.to_record().unwrap();
+        let mut kinds: Vec<String> = record
+            .faces
+            .iter()
+            .map(|f| format!("{:?}", f.surface).chars().take(5).collect())
+            .collect();
+        kinds.sort();
+        kinds
+    };
+    let exact = swept_volume(&drum, &turn).unwrap();
+    let moved = swept_volume_moved(&drum, &Moves { steps: vec![turn] }).unwrap();
+    assert_eq!(kinds(&moved), kinds(&exact));
+}
