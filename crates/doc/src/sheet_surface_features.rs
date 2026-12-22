@@ -216,7 +216,9 @@ impl crate::walk::Walk for SheetEdgeName {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CornerJoinKind {
-    /// The panel edges meet with a gap between them.
+    /// A rip, shown as Rip: the two panels end the same distance back from the corner's diagonal,
+    /// each cut square to its own face, with the gap between them. Neither covers the other, and
+    /// no edge is beveled.
     #[default]
     Butt,
     /// One panel covers part of the other panel's thickness.
@@ -233,7 +235,7 @@ pub struct CornerJoinParams {
     pub covering: SheetEdgeName,
     /// The source edge of the other bend.
     pub covered: SheetEdgeName,
-    /// How the corner meets; omitted or null values keep Butt.
+    /// How the corner meets; omitted or null values are Butt, the rip.
     #[serde(default, deserialize_with = "corner_kind_or_default")]
     pub kind: CornerJoinKind,
     /// The partial overlap length. Full overlap follows the sheet's thickness.
@@ -3226,6 +3228,9 @@ impl SurfaceSheet {
         }
         for (_, end) in &mut self.kept_ends {
             *end = !*end;
+        }
+        for (pair, _) in &mut self.junction_tears {
+            pair.swap(0, 1);
         }
         for c in &mut self.sheet.cuts {
             c.region = r(&c.region);

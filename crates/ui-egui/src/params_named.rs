@@ -218,7 +218,7 @@ pub(super) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
         counts
     });
     let mut selected = usize::from(d.redesign.view == View::Dimensions);
-    let changed = header(app, ui, d, all, &counts, &mut selected);
+    let changed = pinned(ui, |ui| header(app, ui, d, all, &counts, &mut selected));
     if changed && finish_view_edit(app, ui.ctx(), d, all) {
         d.redesign.view = if selected == 0 { View::Named } else { View::Dimensions };
         d.reset_scroll = true;
@@ -255,6 +255,40 @@ pub(super) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
             });
         }
     }
+}
+
+/// Draws the dialog's bar where it belongs, or at the top of the body once that has scrolled past
+/// it, and clips what follows to below the bar (#28574). A body too short for the bar and two rows
+/// scrolls the bar away instead, so the rows can still be reached.
+fn pinned<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let view = ui.clip_rect();
+    let natural = ui.cursor().min;
+    let width = ui.available_width();
+    let (last, _) = ui.data(|d| d.get_temp::<(f32, f32)>(bar_id())).unwrap_or_default();
+    let pin = view.height() >= last + 2.0 * ui.spacing().interact_size.y;
+    let at = egui::pos2(natural.x, if pin { natural.y.max(view.top()) } else { natural.y });
+    let space = egui::Rect::from_min_size(at, egui::vec2(width, ui.available_height()));
+    let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(space));
+    let result = add(&mut bar);
+    let height = bar.min_rect().height();
+    ui.allocate_space(egui::vec2(width, height));
+    ui.data_mut(|d| d.insert_temp(bar_id(), (height, if pin { height } else { 0.0 })));
+    if at.y > natural.y {
+        let mut below = view;
+        below.min.y = (at.y + height).min(view.max.y);
+        ui.set_clip_rect(below);
+    }
+    result
+}
+
+/// Holds the bar's height, and how much of the top of the body it covers.
+fn bar_id() -> egui::Id {
+    egui::Id::unique("params_pinned_bar")
+}
+
+/// How much of the top of the body the pinned bar covers.
+pub(super) fn bar_cover(ui: &egui::Ui) -> f32 {
+    ui.data(|d| d.get_temp::<(f32, f32)>(bar_id())).unwrap_or_default().1
 }
 
 fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row], counts: &[usize], selected: &mut usize) -> bool {
