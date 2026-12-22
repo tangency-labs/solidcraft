@@ -1681,7 +1681,7 @@ impl SurfaceSheet {
                 && start > room + 1e-6
             {
                 return err(format!(
-                    "the bend starts {start:.3} mm in from the edge, but the panel is flat for only {room:.3} mm past the bend before it, so the two bends would overlap: make the flange before it at least {:.3} mm longer",
+                    "the bend starts {start:.3} mm in from the edge, but the panel is flat for only {room:.3} mm past the bend before it, so the two bends would overlap: make the part between the two bends at least {:.3} mm wider",
                     start - room
                 ));
             }
@@ -6911,7 +6911,9 @@ mod tests {
         let before_panels = narrow.sheet.panels.len();
         let ne2 = narrow.free_edge_at(Vec3::new(50.0, 6.0, 2.0)).unwrap().unwrap();
         let e = narrow.flange_on(ne2, 20.0, std::f64::consts::FRAC_PI_2, 2.0, "inside", super::HeightFrom::Outer, false).err();
-        assert!(e.as_ref().is_some_and(|e| e.to_string().contains("the two bends would overlap")), "{e:?}");
+        // Each bend takes (R + T)·tan 45° = 4 of the 6 mm, so the strip lacks 4 + 4 - 6 = 2.
+        let overlap = "the two bends would overlap: make the part between the two bends at least 2.000 mm wider";
+        assert!(e.as_ref().is_some_and(|e| e.to_string().contains(overlap)), "{e:?}");
         assert_eq!(narrow.sheet.joints.len(), before_joints);
         assert_eq!(narrow.sheet.panels.len(), before_panels);
         // Set back 60 mm at one end, each of the two bends runs along 40 mm of its edge. At
