@@ -23,7 +23,7 @@ pub(super) struct Node {
     pub kept: bool,
     pub first: bool,
     /// A further placement of its component: the component's name and the placement path of its
-    /// first placement, the one whose row lists the contents (#21458).
+    /// first placement (#21458).
     pub instance_of: Option<(String, String)>,
     pub children: Vec<Vec<u64>>,
     pub component_rows: Vec<ComponentRow>,
