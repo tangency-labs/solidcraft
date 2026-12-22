@@ -1869,9 +1869,19 @@ fn outline_cuts(curve: &solidcraft_kernel::api::record::brep::Curve, interval: [
     let [a, b] = interval;
     let (lo, hi) = (a.min(b), a.max(b));
     let points = solidcraft_kernel::curves::plane_crossings(curve, [lo, hi], plane).ok()?;
+    let eval = solidcraft_kernel::record_eval().curve(curve).ok()?;
+    let (start, end) = (eval.point(lo)?, eval.point(hi)?);
     let mut cuts = Vec::new();
     for p in points {
-        let hit = solidcraft_kernel::curves::closest_point(curve, plane.to_world(p).into(), tol).ok()??;
+        // Plane crossings include endpoints. Recovering a parameter at the seam of a
+        // closed ring can move it just inside the interval and leave a zero-length piece.
+        let point = plane.to_world(p).into();
+        if solidcraft_kernel::points::points_meet(point, start.into(), tol).ok()?
+            || solidcraft_kernel::points::points_meet(point, end.into(), tol).ok()?
+        {
+            continue;
+        }
+        let hit = solidcraft_kernel::curves::closest_point(curve, point, tol).ok()??;
         if hit.distance > tol {
             return None;
         }
