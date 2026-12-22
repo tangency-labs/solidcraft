@@ -719,6 +719,26 @@ fn lift_point(s: &mut Session, p: &Value, cmd: &str, point: &str) -> Result<Valu
     reply(cmd, Move3dResult { moved: n, curves, wire, index: Some(k), sketch: info, param_warnings: Vec::new() })
 }
 
+/// Route midpoint to the spatial solver when either operand is 3D.
+pub(super) fn midpoint_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Value>> {
+    if s.sheet_sketching() {
+        return Ok(None);
+    }
+    let a = p.get("point").or_else(|| p.get("a")).and_then(Value::as_str);
+    let b = p.get("line").or_else(|| p.get("b")).and_then(Value::as_str);
+    let (Some(a), Some(b)) = (a, b) else { return Ok(None) };
+    let id = sketch_store::target(s, p, cmd)?;
+    let sk = sketch_store::read(&s.doc, id)?;
+    if ![a, b].iter().any(|r| is_3d(sk, r)) {
+        return Ok(None);
+    }
+    let (point, line) = if sk.point_operand(a).is_some() && sk.is_line_operand(b) { (a, b) } else { (b, a) };
+    let point = sk.point_operand(point).ok_or_else(|| bad(cmd, "midpoint needs a point and a straight line"))?;
+    let kind = WireConstraintKind::Midpoint { p: point, line: line.to_string() };
+    let (ids, info) = add_3d(s, p, cmd, vec![kind])?;
+    Ok(Some(json!({"constraint": ids.first(), "sketch": info})))
+}
+
 /// `sketch.constraint.coincident` on 3D refs, including model edges and projected vertices.
 /// `None` when neither operand is 3D, for the planar command.
 pub(super) fn coincident_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Value>> {
@@ -773,7 +793,7 @@ pub(super) fn coincident_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opt
 
 /// Whether a ref names 3D sketch geometry: a 3D point, a drawn or included 3D curve, or an
 /// included curve's end.
-fn is_3d(sk: &solidcraft_sketch::Sketch, r: &str) -> bool {
+pub(super) fn is_3d(sk: &solidcraft_sketch::Sketch, r: &str) -> bool {
     sk.wire_point(r).is_some() || sk.wire_index(r).is_some() || r.rsplit_once(['.', '@']).is_some_and(|(id, _)| sk.wire_index(id).is_some())
 }
 
@@ -1037,6 +1057,10 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
         virtual_corners,
         moved_to_virtual_corner: moved,
         offset_released: Vec::new(),
+        // A 3D fillet refuses a radius that needs a whole line.
+        used_up_lines: Vec::new(),
+        released: Vec::new(),
+        warning: None,
         sketch: info,
         created: None,
         param_warnings: Vec::new(),

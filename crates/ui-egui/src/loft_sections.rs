@@ -4,7 +4,8 @@
 //! A Loft makes one section of profiles picked one after another in one sketch (#11720); a later
 //! return to that sketch is a section of its own, so a loft can go there and back (#8221); a
 //! sketch point and a flat body face are sections of their own. A Surface Loft makes a section of
-//! each profile and of each chain of picked curves or edges, in the order of its first pick. Both
+//! each profile and of each chain of picked curves or edges, in the order of its first pick; the
+//! profiles an edited one stores as one section (a whole sketch, #36436) stay one section. Both
 //! dialogs build their sections from [`solid`] and [`surface`], the same grouping the list shows.
 //!
 //! With two or more sections the list shows one row a section, numbered in loft order, each with
@@ -19,7 +20,7 @@
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind};
-use crate::dialogs_surface::{Chain, Surf};
+use crate::dialogs_surface::{Chain, StoredSection, Surf};
 use crate::tool_form::Field;
 use solidcraft_engine::{Sel, Session};
 
@@ -47,22 +48,40 @@ pub(crate) fn point_section(id: &str) -> Option<(u64, &str)> {
 }
 
 /// What a Surface Loft section is made of.
-pub(crate) enum SurfaceSection {
-    Profile { sketch: u64, index: usize },
+pub(crate) enum SurfaceSection<'a> {
+    /// Profiles the edited feature stores as one section, all still picked one after another.
+    Stored(&'a StoredSection),
+    Profile {
+        sketch: u64,
+        index: usize,
+    },
     Chain(Chain),
 }
 
 /// The sections of a Surface Loft, each with its picks (indices into its picks), in loft order:
-/// a section of each profile and of each chain of curves or edges, at its first pick.
-pub(crate) fn surface(s: &Session, picks: &[Sel]) -> Result<Vec<(SurfaceSection, Vec<usize>)>, String> {
+/// each section of `stored` whose picks are there as they came back, then a section of each other
+/// profile and of each chain of curves or edges, at its first pick.
+pub(crate) fn surface<'a>(s: &Session, picks: &[Sel], stored: &'a [StoredSection]) -> Result<Vec<(SurfaceSection<'a>, Vec<usize>)>, String> {
     let lines: Vec<usize> = (0..picks.len()).filter(|&i| matches!(picks.get(i), Some(Sel::SketchCurve { .. } | Sel::Edge { .. }))).collect();
     let line_picks: Vec<Sel> = lines.iter().filter_map(|&i| picks.get(i).cloned()).collect();
     let mut chains: Vec<Option<(Chain, Vec<usize>)>> = crate::dialogs_surface::grouped(s, &line_picks)?
         .into_iter()
         .map(|(chain, held)| Some((chain, held.into_iter().filter_map(|k| lines.get(k).copied()).collect())))
         .collect();
+    let mut stored: Vec<&StoredSection> = stored.iter().collect();
     let mut out = Vec::new();
+    // The picks before this one are in a section already.
+    let mut next = 0;
     for (i, x) in picks.iter().enumerate() {
+        if i < next {
+            continue;
+        }
+        if let Some(at) = stored.iter().position(|own| own.starts(picks.get(i..).unwrap_or_default())) {
+            let own = stored.remove(at);
+            next = i + own.picks.len();
+            out.push((SurfaceSection::Stored(own), (i..next).collect()));
+            continue;
+        }
         match x {
             Sel::Profile { sketch, index } => out.push((SurfaceSection::Profile { sketch: *sketch, index: *index }, vec![i])),
             Sel::SketchCurve { .. } | Sel::Edge { .. } => {
@@ -108,11 +127,12 @@ pub(crate) fn listed(s: &Session, kind: &Kind, picks: &[Sel]) -> Vec<Listed> {
                 Listed { picks: held, what }
             })
             .collect(),
-        Kind::Surface(Surf::Loft { .. }) => surface(s, picks)
+        Kind::Surface(Surf::Loft { stored, .. }) => surface(s, picks, stored)
             .unwrap_or_default()
             .into_iter()
             .map(|(section, held)| {
                 let what = match &section {
+                    SurfaceSection::Stored(own) => profiles(&sketch_name(own.sketch), own.picks.len()),
                     SurfaceSection::Profile { sketch, .. } => profiles(&sketch_name(*sketch), 1),
                     SurfaceSection::Chain(Chain::Sketch { sketch, ids }) => {
                         let (source, count) = (sketch_name(*sketch), ids.len().to_string());

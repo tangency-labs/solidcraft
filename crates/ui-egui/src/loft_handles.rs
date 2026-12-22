@@ -344,10 +344,14 @@ pub(crate) fn reordered(extra: &mut Map<String, Value>, order: &[usize]) {
 }
 
 /// Drop the dialog's stored connectors and end leaves: its sections changed so that they no
-/// longer have a section each.
+/// longer have a section each. They stay as none, not left out: an edit that names none keeps the
+/// feature's own, which the changed sections are then refused for.
 pub(crate) fn forget(extra: &mut Map<String, Value>) {
-    extra.remove(CONNECTORS);
-    extra.remove(LEAVE);
+    for (key, none) in [(CONNECTORS, json!([])), (LEAVE, json!([null, null]))] {
+        if let Some(held) = extra.get_mut(key) {
+            *held = none;
+        }
+    }
 }
 
 /// A right-click on a section's outline (within [`OUTLINE_REACH`] of it in the last frame): the

@@ -1672,7 +1672,7 @@ fn line_of(
 }
 
 /// `F(x0 + τ u) = A τ² + B τ + C` for the quadric's implicit function `F` (a cone's
-/// `|P v|² − (r + t z)²`, `v = x − origin`, `z = v·a`, `P` the projection off the axis; a
+/// `v.v − z² − (r + t z)²`, `v = x − origin`, `z = v·a`; a
 /// sphere's `|v|² − r²`), with the cone's radius `r0 + rd τ` along the line (a sphere has
 /// no nappe: `cone` false) and the discriminant `B² − 4 A C`; `None` for any other kind.
 #[derive(Debug, Clone, Copy)]
@@ -1740,20 +1740,31 @@ fn along_line(q: &Implicit, line: &Trace) -> Option<AlongLine> {
             radius,
             tan_angle,
         } => {
+            let defect = quadric::norm_defect(axis)?;
             let axis = Dv::constant(axis);
             let v = line.x0.sub(Dv::constant(origin));
             let (z0, zd) = (v.dot(axis), line.u.dot(axis));
             let (p0, pd) = (v.sub(axis.scale(z0)), line.u.sub(axis.scale(zd)));
             let t = Di::constant(tan_angle);
             let (r0, rd) = (Di::constant(radius) + t * z0, t * zd);
-            Some(AlongLine::new(
+            let (mut a, mut b, mut c) = (
                 pd.dot(pd) - rd * rd,
                 two * (p0.dot(pd) - r0 * rd),
                 p0.dot(p0) - r0 * r0,
-                r0,
-                rd,
-                true,
-            ))
+            );
+            // Match quadric::evaluate: |v - axis*z|² needs (1 - axis.axis)*z²
+            // to equal v.v - z². Expand z = z0 + s*zd, preserving the previous
+            // operations bit for bit when the axis is exactly unit.
+            if defect.lo != 0.0 || defect.hi != 0.0 {
+                let defect = Di {
+                    v: defect,
+                    d: Ivl::from(0.0),
+                };
+                a = a + defect * zd * zd;
+                b = b + two * defect * z0 * zd;
+                c = c + defect * z0 * z0;
+            }
+            Some(AlongLine::new(a, b, c, r0, rd, true))
         }
         Implicit::Sphere { centre, radius } => {
             let v = line.x0.sub(Dv::constant(centre));
@@ -3734,7 +3745,8 @@ fn corner_with_quadric(
 }
 
 /// Where the plane `a` and two cylinders on one axis direction, `q` and another (or a
-/// cylinder `q` and a cone on its axis line), meet at a corner, from the vertex `p`: where
+/// cylinder `q` and a cone on its axis line, or equal-absolute-slope cones), meet at a
+/// corner, from the vertex `p`: where
 /// the line of `a` and their radical plane `radical` meets `q` ([`quadric::Radical`],
 /// [`corner_with_quadric`]). The radical plane is no face,
 /// so a plane a small angle off it still meets it on a line, however far from the vertex
@@ -4833,6 +4845,14 @@ pub fn local_extension_reach_across(
                         // their two planes' meetings with the cylinder (one moves: a moved
                         // one tangent to a kept one is not decided there)
                         _ => {
+                            // (solidcraft#18252) a moved quadric that passes the kept one
+                            // beside it near an end of their edge: said so
+                            let misses = |err: SolidError| -> Result<SolidError> {
+                                let (start, end) = edge::start_end_vertices(b, e)?;
+                                let sides = [(own_face, a), (other_face, c)];
+                                let named = side_misses_face(b, sides, &[start, end], &is_moved)?;
+                                Ok(named.unwrap_or(err))
+                            };
                             if let Some(planes) = quadric::Radical::planes(q, r, false) {
                                 // a skewed plane's piece it does not decide goes to the
                                 // certificate, as the pair would without the plane
@@ -4846,7 +4866,12 @@ pub fn local_extension_reach_across(
                                     found => Ok(found),
                                 };
                                 let (reach, apart, crosses) =
-                                    pieces(&piece, bounds, pair, surfaces.as_deref())?;
+                                    match pieces(&piece, bounds, pair, surfaces.as_deref()) {
+                                        Err(err) if skewed && reach_uncertified(&err) => {
+                                            return Err(misses(err)?);
+                                        }
+                                        found => found?,
+                                    };
                                 // a sphere and a cylinder: crossing at an angle where they
                                 // were tangent along their axis circle exactly (the old edge
                                 // on it, the new circles one on each side) and are met in
@@ -4864,14 +4889,8 @@ pub fn local_extension_reach_across(
                                 let piece =
                                     |over, mid, dt| quadric_pair_piece(k, over, mid, dt, a, c);
                                 match pieces(&piece, bounds, pair, surfaces.as_deref()) {
-                                    // (solidcraft#18252) a moved quadric that passes the
-                                    // kept one beside it near an end of their edge: said so
                                     Err(err) if reach_uncertified(&err) => {
-                                        let (start, end) = edge::start_end_vertices(b, e)?;
-                                        let sides = [(own_face, a), (other_face, c)];
-                                        let named =
-                                            side_misses_face(b, sides, &[start, end], &is_moved)?;
-                                        return Err(named.unwrap_or(err));
+                                        return Err(misses(err)?);
                                     }
                                     found => found?,
                                 }
@@ -8702,6 +8721,139 @@ mod tests {
         assert!(quadric::Radical::of(&bore, &cone).is_none());
     }
 
+    /// Subtract the cone polynomials with dyadic inputs. Deliberately use a
+    /// non-unit axis to distinguish v.v - (a.v)² from |v - a(a.v)|²:
+    /// for a=(1/2,1/2,1/2), w=(2,0,0), r₁=3, r₂=4 and t=-s=1/4,
+    /// Q_b(v)-Q_a(v) = -19x/16 + 45y/16 + 45z/16 - 97/16.
+    #[test]
+    fn opposite_slope_radical_plane_matches_cone_polynomial() {
+        let axis = Vec3::new(0.5, 0.5, 0.5);
+        let a = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis,
+            radius: 3.0,
+            tan_angle: 0.25,
+        };
+        let b = Implicit::Cone {
+            origin: Vec3::new(2.0, 0.0, 0.0),
+            axis,
+            radius: 4.0,
+            tan_angle: -0.25,
+        };
+        // On x(s)=(1+s, 2+2s, 3-s), z_a=3+s and z_b=2+s.
+        // Substitution into v.v-z²-(r+t*z)² gives the dyadic coefficients
+        // below, independently of the projected form used by along_line.
+        let line = Trace {
+            x0: Dv::constant(Vec3::new(1.0, 2.0, 3.0)),
+            u: Dv::constant(Vec3::new(1.0, 2.0, -1.0)),
+            foot2: Di::constant(0.0),
+        };
+        for (cone, expected_b, expected_c) in [(&a, -3.875, -9.0625), (&b, -2.25, -2.25)] {
+            let polynomial = along_line(cone, &line).unwrap();
+            for (actual, expected) in [
+                (polynomial.a.v, 4.9375),
+                (polynomial.b.v, expected_b),
+                (polynomial.c.v, expected_c),
+            ] {
+                assert!(actual.lo <= expected && expected <= actual.hi, "{actual:?}");
+                assert!(actual.hi - actual.lo < 1e-12, "{actual:?}");
+            }
+            for s in [-2.0, -0.5, 0.0, 1.0, 3.0] {
+                let parameter = Di::constant(s);
+                let actual =
+                    ((polynomial.a * parameter + polynomial.b) * parameter + polynomial.c).v;
+                let point = [1.0 + s, 2.0 + 2.0 * s, 3.0 - s].map(Ivl::from);
+                let (evaluated, _) = quadric::value_and_gradient(cone, point).unwrap();
+                let expected = (4.9375 * s + expected_b) * s + expected_c;
+                for enclosure in [actual, evaluated] {
+                    assert!(
+                        enclosure.lo <= expected && expected <= enclosure.hi,
+                        "s={s}: {enclosure:?} versus {expected}"
+                    );
+                    assert!(enclosure.hi - enclosure.lo < 1e-10, "{enclosure:?}");
+                }
+            }
+        }
+        let radical = quadric::Radical::of(&a, &b).unwrap();
+        let (normal, height) = radical.over(Dv::constant(Vec3::ZERO));
+        for (actual, expected) in [
+            (normal.x.v, 19.0 / 32.0),
+            (normal.y.v, -45.0 / 32.0),
+            (normal.z.v, -45.0 / 32.0),
+            (height.v, -97.0 / 32.0),
+        ] {
+            assert!(actual.lo <= expected && expected <= actual.hi, "{actual:?}");
+            assert!(actual.hi - actual.lo < 1e-12, "{actual:?}");
+        }
+    }
+
+    /// The R5 rounds of a 10 mm S-bend draft to opposite slopes. At height
+    /// z their radii are 5 + t*z and 5 - t*z, so they remain externally
+    /// tangent at (5 + t*z, 0, z). The singular quadric system must instead
+    /// use its radical plane, for both the edge and its cap corners.
+    #[test]
+    fn opposite_slope_tangent_rounds_have_certified_draft_reach() {
+        for t in [0.125, det::tan(crate::math::PI / 180.0)] {
+            let a = Implicit::Cone {
+                origin: Vec3::ZERO,
+                axis: Vec3::Z,
+                radius: 5.0,
+                tan_angle: t,
+            };
+            for axis in [Vec3::Z, -Vec3::Z] {
+                let b = Implicit::Cone {
+                    origin: Vec3::new(10.0, 0.0, 0.0),
+                    axis,
+                    radius: 5.0,
+                    tan_angle: if axis == Vec3::Z { -t } else { t },
+                };
+                for (a, b) in [(&a, &b), (&b, &a)] {
+                    let radical = quadric::Radical::of(a, b).unwrap();
+                    let trace = |p: Dv, tangent: Dv| {
+                        let (normal, height) = radical.over(p);
+                        section_trace(p, tangent, normal, height)
+                    };
+                    for z in [0.0, 2.0, 10.0] {
+                        let edge = (Dv::constant(Vec3::new(5.0, 0.0, z)), Dv::constant(Vec3::Z));
+                        let expected = t * z;
+                        match trace_quadric_piece(
+                            edge,
+                            edge,
+                            Ivl::from(0.0),
+                            &trace,
+                            radical.quadric(),
+                            1e-6,
+                        ) {
+                            PieceBound::Value { upper, .. } => assert!(
+                                expected <= upper && upper < expected + 1e-6,
+                                "{upper} versus {expected}"
+                            ),
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                    let cap = Tangent {
+                        point: Vec3::new(0.0, 0.0, 10.0),
+                        normal: Vec3::Z,
+                        raw: Vec3::Z,
+                    };
+                    let expected = sqrt(100.0 + 100.0 * t * t);
+                    match corner_with_cylinders(
+                        Vec3::new(5.0, 0.0, 0.0),
+                        cap,
+                        &radical,
+                        radical.quadric(),
+                        1e-6,
+                    ) {
+                        CornerMeeting::Within(r) => {
+                            assert!(expected <= r && r < expected + 1e-6, "{r}");
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                }
+            }
+        }
+    }
+
     /// A pin of radius 5 on Z with a ball end of radius 5 at z = 10 (solidcore#3480): the ball
     /// is tangent to the pin's side along the circle r 5, z = 10. Moved out to 5.5 it meets the
     /// side on the two circles z = 10 ± h, h = √(5.5² − 25) = √5.25, which the three-equation
@@ -8837,8 +8989,51 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        let off = cylinder(Vec3::new(1e-3, 0.0, -5.0), Vec3::Z, 2.0);
-        assert!(quadric::Radical::of(&cone, &off).is_none());
+        // the axis lines one only within rounding, as a boolean leaves them: the plane holds
+        // the meeting with an allowance far below any tolerance
+        let tilted = Vec3::new(0.0, 2.0 * f64::EPSILON, 1.0);
+        for (origin, axis) in [
+            (Vec3::new(1e-15, -2e-15, -5.0), Vec3::Z),
+            (Vec3::new(1e-15, -2e-15, -5.0), tilted),
+            (Vec3::new(0.0, 0.0, -5.0), -tilted),
+        ] {
+            let near = cylinder(origin, axis, 2.0);
+            for (a, c) in [(&cone, &near), (&near, &cone)] {
+                let radical = quadric::Radical::of(a, c).unwrap();
+                assert!(radical.is_skewed());
+                let half = radical.allowance(edge.0, 2.0 * far).unwrap();
+                assert!(0.0 < half && half < 1e-12, "{half}");
+                match radical_plane_piece(edge, edge, Ivl::from(0.0), &radical, 1e-6) {
+                    PieceBound::Value { upper, .. } => {
+                        assert!(far - 1e-12 <= upper && upper < far + 1e-6, "{upper}");
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        // the allowance covers a point of both surfaces: the hole's axis line 1e-10 off along
+        // x, at the point of the hole farthest along x the cone's height is off by as much
+        let near = cylinder(Vec3::new(1e-10, 0.0, -5.0), Vec3::Z, 2.0);
+        let radical = quadric::Radical::of(&cone, &near).unwrap();
+        let met = Vec3::new(2.0 + 1e-10, 0.0, 5.5 - 2.0 * root - (2.0 + 1e-10));
+        let (_, height) = radical.over(Dv::constant(met));
+        let half = radical.allowance(Dv::constant(met), 0.0).unwrap();
+        assert!(height.v.mag() > 9e-11 && height.v.mag() <= half + 1e-15);
+        // the same for a tilt, 1e-10 about the cone's origin, more than a unit vector's rounding
+        let lean = Vec3::new(1e-10, 0.0, 1.0);
+        let near = cylinder(Vec3::ZERO, lean, 2.0);
+        let radical = quadric::Radical::of(&cone, &near).unwrap();
+        let z = 3.5 - 2.0 * root;
+        let met = Vec3::new(2.0 + 1e-10 * z, 0.0, z - 1e-10 * z);
+        let (_, height) = radical.over(Dv::constant(met));
+        let half = radical.allowance(Dv::constant(met), 0.0).unwrap();
+        assert!(height.v.mag() > 6e-11 && height.v.mag() <= half + 1e-15);
+        for off in [
+            cylinder(Vec3::new(1e-3, 0.0, -5.0), Vec3::Z, 2.0),
+            cylinder(Vec3::ZERO, Vec3::new(1e-6, 0.0, 1.0), 2.0),
+        ] {
+            assert!(quadric::Radical::of(&cone, &off).is_none());
+        }
         let line = cylinder(Vec3::new(0.0, 0.0, -5.0), Vec3::Z, 0.0);
         assert!(quadric::Radical::of(&cone, &line).is_none());
     }
