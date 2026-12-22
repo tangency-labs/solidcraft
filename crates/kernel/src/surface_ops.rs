@@ -242,7 +242,7 @@ pub fn extend_surface_growing_target(
     body: &Body,
     at: &[Vec3],
     opts: &adapter::ExtendOptions<'_>,
-) -> Result<(Body, Option<Body>, Vec<adapter::ExtendNote>)> {
+) -> Result<(Body, Option<Body>, Vec<crate::ExtendNote>)> {
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     adapter::extend_surface_growing_target(body, at, opts)
 }
