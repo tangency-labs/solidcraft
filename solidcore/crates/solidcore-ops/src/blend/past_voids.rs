@@ -234,6 +234,31 @@ fn void_attributes(
     })?
 }
 
+thread_local! {
+    /// [`with_voids_kept`] is running on this thread.
+    static VOIDS_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`with_voids_kept`] is running on this thread.
+pub(super) fn voids_kept() -> bool {
+    VOIDS_KEPT.with(std::cell::Cell::get)
+}
+
+/// `f`, with a blend it makes on this thread refused where it reaches a void, as before a void
+/// opened into a blend: for a caller that answers the refusal with a smaller or a tapered blend,
+/// which keeps the void closed and its walls whole for the features after it.
+pub fn with_voids_kept<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            VOIDS_KEPT.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(VOIDS_KEPT.with(|c| c.replace(true)));
+    f()
+}
+
 /// The blend of `kind` and sizes `each` on the edges at `edges` of `body` (through `order`),
 /// refused as breaking through into a void, built as the module says. `body` takes the result;
 /// the faces the blend made, by index in its face list. `None`, `body` untouched, where `body`
