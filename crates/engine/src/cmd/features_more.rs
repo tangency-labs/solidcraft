@@ -1583,12 +1583,13 @@ fn overall_height(s: &Session, p: &Value, cmd: &str, profile_mode: bool, height:
 }
 
 /// Whether a Coil's sizing record (#31021) still describes the coil: the centre-line height its
-/// height and measure give equals the coil's turns times its pitch, as now evaluated. A record
-/// that cannot be checked (its overall height needs a diameter picked from the model) does not
-/// hold. A coil without a record has nothing to hold.
-pub(super) fn coil_sizing_holds(s: &Session, kind: &FeatureKind) -> bool {
+/// height and measure give equals the coil's turns times its pitch, as now evaluated. A diameter
+/// taken from the picked axis is read from the model as it is now. A record that cannot be checked
+/// does not hold. A coil without a record has nothing to hold.
+pub fn coil_sizing_holds(s: &Session, kind: &FeatureKind) -> bool {
     use solidcraft_doc::{CoilEndCut, CoilSection};
-    let FeatureKind::Coil { sizing: Some(sizing), sketch, diameter, pitch, turns, section_size, section, position, end_cut, .. } = kind else {
+    let FeatureKind::Coil { sizing: Some(sizing), sketch, axis_ref, diameter, pitch, turns, section_size, section, position, end_cut, .. } = kind
+    else {
         return true;
     };
     let Some(height) = &sizing.height else { return false };
@@ -1600,6 +1601,13 @@ pub(super) fn coil_sizing_holds(s: &Session, kind: &FeatureKind) -> bool {
         "section": if *section == CoilSection::Triangle { "triangle" } else { "circular" },
         "section_position": match position { -1 => "inside", 1 => "outside", _ => "center" },
     });
+    if sketch.is_none()
+        && diameter.is_none()
+        && let Some(solidcraft_doc::AxisRef::Model { geo }) = axis_ref
+        && let Ok(Some(d)) = coil_picked_diameter(s, geo, "solid.coil")
+    {
+        p["diameter"] = serde_json::json!(format!("{d} mm"));
+    }
     if let Some(object) = p.as_object_mut() {
         object.retain(|_, v| !v.is_null());
     }

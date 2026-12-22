@@ -5073,6 +5073,39 @@ fn ok_on_an_unchanged_coil_edit_after_a_timeline_edit_keeps_the_coil() {
     }
 }
 
+/// #31143: a coil sized by height and pitch whose own turns parameter is changed in the parameter
+/// table no longer is that height: Edit opens on its turns and pitch, and OK keeps them.
+#[test]
+fn ok_on_an_unchanged_coil_edit_after_its_turns_parameter_changed_keeps_the_turns() {
+    use solidcraft_engine::doc::expr::Kind as ExprKind;
+    let mut h = Harness::new();
+    let made = h.app.run("solid.coil", json!({"diameter": 20, "height": 40, "pitch": 4, "section_size": 2})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    let turns_of = |h: &Harness, id: u64| {
+        let doc = &h.app.session.doc;
+        let kind = &doc.feature(id).unwrap().kind;
+        let FeatureKind::Coil { turns, .. } = kind else { panic!("not a coil: {kind:?}") };
+        doc.eval(turns, ExprKind::Unitless).unwrap()
+    };
+    assert!((turns_of(&h, feature) - 10.0).abs() < 1e-9);
+    assert_eq!(for_feature(&h.app, feature, None).unwrap().extra.get("size_by"), Some(&json!("height_pitch")));
+    let name = {
+        let f = h.app.session.doc.feature(feature).unwrap();
+        let inputs = f.kind.inputs();
+        let at = inputs.iter().position(|(_, e, _)| e.to_string().contains('/')).unwrap_or_else(|| panic!("{inputs:?}"));
+        f.param_names[at].clone()
+    };
+    h.app.run("parameters.change", json!({"name": name, "expression": "12"})).unwrap();
+    assert!((turns_of(&h, feature) - 12.0).abs() < 1e-9);
+    let d = for_feature(&h.app, feature, None).unwrap();
+    assert!(d.extra.get("size_by").is_none() && d.extra.get("coil_height").is_none(), "{:?}", d.extra);
+    for (command, params) in apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params.clone()).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+    }
+    let last = h.app.session.doc.features.last().unwrap().id;
+    assert!((turns_of(&h, last) - 12.0).abs() < 1e-9, "OK kept the 12 turns: {}", turns_of(&h, last));
+}
+
 /// The Revolutions field steps by whole turns like the other counts (#7481).
 #[test]
 fn coil_revolutions_arrows_step_whole_turns() {

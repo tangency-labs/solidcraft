@@ -15418,8 +15418,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 d.extra.insert("end_cut".into(), json!("square"));
             }
             // The way it was sized: the Size by mode, the height as typed and the measure, so
-            // editing reopens it as it was made (#31021).
-            if let Some(sizing) = sizing {
+            // editing reopens it as it was made (#31021). A record the coil has left since (its own
+            // turns or pitch parameter changed in the parameter table) is not shown: the dialog
+            // opens on the turns and pitch the coil has, so OK leaves it as it is.
+            if let Some(sizing) = sizing
+                && solidcraft_engine::cmd::coil_sizing_holds(s, &f.kind)
+            {
                 if let Some(by) = &sizing.size_by {
                     d.extra.insert("size_by".into(), json!(by));
                 }
