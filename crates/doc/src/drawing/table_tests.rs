@@ -393,7 +393,7 @@ fn the_tables_cap_holds() {
 /// the quantity and the revision in the middle, the mass at the right and the date at the left.
 #[test]
 fn the_built_in_tables_start_their_words_and_keep_their_numbers_side() {
-    use solidcraft_geom::cell::CellAlign::{Centre, Left, Right, Start};
+    use solidcraft_geom::cell::CellAlign::{Centre, Right, Start};
     let sides = |kind: Kind| kind.default_table().columns.into_iter().map(|c| (c.name, c.align)).collect::<Vec<_>>();
     let named = |list: &[(&str, solidcraft_geom::cell::CellAlign)]| list.iter().map(|(n, a)| (n.to_string(), *a)).collect::<Vec<_>>();
     assert_eq!(

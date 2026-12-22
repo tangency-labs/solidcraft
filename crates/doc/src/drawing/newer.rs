@@ -172,18 +172,18 @@ impl NewerDrawing {
             self.fields.push(("drafting_profile".into(), Retained::new(profile, raw.get("drafting_profile").copied())));
         }
 
+        // Accept the older inline image representation too. Keep all image records in the form
+        // used by the writer before deciding which files, placements or logos can be read.
+        if !top.contains_key(image::FILES) && top.get("images").is_some_and(Value::is_array) {
+            image::set_aside(value);
+        }
+
         // A later build's way of keeping its words apart: the words read in English, and it goes back.
         if !words::readable(value)
             && let Some(kept) = value.as_object_mut().and_then(|top| top.remove(words::FIELD))
         {
             self.not_understood.push("built-in words".into());
             self.fields.push((words::FIELD.into(), Retained::new(kept, raw.get(words::FIELD).copied())));
-        }
-
-        // Accept the older inline image representation too. Keep all image records in the form
-        // used by the writer before deciding which files, placements or logos can be read.
-        if !top.contains_key(image::FILES) && top.get("images").is_some_and(Value::is_array) {
-            image::set_aside(value);
         }
         super::sketch::check_raw_bounds(value).map_err(damaged)?;
         super::fill::check_raw(value).map_err(damaged)?;
