@@ -444,7 +444,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// # Errors
     ///
     /// As [`ProtoTopologyManager::find_or_create_proto_vertex_pcs`].
-    pub fn find_or_create_proto_vertex_crossing(
+    pub(crate) fn find_or_create_proto_vertex_crossing(
         &mut self,
         k: &Kernel,
         geometry: &impl ProtoBrep<O>,
@@ -3635,7 +3635,7 @@ fn crossing_region<O: ClassObject>(
 /// Not upstream: how a curve interval meets the edge one of its ends lies on
 /// ([`edge_at_end`]), and so what fixes that end along the edge ([`crossing_region`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EdgeAtEnd {
+pub(crate) enum EdgeAtEnd {
     /// The interval's curve crosses the edge there (or the end lies on no edge).
     Crossed,
     /// The interval runs along the edge, and where it ends is known to its own tolerance.

@@ -16640,7 +16640,7 @@ fn a_circular_pocket_near_a_fixed_spline_seam_leaves_one_valid_solid() {
     )
     .unwrap();
     let cut = boolean(part, tool, BooleanOp::Subtract)
-        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|e| panic!("{e}: {:?}", solidcore_ops::session::take_failure_detail()))
         .unwrap();
     assert_eq!(cut.solid_count().unwrap(), 1);
     let report = cut.check(CheckLevel::All).unwrap();
