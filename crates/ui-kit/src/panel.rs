@@ -899,6 +899,15 @@ impl<'a> Panel<'a> {
         ctx.data(|d| d.get_temp(self.id.with("body_scrollbar")))
     }
 
+    /// The outer height the card `id` takes with its whole body shown, from the last frame: the
+    /// height egui kept for its window plus what its room cut off ([`Self::wanted_height`]).
+    /// `None` before the card's first frame. A card that stands on a bottom edge puts its top
+    /// this far above it.
+    pub fn last_full_height(ctx: &egui::Context, id: egui::Id) -> Option<f32> {
+        let outer = ctx.memory(|m| m.area_rect(id))?.height();
+        Some(outer + Self::wanted_height(ctx, id)).filter(|h| h.is_finite())
+    }
+
     /// The painted anchor also drives dragging, including the shell's edge clearance.
     pub fn bounded_anchor(&self, ctx: &egui::Context) -> egui::Pos2 {
         let viewport = self.viewport;
