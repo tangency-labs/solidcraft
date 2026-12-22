@@ -108,7 +108,7 @@ impl LoftSettings {
                 index + 1
             )),
             LoftRefused::Backward(index) => bad(&format!(
-                "the loft would turn back at section {} and pass through it backwards: Form Loft needs the sections in the order in which the loft passes them",
+                "the loft would turn back at section {} and pass through it backwards: Form Loft needs the sections in the order in which the loft passes them, each turned across the way the loft runs",
                 index + 1
             )),
             LoftRefused::Touching(gap) => bad(&format!(
@@ -118,7 +118,7 @@ impl LoftSettings {
             )),
             LoftRefused::Folded(gap) => bad(&format!(
                 "the loft would fold through itself between sections {} and {}: the curve through the sections swings past them there and turns inside out. \
-                 Add a section between them, or make the sections beside them less different",
+                 Add a section between them, make the sections beside them less different, or turn them square to the way the loft runs",
                 gap + 1,
                 gap + 2
             )),
@@ -150,7 +150,9 @@ fn section_refusal(number: usize, refused: Refused) -> SubdivisionError {
             "section {number} crosses or touches itself, and a Form Loft section is one loop that does not: redraw it as one outline, or trim the curves where they cross"
         ),
         Refused::Tangled => {
-            format!("section {number} has too many sides beside one another to see whether it crosses itself: use fewer or simpler curves")
+            format!(
+                "section {number} has too many sides beside one another, counted with the sections before it, to see whether it crosses itself: use fewer or simpler curves"
+            )
         }
         Refused::Corners(corners) => {
             format!(

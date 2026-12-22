@@ -1,5 +1,5 @@
 //! The control cage of a loft through closed flat sections, for a subdivision surface that
-//! passes through every section.
+//! passes through points set on every section.
 //!
 //! Each section is one closed chain of sampled curves in a plane of its own, read as an
 //! extrusion reads its profile. [`lofted`] turns every section the same way round the loft,
@@ -302,11 +302,7 @@ pub(super) fn headings(middles: &[(Vec3, f64)], gaps: &[f64]) -> Vec<Vec3> {
 /// finite is left out.
 #[must_use]
 pub fn largest_extent(points: &[Vec3]) -> f64 {
-    let mut bounds = Aabb3::EMPTY;
-    for &point in points {
-        bounds.add(point);
-    }
-    let size = bounds.size();
+    let size = points.iter().copied().collect::<Aabb3>().size();
     size.x.max(size.y).max(size.z)
 }
 

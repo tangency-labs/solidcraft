@@ -1,5 +1,5 @@
 //! Form Loft: two to 32 closed sections of sketch curves or CAD edges become an editable cage
-//! that passes through each of them. The Form keeps its first section as its source the way a
+//! that passes through points set on each of them. The Form keeps its first section as its source the way a
 //! Form Pipe does, and the further sections with the loft as its generator.
 use super::pipe::{Wording, authoring, install, pick_source, sculpted};
 use super::*;
