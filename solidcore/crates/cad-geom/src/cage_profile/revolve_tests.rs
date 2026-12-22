@@ -1361,4 +1361,8 @@ fn a_span_of_the_curve_is_measured_where_it_comes_nearest() {
     assert!(revolve::dips([2.5, -0.5, 0.5, 3.5], 0.0359));
     // Controls 0, 1, 2, 3: the line 1 + t, nearest at a station; between them it is not.
     assert!(!revolve::dips([0.0, 1.0, 2.0, 3.0], 1.5));
+    // Controls -1, 0, 1, -0.5, a span from a pole: t - 5t^3/12, with no square term. It leaves
+    // the pole rising, and its one turn inside, at t = sqrt 0.8, is a highest point, 0.596;
+    // it ends at 7/12 = 0.583, so it comes to 0.5 nowhere between its ends.
+    assert!(!revolve::dips([-1.0, 0.0, 1.0, -0.5], 0.5));
 }

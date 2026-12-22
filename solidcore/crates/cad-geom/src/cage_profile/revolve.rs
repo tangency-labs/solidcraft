@@ -47,6 +47,10 @@ pub const MIN_ANGLE: f64 = 1e-3;
 /// is moved onto it. A fixed distance would refuse the end of a large profile that misses the
 /// axis by rounding alone.
 const AXIS_CAPTURE: f64 = 1e-6;
+/// How near the axis a point of a profile that reaches `reach` from it lies on the axis.
+fn axis_capture(reach: f64) -> f64 {
+    JOIN_TOLERANCE.max(AXIS_CAPTURE * reach)
+}
 /// The share of a profile's widest radius that an end of it off the axis, and a closed profile
 /// that stays off it, keeps from the axis at the least. Nearer, the turn would leave a hole a
 /// thousandth of the part across, which is not meant.
@@ -188,7 +192,7 @@ pub fn on_axis(points: &[Vec3], origin: Vec3, direction: Vec3, reach: f64) -> bo
     if direction.normalized().is_none() || points.is_empty() {
         return false;
     }
-    let capture = JOIN_TOLERANCE.max(AXIS_CAPTURE * reach);
+    let capture = axis_capture(reach);
     let off = |point: &Vec3| line_point_distance(origin, direction, *point);
     points.iter().all(|point| off(point) <= capture)
 }
@@ -276,7 +280,7 @@ fn trimmed(chain: Chain, axis: Axis) -> Result<Profile, Refused> {
     let Some(side) = widest.normalized().filter(|_| reach > JOIN_TOLERANCE) else {
         return Err(Refused::OnAxis);
     };
-    let capture = JOIN_TOLERANCE.max(AXIS_CAPTURE * reach);
+    let capture = axis_capture(reach);
     let clearance = AXIS_CLEARANCE * reach;
     let beside = |radial: &Vec3| {
         let out = radial.dot(side);
@@ -824,7 +828,7 @@ pub fn revolved(paths: &[Path], toward: Option<Vec3>, turn: &Turn) -> Result<Pro
     }
     // The stations are final: the curve through them stays off the axis, as the profile does.
     let reach = reach_from_axis(&chain, axis.origin, axis.direction);
-    let capture = JOIN_TOLERANCE.max(AXIS_CAPTURE * reach);
+    let capture = axis_capture(reach);
     if reaches_axis(&section, axis, side, poles, capture) {
         return Err(Refused::CurveMeetsAxis);
     }

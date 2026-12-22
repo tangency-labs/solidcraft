@@ -639,7 +639,9 @@ that lies just off the axis, nearer than a thousandth of the profile's widest
 radius, is refused as well: put it on the axis or move it clearly away. So is
 a turn whose rings of controls would lie closer together than two points of a
 Form may, as with many segments around a small angle close to the axis: take
-fewer segments around the axis or a larger angle. A profile
+fewer segments around the axis or a larger angle. So is a profile whose curve
+through its stations swings onto or across the axis between them, as one close
+to the axis with few segments can: use more segments along the profile. A profile
 that meets the axis at both ends takes at least 3 segments, a closed one at
 least 3, and a full turn at least 3 around the axis. Closed ends are refused
 for a part of a turn of a closed profile that lies along the axis with one
