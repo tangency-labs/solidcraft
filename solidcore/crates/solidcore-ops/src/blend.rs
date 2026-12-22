@@ -5654,7 +5654,9 @@ fn in_turns(
     // across a seam that ends on an edge a later turn takes (a bar's top rim chamfered first,
     // its bevel ending on a post's wall across the seam that ends on the post's foot, inside
     // the cusp where the rim runs tangentially into the foot). Each asked edge as it is then
-    // carries its tag again
+    // carries its own tag (of two asked pieces joined, the one whose place the joined edge
+    // takes); an asked piece joined into another is `merged`, blended as part of that one
+    let mut merged: Vec<usize> = Vec::new();
     if off_seams {
         with_body("blend_in_turns", &out, |k, b| {
             let native = b.edge_list().to_vec();
@@ -5683,20 +5685,26 @@ fn in_turns(
             if let Some(off) = off_short_seam_pieces(k, b, &picked, &picked, &sizes)? {
                 *b = off.body;
                 for &(i, e) in &off.kept {
-                    if picked_on(b, e).is_none() {
-                        b.add_attribute(
-                            EntityRef::Edge(e),
-                            Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
-                        )?;
+                    match picked_on(b, e) {
+                        Some((_, j)) if j == i => continue,
+                        Some((h, _)) => b.remove_attribute(EntityRef::Edge(e), h)?,
+                        None => {}
                     }
+                    b.add_attribute(
+                        EntityRef::Edge(e),
+                        Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
+                    )?;
                 }
+                merged = (0..picked.len())
+                    .filter(|i| off.kept.iter().all(|(j, _)| j != i))
+                    .collect();
             }
             Ok(Ok(()))
         })??;
     }
     for &t in sequence {
         let mine: Vec<usize> = (0..places.len())
-            .filter(|&i| turn_of.get(i).copied().flatten() == Some(t))
+            .filter(|&i| turn_of.get(i).copied().flatten() == Some(t) && !merged.contains(&i))
             .collect();
         let later = sequence.first() != Some(&t);
         let found = with_body("blend_in_turns", &out, |k, b| {
