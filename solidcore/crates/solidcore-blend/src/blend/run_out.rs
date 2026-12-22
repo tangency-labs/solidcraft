@@ -180,14 +180,19 @@ pub struct RunOut {
 pub struct Takes {
     /// The volume of the section between the two end faces.
     pub volume: f64,
+    /// What that volume is out by where the faces round it are each out by the plan's tolerance
+    /// ([`RunOut::tolerance`]): next to nothing of a section of a millimetre, more than
+    /// [`TAKES_WITHIN`] of one a few thousandths across.
+    pub error: f64,
     /// Whether no edge of the faces round the section but its own lies within it. Where one does,
     /// an opening (a hole, a pocket, a slot) goes down from there, and less than `volume` is the
     /// part's: nothing rises from those faces.
     pub plain: bool,
     /// A point of each end face and its outward normal, the face at the edge's start first.
     pub ends: [(Point3, Vec3); 2],
-    /// How near an end face's plane a point is on it.
-    pub tolerance: f64,
+    /// How near an end face's plane a vertex is on it: the part's zone tolerance, within which its
+    /// booleans take two points for one.
+    pub on_end: f64,
 }
 
 impl Takes {
@@ -201,30 +206,30 @@ impl Takes {
         if points.is_empty() {
             return None;
         }
-        if all(&|p| self.ends.iter().all(|&e| out(e, p) <= self.tolerance)) {
+        if all(&|p| self.ends.iter().all(|&e| out(e, p) <= self.on_end)) {
             return Some(true);
         }
         self.ends
             .iter()
-            .any(|&e| all(&|p| out(e, p) >= -self.tolerance))
+            .any(|&e| all(&|p| out(e, p) >= -self.on_end))
             .then_some(false)
     }
 
     /// Whether the pieces of the part's material between the end faces, of these `volumes`, are
     /// together what the blend takes:
-    /// the closed form ([`TAKES_WITHIN`]), or less where an opening goes down into it or
+    /// the closed form ([`TAKES_WITHIN`], [`Takes::error`]), or less where an opening goes down into it or
     /// (`hollow`) the part has a void that may lie there.
     #[must_use]
     pub fn are(&self, volumes: &[f64], hollow: bool) -> bool {
         let volume: f64 = volumes.iter().sum();
-        (volume - self.volume).abs() <= TAKES_WITHIN * self.volume
+        (volume - self.volume).abs() <= TAKES_WITHIN * self.volume + self.error
             || (volume > 0.0 && volume < self.volume && (!self.plain || hollow))
     }
 }
 
 /// How near its closed form the volume of a cut's piece must be, relative to it
-/// ([`Takes::are`]): the piece's faces are planes and a cylinder, so the difference
-/// is the body's own tolerance over the section's size.
+/// ([`Takes::are`]), besides [`Takes::error`]: the piece's faces are planes and a cylinder, so
+/// the rest of the difference is the rounding of the volumes' own sums.
 const TAKES_WITHIN: f64 = 1e-7;
 
 /// One of a convex edge's flat faces that holds the whole blend's band
@@ -685,6 +690,26 @@ fn swallowed_strip(
     Some((strip, beyond_corner([a, c], strip, tolerance)?))
 }
 
+/// A volume in closed form, and what it is out by ([`Takes::error`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct Taken {
+    volume: f64,
+    error: f64,
+}
+
+impl Taken {
+    /// The volume of a section of `area` that is `length` long where its centroid is, its outline
+    /// no longer than `outline` and no line of it longer than `longest`, its faces each out by
+    /// `tolerance`. `None` where that is no volume.
+    fn of(area: f64, length: f64, [outline, longest]: [f64; 2], tolerance: f64) -> Option<Self> {
+        let volume = area * length;
+        (volume.is_finite() && volume > 0.0).then_some(Self {
+            volume,
+            error: tolerance * (outline * longest + 2.0 * area),
+        })
+    }
+}
+
 /// The run-outs of the two long edges of a narrow flat strip whose bands into the strip together
 /// reach past its width, so that the strip is swallowed; `None` where that is not the case or
 /// the prisms would not take just what the blends do.
@@ -755,13 +780,14 @@ pub fn plan_past_swallowed_strip(
         ends[1].0,
     ];
     let ends = ends.map(|(_, at, n)| (at, n));
+    let on_end = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
     let section = StripSection::of([&a, &c], &corner);
     let rolled = kind == RunOutKind::Round && (da - dc).abs() <= tolerance;
     if rolled && section.rolls_off(da, tolerance) {
         let Some(mut p) = onto_faces_beyond(k, b, [&a, &c], strip, da, size, tolerance)? else {
             return Ok(None);
         };
-        let Some(volume) = section.round(da, &ends, tolerance) else {
+        let Some(Taken { volume, error }) = section.round(da, &ends, tolerance) else {
             return Ok(None);
         };
         let chord = section.chord(
@@ -773,9 +799,10 @@ pub fn plan_past_swallowed_strip(
         };
         p.takes = Some(Takes {
             volume,
+            error,
             plain,
             ends,
-            tolerance,
+            on_end,
         });
         return Ok(Some(vec![p]));
     }
@@ -810,13 +837,14 @@ pub fn plan_past_swallowed_strip(
         return Ok(None);
     };
     let mut plans = vec![pa, pc];
-    for (p, volume) in plans.iter_mut().zip(takes) {
+    for (p, Taken { volume, error }) in plans.iter_mut().zip(takes) {
         p.cut_together = true;
         p.takes = Some(Takes {
             volume,
+            error,
             plain,
             ends,
-            tolerance,
+            on_end,
         });
     }
     Ok(Some(plans))
@@ -922,9 +950,10 @@ fn bar_between_ends(
     let Some(plain) = falls_away_within(k, b, &faces, &[chord], 5, tolerance)? else {
         return Ok(None);
     };
+    let mut longest = 0.0_f64;
     for q in [w.start, w.start + i0 * d, w.start + i1 * d] {
         match length_between(q, w.along, &ends) {
-            Some(l) if l > tolerance => {}
+            Some(l) if l > tolerance => longest = longest.max(l),
             _ => return Ok(None),
         }
     }
@@ -932,12 +961,18 @@ fn bar_between_ends(
     let Some(l) = length_between(centroid, w.along, &ends) else {
         return Ok(None);
     };
+    let outline = 2.0 * d + (i1 - i0).length() * d;
+    let area = 0.5 * d * d * i0.cross(i1).length();
+    let Some(Taken { volume, error }) = Taken::of(area, l, [outline, longest], tolerance) else {
+        return Ok(None);
+    };
     p.cut_together = true;
     p.takes = Some(Takes {
-        volume: 0.5 * d * d * i0.cross(i1).length() * l,
+        volume,
+        error,
         plain,
         ends,
-        tolerance,
+        on_end: brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance),
     });
     Ok(Some(p))
 }
@@ -1192,8 +1227,9 @@ impl StripSection {
     }
 
     /// The volume over the region of `area` about `centroid` within the hull of `hull`: the end
-    /// faces being flat, its length is the one at the centroid. `None` where the ends meet within
-    /// the hull, or the region has no area.
+    /// faces being flat, its length is the one at the centroid. The region's outline is at most
+    /// twice the hull's: a round's arc is no longer than its two contact lengths together. `None`
+    /// where the ends meet within the hull, or the region has no area.
     fn volume(
         &self,
         area: f64,
@@ -1201,20 +1237,25 @@ impl StripSection {
         hull: &[Vec2],
         ends: &[EndPlane; 2],
         tolerance: f64,
-    ) -> Option<f64> {
-        for &p in hull {
-            if self.length(p, ends)? <= tolerance {
+    ) -> Option<Taken> {
+        let mut longest = 0.0_f64;
+        let mut round = 0.0;
+        for (&p, &q) in hull.iter().zip(hull.iter().cycle().skip(1)) {
+            let l = self.length(p, ends)?;
+            if l <= tolerance {
                 return None;
             }
+            longest = longest.max(l);
+            round += (q - p).length();
         }
-        let v = area * self.length(centroid, ends)?;
-        (v.is_finite() && v > 0.0).then_some(v)
+        let length = self.length(centroid, ends)?;
+        Taken::of(area, length, [2.0 * round, longest], tolerance)
     }
 
     /// What the round of radius `r` of the corner beyond takes: the kite of the corner, the two
     /// contact points and the round's centre, less the round's sector, less the triangle of the
     /// corner and the strip, which the part does not have.
-    fn round(&self, r: f64, ends: &[EndPlane; 2], tolerance: f64) -> Option<f64> {
+    fn round(&self, r: f64, ends: &[EndPlane; 2], tolerance: f64) -> Option<Taken> {
         let [i0, i1] = self.into;
         let half = 0.5 * det::acos((i0.x * i1.x + i0.y * i1.y).clamp(-1.0, 1.0));
         let (sin_h, tan_h) = (det::sin(half), det::tan(half));
@@ -1250,8 +1291,8 @@ impl StripSection {
     /// What each of the two chamfers takes of the part as it is: its triangle, cut by the face
     /// beyond the other edge. `None` where one takes the other's edge on the face beyond too: then
     /// only one of the two is left to see.
-    fn chamfers(&self, d: [f64; 2], ends: &[EndPlane; 2], tolerance: f64) -> Option<[f64; 2]> {
-        let mut out = [0.0; 2];
+    fn chamfers(&self, d: [f64; 2], ends: &[EndPlane; 2], tolerance: f64) -> Option<[Taken; 2]> {
+        let mut out = [Taken::default(); 2];
         for (i, slot) in out.iter_mut().enumerate() {
             let j = 1 - i;
             let (p, q) = (*self.at.get(i)?, *self.at.get(j)?);
@@ -1292,9 +1333,9 @@ impl StripSection {
     /// moment are integrals over the ray's direction. The direction is taken by the arc's own
     /// angle, which is smooth at the contact points too, and the interval the two meet in is split
     /// where they do.
-    fn rounds(&self, r: [f64; 2], ends: &[EndPlane; 2], tolerance: f64) -> Option<[f64; 2]> {
+    fn rounds(&self, r: [f64; 2], ends: &[EndPlane; 2], tolerance: f64) -> Option<[Taken; 2]> {
         const STEPS: u32 = 64;
-        let mut out = [0.0; 2];
+        let mut out = [Taken::default(); 2];
         for (i, slot) in out.iter_mut().enumerate() {
             let (p, [i0, i1]) = self.wedge(i)?;
             let (q, [_, beyond]) = self.wedge(1_usize.checked_sub(i)?)?;

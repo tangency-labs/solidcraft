@@ -2865,7 +2865,13 @@ fn kept(ring: &[[f64; 2]], side: impl Fn([f64; 2]) -> f64) -> Vec<[f64; 2]> {
 #[test]
 fn an_edge_between_two_narrow_faces_is_chamfered_with_the_edges_beyond_both() {
     all_fixes();
-    let outline = [[0.0, 0.0], [17.0, 0.0], [20.0, 2.0], [20.0, 12.0], [0.0, 12.0]];
+    let outline = [
+        [0.0, 0.0],
+        [17.0, 0.0],
+        [20.0, 2.0],
+        [20.0, 12.0],
+        [0.0, 12.0],
+    ];
     let part = || prism(&outline.map(|[x, y]| (x, y)), 20.0);
     for (d, named) in [(4.9, None), (5.1, Some(4203.438259)), (6.0, None)] {
         let mut ring = outline.to_vec();
@@ -2962,6 +2968,175 @@ fn a_strip_s_end_edges_are_chamfered_with_its_sides() {
                 assert!((got - one_end).abs() < 1e-4, "{d}: {got} vs {one_end}");
             }
         }
+    }
+}
+
+/// A plane: its origin, x and y directions.
+type Plane = [[f64; 3]; 3];
+
+/// The prism of the polygon `pts` drawn in `plane`, `from` to `from + h` along the plane's normal.
+fn prism_in(plane: Plane, pts: &[(f64, f64)], from: f64, h: f64) -> Body {
+    let pts = pts.to_vec();
+    built(move |k| {
+        let [o, x, y] = plane.map(|v| Vec3::new(v[0], v[1], v[2]));
+        let o = o + x.cross(y) * from;
+        let at = |(u, v): (f64, f64)| o + x * u + y * v;
+        let mut curves = Vec::new();
+        for (i, &p) in pts.iter().enumerate() {
+            let q = pts[(i + 1) % pts.len()];
+            curves.push(Curve::from(create_line_segment(at(p), at(q))?));
+        }
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        create_taper_extrude(k, &refs, h, 0.0, 3, false)
+    })
+}
+
+/// Strips so thin that what the kernel rounds off shows in the cut (#36478, found in review): two
+/// of the chamfers are as wide as the strip to a ten-thousandth, on a part a millimetre across with
+/// a slanted top, so that two corners of the second cut are welded; two are on strips 0.17 and
+/// 0.003 wide, far from the origin. All are chamfered. The volumes are the review's: the part cut
+/// by each chamfer's plane, worked out from its corners without a kernel.
+#[test]
+#[allow(clippy::type_complexity)] // the parts, as the review wrote them
+fn the_edges_of_a_strip_a_few_thousandths_wide_are_chamfered() {
+    all_fixes();
+    let parts: [(
+        Plane,
+        &[(f64, f64)],
+        f64,
+        Option<(Plane, &[(f64, f64)])>,
+        [[f64; 3]; 2],
+        f64,
+        f64,
+    ); 4] = [
+        (
+            [
+                [4.894068947769208, 3.4102232774480457, -2.5318511715657013],
+                [0.7326751192373795, 0.645502060130519, 0.21567164861832785],
+                [0.6532630199835447, -0.7559005697492334, 0.04314806339528303],
+            ],
+            &[
+                (0.0, 0.17814742665770852),
+                (0.15000000000000002, 0.0),
+                (1.0, 0.0),
+                (1.0708632804600213, 1.08804254353579),
+                (0.0, 1.0),
+            ],
+            1.0,
+            Some((
+                [
+                    [4.894068947769208, 3.4102232774480457, -2.5318511715657013],
+                    [0.7326751192373795, 0.645502060130519, 0.21567164861832785],
+                    [0.1908784858816479, 0.10927680000823775, -0.9755121652790852],
+                ],
+                &[
+                    (-3.0, 0.4781799643856102),
+                    (3.0, 1.12182003561439),
+                    (3.0, 3.0),
+                    (-3.0, 3.0),
+                ],
+            )),
+            [
+                [5.049464016557923, 3.2978990767867744, -2.723571306730444],
+                [5.106029613019937, 3.5654769855787993, -3.021089765527787],
+            ],
+            0.2329106,
+            0.887013979123,
+        ),
+        (
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            &[
+                (0.0, 0.00978092710516497),
+                (0.015, 0.0),
+                (1.0, 0.0),
+                (0.8304324759973245, 0.9167442503352454),
+                (0.0, 1.0),
+            ],
+            1.0,
+            Some((
+                [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+                &[
+                    (-3.0, 1.0230448399492553),
+                    (3.0, 0.5769551600507449),
+                    (3.0, 3.0),
+                    (-3.0, 3.0),
+                ],
+            )),
+            [
+                [0.0, 0.00978092710516497, 0.20332619773176966],
+                [0.015, 0.0, 0.20332619773176966],
+            ],
+            0.01790535,
+            0.669320775358,
+        ),
+        (
+            [
+                [142901.5634430359, 92031.85029684892, 52100.38813502367],
+                [
+                    0.43994573960085326,
+                    0.12081457774490506,
+                    -0.8898604295120548,
+                ],
+                [0.6820687000193777, -0.6895230186700225, 0.24359863541911772],
+            ],
+            &[
+                (0.0, 0.14065357488206706),
+                (0.1, 0.0),
+                (1000.0, 0.0),
+                (834.0380568764951, 1012.2282700401042),
+                (0.0, 1000.0),
+            ],
+            1000.0,
+            None,
+            [
+                [142743.57839435726, 91838.50093468743, 51996.029892367005],
+                [142782.2575469711, 91885.95836367669, 52021.48363420878],
+            ],
+            0.09625,
+            923133150.006,
+        ),
+        (
+            [
+                [-2488.9107621979947, 2376.155016086641, -1570.4261471245218],
+                [0.37790606408379124, 0.3890109478628677, 0.8401532533838874],
+                [
+                    0.8074437740165797,
+                    -0.5824902251744177,
+                    -0.09348630583201917,
+                ],
+            ],
+            &[
+                (0.0, 0.002),
+                (0.002, 0.0),
+                (20.0, 0.0),
+                (19.697905008340094, 18.948738312317616),
+                (0.0, 20.0),
+            ],
+            20.0,
+            None,
+            [
+                [-2487.5434312555017, 2378.3087795819033, -1572.0360441618707],
+                [-2487.542572180082, 2378.306836579557, -1572.037911440989],
+            ],
+            0.003999,
+            7729.32845332,
+        ),
+    ];
+    for (plane, outline, h, above, picks, d, want) in parts {
+        let mut b = prism_in(plane, outline, 0.0, h);
+        if let Some((plane, outline)) = above {
+            b = with_tool(b, prism_in(plane, outline, -5.0, 10.0), BooleanOp::Subtract);
+        }
+        let whole = b.volume(1e-12).unwrap();
+        let edges = picks.map(|p| solidcore_ops::pick::edges(&b, &[p], 1e-4).unwrap()[0]);
+        blend(&b, Blend::Chamfer, &edges, &[d; 2], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let taken = whole - b.volume(1e-12).unwrap();
+        assert!(
+            (taken - (whole - want)).abs() < 1e-3 * taken,
+            "{d}: {taken} vs {}",
+            whole - want
+        );
     }
 }
 
