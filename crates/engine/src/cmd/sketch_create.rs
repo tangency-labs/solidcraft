@@ -793,7 +793,20 @@ fn apply_text_edit(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opti
     if let Some(group) = sk.open_group_now()
         && group.texts.iter().any(|t| t.link == l)
     {
-        sk.clone().close_group(&group.id)?;
+        let mut closed = sk.clone();
+        closed.close_group(&group.id)?;
+        if !closed.is_closed_group_text_link(&l) {
+            return Err(bad(cmd, "the text and its path must both belong to the group"));
+        }
+        // On load, only listed members are recaptured. Record a path drawn since opening
+        // when this edit makes it a dependency of an existing member.
+        if let Some(LinkSource::Text { style, .. }) = closed.link(&l).map(|link| &link.source)
+            && let Some(path) = &style.path
+            && let Some(open) = sk.groups.iter_mut().find(|b| b.is_open())
+            && !open.curves.contains(path)
+        {
+            open.curves.push(path.clone());
+        }
     }
     let curves = ids_of(sk, &sk.link_curves(&l));
     Ok((TextChange { link: l, curves, guide, exprs }, warnings))

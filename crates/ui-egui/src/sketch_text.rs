@@ -217,6 +217,11 @@ fn classify(s: &solidcraft_engine::Session, sketch: u64, index: usize, list_lett
     (!letters.is_empty()).then_some(Part::Letters(letters))
 }
 
+/// Text outside the group being edited is read-only. Newly drawn text is inside.
+pub(crate) fn in_edit_scope(sk: &solidcraft_engine::sketch::Sketch, entity: &str) -> bool {
+    sk.open_group_now().and_then(|b| b.open.as_ref()).is_none_or(|open| !open.outside.iter().chain(&open.points).any(|id| id == entity))
+}
+
 /// Only a complete selection belonging to one text source can seed the editor.
 pub(crate) fn selected_entity(app: &SolveApp) -> Option<String> {
     let sk = app.session.doc.sketch(app.session.active_sketch?).ok()?;
@@ -232,7 +237,7 @@ pub(crate) fn selected_entity(app: &SolveApp) -> Option<String> {
         link = Some(source.id.as_str());
         selected = Some(id.clone());
     }
-    selected
+    selected.filter(|id| in_edit_scope(sk, id))
 }
 
 /// The link of the one text the selection belongs to (see [`selected_entity`]).
@@ -334,7 +339,7 @@ fn kind_for(app: &SolveApp, entity: &str) -> Option<Kind> {
     let sketch = app.session.active_sketch?;
     let sk = app.session.doc.sketch(sketch).ok()?;
     let link = sk.curves.iter().find(|curve| curve.id == entity).and_then(|curve| curve.link.clone())?;
-    if sk.is_closed_group_text_link(&link) {
+    if sk.is_closed_group_text_link(&link) || !in_edit_scope(sk, entity) {
         return None;
     }
     let (text, font, original, style, exprs) = source(app, sketch, &link)?;

@@ -260,6 +260,11 @@ fn check_group(b: &SketchGroup) -> Result<()> {
     Ok(())
 }
 
+/// A grouped text must also fit when its source is synchronized or edited.
+fn valid_text_height(height: f64) -> bool {
+    height > 1e-6 && height < 1e5
+}
+
 /// Group `id`'s captured axis length `l` is finite, positive and in range.
 fn check_length(id: &str, l: f64) -> Result<()> {
     if l.is_finite() && l > 0.0 && l < crate::MAX_COORD { Ok(()) } else { Err(SketchError::Invalid(format!("group `{id}` has an invalid length"))) }
@@ -430,7 +435,7 @@ impl Sketch {
                 let new_at = frame.point(Vec2::new(gt.at[0], gt.at[1]) * len);
                 let new_angle = axis_angle + gt.angle;
                 let new_height = gt.height * scale_len;
-                if !in_range(new_at) || !new_angle.is_finite() || !(new_height.is_finite() && new_height > 1e-6 && new_height < 1e5) {
+                if !in_range(new_at) || !new_angle.is_finite() || !valid_text_height(new_height) {
                     return false;
                 }
                 let new_ls = if gt.letter_spacing != 0.0 {
@@ -910,7 +915,7 @@ impl Sketch {
             for gt in &b.texts {
                 let new_height = gt.height * text_len;
                 let new_ls = gt.letter_spacing * text_len;
-                if !(new_height.is_finite() && new_height > 1e-6 && new_height < 1e5 && new_ls.is_finite() && new_ls.abs() <= 1e5) {
+                if !(valid_text_height(new_height) && new_ls.is_finite() && new_ls.abs() <= 1e5) {
                     return Err(SketchError::Invalid(format!("group `{}` text size would be out of range", b.id)));
                 }
             }
@@ -1039,6 +1044,9 @@ impl Sketch {
             })
             .collect();
         group.texts = self.capture_group_texts(members, o, d, l);
+        if group.texts.iter().any(|t| !valid_text_height(t.height * l)) {
+            return Err(SketchError::Invalid(format!("group `{}` text size would be out of range", group.id)));
+        }
         let inside = self.inside(&self.reach(members, &loose, Some(axis)));
         // A constraint that was inside the group and drove while it existed keeps driving.
         let driving: HashSet<&str> = match self.groups.iter().find(|b| b.id == group.id) {
