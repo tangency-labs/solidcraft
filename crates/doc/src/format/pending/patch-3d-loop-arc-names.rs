@@ -12,7 +12,9 @@
 //! A tangent chain stopped at the first sample that turned more than a chain follows, so a Fillet or
 //! Chamfer picked on a line that runs smoothly into an arc took the line and at most a sample at each
 //! end. On the exact arc it would run on round the whole outline. Such a feature is saved with
-//! `tangent_chain: false`, so it stays on the edges it was picked on.
+//! `tangent_chain: false`, so it stays on the edges it was picked on. What else it was picked on may
+//! have a chain of its own (the rim of a boss): those edges are added to its picks. Where they can't
+//! be (a radius that varies along the chain), the step is left asking for its edges.
 //!
 //! Designs with no such patch, or no such pick, are left as they are. The last release warns about
 //! the newer format number and opens the design; it cannot find the picks by their new names.
@@ -96,6 +98,135 @@ fn same_edges(a: &ModelBody, b: &ModelBody) -> bool {
 fn bodies_of(feature: &Value) -> Vec<String> {
     let listed = feature.get("bodies").and_then(Value::as_array).into_iter().flatten();
     listed.chain(feature.get("body")).filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+/// Whether `name`, holding the edge number of patch `F{id}` that `n` is, runs along the sheet's
+/// outline: the edge itself, the side a feature raised on it, or that side's edge with the sheet or
+/// its offset. Another edge of the side (a corner, the rim of a hole) has a chain of its own.
+fn along_outline(name: &str, n: &Numbered, id: u64) -> bool {
+    let sheet = format!("F{id}:face:0");
+    match name.split_once('|') {
+        None => true,
+        Some((a, b)) => {
+            let other = if n.at < a.len() { b } else { a };
+            other == sheet || other.strip_suffix(')').is_some_and(|o| o.ends_with(&format!("({sheet}")))
+        }
+    }
+}
+
+/// A Fillet or Chamfer that follows tangent chains, with picks whose chains stopped short.
+#[derive(Default)]
+struct Short {
+    edges: Vec<usize>,
+    faces: Vec<usize>,
+}
+
+fn strings(feature: &Value, key: &str) -> Vec<String> {
+    feature.get(key).and_then(Value::as_array).into_iter().flatten().map(|n| n.as_str().unwrap_or_default().to_owned()).collect()
+}
+
+/// The middle of an edge's drawn line, never one of its ends, where other edges are as near.
+fn middle(line: &[Vec3]) -> Option<Vec3> {
+    let last = line.len().checked_sub(1)?;
+    Some((*line.get(last / 2)? + *line.get(line.len() / 2)?) * 0.5)
+}
+
+/// The edges feature `id` of `v` also blends by the tangent chains of its other picks: the point, name
+/// and reference of each. `None` when a pick is not found, or the kernel can't tell.
+fn others_chains(v: &Value, id: u64, short: &Short) -> Option<Vec<(Vec3, String, Value)>> {
+    let feature = v.get("features")?.as_array()?.iter().find(|f| f.get("id").and_then(Value::as_u64) == Some(id))?;
+    let (edges, faces) = (strings(feature, "edge_names"), strings(feature, "face_names"));
+    if short.edges.len() == edges.len() && short.faces.len() == faces.len() {
+        return Some(Vec::new());
+    }
+    let mut doc = serde_json::from_value::<Document>(v.clone()).ok()?;
+    let place = doc.features.iter().position(|f| f.id == id)?;
+    let component = doc.features.get(place)?.component;
+    doc.marker = Some(place);
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let state = crate::eval::state_in_frame(&doc, &state, component).ok()?;
+    let on = bodies_of(feature);
+    let mut out = Vec::new();
+    let (mut edges_found, mut faces_found) = (0, 0);
+    for body in state.bodies.iter().filter(|b| !b.body.is_mesh() && (on.is_empty() || on.contains(&b.name))) {
+        let names = crate::naming::edge_names(body);
+        let picked: Vec<usize> = (0..names.len()).filter(|&e| names.get(e).is_some_and(|n| edges.contains(n))).collect();
+        let lines = body.body.edge_faces_and_points();
+        let mut seeds = Vec::new();
+        for (k, name) in edges.iter().enumerate() {
+            if let Some(e) = picked.iter().copied().find(|&e| names.get(e) == Some(name)) {
+                edges_found += 1;
+                if !short.edges.contains(&k) {
+                    seeds.push(e);
+                }
+            }
+        }
+        // A picked face stands for its boundary.
+        let mut taken = picked;
+        for (f, name) in crate::naming::face_names(body).iter().enumerate() {
+            let Some(k) = faces.iter().position(|n| n == name) else { continue };
+            faces_found += 1;
+            let boundary =
+                lines.iter().enumerate().filter(|(_, (of, _))| of.iter().any(|&g| usize::try_from(g).is_ok_and(|g| g == f))).map(|(e, _)| e);
+            let boundary: Vec<usize> = boundary.collect();
+            if !short.faces.contains(&k) {
+                seeds.extend(&boundary);
+            }
+            taken.extend(boundary);
+        }
+        for e in seeds {
+            let at = middle(&lines.get(e)?.1)?;
+            for more in body.blend_chain(e, at) {
+                if taken.contains(&more) {
+                    continue;
+                }
+                taken.push(more);
+                let near = middle(&lines.get(more)?.1)?;
+                let point = *solidcraft_kernel::blend_edge_middles(&body.body, &[near]).ok()?.first()?;
+                let reference = crate::edge_refs(&state, &Some(crate::BodyName(body.name.clone())), &[point]);
+                out.push((point, names.get(more)?.clone(), serde_json::to_value(reference.first()?).ok()?));
+            }
+        }
+    }
+    (edges_found == edges.len() && faces_found == faces.len()).then_some(out)
+}
+
+/// Whether more edges can be added to what `feature` blends, each blended as the picked ones are.
+fn takes_more(feature: &Value) -> bool {
+    let plain = |key: &str| feature.get(key).is_none_or(Value::is_null);
+    match feature.pointer("/style/type").and_then(Value::as_str) {
+        None => plain("distance2") && plain("angle"),
+        Some(style) => matches!(style, "constant" | "chord" | "curvature"),
+    }
+}
+
+/// Keep feature `id` to the edges it blended (see the module's text).
+fn stay(v: &mut Value, id: u64, short: &Short) {
+    let more = others_chains(v, id, short);
+    let features = v.get_mut("features").and_then(Value::as_array_mut);
+    let Some(feature) = features.into_iter().flatten().find(|f| f.get("id").and_then(Value::as_u64) == Some(id)) else { return };
+    let more = more.filter(|more| more.is_empty() || takes_more(feature));
+    let Some(o) = feature.as_object_mut() else { return };
+    o.insert("tangent_chain".into(), Value::Bool(false));
+    let mut add = |key: &str, value: Value| {
+        if let Some(list) = o.entry(key).or_insert_with(|| Value::Array(Vec::new())).as_array_mut() {
+            list.push(value);
+        }
+    };
+    let Some(more) = more else {
+        // A name nothing has: the step says it lost an edge and asks for it.
+        add("edges", serde_json::json!([0.0, 0.0, 0.0]));
+        add("edge_names", Value::from(format!("F{id}:lost-tangent-chain")));
+        o.remove("edge_refs");
+        return;
+    };
+    for (point, name, reference) in more {
+        add("edges", serde_json::json!([point.x, point.y, point.z]));
+        add("edge_names", Value::from(name));
+        add("edge_refs", reference);
+    }
 }
 
 /// An edge of the sampled sheet on the exact one.
@@ -212,6 +343,7 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
     let Some(features) = v.get_mut("features").and_then(Value::as_array_mut) else {
         return Ok(());
     };
+    let mut shorts: BTreeMap<u64, Short> = BTreeMap::new();
     for (id, sketch, loops) in jobs {
         let Some(sheets) = picked.get(&id).and_then(|wanted| renumbered(&model.state_before(id), id, sketch, &loops, wanted)) else { continue };
         let stem = format!("F{id}:face:0~");
@@ -240,15 +372,21 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
         for feature in features.iter_mut() {
             let Some(own) = feature.get("id").and_then(Value::as_u64) else { continue };
             if matches!(feature.get("type").and_then(Value::as_str), Some("fillet" | "chamfer"))
-                && let Some(names) = feature.get("edge_names").and_then(Value::as_array)
-                && !names.is_empty()
-                && names.iter().all(|name| {
-                    let picks = name.as_str().map(|s| numbered(s, &stem)).unwrap_or_default();
-                    matches!(picks.as_slice(), [n] if now(n.maker.unwrap_or(own), n.number).is_some_and(|now| now.runs_on))
-                })
-                && let Some(o) = feature.as_object_mut()
+                && feature.get("tangent_chain").and_then(Value::as_bool) != Some(false)
             {
-                o.insert("tangent_chain".into(), Value::Bool(false));
+                let short = |key: &str| -> Vec<usize> {
+                    let stops = |name: &String| {
+                        matches!(numbered(name, &stem).as_slice(), [n] if along_outline(name, n, id)
+                            && now(n.maker.unwrap_or(own), n.number).is_some_and(|now| now.runs_on))
+                    };
+                    strings(feature, key).iter().enumerate().filter(|(_, name)| stops(name)).map(|(k, _)| k).collect()
+                };
+                let (edges, faces) = (short("edge_names"), short("face_names"));
+                if !edges.is_empty() || !faces.is_empty() {
+                    let all = shorts.entry(own).or_default();
+                    all.edges.extend(edges);
+                    all.faces.extend(faces);
+                }
             }
             visit(feature, &mut |s| {
                 let edits: Vec<(usize, usize, String)> = numbered(s, &stem)
@@ -262,6 +400,14 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
                     s.replace_range(from..at + len, &new);
                 }
             });
+        }
+    }
+    // In the order they are built: each is worked out on what the ones before it leave.
+    let mut order: Vec<u64> = shorts.keys().copied().collect();
+    order.sort_by_key(|id| place.get(id));
+    for id in order {
+        if let Some(short) = shorts.get(&id) {
+            stay(v, id, short);
         }
     }
     Ok(())
