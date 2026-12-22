@@ -1918,6 +1918,20 @@ impl FilletSession<'_> {
                                 return Err(size_invalid(id));
                             }
                             chamfer_section::Section::NoChamfer(_) => {
+                                // A distance farther than the first face's circle is across has
+                                // no foot on that face: there is no chamfer of that size, and
+                                // the straight section's would be one of another size (5 on a
+                                // rod of radius 1 came out 0.93 wide there). Refused, as
+                                // `knife_offsets` refuses its own.
+                                let no_foot = matches!(size, ChamferSize::DistanceAngle { distance, .. }
+                                    if chamfer_section::arc_at(bends[0], distance).is_none());
+                                if no_foot {
+                                    let own = if on_second { u1 } else { u0 };
+                                    let target: &mut crate::Brep = &mut *self.objects.target;
+                                    let face = eu1::face(target, own)?
+                                        .ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+                                    return Err(self.larger_than_face(id, face));
+                                }
                                 let landing = chamfer_section::blocked_by(wedge, bends, size)
                                     .zip(asked.offsets().ok())
                                     .and_then(|(on, r)| {

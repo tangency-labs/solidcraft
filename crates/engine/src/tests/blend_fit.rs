@@ -94,6 +94,27 @@ fn an_equal_chamfer_wider_than_its_wall_is_refused_naming_the_largest_that_fits(
     run(&mut s, "solid.chamfer", json!({"edges": edge, "distance": fits}));
 }
 
+/// #35661: a rod of radius 1 standing half in the side of a cylinder of radius 100. A chamfer of
+/// the crease between them 5 mm along the rod, at 45 degrees, has no foot on the rod, which is
+/// 2 mm across: it is refused, whichever face is named, and not built at another size. One of
+/// 0.5 mm builds.
+#[test]
+fn a_distance_and_angle_chamfer_wider_than_its_rod_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 100, "height": 10, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [100, 0, 0], "axis": [0, 0, 1], "radius": 1, "height": 10, "operation": "join"}));
+    let before = volume(&mut s);
+    let edge = json!([[99.995, 0.9999875, 5]]);
+    for angle in ["30 deg", "45 deg"] {
+        let e = s.execute("solid.chamfer", &json!({"edges": edge, "distance": 5, "angle": angle, "flip": true})).unwrap_err().to_string();
+        assert!(e.contains("the chamfer is larger than the faces beside its edges allow"), "{angle}: {e}");
+        assert!((volume(&mut s) - before).abs() < 1e-9 * before, "{angle}: the part stays as it was");
+    }
+    run(&mut s, "solid.chamfer", json!({"edges": edge, "distance": 0.5, "angle": "45 deg", "flip": true}));
+    assert_eq!(chamfer_error(&s), None);
+    assert!(volume(&mut s) > before);
+}
+
 /// #25210: a periodic spline plate 1 mm thick shelled to a 0.24 mm wall, the upper rim of its
 /// sealed cavity chamfered 0.2 mm, with Certify geometry off. The fast run fails inside the blend
 /// (status 1001), and refusing that as too large (#12906) named 0.167 mm and ended the feature
