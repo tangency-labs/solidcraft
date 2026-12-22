@@ -1047,7 +1047,18 @@ What the port does today:
   off it) still fails in the intersection before the strips are classified for most of the
   band (status 1001, or a body the check fails), as it did before #24065; and the strips of
   cones, and of one cylinder inside another, are not merged, except the bands all round of a
-  ball centred on a cone's or a cylinder's axis.
+  ball centred on a cone's or a cylinder's axis. An edge's point is on the strip's cylinder, and
+  a ruling along its axis, to the rounding of the coordinates as well as to 1e-9 of the radius or
+  the length: for a wall of radius 0.04 at 200000 from the origin the latter alone is of the size
+  of the rounding, and the strips there were not merged.
+  Two cylinders whose axes run at an angle and pass each other δ nearer than touching cross in
+  one small loop, and each wall's patch inside the loop takes the class of the point a hundred
+  intersection tolerances inside the other wall on the axes' common perpendicular (
+  `crossed_strip_witness`). No point of the wall lies nearer the other axis than r₂ − δ; the
+  distance to an axis is convex, so an edge lies within the farthest of its hull's points, and
+  where those are within r₂ + t the face is too, since the points of the wall that near the other
+  axis form a disc. The patch must hold its point on the common perpendicular, and the other
+  face its own.
   Such a ball (#29896, `band_witness`) whose radius R is a hair δ more than its centre's
   distance from the wall crosses the wall in two circles about the axis, and the two bands
   between them took no class in the same way; up to 2.5e-5 past touching the cut and the union

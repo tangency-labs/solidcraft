@@ -98,6 +98,26 @@
 //! whose faces stay within the tolerance across a strip), which stays a contact: their overlap
 //! is under the tolerance everywhere.
 //!
+//! **Two walls crossing at an angle** ([`crossed_strip_witness`], #31835). Two cylinders whose
+//! axes are not parallel and pass each other at `d = r₁ + r₂ − δ` cross in one small loop about
+//! their common perpendicular, and each wall's patch inside the loop lies inside the other
+//! cylinder. Every point of `f`'s cylinder lies at least `d − r₁ = r₂ − δ` from `g`'s axis. The
+//! distance to a line is convex, so each edge of `f` lies within the farthest of its hull's
+//! points from `g`'s axis; where all of those lie within `r₂ + t`, so does `f`'s whole boundary.
+//! At angle `φ` from the perpendicular and height `s` along `f`'s axis, that distance is
+//! `√((d − r₁ cos φ)² + (r₁ sin φ cos θ − s sin θ)²)`, `θ` the angle of the axes: the points of
+//! the cylinder within `r₂ + t` have `cos φ ≥ (d − r₂ − t) / r₁` and, at each such `φ`, `s` in
+//! one bounded interval, so they form a disc, and a bounded face whose boundary lies in a disc of
+//! an unbounded cylinder lies in it. So `f` lies within `max(δ, t)` of `g`'s wall. It must
+//! hold its point on the common perpendicular, which lies `δ` inside `g`'s wall, and `g` the
+//! point of its own wall there, so `f` is the patch inside and not a sliver beside it.
+//!
+//! **Rounding.** An edge's point is read as on `f`'s cylinder, and a line as along its axis, to
+//! [`PARALLEL`] of the radius or the length and the rounding of the coordinates
+//! ([`within_contact_tol`]). [`PARALLEL`] alone is no more than the rounding of the coordinates
+//! for a small wall far from the origin: 4e-11 for a radius of 0.04, where neighbouring numbers
+//! at 200000 are 2.9e-11 apart. A strip there was refused as one (#31835).
+//!
 //! | Rust | What |
 //! |------|------|
 //! | [`strip_witness`] | where a face is such a strip or band of a wall of the other operand, the point whose class it takes |
@@ -113,6 +133,7 @@ use crate::error::Result;
 use crate::geom::tol::{contact_tol_3d, within_contact_tol, xsect_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
+use crate::nurbs::math::gamma;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::face::p4 as face4;
@@ -175,6 +196,9 @@ pub(crate) fn strip_witness(
     let Some(own) = cylinder(source, f)? else {
         return Ok(None);
     };
+    if let Some(witness) = crossed_strip_witness(k, source, f, opposite, &own)? {
+        return Ok(Some(witness));
+    }
     let contact = contact_tol_3d(k);
     let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
     // the candidate walls first, from the surfaces alone (a face of another kind, or a wall
@@ -513,6 +537,89 @@ fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result
     Ok(None)
 }
 
+/// Where face `f` of `source`, on the cylinder `own`, is the patch of its wall inside a wall of
+/// `opposite` whose axis runs at an angle to its own (the module's proof, "Two walls crossing at
+/// an angle"): the point whose class it takes, a hundred intersection tolerances inside that
+/// wall on the common perpendicular of the axes; `None` where it is not proved to be one.
+///
+/// # Errors
+///
+/// Those of the queries of the faces, edges and curves, and of the classification of the
+/// patches' middles.
+fn crossed_strip_witness(
+    k: &Kernel,
+    source: &Brep,
+    f: FaceId,
+    opposite: &Brep,
+    own: &Cylinder,
+) -> Result<Option<Point3>> {
+    let contact = contact_tol_3d(k);
+    let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
+    for g in bp1::faces(opposite, None)? {
+        let Some(wall) = cylinder(opposite, g)? else {
+            continue;
+        };
+        let normal = own.axis.cross(wall.axis);
+        let sine = normal.length();
+        if sine.is_nan() || sine <= PARALLEL {
+            continue;
+        }
+        let between = wall.origin - own.origin;
+        let size = own.origin.max_dimension().max(wall.origin.max_dimension())
+            + own.radius.max(wall.radius);
+        // the common perpendicular's length and feet are read to the rounding over the sine:
+        // well within the tolerance, or the axes are too near parallel to say how they pass
+        if gamma(32) * size > 0.01 * reach * sine {
+            continue;
+        }
+        let gap = between.dot(normal) / sine;
+        let distance = gap.abs();
+        let overlap = own.radius + wall.radius - distance;
+        // (written so that a NaN overlap is no strip)
+        if !(distance > 0.0 && overlap <= 2.0 * reach)
+            || within_contact_tol(overlap, contact, size)
+            || overlap + reach > 0.25 * own.radius
+        {
+            continue;
+        }
+        // every edge within the tolerance of the wall, by its hull
+        let mut near = false;
+        for e in face4::edges(source, f, None, false, None)? {
+            let data = source.edge(e)?;
+            let hull = data
+                .curve
+                .as_ref()
+                .and_then(|c| c.piece_hull_points(&data.interval));
+            near = hull.is_some_and(|hull| {
+                hull.iter().all(|&(p, error)| {
+                    let past = wall.off_axis(p) + 2.0 * error - wall.radius;
+                    within_contact_tol(past, reach, size.max(p.max_dimension()))
+                })
+            });
+            if !near {
+                break;
+            }
+        }
+        if !near {
+            continue;
+        }
+        let towards = normal * (gap.signum() / sine);
+        let square = sine * sine;
+        let own_foot = own.origin + (between.cross(wall.axis).dot(normal) / square) * own.axis;
+        let wall_foot = wall.origin + (between.cross(own.axis).dot(normal) / square) * wall.axis;
+        let middle = own_foot + own.radius * towards;
+        let other = wall_foot - wall.radius * towards;
+        if !points_in_face(k, source, f, &[middle], contact)?
+            || !points_in_face(k, opposite, g, &[other], contact)?
+        {
+            continue;
+        }
+        let step = (WITNESS_STEP * reach).min(0.5 * wall.radius);
+        return Ok(Some(middle + step * towards));
+    }
+    Ok(None)
+}
+
 /// The two circles about `axis` through `centre` that bound face `f`, the lower first, where
 /// its edges are those, each closed (one edge, or arcs that meet end to end all round), and at
 /// most one edge from one to the other, a seam; `None` otherwise.
@@ -617,6 +724,8 @@ fn boundary(k: &Kernel, b: &Brep, f: FaceId, own: &Cylinder) -> Result<Option<Bo
         points: Vec::new(),
         rulings: Vec::new(),
     };
+    // the largest coordinate read, for the rounding of a point or a direction
+    let size = |p: Point3| p.max_dimension().max(own.origin.max_dimension()) + own.radius;
     for e in face4::edges(b, f, None, false, None)? {
         let (Some(s), Some(z)) = edge::start_end_vertices(b, e)? else {
             return Ok(None);
@@ -633,7 +742,11 @@ fn boundary(k: &Kernel, b: &Brep, f: FaceId, own: &Cylinder) -> Result<Option<Bo
                 let length = along.length();
                 if length.is_nan()
                     || length <= 0.0
-                    || along.cross(own.axis).length() > PARALLEL * length
+                    || !within_contact_tol(
+                        along.cross(own.axis).length(),
+                        PARALLEL * length,
+                        size(s).max(size(z)),
+                    )
                 {
                     return Ok(None);
                 }
@@ -641,7 +754,10 @@ fn boundary(k: &Kernel, b: &Brep, f: FaceId, own: &Cylinder) -> Result<Option<Bo
             }
             CurveKind::Ellipse(ellipse) if ellipse.is_circle() => {
                 // a circle on the cylinder is a cross section of it
-                let on = |p: Point3| (own.off_axis(p) - own.radius).abs() <= PARALLEL * own.radius;
+                let on = |p: Point3| {
+                    let off = (own.off_axis(p) - own.radius).abs();
+                    within_contact_tol(off, PARALLEL * own.radius, size(p))
+                };
                 if !(on(s) && on(z) && on(middle)) {
                     return Ok(None);
                 }

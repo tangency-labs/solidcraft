@@ -59,6 +59,197 @@ fn two_overlapping_boxes() {
     assert!(near(volume(&i), 1.0), "{}", volume(&i));
 }
 
+/// tangency-labs/solidcraft#31835: a 60 x 40 x 25 block (times `scale`) with a hole of radius 5
+/// along z and one along y whose walls run `gap` into each other. The walls cross in one small
+/// loop, and each wall's patch inside it lies within `gap` of the other (docs/booleans.md §6);
+/// the second hole was refused past the contact tolerance and up to the intersection tolerance.
+/// The holes take π r² (25 + 40) less what they share. That is inside the box the two walls'
+/// tangent planes at the common perpendicular bound, gap wide, and 2 √(2 r gap) at most along
+/// each axis, so it is at most 8 r gap²: under 4e-5 of 5.5e13 at the largest scale, below the
+/// volume's own tolerance. The result is one solid of eight faces: the block's six and the two walls.
+#[test]
+fn shallow_band_two_crossing_holes_a_hair_into_each_other_open_into_one() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for (scale, x) in [(1000.0, 0.0), (10.0, 0.0), (1.0, 0.0), (1.0, 100000.0)] {
+        for gap in [1.1e-5, 1.5e-5, 2e-5, 3e-5] {
+            for side in [1.0, -1.0] {
+                let r = 5.0 * scale;
+                let block =
+                    make_box([x, 0.0, 0.0], [60.0 * scale, 40.0 * scale, 25.0 * scale]).unwrap();
+                let first = rod([x + 25.0 * scale, 20.0 * scale, 0.0], r, 25.0 * scale);
+                // the rod along y: its base circle in the plane y = 0
+                let second = rod([0.0; 3], r, 40.0 * scale);
+                second
+                    .transform(&[
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, -1.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [
+                            x + 25.0 * scale + side * (2.0 * r - gap),
+                            0.0,
+                            12.5 * scale,
+                            1.0,
+                        ],
+                    ])
+                    .unwrap();
+                let one = boolean(
+                    round_tripped(&block),
+                    round_tripped(&first),
+                    BooleanOp::Subtract,
+                )
+                .unwrap()
+                .unwrap();
+                let want = (60.0 * 40.0 * 25.0 - PI * 25.0 * 65.0) * scale * scale * scale;
+                shallow_band_judge(
+                    &format!("scale {scale}, x {x}, gap {gap}, side {side}"),
+                    boolean(
+                        round_tripped(&one),
+                        round_tripped(&second),
+                        BooleanOp::Subtract,
+                    ),
+                    (1, 8),
+                    want,
+                    &mut wrong,
+                );
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// tangency-labs/solidcraft#31835: holes in a row, and six round a ring, that overlap their
+/// neighbours by a hair, a long way from the origin, where the strip proof took the rounding of
+/// the coordinates for a wall off its cylinder. Neighbours share a lens (`lens_area`) and no
+/// three holes a point, so n holes with m pairs of neighbours take n π r² − m L off the plate's
+/// section. The row leaves one solid; the ring, whose neighbours are one ring radius apart (a
+/// regular hexagon), cuts the middle free and leaves two. The row's faces: six of the plate and
+/// a wall for each end hole, two for each between. The ring's: the disc's wall and an outer wall
+/// for each hole, six inner walls, and a top and a bottom for each solid.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn shallow_band_overlapping_holes_far_from_the_origin_open_into_one() {
+    all_fixes();
+    let far = [100000.0, -200000.0, 50000.0];
+    let mut wrong = Vec::new();
+    for (r, height) in [(4.0, 10.0), (0.04, 0.1), (0.04, 10.0)] {
+        for gap in [1.1e-5, 1.3e-5, 1.5e-5, 1.8e-5, 2e-5] {
+            let base = [far[0] - 11.0 * r, far[1] - 5.0 * r, far[2]];
+            let mut plate = make_box(base, [30.0 * r, 10.0 * r, height]).unwrap();
+            for i in 0..5_u8 {
+                let x = far[0] + f64::from(i) * (2.0 * r - gap);
+                let hole = rod([x, far[1], far[2]], r, height);
+                let what = format!("row, r {r}, height {height}, gap {gap}, hole {i}");
+                let holes = f64::from(i) + 1.0;
+                let want = height
+                    * (300.0 * r * r - holes * PI * r * r
+                        + f64::from(i) * lens_area(r, 2.0 * r - gap));
+                let faces = 6 + if i == 0 { 1 } else { 2 * usize::from(i) };
+                let made = boolean(
+                    round_tripped(&plate),
+                    round_tripped(&hole),
+                    BooleanOp::Subtract,
+                );
+                let Some(cut) = shallow_band_judge(&what, made, (1, faces), want, &mut wrong)
+                else {
+                    wrong.push(shallow_band_trace(&plate, &hole, [x - r, far[1], far[2]]));
+                    break;
+                };
+                plate = cut;
+            }
+        }
+    }
+    let (radius, r, ring, height) = (0.4, 0.05, 0.09998, 0.1);
+    let hole = |i: u8| {
+        let (s, c) = det::sin_cos(f64::from(i) * TAU / 6.0);
+        rod([far[0] + ring * c, far[1] + ring * s, far[2]], r, height)
+    };
+    let mut tools = hole(0);
+    for i in 1..6 {
+        tools = match boolean(
+            round_tripped(&tools),
+            round_tripped(&hole(i)),
+            BooleanOp::Union,
+        ) {
+            Ok(Some(tools)) => tools,
+            other => {
+                wrong.push(format!("ring, joining hole {i}: {other:?}"));
+                break;
+            }
+        };
+    }
+    let made = boolean(
+        round_tripped(&rod(far, radius, height)),
+        round_tripped(&tools),
+        BooleanOp::Subtract,
+    );
+    let want = height * (PI * radius * radius - 6.0 * PI * r * r + 6.0 * lens_area(r, ring));
+    shallow_band_judge("ring", made, (2, 17), want, &mut wrong);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Adds what is wrong with `made` to `wrong`: a refusal, a body the check fails, other than
+/// `solids` solids and `faces` faces, or a volume off `want` by over 1e-8 of it (the volume's
+/// own tolerance). The body where nothing is.
+fn shallow_band_judge(
+    what: &str,
+    made: Result<Option<Body>, Error>,
+    (solids, faces): (usize, usize),
+    want: f64,
+    wrong: &mut Vec<String>,
+) -> Option<Body> {
+    let body = match made {
+        Ok(Some(body)) => body,
+        other => {
+            wrong.push(format!("{what}: {other:?}"));
+            return None;
+        }
+    };
+    let report = body.check(CheckLevel::All).unwrap();
+    let found = (body.solid_count().unwrap(), body.counts().unwrap()[0]);
+    let measured = volume(&body);
+    if report.is_valid() && found == (solids, faces) && (measured - want).abs() <= 1e-8 * want {
+        return Some(body);
+    }
+    wrong.push(format!(
+        "{what}: {found:?} solids and faces of {measured}, want {:?} of {want}: {}",
+        (solids, faces),
+        report.text
+    ));
+    None
+}
+
+/// The edges within 0.1 of `at` that each of two operands has once the other is imprinted on
+/// it: their ends from `at`, tolerance and faces.
+fn shallow_band_trace(a: &Body, b: &Body, at: [f64; 3]) -> String {
+    let mut out = String::new();
+    for (name, body, tool) in [("body", a, b), ("tool", b, a)] {
+        let imprinted = match imprint_edges(round_tripped(body), round_tripped(tool)) {
+            Ok((imprinted, _)) => imprinted,
+            Err(e) => {
+                out.push_str(&format!("  {name}: {e:?}\n"));
+                continue;
+            }
+        };
+        let (record, _) = imprinted.to_record().unwrap();
+        for (i, e) in record.edges.iter().enumerate() {
+            let ends = e.vertices.map(|v| {
+                let p = record.vertices[v as usize].point;
+                [p[0] - at[0], p[1] - at[1], p[2] - at[2]]
+            });
+            if ends.iter().any(|p| p[0].abs().max(p[1].abs()) > 0.1) {
+                continue;
+            }
+            let faces: Vec<_> = e.uses.iter().map(|u| u.face).collect();
+            out.push_str(&format!(
+                "  {name} edge {i}: {ends:?} tolerance {:e} faces {faces:?}\n",
+                e.tolerance
+            ));
+        }
+    }
+    out
+}
+
 /// A coarse operand can carry a wide tolerance on an edge well away from the join.
 /// The copied edge lies on two planes. Its endpoint may be displaced from the edge and
 /// the third plane while the exact boundary of the box is unchanged.
