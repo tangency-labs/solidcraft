@@ -42,15 +42,14 @@
   <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-tc/NotoSansTC-Regular.otf" data-target-path="fonts/noto-sans-tc" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-tc/OFL.txt" data-target-path="fonts/noto-sans-tc" />
   <script>
-    // A script or style of this page that doesn't arrive (a dropped connection, or an old copy of the
+    // A script of this page that doesn't arrive (a dropped connection, or an old copy of the
     // page just after an update) gives no error that `fail` below sees, and the loading screen would
     // stand still. Reload once in this tab, which also asks for a newer page; then say so.
     (() => {
       const key = "solidcraft.reloaded-for-files";
       let reloading = false;
       addEventListener("error", (e) => {
-        const script = e.target instanceof HTMLScriptElement, style = e.target instanceof HTMLLinkElement && e.target.rel === "stylesheet";
-        if (reloading || window.wasmBindings || !(script || style)) return;
+        if (reloading || window.wasmBindings || !(e.target instanceof HTMLScriptElement)) return;
         try {
           if (!sessionStorage.getItem(key)) {
             sessionStorage.setItem(key, "1");
@@ -60,7 +59,7 @@
           }
         } catch {}
         const bar = document.getElementById("solidcraft_progress"), text = document.getElementById("solidcraft_progress_text");
-        if (!script || !text) return;
+        if (!text) return;
         if (bar) bar.hidden = true;
         text.textContent = "Some files didn\u2019t arrive. Check your connection, then reload the page.";
       }, true);
