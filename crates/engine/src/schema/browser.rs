@@ -1147,8 +1147,8 @@ pub struct BrowserVisibilityParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TreeFolderKeys")]
     pub tree_folders: Option<TreeFolderKeys>,
-    /// With `tree_folders` of groups, Bodies folders or Sketches folders only: also the groups
-    /// inside them and every item in them, in one step. Default: false.
+    /// With `tree_folders` of groups, Bodies folders, Sketches folders or the Canvases folder only:
+    /// also the groups inside them and every item in them, in one step. Default: false.
     #[serde(default)]
     pub contents: Option<bool>,
     /// Exact placements and their descendants, each by its occurrence ids.
@@ -1415,8 +1415,8 @@ pub struct BrowserVisibilityResult {
     /// What was asked for.
     pub visible: bool,
     /// How many hide or show settings the call changed (bodies, placements, sketches,
-    /// construction and origin items, joints, joint origins, browser folders and groups), each counted once: a
-    /// target already hidden or shown as asked is not counted. Not given by an isolate, nor by an
+    /// construction and origin items, joints, joint origins, canvases, browser folders and groups), each counted
+    /// once: a target already hidden or shown as asked is not counted. Not given by an isolate, nor by an
     /// unisolate that puts back what isolates hid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<usize>,
@@ -1553,6 +1553,14 @@ pub struct BrowserFoldParams {
     #[schemars(with = "FoldGroup")]
     pub group: Option<FoldGroup>,
 }
+
+/// Rows in one fold reply. Every placement row the Browser can list may bring its six fixed
+/// rows (itself, Origin, Bodies, Sketches, Construction, Features); the rest is room for groups,
+/// patterned sketches and the document's own rows.
+pub const MAX_FOLD_KEYS: usize = 6 * solidcraft_doc::MAX_PLACEMENTS + 10_000;
+/// Keep long paths within the control client's 64 MiB reply limit. Keys contain only
+/// unescaped ASCII, so 4 MiB covers quotes, separators and the response envelope.
+pub const MAX_FOLD_KEY_BYTES: usize = 60 << 20;
 
 /// What `browser.expand_all`, `browser.expand_visible`, and `browser.collapse_all` return: which
 /// Browser rows start open and which closed.

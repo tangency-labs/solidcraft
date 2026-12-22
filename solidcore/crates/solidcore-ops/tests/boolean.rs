@@ -4547,14 +4547,24 @@ fn folded_cavity() -> impl Fn(&str) -> Body {
 }
 
 /// The kernel misses where the tool meets the cavity's fold and answered empty, so the cavity
-/// vanished without an error. It is refused, or keeps at least the cavity less the tool.
+/// vanished without an error. On the empty-refuted path the bounded self-intersection probe now
+/// identifies the cavity's nose fold (faces 2 and 4 crossing transversely), or a cut keeps at
+/// least the cavity less the tool.
 #[test]
 fn a_cut_answered_empty_while_the_body_has_a_vertex_outside_the_tool_is_refused() {
     all_fixes();
     let body = folded_cavity();
     let (vc, vt) = (volume(&body("cavity")), volume(&body("tool")));
     match boolean(body("cavity"), body("tool"), BooleanOp::Subtract) {
-        Err(e) => assert_eq!(e.name(), "EmptyRefuted", "{e}"),
+        Err(Error::OperandSelfIntersects {
+            face_a,
+            face_b,
+            in_other,
+            at,
+        }) => {
+            assert_eq!((face_a, face_b, in_other), (2, 4, false));
+            assert!(at.iter().all(|c| c.is_finite()), "{at:?}");
+        }
         Ok(Some(r)) => {
             let v = volume(&r);
             assert!(v >= vc - vt && v <= vc, "{v} of {vc} less at most {vt}");
@@ -4563,15 +4573,24 @@ fn a_cut_answered_empty_while_the_body_has_a_vertex_outside_the_tool_is_refused(
     }
 }
 
-/// The same missed crossing made a real overlap "empty". It is refused, or is no larger than
-/// the tool.
+/// The same missed crossing made a real overlap "empty". On the empty-refuted path the bounded
+/// self-intersection probe now identifies `front`'s nose fold (faces 49 and 92 crossing
+/// transversely), or an intersection is no larger than the tool.
 #[test]
 fn an_intersection_answered_empty_while_a_vertex_lies_in_the_other_operand_is_refused() {
     all_fixes();
     let body = folded_cavity();
     let tool = body("tool");
     match boolean(body("front"), body("tool"), BooleanOp::Intersect) {
-        Err(e) => assert_eq!(e.name(), "EmptyRefuted", "{e}"),
+        Err(Error::OperandSelfIntersects {
+            face_a,
+            face_b,
+            in_other,
+            at,
+        }) => {
+            assert_eq!((face_a, face_b, in_other), (49, 92, false));
+            assert!(at.iter().all(|c| c.is_finite()), "{at:?}");
+        }
         Ok(Some(r)) => {
             let (v, vt) = (volume(&r), volume(&tool));
             assert!(v > 0.0 && v <= vt, "{v} of at most {vt}");
@@ -4690,14 +4709,18 @@ fn a_refused_empty_cut_names_a_vertex_of_the_body_outside_the_tool() {
     let body = folded_cavity();
     let (vc, vt) = (volume(&body("cavity")), volume(&body("tool")));
     match boolean(body("cavity"), body("tool"), BooleanOp::Subtract) {
-        Err(Error::EmptyRefuted { at }) => {
-            assert_eq!(
-                body("cavity").classify_point(at).unwrap(),
-                PointClass::OnBoundary
-            );
-            assert_eq!(
-                body("tool").classify_point(at).unwrap(),
-                PointClass::Outside
+        Err(Error::OperandSelfIntersects {
+            face_a,
+            face_b,
+            in_other,
+            at,
+        }) => {
+            assert_eq!((face_a, face_b, in_other), (2, 4, false));
+            assert!(
+                (at[0] - 3.8580).abs() <= 0.05
+                    && (at[1] - 16.6684).abs() <= 0.05
+                    && (at[2] - -1.0263).abs() <= 0.05,
+                "crossing point {at:?} moved off the cavity nose fold"
             );
         }
         Ok(Some(r)) => {
@@ -15495,6 +15518,74 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
     );
 }
 
+/// Two balls of radius 5 overlapping by `h` (centres `10 - h` apart) meet in a lens of
+/// volume π(4r + d)h²/12, d = 2r − h, 2r − d = h.
+fn thin_lens(h: f64) -> (Body, Body, f64) {
+    let r = 5.0;
+    let d = 2.0 * r - h;
+    let lens = PI * (4.0 * r + d) * h * h / 12.0;
+    (
+        make_sphere([0.0; 3], r).unwrap(),
+        make_sphere([d, 0.0, 0.0], r).unwrap(),
+        lens,
+    )
+}
+
+/// Balls overlapping by less than the intersection tolerance (the sum of the two zone
+/// tolerances, 2e-5) meet in a lens whose two caps lie within the tolerance of each other.
+/// At 8e-6 and 1e-5 every point of each cap lies on the other ball, its one edge, the rim, too,
+/// so neither cap was classified: both stayed with no material between them, the intersection
+/// was refused as bounding no material and the union as not closed. The caps are a coincident
+/// pair bounding material on opposite sides: the intersection is empty within the tolerance,
+/// the union is the two balls joined at the rim, 2·(4/3)πr³ less the lens, and the difference
+/// is a ball less the lens. From 2e-5 on the lens is built at its closed-form volume.
+#[test]
+fn balls_overlapping_by_less_than_the_tolerance_meet_in_nothing() {
+    all_fixes();
+    let ball = 4.0 / 3.0 * PI * 125.0;
+    for h in [8e-6, 1e-5] {
+        let (a, b, lens) = thin_lens(h);
+        let common = boolean(a, b, BooleanOp::Intersect).unwrap();
+        assert!(
+            common.is_none(),
+            "h {h:e}: the common part of a lens thinner than the tolerance is empty"
+        );
+        let (a, b, _) = thin_lens(h);
+        let u = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+        assert!(u.is_manifold_solid().unwrap(), "h {h:e}");
+        assert!(
+            near(volume(&u), 2.0 * ball - lens),
+            "h {h:e}: {}",
+            volume(&u)
+        );
+        let (a, b, _) = thin_lens(h);
+        let d = boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+        assert!(d.is_manifold_solid().unwrap(), "h {h:e}");
+        assert!(near(volume(&d), ball - lens), "h {h:e}: {}", volume(&d));
+    }
+    // A cap whose middle lies past a face tolerance (1e-5) from the other ball is not on it
+    // over its whole extent, though its rim is: the rule must not delete it, so the common
+    // part is never the empty answer there (main refuses it; a later fix may build the lens).
+    for h in [1.2e-5, 1.5e-5] {
+        let (a, b, _) = thin_lens(h);
+        let common = boolean(a, b, BooleanOp::Intersect);
+        assert!(
+            !matches!(common, Ok(None)),
+            "h {h:e}: a cap off the other ball at its middle was deleted"
+        );
+    }
+    for h in [2e-5, 5e-5, 1e-4, 1e-3] {
+        let (a, b, lens) = thin_lens(h);
+        let common = boolean(a, b, BooleanOp::Intersect).unwrap().unwrap();
+        assert!(common.is_manifold_solid().unwrap(), "h {h:e}");
+        let v = common.volume(1e-12).unwrap();
+        assert!(
+            (v - lens).abs() <= 1e-6 * lens,
+            "h {h:e}: {v:e} against {lens:e}"
+        );
+    }
+}
+
 /// tangency-labs/solidcraft#33520: a union with a body of two solid regions. A box of 20 has a
 /// box of 5 merged into it as a region of its own (`boolean_merge`: volume 8000, two solids,
 /// the inner box's faces bounding material on both sides). United with a cylinder of radius 5
@@ -16066,6 +16157,145 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
     }
 }
 
+/// #32208: a cone (base radius 15, height 20, apex up) whose apex sits 0.00002 or 0.00005 inside
+/// a block's underside, joined to or intersected with the block, at sizes 1 and 1000. The
+/// underside cuts the cone in a circle of radius 15/20 times the depth (1.5e-5 at 0.00002),
+/// about 9.4e-5 round, nine body tolerances: a short edge, still longer than its tolerance.
+///
+/// The join keeps the block with the cone below it: the block's six faces, its underside with
+/// the circle as a hole, the cone's side up to the circle and its base. Faces 8; edges 15 (the
+/// block's 12, the circle, the cone's seam, its base circle); vertices 10 (the block's 8, one on
+/// each circle). Volume: the block's plus the cone's, π/3·15²·20 = 1500π scaled, less the
+/// tip π/3·r²·d above the underside. The intersect keeps the tip: the cone's side from the circle
+/// to the apex and the disc of the underside inside the circle. Faces 2, edges 2 (the circle,
+/// the seam), vertices 2 (the circle's, the apex); volume π/3·r²·d.
+///
+/// Every edge is exact on both its faces (lines, and circles of the cone and the plane), so no
+/// edge needs more tolerance than two zone tolerances, the intersection tolerance; the circle
+/// was given 9.79e-5 when it was dropped to a generator.
+///
+/// Each case is built as the issue's poses are: as above, turned by an exact rotation, and
+/// turned and moved by (100000, -200000, 50000). The tip at size 1000 and every body far from
+/// the origin are not measured: the volume integral takes each face's term about the origin,
+/// and the measure refuses the tip, 4.7e-15 at 2e4 from it, at every accuracy up to 1e-6
+/// (status 1001). Measuring such bodies is #29866's; here they must be valid solids of the
+/// right topology.
+#[test]
+fn issue_32208_cone_apex_a_hair_inside_a_block_face_joins_and_intersects() {
+    // the issue's poses: as built, turned by an exact rotation, and turned and moved far
+    let rot = [
+        [1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0, 0.0],
+        [2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 0.0],
+        [2.0 / 3.0, -2.0 / 3.0, -1.0 / 3.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mut far = rot;
+    far[3] = [100_000.0, -200_000.0, 50_000.0, 1.0];
+    let poses = [
+        ("origin", None),
+        ("turned", Some(rot)),
+        ("turned+far", Some(far)),
+    ];
+    let mut failures = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names().iter().copied())
+                .unwrap();
+        }
+        for scale in [1.0_f64, 1000.0] {
+            for depth in [0.00002_f64, 0.00005] {
+                for (op, name) in [
+                    (BooleanOp::Union, "join"),
+                    (BooleanOp::Intersect, "intersect"),
+                ] {
+                    for (pose, xform) in poses {
+                        // (the issue's intersects are 0.00002 deep; turned, the tip 0.00005 deep
+                        // fails the check's Brep test 8, its infinite region, another defect)
+                        if op == BooleanOp::Intersect && depth > 0.00002 && pose != "origin" {
+                            continue;
+                        }
+                        let label =
+                            format!("{name} scale {scale} depth {depth} {pose} all_on={all_on}");
+                        let (r0, h) = (15.0 * scale, 20.0 * scale);
+                        let cone =
+                            make_cone([30.0 * scale, 20.0 * scale, 0.0], r0, 0.0, h).unwrap();
+                        let block = make_box(
+                            [0.0, 0.0, h - depth],
+                            [60.0 * scale, 40.0 * scale, 25.0 * scale],
+                        )
+                        .unwrap();
+                        if let Some(m) = xform {
+                            cone.transform(&m).unwrap();
+                            block.transform(&m).unwrap();
+                        }
+                        let r = r0 / h * depth;
+                        let tip = PI / 3.0 * r * r * depth;
+                        let block_volume = 60.0 * scale * 40.0 * scale * 25.0 * scale;
+                        let (want_counts, want_volume) = match op {
+                            BooleanOp::Union => {
+                                ([8, 15, 10], block_volume + PI / 3.0 * r0 * r0 * h - tip)
+                            }
+                            _ => ([2, 2, 2], tip),
+                        };
+                        match boolean(cone, block, op) {
+                            Ok(Some(res)) => {
+                                let chk = res.check(CheckLevel::All).unwrap();
+                                if !chk.is_valid() {
+                                    failures.push(format!("{label}: invalid:\n{}", chk.text));
+                                    continue;
+                                }
+                                if !res.is_manifold_solid().unwrap() {
+                                    failures.push(format!("{label}: not a manifold solid"));
+                                    continue;
+                                }
+                                let counts = res.counts().unwrap();
+                                if counts != want_counts {
+                                    failures.push(format!(
+                                        "{label}: counts {counts:?}, want {want_counts:?}"
+                                    ));
+                                }
+                                let (_, brep) = common::kernel_copy(&res);
+                                let widest = brep
+                                    .edges()
+                                    .iter()
+                                    .map(|(_, e)| e.tolerance)
+                                    .fold(0.0_f64, f64::max);
+                                if widest > 2.0 * res.tolerance().unwrap() {
+                                    failures.push(format!(
+                                        "{label}: an edge's tolerance is {widest:e}"
+                                    ));
+                                }
+                                if pose == "turned+far"
+                                    || (op == BooleanOp::Intersect && scale > 1.0)
+                                {
+                                    continue;
+                                }
+                                match res.volume(1e-9) {
+                                    Ok(got) if (got - want_volume).abs() <= 1e-6 * want_volume => {}
+                                    got => failures.push(format!(
+                                        "{label}: volume {got:?}, want {want_volume:e}"
+                                    )),
+                                }
+                            }
+                            Ok(None) => failures.push(format!("{label}: empty result")),
+                            Err(e) => failures.push(format!("{label}: err={e:?}")),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    all_fixes();
+    assert!(
+        failures.is_empty(),
+        "#32208 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// Forms QA's join: a thickened Form surfaced on a box's top face (box 60 x 40 x 20 about
 /// z = 10, the Form's cage raised 10-18 mm inside, thickened 3 mm) united with the box, both as
 /// SolidCraft hands them over (records). The Form's rim is the limit curve of its cage's edge:
@@ -16179,4 +16409,114 @@ fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
             "z {z} rho {rho}: volume {got} vs {want}"
         );
     }
+}
+
+/// Loads the 4,558-patch bicubic B-spline solid from tangency-labs/solidcraft#32736
+/// (`tests/data/issue_32736_bspline_slab.record.json.gz`), whose non-adjacent patches 24 and 35
+/// cross transversely around z = 2 while z = 4 has no self-crossing.
+fn issue_32736_bspline_solid() -> Body {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/issue_32736_bspline_slab.record.json.gz"
+    );
+    let gz = std::fs::File::open(path).unwrap();
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_string(&mut text)
+        .unwrap();
+    let record: solidcore_record::brep::Brep = serde_json::from_str(&text).unwrap();
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// Cutting #32736's self-intersecting B-spline solid with a 100 x 100 x 40 mm box at z = 2
+/// fails on main with `LoopLeftOpen`; the bounded failure-path probe identifies the crossing
+/// non-adjacent patches (faces 24 and 35) and refuses with `Error::OperandSelfIntersects`.
+#[test]
+fn bspline_slab_cut_at_z2_refuses_with_operand_self_intersects_faces_24_and_35() {
+    all_fixes();
+    let solid = issue_32736_bspline_solid();
+    let tolerance = solid.tolerance().unwrap();
+    let (reference, order) = solid.copy_with_order(&solid.own_order()).unwrap();
+    let slab = make_box([-50.0, -50.0, 2.0], [100.0, 100.0, 40.0]).unwrap();
+    let err = boolean(solid, slab, BooleanOp::Subtract).unwrap_err();
+    match err {
+        Error::OperandSelfIntersects {
+            face_a,
+            face_b,
+            in_other,
+            at,
+        } => {
+            assert_eq!((face_a, face_b), (24, 35), "crossing faces: {err}");
+            assert!(!in_other, "first operand self-intersects: {err}");
+            assert!(
+                at.iter().all(|c| c.is_finite()),
+                "crossing point finite: {at:?}"
+            );
+            // Both trimmed patches must contain the witness within the input record tolerance.
+            for face in [24, 35] {
+                assert!(
+                    reference
+                        .point_on_face(&order, face, at, tolerance)
+                        .unwrap()
+                        .is_some(),
+                    "crossing point {at:?} is off original face {face}"
+                );
+            }
+        }
+        other => panic!("expected OperandSelfIntersects naming faces 24 and 35, got: {other:?}"),
+    }
+}
+
+/// Cutting #32736's B-spline solid at z = 4 succeeds on main (no non-adjacent crossing meets the
+/// cut) and must keep cutting as on main, because the self-intersection probe runs only on the
+/// failure path.
+#[test]
+fn bspline_slab_cut_at_z4_still_cuts_as_on_main() {
+    all_fixes();
+    let solid = issue_32736_bspline_solid();
+    let tolerance = solid.tolerance().unwrap();
+    let full_vol = solid.volume(1e-6).unwrap();
+    let slab = make_box([-50.0, -50.0, 4.0], [100.0, 100.0, 40.0]).unwrap();
+    let cut = boolean(solid, slab, BooleanOp::Subtract)
+        .expect("z = 4 cut must succeed as on main")
+        .expect("z = 4 cut leaves bottom piece");
+    assert!(cut.is_manifold_solid().unwrap());
+    assert_eq!(cut.solid_count().unwrap(), 1);
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let [faces, edges, vertices] = cut.counts().unwrap();
+    assert_eq!(
+        [faces, edges, vertices],
+        [1588, 3247, 1661],
+        "z = 4 cut topology must match main exactly"
+    );
+    let (_, upper) = cut.bounds().unwrap();
+    assert!(
+        (upper[2] - 4.0).abs() <= tolerance,
+        "the slab cuts at z = 4, got upper bound {upper:?}"
+    );
+    // Euler characteristic for a genus-0 closed solid: V - E + F = 2.
+    assert_eq!(
+        vertices + faces,
+        edges + 2,
+        "Euler characteristic of z = 4 cut: V={vertices} E={edges} F={faces}"
+    );
+    let vol = cut.volume(1e-6).unwrap();
+    assert!(
+        vol > 0.0 && vol < full_vol,
+        "cut volume {vol} must lie in (0, {full_vol})"
+    );
+}
+
+/// When a boolean fails on clean (non-self-intersecting) operands, the failure-path probe finds
+/// no crossing non-adjacent faces and returns main's existing error unchanged.
+#[test]
+fn clean_body_boolean_failure_keeps_mains_error_unchanged() {
+    all_fixes();
+    let (part, hole, _, _) = issue_19680_first_hole(1.5e-5);
+    let err = boolean(part, hole, BooleanOp::Subtract).unwrap_err();
+    assert!(
+        matches!(err, Error::LoopLeftOpen(_)),
+        "clean body failure must keep main's LoopLeftOpen error unchanged, got: {err:?}"
+    );
 }

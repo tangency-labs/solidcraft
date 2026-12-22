@@ -310,6 +310,10 @@ pub fn evaluate_1st_derivatives<S: SurfaceEvaluate + ?Sized>(
     if let Some([point, du, dv]) = surface.first_partials(k, uv, u_side, v_side)? {
         return Ok((point, du, dv));
     }
+    let mut out = [[Vec3::ZERO; 4]; 4];
+    if surface.evaluate_upper_into(k, uv, 1, side_flags(u_side, v_side, true), &mut out)? {
+        return Ok((out[0][0], out[1][0], out[0][1]));
+    }
     let m = surface.evaluate(k, uv, 1, 1, side_flags(u_side, v_side, true))?;
     Ok((
         at_checked(&m, 0, 0)?,
@@ -398,6 +402,35 @@ pub fn evaluate_directional_derivs<S: SurfaceEvaluate + ?Sized>(
     }
 
     // make the surface evaluation
+    let mut out = [[Vec3::ZERO; 4]; 4];
+    if surface.evaluate_upper_into(
+        k,
+        uv,
+        highest_deriv,
+        side_flags(u_side, v_side, false),
+        &mut out,
+    )? {
+        let dir = uv_dir.unitize().unwrap_or(uv_dir);
+        let (x, y) = (dir.x, dir.y);
+        let d0 = out[0][0];
+        if highest_deriv == 0 {
+            return Ok(vec![d0]);
+        }
+        let d1 = x * out[1][0] + y * out[0][1];
+        if highest_deriv == 1 {
+            return Ok(vec![d0, d1]);
+        }
+        let d2 = x * x * out[2][0] + 2.0 * x * y * out[1][1] + y * y * out[0][2];
+        if highest_deriv == 2 {
+            return Ok(vec![d0, d1, d2]);
+        }
+        let d3 = x * x * x * out[3][0]
+            + 3.0 * x * x * y * out[2][1]
+            + 3.0 * x * y * y * out[1][2]
+            + y * y * y * out[0][3];
+        return Ok(vec![d0, d1, d2, d3]);
+    }
+
     let m = surface.evaluate(
         k,
         uv,

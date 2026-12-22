@@ -14,6 +14,7 @@ use solidcraft_engine::view::{
 };
 use solidcraft_engine::{SectionPlane, Sel};
 use solidcraft_viewport::{Camera, Mat4, Rgb};
+use solidcraft_viewport_gpu::view::bead_texture;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -394,6 +395,8 @@ pub struct ViewportState {
     simplified_edges: SimplifiedEdges,
     /// Where each weld bead's mesh lies along and across its run ([`BeadStrips`]).
     bead_strips: BeadStrips,
+    /// The weld beads' textures, baked once per look ([`BeadTiles`]).
+    bead_tiles: BeadTiles,
     /// The weld beads' meshes as they are shown ([`BeadMeshes`]).
     bead_meshes: BeadMeshes,
     /// The model scene key of the last scene built (`scene_key`).
@@ -2758,9 +2761,7 @@ pub(crate) fn body_face_rgba(app: &SolveApp, b: &solidcraft_engine::doc::ModelBo
     let doc = preview_doc.as_ref().unwrap_or(&app.session.doc);
     let resolved = cached_appearance(app, doc, b);
     let base = resolved.component.or(resolved.body).unwrap_or(Tokens::get().body);
-    let faces = (0..b.body.face_count())
-        .map(|f| c4(resolved.face_looks.get(&f).map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]))))
-        .collect();
+    let faces = (0..b.body.face_count()).map(|f| c4(resolved.face_looks.get(&f).map_or(base, look_color))).collect();
     (c4(base), faces)
 }
 
@@ -3257,9 +3258,6 @@ struct BodyDraw {
     /// A value at each of `mesh`'s positions that a surface analysis colours the faces by (a
     /// Thickness analysis's, [`thickness_of`]); NaN where it has none.
     values: Option<std::sync::Arc<Vec<f32>>>,
-    /// Where `mesh`'s triangles lie along and across their faces, for a weld bead's process
-    /// texture ([`BeadStrips`]).
-    strips: Option<std::sync::Arc<solidcraft_engine::weld_beads::Strips>>,
     /// The slot for a mesh body's triangle edges (`body.triangle_edges`): its triangles' sides
     /// drawn as faint, thin lines in every visual style, its edge lines shown or not
     /// ([`Mesh::triangle_sides`](solidcraft_engine::geom::Mesh::triangle_sides)), so its
@@ -3296,7 +3294,6 @@ impl BodyDraw {
         // The block holds the slot its box is tested under: another slot is another block.
         self.motion.hash(&mut h);
         self.values.as_ref().map(|v| std::sync::Arc::as_ptr(v) as usize).hash(&mut h);
-        self.strips.as_ref().map(|v| std::sync::Arc::as_ptr(v) as usize).hash(&mut h);
         h.finish()
     }
 
@@ -3332,11 +3329,6 @@ impl BodyDraw {
             };
             for (ti, t) in m.triangles.iter().enumerate() {
                 let [a, b, c] = t.map(corner);
-                if let Some(places) = self.strips.as_ref().and_then(|s| *s.corners.get(ti)?) {
-                    let places = places.map(crate::gpu::strip_value);
-                    out.triangle_strip([a.0, b.0, c.0], [a.1, b.1, c.1], places, color(ti), class(ti));
-                    continue;
-                }
                 match values(t) {
                     Some(v) => out.triangle_values([a.0, b.0, c.0], [a.1, b.1, c.1], v, color(ti), class(ti)),
                     None => out.triangle([a.0, b.0, c.0], [a.1, b.1, c.1], color(ti), class(ti)),
@@ -4660,6 +4652,7 @@ fn body_scene(
     sc.defer_block_edges = shaded && edges && !hidden_edges && !markers && instances.edges.is_none();
     let mut thread_budget = solidcraft_engine::cosmetic_threads::Budget::default();
     let bead_looks = if app.preferences.process_textures && shaded { s.weld_bead_looks() } else { Default::default() };
+    let mut bead_pictures = BeadPictures::new();
     for (b, (faded, slots, copy, triangle_edge, resolved)) in shown.into_iter().zip(keyed) {
         // What an Isolate hid, shown as its edges: faint edges, no faces, never from a plan or an
         // instance (whose faces those draw).
@@ -4720,6 +4713,21 @@ fn body_scene(
                 let mesh = drawn_mesh(app, b);
                 (look, app.viewport.bead_strips.of(app, &b.name, &mesh, look.0.puddles.is_some()), mesh)
             });
+        // Its texture: a picture over each face that runs along the bead, as a decal lies on a
+        // face, one picture per look the scene's beads share ([`crate::gpu::GpuImage::tiled`]).
+        if let Some(((look, own), strips, mesh)) = &bead {
+            bead_images(&app.viewport.bead_tiles, &mut bead_pictures, mesh, strips, slots.motion, |f| {
+                // widths and lengths measured on the mesh, to 0.1 mm: beads alike share a picture
+                let measured = |mm: f64| (mm * 10.0).round().max(1.0) / 10.0;
+                let width = measured(*strips.widths.get(&f)?);
+                let own_look = face_looks.get(&(f as usize));
+                let c = own_look.map_or(base, look_color);
+                // as see-through as the face it lies on
+                let opacity = own_look.map_or(opacity, |l| l.opacity);
+                let alpha = if opacity * display < 0.999 { glass_alpha(opacity, display) } else { 255 };
+                Some((look.shader_numbers(width, strips.length.map(measured), *own), [c.r(), c.g(), c.b()], alpha))
+            });
+        }
         let CopyLook { face_colors, face_classes, look_of, looks } = match copy_key.and_then(|k| copy_looks.get(&k)) {
             Some(made) => made.clone(),
             None => {
@@ -4732,7 +4740,7 @@ fn body_scene(
                 let mut look_keys: Vec<([u8; 4], crate::gpu::TriClass, crate::gpu::Material)> = Vec::new();
                 for f in 0..faces {
                     let look = face_looks.get(&f);
-                    let color = look.map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]));
+                    let color = look.map_or(base, look_color);
                     let opacity = look.map_or(opacity, |l| l.opacity);
                     let (rgba, class) = if faded {
                         (at_display(c4(color.gamma_multiply(0.35)), display), crate::gpu::TriClass::Faded)
@@ -4753,11 +4761,6 @@ fn body_scene(
                             solidcraft_engine::kernel::face_surface(&b.body, f),
                             Some(solidcraft_engine::kernel::FaceSurface::Sphere { .. })
                         );
-                    }
-                    if let Some(((look, own), strips, _)) = &bead
-                        && let Some(width) = strips.widths.get(&(f as u32))
-                    {
-                        material = crate::gpu::Material { strip: Some(look.shader_numbers(*width, strips.length, *own)), ..Default::default() };
                     }
                     arena.set_material(slot, material);
                     face_colors.push(slot);
@@ -4882,7 +4885,6 @@ fn body_scene(
                 shaded_bead,
                 running_on: running_on.clone(),
                 values: None,
-                strips: None,
                 triangle_edge,
             },
             None => BodyDraw {
@@ -4909,7 +4911,6 @@ fn body_scene(
                 shaded_bead,
                 running_on,
                 values: thickness.map(|m| m.values.clone()),
-                strips: bead.map(|(_, strips, _)| strips),
                 triangle_edge,
             },
         };
@@ -4946,7 +4947,89 @@ fn body_scene(
         let palette = std::sync::Arc::make_mut(&mut sc.palette);
         *palette = std::mem::take(palette).with_materials(materials);
     }
+    sc.images = bead_pictures.into_values().collect();
     (sc, made, published)
+}
+
+/// The weld beads' baked textures by look ([`bead_texture::tile_key`]), each baked once.
+#[derive(Clone, Default)]
+struct BeadTiles(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<bead_texture::BeadTile>>>>);
+
+/// Most looks kept baked; past it the cache starts again (a picture costs up to a megabyte).
+const MOST_BEAD_TILES: usize = 256;
+
+impl BeadTiles {
+    fn of(&self, key: u64, numbers: &[f32; 12], face: [u8; 3]) -> std::sync::Arc<bead_texture::BeadTile> {
+        if let Some(t) = self.0.lock().ok().and_then(|m| m.get(&key).cloned()) {
+            return t;
+        }
+        let tile = std::sync::Arc::new(bead_texture::bake(numbers, face));
+        if let Ok(mut m) = self.0.lock() {
+            if m.len() >= MOST_BEAD_TILES {
+                m.clear();
+            }
+            m.insert(key, tile.clone());
+        }
+        tile
+    }
+}
+
+/// The pictures of a scene's beads by look ([`bead_texture::tile_key`]) and alpha.
+type BeadPictures = std::collections::BTreeMap<(u64, u8), crate::gpu::GpuImage>;
+
+/// The triangles of the bead `mesh` laid on its faces' textures, added to `pictures` (one per
+/// look): each triangle on a face that runs along the bead ([`Strips`]) whose `look` gives its
+/// twelve numbers, colour and alpha, its corners at their places on the picture. `motion` is the
+/// bead's slot in the motion table, so its picture moves with it.
+///
+/// [`Strips`]: solidcraft_engine::weld_beads::Strips
+fn bead_images(
+    tiles: &BeadTiles,
+    pictures: &mut BeadPictures,
+    mesh: &solidcraft_engine::geom::Mesh,
+    strips: &solidcraft_engine::weld_beads::Strips,
+    motion: u32,
+    look: impl Fn(u32) -> Option<([f32; 12], [u8; 3], u8)>,
+) {
+    type Tile = Option<((u64, u8), std::sync::Arc<bead_texture::BeadTile>)>;
+    let mut faces: std::collections::HashMap<u32, Tile> = std::collections::HashMap::new();
+    let mut tris: std::collections::BTreeMap<(u64, u8), Vec<[[f32; 5]; 3]>> = std::collections::BTreeMap::new();
+    for (ti, (t, f)) in mesh.triangles.iter().zip(&mesh.tri_face).enumerate() {
+        let Some(places) = strips.corners.get(ti).copied().flatten() else { continue };
+        let tile = faces.entry(*f).or_insert_with(|| {
+            let (numbers, face, alpha) = look(*f)?;
+            let key = bead_texture::tile_key(&numbers, face);
+            Some(((key, alpha), tiles.of(key, &numbers, face)))
+        });
+        let Some((key, tile)) = tile.clone() else { continue };
+        let corner = |k: usize| {
+            let p = mesh.positions.get(*t.get(k)? as usize)?.to_f32();
+            let [s, t] = tile.uv(places[k]);
+            Some([p[0], p[1], p[2], s, t])
+        };
+        let (Some(a), Some(b), Some(c)) = (corner(0), corner(1), corner(2)) else { continue };
+        tris.entry(key).or_default().push([a, b, c]);
+        pictures.entry(key).or_insert_with(|| crate::gpu::GpuImage {
+            id: key.0,
+            version: 1,
+            size: tile.size,
+            rgba: tile.rgba.clone(),
+            corners: [[0.0; 3]; 4],
+            opacity: f32::from(key.1) / 255.0,
+            region: None,
+            moved_by: Vec::new(),
+            tiled: true,
+        });
+    }
+    for (key, mut more) in tris {
+        if let Some(p) = pictures.get_mut(&key) {
+            p.moved_by.extend(std::iter::repeat_n(motion, more.len()));
+            match &mut p.region {
+                Some(r) => std::sync::Arc::make_mut(r).append(&mut more),
+                None => p.region = Some(std::sync::Arc::new(more)),
+            }
+        }
+    }
 }
 
 /// A palette slot's PBR finish in colour `color` (sRGB): the look's metallic, roughness and IOR,
@@ -4961,7 +5044,6 @@ fn finish(color: Color32, pbr: Option<solidcraft_engine::doc::pbr_appearance::Pb
         two_sided: false,
         turn: None,
         sphere: false,
-        strip: None,
     })
 }
 
@@ -6949,7 +7031,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
         c.id.hash(&mut h);
         (std::sync::Arc::as_ptr(c.points.values()).cast::<f32>() as usize).hash(&mut h);
         [c.origin.x, c.origin.y, c.origin.z].map(f64::to_bits).hash(&mut h);
-        for col in &c.transform {
+        for col in &crate::point_clouds::previewed(app, c).transform {
             for v in col {
                 v.to_bits().hash(&mut h);
             }
@@ -7932,7 +8014,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             return None;
         }
         let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(raw_cloud.id, k));
-        let cloud = crate::point_clouds::as_drawn(raw_cloud, playing);
+        let placed = crate::point_clouds::previewed(app, raw_cloud);
+        let cloud = crate::point_clouds::as_drawn(&placed, playing);
         let px = ((cloud.point_size as f32) * 0.5 + 2.0).max(6.0);
         let (a, b) = crate::pick_index::reach(proj, pos, px);
         if let Some((hit, dd)) =
@@ -9675,45 +9758,6 @@ fn face_tris(sc: &mut GpuScene, m: &solidcraft_engine::geom::Mesh, face: usize, 
 fn mesh_tris(sc: &mut GpuScene, m: &solidcraft_engine::geom::Mesh, col: [u8; 4], lit: bool, takes: impl Fn(u32) -> bool) {
     let col = sc.color(col);
     mesh_faces(m, takes, |p, n| sc.tri(p, if lit { n } else { [0.0; 3] }, col));
-}
-
-/// [`mesh_tris`] of a weld bead with the relief of its process's texture `look`, in `col`.
-fn bead_tris(
-    sc: &mut GpuScene,
-    m: &solidcraft_engine::geom::Mesh,
-    strips: &solidcraft_engine::weld_beads::Strips,
-    col: [u8; 4],
-    look: &solidcraft_engine::doc::weld_process::Look,
-    takes: impl Fn(u32) -> bool,
-) {
-    let plain = sc.color(col);
-    // an entry per face: its width scales its texture
-    let mut slots = std::collections::HashMap::new();
-    for (ti, (t, f)) in m.triangles.iter().zip(&m.tri_face).enumerate().filter(|(_, (_, f))| takes(**f)) {
-        let places = strips.corners.get(ti).copied().flatten().zip(strips.widths.get(f));
-        let slot = places.and_then(|(_, width)| {
-            *slots.entry(*f).or_insert_with(|| {
-                let palette = std::sync::Arc::make_mut(&mut sc.palette);
-                let slot = palette.own_entry(col)?;
-                palette.set_material(
-                    slot,
-                    crate::gpu::Material {
-                        strip: Some(look.shader_numbers(*width, strips.length, Some([col[0], col[1], col[2]]))),
-                        ..Default::default()
-                    },
-                );
-                Some(slot)
-            })
-        });
-        for (k, v) in t.iter().enumerate() {
-            let i = *v as usize;
-            let (Some(p), Some(n)) = (m.positions.get(i), m.normals.get(i)) else { continue };
-            match (places.and_then(|(at, _)| at.get(k).copied()), slot) {
-                (Some(at), Some(slot)) => sc.tri_strip(p.to_f32(), n.to_f32(), slot, crate::gpu::strip_value(at)),
-                _ => sc.tri(p.to_f32(), n.to_f32(), plain),
-            }
-        }
-    }
 }
 
 /// Each vertex (position, normal) of the triangles of `m` whose face `takes` accepts.
@@ -11881,14 +11925,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     let f = f as usize;
                     hovered_faces.contains(&f) && selected_faces.is_none_or(|s| !s.contains(&f))
                 };
-                match bead_look(app, &b.name).filter(|_| bead) {
-                    // a lit bead keeps its process's texture
-                    Some(look) => {
-                        let strips = app.viewport.bead_strips.of(app, &b.name, &lit, look.puddles.is_some());
-                        bead_tris(&mut feedback, &lit, &strips, hover_col, &look, keeps);
-                    }
-                    None => mesh_tris(&mut feedback, &lit, hover_col, true, keeps),
-                }
+                // (a lit bead's process texture is the model's picture over it: it shows on top)
+                mesh_tris(&mut feedback, &lit, hover_col, true, keeps);
             }
         }
         // A whole body's edges: the model's own lines, drawn again (see `highlight_edges`).
@@ -12005,7 +12043,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                             let resolved = cached_appearance(app, doc, b);
                             let base = resolved.component.or(resolved.body).unwrap_or(Tokens::get().body);
                             for &f in patch.iter().filter(|f| !face_selected(**f)) {
-                                let c = resolved.face_looks.get(&f).map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]));
+                                let c = resolved.face_looks.get(&f).map_or(base, look_color);
                                 face_tris(
                                     &mut feedback,
                                     &lit,
@@ -12213,6 +12251,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
 /// (`drag_layer::free_for_preview`).
 pub(crate) fn preview_layer_free(app: &SolveApp) -> bool {
     drag_layer::free_for_preview(app)
+}
+
+/// The colour of a face's own look.
+fn look_color(look: &solidcraft_engine::doc::appearance::Look) -> Color32 {
+    Color32::from_rgb(look.color[0], look.color[1], look.color[2])
 }
 
 /// A body's display colour (appearance, material or imported colour), if it has one.
@@ -12955,10 +12998,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         match app.viewport.scene_slot() {
             // A tile is its own paint callback: it does not go through the blur's source.
             Some(slot) => {
-                painter.add(egui_wgpu::Callback::new_paint_callback(paint, solidcraft_viewport_egui::TileCallback(slot, frame)));
+                painter.add(solidcraft_viewport_egui::paint_callback(paint, solidcraft_viewport_egui::TileCallback(slot, frame)));
             }
             None => {
-                painter.add(egui_wgpu::Callback::new_paint_callback(rect, ViewportCallback(frame)));
+                painter.add(solidcraft_viewport_egui::paint_callback(rect, ViewportCallback(frame)));
             }
         }
 
@@ -14606,7 +14649,7 @@ fn usage_notice_pending(_app: &SolveApp) -> bool {
 pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Rect, readout: Option<Rect>) -> Vec<Rect> {
     app.record_viewport_module(ui.ctx(), "notices");
 
-    if app.computing_since().is_none() {
+    if app.computing_shown_since().is_none() {
         app.notice_frame.dismissed_computing = None;
     }
     let placement_hint = app.tool.as_ref().is_some_and(|tool| matches!(tool.cmd, "canvas.insert" | "canvas.decal"));
@@ -14617,7 +14660,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
     // toast and the agent's chip — where it has rows and room to draw them. A panel that cannot
     // fit must not take away the only control the toast and the chip still give.
     let panel = app.preferences.operations_panel && app.operations.rect.is_some();
-    let computing_since = app.computing_since().filter(|_| !panel);
+    let computing_since = app.computing_shown_since().filter(|_| !panel);
     let agent_computing = app.agent_computing().is_some() && !panel;
     // weld beads built off the window thread after a change: the welds drawn meanwhile are the old ones
     let welds_rebuilding = computing_since.is_none() && app.session.weld_beads_building();
@@ -14929,6 +14972,13 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         let off = |k: &str| app.ui.pick_off.iter().any(|x| x == k);
         let (selected_splines, _) = selected_spline_handles(&ss.sketch, &app.session.selection);
         let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
+        // Delete takes a point's curves with it. A window or lasso must leave a point out
+        // if it leaves any of those curves out (#33163). With curves filtered out the user
+        // is picking points directly, as in a dialog that asks for points. A hidden curve
+        // (construction geometry switched off) cannot be taken at all, so its points stay
+        // pickable as before.
+        let whole_curves = app.dialog.is_none() && !bx.crossing && !off("sketch_points");
+        let mut points_on_missed_curves = std::collections::HashSet::new();
         for (i, c) in ss.sketch.curves.iter().enumerate().filter(|_| !off("sketch") && !off("sketch_curves")) {
             if accepts
                 .is_some_and(|a| a & crate::selection::CURVES == 0 && (a & crate::selection::AXES == 0 || !matches!(c.kind, CurveKind::Line { .. })))
@@ -14941,6 +14991,8 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             }
             if box_takes_curve(app, ss, i, proj, &bx, selected_handle) {
                 out.push(Sel::SketchCurve { id: c.id.clone(), sketch: None });
+            } else if whole_curves {
+                points_on_missed_curves.extend(c.kind.point_ids());
             }
         }
         // Its 3D lines, arcs and splines, as a click takes them (window: wholly on screen and
@@ -14958,6 +15010,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         for (i, p) in ss.sketch.points.iter().enumerate().filter(|_| !off("sketch") && !off("sketch_points")) {
             if accepts.is_none_or(|a| a & crate::selection::SKETCH_POINTS != 0)
                 && i != 0
+                && !points_on_missed_curves.contains(&i)
                 && visible.takes(p)
                 && bx.takes(&to2(&[ss.plane.to_world(p.pos)]))
             {
@@ -15607,11 +15660,24 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
     }
     // No dot on a vertex of a body at 0%, which is not drawn.
     if let Some(items) = highlighted.as_deref() {
+        let preview_cloud = app.dialog.as_ref().and_then(|d| {
+            let crate::dialogs::Kind::ScanAlign(form) = &d.kind else { return None };
+            let source = app.session.doc.point_clouds.iter().find(|c| Some(c.id) == form.target_cloud)?;
+            match crate::point_clouds::previewed(app, source) {
+                std::borrow::Cow::Owned(cloud) => Some(cloud),
+                std::borrow::Cow::Borrowed(_) => None,
+            }
+        });
         for x in items {
-            if let Sel::Vertex { point, .. } | Sel::PointCloudPoint { point, .. } = x
-                && !matches!(x, Sel::Vertex { body, .. } if app.display_opacity(body) <= 0.0)
-                && let Some(p) = proj.to_screen(*point)
-            {
+            let point = match x {
+                Sel::Vertex { body, point } if app.display_opacity(body) > 0.0 => Some(*point),
+                Sel::PointCloudPoint { cloud, index, point } => match &preview_cloud {
+                    Some(c) if c.id == *cloud => c.world_point(*index),
+                    _ => Some(*point),
+                },
+                _ => None,
+            };
+            if let Some(p) = point.and_then(|point| proj.to_screen(point)) {
                 painter.circle(p, 4.0, t.sel_vertex, Stroke::new(1.5, t.sel_edge));
             }
         }
@@ -16446,48 +16512,19 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                 return;
             };
             let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
-            let orbit = crate::navigation_bar_view::canvas_caps(app).orbit;
+            let style = crate::view_gizmo::style(app);
+            // A small window's view shows the navigator only while it takes a third of its shorter side.
+            let fits =
+                crate::small_window::navigator_shown(ctx.content_rect().size(), crate::shell::panel_bounds(app, rect).size(), axis_view_size(style));
+            let axis = crate::navigation_bar_view::canvas_caps(app).orbit && fits;
             let position = app.preferences.navigator_position;
             let (usable, full) = usable;
             let layout = if app.viewport.card {
-                crate::viewport_layout::Layout::host_with_axis_at(
-                    rect,
-                    &usable,
-                    crate::view_gizmo::style(app),
-                    position,
-                    egui::Vec2::ZERO,
-                    navigation,
-                    orbit,
-                )
+                crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, style, position, egui::Vec2::ZERO, navigation, axis)
             } else if let Some(confirm) = app.viewport.host_confirm {
-                crate::viewport_layout::Layout::host_with_retained_confirm_at(
-                    rect,
-                    &usable,
-                    crate::view_gizmo::style(app),
-                    position,
-                    confirm,
-                    navigation,
-                    orbit,
-                )
-            } else if orbit {
-                crate::viewport_layout::Layout::host_at(
-                    rect,
-                    &usable,
-                    crate::view_gizmo::style(app),
-                    position,
-                    crate::view_confirm::size(app),
-                    navigation,
-                )
+                crate::viewport_layout::Layout::host_with_retained_confirm_at(rect, &usable, style, position, confirm, navigation, axis)
             } else {
-                crate::viewport_layout::Layout::host_with_axis_at(
-                    rect,
-                    &usable,
-                    crate::view_gizmo::style(app),
-                    position,
-                    crate::view_confirm::size(app),
-                    navigation,
-                    false,
-                )
+                crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, style, position, crate::view_confirm::size(app), navigation, axis)
             };
             let layout = if position == crate::prefs::NavigatorPosition::TopRight {
                 let beside = crate::shell::navigator_clears(app).into_iter().reduce(|a, b| if b.left() < a.left() { b } else { a });
@@ -17050,6 +17087,66 @@ mod tests {
         box_select(&mut h.app, &proj, BoxSel::from_drag(screen(97.0, 3.0), screen(113.0, -3.0)), false, true);
         assert_eq!(h.app.session.selection, [Sel::ExternalSketchCurve { sketch, id }]);
         assert_eq!(crate::brush_3d::copy_strokes(&h.app).unwrap()[0].points, [[100.0, 0.0, 0.0], [110.0, 0.0, 0.0]]);
+    }
+
+    /// #33163: a window around one end of a line must not let Delete take the line.
+    #[test]
+    fn sketch_window_leaves_a_partial_line_but_takes_a_standalone_point() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let sid = h.app.session.active_sketch.unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,10],[50,10]],"infer":false})).unwrap();
+        h.app.run("sketch.point", json!({"point":[15,20],"id":"solo"})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[30,15,0],"distance":200}));
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let screen = |x, y| proj.to_screen(Vec3::new(x, y, 0.0)).unwrap();
+        let (a, b) = (screen(5.0, 15.0), screen(20.0, 5.0));
+        box_select(&mut h.app, &proj, BoxSel::from_drag(a, b), false, true);
+        assert!(h.app.session.selection.is_empty(), "the end alone does not take the line");
+        box_select(&mut h.app, &proj, BoxSel::lasso(&[a, pos2(b.x, a.y), b, pos2(a.x, b.y)]), false, true);
+        assert!(h.app.session.selection.is_empty(), "a lasso also needs the whole line");
+
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(5.0, 25.0), b), false, true);
+        assert_eq!(h.app.session.selection, [Sel::SketchPoint { id: "solo".into() }]);
+        delete_selection(&mut h.app);
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        assert!(sk.point_index("solo").is_none());
+        assert_eq!(sk.curves.len(), 1);
+        let line = Sel::SketchCurve { id: sk.curves[0].id.clone(), sketch: None };
+
+        box_select(&mut h.app, &proj, BoxSel::from_drag(b, a), false, true);
+        assert!(h.app.session.selection.contains(&line), "crossing still takes the line");
+        h.app.ui.pick_off.push("sketch_curves".into());
+        box_select(&mut h.app, &proj, BoxSel::from_drag(a, b), false, true);
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchPoint { .. }]), "explicit point selection");
+    }
+
+    #[test]
+    fn sketch_window_keeps_a_shared_end_and_a_circle_centre_with_their_unpicked_curves() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let sid = h.app.session.active_sketch.unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,10],[20,10],[50,10]],"infer":false})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center":[15,30],"radius":10,"id":"ring"})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[25,20,0],"distance":200}));
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let screen = |x, y| proj.to_screen(Vec3::new(x, y, 0.0)).unwrap();
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        let first = Sel::SketchCurve { id: sk.curves[0].id.clone(), sketch: None };
+        let end = Sel::SketchPoint { id: sk.points[sk.curves[0].kind.ends().unwrap().0].id.clone() };
+        let other = sk.curves[1].id.clone();
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(7.0, 35.0), screen(23.0, 5.0)), false, true);
+        assert_eq!(h.app.session.selection, [first, end]);
+        delete_selection(&mut h.app);
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        assert_eq!(sk.curves.len(), 2);
+        assert!(sk.curve_index(&other).is_some());
+        assert!(sk.curve_index("ring").is_some());
+
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(1.0, 45.0), screen(30.0, 15.0)), false, true);
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchCurve { .. }, Sel::SketchPoint { .. }]));
     }
 
     /// #24178: a box in the sketch being edited takes its 3D lines and arcs as it takes the
@@ -21314,7 +21411,6 @@ mod tests {
             shaded_bead: false,
             running_on: Default::default(),
             values: None,
-            strips: None,
             triangle_edge: None,
         };
         let lines = |d: &BodyDraw| {
@@ -21408,7 +21504,6 @@ mod tests {
             shaded_bead: false,
             running_on: Default::default(),
             values: None,
-            strips: None,
             triangle_edge: None,
         };
         let build = |d: &BodyDraw, out: &mut crate::gpu::BlockBuilder| d.build(out, true, false, false, false);
@@ -25431,7 +25526,11 @@ mod tests {
     }
 
     /// W73: a weld bead's faces along its run are drawn with its process's texture, its ends
-    /// too; not with the preference off.
+    /// too; not with the preference off. The texture is a picture over the bead's triangles
+    /// (`GpuScene::images`, laid the way a decal is), so "every face textured" is every triangle
+    /// of the beads' meshes in a picture's region: one region triangle per mesh triangle on a
+    /// face along the run, and with the ends too that is all of them. (It counted a palette
+    /// material per face when the face shaders drew the texture.)
     #[test]
     fn a_weld_bead_is_drawn_with_its_process_s_texture() {
         let mut h = crate::scenario::Harness::new();
@@ -25447,9 +25546,11 @@ mod tests {
         };
         let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
         h.app.run("weld.create", json!({"weld_type":"fillet","process":"135","size":{"a":4},"picks":{"line":line}})).unwrap();
-        let textured = |app: &SolveApp| build_scene(app).palette.materials().iter().filter(|m| m.strip.is_some()).count();
+        let textured =
+            |app: &SolveApp| build_scene(app).images.iter().filter(|i| i.tiled).map(|i| i.region.as_ref().map_or(0, |r| r.len())).sum::<usize>();
         let key = scene_key(&h.app);
-        let faces: usize = crate::open_meshing::shown_world(&h.app).bodies.iter().skip(2).map(|b| b.body.face_count()).sum();
+        let faces: usize = crate::open_meshing::shown_world(&h.app).bodies.iter().skip(2).map(|b| drawn_mesh(&h.app, b).triangles.len()).sum();
+        assert!(faces > 0);
         let drawn = textured(&h.app);
         assert!(drawn == faces, "{drawn} of {faces} faces: the ends too");
         h.app.preferences.process_textures = false;
@@ -25472,7 +25573,7 @@ mod tests {
         h.frames(6);
         let beads = crate::open_meshing::shown_world(&h.app).bodies.iter().skip(2).map(|b| b.name.clone()).collect::<Vec<_>>();
         assert!(!beads.is_empty() && beads.iter().all(|name| crate::dialogs_weld::is_preview(&h.app, name)), "{beads:?}");
-        let looks = |app: &SolveApp| build_scene(app).palette.materials().iter().filter_map(|m| m.strip).collect::<Vec<_>>();
+        let looks = |app: &SolveApp| build_scene(app).images.iter().map(|i| i.id).collect::<Vec<_>>();
         let before = looks(&h.app);
         let Some(crate::dialogs::Kind::Weld(state)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the Weld panel is open") };
         state.panel.process = "141".into();

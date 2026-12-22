@@ -676,6 +676,9 @@ exists is ignored, and the dialog opens in the folder you used last. The web app
 browser, so it has no folder settings. The control channel sets them with
 `ui.prefs {"designs_folder": "/home/sam/Designs", "exports_folder": "/home/sam/Prints"}`.
 
+When **Save As** can't write to the folder you chose, the message names another one to try: your
+Designs folder, or your home folder. SolidCraft doesn't remember the folder that refused the save.
+
 ## Design properties
 
 **File → Design Properties…** (also under **Document Settings** in the Browser, and on the
@@ -883,10 +886,16 @@ unselected region or removes a selected one without making a duplicate row.
 Shift-click follows the shared selection setting: when Shift is set to add only,
 it adds an unselected region and leaves a selected region in the list.
 
-The tolerance slider adjusts all selected regions together. Newly added
+By default, the tolerance slider adjusts all selected regions together. Newly added
 regions inherit the current tolerance. Selecting a row or its numbered marker in the card highlights that
 region without changing the tolerance or the slider's shared scope.
-To adjust the shared tolerance from the image, tick **Adjust tolerance with
+
+Turn on **Set tolerance per region** to adjust one region at a time. Select a row
+and check the region number next to the slider. Each additional region starts
+at 20%. Turn the option off to apply the active region's value to all selected
+regions. The next time you open the card, the slider is shared again.
+
+To adjust the same value as the slider from the image, tick **Adjust tolerance with
 Alt/Option + wheel** in Trace Region. With a region selected, turn the wheel
 slowly for 0.01 percentage-point steps, or faster for larger changes. The
 setting is remembered. It starts off, so Alt/Option + wheel zooms as usual.
