@@ -748,6 +748,11 @@ fn the_profiles_schema_matches_the_contract() {
     ] {
         assert_eq!(conforms(root, node, &v), accepted(&v), "{v}");
     }
+    for count in [0, 133, 1024, 1025] {
+        let v = json!({"type":"sided_curves", "loops":vec![json!([{"curve":"c1","side":"inside"}]); count]});
+        assert_eq!(accepted(&v), (1..=1024).contains(&count), "{count} sided profiles");
+        assert_eq!(conforms(root, node, &v), accepted(&v), "{count} sided profiles");
+    }
     // An index is bounded to what the helper reads as a u64. (`conforms` refuses 2^64 above on
     // type alone, so the bound itself is checked here.)
     let index = |b: &Value| b.get("type") == Some(&json!("integer"));

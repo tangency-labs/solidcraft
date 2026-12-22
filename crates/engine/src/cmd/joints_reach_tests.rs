@@ -1506,3 +1506,16 @@ fn joint_value_frames_on_the_design_do_not_rebuild_readers_and_the_ui_release_do
     run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 2}));
     assert!((reader(&s) - 16.0 * 3.0).abs() < 1e-6, "{}", reader(&s));
 }
+
+/// The check that refuses a conflicting parameter edit before the rebuild leaves out what reads a
+/// named joint value, straight or through a parameter: the joints are not solved yet, so the
+/// value it would read may be the old one.
+#[test]
+fn joint_value_readers_are_not_checked_before_the_joints_are_solved() {
+    let mut s = rail_and_reader();
+    run(&mut s, "parameters.add", json!({"name": "twice", "expression": "slide * 2"}));
+    run(&mut s, "parameters.add", json!({"name": "plain", "expression": "7 mm"}));
+    let affected = crate::driven_affected_params(&s.doc);
+    assert!(affected.contains("slide") && affected.contains("twice"), "{affected:?}");
+    assert!(!affected.contains("plain"), "{affected:?}");
+}
