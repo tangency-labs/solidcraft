@@ -35499,10 +35499,10 @@ fn chamfer_with(
     Ok(match side {
         Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, flip) {
             // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
-            // the blend (status 1001, `SM_ERR`) instead of refusing it as too large (#18545):
-            // where a smaller scale of its sizes builds, it is refused naming that scale. The
-            // status is read from the wrapper's error, never from the words (#25053).
-            Err(e) if e.wrapper_status() == Some(1001) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            // the blend as an operation instead of refusing it as too large (#18545): where a
+            // smaller scale of its sizes builds, it is refused naming that scale. The cause is
+            // read from the wrapper's error, never from the words (#25053).
+            Err(e) if e.wrapper_operation_failed() && EVAL_VALIDATION.get() != kernel::Validation::Off => {
                 if fit_left_to_certified_run() {
                     return Err(e.into());
                 }
@@ -35554,10 +35554,10 @@ fn chamfer_with(
                 return Err(with_largest_fit(why, "distance", || kernel::chamfer_max_why(b, edges, d, hint)).into());
             }
             // As the two-sided chamfer above: an equal chamfer wider than a face beside its edge
-            // (a window's rim in a wall thinner than the chamfer) can fail inside the blend, status
-            // 1001, naming no size (#12906). Where a smaller distance builds, it is refused as
+            // (a window's rim in a wall thinner than the chamfer) can fail inside the blend,
+            // naming no size (#12906). Where a smaller distance builds, it is refused as
             // too large naming that distance; where none does, the failure stands.
-            Err(e) if e.wrapper_status() == Some(1001) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            Err(e) if e.wrapper_operation_failed() && EVAL_VALIDATION.get() != kernel::Validation::Off => {
                 if fit_left_to_certified_run() {
                     return Err(e.into());
                 }

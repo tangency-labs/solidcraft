@@ -3859,16 +3859,16 @@ mod tests {
     }
 
     /// A failed call of the solidcore wrapper keeps the wrapper's error whole, next to the call,
-    /// also with a tangent chain said after it, and the status it stands for is read from that
-    /// error's fields: exactly the errors whose words name status 1001 stand for 1001, so the
-    /// chamfer's scale search starts where its match on the words started. Words alone stand for
-    /// no status, also the wrapper's free text: a call that is not a blend words a solidcore-ops
+    /// also with a tangent chain said after it, and whether the operation failed is read from that
+    /// error's cause: true of exactly the errors whose words name status 1001, so the chamfer's
+    /// scale search starts where its match on the words started. Words alone say nothing of the
+    /// cause, also the wrapper's free text: a call that is not a blend words a solidcore-ops
     /// status in it where the kernel gives no statement (#25053).
     #[test]
-    fn a_failed_wrapper_call_keeps_its_error_and_its_status_by_type() {
+    fn a_failed_wrapper_call_keeps_its_error_and_its_cause_by_type() {
         const CALL: &str = "SMLib chamfer: operation";
         let text = crate::smlib_error(CALL, solidcraft_smlib::Error::Solidcore("smlib_copy: solidcore failed (status 1001)".into()));
-        assert_eq!(text.wrapper_status(), None);
+        assert!(!text.wrapper_operation_failed());
         for e in wrapper_errors() {
             let made = crate::smlib_error(CALL, e.clone());
             if let solidcraft_smlib::Error::Internal(_) = e {
@@ -3892,11 +3892,11 @@ mod tests {
                 "{continued:?}"
             );
             for err in [&made, &continued] {
-                assert_eq!(err.wrapper_status() == Some(1001), err.to_string().contains("(status 1001)"), "{err:?}");
+                assert_eq!(err.wrapper_operation_failed(), err.to_string().contains("(status 1001)"), "{err:?}");
                 assert_eq!(err.failed_words().map(|w| format!("the operation failed: {w}")), Some(err.to_string()));
             }
         }
-        assert_eq!(KernelError::Failed("SMLib chamfer: operation: the blend failed (status 1001): x".into()).wrapper_status(), None);
+        assert!(!KernelError::Failed("SMLib chamfer: operation: the blend failed (status 1001): x".into()).wrapper_operation_failed());
     }
 
     /// The integral of `f` over `[0, b]` (Simpson).
@@ -4019,7 +4019,7 @@ mod tests {
     }
 
     /// A blend carried on past its flat face that fails at a step with a failed call of the
-    /// solidcore wrapper keeps that call's error, and its status, after the step: the same words
+    /// solidcore wrapper keeps that call's error, and its cause, after the step: the same words
     /// as before it was kept. A step whose words lost their fit note, or that failed otherwise,
     /// fails in words (#25053).
     #[test]
@@ -4034,11 +4034,11 @@ mod tests {
         let why = step.failed_words().unwrap();
         let failed = carried_on_failure((WHAT, why.clone(), Some(step)));
         assert_eq!(failed.to_string(), said(&why));
-        assert_eq!(failed.wrapper_status(), Some(1001));
+        assert!(failed.wrapper_operation_failed());
         let noted = with_continuation(crate::smlib_error("SMLib boolean: union", solidcraft_smlib::Error::Status(1001)), Some(Vec3::ZERO));
         let why = noted.failed_words().unwrap();
         let failed = carried_on_failure((WHAT, why.clone(), Some(noted)));
-        assert_eq!((failed.to_string(), failed.wrapper_status()), (said(&why), Some(1001)));
+        assert_eq!((failed.to_string(), failed.wrapper_operation_failed()), (said(&why), true));
         let fit = solidcraft_smlib::Error::Solidcore("blend: the round is too large; the largest radius that fits is 2 mm".into());
         let step = crate::smlib_error("SMLib fillet: operation", fit);
         let why = without_fit_note(&step.failed_words().unwrap());
