@@ -448,8 +448,8 @@ pub enum WallError {
 /// # Errors
 ///
 /// [`WallError::Free`] where the free solve itself fails; [`WallError::Unsupported`] where
-/// the guide's own geometry is not usable; [`WallError::Unsettled`] where the resting
-/// interval does not settle. A cable that falls short comes back [`ShapeError::TooShort`]
+/// the guide's geometry is unusable or no resting interval fits the given length.
+/// A cable that falls short comes back [`ShapeError::TooShort`]
 /// wrapped in [`WallError::Free`] with the deficit, the reference's own measure.
 pub fn shape_along_guide(
     anchors: &[ShapeAnchor],
@@ -501,7 +501,7 @@ pub fn shape_along_guide(
     let block = run(&free);
     let surface = RestingSurface::guide(profile);
     let interval_gate = -ARC_TOL;
-    if let Some((shape, contact)) = resting_interval_on(anchors, lengths, &surface, seed, &free, &block, interval_gate, options) {
+    if let Some(Interval::Stretch(shape, contact)) = resting_interval_on(anchors, lengths, &surface, seed, &free, &block, interval_gate, options) {
         return Ok(WallShape { shape, contact: Some(contact) });
     }
     // The interval collapsed or could not be held: a cable that only touches the guide -
@@ -580,10 +580,10 @@ pub fn shape_along_guide(
             break;
         }
     }
-    if best.2 > total + 1e-7 * total.max(1.0) {
+    if best.2.is_finite() && best.2 > total + 1e-7 * total.max(1.0) {
         return Err(WallError::Free(ShapeError::TooShort { first: 0, last: 0, deficit_mm: best.2 - total }));
     }
-    Err(WallError::Unsettled { iterations: options.max_iterations, residual_mm: 0.0 })
+    Err(WallError::Unsupported("no resting interval was found on the guide that fits the cable length"))
 }
 
 /// Solve the cable's shape through `anchors`, holding `lengths` (one a span; across a sliding
@@ -816,6 +816,13 @@ impl RestingSurface {
     }
 }
 
+/// A search that narrowed the landing to a touch is distinct from one that
+/// found no candidate at all (`None`). Only a stretch supplies a shape.
+enum Interval {
+    Stretch(Shape, WallContact),
+    Collapsed,
+}
+
 fn resting_interval(
     anchors: &[ShapeAnchor],
     lengths: &[f64],
@@ -824,7 +831,7 @@ fn resting_interval(
     free: &Shape,
     block: &WallOn,
     options: ShapeOptions,
-) -> Option<(Shape, WallContact)> {
+) -> Option<Interval> {
     // A wall's own gate: the node spacing's own scale. A landing's bulge sits under it
     let gate = -ARC_TOL;
     // The surface by the wall's own variant - a plane's line, a cylinder's arc - the
@@ -946,7 +953,7 @@ fn resting_interval_on(
     block: &WallOn,
     gate: f64,
     options: ShapeOptions,
-) -> Option<(Shape, WallContact)> {
+) -> Option<Interval> {
     if anchors.len() != 2 || lengths.len() != 1 {
         return None;
     }
@@ -1130,7 +1137,7 @@ fn resting_interval_on(
     // least-energy landing, the wall barely taken - and the touch is the chase's own case,
     // answered there. Not an interval pretending to be one.
     if wall_len < 0.5 {
-        return None;
+        return Some(Interval::Collapsed);
     }
     let free_len = total - wall_len;
     let anchors3 = [
@@ -1200,7 +1207,10 @@ fn resting_interval_on(
     let first = f1.points.len() - 1;
     let last = first + path.len() - 1;
     let span = SpanShape::from_points(total, points)?;
-    Some((Shape { spans: vec![span], energy: sh.energy, iterations: sh.iterations, taut: sh.taut }, WallContact { span: block.span, first, last }))
+    Some(Interval::Stretch(
+        Shape { spans: vec![span], energy: sh.energy, iterations: sh.iterations, taut: sh.taut },
+        WallContact { span: block.span, first, last },
+    ))
 }
 
 fn tied(
@@ -1220,8 +1230,11 @@ fn tied(
     let wall = wall.cloned();
     let mut held: Option<(Wall, WallOn)> = None;
     // The wall's own measure of a crossing: a node under the surface by more than rounding.
-    let tol = -1e-7 * cable_scale(lengths);
-    let pull = 1e-9 * cable_scale(lengths);
+    let length = cable_scale(lengths);
+    let tol = -1e-7 * length;
+    // The multiplier prices clearance (mm) in bending energy (1/mm).
+    // Treat λL² ≤ 1e-9 as non-pulling at any cable scale.
+    let pull = 1e-9 / (length * length);
     // A free shape given in (already solved, sliding anchors' lengths shared out): where it
     // dips under the wall, hold the dipping node; where it does not, it stands as it is.
     if let (Some(wall), Some(given)) = (&wall, &free) {
@@ -1237,6 +1250,7 @@ fn tied(
         (Some(wall), Some(free)) => crossing_run(free, wall, tol),
         _ => None,
     };
+    let mut touch_crosses = false;
     for round in 0..48 {
         let seed = free.as_ref().or(seed);
         let problem = match Problem::new(anchors, lengths, seed, options, held.clone()) {
@@ -1249,26 +1263,22 @@ fn tied(
         let solved = match problem.solve(&mut state, options.max_iterations) {
             Ok(iterations) => problem.shape(&state, iterations),
             Err(ShapeError::Unsettled { iterations, residual_mm }) if free.is_some() => {
-                // A hold that cannot settle at this size may be the stretch's own answer:
-                // the cable would lie along the wall between the crossing block's ends, so
-                // hold those — once, on top of what failed. A set that cannot settle either
-                // is the pose's failure, said as one.
-                let Some((wall, on)) = &held else { return Ok(TiedOutcome::Unsettled { iterations, residual_mm }) };
-                // A hold the node-granular chase cannot keep: the stretch's own resting
-                // answer first - the wall's path between two lift-off points - and the
-                // crossing block's ends only where that cannot.
-                if let Some(free) = free.as_ref()
-                    && let Some(block) = &block
-                    && let Some((shape, contact)) = resting_interval(anchors, lengths, wall, seed, free, block, options)
-                {
-                    return Ok(TiedOutcome::Solved(shape, Some(contact)));
-                }
-                if let Some(run) = crossing_run(free.as_ref().unwrap(), wall, tol)
-                    && (run.first(), run.last()) != (on.first(), on.last())
-                {
-                    // The crossing block's ends alone: the resting answer's own hold.
-                    held = Some((*wall, run));
-                    continue;
+                // Never read a shape or reactions from the unfinished iterate. Try
+                // the independent interval solve, then the block's ends if different.
+                if let (Some((wall, on)), Some(free), Some(run)) = (&held, &free, &block) {
+                    match resting_interval(anchors, lengths, wall, seed, free, run, options) {
+                        Some(Interval::Stretch(shape, contact)) => return Ok(TiedOutcome::Solved(shape, Some(contact))),
+                        _ if (run.first(), run.last()) != (on.first(), on.last()) => {
+                            held = Some((*wall, run.clone()));
+                            continue;
+                        }
+                        // The settled touch still crossed the wall, yet the search
+                        // narrowed the interval below the minimum stretch width.
+                        Some(Interval::Collapsed) if touch_crosses => {
+                            return Ok(TiedOutcome::Refused("the cable would take the wall along a stretch the hold cannot keep"));
+                        }
+                        _ => {}
+                    }
                 }
                 return Ok(TiedOutcome::Unsettled { iterations, residual_mm });
             }
@@ -1325,6 +1335,7 @@ fn tied(
                 Some((span, node, _))
                     if span == on.span && block.as_ref().is_some_and(|b| b.span == span && node >= b.first() && node <= b.last()) =>
                 {
+                    touch_crosses |= !on.is_stretch();
                     // A chase that runs past its patience is the deep stretch's own answer:
                     // the cable lies along the wall between the crossing block's ends — hold
                     // those, not one dipper more.
@@ -1358,7 +1369,8 @@ fn tied(
                     // same pose answer two ways, cold and seeded.)
                     if let Some(free_ref) = free.as_ref()
                         && let Some(block_ref) = block.as_ref()
-                        && let Some((rested, contact)) = resting_interval(anchors, lengths, &wall, seed, free_ref, block_ref, options)
+                        && let Some(Interval::Stretch(rested, contact)) =
+                            resting_interval(anchors, lengths, &wall, seed, free_ref, block_ref, options)
                     {
                         return Ok(TiedOutcome::Solved(rested, Some(contact)));
                     }
@@ -1385,7 +1397,8 @@ fn tied(
                             if bowed
                                 && let Some(free_ref) = free.as_ref()
                                 && let Some(block_ref) = block.as_ref()
-                                && let Some((rested, contact)) = resting_interval(anchors, lengths, &wall, seed, free_ref, block_ref, options)
+                                && let Some(Interval::Stretch(rested, contact)) =
+                                    resting_interval(anchors, lengths, &wall, seed, free_ref, block_ref, options)
                                 && rested.energy < solved.energy
                             {
                                 return Ok(TiedOutcome::Solved(rested, Some(contact)));
@@ -1402,7 +1415,7 @@ fn tied(
     // the wall's path between two lift-off points, a formulation the node-held set cannot
     // carry (its rows near dependent at the answer) but this can.
     if let (Some(wall), Some(free), Some(block)) = (&wall, &free, &block)
-        && let Some((shape, contact)) = resting_interval(anchors, lengths, wall, seed, free, block, options)
+        && let Some(Interval::Stretch(shape, contact)) = resting_interval(anchors, lengths, wall, seed, free, block, options)
     {
         return Ok(TiedOutcome::Solved(shape, Some(contact)));
     }
@@ -1964,6 +1977,18 @@ impl Problem {
         (h, g, a)
     }
 
+    /// Damping can make a Newton step arbitrarily small without balancing the cable.
+    /// Check the undamped KKT equation at the returned directions, using all rows
+    /// (including end tangencies). Each component of ∇E + Aᵀλ must be within 1e-9
+    /// of the bending stiffness. `tied` releases pulling nodes before reporting contact.
+    fn stationary(&self, st: &State, lambda: &[f64], stiffness: f64) -> bool {
+        let (_, g, a) = self.model(st);
+        g.iter().enumerate().all(|(i, gradient)| {
+            let reaction: f64 = lambda.iter().enumerate().map(|(r, l)| a[r * self.unknowns + i] * l).sum();
+            (gradient + reaction).abs() <= 1e-9 * stiffness
+        })
+    }
+
     /// Newton's method on the stationarity of the energy with the closures held, every iterate
     /// projected back onto the closures so the line search compares energies alone. Newton's
     /// step goes to the nearest stationary point, which can be a saddle between two shapes; a
@@ -2042,17 +2067,12 @@ impl Problem {
                 step *= 0.5;
             }
             let Some(mut next) = accepted else {
-                // No downhill step the line search can take. A state that is feasible and
-                // whose whole cable stands clear of the wall is the answer, whatever the
-                // declaration missed — but a feasible state at the wrong set is not (the
-                // chase that grows the set must fail honestly to reach the end pair), so
-                // the set is certified too: no other node under the wall.
-                if self.feasible_and_clear(st, iteration) {
-                    return Ok(iteration);
-                }
+                // Projection can satisfy every constraint while the energy still falls.
+                // A stalled line search retries with damping, never declares convergence.
                 damping = (damping * 10.0).max(1e-6 * stiffness);
                 if damping > 1e8 * stiffness {
-                    break;
+                    let miss = c.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+                    return Err(ShapeError::Unsettled { iterations: iteration, residual_mm: miss });
                 }
                 continue;
             };
@@ -2073,7 +2093,7 @@ impl Problem {
                 damping = 0.0;
             }
             let miss = self.residual(st).iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-            if step == 1.0 && full_turn < 1e-10 && miss < 1e-9 * self.scale {
+            if step == 1.0 && full_turn < 1e-10 && miss < 1e-9 * self.scale && (self.wall.is_none() || self.stationary(st, lambda, stiffness)) {
                 if escapes < 6
                     && let Some(away) = self.downhill(st, stiffness)
                 {
@@ -2085,25 +2105,8 @@ impl Problem {
                 return Ok(iteration);
             }
         }
-        if self.feasible_and_clear(st, max_iterations) {
-            return Ok(max_iterations);
-        }
         let miss = self.residual(st).iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
         Err(ShapeError::Unsettled { iterations: max_iterations, residual_mm: miss })
-    }
-
-    /// Whether the state is feasible and the whole cable stands clear of the wall — the
-    /// state and its set certified together, the answer even where the declaration's own
-    /// criterion never fired. `false` without a wall (the free solve's declaration stands
-    /// as it is) or with any unheld node still under.
-    fn feasible_and_clear(&self, st: &State, iterations: usize) -> bool {
-        let Some((wall, _)) = &self.wall else { return false };
-        let miss = self.residual(st).iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-        if miss >= 1e-9 * self.scale {
-            return false;
-        }
-        let shape = self.shape(st, iterations);
-        deepest_crossing(&shape, wall).is_none_or(|(_, _, depth)| depth >= -1e-7 * self.scale)
     }
 
     /// Where `st` is a saddle rather than a least: a direction on the closures' surface along
@@ -2553,6 +2556,59 @@ mod tests {
     /// Every interior node's signed height over the wall.
     fn heights(sh: &Shape, wall: &Wall) -> Vec<f64> {
         sh.spans.iter().flat_map(|span| span.points.iter().skip(1).take(span.points.len().saturating_sub(2))).map(|p| wall.clearance(*p)).collect()
+    }
+
+    #[test]
+    fn capped_wall_solve_is_not_contact() {
+        let (anchors, lengths) = r20();
+        // Three steps settle the free quarter circle, but not the extra bend needed
+        // to clear the plane. Projection alone can already put the midpoint on it.
+        let wall = chord_wall(5.5);
+        let options = ShapeOptions { max_iterations: 3, ..ShapeOptions::default() };
+        let free = shape(&anchors, &lengths, None, options).unwrap();
+        assert!(heights(&free, &wall).iter().any(|h| *h < -0.2));
+        let pose = shape_with_wall(&anchors, &lengths, None, &wall, options);
+        assert!(matches!(pose, Err(WallError::Unsettled { iterations: 3, .. })), "{:?}", pose.map(|w| w.contact));
+    }
+
+    #[test]
+    fn a_projected_touch_still_needs_force_balance() {
+        let (anchors, lengths) = r20();
+        let options = ShapeOptions::default();
+        let wall = chord_wall(5.5);
+        let free = shape(&anchors, &lengths, None, options).unwrap();
+        let on = WallOn { span: 0, held: vec![options.segments / 2] };
+        let problem = Problem::new(&anchors, &lengths, Some(&free), options, Some((wall, on))).unwrap();
+        let mut st = problem.start(Some(&free));
+        let stiffness = 2.0 * options.segments as f64 / lengths[0];
+        let multipliers = |s: &State| [s.mu[0].x, s.mu[0].y, s.mu[0].z, s.reaction[0]];
+        // The first iterate already closes, clears the wall and has a pushing
+        // reaction. The gradient still says there is energy to lose.
+        assert!(matches!(problem.solve(&mut st, 1), Err(ShapeError::Unsettled { iterations: 1, .. })));
+        assert!(problem.residual(&st).iter().all(|v| v.abs() < 1e-8));
+        assert!(heights(&problem.shape(&st, 1), &wall).into_iter().all(|h| h > -1e-7));
+        assert!(st.reaction[0] < 0.0);
+        assert!(!problem.stationary(&st, &multipliers(&st), stiffness));
+        let before = problem.energy(&st);
+        problem.solve(&mut st, options.max_iterations).unwrap();
+        assert!(problem.energy(&st) < before);
+        assert!(problem.stationary(&st, &multipliers(&st), stiffness));
+    }
+
+    #[test]
+    fn a_guide_with_length_to_spare_but_no_landing_explains_why() {
+        // Both clamps are on the straight support. The 20 mm chord fits, but the
+        // first clamp directs the cable straight into the support.
+        let profile = GuideProfile { join: v(0.0, 0.0, 0.0), along: v(1.0, 0.0, 0.0), centre: v(0.0, -2.0, 0.0), radius: 2.0 };
+        let anchors = [
+            ShapeAnchor { direction: Some(v(0.0, -1.0, 0.0)), ..tied(v(-30.0, 0.0, 0.0)) },
+            ShapeAnchor { direction: Some(v(0.0, 1.0, 0.0)), ..tied(v(-10.0, 0.0, 0.0)) },
+        ];
+        let options = ShapeOptions { segments: 16, ..ShapeOptions::default() };
+        let free = shape(&anchors, &[24.0], None, options).unwrap();
+        assert!(profile.clearance(free.spans[0].points[1]) < -ARC_TOL);
+        let err = shape_along_guide(&anchors, &[24.0], None, profile, options).unwrap_err();
+        assert_eq!(err, WallError::Unsupported("no resting interval was found on the guide that fits the cable length"));
     }
 
     #[test]
@@ -3548,7 +3604,9 @@ pub fn shape_with_wall(
                     RestingSurface::plane(&wall, ends[0].point, ends[1].point, deepest).or_else(|| RestingSurface::cylinder(&wall, deepest));
                 if let Some(surface) = surface {
                     let gate = -ARC_TOL;
-                    if let Some((shape, contact)) = resting_interval_on(&ends, &[total], &surface, seed, &free, &block, gate, options) {
+                    if let Some(Interval::Stretch(shape, contact)) =
+                        resting_interval_on(&ends, &[total], &surface, seed, &free, &block, gate, options)
+                    {
                         // The assembled answer is the run's own single span; the block's
                         // span was the free solve's, a different counting.
                         return Ok(WallShape { shape, contact: Some(WallContact { span: 0, ..contact }) });
