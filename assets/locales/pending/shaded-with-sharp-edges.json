@@ -1,26 +1,58 @@
 {
   "ar": {
-    "navbar.style.shaded_with_sharp_edges": "مظلل مع الحواف الحادة"
+    "navbar.style.shaded_with_sharp_edges": "مظلل مع الحواف الحادة",
+    "prefs.faint_tangent_edges": "إظهار حواف التماس بلون خافت",
+    "prefs.faint_tangent_edges_help": "يظهر اتصال التدوير بالوجه المجاور بخط أفتح. تبقى الحواف الحادة كما هي.",
+    "prefs.tangent_edge_opacity": "عتامة الخط",
+    "prefs.tangent_edge_width": "عرض الخط"
   },
   "de": {
-    "navbar.style.shaded_with_sharp_edges": "Schattiert mit scharfen Kanten"
+    "navbar.style.shaded_with_sharp_edges": "Schattiert mit scharfen Kanten",
+    "prefs.faint_tangent_edges": "Tangentialkanten dezent anzeigen",
+    "prefs.faint_tangent_edges_help": "Zeigt den Übergang zwischen einer Rundung und der angrenzenden Fläche als dezente Linie. Scharfe Kanten bleiben unverändert.",
+    "prefs.tangent_edge_opacity": "Deckkraft",
+    "prefs.tangent_edge_width": "Linienbreite"
   },
   "en": {
-    "navbar.style.shaded_with_sharp_edges": "Shaded with sharp edges"
+    "navbar.style.shaded_with_sharp_edges": "Shaded with sharp edges",
+    "prefs.faint_tangent_edges": "Show faint tangent edges",
+    "prefs.faint_tangent_edges_help": "Draw a lighter line where a fillet meets an adjacent face. Sharp edges keep their usual appearance.",
+    "prefs.tangent_edge_opacity": "Line opacity",
+    "prefs.tangent_edge_width": "Line width"
   },
   "he": {
-    "navbar.style.shaded_with_sharp_edges": "מוצלל עם מקצועות חדים"
+    "navbar.style.shaded_with_sharp_edges": "מוצלל עם מקצועות חדים",
+    "prefs.faint_tangent_edges": "הצגת קצוות משיקים בקו חלש",
+    "prefs.faint_tangent_edges_help": "קו בהיר יותר יסמן את החיבור בין העיגול לפאה הסמוכה. קצוות חדים יישארו ללא שינוי.",
+    "prefs.tangent_edge_opacity": "אטימות הקו",
+    "prefs.tangent_edge_width": "רוחב הקו"
   },
   "ja": {
-    "navbar.style.shaded_with_sharp_edges": "鋭いエッジ付きシェーディング"
+    "navbar.style.shaded_with_sharp_edges": "鋭いエッジ付きシェーディング",
+    "prefs.faint_tangent_edges": "接線エッジを薄く表示",
+    "prefs.faint_tangent_edges_help": "フィレットと隣接面の境界を薄い線で表示します。鋭いエッジの表示は変わりません。",
+    "prefs.tangent_edge_opacity": "線の不透明度",
+    "prefs.tangent_edge_width": "線幅"
   },
   "ko": {
-    "navbar.style.shaded_with_sharp_edges": "날카로운 모서리 포함 음영"
+    "navbar.style.shaded_with_sharp_edges": "날카로운 모서리 포함 음영",
+    "prefs.faint_tangent_edges": "접선 모서리를 흐리게 표시",
+    "prefs.faint_tangent_edges_help": "필렛과 인접 면이 만나는 곳에 연한 선을 표시합니다. 날카로운 모서리의 모양은 유지됩니다.",
+    "prefs.tangent_edge_opacity": "선 불투명도",
+    "prefs.tangent_edge_width": "선 너비"
   },
   "vi": {
-    "navbar.style.shaded_with_sharp_edges": "Tô bóng có cạnh sắc"
+    "navbar.style.shaded_with_sharp_edges": "Tô bóng có cạnh sắc",
+    "prefs.faint_tangent_edges": "Hiện mờ các cạnh tiếp tuyến",
+    "prefs.faint_tangent_edges_help": "Dùng nét nhạt hơn ở chỗ mặt bo tròn tiếp xúc với mặt bên cạnh. Các cạnh sắc vẫn giữ nguyên.",
+    "prefs.tangent_edge_opacity": "Độ đục của nét",
+    "prefs.tangent_edge_width": "Độ rộng nét"
   },
   "zh": {
-    "navbar.style.shaded_with_sharp_edges": "带锐边着色"
+    "navbar.style.shaded_with_sharp_edges": "带锐边着色",
+    "prefs.faint_tangent_edges": "淡显相切边",
+    "prefs.faint_tangent_edges_help": "在圆角与相邻面的交界处显示较浅的线条。锐边的外观保持不变。",
+    "prefs.tangent_edge_opacity": "线条不透明度",
+    "prefs.tangent_edge_width": "线宽"
   }
 }

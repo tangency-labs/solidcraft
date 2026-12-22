@@ -229,6 +229,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         let _ = app.run("view.visual_style", json!({"style":style}));
                     }
                 });
+                if crate::viewport::ShadedEdges::from_style(app.ui.visual_style) == crate::viewport::ShadedEdges::Sharp {
+                    let response = setting::faint_tangent_edges(app, ui);
+                    crate::scenario::publish_target("prefs:faint_tangent_edges", response.rect);
+                    if app.preferences.faint_tangent_edges {
+                        setting::tangent_edge_width(app, ui);
+                        setting::tangent_edge_opacity(app, ui);
+                    }
+                }
                 ui_kit::row(ui, shadow_style, |ui| super::ground_shadow_selector(app, ui));
                 ui.add_enabled_ui(app.ui.perspective || app.ui.auto_ortho_faces, |ui| field_of_view_row(app, ui));
             });

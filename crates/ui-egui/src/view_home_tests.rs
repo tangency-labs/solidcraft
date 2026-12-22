@@ -336,6 +336,23 @@ fn navigation_bar_buttons_run_registered_commands() {
 }
 
 #[test]
+fn faint_tangent_edges_are_optional_and_keep_their_width_and_opacity() {
+    let mut h = crate::scenario::Harness::new();
+    assert!(!h.app.preferences.faint_tangent_edges);
+    let options = json!({"faint_tangent_edges":true,"tangent_edge_width":1.5,"tangent_edge_opacity":25.0});
+    let reply = h.call("ui.prefs", options);
+    assert_eq!(reply["ok"], true, "{reply}");
+    let mut restored = crate::SolveApp::new(Default::default(), Default::default());
+    restored.load_prefs(&h.app.prefs());
+    assert!(restored.preferences.faint_tangent_edges);
+    assert_eq!(restored.preferences.tangent_edge_width, 1.5);
+    assert_eq!(restored.preferences.tangent_edge_opacity, 25.0);
+    for bad in [json!({"tangent_edge_width":0.0}), json!({"tangent_edge_opacity":105.0})] {
+        assert_eq!(h.call("ui.prefs", bad)["ok"], false);
+    }
+}
+
+#[test]
 fn fit_and_home_json_commands_preserve_design_framing() {
     let mut h = Harness::new();
     moved_block(&mut h);

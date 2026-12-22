@@ -46,6 +46,23 @@ mod browser_gear;
 #[cfg(target_arch = "wasm32")]
 pub use browser_gear::{BrowserGearOutcome, BrowserGearPreview};
 
+/// Faint tangent lines. Integer steps keep the drawing cache key stable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct TangentLine {
+    pub(crate) opacity: u8,
+    pub(crate) width_tenths: u8,
+}
+
+impl TangentLine {
+    pub(crate) fn width(self) -> f32 {
+        f32::from(self.width_tenths.clamp(5, 30)) / 10.0
+    }
+
+    pub(crate) fn color(self, [r, g, b, a]: [u8; 4]) -> [u8; 4] {
+        [r, g, b, (f32::from(a) * f32::from(self.opacity.clamp(5, 95)) / 100.).round() as u8]
+    }
+}
+
 /// Colours a preview is drawn with (straight sRGBA).
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Colors {
@@ -89,6 +106,8 @@ pub struct Colors {
     /// behind it stays in sight to align with. A part a joint poses is drawn in the style
     /// whatever it is ([`build_motion`]), as the view draws it before and after (#32861).
     pub style: u8,
+    #[serde(default)]
+    pub tangent_line: Option<TangentLine>,
     /// A posed part's edges in wireframe, and its edges behind the model in shaded with hidden
     /// edges: the colours the view draws bodies' edges in for those styles
     /// (`viewport::body_scene`). Read from the theme here, on the window's thread: the preview is
@@ -122,6 +141,7 @@ impl Colors {
             glass_new: false,
             style: 0,
             // The view's side, not `t`'s window text (#34528).
+            tangent_line: None,
             wire_edge: c(crate::viewport::wire_ink()),
             hidden_edge: c(crate::viewport::wire_ink().gamma_multiply(0.35)),
         }
@@ -134,7 +154,10 @@ impl Colors {
 
     /// A preview keeps its outlines, but omits tangent joins when the view shows only sharp edges.
     pub(crate) fn shaded_edges(&self) -> ShadedEdges {
-        ShadedEdges::from_style(self.style)
+        match (ShadedEdges::from_style(self.style), self.tangent_line) {
+            (ShadedEdges::Sharp, Some(line)) => ShadedEdges::Faint(line),
+            (style, _) => style,
+        }
     }
 
     fn for_tool(t: &Tokens, tab: &str, active: bool) -> Colors {
@@ -1210,6 +1233,9 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
     colors.tint_new = app.preferences.preview_tint_new_faces;
     colors.cut_tint = app.preferences.cut_preview_tint;
     colors.style = app.ui.visual_style;
+    if let ShadedEdges::Faint(line) = ShadedEdges::of(app) {
+        colors.tangent_line = Some(line);
+    }
     // Ghost Frame Members: this feature's new members see-through in the new-body tint, apart
     // from the grey other frame members are drawn in (#15705).
     if crate::viewport::frame_ghosting(app) {
@@ -2148,9 +2174,9 @@ fn ghost_mesh(
         }
     }
     for (ei, e) in m.edges.iter().enumerate() {
-        if edges.visible(m, ei) {
+        if let Some((ink, width)) = edges.preview_line(sc, m, ei, edge) {
             for w in e.windows(2) {
-                sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, false);
+                sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, false);
             }
         }
     }
@@ -2193,9 +2219,9 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
             }
         }
         for (ei, e) in m.edges.iter().enumerate() {
-            if c.shaded_edges().visible(&m, ei) {
+            if let Some((ink, width)) = c.shaded_edges().preview_line(&mut sc, &m, ei, edge) {
                 for w in e.windows(2) {
-                    sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, op != "join");
+                    sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, op != "join");
                 }
             }
         }
@@ -2619,11 +2645,16 @@ fn build_scene(
         }
         let line = if style.faces { edge } else { wire_edge };
         for (ei, e) in am.edges.iter().enumerate() {
-            if !style.edges || !(if style.faces { c.shaded_edges().visible(&am, ei) } else { am.edge_visible(ei) }) {
+            if !style.edges {
                 continue;
             }
+            let Some((ink, width)) =
+                (if style.faces { c.shaded_edges().preview_line(&mut sc, &am, ei, line) } else { am.edge_visible(ei).then_some((line, 1.3)) })
+            else {
+                continue;
+            };
             for w in e.windows(2) {
-                sc.line(w[0].to_f32(), w[1].to_f32(), line, 1.3, false);
+                sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, false);
                 if style.hidden_edges {
                     sc.hidden_line(w[0].to_f32(), w[1].to_f32(), hidden_edge, 1.0);
                 }
@@ -2704,9 +2735,9 @@ fn build_scene(
                 // edges (the renderer draws no on-top line of a preview).
                 let edge = sc.color([colour[0], colour[1], colour[2], 255]);
                 for (ei, e) in m.edges.iter().enumerate() {
-                    if c.shaded_edges().visible(&m, ei) {
+                    if let Some((ink, width)) = c.shaded_edges().preview_line(&mut sc, &m, ei, edge) {
                         for w in e.windows(2) {
-                            sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, false);
+                            sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, false);
                         }
                     }
                 }
@@ -3241,6 +3272,7 @@ mod tests {
             replaced_ghost: true,
             glass_new: false,
             style: 0,
+            tangent_line: None,
             wire_edge: [8, 8, 8, 255],
             hidden_edge: [9, 9, 9, 255],
         }

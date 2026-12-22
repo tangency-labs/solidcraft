@@ -18,6 +18,7 @@ fn colors() -> Colors {
         replaced_ghost: true,
         glass_new: false,
         style: 0,
+        tangent_line: None,
         wire_edge: [0, 0, 0, 255],
         hidden_edge: [0, 0, 0, 255],
     }

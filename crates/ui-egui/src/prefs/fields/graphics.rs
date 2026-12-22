@@ -28,6 +28,8 @@ macro_rules! graphics_preferences {
             /// With a component active, sketches of other components are drawn faded, as their bodies
             /// are. Off: every sketch is drawn in full colour whatever is active, as before.
             fade_other_component_sketches: bool = true, PAGE_GRAPHICS => check_id("prefs.fade_other_component_sketches");
+            /// Draw tangent joins lightly instead of hiding them in Shaded with sharp edges.
+            faint_tangent_edges: bool = false, PAGE_GRAPHICS => check_id_help("prefs.faint_tangent_edges", "prefs.faint_tangent_edges_help");
             /// With the frame rate: a frame-time graph, a histogram and what the GPU drew (#2548).
             frame_rate_details: bool = false, PAGE_GRAPHICS;
             /// Exact graphics adapter name; empty selects automatically on the next start.
@@ -110,6 +112,8 @@ macro_rules! graphics_preferences {
             supersampling: f32 = 1.0, PAGE_GRAPHICS;
             /// Supersample only while the view holds still (full speed while orbiting).
             supersampling_adaptive: bool = true, PAGE_GRAPHICS => check_id_help("prefs.graphics_page.supersampling_adaptive", "prefs.graphics_page.supersampling_adaptive_tip");
+            tangent_edge_opacity: f32 = 35.0, PAGE_GRAPHICS, accept(5.0..=95.0) => slider("prefs.tangent_edge_opacity", 5.0..=95.0, 5.0, |v| format!("{v:.0}%"), "prefs:tangent_edge_opacity");
+            tangent_edge_width: f32 = 1.0, PAGE_GRAPHICS, accept(0.5..=3.0) => slider("prefs.tangent_edge_width", 0.5..=3.0, 0.1, |v| format!("{v:.1} px"), "prefs:tangent_edge_width");
             viewport_analysis_status: bool = true, PAGE_GRAPHICS;
             /// Opaque bodies are lit by a soft studio in the viewport: metal and glossy appearances (PBR)
             /// reflect it, other bodies get a satin finish. Off: shaded flat in their colour, as before.
