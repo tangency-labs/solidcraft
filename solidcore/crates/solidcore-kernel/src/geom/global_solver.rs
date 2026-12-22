@@ -541,6 +541,30 @@ impl<O: std::fmt::Debug> std::fmt::Debug for GlobalSolver<'_, O> {
     }
 }
 
+/// The proof work [`subtree_height`] charges for a tree of `n` nodes: state n + canonical
+/// heights 8n + DFS slots 16(4n+4) + headers 72; at most 9n+1 initialization, pop and child
+/// visits, even with shared DAG children.
+fn height_walk_cost(n: usize) -> Option<u64> {
+    u64::try_from(n)
+        .ok()
+        .and_then(|n| n.checked_mul(82))
+        .and_then(|n| n.checked_add(137))
+}
+
+/// Charge `work` what [`subtree_height`] would for a tree of `n` nodes, for a height a tree
+/// kept ([`Tree::checked_height`]): a solve stops on the same budget either way.
+fn charge_height_walk(n: usize, operation: &'static str, work: Option<&ProofWork>) -> Result<()> {
+    let Some(work) = work else {
+        return Ok(());
+    };
+    let capacity = n.checked_mul(4).and_then(|n| n.checked_add(4));
+    if work.charge(height_walk_cost(n).filter(|_| capacity.is_some())) {
+        Ok(())
+    } else {
+        Err(work.stopped(operation))
+    }
+}
+
 /// Height of the subtree of `tree` below `top` along the child links (a leaf
 /// is 0), with an explicit stack; `InvalidInput` when the links are cyclic.
 /// Each node is measured once, so shared children cost nothing extra.
@@ -555,14 +579,7 @@ fn subtree_height<O: Copy + PartialEq>(
     let n = tree.nodes().len();
     let stack_capacity = if let Some(work) = work {
         let capacity = n.checked_mul(4).and_then(|n| n.checked_add(4));
-        // State n + canonical heights8n + DFS slots16(4n+4) + headers72;
-        // <=9n+1 initialization/pop/child visits, even with shared DAG children.
-        let cost = u64::try_from(n)
-            .ok()
-            .and_then(|n| n.checked_mul(82))
-            .and_then(|n| n.checked_add(137))
-            .filter(|_| capacity.is_some());
-        if !work.charge(cost) {
+        if !work.charge(height_walk_cost(n).filter(|_| capacity.is_some())) {
             return Err(work.stopped(operation));
         }
         capacity.map(|capacity| (capacity, work))
@@ -901,12 +918,18 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
         let mut total = 0usize;
         for (i, slot) in branch.iter().enumerate() {
             if let Some(top) = *slot {
-                total = total.saturating_add(subtree_height(
-                    self.tree(i)?,
-                    top,
-                    OP,
-                    self.proof_work.as_ref(),
-                )?);
+                let tree = self.tree(i)?;
+                let work = self.proof_work.as_ref();
+                // A tree checked before and unchanged since keeps its height (#32127): the
+                // same trees are solved over again and again (a blend's chain of edges), and
+                // walking every node each time was the most of a solve. The proof work is
+                // charged as for the walk, so a budget stops where it did.
+                let (height, kept) =
+                    tree.checked_height(top, || subtree_height(tree, top, OP, work))?;
+                if kept {
+                    charge_height_walk(tree.nodes().len(), OP, work)?;
+                }
+                total = total.saturating_add(height);
             }
         }
         if total > MAX_SOLVE_DEPTH {
@@ -1586,8 +1609,11 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
         };
 
         if self.operation == SolverOperation::Rayfire {
-            let sub1 = self.child(branch, 1, false)?.bbox;
-            let sub2 = self.child(branch, 1, true)?.bbox;
+            // not upstream (SCX catalogue 147): the halves of the node being split, `best`'s.
+            // Upstream read tree 1's children whichever tree it split; solidcore's callers
+            // put the ray's start, a one-leaf tree, as tree 0, so `best` is always 1 there.
+            let sub1 = self.child(branch, best, false)?.bbox;
+            let sub2 = self.child(branch, best, true)?.bbox;
 
             // Use mid point of box to determine which one is best choice
             let p_mid1 = sub1.evaluate(0.5, 0.5, 0.5);
@@ -2196,11 +2222,10 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
         s.opt_vectors = opt_vectors.to_vec();
         s.tolerance_3d = tolerance_3d;
 
-        // special case dBestAnswerSoFarSq
-        if s.best_answer_so_far_sq == BIG_DOUBLE
-            && (operation == SolverOperation::Maximize
-                || operation == SolverOperation::DirectedMaximize)
-        {
+        // special case dBestAnswerSoFarSq. Not upstream (SCX catalogue 147): every maximising
+        // operation starts from 0; upstream left ProjectedMaximize at the "none" sentinel, so
+        // no answer could beat it.
+        if s.best_answer_so_far_sq == BIG_DOUBLE && s.category == OperationCategory::Maximize {
             s.best_answer_so_far_sq = 0.0;
         }
 
@@ -2893,6 +2918,62 @@ mod tests {
         assert_eq!(sols.len(), 4);
         // maximize visits the far child first
         assert_eq!(sols.get(0).unwrap().nodes[0], Some(NodeId(1)));
+    }
+
+    /// SCX catalogue 147: every maximising operation starts its best answer from 0, as
+    /// `Maximize` does; `ProjectedMaximize` kept the "none" sentinel `BIG_DOUBLE`, which no answer
+    /// beats, so it found nothing.
+    #[test]
+    fn every_maximising_operation_resets_a_big_best_answer() {
+        let a = split_tree(0.0);
+        let b = split_tree(5.0);
+        let along = [Vec3::new(0.0, 0.0, 1.0); 3];
+        for op in [
+            SolverOperation::Maximize,
+            SolverOperation::DirectedMaximize,
+            SolverOperation::ProjectedMaximize,
+        ] {
+            let mut solver = GlobalSolver::with_trees(&a, &b, 0);
+            let mut sols = SolutionArray::new();
+            solver
+                .solve_it(
+                    &SolveRequest {
+                        operation: op,
+                        best_answer_so_far_sq: BIG_DOUBLE,
+                        opt_vectors: &along,
+                        ..SolveRequest::default()
+                    },
+                    &mut sols,
+                )
+                .unwrap();
+            assert_eq!(solver.best_answer_so_far_sq, 0.0, "{op:?}");
+            assert!(!sols.is_empty(), "{op:?}: no solution");
+        }
+    }
+
+    /// SCX catalogue 147: a Rayfire solve orders the halves of the node it splits by that
+    /// node's own children. With the ray's tree (tree 0) the one with children and the other a
+    /// lone leaf, splitting tree 0 read tree 1's leaf's missing children and failed.
+    #[test]
+    fn a_rayfire_split_reads_the_split_trees_children() {
+        let ray = split_tree(0.0);
+        let mut target = Tree::new(None);
+        let top = target.add_node(leaf([3.0, 0.0, 0.0], [4.0, 1.0, 1.0]));
+        target.set_top_node(Some(top));
+        let along = [Vec3::new(1.0, 0.0, 0.0)];
+        let mut solver = GlobalSolver::with_trees(&ray, &target, 0);
+        let mut sols = SolutionArray::new();
+        solver
+            .solve_it(
+                &SolveRequest {
+                    operation: SolverOperation::Rayfire,
+                    best_answer_so_far_sq: BIG_DOUBLE,
+                    opt_vectors: &along,
+                    ..SolveRequest::default()
+                },
+                &mut sols,
+            )
+            .unwrap();
     }
 
     #[test]
