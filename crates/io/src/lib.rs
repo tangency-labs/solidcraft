@@ -191,6 +191,7 @@ pub use dxf::read_dxf;
 pub use dxf::read_dxf_counting;
 pub use dxf::read_dxf_file;
 pub use dxf::read_dxf_file_with_profile;
+pub use dxf::read_dxf_thinned;
 pub use dxf::write_dxf;
 pub use dxf::write_dxf_entities;
 pub use dxf::write_dxf_opts;
@@ -2111,6 +2112,8 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
 pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, meta: &Metadata) -> Result<(Vec<u8>, Vec<String>)> {
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
+    let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
+        bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
     let mut products = vec![ExportProduct {
         part_number: meta.part_number().unwrap_or_default().into(),
         revision: meta.revision().unwrap_or_default().into(),
@@ -2118,11 +2121,11 @@ pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, m
         bodies: Vec::new(),
         children: bodies.iter().enumerate().map(|(i, b)| (i + 1, solidcraft_doc::IDENTITY, b.name.clone())).collect(),
     }];
-    products.extend(bodies.into_iter().map(|b| ExportProduct {
+    products.extend(bodies.iter().zip(&exchange).map(|(b, body)| ExportProduct {
         part_number: String::new(),
         revision: String::new(),
         name: b.name.clone(),
-        bodies: vec![ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }],
+        bodies: vec![ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() }],
         children: Vec::new(),
     }));
     let header = step_header(format!("{name}.step"), meta);
@@ -2180,8 +2183,13 @@ fn export_step_bodies(
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, notes) = exact_bodies(selected, "STEP")?;
     let header = step_header(format!("{name}.step"), meta);
-    let exported: Vec<_> =
-        bodies.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }).collect();
+    let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
+        bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
+    let exported: Vec<_> = bodies
+        .iter()
+        .zip(&exchange)
+        .map(|(b, body)| solidcraft_kernel::ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() })
+        .collect();
     if names.is_none() && pmi.is_none() {
         return Ok((solidcraft_kernel::step_export_bodies(&exported, &header)?.into_bytes(), notes, None));
     }
@@ -2865,8 +2873,13 @@ pub fn export_with_parts_as_noted(
         }
         Format::Iges => {
             let (exact, notes) = exact_bodies(&sel, "IGES")?;
-            let bs: Vec<solidcraft_kernel::ExportBody> =
-                exact.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }).collect();
+            let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
+                exact.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
+            let bs: Vec<solidcraft_kernel::ExportBody> = exact
+                .iter()
+                .zip(&exchange)
+                .map(|(b, body)| solidcraft_kernel::ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() })
+                .collect();
             (solidcraft_kernel::iges_export_bodies(&bs, &step_header(format!("{name}.igs"), meta))?.into_bytes(), notes)
         }
         Format::ThreeMf | Format::ThreeMfTagged => {
@@ -3088,9 +3101,18 @@ pub fn step_assembly_from(
     let framed: Vec<Option<solidcraft_kernel::Body>> = local
         .bodies
         .iter()
-        .map(|b| match doc.model_body_offset(b) {
-            Some(offset) if !solidcraft_doc::is_identity(offset) => solidcraft_kernel::transform_matrix(&b.body, *offset).map(Some),
-            _ => Ok(None),
+        .map(|b| {
+            if b.body.is_mesh() {
+                return Ok(None);
+            }
+            let base = b.exchange_body()?;
+            match doc.model_body_offset(b) {
+                Some(offset) if !solidcraft_doc::is_identity(offset) => solidcraft_kernel::transform_matrix(&base, *offset).map(Some),
+                _ => match base {
+                    std::borrow::Cow::Owned(body) => Ok(Some(body)),
+                    std::borrow::Cow::Borrowed(_) => Ok(None),
+                },
+            }
         })
         .collect::<std::result::Result<_, _>>()?;
     let owners = doc.model_body_components(local);
@@ -4200,6 +4222,84 @@ mod tests {
         let mut fake = vec![0u8; 84];
         fake[80..84].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(read_stl(&fake).is_err());
+    }
+
+    /// #35269: a full-turn Surface Revolve (`stays_surface: true`, `ModelBody.sheet == true`)
+    /// exports to STEP (flat, per-product, and assembly) as a `SHELL_BASED_SURFACE_MODEL` over a
+    /// `CLOSED_SHELL` (never `MANIFOLD_SOLID_BREP`), reads back as a closed surface body with
+    /// zero warnings and the exact spherical area, and exports to IGES without Type 186.
+    #[test]
+    fn a_closed_surface_revolve_exports_as_surface_in_step_and_iges_and_reimports_as_surface() {
+        use cad_values::Vec2;
+        use solidcraft_doc::sketch::Sketch;
+        let mut doc = Document::new("BallSurface");
+        let mut sk = Sketch::new();
+        sk.add_arc(Vec2::new(0.0, 0.0), Vec2::new(0.0, -10.0), Vec2::new(0.0, 10.0), [None; 3], Some("a1")).unwrap();
+        let sk_id = doc.add_feature(FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Origin { name: "XZ".into() }, sketch: sk }, None).unwrap();
+        doc.add_feature(
+            FeatureKind::SurfaceRevolve {
+                sketch: solidcraft_doc::SketchId(sk_id),
+                profiles: None,
+                curves: vec!["a1".into()],
+                axis: solidcraft_doc::AxisRef::World { axis: "Z".into() },
+                angle: "360".into(),
+                angle2: None,
+                symmetric: false,
+                faced: true,
+                stays_surface: true,
+                whole_curves: true,
+            },
+            Some("Ball"),
+        )
+        .unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+        let st = m.state();
+        assert_eq!(st.bodies.len(), 1);
+        let ball = &st.bodies[0];
+        assert!(ball.is_surface() && ball.is_closed_sheet() && !ball.is_closed());
+
+        let ball_name = ball.name.clone();
+        let want_area = 4.0 * std::f64::consts::PI * 100.0;
+        let check_step = |label: &str, bytes: &[u8]| {
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(!text.contains("MANIFOLD_SOLID_BREP("), "{label}: must not write MANIFOLD_SOLID_BREP:\n{text}");
+            assert!(text.contains(&format!("SHELL_BASED_SURFACE_MODEL('{ball_name}',")), "{label}: missing SHELL_BASED_SURFACE_MODEL:\n{text}");
+            assert!(text.contains("CLOSED_SHELL("), "{label}: missing CLOSED_SHELL:\n{text}");
+            assert!(text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("), "{label}: missing MANIFOLD_SURFACE_SHAPE_REPRESENTATION:\n{text}");
+            assert!(!text.contains("OPEN_SHELL("), "{label}: must not write OPEN_SHELL:\n{text}");
+
+            let f = step_import_feature(bytes, "ball.step").unwrap();
+            assert!(f.warnings.is_empty(), "{label}: unexpected warnings: {:?}", f.warnings);
+            let mut imported = Document::new("Reimport");
+            imported.add_feature(f.kind, None).unwrap();
+            let mut rebuilt = Model::new();
+            rebuilt.evaluate(&imported);
+            assert!(rebuilt.results.iter().all(|r| r.error.is_none()), "{label}: {:?}", rebuilt.results);
+            let rst = rebuilt.state();
+            assert_eq!(rst.bodies.len(), 1, "{label}");
+            let rb = &rst.bodies[0];
+            assert!(rb.is_surface() && rb.is_closed_sheet() && !rb.is_closed(), "{label}: re-imported body must be a closed surface");
+            let area = solidcraft_kernel::measure(&rb.body).unwrap().area;
+            assert!((area - want_area).abs() < 1e-4 * want_area, "{label}: area {area} vs {want_area}");
+
+            // A second STEP export of the re-imported all-void closed surface stays a surface.
+            let again = String::from_utf8(export(&rst, &[], Format::Step, "ball2").unwrap()).unwrap();
+            assert!(!again.contains("MANIFOLD_SOLID_BREP("), "{label} round2:\n{again}");
+            assert!(again.contains("SHELL_BASED_SURFACE_MODEL(") && again.contains("CLOSED_SHELL("), "{label} round2:\n{again}");
+        };
+
+        let flat = export(&st, &[], Format::Step, "ball").unwrap();
+        check_step("flat", &flat);
+        let (prods, _) = export_step_products(&st, &[], "ball", &doc.metadata).unwrap();
+        check_step("products", &prods);
+        let (asm, _) = step_assembly_with_options(&doc, &st, "ball", StepAssemblyOptions::default()).unwrap();
+        check_step("assembly", &asm);
+
+        let iges = String::from_utf8(export(&st, &[], Format::Iges, "ball").unwrap()).unwrap();
+        assert!(!iges.contains("186,"), "IGES must not write 186 solid:\n{iges}");
+        assert!(iges.contains("514,"), "IGES must write 514 shell:\n{iges}");
     }
 
     /// A frame holding a plate and two posts, whose solids carry the names of the last feature

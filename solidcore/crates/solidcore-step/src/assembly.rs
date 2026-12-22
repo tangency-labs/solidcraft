@@ -247,6 +247,10 @@ pub enum Kind {
     /// A surface model: open shells in the infinite region, and closed ones each bounding a
     /// region of its own.
     Model,
+    /// A declared surface model (`SHELL_BASED_SURFACE_MODEL`): open shells in the infinite
+    /// region, and closed shells each bounding a void region so they remain surface bodies
+    /// rather than solids (#35269).
+    Surface,
     /// A region of a general body (CADIR's, a solid's regions beside a sheet's): a solid with
     /// voids ([`Kind::Voids`]) when it has several shells and every one is closed, else a
     /// surface model ([`Kind::Model`]).
@@ -611,60 +615,75 @@ impl<'t> Assembly<'t> {
         self.seam_between([o - z * radius, o + z * radius], BCurve::Circle { frame, radius }, [-half, half], loops)
     }
 
-    /// A spline face bounded by vertex loops alone (#8269), as Open CASCADE writes an ellipsoid:
-    /// the surface closed on itself in u, each of its v sides drawn to a pole, each vertex at one
-    /// of the poles. That is the whole surface, its loop the first u control line from the first
-    /// pole to the second and back, as a sphere's meridian ([`Assembly::whole_sphere`]): the
-    /// surface is clamped ([`spline_surface`]), so that line is its exact isocurve. Refused unless
-    /// the last control line is the first (their weights by one common factor), each side's
-    /// control points lie within the tolerance of one point, and the two poles are apart.
+    /// A spline face bounded by vertex loops alone (#8269), or with no explicit bounds
+    /// (#35356), may represent the whole surface. Open CASCADE writes an ellipsoid with
+    /// the surface closed on itself in u, each of its v sides drawn to a pole, and each
+    /// vertex at one of the poles. The same construction applies with u and v exchanged.
+    ///
+    /// For a surface closed in one direction, the loop follows the first control line
+    /// from one pole to the other and back, as a sphere's meridian ([`Assembly::whole_sphere`]).
+    ///
+    /// The surface is clamped ([`spline_surface`]), so its boundary control lines define
+    /// exact isocurves. Closure requires corresponding control points to coincide within
+    /// tolerance and their weights to differ by one common factor. A pole requires all
+    /// control points along its side to lie within tolerance of one point. The two poles
+    /// must be distinct, and any supplied vertex loops must lie at those poles.
+    ///
+    /// Construct the seam in the original parameter frame to preserve the face's normal.
     pub(crate) fn whole_spline(&mut self, surface: &BSurface, loops: &[Bound]) -> R<Vec<Bound>> {
         let unsupported_here = || unsupported("a face without an edge loop");
-        let (v_knots, rows): (&[f64], Vec<Vec<[f64; 4]>>) = match surface {
-            BSurface::Spline { v_knots, points, .. } => {
-                (v_knots, points.iter().map(|row| row.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()).collect())
+        let (u_knots, v_knots, rows) = match surface {
+            BSurface::Spline { u_knots, v_knots, points } => {
+                (u_knots, v_knots, points.iter().map(|row| row.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()).collect())
             }
-            BSurface::RationalSpline { v_knots, homogeneous, .. } => (v_knots, homogeneous.clone()),
+            BSurface::RationalSpline { u_knots, v_knots, homogeneous } => (u_knots, v_knots, homogeneous.clone()),
             _ => return Err(unsupported_here()),
         };
         let point = |h: &[f64; 4]| (h[3] > 0.0).then(|| v3([h[0] / h[3], h[1] / h[3], h[2] / h[3]]));
         let (Some(first), Some(last)) = (rows.first(), rows.last()) else { return Err(unsupported_here()) };
-        let ratio = match (first.first(), last.first()) {
-            (Some(a), Some(b)) if a[3] > 0.0 && b[3] > 0.0 => b[3] / a[3],
+        if rows.len() < 2 || first.len() < 2 || rows.iter().any(|row| row.len() != first.len()) {
+            return Err(unsupported_here());
+        }
+        let column = |j| rows.iter().map(|row| row.get(j).copied()).collect::<Option<Vec<_>>>().ok_or_else(unsupported_here);
+        let left = column(0)?;
+        let right = column(first.len().checked_sub(1).ok_or_else(unsupported_here)?)?;
+        let tol = self.tol;
+        // Equal rational boundary curves can have weights differing by a common factor.
+        let coincident = |a: &[[f64; 4]], b: &[[f64; 4]]| {
+            let (Some(p), Some(q)) = (a.first(), b.first()) else { return false };
+            let ratio = q[3] / p[3];
+            ratio.is_finite()
+                && ratio > 0.0
+                && a.iter().zip(b).all(|(x, y)| {
+                    let r = y[3] / x[3];
+                    r > 0.0 && (r - ratio).abs() <= 1e-9 * ratio && point(x).zip(point(y)).is_some_and(|(p, q)| p.dist(q) <= tol)
+                })
+        };
+        let pole = |line: &[[f64; 4]]| {
+            let p = point(line.first()?)?;
+            line.iter().all(|h| point(h).is_some_and(|q| q.dist(p) <= tol)).then_some(p)
+        };
+        let closed_u = rows.len() >= 3 && coincident(first, last);
+        let closed_v = first.len() >= 3 && coincident(&left, &right);
+        let (sides, line, knots) = match (closed_u, closed_v) {
+            (true, false) => ([left.as_slice(), right.as_slice()], first.as_slice(), v_knots),
+            (false, true) => ([first.as_slice(), last.as_slice()], left.as_slice(), u_knots),
             _ => return Err(unsupported_here()),
         };
-        if rows.len() < 3 || first.len() < 2 || rows.iter().any(|row| row.len() != first.len()) {
+        let [a, b] = sides;
+        let poles = [pole(a).ok_or_else(unsupported_here)?, pole(b).ok_or_else(unsupported_here)?];
+        if !(poles[0].dist(poles[1]) > tol) {
             return Err(unsupported_here());
         }
-        // Written to accept, so a ratio that overflows or a NaN distance refuses.
-        let same = |r: f64| r.is_finite() && r > 0.0 && (r - ratio).abs() <= 1e-9 * ratio;
-        for (a, b) in first.iter().zip(last) {
-            let (Some(pa), Some(pb)) = (point(a), point(b)) else { return Err(unsupported_here()) };
-            if !(pa.dist(pb) <= self.tol && same(b[3] / a[3])) {
-                return Err(unsupported_here());
-            }
-        }
-        let mut poles = [v3([0.0; 3]); 2];
-        for (side, pole) in poles.iter_mut().enumerate() {
-            let line: Option<Vec<_>> = rows.iter().map(|row| if side == 0 { row.first() } else { row.last() }).map(|h| h.and_then(point)).collect();
-            let line = line.ok_or_else(unsupported_here)?;
-            let &p = line.first().ok_or_else(unsupported_here)?;
-            if !line.iter().all(|q| q.dist(p) <= self.tol) {
-                return Err(unsupported_here());
-            }
-            *pole = p;
-        }
-        if !(poles[0].dist(poles[1]) > self.tol) {
-            return Err(unsupported_here());
-        }
-        let degree = v_knots.len().checked_sub(first.len() + 1).ok_or_else(unsupported_here)?;
-        let interval = match (v_knots.get(degree), v_knots.get(first.len())) {
+        // spline_surface clamps both directions, so the boundary is an exact isocurve.
+        let degree = knots.len().checked_sub(line.len() + 1).ok_or_else(unsupported_here)?;
+        let interval = match (knots.get(degree), knots.get(line.len())) {
             (Some(&lo), Some(&hi)) if lo < hi => [lo, hi],
             _ => return Err(unsupported_here()),
         };
         let curve = match surface {
-            BSurface::Spline { .. } => BCurve::Spline { knots: v_knots.to_vec(), points: first.iter().map(|h| [h[0], h[1], h[2]]).collect() },
-            _ => BCurve::RationalSpline { knots: v_knots.to_vec(), homogeneous: first.clone() },
+            BSurface::Spline { .. } => BCurve::Spline { knots: knots.clone(), points: line.iter().map(|h| [h[0], h[1], h[2]]).collect() },
+            _ => BCurve::RationalSpline { knots: knots.clone(), homogeneous: line.to_vec() },
         };
         self.seam_between(poles, curve, interval, loops)
     }
@@ -1242,10 +1261,8 @@ impl<'t> Assembly<'t> {
         // it was, never by what the collapse made of it.
         let wide = dropped.iter().any(|(_, wide)| *wide);
         let mut note = format!("{} faces narrower than {} mm left out, their two sides made one edge", dropped.len(), self.tol);
-        if wide {
-            let faces = dropped.iter().map(|(origin, _)| format!("#{origin}")).collect::<Vec<_>>().join(", ");
-            note += &format!(" (face {faces}: it encloses no area; the faces beside it meet where it was)");
-        }
+        let faces = dropped.iter().map(|(origin, _)| format!("#{origin}")).collect::<Vec<_>>().join(", ");
+        note += &format!(" (face {faces}: it encloses no area; the faces beside it meet where it was)");
         let mut solid = match self.finish_as_given(item, name, shells, kind, &mut Vec::new(), &mut Vec::new()) {
             Ok(solid) => solid,
             Err(_) if wide => return Err(refusal),
@@ -1269,11 +1286,29 @@ impl<'t> Assembly<'t> {
     ) -> R<Solid> {
         let mut notes = Vec::new();
         let mut shells = shells;
+        let before_shells = shells.clone();
         let flat_voids = self.drop_flat_voids(&mut shells, kind)?;
+        let retained: HashSet<u32> = shells.iter().flatten().map(|(f, _)| *f).collect();
+        for (f, _) in before_shells.iter().flatten() {
+            if !retained.contains(f) {
+                if let Some(face) = self.faces.get(*f as usize) {
+                    notes.push(format!("face #{} not imported: its flat void shell encloses no volume", face.origin));
+                } else {
+                    notes.push(format!("face index {f} not imported: no face at the discarded flat void reference"));
+                }
+            }
+        }
         if flat_voids > 0 {
             notes.push(format!("{flat_voids} voids of no volume left out (each a flat sheet written on both sides, all its faces in one plane)"));
         }
+        let before: Vec<u64> = self.faces.iter().map(|f| f.origin).collect();
         let hairpins = self.drop_hairpin_faces(&mut shells)?;
+        let retained: HashSet<u64> = self.faces.iter().map(|f| f.origin).collect();
+        for origin in before {
+            if !retained.contains(&origin) {
+                notes.push(format!("face #{origin} not imported: a hairpin wall or its cap has no area within tolerance"));
+            }
+        }
         if hairpins > 0 {
             notes.push(format!("{hairpins} walls no wider than {} mm left out (an outline running out and back along itself)", self.tol));
         }
@@ -1408,7 +1443,14 @@ impl<'t> Assembly<'t> {
         }
         // A face between two edges that run alongside each other within the tolerance is left
         // out, where the read's own pcurves take it so, decided before it is made.
+        let before: Vec<u64> = self.faces.iter().map(|f| f.origin).collect();
         let lenses = self.collapse_coincident_pairs(&mut shells)?;
+        let retained: HashSet<u64> = self.faces.iter().map(|f| f.origin).collect();
+        for origin in before {
+            if !retained.contains(&origin) {
+                notes.push(format!("face #{origin} not imported: its coincident boundary edges were collapsed within tolerance"));
+            }
+        }
         if lenses > 0 {
             notes.push(format!(
                 "{lenses} faces between two edges that lie within {} mm of each other left out, the two edges made one (SMLib's check fails such a face)",
@@ -1560,6 +1602,16 @@ impl<'t> Assembly<'t> {
                     }
                 }
             }
+            Kind::Surface => {
+                if let Some(r) = regions.first_mut() {
+                    r.shells = (0..index(shells.len())?).collect();
+                }
+                for (k, c) in closed.iter().enumerate() {
+                    if *c {
+                        regions.push(Region { shells: vec![index(k)?], void: true });
+                    }
+                }
+            }
             Kind::Model | Kind::General => {
                 if let Some(r) = regions.first_mut() {
                     r.shells = (0..index(shells.len())?).collect();
@@ -1571,7 +1623,7 @@ impl<'t> Assembly<'t> {
                 }
             }
         }
-        let sheet = matches!(kind, Kind::Open { .. }) || !closed.iter().any(|c| *c);
+        let sheet = matches!(kind, Kind::Open { .. } | Kind::Surface) || !closed.iter().any(|c| *c);
 
         // Canonical order: faces walking regions → shells → oriented faces.
         let nf = self.faces.len();

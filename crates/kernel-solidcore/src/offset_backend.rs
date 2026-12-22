@@ -738,11 +738,44 @@ fn draft_picked(
     const NAME: &str = DRAFT;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     let o = neutral.origin;
-    let r = tagged
-        .draft_faces(&picked.smlib, [o.x, o.y, o.z], [normal.x, normal.y, normal.z], [pull.x, pull.y, pull.z], angle)
-        .map_err(|e| refused(NAME, None, e))?;
+    let r = tagged.draft_faces(&picked.smlib, [o.x, o.y, o.z], [normal.x, normal.y, normal.z], [pull.x, pull.y, pull.z], angle).map_err(|e| {
+        let face = refused_face(&e).and_then(|f| record_face(order.as_ref(), f, b.face_count()));
+        on_face(refused(NAME, None, e), face)
+    })?;
     let (r, h) = finish_run(NAME, b, sb, order, r)?;
     Ok(moved_faces(r, h, b, &picked.input))
+}
+
+/// The face SMLib's refusal names, by its index among the faces of the copy it was given.
+pub(crate) fn refused_face(e: &SmError) -> Option<usize> {
+    match e {
+        SmError::Refused(solidcore_ops::Error::OffsetRefused { face, .. })
+        | SmError::RefusedWithDiagnostic { refusal: solidcore_ops::Error::OffsetRefused { face, .. }, .. } => *face,
+        _ => None,
+    }
+}
+
+/// SMLib's face `face` of a copy numbered by `order` (`faces[i]` the record face of SMLib's face
+/// `i`, none for the record's own order) as a face of the body's record, which has `count`
+/// faces; `None` where the copy's numbering isn't known or the face isn't the record's.
+pub(crate) fn record_face(order: Option<&Order>, face: usize, count: usize) -> Option<usize> {
+    let order = order?;
+    let mapped = if order.faces.is_empty() { Some(face) } else { order.faces.get(face).copied() };
+    mapped.filter(|&f| f < count)
+}
+
+/// `error` naming record face `face` of the body, where it is the library's call refused
+/// ([`KernelError::Wrapper`]); its failure code kept ([`crate::failure::code_for`]).
+pub(crate) fn on_face(error: KernelError, face: Option<usize>) -> KernelError {
+    let code = crate::failure::code_for(&error);
+    match (error, face) {
+        (KernelError::Wrapper { call, mut error, note }, Some(face)) => {
+            // a face past `u32::MAX` isn't named: the refusal stands without it
+            error.face = u32::try_from(face).ok();
+            crate::failure::with_code(KernelError::Wrapper { call, error, note }, code)
+        }
+        (error, _) => error,
+    }
 }
 
 fn area([a, b, c]: &[Vec3; 3]) -> f64 {

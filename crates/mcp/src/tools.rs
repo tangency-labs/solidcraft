@@ -3451,6 +3451,7 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "plugin.install"
             | "plugin.remove"
             | "plugin.revoke"
+            | "view.quick_measure"
             | "settings.profile.save"
             | "settings.profile.apply"
             | "settings.profile.rename"
