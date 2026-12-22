@@ -12838,6 +12838,7 @@ Shape { geometry Box { size 2 2 2 } }",
     /// peg, says it came out differently, and Undo shows the rebuilt one.
     #[test]
     fn a_sketch_on_a_curved_edged_face_saved_by_0_69_0_says_its_plane_moved() {
+        use solidcraft_geom::PlaneGeom;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sketch-face-plane-0.69.0.sc");
         let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         opened.execute("doc.open", &json!({"path": path})).unwrap();
