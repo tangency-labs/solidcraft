@@ -1678,7 +1678,11 @@ surface.fair .faces[] Point3
 surface.fair .tolerance LengthExpr
 surface.fillet .a<FilletFace>.point Point3
 surface.fillet .b<FilletFace>.point Point3
+surface.fillet .mid[] LengthExpr
+surface.fillet .mid[]<FilletPositionParam>.distance LengthExpr
 surface.fillet .radius LengthExpr
+surface.fillet .radius2 LengthExpr
+surface.fillet .start Point3
 surface.loft .sections[].edges[] Point3
 surface.loft .sections[].profiles<Profiles>[].point Point2
 surface.match .edges[] Point3
