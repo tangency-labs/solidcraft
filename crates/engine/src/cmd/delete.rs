@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.delete", "De
     .contract(&DELETE_CONTRACT)
     .output(output_schema_for::<SelectionDeleteResult>)
     .params(
-        "items?: [selection items including {type: joint_origin, name}]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, deleted_joint_origins (if any, by name), would_fail, skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
+        "items?: [selection items including {type: joint_origin, name}]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, deleted_joint_origins (if any, by name), would_fail, would_fail_joints (if any: names of joints and mates that solved and now cannot, a lost face or origin), skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
     )];
 
 /// Run another command's body inside this one (so the whole delete is one undo step).
@@ -132,6 +132,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             deleted_joint_origins: Vec::new(),
             bodies: Vec::new(),
             would_fail: Vec::new(),
+            would_fail_joints: Vec::new(),
             skipped: Vec::new(),
             views: None,
             dimensions: None,
@@ -289,6 +290,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         deleted_joint_origins: Vec::new(),
         bodies: Vec::new(),
         would_fail: Vec::new(),
+        would_fail_joints: Vec::new(),
         skipped: Vec::new(),
         views: Some(listed(&gone.views)),
         dimensions: Some(listed(&gone.dimensions)),
@@ -388,6 +390,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let before = s.model.clone();
     let before_doc = s.doc.clone();
+    let joints_failing = super::failing_joint_ids(s);
     let mut joints = p
         .get("joints")
         .and_then(Value::as_array)
@@ -519,6 +522,9 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         };
         placements.push((o.id, o.component));
     }
+    // The names the placements show their bodies under, for the display state that goes with them.
+    let placed_before = if placements.is_empty() { Default::default() } else { s.placed_body_names() };
+    let mut removed_bodies: Vec<String> = Vec::new();
     let mut done = false;
     if !origins.is_empty() {
         // Check each nested command as for components, then remove the names in one pass.
@@ -578,6 +584,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.model.state();
     bodies.retain(|b| st.body(b).is_some());
     bodies.dedup();
+    removed_bodies.clone_from(&bodies);
     // A Remove takes at most 10000 names; a whole-body delete of more is several, in one step.
     for chunk in bodies.chunks(crate::params::MAX_STRING_LIST) {
         sub(s, "solid.remove", json!({ "bodies": chunk }))?;
@@ -622,7 +629,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     components.dedup();
     if !components.is_empty() {
+        // The joints on a component go with it, as with an instance deleted alone: the reply names them.
+        let joints_before: Vec<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
         delete_components(s, &components)?;
+        let left: BTreeSet<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
+        joints.extend(joints_before.into_iter().filter(|id| !left.contains(id)));
         done = true;
     }
     for (k, id) in images {
@@ -655,6 +666,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|(id, _)| !left.contains(id))
         .map(|(occurrence, name)| DeletedOccurrence { occurrence, name })
         .collect();
+    // A removed body and the bodies of a deleted placement take their hide, lock and see-through
+    // with them, so a body that later has the name starts as any new one does.
+    let mut taken: BTreeSet<String> = removed_bodies.into_iter().collect();
+    taken.extend(placed_before.into_iter().filter(|((_, path), _)| path.iter().any(|o| !left.contains(o))).map(|(_, name)| name));
+    s.forget_removed_bodies(taken);
     // Features after a rolled-back marker count too (#3471), except during a
     // sketch-only edit: Finish Sketch reports those failures (#24256).
     let broken = if sketch_only {
@@ -663,6 +679,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         super::edit::newly_broken_in_history(&before_doc, &before, &s.doc, &s.model)
     };
     let would_fail: Vec<String> = broken.into_iter().map(|(name, _)| name).collect();
+    let would_fail_joints: Vec<String> = super::newly_failing_joints(s, &joints_failing).into_iter().map(|j| j.name).collect();
     // Every named origin that went, as `deleted_joints` has the joints: an occurrence takes the
     // origins on it with it.
     let origins_left: BTreeSet<&str> = s.doc.assembly.origins.iter().map(|o| o.name.as_str()).collect();
@@ -676,6 +693,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         deleted_joint_origins,
         bodies,
         would_fail,
+        would_fail_joints,
         skipped,
         views: None,
         dimensions: None,
@@ -971,6 +989,67 @@ mod tests {
         s.model.keep(None);
         assert_eq!(kept.len(), built, "the delete found everything it builds among what the check kept");
         assert!(s.model.state().sketch(sk).unwrap().sketch.curves.iter().all(|c| c.id != hole));
+    }
+
+    /// A body Delete removes, and a placement Delete takes, leave no hide, lock or see-through
+    /// behind: the next body with that name starts shown, unlocked and opaque. Undo gives them
+    /// back with the body.
+    #[test]
+    fn a_new_body_does_not_take_a_removed_bodys_or_a_deleted_placements_display_state() {
+        // A body removed from the Browser.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "A"}));
+        run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": ["A"]}));
+        run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": false}));
+        s.visibility.locked_bodies.push("A".into());
+        let before = s.visibility.clone();
+        run(&mut s, "selection.delete", json!({"items": [{"type": "body", "name": "A"}]}));
+        run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [20, 0, 0], "body_name": "A"}));
+        assert!(s.body_visible("A") && s.visibility.locked_bodies.is_empty() && s.visibility.opacity.bodies().is_empty(), "{:?}", s.visibility);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility, before, "undo gives the removed body its state back");
+
+        // The last of three placements of a part.
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "K"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Lid"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        for x in [20, 40] {
+            run(&mut s, "occurrence.copy", json!({"component": "K", "translate": [x, 0, 0]}));
+        }
+        let third = s.doc.occurrences.last().map(|o| o.id).unwrap();
+        run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": ["Lid (K:3)"]}));
+        run(&mut s, "browser.visibility", json!({"items": ["Lid (K:3)"], "visible": false}));
+        s.visibility.locked_bodies.push("Lid (K:3)".into());
+        s.visibility.locked_bodies.push("Lid (K:2)".into());
+        let before = s.visibility.clone();
+        run(&mut s, "selection.delete", json!({"occurrences": [third.to_string()]}));
+        assert!(s.visibility.hidden_bodies.is_empty(), "{:?}", s.visibility);
+        assert!(s.visibility.opacity.bodies().is_empty(), "{:?}", s.visibility);
+        assert_eq!(s.visibility.locked_bodies, ["Lid (K:2)"], "a body still there keeps its lock");
+        run(&mut s, "occurrence.copy", json!({"component": "K", "translate": [60, 0, 0]}));
+        assert!(s.body_visible("Lid (K:3)"), "{:?}", s.visibility);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility, before, "undo gives the placement its state back");
+    }
+
+    /// Delete as the window runs it, on a copy of the session taken in with `accept_computed`: the
+    /// removed body's see-through setting goes too, so a body of that name later starts opaque.
+    #[test]
+    fn a_removed_bodys_see_through_setting_is_forgotten_when_the_delete_runs_on_a_copy() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "B"}));
+        run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": ["A"]}));
+        run(&mut s, "browser.opacity", json!({"percent": 60, "bodies": ["B"]}));
+        let mut copy = s.scratch();
+        run(&mut copy, "selection.delete", json!({"items": [{"type": "body", "name": "A"}]}));
+        s.accept_computed(copy).unwrap();
+        assert_eq!(s.visibility.opacity.bodies().keys().collect::<Vec<_>>(), ["B"], "{:?}", s.visibility.opacity.bodies());
+        run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [40, 0, 0], "body_name": "A"}));
+        assert!(s.visibility.opacity.bodies().get("A").is_none());
     }
 
     #[test]
@@ -1804,6 +1883,26 @@ mod tests {
         assert_eq!(serde_json::to_value(&s.doc.features).unwrap(), features);
         run(&mut s, "edit.redo", json!({}));
         assert!(s.doc.assembly.joints.is_empty() && s.doc.assembly.links.is_empty());
+    }
+
+    /// The last instance of a component takes the component, and the joints on it, with it: the
+    /// reply names them, as it does for an instance deleted alone, and a dry run says the same.
+    #[test]
+    fn deleting_a_components_last_instance_names_the_joints_that_went_with_it() {
+        for by_component in [false, true] {
+            let mut s = joint_assembly();
+            let ids: Vec<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
+            let params = if by_component { json!({"components": ["B"]}) } else { json!({"occurrences": ["B:1"]}) };
+            let mut dry_params = params.clone();
+            dry_params["dry_run"] = json!(true);
+            let dry = run(&mut s, "selection.delete", dry_params);
+            assert_eq!(s.doc.assembly.joints.len(), 2, "a dry run changes nothing");
+            let deleted = run(&mut s, "selection.delete", params);
+            assert_eq!(deleted, dry);
+            let left: Vec<&str> = s.doc.assembly.joints.iter().map(|j| j.name.as_str()).collect();
+            assert_eq!(left, ["Glue"], "the joint on the deleted component goes with it");
+            assert_eq!(deleted["deleted_joints"], json!([ids[0]]), "the reply names it: {deleted}");
+        }
     }
 
     #[test]
