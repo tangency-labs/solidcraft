@@ -1963,19 +1963,58 @@ fn numbers_as_expressions(mut set: Value, before: &Value) -> Value {
     set
 }
 
+/// The stored form of a curve pick given without its `type`, as it is copied from
+/// timeline.inspect or the design file (`{"loops": [["c1", "c2"]], "sides": [...]}`): the type its
+/// loops spell, `curves` for loops of curve ids and `sided_curves` for loops of `{curve, side}`.
+/// `None` for anything else, which is read as the feature commands read it.
+fn untyped_stored_profiles(pv: &Value) -> Option<&'static str> {
+    let o = pv.as_object()?;
+    if o.contains_key("type") || o.keys().any(|k| k != "loops" && k != "sides") {
+        return None;
+    }
+    let loops = o.get("loops")?.as_array().filter(|loops| !loops.is_empty() && loops.iter().all(Value::is_array))?;
+    let mut entries = loops.iter().filter_map(Value::as_array).flatten();
+    if entries.clone().all(Value::is_string) {
+        Some("curves")
+    } else if !o.contains_key("sides") && entries.all(Value::is_object) {
+        Some("sided_curves")
+    } else {
+        None
+    }
+}
+
 /// `profiles` (also a loft section's) given as the feature commands take it (`"all"`,
-/// `[index]`, `[{curves}]`, `[{point}]`...) becomes the stored form; the stored form passes. A
+/// `[index]`, `[{curves}]`, `[{point}]`...) becomes the stored form; the stored form passes, also
+/// a curve pick copied without its `type` ([`untyped_stored_profiles`]). A
 /// list that mixes forms is read with its sketch (the one `set` gives, else the feature's), as the
 /// feature commands read it, and becomes a mixed selection of its entries ([`solidcraft_doc::ProfileSel::Mixed`]).
 fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> Result<Value> {
     fn conv(s: &mut Session, v: &mut Value, before: Option<&Value>, cmd: &str) -> Result<()> {
+        if let Some(kind) = v.get("profiles").and_then(untyped_stored_profiles)
+            && let Some(pv) = v.get_mut("profiles").and_then(Value::as_object_mut)
+        {
+            let mut typed = pv.clone();
+            typed.insert("type".into(), json!(kind));
+            if serde_json::from_value::<solidcraft_doc::ProfileSel>(Value::Object(typed.clone())).is_ok() {
+                *pv = typed;
+            }
+        }
         let Some(pv) = v.get("profiles").filter(|x| x.get("type").is_none()) else { return Ok(()) };
         let given = json!({"profiles": pv});
         let sel = match super::features::profiles(&given, cmd) {
             Ok(sel) => sel,
             Err(e) => {
                 if super::features::mixed_picks(pv, cmd)?.is_none() {
-                    return Err(e);
+                    // An object here is none the feature commands take; the stored form passes too.
+                    return Err(match e {
+                        EngineError::BadParams { msg, .. } if pv.is_object() && pv.get("offset_boundaries").is_none() => bad(
+                            cmd,
+                            format!(
+                                r#"{msg}, or a stored selection as timeline.inspect shows it, such as `{{"type": "curves", "loops": [["c1"]]}}`"#
+                            ),
+                        ),
+                        e => e,
+                    });
                 }
                 let sketch = match v.get("sketch").or_else(|| before.and_then(|b| b.get("sketch"))) {
                     Some(sk) => super::features::sketch_id(s, Some(sk), cmd, "sketch")?,
