@@ -11157,11 +11157,11 @@ fn shell_loft_slot_to_circle_builds_across_thicknesses() {
 /// offsets end on the step wall's plane in arcs, which the shell used to refuse to bridge.
 ///
 /// Each row builds one closed solid (its record as the export validates it: a body comes back
-/// from the kernel only through that export) of the closed-form volume, or is refused with the
-/// reason named, the part unchanged. Two thin walls are refused: round 3, wall 0.5, whose
-/// shell's difference leaves a face of no area on the outer round (once a failed export of
-/// the built body, "empty parameter interval"), and round 2, wall 0.5, whose difference's
-/// imprint needs a merged vertex wider than the vertices around it allow. Volumes for a ring turned `α`, round `r`, wall `t`: with
+/// from the kernel only through that export) of the closed-form volume. The two thin walls,
+/// round 3 and round 2 with a wall of 0.5, were refused (#35926): the cavity kept a vertex its
+/// offset's merge made only to split an edge, which the difference took for a crossing (a face
+/// of no area on the outer round; a merged vertex wider than the vertices around it allow).
+/// Volumes for a ring turned `α`, round `r`, wall `t`: with
 /// `w(y) = √(ro² − y²) − √(ri² − y²)` the ring's width along x at distance `y` from the open end
 /// face's plane and `C(y0, ρ) = ∫₀^{π/2} (ρ − ρ sin s) w(y0 + ρ (1 − cos s)) ρ sin s ds` (a round
 /// of radius `ρ` whose tangent line is at `y0`: the height cut at `y = y0 + ρ (1 − cos s)` is
@@ -11198,21 +11198,19 @@ fn a_ring_with_a_rounded_open_end_shells_to_its_closed_form_volume() {
         (solid, solid - (h * section - step))
     };
     // (degrees, rounded edge's z, round, wall, the refusal's words where it is refused)
-    let no_area = Some("has a face of no area on a ");
-    let merged = Some("a merged vertex needs tolerance");
     let rows: [(f64, f64, f64, f64, Option<&str>); 14] = [
         (90.0, 0.0, 3.0, 1.5, None),
         (90.0, 0.0, 2.0, 2.5, None),
         (90.0, 0.0, 0.0, 1.5, None),
         (90.0, 0.0, 1.0, 1.5, None),
         (90.0, 0.0, 2.0, 1.0, None),
-        (90.0, 0.0, 3.0, 0.5, no_area),
+        (90.0, 0.0, 3.0, 0.5, None),
         (90.0, 0.0, 3.0, 2.5, None),
         (90.0, -12.5, 3.0, 1.5, None),
         (45.0, 0.0, 3.0, 1.5, None),
         (180.0, 0.0, 3.0, 1.5, None),
         (270.0, 0.0, 3.0, 1.5, None),
-        (90.0, 0.0, 2.0, 0.5, merged),
+        (90.0, 0.0, 2.0, 0.5, None),
         (90.0, 0.0, 2.0, 1.5, None),
         (90.0, 0.0, 3.0, 1.0, None),
     ];

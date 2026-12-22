@@ -20287,20 +20287,19 @@ fn a_quarter_ring_with_a_rounded_open_end_shells() {
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
-/// solidcraft#35746: the quarter ring the app hands the kernel for the issue's script with the
-/// round r 3 and a wall of 0.5 (`data/issue_35746_quarter_ring_round_3_from_the_app.smb`: the
-/// ring revolved 90 degrees, z −12.5..0, its open end's top edge rounded r 3). Its shell's
-/// difference leaves a face of no area on the outer round (its domain a point): closed and
-/// manifold, of the closed-form volume, but with no valid record, so the export failed with
-/// "empty parameter interval". The shell refuses it by name and leaves the body as it was.
-/// The same ring rounded r 2 (`..._round_2_from_the_app.smb`) is refused by the Boolean's
-/// imprint (a merged vertex's tolerance reaches a vertex it does not bound), still a bare
-/// status at ops (the kernel's `MergedVertexReaches` has no ops type yet), and also leaves the
-/// body as it was.
+/// solidcraft#35746, #35926: the quarter ring the app hands the kernel for the issue's script
+/// with the round r 3 and a wall of 0.5 (`data/issue_35746_quarter_ring_round_3_from_the_app.smb`:
+/// the ring revolved 90 degrees, z −12.5..0, its open end's top edge rounded r 3) shells to one
+/// valid closed solid of the closed-form volume, 862.1061654 mm³, and the same ring rounded r 2
+/// (`..._round_2_from_the_app.smb`) to 857.7486712 mm³. The cavity's merge split the arc where
+/// the outer wall's offset meets the step wall 2.4 µm from the corner on the open end (two copies
+/// of the arc, coincident only away from their common end) and kept that vertex once the copies
+/// were stitched: the difference took it for a crossing beside the round's tangent edge, and left
+/// the outer round with a domain of a point (round 3, refused by name since #35746, the gate
+/// kept) or needed a merged vertex wider than its neighbours allow (round 2).
 #[test]
 #[allow(clippy::disallowed_methods)] // a face pick, not ops geometry
-fn the_apps_quarter_ring_with_a_thin_wall_is_refused_by_name_unchanged() {
-    use crate::{OffsetRefusal, Unsoundness};
+fn the_apps_quarter_ring_with_a_thin_wall_shells_or_is_refused_unchanged() {
     all_fixes();
     for (label, bytes) in [
         (
@@ -20317,28 +20316,28 @@ fn the_apps_quarter_ring_with_a_thin_wall_is_refused_by_name_unchanged() {
         let end = face(&b, &o, |bx| {
             bx.min().y.abs() < 1e-9 && bx.max().y.abs() < 1e-9 && bx.min().x > 1.0
         });
-        let (before, counts) = (volume(&b), b.counts().unwrap());
-        let Err(refused) = shell_with(&b, &o, &[end], -0.5, Contract::Closed) else {
-            panic!("{label}: a wall of 0.5 builds no valid body, yet it built");
-        };
-        match (label, &refused) {
-            (
-                "round 3",
-                Error::OffsetRefused {
-                    why:
-                        OffsetRefusal::Unsound {
-                            what: Unsoundness::FaceWithoutArea { .. },
-                        },
-                    ..
-                },
-            ) => assert!(
-                refused.to_string().contains("has a face of no area on a "),
-                "{refused}"
-            ),
-            ("round 2", e) if e.is_generic_kernel_failure() => {}
-            _ => panic!("{label}: {refused:?}"),
+        let shelled = shell_with(&b, &o, &[end], -0.5, Contract::Closed);
+        match (label, shelled) {
+            ("round 3" | "round 2", Ok(())) => {
+                let want = if label == "round 3" {
+                    862.106_165_4
+                } else {
+                    857.748_671_2
+                };
+                assert!(b.is_manifold_solid().unwrap(), "{label}");
+                assert!(
+                    rel(volume(&b), want) < 1e-6,
+                    "{label}: volume {}",
+                    volume(&b)
+                );
+                let (record, _) = b.to_record().unwrap();
+                crate::record_check::validate_built(&record).unwrap();
+                for (i, f) in record.faces.iter().enumerate() {
+                    let [[u0, u1], [v0, v1]] = f.domain;
+                    assert!(u0 < u1 && v0 < v1, "{label}: face {i} {:?}", f.domain);
+                }
+            }
+            (_, r) => panic!("{label}: {r:?}"),
         }
-        assert_eq!(volume(&b).to_bits(), before.to_bits(), "{label}");
-        assert_eq!(b.counts().unwrap(), counts, "{label}");
     }
 }
