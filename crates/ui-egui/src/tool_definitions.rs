@@ -39,17 +39,26 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::Rib { thickness, depth, flip, normal, extend, symmetric, .. } => {
+        Kind::Rib { two_sides, thickness2, thickness, depth, flip, normal, extend, symmetric, .. } => {
             let mut options = vec![Field::toggle("flip", "Flip", flip), Field::toggle("symmetric", "ui.symmetric", symmetric)];
             if !*normal {
                 options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
             }
-            vec![
+            let separate = *two_sides;
+            let mut fields = vec![
                 Field::binary("direction", "Direction", normal, ["In plane", "Normal"]),
-                Field::positive("thickness", "Thickness", thickness, ""),
+                Field::binary("wall_location", "Wall Location", two_sides, ["ui.center", "ui.two_sides"]),
+                Field::positive("thickness", if separate { "ui.rib_first_thickness" } else { "Thickness" }, thickness, "")
+                    .with_quantity(Quantity::Length),
+            ];
+            if separate {
+                fields.push(Field::positive("thickness2", "ui.rib_second_thickness", thickness2, "").with_quantity(Quantity::Length));
+            }
+            fields.extend([
                 Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face")),
                 Field::section("feature_options", "Options", true, options),
-            ]
+            ]);
+            fields
         }
         Kind::Emboss { depth, deboss, offset_x, offset_y, angle } => vec![
             Field::expr("depth", "Depth", depth, ""),

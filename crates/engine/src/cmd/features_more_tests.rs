@@ -751,6 +751,33 @@ fn rib_meets_a_curved_face_across_its_whole_thickness() {
     assert!(!class([8.25, 6.5, 20.0]));
 }
 
+/// The same wall measured from two sketch planes. The first side points to
+/// positive Y on a +X line in XY, and to negative Y on an XZ side view.
+#[test]
+fn rib_and_web_set_independent_distances_on_both_sides() {
+    for command in ["solid.rib", "solid.web"] {
+        for normal in [true, false] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length":40,"width":20,"height":3,"corner":[0,0,0],"body_name":"Base"}));
+            let (origin, y_dir, points) =
+                if normal { ([0, 0, 15], [0, 1, 0], [[5, 10], [35, 10]]) } else { ([0, 10, 0], [0, 0, 1], [[5, 15], [35, 15]]) };
+            run(&mut s, "sketch.create", json!({"plane":{"origin":origin,"x_dir":[1,0,0],"y_dir":y_dir},"name":"R"}));
+            run(&mut s, "sketch.line", json!({"points":points,"ids":["a"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let direction = if normal { "normal" } else { "in_plane" };
+            let mut p = json!({"sketch":"R","curves":["a"],"direction":direction,"thickness":1,"thickness2":-2});
+            assert!(s.execute(command, &p).is_err());
+            p["thickness2"] = json!("2 mm");
+            run(&mut s, command, p);
+            assert!(rel(volume(&mut s), 40.0 * 20.0 * 3.0 + 30.0 * 3.0 * 12.0) < 1e-8);
+            let bodies = &s.model.state().bodies;
+            let inside = |y| bodies[0].body.classify_point(Vec3::new(15.0, y, 10.0)).unwrap() == solidcraft_kernel::PointClass::Inside;
+            assert_eq!(inside(8.5), normal);
+            assert_eq!(inside(11.5), !normal);
+        }
+    }
+}
+
 #[test]
 fn rib_with_a_depth_and_web() {
     let mut s = bracket();

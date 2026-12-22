@@ -1639,6 +1639,23 @@ fn a_new_rib_starts_with_extend_ends_off() {
         assert!(matches!(&d.kind, Kind::Rib { extend: false, .. }), "{command}");
     }
 }
+#[test]
+fn rib_and_web_send_both_wall_distances() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = fixture();
+        let mut d = representative(&h, command);
+        if let Kind::Rib { two_sides, thickness, thickness2, .. } = &mut d.kind {
+            *two_sides = true;
+            *thickness = "1 mm".into();
+            *thickness2 = "2 mm".into();
+        }
+        draw_form(&mut h, &mut d, command);
+        let p = apply_commands(&h.app, &d).unwrap()[0].1.clone();
+        assert_eq!(p["thickness"], "1 mm");
+        assert_eq!(p["thickness2"], "2 mm");
+    }
+}
+
 form_case!(web, "solid.web", ["Direction", "Thickness", "Depth"]);
 form_case!(emboss, "solid.emboss", ["Depth", "Type", "Offset X", "Offset Y", "Angle"]);
 form_case!(

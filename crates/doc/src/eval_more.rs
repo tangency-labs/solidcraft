@@ -294,7 +294,7 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
 /// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
 /// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
 pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, at: Option<&crate::Mat>) -> Result<Vec<Traced>> {
-    let FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, whole_curves, symmetric } = &f.kind else {
+    let FeatureKind::Rib { sketch, curves, thickness, thickness2, depth, flip, web, normal, extend, whole_curves, symmetric } = &f.kind else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
     let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
@@ -307,6 +307,22 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     if !(t > 0.0) {
         return Err(DocError::Invalid("the rib thickness must be positive".into()));
     }
+    // A one-value wall straddles the datum. With two distances, use Thin
+    // Extrude's inside/outside convention in the sketch, or move the midplane
+    // of an in-plane rib so its probes and extrusions share the same center.
+    let (t, sides) = if let Some(other) = thickness2 {
+        let other = val(vals, other, Kind::Length)?;
+        let total = t + other;
+        if !(other > 0.0 && total.is_finite()) {
+            return Err(DocError::Invalid("the second rib thickness must be positive".into()));
+        }
+        if !*normal {
+            ss.plane = ss.plane.offset(0.5 * (t - other));
+        }
+        (total, [t, other])
+    } else {
+        (t, [t / 2.0; 2])
+    };
     let depth = match depth {
         Some(e) => Some(val(vals, e, Kind::Length)?)
             .filter(|d| *d > 0.0)
@@ -329,7 +345,7 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     let mut tools = Vec::new();
     for g in &groups {
         tools.push(if *normal {
-            rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves, *symmetric)?
+            rib_tool_normal(st, &ss, g, t, sides, depth, *flip, *whole_curves, *symmetric)?
         } else {
             rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric)?
         });
@@ -910,7 +926,7 @@ fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f
 
 /// A rib wall along the sketch normal: the curves widened to `t` in the sketch plane, run from
 /// the sketch toward the body by `depth` (or until the whole wall reaches the body). With
-/// `whole_curves` the band is the curves' exact pieces moved `t / 2` to each side, as a thin
+/// `whole_curves` the band is the curves' exact pieces offset to either side, as a thin
 /// Extrude's wall is ([`exact_rib_band`]); otherwise, as ribs saved before keep, samples of the
 /// curves moved along their mitres.
 fn rib_tool_normal(
@@ -918,6 +934,7 @@ fn rib_tool_normal(
     ss: &SolvedSketch,
     ids: &[String],
     t: f64,
+    sides: [f64; 2],
     depth: Option<f64>,
     flip: bool,
     whole_curves: bool,
@@ -1007,11 +1024,11 @@ fn rib_tool_normal(
         };
         if sign > 0.0 { (0.0, h, probes) } else { (-h, 0.0, probes) }
     };
-    let half = t / 2.0;
-    // Its walls lie half the thickness beside its curves: named as a thin extrude's are, by the
-    // curve and the side (#20622). Its ends are the extrude's caps.
-    let mut thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: [half, half], owners: Vec::new() };
-    if whole_curves && let Some((region, owners)) = exact_rib_band(ss, ids, half) {
+    // As with Thin Extrude, name the walls by their curve and side (#20622).
+    let mut thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: sides, owners: Vec::new() };
+    if (whole_curves || sides[0] != sides[1])
+        && let Some((region, owners)) = exact_rib_band(ss, ids, sides)
+    {
         // The offset pieces of one free-form curve on one side are one wall; lines and arcs
         // join as Extrude's do.
         let owner = |x: &Seg2| owners.iter().find(|(seg, _)| seg == x || seg.reversed() == *x).and_then(|(_, k)| *k);
@@ -1023,6 +1040,12 @@ fn rib_tool_normal(
         let traced = roles.tool(body, None);
         return Ok(if depth.is_none() { trim_rib_to_next_face(st, traced, &probes) } else { traced });
     }
+    // Only the exact offset builder identifies the inside of a chain independently
+    // of the order of its curves. Never guess which unequal side to use.
+    if sides[0] != sides[1] {
+        return Err(DocError::Invalid("the two rib offsets must form one wall without crossing".into()));
+    }
+    let half = t / 2.0;
     // The curves widened to `t`: each point offset by half the thickness along the miter of its
     // neighbours, both sides joined into one band.
     let mut left = Vec::with_capacity(pts.len());
@@ -1104,14 +1127,14 @@ fn trim_rib_to_next_face(st: &ModelState, band: Traced, probes: &[Vec3]) -> Trac
 }
 
 /// A rib band along the sketch normal from the curves' exact pieces: the region a thin
-/// Extrude's wall `half` to each side of the curves covers (`solidcraft_sketch::thin_wall_regions`:
+/// Extrude's wall with the given distances to each side of the curves covers (`solidcraft_sketch::thin_wall_regions`:
 /// lines and arcs moved exactly, free-form pieces by cubics within 0.1 µm, square ends). With
 /// each segment of its outline, for a free-form one, the curve (index in `ids`) and side it runs
 /// beside ([`solidcraft_sketch::offset_owners`]), so the pieces of one curve's offset are swept as one
 /// wall. None when the curves do
 /// not make one band (a wall thicker than a curve bends, curves that do not meet end to end):
 /// the sampled band is kept then.
-fn exact_rib_band(ss: &SolvedSketch, ids: &[String], half: f64) -> Option<(Region2, Vec<(Seg2, Option<(usize, bool)>)>)> {
+fn exact_rib_band(ss: &SolvedSketch, ids: &[String], [inside, outside]: [f64; 2]) -> Option<(Region2, Vec<(Seg2, Option<(usize, bool)>)>)> {
     let curves = ids
         .iter()
         .map(|id| {
@@ -1119,12 +1142,12 @@ fn exact_rib_band(ss: &SolvedSketch, ids: &[String], half: f64) -> Option<(Regio
             Some(ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci)))
         })
         .collect::<Option<Vec<_>>>()?;
-    let mut regions = solidcraft_sketch::thin_wall_regions(&curves, half, half).ok()?;
+    let mut regions = solidcraft_sketch::thin_wall_regions(&curves, inside, outside).ok()?;
     if regions.len() != 1 {
         return None;
     }
     let region = regions.pop()?;
-    let owners = solidcraft_sketch::offset_owners(&curves, &region, half, half);
+    let owners = solidcraft_sketch::offset_owners(&curves, &region, inside, outside);
     Some((region, owners))
 }
 

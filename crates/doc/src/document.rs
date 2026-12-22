@@ -2827,6 +2827,10 @@ pub enum FeatureKind {
         curves: Vec<String>,
         #[walk(length = "Thickness")]
         thickness: Expr,
+        /// With two distances, thickness is the first side and thickness2 the other.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Thickness 2")]
+        thickness2: Option<Expr>,
         /// Depth from the curves; `None` = to the next face of the body.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Depth")]
