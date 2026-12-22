@@ -255,6 +255,22 @@ pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &adapter::ExtendOpti
     adapter::extend_surface_noted(body, at, opts)
 }
 
+/// [`extend_surface_noted`] by a distance of each picked edge's own (tangency-labs/solidcraft#34041),
+/// one reach per point of `at` ([`adapter::extend_surface_each`]: every reach the same constant is
+/// [`extend_surface_noted`] by it). Of the offset family, as [`extend_surface`] is.
+///
+/// # Errors
+/// Those of [`extend_surface`], and the refusals of reaches it cannot take.
+pub fn extend_surface_each(
+    body: &Body,
+    at: &[Vec3],
+    reaches: &[crate::EdgeReach],
+    opts: &adapter::ExtendOptions<'_>,
+) -> Result<(Body, Vec<crate::ExtendNote>)> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    adapter::extend_surface_each(body, at, reaches, opts)
+}
+
 /// A blend surface between edge chains of two bodies, sewn to them when `stitch` says, with the
 /// largest gap left at its boundaries ([`adapter::blend_between`]).
 ///

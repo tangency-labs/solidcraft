@@ -433,6 +433,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("surface_untrim", json!({"type": "surface_untrim", "face": {"body": "B", "point": o}, "holes": [o], "outer": true})),
         ("surface_extend", json!({"type": "surface_extend", "body": "B", "edges": [o], "distance": "extend.distance"})),
         (
+            "surface_extend_each",
+            json!({"type": "surface_extend", "body": "B", "edges": [o, o], "distance": "extend.distance", "edge_distances": ["extend.d2"],
+                   "varying": [{"edge": 1, "places": {"at": o, "then": [{"at": o, "size": "extend.next"}]}}]}),
+        ),
+        (
             "surface_extend_to_plane",
             json!({"type": "surface_extend", "body": "B", "edges": [o], "distance": "extend.distance", "mode": "curvature", "up_to": {"plane": plane("extend")}}),
         ),

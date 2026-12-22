@@ -1,0 +1,210 @@
+//! A feature's distances of its picks' own, through a build that can't read them.
+
+use serde_json::{Value, json};
+
+use crate::format::{FORMAT, format_string};
+use crate::{Document, FeatureKind};
+
+/// A Surface Extend of two edges: x = 20 by 5 and y = 20 from 10 at (0, 20) to 12.
+fn each() -> Document {
+    let mut d = Document::new("Sheets");
+    let kind: FeatureKind = serde_json::from_value(json!({
+        "type": "surface_extend", "body": "Sheet", "edges": [[20, 10, 0], [10, 20, 0]], "distance": "5",
+        "edge_distances": ["10"], "varying": [{"edge": 1, "places": {"at": [0, 20, 0], "then": [{"at": [20, 20, 0], "size": "12"}]}}], "picks_on_bodies": true
+    }))
+    .unwrap();
+    d.add_feature(kind, Some("Each")).unwrap();
+    d
+}
+
+fn saved(d: &Document) -> Value {
+    serde_json::from_str(&d.to_json()).unwrap()
+}
+
+/// `each` saved, its feature then changed by `edit`, as an older build changes what it reads and
+/// writes the rest back as it came; and opened again.
+fn through_an_older_build(edit: impl Fn(&mut Value)) -> Document {
+    let mut file = saved(&each());
+    edit(&mut file["features"][0]);
+    Document::from_json(&file.to_string()).unwrap()
+}
+
+/// The file says what the distances go with, an open design doesn't, and a file nothing changed
+/// opens as it was with nothing said. A feature with one distance says nothing.
+#[test]
+fn distances_of_picks_are_saved_with_what_they_go_with() {
+    let d = each();
+    let file = saved(&d);
+    let note = json!({"distance": "5", "picks": [[20.0, 10.0, 0.0], [10.0, 20.0, 0.0]]});
+    assert_eq!(file["features"][0]["distances_saved_with"], note);
+    let opened = through_an_older_build(|_| {});
+    assert_eq!(opened.features[0].kind, d.features[0].kind);
+    assert!(matches!(&opened.features[0].kind, FeatureKind::SurfaceExtend { distances_saved_with: None, .. }));
+    assert!(opened.load_warnings.is_empty(), "{:?}", opened.load_warnings);
+    assert_eq!(saved(&opened), file);
+
+    let mut one = each();
+    if let FeatureKind::SurfaceExtend { edge_distances, varying, .. } = &mut one.features[0].kind {
+        edge_distances.clear();
+        varying.clear();
+    }
+    assert!(saved(&one)["features"][0].get("distances_saved_with").is_none());
+}
+
+/// What an older build changes of the one distance, the picks or a setting they are built by makes
+/// the distances it wrote back a gone feature's: they are dropped, with a warning that names them,
+/// and every edge moves by the one distance, as that build showed. The design then saves as one
+/// that never had them.
+#[test]
+fn distances_an_older_build_edited_around_are_dropped_with_a_warning() {
+    let edits: [(&str, fn(&mut Value)); 8] = [
+        ("the distance", |f| f["distance"] = json!("7")),
+        ("the order of the picks", |f| f["edges"] = json!([[10, 20, 0], [20, 10, 0]])),
+        ("a pick taken away", |f| f["edges"] = json!([[20, 10, 0]])),
+        ("a pick at another point", |f| f["edges"] = json!([[20, 10, 0], [10, 0, 0]])),
+        ("up to a plane instead", |f| f["up_to"] = json!({"plane": {"type": "origin", "name": "XY"}})),
+        ("tangent instead of natural", |f| f["mode"] = json!("tangent")),
+        ("a law strip instead", |f| {
+            f["mode"] = json!("law");
+            f["angle"] = json!("30");
+        }),
+        ("its neighbours left as they are", |f| f["neighbours"] = json!(false)),
+    ];
+    for (what, edit) in edits {
+        let opened = through_an_older_build(edit);
+        let FeatureKind::SurfaceExtend { edge_distances, varying, distances_saved_with, .. } = &opened.features[0].kind else { panic!("{what}") };
+        assert!(edge_distances.is_empty() && varying.is_empty() && distances_saved_with.is_none(), "{what}");
+        let [said] = opened.load_warnings.as_slice() else { panic!("{what}: {:?}", opened.load_warnings) };
+        assert!(said.starts_with("Each: changed in an older SolidCraft") && said.contains("(5 mm, 10 mm to 12 mm)"), "{what}: {said}");
+        let again = Document::from_json(&opened.to_json()).unwrap();
+        assert!(again.load_warnings.is_empty(), "{what}: {:?}", again.load_warnings);
+        assert!(saved(&opened)["features"][0].get("distances_saved_with").is_none(), "{what}");
+    }
+}
+
+/// What changes neither keeps them: the distance written as the length it is (as a window gives a
+/// stored `5` back), a pick that went through a placement and back (off by 1e-9 mm), a field that
+/// isn't theirs, and a file that doesn't say what they go with.
+#[test]
+fn distances_an_older_build_left_alone_are_kept() {
+    let edits: [(&str, fn(&mut Value)); 4] = [
+        ("5 mm", |f| f["distance"] = json!("5 mm")),
+        ("rounding", |f| f["edges"][0] = json!([20.000000001, 10, 0])),
+        ("another field", |f| f["stays_surface"] = json!(true)),
+        ("no note", |f| {
+            f.as_object_mut().unwrap().remove("distances_saved_with");
+            f["distance"] = json!("7");
+        }),
+    ];
+    for (what, edit) in edits {
+        let opened = through_an_older_build(edit);
+        let FeatureKind::SurfaceExtend { edge_distances, varying, .. } = &opened.features[0].kind else { panic!("{what}") };
+        assert_eq!((edge_distances.len(), varying.len()), (1, 1), "{what}");
+        assert!(opened.load_warnings.is_empty(), "{what}: {:?}", opened.load_warnings);
+    }
+}
+
+/// Distances of a feature whose settings aren't the default ones say which they go with: a law
+/// extension that leaves its neighbours keeps them through a change of its angle, which goes with
+/// any distances, and loses them where it is made natural.
+#[test]
+fn distances_go_with_the_settings_they_were_saved_in() {
+    let mut d = each();
+    if let FeatureKind::SurfaceExtend { mode, angle, neighbours, varying, .. } = &mut d.features[0].kind {
+        *mode = crate::ExtendMode::Law;
+        *angle = Some("30".into());
+        *neighbours = false;
+        varying.clear();
+    }
+    let file = saved(&d);
+    let settings = &file["features"][0]["distances_saved_with"]["settings"];
+    assert_eq!(settings, &json!({"mode": "law", "neighbours": false}));
+    let through = |edit: fn(&mut Value)| {
+        let mut file = file.clone();
+        edit(&mut file["features"][0]);
+        let opened = Document::from_json(&file.to_string()).unwrap();
+        let FeatureKind::SurfaceExtend { edge_distances, .. } = &opened.features[0].kind else { panic!("an extension") };
+        (edge_distances.len(), opened.load_warnings.len())
+    };
+    assert_eq!(through(|_| {}), (1, 0));
+    assert_eq!(through(|f| f["angle"] = json!("45")), (1, 0));
+    let natural = through(|f| {
+        f.as_object_mut().unwrap().remove("mode");
+    });
+    assert_eq!(natural, (0, 1));
+}
+
+/// Of a long list the warning names the first eight and says how many more there are: 20,000
+/// edges, edge i from 5 to i + 1 (5 all along for the fifth), listed from the last, with a second one for edge 0 that is not
+/// its first.
+#[test]
+fn a_long_list_of_dropped_distances_is_named_by_its_first_few() {
+    const EDGES: usize = 20_000;
+    let mut d = each();
+    if let FeatureKind::SurfaceExtend { edges, edge_distances, varying, .. } = &mut d.features[0].kind {
+        let vary = |edge: usize, end: usize| crate::VaryingDistance {
+            edge,
+            places: crate::SizePlaces { at: edges[0], then: vec![crate::SizePlace { at: edges[0], size: end.to_string().into() }] },
+        };
+        *varying = (0..EDGES).rev().map(|i| vary(i, i + 1)).chain([vary(0, 99)]).collect();
+        *edges = vec![edges[0]; EDGES];
+        edge_distances.clear();
+    }
+    let mut file = saved(&d);
+    file["features"][0]["distance"] = json!("7");
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    let [said] = opened.load_warnings.as_slice() else { panic!("{:?}", opened.load_warnings) };
+    let named: Vec<String> = (1..=8).map(|end| if end == 5 { "5 mm".into() } else { format!("5 mm to {end} mm") }).collect();
+    assert!(said.contains(&format!("({} and 19992 more)", named.join(", "))), "{said}");
+}
+
+/// In a file of a format newer than this build's too: dropped, they are not kept as something this
+/// build can't read, which would put them back into the file.
+#[test]
+fn dropped_distances_do_not_come_back_with_a_newer_builds_file() {
+    let mut file = saved(&each());
+    file["format"] = json!(format_string(FORMAT + 2));
+    file["features"][0]["distance"] = json!("7");
+    file["features"][0]["glow"] = json!(3);
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert_eq!(opened.load_warnings.len(), 1, "{:?}", opened.load_warnings);
+    let unread = &opened.newer_file.as_ref().unwrap().not_understood;
+    assert_eq!(unread, &["field `features[Each].glow`"]);
+    let back = saved(&opened);
+    let back = back["features"][0].as_object().unwrap();
+    assert_eq!(back["glow"], json!(3));
+    assert!(["edge_distances", "varying", "distances_saved_with"].iter().all(|k| !back.contains_key(*k)), "{back:?}");
+}
+
+/// A Surface Extend given on its own (`timeline.add`), as its file has it, keeps its distances in
+/// any design; one an older build made 7, or gave other picks, loses them and says which.
+#[test]
+fn distances_given_on_their_own_are_kept_or_said_to_be_dropped() {
+    let edits: [(&str, fn(&mut Value), bool); 3] = [
+        ("as saved", |_| {}, true),
+        ("the distance", |f| f["distance"] = json!("7"), false),
+        ("a pick taken away", |f| f["edges"] = json!([[20, 10, 0]]), false),
+    ];
+    for (what, edit, kept) in edits {
+        let mut f = saved(&each())["features"][0].clone();
+        edit(&mut f);
+        let saved_with = serde_json::from_value(f.as_object_mut().unwrap().remove("distances_saved_with").unwrap()).unwrap();
+        let mut feature: crate::Feature = serde_json::from_value(f).unwrap();
+        let said = crate::settle_recorded(&mut feature, saved_with);
+        assert_eq!(said.is_none(), kept, "{what}: {said:?}");
+        assert!(said.is_none_or(|said| said.contains("(5 mm, 10 mm to 12 mm) are dropped")), "{what}");
+        let FeatureKind::SurfaceExtend { edge_distances, varying, distances_saved_with, .. } = &feature.kind else { panic!("{what}") };
+        assert_eq!((edge_distances.is_empty(), varying.is_empty(), distances_saved_with.is_none()), (!kept, !kept, true), "{what}");
+    }
+}
+
+/// A distance given at both ends of its edge and the same at each is named once.
+#[test]
+fn one_distance_at_both_ends_is_named_once() {
+    let dropped = through_an_older_build(|f| {
+        f["varying"][0]["places"]["then"][0]["size"] = json!("10");
+        f["distance"] = json!("7");
+    });
+    let [said] = dropped.load_warnings.as_slice() else { panic!("{:?}", dropped.load_warnings) };
+    assert!(said.contains("(5 mm, 10 mm)"), "{said}");
+}

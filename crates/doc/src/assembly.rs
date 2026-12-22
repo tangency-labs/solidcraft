@@ -766,13 +766,17 @@ impl FeatureKind {
     /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
     /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`.
     pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
-        let FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } = self else {
+        let FeatureKind::SurfaceExtend { body, edges, varying, up_to, picks_on_bodies: true, .. } = self else {
             return self.transform_geometry(m);
         };
         let sheet = moved(body);
         if let Some(d) = sheet {
             for e in edges.iter_mut() {
                 e.0 = apply_point(&d, e.0);
+            }
+            // a varying distance's places lie on the sheet's edge, as the picks do (#34041)
+            for v in varying.iter_mut() {
+                v.places.move_by(&d);
             }
         }
         match up_to {

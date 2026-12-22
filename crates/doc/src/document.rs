@@ -4291,8 +4291,22 @@ pub enum FeatureKind {
     SurfaceExtend {
         body: BodyName,
         edges: Vec<Position>,
+        /// The first picked edge's distance (with `edge_distances` empty, every edge's).
         #[walk(length = "Distance")]
         distance: Expr,
+        /// The distances of the picked edges after the first (#34041), one per point of `edges`
+        /// past the first, in its order. Empty, every edge moves by `distance`, as features saved
+        /// before it do (`format/pending/surface-extend-edge-distances.rs`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[walk(length = |_i: usize, _n: usize| "Edge distance")]
+        edge_distances: Vec<Expr>,
+        /// Picked edges whose distance varies along them (#34041), each between places on it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        varying: Vec<VaryingDistance>,
+        /// What those distances go with, in the file only ([`crate::SavedWith`]): `None` in an open
+        /// design.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distances_saved_with: Option<crate::SavedWith>,
         #[serde(default, skip_serializing_if = "ExtendMode::is_natural")]
         mode: ExtendMode,
         /// The law extension's angle to the surface at the edge (0: tangent), law mode only.
@@ -5199,6 +5213,20 @@ impl SplitSheet {
 pub struct FaceAt {
     pub body: BodyName,
     pub point: Position,
+}
+
+/// A Surface Extend edge whose distance varies along it (#34041): pick `edge` (an index into the
+/// feature's `edges`) moves by its own distance at `places.at` and by the others at theirs,
+/// changing evenly along the edge between them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct VaryingDistance {
+    pub edge: usize,
+    pub places: crate::SizePlaces,
+}
+
+impl VaryingDistance {
+    /// Where the two places a distance is built between go, for a message.
+    pub const PLACES: &str = "one at each end of the edge";
 }
 
 /// One end of a blend: a body and the points that pick the edges of its boundary chain. With two
@@ -7796,7 +7824,7 @@ pub struct Document {
         deserialize_with = "crate::params::deserialize_user_parameter_groups"
     )]
     pub user_parameter_groups: crate::params::UserParameterGroups,
-    #[serde(deserialize_with = "crate::format::deserialize_features")]
+    #[serde(deserialize_with = "crate::format::deserialize_features", serialize_with = "crate::pick_distances::serialize_features")]
     pub features: Vec<Feature>,
     /// Timeline marker: features at or after this index are rolled back (not evaluated).
     #[serde(default, skip_serializing_if = "Option::is_none")]

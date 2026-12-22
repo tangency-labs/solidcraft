@@ -17,6 +17,11 @@ use solidcore_record::brep::Curve;
 /// How far from its vertex a pick may lie, as a share of the body's size.
 const REACH: f64 = 1e-3;
 
+/// How far (mm) from its vertex a pick may lie on a body of this size.
+pub(crate) fn pick_reach(size: f64) -> f64 {
+    (size * REACH).max(1e-6)
+}
+
 /// `body` with the corner at each vertex of `vertices` (a point at each) chamfered: the corner's
 /// three straight edges are cut `distances` from the vertex (the first along the edge most along
 /// X, the second along the one of the others most along Y, the third along the last) and the plane
@@ -56,7 +61,7 @@ pub fn chamfer_vertices(body: &Body, vertices: &[Vec3], distances: [f64; 3]) -> 
         }
         corners.push(Corner { vertex, pick, at, edges, distances });
     }
-    let reach = (body.size() * REACH).max(1e-6);
+    let reach = pick_reach(body.size());
     let cuts = plan(&corners, reach).map_err(|r| KernelError::Invalid(format!("Vertex Chamfer: {r}")))?;
     let mut done = body.clone();
     let mut composed: Option<History> = None;

@@ -1608,6 +1608,19 @@ pub fn extend_surface_noted(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -
     refused("extend surface")
 }
 
+/// [`extend_surface_noted`] by a distance of each picked edge's own.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extend_surface_each(
+    _body: &Body,
+    _at: &[Vec3],
+    _reaches: &[crate::EdgeReach],
+    _opts: &ExtendOptions,
+) -> Result<(Body, Vec<crate::ExtendNote>)> {
+    refused("extend surface")
+}
+
 /// [`extend_surface`] up to a whole body, with the target body's faces grown to meet it: the
 /// extended surface and the grown target.
 ///

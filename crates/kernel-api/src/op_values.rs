@@ -182,6 +182,29 @@ pub struct LoftArrowsGiven<'a> {
     pub lengths: &'a [f64],
 }
 
+/// How far one picked edge is extended by a distance of its own (tangency-labs/solidcraft#34041):
+/// `start` at the first point of `between` and `end` at the second, which are the edge's two ends,
+/// changing evenly along the edge; one distance all along it where `between` is `None`, or where
+/// the two are equal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdgeReach {
+    pub start: f64,
+    pub end: f64,
+    pub between: Option<[Vec3; 2]>,
+}
+
+impl EdgeReach {
+    /// One distance all along the edge.
+    pub fn constant(d: f64) -> EdgeReach {
+        EdgeReach { start: d, end: d, between: None }
+    }
+
+    /// Whether the distance is the same all along the edge.
+    pub fn is_constant(&self) -> bool {
+        self.start == self.end
+    }
+}
+
 /// How far an extension goes, over a build's body `B`.
 #[derive(Debug)]
 pub enum ExtendLimit<'a, B> {

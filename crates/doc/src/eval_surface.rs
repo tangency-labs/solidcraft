@@ -502,7 +502,21 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target, picks_on_bodies } => {
+        FeatureKind::SurfaceExtend {
+            body,
+            edges,
+            distance,
+            edge_distances,
+            varying,
+            distances_saved_with: _,
+            mode,
+            angle,
+            up_to,
+            neighbours,
+            stays_surface,
+            extend_target,
+            picks_on_bodies,
+        } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let mode = match mode {
@@ -517,6 +531,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => 0.0,
             };
             let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle };
+            if up_to.is_some() && !(edge_distances.is_empty() && varying.is_empty()) {
+                return Err(DocError::Invalid("a distance of each edge's own is for an extension by a distance, not up to a target".into()));
+            }
             if *extend_target && !matches!(up_to, Some(crate::ExtendTo::Body(_))) {
                 return Err(DocError::Invalid("only an extension up to a whole body grows the body it extends up to".into()));
             }
@@ -544,10 +561,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // Saved before #32918, every point is kept in the frame of the feature's component.
             let saved_in = |b: &ModelBody| -> Result<Option<crate::Mat>> { if *picks_on_bodies { Ok(None) } else { from_feature(b) } };
             let into_sheet = saved_in(&mb)?;
-            let edges: Vec<Vec3> = match into_sheet {
-                Some(m) => edges.iter().map(|p| crate::apply_point(&m, p.0)).collect(),
-                None => crate::plain(edges),
+            let in_sheet = |p: Vec3| match into_sheet {
+                Some(m) => crate::apply_point(&m, p),
+                None => p,
             };
+            let edges: Vec<Vec3> = edges.iter().map(|p| in_sheet(p.0)).collect();
             let target = |name: &str| -> Result<(ModelBody, ModelBody, Option<crate::Mat>)> {
                 let own = st.body(name).cloned().ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
                 let placed = shown_from(doc, &mb, &own, false)?;
@@ -560,10 +578,21 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let (out, notes) = match up_to {
                 None => {
                     let d = val(vals, distance, Kind::Length)?;
-                    let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::Distance(d)))?;
-                    // Never silent: an edge whose distance is met at its side's middle only, an
-                    // extension that could not be checked for running back through its face.
-                    for said in notes.iter().filter_map(|n| middle_only(n, d).or_else(|| self_crossing_unchecked(n))) {
+                    let reaches = edge_reaches(vals, d, edge_distances, varying, edges.len(), &in_sheet)?;
+                    let (out, notes) = match &reaches {
+                        None => kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::Distance(d)))?,
+                        Some(reaches) => kernel::extend_surface_each(sheet, &edges, reaches, &at(kernel::ExtendLimit::Distance(d)))?,
+                    };
+                    // Never silent: an edge whose distance is met at its side's middle only (at
+                    // its own distance), an extension that could not be checked for running back
+                    // through its face.
+                    let own = |n: &kernel::ExtendNote| match (n, &reaches) {
+                        (kernel::ExtendNote::MiddleOnly { at, .. }, Some(reaches)) => {
+                            edges.iter().zip(reaches).find_map(|(p, r)| (p == at).then_some(r.start)).unwrap_or(d)
+                        }
+                        _ => d,
+                    };
+                    for said in notes.iter().filter_map(|n| middle_only(n, own(n)).or_else(|| self_crossing_unchecked(n))) {
                         super::append_warning(warning, said);
                     }
                     (out, notes)
@@ -3010,6 +3039,46 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
         .into_iter()
         .map(|f| kernel::Frame { p: f.p.into(), leave: f.leave.into(), bend: f.bend.into(), bend_change: f.bend_change.into() })
         .collect())
+}
+
+/// A Surface Extend's distance of each picked edge's own (#34041): the first edge's `d`, the
+/// others' `edge_distances` (one per pick after the first), and the `varying` ones, each between
+/// two places on its edge (read into the sheet's frame by `in_sheet`); more are refused by name.
+/// `None` where every edge takes `d` all along it, as features saved before them do.
+fn edge_reaches(
+    vals: &BTreeMap<String, Value>,
+    d: f64,
+    edge_distances: &[crate::Expr],
+    varying: &[crate::VaryingDistance],
+    picks: usize,
+    in_sheet: &dyn Fn(Vec3) -> Vec3,
+) -> Result<Option<Vec<kernel::EdgeReach>>> {
+    if edge_distances.is_empty() && varying.is_empty() {
+        return Ok(None);
+    }
+    let mut reaches = vec![kernel::EdgeReach::constant(d)];
+    if edge_distances.is_empty() {
+        reaches.resize(picks, kernel::EdgeReach::constant(d));
+    } else if edge_distances.len() + 1 != picks {
+        return Err(DocError::Invalid(format!(
+            "Extend: {} distances for {picks} picked edges: give one per edge, in the order of the edges",
+            edge_distances.len() + 1
+        )));
+    } else {
+        for e in edge_distances {
+            reaches.push(kernel::EdgeReach::constant(val(vals, e, Kind::Length)?));
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for v in varying {
+        let r = reaches.get_mut(v.edge).filter(|_| seen.insert(v.edge)).ok_or_else(|| {
+            DocError::Invalid(format!("Extend: a varying distance names edge {} of {picks}, or names it twice", v.edge.saturating_add(1)))
+        })?;
+        let ([at, next], size) = v.places.two(crate::VaryingDistance::PLACES).map_err(|e| DocError::Invalid(format!("Extend: {e}")))?;
+        r.end = val(vals, size, Kind::Length)?;
+        r.between = Some([in_sheet(at), in_sheet(next)]);
+    }
+    Ok(Some(reaches))
 }
 
 /// What a Surface Extend says of a tangent extension that could not run off flat and follows

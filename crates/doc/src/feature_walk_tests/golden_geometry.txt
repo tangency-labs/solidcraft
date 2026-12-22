@@ -301,6 +301,8 @@ surface_untrim
   face points: [0, 0, 0]
 surface_extend
   moves: edges[0][0], edges[0][1], edges[0][2]
+surface_extend_each
+  moves: edges[0][0], edges[0][1], edges[0][2], edges[1][0], edges[1][1], edges[1][2], varying[0].places.at[0], varying[0].places.at[1], varying[0].places.at[2], varying[0].places.then[0].at[0], varying[0].places.then[0].at[1], varying[0].places.then[0].at[2]
 surface_extend_to_plane
   moves: edges[0][0], edges[0][1], edges[0][2], up_to.plane.axis_dir[0], up_to.plane.axis_dir[1], up_to.plane.axis_origin[0], up_to.plane.axis_origin[1], up_to.plane.axis_origin[2]
 surface_extend_to_face
