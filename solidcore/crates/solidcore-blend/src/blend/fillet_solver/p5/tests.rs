@@ -573,7 +573,10 @@ fn tangent_split_solves_a_mated_rail_end_once() {
 /// dropping points on the pipe moved in onto the edge took it minutes.
 #[test]
 fn a_ride_refused_partway_leaves_the_solver_on_its_own_faces() {
-    struct Riding;
+    /// A ride refused before its edge is noted as rolled onto, or after.
+    struct Riding {
+        noted: bool,
+    }
     impl RecoveryOps for Riding {
         fn convex(
             &mut self,
@@ -591,19 +594,27 @@ fn a_ride_refused_partway_leaves_the_solver_on_its_own_faces() {
             pipe.key = 99;
             solver.surfaces[0] = Some(pipe);
             solver.orientations[0] = -1.0;
-            solver.rolled_edges[0] = Some(RolledEdge {
-                edge: EdgeId::from_index(0),
-                fan: crate::blend::edge_support::FanParameter::V,
-            });
+            if self.noted {
+                solver.rolled_edges[0] = Some(RolledEdge {
+                    edge: EdgeId::from_index(0),
+                    fan: crate::blend::edge_support::FanParameter::V,
+                });
+            }
             Err(ride_refused())
         }
     }
-    let mut f = Fixture::new([&[0.4, 1.0], &[1.0]], true);
-    let id = f.geom;
-    assert!(f.context().process(id, &mut vec![], &mut Riding).is_err());
-    assert_eq!(f.solver.surfaces[0].as_ref().unwrap().key, 20);
-    assert_eq!(f.solver.orientations, [1.0, 1.0]);
-    assert_eq!(f.solver.rolled_edges, [None, None]);
+    for noted in [false, true] {
+        let mut f = Fixture::new([&[0.4, 1.0], &[1.0]], true);
+        let id = f.geom;
+        f.solver.ridden_edges[0] = vec![EdgeId::from_index(0)];
+        assert!(f
+            .context()
+            .process(id, &mut vec![], &mut Riding { noted })
+            .is_err());
+        assert_eq!(f.solver.surfaces[0].as_ref().unwrap().key, 20);
+        assert_eq!(f.solver.orientations, [1.0, 1.0]);
+        assert_eq!(f.solver.rolled_edges, [None, None]);
+    }
 }
 #[test]
 fn failure_before_trim_keeps_partial_surface_removal_corner_and_changed_offsets() {

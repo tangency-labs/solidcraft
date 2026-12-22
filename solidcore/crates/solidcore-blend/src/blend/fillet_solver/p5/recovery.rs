@@ -1240,8 +1240,14 @@ impl Recovery<'_> {
         // the radius that fits) works on them, not on the edge's pipe
         let saved = self.solver.solver().offsets_data()?;
         let saved_rolled_edges = self.solver.solver().rolled_edges;
+        let rides = self
+            .solver
+            .solver()
+            .ridden_edges
+            .iter()
+            .any(|e| !e.is_empty());
         let walked = self.segments(id, adjusted, ops);
-        if walked.is_err() && self.solver.solver().rolled_edges != saved_rolled_edges {
+        if rides && walked.is_err() {
             self.solver.solver_mut().set_offsets_data(&saved)?;
             self.solver.solver_mut().rolled_edges = saved_rolled_edges;
         }
