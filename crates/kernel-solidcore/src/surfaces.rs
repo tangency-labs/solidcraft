@@ -16,11 +16,11 @@
 //! offset face carries the tag of the face it was made from through SMLib.
 
 use cad_geom::det::DetMath;
+use cad_geom::outline_move::{self, MoveRefused, OutlineMove};
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_ops::outline_move::{self, OutlineMove};
 use solidcore_record::brep::{self as b, Brep, Curve2};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
@@ -1753,14 +1753,14 @@ pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Bo
     let (plane, rim) = flat_outline(r)?;
     let [_, du, dv] = plane;
     // Side `i` of the outline is `rim`'s edge `i`, from corner `i` to the one after it.
-    let corners: Vec<[f64; 3]> = rim
+    let corners: Vec<Vec3> = rim
         .iter()
         .map(|u| {
             let e = r.edges.get(u.edge as usize).ok_or_else(|| invalid("an edge reference"))?;
             let b::Curve::Line { .. } = e.curve else { return Err(invalid("not supported yet: extending a surface with curved edges")) };
             let [first, last] = e.vertices;
             let at = if u.forward { first } else { last };
-            r.vertices.get(at as usize).map(|v| v.point).ok_or_else(|| invalid("a vertex reference"))
+            r.vertices.get(at as usize).map(|v| v3(v.point)).ok_or_else(|| invalid("a vertex reference"))
         })
         .collect::<Result<_>>()?;
     let mut moves: Vec<Option<[f64; 2]>> = vec![None; rim.len()];
@@ -1774,7 +1774,7 @@ pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Bo
             None if reach.is_constant() => *p,
             None => return Err(invalid(format!("the edge at {p} needs the point its distance starts from"))),
         };
-        let ends = outline_move::SideDistance { start: reach.start, end: reach.end, from: a3(from) }.at_ends(*a, *z);
+        let ends = outline_move::SideDistance { start: reach.start, end: reach.end, from }.at_ends(*a, *z);
         // one edge picked twice takes one reach
         match moves.get_mut(side) {
             Some(slot @ None) => *slot = Some(ends),
@@ -1784,16 +1784,19 @@ pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Bo
             _ => {}
         }
     }
-    let moved = outline_move::move_sides(&corners, [a3(du), a3(dv)], &moves, r.tolerance).map_err(|e| failed(format!("extend: {e}")))?;
+    let moved = outline_move::move_sides(&corners, [du, dv], &moves, r.tolerance, &crate::watch::cancelled).map_err(|e| match e {
+        MoveRefused::Cancelled => crate::watch::cancelled_error("extend"),
+        e => invalid(format!("extend: {e}")),
+    })?;
     let refused = match moved {
-        OutlineMove::Moved(corners) => return with_outline(body, plane, rim, corners),
+        OutlineMove::Moved(corners) => return with_outline(body, plane, rim, corners.into_iter().map(a3).collect()),
         OutlineMove::Parallel { .. } => {
             "those distances leave an extended edge parallel to the edge beside it, so the two never meet: give other distances"
         }
         OutlineMove::Folds { .. } => {
             "those distances turn the sheet's outline over itself (an edge would run backwards or shrink to nothing): give shorter or closer distances"
         }
-        OutlineMove::Crosses { .. } => "those distances take an extended edge across another edge of the sheet: give shorter distances",
+        OutlineMove::Meets { .. } => "those distances take an extended edge onto or across another edge of the sheet: give shorter distances",
         OutlineMove::Collapsed { .. } => "a zero-length edge",
     };
     Err(invalid(refused))

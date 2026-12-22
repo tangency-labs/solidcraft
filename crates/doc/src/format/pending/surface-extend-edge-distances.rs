@@ -7,6 +7,7 @@
 //! first edge's, all along it. Where that first distance is a varying one starting at 0, it
 //! refuses the feature as it refuses any distance that isn't positive.
 //! With either, the feature also saves `distances_saved_with`: the `distance` and the `edges` they
-//! go with. An older build writes all three back as they came, whatever it did to the feature; where
-//! its distance or edges are not those any more, or it goes up to a target, this build drops them
-//! with a warning, and every edge moves by `distance`, as that build showed.
+//! go with, and in `settings` its `mode` and `neighbours` where they aren't the default ones. An
+//! older build writes all three back as they came, whatever it did to the feature; where its
+//! distance, edges or those settings are not the same any more, or it goes up to a target, this
+//! build drops them with a warning, and every edge moves by `distance`, as that build showed.

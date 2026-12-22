@@ -211,7 +211,7 @@ fn point_segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 
 /// The distance between the segments `a`–`b` and `c`–`d`: zero where they cross, else the
 /// least of each end's distance to the other segment.
-fn segment_distance(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
+pub(crate) fn segment_distance(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
     let side = |p: Vec2, q: Vec2, x: Vec2| (q - p).cross(x - p);
     let (s1, s2) = (side(a, b, c), side(a, b, d));
     let (s3, s4) = (side(c, d, a), side(c, d, b));

@@ -7139,6 +7139,34 @@ mod tests {
         assert!(err.contains("turn the sheet's outline over itself"), "{err}");
     }
 
+    /// #34041: a varying distance never closes a sheet's opening. The C 30 wide and 30 high, open
+    /// on the right from y = 10 to y = 20 (900 − 20 · 10 = 700), its edge y = 20 moved down from 0
+    /// at x = 10 to 5 at x = 30: 700 + 5 / 2 · 20 = 750. To 10 there it ends on the corner
+    /// (30, 10) of the opening's other side, to 15 it crosses that side: both refused. One
+    /// distance stays what 0.69.2 built, also where it runs past that side: by 12 the opening's
+    /// edges are y = 8 and y = 10, which that release measures as 700 + 12 · 20 = 940.
+    #[test]
+    fn extend_by_a_varying_distance_does_not_close_an_opening() {
+        let extended = |distance: Value| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            let c = json!([[0, 0], [30, 0], [30, 10], [10, 10], [10, 20], [30, 20], [30, 30], [0, 30]]);
+            run(&mut s, "sketch.line", json!({"points": c, "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "C"}));
+            s.execute("surface.extend", &json!({"body": "C", "edges": [[20, 20, 0]], "distance": distance}))
+                .map(|_| area(&s, "C"))
+                .map_err(|e| e.to_string())
+        };
+        let to = |end: f64| extended(json!({"start": 0, "end": end, "from": [10, 20, 0]}));
+        assert!((to(5.0).unwrap() - 750.0).abs() < 1e-6);
+        for end in [10.0, 15.0] {
+            let err = to(end).unwrap_err();
+            assert!(err.contains("onto or across another edge of the sheet"), "{end}: {err}");
+        }
+        assert!((extended(json!(12)).unwrap() - 940.0).abs() < 1e-6);
+    }
+
     /// #34041 on a curved sheet, each distance's edges extended after the one before: the
     /// quarter cylinder r 10, 20 high (the arc from (10, 0) to (0, 10) moved along z), a whole box
     /// face, so natural grows its surface past each side, the distance measured across it. Its
@@ -7457,6 +7485,37 @@ mod tests {
         assert!(changed.get("edge_distances").is_none() && changed.get("distances_saved_with").is_none(), "{changed}");
         let kept = saved_feature(&cold, "Kept");
         assert_eq!((&kept["edge_distances"], &kept["distances_saved_with"]["distance"]), (&json!(["10"]), &json!("5")), "{kept}");
+    }
+
+    /// `surface-extend-mode-changed-0.69.2.sc`: three 20 × 20 sheets with distances of their edges'
+    /// own, opened and saved by the 0.69.2 release CLI after it changed the mode of two, which it
+    /// builds by the one distance, 5. `Tangent`, its edge x = 20 from 5 to 10, made tangent: 25 ×
+    /// 20 = 500 (a varying distance isn't built in tangent mode). `Law`, its edges x = 120 and
+    /// y = 20 by 5 and 10, made a law extension at 0°: the two strips mitred at their corner, 25 ×
+    /// 25 = 625 (two distances aren't built on a corner). Both build so here, with a warning, where
+    /// their own distances put back would refuse them. `Kept`, x = 220 from 5 to 10, it left
+    /// alone: 400 + (5 + 10) / 2 · 20 = 550.
+    #[test]
+    fn a_surface_extend_whose_mode_0_69_2_changed_still_builds() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-extend-mode-changed-0.69.2.sc");
+        let mut s = Session::default();
+        let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let said = opened["warnings"].to_string();
+        for (name, had) in [("Tangent", "(5 mm to 10 mm)"), ("Law", "(5 mm, 10 mm)")] {
+            assert!(said.contains(&format!("{name}: changed in an older SolidCraft")) && said.contains(had), "{name}: {opened}");
+        }
+        assert!(!said.contains("Kept: changed"), "{opened}");
+        // Built from its features: the file's own bodies are what 0.69.2 built.
+        let cold = Session::new((*s.doc).clone());
+        assert!(cold.model.results.iter().all(|r| r.error.is_none()), "{:?}", cold.model.results);
+        for (body, want) in [("Sheet", 500.0), ("Other", 625.0), ("Third", 550.0)] {
+            assert!((area(&cold, body) - want).abs() < 1e-6, "{body}: {}", area(&cold, body));
+        }
+        for name in ["Tangent", "Law"] {
+            let f = saved_feature(&cold, name);
+            assert!(["edge_distances", "tapers", "distances_saved_with"].iter().all(|k| f.get(*k).is_none()), "{f}");
+        }
+        assert_eq!(saved_feature(&cold, "Kept")["tapers"][0]["end"], "10");
     }
 
     /// The half cylinder trimmed by a slanted plane goes back to its span (150π) when its top
