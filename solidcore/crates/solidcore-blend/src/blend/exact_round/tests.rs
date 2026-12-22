@@ -114,6 +114,13 @@ fn a_cone_round_s_end_pcurves_are_its_end_arcs() {
             else {
                 panic!("{:?}", face.net)
             };
+            // the arcs' outer control points stay on the wedge's planes, however slight the taper
+            for row in net {
+                for h in [row[0], row[2]] {
+                    let (near, far) = (h[1].abs(), (h[0] * sin - h[1] * cos).abs());
+                    assert!(near.min(far) < 1e-13, "{wedge} {radii:?}: {h:?}");
+                }
+            }
             for (end, (arc, from)) in ends
                 .iter()
                 .zip(face.arcs.iter().zip([face.u0_side, 1 - face.u0_side]))
@@ -135,15 +142,15 @@ fn a_cone_round_s_end_pcurves_are_its_end_arcs() {
                     let cubic: Vec<[f64; 4]> =
                         flat.iter().map(|h| [h[0], h[1], 0.0, h[2]]).collect();
                     let [u, v, _] = bezier(&cubic, t).unwrap();
-                    // (each row across, then the cubic through the rows' points along)
-                    let rows: Vec<[f64; 4]> = (0..4)
-                        .map(|j| {
-                            let row: Vec<[f64; 4]> = net.iter().map(|c| c[j]).collect();
-                            let [x, y, z] = bezier(&row, u).unwrap();
+                    // (each arc across, then the cubic through the arcs' points along)
+                    let rows: Vec<[f64; 4]> = net
+                        .iter()
+                        .map(|row| {
+                            let [x, y, z] = bezier(row, v).unwrap();
                             [x, y, z, 1.0]
                         })
                         .collect();
-                    let on_cone = bezier(&rows, v).unwrap();
+                    let on_cone = bezier(&rows, u).unwrap();
                     let on_arc = bezier(homogeneous, t).unwrap();
                     let gap = norm(sub(on_cone, on_arc));
                     // rounding goes with the apex's distance and is under 1e-10 at the farthest

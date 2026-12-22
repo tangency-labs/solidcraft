@@ -30,6 +30,7 @@ use crate::blend::fillet_section::certificate::{
     curve_derivs_over, nurbs_partials_over_piece, partials_hull, NurbsCurve,
 };
 use crate::blend::fillet_section::interval::{cmax, cmin, Ivl};
+use crate::blend::fillet_section::linear_ball::NetRounding;
 use crate::blend::fillet_section::offset_box::{
     offset_crossed_knot_jumps, offset_partials_over_parts,
 };
@@ -40,6 +41,7 @@ use crate::curve::ellipse::{Ellipse, EllipseOptions};
 use crate::error::blend::{BlendFailure, SectionProof};
 use crate::error::nurbs::{BSplineFailure, NurbsFailure};
 use crate::error::{Result, SolidError};
+use crate::geom::certified::next_up;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::{Extent2d, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
 use crate::geom::solution_array::SolutionObject;
@@ -701,7 +703,9 @@ fn ivl_disjoint(x: Ivl, lo: f64, hi: f64) -> bool {
 /// Returns `true` when `s` (or an `OffsetSurface` base / extended base within nesting
 /// depth 4) evaluates a procedural definition whose B-spline net is only a positional
 /// approximation (`ProceduralBlend`, `ProceduralSweep`), so net-derivative bounds do not
-/// bound the definition's derivatives. Iterative (`stack`): no recursion.
+/// bound the definition's derivatives. A blend whose net is its definition to rounding
+/// ([`ProceduralBlend::exact_net`]) is no approximation: [`certified_lift`] takes that rounding
+/// in. Iterative (`stack`): no recursion.
 pub fn surface_uses_approximate_net(s: &Surface) -> bool {
     let mut stack = vec![(s, 0_usize)];
     while let Some((cur, depth)) = stack.pop() {
@@ -709,6 +713,7 @@ pub fn surface_uses_approximate_net(s: &Surface) -> bool {
             return true;
         }
         match cur.kind() {
+            SurfaceKind::ProceduralBlend(blend) if blend.exact_net().is_some() => {}
             SurfaceKind::ProceduralBlend(_) => return true,
             SurfaceKind::OffsetSurface(off) => {
                 stack.push((off.base_surface(), depth + 1));
@@ -730,6 +735,15 @@ pub fn surface_uses_approximate_net(s: &Surface) -> bool {
         }
     }
     false
+}
+
+/// The net of a blend that is its definition to rounding, and that rounding
+/// ([`ProceduralBlend::exact_net`](crate::surface::procedural_blend::ProceduralBlend::exact_net)).
+fn blend_net(s: &Surface) -> Option<(&BSplineSurface, NetRounding)> {
+    let SurfaceKind::ProceduralBlend(blend) = s.kind() else {
+        return None;
+    };
+    Some((blend.net(), blend.exact_net()?))
 }
 
 /// Returns the exact rational B-spline representation of `s` when `s`'s point and
@@ -1206,6 +1220,8 @@ enum LiftSurface {
         cfg: OffsetDomCfg,
         ext: Option<(Nurbs, Extent2d)>,
     },
+    /// A surface within `slack` of `on` at the same parameters.
+    Near { slack: f64, on: Box<LiftSurface> },
 }
 
 struct CurveSpanEval {
@@ -1609,7 +1625,13 @@ fn lift_offset_surface(
         });
     }
     let base_dom = base.natural_uv_domain_with_nurb(k)?;
-    let bs_base = exact_nurbs_surface(k, base)?.ok_or_else(unsupported_base)?;
+    let (bs_base, rounding) = match blend_net(base) {
+        Some((net, rounding)) => (Cow::Borrowed(net), Some(rounding)),
+        None => (
+            exact_nurbs_surface(k, base)?.ok_or_else(unsupported_base)?,
+            None,
+        ),
+    };
     let base_net = Nurbs::of(&bs_base).map_err(|e| match e {
         e if is_net_refused(&e) => unsupported_base(),
         other => other,
@@ -1636,7 +1658,7 @@ fn lift_offset_surface(
         None => None,
     };
     let [pu, pv] = off.is_periodic();
-    Ok(LiftSurface::Offset {
+    let lift = LiftSurface::Offset {
         d,
         base_net,
         base_dom,
@@ -1646,6 +1668,14 @@ fn lift_offset_surface(
             singularities: off.singularities(),
         },
         ext,
+    };
+    Ok(match rounding {
+        // (a point of the offset is the base's and d times its unit normal)
+        Some(rounding) => LiftSurface::Near {
+            slack: next_up(rounding.distance + next_up(d.mag() * rounding.normal)),
+            on: Box::new(lift),
+        },
+        None => lift,
     })
 }
 
@@ -1901,6 +1931,29 @@ impl LiftSurface {
             operation: OP,
             reason: "a UV curve on a surface without an exact lift enclosure",
         };
+        if let Some((net, rounding)) = blend_net(surface) {
+            let dom = surface.natural_uv_domain_with_nurb(k)?;
+            // (its definition is evaluated at the nearest point of its box past it, its net runs on)
+            if !(uv_min.x >= dom.min().x
+                && uv_max.x <= dom.max().x
+                && uv_min.y >= dom.min().y
+                && uv_max.y <= dom.max().y)
+            {
+                return Err(unsupported_srf());
+            }
+            let on = Self::Nurbs {
+                net: Nurbs::of(net).map_err(|e| match e {
+                    e if is_net_refused(&e) => unsupported_srf(),
+                    other => other,
+                })?,
+                dom,
+                oob_mode: NurbsOobMode::ExtrapolateEndSpans,
+            };
+            return Ok(Self::Near {
+                slack: next_up(rounding.distance),
+                on: Box::new(on),
+            });
+        }
         let bs = exact_nurbs_surface(k, surface)?.ok_or_else(unsupported_srf)?;
         let net = Nurbs::of(&bs).map_err(|e| match e {
             e if is_net_refused(&e) => unsupported_srf(),
@@ -1934,6 +1987,13 @@ impl LiftSurface {
                 cfg,
                 ext,
             } => eval_offset_part(*d, base_net, base_dom, *cfg, ext.as_ref(), ev),
+            Self::Near { slack, on } => {
+                let part = on.lift_part(ev)?;
+                Ok(LiftPart {
+                    bound: next_up(part.bound + slack),
+                    at_middle: (part.at_middle - next_up(*slack)).max(0.0),
+                })
+            }
         }
     }
 }
@@ -2074,7 +2134,8 @@ impl<'k> LiftAhead<'k> {
 /// §4.4, §7.5).
 ///
 /// Supports analytic planes, surfaces with an exact NURBS net ([`exact_nurbs_surface`],
-/// including cones and cylinders with periodic/clamped domain semantics), and procedural
+/// including cones and cylinders with periodic/clamped domain semantics), blends whose net is
+/// their definition to rounding ([`blend_net`], that rounding added), and procedural
 /// [`OffsetSurface`](crate::surface::offset_surface::OffsetSurface)s over an exact base
 /// ([`offset_partials_over_parts`], [`offset_crossed_knot_jumps`]), paired with line,
 /// conic or B-spline UV and 3D curves. `ivl` is cut at the domain bounds and inner knots

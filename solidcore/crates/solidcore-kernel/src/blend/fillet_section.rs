@@ -127,6 +127,7 @@ pub mod definition_box;
 pub mod feet_tm;
 pub mod form;
 pub mod interval;
+pub(crate) mod linear_ball;
 pub mod offset_box;
 pub mod recertify;
 pub mod section;

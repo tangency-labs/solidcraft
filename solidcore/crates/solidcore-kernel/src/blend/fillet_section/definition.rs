@@ -551,6 +551,10 @@ pub fn evaluate_definition(
             "partials of this order are past what its definition's series hold",
         ));
     }
+    // a ball of linear radius between planes, in closed form (`linear_ball`)
+    if let Some(ball) = def.identity.linear_ball(def) {
+        return Ok(ball.partials(s, t, ls, lt));
+    }
     let tr = Trunc::new(ts, te)?;
     let mut seed = [0.0_f64; 4];
     for (f, sd) in def.seeds.iter().enumerate() {

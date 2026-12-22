@@ -903,11 +903,11 @@ impl ConeOf {
 /// what its definition is made of ([`keep_definitions`]).
 #[derive(Clone, Copy, Debug)]
 pub struct LinearRolling {
-    /// The centres of the balls at v = 0 and v = 1; the others lie on the line between them.
+    /// The centres of the balls at the net's first and last circle; the others lie on the line between them.
     pub centres: [V3; 2],
     /// Those balls' radii.
     pub radii: [f64; 2],
-    /// Where those balls touch the face at u = 0, and the face at u = 1.
+    /// Where those balls touch the face at v = 0, and the face at v = 1.
     pub rails: [[V3; 2]; 2],
 }
 
@@ -924,7 +924,8 @@ pub struct RoundFace {
     pub net: Surface,
     /// The net's box.
     pub domain: [[f64; 2]; 2],
-    /// The side (0 or 1) at u = 0; the natural normal points away from the axis.
+    /// The side (0 or 1) at u = 0 of a constant round's net, at v = 1 of a varying one's, whose u
+    /// runs along the edge; the natural normal points away from the axis.
     pub u0_side: usize,
     /// Side 0's contact line and side 1's, and the interval of each between the round's ends.
     pub lines: [Curve; 2],
@@ -1023,21 +1024,21 @@ pub fn round_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<Rou
 /// is of its cylinder. `None` unless both ends are open.
 ///
 /// The net is the one a rolling-ball round of this law is stored as (its definition certifies it,
-/// [`keep_definitions`]): u from 0 to 1 along the circles the balls touch their envelope in,
-/// square to the cone's axis, each one rational quadratic arc (end weights 1, the middle the
-/// cosine of half its turn) between the two contact lines, which are lines of the cone through
-/// its apex; v along those lines, in proportion to the height along the axis, from the lowest to
-/// the highest point of the face's two end arcs. Along v the net is a straight line, written as
-/// a cubic. Each row is the start's end arc seen from the apex (a central projection takes a
+/// [`keep_definitions`]), laid out as the fillet sessions lay theirs out: v from 0 to 1 along the
+/// circles the balls touch their envelope in, square to the cone's axis, each one rational
+/// quadratic arc (end weights 1, the middle the cosine of half its turn) between the two contact
+/// lines, which are lines of the cone through its apex; u along those lines, from the edge's
+/// start to its end, in proportion to the height along the axis, over the reach of the face's two
+/// end arcs. Along u the net is a straight line, written as a cubic. Each circle is the start's end arc seen from the apex (a central projection takes a
 /// conic's rational quadratic arc to one with weights `w eta`, `eta` each control point's
 /// height), its weights made symmetric by a change of its parameter
-/// `s -> u = s / (lambda (1 - s) + s)`, `lambda = sqrt(a0 / a2)` for weights `a`.
+/// `s -> s / (lambda (1 - s) + s)`, `lambda = sqrt(a0 / a2)` for weights `a`.
 ///
 /// The ends are plane sections of the cone (ellipse arcs, [`Round::section`]), so the face is
 /// trimmed by them: each end arc's pcurve, at the arc's own parameter `s`, is that change of
-/// parameter for u and its height for v, the rational cubic `[u W D, v W D, W D]` (`W` the
+/// parameter for v and its height for u, the rational cubic `[u W D, v W D, W D]` (`W` the
 /// arc's weight, `D = mu0 (1 - s) + mu1 s` the change's denominator). Each contact line's
-/// pcurve is a line of constant u.
+/// pcurve is a line of constant v.
 fn cone_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<RoundFace> {
     if open != [true, true] {
         return None;
@@ -1064,9 +1065,10 @@ fn cone_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<RoundFac
         line(e0.contacts[0], e1.contacts[0]),
         line(e0.contacts[1], e1.contacts[1]),
     ];
-    // v runs along the edge (up the cone's axis, toward the larger radius, where `sense` is
-    // 1; down it where the radius falls along the edge, -1); u runs from the side where the
-    // natural normal, du x dv, points away from the axis
+    // u runs along the edge (up the cone's axis, toward the larger radius, where `sense` is
+    // 1; down it where the radius falls along the edge, -1); v runs to side `u0_side` (which
+    // would be the one at u = 0 of a net laid out as a constant round's is), so that the natural
+    // normal, du x dv, points away from the axis
     let sense = if exceeds(dot(cone.axis, round.d), 0.0) {
         1.0
     } else {
@@ -1075,24 +1077,32 @@ fn cone_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<RoundFac
     let along = scale(cone.axis, sense);
     let toward1 = sub(p1, p0);
     let u0_side = usize::from(!exceeds(dot(cross(toward1, along), sub(p0, c0)), 0.0));
-    let u_of_side = |side: usize| if side == u0_side { 0.0 } else { 1.0 };
-    let height = |p: V3| dot(sub(p, cone.apex), cone.axis);
-    // the cone's circles about its axis: at height h, centre apex + h axis; the frame (e1, e2)
-    // in their plane from side u0_side's contact toward the other's, the turn between them
-    let off = |p: V3| {
-        let h = height(p);
-        sub(p, add(cone.apex, scale(cone.axis, h)))
+    let across_of = |side: usize| if side == u0_side { 1.0 } else { 0.0 };
+    // heights up the axis from the start's centre, and that centre's own above the apex
+    let height = |p: V3| dot(sub(p, c0), cone.axis);
+    let base = dot(sub(c0, cone.apex), cone.axis);
+    // each end's ball: its circle's centre on the axis, and where the circle's tangents at the
+    // two contacts meet (`middle` the cosine of half the turn between them)
+    let hub = |end: &End| -> V3 {
+        let [p, _] = end.contacts;
+        add(
+            end.centre,
+            scale(cone.axis, dot(sub(p, end.centre), cone.axis)),
+        )
     };
-    let first = off(*e0.contacts.get(u0_side)?);
-    let second = off(*e0.contacts.get(1 - u0_side)?);
-    let ax1 = unit(first)?;
-    let ax2 = unit(sub(second, scale(ax1, dot(second, ax1))))?;
-    let turn = det::atan2(dot(second, ax2), dot(second, ax1));
-    if !(exceeds(turn, 0.0) && exceeds(core::f64::consts::PI, turn)) {
+    let hubs = [hub(e0), hub(e1)];
+    let (arm0, arm1) = (unit(sub(p0, hubs[0]))?, unit(sub(p1, hubs[0]))?);
+    let half = 0.5 * (1.0 + dot(arm0, arm1));
+    if !(exceeds(half, 0.0) && exceeds(1.0, half)) {
         return None;
     }
-    let slope = norm(first) / height(*e0.contacts.get(u0_side)?);
-    // each end's arc as the face's loop runs it (the start's the way u does, the end's back),
+    let middle = half.sqrt();
+    let meet = |end: &End, hub: V3| -> V3 {
+        let [p, q] = end.contacts;
+        add(hub, scale(sub(scale(add(p, q), 0.5), hub), 1.0 / half))
+    };
+    let meets = [meet(e0, hubs[0]), meet(e1, hubs[1])];
+    // each end's arc as the face's loop runs it (from side `u0_side` at the start, back at the end),
     // as homogeneous control points [w p, w]
     let arc_of = |end: &End, side: usize| -> Option<[[f64; 4]; 3]> {
         let (a, b) = (*end.contacts.get(side)?, *end.contacts.get(1 - side)?);
@@ -1109,13 +1119,20 @@ fn cone_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<RoundFac
     let point = |h: &[f64; 4]| -> Option<V3> {
         exceeds(h[3], 0.0).then(|| [h[0] / h[3], h[1] / h[3], h[2] / h[3]])
     };
-    // the net's reach along the edge: the end arcs' control points' (the arcs lie in their
-    // hulls), as signed heights `sense h`
+    // the net's reach along the edge: the end arcs' own, as signed heights `sense h`. Each arc is
+    // symmetric about the plane midway between the faces, and a height along the axis turns once
+    // on it, at its middle: its ends and its middle bound it. (Its control points reach further,
+    // on a steep round far toward the apex, where there is no room to extend the net.)
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for arc in &arcs3 {
-        for h in arc {
+        let [a, m, b] = arc;
+        let mut mid = [0.0_f64; 4];
+        for (out, ((x, y), z)) in mid.iter_mut().zip(a.iter().zip(m).zip(b)) {
+            *out = x + 2.0 * y + z;
+        }
+        for h in [a, &mid, b] {
             let z = height(point(h)?);
-            if !exceeds(z, 0.0) {
+            if !exceeds(base + z, 0.0) {
                 return None;
             }
             lo = lo.min(sense * z);
@@ -1125,41 +1142,33 @@ fn cone_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<RoundFac
     if !exceeds(hi - lo, 0.0) {
         return None;
     }
-    let v_of = |h: f64| (sense * h - lo) / (hi - lo);
-    // the rows: the circle's arc at heights lo and hi, and at the thirds between
-    let middle = det::cos(0.5 * turn);
-    if !exceeds(middle, 0.0) {
-        return None;
-    }
-    let at = |h: f64, angle: f64, reach: f64| -> V3 {
-        let r = slope * h * reach;
-        add(
-            add(cone.apex, scale(cone.axis, h)),
-            add(
-                scale(ax1, r * det::cos(angle)),
-                scale(ax2, r * det::sin(angle)),
-            ),
-        )
-    };
-    let homogeneous = [
-        (0.0, 1.0, 1.0),
-        (0.5 * turn, 1.0 / middle, middle),
-        (turn, 1.0, 1.0),
-    ]
-    .iter()
-    .map(|&(angle, reach, w)| {
-        [lo, lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0, hi]
+    let along_of = |h: f64| (sense * h - lo) / (hi - lo);
+    // the rows across, at heights lo and hi and at the thirds between: each control point runs
+    // along its line between the two ends' balls, so the outer ones stay on the planes and a
+    // slight taper, whose apex is far off, loses no digits to it
+    let (g0, g1) = (height(p0), height(e1.contacts[0]));
+    let share = |m: f64| (sense * m - g0) / (g1 - g0);
+    let lerp = |a: V3, b: V3, m: f64| add(a, scale(sub(b, a), share(m)));
+    let (near, far) = (other, u0_side);
+    let homogeneous = [lo, lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0, hi]
+        .iter()
+        .map(|&m| {
+            [
+                (
+                    lerp(*e0.contacts.get(near)?, *e1.contacts.get(near)?, m),
+                    1.0,
+                ),
+                (lerp(meets[0], meets[1], m), middle),
+                (lerp(*e0.contacts.get(far)?, *e1.contacts.get(far)?, m), 1.0),
+            ]
             .iter()
-            .map(|&m| {
-                let p = at(sense * m, angle, reach);
-                [p[0] * w, p[1] * w, p[2] * w, w]
-            })
+            .map(|&(p, w)| Some([p[0] * w, p[1] * w, p[2] * w, w]))
             .collect()
-    })
-    .collect();
+        })
+        .collect::<Option<Vec<Vec<[f64; 4]>>>>()?;
     let net = Surface::RationalSpline {
-        u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-        v_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        u_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
         homogeneous,
     };
     // each end arc's pcurve: its u by a change of its own parameter (linear [D] times its
@@ -1179,54 +1188,58 @@ fn cone_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<RoundFac
             height(point(&h[1])?),
             height(point(&h[2])?),
         ];
-        let mu0 = (w[0] * z[0] / (w[2] * z[2])).sqrt();
+        let mu0 = (w[0] * (base + z[0]) / (w[2] * (base + z[2]))).sqrt();
         if !(mu0.is_finite() && exceeds(mu0, 0.0)) {
             return None;
         }
         let weight = times([mu0, 1.0], w);
-        let u = times([ua * mu0, ub], w);
-        let v = times(
+        let across = times([ua * mu0, ub], w);
+        let along = times(
             [mu0, 1.0],
-            [w[0] * v_of(z[0]), w[1] * v_of(z[1]), w[2] * v_of(z[2])],
+            [
+                w[0] * along_of(z[0]),
+                w[1] * along_of(z[1]),
+                w[2] * along_of(z[2]),
+            ],
         );
         Some(Curve2::RationalSpline {
             knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
-            homogeneous: u
+            homogeneous: along
                 .iter()
-                .zip(&v)
+                .zip(&across)
                 .zip(&weight)
                 .map(|((u, v), w)| [*u, *v, *w])
                 .collect(),
         })
     };
     let arcs = [
-        pcurve(&arcs3[0], [0.0, 1.0])?,
-        pcurve(&arcs3[1], [1.0, 0.0])?,
+        pcurve(&arcs3[0], [1.0, 0.0])?,
+        pcurve(&arcs3[1], [0.0, 1.0])?,
     ];
     let contact = |side: usize| -> Option<Curve2> {
         Some(Curve2::Spline {
             knots: vec![t0, t0, t1, t1],
             points: vec![
-                [u_of_side(side), v_of(height(*e0.contacts.get(side)?))],
-                [u_of_side(side), v_of(height(*e1.contacts.get(side)?))],
+                [along_of(height(*e0.contacts.get(side)?)), across_of(side)],
+                [along_of(height(*e1.contacts.get(side)?)), across_of(side)],
             ],
         })
     };
-    // the balls that touch the net's first and last row: a ball's circle on the cone is
-    // `cos^2` of its centre's distance from the apex up the axis, its radius `sin` of it
-    let sin = (1.0 - cone.cos2).sqrt();
-    let ball = |m: f64| {
-        let far = sense * m / cone.cos2;
-        (add(cone.apex, scale(cone.axis, far)), far * sin)
-    };
+    // the balls of the net's first and last row
+    let radius = |end: &End| norm(sub(end.contacts[0], end.centre));
+    let (r0, r1) = (radius(e0), radius(e1));
+    let ball = |m: f64| (lerp(c0, e1.centre, m), r0 + (r1 - r0) * share(m));
     let ((first_centre, first_radius), (last_centre, last_radius)) = (ball(lo), ball(hi));
-    let rail = |angle: f64| [lo, hi].map(|m| at(sense * m, angle, 1.0));
+    let rail = |side: usize| -> Option<[V3; 2]> {
+        let (a, b) = (*e0.contacts.get(side)?, *e1.contacts.get(side)?);
+        Some([lerp(a, b, lo), lerp(a, b, hi)])
+    };
     Some(RoundFace {
         label: net.clone(),
         rolling: Some(LinearRolling {
             centres: [first_centre, last_centre],
             radii: [first_radius, last_radius],
-            rails: [rail(0.0), rail(turn)],
+            rails: [rail(near)?, rail(far)?],
         }),
         net,
         domain: [[0.0, 1.0], [0.0, 1.0]],
@@ -1704,10 +1717,18 @@ fn linear_blend(
         chamfer: None,
     };
     let mut blend = ProceduralBlend::create(k, net, &input, |order, _| order == 1)?;
-    // the net's v runs along the edge, its u across
-    blend.def.swapped = true;
-    blend.def.bound = rebound(k, &blend, tolerance)?
-        .ok_or_else(|| refused("the cone's net is not proved on its rolling ball"))?;
+    // proved in closed form, to rounding; stated a tenth of the tolerance, the most a net's bound
+    // may be for the net to answer for its definition, which a version without the closed form
+    // can prove too
+    let stated = 0.1 * tolerance;
+    if rebound(k, &blend, stated)?.is_none() {
+        return Err(refused("the cone's net is not proved on its rolling ball"));
+    }
+    blend.def.bound = stated;
+    // (as the sessions mark theirs, so no version refuses to read it)
+    if k.uncertified() {
+        blend.mark_uncertified();
+    }
     Ok(KernelSurface::from(blend))
 }
 

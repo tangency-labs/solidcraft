@@ -31459,19 +31459,21 @@ fn cone_round_area(angle: f64, length: f64, r0: f64, r1: f64) -> f64 {
 }
 
 /// Whether record face `i` is a linear variable round built on its cone: a rolling ball's blend
-/// whose net is one arc across and one straight cubic along, 3 by 4 control points. The round a
-/// fillet session traces runs the other way and past the edge's ends, in more pieces, so a build
-/// that fell back to it is told apart.
+/// whose net is one straight cubic along and one arc across, 4 by 3 control points. The round a
+/// fillet session traces runs past the edge's ends, in more pieces, so a build that fell back to
+/// it is told apart.
 fn is_round_on_its_cone(record: &solidcore_record::brep::Brep, i: usize) -> bool {
     use solidcore_record::brep::Surface as S;
     let face = &record.faces[i];
-    let net = match &face.nurbs {
-        Some(S::RationalSpline { homogeneous, .. }) => homogeneous,
-        _ => return false,
+    let Some(S::RationalSpline {
+        homogeneous: net, ..
+    }) = &face.nurbs
+    else {
+        return false;
     };
     matches!(face.surface, S::Blend { .. })
-        && net.len() == 3
-        && net.iter().all(|row| row.len() == 4)
+        && net.len() == 4
+        && net.iter().all(|row| row.len() == 3)
 }
 
 /// The cone of a linear variable round has the closed form's area ([`cone_round_area`]) and the
@@ -31664,15 +31666,22 @@ fn a_tapered_block_shelled_open_at_its_round_corner_runs_its_walls_on() {
 /// A prism with a sharp corner, that corner's edge rounded steeply (2 to 5 over 8 long at 40
 /// degrees, and others whose smaller radius is little more than the wall), shelled inward with
 /// its top, its bottom, the side across from the round or one beside it open. The wall's round
-/// is the cone of the balls about the same centres with the wall off their radii. Its apex cuts
-/// the net the round's face is a piece of, though not the face, and the shell was refused for
-/// it: "an edge of the wall closes to nothing".
+/// is the cone of the balls about the same centres with the wall off their radii. The round's own
+/// cone narrows fast here, so its net has to stop where the face does: one that reached on toward
+/// the apex left no room to extend it, and the shell was refused. With a side beside the round
+/// open, the wall's end is lifted onto the round's net, which only a net that is its definition
+/// to rounding allows ("a UV curve on a surface whose NURBS net is an approximation").
 ///
 /// The cavity is the triangle in by the wall on each side that is not open, over the height
 /// between the walls, less what those balls leave at its corner ([`rolling_ball_cut`]). With
 /// the side beside the round open its wall ends square where the round leaves that side, `r /
 /// tan(half the angle)` from the corner at each height: the cavity gains the strip as deep as
 /// the wall from there to the far side's wall.
+///
+/// The volume's limit: planes and lines are exact to rounding (1e-9 of the volume), and the
+/// round's face and the wall's are stated to lie within 1e-6 mm, a tenth of the tolerance, of
+/// the balls' envelope, so each may move the volume by that times its area, at most the cone's
+/// between the prism's ends, `turn (r0 + r1) / 2` by its slant length.
 #[test]
 fn a_prism_with_a_steep_round_on_its_sharp_edge_shells() {
     all_fixes();
@@ -31735,7 +31744,13 @@ fn a_prism_with_a_steep_round_on_its_sharp_edge_shells() {
                 cavity += wall * (to_far - from_round) * (high - low);
             }
             let (got, want) = (volume(b), body - cavity);
-            assert!(rel(got, want) < 1e-9, "{case}: volume {got} vs {want}");
+            let slant = length.hypot((r1 - r0) / half.sin());
+            let round = (PI - angle) * 0.5 * (r0 + r1) * slant;
+            let limit = 1e-9 * want + 2.0 * 1e-6 * round;
+            assert!(
+                (got - want).abs() < limit,
+                "{case}: volume {got} vs {want}, limit {limit:e}"
+            );
         }
     }
 }
@@ -31910,9 +31925,9 @@ fn a_linear_variable_round_between_planes_is_its_cone() {
         let cone = FaceSurface::of(&record, cones[0]).unwrap();
         let [[u0, u1], [v0, v1]] = cone.domain();
         let mut worst = 0.0f64;
-        for u in [u0, u1] {
+        for v in [v0, v1] {
             for i in 0..=8 {
-                let v = v0 + (v1 - v0) * f64::from(i) / 8.0;
+                let u = u0 + (u1 - u0) * f64::from(i) / 8.0;
                 let n = cone.normal([u, v]).unwrap();
                 let off = case
                     .normals

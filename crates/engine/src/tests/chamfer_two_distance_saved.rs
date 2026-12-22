@@ -67,6 +67,31 @@ fn a_shell_open_at_a_variable_round_saved_by_0_69_0_stays() {
     assert!(((got - closed_form) / closed_form).abs() < 1e-11, "{got} vs {closed_form}");
 }
 
+/// SolidCraft 0.69.0 saved `shell-thin-wall-at-variable-round-0.69.0.sc`: the block of
+/// [`a_shell_open_at_a_variable_round_saved_by_0_69_0_stays`] shelled 0.8 with the round open. The
+/// wall is thinner than the material beside the round, where a wall beside a constant round would
+/// run on to it; beside a variable round it ends square at the round's rails. It still does: the
+/// part opens and rechecks with nothing said to have come out differently, and with the wall
+/// changed to 0.7 it is what 0.69.0 makes of it (5848.837739156 mm3).
+///
+/// Both volumes are the closed form derived in solidcore-ops'
+/// `a_block_shelled_open_through_a_variable_round_ends_its_walls_square`.
+#[test]
+fn a_thin_wall_open_at_a_variable_round_saved_by_0_69_0_stays_square() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-thin-wall-at-variable-round-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let near = |got: f64, closed_form: f64| ((got - closed_form) / closed_form).abs() < 1e-11;
+    let got = volume(&mut opened);
+    assert!(near(got, 6_649.346_191_435), "{got}");
+    run(&mut opened, "timeline.edit", json!({"feature": "Shell1", "set": {"thickness": "0.7 mm"}}));
+    let got = volume(&mut opened);
+    assert!(near(got, 5_848.837_739_155), "{got}");
+}
+
 /// A Shell opened at a variable round ends the walls beside it square, as before the round was
 /// built on its cone: a block 60 x 40 x 20 with its edge at the origin rounded from 4.9 to 5.1, at
 /// walls either side of 1.435, where the insets of the two sides begin to cross the round. The

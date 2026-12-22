@@ -642,6 +642,13 @@ fn recertify_in_frame(
         Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
         Ok(None) | Err(_) => {}
     }
+    // a ball of linear radius between planes: its net against the closed form
+    if let Some(far) = super::linear_ball::linear_ball_distance(pb)? {
+        let achieved = far + shift;
+        if achieved <= bound {
+            return Ok(Some((achieved, None)));
+        }
+    }
     let d = pb.definition();
     let n = d.order as usize;
     let equal_area = n >= 2 && d.thumbweight == GN_THUMBWEIGHT_EQUAL_AREA;
