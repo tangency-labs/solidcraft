@@ -1639,6 +1639,40 @@ fn the_selected_object_shows_its_options_and_a_dimensions_apply() {
     assert!(crate::drawing_workspace::placing_note(&h.app));
 }
 
+/// The Offset field shows four decimals at most, whatever a drag or a circle's radius left in the
+/// record (#32741). Apply with the text as shown keeps the record's own digits, and a decimal comma
+/// is read as one.
+#[test]
+fn a_dimensions_offset_shows_short_keeps_its_digits_and_takes_a_decimal_comma() {
+    let (mut h, _) = plate_sheet();
+    let dimension = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id);
+    let read = |h: &mut Harness| h.app.run("drawing.dimension.inspect", json!({"dimension": dimension})).unwrap();
+    for (stored, shown) in [(24.999999999999986, "25 mm"), (14.38271, "14.3827 mm")] {
+        h.app.run("drawing.dimension.edit", json!({"dimension": dimension, "set": {"offset_mm": stored}})).unwrap();
+        h.frames(4);
+        let corners: Vec<[f64; 2]> = serde_json::from_value(read(&mut h)["layout"]["text_boxes"][0].clone()).unwrap();
+        let (x, y) = corners.iter().fold((0.0, 0.0), |sum, p| (sum.0 + p[0] / 4.0, sum.1 + p[1] / 4.0));
+        let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+        let on_text = [paper.left() + paper.width() * x as f32 / 420.0, paper.bottom() - paper.height() * y as f32 / 297.0];
+        h.step(&json!({"click": on_text})).unwrap();
+        h.frames(4);
+        let field = h.widget(shown).unwrap_or_else(|| panic!("the Offset field shows {shown}"));
+        let apply = h.widget("Apply").unwrap();
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"click": apply})).unwrap();
+        h.frames(4);
+        assert_eq!((read(&mut h)["record"]["offset_mm"].as_f64(), h.app.session.undo.len()), (Some(stored), undo), "nothing was typed");
+        h.step(&json!({"click": field})).unwrap();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": "12,5"})).unwrap();
+        h.step(&json!({"click": apply})).unwrap();
+        h.frames(4);
+        assert_eq!(read(&mut h)["record"]["offset_mm"].as_f64(), Some(12.5), "a decimal comma");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(4);
+    }
+}
+
 /// The Edit View card reads a scale typed as one number or a fraction (#29971): `3` applies as 3:1
 /// and `1/4` as 1:4. Text it can't read says how to write a scale, where Apply was only greyed out.
 #[test]

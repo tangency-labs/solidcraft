@@ -921,7 +921,13 @@ fn reading_choice(kind: &DimensionKind) -> Option<usize> {
 
 /// A length typed in the Offset field: a number of millimetres, with or without its unit.
 fn offset_mm(typed: &str) -> Option<f64> {
-    typed.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|value| value.is_finite())
+    ui_kit::parse_number(typed.trim().trim_end_matches("mm"))
+}
+
+/// An offset as the Offset field shows it: a dragged line's, or one measured from a circle's middle,
+/// has more digits than anyone reads.
+fn shown_offset(offset: f64) -> String {
+    crate::dialogs_assembly::num(offset, "mm")
 }
 
 /// A placed dimension's options: how far its line sits from what it measures, whether it reads
@@ -956,7 +962,7 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
     };
     let mut edit = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected).unwrap_or_else(|| DimensionEdit {
         dimension: selected,
-        offset: format!("{offset} mm"),
+        offset: shown_offset(offset),
         decimals,
         reading: reading.unwrap_or(0),
         shown_as: shown_as.unwrap_or(0),
@@ -1051,7 +1057,9 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         return true;
     }
     let mut set = serde_json::Map::new();
-    if let Some(value) = offset_mm(&edit.offset)
+    // Text left as shown keeps the offset's own digits.
+    if edit.offset != shown_offset(offset)
+        && let Some(value) = offset_mm(&edit.offset)
         && (value - offset).abs() > 1e-9
     {
         set.insert("offset_mm".into(), json!(value));
@@ -1125,7 +1133,7 @@ fn dimension(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, s
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.references"));
         caption(ui, "ui.drawing_panel.pick_references");
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.layout"));
-        text(ui, tr!("ui.drawing_panel.offset"), &format!("{} mm", selected.map_or(0.0, |item| item.offset_mm)));
+        text(ui, tr!("ui.drawing_panel.offset"), &shown_offset(selected.map_or(0.0, |item| item.offset_mm)));
         let decimals = [tr!("ui.drawing_panel.default"), "0", "1", "2", "3", "4", "5", "6"];
         let precision = selected.map_or(0, |item| usize::from(item.decimals).saturating_add(1).min(decimals.len() - 1));
         choice(ui, tr!("ui.drawing_panel.decimals"), precision, &decimals);
