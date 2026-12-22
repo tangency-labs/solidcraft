@@ -69,17 +69,22 @@ const MAX_DIRECTIONS: usize = 64;
 pub(in crate::offset) const TANGENT_DEG: f64 = 0.5;
 
 /// Whether `e` is the refusal of an offset by a feature narrower than twice the wall: a face
-/// whose offset collapses, folds, or meets its opposite face, or an edge whose offset closes
-/// to nothing.
+/// whose offset collapses (a plane narrower than the wall too), folds, or meets its opposite
+/// face, or an edge whose offset closes to nothing. An offset not certified either way counts
+/// too: since the fold search gives up early on a narrow patch (solidcraft#35632), it answers
+/// so for some folds it named before, and the shell without the feature is built and checked
+/// all the same.
 #[must_use]
 pub fn refused_for_a_thin_feature(e: &SolidError) -> bool {
     matches!(
         e.failure().map(|f| &f.reason),
         Some(Reason::Offset(
             OffsetFailure::Collapses { .. }
+                | OffsetFailure::NarrowerThanWall { .. }
                 | OffsetFailure::EdgeVanishes { .. }
                 | OffsetFailure::WallsMeetAcross { .. }
                 | OffsetFailure::Folds { .. }
+                | OffsetFailure::NotCertified { .. }
         ))
     )
 }
@@ -817,4 +822,35 @@ pub fn shell_brep(
         }
     }
     Err(refused)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Failure;
+
+    /// An offset not certified either way sends the shell on to the feature taken off, as one
+    /// that folds does (solidcraft#35632 answers the first where it answered the second); an
+    /// offset refused for a cause no narrow feature has does not.
+    #[test]
+    fn an_offset_not_certified_counts_as_a_thin_feature() {
+        let face = FaceId::from_index(0);
+        let refused = |why| {
+            refused_for_a_thin_feature(
+                &Failure::new("offset::thin_features::tests", why).into_error(),
+            )
+        };
+        let distance = -1.0;
+        assert!(refused(OffsetFailure::NotCertified { face, distance }));
+        assert!(refused(OffsetFailure::Folds {
+            face,
+            distance,
+            largest: 0.5,
+            at: None
+        }));
+        assert!(!refused(OffsetFailure::ShellVoidsTouch {
+            face,
+            at: [0.0; 3]
+        }));
+    }
 }

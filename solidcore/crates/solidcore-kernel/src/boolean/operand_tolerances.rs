@@ -22,7 +22,7 @@ use crate::geom::certified::{distance, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{
     coincidence_reach_3d, coincidence_tol_3d, size_estimate_to_zone_tol_3d, zone_reach_3d,
-    zone_tol3d, USE_DEFAULT, ZONE_TOL_3D,
+    zone_tol3d, UNINIT_TOL, USE_DEFAULT, ZONE_TOL_3D,
 };
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
@@ -355,11 +355,12 @@ fn has_shallow_crossing_face(
 /// `crossing_inside_coincident_pair`, `ProtoTopologyManager::find_or_create_proto_vertex_crossing`,
 /// and `intersect/curve_class`'s summed-tolerance sites can pair the edges across the gap and
 /// drop the transverse chamfer/wall intersection endpoints, leaving an open loop or a missing
-/// radial sector in `make_faceuse` (#35092). Resolve the smallest such separation before any
-/// face pair is classified, following `distinct_corner_feet` and `distinct_circular_rims`;
-/// coincidences (`<= coincidence_reach_3d`), vertices over holes/notches, non-crossing contacts
-/// (such as a pad corner grazing a perpendicular wall), and steep crossings (such as
-/// perpendicular pockets) are left untouched.
+/// radial sector in `make_faceuse` (#35092).
+///
+/// Used as a failure-path retry in [`crate::boolean::api_brep`] so every boolean that already
+/// succeeds at default tolerance keeps faces resting within the normal coincidence limit joined
+/// (PR #35114 review, `bracket.json`), while booleans refused in the summed search band retry at
+/// the resolved clearance.
 fn distinct_vertex_planes(k: &Kernel, body: &mut Brep, other: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
     let mut faces: Vec<PlanarFaceBox> = Vec::new();
@@ -447,6 +448,34 @@ fn distinct_vertex_planes(k: &Kernel, body: &mut Brep, other: &Brep) -> Result<f
     Ok(smallest)
 }
 
+/// Smallest certified shallow-crossing vertex-to-plane separation in
+/// `(coincidence_reach_3d, zone_reach_3d(v.tol + f.tol)]` across both operand directions,
+/// or `f64::INFINITY` when none exists.
+pub(super) fn distinct_vertex_planes_clearance(
+    k: &Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+) -> Result<f64> {
+    let vp_a = distinct_vertex_planes(k, a, b)?;
+    let vp_b = distinct_vertex_planes(k, b, a)?;
+    Ok(vp_a.min(vp_b))
+}
+
+/// Failure-path retry helper for [`crate::boolean::api_brep`]: tightens operands to resolve a
+/// shallow-crossing vertex-to-plane clearance reported by [`distinct_vertex_planes_clearance`],
+/// returning `true` when at least one operand's tolerance was strictly lowered.
+pub(super) fn tighten_for_vertex_plane_clearance(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+    clearance: f64,
+) -> Result<bool> {
+    let before_a = a.tolerance();
+    let before_b = b.tolerance();
+    tighten_for_clearance(k, a, b, clearance)?;
+    Ok(a.tolerance() < before_a || b.tolerance() < before_b)
+}
+
 fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     let zone = a.tolerance().min(b.tolerance());
     let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
@@ -521,9 +550,6 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     tightened_to_finer(k, a, b)?;
     resolve_distinct_corner_feet(k, a, b)?;
-    let vp_a = distinct_vertex_planes(k, a, b)?;
-    let vp_b = distinct_vertex_planes(k, b, a)?;
-    tighten_for_clearance(k, a, b, vp_a.min(vp_b))?;
     let rim_clearance = distinct_circular_rims(k, a, b)?;
     tighten_for_clearance(k, a, b, rim_clearance)?;
     squeezed_into_balls(k, b, a)?;
@@ -560,6 +586,59 @@ fn tightened_to_finer(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> 
         tightened(k, coarse, need)?;
     }
     Ok(())
+}
+
+/// Whether one of `a` and `b` carries a valid sub-default zone tolerance strictly finer than the
+/// other's, so a boolean refused with [`crate::error::boolean::BooleanFailure::FaceLoopsTouch`]
+/// may be retried after tightening the coarser operand to that finer tolerance
+/// ([`tighten_coarse_to_sub_default_finer`]).
+pub(super) fn has_sub_default_finer(a: &Brep, b: &Brep) -> bool {
+    let (ta, tb) = (a.tolerance(), b.tolerance());
+    let (fine, coarse) = match ta.partial_cmp(&tb) {
+        Some(core::cmp::Ordering::Less) => (ta, tb),
+        Some(core::cmp::Ordering::Greater) => (tb, ta),
+        _ => return false,
+    };
+    fine.is_finite()
+        && fine > 0.0
+        && fine != UNINIT_TOL
+        && fine != USE_DEFAULT
+        && fine < ZONE_TOL_3D
+        && fine < coarse
+}
+
+/// Retry helper for [`crate::boolean::api_brep`]: after a boolean is refused with
+/// [`crate::error::boolean::BooleanFailure::FaceLoopsTouch`], tighten the coarser operand to
+/// the finer operand's sub-default zone tolerance when the coarser operand validates at that
+/// zone. Returns `true` when the coarser operand's tolerance was strictly lowered.
+///
+/// Keeping [`tightened_to_finer`] at `main`'s `FEATURE_MARGIN * shortest_edge` on the first try
+/// leaves ordinary joins of fine-tolerance STEP parts across nanometre/micron gaps untouched,
+/// while letting sub-default operands whose loops touch at the default zone succeed on retry
+/// regardless of operand order.
+///
+/// # Errors
+/// Those of [`valid_at_zone`] and [`tightened`].
+pub(super) fn tighten_coarse_to_sub_default_finer(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+) -> Result<bool> {
+    if !has_sub_default_finer(a, b) {
+        return Ok(false);
+    }
+    let (coarse, fine) = match a.tolerance().partial_cmp(&b.tolerance()) {
+        Some(core::cmp::Ordering::Greater) => (a, b),
+        Some(core::cmp::Ordering::Less) => (b, a),
+        _ => return Ok(false),
+    };
+    let before = coarse.tolerance();
+    let need = fine.tolerance();
+    if valid_at_zone(k, coarse, need)? {
+        tightened(k, coarse, need)?;
+        return Ok(coarse.tolerance() < before);
+    }
+    Ok(false)
 }
 
 /// The edges of `into` that lie wholly within the tolerance of a vertex of `other`, each
@@ -1121,8 +1200,10 @@ mod tests {
         };
 
         // A vertex of a shallowly crossing planar face sitting strictly past coincidence reach
-        // (1e-5) and inside the sum-tolerance band (<= 2e-5) reports that separation and tightens
-        // both operands.
+        // (1e-5) and inside the sum-tolerance band (<= 2e-5) leaves the first-attempt tolerances
+        // untouched in `matched_tolerances` (so faces resting within the normal coincidence limit
+        // stay joined on the first try), and reports the clearance for the failure-path retry
+        // helper `tighten_for_vertex_plane_clearance`.
         let in_band = make_tilted(&mut k, 2.0, 2.0, 1.1e-5);
         let sep = distinct_vertex_planes(&k, &mut base, &in_band).unwrap();
         assert!((sep - 1.1e-5).abs() < 1e-10, "sep={sep}");
@@ -1131,6 +1212,11 @@ mod tests {
         let mut b = brep_copy(&mut k, &in_band).unwrap();
         let before = a.tolerance();
         matched_tolerances(&mut k, &mut a, &mut b).unwrap();
+        assert_eq!(a.tolerance(), before);
+        assert_eq!(b.tolerance(), before);
+        let clearance = distinct_vertex_planes_clearance(&k, &mut a, &mut b).unwrap();
+        assert!((clearance - 1.1e-5).abs() < 1e-10, "clearance={clearance}");
+        assert!(tighten_for_vertex_plane_clearance(&mut k, &mut a, &mut b, clearance).unwrap());
         let expected = zone_tolerance(FEATURE_MARGIN * 1.1e-5);
         assert!(a.tolerance() <= expected + 1e-12 && a.tolerance() < before);
         assert!(b.tolerance() <= expected + 1e-12 && b.tolerance() < before);
@@ -1193,7 +1279,8 @@ mod tests {
         assert_eq!(pkt_copy.tolerance(), before);
 
         // Mix: an in-band shallowly crossing vertex together with a closer (<= contact) vertex
-        // tightens for the in-band separation while ignoring the at-contact vertex.
+        // reports the in-band separation while leaving first-attempt `matched_tolerances`
+        // untouched so the closer face still joins on the first attempt.
         let mut closer = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 1.0).unwrap();
         let theta = 3.0_f64.to_radians();
         let closer_frame = Axis2Placement::new(
@@ -1241,5 +1328,49 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// On the first try, `matched_tolerances` keeps `main`'s edge-length budget and leaves a
+    /// default peer untouched when the sub-default operand has long edges; the `FaceLoopsTouch`
+    /// retry helper `tighten_coarse_to_sub_default_finer` tightens the default peer to the
+    /// finer operand's zone tolerance in both operand orders.
+    #[test]
+    fn matched_tolerances_keeps_default_peer_until_finer_retry_both_orders() {
+        let mut k = Kernel::default();
+        let make_pair = |k: &mut Kernel| {
+            let mut fine = crate::primitive::api_primitives::create_box(
+                k,
+                Point3::new(0.0, 0.0, 0.0),
+                0.1,
+                0.1,
+                0.3,
+            )
+            .unwrap();
+            tightened(k, &mut fine, 1e-6).unwrap();
+            let coarse = crate::primitive::api_primitives::create_box(
+                k,
+                Point3::new(-2.0, -2.0, 0.0),
+                4.0,
+                4.0,
+                1.0,
+            )
+            .unwrap();
+            (fine, coarse)
+        };
+        let (mut fine, mut coarse) = make_pair(&mut k);
+        matched_tolerances(&mut k, &mut fine, &mut coarse).unwrap();
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), ZONE_TOL_3D);
+        assert!(tighten_coarse_to_sub_default_finer(&mut k, &mut fine, &mut coarse).unwrap());
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), 1e-6);
+
+        let (mut fine, mut coarse) = make_pair(&mut k);
+        matched_tolerances(&mut k, &mut coarse, &mut fine).unwrap();
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), ZONE_TOL_3D);
+        assert!(tighten_coarse_to_sub_default_finer(&mut k, &mut coarse, &mut fine).unwrap());
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), 1e-6);
     }
 }

@@ -23,7 +23,7 @@
 //! solidcraft-cli oracle <case-dir>...                         replay recipes and compare with expected.json
 //! solidcraft-cli kernel-cases [--json] [--dumps=DIR] [--validation=MODE] <case-dir>... the kernel regression rig (tests/kernel-cases)
 //! solidcraft-cli mcp [--headless] [--in design|script] [--connect HOST:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]
-//!                    [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools] [--step-mode] [--step-log FILE]
+//!                    [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools] [--step-mode] [--step-log FILE] [--conjure [--conjure-text-only]]
 //!                    [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE] [--http-session-designs]]
 //!                                                             MCP server on stdio or local loopback Streamable HTTP (docs/mcp.md)
 //! solidcraft-cli mcp setup [--dry-run] [--client NAME] [--live] (alias: mcp install) add it to OpenCode, Claude Desktop, Claude Code, Cursor
@@ -119,7 +119,7 @@ const USAGE_KERNEL_CASES: &str = "  solidcraft-cli kernel-cases <case-dir>... [-
 const USAGE_FUZZ: &str =
     "  solidcraft-cli fuzz [--from N] [--count N] [--jobs J] [--timeout S] [--steps N] [--minimise] [--out DIR] [--report FILE]\n";
 /// `mcp`'s lines in the usage.
-const USAGE_MCP: &str = "  solidcraft-cli mcp [--headless] [--in design.sc|script.json] [--connect 127.0.0.1:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]\n                     [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools] [--step-mode] [--step-log FILE]\n                     [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE] [--http-session-designs]]\n      (--http ADDR: serve MCP Streamable HTTP on a loopback address (127.0.0.1:PORT, 127.0.0.1:0, or [::1]:PORT;\n       non-loopback addresses are refused) so local clients share one warm session by default; requires Authorization:\n       Bearer <token> supplied via --http-token-file / SOLIDCRAFT_MCP_TOKEN, or generated from OS entropy and\n       written to --http-info-file FILE as {\"url\", \"token\", \"pid\"} (0600 on Unix; on Windows place it in a\n       user-private directory); generated tokens are never printed to stderr)\n      (--http-session-designs with --http and --headless: start each session with a blank design, up to 8.\n       Save before closing the session or leaving it idle for an hour. Cannot use --in or --connect.)\n      (--compact, SOLIDCRAFT_MCP_COMPACT=1 or the app's Preferences › AI (with --connect): compact tool output for\n       agents: inspect_design summarises sketches and takes `sketches` by name and a `bodies` filter, and tool JSON\n       is not pretty-printed; off by default)\n      (--structured: every tool result also carries its reply as data, structuredContent {result, notes?}, for\n       programs that call the tools, such as a Python client; chat clients leave it off; off by default)\n      (tools/list gives the core tools: find_commands and call_command, which reach every command, with batch, measure,\n       inspect_design, body_topology, screenshot, skill_reference and pending (plus the six assistant_* tools when connected to the\n       desktop app for external clients); every other tool still answers by name. --all-tools or\n       SOLIDCRAFT_MCP_ALL_TOOLS=1 lists them all)\n      (--step-mode or SOLIDCRAFT_MCP_STEP_MODE=1: execute, call_command and batch add `delta`, what each command did\n       to the design, unless a call says delta: false; for local models, where checking every step costs time, not\n       tokens; off by default)\n      (--step-log FILE or SOLIDCRAFT_MCP_STEP_LOG=FILE: append one JSON line per step that gets a delta, or that is\n       refused while one was asked: {tool, index?, command, params, delta or error, expect?, expectation?}; local only)\n  solidcraft-cli mcp setup [--dry-run] [--client opencode|claude-desktop|claude-code|cursor] [--live]\n      (adds a `solidcraft` server, with this program's path, to each installed AI client; --live adds `solidcraft-live` for the running app; alias: mcp install)\n";
+const USAGE_MCP: &str = "  solidcraft-cli mcp [--headless] [--in design.sc|script.json] [--connect 127.0.0.1:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]\n                     [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools] [--step-mode] [--step-log FILE] [--conjure [--conjure-text-only]]\n                     [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE] [--http-session-designs]]\n      (--http ADDR: serve MCP Streamable HTTP on a loopback address (127.0.0.1:PORT, 127.0.0.1:0, or [::1]:PORT;\n       non-loopback addresses are refused) so local clients share one warm session by default; requires Authorization:\n       Bearer <token> supplied via --http-token-file / SOLIDCRAFT_MCP_TOKEN, or generated from OS entropy and\n       written to --http-info-file FILE as {\"url\", \"token\", \"pid\"} (0600 on Unix; on Windows place it in a\n       user-private directory); generated tokens are never printed to stderr)\n      (--http-session-designs with --http and --headless: start each session with a blank design, up to 8.\n       Save before closing the session or leaving it idle for an hour. Cannot use --in or --connect.)\n      (--compact, SOLIDCRAFT_MCP_COMPACT=1 or the app's Preferences › AI (with --connect): compact tool output for\n       agents: inspect_design summarises sketches and takes `sketches` by name and a `bodies` filter, and tool JSON\n       is not pretty-printed; off by default)\n      (--structured: every tool result also carries its reply as data, structuredContent {result, notes?}, for\n       programs that call the tools, such as a Python client; chat clients leave it off; off by default)\n      (tools/list gives the core tools: find_commands and call_command, which reach every command, with batch, measure,\n       inspect_design, body_topology, screenshot, conjure_mode, skill_reference and pending (plus the six assistant_* tools when connected to the\n       desktop app for external clients); every other tool still answers by name. --all-tools or\n       SOLIDCRAFT_MCP_ALL_TOOLS=1 lists them all)\n      (--step-mode or SOLIDCRAFT_MCP_STEP_MODE=1: execute, call_command and batch add `delta`, what each command did\n       to the design, unless a call says delta: false; for local models, where checking every step costs time, not\n       tokens; off by default)\n      (--conjure: start in Conjure mode with automatic step deltas, isometric model\n       screenshots, invalid-solid rollback, and Conjure tools; add --conjure-text-only\n       alongside --conjure to omit automatic per-step screenshots)\n      (--step-log FILE or SOLIDCRAFT_MCP_STEP_LOG=FILE: append one JSON line per step that gets a delta, or that is\n       refused while one was asked: {tool, index?, command, params, delta or error, expect?, expectation?}; local only)\n  solidcraft-cli mcp setup [--dry-run] [--client opencode|claude-desktop|claude-code|cursor] [--live]\n      (adds a `solidcraft` server, with this program's path, to each installed AI client; --live adds `solidcraft-live` for the running app; alias: mcp install)\n";
 /// The plugin operations' lines in the usage. The macro holds one text for each operation, so
 /// `plugin --help` prints both and an operation's own `--help` prints its own lines alone
 /// (#19237): what the operation does, its arguments and its exit codes.
@@ -895,24 +895,13 @@ fn read_input(path: &str, InputOptions { check, validation, fail_on_import_warni
     }
     let bytes = solidcraft_engine::io::limits::read(path, solidcraft_engine::io::limits::Kind::Design).map_err(|e| format!("{path}: {e}"))?;
     if solidcraft_engine::io::is_design_container(&bytes) {
-        // As Open (and `bench-open`) reads it: with the model the file keeps, so a design saved
-        // with its model is not evaluated again (a 226-feature design took two minutes to open
-        // for a one-line export). The model is taken only when every feature's fingerprint
-        // matches; otherwise the timeline is evaluated as before.
-        // A file with provenance gives no model: it is evaluated from its timeline, never from a
-        // cache the signature does not cover (as `doc.open`). Read from the bytes already read, so
-        // the model and that decision come from one file.
-        let (doc, saved) = solidcraft_engine::io::read_design_with_model(&bytes).map_err(|e| format!("{path}: {e}"))?;
-        // `--profile` (or SOLIDCRAFT_PROFILE) records the evaluation, as before the model was taken.
-        // Asked of this command, not read off the process-wide profiler, which a kernel case
-        // running beside it switches on too.
-        let saved = if profiling::asked() { None } else { saved };
-        for warning in
-            solidcraft_engine::cmd::component_link_open_warning(&doc, path).into_iter().chain(doc.newer_file.iter().flat_map(|file| file.warnings()))
-        {
+        // Only this command's profiling request disables reuse. A kernel case running
+        // beside it can also switch on the process-wide profiler.
+        let (mut session, warnings) =
+            Session::opened_container_at(&bytes, path, validation, !profiling::asked()).map_err(|e| format!("{path}: {e}"))?;
+        for warning in warnings {
             warn(&warning);
         }
-        let mut session = Session::opened_at_validating(doc, saved.as_ref(), Some(path), validation);
         // As a window's `doc.open` sets it: the file's stamp, so `doc.info`'s `disk` says what
         // was read from the file, on the command line as in the window (#30605).
         session.disk = solidcraft_engine::io::design_lock::stamp(path);
@@ -2207,11 +2196,21 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
     print_line(&pretty(&reply))
 }
 
+const ICON_MIN_SIZE: usize = 8;
+const ICON_MAX_SIZE: usize = 2048;
+
 /// The app icon: the SolidCraft logo, drawn in code on a transparent background
 /// (so packages need no committed image). `.ico` holds the Windows sizes as PNGs.
 fn cmd_icon(args: &[String]) -> Result<(), String> {
     let out = flag(args, "--out").ok_or("icon needs --out FILE.png or FILE.ico")?;
-    let size: usize = flag(args, "--size").and_then(|x| x.parse().ok()).unwrap_or(256).clamp(8, 2048);
+    let size: usize = match flag(args, "--size") {
+        Some(raw) => raw
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (ICON_MIN_SIZE..=ICON_MAX_SIZE).contains(n))
+            .ok_or_else(|| format!("icon: --size must be a whole number of pixels from {ICON_MIN_SIZE} to {ICON_MAX_SIZE}, not `{raw}`"))?,
+        None => 256,
+    };
     let bytes = if out.to_ascii_lowercase().ends_with(".ico") {
         let pngs: Vec<(usize, Vec<u8>)> =
             [16, 20, 24, 32, 40, 48, 64, 128, 256].into_iter().map(|s| icon_png(s).map(|p| (s, p))).collect::<Result<_, _>>()?;
@@ -2343,6 +2342,8 @@ const MCP_SWITCH_FLAGS: &[&str] = &[
     solidcraft_mcp::STRUCTURED_FLAG,
     solidcraft_mcp::ALL_TOOLS_FLAG,
     solidcraft_mcp::STEP_MODE_FLAG,
+    solidcraft_mcp::CONJURE_FLAG,
+    solidcraft_mcp::CONJURE_TEXT_ONLY_FLAG,
 ];
 
 struct McpHttpArgs {
@@ -2431,10 +2432,25 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
     if render_gpu && flag(args, "--connect").is_some() {
         return Err("mcp: --render-gpu installs a headless image host; a connected application owns its own device".into());
     }
+    if let Some(addr) = flag(args, "--connect") {
+        if !addr.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()).is_some_and(|p| p != 0) {
+            return Err(format!("mcp: --connect wants HOST:PORT, such as 127.0.0.1:7878, not `{addr}`"));
+        }
+        // The app's token goes with the first request, so it never leaves this machine.
+        if let Some(why) = solidcraft_mcp::not_loopback(addr) {
+            return Err(format!("mcp: --connect only connects to this machine: {why}"));
+        }
+    }
     install_renderer();
     let options = solidcraft_mcp::Options::from_args_and_env(args).map_err(|e| format!("mcp: {e}"))?;
     if options.compact {
         solidcraft_engine::note!("solidcraft mcp: compact output (inspect_design summarises sketches; tool JSON is not pretty-printed)");
+    }
+    if options.conjure {
+        let mode = if options.conjure_text_only { "text-only" } else { "visual + numeric" };
+        solidcraft_engine::note!(
+            "solidcraft mcp: Conjure mode ({mode}: auto step delta, auto-rollback on broken solids, capture_views, cross_section, compare_picture, finalize_part)"
+        );
     }
     let allowed: Vec<std::path::PathBuf> = flags(args, "--allow-path").into_iter().map(std::path::PathBuf::from).collect();
     let scope = (!args.iter().any(|a| a == "--allow-any-path")).then(|| solidcraft_mcp::agent_scope(allowed.iter().cloned()));
@@ -2922,6 +2938,36 @@ mod tests {
         assert_eq!(volume(&s).to_bits(), volume(&built).to_bits());
     }
 
+    /// With no model in the file, the first `--in` evaluates it. Later runs and
+    /// `doc.open` can take that evaluation without changing the source file (#29965).
+    #[test]
+    fn a_design_without_a_model_reuses_the_cli_rebuild() {
+        #[cfg(feature = "solidcore")]
+        let _profiler = super::kernel_cases::profiler_lock();
+        solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
+        let file = Temp(std::env::temp_dir().join(format!("solidcraft-rebuild-{}.sc", std::process::id())));
+        let path = file.0.to_string_lossy();
+        let open = || read_session(&path, solidcraft_engine::schema::ParamCheck::Strict, solidcraft_engine::kernel::Validation::default()).unwrap();
+        let mut built = solidcraft_engine_app::session();
+        built.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        built.execute("file.save_as", &json!({"path": path, "cache": false})).unwrap();
+        let bytes = std::fs::read(&file.0).unwrap();
+        assert!(solidcraft_engine::io::read_design_geometry(&bytes).is_none());
+        assert!(open().model.recomputed > 0);
+        solidcraft_engine::wait_for_kept_designs();
+        let again = open();
+        assert_eq!(again.model.recomputed, 0, "the second --in takes the kept model");
+        assert_eq!(again.disk.unwrap().len as usize, bytes.len());
+        let volume = solidcraft_engine::kernel::measure(&again.model.state().bodies[0].body).unwrap().volume;
+        assert!((volume - 6000.0).abs() < 1e-6);
+        let mut desktop = solidcraft_engine_app::session();
+        desktop.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(desktop.model.recomputed, 0, "Open can reuse the same rebuild");
+        assert_eq!(std::fs::read(&file.0).unwrap(), bytes);
+        let _asked = super::profiling::asked_for_test();
+        assert!(open().model.recomputed > 0, "profiling still measures the rebuild");
+    }
+
     /// A STEP file loads with SMLib's check of its parts ended, so `eval` reports what the check
     /// found every run, not only when the check ended before the report was written (#5727).
     #[test]
@@ -3173,6 +3219,19 @@ mod tests {
         ] {
             let err = known_args("mcp", &strs(bad), MCP_VALUED_FLAGS, MCP_SWITCH_FLAGS, false).unwrap_err();
             assert!(err.contains(expect), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn mcp_connect_refuses_another_machine_before_connecting() {
+        for addr in ["example.com:7878", "192.168.1.10:7878", "[2001:db8::1]:7878", "0.0.0.0:7878"] {
+            let err = crate::cmd_mcp(&strs(&["--connect", addr])).unwrap_err();
+            assert!(err.contains("only connects to this machine") && err.contains(addr), "{addr}: {err}");
+        }
+        // A missing port is named as such first, whatever the host.
+        for addr in ["localhost", "127.0.0.1:0", "example.com"] {
+            let err = crate::cmd_mcp(&strs(&["--connect", addr])).unwrap_err();
+            assert!(err.contains("HOST:PORT"), "{addr}: {err}");
         }
     }
 
