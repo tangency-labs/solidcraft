@@ -12457,7 +12457,11 @@ impl Model {
                                         apart = Some((detached, replaced(&state, &next)));
                                         Ok(())
                                     } else {
-                                        check_kept(&state, &next)
+                                        // At the design's rigor, as a detached check runs: with "Certify
+                                        // geometry" off, a certified retry may keep faces that fast features
+                                        // before it built, whose stated bounds nothing proved. Checked
+                                        // certified, reading those back would refuse a sound result.
+                                        kernel::with_rigor(feature_rigor(doc, f), || check_kept(&state, &next))
                                     }
                                 })
                             });
