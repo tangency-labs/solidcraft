@@ -598,3 +598,24 @@ fn a_closed_hollow_of_a_tiny_lens_builds_and_measures() {
         assert!((m.volume - want).abs() < 1e-9 * want, "{wall}: {} mm3, the lens less its offset {want}", m.volume);
     }
 }
+
+/// #36433: a spline side straight but for one raised control point has a bump 0.2 high and four
+/// 0.04 spans wide, between any few points of it. The display mesh the viewport draws and picks on
+/// has the bump: its faces' triangles, and the lines of the side's two edges.
+#[test]
+fn a_narrow_bump_in_a_spline_side_is_in_the_display_mesh() {
+    let points: Vec<[f64; 2]> = (0..=200).map(|i| [f64::from(i) * 0.04, if i == 90 { 0.3 } else { 0.0 }]).collect();
+    let s = script(json!([
+        {"command": "sketch.create", "params": {"plane": "XY"}},
+        {"command": "sketch.spline.control_point", "params": {"points": points}},
+        {"command": "sketch.line", "params": {"points": [[8, 0], [8, -4], [0, -4], [0, 0]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"distance": 10}},
+    ]));
+    let state = s.model.state();
+    let mesh = state.bodies.first().unwrap().mesh();
+    let top = mesh.bounds().max.y;
+    assert!((top - 0.2).abs() < 0.02, "the faces reach y {top}");
+    let bumped = mesh.edges.iter().filter(|e| e.iter().any(|p| (p.y - 0.2).abs() < 0.02)).count();
+    assert_eq!(bumped, 2, "the side's top and bottom edges");
+}
