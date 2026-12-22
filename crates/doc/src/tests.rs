@@ -6448,7 +6448,7 @@ fn ribs_without_source_provenance_offer_whole_groups_but_never_a_singleton_membe
 }
 
 #[test]
-fn pattern_layout_name_pinning_converts_order_and_keeps_the_multi_source_tail_policy() {
+fn pattern_layout_name_pinning_converts_order_and_keeps_the_multi_source_tail() {
     let mut doc = Document::new("Pattern names");
     let id = doc
         .add_feature(
@@ -6475,8 +6475,10 @@ fn pattern_layout_name_pinning_converts_order_and_keeps_the_multi_source_tail_po
     feature.body_names = ["A2", "A3", "A4", "B2", "B3", "B4"].map(str::to_owned).to_vec();
     let reduced = PatternBodyLayout { copies_per_source: 1, made_slots: vec![0, 1] };
     let (names, slots) = feature.pattern_pins(&["A2".to_owned(), "B2".to_owned()], &[], Some(&reduced)).unwrap();
-    assert_eq!(names, ["A2", "B2"], "multiple sources keep the upstream quantity-tail trimming policy");
-    assert_eq!(slots, [0, 1]);
+    // The names stored for the copies a lower count no longer makes stay, source by source, so a
+    // later higher count (or a step that stored one of them) finds them in their places.
+    assert_eq!(names, ["A2", "A3", "A4", "B2", "B3", "B4"], "multiple sources keep the tail names a lower quantity stops making");
+    assert_eq!(slots, [0, 3]);
     assert_eq!(reduced.sources().collect::<Vec<_>>(), [0, 1]);
 }
 

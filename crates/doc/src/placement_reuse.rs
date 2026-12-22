@@ -1466,6 +1466,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         suppressed,
         body_names,
         requested_body_names: _, // Naming provenance never changes evaluated geometry.
+        claimed_body_names,
         param_names,
         component,
         started_component,
@@ -1496,6 +1497,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *name == b.name
         && *suppressed == b.suppressed
         && *body_names == b.body_names
+        && *claimed_body_names == b.claimed_body_names
         && *param_names == b.param_names
         && *component == b.component
         && *started_component == b.started_component

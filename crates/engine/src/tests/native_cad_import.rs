@@ -323,6 +323,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         suppressed: true,
         body_names: Vec::new(),
         requested_body_names: Vec::new(),
+        claimed_body_names: Vec::new(),
         param_names: Vec::new(),
         component: 0,
         started_component: 0,

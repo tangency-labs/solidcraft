@@ -2565,6 +2565,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         while nf.requested_body_names.last().is_some_and(String::is_empty) {
             nf.requested_body_names.pop();
         }
+        nf.claimed_body_names = super::features::name_claims(s, f.id, &nf.body_names);
     }
     // An older script's `coped_butt` is Butt with the frame's Coped ticked, as `frame.member` reads it. A corner's
     // member of this frame itself is saved without the name; another frame's is refused.
@@ -6178,6 +6179,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             } else {
                 slot.body_names = new.body_names.clone();
                 slot.requested_body_names = new.requested_body_names.clone();
+                slot.claimed_body_names = new.claimed_body_names.clone();
             }
         }
         if let Some((names, _)) = cap_names {

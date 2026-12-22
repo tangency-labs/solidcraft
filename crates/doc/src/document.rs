@@ -7011,6 +7011,12 @@ pub struct Feature {
     /// An empty slot has no recorded request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_body_names: Vec<String>,
+    /// The names this feature took from an earlier body that a pattern's count or skip had
+    /// left free when the name was asked for, indexed like `body_names`; an empty slot has no
+    /// claim. Where such a body is back, the feature keeps the name and the other body is
+    /// renamed. Any other name two bodies ask for stays with the first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claimed_body_names: Vec<String>,
     /// Parameter names of the feature's inputs (see `FeatureKind::inputs`), e.g. `d3`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_names: Vec<String>,
@@ -7177,6 +7183,13 @@ impl Feature {
     /// Record an explicit rename; an empty name clears the request.
     pub fn set_requested_body_name(&mut self, slot: usize, name: &str) {
         set_request(&mut self.requested_body_names, slot, name);
+        // A claim belongs to the name it was made for.
+        set_request(&mut self.claimed_body_names, slot, "");
+    }
+
+    /// Record that the step claims `name` in `slot` (see `body_name_claim`); an empty name clears it.
+    pub fn set_claimed_body_name(&mut self, slot: usize, name: &str) {
+        set_request(&mut self.claimed_body_names, slot, name);
     }
 
     /// [`Self::set_requested_body_name`] for a body of the material a cut keeps (#29393).
@@ -7296,7 +7309,12 @@ impl Feature {
             let copies = layout.copies_per_source;
             // A single source has one sequence of names. Keep its temporarily absent tail,
             // as ordinary name pinning does when the quantity is reduced.
-            let per = if sources == 1 { copies.max(self.body_names.len()) } else { copies };
+            // Several sources keep the names stored for a higher count the same way, source by
+            // source (`eval::pattern_name_slot`), so they come back with the count.
+            let stored = self.body_names.len();
+            let stored_per =
+                if !self.pattern_names_in_order && sources > 1 && stored > 0 && stored.is_multiple_of(sources) { stored / sources } else { 0 };
+            let per = if sources == 1 { copies.max(stored) } else { copies.max(stored_per) };
             let mut names: Vec<_> = (0..sources)
                 .flat_map(|source| {
                     (0..per).map(move |copy| {
@@ -7307,24 +7325,36 @@ impl Feature {
                     })
                 })
                 .collect();
-            for (name, &slot) in made.iter().zip(&layout.made_slots) {
+            // The slots are by `copies` to a source: with more places to a source they move.
+            let slots: Vec<usize> =
+                layout.made_slots.iter().map(|&slot| slot.checked_div(copies).map_or(slot, |source| source * per + slot % copies)).collect();
+            for (name, &slot) in made.iter().zip(&slots) {
                 names.get_mut(slot)?.clone_from(name);
             }
-            return Some((names, layout.made_slots.clone()));
+            return Some((names, slots));
         }
         let left: std::collections::BTreeSet<usize> = left_out.iter().copied().filter(|s| *s < sources).collect();
         let copied = sources.checked_sub(left.len()).filter(|c| *c > 0)?;
-        if sources < 2 || left.is_empty() || !made.len().is_multiple_of(copied) {
+        if sources < 2 || !made.len().is_multiple_of(copied) {
             return None;
         }
         let per = made.len() / copied;
-        let mut names = Vec::with_capacity(sources.saturating_mul(per));
+        // Names stored source by source for a higher count: a source keeps the names of the copies
+        // it no longer makes, after the ones it makes, so they come back with the count and a
+        // later source's names stay in their places.
+        let stored = self.body_names.len();
+        let stored_per = if !self.pattern_names_in_order && stored > 0 && stored.is_multiple_of(sources) { stored / sources } else { 0 };
+        let store = per.max(stored_per);
+        if left.is_empty() && store <= per {
+            return None;
+        }
+        let mut names = Vec::with_capacity(sources.saturating_mul(store));
         let mut slots = Vec::with_capacity(made.len());
         let mut made = made.iter();
         for s in 0..sources {
-            for k in 0..per {
-                if left.contains(&s) {
-                    let slot = crate::eval::pattern_name_slot(self.body_names.len(), sources, per, s, k, self.pattern_names_in_order);
+            for k in 0..store {
+                if left.contains(&s) || k >= per {
+                    let slot = crate::eval::pattern_name_slot(stored, sources, per, s, k, self.pattern_names_in_order);
                     names.push(slot.and_then(|i| self.body_names.get(i)).cloned().unwrap_or_default());
                 } else {
                     slots.push(names.len());
@@ -7354,7 +7384,21 @@ impl Feature {
                     .map_or_else(|| vec![String::new(); per], <[String]>::to_vec)
             })
             .collect();
+        // A claim goes with the name it was made for.
+        let claims: Vec<String> = bodies
+            .iter()
+            .flat_map(|b| {
+                let start = old.iter().position(|o| o == b).and_then(|j| j.checked_mul(per));
+                (0..per)
+                    .map(move |i| start.and_then(|start| start.checked_add(i)))
+                    .map(|at| at.and_then(|at| self.claimed_body_names.get(at)).cloned().unwrap_or_default())
+            })
+            .collect();
         self.body_names = names;
+        self.claimed_body_names = claims;
+        while self.claimed_body_names.last().is_some_and(String::is_empty) {
+            self.claimed_body_names.pop();
+        }
     }
 }
 
@@ -8904,6 +8948,7 @@ impl Document {
             f.body_names.clone_from(&g.body_names);
             // The recorded request is naming provenance, just like the evaluated pin.
             f.requested_body_names.clone_from(&g.requested_body_names);
+            f.claimed_body_names.clone_from(&g.claimed_body_names);
             f.requested_kept_names.clone_from(&g.requested_kept_names);
             // Updating references to the renamed body changes no feature input other than its
             // name (#6287). Keep the full comparison below: geometry, expressions, sketch links
@@ -10135,6 +10180,7 @@ impl Document {
             suppressed: false,
             body_names: Vec::new(),
             requested_body_names: Vec::new(),
+            claimed_body_names: Vec::new(),
             param_names: Vec::new(),
             component,
             started_component: 0,

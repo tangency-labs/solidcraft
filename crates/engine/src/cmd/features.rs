@@ -1680,6 +1680,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             taken.push(n.clone());
         }
     }
+    let claims = name_claims(s, id, &names);
     if !names.is_empty()
         && let Some(f) = s.doc_mut().feature_mut(id)
     {
@@ -1694,6 +1695,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             while f.requested_body_names.last().is_some_and(String::is_empty) {
                 f.requested_body_names.pop();
             }
+            f.claimed_body_names = claims;
         }
     }
     // A revolve To a plane through its axis stores the point it turns to, not the plane's origin
@@ -10954,3 +10956,15 @@ mod corner_tests {
 #[cfg(test)]
 #[path = "fillet_connected_rounds_tests.rs"]
 mod fillet_connected_rounds_tests;
+
+/// The claims for the names `names` a step asks for (`Feature::claimed_body_names`), decided now,
+/// while the names are asked for: see `solidcraft_doc::body_name_claim`.
+pub(crate) fn name_claims(s: &Session, id: u64, names: &[String]) -> Vec<String> {
+    let state = s.model.state();
+    let mut claims: Vec<String> =
+        names.iter().map(|n| if solidcraft_doc::body_name_claim(&s.doc, &state, id, n) { n.clone() } else { String::new() }).collect();
+    while claims.last().is_some_and(String::is_empty) {
+        claims.pop();
+    }
+    claims
+}
