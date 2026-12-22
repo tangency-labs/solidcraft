@@ -375,7 +375,9 @@ impl eframe::App for App {
         self.come_forward.tick(ctx, window);
         // X11: the pen and mouse devices for the raw input stream, once the window is there.
         #[cfg(all(unix, not(target_os = "macos")))]
-        self.pointers.attach_x11(window);
+        let wake = ctx.clone();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        self.pointers.attach_x11(window, move || wake.request_repaint());
         self.solve.desktop_pen_reader = self.pointers.reads_pens();
         #[cfg(target_os = "macos")]
         for f in if self.solve.file_picker_busy() { Vec::new() } else { open_documents::take() } {

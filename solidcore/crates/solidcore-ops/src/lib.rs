@@ -214,6 +214,7 @@ pub use blend::rolled_off_other_face;
 pub use blend::tangent_chain;
 pub use blend::tangent_chain_with;
 pub use blend::with_estimated_sizes;
+pub use blend::with_voids_kept;
 pub use blend::BandRoom;
 pub use blend::Blend;
 pub use blend::BlendOptions;
