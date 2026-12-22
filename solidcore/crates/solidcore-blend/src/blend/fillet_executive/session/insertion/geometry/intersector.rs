@@ -239,7 +239,11 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
                 let b = self.body_mut(role);
                 let own = 2.0 * brep::p9::farthest_end_gap(k, b, v)?;
                 let rounding = 1e-12_f64.max(1e-9 * tol);
-                let tol = if own > tol && own <= tol + rounding { own } else { tol };
+                let tol = if own > tol && own <= tol + rounding {
+                    own
+                } else {
+                    tol
+                };
                 vertex::set_tolerance(b, v, tol, larger, cascade)
             }
             EntityRef::Edge(e) => edge::set_tolerance(self.body_mut(role), e, tol, larger, cascade),
