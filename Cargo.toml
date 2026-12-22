@@ -6,10 +6,10 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.65.0"
+version = "0.69.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.95"
+rust-version = "1.98"
 authors = ["SolidCraft contributors"]
 repository = "https://github.com/bherbruck/solidcraft"
 
@@ -37,6 +37,8 @@ solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit", default-featur
 solidcraft-feature-fabrication = { path = "crates/feature-fabrication", default-features = false }
 solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline", default-features = false }
 solidcraft-feature-weld = { path = "crates/feature-weld", default-features = false }
+# the curved-face weld bead builder (feature-weld's fillets on planes and cylinders)
+solidcraft-weld-curved = { path = "crates/weld-curved", default-features = false }
 solidcraft-feature-plastic = { path = "crates/feature-plastic", default-features = false }
 solidcraft-feature-cam = { path = "crates/feature-cam" }
 solidcraft-feature-forms = { path = "crates/feature-forms", default-features = false }
@@ -128,7 +130,8 @@ solidcore-nurbs = { path = "solidcore/crates/solidcore-nurbs" }
 solidcore-record = { path = "solidcore/crates/solidcore-record" }
 # The modelling layer (solidcore's layers §1, "Ops"): the record-level calls SolidCraft makes into the
 # kernel, converting through solidcore-convert.
-solidcore-ops = { path = "solidcore/crates/solidcore-ops" }
+# `all-fixes`: every kernel call runs with solidcore's fixes, the first of a process included.
+solidcore-ops = { path = "solidcore/crates/solidcore-ops", features = ["all-fixes"] }
 # Records to kernel bodies and back (solidcore's layers §1, "Convert"): stage A, the feature crates' converters name it.
 solidcore-convert = { path = "solidcore/crates/solidcore-convert" }
 # STEP import and export (vendored with solidcore): the Part 21 parser is solidcore-record's.
@@ -232,14 +235,25 @@ toml = "1"
 # Modules stay on for command namespaces (the engine installs no module resolver and disables
 # `import`), closures for `list.filter(|x| ...)`. Never `unchecked`: the limits need it off.
 rhai = { version = "1.27", default-features = false, features = ["std", "sync", "no_time", "no_custom_syntax"] }
+# TypeScript code mode (RFC #32260), used only by crates/script: QuickJS-NG through rquickjs (MIT;
+# the C engine is compiled with the crate's own wasm libc for the web build, which needs clang), and
+# oxc's TypeScript parser (MIT), which the stripper uses to blank types in place. Only `std` (eval
+# file names): no module loader, no quickjs-libc (no file, network or process), no `parallel`.
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std"] }
+oxc_allocator = "=0.161.0"
+oxc_ast = "=0.161.0"
+oxc_ast_visit = "=0.161.0"
+oxc_parser = "=0.161.0"
+oxc_span = "=0.161.0"
+oxc_syntax = "=0.161.0"
 
 # ui
 # default_fonts: the built-in Hack is the UI's symbol fallback (#2955); 0.37 no longer turns it on.
-egui = { version = "0.37", features = ["default_fonts"] }
-eframe = { version = "0.37", default-features = false, features = ["persistence"] }
+egui = { version = "0.38", features = ["default_fonts"] }
+eframe = { version = "0.38", default-features = false, features = ["persistence"] }
 # Instant/SystemTime that also work in the browser (std panics on wasm32-unknown-unknown).
 web-time = "1"
-egui-wgpu = "0.37"
+egui-wgpu = "0.38"
 # the wgpu egui-wgpu uses, for compute (crates/gpu); backends come from the apps' features
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
 naga = { version = "30", default-features = false }
@@ -453,7 +467,7 @@ opt-level = 3
 
 # Vendored crates with SolidCraft fixes (see vendor/README.md and ATTRIBUTION.md).
 [patch.crates-io]
-# egui 0.37.0, vendored with `git subtree` so SolidCraft can carry its own changes (vendor/README.md).
+# egui 0.38.1, vendored with `git subtree` so SolidCraft can carry its own changes (vendor/README.md).
 # egui-wgpu keeps OpenGL pipelines, resolve textures and CAD callbacks at the same safe sample count.
 ecolor = { path = "vendor/egui/crates/ecolor" }
 eframe = { path = "vendor/egui/crates/eframe" }

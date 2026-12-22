@@ -86,6 +86,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("feature-plastic", Class::Layer(1)),
     // weld symbols and their drawing, on geom's shapes; spot, seam and projection weld bodies through the kernel adapter
     ("feature-weld", Class::Layer(1)),
+    // the curved-face weld bead builder feature-weld calls, through the kernel adapter (welds #35311: its maths
+    // moves to solidcore in a later pass)
+    ("weld-curved", Class::Layer(1)),
     // the older wrapper over solidcore, which the adapter still calls for the families not yet on solidcore-ops
     ("smlib", Class::Layer(1)),
     // STEP (ISO 10303) exchange structure and geometry, no modelling backend
@@ -171,7 +174,7 @@ pub const TABLE: &[(&str, Class)] = &[
 /// Explicit orderings *within* a layer (earlier may be used by later).
 /// geom uses math, the kernel services and the kernel interface's eval traits; the kernel services use math and those traits and re-export kernel-api's forms. The GPU crate is used by the UI and the MCP server. The
 /// kernel adapter uses `step` and is used by sketch and by every feature crate. io is used by the
-/// exchange snapshot and uses cadmpeg. holes is used by fabrication, and sheet metal by plastic.
+/// exchange snapshot and uses cadmpeg. holes is used by fabrication, and sheet metal by plastic and welds.
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["math", "geom"],
     &["kernel-services", "geom"],
@@ -199,11 +202,15 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "feature-holes"],
     &["kernel", "feature-mesh-fit"],
     &["kernel", "feature-plastic"],
+    &["kernel", "weld-curved"],
+    &["weld-curved", "feature-weld"],
     &["kernel", "feature-shaft-spline"],
     &["kernel", "feature-sheet-metal"],
     &["kernel", "feature-weld"],
     &["feature-holes", "feature-fabrication"],
     &["feature-sheet-metal", "feature-plastic"],
+    // a stake weld crosses its path's corners the way sheet metal routes them
+    &["feature-sheet-metal", "feature-weld"],
     // a command family builds on the engine; engine-app installs every family
     &["engine", "engine-cam", "engine-app"],
     // the engine's integration tests install every family first (dev only: cargo refuses a normal cycle)
@@ -339,10 +346,11 @@ pub const ADAPTER_PACKAGES: &[&str] = &["solidcraft-kernel-solidcore"];
 /// adapter needs that the interface does not export fails their build.
 pub const PROBE_CRATES: &[&str] = &["solidcraft-kernel-probe"];
 
-/// The one crate that may use Rhai (docs/design/scripting.md, section 1).
+/// The one crate that may embed a script engine (docs/design/scripting.md, section 1): Rhai, and
+/// TypeScript on QuickJS-NG (RFC #32260).
 pub const SCRIPT_CRATE: &str = "craft-script";
 /// Embedded script engines: only [`SCRIPT_CRATE`] may depend on one.
-pub const SCRIPT_ENGINES: &[&str] = &["rhai"];
+pub const SCRIPT_ENGINES: &[&str] = &["rhai", "rquickjs"];
 
 impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

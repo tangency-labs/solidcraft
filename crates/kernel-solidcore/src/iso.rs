@@ -20,8 +20,9 @@ use crate::body::Body;
 use crate::point_path::{MAX_CURVE_POINTS, curve_path};
 use crate::{KernelError, Result};
 
-/// Most iso curves each way [`iso_grid`] draws across one face.
-pub const MAX_ISO_COUNT: usize = 100;
+/// Most iso curves each way [`iso_grid`] draws across one face: kernel-api's, so every build
+/// names it.
+pub use solidcraft_kernel_api::op_values::MAX_ISO_COUNT;
 
 pub use solidcraft_kernel_api::op_values::IsoLine;
 

@@ -12,6 +12,42 @@ use solidcraft_kernel::{self as kernel, Body};
 use super::ModelBody;
 
 impl ModelBody {
+    /// The immutable definition the browser mesher receives. Its reference tolerance
+    /// is `display_tol`, independent of placement and of the viewport's display quality.
+    pub fn reference_body(&self) -> &Body {
+        self.mesh_placement.as_deref().map_or(&self.body, PlacedMesh::body)
+    }
+
+    fn reference_cell(&self) -> &OnceLock<Arc<Mesh>> {
+        self.mesh_placement.as_deref().map_or(&self.mesh, |placed| &placed.mesh)
+    }
+
+    /// Has this placement's source already been meshed? Does not make a moved copy.
+    pub fn reference_ready(&self) -> bool {
+        self.reference_cell().get().is_some()
+    }
+
+    /// Publish the reference tessellation returned by the browser's worker. Never
+    /// replace a mesh another reader has already made. Approximate levels belong
+    /// only to the viewport, never to this cell.
+    pub fn accept_reference(&self, mesh: Mesh) -> bool {
+        let body = self.reference_body();
+        if mesh.triangle_count() == 0
+            || !mesh.buffers_within(solidcraft_geom::MeshBufferLimits {
+                positions: 1_000_000,
+                triangles: 1_000_000,
+                edges: body.edge_count(),
+                stations: 1_000_000,
+                faces: body.face_count(),
+                unowned_face: None,
+            })
+        {
+            return false;
+        }
+        let _ = self.reference_cell().set(Arc::new(mesh));
+        true
+    }
+
     /// [`ModelBody::mesh`] without keeping a placement's moved copy with the body: for a one-off
     /// reader (a thumbnail), which must not leave every placed part's triangles in memory.
     pub fn mesh_uncached(&self) -> Arc<Mesh> {
@@ -380,13 +416,28 @@ pub(super) struct PlacedMeasure {
 }
 
 impl PlacedMeasure {
-    /// `None` (the placement measures itself) for a motion that is not a proper rigid one, a
-    /// definition that is itself measured from another's, or a mesh body: a mesh's measure is
-    /// not carried by a motion (an open mesh's centre is its box's, and its box keeps positions
-    /// no triangle uses, which its measure leaves out).
+    /// Share the original definition, never a chain of previously placed measures: when
+    /// `source` already measures from a still-valid origin (and carries no saved measure bits
+    /// of its own), compose onto that origin so a pattern-of-pattern or a component placement
+    /// of a pattern copy still shares the origin's single integration (#27247, #29828).
+    /// Returns `None` (the placement measures itself) for a motion that is not proper rigid, a
+    /// mesh body (an open mesh's centre is its box's, and its box keeps positions no triangle uses,
+    /// which its measure leaves out), or a composed motion that is not proper rigid. If
+    /// `source`'s own link is stale, `source` is shared directly as an unlinked definition.
     pub(super) fn new(source: &ModelBody, placed: &Body, transform: &crate::Mat) -> Option<Self> {
-        if !proper_rigid(transform) || source.measure_placement.is_some() || source.body.is_mesh() {
+        if !proper_rigid(transform) || source.body.is_mesh() {
             return None;
+        }
+        if source.body.cached_measure_bits().0.is_none()
+            && let Some(link) = source.measure_placement.as_deref().filter(|link| link.placed.same(&source.body))
+        {
+            let composed = crate::mat_mul(transform, &link.transform);
+            return proper_rigid(&composed).then(|| Self {
+                source: link.source.clone(),
+                measured: link.measured.clone(),
+                placed: placed.clone(),
+                transform: composed,
+            });
         }
         Some(Self { source: source.body.clone(), measured: source.measured.clone(), placed: placed.clone(), transform: *transform })
     }

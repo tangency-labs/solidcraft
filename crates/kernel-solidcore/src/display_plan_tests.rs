@@ -1182,3 +1182,40 @@ fn a_sphere_meeting_a_plate_at_a_shallow_angle_exports_without_needles_or_folds(
         assert!(smallest > 20.0, "{name}: a needle of {smallest:.3}°");
     }
 }
+
+/// Two pipes of one diameter in a T, the cross pipe's seam through a corner of the hole the
+/// other pipe makes in it, an end rounded (T-7752): the hole's loop and the seam's other side
+/// pass that corner twice, once from each of the hole's edges, their pcurves a hair apart there.
+/// Both passes are one point of the face's (u, v), not two whose constraints cross (the face was
+/// filled leniently, with holes, and refused on export).
+#[test]
+fn hole_touching_a_seam_twice_is_watertight() {
+    let pipe = |from: Vec3, to: Vec3, x: Vec3, y: Vec3| {
+        let plane = Plane { origin: from, x, y };
+        let region = Region2 { outer: Loop2::circle(Vec2::ZERO, 12.5), holes: Vec::new() };
+        ok(crate::sweep(&plane, &region, &[crate::PathSeg::Line { a: from, b: to }]))
+    };
+    // The cross pipe's seam (its circle's start) at +Y, through the T's corner at (0, 12.5, 0).
+    let cross = pipe(Vec3::new(-50.0, 0.0, 0.0), Vec3::new(50.0, 0.0, 0.0), Vec3::Y, Vec3::Z);
+    let stem = pipe(Vec3::ZERO, Vec3::new(0.0, 0.0, 50.0), Vec3::X, Vec3::Y);
+    let tee = match crate::boolean(&cross, &stem, BoolOp::Union) {
+        Ok(Some(b)) => b,
+        other => panic!("union: {other:?}"),
+    };
+    // The cross pipe's end at x = -50 rounded, alone and with one of the T's edges.
+    for (name, edges) in
+        [("end", vec![Vec3::new(-50.0, 0.0, 12.5)]), ("end and T edge", vec![Vec3::new(-50.0, 0.0, 12.5), Vec3::new(-12.5, 0.0, 12.5)])]
+    {
+        let body = ok(crate::fillet(&tee, &edges, 5.0));
+        let size = body.size();
+        let (m, _) = plan_body(&body, size * 1e-3);
+        assert_watertight(&m, name);
+        let exported = body.export_mesh(&crate::MeshSpec::chord(size * 2e-4));
+        let Ok((e, _)) = exported else { panic!("{name}: export: {exported:?}") };
+        assert_watertight(&e, name);
+        // Short of the body's volume by at most about its area times the chord.
+        let (volume, chord) = (ok(crate::measure(&body)).volume, size * 2e-4);
+        let (got, area) = (e.measure().volume, e.measure().area);
+        assert!((got - volume).abs() <= area * chord * 1.5, "{name}: {got} vs {volume}");
+    }
+}
