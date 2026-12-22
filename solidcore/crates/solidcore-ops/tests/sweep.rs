@@ -5246,6 +5246,37 @@ fn near_full_turn_revolve_builds_valid_solid_with_expected_volume() {
     assert!((closed_vol - full_want).abs() <= 1e-7 * full_want);
 }
 
+/// #23886: the horizontal disc has area pi and normal travel pitch * turns.
+/// Rotation stays in its plane, so the Jacobian is pitch/TAU; the lift, not
+/// the centroid helix length, supplies the volume (pi * 0.5 * 280/360).
+#[test]
+fn issue_23886_square_disc_screw_is_a_valid_solid() {
+    let profile = [Curve::Arc {
+        center: [10.0, 0.0, 0.0],
+        axis: Z,
+        reference: [1.0, 0.0, 0.0],
+        radius: 1.0,
+        start: 0.0,
+        end: TAU,
+    }];
+    for walls in [ScrewWalls::Pieces, ScrewWalls::Joined] {
+        let options = ScrewSweepOptions {
+            law: None,
+            tolerance: 1e-4,
+            walls,
+        };
+        let body = screw_sweep_with(&profile, [0.0; 3], Z, 0.5, 280.0 / 360.0, &options).unwrap();
+        assert!(body.check(CheckLevel::Basic).unwrap().is_valid());
+        assert_eq!(body.check_solid(), Ok(()));
+        let expected = PI * 0.5 * (280.0 / 360.0);
+        let got = body.volume(1e-10).unwrap();
+        assert!(
+            (got - expected).abs() <= expected * 1e-9,
+            "volume {got}, expected {expected}"
+        );
+    }
+}
+
 /// Regression for #30032: revolving a half-disc of radius 15000 mm whose straight side runs along
 /// Z from Z = 0 to Z = 30000 (lowest point at the origin) must build a valid closed solid matching
 /// `4/3 pi r^3`, just as `solid.sphere` does.
@@ -6173,6 +6204,108 @@ fn planar_faces_single_loop_off_origin_sliver_with_sub_tolerance_gap() {
         let body = planar_faces(&curves).unwrap_or_else(|e| panic!("{label}: {e:?}"));
         let chk = body.check(CheckLevel::All).unwrap();
         assert!(chk.is_valid(), "{label}: invalid:\n{}", chk.text);
+    }
+}
+
+/// Moving all sections of a loft together by any rigid translation must produce the exact same
+/// solid (same volume and surface area), including mixed non-rational (square) and rational
+/// (circle) sections (#33625).
+#[test]
+fn issue_33625_loft_volume_is_invariant_under_translation() {
+    let sections_at = |shift: [f64; 3]| -> Vec<Vec<Curve>> {
+        let [dx, dy, dz] = shift;
+        let sq = |hw: f64, z: f64| {
+            polygon(&[
+                [dx + hw, dy - hw, dz + z],
+                [dx + hw, dy + hw, dz + z],
+                [dx - hw, dy + hw, dz + z],
+                [dx - hw, dy - hw, dz + z],
+            ])
+        };
+        let circle_quarters = |r: f64, z: f64| -> Vec<Curve> {
+            (0..4)
+                .map(|i| Curve::Arc {
+                    center: [dx, dy, dz + z],
+                    axis: Z,
+                    reference: [1.0, 0.0, 0.0],
+                    radius: r,
+                    start: f64::from(i) * FRAC_PI_2,
+                    end: f64::from(i + 1) * FRAC_PI_2,
+                })
+                .collect()
+        };
+        vec![sq(2.0, 0.0), circle_quarters(2.0, 10.0), sq(6.0, 16.0)]
+    };
+
+    let shifts = [
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 60.0],
+        [0.0, 0.0, -8.0],
+        [0.0, 0.0, -16.0],
+        [0.0, 0.0, 1000.0],
+        [500.0, -300.0, 1000.0],
+    ];
+
+    // 1. Exact #33625 case: degree-2 capped loft.
+    let mut base: Option<(f64, f64)> = None;
+    for &shift in &shifts {
+        let body = loft(&sections_at(shift), 2, true)
+            .unwrap_or_else(|e| panic!("loft deg=2 shift={shift:?}: {e:?}"));
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "loft deg=2 shift={shift:?}:\n{}", chk.text);
+        let vol = body.volume(1e-7).unwrap();
+        let area = body.area(1e-7).unwrap();
+        match base {
+            None => base = Some((vol, area)),
+            Some((v0, a0)) => {
+                assert!(
+                    (vol - v0).abs() <= 1e-7 * v0,
+                    "loft deg=2 shift={shift:?}: vol={vol:.9} vs origin vol={v0:.9}"
+                );
+                assert!(
+                    (area - a0).abs() <= 1e-7 * a0,
+                    "loft deg=2 shift={shift:?}: area={area:.9} vs origin area={a0:.9}"
+                );
+            }
+        }
+    }
+
+    // 2. Conditioned loft (`loft_leaving`, which computes parameters via `sweep::skin_ends`).
+    let leaves = [
+        LoftLeave {
+            angle: 0.0,
+            strength: 1.2,
+        },
+        LoftLeave {
+            angle: 0.0,
+            strength: 1.0,
+        },
+    ];
+    let mut base_leave: Option<(f64, f64)> = None;
+    for &shift in &shifts {
+        let body = loft_leaving(&sections_at(shift), 3, true, leaves)
+            .unwrap_or_else(|e| panic!("loft_leaving shift={shift:?}: {e:?}"));
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(
+            chk.is_valid(),
+            "loft_leaving shift={shift:?}:\n{}",
+            chk.text
+        );
+        let vol = body.volume(1e-7).unwrap();
+        let area = body.area(1e-7).unwrap();
+        match base_leave {
+            None => base_leave = Some((vol, area)),
+            Some((v0, a0)) => {
+                assert!(
+                    (vol - v0).abs() <= 1e-7 * v0,
+                    "loft_leaving shift={shift:?}: vol={vol:.9} vs origin vol={v0:.9}"
+                );
+                assert!(
+                    (area - a0).abs() <= 1e-7 * a0,
+                    "loft_leaving shift={shift:?}: area={area:.9} vs origin area={a0:.9}"
+                );
+            }
+        }
     }
 }
 
