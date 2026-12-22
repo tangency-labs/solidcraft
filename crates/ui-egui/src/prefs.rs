@@ -2108,7 +2108,9 @@ pub struct Snapshot {
     tool_cursor: bool,
     shadow: bool,
     perspective: bool,
+    style_view: (u64, u64),
     style: u8,
+    last_shaded_style: u8,
     pick_mode: solidcraft_engine::PickMode,
     agent: crate::agent_cursor::Settings,
     autosave: f64,
@@ -2140,7 +2142,9 @@ impl Snapshot {
             tool_cursor: app.ui.tool_cursor,
             shadow: app.ui.ground_shadow,
             perspective: app.ui.perspective,
+            style_view: (app.docs.current_tab(), app.docs.views.active().id),
             style: app.ui.visual_style,
+            last_shaded_style: app.ui.last_shaded_style,
             pick_mode: app.ui.pick_mode,
             agent: app.ui.agent_cursor,
             autosave: app.autosave_minutes,
@@ -2213,7 +2217,12 @@ impl Snapshot {
         app.ui.tool_cursor = self.tool_cursor;
         app.ui.ground_shadow = self.shadow;
         app.ui.perspective = self.perspective;
-        app.ui.visual_style = self.style;
+        // A command can switch views with Preferences open. Cancel must never
+        // put the first view's wireframe or its return style on another view.
+        if self.style_view == (app.docs.current_tab(), app.docs.views.active().id) {
+            app.ui.visual_style = self.style;
+            app.ui.last_shaded_style = self.last_shaded_style;
+        }
         app.ui.pick_mode = self.pick_mode;
         app.ui.agent_cursor = self.agent;
         app.autosave_minutes = self.autosave;
@@ -2248,7 +2257,9 @@ impl Snapshot {
             tool_cursor,
             shadow,
             perspective,
+            style_view,
             style,
+            last_shaded_style,
             pick_mode,
             agent,
             autosave,
@@ -2288,7 +2299,8 @@ impl Snapshot {
             && *tool_cursor == app.ui.tool_cursor
             && *shadow == app.ui.ground_shadow
             && *perspective == app.ui.perspective
-            && *style == app.ui.visual_style
+            && (*style_view != (app.docs.current_tab(), app.docs.views.active().id)
+                || (*style == app.ui.visual_style && *last_shaded_style == app.ui.last_shaded_style))
             && *pick_mode == app.ui.pick_mode
             && *agent == app.ui.agent_cursor
             && *autosave == app.autosave_minutes
@@ -12041,6 +12053,33 @@ mod tests {
         assert_eq!(super::lenient(&json!({"display_quality": "ultra"})).display_quality, "ultra");
         super::defaults(&mut app, super::PAGE_GRAPHICS);
         assert_eq!(app.preferences.display_quality, "normal");
+    }
+
+    #[test]
+    fn cancelling_preferences_keeps_each_views_wireframe_return_style() {
+        use serde_json::json;
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        let first = app.docs.views.active().id;
+        app.run("view.visual_style", json!({"style":"shaded"})).unwrap();
+        app.run("view.wireframe", json!({"on":true})).unwrap();
+        let second = crate::documents::view_duplicate(&mut app, first).unwrap();
+        app.run("view.visual_style", json!({"style":"shaded_with_hidden_edges"})).unwrap();
+        app.run("view.wireframe", json!({"on":true})).unwrap();
+        app.run("tab.view.activate", json!({"id":first})).unwrap();
+        let snapshot = super::Snapshot::take(&app);
+        app.run("tab.view.activate", json!({"id":second})).unwrap();
+        snapshot.restore_other_preferences(&mut app).unwrap();
+        assert_eq!(app.ui.visual_style, 2);
+        app.run("view.wireframe", json!({})).unwrap();
+        assert_eq!(app.ui.visual_style, 3);
+
+        app.run("tab.view.activate", json!({"id":first})).unwrap();
+        let snapshot = super::Snapshot::take(&app);
+        app.run("view.visual_style", json!({"style":"shaded_with_hidden_edges"})).unwrap();
+        app.run("view.wireframe", json!({"on":true})).unwrap();
+        snapshot.restore_other_preferences(&mut app).unwrap();
+        app.run("view.wireframe", json!({})).unwrap();
+        assert_eq!(app.ui.visual_style, 1);
     }
 
     /// #17689: the tolerance heal is on by default, a saved choice reads back as saved, and the
