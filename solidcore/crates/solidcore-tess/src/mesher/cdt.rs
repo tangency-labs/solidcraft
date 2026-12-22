@@ -206,8 +206,8 @@ pub(crate) struct Meshed {
 /// [`triangulate`]): constrained Delaunay of the boundary with the lattice `seeds`, refined where
 /// a triangle sags off the surface, has a side longer than [`LONG`] times the side asked at its
 /// middle (`sag.h`, or less where `size_at` asks for less) or turns more than the facet angle,
-/// adding at most `budget` points. Constraint edges are never split, so the boundary stays the
-/// shared edge nodes; the triangles are shaped after, in 3D ([`super::shape`]). `None` when a loop
+/// adding at most `budget` points (`None`: not refined here, the seeds as they are). Constraint
+/// edges are never split, so the boundary stays the shared edge nodes; the triangles are shaped after, in 3D ([`super::shape`]). `None` when a loop
 /// cannot be kept as constraints. Nothing is filled leniently.
 pub(crate) fn mesh(
     boundary: &[[f64; 2]],
@@ -215,7 +215,7 @@ pub(crate) fn mesh(
     seeds: &[[f64; 2]],
     sag: &Sag,
     size_at: Option<SizeAt<'_>>,
-    budget: usize,
+    budget: Option<usize>,
 ) -> Option<Meshed> {
     if boundary.iter().flatten().any(|x| !x.is_finite()) {
         return None;
@@ -243,7 +243,7 @@ pub(crate) fn mesh(
         }
     }
     let constraints = cdt.num_constraints();
-    let (_, settled) = refine_sag(&mut cdt, sag, size_at, budget, &from, &slits);
+    let settled = budget.is_none_or(|most| refine_sag(&mut cdt, sag, size_at, most, &from, &slits).1);
     // A split constraint would put a point on the boundary the neighbour does not have.
     if cdt.num_constraints() != constraints {
         return None;

@@ -103,6 +103,102 @@ fn a_sphere_on_the_mesh_path_keeps_its_angle_at_its_poles() {
     assert!(stats.unshaped.is_empty(), "{:?}", stats.unshaped);
 }
 
+/// The mesh of a body whose curved faces are parts of balls round `centre`, at chord `tol`: how
+/// many triangles. Closed, nothing folded, every curved face's facets at 25 degrees or more in 3D
+/// and nowhere farther off their ball than the chord: the farthest point of a flat facet inside a ball is the one nearest
+/// the centre, measured in closed form.
+fn balls_within_their_chord(b: &brep::Brep, centre: [f64; 3], size: f64, tol: f64, what: &str) -> usize {
+    let (plan, stats) = meshed(b, &MeshSpec::chord(tol), size, None);
+    assert!(stats.unmeshed.is_empty(), "{what}: {:?}", stats.unmeshed);
+    let (m, refused) = plan.evaluate();
+    assert!(refused.is_empty(), "{what}: {refused:?}");
+    assert_nothing_folds(&m, what);
+    let (w, refused) = plan.welded().unwrap();
+    assert!(refused.is_empty(), "{what}: {refused:?}");
+    assert_closed(&w, what);
+    let (mut count, mut under, mut deepest) = (0, 0, 0.0f64);
+    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+        if matches!(plan.surfaces[*f as usize], EvalSurface::Plane { .. }) {
+            continue;
+        }
+        count += 1;
+        let ps = corners(&m, t);
+        under += usize::from(smallest_angle(ps) < 25.0 - 1e-6);
+        let [a, b, c] = ps.map(|p| [p.x - centre[0], p.y - centre[1], p.z - centre[2]]);
+        let radius = length(a);
+        // The facet's point nearest the centre: the foot of the perpendicular where that is inside
+        // the facet, else on one of its sides.
+        let n = cross([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+        let foot = n.map(|x| x * dot(n, a) / dot(n, n));
+        let inside = [(a, b), (b, c), (c, a)].iter().all(|(p, q)| {
+            dot(cross([q[0] - p[0], q[1] - p[1], q[2] - p[2]], [foot[0] - p[0], foot[1] - p[1], foot[2] - p[2]]), n) >= 0.0
+        });
+        let nearest = if inside {
+            length(foot)
+        } else {
+            [(a, b), (b, c), (c, a)]
+                .iter()
+                .map(|(p, q)| {
+                    let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+                    let t = (-dot(*p, d) / dot(d, d)).clamp(0.0, 1.0);
+                    length([p[0] + d[0] * t, p[1] + d[1] * t, p[2] + d[2] * t])
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        deepest = deepest.max(radius - nearest);
+    }
+    eprintln!("{what}: {count} curved triangles, {under} under 25 degrees, {} of the chord deep, unshaped {:?}", deepest / tol, stats.unshaped);
+    assert!(under == 0, "{what}: {under} of {count} facets under 25 degrees; unshaped {:?}", stats.unshaped);
+    assert!(deepest <= tol * (1.0 + 1e-6), "{what}: a facet {deepest} off a chord of {tol}");
+    count
+}
+
+/// A whole ball takes about as many triangles as its chord needs (it took four times as many, and
+/// its face was planned a dozen times over): equilateral ones whose middles sag the chord are
+/// `sqrt(6 r tol)` a side, 4 pi r² / (sqrt(3) / 4 · 6 r tol) of them.
+#[test]
+fn a_ball_takes_the_triangles_its_chord_needs() {
+    for (r, at) in [(12.5, [0.0; 3]), (0.4, [3.0, -2.0, 7.0]), (900.0, [-5e3, 20.0, 1e3])] {
+        let b = record(&make_sphere(at, r).expect("sphere"));
+        let size = 2.0 * r * 3f64.sqrt();
+        for q in [1e-3, 2e-4, 5e-5] {
+            let tol = size * q;
+            let count = balls_within_their_chord(&b, at, size, tol, &format!("a ball of {r} at {q:e}"));
+            let least = 16.0 * std::f64::consts::PI * r / (6.0 * 3f64.sqrt() * tol);
+            assert!((count as f64) < 1.7 * least, "{count} triangles where {least} would do");
+        }
+    }
+}
+
+/// A ball inside a ball, balls cut by planes (through the poles, across them, clear of them, a
+/// corner of one) and a plate with a ball's dimple: the faces' boundaries are not all seams.
+#[test]
+fn parts_of_a_ball_keep_their_chord_and_angle() {
+    let ball = |r: f64| make_sphere([0.0; 3], r).expect("ball");
+    let cut = |r: f64, from: [f64; 3], by: [f64; 3], op: BooleanOp| {
+        record(&boolean(ball(r), make_box(from, by).expect("box"), op).expect("cut").expect("a body"))
+    };
+    let hollow = record(&boolean(ball(12.5), ball(10.0), BooleanOp::Subtract).expect("cut").expect("a body"));
+    let parts = [
+        ("a hollow ball", hollow),
+        ("half a ball through its poles", cut(12.5, [0.0, -20.0, -20.0], [20.0, 40.0, 40.0], BooleanOp::Intersect)),
+        ("half a ball across its poles", cut(12.5, [-20.0, -20.0, 0.0], [40.0, 40.0, 20.0], BooleanOp::Intersect)),
+        ("an eighth of a ball", cut(12.5, [0.0; 3], [20.0; 3], BooleanOp::Intersect)),
+        ("a ball less a corner", cut(12.5, [1.0, 2.0, 3.0], [20.0; 3], BooleanOp::Subtract)),
+        ("a slice of a ball", cut(12.5, [-20.0, -20.0, 3.0], [40.0, 40.0, 2.0], BooleanOp::Intersect)),
+        ("a thin slice of a ball", cut(12.5, [-20.0, 4.0, -20.0], [40.0, 0.05, 40.0], BooleanOp::Intersect)),
+        ("a dimple", {
+            let plate = make_box([-20.0, -20.0, 11.0], [40.0, 40.0, 5.0]).expect("plate");
+            record(&boolean(plate, ball(12.5), BooleanOp::Subtract).expect("cut").expect("a body"))
+        }),
+    ];
+    for (what, b) in &parts {
+        for q in [2e-4, 5e-5] {
+            let _ = balls_within_their_chord(b, [0.0; 3], 43.3, 43.3 * q, &format!("{what} at {q:e}"));
+        }
+    }
+}
+
 /// A torus 20 / 5: its speed round the tube varies by 3 / 5 to 5 / 3 of the mean between its
 /// inside and outside (FieldCraft's trial at e728f90e: a bent tube at 0.06 degrees; the display
 /// 9.54).
