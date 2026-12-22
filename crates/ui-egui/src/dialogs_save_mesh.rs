@@ -958,8 +958,7 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
     }
     let (format, ext) = FORMATS.get(k.format).map_or(("stl", "stl"), |f| (f.1, f.2));
     let bodies = crate::selection::items(inputs, 0).body_names();
-    let default_name = crate::export_name::default_for_mesh(app, &bodies);
-    let name = crate::export_name::offered(app, bodies.first().map(String::as_str), &default_name);
+    let name = crate::export_name::offered_for_mesh(app, &bodies);
     if !app.policy.locks("save_mesh_format") {
         app.preferences.save_mesh_format = format.into();
     }

@@ -106,15 +106,18 @@ pub(crate) fn default_for_bodies(app: &crate::SolveApp, bodies: &[String]) -> St
     group_or_design(app, bodies).or_else(|| bodies.first().cloned()).unwrap_or_else(|| safe_design_name(app))
 }
 
-/// The default for Save As Mesh: [`default_for_bodies`], but a subset that is exactly the bodies
-/// of one component is offered under the component's name (#35733).
-pub(crate) fn default_for_mesh(app: &crate::SolveApp, bodies: &[String]) -> String {
+/// The file name, without extension, that Save As Mesh offers for `bodies`: as [`offered`] over
+/// [`default_for_bodies`], but bodies that are exactly those of one component, and neither a group
+/// nor the whole design, are offered under the component's name (#35733). A template's
+/// `{component}` takes that component's name as it is; only the finished file name is made safe.
+pub(crate) fn offered_for_mesh(app: &crate::SolveApp, bodies: &[String]) -> String {
+    let id = component_of(app, bodies);
     let of_component = || {
-        let id = component_of(app, bodies)?;
-        let component = app.session.doc.components.iter().find(|c| c.id == id)?;
+        let component = app.session.doc.components.iter().find(|c| Some(c.id) == id)?;
         Some(safe_name(app, &component.name, bodies.first()?))
     };
-    group_or_design(app, bodies).or_else(of_component).unwrap_or_else(|| default_for_bodies(app, bodies))
+    let default_name = group_or_design(app, bodies).or_else(of_component).unwrap_or_else(|| default_for_bodies(app, bodies));
+    offered_for_component(app, bodies.first().map(String::as_str), id, &default_name)
 }
 
 /// The name of the browser group that holds exactly `bodies`, else the design's when they are all
@@ -366,28 +369,34 @@ mod tests {
         boxes(&mut h, 0, &["Leaf", "Knuckle", "Pin"]);
         let whole = crate::browser::bodies_of_component(&h.app, hinge);
         assert_eq!(whole.len(), 3);
-        assert_eq!(default_for_mesh(&h.app, &whole), "Printer", "a component that is the whole design");
+        assert_eq!(offered_for_mesh(&h.app, &whole), "Printer", "a component that is the whole design");
 
         h.app.run("component.activate", json!({"component": 0})).unwrap();
         boxes(&mut h, 100, &["Bed"]);
         let mut reversed = whole.clone();
         reversed.reverse();
-        assert_eq!(default_for_mesh(&h.app, &whole), "Hinge_ left_right_", "the component, safe as a file name");
-        assert_eq!(default_for_mesh(&h.app, &reversed), "Hinge_ left_right_", "in any order");
+        assert_eq!(offered_for_mesh(&h.app, &whole), "Hinge_ left_right_", "the component, safe as a file name");
+        assert_eq!(offered_for_mesh(&h.app, &reversed), "Hinge_ left_right_", "in any order");
         assert_eq!(default_for_bodies(&h.app, &whole), whole[0], "the right-click Export… keeps the body's name");
-        assert_eq!(default_for_mesh(&h.app, &whole[..2]), whole[0], "part of the component");
+        assert_eq!(offered_for_mesh(&h.app, &whole[..2]), whole[0], "part of the component");
         let more = [&whole[..2], &["Bed".to_string()]].concat();
-        assert_eq!(default_for_mesh(&h.app, &more), whole[0], "as many bodies, one from outside");
-        assert_eq!(default_for_mesh(&h.app, &["Bed".into()]), "Bed", "a body in no component");
+        assert_eq!(offered_for_mesh(&h.app, &more), whole[0], "as many bodies, one from outside");
+        assert_eq!(offered_for_mesh(&h.app, &["Bed".into()]), "Bed", "a body in no component");
         let all = [&whole[..], &["Bed".to_string()]].concat();
-        assert_eq!(default_for_mesh(&h.app, &all), "Printer", "the whole design");
+        assert_eq!(offered_for_mesh(&h.app, &all), "Printer", "the whole design");
 
         h.app.preferences.export_name = "{body}".into();
-        assert_eq!(offered(&h.app, Some(&whole[0]), &default_for_mesh(&h.app, &whole)), whole[0], "a template still decides");
+        assert_eq!(offered_for_mesh(&h.app, &whole), whole[0], "a template still decides");
+        h.app.run("component.rename", json!({"component": hinge, "name": "CON"})).unwrap();
+        for (template, name) in [("", "_CON"), ("{component}", "_CON"), ("print_{component}", "print_CON")] {
+            h.app.preferences.export_name = template.into();
+            assert_eq!(offered_for_mesh(&h.app, &whole), name, "{template:?}: only the finished name is made safe");
+        }
+        h.app.preferences.export_name = String::new();
         h.app.run("component.rename", json!({"component": hinge, "name": "///"})).unwrap();
-        assert_eq!(default_for_mesh(&h.app, &whole), whole[0], "a name with nothing usable in it");
+        assert_eq!(offered_for_mesh(&h.app, &whole), whole[0], "a name with nothing usable in it");
         h.app.run("browser.group", json!({"component": hinge, "folder": "bodies", "items": whole, "name": "Hardware"})).unwrap();
-        assert_eq!(default_for_mesh(&h.app, &whole), "Hardware", "a group of the same bodies comes first");
+        assert_eq!(offered_for_mesh(&h.app, &whole), "Hardware", "a group of the same bodies comes first");
     }
 
     #[test]
@@ -401,8 +410,8 @@ mod tests {
         let held = |h: &crate::scenario::Harness, id| crate::browser::bodies_of_component(&h.app, id);
         let (whole, inner) = (held(&h, arm), held(&h, grip));
         assert_eq!((whole.len(), inner.len()), (3, 2));
-        assert_eq!(default_for_mesh(&h.app, &whole), "Arm");
-        assert_eq!(default_for_mesh(&h.app, &inner), "Grip");
+        assert_eq!(offered_for_mesh(&h.app, &whole), "Arm");
+        assert_eq!(offered_for_mesh(&h.app, &inner), "Grip");
 
         // A component that holds nothing but another: the outer one.
         let case = component(&mut h, "Case", 0);
@@ -410,7 +419,7 @@ mod tests {
         boxes(&mut h, 40, &["Plate"]);
         let plate = held(&h, lid);
         assert_eq!(plate, held(&h, case));
-        assert_eq!(default_for_mesh(&h.app, &plate), "Case");
+        assert_eq!(offered_for_mesh(&h.app, &plate), "Case");
 
         // A second placement: either one alone, or both, are the component.
         h.app.run("component.activate", json!({"component": 0})).unwrap();
@@ -420,7 +429,7 @@ mod tests {
         let second: Vec<String> = both.iter().filter(|name| !whole.contains(name)).cloned().collect();
         assert_eq!(second.len(), 3);
         for bodies in [&both, &whole, &second] {
-            assert_eq!(default_for_mesh(&h.app, bodies), "Arm", "{bodies:?}");
+            assert_eq!(offered_for_mesh(&h.app, bodies), "Arm", "{bodies:?}");
         }
     }
 

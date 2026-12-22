@@ -618,7 +618,8 @@ cut to 200 characters and 240 bytes, so it fits with its extension. Left empty, 
 offers the design's name, and Save As Mesh and a body's Export… offer the body's name; when what
 is exported is exactly the bodies of one browser group, they offer the group's name. Save As Mesh
 also offers a component's name when it saves exactly that component's bodies, counting the
-components inside it. The control channel sets it with
+components inside it; a component that holds every body of the design keeps the design's name. The
+control channel sets it with
 `ui.prefs {"export_name": "{design}-{body}"}`.
 
 **Preferences → Design → Send to Slicer file name** names the file that **Send to Slicer** writes,
