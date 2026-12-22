@@ -857,7 +857,24 @@ pub fn exact_from_record(k: &Kernel, rec: &ExactRoundRecord) -> Result<Surface> 
         ExactNetKindRecord::Cylinder => analytic(SupportKind::Cylinder, form)?,
         ExactNetKindRecord::Cone => analytic(SupportKind::Cone, form)?,
         ExactNetKindRecord::Sphere => analytic(SupportKind::Sphere, form)?,
-        ExactNetKindRecord::Torus => analytic(SupportKind::Torus, form)?,
+        // A circle's round labelled its torus ([`is_circle_round_torus`]) is the revolved arc it
+        // was made as: read back as that revolution, it is the round a `Revolution` label gives.
+        ExactNetKindRecord::Torus => {
+            let revolved = if rec.class == ExactClassRecord::Circle {
+                match AnalyticSupport::derive_revolution(k, &form) {
+                    Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                        return Err(e)
+                    }
+                    made => made.ok(),
+                }
+            } else {
+                None
+            };
+            match revolved {
+                Some(net) => net,
+                None => analytic(SupportKind::Torus, form)?,
+            }
+        }
         ExactNetKindRecord::Revolution => AnalyticSupport::derive_revolution(k, &form)?,
         // (its sphere is the point class's ball, read from the supports below)
         ExactNetKindRecord::BallPatch | ExactNetKindRecord::BSpline => Surface::from(form),
@@ -993,10 +1010,13 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
     ) {
         return Ok(None);
     }
-    let rec = match exact_to_record(k, surface) {
+    let mut rec = match exact_to_record(k, surface) {
         Ok(rec) => rec,
         Err(e) => return unrecorded(e),
     };
+    if is_circle_round_torus(k, &rec, net)? {
+        rec.net.kind = ExactNetKindRecord::Torus;
+    }
     // certified on its face (§7 inv. 1; an exact round's bound is 0), so kept as a reader's proof
     // of the same record would be ([`definition_surface`])
     if let Some(key) = proof_key(k, PROOF_EXACT, &rec) {
@@ -1015,6 +1035,29 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
             net_kind: rec.net.kind,
         },
     ))))
+}
+
+/// Whether `net`, the revolved arc of the circle-class round `rec` records, is a torus: the
+/// torus of its NURBS form is derived and proved on that form ([`labelled`]). A ball rolled
+/// round a circle sweeps one, so the round's record is labelled with it (Tickets #8049). A
+/// chamfer, a conic or curvature-continuous section and a torus the form does not prove (a
+/// sweep of a few degrees, a tube far thinner than its ring) keep the revolution's label.
+///
+/// # Errors
+///
+/// A cancel or out-of-fuel stop of the derivation or the proof.
+fn is_circle_round_torus(k: &Kernel, rec: &ExactRoundRecord, net: &Surface) -> Result<bool> {
+    let SurfaceKind::SurfOfRevolution(revolution) = net.kind() else {
+        return Ok(false);
+    };
+    if rec.class != ExactClassRecord::Circle || rec.order != 1 || rec.chamfer.is_some() {
+        return Ok(false);
+    }
+    match labelled(k, SupportKind::Torus, revolution.base().copy()) {
+        Ok(torus) => Ok(matches!(torus.kind(), SurfaceKind::Torus(_))),
+        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+        Err(_) => Ok(false),
+    }
 }
 
 /// The surface a face's definition makes on its net `net` (the face's surface as built from its
