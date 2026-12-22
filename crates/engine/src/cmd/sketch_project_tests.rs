@@ -8438,3 +8438,21 @@ fn intersect_freeform_hull_by_face_and_body_reaches_its_source_profiles() {
         }
     }
 }
+
+/// A projected edge is made again from the model at every solve: a fillet or a chamfer of two
+/// projected edges reported success, the edges came back whole and the new arc or line lay across
+/// their corner.
+#[test]
+fn a_fillet_or_chamfer_of_projected_edges_is_refused_until_break_link() {
+    let mut s = Session::default();
+    let (sid, bottom, right) = top_face_sketch(&mut s);
+    let before = evaluated(&s, sid);
+    for (cmd, p, again) in [
+        ("sketch.fillet", json!({"a": bottom, "b": right, "radius": 2}), "then Fillet again"),
+        ("sketch.chamfer.equal_distance", json!({"a": bottom, "b": right, "distance": 2}), "then Chamfer again"),
+    ] {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains("is projected from the model") && e.contains(again), "{cmd}: {e}");
+        assert_eq!(evaluated(&s, sid).curves.len(), before.curves.len(), "{cmd}");
+    }
+}

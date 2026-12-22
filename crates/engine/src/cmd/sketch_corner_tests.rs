@@ -1971,3 +1971,27 @@ fn a_fillet_by_point_names_the_projected_line_it_left_out() {
     let f = run(&mut s, "sketch.fillet", json!({"points": [corner], "radius": "3 mm"}));
     assert_eq!(curves(&f).len(), 1, "{f}");
 }
+
+/// A text is made again from its words at every solve: a fillet or a chamfer of two of its lines
+/// reported success, the sharp corner came back and the new arc or line lay beside it.
+#[test]
+fn a_fillet_or_chamfer_of_text_lines_is_refused_until_break_link() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.text", json!({"text": "L", "at": [6, 11], "height": 10}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 5]], "ids": ["drawn"]}));
+    let before = sk(&s);
+    let text: Vec<String> = before.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.clone()).collect();
+    for (cmd, p) in [
+        ("sketch.fillet", json!({"a": text[0], "b": text[1], "radius": 0.3})),
+        ("sketch.fillet", json!({"a": "drawn", "b": text[0], "radius": 0.3})),
+        ("sketch.chamfer.equal_distance", json!({"a": text[0], "b": text[1], "distance": 0.3})),
+    ] {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains("is text from a link: use Break Link on it first"), "{cmd}: {e}");
+        assert_eq!(sk(&s).curves.len(), before.curves.len(), "{cmd}");
+    }
+    let link = before.links[0].id.clone();
+    run(&mut s, "sketch.break_link", json!({"link": link}));
+    run(&mut s, "sketch.fillet", json!({"a": text[0], "b": text[1], "radius": 0.3}));
+    assert_eq!(sk(&s).curves.len(), before.curves.len() + 1, "six text lines, the drawn line and the arc");
+}

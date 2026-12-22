@@ -3138,6 +3138,28 @@ fn refuse_group_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
     super::sketch_group::refuse_members(sk, &curves, cmd)
 }
 
+/// A linked curve (a projection or a text) is made again from its source at every solve, so a
+/// fillet or chamfer cut into it came back whole, with the new arc or line left beside it. The
+/// corner given by its point never counts such a curve; this refuses it given as `a` and `b`.
+/// Circles have their own refusals.
+fn refuse_linked_side(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
+    let side = ["a", "b"]
+        .iter()
+        .filter_map(|k| str_(p, k).and_then(|i| sk.curve_index(i)))
+        .find(|c| sk.is_linked_curve(*c) && sk.curves.get(*c).is_some_and(|x| !matches!(x.kind, CurveKind::Circle { .. })));
+    let Some(c) = side else { return Ok(()) };
+    let id = sk.curves.get(c).map(|c| c.id.clone()).unwrap_or_default();
+    let again = if cmd == "sketch.fillet" { "Fillet" } else { "Chamfer" };
+    Err(bad(
+        cmd,
+        if sk.is_text_curve(c) {
+            format!("`{id}` is text from a link: use Break Link on it first")
+        } else {
+            format!("`{id}` is projected from the model — use Break Link on it, then {again} again")
+        },
+    ))
+}
+
 fn refuse_offset_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
     let output = |c: usize| sk.curves.get(c).filter(|c| sk.offset_distance(&c.id).is_some()).map(|c| c.id.clone());
     let found = match str_(p, "point").and_then(|r| sk.resolve_point(r)) {
@@ -4051,6 +4073,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         let corners = symmetric_corners(sk, &corners, cmd);
         for q in &corners {
             refuse_group_corner(sk, q, cmd)?;
+            refuse_linked_side(sk, q, cmd)?;
         }
         let released = release_corner_offsets(sk, doc, design_sketch, &corners, cmd)?;
         let corners = cut_crossing_circles(sk, corners, cmd)?;
@@ -4817,6 +4840,7 @@ fn prepare_corner(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
     refuse_spatial_corner(sk, p, cmd)?;
     refuse_infinite_corner(sk, p, cmd)?;
     refuse_offset_corner(sk, p, cmd)?;
+    refuse_linked_side(sk, p, cmd)?;
     weld_corner(sk, p);
     meet_lines(sk, p, cmd)
 }
