@@ -51,7 +51,7 @@ fn data(path: &str) -> Option<Value> {
 }
 
 fn host<'a>(prefix: &'a str, data: &'a dyn Fn(&str) -> Option<Value>) -> Host<'a> {
-    Host { prefix, data, files: None }
+    Host { prefix, data, pictures: None }
 }
 
 /// The schema and control list come from the `#[plugin]` signatures.
@@ -318,6 +318,100 @@ fn a_version_2_manifest_with_every_control_draws_and_sends_what_it_did_before() 
             Fired { id: "coolant".into(), kind: EventKind::Change, entry: "set-coolant".into(), value: Some(json!(true)) },
         ]
     );
+}
+
+/// The keyboard sends what the pointer does, at once and while the control keeps the focus: Space
+/// on a version 2 checkbox, on and off again before the plugin answers, and an arrow key on its
+/// slider. Moving the focus over a slider whose value is outside its range sends nothing.
+#[test]
+fn a_version_2_checkbox_and_slider_send_each_key_at_once() {
+    let tree = v2_manifest_tree();
+    let ctx = context();
+    let host = host("plugin-panel:drill:main", &v2_data);
+    let entry = |name: &str| V2_ENTRIES.contains(&name);
+    let step = |events: Vec<egui::Event>| {
+        let mut fired = Vec::new();
+        frame(&ctx, events, |ui| {
+            ui.set_width(400.0);
+            fired = draw(ui, &tree, 2, &host, &entry).unwrap();
+        });
+        fired
+    };
+    let key = |key: egui::Key| {
+        vec![true, false]
+            .into_iter()
+            .map(move |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() })
+            .collect::<Vec<_>>()
+    };
+    let change = |id: &str, value: Value| Fired { id: id.into(), kind: EventKind::Change, entry: format!("set-{id}"), value: Some(value) };
+    let focus = || ctx.memory(|memory| memory.focused()).expect("a control has the focus");
+    step(Vec::new());
+    step(key(egui::Key::Tab));
+    let peck = focus();
+    assert_eq!(step(key(egui::Key::Space)), [change("peck", json!(true))]);
+    assert_eq!(focus(), peck, "the checkbox keeps the focus");
+    assert_eq!(step(key(egui::Key::Space)), [change("peck", json!(false))]);
+    assert!(step(Vec::new()).is_empty());
+
+    // Past the other checkbox to the depth slider (2.0 on a 0.5 grid).
+    step(key(egui::Key::Tab));
+    step(key(egui::Key::Tab));
+    // The slider takes the arrow keys from the frame after it gets the focus.
+    assert!(step(Vec::new()).is_empty());
+    let depth = focus();
+    let fired = step(key(egui::Key::ArrowRight));
+    assert_eq!(fired, [change("depth", json!(2.5))]);
+    assert_eq!(focus(), depth, "the slider keeps the focus");
+    assert!(step(Vec::new()).is_empty());
+
+    // On past the last control: `feed` (3, range 0 to 1) is only passed over.
+    for _ in 0..4 {
+        assert!(step(key(egui::Key::Tab)).is_empty());
+        assert!(step(Vec::new()).is_empty());
+    }
+}
+
+/// Typed text goes out once, when the field is left, not at each key.
+#[test]
+fn typed_text_is_sent_when_the_field_is_left() {
+    let tree = json!({"control": "column", "id": "root", "children": [
+        {"control": "text_area", "id": "note", "label": "Note", "value": "", "rows": 2, "limit": 100, "on_change": "set-peck"},
+        {"control": "checkbox", "id": "next", "label": "Next", "value": false},
+    ]});
+    let ctx = context();
+    let host = host("plugin-panel:drill:note", &data);
+    let step = |events: Vec<egui::Event>| {
+        let mut fired = Vec::new();
+        frame(&ctx, events, |ui| fired = draw(ui, &tree, VERSION, &host, &|_| true).unwrap());
+        fired
+    };
+    step(Vec::new());
+    let note = solidcraft_ui_registry::rect_of("plugin-panel:drill:note:note").unwrap().center();
+    step(pointer(note, true));
+    step(pointer(note, false));
+    for typed in ["a", "b"] {
+        assert!(step(vec![egui::Event::Text(typed.into())]).is_empty(), "still typing");
+    }
+    let next = solidcraft_ui_registry::rect_of("plugin-panel:drill:note:next").unwrap().right_center() + egui::vec2(200.0, 100.0);
+    let mut fired = step(pointer(next, true));
+    fired.extend(step(pointer(next, false)));
+    fired.extend(step(Vec::new()));
+    assert_eq!(fired, [Fired { id: "note".into(), kind: EventKind::Change, entry: "set-peck".into(), value: Some(json!("ab")) }]);
+}
+
+/// A picture is the host's: drawn once it has one, the `alt` text until then.
+#[test]
+fn a_picture_is_drawn_when_the_host_has_it() {
+    let ctx = context();
+    let tree = json!({"control": "image", "id": "figure", "source": "a.png", "alt": "A drill"});
+    let ready = ctx.load_texture("a", egui::ColorImage::filled([8, 4], egui::Color32::WHITE), Default::default());
+    for (path, shows_alt) in [("a.png", false), ("other.png", true)] {
+        let ready = ready.clone();
+        let pictures: Pictures = std::sync::Arc::new(move |_: &egui::Context, asked: &str| (asked == path).then(|| ready.clone()));
+        let host = Host { prefix: "plugin-panel:x:y", data: &data, pictures: Some(pictures) };
+        let output = frame_output(&ctx, Vec::new(), |ui| assert!(draw(ui, &tree, VERSION, &host, &declared).unwrap().is_empty()));
+        assert_eq!(text_shapes(&output).any(|shape| shape.galley.text() == "A drill"), shows_alt, "{path}");
+    }
 }
 
 /// What version 2 refused is still refused, by the same name, after the rewrite.

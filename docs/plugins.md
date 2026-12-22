@@ -1759,7 +1759,9 @@ Each node has a `control` and an `id` unique in the panel, and may have `enabled
 binding). Any parameter may be `{"bind": "/path"}` into the panel's data. A parameter the kit
 function takes as `&mut` is the control's value: it is sent with `on_change` once per user action.
 `on_press` and `on_change` name entries in `runtime.entries`; the event's `path` is the node's id.
-An `image` reads a PNG inside the plugin's package. A tree naming a function the app doesn't have,
+An `image` reads a PNG inside the plugin's package: a relative path of plain names separated by
+`/`, no links, at most 512 KiB and 1024 pixels on a side; its `alt` text shows until it is read and
+when it can't be. A tree naming a function the app doesn't have,
 or a parameter it doesn't take, draws the "needs a newer SolidCraft" placeholder. UI version 2
 trees (`label`, `button` with `tone`, `slider` with `label`/`min`/`max`) keep working: the host
 rewrites them into kit calls with the same events and values. Their schema and Rust builders stay,

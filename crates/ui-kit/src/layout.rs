@@ -1401,11 +1401,12 @@ pub fn line<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 /// A still PNG picture, fitted to the width it has and keeping its proportions. `source` is the
-/// picture's bytes source: in a plugin panel, a path inside the plugin's package. `alt` shows in
-/// its place when the picture can't be read.
+/// picture's path inside the plugin's package: folders and names of letters, digits, `.`, `_` and
+/// `-`, separated by `/`, ending in `.png`. At most 512 KiB and 1024 pixels on a side. `alt` shows
+/// in its place until the picture is read, and when it can't be.
 #[crate::plugin]
 pub fn image(ui: &mut Ui, source: &str, alt: &str) -> Response {
-    match picture(ui, source) {
+    match crate::plugin_ui::package_picture(ui, source) {
         Some(texture) => {
             let size = texture.size_vec2();
             let width = size.x.min(ui.available_width()).max(1.0);
@@ -1415,26 +1416,4 @@ pub fn image(ui: &mut Ui, source: &str, alt: &str) -> Response {
         }
         None => text(ui, alt, Text::Hint(source)),
     }
-}
-
-/// The texture of a picture, decoded once per source and kept for the context.
-fn picture(ui: &Ui, source: &str) -> Option<egui::TextureHandle> {
-    let key = egui::Id::unique(("kit-picture", ui.scope_id(), source));
-    if let Some(cached) = ui.ctx().data(|data| data.get_temp::<Option<egui::TextureHandle>>(key)) {
-        return cached;
-    }
-    // Not found yet (the package may still be loading): asked again next frame. Found but not a
-    // picture: remembered, so it isn't decoded every frame.
-    let bytes = crate::plugin_ui::package_file(ui, source)?;
-    let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok().map(|picture| {
-        let rgba = picture.to_rgba8();
-        let size = [rgba.width() as usize, rgba.height() as usize];
-        ui.ctx().load_texture(
-            format!("kit-picture:{source}"),
-            egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
-            egui::TextureOptions::LINEAR,
-        )
-    });
-    ui.ctx().data_mut(|data| data.insert_temp(key, decoded.clone()));
-    decoded
 }

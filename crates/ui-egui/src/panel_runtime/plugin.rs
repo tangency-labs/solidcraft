@@ -722,11 +722,13 @@ fn kit_controls(ui: &mut egui::Ui, panel: &PanelSnapshot, controls: &model::Cont
     use crate::ui_kit::plugin_ui;
     let prefix = format!("plugin-panel:{}:{}", panel.plugin, panel.panel.id);
     let data = |path: &str| panel.data.get(path).map(ui_value_json);
-    let files = ui.ctx().data(|data| data.get_temp::<Option<String>>(folder_id(&panel.plugin))).flatten().map(|folder| {
+    let pictures = ui.ctx().data(|data| data.get_temp::<Option<String>>(folder_id(&panel.plugin))).flatten().map(|folder| {
         let folder = std::path::PathBuf::from(folder);
-        std::sync::Arc::new(move |path: &str| crate::plugin_images::package_picture(&folder, path)) as plugin_ui::Files
+        let approval = panel.approval.clone();
+        let read = move |ctx: &egui::Context, path: &str| crate::plugin_images::panel_picture(ctx, &folder, &approval, path);
+        std::sync::Arc::new(read) as plugin_ui::Pictures
     });
-    let host = plugin_ui::Host { prefix: &prefix, data: &data, files };
+    let host = plugin_ui::Host { prefix: &prefix, data: &data, pictures };
     // Every `on_*` prop was checked against the manifest's command entries at install.
     match plugin_ui::draw(ui, &controls.root, panel.ui_version, &host, &|_| true) {
         Ok(fired) => {

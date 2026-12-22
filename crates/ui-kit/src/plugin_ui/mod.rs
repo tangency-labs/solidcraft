@@ -237,8 +237,11 @@ pub struct Outcome {
     pub pressed: bool,
     /// The user changed the value this frame (a click, a drag step, a key).
     pub changed: bool,
-    /// The user is still editing (dragging, typing): the value is held as a draft.
-    pub editing: bool,
+    /// The user is still dragging: the value is held as a draft until it is let go.
+    pub dragging: bool,
+    /// The control has the keyboard. Typed text is held as a draft until it is left; any other
+    /// value (a checkbox, a slider's step) is a whole edit at each key.
+    pub focused: bool,
 }
 
 /// Turns a kit function's return into an [`Outcome`].
@@ -248,15 +251,33 @@ pub trait IntoOutcome {
 
 impl IntoOutcome for egui::Response {
     fn outcome(&self) -> Outcome {
+        // egui also marks a change it made itself (a slider clamping a value outside its range,
+        // every frame): only a change under the user's pointer or keys counts, and having the
+        // keyboard is not using it.
+        let used = || {
+            self.is_pointer_button_down_on()
+                || self.clicked()
+                || self.drag_stopped()
+                || ((self.has_focus() || self.lost_focus()) && !self.gained_focus() && self.ctx.input(|input| input.events.iter().any(is_edit)))
+        };
         Outcome {
             rect: Some(self.rect),
             pressed: self.clicked(),
-            // egui also marks a change it made itself (a slider clamping a value outside its
-            // range, every frame): only a change under the user's pointer or keys counts.
-            changed: self.changed() && (self.is_pointer_button_down_on() || self.clicked() || self.drag_stopped() || self.has_focus()),
-            editing: self.dragged() || (self.has_focus() && !self.lost_focus()),
+            changed: self.changed() && used(),
+            dragging: self.dragged(),
+            focused: self.has_focus() && !self.lost_focus(),
         }
     }
+}
+
+/// Input that can edit the control with the keyboard: a key, typed or pasted text, or a screen
+/// reader's request.
+fn is_edit(event: &egui::Event) -> bool {
+    use egui::Event;
+    matches!(
+        event,
+        Event::Key { pressed: true, .. } | Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Ime(_) | Event::AccessKitActionRequest(_)
+    )
 }
 
 impl IntoOutcome for bool {
@@ -277,17 +298,19 @@ impl<T: IntoOutcome> IntoOutcome for Option<T> {
     }
 }
 
-/// What the host gives a drawn tree.
-/// Reads a file of a plugin's package by its path in the package.
-pub type Files = std::sync::Arc<dyn Fn(&str) -> Option<std::sync::Arc<[u8]>> + Send + Sync>;
+/// A picture of a plugin's package by its path in the package, ready to draw. `None` while it is
+/// read and when it can't be. Called for every frame a picture is drawn in, on the window's
+/// thread: the host reads and decodes elsewhere, and checks the path.
+pub type Pictures = std::sync::Arc<dyn Fn(&egui::Context, &str) -> Option<egui::TextureHandle> + Send + Sync>;
 
+/// What the host gives a drawn tree.
 pub struct Host<'a> {
     /// Handles are `<prefix>:<id>`, for example `plugin-panel:<plugin>:<panel>`.
     pub prefix: &'a str,
     /// The panel's data at a slash path, as JSON.
     pub data: &'a dyn Fn(&str) -> Option<Value>,
-    /// The plugin package's files, for kit controls that show one (`image`).
-    pub files: Option<Files>,
+    /// The plugin package's pictures, for kit controls that show one (`image`).
+    pub pictures: Option<Pictures>,
 }
 
 /// An event a drawn tree sent: the node, the kind, the entry its prop names and the new value.
@@ -387,15 +410,16 @@ impl Call<'_, '_> {
         // Only the user's own edits become drafts. A value the kit adjusts on its own (a slider
         // clamping to its range, `2` read back as `2.0`, a left-out value read as `false`) is
         // shown but never sent, as in UI version 2.
-        if (outcome.changed || outcome.editing) && value != shown {
+        let editing = outcome.dragging || (outcome.focused && value.is_string());
+        if (outcome.changed || editing) && value != shown {
             self.out.hold(ui, self.id, source.clone(), value);
         }
-        // One change per user action: when the edit ends (a click at once, a drag when let go,
-        // typing when the field is left), never per frame.
-        if !outcome.editing
+        // One change per user action: when the edit ends (a click or a key on a checkbox or
+        // slider at once, a drag when let go, typing when the field is left), never per frame.
+        if !editing
             && let Some(draft) = Out::draft(ui, self.id)
             && !draft.sent
-            && draft.value != source
+            && draft.value != *draft.last_sent.as_ref().unwrap_or(&source)
         {
             self.out.settle(ui, self.id);
             self.fire(EventKind::Change, "on_change", Some(draft.value));
@@ -418,12 +442,15 @@ pub struct Out<'a> {
 
 /// A value the user is editing, kept until the plugin's value changes or, if the plugin keeps
 /// its old value, [`DRAFT_SECONDS`] after the user last touched it. `sent` once its change went out.
+/// `last_sent` is the value last sent while the plugin has kept `source`: going back to `source`
+/// is then a change too (a checkbox turned on and off again before the plugin answers).
 #[derive(Clone)]
 struct Draft {
     source: Value,
     value: Value,
     at: f64,
     sent: bool,
+    last_sent: Option<Value>,
 }
 
 /// How long a draft the plugin didn't take stays on screen.
@@ -454,7 +481,10 @@ impl Out<'_> {
 
     fn hold(&self, ui: &egui::Ui, id: &str, source: Value, value: Value) {
         let (at, key) = (ui.input(|input| input.time), Self::draft_id(ui, id));
-        ui.ctx().data_mut(|data| data.insert_temp(key, Draft { source, value, at, sent: false }));
+        ui.ctx().data_mut(|data| {
+            let last_sent = data.get_temp::<Draft>(key).filter(|draft| draft.source == source).and_then(|draft| draft.last_sent);
+            data.insert_temp(key, Draft { source, value, at, sent: false, last_sent });
+        });
     }
 
     fn settle(&self, ui: &egui::Ui, id: &str) {
@@ -462,6 +492,7 @@ impl Out<'_> {
         ui.ctx().data_mut(|data| {
             if let Some(mut draft) = data.get_temp::<Draft>(key) {
                 draft.sent = true;
+                draft.last_sent = Some(draft.value.clone());
                 draft.at = at;
                 data.insert_temp(key, draft);
             }
@@ -495,12 +526,12 @@ fn draw_node(ui: &mut egui::Ui, value: &Value, depth: usize, out: &mut Out<'_>) 
     });
 }
 
-/// A file of the plugin package being drawn, for a kit control that shows one (`image`). `None`
-/// outside a plugin panel, or when the package has no such file.
-pub fn package_file(ui: &egui::Ui, path: &str) -> Option<std::sync::Arc<[u8]>> {
-    let key = egui::Id::unique(("plugin-ui-files", self_prefix(ui)));
-    let files = ui.ctx().data(|data| data.get_temp::<Option<Files>>(key))??;
-    files(path)
+/// A picture of the plugin package being drawn, for a kit control that shows one (`image`). `None`
+/// outside a plugin panel, while it is read, or when the package has no such picture.
+pub fn package_picture(ui: &egui::Ui, path: &str) -> Option<egui::TextureHandle> {
+    let key = egui::Id::unique(("plugin-ui-pictures", self_prefix(ui)));
+    let pictures = ui.ctx().data(|data| data.get_temp::<Option<Pictures>>(key))??;
+    pictures(ui.ctx(), path)
 }
 
 /// Check `root` and draw it with the kit, returning the events the user sent this frame. A refused
@@ -517,7 +548,7 @@ pub fn draw(ui: &mut egui::Ui, root: &Value, version: u32, host: &Host<'_>, entr
     check(root, entry)?;
     let panel = egui::Id::unique(("plugin-ui-panel", host.prefix));
     ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("plugin-ui-panel"), panel));
-    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique(("plugin-ui-files", panel)), host.files.clone()));
+    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique(("plugin-ui-pictures", panel)), host.pictures.clone()));
     let mut out = Out { host, fired: Vec::new(), refused: None };
     draw_node(ui, root, 0, &mut out);
     match out.refused {

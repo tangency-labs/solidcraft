@@ -11,7 +11,7 @@ workspace = true
 [features]
 # The kit's test fixtures (its test context and catalog, headless frames, the CPU rasteriser, the
 # gallery and theme-file fixtures) for a host's own tests of the kit with its data.
-test-support = []
+test-support = ["dep:image"]
 
 [dependencies]
 # The same palette-role SVG parser used by plugin validation.
@@ -38,8 +38,7 @@ log = { workspace = true }
 web-time = { workspace = true }
 # Rasterises the host's icon SVGs at the size they are drawn.
 tiny-skia = { workspace = true }
-# Plugin pictures (`image`), decoded in the kit.
-image = { workspace = true }
+image = { workspace = true, optional = true }
 # `#[plugin]`: kit functions a plugin panel may call, read from their signatures.
 solidcraft-ui-kit-macros = { workspace = true }
 schemars = { workspace = true }

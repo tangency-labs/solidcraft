@@ -483,7 +483,7 @@
     },
     {
       "additionalProperties": false,
-      "description": "A still PNG picture, fitted to the width it has and keeping its proportions. `source` is the picture's bytes source: in a plugin panel, a path inside the plugin's package. `alt` shows in its place when the picture can't be read.",
+      "description": "A still PNG picture, fitted to the width it has and keeping its proportions. `source` is the picture's path inside the plugin's package: folders and names of letters, digits, `.`, `_` and `-`, separated by `/`, ending in `.png`. At most 512 KiB and 1024 pixels on a side. `alt` shows in its place until the picture is read, and when it can't be.",
       "properties": {
         "alt": {
           "anyOf": [
