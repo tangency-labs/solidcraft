@@ -858,8 +858,8 @@ plane, rim E of one runs in the other's end face beside its rim F, and F runs in
 face beside E: two definitions, E against one face and F against the other, each ask whether E
 and F are one edge. Two rims 2e-5 apart, the sum of the tolerances, were proved one edge by the
 second and two by the first, each with its own copy of the curve and its own rounding. E was then
-related to the edge made for it beside F and asked for F too, and the boolean was refused
-(tangency-labs/solidcraft#32156). The first of the two definitions imprinted decides, and the
+related to the edge made for it beside F and asked for F too, and the boolean was refused.
+The first of the two definitions imprinted decides, and the
 other takes its answer (`mirror_decision`, `proto_topology/p2.rs`): either both faces get the
 second edge, or neither does.
 
