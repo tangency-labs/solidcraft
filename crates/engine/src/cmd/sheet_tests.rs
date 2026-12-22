@@ -9112,6 +9112,60 @@ fn an_outward_return_keeps_the_rules_gap_from_the_wall_beside() {
     assert_eq!(classes, ["outside", "outside", "outside", "inside"], "{got}");
 }
 
+#[test]
+fn chained_outward_bends_keep_tear_corner_relief_on_bend_two() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "S2", "thickness": "2 mm", "k_factor": 0.44, "bend_radius": "2 mm", "gap": "1 mm", "active": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 80]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Sketch1"}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({
+            "type": "edge",
+            "height": 50,
+            "angle": "90 deg",
+            "position": "inside",
+            "corner_relief_shape": "tear",
+            "bend_relief_shape": "tear",
+            "edges": [[50, 0, 2], [100, 40, 2], [50, 80, 2], [0, 40, 2]],
+            "then": [{"angle": "90 deg", "height": 30, "flip": true}]
+        }),
+    );
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap_or_default();
+    let shapes: Vec<Value> = saved["features"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| f["type"] == "sheet_flange" && f.get("edges").is_some())
+        .map(|f| f["corner_relief_shape"].clone())
+        .collect();
+    assert_eq!(shapes, [json!("tear"), json!("tear")], "bend 2 must keep corner_relief_shape");
+    let sheet = &s.model.state().surface_sheets[0];
+    let torn_bends = sheet
+        .sheet
+        .joints
+        .iter()
+        .filter(|j| {
+            matches!(
+                &j.kind,
+                solidcraft_feature_sheet_metal::JointKind::Bend(b)
+                    if matches!(b.relief.0, solidcraft_feature_sheet_metal::Relief::Tear { .. })
+                        && matches!(b.relief.1, solidcraft_feature_sheet_metal::Relief::Tear { .. })
+            )
+        })
+        .count();
+    assert_eq!(torn_bends, 8, "all 8 bends (4 walls + 4 outward rims) should use Tear relief at their corners");
+}
+
 /// An equilateral triangle tray, 120 on a side, made as [`tray_with_returns`] makes its tray (2 mm
 /// aluminium, R 1, K 0.5, gap 0.5, walls 20 high at 90° on its three edges in one feature) and,
 /// when `with_return`, a level return 12 high on the wall on y = 0 alone, picked on that wall's

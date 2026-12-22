@@ -920,6 +920,68 @@ fn tear(
     Ok(Some(out))
 }
 
+/// Tears bend `b`'s end `e` (0 at its start, 1 at its length) tight against the rip plane that
+/// parts its panels from the neighbouring wall or flange at `b.ends[e]`, when the rip runs across
+/// the bend rather than alongside it. Each panel (`a` and `b`) ends where its own tangent line
+/// meets its rip's cut-back edge (falling back to the corner plane's intersection on the other
+/// side when only one panel has a rip ending there). `None` if no qualifying rip ends there.
+#[allow(clippy::too_many_arguments)]
+fn tear_rip(
+    b: &BendEdge,
+    e: usize,
+    joints: &[Joint],
+    rips: &[RipEnds],
+    places: &[Rigid3],
+    t: f64,
+    near: impl Fn(Vec3, Vec3) -> bool,
+) -> Option<(f64, f64, Relief)> {
+    let d = (b.ends[1] - b.ends[0]).normalized()?;
+    let (v, into) = if e == 0 { (b.ends[0], d) } else { (b.ends[1], -d) };
+    let at_end = |pts: &[Vec2], end: usize| {
+        if end == 0 {
+            pts.first().zip(pts.get(1)).map(|(p, q)| (*p, *q - *p))
+        } else {
+            pts.last().zip(pts.iter().rev().nth(1)).map(|(p, q)| (*p, *p - *q))
+        }
+    };
+    let mut hits: [Option<(f64, Vec3)>; 2] = [None, None];
+    for (r, ends, planes, ways) in rips {
+        let Some(end) = ends.iter().position(|p| near(*p, v)) else { continue };
+        if ways.get(end).is_some_and(|w| w.dot(into).abs() > ALONGSIDE) {
+            continue;
+        }
+        let Some(m) = planes.get(end).copied().flatten() else { continue };
+        let Some(joint) = joints.get(*r) else { continue };
+        let JointKind::Rip(rip) = &joint.kind else { continue };
+        let turn = if end == 0 { rip.turns.first() } else { rip.turns.last() };
+        let cut = rip.lap.cuts(turn.copied().unwrap_or_default(), t);
+        for (slot, (an, side)) in hits.iter_mut().zip([(b.a, 1.0), (b.b, -1.0)]) {
+            let (edge, back, own) = if joint.a.panel == an.panel {
+                (&rip.edges.0, cut.0, m)
+            } else if joint.b.panel == an.panel {
+                (&rip.edges.1, -cut.1, -m)
+            } else {
+                continue;
+            };
+            let Some((point, way)) = at_end(edge, end) else { continue };
+            let Some(way) = way.normalized() else { continue };
+            let Some(q) = crossing(b.tangent((an, side)), (point + way.perp() * back, way)) else { continue };
+            let at = (q - an.origin).dot(an.dir);
+            if slot.is_none_or(|(prev, _)| if e == 0 { at > prev } else { at < prev }) {
+                *slot = Some((at, own));
+            }
+        }
+    }
+    let (near_at, far_at, own) = match hits {
+        [Some((n, own)), Some((f, _))] => (n, f, own),
+        [Some((n, own)), None] => (n, n, own),
+        [None, Some((f, own))] => (f, f, own),
+        [None, None] => return None,
+    };
+    let (normal, offset) = anchor_plane(places, b.a, own, v)?;
+    Some((near_at, far_at, Relief::Tear { normal, offset }))
+}
+
 /// Where a bend's free end at `end` along its anchors meets each panel's tangent line, `(a, b)`,
 /// for a panel whose outline ends there: the side beside the end of the panel's edge along its
 /// anchor nearest the bend's end, or, for a panel with no edge on its anchor (its sharp drawn
@@ -3479,7 +3541,14 @@ pub(crate) fn settle(
                     None
                 }
             };
-            if let Some(s) = rip_cut(b, e, &side) {
+            let corner_relief = chosen([b.joint, b.joint]).map_or(reliefs.corner, |(r, _)| r);
+            if matches!(corner_relief, CornerRelief::Tear)
+                && let Some(torn_end) = tear_rip(b, e, &sheet.joints, &rips, places, t, near)
+            {
+                if let Some(slot) = ends.get_mut(i).and_then(|x| x.get_mut(e)) {
+                    *slot = torn_end;
+                }
+            } else if let Some(s) = rip_cut(b, e, &side) {
                 let a = if e == 0 { s } else { b.len - s };
                 if let Some(slot) = ends.get_mut(i).and_then(|x| x.get_mut(e)) {
                     *slot = (a, a, Relief::Notch);
