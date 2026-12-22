@@ -4234,7 +4234,8 @@ mod tests {
               {{"id":3,"type":"loft","rails":[1,2,3]}},
               {{"id":4,"type":"surface_loft","rails":[1,2]}},
               {{"id":5,"type":"sheet_flange","corners":[{{"covering":1,"covered":2,"kind":"butt"}}, {{"covering":1,"covered":2}}]}},
-              {{"id":6,"type":"sheet_corner_join","covering":1,"covered":2,"kind":"butt"}}, null, 7]"#,
+              {{"id":6,"type":"sheet_corner_join","covering":1,"covered":2,"kind":"butt"}},
+              {{"id":7,"type":"offset_face","face_names":["F2:top"]}}, null, 7]"#,
             link("a", "on_surface"),
             link("b", "on\\u005fsurface"),
             link("c", "edge")
