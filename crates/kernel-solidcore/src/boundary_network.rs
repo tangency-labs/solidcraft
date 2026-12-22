@@ -432,11 +432,13 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
             }
             return Err(flat_corner_refusal(Vec3::new(x, y, z), &boundary)?);
         }
+        // (a record's tolerance is twice SMLib's: the import halves it into the zone tolerance
+        // the validity check holds a gap to)
+        let zone = tolerance / 2.0;
         let mut inputs: Vec<(Option<[Vec3; 2]>, f64)> = Vec::new();
         for (c, ring) in boundary.into_iter().zip(rings) {
-            // (a record's tolerance is twice SMLib's: the import halves it into the zone
-            // tolerance the validity check holds a gap to)
-            if let Some((ends, gap)) = input_gap(c, &made, tolerance / 2.0, ring)? {
+            let scale = if ring { zone.max(default_tolerance(reach_of(&surface)) / 2.0) } else { zone };
+            if let Some((ends, gap)) = input_gap(c, &made, scale, ring)? {
                 if placed.closed {
                     within_crossing(&c.label, gap)?;
                 }
@@ -561,8 +563,9 @@ fn input_curves(c: &BoundaryCurve) -> Result<Option<Vec<(solidcore_record::brep:
 /// The ends of the boundary curve `c` (the ends of its pieces that no other piece shares) and the
 /// proved distance of all of it from the face of `made`; `None` for a point, an error (naming the
 /// side) when the distance is not enclosed; the ends are `None` for a `ring` (an end ring of a
-/// tube, as the kernel placed it, whose ends are one vertex). A hundredth of `zone` (the edges'
-/// own zone tolerance) is the scale below which a tighter bound changes nothing.
+/// tube, as the kernel placed it, whose ends are one vertex). A hundredth of `zone` is the scale
+/// below which a tighter bound changes nothing: the edges' own zone tolerance for a side with two
+/// ends, and for a ring the one an open face of the tube's size has ([`reach_of`]).
 fn input_gap(c: &BoundaryCurve, made: &Body, zone: f64, ring: bool) -> Result<Option<(Option<[Vec3; 2]>, f64)>> {
     let Some(curves) = input_curves(c)? else {
         return Ok(None);
@@ -765,6 +768,24 @@ pub fn boundary_join(target: &Body, made: &Body) -> Result<Body> {
     Ok(joined)
 }
 
+/// The tolerance an edge of a face `size` across has where nothing asks for more (record units).
+fn default_tolerance(size: f64) -> f64 {
+    (size * 1e-6).max(1e-5)
+}
+
+/// How far the control points of `s` reach from its first one: the size of a tube, whose four
+/// corners all lie on its seam and so say how long it is, not how wide. The proof of a ring stops
+/// at a hundredth of the zone tolerance of this size, as an open side's does of its own. Held to
+/// the seam's length alone, a ring 48 times wider in radius than the tube is long (or past a
+/// radius of 480 for one shorter than 10) needed more pieces than the kernel's bound takes, and
+/// came back with the bound of the pieces it stopped at, 2.3e-4 of the radius (#35147 review).
+fn reach_of(s: &NurbsSurface) -> f64 {
+    let [nu, nv] = s.count();
+    let at = |i: usize, j: usize| s.point(i, j).project();
+    let Some(first) = at(0, 0) else { return 0.0 };
+    (0..nu).flat_map(|i| (0..nv).map(move |j| (i, j))).filter_map(|(i, j)| at(i, j)).map(|p| p.dist(first)).fold(0.0, f64::max)
+}
+
 /// The face of a network surface: its four sides from the surface's boundary rows, each split
 /// at the `corners` that lie on it (inner vertices of edge chains), the pieces edges on the side's
 /// own curve over parts of its interval. A side collapsed to a point (a three-sided patch) is left
@@ -821,7 +842,7 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
             }
         }
     }
-    let base = (size * 1e-6).max(1e-5);
+    let base = default_tolerance(size);
     // Each side's tolerance: at least the one `inputs` gives the input curve that runs between
     // its corners (within the crossing tolerance, either way round).
     let side_tolerance: Vec<f64> = sides
@@ -2060,6 +2081,112 @@ mod tests {
                 }
                 assert!(widest(&body) <= 3.0 * FIT_TOLERANCE, "{case}: {}", widest(&body));
             }
+        }
+    }
+
+    /// The tube of two sketch circles of radius `r` at z = 0 and `h`, with straight lines on the
+    /// cylinder across at the angles `across`, checked (#35147 review of large rings):
+    /// - a valid body, three edges on two vertices, that loads again from its record in SMLib;
+    /// - every point `r` from the axis within the fit;
+    /// - area 2πrh. Its radius is within the fit of `r`, so the area is within `FIT / r` of that,
+    ///   relative, for the radius, and no more again for the slope of the fit's ripple, which
+    ///   counts squared: `2 · 2πh · FIT`, and the measure's own 1e-8;
+    /// - its widest edge tolerance at most three times the fit, as for the rings a hair apart
+    ///   above, or the default of a face with sides that long (a millionth of `h`).
+    fn assert_tube(r: f64, h: f64, across: &[f64]) {
+        use std::f64::consts::PI;
+        let case = format!("r {r}, h {h}, {} across", across.len());
+        let circle = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: r, start: 0.0, sweep: 2.0 * PI };
+        let at = |deg: f64, z: f64| Vec3::new(r * deg.to_radians().det_cos(), r * deg.to_radians().det_sin(), z);
+        let lines: Vec<BoundaryCurve> = across.iter().enumerate().map(|(k, d)| line3(&format!("w{}", k + 1), at(*d, 0.0), at(*d, h))).collect();
+        let rings = [0.0, h].map(|z| sketch(&format!("R{z}"), Plane::XY.offset(z), vec![circle]));
+        let body = boundary_surface(&rings, &lines).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let check = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{case}: {check}");
+        let loaded = Body::from_record(body.record().clone()).unwrap_or_else(|e| panic!("{case}: {e}"));
+        loaded.smlib().unwrap_or_else(|e| panic!("{case}: {e}"));
+        let (points, edges, vertices) = tube_points(&body, 48);
+        assert_eq!((edges, vertices), (3, 2), "{case}: two rings and a seam");
+        for p in points {
+            assert!((p.x.det_hypot(p.y) - r).abs() < FIT_TOLERANCE, "{case}: {p:?}");
+        }
+        let want = 2.0 * PI * r * h;
+        let area = body.smlib().unwrap().area(1e-8).unwrap();
+        assert!((area - want).abs() <= 4.0 * PI * h * FIT_TOLERANCE + 1e-8 * want, "{case}: area {area}, not {want}");
+        assert!(widest(&body) <= (3.0 * FIT_TOLERANCE).max(1.000_001e-6 * h), "{case}: {}", widest(&body));
+    }
+
+    /// #35147 review: short tubes of large rings. The proof of a ring stopped at a scale read from
+    /// the seam's length alone, and ran out of pieces on a ring much wider than that
+    /// ([`reach_of`]): refused from a radius of about 950 for rings 20 apart. With no lines
+    /// across, the two circles' quarter points were also two breaks each, closer than a surface
+    /// tells knots apart: refused as not enclosed at 1000 and as no valid spline ("knot
+    /// multiplicity") at 2000.
+    #[test]
+    fn short_tubes_of_large_rings_are_the_cylinder() {
+        for r in [1000.0, 2000.0] {
+            for across in [&[][..], &[0.0][..], &[0.0, 90.0, 180.0, 270.0][..]] {
+                assert_tube(r, 20.0, across);
+            }
+        }
+        // the review's other sizes, and rings far wider than the tube is long
+        for (r, h) in [(950.0, 20.0), (1250.0, 20.0), (500.0, 5.0), (5000.0, 20.0)] {
+            assert_tube(r, h, &[]);
+        }
+    }
+
+    /// #35147 review: tall tubes of large rings, twice as long as the radius. A whole circle was
+    /// proved through one cubic, which cuts the corner its parameter's pace has at each quarter
+    /// point by 1e-5 of the radius: 0.0099 at 1000, 0.020 at 2000 and 0.0496 at 5000, against
+    /// the 0.01 a tube's side is allowed.
+    #[test]
+    fn tall_tubes_of_large_rings_are_the_cylinder() {
+        for r in [1000.0, 2000.0] {
+            for across in [&[][..], &[0.0][..], &[0.0, 90.0, 180.0, 270.0][..]] {
+                assert_tube(r, 2.0 * r, across);
+            }
+        }
+        assert_tube(5000.0, 10000.0, &[]);
+    }
+
+    /// The sizes that built before the two tests above were written still do, to the same checks.
+    #[test]
+    fn small_and_middling_tubes_are_the_cylinder() {
+        for r in [0.05, 10.0, 900.0] {
+            assert_tube(r, 20.0, &[]);
+            assert_tube(r, 20.0, &[0.0, 90.0, 180.0, 270.0]);
+        }
+    }
+
+    /// A rounded rectangle 30 × 20 with corners of radius 3 turns too sharply for the fit (its
+    /// curvature jumps by 1/3 at eight points; the best fit is 2e-4 off, past the 1e-4 allowed):
+    /// two of them 20 apart are refused in words that say so, with or without lines across.
+    /// Corners of radius 5 build (#35147 review).
+    #[test]
+    fn a_rounded_rectangle_with_tight_corners_is_refused_as_turning_sharply() {
+        use std::f64::consts::PI;
+        let rounded = |r: f64| -> Vec<Seg2> {
+            let (x, y) = (15.0 - r, 10.0 - r);
+            let centres = [Vec2::new(x, -y), Vec2::new(x, y), Vec2::new(-x, y), Vec2::new(-x, -y)];
+            let mut segs = Vec::new();
+            let mut from = Vec2::new(-x, -10.0);
+            for (k, center) in centres.into_iter().enumerate() {
+                let arc = Seg2::Arc { center, radius: r, start: PI / 2.0 * (k as f64 - 1.0), sweep: PI / 2.0 };
+                segs.push(Seg2::Line { a: from, b: arc.start() });
+                segs.push(arc);
+                from = arc.end();
+            }
+            segs
+        };
+        let lines = [
+            line3("w1", Vec3::new(0.0, -10.0, 0.0), Vec3::new(0.0, -10.0, 20.0)),
+            line3("w2", Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 10.0, 20.0)),
+        ];
+        for across in [&lines[..0], &lines[..]] {
+            let rings = |r: f64| [0.0, 20.0].map(|z| sketch(&format!("R{z}"), Plane::XY.offset(z), rounded(r)));
+            let refused = boundary_surface(&rings(3.0), across).unwrap_err().to_string();
+            assert!(refused.contains("can't be fitted closely enough: a curve that turns very sharply"), "{refused}");
+            boundary_surface(&rings(5.0), across).unwrap();
         }
     }
 

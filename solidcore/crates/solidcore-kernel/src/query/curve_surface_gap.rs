@@ -3245,12 +3245,25 @@ fn look_ends<'a>(
 /// interior knots of multiplicity at least its degree (a span's polynomial meets the next
 /// only in its value there), in increasing order.
 fn kinks(cn: &NurbsCurve, lo: f64, hi: f64) -> Vec<f64> {
+    repeated_knots(cn, lo, hi, cn.p.max(1))
+}
+
+/// The parameters strictly inside `(lo, hi)` where the curve `cn` may not be C²: its interior
+/// knots of multiplicity at least its degree less one (at a knot of multiplicity `m` a curve of
+/// degree `p` is C^(p−m), *The NURBS Book* P3.2), [`kinks`] among them, in increasing order.
+fn bends(cn: &NurbsCurve, lo: f64, hi: f64) -> Vec<f64> {
+    repeated_knots(cn, lo, hi, cn.p.saturating_sub(1).max(1))
+}
+
+/// The interior knots of `cn` strictly inside `(lo, hi)` of multiplicity `least` or more, in
+/// increasing order.
+fn repeated_knots(cn: &NurbsCurve, lo: f64, hi: f64, least: usize) -> Vec<f64> {
     let Some(knots) = cn.u.get(cn.p..=cn.n) else {
         return Vec::new();
     };
     knots
         .chunk_by(|a, b| a == b)
-        .filter(|run| run.len() >= cn.p.max(1))
+        .filter(|run| run.len() >= least)
         .filter_map(|run| run.first().copied())
         .filter(|&x| lo < x && x < hi)
         .collect()
@@ -3420,8 +3433,17 @@ pub fn curve_face_gap_bound(
 /// point is at either end of the closed parameter; a correspondence through a point at each end
 /// runs round the whole face between them, and [`curve_face_gap_bound`] then answers the tube's
 /// width. Here a piece that runs `h` past the seam is bounded by its distance from the face plus
-/// at most `h`. On a face that is not closed, and wherever no two neighbouring points are on
-/// different sides of the seam, the answer is [`curve_face_gap_bound`]'s exactly.
+/// at most `h`.
+///
+/// On a closed face the curve is also bounded in parts, cut where it may not be C² ([`bends`]),
+/// and the largest bound is the answer. The nearest point's parameter runs at the curve's own
+/// pace, so it bends where the curve's parameter does (a circle's at each quarter turn, between
+/// the arcs its rational form is made of), and one cubic through points either side cuts that
+/// corner: about 1e-5 of the radius for a whole circle's 257 points. That is no distance from
+/// the face, only a poorer witness along it, but it grows with the ring, and past a radius of
+/// 1 m it was more than a tube's sides are allowed (tangency-labs/solidcraft#35147 review).
+///
+/// On a face that is not closed the answer is [`curve_face_gap_bound`]'s exactly.
 ///
 /// (A curve that runs on across the seam is still a caller's to cut there: its points past the
 /// seam are all read at it.)
@@ -3447,11 +3469,68 @@ pub fn curve_closed_face_gap_bound(
     };
     let surface = surface.clone_for_evaluation()?;
     let domain = &rec.uv_domain;
-    let Some((params, mut uvs)) = correspondence_samples(k, &surface, domain, curve, range)? else {
-        return Ok(None);
-    };
-    on_one_side_of_the_seam(k, &surface, domain, &mut uvs)?;
-    gap_over_samples_or_slid(k, &surface, curve, &params, &uvs, range, floor)
+    let mut cuts = vec![lo];
+    if let Ok(cn) = NurbsCurve::of(curve) {
+        let bends = bends(&cn, lo, hi);
+        if !bends.is_empty() && is_closed_round(k, &surface, domain)? {
+            // a part too short for its points to be told apart has no bound, and what a cubic
+            // misses beside a bend that near an end is as short
+            let whole = match (cn.u.get(cn.p), cn.u.get(cn.n)) {
+                (Some(a), Some(b)) => b - a,
+                _ => hi - lo,
+            };
+            let margin = BEND_MARGIN * whole;
+            for t in bends {
+                if cuts.last().is_some_and(|last| t - last > margin) && hi - t > margin {
+                    cuts.push(t);
+                }
+            }
+        }
+    }
+    cuts.push(hi);
+    let mut worst = 0.0_f64;
+    for w in cuts.windows(2) {
+        let &[a, b] = w else {
+            continue;
+        };
+        let part = [a, b];
+        let Some((params, mut uvs)) = correspondence_samples(k, &surface, domain, curve, part)?
+        else {
+            return Ok(None);
+        };
+        on_one_side_of_the_seam(k, &surface, domain, &mut uvs)?;
+        let gap = gap_over_samples_or_slid(k, &surface, curve, &params, &uvs, part, floor)?;
+        let Some(gap) = gap else {
+            return Ok(None);
+        };
+        worst = worst.max(gap);
+    }
+    Ok(Some(worst))
+}
+
+/// How near an end of the range (a fraction of the curve's whole parameter) a bend may be and
+/// not cut it in [`curve_closed_face_gap_bound`].
+const BEND_MARGIN: f64 = 1.0e-9;
+
+/// Whether `surface` closes on itself over `domain` in either parameter.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn is_closed_round(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &crate::geom::extent2d::Extent2d,
+) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    for param in [SurfParamType::U, SurfParamType::V] {
+        if crate::error::ignored(surface.is_closed(k, domain, param, None, false))?
+            .is_some_and(|(closed, _)| closed)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// [`curve_face_gap_bound`] for a caller that takes the bound only through a maximum with `cap`
@@ -16047,6 +16126,58 @@ mod tests {
                 assert!(g <= 3.0 * floor + 33.2 * h, "{range:?}, {h:e}: {g:e}");
             }
         }
+    }
+
+    /// tangency-labs/solidcraft#35147 review: a curve that lies on a tube is bounded by its
+    /// distance from it whatever pace its parameter runs at. The rim of the tube above, its four
+    /// quarters over parameters 1, 2, 1 and 3 long (the same control points, so the same curve):
+    /// its speed jumps at each quarter's end, and so does the pace of its nearest point's `u`.
+    /// One cubic through points `s` apart cuts a corner of slope change `j` by about `0.09 s j`:
+    /// here `s = 3.5/256` and `j = 1/2`, so 6e-4 of `u`, 0.01 along the rim (its speed there is
+    /// 16.57 per unit of `u`), and that is about the bound of [`curve_face_gap_bound`], which has
+    /// no cut there, though the gap is rounding. Cut there, each part's `u` is linear in the
+    /// parameter, and the bound closes at the end values plus `floor`.
+    #[test]
+    fn a_rim_whose_pace_jumps_is_bounded_by_its_distance() {
+        let floor = 1e-6;
+        let (k, brep, face, rim) = tube_and_rim();
+        let paced = vec![
+            0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 3.0, 3.0, 3.0, 4.0, 4.0, 4.0, 7.0, 7.0, 7.0, 7.0,
+        ];
+        let net = rim.nurb.as_ref().unwrap();
+        let rim = BSplineCurve::from_nurb(
+            NurbCurve::new(net.cpts().to_vec(), 3, paced).unwrap(),
+            3,
+            false,
+        );
+        // to the seam (the end of the third quarter), and past it
+        for range in [[0.0, 3.5], [0.5, 4.0], [4.0, 7.0]] {
+            let g = curve_closed_face_gap_bound(&k, &brep, face, &rim, range, floor)
+                .unwrap()
+                .unwrap();
+            assert!(g <= 3.0 * floor, "{range:?}: {g:e}");
+        }
+        let whole = curve_face_gap_bound(&k, &brep, face, &rim, [0.0, 3.5], floor)
+            .unwrap()
+            .unwrap();
+        assert!(whole > 1000.0 * floor, "{whole:e}");
+    }
+
+    /// The knots a curve may bend at, by its continuity C^(p−m): a cubic's double and triple
+    /// knots, not its simple ones; only those inside the range.
+    #[test]
+    fn a_curve_bends_at_knots_it_is_not_c2_at() {
+        let u = vec![
+            0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0, 4.0, 4.0, 4.0, 4.0,
+        ];
+        let points = (0..10)
+            .map(|i| CPoint::new(f64::from(i), 0.0, 0.0, NOW))
+            .collect();
+        let c = BSplineCurve::from_nurb(NurbCurve::new(points, 3, u).unwrap(), 3, false);
+        let cn = NurbsCurve::of(&c).unwrap();
+        assert_eq!(bends(&cn, 0.0, 4.0), [2.0, 3.0]);
+        assert_eq!(bends(&cn, 2.0, 4.0), [3.0]);
+        assert_eq!(kinks(&cn, 0.0, 4.0), [3.0]);
     }
 
     /// What [`on_one_side_of_the_seam`] moves, on the tube above (`u` from 0 to 4, closed): the
