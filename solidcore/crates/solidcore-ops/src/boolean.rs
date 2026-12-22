@@ -31,12 +31,15 @@ use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
 use solidcore::topology::api_files::rebuild_native;
-use solidcore::topology::brep::p3::{brep_copy, collapse_proved_coincident_two_edge_faces};
+use solidcore::topology::brep::p3::{
+    brep_copy, brep_copy_with_source_map, collapse_proved_coincident_two_edge_faces,
+};
 use solidcore::topology::brep::p4::shrink_folded_faces;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
+use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::Result as KernelResult;
-use solidcore::{Brep, SolidError};
+use solidcore::{Brep, EntityRef, SolidError};
 
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
 use crate::measure::{locate_points_with_tolerances, Located};
@@ -249,16 +252,17 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         ));
     }
     let d = run_on("SmApiBoolean", &inputs, |k| {
-        let ca = read_locked(a, |a| brep_copy(k, a))?;
-        let cb = read_locked(b, |b| brep_copy(k, b))?;
+        let (ca, source_a) = read_locked(a, |a| brep_copy_with_source_map(k, a))?;
+        let (cb, source_b) = read_locked(b, |b| brep_copy_with_source_map(k, b))?;
         let mut operands = [(ca, Proof::default()), (cb, Proof::default())];
         let expect = expect_of(k, &mut operands, Contract::Closed)?;
         let [(ca, _), (cb, _)] = operands;
         let first = union_pair(k, ca, cb, expect, Contract::Closed);
         let Err(original) = first else { return first };
         if !expect.solid() || !radial_sector_failure(&original) {
-            return Err(original);
+            return Err(crossing_in_source_faces(original, &source_a, &source_b));
         }
+        drop((source_a, source_b));
 
         // The merge copies faces into its first operand. Its radial search can succeed in
         // the other direction at the same shared edge.
@@ -333,6 +337,42 @@ fn radial_sector_failure(error: &SolidError) -> bool {
     })
 }
 
+/// A refusal from the first copy attempt names the input faces, as a refusal after retries does.
+fn crossing_in_source_faces(
+    error: SolidError,
+    source_a: &CopyBrepMap<EntityRef>,
+    source_b: &CopyBrepMap<EntityRef>,
+) -> SolidError {
+    let Some(&BooleanFailure::OperandSelfIntersects {
+        face_a,
+        face_b,
+        in_other,
+        at,
+    }) = error.boolean_failure()
+    else {
+        return error;
+    };
+    let source = if in_other { source_b } else { source_a };
+    let [Ok(Some(EntityRef::Face(face_a))), Ok(Some(EntityRef::Face(face_b)))] = [
+        source.get_at(Some(EntityRef::Face(face_a))),
+        source.get_at(Some(EntityRef::Face(face_b))),
+    ] else {
+        return SolidError::port_invariant(error.operation(), "crossing face has no original face");
+    };
+    let mut faces = [face_a, face_b];
+    faces.sort_unstable();
+    let [face_a, face_b] = faces;
+    SolidError::boolean(
+        error.operation(),
+        BooleanFailure::OperandSelfIntersects {
+            face_a,
+            face_b,
+            in_other,
+            at,
+        },
+    )
+}
+
 /// A radial failure is a refusal only after the existing retries are exhausted. Read the
 /// original bodies so a hit uses their operand order and face IDs, even after a reverse retry.
 fn diagnose_exhausted_retry(k: &Kernel, a: &Body, b: &Body, original: SolidError) -> SolidError {
@@ -403,16 +443,17 @@ pub fn intersect_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         ));
     }
     let d = run_on("SmApiBoolean", &inputs, |k| {
-        let ca = read_locked(a, |a| brep_copy(k, a))?;
-        let cb = read_locked(b, |b| brep_copy(k, b))?;
+        let (ca, source_a) = read_locked(a, |a| brep_copy_with_source_map(k, a))?;
+        let (cb, source_b) = read_locked(b, |b| brep_copy_with_source_map(k, b))?;
         let mut operands = [(ca, Proof::default()), (cb, Proof::default())];
         let expect = expect_of(k, &mut operands, Contract::Closed)?;
         let [(ca, _), (cb, _)] = operands;
         let first = intersect_pair(k, ca, cb, expect, Contract::Closed);
         let Err(original) = first else { return first };
         if !expect.solid() || !radial_sector_failure(&original) {
-            return Err(original);
+            return Err(crossing_in_source_faces(original, &source_a, &source_b));
         }
+        drop((source_a, source_b));
 
         // The merge copies faces into its first operand. Its radial search can succeed in
         // the other direction at the same shared edge, or after rebuilding native radial links.
@@ -991,6 +1032,38 @@ mod tests {
 
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    }
+
+    #[test]
+    fn crossing_reports_the_second_operands_original_face_slots() {
+        use solidcore::math::Point3;
+        use solidcore::topology::FaceId;
+
+        let [first_copy, second_copy, first_source, second_source] =
+            [0, 1, 727, 350].map(FaceId::from_index);
+        let at = Point3::new(1.0, 2.0, 3.0);
+        let mut source = CopyBrepMap::new();
+        source.set_at(EntityRef::Face(first_copy), EntityRef::Face(first_source));
+        source.set_at(EntityRef::Face(second_copy), EntityRef::Face(second_source));
+        let refusal = SolidError::boolean(
+            "boolean::api_brep::boolean",
+            BooleanFailure::OperandSelfIntersects {
+                face_a: first_copy,
+                face_b: second_copy,
+                in_other: true,
+                at,
+            },
+        );
+        let mapped = crossing_in_source_faces(refusal, &CopyBrepMap::new(), &source);
+        assert_eq!(
+            mapped.boolean_failure(),
+            Some(&BooleanFailure::OperandSelfIntersects {
+                face_a: second_source,
+                face_b: first_source,
+                in_other: true,
+                at,
+            })
+        );
     }
 
     #[test]
