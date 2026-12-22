@@ -1116,9 +1116,10 @@ pub fn sewn_along_whole_edges(sewn: &Body) -> Result<bool> {
 
 /// The faces of `solid` that a seam with `sheet` runs across, copied out as one surface body: the
 /// face picked at `at` ([`picked_face`]) and every face joined to it by an edge through faces
-/// the sheet cuts through ([`faces_cut`]) or the seam runs on into ([`Seam::runs_into`]: a sheet
-/// that only rests on the next face, or ends inside it); a face the sheet only touches from the
-/// side cut away (along an edge it ends on) is not one. `kept` is the point on the part of the
+/// the sheet cuts through ([`faces_cut`]) or the seam runs straight on into ([`Seam::runs_into`]: a
+/// sheet that only rests on the next face of a split one, or ends inside it); a face the sheet only
+/// touches (from the side cut away, or along an edge it ends on, as a wall of the pocket the sheet
+/// stands in) is not one. `kept` is the point on the part of the
 /// sheet that stays. The faces keep `solid`'s order and the history is over `[solid]`, as
 /// [`copy_faces`]'s is. `None` where the sheet cuts the picked face alone, or not even that one.
 /// With `extend`, a sheet that stops short of the picked face is first extended to it, as
@@ -1153,7 +1154,7 @@ pub fn faces_crossed_from(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, exte
     let seam = Seam::new(solid, sheet_now, start, kept, touch)?;
     let mut met = cut.get(start).copied().unwrap_or(false);
     for e in crate::surface_kind::face_edge_indices(solid, start) {
-        met = met || seam.runs_into(e, start)?;
+        met = met || seam.runs_into(e, None, start)?;
     }
     if !met {
         return Ok(None);
@@ -1170,7 +1171,7 @@ pub fn faces_crossed_from(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, exte
             if !on {
                 let beside = crate::surface_kind::face_edge_indices(solid, n);
                 for e in crate::surface_kind::face_edge_indices(solid, f).into_iter().filter(|e| beside.contains(e)) {
-                    on = on || seam.runs_into(e, n)?;
+                    on = on || seam.runs_into(e, Some(f), n)?;
                 }
             }
             if on {
@@ -1185,6 +1186,11 @@ pub fn faces_crossed_from(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, exte
     let picked: Vec<(usize, bool)> = faces.into_iter().map(|f| (f, false)).collect();
     taken(solid, solid.record(), &picked).map(Some)
 }
+
+/// The seam of two faces with a sheet runs straight on where its directions in them are within
+/// this angle (radians) of each other: over a split line, or into a face that meets the other
+/// tangent.
+const STRAIGHT: f64 = 5e-3;
 
 /// A seam of `solid` with `sheet` followed over the solid's edges ([`faces_crossed_from`]).
 struct Seam<'a> {
@@ -1218,14 +1224,23 @@ impl<'a> Seam<'a> {
     /// Whether the seam runs from where the sheet meets the edge `edge` on into `face` beside it:
     /// a step on from there along both surfaces is a point of the face, off its edges, and of
     /// the sheet, and the sheet stands there on the side it is kept on (or passes through). A
-    /// sheet as wide as the solid touches the solid's sides too, from the side cut away.
-    fn runs_into(&self, edge: usize, face: usize) -> Result<bool> {
+    /// sheet as wide as the solid touches the solid's sides too, from the side cut away. Coming
+    /// from the face `from`, the seam must run straight on across the edge ([`STRAIGHT`]): at a
+    /// corner of the solid a sheet that does not cut the next face only rests its side on it.
+    fn runs_into(&self, edge: usize, from: Option<usize>, face: usize) -> Result<bool> {
         use crate::distance::{Members, edges_closest, point_closest};
         let all: Vec<usize> = (0..self.sheet.face_count()).collect();
         let Some(meet) = edges_closest(self.solid, &[edge], self.sheet, Members::Faces(&all))?.filter(|c| c.distance <= self.touch) else {
             return Ok(false);
         };
         let Some(normal) = Self::normal(self.solid, face, meet.from)? else { return Ok(false) };
+        let left = match from {
+            Some(from) => match Self::normal(self.solid, from, meet.from)? {
+                Some(n) => Some(n),
+                None => return Ok(false),
+            },
+            None => None,
+        };
         let bounds = crate::surface_kind::face_edge_indices(self.solid, face);
         let near = 0.05 * self.step;
         let apart = |p: Vec3, of: &Body, to: Members| -> Result<f64> { Ok(point_closest(p, of, to)?.map_or(f64::INFINITY, |c| c.distance)) };
@@ -1233,9 +1248,11 @@ impl<'a> Seam<'a> {
             if apart(meet.from, self.sheet, Members::Faces(&[f]))? > self.touch {
                 continue;
             }
-            let Some(along) = Self::normal(self.sheet, f, meet.to)?.and_then(|m| solidcore_ops::seam_ends::seam_direction(m, normal)) else {
+            let Some(across) = Self::normal(self.sheet, f, meet.to)? else { continue };
+            let Some(along) = solidcore_ops::seam_ends::seam_direction(across, normal) else { continue };
+            if left.is_some_and(|n| !solidcore_ops::seam_ends::seam_runs_straight_on(across, n, normal, STRAIGHT)) {
                 continue;
-            };
+            }
             for way in [self.step, -self.step] {
                 let p = meet.from + along * way;
                 if apart(p, self.solid, Members::Faces(&[face]))? > near

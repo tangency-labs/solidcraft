@@ -29,6 +29,16 @@ pub fn seam_direction(a: Vec3, b: Vec3) -> Option<Vec3> {
     a.cross(b).normalized()
 }
 
+/// Whether the seam of a surface with normal `across` runs straight on from a face with normal
+/// `from` into one with normal `into`, at a point of the edge between them: its directions in the
+/// two ([`seam_direction`]) are within `angle` (radians) of each other. False where it has none.
+pub fn seam_runs_straight_on(across: Vec3, from: Vec3, into: Vec3, angle: f64) -> bool {
+    match (seam_direction(across, from), seam_direction(across, into)) {
+        (Some(a), Some(b)) => a.cross(b).len().atan2(a.dot(b)) <= angle,
+        _ => false,
+    }
+}
+
 /// Whether `point` lies behind the plane through `foot` square to `normal`: on the inner side of
 /// a face whose outward normal at `foot` that is. A point of the plane does not.
 pub fn lies_behind(point: Vec3, foot: Vec3, normal: Vec3) -> bool {
@@ -105,6 +115,10 @@ mod tests {
         let along = seam_direction(Vec3::X * 2.0, Vec3::Y * 3.0).unwrap();
         assert!((along - Vec3::Z).len() < 1e-12, "{along:?}");
         assert!(seam_direction(Vec3::X, Vec3::X).is_none());
+        // Straight on over a split line, square at a wall, back on itself over a fold.
+        let on = |into: Vec3| seam_runs_straight_on(Vec3::X, Vec3::Y, into, 5e-3);
+        assert!(on(Vec3::Y) && on(Vec3::new(0.0, 1.0, 4e-3)));
+        assert!(!on(Vec3::new(0.0, 1.0, 6e-3)) && !on(Vec3::Z) && !on(-Vec3::Y) && !on(Vec3::X));
         let foot = Vec3::new(5.0, 1.0, 0.0);
         assert!(lies_behind(Vec3::new(0.0, 0.9, 7.0), foot, Vec3::Y));
         assert!(!lies_behind(Vec3::new(0.0, 1.1, 7.0), foot, Vec3::Y));

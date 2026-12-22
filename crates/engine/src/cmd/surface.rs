@@ -2875,6 +2875,64 @@ mod tests {
         }
     }
 
+    /// A sheet standing on a split face whose sides only rest on the walls beside it, or lie in the
+    /// solid's own sides (#32434): the round runs along the split face alone, as on one that is not
+    /// split, never up the walls. A block 40 x 20 x 10 (its top at z = 0) with a pocket 30 x 14 x 6
+    /// or a channel 14 wide and open at both ends, the floor split at y = 10 or whole, the sheet in
+    /// x = 0 from the foot to z = 30; size 2: the sheet keeps 34 of its height beside a quarter
+    /// cylinder, (34 + pi) a mm, or a bevel, (34 + 2 sqrt 2). It reaches from wall to wall
+    /// (y 3..17) or stops short of one of them. Last, a sheet kept inside the block, as wide as it,
+    /// from its bottom to the split top: 20 (8 + pi).
+    #[test]
+    fn surface_fillet_leaves_the_walls_a_sheet_s_sides_rest_on() {
+        let pi = std::f64::consts::PI;
+        let block = |cut: Option<f64>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [-20, 0, -10], "body_name": "Box"}));
+            if let Some(half) = cut {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 2.0 * half, "width": 14, "height": 6, "corner": [-half, 3, -6], "operation": "cut", "targets": ["Box"]}),
+                );
+            }
+            s
+        };
+        let halve = |s: &mut Session, z: f64| {
+            run(s, "solid.split_face", json!({"body": "Box", "faces": [[10, 5, z]], "plane": {"origin": [0, 10, 0], "normal": [0, 1, 0]}}));
+        };
+        // The YZ sketch plane's x is y and its y is z.
+        let round = |s: &mut Session, bevel: bool, a: [f64; 3], b: [f64; 3]| {
+            let (command, size) = if bevel { ("surface.chamfer", "distance") } else { ("surface.fillet", "radius") };
+            run(s, command, json!({"a": {"body": "S", "point": a}, "b": {"body": "Box", "point": b}, size: 2}));
+        };
+        for (what, half, split) in [("pocket", 15.0, true), ("pocket", 15.0, false), ("channel", 25.0, true)] {
+            for (y0, y1) in [(3.0, 17.0), (5.0, 17.0)] {
+                for foot in [-8.0, -6.0] {
+                    for bevel in [false, true] {
+                        let what = format!("{what}, split {split}, y {y0}..{y1}, foot at {foot}, bevel {bevel}");
+                        let mut s = block(Some(half));
+                        if split {
+                            halve(&mut s, -6.0);
+                        }
+                        sheet(&mut s, "YZ", "S", [y0, foot], [y1, 30.0]);
+                        round(&mut s, bevel, [0.0, 10.0, -2.0], [10.0, 5.0, -6.0]);
+                        let want = (y1 - y0) * (34.0 + if bevel { 8f64.sqrt() } else { pi });
+                        assert!((area(&s, "S") - want).abs() < 1e-3, "{what}: {} vs {want}", area(&s, "S"));
+                    }
+                }
+            }
+        }
+        for foot in [-12.0, -10.0] {
+            let mut s = block(None);
+            halve(&mut s, 0.0);
+            sheet(&mut s, "YZ", "S", [0.0, foot], [20.0, 30.0]);
+            round(&mut s, false, [0.0, 10.0, -6.0], [10.0, 5.0, 0.0]);
+            let want = 20.0 * (-foot - 2.0 + pi);
+            assert!((area(&s, "S") - want).abs() < 1e-3, "kept inside, foot at {foot}: {} vs {want}", area(&s, "S"));
+        }
+    }
+
     /// A seam across every face of a solid (#32434): a drum of radius 5 and 16 long cut along its
     /// axis by a sheet. Refused, and nothing made: not a round along one face alone.
     #[test]
