@@ -1389,12 +1389,19 @@ fn edge_pipe_support(
     else {
         return Ok(None);
     };
+    // proved at the edge's first use, whichever side that lies on, as before rides (#16948) had
+    // the proof at the void's side: this roll and what it leaves to other constructions stay
+    let Some(proved_at) = crate::topology::edgeuse::p1::primary_edgeuse(target, rollover.edge)?
+    else {
+        return Ok(None);
+    };
     edge_pipe_between(
         k,
         target,
         rollover.edge,
         [rolled_off, rollover.face],
         offset.abs(),
+        proved_at,
     )
 }
 

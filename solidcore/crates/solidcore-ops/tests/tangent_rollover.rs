@@ -5621,6 +5621,17 @@ fn a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there() {
     }
 }
 
+/// [`a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`] on the same solid with its
+/// wall drawn the other way round, as a sketch in the app draws it: the arch's edge then runs the
+/// other way along the round, and the rail meets its crossings in the other order.
+#[test]
+fn a_round_rolls_partway_on_a_dipping_arch_drawn_the_other_way_round() {
+    fixes();
+    for r in [9.0, 8.5] {
+        dipping_arch_round(-2.0, r, true);
+    }
+}
+
 /// Rounds `edges` of `b` by `r` rolling on the sharp edge the rail leaves its face across
 /// ([`EdgeOverflow::RideEdges`]), after checking that this is asked for: without it the round is
 /// refused, the body stays as it is, and [`edge_rides_left`] says that a ride was left out.

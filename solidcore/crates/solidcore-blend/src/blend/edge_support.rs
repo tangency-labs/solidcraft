@@ -33,7 +33,7 @@ use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::surface::torus::{Torus, TorusOptions};
 use crate::topology::edge as topology_edge;
-use crate::topology::{Brep, EdgeId, FaceId, FaceuseId};
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, FaceuseId};
 
 const OP: &str = "blend::edge_support";
 
@@ -432,6 +432,24 @@ pub(crate) fn void_faceuse(target: &Brep, face: FaceId) -> Result<Option<Faceuse
     Ok(None)
 }
 
+/// The use of `edge` on the side of `face` its outward normal points to ([`void_faceuse`]). An
+/// edge's first use may lie on either side: which one depends on how the body was made (the way
+/// the wall's profile was drawn), and the tube on the material's side is another tube.
+///
+/// # Errors
+/// Those of the topology queries.
+pub(crate) fn void_edgeuse(target: &Brep, edge: EdgeId, face: FaceId) -> Result<Option<EdgeuseId>> {
+    let Some(away) = void_faceuse(target, face)? else {
+        return Ok(None);
+    };
+    for &eu in &target.edge(edge)?.edgeuses {
+        if crate::topology::edgeuse::p1::faceuse(target, eu)? == Some(away) {
+            return Ok(Some(eu));
+        }
+    }
+    Ok(None)
+}
+
 /// The outward unit normal of `face` at the point of its surface nearest `point`, on the side of
 /// its void region; `None` where the face has no surface, the drop fails or no use of it faces
 /// a void.
@@ -465,7 +483,8 @@ pub(crate) fn outward_normal_near(
 /// off `faces[0]` onto it, `faces[1]` the face beyond: its fan runs from the faces' outward
 /// normals at the edge's middle ([`edge_support`]). `None` where the edge has no curve, a face
 /// has no surface or the drop fails, or [`edge_support`] gives none, and for a pipe swept about a
-/// curve that is neither a line nor a circle whose tube is not proved regular.
+/// curve that is neither a line nor a circle whose tube is not proved regular. The tube is proved
+/// on the side of the edge's use `proved_at`: the balls lie on the void's ([`void_edgeuse`]).
 ///
 /// # Errors
 /// Those of the topology queries, the drops and the normals' evaluation, and
@@ -477,6 +496,7 @@ pub(crate) fn edge_pipe_between(
     edge: EdgeId,
     faces: [FaceId; 2],
     radius: f64,
+    proved_at: EdgeuseId,
 ) -> Result<Option<EdgeSupport>> {
     let Some(curve) = topology_edge::evaluation_curve(target, edge)? else {
         return Ok(None);
@@ -498,21 +518,20 @@ pub(crate) fn edge_pipe_between(
         return Ok(None);
     };
     // a swept pipe is not clipped where it folds, as a torus is: the tube of the ball's radius
-    // over the faces' outward fan is proved regular all along the edge, or it is no support.
+    // over the faces' outward fan is proved regular all along the edge, or it is no support,
+    // on the side of the edge the caller asks for.
     // The proof runs on a standing copy, as the trial that first builds this support does, so
     // the trial and the roll it decides take the same answer.
     if support.swept() {
         let mut copy = target.clone_standing_for_self()?;
-        let Some(eu) = crate::topology::edgeuse::p1::primary_edgeuse(&copy, edge)? else {
-            return Ok(None);
-        };
         // a proof that fails proves nothing: only a cancellation and an unported step stop
-        let regular =
-            match crate::query::tangent_edge::tube_regularity(k, &mut copy, eu, radius, true) {
-                Ok(regular) => Some(regular),
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => None,
-            };
+        let regular = match crate::query::tangent_edge::tube_regularity(
+            k, &mut copy, proved_at, radius, true,
+        ) {
+            Ok(regular) => Some(regular),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        };
         if regular != Some(crate::query::tangent_edge::TubeRegularity::Regular) {
             return Ok(None);
         }

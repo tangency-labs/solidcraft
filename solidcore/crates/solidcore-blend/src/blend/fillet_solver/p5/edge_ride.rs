@@ -26,7 +26,7 @@
 
 use super::rails_fit::{edge_bounds_material, is_concave_edge};
 use super::FilletSolverOps;
-use crate::blend::edge_support::{edge_pipe_between, EdgeSupport};
+use crate::blend::edge_support::{edge_pipe_between, void_edgeuse, EdgeSupport};
 use crate::blend::fillet_overflow::ContinuedWall;
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::blend::fillet_standard_solver::p1::FilletSurfaceGeneratorType;
@@ -115,8 +115,11 @@ pub(in crate::blend::fillet_solver) fn edge_ride(
         return Ok(None);
     };
     let radius = slot.surface.offset_distance().abs();
+    let Some(proved_at) = void_edgeuse(target, side, face)? else {
+        return Ok(None);
+    };
     Ok(
-        edge_pipe_between(k, target, side, [face, beyond], radius)?
+        edge_pipe_between(k, target, side, [face, beyond], radius, proved_at)?
             .map(|support| EdgeRide { support, beyond }),
     )
 }
