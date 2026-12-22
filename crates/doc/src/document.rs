@@ -2844,6 +2844,13 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Depth")]
         depth: Option<Expr>,
+        /// Draft both wall faces. A positive angle narrows the wall along the pull.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(angle = "Draft angle")]
+        draft: Option<Expr>,
+        /// The draft pull direction. By default the pull points back from the part toward the sketch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pull: Option<Dir>,
         /// Fill toward the other side of the curves.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
