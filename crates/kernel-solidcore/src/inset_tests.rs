@@ -171,6 +171,24 @@ fn a_full_tube_insets_to_the_shorter_tube_and_a_point_on_its_seam_is_kept() {
     }
 }
 
+/// Tubes of radius R inset by 1 to 4% of it, 2π R (H − 2 d), at the fit the feature asks for
+/// (a hundredth of the distance, 0.01 at most): a line that close to the tube's own edge divided
+/// nothing until it was fitted with shorter spans.
+#[test]
+fn tubes_inset_a_little_way_from_their_edges() {
+    let h = 20.0;
+    for r in [5.0, 10.0, 20.0, 50.0] {
+        let body = extrude_sheet(&Plane::XY, &[Loop2::circle(Vec2::ZERO, r).segs], 0.0, h).unwrap();
+        for share in [0.01, 0.015, 0.025, 0.035, 0.04] {
+            let d: f64 = r * share;
+            let fit = (d * 1e-2).min(1e-2);
+            let cut = inset_face(&body, 0, d, &[Vec3::new(-r, 0.0, 0.5 * h)], fit).unwrap_or_else(|e| panic!("{r}, {d}: {e}"));
+            let want = 2.0 * PI * r * (h - 2.0 * d);
+            assert!((area(&cut) - want).abs() < fit * 4.0 * PI * r, "{r}, {d}: {} vs {want}", area(&cut));
+        }
+    }
+}
+
 fn cut_refused(e: solidcraft_smlib::Error) -> KernelError {
     KernelError::Invalid(e.to_string())
 }
