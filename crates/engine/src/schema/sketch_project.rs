@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 
 use super::check::whole;
 use super::motion::require;
+use super::sketch_ends::SketchTarget;
 use super::types::{Direction3, Point3};
 use crate::cmd::{RefForm, ref_form};
 use crate::params;
@@ -176,6 +177,11 @@ fn refs_required(schema: &mut Schema) {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = refs_required)]
 pub struct ProjectParams {
+    /// The sketch to project into, by id or name (default: the one being edited), such as a model
+    /// annotation plane's (RFC 0025), which is never opened for editing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SketchTarget")]
+    pub sketch: Option<SketchTarget>,
     /// Require a path for repeated sketch sources and refuse another placement of the receiving
     /// component or a part inside it. Default: false, keep main's ordinary link for these inputs.
     #[serde(default)]
@@ -212,7 +218,11 @@ impl<'de> Deserialize<'de> for ProjectParams {
             Some(Value::Bool(value)) => *value,
             Some(_) => return Err(D::Error::custom(whole("`strict_occurrence_references` must be a boolean"))),
         };
-        Ok(ProjectParams { strict_occurrence_references, refs, reference, projection_link, construction })
+        let sketch = match o.get("sketch").filter(|v| !v.is_null()) {
+            Some(v) => Some(SketchTarget::deserialize(v).map_err(|e| D::Error::custom(whole(format!("`sketch` {e}"))))?),
+            None => None,
+        };
+        Ok(ProjectParams { sketch, strict_occurrence_references, refs, reference, projection_link, construction })
     }
 }
 
@@ -423,6 +433,39 @@ pub struct ProjectToSurfaceParams {
     /// left out.
     #[serde(default)]
     pub body: Option<String>,
+    /// Which normal the curves are projected along: `sketch` (default), the active sketch's;
+    /// `curve`, that of the sketch each curve is drawn in.
+    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SurfaceDirectionParam")]
+    pub direction: Option<SurfaceDirectionParam>,
+}
+
+/// `sketch.project_to_surface`'s `direction`: `sketch` or `curve`, any case.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurfaceDirectionParam(pub Value);
+
+impl<'de> Deserialize<'de> for SurfaceDirectionParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        if matches!(&v, Value::String(d) if d.eq_ignore_ascii_case("sketch") || d.eq_ignore_ascii_case("curve")) {
+            Ok(SurfaceDirectionParam(v))
+        } else {
+            Err(D::Error::custom(whole("`direction` must be sketch or curve")))
+        }
+    }
+}
+
+impl JsonSchema for SurfaceDirectionParam {
+    fn schema_name() -> Cow<'static, str> {
+        "SurfaceDirectionParam".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "sketch (any case, the default): along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in.",
+            "type": "string",
+            "pattern": "^([sS][kK][eE][tT][cC][hH]|[cC][uU][rR][vV][eE])$"
+        })
+    }
 }
 
 fn surface_required(schema: &mut Schema) {
@@ -767,8 +810,15 @@ pub struct SketchLinkResult {
 /// What `sketch.project_to_surface` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ProjectToSurfaceResult {
-    /// One link for each curve, in order.
+    /// One link for each curve that lands on the face, in order.
     pub links: Vec<LinkMade>,
+    /// The curves that miss the face (beside it, seen along the direction), left out, each with
+    /// the reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedCurve>,
+    /// When curves were left out: how many, and which, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// What the command added to the sketch, as every sketch command reports it (the engine adds
     /// it): `{points, curves, constraints, dimensions}`, and `wires` when there are any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -776,6 +826,17 @@ pub struct ProjectToSurfaceResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A curve `sketch.project_to_surface` left out, as it misses the face.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SkippedCurve {
+    /// The sketch the curve is drawn in.
+    pub sketch: u64,
+    /// The curve's id.
+    pub curve: String,
+    /// Why it was left out.
+    pub reason: String,
 }
 
 /// What `sketch.fit_curves_to_section` returns.
@@ -819,7 +880,3 @@ pub struct AutoProjectResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_project_tests.rs"]
-mod tests;

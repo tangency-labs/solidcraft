@@ -4,6 +4,11 @@ use crate::{BackingTooltipExt as _, Container, Surface};
 use egui::{Context, FontId, Id, Pos2, Rect, Response, Sense, Vec2, pos2, vec2};
 use solidcraft_theme::Tokens;
 
+/// Width of a menu number, in points. Five control heights fit a value such as "3200 %" with its suffix.
+fn number_field_width(control_height: f32) -> f32 {
+    control_height * 5.0
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MenuAnchor {
     Point(Pos2),
@@ -76,6 +81,42 @@ fn active_key(ctx: &Context) -> Id {
     Id::unique(("shared_menu_keyboard", ctx.viewport_id()))
 }
 
+/// Another presentation of a shared menu (the large-icon grid, [`Menu::grid_popup`]) keeps the
+/// same bookkeeping as the rows: open or not, where it is painted, its hot entry, the layer that
+/// opened it and the layer it draws on. Hosts then treat it as any other shared menu
+/// ([`Menu::is_open`], [`Menu::contains_pointer`], [`Menu::row_is_hot`], nested context menus).
+pub(super) fn record_presentation(ctx: &Context, id: Id, open: bool, rect: Option<Rect>, layer: Option<egui::LayerId>, active_row: Option<Id>) {
+    let key = state_id(ctx, id);
+    let viewport = ctx.viewport_id();
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    let registry = Id::unique(("shared_menus", viewport));
+    let hot_registry = Id::unique(("shared_menu_hot_rows", viewport));
+    let source = ctx
+        .data(|data| data.get_temp::<(egui::LayerId, u64)>(key.with("source_layer")))
+        .filter(|(_, seen)| seen.saturating_add(1) >= frame)
+        .map(|(layer, _)| layer);
+    ctx.data_mut(|data| {
+        let mut state = data.get_temp::<PopupState>(key).unwrap_or_default();
+        state.frame = frame;
+        state.open = open;
+        state.source_layer = source;
+        state.visible_rects = rect.into_iter().collect();
+        data.insert_temp(key, state);
+        if let Some(layer) = layer {
+            data.insert_temp(layer.id.with(("shared_menu_owner", viewport)), (id, layer, frame));
+        }
+        let hot = data.get_temp_mut_or_default::<Vec<(Id, u64)>>(hot_registry);
+        hot.retain(|(_, seen)| *seen == pass);
+        if open && let Some(row) = active_row {
+            hot.push((row, pass));
+        }
+        let entries = data.get_temp_mut_or_default::<Vec<(Id, u64, bool)>>(registry);
+        entries.retain(|(menu, seen, _)| *menu != id && seen.saturating_add(1) >= frame);
+        entries.push((id, frame, open));
+    });
+}
+
 fn adapter_id(ctx: &Context, id: Id) -> Id {
     id.with(("shared_menu_adapter", ctx.viewport_id()))
 }
@@ -137,7 +178,7 @@ fn width(ctx: &Context, items: &[Item], screen: Rect) -> f32 {
                     + if item.children.is_empty() && !item.lazy_children { 0.0 } else { t.space_16 }
                     + if item.checked.is_some() && !item.icon.is_empty() { t.space_24 } else { 0.0 }
                     + if item.secondary.is_some() { t.control_height } else { 0.0 }
-                    + if item.number.is_some() { t.control_height * 3.0 } else { 0.0 }
+                    + if item.number.is_some() { number_field_width(t.control_height) } else { 0.0 }
                     + t.space_16 * item.indent.min(16) as f32
             })
             .fold(190.0, f32::max)
@@ -172,6 +213,8 @@ pub fn place(at: Pos2, gap: Vec2, size: Vec2, screen: Rect) -> Pos2 {
     };
     pos2(with_gap(at.x, gap.x, size.x, screen.left(), screen.right()), with_gap(at.y, gap.y, size.y, screen.top(), screen.bottom()))
 }
+type RowControl<'a> = dyn FnMut(&mut egui::Ui, &Item) -> Option<Response> + 'a;
+
 fn draw_level(
     ui: &mut egui::Ui,
     items: &[Item],
@@ -184,6 +227,7 @@ fn draw_level(
     scroll_cursor: bool,
     keyboard: bool,
     deepest: bool,
+    control: &mut RowControl<'_>,
 ) -> Seen {
     let t = Tokens::get();
     let mut seen = Seen { sizing: ui.is_sizing_pass(), ..Default::default() };
@@ -198,11 +242,27 @@ fn draw_level(
             Menu::heading(ui, &item.label);
             continue;
         }
+        if let Some(response) = control(ui, item) {
+            if scroll_cursor && cursor == Some(index) && response.enabled() {
+                Menu::focus_row(&response);
+                response.scroll_to_me(None);
+            }
+            let popup = response.id.with("popup");
+            if egui::Popup::is_id_open(ui.ctx(), popup)
+                && let Some(child) = ui.ctx().read_response(popup)
+            {
+                output.inside |= ui.input(|input| input.pointer.interact_pos().is_some_and(|p| child.rect.contains(p)));
+            }
+            seen.ids.push((response.id, index));
+            seen.auxiliary.push(response.id);
+            *editing |= response.has_focus() || response.is_pointer_button_down_on();
+            continue;
+        }
         let mut row = MenuItem::from_item(item, (keyboard && cursor == Some(index)) || (open == Some(index) && !leaving));
         row.publish_handle = false;
         row.suppress_pointer_hot = true;
         let secondary_width = if item.secondary.is_some() { t.control_height } else { 0.0 };
-        let number_width = if item.number.is_some() { t.control_height * 3.0 } else { 0.0 };
+        let number_width = if item.number.is_some() { number_field_width(t.control_height) } else { 0.0 };
         let extra = secondary_width + number_width;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_height(item)), Sense::hover());
         let primary = Rect::from_min_max(rect.min, pos2((rect.right() - extra).max(rect.left()), rect.bottom()));
@@ -321,16 +381,21 @@ fn draw_level(
             let response = ui
                 .add_enabled_ui(item.enabled, |ui| {
                     ui.put(rect, |ui: &mut egui::Ui| {
+                        let step_changed = crate::step_f64(ui, &mut value, Some(min..=max), speed);
                         let drag = egui::DragValue::new(&mut value).range(min..=max).speed(speed).suffix(&number.suffix);
                         // egui's own reading: spaces ignored, the Unicode minus taken.
-                        crate::add_plain_number(ui, drag, |text| {
+                        let mut response = crate::add_plain_number(ui, drag, |text| {
                             text.chars()
                                 .filter(|c| !c.is_whitespace())
                                 .map(|c| if c == '\u{2212}' { '-' } else { c })
                                 .collect::<String>()
                                 .parse()
                                 .ok()
-                        })
+                        });
+                        if step_changed {
+                            response.mark_changed();
+                        }
+                        response
                     })
                 })
                 .inner;
@@ -451,6 +516,11 @@ impl Menu {
             .data(|data| data.get_temp::<Vec<(Id, u64)>>(key))
             .is_some_and(|rows| rows.iter().any(|(id, seen)| *id == response.id && *seen == frame))
     }
+    /// Register a custom menu presentation with the shared menu input and hit-test state.
+    pub fn record_open(ctx: &Context, id: Id, rect: Rect, layer: egui::LayerId) {
+        record_presentation(ctx, id, true, Some(rect), Some(layer), None);
+    }
+
     pub fn any_open(ctx: &Context) -> bool {
         let frame = ctx.cumulative_frame_nr();
         let key = Id::unique(("shared_menus", ctx.viewport_id()));
@@ -709,12 +779,16 @@ impl Menu {
         Self::button_items_output(response, items).picked
     }
     pub fn context_items_output(response: &Response, items: &[Item]) -> MenuOutput {
-        Self::adapter(response, items, true)
+        Self::adapter(response, items, true, false)
     }
     pub fn button_items_output(response: &Response, items: &[Item]) -> MenuOutput {
-        Self::adapter(response, items, false)
+        Self::button_items_triggered(response, items, response.clicked())
     }
-    fn adapter(response: &Response, items: &[Item], context: bool) -> MenuOutput {
+    /// A module-owned button toggles its menu when its activation returns OpenMenu.
+    pub fn button_items_triggered(response: &Response, items: &[Item], toggle: bool) -> MenuOutput {
+        Self::adapter(response, items, false, toggle)
+    }
+    fn adapter(response: &Response, items: &[Item], context: bool, toggle: bool) -> MenuOutput {
         let ctx = &response.ctx;
         let id = response.id.with("shared_menu");
         if items.is_empty() || !response.enabled() {
@@ -735,7 +809,7 @@ impl Menu {
                 open: true,
                 fresh: true,
             });
-        } else if !context && response.clicked() && response.enabled() {
+        } else if toggle && response.enabled() {
             state =
                 Some(AdapterState { anchor: MenuAnchor::Rect(response.rect), open: !state.as_ref().is_some_and(|state| state.open), fresh: true });
         }
@@ -782,11 +856,39 @@ impl Menu {
         anchor: MenuAnchor,
         items: &[Item],
         just_opened: bool,
+        inline: Option<&mut egui::Ui>,
+        interactive: bool,
+        order: egui::Order,
+        extra_inside: Option<Rect>,
+        bounds: Option<Rect>,
+    ) -> MenuOutput {
+        Self::render_controls(ctx, id, anchor, items, just_opened, inline, interactive, order, extra_inside, bounds, &mut |_, _| None)
+    }
+
+    /// Menu items with embedded kit controls. Navigation yields to a focused editor.
+    pub(crate) fn popup_controls(
+        ctx: &Context,
+        id: Id,
+        anchor: MenuAnchor,
+        items: &[Item],
+        just_opened: bool,
+        control: &mut RowControl<'_>,
+    ) -> MenuOutput {
+        Self::render_controls(ctx, id, anchor, items, just_opened, None, true, egui::Order::Foreground, None, None, control)
+    }
+
+    fn render_controls(
+        ctx: &Context,
+        id: Id,
+        anchor: MenuAnchor,
+        items: &[Item],
+        just_opened: bool,
         mut inline: Option<&mut egui::Ui>,
         interactive: bool,
         order: egui::Order,
         extra_inside: Option<Rect>,
         bounds: Option<Rect>,
+        control: &mut RowControl<'_>,
     ) -> MenuOutput {
         let embedded = inline.is_some();
         let viewport = ctx.content_rect();
@@ -907,7 +1009,7 @@ impl Menu {
                 let current = levels(items, &state.path);
                 if let (Some(rows), Some(cursor)) = (current.last(), state.cursor.last_mut()) {
                     let enabled: Vec<_> = rows.iter().take(MAX_ROWS).map(|item| item.enabled && !item.is_sep() && !item.is_heading()).collect();
-                    if cursor.is_none() && ctx.input(|input| input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::ArrowRight)) {
+                    if cursor.is_none() && ctx.input(|input| input.key_pressed(egui::Key::ArrowRight)) {
                         *cursor = enabled.iter().position(|enabled| *enabled);
                     }
                     let used = ctx.input(|input| {
@@ -1022,6 +1124,7 @@ impl Menu {
                         state.scroll_cursor && keyboard_owner,
                         state.keyboard,
                         depth + 1 == lists.len(),
+                        control,
                     )
                 })
             };

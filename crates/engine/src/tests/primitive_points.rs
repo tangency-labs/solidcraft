@@ -319,6 +319,42 @@ fn cone_takes_any_axis_base_and_a_negative_height() {
     assert!(near(bbox(&s, "Lifted").0, [-2.0, 0.0, 15.0]), "{:?}", bbox(&s, "Lifted"));
 }
 
+/// #34610: a cone pointed at its base (base radius 0, top radius 5) is the cone of base 5 and top
+/// 0 turned over, and builds like it: 100π mm³, a flat face (named `top`) and a side. It was
+/// refused ("the cone's radius must be positive"): only the base radius had to be positive.
+#[test]
+fn cone_with_its_apex_at_the_base_builds_like_the_cone_turned_over() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"radius": 0, "top_radius": 5, "height": 12, "operation": "new_body", "body_name": "A"}));
+    run(&mut s, "solid.cone", json!({"radius": 5, "top_radius": 0, "height": 12, "base": [20, 0, 0], "operation": "new_body", "body_name": "B"}));
+    // Pointed down a slanted axis from a lifted base, and down by a negative height.
+    run(
+        &mut s,
+        "solid.cone",
+        json!({"radius": 0, "top_diameter": 8, "height": 10, "base": [0, 40, 3], "axis": [1, 1, 1], "operation": "new_body", "body_name": "Slanted"}),
+    );
+    run(&mut s, "solid.cone", json!({"radius": 0, "top_radius": 3, "height": -6, "base": [0, -40, 0], "operation": "new_body", "body_name": "Down"}));
+    for body in ["A", "B"] {
+        let m = measured(&s, body);
+        assert!(rel(m.volume, 100.0 * std::f64::consts::PI) < 2e-3, "{body}: volume {}", m.volume);
+        assert!(rel(m.area, cone_area(5.0, 0.0, 12.0)) < 2e-3, "{body}: area {}", m.area);
+        assert_eq!(m.merged.faces, 2, "{body}");
+    }
+    let (lo, hi) = bbox(&s, "A");
+    assert!(near(lo, [-5.0, -5.0, 0.0]) && near(hi, [5.0, 5.0, 12.0]), "{lo:?} {hi:?}");
+    // The flat face, at the wide end 12 mm up, is named `top`; no face is named `bottom`.
+    let names = solidcraft_doc::naming::face_names(s.model.state().body("A").unwrap());
+    assert!(names.iter().any(|n| n.ends_with("top")) && !names.iter().any(|n| n.contains("bottom")), "{names:?}");
+    let m = measured(&s, "Slanted");
+    assert!(rel(m.volume, cone_volume(0.0, 4.0, 10.0)) < 2e-3 && rel(m.area, cone_area(0.0, 4.0, 10.0)) < 2e-3, "{m:?}");
+    // The apex stays at the base, the wide end 10 mm along the axis from it.
+    let (lo, _) = bbox(&s, "Slanted");
+    assert!(lo.iter().zip([0.0, 40.0, 3.0]).all(|(l, b)| *l >= b - 1e-3), "the apex is the lowest point: {lo:?}");
+    let (lo, hi) = bbox(&s, "Down");
+    assert!(near(lo, [-3.0, -43.0, -6.0]) && near(hi, [3.0, -37.0, 0.0]), "{lo:?} {hi:?}");
+    assert!(rel(measured(&s, "Down").volume, cone_volume(0.0, 3.0, 6.0)) < 2e-3);
+}
+
 #[test]
 fn cone_joins_cuts_and_intersects_like_the_other_primitives() {
     // A 5 mm block with the cone standing on its bottom: the lower half of the cone (radius 6 to
@@ -605,4 +641,48 @@ fn hole_direction_turned_zero_names_the_direction() {
     let error = s.model.results.iter().find(|r| r.name == "H").and_then(|r| r.error.clone());
     let says = format!("{changed:?} {error:?}");
     assert!(says.contains("the direction is zero") && !says.contains("axis"), "{says}");
+}
+
+/// A Wedge (#23228) has the prismatoid volume `width / 6 (A0 + 4 Am + A1)` and a box's counts, or
+/// a triangular prism's when one span has no length; its sizes and corner follow parameters and
+/// survive a save; an unordered span and an apex are refused.
+#[test]
+fn wedge_measures_its_prismatoid_and_follows_parameters() {
+    let prismatoid = |[dx, dy, dz]: [f64; 3], wx: f64, wz: f64| dy / 6.0 * (dx * dz + (dx + wx) * (dz + wz) + wx * wz);
+    let counts = |s: &Session, body: &str| {
+        let m = solidcraft_kernel::measure(&s.model.state().body(body).unwrap().body).unwrap();
+        (m.volume, [m.faces, m.edges, m.vertices])
+    };
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "40 mm"}));
+    let wedge = json!({"length": "L", "width": 20, "height": 15, "top_x_min": 10, "top_x_max": 30, "top_z_min": 3, "top_z_max": 12,
+        "corner": ["L / 8", "-2", "7"], "body_name": "W"});
+    run(&mut s, "solid.wedge", wedge);
+    let (v, n) = counts(&s, "W");
+    assert!((v - prismatoid([40.0, 20.0, 15.0], 20.0, 9.0)).abs() < 1e-9 * v, "{v}");
+    assert_eq!(n, [6, 12, 8]);
+    let (lo, hi) = bbox(&s, "W");
+    assert!(near(lo, [5.0, -2.0, 7.0]) && near(hi, [45.0, 18.0, 22.0]), "{lo:?} {hi:?}");
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "60 mm"}));
+    let (v, _) = counts(&s, "W");
+    assert!((v - prismatoid([60.0, 20.0, 15.0], 20.0, 9.0)).abs() < 1e-9 * v, "{v}");
+    assert!(near(bbox(&s, "W").0, [7.5, -2.0, 7.0]));
+    let s2 = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((counts(&s2, "W").0 - v).abs() < 1e-9 * v);
+
+    // The top collapsed to the edge at x = 0: the right triangle 40 by 20, 15 thick.
+    let prism = json!({"length": 40, "width": 20, "height": 15, "top_x_min": 0, "top_x_max": 0, "top_z_min": 0, "top_z_max": 15,
+        "body_name": "T"});
+    run(&mut s, "solid.wedge", prism);
+    let (v, n) = counts(&s, "T");
+    assert!((v - 6000.0).abs() < 1e-9 * v, "{v}");
+    assert_eq!(n, [5, 9, 6]);
+
+    let unordered = json!({"length": 40, "width": 20, "height": 15, "top_x_min": 30, "top_x_max": 10, "top_z_min": 0, "top_z_max": 15});
+    let apex = json!({"length": 40, "width": 20, "height": 15, "top_x_min": 5, "top_x_max": 5, "top_z_min": 5, "top_z_max": 5});
+    let features = s.doc.features.len();
+    for bad in [unordered, apex] {
+        assert!(s.execute("solid.wedge", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(s.doc.features.len(), features, "a refused wedge adds no feature");
 }

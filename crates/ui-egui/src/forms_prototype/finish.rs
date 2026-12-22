@@ -32,7 +32,7 @@ pub(super) fn permit(_app: &SolveApp) -> Option<WorkerPermit> {
 pub(super) struct Pending {
     command: &'static str,
     revision: u64,
-    cage: solidcraft_engine::geom::subdivision::Cage,
+    cage: solidcraft_feature_forms::Cage,
     feature: Option<u64>,
     done: std::sync::mpsc::Receiver<Result<solidcraft_engine::ComputedCommands, String>>,
 }
@@ -163,6 +163,13 @@ pub(super) fn flush_for_test(app: &mut SolveApp) -> Result<(), String> {
     app.forms_prototype.pending = Some(Pending { done, ..pending });
     tick(app);
     Ok(())
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Tests: wait for the Form command on its worker (see [`super::wait_for_workers`]).
+pub(super) fn wait_for_worker(app: &mut SolveApp) {
+    if let Some(pending) = app.forms_prototype.pending.as_mut() {
+        super::wait_for_answer(&mut pending.done);
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -347,6 +354,30 @@ mod tests {
         app.session.execute("form.prototype.undo", &json!({})).unwrap();
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), before);
         assert!(app.session.doc.features.is_empty() && app.session.undo.is_empty());
+    }
+
+    #[test]
+    fn finish_with_new_component_reopens_on_it_and_can_leave() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("form.prototype.create", &json!({"segments":[1,1,1],"size":10})).unwrap();
+        opened(&mut app);
+        app.session.execute("form.prototype.finish_options", &json!({"operation":"new_component"})).unwrap();
+        controls::load(&mut app);
+        assert_eq!(controls::operation(&app), 0, "previews take New Component as New Body");
+        let params = controls::finish_params(&mut app).unwrap();
+        assert_eq!(params["operation"], "new_component");
+        let feature = app.session.execute("form.prototype.commit", &params).unwrap()["feature"].as_u64().unwrap();
+        assert!(app.session.doc.component_started_by(feature).is_some());
+
+        app.session.execute("form.edit", &json!({"feature":feature})).unwrap();
+        controls::load(&mut app);
+        assert_eq!(controls::finish_params(&mut app).unwrap()["operation"], "new_component");
+        app.session.execute("form.prototype.finish_options", &json!({"operation":"new"})).unwrap();
+        controls::load(&mut app);
+        let params = controls::finish_params(&mut app).unwrap();
+        assert_eq!(params["new_component"], false);
+        app.session.execute("form.prototype.commit", &params).unwrap();
+        assert_eq!(app.session.doc.feature(feature).unwrap().component, 0);
     }
 
     #[test]

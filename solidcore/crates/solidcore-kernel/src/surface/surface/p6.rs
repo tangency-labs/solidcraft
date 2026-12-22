@@ -73,6 +73,11 @@
 //!   near-tangent closest-point solve may still land within the distance tolerance
 //!   while its residual is only the tilt. That point is a new guess for the same
 //!   point-match, not an intersection.
+//! - **Saddle reseed.** When the near-tangent point-match or closest-point solve lands on
+//!   a stationary penetration extremum (`normal ⊥ C'(t)`, `dist >= distance_tolerance`)
+//!   between two shallow crossings inside the leaf, the second-order signed normal height
+//!   expansion `h + h' Δt + ½ h'' Δt² = 0` (`h · h'' < 0`) yields up to two seeds inside
+//!   the leaf for the same point-match (`#27976`).
 //! - **Continuity arrays.** Upstream's surface cache fills its U and V continuity arrays
 //!   only when its tree is built (`BuildTreeBase`), so a cache made during a Boolean
 //!   operation answers empty arrays to a reader that calls no `GetTree`
@@ -107,10 +112,10 @@ use crate::geom::tol::are_same;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
-use crate::math::{EFF_ZERO, PI};
+use crate::math::{EFF_ZERO, EFF_ZERO_SQ, PI};
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest as CurveBoxRequest;
 use crate::nurbs::b_spline_surface::{IsoCurveOptions, SurfParamType};
-use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::nurbs::knots::Side;
 
 use super::p1::CsIntersectEnfo;
@@ -119,6 +124,7 @@ use super::p4::{global_point_solve_starts, NoObject};
 use super::p5::DropPointOptions;
 use super::p7::SsGlobalSolver;
 use super::{Surface, SurfaceKind};
+use crate::surface::surface_cache::p1::{BaseTreeMemo, PolarMemo};
 
 const OP_CONT: &str = "surface::surface::p6::Surface::calculate_continuities";
 const OP_SAMPLE: &str = "surface::surface::p6::DerivSurfDefinition::sample_values";
@@ -161,9 +167,219 @@ pub(crate) struct SurfaceContinuities {
 /// exact copy (an evaluation copy, [`Surface::clone_exact_bounded`]) shares the memo, a
 /// [`Clone`] (the copy constructor, which may fix the knot vectors up) starts an empty
 /// one, and an edit through `&mut` replaces it with an empty one. A hit gives what a
-/// fresh computation gives, so no result depends on the memo or on who filled it.
+/// fresh computation gives, so no result depends on the memo or on who filled it. It also
+/// carries the surface's [`PolarMemo`] and [`BaseTreeMemo`], which follow the same rules.
 #[derive(Default)]
-pub(crate) struct ContinuityMemo(OnceLock<Arc<Mutex<Option<ContinuityMemoEntry>>>>);
+pub(crate) struct ContinuityMemo(
+    OnceLock<Arc<Mutex<Option<ContinuityMemoEntry>>>>,
+    PolarMemo,
+    BaseTreeMemo,
+    ClosedMemo,
+    SphereSpanMemo,
+);
+
+/// What [`base_is_closed`](super::p7::base_is_closed) is asked: the kernel inputs
+/// ([`CurveMemoKey::of_kernel`]), the domain's bits, the direction, the tolerance's bits and
+/// whether the continuity is wanted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ClosedMemoKey {
+    pub(crate) kernel: CurveMemoKey,
+    pub(crate) domain: [u64; 4],
+    pub(crate) param: SurfParamType,
+    pub(crate) tol: Option<u64>,
+    pub(crate) want_continuity: bool,
+}
+
+/// What [`base_is_closed`](super::p7::base_is_closed) answered.
+pub(crate) type ClosedAnswer = (bool, Option<ContinuityType>);
+
+/// How many answers one surface's [`ClosedMemo`] keeps (the oldest goes first).
+const CLOSED_MEMO_ANSWERS: usize = 8;
+
+/// Not upstream: the answers of [`base_is_closed`](super::p7::base_is_closed) for a
+/// surface's value. A boolean's imprint asks whether a face's surface is closed for every
+/// vertex it sectors and every loop it redistributes (`is_on_seam`), each time evaluating
+/// the surface at its domain's ends: a cylinder drilled through a plate was asked hundreds
+/// of times the same question. The answer is a function of the surface's value, the kernel
+/// inputs and the question, so the memo follows the rules of the surface's continuity
+/// memo: an exact copy shares it, a [`Clone`] starts an empty one and an edit through
+/// `&mut` replaces it with an empty one, and a hit gives what a fresh computation gives.
+/// Only the kinds whose closure reads their own value alone are kept
+/// ([`closed_memo_key`]).
+#[derive(Default)]
+pub(crate) struct ClosedMemo(OnceLock<Arc<Mutex<ClosedAnswers>>>);
+
+/// The answers one [`ClosedMemo`] keeps, oldest first.
+type ClosedAnswers = Vec<(ClosedMemoKey, ClosedAnswer)>;
+
+impl core::fmt::Debug for ClosedMemo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // the memo is not part of the surface's observable state
+        f.write_str("ClosedMemo")
+    }
+}
+
+impl ClosedMemo {
+    /// An empty memo of its own.
+    pub(crate) const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    /// A memo shared with this one (for an exact copy of the surface).
+    pub(crate) fn share(&self) -> Self {
+        let slot = Arc::clone(self.0.get_or_init(Arc::default));
+        let shared = OnceLock::new();
+        let _ = shared.set(slot);
+        Self(shared)
+    }
+
+    /// Whether it keeps no answer.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.get().is_none_or(|slot| {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        })
+    }
+
+    /// The answer kept for `key`.
+    pub(crate) fn get(&self, key: &ClosedMemoKey) -> Option<ClosedAnswer> {
+        let slot = self.0.get()?;
+        let kept = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.iter().find(|(k, _)| k == key).map(|(_, a)| *a)
+    }
+
+    /// Keeps `answer`, the answer to `key`.
+    pub(crate) fn put(&self, key: ClosedMemoKey, answer: ClosedAnswer) {
+        let slot = self.0.get_or_init(Arc::default);
+        let mut kept = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        if kept.len() >= CLOSED_MEMO_ANSWERS {
+            // (the oldest answer goes first; rebuilt from an iterator, which cannot panic,
+            // where `Vec::remove` can)
+            *kept = core::mem::take(&mut *kept).into_iter().skip(1).collect();
+        }
+        kept.push((key, answer));
+    }
+}
+
+/// The key of a memoised closure test of `surface`, or `None` when it must not be
+/// memoised: the memo is off ([`Kernel::memoize_curve_caches`]), or the surface is not a
+/// pure value. Only B-spline, cone and torus surfaces run
+/// [`base_is_closed`](super::p7::base_is_closed) on their own value alone (a plane and a
+/// sphere answer in closed form; the other kinds hold curves, other surfaces or volumes).
+pub(crate) fn closed_memo_key(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &Extent2d,
+    param: SurfParamType,
+    opt_tol: Option<f64>,
+    want_continuity: bool,
+) -> Option<ClosedMemoKey> {
+    if !matches!(
+        surface.kind(),
+        SurfaceKind::BSpline(_) | SurfaceKind::Cone(_) | SurfaceKind::Torus(_)
+    ) {
+        return None;
+    }
+    let (lo, hi) = (uv_domain.min(), uv_domain.max());
+    Some(ClosedMemoKey {
+        kernel: CurveMemoKey::of_kernel(k)?,
+        domain: [
+            lo.x.to_bits(),
+            lo.y.to_bits(),
+            hi.x.to_bits(),
+            hi.y.to_bits(),
+        ],
+        param,
+        tol: opt_tol.map(f64::to_bits),
+        want_continuity,
+    })
+}
+
+/// The bits of a sphere span certificate's inputs: the UV span's and the 3D span's
+/// Hermite data, then the tolerance (the intersector's `sphere_span_image`).
+pub(crate) type SphereSpanKey = [u64; 25];
+
+/// A sphere span certificate as its owner encodes it: this layer keeps it without reading
+/// it.
+pub(crate) type SphereSpanValue = [u64; 2];
+
+/// How many certificates one surface's [`SphereSpanMemo`] keeps; past it, none is added.
+const SPHERE_SPAN_MEMO_ENTRIES: usize = 4096;
+
+/// Not upstream: the certificates of spans on a sphere (the intersector's
+/// `sphere_span_image`), by their inputs' bits, each as an opaque [`SphereSpanValue`] its
+/// owner encodes and decodes. A trace certifies a span when it steps (`test_span_accuracy`)
+/// and again when it checks the span it kept (`span_keeps_accuracy`), and a bead's cut
+/// certified about one span in five twice. The certificate reads the sphere's net and its
+/// inputs alone, so it follows the rules of the surface's continuity memo: an exact copy
+/// shares it, a [`Clone`] starts an empty one and an edit through `&mut` replaces it with
+/// an empty one, and a hit is what certifying again gives.
+#[derive(Default)]
+pub(crate) struct SphereSpanMemo(OnceLock<Arc<Mutex<SphereSpans>>>);
+
+/// The certificates one [`SphereSpanMemo`] keeps.
+type SphereSpans = std::collections::HashMap<SphereSpanKey, SphereSpanValue>;
+
+impl core::fmt::Debug for SphereSpanMemo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // the memo is not part of the surface's observable state
+        f.write_str("SphereSpanMemo")
+    }
+}
+
+impl SphereSpanMemo {
+    /// An empty memo of its own.
+    pub(crate) const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    /// A memo shared with this one (for an exact copy of the surface).
+    pub(crate) fn share(&self) -> Self {
+        let slot = Arc::clone(self.0.get_or_init(Arc::default));
+        let shared = OnceLock::new();
+        let _ = shared.set(slot);
+        Self(shared)
+    }
+
+    /// The certificate kept for `key`.
+    pub(crate) fn get(&self, key: &SphereSpanKey) -> Option<SphereSpanValue> {
+        let slot = self.0.get()?;
+        let kept = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.get(key).copied()
+    }
+
+    /// Keeps `image`, the certificate of `key`, while the memo has room.
+    pub(crate) fn put(&self, key: SphereSpanKey, image: SphereSpanValue) {
+        let slot = self.0.get_or_init(Arc::default);
+        let mut kept = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.len() < SPHERE_SPAN_MEMO_ENTRIES {
+            kept.insert(key, image);
+        }
+    }
+
+    /// The certificates it keeps.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.get().map_or(0, |slot| {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len()
+        })
+    }
+}
 
 /// One memoised computation: its key and its arrays.
 #[derive(Debug)]
@@ -182,7 +398,13 @@ impl core::fmt::Debug for ContinuityMemo {
 impl ContinuityMemo {
     /// An empty memo of its own.
     pub(crate) const fn new() -> Self {
-        Self(OnceLock::new())
+        Self(
+            OnceLock::new(),
+            PolarMemo::new(),
+            BaseTreeMemo::new(),
+            ClosedMemo::new(),
+            SphereSpanMemo::new(),
+        )
     }
 
     /// A memo shared with this one (for an exact copy of the surface).
@@ -190,7 +412,35 @@ impl ContinuityMemo {
         let slot = Arc::clone(self.0.get_or_init(Arc::default));
         let shared = OnceLock::new();
         let _ = shared.set(slot);
-        Self(shared)
+        Self(
+            shared,
+            self.1.share(),
+            self.2.share(),
+            self.3.share(),
+            self.4.share(),
+        )
+    }
+
+    /// The surface's closure memo ([`ClosedMemo`]), shared, started afresh and replaced
+    /// with this one.
+    pub(crate) const fn closed(&self) -> &ClosedMemo {
+        &self.3
+    }
+
+    /// The surface's sphere span memo ([`SphereSpanMemo`]), shared, started afresh and
+    /// replaced with this one.
+    pub(crate) const fn sphere_spans(&self) -> &SphereSpanMemo {
+        &self.4
+    }
+
+    /// The surface's polar box memo, shared, started afresh and replaced with this one.
+    pub(crate) const fn polar(&self) -> &PolarMemo {
+        &self.1
+    }
+
+    /// The surface's base tree memo, shared, started afresh and replaced with this one.
+    pub(crate) const fn base_tree(&self) -> &BaseTreeMemo {
+        &self.2
     }
 
     fn get(&self, key: &CurveMemoKey) -> Option<Arc<SurfaceContinuities>> {
@@ -391,6 +641,25 @@ impl Surface {
         surf_param: SurfParamType,
         reached: &mut Option<ContinuityType>,
     ) -> Result<(ContinuityType, Vec<ContinuityType>)> {
+        self.calculate_continuities_within(k, surf_param, CONTINUITY_ANGLE, reached)
+    }
+
+    /// Not upstream: [`Surface::calculate_continuities`] with the iso curves' tangent
+    /// directions taken as one where they differ by no more than `angle_deg` degrees (upstream:
+    /// [`CONTINUITY_ANGLE`], half a degree, which reads a polyline's corner turning by less
+    /// as carried straight on). A knot where an iso curve turns by more than `angle_deg` is a
+    /// corner (at best G1 by the normals' own one degree), whatever the curves' curvature there.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::calculate_continuities`].
+    pub(crate) fn calculate_continuities_within(
+        &self,
+        k: &Kernel,
+        surf_param: SurfParamType,
+        angle_deg: f64,
+        reached: &mut Option<ContinuityType>,
+    ) -> Result<(ContinuityType, Vec<ContinuityType>)> {
         // Get unique knot values for eSurfParam direction
         let (other_knots, _) = self.knots_with_nurb(k, surf_param, None)?;
 
@@ -471,7 +740,7 @@ impl Surface {
             }
 
             // calculate the iso-curve continuities
-            let (_, mut tmp_conts) = iso.calculate_continuities(k, CONTINUITY_ANGLE)?;
+            let (_, mut tmp_conts) = iso.calculate_continuities(k, angle_deg)?;
 
             // Check the herringbone case: an iso-curve can change direction within the
             // surface, without causing a crease in the surface. The true check is the
@@ -806,6 +1075,35 @@ impl Surface {
                     }
                 }
             }
+            if dist >= distance_tolerance {
+                for seed in self.saddle_crossing_seeds(
+                    k,
+                    uv_domain,
+                    curve,
+                    interval,
+                    uv,
+                    t,
+                    distance_tolerance,
+                )? {
+                    if let Some(again) = cs_intersect_local_solve(
+                        k,
+                        self,
+                        curve,
+                        EFF_ZERO * EFF_ZERO,
+                        &intervals,
+                        &seed,
+                        distance_tolerance * 4.0,
+                    )? {
+                        let hit = self.curve_surface_solution_at(k, curve, false, &[], &again)?;
+                        if hit.distance < distance_tolerance {
+                            dist = hit.distance;
+                            t = hit.t;
+                            uv = hit.uv;
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
         // If we're at a singularity, any value of the degenerate parameter will be a
@@ -834,6 +1132,122 @@ impl Surface {
             }));
         }
         Ok(None)
+    }
+
+    /// Not upstream (#27976): second-order crossing seeds around a near-tangent stationary
+    /// point `(t, uv)` where the curve dipped past the surface and bends back through it.
+    /// Expanding the signed normal height `h(t + Δt) ≈ h + h' Δt + ½ h'' Δt²` along the
+    /// curve using `h'' = (C'' - II_S(u', v')) · n`: a genuine closest approach bends away
+    /// (`h · h'' >= 0`, returning empty), while a penetration extremum straddled by two
+    /// crossings has `h · h'' < 0` and real roots `Δt = (-h' ± √(h'² - 2 h h'')) / h''`.
+    #[allow(clippy::too_many_arguments)]
+    fn saddle_crossing_seeds(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        curve: &Curve,
+        interval: &Extent1d,
+        uv: Point2,
+        t: f64,
+        distance_tolerance: f64,
+    ) -> Result<Vec<[f64; 3]>> {
+        let pv = match curve.evaluate(k, t, 2, true, false) {
+            Ok(v) => v,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(Vec::new()),
+        };
+        let (Some(&c0), Some(&c1), Some(&c2)) = (pv.first(), pv.get(1), pv.get(2)) else {
+            return Ok(Vec::new());
+        };
+        let flags = EvaluateFlags {
+            u_side: Side::Left,
+            v_side: Side::Left,
+            only_upper_half: true,
+            non_zero_tangents: false,
+        };
+        let m = match self.evaluate(k, uv, 2, 2, flags) {
+            Ok(v) => v,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(Vec::new()),
+        };
+        let get_m = |i: usize, j: usize| m.get(i).and_then(|r| r.get(j)).copied();
+        let (Some(s0), Some(su), Some(sv), Some(suu), Some(suv), Some(svv)) = (
+            get_m(0, 0),
+            get_m(1, 0),
+            get_m(0, 1),
+            get_m(2, 0),
+            get_m(1, 1),
+            get_m(0, 2),
+        ) else {
+            return Ok(Vec::new());
+        };
+        let cross = su.cross(sv);
+        let n = if cross.length_squared() > EFF_ZERO_SQ {
+            cross.unitize()?
+        } else {
+            match self.evaluate_normal(k, uv, Side::Left, Side::Left) {
+                Ok(n) => n,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => return Ok(Vec::new()),
+            }
+        };
+        let g_uu = su.dot(su);
+        let g_uv = su.dot(sv);
+        let g_vv = sv.dot(sv);
+        let det = g_uu * g_vv - g_uv * g_uv;
+        if !det.is_finite() || det.abs() <= EFF_ZERO_SQ * (g_uu * g_vv).max(1.0) {
+            return Ok(Vec::new());
+        }
+        let b_u = c1.dot(su);
+        let b_v = c1.dot(sv);
+        let u_p = (g_vv * b_u - g_uv * b_v) / det;
+        let v_p = (-g_uv * b_u + g_uu * b_v) / det;
+        let h = (c0 - s0).dot(n);
+        let tang = ((c0 - s0) - n * h).length();
+        let h_p = c1.dot(n);
+        let surf_acc = suu * (u_p * u_p) + suv * (2.0 * u_p * v_p) + svv * (v_p * v_p);
+        let h_pp = (c2 - surf_acc).dot(n);
+        let c1_len = c1.length();
+        if !(h.is_finite()
+            && tang.is_finite()
+            && h_p.is_finite()
+            && h_pp.is_finite()
+            && c1_len.is_finite())
+            || tang > distance_tolerance
+            || h * h_pp >= 0.0
+            || h_p.abs() > 1e-3 * c1_len
+            || h_p * h_p >= 0.01 * (-2.0 * h * h_pp)
+        {
+            return Ok(Vec::new());
+        }
+        let disc = h_p * h_p - 2.0 * h * h_pp;
+        if !disc.is_finite() || disc <= 0.0 {
+            return Ok(Vec::new());
+        }
+        let root = disc.sqrt();
+        let d0 = (-h_p - root) / h_pp;
+        let d1 = (-h_p + root) / h_pp;
+        let dts = if d1.abs() < d0.abs() {
+            [d1, d0]
+        } else {
+            [d0, d1]
+        };
+        let mut seeds = Vec::new();
+        for dt in dts {
+            let t_seed = t + dt;
+            if !t_seed.is_finite() || !interval.contains_value(t_seed, 0.0) {
+                continue;
+            }
+            let uv_raw = Point2::new(uv.x + u_p * dt, uv.y + v_p * dt);
+            if !(uv_raw.x.is_finite()
+                && uv_raw.y.is_finite()
+                && uv_domain.contains_point(uv_raw, 0.0))
+            {
+                continue;
+            }
+            seeds.push([t_seed, uv_raw.x, uv_raw.y]);
+        }
+        Ok(seeds)
     }
 
     /// The simple coincidence check of `curve` over `interval` with the surface over
@@ -3055,5 +3469,107 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &after));
         assert_eq!(*after, want);
         assert!(Arc::ptr_eq(&first, &s.continuities(&k).unwrap()));
+    }
+
+    /// solidcraft#27976: a circle in plane `x = -8.0` dipping 0.002 mm past the crest
+    /// (`x = -7.998`) of a radius-7 Z-cylinder has two shallow crossings straddling a
+    /// stationary penetration extremum where `C'(t) · n == 0`. Starting `local_curve_intersect`
+    /// right at that saddle point escapes it via `saddle_crossing_seeds` and converges to a
+    /// real crossing; a circle stopping 0.008 mm outside the crest (`x = -7.99`, `h · h'' > 0`)
+    /// still returns `None`.
+    #[test]
+    fn local_curve_intersect_escapes_shallow_penetration_saddle() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::surface::cone::Cone;
+
+        let k = Kernel::default();
+        let cyl = Surface::from(Cone::new_cylinder_bounded(
+            Point3::new(-14.998, -25.812, -51.0),
+            Vec3::X,
+            Vec3::Y,
+            7.0,
+            -20.0,
+            20.0,
+            102.0,
+            false,
+            false,
+            false,
+        ));
+        let domain = cyl.natural_uv_domain_with_nurb(&k).unwrap();
+        let full = Extent1d::from_min_max(0.0, 360.0);
+        let mk_circle = |x: f64| {
+            Curve::from(
+                Ellipse::new_circle(
+                    &k,
+                    Point3::new(x, -19.99, 25.0),
+                    -Vec3::Y,
+                    Vec3::Z,
+                    full,
+                    9.0,
+                    &EllipseOptions::default(),
+                )
+                .unwrap(),
+            )
+        };
+
+        // At y = -25.812 (the cylinder crest) on the lower half (z ≈ 18.138), the circle's
+        // tangent lies in x = const, orthogonal to the cylinder normal +X.
+        let dy = -25.812 - (-19.99); // -5.822
+        let dz = -(9.0_f64 * 9.0 - dy * dy).sqrt();
+        let c_in = mk_circle(-8.0);
+        let nat = c_in.natural_interval();
+        let angle = crate::math::det::atan2(dz, -dy).rem_euclid(2.0 * PI);
+        let t_guess = nat.evaluate(angle / (2.0 * PI));
+        let t_saddle = c_in
+            .local_point_solve::<()>(
+                &k,
+                &nat,
+                SolverOperation::Minimize,
+                Point3::new(-8.0, -25.812, 25.0 + dz),
+                &PointSolveOptions::default(),
+                t_guess,
+            )
+            .unwrap()
+            .1
+            .start
+            .param(0)
+            .unwrap();
+        let half_leaf = 0.05 * (nat.max() - nat.min());
+        let interval = Extent1d::from_min_max(
+            (t_saddle - half_leaf).max(nat.min()),
+            (t_saddle + half_leaf).min(nat.max()),
+        );
+        let uv_saddle = cyl
+            .local_point_solve::<()>(
+                &k,
+                &domain,
+                SolverOperation::Minimize,
+                Point3::new(-7.998, -25.812, 25.0 + dz),
+                domain.evaluate(0.5, 0.5),
+            )
+            .unwrap()
+            .solution
+            .start;
+        let uv_guess = Point2::new(uv_saddle.param(0).unwrap(), uv_saddle.param(1).unwrap());
+
+        // Dipping 0.002 mm inside the cylinder: escapes the saddle to an exact crossing.
+        let hit = cyl
+            .local_curve_intersect(&k, &domain, &c_in, &interval, 1e-5, uv_guess, t_saddle)
+            .unwrap()
+            .expect("shallow 0.002 mm dip must escape the saddle and find a crossing");
+        assert!(hit.deviation < 1e-10, "deviation={}", hit.deviation);
+        let p = c_in.evaluate_point(&k, hit.t).unwrap();
+        let r_cyl = (crate::math::det::hypot(p.x + 14.998, p.y + 25.812) - 7.0).abs();
+        assert!(r_cyl < 1e-9, "crossing must lie on cylinder: r_err={r_cyl}");
+
+        // Stopping 0.008 mm outside the cylinder: genuine minimum (`h * h'' > 0`), no crossing.
+        let c_out = mk_circle(-7.99);
+        let miss = cyl
+            .local_curve_intersect(&k, &domain, &c_out, &interval, 1e-5, uv_guess, t_saddle)
+            .unwrap();
+        assert!(
+            miss.is_none(),
+            "0.008 mm clearance must not report a crossing: {miss:?}"
+        );
     }
 }

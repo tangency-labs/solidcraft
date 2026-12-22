@@ -77,6 +77,8 @@ pub enum IssueKind {
     Undercut,
     /// A wall thinner than the limit.
     ThinWall,
+    /// Two planar walls facing each other along a setup, closer than the cutter diameter.
+    NarrowGap,
     /// An inside radius smaller than half the smallest shop cutter.
     NoMatchingTool,
 }
@@ -100,6 +102,22 @@ pub struct FaceRef {
     pub face: usize,
 }
 
+/// A face the undercut test did not judge: only planes and cylinders are judged, so a face on
+/// any other surface is neither reached nor an undercut.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UnjudgedFace {
+    /// The body's name.
+    pub body: String,
+    /// The face's index in the body.
+    pub face: usize,
+    /// The kind of its surface: `cone`, `sphere`, `torus`, `spline`, `revolution`, `blend` or
+    /// `sweep` (`plane` or `cylinder` for one with no shell side or boundary to read).
+    pub surface: String,
+    /// A point on the face's boundary, near its middle (left out for a face with no boundary).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<[f64; 3]>,
+}
+
 /// One finding.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Issue {
@@ -112,13 +130,17 @@ pub struct Issue {
     /// The face, for a finding about a face.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub face: Option<usize>,
+    /// Both faces, for a finding between two faces (such as a narrow gap).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub faces: Option<[usize; 2]>,
     /// The edge, for a sharp corner.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge: Option<usize>,
     /// A point on the face or edge.
     pub location: [f64; 3],
     /// The measured size in mm: the radius, the depth for a high ratio, the wall's thickness,
-    /// 0 for a sharp corner, the largest cutter the radius allows for a missing tool.
+    /// the gap's width, 0 for a sharp corner, the largest cutter the radius allows for a missing
+    /// tool.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measured_mm: Option<f64>,
     /// Depth over diameter, for a high ratio.
@@ -203,10 +225,15 @@ pub struct Summary {
     pub undercuts: usize,
     /// `thin_wall` findings.
     pub thin_walls: usize,
+    /// `narrow_gap` findings.
+    pub narrow_gaps: usize,
     /// `no_matching_tool` findings.
     pub no_matching_tools: usize,
-    /// Whether every face is reached from at least one setup (no undercut).
+    /// Whether every judged face is reached from at least one setup (no undercut). Only planes
+    /// and cylinders are judged: see `unjudged_faces`.
     pub machinable_in_setups: bool,
+    /// The faces not judged for undercuts (the length of `unjudged_faces`).
+    pub unjudged_faces: usize,
 }
 
 /// `inspect.machinability`'s reply.
@@ -225,17 +252,21 @@ pub struct Machinability {
     pub shadows_checked: bool,
     /// Whether the thin-wall pass ran to the end (false: too many planar faces, none reported).
     pub thin_walls_checked: bool,
-    /// The findings, bodies in order, each body's sharp corners, then its rounds, undercuts
-    /// and thin walls.
+    /// Whether the narrow-gap pass ran to the end (false: too many planar faces, none reported).
+    pub narrow_gaps_checked: bool,
+    /// The findings, bodies in order, each body's sharp corners, then its rounds, undercuts,
+    /// thin walls and narrow gaps.
     pub issues: Vec<Issue>,
     /// The inside radii by size, smallest first.
     pub internal_radii: Vec<RadiusGroup>,
     /// The cutters the radii ask for.
     pub tool_rationalization: ToolRationalization,
+    /// The faces the undercut test did not judge, bodies in order: only planes and cylinders are
+    /// judged, so a cone, sphere, torus or spline face is listed here and never reported as an
+    /// undercut, whatever `summary.machinable_in_setups` says.
+    pub unjudged_faces: Vec<UnjudgedFace>,
+    /// Cautions about what the check could not see: one line when `unjudged_faces` is not empty.
+    pub warnings: Vec<String>,
     /// The findings counted.
     pub summary: Summary,
 }
-
-#[cfg(test)]
-#[path = "machinability_tests.rs"]
-mod tests;

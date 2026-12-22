@@ -1,0 +1,392 @@
+[
+  {
+    "call": {
+      "command": "solid.box",
+      "params": {
+        "center": [
+          "$V",
+          0,
+          0
+        ],
+        "height": "1 in",
+        "length": "1 in",
+        "width": "1 in"
+      }
+    },
+    "field": ".center",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.box",
+      "params": {
+        "center": {
+          "x": "$V",
+          "y": 0,
+          "z": 0
+        },
+        "height": "1 in",
+        "length": "1 in",
+        "width": "1 in"
+      }
+    },
+    "field": ".center<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.box",
+      "params": {
+        "center": {
+          "x": 0,
+          "y": "$V",
+          "z": 0
+        },
+        "height": "1 in",
+        "length": "1 in",
+        "width": "1 in"
+      }
+    },
+    "field": ".center<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.box",
+      "params": {
+        "center": {
+          "x": 0,
+          "y": 0,
+          "z": "$V"
+        },
+        "height": "1 in",
+        "length": "1 in",
+        "width": "1 in"
+      }
+    },
+    "field": ".center<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.box",
+      "params": {
+        "center": [
+          "$V",
+          0,
+          0
+        ],
+        "height": "1 in",
+        "length": "1 in",
+        "width": "1 in"
+      }
+    },
+    "field": ".center<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.box",
+      "params": {
+        "corner": [
+          "$V",
+          0,
+          0
+        ],
+        "height": "1 in",
+        "length": "1 in",
+        "width": "1 in"
+      }
+    },
+    "field": ".corner",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.box",
+      "params": {
+        "corner": {
+          "x": "$V",
+          "y": 0,
+          "z": 0
+        },
+        "height": "1 in",
+        "length": "1 in",
+        "width": "1 in"
+      }
+    },
+    "field": ".corner<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 12.95,
+        "text": 12.95,
+        "unit": 19.05
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.box",
+      "params": {
+        "corner": {
+          "x": 0,
+          "y": "$V",
+          "z": 0
+        },
+        "height": "1 in",
+        "length": "1 in",
+        "width": "1 in"
+      }
+    },
+    "field": ".corner<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 12.95,
+        "text": 12.95,
+        "unit": 19.05
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.box",
+      "params": {
+        "corner": {
+          "x": 0,
+          "y": 0,
+          "z": "$V"
+        },
+        "height": "1 in",
+        "length": "1 in",
+        "width": "1 in"
+      }
+    },
+    "field": ".corner<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 12.95,
+        "text": 12.95,
+        "unit": 19.05
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.box",
+      "params": {
+        "corner": [
+          "$V",
+          0,
+          0
+        ],
+        "height": "1 in",
+        "length": "1 in",
+        "width": "1 in"
+      }
+    },
+    "field": ".corner<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 12.95,
+        "text": 12.95,
+        "unit": 19.05
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.box",
+      "params": {
+        "corner": [
+          0,
+          0,
+          0
+        ],
+        "height": "$V",
+        "length": "1 in",
+        "width": "1 in"
+      }
+    },
+    "field": ".height",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.box",
+      "params": {
+        "corner": [
+          0,
+          0,
+          0
+        ],
+        "height": "1 in",
+        "length": "$V",
+        "width": "1 in"
+      }
+    },
+    "field": ".length",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.box",
+      "params": {
+        "corner": [
+          0,
+          0,
+          0
+        ],
+        "height": "1 in",
+        "length": "1 in",
+        "width": "$V"
+      }
+    },
+    "field": ".width",
+    "read": {
+      "bbox": "y",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "value": 0.25
+  }
+]

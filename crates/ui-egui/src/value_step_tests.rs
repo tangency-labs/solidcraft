@@ -71,6 +71,7 @@ fn anything_but_a_plain_number_is_left_as_typed() {
 /// than the window, with value stepping on (`Field::new`) or off as by default (`Field::off`).
 struct Field {
     on: bool,
+    widget_enabled: bool,
     ctx: egui::Context,
     app: SolveApp,
     text: String,
@@ -82,20 +83,29 @@ struct Field {
 
 impl Field {
     fn new(text: &str) -> Self {
-        Self::with(text, true)
+        Self::with_options(text, true, true)
     }
 
     fn off(text: &str) -> Self {
-        Self::with(text, false)
+        Self::with_options(text, false, true)
     }
 
-    fn with(text: &str, on: bool) -> Self {
+    fn hover(text: &str, on: bool) -> Self {
+        let mut f = Self::with_options(text, on, false);
+        f.frame(Vec::new());
+        f
+    }
+
+    fn with_options(text: &str, on: bool, focus: bool) -> Self {
         let ctx = egui::Context::default();
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         crate::params_dialog::publish(&mut app, &ctx);
         let id = egui::Id::unique("value_step_test_field");
-        let mut f = Self { on, ctx, app, text: text.into(), id, changed: false, rect: egui::Rect::NOTHING, scroll: egui::Id::NULL };
-        f.ctx.memory_mut(|m| m.request_focus(id));
+        let mut f =
+            Self { on, widget_enabled: true, ctx, app, text: text.into(), id, changed: false, rect: egui::Rect::NOTHING, scroll: egui::Id::NULL };
+        if focus {
+            f.ctx.memory_mut(|m| m.request_focus(id));
+        }
         f.frame(Vec::new());
         f.frame(Vec::new());
         f
@@ -111,9 +121,11 @@ impl Field {
                 self.scroll = egui::ScrollArea::vertical()
                     .max_height(200.0)
                     .show(ui, |ui| {
-                        let r = ui.add(egui::TextEdit::singleline(&mut self.text).id(self.id));
-                        self.changed = crate::params_dialog::complete(ui, &r, &mut self.text);
-                        self.rect = r.rect;
+                        ui.add_enabled_ui(self.widget_enabled, |ui| {
+                            let r = ui.add(egui::TextEdit::singleline(&mut self.text).id(self.id));
+                            self.changed = crate::params_dialog::complete(ui, &r, &mut self.text);
+                            self.rect = r.rect;
+                        });
                         ui.add_space(1000.0);
                     })
                     .id;
@@ -238,7 +250,7 @@ fn edge_flange(on: bool) -> Harness {
     for (id, p) in crate::dialogs::apply_commands(&h.app, &d).unwrap() {
         h.app.run(&id, p).unwrap();
     }
-    let edge = crate::dialogs::edge_sel(&h.app.session, solidcraft_kernel::api::record::Vec3::new(50.0, 0.0, 2.5)).unwrap();
+    let edge = crate::dialogs::edge_sel(&h.app.session, cad_values::Vec3::new(50.0, 0.0, 2.5)).unwrap();
     h.app.session.selection = vec![edge];
     h.step(&json!({"start": "sheet.flange"})).unwrap();
     h.frames(6);
@@ -379,4 +391,259 @@ fn the_preference_is_on_the_design_page() {
     h.step(&json!({"click": {"handle": "prefs:step_values"}})).unwrap();
     h.frames(2);
     assert!(h.app.preferences.step_values, "the Design page's checkbox turns it on");
+}
+
+#[test]
+fn hover_wheel_steps_unfocused_field_when_value_stepping_is_on() {
+    let mut off = Field::hover("20 mm", false);
+    let over_off = off.rect.center();
+    off.wheel(over_off, MouseWheelUnit::Line, -3.0);
+    for _ in 0..30 {
+        off.frame(vec![Event::PointerMoved(over_off)]);
+    }
+    assert_eq!(off.text, "20 mm", "unfocused field does not step when value stepping is off");
+    assert!(off.scrolled() > 0.0, "panel scrolls instead when value stepping is off");
+
+    let mut on = Field::hover("20 mm", true);
+    let over = on.rect.center();
+    assert!(!on.ctx.memory(|m| m.has_focus(on.id)), "starts unfocused");
+    on.wheel(over, MouseWheelUnit::Line, 1.0);
+    assert_eq!(on.text, "21 mm", "hover wheel steps by 1 without focus");
+    assert!(!on.ctx.memory(|m| m.has_focus(on.id)), "hover stepping does not steal focus");
+    let wheel_mod = |modifiers: Modifiers, dy: f32| Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0.0, dy),
+        modifiers,
+        phase: TouchPhase::Move,
+    };
+    on.frame(vec![Event::PointerMoved(over), wheel_mod(Modifiers::SHIFT, 1.0)]);
+    assert_eq!(on.text, "31 mm", "Shift+hover wheel steps by 10");
+    on.frame(vec![Event::PointerMoved(over), wheel_mod(Modifiers::ALT, -1.0)]);
+    assert_eq!(on.text, "30.9 mm", "Alt+hover wheel steps by 0.1");
+    for _ in 0..30 {
+        on.frame(vec![Event::PointerMoved(over)]);
+    }
+    assert_eq!(on.scrolled(), 0.0, "panel does not scroll while hover-stepping");
+
+    // Disabled fields are ignored.
+    on.widget_enabled = false;
+    on.frame(vec![Event::PointerMoved(over)]);
+    on.wheel(over, MouseWheelUnit::Line, 1.0);
+    assert_eq!(on.text, "30.9 mm", "disabled field does not step");
+
+    // Expressions stay untouched.
+    let mut expr = Field::hover("width / 2", true);
+    let over_expr = expr.rect.center();
+    expr.wheel(over_expr, MouseWheelUnit::Line, 1.0);
+    assert_eq!(expr.text, "width / 2");
+}
+
+#[test]
+fn flange_height_hover_scrolls_without_focus() {
+    let mut h = edge_flange(true);
+    let id = egui::Id::unique("sc_canvas_value");
+    h.ctx.memory_mut(|m| m.surrender_focus(id));
+    h.frames(2);
+    assert!(!h.ctx.memory(|m| m.has_focus(id)), "Height box starts unfocused");
+    h.call("ui.camera", json!({"target": [50, 0, 15], "distance": 40}));
+    h.frames(4);
+    let rect = h.ctx.read_response(id).unwrap().rect;
+    let cam = h.app.cam;
+    h.call("ui.scroll", json!({"x": rect.center().x, "y": rect.center().y, "delta": 40.0}));
+    h.frames(2);
+    assert_eq!(flange(&h).1, "11 mm", "hover notch up adds 1 mm without clicking");
+    assert_eq!(h.app.cam, cam, "camera does not zoom");
+    assert!(!h.ctx.memory(|m| m.has_focus(id)), "hover scroll does not steal focus");
+    h.call("ui.scroll", json!({"x": rect.center().x, "y": rect.center().y, "delta": -80.0}));
+    h.frames(2);
+    assert_eq!(flange(&h).1, "9 mm", "two hover notches down step by 2 mm");
+}
+
+#[test]
+fn length_field_steps_by_field_speed_hovered_and_focused() {
+    let ctx = egui::Context::default();
+    crate::params_dialog::install_expressions(&ctx);
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let mut length_mm = 10.0_f64;
+
+    let mut run = |length: &mut f64, events: Vec<Event>| -> (egui::Rect, egui::Id, bool) {
+        let mut out_rect = egui::Rect::NOTHING;
+        let mut out_id = egui::Id::NULL;
+        let mut out_changed = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), events, ..Default::default() },
+            |ui| {
+                crate::params_dialog::publish(&mut app, ui.ctx());
+                set_enabled(ui.ctx(), true);
+                let resp = crate::ui_kit::length_field(ui, length, "mm", 2);
+                out_rect = resp.rect;
+                out_id = resp.id;
+                out_changed = resp.changed();
+            },
+        );
+        out.textures_delta.clear();
+        (out_rect, out_id, out_changed)
+    };
+
+    let _ = run(&mut length_mm, Vec::new());
+    let (rect, id, _) = run(&mut length_mm, Vec::new());
+    assert!(!ctx.memory(|m| m.has_focus(id)));
+
+    let wheel = |dy: f32, modifiers: Modifiers| Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0.0, dy),
+        modifiers,
+        phase: TouchPhase::Move,
+    };
+    let (_, _, changed) = run(&mut length_mm, vec![Event::PointerMoved(rect.center()), wheel(1.0, Modifiers::NONE)]);
+    assert!((length_mm - 10.5).abs() < 1e-9, "hovered notch adds 0.5 mm (field speed), got {length_mm}");
+    assert!(changed);
+
+    // Focus the length_field and verify wheel and arrow keys step by the same field speed (and Shift/Alt).
+    ctx.memory_mut(|m| m.request_focus(id));
+    let _ = run(&mut length_mm, Vec::new());
+    assert!(ctx.memory(|m| m.has_focus(id)));
+    let (_, _, changed) = run(&mut length_mm, vec![Event::PointerMoved(rect.center()), wheel(1.0, Modifiers::NONE)]);
+    assert!((length_mm - 11.0).abs() < 1e-9, "focused wheel notch adds 0.5 mm, got {length_mm}");
+    assert!(changed);
+
+    let (_, _, changed) =
+        run(&mut length_mm, vec![Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    assert!((length_mm - 11.5).abs() < 1e-9, "focused ArrowUp adds 0.5 mm, got {length_mm}");
+    assert!(changed);
+
+    let _ =
+        run(&mut length_mm, vec![Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::SHIFT }]);
+    assert!((length_mm - 16.5).abs() < 1e-9, "focused Shift+ArrowUp adds 5.0 mm, got {length_mm}");
+
+    let _ =
+        run(&mut length_mm, vec![Event::Key { key: Key::ArrowDown, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::ALT }]);
+    assert!((length_mm - 16.45).abs() < 1e-9, "focused Alt+ArrowDown subtracts 0.05 mm, got {length_mm}");
+}
+
+#[test]
+fn scalar_and_fraction_fields_step_by_field_speed() {
+    let ctx = egui::Context::default();
+    crate::params_dialog::install_expressions(&ctx);
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let mut ior = 1.5_f64;
+    let mut frac = 0.5_f64;
+
+    let mut run = |ior: &mut f64, frac: &mut f64, events: Vec<Event>| -> (egui::Rect, egui::Rect) {
+        let mut scalar_rect = egui::Rect::NOTHING;
+        let mut frac_rect = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), events, ..Default::default() },
+            |ui| {
+                crate::params_dialog::publish(&mut app, ui.ctx());
+                set_enabled(ui.ctx(), true);
+                scalar_rect = crate::ui_kit::scalar_field(ui, ior, 1.0..=3.0).rect;
+                frac_rect = crate::ui_kit::fraction_field(ui, frac).rect;
+            },
+        );
+        out.textures_delta.clear();
+        (scalar_rect, frac_rect)
+    };
+
+    let _ = run(&mut ior, &mut frac, Vec::new());
+    let (scalar_rect, frac_rect) = run(&mut ior, &mut frac, Vec::new());
+    let wheel = |modifiers: Modifiers| Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0.0, 1.0),
+        modifiers,
+        phase: TouchPhase::Move,
+    };
+    let _ = run(&mut ior, &mut frac, vec![Event::PointerMoved(scalar_rect.center()), wheel(Modifiers::NONE)]);
+    assert!((ior - 1.51).abs() < 1e-9, "scalar_field steps by 0.01 speed, got {ior}");
+    let _ = run(&mut ior, &mut frac, vec![Event::PointerMoved(scalar_rect.center()), wheel(Modifiers::SHIFT)]);
+    assert!((ior - 1.61).abs() < 1e-9, "Shift steps scalar_field by 0.1, got {ior}");
+    let _ = run(&mut ior, &mut frac, vec![Event::PointerMoved(frac_rect.center()), wheel(Modifiers::NONE)]);
+    assert!((frac - 0.51).abs() < 1e-9, "fraction_field steps by 0.01 speed, got {frac}");
+    let _ = run(&mut ior, &mut frac, vec![Event::PointerMoved(frac_rect.center()), wheel(Modifiers::ALT)]);
+    assert!((frac - 0.511).abs() < 1e-9, "Alt steps fraction_field by 0.001, got {frac}");
+}
+
+#[test]
+fn integer_number_field_stepping_is_independent_of_frame_batching() {
+    let run_case = |events_per_case: Vec<Vec<Event>>| -> u32 {
+        let ctx = egui::Context::default();
+        crate::params_dialog::install_expressions(&ctx);
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let mut seed = 10_u32;
+
+        let mut step = |seed: &mut u32, events: Vec<Event>| -> egui::Rect {
+            let mut rect = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), events, ..Default::default() },
+                |ui| {
+                    crate::params_dialog::publish(&mut app, ui.ctx());
+                    set_enabled(ui.ctx(), true);
+                    rect = crate::ui_kit::number_field(ui, seed, 0..=100, 2.5, "").rect;
+                },
+            );
+            out.textures_delta.clear();
+            rect
+        };
+
+        let _ = step(&mut seed, Vec::new());
+        let rect = step(&mut seed, Vec::new());
+        for mut batch in events_per_case {
+            let mut frame_events = vec![Event::PointerMoved(rect.center())];
+            frame_events.append(&mut batch);
+            let _ = step(&mut seed, frame_events);
+        }
+        seed
+    };
+
+    let notch = || Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0.0, 1.0),
+        modifiers: Modifiers::NONE,
+        phase: TouchPhase::Move,
+    };
+    let batched = run_case(vec![vec![notch(), notch()]]);
+    let separate = run_case(vec![vec![notch()], vec![notch()]]);
+    assert_eq!(batched, 15);
+    assert_eq!(separate, 15, "two 2.5 notches across separate frames must equal two in one frame");
+}
+
+#[test]
+fn canvas_value_box_label_and_expression_do_not_block_camera_wheel() {
+    let ctx = egui::Context::default();
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let mut literal = "20 mm".to_owned();
+    let mut expr = "width / 2".to_owned();
+    let mut literal_rect = egui::Rect::NOTHING;
+    let mut label_rect = egui::Rect::NOTHING;
+    let mut expr_rect = egui::Rect::NOTHING;
+
+    let mut run = || {
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(500.0, 300.0))), ..Default::default() },
+            |ui| {
+                crate::expression_complete::begin_frame(ui.ctx());
+                crate::params_dialog::publish(&mut app, ui.ctx());
+                set_enabled(ui.ctx(), true);
+                ui.horizontal(|ui| {
+                    label_rect = ui.label("Distance").rect;
+                    let r1 = ui.add(egui::TextEdit::singleline(&mut literal).id(egui::Id::unique("wheel_target_lit")));
+                    crate::params_dialog::complete(ui, &r1, &mut literal);
+                    literal_rect = r1.rect;
+                    let r2 = ui.add(egui::TextEdit::singleline(&mut expr).id(egui::Id::unique("wheel_target_expr")));
+                    crate::params_dialog::complete(ui, &r2, &mut expr);
+                    expr_rect = r2.rect;
+                });
+            },
+        );
+        out.textures_delta.clear();
+    };
+
+    run();
+    assert!(covers_wheel_target(&ctx, literal_rect.center()), "plain-number canvas box owns wheel");
+    assert!(!covers_wheel_target(&ctx, label_rect.center()), "label does not block camera navigation");
+    assert!(!covers_wheel_target(&ctx, expr_rect.center()), "non-literal expression does not block camera navigation");
 }

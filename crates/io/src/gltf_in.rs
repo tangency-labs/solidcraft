@@ -21,12 +21,12 @@ use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+use cad_values::Vec3;
 use gltf::accessor::{DataType, Dimensions};
 use gltf::mesh::Mode;
 use serde::de;
 use solidcraft_doc::appearance::Look;
 use solidcraft_doc::{Mat, MeshData, mat_mul};
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::{IoError, MeshFeature, Result};
 
@@ -792,6 +792,7 @@ impl<'d> Reader<'d, '_, '_> {
                 triangles: triangles.iter().flatten().copied().collect(),
                 color: look.as_ref().map(Look::rgb),
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             });
             self.looks.push(look);
             self.plan.bodies.push(slot);
@@ -949,7 +950,7 @@ fn look_of(m: &gltf::Material<'_>) -> Look {
             solidcraft_doc::pbr_appearance::PbrParameters::new(finite(pbr.metallic_factor(), 1.0), finite(pbr.roughness_factor(), 1.0), 1.5).ok()
         })
         .flatten();
-    Look { name, color, opacity, pbr }
+    Look { name, color, opacity, pbr, origin: None }
 }
 
 /// A GLB container of `json` and an optional binary chunk (each padded to four bytes).

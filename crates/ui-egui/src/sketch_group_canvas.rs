@@ -12,6 +12,7 @@ use solidcraft_engine::doc::SolvedSketch;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
+use crate::selection::nearest_glyph;
 use crate::viewport::{Hit, Proj};
 
 /// The share of its usual colour a constraint glyph or dimension a group holds is drawn in.
@@ -67,9 +68,7 @@ pub(crate) fn paint(
     for group in &sk.groups {
         let Some(origin) = index.get(group.axis.as_str()).and_then(|a| sk.polyline(*a).first().copied()) else { continue };
         let Some(base) = proj.to_screen(ss.plane.to_world(origin)) else { continue };
-        let free = |p: Pos2| {
-            crate::sketch_tools::nearest_glyph(taken.iter().copied().chain(drawn.iter().map(|(_, q)| *q)).map(|q| ((), q)), p, glyph + 1.0).is_none()
-        };
+        let free = |p: Pos2| nearest_glyph(taken.iter().copied().chain(drawn.iter().map(|(_, q)| *q)).map(|q| ((), q)), p, glyph + 1.0).is_none();
         // Below left of the origin and stepping left, as far as the view lets it; near an edge
         // it steps right, or goes above the origin, so the whole glyph stays in view.
         let fits = |p: Pos2| proj.rect.contains_rect(egui::Rect::from_center_size(p, egui::vec2(glyph, glyph)));
@@ -87,7 +86,7 @@ pub(crate) fn paint(
             .unwrap_or_else(|| below.clamp(proj.rect.min + egui::Vec2::splat(glyph / 2.0), proj.rect.max - egui::Vec2::splat(glyph / 2.0)));
         drawn.push((group.id.clone(), at));
     }
-    let on_glyph = hover.and_then(|h| crate::sketch_tools::nearest_glyph(drawn.iter().map(|(id, q)| (id.as_str(), *q)), h, glyph * 0.6));
+    let on_glyph = hover.and_then(|h| nearest_glyph(drawn.iter().map(|(id, q)| (id.as_str(), *q)), h, glyph * 0.6));
     let tip = on_glyph.and_then(|(id, at)| sk.groups.iter().find(|b| b.id == id).map(|b| (label(b), at)));
     let lit = on_glyph.map(|(id, _)| id.to_string()).or_else(|| hovered_curve_group(app, ss));
     if let Some(group) = lit.as_deref().and_then(|id| sk.groups.iter().find(|b| b.id == id)) {
@@ -136,7 +135,7 @@ pub(crate) fn clear() {
 /// The group whose glyph is under a screen position (its id).
 pub(crate) fn glyph_at(pos: Pos2) -> Option<String> {
     let reach = crate::sketch_tools::glyph_px_now() * 0.6;
-    DRAWN.with(|d| crate::sketch_tools::nearest_glyph(d.borrow().iter().map(|(id, q)| (id.as_str(), *q)), pos, reach).map(|(id, _)| id.to_owned()))
+    DRAWN.with(|d| nearest_glyph(d.borrow().iter().map(|(id, q)| (id.as_str(), *q)), pos, reach).map(|(id, _)| id.to_owned()))
 }
 
 /// Double-click on a group's glyph: Group Properties.

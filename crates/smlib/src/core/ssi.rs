@@ -15,6 +15,7 @@ pub(crate) type Tool = ops::Patch;
 /// solidcore-ops' error as the capi's: a status the surface or the intersector answered with as
 /// that status, a curve that is no B-spline as [`Error::Unsupported`], a point that is not
 /// finite as before; a failure of the kernel's in its own words ([`super::call::error`]).
+#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
 fn ssi_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
     match (e, detail) {

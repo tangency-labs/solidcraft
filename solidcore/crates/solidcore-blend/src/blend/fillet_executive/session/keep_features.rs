@@ -29,7 +29,7 @@
 //! | `edge_along` (private)                   | `kf_EdgeAlong`                           |
 //! | `creases` (private)                      | `kf_Creases`                             |
 //! | `pieces_in_face` (private)               | `kf_PiecesInFace`                        |
-//! | `upright` (private)                      | `kf_Upright`                             |
+//! | `lean` (private)                         | `kf_Upright`                             |
 //! | `Feature` (private)                      | `kf_Feature`                             |
 //!
 //! `kf_PlaneOf`, `kf_DistanceToSurface` and `kf_EdgeCurve` are the fork's repeats of the cliff
@@ -60,6 +60,20 @@
 //!   crosses it nowhere, so the fork's surface intersection there found only the rail, slowly
 //!   (the tangent case). With one rim of a hole through a cylinder rounded, the other rim is
 //!   an inner loop of the outer face whose wall is the hole the round rolls on.
+//! - **A boss on a curved face, reached exactly (#26006).** Its walls can't be continued down
+//!   along a plane's normal, so it is refused where a round reaches it. It was refused
+//!   wherever a sheet face's box met its footprint's rim's; the boxes are now only the first
+//!   test, then the face must touch the rim, its rail on the face cross it, or the round cross
+//!   the boss's own walls. A groove's floor loop on a cylinder chamfered was refused for the
+//!   island in its middle: the chamfers round the groove's ends have boxes spanning the
+//!   island's ends, 0.9 clear of them. The refusal names the curved face
+//!   ([`KeepStop::BossOnCurvedFace`]), not walls that are not upright.
+//! - **The side a boss rises to (#3741).** The fork takes it from a point inside the boss's
+//!   first wall; here from the support face's outward normal at the rim (`rising`), the side
+//!   a concave rim's walls leave it on. The interior point sampler crosses a face's stored UV
+//!   domain, and a small wall on a plane whose domain is far larger than its trims (a foot
+//!   chamfer's end cap where it meets a round on an upright edge) gave it none: a round on that support face
+//!   was refused (`NoInteriorPoint`, status 1001), the boss however far from its band.
 //! - **The trace.** The fork's `SM_ERR_MESSAGE` naming a reached feature isn't kept: the
 //!   port's kernel has no message channel for a step that goes on.
 //! - **Merging on a face.** The fork's `MergeCurvesOnSurface` takes the face's surface; the
@@ -71,9 +85,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::cliff_overflow::SOLVER_EDGE;
 use super::{invalid, FilletObject, FilletSession};
+use crate::blend::chamfer_side;
 use crate::blend::fillet_cliff_overflow::{distance_to_surface, edge_curve, plane_of, Refusal};
 use crate::blend::fillet_geom::p1::{FilletErrorType, FilletGeomType, FilletSurfaceStorage};
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, KeepStop, OverflowInput};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
@@ -81,6 +97,7 @@ use crate::geom::attribute::ids;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
+use crate::geom::tol::leans_within;
 use crate::intersect::curve_class::p1::CurveClassification;
 use crate::intersect::curve_class::p2::ResetOptions;
 use crate::intersect::point_class::PointClassType;
@@ -89,8 +106,10 @@ use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::knots::Side;
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
+use crate::query::face::p1::point_on_face;
 use crate::query::face::p2::{curve_on_classify_cached, CurveOnClassifyCache};
 use crate::surface::surface::p2::TsectCurveType;
+use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p3::{
     delete_face, orient_trimmed_surfaces, with_kernel_callbacks, DeleteFaceOptions,
@@ -298,14 +317,54 @@ fn pieces_in_face(
     Ok(out)
 }
 
-/// `kf_Upright`: whether every normal of the face at a 5 x 5 grid over its domain is square to
-/// `up`: a wall made of lines along `up` (a prism's side, a cylinder about `up`).
-fn upright(k: &Kernel, b: &Brep, f: FaceId, up: Vec3, ang_tol: f64) -> Result<bool> {
+/// The side of planar support face `support` (unit normal `normal`) a boss rises to: the side
+/// its outward normal at the middle of the first edge of footprint `rim` points to. A boss's
+/// rim edges are concave, so each wall leaves the support on its outward side.
+///
+/// # Errors
+/// A [`BlendFailure::Defect`] (`SM_ERR_NULL_POINTER`) for an empty rim, or when no use of its
+/// first edge bounds `support`; those of [`chamfer_side::outward`] on that use (the walls' uses
+/// are not evaluated).
+fn rising(k: &Kernel, b: &mut Brep, rim: &[EdgeId], support: FaceId, normal: Vec3) -> Result<Vec3> {
+    let &first = rim
+        .first()
+        .ok_or_else(|| null_defect("a boss's rim is not empty: empty rims are skipped"))?;
+    let t = b.edge(first)?.interval.evaluate(0.5);
+    for u in b.edge(first)?.edgeuses.clone() {
+        let face = match eu1::faceuse(b, u)? {
+            Some(fu) => b.faceuse(fu)?.face,
+            None => None,
+        };
+        if face == Some(support) {
+            let (_, outward) = chamfer_side::outward(k, b, u, t)?;
+            return Ok(if outward.dot(normal) >= 0.0 {
+                normal
+            } else {
+                -normal
+            });
+        }
+    }
+    Err(null_defect(
+        "a boss's rim edge is in an inner loop of the support face, so one of its uses bounds it",
+    ))
+}
+
+/// `kf_Upright`'s grid: how far the face leans off upright to a plane square to `up`, the largest
+/// sine of the angle by which a normal of it at a 5 x 5 grid over its domain is off square to
+/// `up` (0 for a wall made of lines along `up`: a prism's side, a cylinder about `up`).
+///
+/// Not the fork's: the fork took the face as upright within the solvers' angular tolerance (half
+/// a degree), at any height. A boss's walls are continued straight down along `up` as far as the
+/// round lies below the footprint, so a wall leaning by `s` puts its continuation `depth s` off
+/// the wall's own: half a degree is 8.7 mm a metre down. Upright now means within the length
+/// tolerance over that depth ([`leans_within`]).
+fn lean(k: &Kernel, b: &Brep, f: FaceId, up: Vec3) -> Result<f64> {
     let surface =
         face::p2::surface(b, f)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
     let domain = face::p2::uv_domain(b, f)?;
     let size = domain.size();
     let min = domain.min();
+    let mut most: f64 = 0.0;
     for i in 0..=4u32 {
         for j in 0..=4u32 {
             let uv = crate::math::Point2::new(
@@ -313,12 +372,11 @@ fn upright(k: &Kernel, b: &Brep, f: FaceId, up: Vec3, ang_tol: f64) -> Result<bo
                 min.y + size.y * f64::from(j) / 4.0,
             );
             let normal = surface.evaluate_normal(k, uv, Side::Right, Side::Right)?;
-            if normal.dot(up).abs() > ang_tol {
-                return Ok(false);
-            }
+            // (a normal that is no number is passed over, as the fork's test passes it)
+            most = most.max(normal.dot(up).abs());
         }
     }
-    Ok(true)
+    Ok(most)
 }
 
 /// `kf_Feature`: a feature on a face a round rolls on: its footprint (an inner loop of the
@@ -330,6 +388,9 @@ struct Feature {
     rim_curves: Vec<Curve>,
     /// A boss (its rim concave), else a cut.
     boss: bool,
+    /// A boss on a face that is not planar: its walls are not continued down (none in `walls`);
+    /// its own walls are in `tilted_walls`.
+    on_curved_face: bool,
     /// The faces carried to the round: a cut's walls in the target, a boss's continued walls in
     /// the sheet.
     walls: Vec<FaceId>,
@@ -338,6 +399,68 @@ struct Feature {
     /// A boss whose walls are not upright: its own walls in the target, which the band
     /// reaches only where the round crosses one of them (nothing is continued from it).
     tilted_walls: Vec<FaceId>,
+    /// A boss whose walls lean past the length tolerance over the depth they are continued but
+    /// within the solvers' angular tolerance, the fork's test: where the band would refuse it as
+    /// leaning, its walls are continued straight down as the fork continues them (`depth` times
+    /// the lean off the walls' own continuation) rather than refused, until leaning walls are
+    /// continued along their own lean.
+    upright_by_angle: bool,
+}
+
+/// Not the fork's (#26006): the footprint of a boss on a curved face, whose walls are not
+/// continued down.
+struct Footprint<'a> {
+    /// The body the boss stands on.
+    target: &'a Brep,
+    /// The face the footprint is an inner loop of.
+    support: FaceId,
+    /// Copies of the footprint's edges.
+    rim_curves: &'a [Curve],
+    /// Points along them, nine to a curve, their ends among them.
+    rim_points: &'a [Point3],
+}
+
+impl Footprint<'_> {
+    /// Whether `sheet_face` reaches the footprint: a point of its rim lies within `tol` of the
+    /// face itself (its trimmed area, not its surface continued past its edges), or the face's
+    /// rail on the support (an edge of it lying on the support's surface) meets the rim within
+    /// `tol`. Run once the face's box meets the rim's.
+    fn reached_by(
+        &self,
+        k: &Kernel,
+        sheet: &mut Brep,
+        sheet_face: FaceId,
+        tol: f64,
+    ) -> Result<bool> {
+        for &p in self.rim_points {
+            if point_on_face(k, sheet, sheet_face, p, tol)?.is_some() {
+                return Ok(true);
+            }
+        }
+        for e in face::p4::edges(sheet, sheet_face, None, false, None)? {
+            if !edge_on_surface(k, sheet, e, self.target, self.support, tol)? {
+                continue;
+            }
+            let rail = edge::curve(sheet, e)?
+                .ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?
+                .clone_for_evaluation()?;
+            let rail_ivl = edge::interval(sheet, e)?;
+            for rim in self.rim_curves {
+                let crossings = rail.global_curve_intersect::<NoObject>(
+                    k,
+                    &rail_ivl,
+                    rim,
+                    &rim.natural_interval(),
+                    tol,
+                    &CurveIntersectOptions::default(),
+                )?;
+                if !crossings.as_slice().is_empty() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// Not the fork's (#22144): per sheet face, the faces its round rolls on. A round is the
@@ -589,6 +712,7 @@ fn restore_geometry_owners(b: &mut Brep, built: &GeometryOwners) -> Result<()> {
 
 /// What the refusals say.
 const NOT_UPRIGHT: &str = "Fillet Error: a boss inside a round's band, kept, whose walls are not upright to a planar face it stands on (its walls continued are not built yet)";
+const ON_CURVED_FACE: &str = "Fillet Error: a boss inside a round's band, kept, standing on a curved face (its walls continued down a curved face are not built yet)";
 const NO_ROUND: &str = "Fillet Error: a kept boss's wall continued down meets no round";
 const NOT_CLOSED: &str = "Fillet Error: a round kept round a feature does not close on the body (its rails and creases enclose no part of it)";
 const NOT_SEWN: &str =
@@ -599,6 +723,13 @@ impl FilletSession<'_> {
     fn not_upright(&mut self) -> SolidError {
         self.note_keep_refusal(FilletErrorType::NotExact, NOT_UPRIGHT);
         not_built(KeepStop::WallsNotUpright)
+    }
+
+    /// Not the fork's (#26006): the refusal of a kept boss on a curved face that a round
+    /// reaches.
+    fn boss_on_curved_face(&mut self) -> SolidError {
+        self.note_keep_refusal(FilletErrorType::NotExact, ON_CURVED_FACE);
+        not_built(KeepStop::BossOnCurvedFace)
     }
 
     /// The fork's `SmFilletExecutive::KeepFeaturesInBands` (`eb883ad`): trim the rounds in place
@@ -809,9 +940,11 @@ impl FilletSession<'_> {
                         support,
                         rim_curves,
                         boss,
+                        on_curved_face: false,
                         walls,
                         creases: Vec::new(),
                         tilted_walls: Vec::new(),
+                        upright_by_angle: false,
                     });
                     continue;
                 }
@@ -820,47 +953,38 @@ impl FilletSession<'_> {
                 let support_surface = face::p2::surface(self.objects.target, support)?
                     .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
                 let frame = plane_of(k, support_surface)?;
-                let mut is_upright = frame.is_some();
                 let (at, normal) = frame.map_or((Point3::ZERO, Vec3::ZERO), |p| (p.origin, p.z));
-                for &wall in &walls {
-                    if is_upright {
-                        is_upright = upright(k, self.objects.target, wall, normal, ang_tol)?;
-                    }
-                }
-                let first_wall = *walls.first().ok_or_else(|| {
-                    null_defect(
-                        "a feature has no wall: its rim is not empty, and each rim edge \
-                             between two faces gives the wall across it from the support face",
-                    )
-                })?;
-                let in_wall =
-                    face::p2::calculate_an_internal_point(k, self.objects.target, first_wall)?;
-                let up = if (in_wall - at).dot(normal) >= 0.0 {
-                    normal
-                } else {
-                    -normal
-                };
                 if frame.is_none() {
                     // no plane to continue the walls along: judged below, only if the band
-                    // reaches it
+                    // reaches it (its own walls kept to find whether the round crosses them)
                     features.push(Feature {
                         support,
                         rim_curves,
                         boss,
+                        on_curved_face: true,
                         walls: Vec::new(),
                         creases: Vec::new(),
-                        tilted_walls: Vec::new(),
+                        tilted_walls: walls,
+                        upright_by_angle: false,
                     });
                     continue;
                 }
-                // leaning walls: the footprint is swept all the same, to find whether the band
-                // takes the ground under it; the walls themselves are judged after
-                let leaning = if is_upright { Vec::new() } else { walls };
+                let up = rising(k, self.objects.target, &rim, support, normal)?;
                 let mut depth = 0.0;
                 for &corner in &corners {
                     depth = smos_max(depth, (at - corner).dot(up));
                 }
                 depth += sheet_size;
+                // upright: every wall's lean moves its continuation, `depth` long, by no more
+                // than the tolerance ([`lean`])
+                let mut most: f64 = 0.0;
+                for &wall in &walls {
+                    most = most.max(lean(k, self.objects.target, wall, normal)?);
+                }
+                let is_upright = leans_within(most, depth, tol);
+                // leaning walls: the footprint is swept all the same, to find whether the band
+                // takes the ground under it; the walls themselves are judged after
+                let leaning = if is_upright { Vec::new() } else { walls };
                 // Each rim curve swept in two halves: every continued wall a patch whose crease
                 // with the round runs from one of its sides to the other (a closed rim swept
                 // whole is a tube, which its crease would go round).
@@ -886,9 +1010,11 @@ impl FilletSession<'_> {
                     support,
                     rim_curves,
                     boss,
+                    on_curved_face: false,
                     walls: swept,
                     creases: Vec::new(),
                     tilted_walls: leaning,
+                    upright_by_angle: most <= ang_tol,
                 });
             }
         }
@@ -916,24 +1042,40 @@ impl FilletSession<'_> {
             CurveOnClassifyCache::default(),
         );
         for feature in &mut features {
-            if feature.boss && feature.walls.is_empty() {
-                // a boss whose walls aren't upright: reached when its footprint's rim crosses a
-                // sheet face's box
+            if feature.on_curved_face {
+                // A boss on a curved face: its walls can't be continued down, so it is refused
+                // where a round reaches it. The boxes first: a sheet face whose box misses the
+                // footprint's rim's leaves it. Then exactly (#26006): a box can span the rim
+                // with its face well clear of it (a groove's end arc chamfered round the
+                // island's end), so the face reaches the footprint only where it touches the rim
+                // or its rail crosses it; or, the footprint inside the band, where the round
+                // crosses the boss's own walls (`tilted_walls`, below).
                 let mut rim_box = Extent3d::default();
+                let mut rim_points = Vec::new();
                 for rim_curve in &feature.rim_curves {
                     let ivl = rim_curve.natural_interval();
                     for j in 0..=8u32 {
-                        rim_box.add_point(
-                            rim_curve.evaluate_point(k, ivl.evaluate(f64::from(j) / 8.0))?,
-                        );
+                        let p = rim_curve.evaluate_point(k, ivl.evaluate(f64::from(j) / 8.0))?;
+                        rim_box.add_point(p);
+                        rim_points.push(p);
                     }
                 }
-                if sheet_boxes.iter().zip(&sheet_faces).any(|(b, &f)| {
-                    reaches(reach, f, feature.support) && !b.are_disjoint(&rim_box, on_tol)
-                }) {
-                    return Err(self.not_upright());
+                for (b, &f) in sheet_boxes.iter().zip(&sheet_faces) {
+                    if !reaches(reach, f, feature.support) || b.are_disjoint(&rim_box, on_tol) {
+                        continue;
+                    }
+                    let footprint = Footprint {
+                        target: &*self.objects.target,
+                        support: feature.support,
+                        rim_curves: &feature.rim_curves,
+                        rim_points: &rim_points,
+                    };
+                    if footprint.reached_by(k, sheet, f, on_tol)? {
+                        return Err(self.boss_on_curved_face());
+                    }
                 }
-                continue;
+                // on to its own walls, whatever the rim's box: a round can cross a wall above
+                // the rim with its box clear of the rim's (each wall's box is tested there)
             }
             for wall in feature.walls.clone() {
                 let (copy, body, wall_cache) = if feature.boss {
@@ -996,8 +1138,15 @@ impl FilletSession<'_> {
             // ground under its footprint (the walls continued straight down meet the round) it
             // is refused; clear of the band it is refused only if the round crosses one of its
             // own walls, a crease piece lying in both faces.
-            if !feature.tilted_walls.is_empty() {
-                let refuse = |this: &mut Self| this.not_upright();
+            if !feature.tilted_walls.is_empty() && !feature.upright_by_angle {
+                let on_curved_face = feature.on_curved_face;
+                let refuse = |this: &mut Self| {
+                    if on_curved_face {
+                        this.boss_on_curved_face()
+                    } else {
+                        this.not_upright()
+                    }
+                };
                 if !feature.creases.is_empty() {
                     return Err(refuse(self));
                 }
@@ -1296,5 +1445,73 @@ impl FilletSession<'_> {
             reason: None,
             comment,
         });
+    }
+}
+
+#[cfg(test)]
+mod lean_tests {
+    use super::*;
+    use crate::kernel::KernelOptions;
+    use crate::math::det;
+    use crate::primitive::api_curves::create_line_segment;
+    use crate::sweep::api_brep::create_taper_extrude;
+
+    /// The square [-10, 10]² extruded `h` up z, its walls drafted in by `deg`.
+    fn drafted_block(k: &mut Kernel, h: f64, deg: f64) -> Brep {
+        let pts = [(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)];
+        let curves: Vec<Curve> = (0..4)
+            .map(|i| {
+                let (a, b) = (pts[i], pts[(i + 1) % 4]);
+                Curve::from(
+                    create_line_segment(Vec3::new(a.0, a.1, 0.0), Vec3::new(b.0, b.1, 0.0))
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        create_taper_extrude(k, &refs, h, deg, 3, false).unwrap()
+    }
+
+    #[test]
+    fn a_tall_wall_leaning_a_third_of_a_degree_is_not_upright_and_a_short_one_within_tolerance_is()
+    {
+        let mut k = Kernel::new(&KernelOptions::default());
+        let tol = 1.0e-5;
+        // A wall 1000 tall drafted 0.3 degrees: its normal is off square to z by sin 0.3 degrees,
+        // so carried 1000 down it stands 1000 sin 0.3 deg = 5.236 off its own continuation.
+        let s = det::sin(0.3_f64.to_radians());
+        let tall = drafted_block(&mut k, 1000.0, 0.3);
+        let faces: Vec<FaceId> = tall.faces().ids().collect();
+        let mut seen = 0;
+        for f in faces {
+            let off = lean(&k, &tall, f, Vec3::Z).unwrap();
+            if off > 0.5 {
+                continue; // a cap
+            }
+            seen += 1;
+            assert!((off - s).abs() < 1e-9, "{off} against {s}");
+            // the fork's half-degree test took it as upright; over its height it is not
+            assert!(off <= det::sin(0.5_f64.to_radians()));
+            assert!(!leans_within(off, 1000.0, tol));
+        }
+        assert_eq!(seen, 4);
+        // Its geometry is where the draft puts it: the top square's corner at
+        // 10 - 1000 tan 0.3 deg = 4.764 (nothing snapped it upright).
+        let corner = 10.0 - 1000.0 * det::tan(0.3_f64.to_radians());
+        assert!(tall.vertex_list().iter().any(|&v| {
+            let p = tall.vertex(v).unwrap().point;
+            (p - Point3::new(corner, corner, 1000.0)).length() < 1e-6
+        }));
+        // A wall 1 tall leaning by under the tolerance over its height (9e-6 at the top): still
+        // upright.
+        let lateral = 0.9 * tol;
+        let short = drafted_block(&mut k, 1.0, det::atan(lateral).to_degrees());
+        for f in short.faces().ids() {
+            let off = lean(&k, &short, f, Vec3::Z).unwrap();
+            if off > 0.5 {
+                continue;
+            }
+            assert!(leans_within(off, 1.0, tol), "{off}");
+        }
     }
 }

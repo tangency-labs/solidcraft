@@ -6,15 +6,14 @@
 //! had when the field was made (see [`SurfaceSheet::perforation_holes`]). On a flat panel it is a
 //! cylinder through the thickness; a bend made after the field runs through it and bends it with
 //! the sheet; a hole on a tab a cut left of a zone rides flat with the tab's panel. What each hole
-//! takes out, and which go into the solid, is solidcore's ([`solidcraft_develop::hole_masses`],
-//! [`solidcraft_develop::cut_holes`]): here the sheet's panels, their material in the flat and its
+//! takes out, and which go into the solid, is solidcore's ([`solidcraft_feature_sheet_metal::hole_masses`],
+//! [`solidcraft_feature_sheet_metal::cut_holes`]): here the sheet's panels, their material in the flat and its
 //! bends' zones are gathered for it, and its refusals are worded.
 
 use std::collections::HashSet;
 
-use solidcore_record::{Loop2, Region2, Vec2};
-use solidcraft_develop::prelude::*;
-use solidcraft_develop::{Development, HoleBend, HoleMass, HolePanel, HoleRefusal, Surface};
+use cad_values::{Loop2, Region2, Vec2};
+use solidcraft_feature_sheet_metal::{Development, HoleBend, HoleMass, HolePanel, HoleRefusal, Surface};
 
 use crate::{DocError, Result, SurfaceSheet};
 
@@ -41,7 +40,7 @@ pub(crate) struct ModelledHole {
 
 /// The holes of `sk`'s fields that go into its solid (#732), in the flat of `dev`: each hole of a
 /// field cut into the solid that lies in a flat panel's material clear of every bend's zone
-/// (solidcore's [`solidcraft_develop::cut_holes`] says which). One on a loose piece stays out, as
+/// (solidcore's [`solidcraft_feature_sheet_metal::cut_holes`] says which). One on a loose piece stays out, as
 /// one on a bend does: the solid adds the piece whole after its panels. Refused: holes of two such
 /// fields that meet, and one that meets a region of `keep_out` (a bead's footprint).
 pub(crate) fn modelled_holes(sk: &SurfaceSheet, dev: &Development, keep_out: &[Region2]) -> Result<Vec<ModelledHole>> {
@@ -51,7 +50,7 @@ pub(crate) fn modelled_holes(sk: &SurfaceSheet, dev: &Development, keep_out: &[R
     let holes = flat_holes(sk);
     let (panels, material, bends) = hole_sheet(sk, dev, false)?;
     let asked: Vec<((Vec2, f64), u64, bool)> = holes.iter().map(|h| ((h.centre, h.radius), h.feature, h.model)).collect();
-    let on = solidcraft_develop::cut_holes(&panels, &material, &bends, &asked, keep_out).map_err(|r| refused(sk, r))?;
+    let on = solidcraft_feature_sheet_metal::cut_holes(&panels, &material, &bends, &asked, keep_out).map_err(|r| refused(sk, r))?;
     let n = on.iter().filter(|p| p.is_some()).count();
     if n > MAX_CUT_HOLES {
         return Err(DocError::Invalid(format!(
@@ -198,18 +197,46 @@ pub(crate) fn hole_masses(sk: &SurfaceSheet) -> Result<Vec<HoleMass>> {
     let circles: Vec<(Vec2, f64)> = holes.iter().map(|h| (h.centre, h.radius)).collect();
     // Laid out flat, the flat is one plane, the sheet's own flat frame (never a panel's, which a
     // cut can take away): every hole is a cylinder through it.
-    let Some(dev) = dev.filter(|_| !sk.unfolded) else {
-        return solidcraft_develop::flat_hole_masses(&sk.flat, &circles, t).map_err(|r| refused(sk, r));
+    let masses = match dev.filter(|_| !sk.unfolded) {
+        None => solidcraft_feature_sheet_metal::flat_hole_masses(&sk.flat, &circles, t),
+        Some(dev) => {
+            let (panels, material, bends) = hole_sheet(sk, &dev, true)?;
+            solidcraft_feature_sheet_metal::hole_masses(&panels, &material, &bends, &circles, t)
+        }
     };
-    let (panels, material, bends) = hole_sheet(sk, &dev, true)?;
-    solidcraft_develop::hole_masses(&panels, &material, &bends, &circles, t).map_err(|r| refused(sk, r))
+    scaled(sk, masses.map_err(|r| refused(sk, r))?)
+}
+
+/// `masses`, scaled as Scale scaled the body since the sheet built it (see
+/// [`SurfaceSheet::scaled`]). Refused: factors that differ, which turn a hole's round wall into
+/// one with no exact area.
+fn scaled(sk: &SurfaceSheet, mut masses: Vec<HoleMass>) -> Result<Vec<HoleMass>> {
+    // Holes cut into the solid were scaled with it: nothing is left to scale or refuse.
+    let Some(m) = sk.scaled.as_ref().filter(|_| !masses.is_empty()) else { return Ok(masses) };
+    let k = m[0][0];
+    let uniform = k.is_finite() && k > 0.0 && (0..3).all(|c| (0..3).all(|r| (m[c][r] - if c == r { k } else { 0.0 }).abs() <= 1e-9 * k));
+    if !uniform {
+        return Err(DocError::Invalid(format!(
+            "not supported yet: perforation physical properties of `{}` under a scale whose factors differ",
+            sk.body
+        )));
+    }
+    for h in &mut masses {
+        h.centroid = crate::apply_point(m, h.centroid);
+        h.volume *= k * k * k;
+        h.area *= k * k;
+        for value in h.inertia.iter_mut().flatten() {
+            *value *= k * k * k * k * k;
+        }
+    }
+    Ok(masses)
 }
 
 #[cfg(test)]
 mod tests {
     use std::f64::consts::PI;
 
-    use solidcore_record::{Plane, Vec3};
+    use cad_values::{Plane, Vec3};
     use solidcraft_geom::prelude::*;
     use solidcraft_kernel::{BoolOp, boolean, extrude};
 
@@ -267,7 +294,7 @@ mod tests {
         let conv =
             convert_surfaces(&mb, &|_| Ok(rule), &[Vec3::new(0.0, 0.0, 50.0)], SheetFaces::Sheet { face: None, skip: &[] }, &[], false, &IDENTITY)
                 .unwrap();
-        let (mut sheet, _) = SurfaceSheet::converted("PerfBracket", "T1", &conv, 1).unwrap();
+        let (mut sheet, _) = SurfaceSheet::converted("PerfBracket", "T1", &conv, 1, &crate::naming::face_names(&mb)).unwrap();
         let perf =
             SheetPerforation { feature: 10, diameter: 4.0, pitch: 10.0, margin: 3.0, square: true, from_right: false, outline: None, model: false };
         sheet.perforation_joints.push((10, sheet.sheet.joints.len()));
@@ -305,7 +332,7 @@ mod tests {
             bend_relief: BendReliefShape::Rectangular,
         };
         let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::Sheet { face: None, skip: &[] }, &[], false, &IDENTITY).unwrap();
-        let (mut sheet, _) = SurfaceSheet::converted("Window", "T1", &conv, 1).unwrap();
+        let (mut sheet, _) = SurfaceSheet::converted("Window", "T1", &conv, 1, &crate::naming::face_names(&mb)).unwrap();
         // The loose piece in the panel's chart, 5 inside the window's edges.
         let window = sheet.sheet.panels[0].region.holes[0].segs.iter().map(|g| g.point_at(0.0)).collect::<Vec<_>>();
         let lo = window.iter().fold(Vec2::new(f64::MAX, f64::MAX), |m, p| Vec2::new(m.x.min(p.x), m.y.min(p.y)));
