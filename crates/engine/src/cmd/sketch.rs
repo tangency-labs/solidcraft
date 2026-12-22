@@ -790,7 +790,9 @@ fn shown_if_shrunk(
     solve_counts::record(Analysis::StatusOnly);
     let values = doc.param_values_with(live_driven).0;
     let rep = doc.solve_sketch_with_analysis(&values, &mut solved, &sk.driving_values(), None, Analysis::StatusOnly).ok()?;
-    (rep.keeps_orientation() && shrunk(sk, &solved).is_some() && !flung(sk, &solved)).then_some(solved)
+    // Its 3D curves are checked against the stored ones here: the edit's own check compares with
+    // the sketch it starts from, so a 3D curve this solve moved too far would pass it.
+    (rep.keeps_orientation() && shrunk(sk, &solved).is_some() && !flung(sk, &solved) && wire_collapse(sk, &solved).is_none()).then_some(solved)
 }
 
 /// An edit's solve outcome: with `strict`, a solve that fails or turns the sketch over is an
