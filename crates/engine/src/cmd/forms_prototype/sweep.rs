@@ -322,7 +322,7 @@ mod tests {
         // Four turns of twist in four segments along the path would turn each ring by more than
         // a whole turn from the one before, and the rings would lie where a smaller twist puts them.
         let twisted = refused(&mut s, json!({"sketch":profile,"path_sketch":path,"along":4,"twist":1440}));
-        assert!(twisted.contains("of less than a half turn from one ring to the next"), "{twisted}");
+        assert!(twisted.contains("must twist the profile by less than a half turn"), "{twisted}");
         // An open profile with a leg up a straight path: 10 up Z from the origin, then 10 along X.
         let elbow = sketched(&mut s, "XZ", "Elbow", &[("sketch.line", json!({"points":[[0,0],[0,-10],[10,-10]]}))]);
         let straight = sketched(&mut s, "XZ", "Straight", &[("sketch.line", json!({"points":[[0,0],[0,-30]]}))]);

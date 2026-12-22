@@ -507,7 +507,7 @@ fn a_twist_of_a_half_turn_or_more_from_one_ring_to_the_next_is_refused() {
     for twist in [180.0, -180.0, 180.0 - 1e-12, 190.0, 360.0, 540.0] {
         assert_eq!(
             refused(&square(), &path, twisted(twist, 1)),
-            Some(Refused::Settings),
+            Some(Refused::WideStep),
             "{twist}"
         );
     }
@@ -536,7 +536,7 @@ fn a_twist_of_a_half_turn_or_more_from_one_ring_to_the_next_is_refused() {
     for segments in [4, 8] {
         assert_eq!(
             refused(&square(), &path, twisted(1440.0, segments)),
-            Some(Refused::Settings),
+            Some(Refused::WideStep),
             "{segments}"
         );
     }
@@ -546,7 +546,7 @@ fn a_twist_of_a_half_turn_or_more_from_one_ring_to_the_next_is_refused() {
     let bent = right_angle();
     assert_eq!(
         refused(&square(), &bent, twisted(322.0, 2)),
-        Some(Refused::Settings)
+        Some(Refused::WideStep)
     );
     assert_eq!(refused(&square(), &bent, twisted(308.0, 2)), None);
     // Round a closed path the last ring turns on into the first. A rectangle with sides of 10,
@@ -569,7 +569,7 @@ fn a_twist_of_a_half_turn_or_more_from_one_ring_to_the_next_is_refused() {
     ];
     assert_eq!(
         refused(&across, &rectangle, twisted(720.0, 5)),
-        Some(Refused::Settings)
+        Some(Refused::WideStep)
     );
     assert_eq!(refused(&across, &rectangle, twisted(720.0, 6)), None);
 }

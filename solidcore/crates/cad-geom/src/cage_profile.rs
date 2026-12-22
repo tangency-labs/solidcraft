@@ -430,8 +430,9 @@ pub enum Refused {
     TwoPoles,
     /// With closed ends on a partial turn: a side of the closed profile lies on the axis.
     PoleCaps,
-    /// A step of the turn around the axis is a half turn or more: its two rings lie across the
-    /// axis from each other, or nearer the other way round.
+    /// A step of the turn around the axis, or of a sweep's twist from one ring to the next, is a
+    /// half turn or more: its two rings lie across the axis or the path from each other, or
+    /// nearer the other way round.
     WideStep,
     /// The controls near the axis did not settle.
     Settle,

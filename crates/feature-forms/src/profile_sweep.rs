@@ -102,9 +102,9 @@ fn refusal(refused: Refused) -> super::SubdivisionError {
         Refused::Settings => bad(&format!(
             "Form Sweep takes 1 to {MAX_SEGMENTS} segments around the profile (at least 3 for a closed one), 1 to {MAX_ALONG} along the path \
              (at least 3 for a closed one), a corner angle of 1 to 180 degrees, a twist of at most {MAX_TWIST} degrees either way \
-             and of less than a half turn from one ring to the next (a larger twist takes more segments along the path), \
              and an end scale of {MIN_SCALE} to {MAX_SCALE}"
         )),
+        Refused::WideStep => bad("each segment along the path must twist the profile by less than a half turn: use more segments along the path"),
         Refused::Source => bad("the profile has too many points for Form Sweep, or a point that is not finite or lies beyond 100000 mm"),
         Refused::Gap => bad("the profile's curves do not join end to end"),
         Refused::NotFlat => bad("a closed Form Sweep profile lies in one plane and encloses an area"),
@@ -241,7 +241,6 @@ mod tests {
                 message(wrong.validate()),
                 "subdivision: Form Sweep takes 1 to 256 segments around the profile (at least 3 for a closed one), 1 to 256 along the path \
                  (at least 3 for a closed one), a corner angle of 1 to 180 degrees, a twist of at most 1440 degrees either way \
-                 and of less than a half turn from one ring to the next (a larger twist takes more segments along the path), \
                  and an end scale of 0.01 to 100",
                 "{wrong:?}"
             );
@@ -314,7 +313,7 @@ mod tests {
         // on the path, and a whole turn in one would lose the twist; a third of a turn is taken.
         let one = |twist: f64| SweepSettings { segments: 4, along: 1, twist, ..Default::default() };
         for twist in [180.0, 360.0] {
-            assert!(square_on(&one(twist), &up).contains("of less than a half turn from one ring to the next"), "{twist}");
+            assert!(square_on(&one(twist), &up).contains("must twist the profile by less than a half turn"), "{twist}");
         }
         assert!(built(&one(120.0), &square(), &up).is_ok());
         // An open profile with a leg up the path: the strip between that leg's ends would lie in

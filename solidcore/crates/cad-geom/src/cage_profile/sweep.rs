@@ -593,7 +593,7 @@ pub fn swept(profile: &[Path], path: &[Path], sweep: &Sweep) -> Result<ProfileCa
         return Err(Refused::ClosedTwist);
     }
     if overtwisted(&stations, looped, sweep.twist) {
-        return Err(Refused::Settings);
+        return Err(Refused::WideStep);
     }
     let [_, _, heading] = facing;
     // A closed profile runs anticlockwise about the normal of its plane that points along the
