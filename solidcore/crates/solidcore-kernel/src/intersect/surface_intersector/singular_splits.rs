@@ -14,6 +14,7 @@
 //! | `singular_point` (private)         | (solidcore's: the split at the singular point) |
 //! | `move_end` (private)               | (solidcore's: the pieces end there) |
 //! | `uv_curve_in_domain` (private)     | (solidcore's: the moved UV curves proved in their domains) |
+//! | `runs_along_a_side` (private)      | (solidcore's: a piece along a side of its domain) |
 //! | `null_lines` (private), `branch_lines` (private) | (solidcore's: the branches at the singular point) |
 //! | `piece_branch`, `end_leg`, `put_control_point`, `turn_end`, `shift_end_leg`, `leave_along_branch` (private) | (solidcore's: each piece leaves it along its branch) |
 //!
@@ -45,9 +46,12 @@
 //! UV curve takes none of its control points out of its domain, or further out than it
 //! was, and a curve is kept split only when each moved UV curve is proved inside its domain
 //! as the trace takes it, enlarged by the trace's `uv_tol` (`uv_curve_in_domain`);
-//! otherwise it is put back. A moved piece's deviation is its 3D
-//! curve's: it does not cover how far each surface's image of its UV curve is from it
-//! (open: `docs/ssi.md` section 8, item 4).
+//! otherwise it is put back. A curve that turned from one branch onto the other, with a
+//! piece along a side of a domain (`runs_along_a_side`), whose UV curves were not proved
+//! there before the split is kept split all the same: it runs out by the trace's own error
+//! along that side, and putting it back would not bring it in. A moved piece's deviation is
+//! its 3D curve's: it does not cover how far each surface's image of its UV curve is from
+//! it (open: `docs/ssi.md` section 8, item 4).
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::{Curve, CurveKind};
@@ -870,6 +874,57 @@ fn spline_non_negative(
     Ok(true)
 }
 
+/// Whether the UV curve `c` on `srf` runs along one side of `domain` (solidcore's, not the
+/// fork's): at each of its knots and halfway between them, the surface's point is within `tol`
+/// of its point with the parameter that is constant on that side put onto it. `false` where a
+/// point does not evaluate.
+///
+/// # Errors
+///
+/// Those of the knots.
+fn runs_along_a_side(
+    k: &Kernel,
+    srf: &Surface,
+    c: &Curve,
+    domain: &Extent2d,
+    tol: f64,
+) -> Result<bool> {
+    let (knots, _) = c.knots(k, None)?;
+    let halves = knots.windows(2).filter_map(|w| match w {
+        [a, b] => Some(0.5 * (a + b)),
+        _ => None,
+    });
+    let mut points = Vec::new();
+    for t in knots.iter().copied().chain(halves) {
+        let Some(uv) = ignored(c.evaluate_point(k, t))? else {
+            return Ok(false);
+        };
+        let Some(p) = ignored(srf.evaluate_point(k, Point2::new(uv.x, uv.y)))? else {
+            return Ok(false);
+        };
+        points.push((uv, p));
+    }
+    let (lo, hi) = (domain.min(), domain.max());
+    'sides: for (in_u, side) in [(true, lo.x), (true, hi.x), (false, lo.y), (false, hi.y)] {
+        if !side.is_finite() {
+            continue;
+        }
+        for (uv, p) in &points {
+            let onto = if in_u {
+                Point2::new(side, uv.y)
+            } else {
+                Point2::new(uv.x, side)
+            };
+            match ignored(srf.evaluate_point(k, onto))? {
+                Some(q) if q.distance(*p) <= tol => {}
+                _ => continue 'sides,
+            }
+        }
+        return Ok(!points.is_empty());
+    }
+    Ok(false)
+}
+
 fn at(v: &[f64], i: usize) -> Result<f64> {
     v.get(i)
         .copied()
@@ -896,7 +951,9 @@ fn at(v: &[f64], i: usize) -> Result<f64> {
 /// whose first move failed. The UV curves' moves are held in `uv_domains` ([`move_end`]),
 /// and a curve one of whose moved UV curves is not proved inside its domain, enlarged by
 /// the trace's `uv_tol` (`EFF_ZERO (1 + max_dimension)`, [`uv_curve_in_domain`]), is left
-/// as it was too.
+/// as it was too, unless the trace turned there from one branch onto the other, one of its
+/// pieces runs along a side of a domain ([`runs_along_a_side`]) and its UV curves were not
+/// proved inside before the split either.
 ///
 /// # Errors
 ///
@@ -1162,9 +1219,33 @@ pub(crate) fn split_curves_at_singular_points(
             };
             Ok(uv_curve_in_domain(k, uv1, &dom1)? && uv_curve_in_domain(k, uv2, &dom2)?)
         };
-        ended = ended && inside(uv1_curves.get(ii), uv2_curves.get(ii))?;
-        for (_, uv1, uv2, ..) in &tails {
-            ended = ended && inside(Some(uv1), Some(uv2))?;
+        // Parents not proved inside themselves do not hold their pieces to it where the trace
+        // turned from one branch onto the other and one of the pieces runs along a side: it runs
+        // past the side by the trace's own error (1e-7 on a box's edge), a cut and the moves take
+        // no control point further out than it was, and putting such parents back would only
+        // bring back the bend from one branch onto the other
+        let mut held = true;
+        if ended
+            && tails.iter().any(|(_, _, _, _, lines, _)| lines.is_some())
+            && !inside(Some(&parent_uv1), Some(&parent_uv2))?
+        {
+            let leads = uv1_curves.get(ii).zip(uv2_curves.get(ii));
+            let pieces = leads.into_iter().chain(tails.iter().map(|t| (&t.1, &t.2)));
+            let [side1, side2] = uv_domains;
+            for (uv1, uv2) in pieces {
+                if runs_along_a_side(k, srf1, uv1, &side1, tol_3d)?
+                    || runs_along_a_side(k, srf2, uv2, &side2, tol_3d)?
+                {
+                    held = false;
+                    break;
+                }
+            }
+        }
+        if ended && held {
+            ended = inside(uv1_curves.get(ii), uv2_curves.get(ii))?;
+            for (_, uv1, uv2, ..) in &tails {
+                ended = ended && inside(Some(uv1), Some(uv2))?;
+            }
         }
         let deviation = deviations
             .get(ii)
