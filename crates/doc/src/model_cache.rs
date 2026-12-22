@@ -399,6 +399,7 @@ struct BodyKey {
     source_transform: [u64; 16],
     support_frame: Option<[[u64; 4]; 4]>,
     split_from: Option<String>,
+    separated_from: Option<(String, u64)>,
 }
 
 impl BodyKey {
@@ -427,6 +428,7 @@ impl BodyKey {
             source_transform,
             support_frame: b.support_frame.as_deref().map(|m| m.map(|col| col.map(f64::to_bits))),
             split_from: b.split_from.clone(),
+            separated_from: b.separated_from.clone(),
         }
     }
 }
@@ -608,6 +610,9 @@ impl Writer {
         }
         // A piece a feature split off a body names that body: a hole callout finds the lump a join
         // left of the hole's own body by it.
+        if let Some(from) = &b.separated_from {
+            r["separated_from"] = json!(from);
+        }
         if let Some(from) = &b.split_from {
             r["split_from"] = json!(from);
         }
@@ -1249,6 +1254,7 @@ impl SavedModel {
             // Older saved models keep none: their pieces read as bodies of their own until the
             // design is evaluated again.
             b.split_from = r.get("split_from").map(|v| text(Some(v))).transpose()?;
+            b.separated_from = r.get("separated_from").map(decode).transpose().map_err(|_| bad("saved model: separated parent"))?;
             if let Some(record) = r.get("round_member") {
                 let data: crate::frame_cope::RoundMember = decode(record).map_err(|_| bad("saved model: round member"))?;
                 data.validate()?;
@@ -1383,7 +1389,12 @@ impl SavedModel {
         // Each reference to a body clones its names, so long ones count by the 64 bytes.
         let mut body_weight = vec![0usize];
         for b in &model_bodies {
-            let text = [Some(b.name.len()), b.source_name.as_ref().map(|s| s.len()), b.split_from.as_ref().map(|s| s.len())];
+            let text = [
+                Some(b.name.len()),
+                b.source_name.as_ref().map(|s| s.len()),
+                b.split_from.as_ref().map(|s| s.len()),
+                b.separated_from.as_ref().map(|(s, _)| s.len()),
+            ];
             let w = text.into_iter().flatten().fold(0usize, usize::saturating_add) / 64;
             body_weight.push(body_weight.last().copied().unwrap_or(0).saturating_add(w));
         }
@@ -1483,6 +1494,7 @@ impl SavedModel {
                     }
                     None => BTreeMap::new(),
                 },
+                net_sheets: Default::default(),
                 origin_frames: origin_frames.clone(),
                 origin_failures: Default::default(),
                 bodies: ids("bodies", model_bodies.len())?.into_iter().filter_map(|i| model_bodies.get(i).cloned()).collect(),
@@ -2615,6 +2627,7 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
         | FeatureKind::SurfaceBlend { .. }
         | FeatureKind::SurfaceBoundary { .. }
         | FeatureKind::SurfaceNetwork { .. }
+        | FeatureKind::SurfaceFromNet { .. }
         // Its flat sheets are planar patches (`kernel::patch_region`), sewn.
         | FeatureKind::SurfaceMidsurface { .. } => Some(Family::Make),
         FeatureKind::Unstitch { .. } | FeatureKind::SurfaceUntrim { .. } | FeatureKind::SurfaceTrim { .. } | FeatureKind::Split { .. } => {

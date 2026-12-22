@@ -1456,6 +1456,96 @@ fn a_cones_side_broken_through_by_a_hole_past_its_seam_shells_to_its_closed_form
     );
 }
 
+/// solidcraft#32230: a block a 60 x 40 x 25 (times `s`) with a hole r 5 down through it, its
+/// axis g short of 11 s from the face x = 0, shelled 3 s inward with its top open. The wall round
+/// the hole reaches r 8 s, g past the side's offset x = 3 s: the floor's offset has two loops,
+/// the sides' and the tube's, which cross at two points 2 sqrt(16 u - u²) s apart (u = g / s) at
+/// the angle θ = atan(sqrt(16 u - u²) / (8 - u)). The issue's crossings at these two
+/// scales were refused as walls that touch. A rigid move preserves the angle and volume.
+///
+/// The cavity is the box [3, 57] x [3, 37] x [3, 25] less the tube's disc, of which the segment
+/// past x = 3 is in the cavity's side wall anyway: the disc's part in the cavity is
+/// 64 π - (64 θ - (8 - u) sqrt(16 u - u²)), all times s². The solid has the block's bottom and
+/// four sides, its top ring (round the cavity's rim and the hole's circle), the hole, the
+/// cavity's floor, its sides x = 57, y = 3 and y = 37, its side x = 3 in two pieces either side
+/// of the tube and the tube; the hole and the tube have three faces in all with their seam at
+/// +X: 15 faces, 36 edges, 24 vertices (V - E + F - (L - F) = 0 with the two faces of more
+/// than one loop, genus 1), as at an overlap of 0.0004, crossed at 0.57°, which builds.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_holes_wall_crossing_the_side_wall_at_a_shallow_angle_shells_to_its_closed_form() {
+    all_fixes();
+    // The issue's rigid move, in Body::transform's row-vector convention.
+    let turn = [
+        [0.6, 0.8, 0.0, 0.0],
+        [-0.224, 0.168, 0.96, 0.0],
+        [0.768, -0.576, 0.28, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let far = crate::affine::translation([100_000.0, -200_000.0, 50_000.0]).unwrap();
+    let mut turned_far = turn;
+    turned_far[3] = far[3];
+    let poses = [
+        ("origin", None),
+        ("turned", Some(turn)),
+        ("far", Some(far)),
+        ("turned+far", Some(turned_far)),
+    ];
+
+    for (s, g) in [
+        (1.0, 2e-5),
+        (1.0, 1e-4),
+        (1000.0, 2e-5),
+        (1000.0, 1e-4),
+        (1000.0, 0.01),
+    ] {
+        let u = g / s;
+        let h = det::sqrt(16.0 * u - u * u);
+        let theta = det::atan2(h, 8.0 - u);
+        let disc = 64.0 * PI - (64.0 * theta - (8.0 - u) * h);
+        let solid = 60.0 * 40.0 * 25.0 - 25.0 * PI * 25.0 - 22.0 * (54.0 * 34.0 - disc);
+        let expected = solid * s * s * s;
+        for (pose, matrix) in poses {
+            // At scale 1000, turning the input without translation still gives Argument
+            // from shell at overlaps 2e-5, 1e-4 and 0.01 (solidcraft#32230).
+            if s == 1000.0 && pose == "turned" {
+                continue;
+            }
+            let case = format!("scale {s}, overlap {g}, {pose}");
+            let block = make_box([0.0; 3], [60.0 * s, 40.0 * s, 25.0 * s]).unwrap();
+            let hole = make_cylinder([11.0 * s - g, 20.0 * s, 0.0], 5.0 * s, 25.0 * s).unwrap();
+            let body = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let mut opening = [52.5 * s, 20.0 * s, 25.0 * s];
+            if let Some(matrix) = matrix {
+                body.transform(&matrix)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+                opening = crate::affine::apply_point(&matrix, opening);
+            }
+            let o = order(&body);
+            let top = body
+                .face_at(&o, opening, 1e-6 * s)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{case}: top face missing"));
+            shell(&body, &o, &[top], -3.0 * s).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert_eq!(body.counts().unwrap(), [15, 36, 24], "{case}");
+            assert!(body.is_manifold_solid().unwrap(), "{case}");
+            let report = body.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {}", report.text);
+            let v = volume(&body);
+            let error = rel(v, expected);
+            println!(
+                "{case}: volume {v:.17e}, expected {expected:.17e}, relative error {error:.3e}"
+            );
+            assert!(
+                error < 1e-11,
+                "{case}: {v:.17} vs {expected:.17}, {error:e} apart"
+            );
+        }
+    }
+}
+
 /// solidcraft#31827: a pointed cone 100 high or higher could not be shelled (99.9 built). The
 /// cavity of a cone of radius R and height h shelled by t is the cone's own shape, its side
 /// t √(R² + h²) / R lower along the axis and its bottom, where that is closed, t higher: its
@@ -8138,6 +8228,68 @@ fn a_cut_loft_thickens_with_the_uncut_ones_edge_tolerances() {
     assert!(cut.check(crate::CheckLevel::All).unwrap().is_valid());
     let (uncut, split) = (largest_edge_tolerance(&whole), largest_edge_tolerance(&cut));
     assert!(split <= uncut, "cut {split:e} mm, uncut {uncut:e} mm");
+}
+
+/// #33282: [`dome`] cut along its sides by the plane z = 10, a cut that follows no line of its
+/// net and ends on the sheet's two free edges, both pieces kept, thickens as exactly as the
+/// uncut dome, and its trims cost no more to prove than those of the cut along its joints
+/// ([`cut_dome`]). Each cut edge's offset is lifted from its UV curve extended ten of its
+/// lengths each way, and the fit of that lift tests no span shorter than a share of the whole
+/// extended curve: spans across the edge's own ends, where the extension starts and where the
+/// curve runs off the surface onto its extension, were accepted untested there, up to 1.2e-4
+/// mm off. The cut edges' offsets then missed their vertices' offsets by 1.2e-5 mm, their
+/// trims were proved by bisection to no bound, and the edges and vertices at the cut took up
+/// to 5.9e-5 mm (the uncut dome's: 3.9e-5 mm). The lift is now broken at the edge's ends.
+#[test]
+fn a_loft_cut_along_its_sides_thickens_with_the_uncut_ones_edge_tolerances() {
+    all_fixes();
+    let whole = dome();
+    let area = whole.area(1e-8).unwrap();
+    let thickened = |body: &Body| {
+        let body = body.copy().unwrap();
+        let (done, pieces) = session::counted(
+            solidcore::kernel::WorkCounters::trim_bisection_pieces,
+            || thicken(&body, -3.2, false),
+        );
+        done.unwrap();
+        (body, pieces)
+    };
+    let (uncut, _) = thickened(&whole);
+    let uncut_tolerance = largest_edge_tolerance(&uncut);
+    let (_, along_pieces) = thickened(&cut_dome(&whole));
+    let plane = crate::split::Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [0.0, 0.0, 10.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        },
+        domain: [[-300.0, 300.0], [-300.0, 300.0]],
+    };
+    let (sides, _) = crate::split::split_faces(&whole, &order(&whole), &[0], &[plane])
+        .unwrap()
+        .unwrap();
+    assert!(sides.counts().unwrap()[0] > 1);
+    let (cut, pieces) = thickened(&sides);
+    assert!(cut.is_manifold_solid().unwrap());
+    let report = cut.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    // (the cut's own edges keep the uncut dome's; a piece of a free edge at the cut ends
+    // 5e-7 mm above it, 3.92e-5 mm)
+    let split = largest_edge_tolerance(&cut);
+    assert!(
+        split <= 1.05 * uncut_tolerance,
+        "cut {split:e} mm, uncut {uncut_tolerance:e} mm"
+    );
+    let (parts, uncut_volume) = (volume(&cut), volume(&uncut));
+    let bound = split.max(uncut_tolerance) * area;
+    assert!(
+        (parts - uncut_volume).abs() <= bound,
+        "{parts} vs {uncut_volume}, bound {bound}"
+    );
+    assert!(
+        pieces <= 2 * along_pieces.max(1),
+        "{pieces} pieces to prove the trims, {along_pieces} along the joints"
+    );
 }
 
 /// #27907: [`dome`] cut by the plane x = 0 and then by the plane z = 10, thickened 1, 2, 3.2

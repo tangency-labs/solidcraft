@@ -403,11 +403,11 @@ mod test_support {
             for clipped in &out.shapes {
                 crate::test_support::each_shape(&clipped.shape, &mut |shape| {
                     if let egui::Shape::Callback(callback) = shape
-                        && let Some(callback) = callback.callback.downcast_ref::<egui_wgpu::Callback>()
+                        && let Some(picture) = solidcraft_viewport_egui::picture(&callback.callback)
                     {
-                        self.product_highlight_callbacks +=
-                            usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ProductHighlightCallback>().is_some());
-                        self.viewport_callbacks += usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>().is_some());
+                        use solidcraft_viewport_egui::PictureKind;
+                        self.product_highlight_callbacks += usize::from(picture.kind == PictureKind::ProductHighlight);
+                        self.viewport_callbacks += usize::from(picture.kind == PictureKind::Viewport);
                     }
                 });
             }
