@@ -4970,7 +4970,7 @@ pub struct CanvasPanel {
     pub points: Vec<[f64; 2]>,
     /// Trace Region: how far a colour may differ from the clicked one (percent, 0 to 100).
     pub tolerance: f64,
-    /// Trace Region: Transient selection state, with one shared tolerance in the interactive card.
+    /// Trace Region: the card shares one tolerance by default and can edit each region separately.
     pub(crate) trace_state: crate::browser_canvas::TraceState,
     /// Undo depth when the panel opened.
     pub(crate) depth: usize,

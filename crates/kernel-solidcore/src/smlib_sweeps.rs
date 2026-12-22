@@ -388,6 +388,9 @@ mod imp {
         {
             return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
         }
+        // Valid by construction, its SMLib form the one every later operation takes: a blend of it
+        // takes it as checked instead of running the check this step skipped (check-once).
+        crate::validation::know(&body, |k| k.constructed = true);
         Ok(body)
     }
 
