@@ -880,13 +880,24 @@ pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> 
 /// # Errors
 /// The kernel's refusal (a solid, surfaces that don't meet, a point to keep on the cut).
 pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
+    mutual_trim_noted(a, b, keep_a, keep_b, extend).map(|(ta, tb, _)| (ta, tb))
+}
+
+/// [`mutual_trim`] with solidcore's note where a surface grown to meet the other is grown at one
+/// side only, though another side of it stops short of a line the other is cut along too
+/// (`solidcraft_kernel_solidcore::mutual_trim_noted`), for the feature to show as its warning.
+/// A held kernel's trim has no note.
+///
+/// # Errors
+/// As [`mutual_trim`].
+pub fn mutual_trim_noted(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body, Option<String>)> {
     if let Some(made) = held_mutual_trim(a, b, keep_a, keep_b, extend) {
-        return made;
+        return made.map(|(ta, tb)| (ta, tb, None));
     }
     match which(OpKind::Split) {
-        Which::Solidcore => {
-            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim(a, b, keep_a, keep_b, extend))
-        }
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || {
+            solidcraft_kernel_solidcore::mutual_trim_noted(a, b, keep_a, keep_b, extend)
+        }),
     }
 }
 

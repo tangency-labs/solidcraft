@@ -352,7 +352,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // mitre, which carries that edge on through them: the edge is not rounded.
             let round =
                 |body: &kernel::Body, seams: &[Vec<Vec3>]| Ok(kernel::fillet_removing(body, &seams.concat(), r, kernel::FilletTurn::Mitre)?.0);
-            round_seam(doc, st, f, [a, b], *trim, *extend, &round)
+            round_seam(doc, st, f, [a, b], *trim, *extend, &round, warning)
         }
         FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, flip, trim, extend } => {
             let d = val(vals, distance, Kind::Length)?;
@@ -366,7 +366,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 super::chamfer_with(vals, body, &seams.concat(), d, distance2, angle, *flip)
             };
-            round_seam(doc, st, f, [a, b], *trim, *extend, &bevel)
+            round_seam(doc, st, f, [a, b], *trim, *extend, &bevel, warning)
         }
         FeatureKind::SurfaceTrim {
             body,
@@ -396,9 +396,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         .map(|n| &**n)
                         .zip(picks_with.iter().map(Vec::as_slice).chain(std::iter::repeat(&[][..])))
                         .collect();
-                    return several_trim(doc, st, i, &picks, &others, *stitch, *extend);
+                    return several_trim(doc, st, i, &picks, &others, *stitch, *extend, warning);
                 }
-                return mutual_trim(doc, st, i, other, keeps, &crate::plain(keep_with), *stitch, *extend);
+                return mutual_trim(doc, st, i, other, keeps, &crate::plain(keep_with), *stitch, *extend, warning);
             }
             // A tool face, a cutting sheet and curves are read where they are shown from this
             // feature's component, so the sheet is cut there too (with its points to keep), and
@@ -1955,6 +1955,7 @@ fn round_seam(
     trim: FilletTrim,
     extend: bool,
     round: SeamBlend<'_>,
+    warning: &mut Option<String>,
 ) -> Result<()> {
     let solid = |x: &FaceAt| st.bodies.iter().find(|m| m.name == x.body.0).is_some_and(|m| !m.body.is_surface());
     match (solid(a), solid(b)) {
@@ -1963,13 +1964,13 @@ fn round_seam(
                 "Surface Fillet and Chamfer: both bodies are solids: one of the two must be a surface body (use Fillet for a solid's edges)".into(),
             ));
         }
-        (true, false) => return round_to_solid_face(doc, st, f, b, a, trim, extend, round),
-        (false, true) => return round_to_solid_face(doc, st, f, a, b, trim, extend, round),
+        (true, false) => return round_to_solid_face(doc, st, f, b, a, trim, extend, round, warning),
+        (false, true) => return round_to_solid_face(doc, st, f, a, b, trim, extend, round, warning),
         (false, false) => {}
     }
     let i = st.bodies.iter().position(|x| x.name == a.body.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", a.body)))?;
     let before = (trim != FilletTrim::Both).then(|| st.clone());
-    mutual_trim(doc, st, i, &b.body.0, kernel::TrimKeep::Side(a.point.0), &[b.point.0], true, extend)?;
+    mutual_trim(doc, st, i, &b.body.0, kernel::TrimKeep::Side(a.point.0), &[b.point.0], true, extend, warning)?;
     // The second body is gone now, so the sewn one may have moved down: find it again by its name.
     let sewn_at = st.bodies.iter().position(|x| x.name == a.body.0).ok_or_else(|| DocError::Invalid("the sewn body is missing".into()))?;
     let Some(sewn) = st.bodies.get(sewn_at).cloned() else { return Err(DocError::Invalid("body".into())) };
@@ -2180,6 +2181,7 @@ fn round_to_solid_face(
     trim: FilletTrim,
     extend: bool,
     round: SeamBlend<'_>,
+    warning: &mut Option<String>,
 ) -> Result<()> {
     let i = st.bodies.iter().position(|x| x.name == sheet.body.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", sheet.body)))?;
     let Some(sb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
@@ -2200,7 +2202,9 @@ fn round_to_solid_face(
         kernel::copy_faces(&solid_shown.body, &[solid.point.0])?
     };
     let face = Traced::step(face, &[&solid_shown]);
-    let (ts, tf) = kernel::mutual_trim(&sb.body, &face.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
+    let (ts, tf, note) =
+        kernel::mutual_trim_noted(&sb.body, &face.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
+    note_once(warning, note);
     let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[&face]));
     // Sewn along whole edges, every cut edge is sewn to the other's along all its length. A
     // surface narrower or wider than the face leaves part of the longer cut edge free (the
@@ -2242,6 +2246,7 @@ fn mutual_trim(
     keep_with: &[Vec3],
     stitch: bool,
     extend: bool,
+    warning: &mut Option<String>,
 ) -> Result<()> {
     let j = st.bodies.iter().position(|b| b.name == other).ok_or_else(|| DocError::Unknown(format!("body `{other}`")))?;
     if i == j {
@@ -2260,7 +2265,8 @@ fn mutual_trim(
         Some(m) => Traced::step(kernel::transform_matrix(&b.body, m)?, &[&b.traced()]),
         None => b.traced(),
     };
-    let (ta, tb) = kernel::mutual_trim(&a.body, &shown.body, keeps, keeps_with, extend)?;
+    let (ta, tb, note) = kernel::mutual_trim_noted(&a.body, &shown.body, keeps, keeps_with, extend)?;
+    note_once(warning, note);
     let (ta, tb) = (Traced::step(ta, &[&a.traced()]), Traced::step(tb, &[&shown]));
     if stitch {
         let sewn = kernel::stitch(&[&ta.body, &tb.body], 0.0)?;
@@ -2315,7 +2321,16 @@ fn keep_of(picks: &[Vec3]) -> kernel::TrimKeep<'_> {
 /// into the first, and the others are then gone; refused unless every surface joins the rest
 /// along an edge ([`all_joined`]). Each other surface is cut where it is shown from the first's
 /// body, and its kept piece goes back where it was.
-fn several_trim(doc: &Document, st: &mut ModelState, i: usize, keep: &[Vec3], others: &[(&str, &[Vec3])], stitch: bool, extend: bool) -> Result<()> {
+fn several_trim(
+    doc: &Document,
+    st: &mut ModelState,
+    i: usize,
+    keep: &[Vec3],
+    others: &[(&str, &[Vec3])],
+    stitch: bool,
+    extend: bool,
+    warning: &mut Option<String>,
+) -> Result<()> {
     let Some(a) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     // Every surface: its slot, the body, where it is shown from the first (none: in place), the
     // body as shown, and its points to keep.
@@ -2339,7 +2354,7 @@ fn several_trim(doc: &Document, st: &mut ModelState, i: usize, keep: &[Vec3], ot
     let mut trimmed = Vec::with_capacity(members.len());
     for (k, (_, _, _, shown, picks)) in members.iter().enumerate() {
         let tools: Vec<(&Traced, &[Vec3])> = members.iter().enumerate().filter(|(l, _)| *l != k).map(|(_, m)| (&m.3, m.4)).collect();
-        trimmed.push(kept_cells(shown, picks, &tools, extend)?);
+        trimmed.push(kept_cells(shown, picks, &tools, extend, warning)?);
     }
     if stitch {
         if !all_joined(&trimmed)? {
@@ -2378,10 +2393,11 @@ fn several_trim(doc: &Document, st: &mut ModelState, i: usize, keep: &[Vec3], ot
 /// cut parted. Instead each point is carried through all the cuts alone, keeping only its own
 /// region each time, and the pieces the points end on are sewn into one body. A point on a
 /// piece another point already ended on adds nothing.
-fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], extend: bool) -> Result<Traced> {
-    let cut_through = |mut cut: Traced, keep: kernel::TrimKeep<'_>| -> Result<Traced> {
+fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], extend: bool, warning: &mut Option<String>) -> Result<Traced> {
+    let mut cut_through = |mut cut: Traced, keep: kernel::TrimKeep<'_>| -> Result<Traced> {
         for (tool, tool_picks) in tools {
-            let (kept, _) = kernel::mutual_trim(&cut.body, &tool.body, keep, keep_of(tool_picks), extend)?;
+            let (kept, _, note) = kernel::mutual_trim_noted(&cut.body, &tool.body, keep, keep_of(tool_picks), extend)?;
+            note_once(warning, note);
             cut = Traced::step(kept, &[&cut]);
         }
         Ok(cut)
@@ -2407,6 +2423,16 @@ fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], exte
             let parts: Vec<&Traced> = cells.iter().collect();
             Ok(Traced::step(sewn, &parts))
         }
+    }
+}
+
+/// A mutual trim's note ([`kernel::mutual_trim_noted`]: a surface grown at one side only) added
+/// to the feature's warning, once: a trim run again for each point kept says it each time.
+fn note_once(warning: &mut Option<String>, note: Option<String>) {
+    if let Some(note) = note
+        && !warning.as_deref().is_some_and(|w| w.contains(&note))
+    {
+        super::append_warning(warning, note);
     }
 }
 

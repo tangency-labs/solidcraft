@@ -580,6 +580,14 @@ fn pick_on_the_cut() -> KernelError {
 /// histories are over `[a]` and `[b]`: each face is the face it is a piece of, or an extension
 /// of.
 pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
+    mutual_trim_noted(a, b, keep_a, keep_b, extend).map(|(ta, tb, _)| (ta, tb))
+}
+
+/// [`mutual_trim`] with its note: where a surface grown to meet the other is grown at one side
+/// only, though another side of it stops short of a line the other is cut along too (that side
+/// can't be grown there, [`every_short_side`]), what it says about that side; `None` where every
+/// cut has an edge on it. A feature shows the note as its warning.
+pub fn mutual_trim_noted(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body, Option<String>)> {
     for (x, name) in [(a, "first"), (b, "second")] {
         x.require_brep("trim")?;
         if !x.is_surface() {
@@ -629,15 +637,19 @@ pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exten
     // elsewhere does not move, so it stands.
     let (sheet_a, sheet_b) = if a_first { (b, ea.as_ref().map_or(a, |g| &g.body)) } else { (eb.as_ref().map_or(b, |g| &g.body), a) };
     let (to_b, to_a) = (SplitTool::Face { body: b, face: 0 }, SplitTool::Face { body: a, face: 0 });
-    let (ta, tb) = match &ea {
+    let (ta, tb, note_a) = match &ea {
         Some(g) => every_short_side(a, g, &Target { one: one_b, tool: &to_b, sheet: sheet_a }, b, tb, None, "first")?,
-        None => (ta, tb),
+        None => (ta, tb, None),
     };
-    let (tb, ta) = match &eb {
+    let (tb, ta, note_b) = match &eb {
         Some(g) => every_short_side(b, g, &Target { one: one_a, tool: &to_a, sheet: sheet_b }, a, ta, None, "second")?,
-        None => (tb, ta),
+        None => (tb, ta, None),
     };
-    Ok((ta, tb))
+    let note = match (note_a, note_b) {
+        (Some(x), Some(y)) => Some(format!("{x}; {y}")),
+        (x, y) => x.or(y),
+    };
+    Ok((ta, tb, note))
 }
 
 /// [`mutual_trim`] of two one-face surfaces, by the rule the multi-face path keeps: a surface
@@ -646,7 +658,7 @@ pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exten
 /// actually crosses it), grown on at every other side the other is cut along
 /// ([`every_short_side`]). Two that both reach are each cut by the other as it is. An extended
 /// face is the face it was ([`crate::extend_surface`]), so the grown surface is still one face.
-fn mutual_trim_faces(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
+fn mutual_trim_faces(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body, Option<String>)> {
     let on_a = SplitTool::Face { body: b, face: 0 };
     let on_b = SplitTool::Face { body: a, face: 0 };
     let ra = relation(a, &on_a)?;
@@ -661,10 +673,10 @@ fn mutual_trim_faces(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, ext
         let gb = grown(b, &on_b, extend, "second")?;
         let ta = cut_by(a, &SplitTool::Face { body: &gb.body, face: 0 }, keep_a, extend, "first")?;
         let recut = |g: &Body| cut_by(a, &SplitTool::Face { body: g, face: 0 }, keep_a, extend, "first");
-        let (gb, ta) = every_short_side(b, &gb, &Target { one: true, tool: &on_b, sheet: a }, a, ta, Some(&recut), "second")?;
-        return Ok((ta, gb));
+        let (gb, ta, note) = every_short_side(b, &gb, &Target { one: true, tool: &on_b, sheet: a }, a, ta, Some(&recut), "second")?;
+        return Ok((ta, gb, note));
     }
-    Ok((acted(a, &on_a, ra, keep_a, extend, "first")?, acted(b, &on_b, rb, keep_b, extend, "second")?))
+    Ok((acted(a, &on_a, ra, keep_a, extend, "first")?, acted(b, &on_b, rb, keep_b, extend, "second")?, None))
 }
 
 /// Whether every face of surface `x` lies on the surface of its first face (one face, or
@@ -942,10 +954,13 @@ const STEP: f64 = 1e-3;
 ///
 /// A line no side of `x` heads toward is a cut wider than `x`, left as it is (a wall narrower
 /// than its floor); one whose nearest such side is the side grown already is left as grown. Main's
-/// result stands, unchanged, whenever every line is met, no other side is found, or the lines and
-/// sides can't be measured, nor the result cut again or checked; only a stop is passed on. A side
-/// found that can't be grown to the target (the extension refused as invalid), or that grown
-/// still misses its line, is refused, saying where the side is.
+/// result stands, unchanged, whenever every line is met or no other side is found. Where a side
+/// is found but `x` can't be grown there too (the extension refused, or grown it still misses its
+/// line), or the lines and sides can't be measured, or the result cut again or checked, main's
+/// result stands as well, grown at its one side: a valid sheet, only incomplete, and a design
+/// that built on main (a Surface Fillet or Chamfer reaching here too) still builds. That is never
+/// silent: the note returned with it names the side not grown, where one was found, and why
+/// ([`one_side_only`]). Only a stop or a kernel failure inside ([`halted`]) is passed on.
 fn every_short_side(
     x: &Body,
     grown: &Grown,
@@ -954,23 +969,18 @@ fn every_short_side(
     cut: Body,
     recut: Option<&dyn Fn(&Body) -> Result<Body>>,
     name: &str,
-) -> Result<(Body, Body)> {
+) -> Result<(Body, Body, Option<String>)> {
+    let main = |cut: Body, note: String| Ok((grown.body.clone(), cut, Some(note)));
     let (rim, record, gap, at, first) = match other_short_sides(x, grown, target, other, &cut) {
         Ok(Some(found)) => found,
-        Ok(None) => return Ok((grown.body.clone(), cut)),
+        Ok(None) => return Ok((grown.body.clone(), cut, None)),
         Err(e) if halted(&e) => return Err(e),
-        Err(_) => return Ok((grown.body.clone(), cut)),
+        Err(e) => return main(cut, one_side_only(name, None, &format!("its other sides can't be measured against the other's cut lines: {e}"))),
     };
     let regrown = match crate::extend_surface(x, &at, &natural(target.limit())) {
         Ok(regrown) => regrown,
-        Err(KernelError::Invalid(why)) => {
-            return Err(KernelError::Invalid(format!(
-                "the {name} surface can't be extended to meet the other one on every line it cuts it: its side at {} stops short of the other too, and can't be continued to it: {why}",
-                point_words(first)
-            )));
-        }
         Err(e) if halted(&e) => return Err(e),
-        Err(_) => return Ok((grown.body.clone(), cut)),
+        Err(e) => return main(cut, one_side_only(name, Some(first), &format!("it can't be continued to the other: {}", said(&e)))),
     };
     let recut = match recut {
         None => Ok(cut.clone()),
@@ -978,14 +988,29 @@ fn every_short_side(
     };
     let checked = recut.and_then(|again| Ok((still_short(x, &rim, &record, &gap, grown, &regrown, other, &again)?, again)));
     match checked {
-        Ok((None, again)) => Ok((regrown, again)),
-        Ok((Some(side), _)) => Err(KernelError::Invalid(format!(
-            "the {name} surface, extended at its side at {}, still doesn't reach the line it cuts the other one along there",
-            point_words(side)
-        ))),
+        Ok((None, again)) => Ok((regrown, again, None)),
+        Ok((Some(side), _)) => main(cut, one_side_only(name, Some(side), "extended, it still doesn't reach the line the other is cut along there")),
         Err(e) if halted(&e) => Err(e),
-        // Cut again or checked, it can't be told: main's result.
-        Err(_) => Ok((grown.body.clone(), cut)),
+        Err(e) => main(cut, one_side_only(name, Some(first), &format!("grown there too, the result can't be cut again or checked: {}", said(&e)))),
+    }
+}
+
+/// The note of a mutual trim whose `name` surface is grown at one side only, though the other is
+/// cut along a line another side of it (at `side`, where one was found) stops short of too
+/// ([`every_short_side`]), and `why` it wasn't grown there: the other's cut there is left with
+/// no edge of it on it, so the two don't meet (or sew) along that line.
+fn one_side_only(name: &str, side: Option<Vec3>, why: &str) -> String {
+    let at = side.map_or_else(|| "another side".to_string(), |p| format!("its side at {}", point_words(p)));
+    format!(
+        "the {name} surface is extended at one side only: {at} stops short of the other too, where the other is cut, but is left short: {why}; the other's cut there has no edge to meet"
+    )
+}
+
+/// A failure as a note says it: a refusal's reason alone, anything else as the kernel says it.
+fn said(e: &KernelError) -> String {
+    match e {
+        KernelError::Invalid(why) => why.clone(),
+        e => e.to_string(),
     }
 }
 
@@ -1048,10 +1073,11 @@ fn still_short(
     Ok(None)
 }
 
-/// Whether failure `e` is a stop, to be passed on rather than read as an answer: the work was
-/// cancelled or its allowance spent ([`crate::surface_extend::stopped`]).
+/// Whether failure `e` is the work's own, to be passed on rather than read as an answer: the
+/// work was cancelled or its allowance spent ([`crate::surface_extend::stopped`]), or the kernel
+/// failed inside ([`KernelError::Internal`]: a defect, never a result to fall back from).
 fn halted(e: &KernelError) -> bool {
-    matches!(e, KernelError::Stopped(_)) || crate::surface_extend::stopped()
+    matches!(e, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::surface_extend::stopped()
 }
 
 /// A point as a refusal names it: to a thousandth of a millimetre.
@@ -2747,14 +2773,16 @@ mod tests {
         }
     }
 
-    /// A side found short that can't be continued to the target is refused, saying where it is.
-    /// The half arch of [`an_arch_short_of_the_floor_at_both_ends_comes_down_at_both`] grown at
-    /// its +x end (to z = 0), with the floor cut under both ends; the target asked of its other
-    /// end is the plane z = −4.5, which its circle (lowest at z = −4) never reaches though both its
-    /// ends head down toward it. So the side at (−5, 5, 1) is found, can't be continued, and is
-    /// named.
+    /// A side found short that can't be continued to the target leaves main's result, grown at its
+    /// one side, with a note naming the side and why, rather than a refusal: main's sheet is
+    /// valid, only incomplete. The half arch of
+    /// [`an_arch_short_of_the_floor_at_both_ends_comes_down_at_both`] grown at its +x end (to
+    /// z = 0), with the floor cut under both ends; the target asked of its other end is the plane
+    /// z = −4.5, which its circle (lowest at z = −4) never reaches though both its ends head down
+    /// toward it. So the side at (−5, 5, 1) is found, can't be continued, and is named; the arch
+    /// and the floor's cut are main's, bit for bit.
     #[test]
-    fn a_short_side_that_cant_be_continued_is_refused_naming_it() {
+    fn a_short_side_that_cant_be_continued_is_left_short_saying_so() {
         let (floor, a) = (floor_36215(), arch(1.0, &[(0.0, PI)]));
         let on_floor = SplitTool::Face { body: &floor, face: 0 };
         let plus = boundary(&a).unwrap().edges.iter().map(|(mid, _)| *mid).find(|mid| mid.x > 4.9).unwrap();
@@ -2763,11 +2791,36 @@ mod tests {
         assert_eq!(unmet_cuts(&grown.body, &floor, &cut).unwrap().len(), 1, "the floor's cut under the −x end is unmet");
         let below = SplitTool::Plane(Plane::new(Vec3::new(0.0, 0.0, -4.5), Vec3::X, Vec3::Y).unwrap());
         let target = Target { one: true, tool: &below, sheet: &floor };
-        let e = every_short_side(&a, &grown, &target, &floor, cut, None, "second").unwrap_err().to_string();
+        let (ta, tf, note) = every_short_side(&a, &grown, &target, &floor, cut.clone(), None, "second").unwrap();
+        assert_eq!((area(&ta), area(&tf)), (area(&grown.body), area(&cut)), "main's result");
+        let note = note.unwrap();
         assert!(
-            e.contains("the second surface can't be extended to meet the other one on every line it cuts it: its side at (-5.000, 5.000, 1.000)"),
-            "{e}"
+            note.contains("the second surface is extended at one side only: its side at (-5.000, 5.000, 1.000) stops short of the other too")
+                && note.contains("can't be continued to the other"),
+            "{note}"
         );
+    }
+
+    /// An arch whose two ends stop short of the floor by very different amounts, so far apart
+    /// round its circle that one extension can't reach the floor at both: main's result, grown
+    /// at the nearer end, with a note naming the other. The circle of radius 5 about z = 4 meets
+    /// the floor at sin θ = −4/5 (x = ±3, the floor keeping 6 × 10 = 60). The arch runs from
+    /// θ = −50° (z ≈ 0.17, the nearer end) over the top to 150° (z = 6.5). Both ends head down
+    /// toward the floor, the first 53.13° − 50° from it, the second 233.13° − 150° = 83.13°. An
+    /// extension grows both by one length, and 200° + 2 × 83.13° is past a full turn, so it is
+    /// refused at every length that reaches the floor at 150°. So the arch keeps main's growth to
+    /// the floor at its −50° end: 5 (200° + 3.13°) × 6 = 30 (5π/6 + asin(4/5)), and the note names
+    /// the side at 150°, (−5 cos 30°, 5, 6.5) = (−4.330, 5, 6.5).
+    #[test]
+    fn an_arch_whose_far_end_cant_be_brought_down_too_is_left_short_saying_so() {
+        let (floor, a) = (floor_36215(), arch(4.0, &[(-50.0_f64.to_radians(), 200.0_f64.to_radians())]));
+        let (tf, ta, note) =
+            mutual_trim_noted(&floor, &a, TrimKeep::Side(Vec3::new(0.0, 5.0, 0.0)), TrimKeep::Side(Vec3::new(0.0, 5.0, 9.0)), true).unwrap();
+        assert!(rel(area(&tf), 60.0) < 1e-6, "floor {}", area(&tf));
+        let want = 30.0 * (5.0 * PI / 6.0 + 0.8_f64.det_asin());
+        assert!(rel(area(&ta), want) < 1e-6, "arch {} against {want}", area(&ta));
+        let note = note.unwrap();
+        assert!(note.contains("the second surface is extended at one side only: its side at (-4.330, 5.000, 6.500)"), "{note}");
     }
 
     /// An end a hair above its target still heads toward it (#36215's review): the half arch of

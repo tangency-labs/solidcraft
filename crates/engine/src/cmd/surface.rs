@@ -8269,6 +8269,55 @@ mod tests {
         assert!((area(&s, "Floor") - want).abs() < 1e-6, "{} against {want}", area(&s, "Floor"));
     }
 
+    /// The floor of [`mutual_trim_extends_both_ends_of_an_arch_short_of_the_floor`] and an arch
+    /// whose ends stop short of it by very different amounts: radius 5 about z = 4, from −50°
+    /// (z = 4 − 5 sin 50° ≈ 0.17) over the top to 150° (z = 6.5), along y = 2…8, named "Wall".
+    fn floor_and_lopsided_arch(s: &mut Session) {
+        let plane = |y: f64| json!({"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+        run(s, "sketch.create", json!({"name": "SF", "plane": plane(10.0)}));
+        run(s, "sketch.line", json!({"points": [[-10, 0], [10, 0]], "ids": ["f1"]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": "SF", "curves": ["f1"], "distance": 10, "body_name": "Floor"}));
+        run(s, "sketch.create", json!({"name": "SW", "plane": plane(8.0)}));
+        let (c, n) = (50.0_f64.to_radians().det_cos(), 50.0_f64.to_radians().det_sin());
+        run(s, "sketch.arc.center_point", json!({"center": [0, 4], "start": [5.0 * c, 4.0 - 5.0 * n], "sweep": 200, "id": "w1"}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": "SW", "curves": ["w1"], "distance": 6, "body_name": "Wall"}));
+    }
+
+    /// Mutual Trim never leaves an arch short at one end silently (#36215): the lopsided arch of
+    /// [`floor_and_lopsided_arch`], whose circle meets the floor at x = ±3 (sin θ = −4/5), can't
+    /// be grown down to it at both ends by one extension (its far end, 83.13° of circle away, and
+    /// its near end, 3.13°, grown alike wrap past a full turn). So it builds as main builds it,
+    /// grown at the near end, the floor 6 × 10 and the arch 30 (5π/6 + asin(4/5)), sewn along one
+    /// seam; and the feature warns, naming the end at 150°, (−4.330, 5, 6.5), left short.
+    #[test]
+    fn mutual_trim_warns_when_it_cant_bring_an_arch_down_at_both_ends() {
+        let mut s = Session::default();
+        floor_and_lopsided_arch(&mut s);
+        let trim = json!({"body": "Floor", "with": "Wall", "keep": [0, 5, 0], "keep_with": [0, 5, 9], "extend": true, "stitch": true});
+        let out = run(&mut s, "surface.trim", trim);
+        let warning = out["warning"].as_str().unwrap_or_default().to_string();
+        assert!(warning.contains("is extended at one side only: its side at (-4.330, 5.000, 6.500) stops short of the other too"), "{out}");
+        let want = 60.0 + 30.0 * (5.0 * std::f64::consts::PI / 6.0 + 0.8_f64.det_asin());
+        assert!((area(&s, "Floor") - want).abs() < 1e-6, "{} against {want}", area(&s, "Floor"));
+    }
+
+    /// Surface Fillet reaches the same Mutual Trim (#36215): between the floor and the lopsided
+    /// arch of [`floor_and_lopsided_arch`], with `extend`, it still builds, rounding the seam
+    /// under the near end as main does, and warns that the far end is left short, as Surface Trim
+    /// does ([`mutual_trim_warns_when_it_cant_bring_an_arch_down_at_both_ends`]).
+    #[test]
+    fn surface_fillet_warns_when_it_cant_bring_an_arch_down_at_both_ends() {
+        let mut s = Session::default();
+        floor_and_lopsided_arch(&mut s);
+        let fillet = json!({"a": {"body": "Floor", "point": [0, 5, 0]}, "b": {"body": "Wall", "point": [0, 5, 9]}, "radius": 0.5, "extend": true});
+        let out = run(&mut s, "surface.fillet", fillet);
+        let warning = out["warning"].as_str().unwrap_or_default().to_string();
+        assert!(warning.contains("is extended at one side only: its side at (-4.330, 5.000, 6.500)"), "{out}");
+        assert!(s.world_state().unwrap().body("Floor").is_some_and(|b| b.body.is_surface()), "{out}");
+    }
+
     /// The issue's loft (#32917): a sheet through four fit-point splines (x 0…100, y 0…120)
     /// and a flat wall at x = 50 longer than it (y −10…130, z ±30). The sheet is continued
     /// straight past y = 0 and y = 120 to cut the wall, which keeps its whole length below the
