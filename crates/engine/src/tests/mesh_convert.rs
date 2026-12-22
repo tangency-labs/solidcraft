@@ -1894,6 +1894,16 @@ fn automatic_cut_that_meets_only_the_mesh_says_it_needs_a_solid() {
         assert!(warning.contains("the cut removes no material"), "{reply}");
         assert_eq!(warning.contains("Mesh is a mesh body, and a cut needs a solid: use Convert Mesh"), meets, "{reply}");
     }
+    // A cut made in an empty component takes every body, so the mesh of another component counts.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 20, "width": 20, "height": 10, "body_name": "Block"}));
+    let (mesh, _) = insert_box_mesh(&mut s, "elsewhere");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Empty"}));
+    cut_sketch(&mut s, [2.0, 2.0], [8.0, 8.0]);
+    let reply = run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": "-15 mm", "operation": "cut"}));
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains(&format!("comes near a mesh, which it leaves alone: {mesh} is a mesh body")), "{reply}");
 }
 
 /// A cut that names a mesh body is refused with the way out: Convert Mesh (#615).

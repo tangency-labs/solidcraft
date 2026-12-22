@@ -15035,19 +15035,23 @@ fn apply_beside_sheet_cut(
     apply_traced(doc, st, f, tools, op, &rest)
 }
 
-/// Why a cut that names no body may have removed nothing: the mesh body of `f`'s own component
-/// its tools reach, which such a cut leaves alone (#615). `None` when they reach none, or the
-/// cut names its bodies.
+/// Why a cut that names no body may have removed nothing: a mesh body it would take were it a
+/// solid, whose box its tools come into, and which such a cut leaves alone (#615). Only the boxes
+/// are compared, so it says the cut comes near the mesh, not that it meets it. `None` when it
+/// comes near none, or names its bodies.
 fn mesh_left_alone(state: &ModelState, f: &Feature, targets: &[String], tools: &[Traced]) -> Option<String> {
-    let targets = if targets.is_empty() { &f.participants } else { targets };
-    if targets.iter().any(|t| t != "*") {
-        return None;
-    }
-    let mesh = state.bodies.iter().filter(|b| b.body.is_mesh() && b.in_default_scope(f)).find(|b| {
-        let bounds = b.body.outline_bounds();
-        tools.iter().any(|t| t.body.outline_bounds().meets(&bounds))
+    let targets: &[String] = if targets.is_empty() { &f.participants } else { targets };
+    let every = match targets {
+        [] => false,
+        [all] if all == "*" => true,
+        _ => return None,
+    };
+    let taken = |b: &ModelBody| if every { !b.envelope } else { b.in_default_scope(f) };
+    let mesh = state.bodies.iter().filter(|b| b.body.is_mesh() && taken(b)).find(|b| {
+        let (bounds, frame) = (b.body.outline_bounds(), tool_frame(&b.name));
+        tools.iter().any(|t| tool_in(t, frame).is_ok_and(|t| t.body.outline_bounds().meets(&bounds)))
     })?;
-    Some(mesh_refusal(&mesh.name, Operation::Cut))
+    Some(format!("it comes near a mesh, which it leaves alone: {}", mesh_refusal(&mesh.name, Operation::Cut)))
 }
 
 /// What a cut or intersect says of the mesh body `name`, with the way to make it a solid.
