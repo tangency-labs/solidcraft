@@ -574,7 +574,7 @@ impl Span {
             .rposition(|&t| t <= mid)
             .ok_or_else(bad)?
             .min(last);
-        Self::from_window(p, cpts, &knots, j)
+        Self::from_window(p, cpts, knots, j)
     }
 
     /// Construct a span from its local window around knot span index `j` (`[t_j, t_(j+1)]`)
