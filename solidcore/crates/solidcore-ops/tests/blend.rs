@@ -10989,6 +10989,14 @@ fn smaller_rounds_between_leaning_walls_meet_rounds_at_both_ends() {
     let foot = [[0.0, -y, 0.0], [x, 0.0, 0.0], [0.0, y, 0.0], [-x, 0.0, 0.0]];
     let rest: Vec<[f64; 3]> = walls.iter().chain(&foot).copied().collect();
     let rims: Vec<[f64; 3]> = rim.iter().chain(&foot).copied().collect();
+    // between two rims rounded R 4 a corner edge is left from 5.4 to 10.8 up
+    let (cx, cy) = (25.0 + 11.0 * t, 15.0 + 11.0 * t);
+    let middles = [
+        [cx, -cy, 7.0],
+        [cx, cy, 7.0],
+        [-cx, cy, 7.0],
+        [-cx, -cy, 7.0],
+    ];
     let check = |one: &Body, two: &Body, what: &str| {
         let (one_volume, two_volume) = (one.volume(1e-10).unwrap(), two.volume(1e-10).unwrap());
         assert!(
@@ -11003,19 +11011,17 @@ fn smaller_rounds_between_leaning_walls_meet_rounds_at_both_ends() {
         &rounded_in_turn(&body, &rim, 4.0, &rest, 1.0),
         "the foot at r",
     );
-    let one = rounded_together(&body, &[(&rims, 4.0), (&walls, 1.0)], "both rims at R");
+    let one = rounded_together(&body, &[(&rims, 4.0), (&middles, 1.0)], "both rims at R");
     check(
         &one,
-        &rounded_in_turn(&body, &rims, 4.0, &walls, 1.0),
+        &rounded_in_turn(&body, &rims, 4.0, &middles, 1.0),
         "both rims at R",
     );
 }
 
 /// Beside tangency-labs/solidcraft#36776, what it leaves alone, at the volumes SolidCraft 0.69.0
 /// gives: the square corner's tight patch, equal radii, a larger corner round, leaning and
-/// square. And a corner of 120 degrees between walls leaning in 3 degrees whose round
-/// (r 3.9) is all but as large as the rim's (R 4): the round along that mitre does not build,
-/// so the corner stays filled between three rounds stopped short of it, a solid as before.
+/// square.
 #[test]
 fn square_equal_and_larger_corner_rounds_keep_their_corners() {
     use solidcore::blend::blend_corner::mixed_saddle::{leaning_rim_plan, MixedSaddlePlan};
@@ -11051,7 +11057,15 @@ fn square_equal_and_larger_corner_rounds_keep_their_corners() {
         let plan = leaning_rim_plan(&k, &mut brep, &edges, &sizes).unwrap();
         assert!(matches!(plan, MixedSaddlePlan::NotApplicable), "{at}");
     }
+}
 
+/// tangency-labs/solidcraft#36776 at a corner of 120 degrees between walls leaning in 3
+/// degrees, its round (r 3.9) all but as large as the top's (R 4): in one blend the solid the
+/// top's rounds and then the corner's make, where the setback corner took off 1130.15 mm^3 in
+/// all, 4.9 more.
+#[test]
+fn a_smaller_round_at_an_obtuse_leaning_corner_runs_on_along_the_mitre() {
+    rig_fixes();
     let (c, s) = (0.5, 3.0_f64.sqrt() / 2.0);
     let foot = [
         [0.0, 0.0],
@@ -11087,10 +11101,14 @@ fn square_equal_and_larger_corner_rounds_keep_their_corners() {
     )
     .unwrap();
     let corner = [[lean / s, 0.0, 1.0]];
-    let after = rounded_together(&body, &[(&rim, 4.0), (&corner, 3.9)], "120 degrees");
-    let taken = body.volume(1e-10).unwrap() - after.volume(1e-10).unwrap();
-    assert!((taken - 1_130.149_8).abs() < 1e-3, "120 degrees: {taken}");
-    assert_eq!(after.counts().unwrap()[0], 17);
+    let one = rounded_together(&body, &[(&rim, 4.0), (&corner, 3.9)], "120 degrees");
+    let two = rounded_in_turn(&body, &rim, 4.0, &corner, 3.9);
+    let (one_volume, two_volume) = (one.volume(1e-10).unwrap(), two.volume(1e-10).unwrap());
+    assert!(
+        rel(one_volume, two_volume) < 1e-8,
+        "{one_volume} in one blend, {two_volume} in two"
+    );
+    assert_eq!(one.counts().unwrap()[0], 12);
 }
 
 /// tangency-labs/solidcore#3441: a block 100 x 60 x 80 whose upright edge at x = y = 0 is
