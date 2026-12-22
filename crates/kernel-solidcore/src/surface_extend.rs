@@ -2354,7 +2354,7 @@ fn back_to_bounds(body: &Body, faces: &[usize], notes: &mut Vec<ExtendNote>) -> 
         (Err(e), [face]) if falls_back(&e) => {
             let out = untrimmed_in_place(body, *face)?;
             // A face that shared no edge has none to lose, and is not said to be left apart.
-            if joints(out.record()) < joints(body.record()) {
+            if joining_edges(out.record()) < joining_edges(body.record()) {
                 notes.push(ExtendNote::BoundsLeftApart { why: e.failed_words().unwrap_or_else(|| e.to_string()) });
             }
             Ok(out)
@@ -2445,7 +2445,7 @@ fn sewn_back_to_bounds(body: &Body, faces: &[usize]) -> Result<Body> {
 }
 
 /// How many edges of `r` join two different faces.
-fn joints(r: &brep::Brep) -> usize {
+fn joining_edges(r: &brep::Brep) -> usize {
     shared_pairs(r, Some).iter().filter(|((a, b), _)| a != b).map(|(_, n)| n).sum()
 }
 
@@ -3723,7 +3723,7 @@ mod tests {
         let (one, said) = extend_surface_noted(&sewn, &[Vec3::new(0.0, 5.0, 0.0)], &bounds).unwrap();
         assert_eq!((one.face_count(), one.shell_count()), (2, 2));
         assert!(matches!(said.as_slice(), [ExtendNote::BoundsLeftApart { .. }]), "{said:?}");
-        assert_eq!((joints(sewn.record()), joints(one.record())), (1, 0));
+        assert_eq!((joining_edges(sewn.record()), joining_edges(one.record())), (1, 0));
         let want = area(&saddle) + area(&b);
         assert!(rel(area(&one), want) < 1e-7, "{} vs {want}", area(&one));
         let both = extend_surface(&sewn, &[Vec3::new(0.0, 5.0, 0.0), Vec3::new(10.0, 5.0, 5.0)], &bounds).unwrap_err();
