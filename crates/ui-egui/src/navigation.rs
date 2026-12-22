@@ -1315,6 +1315,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         let gesture = app.preferences.nav == crate::prefs::FREECAD_GESTURE_NAV;
         let gesture_orbit = gesture
             && !mods.shift
+            && (!app.session.assembling() || empty_space(app))
             && (mods.alt || (app.tool.is_none() && crate::sketch_view::active_sketch(app).is_none()))
             && !hover.is_some_and(|p| crate::joint_handles::owns_pointer(app, &projection(app, rect), p));
         let custom_left = crate::prefs::nav_choice(&app.preferences, crate::prefs::NavButton::Left).is_some();
