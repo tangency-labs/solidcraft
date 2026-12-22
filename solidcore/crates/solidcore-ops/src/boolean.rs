@@ -529,38 +529,69 @@ impl Witnesses {
 /// has lost material of that operand, and an intersection of the operands was missed (a tube
 /// whose end lay on a ball came back as the ball alone). Such a result is refused, never
 /// returned. Empty for operands that are not all solids.
+///
+/// A vertex that also lies on another operand's boundary (located there with the same
+/// tolerances) is no witness: there the two operands' faces meet or lie on each other, the
+/// union rebuilds the boundary from both, and the vertex can end inside the result's material
+/// where no vertex of the result is left, located only by the classifier's ray from a point on
+/// geometry both operands shared. A pocket filled with a body whose walls are the pocket's
+/// own walls came back whole, its volume the operands' less their common part to 1e-11 mm^3,
+/// with the seam vertex of two of the pocket's walls located in the result's void, over 1.2 mm
+/// from any face (#20515's run-on of a round across an arched pocket). A lost operand keeps
+/// vertices clear of the other operand, as the tube's far end was.
 #[derive(Default)]
-struct Held(Vec<([f64; 3], f64)>);
+struct Held {
+    /// Each vertex: point, 3D zone tolerance, and the operand it is a vertex of.
+    points: Vec<([f64; 3], f64, usize)>,
+    /// Copies of the operands, which the boolean consumes.
+    operands: Vec<Brep>,
+}
 
 impl Held {
-    fn of(k: &Kernel, operands: &[&Brep], expect: Expect) -> KernelResult<Self> {
-        let mut points = Vec::new();
+    fn of(k: &mut Kernel, operands: &[&Brep], expect: Expect) -> KernelResult<Self> {
+        let mut held = Self::default();
         if expect.solid() {
-            for b in operands {
-                points.extend(vertices(k, b)?);
+            for (i, b) in operands.iter().enumerate() {
+                held.points
+                    .extend(vertices(k, b)?.into_iter().map(|(p, tol)| (p, tol, i)));
+                held.operands.push(brep_copy(k, b)?);
             }
         }
-        Ok(Self(points))
+        Ok(held)
+    }
+
+    /// Whether the vertex `at` (tolerance `tol`) of operand `of` lies on another operand's
+    /// boundary.
+    fn on_another(&self, k: &Kernel, at: [f64; 3], tol: f64, of: usize) -> bool {
+        self.operands.iter().enumerate().any(|(j, b)| {
+            j != of
+                && matches!(
+                    locate_points_with_tolerances(k, b, &[(at, tol)]).first(),
+                    Some(Ok(Located::OnBoundary))
+                )
+        })
     }
 
     /// `done` as it is, or [`Error::UnionLostMaterial`] for a result that leaves a vertex of an
-    /// operand in its void.
+    /// operand, clear of the other operands' boundaries, in its void.
     fn refute(&self, k: &Kernel, done: Done) -> Done {
         let Done::Body(result, outward) = done else {
             return done;
         };
-        let located = locate_points_with_tolerances(k, &result, &self.0);
-        let lost = self.0.iter().zip(located).find(|(_, l)| {
+        let points: Vec<([f64; 3], f64)> =
+            self.points.iter().map(|&(p, tol, _)| (p, tol)).collect();
+        let located = locate_points_with_tolerances(k, &result, &points);
+        let lost = self.points.iter().zip(located).find(|(&(at, tol, of), l)| {
             matches!(
                 l,
                 Ok(Located::InRegion {
                     material: Some(false),
                     ..
                 })
-            )
+            ) && !self.on_another(k, at, tol, of)
         });
         match lost {
-            Some((&(at, _), _)) => Done::Refused(Error::UnionLostMaterial { at }),
+            Some((&(at, _, _), _)) => Done::Refused(Error::UnionLostMaterial { at }),
             None => Done::Body(result, outward),
         }
     }
