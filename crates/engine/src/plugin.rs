@@ -639,7 +639,9 @@ pub fn read_package(path: &str) -> Result<Package> {
     } else {
         Vec::new()
     };
-    let requested_limits = serde_json::from_slice::<Value>(&bytes).ok().and_then(|value| value.pointer("/runtime/limits").cloned());
+    let requested_limits = serde_json::from_slice::<Value>(craft_plugin::without_byte_order_mark(&bytes))
+        .ok()
+        .and_then(|value| value.pointer("/runtime/limits").cloned());
     let approval = resolved_package_hash(&bytes, &component, &manifest);
     Ok(Package { requested_limits, manifest, approval, component })
 }
@@ -722,7 +724,7 @@ pub(super) const MAX_FILES: usize = 1024;
 
 // Keep inline approvals unchanged. File layouts are part of the reviewed package too.
 pub(super) fn resolved_package_hash(text: &[u8], component: &[u8], manifest: &Manifest) -> String {
-    let external = serde_json::from_slice::<Value>(text).ok().is_some_and(|v| {
+    let external = serde_json::from_slice::<Value>(craft_plugin::without_byte_order_mark(text)).ok().is_some_and(|v| {
         v.pointer("/runtime/ui/panels")
             .and_then(Value::as_array)
             .is_some_and(|panels| panels.iter().any(|panel| panel.pointer("/layout/file").is_some()))
