@@ -821,17 +821,8 @@ pub fn behind_planes_with(
 /// the plane counts as on it: a body touching the plane is wholly on one side, as the boolean finds.
 fn wholly_on_one_side(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Option<bool>> {
     let b = body.exact_bounds()?;
-    let [lo, hi] = crate::measure::box_levels(body, plane)?;
-    let tol = 1e-9 * (1.0 + b.diagonal());
-    if !(lo.is_finite() && hi.is_finite()) {
-        return Ok(None);
-    }
-    let (above, below) = (lo >= -tol, hi <= tol);
-    Ok(match (above, below) {
-        (true, false) => Some(positive),
-        (false, true) => Some(!positive),
-        _ => None,
-    })
+    let levels = crate::measure::box_levels(body, plane)?;
+    Ok(b.half_space_side(levels, None).map(|above| above == positive))
 }
 
 /// Validated extrusion parameters for a half-space box so [`half_space_part`] rejects invalid
