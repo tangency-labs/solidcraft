@@ -604,12 +604,15 @@ history/cov-config-column-delete-drops-its-values
 history/cov-config-column-unknown-parameter-refused
 history/cov-config-configure-default-row
 history/cov-config-configure-unknown-feature-refused
+history/cov-config-display-state-activate
+history/cov-config-display-state-create
 history/cov-config-preview-leaves-the-design
 history/cov-config-row-unknown-column-refused
 history/cov-config-rule-drives-a-parameter
 history/cov-config-rule-range-refuses-a-row
 history/cov-config-rule-suppresses-the-hole-on-long-rows
 history/cov-config-rules-lists-the-rules
+history/cov-config-scoped-edit-this-configuration
 history/cov-config-table-lists-every-row
 history/cov-parameters-cyclic-expression-refused
 history/cov-parameters-expression-drives-a-dimension

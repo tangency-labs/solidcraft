@@ -2192,17 +2192,24 @@ pub(crate) fn panel_contents(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// Configuration manager tab bar at the top of the Browser sidebar.
 fn sidebar_tab_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
-    let cfg_count = app.session.doc.configs.rows.len();
-    let cfg_label = if cfg_count > 0 { format!("Configs ({cfg_count})") } else { "Configs".to_owned() };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = t.space_4;
         let design_active = app.tree.active_tab == BrowserTab::Design;
-        if ui.selectable_label(design_active, "Design").clicked() {
-            app.tree.active_tab = BrowserTab::Design;
-        }
-        let config_active = app.tree.active_tab == BrowserTab::Configurations;
-        if ui.selectable_label(config_active, cfg_label).clicked() {
-            app.tree.active_tab = BrowserTab::Configurations;
+        let mut tab = if design_active { 0 } else { 1 };
+        let design_label = tr!(app, "ui.design");
+        let cfg_label = tr!(app, "ui.configurations");
+        if crate::ui_kit::segmented(
+            ui,
+            &mut tab,
+            &[design_label.as_str(), cfg_label.as_str()],
+            crate::ui_kit::Segments {
+                compact: true,
+                proportional: true,
+                targets: &["browser:design", "browser:configurations"],
+                ..Default::default()
+            },
+        ) {
+            app.tree.active_tab = if tab == 0 { BrowserTab::Design } else { BrowserTab::Configurations };
         }
     });
     ui.separator();
@@ -6997,48 +7004,64 @@ pub(crate) fn config_scope_selector(
         return false;
     }
     let active_name = app.session.doc.configs.active.as_deref();
-    let label = match scope {
-        ConfigEditScope::ThisConfiguration => match active_name {
-            Some(name) => format!("This Configuration ({name})"),
-            None => "This Configuration".to_owned(),
-        },
-        ConfigEditScope::AllConfigurations => "All Configurations".to_owned(),
-        ConfigEditScope::Specify { rows: picked } => format!("Specify ({} selected)", picked.len()),
+    let this_label = tr!(app, "ui.this_configuration");
+    let all_label = tr!(app, "ui.all_configurations");
+    let specify_label = tr!(app, "ui.specify_configurations");
+    let mut selected = if active_name.is_some() {
+        match scope {
+            ConfigEditScope::ThisConfiguration => 0,
+            ConfigEditScope::AllConfigurations => 1,
+            ConfigEditScope::Specify { .. } => 2,
+        }
+    } else {
+        match scope {
+            ConfigEditScope::AllConfigurations => 0,
+            ConfigEditScope::Specify { .. } => 1,
+            ConfigEditScope::ThisConfiguration => 0,
+        }
     };
-
-    egui::ComboBox::from_id_salt(id_salt).selected_text(label).show_ui(ui, |ui| {
+    let options = if active_name.is_some() {
+        vec![this_label.as_str(), all_label.as_str(), specify_label.as_str()]
+    } else {
+        vec![all_label.as_str(), specify_label.as_str()]
+    };
+    let response = crate::ui_kit::dropdown(ui, id_salt, &mut selected, &options);
+    if response.changed() {
         if active_name.is_some() {
-            let is_this = matches!(scope, ConfigEditScope::ThisConfiguration);
-            if ui.selectable_label(is_this, "This Configuration").clicked() {
-                *scope = ConfigEditScope::ThisConfiguration;
+            match selected {
+                0 => *scope = ConfigEditScope::ThisConfiguration,
+                1 => *scope = ConfigEditScope::AllConfigurations,
+                _ => {
+                    let initial = app.session.doc.configs.active_row().map(|r| vec![r.id]).unwrap_or_default();
+                    *scope = ConfigEditScope::Specify { rows: initial };
+                }
             }
-        }
-        let is_all = matches!(scope, ConfigEditScope::AllConfigurations);
-        if ui.selectable_label(is_all, "All Configurations").clicked() {
-            *scope = ConfigEditScope::AllConfigurations;
-        }
-        let is_specify = matches!(scope, ConfigEditScope::Specify { .. });
-        if ui.selectable_label(is_specify, "Specify Configurations...").clicked() && !is_specify {
-            let initial = app.session.doc.configs.active_row().map(|r| vec![r.id]).unwrap_or_default();
-            *scope = ConfigEditScope::Specify { rows: initial };
-        }
-
-        if let ConfigEditScope::Specify { rows: picked } = scope {
-            ui.separator();
-            for row in rows {
-                let mut checked = picked.contains(&row.id);
-                if ui.checkbox(&mut checked, &row.name).changed() {
-                    if checked {
-                        if !picked.contains(&row.id) {
-                            picked.push(row.id);
-                        }
-                    } else {
-                        picked.retain(|id| *id != row.id);
-                    }
+        } else {
+            match selected {
+                0 => *scope = ConfigEditScope::AllConfigurations,
+                _ => {
+                    let initial = app.session.doc.configs.active_row().map(|r| vec![r.id]).unwrap_or_default();
+                    *scope = ConfigEditScope::Specify { rows: initial };
                 }
             }
         }
-    });
+    }
+
+    if let ConfigEditScope::Specify { rows: picked } = scope {
+        ui.separator();
+        for row in rows {
+            let mut checked = picked.contains(&row.id);
+            if crate::ui_kit::checkbox(ui, &row.name, &mut checked).changed() {
+                if checked {
+                    if !picked.contains(&row.id) {
+                        picked.push(row.id);
+                    }
+                } else {
+                    picked.retain(|id| *id != row.id);
+                }
+            }
+        }
+    }
     true
 }
 

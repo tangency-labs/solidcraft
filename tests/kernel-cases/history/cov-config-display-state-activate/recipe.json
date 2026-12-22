@@ -1,0 +1,23 @@
+{
+ "base": "../cov-config-configure-default-row",
+ "commands": [
+  {
+   "command": "config.display_state",
+   "params": {
+    "name": "Machined"
+   }
+  },
+  {
+   "command": "config.display_state",
+   "params": {
+    "name": "Ready"
+   }
+  },
+  {
+   "command": "config.display_state.activate",
+   "params": {
+    "state": "Machined"
+   }
+  }
+ ]
+}
