@@ -96,12 +96,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::Rib { .. } => {
+        FeatureKind::Rib { extent, .. } => {
             // The rib is built against the bodies where its sketch is drawn: a body of another,
             // moved component is met where it is shown (#17655), whether it takes part or only
             // stops the wall.
             let shown = targets_as_shown(st, f, &["*".to_string()])?;
             let tools = rib_tools(doc, vals, st, &shown, f, None)?;
+            if extent.as_ref().is_some_and(|e| e.to.is_some() || e.to2.is_some()) {
+                let mut bounds = Aabb3::EMPTY;
+                for tool in &tools {
+                    bounds = bounds.union(&tool.body.exact_bounds()?);
+                }
+                st.rib_bounds.insert(f.id, bounds);
+            }
             apply_traced(doc, st, f, tools, Operation::Join, &[])
         }
         FeatureKind::ReplaceFace { faces, target, body } => {
@@ -444,8 +451,8 @@ pub(super) fn rib_tools(
     Ok(tools)
 }
 
-/// A target fixes the side. Without one, face the nearer material on the line through
-/// the middle of the curves, before shifting the wall's start.
+/// A target fixes the side. Without one, probe the whole run before shifting the start.
+/// A gap between supports can leave the midpoint facing nothing in either direction.
 fn rib_growth_axis(
     st: &ModelState,
     ss: &SolvedSketch,
@@ -463,16 +470,24 @@ fn rib_growth_axis(
         let hit = target.intersect_ray(centre, dir).ok_or_else(|| DocError::Invalid("the rib grows parallel to its target".into()))?;
         (axis.height(hit) < 0.) != to.is_none()
     } else {
-        let nearest = |side| -> Result<f64> {
-            let mut distance = f64::INFINITY;
-            for body in &st.bodies {
-                if let Some((_, d)) = body.body.ray_meeting(centre, side)? {
-                    distance = distance.min(d);
+        let line: Vec<_> = pts.iter().map(|&p| ss.plane.to_world(p)).collect();
+        let probe = |side| -> Result<(usize, f64)> {
+            let (mut reached, mut nearest) = (0, f64::INFINITY);
+            for i in 0..=24 {
+                let Some(at) = cad_geom::polyline::polyline_point_at(&line, f64::from(i) / 24.) else { continue };
+                let mut hit = false;
+                for body in &st.bodies {
+                    if let Some((_, d)) = body.body.ray_meeting(at, side)? {
+                        nearest = nearest.min(d);
+                        hit = true;
+                    }
                 }
+                reached += usize::from(hit);
             }
-            Ok(distance)
+            Ok((reached, nearest))
         };
-        (nearest(axis.flipped(false).normal())? < nearest(dir)?) != flip
+        let (ahead, behind) = (probe(dir)?, probe(axis.flipped(false).normal())?);
+        (behind.0 > ahead.0 || (behind.0 == ahead.0 && behind.1 < ahead.1)) != flip
     };
     Ok((if reverse { axis.flipped(false) } else { axis }, reverse))
 }

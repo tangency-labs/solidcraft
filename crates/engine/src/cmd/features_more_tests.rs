@@ -598,6 +598,131 @@ fn divider_layout(direction: &str) -> Session {
 }
 
 #[test]
+fn rib_and_web_save_only_extended_walls_with_a_distinct_feature_tag() {
+    for command in ["solid.rib", "solid.web"] {
+        for (offset, tag) in [(None, "rib"), (Some(2), "rib_with_extents")] {
+            let mut s = divider_layout("normal");
+            let mut p = json!({"sketch":"Layout","curves":["l1"],"direction":"normal","thickness":2});
+            if let Some(distance) = offset {
+                p["growth_offset"] = json!(distance);
+            }
+            run(&mut s, command, p);
+            let text = s.doc.to_json();
+            let saved: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(saved["features"].as_array().unwrap().last().unwrap()["type"], tag);
+            let mut reopened = Session::new(solidcraft_doc::Document::from_json(&text).unwrap());
+            assert!(rel(volume(&mut reopened), volume(&mut s)) < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn rib_and_web_take_normal_form_planes_on_either_side() {
+    for (command, direction) in [("solid.rib", "in_plane"), ("solid.web", "normal")] {
+        let mut s = divider_layout(direction);
+        run(
+            &mut s,
+            command,
+            json!({"sketch":"Layout","curves":["l1"],"direction":direction,"thickness":2,
+            "to":{"origin":[0,0,3],"normal":[0,0,1]},"to2":{"origin":[0,0,25],"normal":[0,0,-1]},"clearance2":1}),
+        );
+        // The wall spans Z = 3 through Z = 24, regardless of each plane's orientation.
+        assert!(rel(volume(&mut s), 2700. + 40. * 21.) < 1e-6, "{command}");
+    }
+}
+
+#[test]
+fn rib_and_web_growth_offset_looks_for_support_beyond_the_midpoint() {
+    let mut layout = Session::default();
+    for x in [0, 22] {
+        run(&mut layout, "solid.box", json!({"corner":[x,0,0],"length":8,"width":20,"height":3}));
+    }
+    run(&mut layout, "sketch.create", json!({"name":"Layout","plane":"XY","offset":20}));
+    run(&mut layout, "sketch.line", json!({"points":[[5,10],[25,10]],"ids":["l1"]}));
+    run(&mut layout, "sketch.finish", json!({}));
+    for command in ["solid.rib", "solid.web"] {
+        for depth in [None, Some(15)] {
+            let mut s = layout.scratch();
+            run(
+                &mut s,
+                command,
+                json!({"sketch":"Layout","curves":["l1"],"direction":"normal","thickness":2,
+                "growth_offset":2,"depth":depth}),
+            );
+            // Both pads are below the line, but neither is beneath x = 15. The wall starts
+            // at Z = 18 and bridges the gap at Z = 10, with either depth or next face.
+            let state = s.model.state();
+            assert!(
+                state.bodies.iter().any(|b| b.body.classify_point(Vec3::new(15., 10., 10.)).unwrap() == solidcraft_kernel::PointClass::Inside),
+                "{command} {depth:?}"
+            );
+            let top = state.bodies.iter().map(|b| b.body.exact_bounds().unwrap().max.z).fold(f64::NEG_INFINITY, f64::max);
+            assert!((top - 18.).abs() < 1e-6, "{command} {depth:?}: {top}");
+        }
+    }
+}
+
+#[test]
+fn rib_growth_preserves_a_shallow_slope_over_a_long_wall() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,-1],"length":1000,"width":10,"height":1}));
+    run(&mut s, "sketch.create", json!({"name":"Layout","plane":"XY"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,5],[1000,5]],"ids":["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.rib",
+        json!({"sketch":"Layout","curves":["l1"],"direction":"normal","thickness":2,
+        "to":{"origin":[0,0,10],"normal":[-0.000001,0,1]}}),
+    );
+    // z = 10 + 1e-6 x. The average height is 10.0005. Using the last station as a
+    // constant depth instead would add one cubic millimetre.
+    let v = volume(&mut s);
+    assert!(rel(v, 10000. + 2000. * 10.0005) < 1e-6, "{v}");
+}
+
+#[test]
+fn rib_and_web_pattern_uses_the_wall_before_its_join_consumes_the_stop_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":30,"height":1}));
+    for y in [9, 19] {
+        run(&mut s, "solid.box", json!({"corner":[5,y,1],"length":20,"width":2,"height":2,"operation":"join"}));
+    }
+    run(&mut s, "sketch.create", json!({"name":"Layout","plane":"XY","offset":20}));
+    run(&mut s, "sketch.line", json!({"points":[[5,10],[25,10]],"ids":["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.rib",
+        json!({"name":"Divider","sketch":"Layout","curves":["l1"],"direction":"normal","thickness":2,
+        "to":{"face":[15,10,3]}}),
+    );
+    // The entire top of the first pad is now inside the wall. Neither marker lookup
+    // nor measuring the seed centre for the reference can pick it on the joined body.
+    let saved = s.model.saved(&s.doc).unwrap();
+    let mut cached = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    cached.model = solidcraft_doc::Model::adopt(&cached.doc, &saved).unwrap();
+    let pattern = "solid.pattern.rectangular";
+    let p = json!({"features":["Divider"],"dir1":[0,1,0],"count1":2,"reference1":{"face":[5,30,0.5]},"offset1":10});
+    for mut session in [s, cached] {
+        let info = session.pattern_marker_info(pattern, &p).unwrap();
+        assert_eq!(info.unavailable_members, 1);
+        run(&mut session, pattern, p.clone());
+        // The second wall is centred on y = 20, ten short of the end face.
+        let v = volume(&mut session);
+        assert!(rel(v, 900. + 2. * 40. * 19.) < 1e-6, "{v}");
+        assert!(
+            session
+                .model
+                .state()
+                .bodies
+                .iter()
+                .any(|b| b.body.classify_point(Vec3::new(15., 20., 10.)).unwrap() == solidcraft_kernel::PointClass::Inside)
+        );
+    }
+}
+
+#[test]
 fn rib_and_web_growth_offset_follow_the_picked_floor() {
     for (command, direction) in [("solid.rib", "in_plane"), ("solid.web", "normal")] {
         let mut s = divider_layout(direction);

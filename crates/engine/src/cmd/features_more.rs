@@ -274,10 +274,11 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
         let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
         // A face attachment already belongs to the active component. Only an explicit
         // plane arrives in world coordinates.
-        let mut plane = super::sketch::plane_ref(s, &serde_json::json!({"plane":v}), cmd)?;
-        if v.get("face").is_none() {
-            super::component::plane_to_active_frame(s, &mut plane);
+        if v.get("face").is_some() {
+            return super::sketch::face::capture(s, v, cmd).map(Some);
         }
+        let mut plane = super::features::plane_param_named(s, Some(v), cmd, key)?;
+        super::component::plane_to_active_frame(s, &mut plane);
         Ok(Some(plane))
     };
     let depth = length("depth")?;

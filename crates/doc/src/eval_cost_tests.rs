@@ -15997,6 +15997,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         pattern_body_layout: None,
         member_ends: None,
         named_faces: None,
+        rib_bounds: None,
         added_threads: Arc::from([]),
         modelled_threads: None,
         clear_of: Arc::from([]),

@@ -50,12 +50,9 @@ pub fn wall_stop_run(
         return Err(WallStopError::Behind);
     }
     let mut bounds = Aabb3::EMPTY;
-    let mut square = crate::vector::directions_aligned(
-        axis.normal().into(),
-        stop.normal().into(),
-        1. - 1e-12,
-        true,
-    );
+    // A cosine near one cannot bound the height error over a long or wide wall.
+    // Only parallel normals guarantee a constant stop over the entire section.
+    let mut square = crate::vector::cross(axis.normal().into(), stop.normal().into()) == [0.; 3];
     let mut run = 0.;
     for q in pts {
         let p = plane.to_world(*q);
@@ -83,4 +80,29 @@ pub fn wall_stop_run(
         return Err(WallStopError::OutOfRange);
     }
     Ok((far, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cad_values::Vec3;
+
+    #[test]
+    fn a_shallow_slope_still_needs_an_exact_wall_trim() {
+        let line = [Vec2::ZERO, Vec2::new(1000., 0.)];
+        let axis = Plane::XY;
+        let origin = Vec3::new(0., 0., 10.);
+        let run = |normal| {
+            let stop = Plane::from_normal(origin, normal).unwrap();
+            wall_stop_run(Plane::XY, &line, 2., None, &axis, &stop).unwrap()
+        };
+        assert_eq!(run(Vec3::Z), (10., false));
+        assert_eq!(run(-Vec3::Z), (10., false));
+        // z = 10 + 1e-6 x rises 0.001 along the line. A slope across the 2 mm
+        // thickness needs a trim too, even though both endpoints read exactly 10.
+        for normal in [Vec3::new(-1e-6, 0., 1.), Vec3::new(0., -1e-6, 1.)] {
+            let (far, trim) = run(normal);
+            assert!(trim && far > 10.001);
+        }
+    }
 }

@@ -17,7 +17,7 @@ Add a grid of thin walls from several open sketch lines at once, each filled out
 | Depth | How far the wall grows from its shifted start. Leave it empty to stop at the next face. | Use a fixed depth for a wall of known height. |
 | Stop at | Pick a planar face or plane in place of Depth. The wall grows toward that plane, past any nearer face. | Pick the tray floor to pass a ledge above it. |
 | Clearance | Stop short of the selected target by this distance along the growth direction. A negative value extends past it. | Enter 1 mm to leave a gap before the floor. |
-| Depth 2 or Second stop | Grow the other way from the same start. Enter a distance or pick a flat face or plane, with its own Clearance 2. Leave both empty for one side. | Grow down to a floor and 3 mm up toward a cover. |
+| Depth 2 or Second stop | Grow the other way from the same start. Enter a distance or pick a flat face or plane, with its own Clearance 2. For one side, turn off Symmetric and leave both Depth 2 and Second stop empty. | Grow down to a floor and 3 mm up toward a cover. |
 | Flip | Fill toward the other side of the sketch. | Turn it on if the preview grows away from the part. |
 | Extend ends (In plane only) | Off: each wall ends where its line ends. On: each line's open ends run on to the next face of the part, so a wall can reach the side even when its line stops short of it. A thin side can be skipped, so check the preview. It isn't shown when Direction is Normal. | Turn it on for In plane walls that meet a curved side. |
 

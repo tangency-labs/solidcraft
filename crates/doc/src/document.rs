@@ -2851,6 +2851,7 @@ pub enum FeatureKind {
     /// A thin wall from open sketch curves: `thickness` across the sketch plane, filling from
     /// the curves toward the body (to the next face, or `depth`), or with `normal` along the
     /// sketch normal. A web makes one per curve.
+    #[serde(alias = "rib_with_extents")]
     Rib {
         sketch: SketchId,
         curves: Vec<String>,
@@ -7171,8 +7172,21 @@ pub struct Feature {
     /// rigidly with it, while moves of the sketch's own component still propagate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_frame: Option<crate::Mat>,
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "write_feature_kind")]
     pub kind: FeatureKind,
+}
+
+/// An older reader must keep an extended wall as an unevaluable feature.
+/// Otherwise it can silently export the legacy depth while preserving the
+/// unknown extent for a native resave. Keep the original tag for plain walls.
+fn write_feature_kind<S: serde::Serializer>(kind: &FeatureKind, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    if matches!(kind, FeatureKind::Rib { extent: Some(_), .. }) {
+        let mut wall = serde_json::to_value(kind).map_err(serde::ser::Error::custom)?;
+        wall["type"] = serde_json::Value::from("rib_with_extents");
+        wall.serialize(serializer)
+    } else {
+        kind.serialize(serializer)
+    }
 }
 
 /// Record `name` as the request in `slot` of `requests`; an empty name clears it.

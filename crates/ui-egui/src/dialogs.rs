@@ -5912,7 +5912,11 @@ fn pick_replaces_stored_reference(d: &Dialog, index: usize) -> bool {
 /// Saved planes/vectors/axes are real inputs even when they have no selection chip.
 fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> {
     if matches!(d.kind, Kind::Rib { .. }) {
+        // A missing stop is still a selection until the user clears or replaces it.
+        // Keep each side independent, including when a replacement is later cleared.
         return match index {
+            1 if d.extra.contains_key("lost_to") => Some("lost_to"),
+            2 if d.extra.contains_key("lost_to2") => Some("lost_to2"),
             1 => Some("to"),
             2 => Some("to2"),
             _ => None,
@@ -6106,13 +6110,15 @@ fn pick_text(
                         .unwrap_or_else(|| tr!("dialog.missing_alignment_reference").into());
                     reference.get("curve").and_then(Value::as_str).map_or_else(|| name.clone(), |curve| format!("{name} / {curve}"))
                 })
+        } else if matches!(d.kind, Kind::Rib { .. }) && stored_reference.is_some_and(Value::is_boolean) {
+            tr!("dialog.missing_alignment_reference").into()
         } else if stored_reference.is_some() && matches!(d.kind, Kind::Section { .. }) {
             tr!("ui.viewport_status_section_plane").into()
         } else if stored_reference.is_some()
             && (matches!(d.kind, Kind::OffsetPlane { .. } | Kind::PartingDraft { .. })
                 || (matches!(d.kind, Kind::AnglePlane { .. }) && i == 0)
                 || stored_reference.is_some_and(|v| v.get("origin").is_some() && v.get("x_dir").is_some())
-                    && matches!(d.kind, Kind::Draft { .. } | Kind::ReplaceFace | Kind::Surface(_)))
+                    && matches!(d.kind, Kind::Draft { .. } | Kind::ReplaceFace | Kind::Rib { .. } | Kind::Surface(_)))
         {
             tr!("sketch_panel.plane_fixed").into()
         } else if stored_reference.is_some() && PATTERN_REFERENCE_LABELS.contains(&inp.label) {
@@ -6133,7 +6139,9 @@ fn pick_text(
     let input_hint =
         || inp.tip.map_or_else(|| format!("{} (click to pick into this input)", hint(inp)), |id| solidcraft_ui_text::tr_by_id(id).to_string());
     let help = if let Some(reference) = stored_reference {
-        if alignment.is_some() && !selected_text.is_empty() {
+        if matches!(d.kind, Kind::Rib { .. }) && reference.is_boolean() {
+            tr!("ui.rib_to_lost").into()
+        } else if alignment.is_some() && !selected_text.is_empty() {
             format!("{selected_text}\n{}", input_hint())
         } else if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && reference.is_object() {
             // A Coil's saved line or lost model edge, in the words Revolve uses (#29824).

@@ -1645,6 +1645,34 @@ fn a_new_rib_starts_with_extend_ends_off() {
     }
 }
 form_case!(web, "solid.web", ["Direction", "Thickness", "Growth offset", "Depth", "Depth 2"]);
+
+#[test]
+fn rib_and_web_can_replace_or_clear_each_lost_stop() {
+    let h = fixture();
+    for command in ["solid.rib", "solid.web"] {
+        for (i, lost, stop, distance) in [(1, "lost_to", "to", "depth"), (2, "lost_to2", "to2", "depth2")] {
+            let mut d = representative(&h, command);
+            d.extra.insert(lost.into(), json!(true));
+            assert_eq!(stored_input_reference_key(&d, i), Some(lost));
+            assert!(apply_commands(&h.app, &d).is_err());
+            d.active = i;
+            d.pick(&h.app.session, Sel::Plane { name: "XY".into(), feature: None });
+            assert!(!d.extra.contains_key(lost));
+            assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1[stop], "XY");
+            clear_input(&mut d, i);
+            let Kind::Rib { depth, depth2, .. } = &mut d.kind else { panic!("rib or web") };
+            *if i == 1 { depth } else { depth2 } = "4 mm".into();
+            let params = &apply_commands(&h.app, &d).unwrap()[0].1;
+            assert_eq!(params[distance], "4 mm");
+            assert!(params.get(stop).is_none());
+            d.extra.insert(lost.into(), json!(true));
+            clear_input(&mut d, i);
+            assert!(!d.extra.contains_key(lost));
+            assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1[distance], "4 mm");
+        }
+    }
+}
+
 form_case!(emboss, "solid.emboss", ["Depth", "Type", "Offset X", "Offset Y", "Angle"]);
 form_case!(
     cell_grid,
