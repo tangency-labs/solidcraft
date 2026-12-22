@@ -2705,6 +2705,161 @@ fn resolve_named_edge(st: &ModelState, plane: &Plane, kind: LinkKind, body: &str
     Ok(resolved)
 }
 
+/// An edge whose saved name finds nothing because a later cut put a vertex on it, read as the one
+/// curve it still is (#22522). A cut whose tool only touches a round side leaves a vertex where
+/// they touch: the edge is then two edges between the same two faces, named `…~1` and `…~2`, and
+/// its own name answers to neither. The pieces are the ones a fillet takes for such a name
+/// ([`crate::name_lookup::recover_split_edge`]): all the edges between those faces, in one
+/// unbranched chain. Their projections must join into the one curve the whole edge projected to
+/// ([`joined_pieces`]), so the link keeps that curve and everything built on it; where they do
+/// not, the link stays lost.
+///
+/// Pinned by `a_projected_edge_keeps_its_curve_where_a_cut_put_a_vertex_on_it`: without it the
+/// sketch fails, with every feature built on it.
+fn resolve_split_edge(st: &ModelState, plane: &Plane, body: &str, name: &str, near: Vec3) -> Option<Resolved> {
+    let split = |b: &crate::ModelBody| crate::name_lookup::recover_split_edge(b, name, near).map(|pieces| (b.name.clone(), pieces));
+    // The link's body, or the one body that has the edge since it was joined into another, as
+    // [`locate_named_edge`] looks for a whole one.
+    let (body, pieces) = match st.body(body) {
+        Some(b) => split(b)?,
+        None => {
+            let mut found = st.bodies.iter().filter(|b| !b.body.is_mesh()).filter_map(split);
+            let one = found.next()?;
+            found.next().is_none().then_some(one)?
+        }
+    };
+    let mut curves = Vec::with_capacity(pieces.len());
+    let mut nearest: Option<(f64, LinkSource)> = None;
+    for piece in &pieces {
+        let read = resolve_named_edge(st, plane, LinkKind::Project, &body, piece.edge, near, false).ok()?;
+        let [curve] = read.geom.as_slice() else { return None };
+        curves.push(curve.clone());
+        let LinkSource::Edge { at, .. } = &read.source else { return None };
+        let away = at.dist(near);
+        if nearest.as_ref().is_none_or(|(least, _)| away < *least) {
+            nearest = Some((away, read.source));
+        }
+    }
+    Some(Resolved { geom: vec![joined_pieces(&curves)?], source: nearest?.1, ..Default::default() })
+}
+
+/// The one curve that `pieces`, the projections of one edge's pieces in any order, make together:
+/// a line, an arc, a circle, or the spline they were cut from. `None` where they are of another
+/// kind, lie on different curves or do not run end to end: a curve fitted over them would not be
+/// the edge's own.
+pub(crate) fn joined_pieces(pieces: &[LinkGeom]) -> Option<LinkGeom> {
+    match pieces.first()? {
+        LinkGeom::Line(..) => joined_lines(pieces),
+        LinkGeom::Arc { .. } => joined_arcs(pieces),
+        LinkGeom::Spline { .. } => joined_splines(pieces),
+        _ => None,
+    }
+}
+
+/// Whether two ends of a split edge's projected pieces are the same point: the vertex they meet
+/// at. Each piece ends within the body's tolerance (1e-5 mm) of that vertex, not on it: where a
+/// tool only touches a side, its line is found to a few millionths of a millimetre along the
+/// edge, so the pieces overlap or part by as much.
+fn piece_ends_meet(p: Vec2, q: Vec2) -> bool {
+    p.dist(q) <= PIECE_END_TOL + 1e-9 * p.len().max(q.len())
+}
+const PIECE_END_TOL: f64 = 2e-5;
+
+/// The order in which pieces from `ends[i].0` to `ends[i].1` run end to end, and whether the last
+/// runs into the first. `None` where they do not make one such chain.
+fn end_to_end(ends: &[(Vec2, Vec2)]) -> Option<(Vec<usize>, bool)> {
+    let start = ends.iter().position(|(a, _)| !ends.iter().any(|(_, b)| piece_ends_meet(*a, *b)));
+    let mut order = vec![start.unwrap_or(0)];
+    while order.len() < ends.len() {
+        let (_, end) = ends.get(*order.last()?)?;
+        let next = ends.iter().enumerate().position(|(i, (a, _))| !order.contains(&i) && piece_ends_meet(*a, *end))?;
+        order.push(next);
+    }
+    Some((order, start.is_none()))
+}
+
+/// [`joined_pieces`] of straight pieces: the line they cover together, the way the first one runs.
+/// They may overlap: an arc seen edge on folds back over itself where it turns.
+fn joined_lines(pieces: &[LinkGeom]) -> Option<LinkGeom> {
+    let &LinkGeom::Line(from, to) = pieces.first()? else { return None };
+    let along = (to - from).normalized()?;
+    let mut spans = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        let &LinkGeom::Line(a, b) = piece else { return None };
+        let [s, t] = [a, b].map(|p| (p - from).dot(along));
+        if !piece_ends_meet(a, from + along * s) || !piece_ends_meet(b, from + along * t) {
+            return None;
+        }
+        spans.push(if s <= t { ((s, a), (t, b)) } else { ((t, b), (s, a)) });
+    }
+    spans.sort_by(|(p, _), (q, _)| p.0.total_cmp(&q.0));
+    let mut spans = spans.into_iter();
+    let (low, mut high) = spans.next()?;
+    for (start, end) in spans {
+        if start.0 > high.0 && !piece_ends_meet(start.1, high.1) {
+            return None;
+        }
+        if end.0 > high.0 {
+            high = end;
+        }
+    }
+    Some(LinkGeom::Line(low.1, high.1))
+}
+
+/// [`joined_pieces`] of arcs of one circle: the arc they make, or the whole circle.
+fn joined_arcs(pieces: &[LinkGeom]) -> Option<LinkGeom> {
+    let &LinkGeom::Arc { c, a, .. } = pieces.first()? else { return None };
+    let radius = a.dist(c);
+    let ends = pieces
+        .iter()
+        .map(|piece| match *piece {
+            LinkGeom::Arc { c: center, a, b } if piece_ends_meet(center, c) && (a.dist(center) - radius).abs() <= PIECE_END_TOL + 1e-9 * radius => {
+                Some((a, b))
+            }
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let (order, closed) = end_to_end(&ends)?;
+    if closed {
+        return Some(LinkGeom::Circle(c, radius));
+    }
+    Some(LinkGeom::Arc { c, a: ends.get(*order.first()?)?.0, b: ends.get(*order.last()?)?.1 })
+}
+
+/// [`joined_pieces`] of an open spline cut at the vertex, such as a slanted circle's arc: the
+/// kernel joins the pieces and takes the joints out again where the spline runs on through them,
+/// so it comes back on as many control points as it had, each within the gap at the vertex.
+fn joined_splines(pieces: &[LinkGeom]) -> Option<LinkGeom> {
+    use solidcraft_kernel::api::record::brep::Curve;
+    let mut ends = Vec::with_capacity(pieces.len());
+    let mut curves = Vec::with_capacity(pieces.len());
+    let mut weighted = false;
+    for piece in pieces {
+        let LinkGeom::Spline { pts, control: true, periodic: false, nurbs: Some(nurbs), .. } = piece else { return None };
+        ends.push((*pts.first()?, *pts.last()?));
+        weighted |= !nurbs.weights.is_empty();
+        let weights = nurbs.weights.iter().copied().chain(std::iter::repeat(1.0));
+        let homogeneous = pts.iter().zip(weights).map(|(p, w)| [p.x * w, p.y * w, 0.0, w]).collect();
+        curves.push(Curve::RationalSpline { knots: nurbs.knots.clone(), homogeneous });
+    }
+    let (order, closed) = end_to_end(&ends)?;
+    if closed {
+        return None;
+    }
+    let near = PIECE_END_TOL + 1e-9 * ends.iter().flat_map(|(a, b)| [a.len(), b.len()]).fold(0.0, f64::max);
+    let mut order = order.into_iter().filter_map(|i| curves.get(i));
+    let mut whole = order.next()?.clone();
+    for next in order {
+        whole = solidcraft_kernel::curves::join_curves(&whole, next, near).ok()?;
+    }
+    let Curve::RationalSpline { knots, homogeneous } = crate::project3d::without_smooth_joints(&whole, near) else { return None };
+    let degree = u8::try_from(knots.len().checked_sub(homogeneous.len() + 1)?).ok()?;
+    let (pts, weights): (Vec<_>, Vec<_>) = homogeneous.into_iter().map(|[x, y, _, w]| (Vec2::new(x / w, y / w), w)).unzip();
+    let nurbs = solidcraft_sketch::Nurbs { knots, weights: if weighted { weights } else { Vec::new() } };
+    nurbs.check(pts.len(), degree).ok()?;
+    Some(LinkGeom::Spline { pts, control: true, degree, periodic: false, nurbs: Some(nurbs) })
+}
+
 /// A vertex found by its persistent name: vertex `index` of `body` at its evaluated point `at`.
 fn resolve_named_vertex(plane: &Plane, kind: LinkKind, body: &str, index: usize, at: Vec3, in_space: bool) -> Result<Resolved> {
     if !at.is_finite() {
@@ -3635,8 +3790,12 @@ pub(crate) fn refresh_sketch_links_with(
         if let (Some(name), LinkSource::Edge { body, at }) = (&l.edge_name, &source) {
             let found = locate_named_edge(st, l.kind, body, name, *at);
             if l.kind == LinkKind::Project && relative.is_none() && !found.as_ref().is_some_and(|(_, hit)| hit.verified && hit.on_point) {
-                recovered_rim =
-                    recover_projected_numbered_arc(doc, st, plane, sk, l).or_else(|| recover_old_extruded_rim(doc, st, plane, sk, l, &source));
+                recovered_rim = recover_projected_numbered_arc(doc, st, plane, sk, l)
+                    .or_else(|| recover_old_extruded_rim(doc, st, plane, sk, l, &source))
+                    .map(|(edge, arc)| (edge, Some(arc)));
+            }
+            if recovered_rim.is_none() && found.is_none() && l.kind == LinkKind::Project {
+                recovered_rim = resolve_split_edge(st, plane, body, name, *at).map(|edge| (edge, None));
             }
             if recovered_rim.is_none() {
                 let Some((body, hit)) = found else {
@@ -3666,7 +3825,7 @@ pub(crate) fn refresh_sketch_links_with(
                 named_edge = Some((body, hit.edge, *at, hit.verified && hit.on_point));
             }
         }
-        let (recovered_edge, recovered_arc) = recovered_rim.map_or((None, None), |(edge, arc)| (Some(edge), Some(arc)));
+        let (recovered_edge, recovered_arc) = recovered_rim.map_or((None, None), |(edge, arc)| (Some(edge), arc));
         // A vertex the link keeps by name is that vertex of its body, wherever it went. When no
         // vertex has the name any more no other vertex is taken for it: the sketch fails.
         let mut named_vertex = None;

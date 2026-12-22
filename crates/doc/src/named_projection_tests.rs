@@ -982,6 +982,185 @@ fn an_edge_on_the_start_cap_is_found_when_the_extrude_becomes_symmetric() {
     }
 }
 
+/// #22522: a projected edge keeps its curve where a later edit makes a cut touch the round side
+/// it lies on. The block's round side is highest at y = 28.5; the slope cut's corner is moved
+/// from beyond it to exactly that height, so the tool touches the side along one line and the
+/// kernel leaves a vertex there: the edge between the round side and the slope becomes two. The
+/// saved name then found neither piece, the sketch failed with "projected edge … is lost", and
+/// everything built on it failed too. The two pieces are still that one edge, so the sketch keeps
+/// its curve, with its id and its points, however the edge is seen: as an arc, a spline or a line.
+#[test]
+fn a_projected_edge_keeps_its_curve_where_a_cut_put_a_vertex_on_it() {
+    let (radius, half, top, low, rise) = (105., 33., 28.5, 0.5, 1.467_417_819_925_146_2);
+    let centre = Vec2::new(0., top - radius);
+    let corner = centre.y + f64::sqrt(radius * radius - half * half);
+    let point = |id: &str, x: f64, y: f64| serde_json::json!({"fixed": false, "id": id, "pos": [x, y]});
+    let line = |id: &str, a: usize, b: usize| serde_json::json!({"a": a, "b": b, "construction": false, "id": id, "type": "line"});
+    let extrude = |id: u64, name: &str, sketch: u64, curves: &[&str], extent: serde_json::Value, operation: &str, body: &str| {
+        serde_json::json!({
+            "id": id, "name": name, "type": "extrude", "body_names": [body], "extent": extent, "operation": operation,
+            "profiles": {"loops": [curves], "type": "curves"}, "sketch": sketch
+        })
+    };
+    let block = |end: f64| {
+        let doc = Document {
+            features: serde_json::from_value(serde_json::json!([
+                {
+                    "id": 1, "name": "Plan", "type": "sketch", "plane": {"name": "XY", "type": "origin"},
+                    "sketch": {
+                        "points": [
+                            {"fixed": true, "id": "origin", "pos": [0., 0.]},
+                            point("p1", -half, corner), point("p2", -half, 0.), point("p3", half, 0.), point("p4", half, corner),
+                            point("p5", centre.x, centre.y)
+                        ],
+                        "curves": [
+                            line("l1", 1, 2), line("l2", 2, 3), line("l3", 3, 4),
+                            {"a": 4, "b": 1, "c": 5, "construction": false, "id": "a1", "type": "arc"}
+                        ],
+                        "constraints": [], "counters": {"a": 1, "k": 0, "l": 3, "p": 5}
+                    }
+                },
+                extrude(2, "Block", 1, &["l1", "l2", "l3", "a1"], serde_json::json!({"convention": "total_distance", "direction": "positive", "distance": "60"}), "new_body", "Body1"),
+                {
+                    "id": 3, "name": "Side", "type": "sketch", "plane": {"name": "YZ", "type": "origin"},
+                    "sketch": {
+                        "points": [
+                            {"fixed": true, "id": "origin", "pos": [0., 0.]},
+                            point("p1", low, 0.), point("p2", end, rise * (end - low) / (top - low)), point("p3", end, 0.)
+                        ],
+                        "curves": [line("l1", 1, 2), line("l2", 2, 3), line("l3", 3, 1)],
+                        "constraints": [], "counters": {"k": 0, "l": 3, "p": 3}
+                    }
+                },
+                extrude(4, "Slope", 3, &["l1", "l2", "l3"], serde_json::json!({"distance": "0", "convention": "total_distance", "direction": "symmetric", "through_all": true}), "cut", "Body1"),
+            ]))
+            .unwrap(),
+            ..Document::default()
+        };
+        crate::format::read(&doc.to_json()).unwrap()
+    };
+    let evaluate = |doc: &Document| {
+        let mut model = crate::Model::new();
+        model.evaluate(doc);
+        model
+    };
+    // The edge between the round side and the slope, clear of its middle where the cut will touch.
+    let x = 10.;
+    let y = centre.y + f64::sqrt(radius * radius - x * x);
+    let pick = Vec3::new(x, y, rise * (y - low) / (top - low));
+    let whole = block(top + 5.);
+    let state = evaluate(&whole).state();
+    // On the ground plane the edge is an arc of the round side, from the front a slanted circle's
+    // arc (a weighted spline), and from the side a line it folds back over.
+    let mut saved = Vec::new();
+    for plane in [Plane::XY, Plane::XZ, Plane::YZ] {
+        let source = LinkSource::Edge { body: "Body1".into(), at: pick };
+        let resolved = crate::project::resolve(&whole, &BTreeMap::new(), &state, &plane, LinkKind::Project, &source).unwrap();
+        let name = crate::project::resolved_edge_name(&state, &resolved).unwrap();
+        assert!(!name.contains('~'), "the edge is whole: {name}");
+        let mut sketch = Sketch::default();
+        let link = sketch.add_link(LinkKind::Project, resolved.source.clone(), &resolved.geom).unwrap();
+        sketch.links.iter_mut().find(|l| l.id == link).unwrap().edge_name = Some(name.clone());
+        saved.push((plane, sketch, link, name));
+    }
+    let kinds: Vec<_> = saved.iter().map(|(_, sketch, link, _)| sketch.curve_link_geom(sketch.link_curves(link)[0]).unwrap()).collect();
+    assert!(matches!(kinds[..], [LinkGeom::Arc { .. }, LinkGeom::Spline { .. }, LinkGeom::Line(..)]), "{kinds:?}");
+
+    // The edit: the slope's corner moves onto the round side's highest line.
+    let touching = block(top);
+    let state = evaluate(&touching).state();
+    let points = |g: &LinkGeom| match g {
+        LinkGeom::Line(a, b) => vec![*a, *b],
+        LinkGeom::Arc { c, a, b } => vec![*c, *a, *b],
+        LinkGeom::Spline { pts, nurbs, .. } => {
+            let weights = nurbs.iter().flat_map(|n| &n.weights).map(|w| Vec2::new(*w, 0.));
+            pts.iter().copied().chain(weights).collect()
+        }
+        other => panic!("{other:?}"),
+    };
+    for ((plane, before, link, name), was) in saved.iter().zip(&kinds) {
+        let split = crate::naming::edge_names(state.body("Body1").unwrap()).iter().filter(|n| n.starts_with(&format!("{name}~"))).count();
+        assert_eq!(split, 2, "the cut put a vertex on the edge");
+        let mut after = before.clone();
+        let placed = crate::project::Placed { component: 0, raw: &state };
+        let warnings = crate::project::refresh_sketch_links(&touching, &BTreeMap::new(), placed, &state, plane, &mut after, None, None, None)
+            .expect("the edge is found");
+        assert_eq!(warnings, Vec::<String>::new(), "nothing about the curve changed: {was:?}");
+        let now = after.link(link).unwrap();
+        assert!(!now.lost && now.edge_name.as_deref() == Some(name.as_str()), "the whole edge's name is kept");
+        let curves = |sketch: &Sketch| sketch.link_curves(link).iter().map(|i| sketch.curves[*i].id.clone()).collect::<Vec<_>>();
+        assert_eq!(curves(&after), curves(before), "the curve keeps its id");
+        let is = after.curve_link_geom(after.link_curves(link)[0]).unwrap();
+        assert_eq!(std::mem::discriminant(&is), std::mem::discriminant(was), "{was:?} -> {is:?}");
+        let (is, was) = (points(&is), points(was));
+        // The pieces end within the body's tolerance of the vertex, so the whole does as well.
+        assert!(is.len() == was.len() && is.iter().zip(&was).all(|(p, q)| p.dist(*q) < 1e-5), "{was:?} -> {is:?}");
+    }
+}
+
+/// #22522: the pieces of a split edge are read as one curve only where they are one: end to end
+/// on the same line, circle or spline, in whatever order and direction the body lists them.
+#[test]
+fn the_pieces_of_a_split_edge_join_only_into_the_curve_they_lie_on() {
+    use crate::project::joined_pieces;
+    let v = Vec2::new;
+    let on = |degrees: f64| v(1., 2.) + v(degrees.to_radians().det_cos(), degrees.to_radians().det_sin()) * 40.;
+    let arc = |from: f64, to: f64| LinkGeom::Arc { c: v(1., 2.), a: on(from), b: on(to) };
+    let line = |a: f64, b: f64| LinkGeom::Line(v(a, 2. * a), v(b, 2. * b));
+    let same = |got: Option<LinkGeom>, want: LinkGeom| match (got, want) {
+        (Some(LinkGeom::Line(a, b)), LinkGeom::Line(p, q)) => a.dist(p) < 1e-9 && b.dist(q) < 1e-9,
+        (Some(LinkGeom::Arc { c, a, b }), LinkGeom::Arc { c: o, a: p, b: q }) => c.dist(o) < 1e-9 && a.dist(p) < 1e-9 && b.dist(q) < 1e-9,
+        (Some(LinkGeom::Circle(c, r)), LinkGeom::Circle(o, q)) => c.dist(o) < 1e-9 && (r - q).abs() < 1e-9,
+        _ => false,
+    };
+    // Arcs in any order, also past half a turn and through the angle where the turn starts again.
+    assert!(same(joined_pieces(&[arc(170., 200.), arc(20., 90.), arc(90., 170.)]), arc(20., 200.)));
+    assert!(same(joined_pieces(&[arc(10., 250.), arc(300., 10.), arc(250., 280.)]), arc(300., 280.)));
+    assert!(same(joined_pieces(&[arc(10., 250.), arc(250., 10.)]), LinkGeom::Circle(v(1., 2.), 40.)), "a closed chain is the circle");
+    // A line's pieces run whichever way; the line keeps the first one's direction.
+    assert!(same(joined_pieces(&[line(3., 5.), line(3., -4.), line(9., 5.)]), line(-4., 9.)));
+    // An arc seen edge on folds back over its own end.
+    assert!(same(joined_pieces(&[line(0., 5.), line(5., 2.)]), line(0., 5.)));
+    // Not one curve: a gap, another circle, a bend, a parallel line, and unlike kinds.
+    assert_eq!(joined_pieces(&[arc(20., 90.), arc(91., 170.)]), None);
+    assert_eq!(joined_pieces(&[line(0., 5.), line(5.1, 9.)]), None);
+    assert_eq!(joined_pieces(&[arc(20., 90.), LinkGeom::Arc { c: v(1., 2.01), a: on(90.), b: on(170.) }]), None);
+    assert_eq!(joined_pieces(&[line(0., 5.), LinkGeom::Line(v(5., 10.), v(9., 18.1))]), None);
+    assert_eq!(joined_pieces(&[line(0., 5.), LinkGeom::Line(v(5., 10.01), v(9., 18.01))]), None);
+    assert_eq!(joined_pieces(&[line(0., 5.), arc(20., 90.)]), None);
+    assert_eq!(joined_pieces(&[]), None);
+    // A spline cut in three at its knots comes back on the control points it had; without its
+    // middle it does not.
+    let knots = vec![0., 0., 0., 0., 0.4, 0.7, 1., 1., 1., 1.];
+    let whole = solidcraft_kernel::projection::PlanarSpline {
+        degree: 3,
+        knots: knots.clone(),
+        points: vec![v(0., 0.), v(5., 18.), v(25., -5.), v(40., 9.), v(45., 20.), v(50., 1.)],
+        weights: vec![1., 0.8, 1.4, 0.9, 1.1, 1.],
+    };
+    let piece = |s: &solidcraft_kernel::projection::PlanarSpline| LinkGeom::Spline {
+        pts: s.points.clone(),
+        control: true,
+        degree: 3,
+        periodic: false,
+        nurbs: Some(solidcraft_sketch::Nurbs { knots: s.knots.clone(), weights: s.weights.clone() }),
+    };
+    let nurbs = solidcraft_sketch::Nurbs { knots, weights: whole.weights.clone() };
+    let at = |t: f64| solidcraft_sketch::spline_point_mode(&whole.points, true, 3, false, Some(&nurbs), t);
+    let cut = solidcraft_kernel::projection::split_spline_at(&whole, &[at(0.4), at(0.7)], 1e-3).unwrap().unwrap();
+    let [first, middle, last] = cut.iter().map(piece).collect::<Vec<_>>().try_into().unwrap();
+    let Some(LinkGeom::Spline { pts, degree: 3, nurbs: Some(joined), .. }) = joined_pieces(&[last.clone(), first.clone(), middle]) else {
+        panic!("one spline")
+    };
+    assert_eq!(pts.len(), whole.points.len(), "no joint is left: {pts:?}");
+    for i in 0..=64 {
+        let t = f64::from(i) / 64.;
+        let p = solidcraft_sketch::spline_point_mode(&pts, true, 3, false, Some(&joined), t);
+        assert!(p.dist(at(t)) < 1e-7, "t = {t}: {p:?} against {:?}", at(t));
+    }
+    assert_eq!(joined_pieces(&[first, last]), None);
+}
+
 /// #13464: a mesh's flat patch outline drops a corner part way along a side, even when single
 /// precision has moved it off the line (as an STL's corners are), and when the loop starts there.
 #[test]
