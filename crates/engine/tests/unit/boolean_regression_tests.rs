@@ -119,6 +119,88 @@ fn a_thin_hole_revolved_far_from_the_origin_measures() {
     }
 }
 
+/// #29904: a hole whose rim ends a hair inside a round's edge. A round plate (radius 40 m, 8 m
+/// thick) with a tapered boss (radius 20 m to 14.6 m, 24 m high), its foot rounded to 4 m and its
+/// top rim to 3 m, which leaves a flat of radius 12200, drilled down the axis with a hole `ring`
+/// smaller in radius than that flat. At (100000, -200000, 50000) the 0.00002 and 0.00003 rings
+/// were refused ("Bad Gap", 2e-11 over the tolerance): the hole's cylinder was worked back out of
+/// its NURBS form with its axis tilted by rounding, and the rim's vertex then sat 1.9e-10 farther
+/// from it than written. The same part at the origin built. The rows replay the issue's script
+/// with only the ring and the place changed. #32351's second script (the rounds, then the hole,
+/// at scale 1000 at the same place) is the first row. The last two drill the hole up from the
+/// plate's base instead, so its cylinder is written with the axis reversed: far out it was
+/// refused the same way; at the origin it built.
+///
+/// The volume by hand, a solid of revolution: pi times the integral of r² dz round the profile.
+/// The boss's side leans in by 5400 over 24000, beta = atan(9/40) from the axis (sin 9/41, cos
+/// 40/41), so a round of radius r meets both its faces 0.8 r from their corner. The foot round's
+/// centre is at radius 23200, 12000 above the plate's base, its arc from -90° to beta - 180°; the
+/// top round's is at radius 12200, 29000 up, its arc from beta to 90°. The plate's wall adds
+/// 40000² 8000, and the hole takes (12200 - ring)² 32000. A ring 0.00001 wider adds 24529 mm³, 500
+/// times what the check allows.
+#[test]
+fn a_hole_a_hair_inside_a_rounds_edge_far_from_the_origin_builds() {
+    let far = [100000.0, -200000.0, 50000.0];
+    for (at, ring, up, by_hand) in [
+        (far, 0.00002, false, 48156636807227.806),
+        (far, 0.00003, false, 48156636831757.36),
+        (far, 0.0001, false, 48156637003464.25),
+        ([0.0; 3], 0.00002, false, 48156636807227.806),
+        (far, 0.00002, true, 48156636807227.806),
+        ([0.0; 3], 0.00002, true, 48156636807227.806),
+    ] {
+        let [x, y, z] = at;
+        let (from, down) = if up { (z, 1.0) } else { (z + 32000.0, -1.0) };
+        let script = json!({"commands": [
+            {"command": "solid.cylinder", "params": {"radius": 40000.0, "height": 8000.0, "base": at, "axis": [0, 0, 1], "operation": "new", "name": "A", "body_name": "A"}},
+            {"command": "solid.cone", "params": {"radius": 20000.0, "top_radius": 14600.0, "height": 24000.0, "base": [x, y, z + 8000.0], "axis": [0, 0, 1], "operation": "join", "name": "B", "targets": ["A"]}},
+            {"command": "solid.fillet", "params": {"edges": [[x + 12000.0, y + 16000.0, z + 8000.0]], "radius": 4000.0, "body": "A"}},
+            {"command": "solid.fillet", "params": {"edges": [[x + 8760.0, y + 11680.0, z + 32000.0]], "radius": 3000.0, "body": "A"}},
+            {"command": "solid.hole", "params": {"position": [x, y, from], "direction": [0.0, 0.0, down], "diameter": 24400.0 - 2.0 * ring, "targets": ["A"], "type": "simple"}}
+        ]});
+        let mut s = crate::session();
+        if let Err(e) = s.run_script(&script) {
+            panic!("ring {ring} at {at:?}, drilled up {up}: {e}");
+        }
+        assert_eq!(s.model.state().bodies.len(), 1, "ring {ring} at {at:?}, drilled up {up}");
+        let got = volume(&s, "A");
+        assert!((got - by_hand).abs() <= 1e-12 * by_hand, "ring {ring} at {at:?}, drilled up {up}: volume {got}, by hand {by_hand}");
+    }
+}
+
+/// Beside #29904: ordinary round features in a 60 by 60 by 10 plate build at the origin and about
+/// 100 m out, as they did before a cylinder read back could keep its written axis. The holes of
+/// diameter 3 at the first two far places are ones whose written cylinder the kernel's own check of
+/// a surface refuses there, so the cylinder worked out of the NURBS form has to stay. The volume by
+/// hand: 36000, less pi d²/4 10 for a hole, less pi 10 (4² + 4 6 + 6²) / 3 for the tapered hole,
+/// plus pi 7² 12 for the boss.
+#[test]
+fn ordinary_round_features_far_from_the_origin_still_build() {
+    use std::f64::consts::PI;
+    for [x, y, z] in [[0.0; 3], [100400.0, -200000.0, 50000.0], [100000.0, -200000.0, 50000.0], [-73210.5, 41234.7, 88000.3]] {
+        let hole = |diameter: f64| json!({"command": "solid.hole", "params": {"position": [x + 10.0, y + 10.0, z + 10.0], "direction": [0, 0, -1], "diameter": diameter, "targets": ["A"], "type": "simple"}});
+        let taper = json!({"command": "solid.cone", "params": {"radius": 4.0, "top_radius": 6.0, "height": 10.0, "base": [x + 15.0, y + 45.0, z], "axis": [0, 0, 1], "operation": "cut", "targets": ["A"]}});
+        let boss = json!({"command": "solid.cylinder", "params": {"radius": 7.0, "height": 12.0, "base": [x + 45.0, y + 45.0, z + 10.0], "axis": [0, 0, 1], "operation": "join", "targets": ["A"]}});
+        for (what, feature, by_hand) in [
+            ("hole of 3", hole(3.0), 36000.0 - PI * 22.5),
+            ("hole of 10", hole(10.0), 36000.0 - PI * 250.0),
+            ("tapered hole", taper, 36000.0 - PI * 760.0 / 3.0),
+            ("boss", boss, 36000.0 + PI * 588.0),
+        ] {
+            let script = json!({"commands": [
+                {"command": "solid.box", "params": {"length": 60, "width": 60, "height": 10, "corner": [x, y, z], "operation": "new", "name": "A", "body_name": "A"}},
+                feature
+            ]});
+            let mut s = crate::session();
+            if let Err(e) = s.run_script(&script) {
+                panic!("{what} at {:?}: {e}", [x, y, z]);
+            }
+            let got = volume(&s, "A");
+            assert!((got - by_hand).abs() <= 1e-9 * by_hand, "{what} at {:?}: volume {got}, by hand {by_hand}", [x, y, z]);
+        }
+    }
+}
+
 /// #29709: a post lofted from a 4 mm square at z 60 to a circle of radius 2 at z 76 stands on
 /// a body's top beside a 4.8 mm square pad; the closed shell of wall 2.4 was refused ("the wall
 /// is thicker than the face curves"), though the post, narrower than two walls, stays solid on

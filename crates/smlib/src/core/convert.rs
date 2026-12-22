@@ -2273,6 +2273,52 @@ fn cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurf
     }
 }
 
+/// A cylinder SMLib's test ([`analytic_of_nurbs`]) found in a face's NURBS `form`, as the one the
+/// arrays wrote (surface `j`: its frame and radius) where the two part by more than the kernel's
+/// zero over the form's height ([`one_cylinder_over_the_form`]) and the kernel proves the written
+/// one on the form ([`cylinder_on_written_form`]); else `found`. The test works the cylinder back
+/// out of three points of each iso curve, so far from the origin it comes back tilted by the
+/// coordinates' rounding: a hole's cylinder 100 m out, written with the axis (0, -0, 1), came back
+/// with (-9.8e-16, -6.9e-16, 1), and a rim vertex 0.00002 from it then sat 1.9e-10 farther off it
+/// than written, past its tolerance, so the body's own check refused the hole (#29904's "Bad Gap",
+/// 2e-11 over). A cone, a sphere or a torus keeps the found surface wherever the form proves that
+/// ([`cone_on_its_form`], [`surface_of_arrays`]); here the found cylinder lies on the form too, and
+/// it is the rim's vertex, made for the written cylinder, that it misses.
+///
+/// The written one must also pass the kernel's own check of a surface (`passes_its_own_check`),
+/// which the body's check makes again. That check holds the knots of the sweep's circle to the
+/// form's within 1e-12, and the circle is measured from the form's points: on a radius of 1.5, 100 m
+/// out, their rounding moves its knots by 1e-11 and its spans no longer count as exact arcs, so they
+/// are not set to the form's, and a plain hole would be refused. Such a cylinder stays as found.
+fn written_cylinder_unless_found_is_it(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurface, found: Surface) -> Result<Surface> {
+    let Ok((placement, radius)) = cylinder_parameters(f, j) else { return Ok(found) };
+    if one_cylinder_over_the_form(&found, &placement, radius, form) {
+        return Ok(found);
+    }
+    let Some(written) = cylinder_on_written_form(k, f, j, form)? else { return Ok(found) };
+    match solidcore_ops::face_surface::passes_its_own_check(k, &written) {
+        Ok(true) => Ok(written),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("SmSurface::AssertValid")(e)),
+        Ok(false) | Err(_) => Ok(found),
+    }
+}
+
+/// Whether the cylinder `found` is the one of `placement` and `radius` to the kernel's zero
+/// (`EFF_ZERO`, 1e-12) as far as `form` reaches: the radii's difference and the distance between the
+/// axes, at the height of either end of the form, together. Which way an axis points does not
+/// count. `false` for another surface, or where the form gives no point.
+fn one_cylinder_over_the_form(found: &Surface, placement: &Axis2Placement, radius: f64, form: &BSplineSurface) -> bool {
+    let SurfaceKind::Cone(cone) = found.kind() else { return false };
+    let found = cone.canonical();
+    let domain = form.natural_uv_domain();
+    let apart = |uv| {
+        let p = form.evaluate_point(uv).ok()?;
+        let on_axis = placement.origin() + placement.z_axis() * (p - placement.origin()).dot(placement.z_axis());
+        Some((on_axis - found.origin.origin()).cross(found.origin.z_axis()).length() + (found.radius - radius).abs())
+    };
+    [domain.min(), domain.max()].into_iter().all(|uv| apart(uv).is_some_and(|d| d <= EFF_ZERO))
+}
+
 /// `Placement`: X the reference direction, Y the axis cross it (`SetCanonical`).
 fn placement(origin: Point3, z: Vec3, x: Vec3) -> Result<Axis2Placement> {
     let mut p = Axis2Placement::default();
@@ -2587,6 +2633,9 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                     Some((cone, false)) => Some(surface_of_arrays(k, f, ty, j_cone, &nurbs, None)?.unwrap_or(cone)),
                     found => found.map(|(cone, _)| cone),
                 }
+            } else if ty == SURFACE_CYLINDER_I && !f.0.preserve_thread_cylinders {
+                // a cylinder the test found off its written one by rounding: the written one (#29904)
+                found.map(|cylinder| written_cylinder_unless_found_is_it(k, f, j_cyl, &nurbs, cylinder)).transpose()?
             } else {
                 found
             };
