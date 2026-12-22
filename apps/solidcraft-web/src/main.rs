@@ -1156,6 +1156,12 @@ mod web {
                     self.app.session.doc_mut().name = name;
                     self.app.session.mark_unsaved();
                     self.app.home.recent.retain(|p| p.strip_prefix(files::OPFS) != Some(files::RECOVERY));
+                    // Opening the backup may have pushed the design's own entry off a full list.
+                    if let Some(own) = self.app.session.path.as_deref()
+                        && (vfs::exists(own) || disk::parse(own).is_some())
+                    {
+                        self.app.home.add_recent(own);
+                    }
                     self.app.home.open = false;
                     *self.files.recovery.borrow_mut() = None;
                     self.autosave_exists = true;
