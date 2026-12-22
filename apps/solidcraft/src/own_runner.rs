@@ -156,8 +156,7 @@ pub fn run(
     let Options { viewport, wgpu, settings, persist_window, x11 } = options;
     // The window's pass (egui's) has no depth and one sample: the viewport draws its scene
     // offscreen with its own depth and MSAA, then blits it, so the UI pass pays for neither.
-    let renderer =
-        eframe::egui_wgpu::RendererOptions { msaa_samples: 1, depth_stencil_format: None, dithering: true, ..Default::default() };
+    let renderer = eframe::egui_wgpu::RendererOptions { msaa_samples: 1, depth_stencil_format: None, dithering: true, ..Default::default() };
     let transparent = viewport.transparent.unwrap_or(false);
     type BuildEventLoop = Box<dyn FnOnce(&mut winit::event_loop::EventLoopBuilder<runner::UserEvent>)>;
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -178,16 +177,7 @@ pub fn run(
     // In the context before the main window opens: the window's saved size is in points at the
     // saved zoom (#33467).
     let memory = settings.saved_memory();
-    let run_options = RunOptions {
-        viewport,
-        wgpu,
-        renderer,
-        transparent,
-        event_loop_builder,
-        window_settings,
-        surface_host,
-        memory,
-    };
+    let run_options = RunOptions { viewport, wgpu, renderer, transparent, event_loop_builder, window_settings, surface_host, memory };
     let failed: std::rc::Rc<std::cell::RefCell<Option<String>>> = std::rc::Rc::default();
     let failed_in_create = failed.clone();
     let wake = wake.clone();
