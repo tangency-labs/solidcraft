@@ -3,6 +3,11 @@
 use crate::det::DetMath;
 use crate::vector::{add, cross, dot, length_squared, scaled, sub};
 
+// `f` on each pair of coordinates.
+fn pairwise<A, B, C>([ax, ay, az]: [A; 3], [bx, by, bz]: [B; 3], f: impl Fn(A, B) -> C) -> [C; 3] {
+    [f(ax, bx), f(ay, by), f(az, bz)]
+}
+
 /// Enclose distances from the line `origin + t axis` over an axis-aligned box.
 /// Every operation rounds outward. Component dependencies may widen the enclosure,
 /// especially for tilted axes; it is a bound, not a closest-point solve.
@@ -81,7 +86,7 @@ pub fn segment_axis_distances(
 ) -> Option<crate::interval::Interval> {
     use crate::interval::Interval as I;
     let project = |p: [f64; 3]| -> Option<[I; 3]> {
-        let v: [I; 3] = std::array::from_fn(|i| I::point(p[i]).sub(I::point(origin[i])));
+        let v = pairwise(p, origin, |p, o| I::point(p).sub(I::point(o)));
         let a = axis.map(I::point);
         let n = a.into_iter().fold(I::ZERO, |sum, x| sum.add(x.square()));
         if !n.is_finite() || n.lo <= 0.0 {
@@ -92,10 +97,10 @@ pub fn segment_axis_distances(
             .zip(a)
             .fold(I::ZERO, |sum, (v, a)| sum.add(v.mul(a)))
             .div(n);
-        Some(std::array::from_fn(|i| v[i].sub(a[i].mul(along))))
+        Some(pairwise(v, a, |v, a| v.sub(a.mul(along))))
     };
     let (u, v) = (project(a)?, project(b)?);
-    let delta: [I; 3] = std::array::from_fn(|i| v[i].sub(u[i]));
+    let delta = pairwise(v, u, |v, u| v.sub(u));
     let norm2 = |v: [I; 3]| v.into_iter().fold(I::ZERO, |sum, x| sum.add(x.square()));
     let q = norm2(delta);
     let numerator = u
@@ -111,7 +116,7 @@ pub fn segment_axis_distances(
     } else {
         I::UNIT
     };
-    let closest: [I; 3] = std::array::from_fn(|i| u[i].add(delta[i].mul(t)));
+    let closest = pairwise(u, delta, |u, d| u.add(d.mul(t)));
     let minimum = norm2(closest);
     let maximum = norm2(u).hi.max(norm2(v).hi);
     let d = I {
@@ -212,11 +217,16 @@ pub fn curve_box_axis_distances(
 ) -> Option<crate::interval::Interval> {
     use crate::interval::Interval as I;
     let mut maximum: f64 = 0.0;
-    for mask in 0..8 {
-        let p = std::array::from_fn(|i| if mask & (1 << i) == 0 { lo[i] } else { hi[i] });
-        maximum = maximum.max(box_axis_distances(origin, axis, p, p)?.hi);
+    let [xs, ys, zs] = pairwise(lo, hi, |lo, hi| [lo, hi]);
+    for x in xs {
+        for y in ys {
+            for z in zs {
+                let p = [x, y, z];
+                maximum = maximum.max(box_axis_distances(origin, axis, p, p)?.hi);
+            }
+        }
     }
-    let centre: [I; 3] = std::array::from_fn(|i| I::point(lo[i]).add(I::point(hi[i])).scale(0.5));
+    let centre = pairwise(lo, hi, |lo, hi| I::point(lo).add(I::point(hi)).scale(0.5));
     let centre_lo = centre.map(|x| x.lo);
     let centre_hi = centre.map(|x| x.hi);
     let distance = box_axis_distances(origin, axis, centre_lo, centre_hi)?;
@@ -253,14 +263,13 @@ fn curve_control_box(curve: &cad_values::brep::Curve) -> Option<([f64; 3], [f64;
             points
         }
         Curve::Ellipse { frame, radii } => {
-            let reach: [I; 3] = std::array::from_fn(|i| {
-                I::point(radii[0].abs())
-                    .mul(I::point(frame.x_axis[i].abs()))
-                    .add(I::point(radii[1].abs()).mul(I::point(frame.y_axis[i].abs())))
+            let [rx, ry] = radii.map(|r| I::point(r.abs()));
+            let reach = pairwise(frame.x_axis, frame.y_axis, |x, y| {
+                rx.mul(I::point(x.abs())).add(ry.mul(I::point(y.abs())))
             });
             vec![
-                std::array::from_fn(|i| I::point(frame.origin[i]).sub(reach[i]).lo),
-                std::array::from_fn(|i| I::point(frame.origin[i]).add(reach[i]).hi),
+                pairwise(frame.origin, reach, |o, r| I::point(o).sub(r).lo),
+                pairwise(frame.origin, reach, |o, r| I::point(o).add(r).hi),
             ]
         }
         _ => return None,
