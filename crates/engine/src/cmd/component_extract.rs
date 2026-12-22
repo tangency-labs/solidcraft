@@ -1059,6 +1059,14 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.massless_bodies.retain(|b| property_bodies.contains(b));
     part.appearances.bodies.retain(|b, _| property_bodies.contains(b));
     part.appearances.faces.retain(|f| property_bodies.contains(&f.body));
+    // The host's root colour belongs to the assembly. Only marks on objects in the new file travel with it.
+    part.identification.root = None;
+    part.identification.bodies.retain(|b, _| property_bodies.contains(b));
+    part.identification.assemblies.retain(|c, _| sc.children.contains(c) || sc.along.contains(c));
+    if !part.identification.features.is_empty() {
+        let kept: BTreeSet<_> = part.features.iter().map(|f| f.id).collect();
+        part.identification.features.retain(|id, _| kept.contains(id));
+    }
     // A later body can reuse the name and have its own look. Discard that override before
     // giving the removed body the look it inherited from the component being extracted.
     keep_component_looks(&mut part, &removed_owners, &BTreeSet::from([comp]));
@@ -1234,6 +1242,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     d.gears.retain(|c, _| !children.contains(c) && *c != comp);
     d.links.retain(|c, _| !children.contains(c));
     d.appearances.components.retain(|c, _| !children.contains(c));
+    d.identification.assemblies.retain(|c, _| !children.contains(c));
     d.canvases.retain(|c| !sc.subtree.contains(&c.component));
     d.browser_groups.retain(|g| !children.contains(&g.component) && (g.component != comp || g.folder == "bodies"));
     d.browser_order.retain(|key, _| {
@@ -2145,6 +2154,49 @@ mod tests {
         run(&mut s, "component.activate", json!({"component": 0}));
         run(&mut s, "occurrence.move", json!({"occurrence": plate_occ, "translate": [100, 0, 0]}));
         (s, plate, other)
+    }
+
+    #[test]
+    fn extract_keeps_only_the_parts_identification_colors() {
+        let dir = folder("identification-colors");
+        let file = dir.join("plate.sc");
+        let mut s = Session::default();
+        let plate = run(&mut s, "component.create", json!({"name":"Holder"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"}));
+        let pocket = run(&mut s, "solid.hole", json!({"position":[15,15,10],"diameter":16,"depth":3}))["feature"].as_u64().unwrap();
+        let pin = run(&mut s, "component.create", json!({"name":"Pin","parent":plate}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":3,"width":3,"height":6,"corner":[50,0,0],"body_name":"PinBody"}));
+        let other = run(&mut s, "component.create", json!({"name":"Other","parent":0}))["component"].as_u64().unwrap();
+        let outside = run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[70,0,0],"body_name":"Secret"}));
+        run(&mut s, "component.activate", json!({"component":0}));
+        for mark in [
+            json!({"feature":pocket,"color":"#ff0000"}),
+            json!({"body":"Plate","color":"#808080"}),
+            json!({"component":pin,"color":"#ffaa00","uniform":true}),
+            json!({"body":"Secret","color":"#00ff00"}),
+            json!({"feature":outside["feature"],"color":"#00ff00"}),
+            json!({"component":other,"color":"#00ff00"}),
+            json!({"component":0,"color":"#0000ff"}),
+        ] {
+            run(&mut s, "appearance.identification_color", mark);
+        }
+        run(&mut s, "component.extract", json!({"component":plate,"path":file}));
+        assert_eq!(s.doc.identification_component(0).unwrap().color, [0, 0, 255]);
+        assert_eq!(s.doc.identification_body("Secret").unwrap().color, [0, 255, 0]);
+        assert_eq!(s.doc.identification.assemblies, BTreeMap::from([(other, false)]));
+
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path":file}));
+        let marks = &part.doc.identification;
+        assert!(marks.root.is_none());
+        assert_eq!(marks.assemblies, BTreeMap::from([(pin, true)]));
+        assert_eq!(marks.features, BTreeMap::from([(pocket, [255, 0, 0])]));
+        assert_eq!(marks.bodies.len(), 1);
+        assert_eq!(marks.bodies["Plate"].color, [128; 3]);
+        run(&mut part, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[70,0,0],"operation":"new","body_name":"Secret"}));
+        assert!(part.model.state().body("Secret").is_some());
+        assert!(part.doc.identification_body("Secret").is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The extracted component's own placement keeps its display opacity; those of the placements

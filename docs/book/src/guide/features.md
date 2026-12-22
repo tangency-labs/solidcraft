@@ -75,6 +75,11 @@ select **Show one color** after choosing the colour. Clear the checkbox to see i
 The design saves these colours. Turn off **Component Colors** to see the usual appearances.
 Identification colours leave physical materials, renders and exports unchanged.
 
+**Extract to File** saves the marks on the bodies, features and subcomponents that move
+to the new file. The assembly's root colour stays in the assembly. After extraction or
+**Insert Design**, open the linked part itself to see its saved marks. In the assembly,
+you can give the linked component or its bodies their own identification colours.
+
 Scripts use `appearance.identification_color` with either a `body` name, a `feature` id or a `component`
 id (0 for the design root). Set `color` to `[255, 0, 0]` or `"#ff0000"` for red, or omit it
 to clear the colour. For a body or component, add `"uniform": true` to show one colour.
