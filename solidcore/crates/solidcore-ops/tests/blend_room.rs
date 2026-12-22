@@ -2477,10 +2477,11 @@ fn a_corner_of_rounds_does_not_swallow_a_cut_its_ball_would_reach() {
 /// the plane z = 10 + (25 - x) 4 / 6, so at x = 21 it has dropped 4 / 3 on average under a pin of
 /// radius 1, and under a foot 2 x 2, a post's at the strip's end or a bridge's whose other foot
 /// is on the top (whole in one piece either way, the foot was cut short). A hole or a pin beside
-/// the strip changes nothing but the hole's share. A pin on the floor of a pocket in the strip
-/// cannot be held: the chamfer goes the way of one rolled past, the same answer and body. Under
-/// the pin a round has dropped `6 - sqrt(36 - u^2)`, `u` from where it leaves the top: 6 from the
-/// edge rolled past, `sqrt(36 - 4)` keeping the foot.
+/// the strip changes nothing but the hole's share. A pocket 4 x 4 from x = 19.5, 1 deep, takes
+/// 80 / 3 of the strip and leaves 12 under its floor, 2 / 3 deep on average under a pin at 21.5.
+/// A peg on the step's side cannot be held: the chamfer goes the way of one rolled past, the same
+/// answer and body. Under the pin a round has dropped `6 - sqrt(36 - u^2)`, `u` from where it
+/// leaves the top: 6 from the edge rolled past, `sqrt(36 - 4)` keeping the foot.
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 #[test]
 fn a_blend_wider_than_a_step_never_cuts_loose_what_stands_on_it() {
@@ -2523,6 +2524,7 @@ fn a_blend_wider_than_a_step_never_cuts_loose_what_stands_on_it() {
         bar(10.0, 9.0, 17.0, 12.0),
     );
     let hole = make_cylinder([21.0, 10.0, 11.0], 1.0, 5.0).unwrap();
+    let pocket = make_box([19.5, 8.0, 13.0], [4.0, 4.0, 3.0]).unwrap();
     let full = 0.5 * 6.0 * 4.0 * 30.0;
     for (what, b, want) in [
         ("plain", step(), full),
@@ -2535,18 +2537,26 @@ fn a_blend_wider_than_a_step_never_cuts_loose_what_stands_on_it() {
         ("bridge", bridge, full - 4.0 * 4.0 / 3.0),
         ("hole", less(step(), hole), full - PI * 4.0 / 3.0),
         ("pin beside", union(step(), pin(17.5, 13.0)), full),
+        (
+            "pin in a pocket",
+            union(less(step(), pocket), pin(21.5, 12.5)),
+            full - 80.0 / 3.0 + 12.0 - PI * 2.0 / 3.0,
+        ),
     ] {
         let got = took(what, &b, Blend::Chamfer, EdgeOverflow::KeepEdges);
         assert!((got - want).abs() < 1e-6, "{what}: {got} vs {want}");
     }
-    let pocket = make_box([19.5, 8.0, 13.0], [4.0, 4.0, 3.0]).unwrap();
-    let in_pocket = union(less(step(), pocket), pin(21.5, 12.5));
-    let (past, past_body) = blended(&in_pocket, Blend::Chamfer, EdgeOverflow::RollPast);
-    let (kept, kept_body) = blended(&in_pocket, Blend::Chamfer, EdgeOverflow::KeepEdges);
-    assert_eq!(kept, past, "pin in a pocket");
+    // held by the step's side alone, which the chamfer takes whole
+    let peg = union(
+        step(),
+        make_box([24.0, 9.0, 11.0], [4.0, 2.0, 1.0]).unwrap(),
+    );
+    let (past, past_body) = blended(&peg, Blend::Chamfer, EdgeOverflow::RollPast);
+    let (kept, kept_body) = blended(&peg, Blend::Chamfer, EdgeOverflow::KeepEdges);
+    assert_eq!(kept, past, "peg");
     assert!(
         kept_body.to_record().unwrap().0 == past_body.to_record().unwrap().0,
-        "pin in a pocket: not the body rolled past gives"
+        "peg: not the body rolled past gives"
     );
     for (overflow, reach) in [
         (EdgeOverflow::RollPast, 6.0),
