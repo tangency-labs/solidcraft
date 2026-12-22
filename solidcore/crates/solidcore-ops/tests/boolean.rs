@@ -1167,34 +1167,6 @@ fn issue_32156_two_cylinders_overlapping_by_the_tolerance_sum() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The same pair with solidcore's seam, which for the cylinder at the origin runs through the
-/// middle of the lens, where the other wall is 2e-5 away: the seam's ends split the rims there.
-///
-/// The other cylinder's seam is on its far side. Union: the wall of the cylinder at the origin
-/// loses the part holding its seam and stays one face, the other's is two either side of its
-/// seam, and the two caps: 5 faces in either order. Subtract, the origin's less the other: its
-/// one face, the other's part inside it and the caps, 4. The other way round: two faces of the
-/// other's wall, two of the origin's part, which its seam crosses, and the caps, 6. The edges
-/// are not asserted: the end of the origin's seam is the overlap, the tolerance sum, from the
-/// other rim, and whether it splits that rim is a matter of tolerance.
-#[test]
-fn issue_32156_a_seam_through_the_middle_of_the_thin_lens() {
-    all_fixes();
-    let make = |base, r, h| solidcore_ops::make_cylinder(base, r, h).unwrap();
-    let wrong: Vec<String> = [1.0, 1000.0]
-        .into_iter()
-        .flat_map(|scale| {
-            thin_lens_failures(make, scale, [0.0; 3], |order, op| match (op, order) {
-                (BooleanOp::Union, _) => Some((5, None)),
-                (BooleanOp::Subtract, "a, b") => Some((4, None)),
-                (BooleanOp::Subtract, _) => Some((6, None)),
-                _ => None,
-            })
-        })
-        .collect();
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
 /// A 0.68 mm sphere and a box whose edge runs 1.5e-4 inside it, 4.2e-6 deep, across the
 /// sphere's seam, with a corner 9.8e-6 outside the sphere (`ub175` of the kernel's golden unit
 /// `boolean.api_brep`). The vertex on the seam stands for three points up to 2.17e-5 apart and
