@@ -14649,7 +14649,7 @@ fn usage_notice_pending(_app: &SolveApp) -> bool {
 pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Rect, readout: Option<Rect>) -> Vec<Rect> {
     app.record_viewport_module(ui.ctx(), "notices");
 
-    if app.computing_since().is_none() {
+    if app.computing_shown_since().is_none() {
         app.notice_frame.dismissed_computing = None;
     }
     let placement_hint = app.tool.as_ref().is_some_and(|tool| matches!(tool.cmd, "canvas.insert" | "canvas.decal"));
@@ -14660,7 +14660,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
     // toast and the agent's chip — where it has rows and room to draw them. A panel that cannot
     // fit must not take away the only control the toast and the chip still give.
     let panel = app.preferences.operations_panel && app.operations.rect.is_some();
-    let computing_since = app.computing_since().filter(|_| !panel);
+    let computing_since = app.computing_shown_since().filter(|_| !panel);
     let agent_computing = app.agent_computing().is_some() && !panel;
     // weld beads built off the window thread after a change: the welds drawn meanwhile are the old ones
     let welds_rebuilding = computing_since.is_none() && app.session.weld_beads_building();

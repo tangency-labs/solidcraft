@@ -1782,29 +1782,35 @@ fn touched<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     }
 }
 
-/// [`touched`] for a tangent plane, which reads only the face's surface: a face saved as a piece
+/// The face a tangent plane touches, its body and its index there: a face saved as a piece
 /// that no name or point finds any more is the one face its stem names now
 /// ([`crate::name_lookup::whole_again_surface_face`]), and [`whole_again_note`] says so. A name
 /// that flat faces of several bodies carry at the point, all on one plane, is that plane
 /// ([`crate::name_lookup::coplanar_level_face`]): both halves of a split keep the cut face's
 /// name (#31138).
-fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
-    let GeoRef::Face { at, name: Some(n), .. } = g else { return touched(ctx, g) };
-    match touched(ctx, g) {
-        Err(DocError::Reselect { .. }) => {
-            let hit = crate::name_lookup::merged_surface_face(ctx.st, n, *at)
-                .or_else(|| crate::name_lookup::whole_again_surface_face(ctx.st, n, *at))
-                .or_else(|| crate::name_lookup::coplanar_level_face(ctx.st, n, *at))
+fn tangent_face<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>, body: &Option<crate::BodyName>) -> Result<(&'a ModelBody, usize)> {
+    match (face_of(st, at, name, body), name) {
+        (Err(DocError::Reselect { .. }), Some(n)) => {
+            let hit = crate::name_lookup::merged_surface_face(st, n, at)
+                .or_else(|| crate::name_lookup::whole_again_surface_face(st, n, at))
+                .or_else(|| crate::name_lookup::coplanar_level_face(st, n, at))
                 .ok_or_else(|| DocError::reselect(n.as_str()))?;
-            let b = ctx.st.bodies.get(hit.body).filter(|b| hit.face < b.body.face_count()).ok_or_else(|| DocError::reselect(n.as_str()))?;
-            Ok(kernel::face_surface(&b.body, hit.face).filter(|s| !s.is_lemon()).map_or(Touched::Face(b, hit.face), Touched::Surface))
+            let b = st.bodies.get(hit.body).filter(|b| hit.face < b.body.face_count()).ok_or_else(|| DocError::reselect(n.as_str()))?;
+            Ok((b, hit.face))
         }
-        other => other,
+        (found, _) => found.map(|(b, f, _)| (b, f)),
     }
 }
 
+/// [`touched`] for a tangent plane, which finds its face as [`tangent_face`] does.
+fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
+    let GeoRef::Face { at, name, body } = g else { return touched(ctx, g) };
+    let (b, f) = tangent_face(ctx.st, *at, name, body)?;
+    Ok(kernel::face_surface(&b.body, f).filter(|s| !s.is_lemon()).map_or(Touched::Face(b, f), Touched::Surface))
+}
+
 /// What a tangent plane says when its face was found as the one face its stem names now
-/// ([`touched_surface`]): the saved piece is gone and the saved point lies off the face. A
+/// ([`tangent_face`]): the saved piece is gone and the saved point lies off the face. A
 /// tangent under an offset, a flip or an angle is read from that base. `None` for any other
 /// plane, or a face its name or point still finds.
 pub(crate) fn whole_again_note(st: &ModelState, plane: &PlaneRef) -> Option<String> {
@@ -1837,6 +1843,66 @@ fn face_surface_at(ctx: &Ctx, g: &GeoRef) -> Result<FaceSurface> {
         Touched::Surface(s) => Ok(s),
         Touched::Face(..) => Err(bad("the face's surface is not a plane, cylinder, cone, sphere or torus")),
     }
+}
+
+/// The most faces a body may have before a tangent plane placed by a point is read on the picked
+/// face alone: walking the faces joined to it copies the whole body, so a fine faceted import
+/// cannot turn every rebuild into a whole-body walk.
+const TANGENT_POINT_FACES: usize = 10_000;
+
+/// A plane tangent to the picked `face` where the point `point_ref` is (#26900). The point must
+/// lie on that face, or on a face joined to it across smooth edges, to about the body's own
+/// tolerance. The plane touches it at its exact point nearest the point, with the face's exact
+/// normal there. A point on the picked face keeps that face, so the pick says which is meant where
+/// several meet; off it, the nearest face of the chain wins rather than the first the walk reaches,
+/// because the chain is transitive and its faces need only meet within `TANGENT_CHAIN`, so the
+/// order the walk returns says nothing about which plane is right. A point on none of them is
+/// refused rather than touched on a face it is not on.
+fn tangent_at_point(ctx: &Ctx, face: &GeoRef, point_ref: &GeoRef) -> Result<Plane> {
+    let GeoRef::Face { at: pick, name, body } = face else {
+        return Err(bad("the plane touches a body's face where the point is: pick a face"));
+    };
+    let p = point(ctx, point_ref)?;
+    let (b, picked) = tangent_face(ctx.st, *pick, name, body)?;
+    // How far off a face a point counted as on it may sit. A construction point is read on its own
+    // exact curve, not on the polyline the body is drawn with (`path_at`), so it misses its face by
+    // about the fit the record keeps between a face and its edges, not by the display chord. Slack
+    // wider than a thin slot or rib reaches clean across it and takes a face on the far side.
+    let reach = (b.body.size() * 1e-6).max(crate::name_lookup::on_tolerance(b));
+    let touch = |f: usize| -> Result<Option<(f64, Plane)>> {
+        let Some(c) = kernel::point_closest(p, &b.body, kernel::Members::Faces(&[f]))?.filter(|c| c.distance <= reach) else { return Ok(None) };
+        let n = b.body.face_normal_at(f, c.to)?.ok_or_else(|| bad("the face has no normal where the point is"))?;
+        Ok(Plane::from_normal(c.to, n).map(|plane| (c.distance, plane)))
+    };
+    // The picked face is the one the user meant, so a point on it keeps it.
+    if let Some((_, plane)) = touch(picked)? {
+        return Ok(plane);
+    }
+    let joined = b.body.face_count() <= TANGENT_POINT_FACES;
+    let mut best: Option<(f64, Plane)> = None;
+    if joined {
+        let faces = kernel::tangent_face_chain_of_faces(&b.body, &[picked], solidcraft_geom::TANGENT_CHAIN)?;
+        for f in faces.into_iter().filter(|&f| f != picked) {
+            let found = match touch(f) {
+                Err(e) if kernel::watch::cancelled() => return Err(e),
+                // A face the kernel cannot measure is passed over, not the whole search.
+                found => found.ok().flatten(),
+            };
+            if let Some((away, plane)) = found
+                && best.as_ref().is_none_or(|&(nearest, _)| away < nearest)
+            {
+                best = Some((away, plane));
+            }
+        }
+    }
+    if let Some((_, plane)) = best {
+        return Ok(plane);
+    }
+    Err(bad(if joined {
+        "the point is not on the picked face or a face joined smoothly to it, so the plane has no face to touch there: pick the face the point is on, or move the point back onto it"
+    } else {
+        "the point is not on the picked face, and this body has too many faces to read the ones joined to it: pick the face the point is on, or move the point back onto it"
+    }))
 }
 
 /// The point of face `face` of `b` nearest `at` and the face's unit normal there, both exact:
@@ -2092,7 +2158,11 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             let (pa, pb, pc) = (point(ctx, a)?, point(ctx, b)?, point(ctx, c)?);
             kernel::datum::plane_through_points(pa, pb, pc).map_err(|e| worded(Asked::ThreePoints, e))
         }
-        PlaneRef::Tangent { face, at, reference, angle } => {
+        PlaneRef::Tangent { reference: Some(_), point: Some(_), .. } => {
+            Err(bad("a point places the plane where it touches, and a reference turns it: give one or the other"))
+        }
+        PlaneRef::Tangent { face, point: Some(at), .. } => tangent_at_point(ctx, face, at),
+        PlaneRef::Tangent { face, at, reference, angle, point: None } => {
             let s = match touched_surface(ctx, face)? {
                 Touched::Surface(s) => s,
                 // Any other curved face: where it is nearest the point, with its normal there.
@@ -2414,9 +2484,10 @@ impl PlaneRef {
             | PlaneRef::SquareToLine { line: a, point: b } => vec![a.as_mut(), b.as_mut()],
             PlaneRef::Perpendicular { plane, line } => vec![plane.as_mut(), line.as_mut()],
             PlaneRef::ThreePoints { a, b, c } => vec![a.as_mut(), b.as_mut(), c.as_mut()],
-            PlaneRef::Tangent { face, reference, .. } => {
+            PlaneRef::Tangent { face, reference, point, .. } => {
                 let mut v = vec![face.as_mut()];
                 v.extend(reference.as_deref_mut());
+                v.extend(point.as_deref_mut());
                 v
             }
             PlaneRef::AlongPath { path, .. } => vec![path.as_mut()],
