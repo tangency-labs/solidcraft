@@ -556,7 +556,8 @@ pub struct SurfaceExtendParams {
     pub edges: Option<FacePoints>,
     /// How far the edges move: outward past them, or, negative, back into their face along its
     /// surface (the face trimmed along each edge's offset across it, its neighbouring edges cut
-    /// there; not in law mode).
+    /// there; not in law mode). An edge of a hole moves into the hole, which gets smaller, or,
+    /// negative, into the face, and the hole grows.
     #[serde(default)]
     pub distance: Option<LengthExpr>,
     #[serde(default, deserialize_with = "extend_mode", skip_serializing_if = "Option::is_none")]

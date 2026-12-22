@@ -64,8 +64,8 @@ use solidcore::topology::brep::sheet::{merged_faces, one_surface, sheet_of, shee
 use solidcore::topology::brep::side_extend::extended_side;
 use solidcore::topology::brep::trim_extend::corner::corner_distances;
 use solidcore::topology::brep::trim_extend::curved::extend_trim_on_surface;
-use solidcore::topology::brep::trim_extend::extend_trim;
-use solidcore::topology::brep::trim_extend::shrink::shrink_trim;
+use solidcore::topology::brep::trim_extend::shrink::{extend_hole_trim, shrink_trim};
+use solidcore::topology::brep::trim_extend::{extend_trim, TrimExtension};
 use solidcore::topology::face::{p1 as face_p1, p2 as face_p2, p4 as face_p4};
 use solidcore::topology::{Brep, EdgeId, FaceId};
 use solidcore::{EntityRef, SolidError};
@@ -466,28 +466,62 @@ pub fn extend_sheet_measured(
     .and_then(|r| r.map(|(b, note)| (Body::new(b), note)))
 }
 
-/// The one-face sheet `sheet` pulled back `distance` from each of its record edges `edges`, one
-/// after another in that order: each edge moved into the face across its surface by `distance`
-/// (on a plane its in-plane offset, on a curved surface its geodesic offset: the measure
-/// [`extend_sheet`] grows by, turned inward), the face trimmed along it, its neighbouring edges
-/// cut where they meet it, as the kernel's [`shrink_trim`] makes it. A new sheet, `sheet`
-/// unchanged; the face and each edge carry the attributes of those they are (a moved edge the
-/// picked edge's, a cut neighbour its own), the face facing the way it did.
+/// The one-face sheet `sheet` pulled back `distance` from each of its record edges `edges`, those
+/// of its outline or of its holes (a hole then grows), the ones that follow one another in a loop
+/// together, the others one after another in that order: each edge moved into the face across its
+/// surface by `distance` (on a plane its in-plane offset, on a curved surface its geodesic offset:
+/// the measure [`extend_sheet`] grows by, turned inward), its neighbouring edges cut where they
+/// meet it or, at a corner of a hole or a re-entrant one, carried on to it, as the kernel's
+/// [`shrink_trim`] makes it. A new sheet, `sheet` unchanged; the face and each edge carry the
+/// attributes of those they are (a moved edge the picked edge's, a neighbour its own), the face
+/// facing the way it did.
 ///
 /// # Errors
 /// - [`Error::Argument`]: a distance not finite and positive, no edges, an edge past the
-///   record's list; the kernel's refusal of an edge given twice or not on the face's outer loop
-///   as its calls are worded;
+///   record's list; the kernel's refusal of an edge given twice as its calls are worded;
 /// - [`Error::Unsupported`] (with what): a sheet of no face or of several faces, and the
-///   kernel's refusals of the face ([`shrink_trim`]: an outer loop of two edges, a seam, an edge
-///   curve it cannot offset, a picked edge with a corner within it);
+///   kernel's refusals of the face ([`shrink_trim`]: a seam, an edge curve it cannot offset, a
+///   picked edge with a corner within it, an edge that runs on smoothly into one not picked);
 /// - [`Error::TooFar`], with the kernel's reason and the longest distance that builds where one
 ///   does: a moved edge reaching the face's far side (it passes a neighbour's far end, the
-///   neighbours meet before it, or it crosses the face's other edges), or a curved edge's
-///   geodesic offset folding over itself or leaving the surface;
+///   neighbours meet before it, or it crosses the face's other edges, a hole's included), or a
+///   curved edge's offset folding over itself or leaving the surface;
 /// - [`Error::NotExact`]: an offset or a geodesic not within a tenth of the body's tolerance;
 /// - the kernel's errors.
 pub fn shrink_sheet(sheet: &Body, order: &Order, edges: &[usize], distance: f64) -> Result<Body> {
+    moved_within("shrink_sheet", sheet, order, edges, distance, shrink_trim)
+}
+
+/// The one-face sheet `sheet` extended `distance` past each of its record edges `edges` into the
+/// holes they bound: [`shrink_sheet`] turned the other way (the kernel's [`extend_hole_trim`]),
+/// the holes smaller. The surface goes on under a hole, so nothing is continued: natural and
+/// curvature extensions are this one, and a tangent one on a plane.
+///
+/// # Errors
+/// Those of [`shrink_sheet`], the far side being the hole's (its other edges); a round hole
+/// closed is its offset folding; and [`Error::Argument`] for an edge of the face's outline
+/// ([`extend_sheet`] grows the face past it).
+pub fn extend_hole(sheet: &Body, order: &Order, edges: &[usize], distance: f64) -> Result<Body> {
+    moved_within(
+        "extend_hole",
+        sheet,
+        order,
+        edges,
+        distance,
+        extend_hole_trim,
+    )
+}
+
+/// [`shrink_sheet`] and [`extend_hole`]: the kernel's `trim` run on the sheet's one face, the
+/// result carrying the attributes of what it is.
+fn moved_within(
+    name: &'static str,
+    sheet: &Body,
+    order: &Order,
+    edges: &[usize],
+    distance: f64,
+    trim: fn(&mut Kernel, &Brep, FaceId, &[EdgeId], f64) -> solidcore::Result<TrimExtension>,
+) -> Result<Body> {
     if !(distance.is_finite() && distance > 0.0) || edges.is_empty() {
         return Err(Error::Argument);
     }
@@ -495,18 +529,18 @@ pub fn shrink_sheet(sheet: &Body, order: &Order, edges: &[usize], distance: f64)
     for e in edges {
         picked.push(*order.edges.get(*e).ok_or(Error::Argument)?);
     }
-    read_body("shrink_sheet", sheet, |k, b| {
+    read_body(name, sheet, |k, b| {
         let faces = brep_p1::faces(b, None)?;
         let f = match faces.as_slice() {
             [] => return Ok(Err(Error::Unsupported("a sheet with no faces"))),
             [f] => *f,
             _ => {
                 return Ok(Err(Error::Unsupported(
-                    "pulling back an edge of a sheet of several faces",
+                    "moving an edge of a sheet of several faces within its surface",
                 )))
             }
         };
-        let made = match shrink_trim(k, b, f, &picked, distance) {
+        let made = match trim(k, b, f, &picked, distance) {
             Ok(made) => made,
             Err(e) if e.is_unported() || e.is_cancelled() => return Err(e),
             Err(e) => return Ok(Err(refused(e))),

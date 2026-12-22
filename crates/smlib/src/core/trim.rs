@@ -159,7 +159,25 @@ pub(crate) fn extend_sheet_measured(
 /// [`Error::Argument`]; a distance too far for the face [`Error::ExtendTooFar`] with the kernel's
 /// reason and the longest that builds; the rest as [`extend_error`] words them.
 pub(crate) fn shrink_sheet(sheet: &Body, points: &[[f64; 3]], tol: f64, distance: f64) -> Result<Body> {
-    const CALL: &str = "smlib_shrink_sheet";
+    moved_within("smlib_shrink_sheet", sheet, points, tol, distance, solidcore_ops::extend::shrink_sheet)
+}
+
+/// `smlib_extend_hole`: the one-face sheet `sheet` extended `distance` past each edge nearest one
+/// of `points` into the hole it bounds: solidcore-ops' [`solidcore_ops::extend::extend_hole`], its
+/// picks and refusals as [`shrink_sheet`]'s; an edge of the face's outline is [`Error::Argument`].
+pub(crate) fn extend_hole(sheet: &Body, points: &[[f64; 3]], tol: f64, distance: f64) -> Result<Body> {
+    moved_within("smlib_extend_hole", sheet, points, tol, distance, solidcore_ops::extend::extend_hole)
+}
+
+/// solidcore-ops' `trim` (its entry `call`) of the sheet's edges nearest `points`.
+fn moved_within(
+    call: &'static str,
+    sheet: &Body,
+    points: &[[f64; 3]],
+    tol: f64,
+    distance: f64,
+    trim: fn(&Body, &solidcore_ops::Order, &[usize], f64) -> solidcore_ops::Result<Body>,
+) -> Result<Body> {
     if points.is_empty()
         || !points.iter().flatten().all(|x| x.is_finite())
         || !tol.is_finite()
@@ -171,7 +189,7 @@ pub(crate) fn shrink_sheet(sheet: &Body, points: &[[f64; 3]], tol: f64, distance
     }
     let order = sheet.own_order();
     let candidates: Vec<usize> = if order.faces.len() == 1 {
-        ops_as(CALL, &[("sheet", sheet)], extend_error, || sheet.face_loops(&order, 0))?.concat()
+        ops_as(call, &[("sheet", sheet)], extend_error, || sheet.face_loops(&order, 0))?.concat()
     } else {
         (0..order.edges.len()).collect()
     };
@@ -179,7 +197,7 @@ pub(crate) fn shrink_sheet(sheet: &Body, points: &[[f64; 3]], tol: f64, distance
     for (i, point) in points.iter().enumerate() {
         let mut distances = Vec::with_capacity(candidates.len());
         for &e in &candidates {
-            let at = ops_as(CALL, &[("sheet", sheet)], extend_error, || sheet.edge_closest_point(&order, e, *point))?;
+            let at = ops_as(call, &[("sheet", sheet)], extend_error, || sheet.edge_closest_point(&order, e, *point))?;
             distances.push(at.map(|c| c.distance));
         }
         let picked = nearest_within(distances, tol).ok_or(Error::NoMatch { point: i })?;
@@ -189,7 +207,7 @@ pub(crate) fn shrink_sheet(sheet: &Body, points: &[[f64; 3]], tol: f64, distance
         }
         edges.push(edge);
     }
-    ops_as(CALL, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::shrink_sheet(sheet, &order, &edges, distance))
+    ops_as(call, &[("sheet", sheet)], extend_error, || trim(sheet, &order, &edges, distance))
 }
 
 /// How far each edge of `sheet` nearest one of `points` (within `tol`, each the nearest by the

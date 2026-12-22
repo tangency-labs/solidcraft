@@ -81,7 +81,9 @@ use solidcore_ops::blend::{
     BlendOptions, ChamferSecond, Corners, SetBack, Turn,
 };
 use solidcore_ops::boolean::{boolean, union_all, BooleanOp};
-use solidcore_ops::extend::{extend_sheet_measured, shrink_sheet, Continuation, Measure};
+use solidcore_ops::extend::{
+    extend_hole, extend_sheet_measured, shrink_sheet, Continuation, Measure,
+};
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::stitch::{merge_faces, stitch};
 use solidcore_ops::sweep::{
@@ -111,6 +113,7 @@ const PORTED: &[&str] = &[
     "split_faces",
     "extend_sheet",
     "shrink_sheet",
+    "extend_hole",
     "draft",
     "thicken",
     "untrim_face",
@@ -678,21 +681,25 @@ fn call_with_copy(
                 extend_sheet_measured(&s.body, order, edge, distance, how, measure).map(|(b, _)| b),
             )
         }
-        "shrink_sheet" => {
+        "shrink_sheet" | "extend_hole" => {
             if ins.len() != 1 {
                 return Err(bad("one input"));
             }
             let mut source = first()?;
-            ensure_order(&mut source, "shrink_sheet")?;
+            ensure_order(&mut source, op)?;
             // Map the source record's indices through the preparation copy.
             let s = copy_for_edit(&source)?;
             let order = s
                 .order
                 .as_ref()
-                .ok_or_else(|| Stop::Fail("shrink_sheet: missing copied order".to_owned()))?;
-            let edges = record_picks("shrink_sheet", &p["edges"], "edge", order.edges.len())?;
+                .ok_or_else(|| Stop::Fail(format!("{op}: missing copied order")))?;
+            let edges = record_picks(op, &p["edges"], "edge", order.edges.len())?;
             let distance = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
-            made(shrink_sheet(&s.body, order, &edges, distance))
+            made(if op == "extend_hole" {
+                extend_hole(&s.body, order, &edges, distance)
+            } else {
+                shrink_sheet(&s.body, order, &edges, distance)
+            })
         }
         "split_faces" => {
             if ins.len() != 1 {
@@ -4806,6 +4813,30 @@ fn shrink_sheet_replays_a_pull_back() {
         .vertices
         .iter()
         .all(|v| v.point[2].abs() < 1e-7 || (v.point[2] - 15.0).abs() < 1e-7));
+}
+
+/// A traced extension into a hole replays as that call, not as a pull-back: the quarter
+/// cylinder's edges are its outline's, which bound no hole, so it is refused where the pull-back of
+/// the same edge builds.
+#[test]
+fn extend_hole_replays_as_its_own_call() {
+    let (_, _, input) = extension_sheet_fixture();
+    let order = input.body.to_record().unwrap().1;
+    let mut run = |op: &str| {
+        let step = serde_json::json!({"op":op,"params":{
+            "edges":{"kind":"edge","picked":[{"index":0}]},"distance":1.0
+        }});
+        call(
+            &step,
+            &mut [Slot {
+                body: Arc::clone(&input.body),
+                order: Some(order.clone()),
+            }],
+        )
+        .unwrap()
+    };
+    assert!(run("shrink_sheet").is_ok());
+    assert!(run("extend_hole").is_err());
 }
 
 /// Trace errors stay replay failures, while a parsed nonpositive distance is an API refusal.

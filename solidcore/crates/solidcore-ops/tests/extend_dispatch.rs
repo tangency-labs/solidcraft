@@ -19,8 +19,8 @@ mod common;
 
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::extend::{
-    extend_sheet, extend_sheet_measured, shrink_sheet, Continuation, ExtendNote, ExtendRefusal,
-    Measure,
+    extend_hole, extend_sheet, extend_sheet_measured, shrink_sheet, Continuation, ExtendNote,
+    ExtendRefusal, Measure,
 };
 use solidcore_ops::sweep::{extrude, loft, planar_faces, Curve, DraftCorner};
 use solidcore_ops::trim::trim_sheet;
@@ -194,6 +194,54 @@ fn one_face_is_pulled_back_within_itself() {
     );
     assert_eq!(
         shrink_sheet(&sheet, &order, &[], 1.0).err(),
+        Some(Error::Argument)
+    );
+}
+
+/// The 9 by 8 plane sheet with a round hole of radius 2 about (4, 4) trimmed out, 72 - 4 pi. The
+/// hole's edge extended 1 into it: radius 1, 72 - pi; pulled back 1: radius 3, 72 - 9 pi. The
+/// counts stay (one face, five edges). Extended 2 the hole closes: refused as folding, the longest
+/// 2. An edge of the outline is no hole's.
+#[test]
+fn a_hole_is_extended_into_and_pulled_back_from() {
+    let (sheet, _) = flat();
+    let circle = Curve::Arc {
+        center: [4.0, 4.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 2.0,
+        start: 0.0,
+        end: std::f64::consts::TAU,
+    };
+    let holed = solidcore_ops::trim::trim_by_dropped_curves(
+        &sheet,
+        &[vec![circle]],
+        &[[0.5, 0.5, 0.0]],
+        1e-6,
+    )
+    .unwrap();
+    let (_, order) = holed.to_record().unwrap();
+    let rim = edge_through(&holed, &order, [6.0, 4.0, 0.0]);
+    let pi = std::f64::consts::PI;
+    let area = |b: &Body| b.area(1e-9).unwrap();
+    assert!((area(&holed) - (72.0 - 4.0 * pi)).abs() < 1e-6);
+    let less = extend_hole(&holed, &order, &[rim], 1.0).unwrap();
+    assert!((area(&less) - (72.0 - pi)).abs() < 1e-6);
+    let more = shrink_sheet(&holed, &order, &[rim], 1.0).unwrap();
+    assert!((area(&more) - (72.0 - 9.0 * pi)).abs() < 1e-6);
+    for b in [&less, &more] {
+        assert_eq!(b.counts().unwrap(), holed.counts().unwrap());
+    }
+    match extend_hole(&holed, &order, &[rim], 2.0) {
+        Err(Error::TooFar {
+            largest: Some(l),
+            why: ExtendRefusal::Folds,
+        }) => assert!(l < 2.0 && 2.0 - l < 1e-4, "{l}"),
+        other => panic!("{other:?}"),
+    }
+    let bottom = edge_through(&holed, &order, [4.5, 0.0, 0.0]);
+    assert_eq!(
+        extend_hole(&holed, &order, &[bottom], 1.0).err(),
         Some(Error::Argument)
     );
 }

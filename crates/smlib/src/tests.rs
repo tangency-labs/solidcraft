@@ -226,6 +226,7 @@ const ANSWERING: &[&str] = &[
     "extend_sheet_measured",
     "extend_distances_at_corners",
     "shrink_sheet",
+    "extend_hole",
     "face_points",
     "trim_by_dropped_curves",
     "stitch",
@@ -422,6 +423,8 @@ fn every_entry_point_answers() {
     says("shrink_sheet", sheet.shrink_sheet(&[p(5.0, 0.0, 5.0)], 0.1, 1.0));
     assert!(sheet.shrink_sheet(&[], 0.1, 1.0).is_err());
     assert!(sheet.shrink_sheet(&[p(5.0, 0.0, 5.0)], 0.1, -1.0).is_err());
+    says("extend_hole", sheet.extend_hole(&[p(5.0, 0.0, 5.0)], 0.1, 1.0));
+    assert!(sheet.extend_hole(&[], 0.1, 1.0).is_err());
     says("face_points", a.face_points());
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));

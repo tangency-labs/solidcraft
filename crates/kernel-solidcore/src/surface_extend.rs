@@ -67,7 +67,12 @@
 //! until it runs into the other face continued too (bounded where that ends), both cut where
 //! they meet and sewn there ([`each_other`]).
 //!
-//! Refused rather than built: edges between two faces, edges of holes, and a trimmed edge whose
+//! The edge of a hole moves by a distance into the hole, which gets smaller, or, by a negative
+//! one, into the face, and the hole gets larger ([`moved_within`]): the surface goes on under a
+//! hole, so the trim moves on it and nothing is continued.
+//!
+//! Refused rather than built: edges between two faces, edges of holes by a law or up to a target
+//! (not supported yet), and a trimmed edge whose
 //! trim cannot grow, with solidcore's reason (an edge next to it carried along its tangent never
 //! meets the moved edge; the moved edge folds over itself, the distance past its radius of
 //! curvature across the surface; the surface cannot be continued where the moved edge runs).
@@ -254,7 +259,14 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
     {
         return crate::surfaces::extend(body, at, d).map(alone);
     }
-    let picked = picked_edges(&record, body.size(), at)?;
+    let picks = boundary_picks(&record, body.size(), at)?;
+    // A hole's edge moves into its hole, on the surface that goes on under it.
+    if let ExtendLimit::Distance(d) = opts.limit
+        && picks.iter().any(|p| p.hole)
+    {
+        return into_holes(body, &record, &picks, d, opts.mode).map(alone);
+    }
+    let picked = outline_picks(&picks)?;
     let out = match opts.limit {
         ExtendLimit::Bounds => {
             let faces: BTreeSet<usize> = picked.iter().map(|(_, f)| *f).collect();
@@ -362,10 +374,35 @@ fn plain_planar(record: &brep::Brep) -> bool {
         && edges.iter().all(|u| record.edges.get(u.edge as usize).is_some_and(|e| matches!(e.curve, brep::Curve::Line { .. })))
 }
 
+/// An edge a point picks ([`boundary_picks`]).
+struct Pick {
+    edge: usize,
+    /// Its one face.
+    face: usize,
+    /// Whether it bounds a hole in that face, not the face's outline.
+    hole: bool,
+}
+
+/// [`boundary_picks`], each edge with its face: an edge of a hole is refused, for the extensions
+/// that move the outline's alone (every one but by a distance across the surface).
+fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usize, usize)>> {
+    outline_picks(&boundary_picks(record, size, at)?)
+}
+
+/// `picks` as (edge, face), one of a hole refused.
+fn outline_picks(picks: &[Pick]) -> Result<Vec<(usize, usize)>> {
+    if picks.iter().any(|p| p.hole) {
+        return Err(KernelError::Invalid(
+            "not supported yet: extending an edge of a hole by a law or up to a target (a distance moves it across the surface; Untrim takes holes away)".into(),
+        ));
+    }
+    Ok(picks.iter().map(|p| (p.edge, p.face)).collect())
+}
+
 /// The boundary edges the points pick, each with its face: for each point, the record edge
 /// nearest it (by samples along each edge), within a twentieth of the body's size. An edge two
-/// faces share, or one of a hole, is refused.
-fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usize, usize)>> {
+/// faces share is refused.
+fn boundary_picks(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Pick>> {
     let curves: Vec<ExactCurve> = record
         .edges
         .iter()
@@ -395,10 +432,7 @@ fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usiz
             return Err(KernelError::Invalid("an edge between two faces can't be extended: pick edges on the surface's boundary".into()));
         };
         // A face's first loop is its outer one (as SMLib keeps them).
-        if only.r#loop != 0 {
-            return Err(KernelError::Invalid("not supported yet: extending an edge of a hole (Untrim takes holes away)".into()));
-        }
-        picked.push((index, only.face as usize));
+        picked.push(Pick { edge: index, face: only.face as usize, hole: only.r#loop != 0 });
     }
     Ok(picked)
 }
@@ -1512,32 +1546,73 @@ fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode, measure: 
 }
 
 /// The face of the one-face sheet `body` pulled back `distance` (positive) from the boundary
-/// edges the points `at` pick (an extension by `-distance`), one after another in the order
-/// picked: each edge moved into the face across its surface by `distance`, the measure a
-/// positive extension grows by (on a plane its in-plane offset, on a curved surface its geodesic
-/// offset), the face trimmed along it, its neighbouring edges cut where they meet it (solidcore's
-/// `trim_extend::shrink`, through SMLib's `shrink_sheet`). The face is the face it was, bounded
-/// differently. Refused: a law extension (it builds a strip off the edges, which has no inside to
-/// pull back into), the usual picks ([`picked_edges`]: an edge between two faces, an edge of a
-/// hole), a sheet of several faces (not supported yet), and a distance that reaches the face's
-/// far side or folds a curved edge's offset, naming the longest pull-back that builds.
+/// edges the points `at` pick (an extension by `-distance`), its outline's or its holes' (a hole
+/// grows): [`moved_within`]. Refused: a law extension (it builds a strip off the edges, which has
+/// no inside to pull back into), and an edge between two faces ([`boundary_picks`]).
 fn pulled_back(body: &Body, record: &brep::Brep, at: &[Vec3], distance: f64, mode: ExtendMode) -> Result<Body> {
     if mode == ExtendMode::Law {
         return Err(KernelError::Invalid(
             "a law extension builds a new strip off the edges: a negative distance pulls the edges back into their face in natural, tangent or curvature mode".into(),
         ));
     }
-    // The usual refusals: edges between two faces, edges of holes.
-    let picked = picked_edges(record, body.size(), at)?;
+    moved_within(body, record, &boundary_picks(record, body.size(), at)?, distance, Moving::Back)
+}
+
+/// The holes of the one-face sheet `body` made smaller: their edges `picks` extended `distance`
+/// into them ([`moved_within`]). The surface goes on under a hole, so natural and curvature are one
+/// extension, the surface itself, and tangent is it too on a plane. Refused: tangent on a curved
+/// face (the flat run-off is a face of its own) and an edge of the outline picked with a hole's
+/// (that one grows the face past its bounds), neither supported yet.
+fn into_holes(body: &Body, record: &brep::Brep, picks: &[Pick], distance: f64, mode: ExtendMode) -> Result<Body> {
+    if picks.iter().any(|p| !p.hole) {
+        return Err(KernelError::Invalid(
+            "not supported yet: extending an edge of a hole and one of the face's outline together (extend them one after the other)".into(),
+        ));
+    }
+    let flat =
+        |p: &Pick| record.faces.get(p.face).is_some_and(|f| matches!(f.surface, brep::Surface::Plane { .. } | brep::Surface::PlaneThrough { .. }));
+    if mode == ExtendMode::Tangent && !picks.iter().all(flat) {
+        return Err(KernelError::Invalid(
+            "not supported yet: a tangent extension of an edge of a hole in a curved face (natural keeps to the face's own surface, which goes on under the hole)"
+                .into(),
+        ));
+    }
+    moved_within(body, record, picks, distance, Moving::IntoHole)
+}
+
+/// Which way [`moved_within`] moves the edges.
+#[derive(Clone, Copy, PartialEq)]
+enum Moving {
+    /// Into the face: pulled back.
+    Back,
+    /// Into the hole each bounds.
+    IntoHole,
+}
+
+/// The one-face sheet `body` with its edges `picks` moved `distance` (positive) across its
+/// surface, the measure an extension past the outline grows by (on a plane the in-plane offset,
+/// on a curved surface the geodesic one), those that follow one another in a loop together, the
+/// others one after another in the order picked: the face's trim moved, each neighbouring edge cut
+/// where it meets the moved one or carried on to it (solidcore's `trim_extend::shrink`, through
+/// SMLib's `shrink_sheet` and `extend_hole`). The face is the face it was, bounded differently.
+/// Refused: a sheet of several faces (not supported yet), and a distance too far (the face's or the
+/// hole's far side reached, another edge crossed, the offset folding), naming the longest that
+/// builds.
+fn moved_within(body: &Body, record: &brep::Brep, picks: &[Pick], distance: f64, way: Moving) -> Result<Body> {
+    let holes = picks.iter().any(|p| p.hole);
     if body.face_count() != 1 {
-        return Err(KernelError::Invalid("not supported yet: pulling back an edge of a sheet of several faces (one face at a time)".into()));
+        let what = match (way, holes) {
+            (Moving::IntoHole, _) => "extending an edge of a hole of a sheet of several faces",
+            (Moving::Back, _) => "pulling back an edge of a sheet of several faces (one face at a time)",
+        };
+        return Err(KernelError::Invalid(format!("not supported yet: {what}")));
     }
     // Each edge once, picked again on SMLib's sheet by its middle: on the edge itself, so no
     // other edge is as near.
-    let mut edges: Vec<usize> = Vec::with_capacity(picked.len());
-    for (e, _) in &picked {
-        if !edges.contains(e) {
-            edges.push(*e);
+    let mut edges: Vec<usize> = Vec::with_capacity(picks.len());
+    for p in picks {
+        if !edges.contains(&p.edge) {
+            edges.push(p.edge);
         }
     }
     let middles = edges.iter().map(|e| edge_middle(record, *e)).collect::<Result<Vec<_>>>()?;
@@ -1549,11 +1624,15 @@ fn pulled_back(body: &Body, record: &brep::Brep, at: &[Vec3], distance: f64, mod
         [p] => Some(*p),
         _ => None,
     };
-    let sheet = sheet.shrink_sheet(&points, reach, distance).map_err(|e| pull_back_error(e, one, distance))?;
+    let sheet = match way {
+        Moving::Back => sheet.shrink_sheet(&points, reach, distance),
+        Moving::IntoHole => sheet.extend_hole(&points, reach, distance),
+    }
+    .map_err(|e| moved_error(e, one, distance, way, holes))?;
     let (out, order) = body_from_smlib_ordered(&sheet)?;
     let history = match (ob, order) {
         (Some(ob), Some(or)) => sheet.history().map_err(|e| failed("history", e))?.history(&[ob], &or).ok().map(|mut h| {
-            // The face pulled back is the face it was, bounded differently.
+            // The face is the face it was, bounded differently.
             for f in &mut h.faces {
                 if f.origins.contains(&FaceOrigin::Face { operand: 0, face: 0 }) {
                     f.change = Change::Modified;
@@ -1566,38 +1645,48 @@ fn pulled_back(body: &Body, record: &brep::Brep, at: &[Vec3], distance: f64, mod
     Ok(out.with_checked_history(history, &crate::record::counts(&[body])))
 }
 
-/// SMLib's refusal `e` of the edge at `at` (the edges, with no one edge) pulled back `distance`,
-/// as this command says it: too far, with the longest pull-back that builds, as a negative
-/// distance ([`solidcraft_kernel_api::fit::built_fit_note`]), rounded toward zero to the note's
-/// micrometre ([`NOTE_STEP`]).
-fn pull_back_error(e: solidcraft_smlib::Error, at: Option<Vec3>, distance: f64) -> KernelError {
+/// SMLib's refusal `e` of the edge at `at` (the edges, with no one edge) moved `distance` the `way`
+/// it was, some of a hole or not (`holes`), as this command says it: too far, with the longest that
+/// builds, a pull-back's as a negative distance ([`solidcraft_kernel_api::fit::built_fit_note`]),
+/// rounded toward zero to the note's micrometre ([`NOTE_STEP`]).
+fn moved_error(e: solidcraft_smlib::Error, at: Option<Vec3>, distance: f64, way: Moving, holes: bool) -> KernelError {
     let edge = at.map_or_else(|| "the edges".to_string(), |at| format!("the edge at {at}"));
+    let (cannot, doing, sign) = match way {
+        Moving::Back => (format!("{edge} cannot be pulled back {distance} mm"), format!("pulling back {edge}"), -1.0),
+        Moving::IntoHole => (format!("{edge} cannot be extended {distance} mm into its hole"), format!("extending {edge} into its hole"), 1.0),
+    };
     match e {
         solidcraft_smlib::Error::ExtendTooFar { largest, why } => {
-            let because = match why {
-                ExtendRefusal::Folds => "its offset into the face folds over itself: the distance is past its radius of curvature on the surface",
-                ExtendRefusal::LeavesSurface => "its offset into the face leaves the surface",
-                _ => "it would reach the far side of the face (or cross its other edges)",
+            let because = match (why, way) {
+                (ExtendRefusal::Folds, Moving::Back) => {
+                    "its offset into the face folds over itself: the distance is past its radius of curvature on the surface"
+                }
+                (ExtendRefusal::Folds, Moving::IntoHole) => {
+                    "the hole closes or the moved edge folds over itself before that (Untrim takes a hole away)"
+                }
+                (ExtendRefusal::LeavesSurface, Moving::Back) => "its offset into the face leaves the surface",
+                (ExtendRefusal::LeavesSurface, Moving::IntoHole) => "its offset into the hole leaves the surface",
+                (_, Moving::IntoHole) => "it would reach the far side of the hole (or cross its other edges); Untrim takes a hole away",
+                (_, Moving::Back) if holes => "it would reach another edge of the face: its outline, another hole or the hole's own",
+                (_, Moving::Back) => "it would reach the far side of the face (or cross its other edges)",
             };
             let note = largest
                 .filter(|l| l.is_finite())
                 .map(|l| (l / NOTE_STEP).floor() * NOTE_STEP)
                 .filter(|l| *l > 0.0)
-                .map(|l| format!("; {}", solidcraft_kernel_api::fit::built_fit_note("distance", -l)))
+                .map(|l| format!("; {}", solidcraft_kernel_api::fit::built_fit_note("distance", sign * l)))
                 .unwrap_or_default();
-            KernelError::Invalid(format!("{edge} cannot be pulled back {distance} mm: {because}{note}"))
+            KernelError::Invalid(format!("{cannot}: {because}{note}"))
         }
-        solidcraft_smlib::Error::Unported(why) => KernelError::Invalid(format!("not supported yet: pulling back {edge}: {why}")),
-        solidcraft_smlib::Error::NotExact => KernelError::Invalid(format!(
-            "{edge} cannot be pulled back {distance} mm: its offset into the face can't be built within the body's tolerance"
-        )),
+        solidcraft_smlib::Error::Unported(why) => KernelError::Invalid(format!("not supported yet: {doing}: {why}")),
+        solidcraft_smlib::Error::NotExact => {
+            KernelError::Invalid(format!("{cannot}: its offset across the surface can't be built within the body's tolerance"))
+        }
         solidcraft_smlib::Error::NoMatch { .. } => {
             KernelError::Invalid(format!("no edge at {}", at.map_or_else(|| "a pick".to_string(), |p| p.to_string())))
         }
-        solidcraft_smlib::Error::Argument => {
-            KernelError::Invalid(format!("{edge} cannot be pulled back: it is not an edge of its face's outer boundary"))
-        }
-        solidcraft_smlib::Error::Rejected { reason, .. } => KernelError::Invalid(format!("{edge} cannot be pulled back {distance} mm: {reason}")),
+        solidcraft_smlib::Error::Argument => KernelError::Invalid(format!("{cannot}: it is not an edge that bounds its face there")),
+        solidcraft_smlib::Error::Rejected { reason, .. } => KernelError::Invalid(format!("{cannot}: {reason}")),
         e => failed("extend", e),
     }
 }

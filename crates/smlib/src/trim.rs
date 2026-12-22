@@ -125,16 +125,30 @@ impl Brep {
     }
 
     /// The one-face sheet `self` pulled back `distance` from each edge nearest one of `points`
-    /// (within `tolerance`), one after another in the order of the points: each edge moved into
+    /// (within `tolerance`), of its outline or of a hole (which then grows): each edge moved into
     /// the face across its surface by `distance` (the measure [`Brep::extend_sheet`] grows by,
-    /// turned inward), the face trimmed along it, its neighbouring edges cut where they meet it,
-    /// the face and its edges carrying the tags of those they are. A point near no edge is
+    /// turned inward), its neighbouring edges cut where they meet it or carried on to it, the ones
+    /// that follow one another in a loop together, the others in the order of the points, the
+    /// face and its edges carrying the tags of those they are. A point near no edge is
     /// [`crate::Error::NoMatch`]; a distance that reaches the face's far side, or a curved edge
     /// whose offset folds, is [`crate::Error::ExtendTooFar`] with the longest that builds; a sheet
     /// of several faces is [`crate::Error::Unported`].
     pub fn shrink_sheet(&self, points: &[[f64; 3]], tolerance: f64, distance: f64) -> Result<Brep> {
         let r = core::trim::shrink_sheet(self.core(), points, tolerance, distance).map(Brep::made_core);
         trace::made("shrink_sheet", &[self], &r, || {
+            let edges = trace::picks(self, trace::PickKind::NearestEdge, points, tolerance);
+            json!({"edges": edges, "distance": distance})
+        });
+        r
+    }
+
+    /// The one-face sheet `self` extended `distance` past each edge nearest one of `points` (within
+    /// `tolerance`) into the hole it bounds: [`Brep::shrink_sheet`] turned the other way, the holes
+    /// smaller. Its refusals are that one's (the far side the hole's); an edge of the face's
+    /// outline is [`crate::Error::Argument`].
+    pub fn extend_hole(&self, points: &[[f64; 3]], tolerance: f64, distance: f64) -> Result<Brep> {
+        let r = core::trim::extend_hole(self.core(), points, tolerance, distance).map(Brep::made_core);
+        trace::made("extend_hole", &[self], &r, || {
             let edges = trace::picks(self, trace::PickKind::NearestEdge, points, tolerance);
             json!({"edges": edges, "distance": distance})
         });

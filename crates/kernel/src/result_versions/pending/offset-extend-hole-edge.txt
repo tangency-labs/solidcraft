@@ -1,0 +1,1 @@
+offset: Surface Extend moves the edge of a hole by a distance, into the hole or, negative, into the face, where it was refused (#34038)
