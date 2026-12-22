@@ -18760,6 +18760,42 @@ fn a_round_part_with_two_pockets_and_a_side_breakout_is_hollowed_whole() {
     }
 }
 
+/// #34146: a plate of 40 x 28 x 20 with a round hole and two rectangular ones that run into one
+/// another, shelled with its top open at walls where the part between the holes and a side is
+/// thinner than two walls. The inside of the plate's outline and the holes' outlines grown by the
+/// wall, cross one another and themselves, and the floor comes apart into pieces, one of
+/// them round a hole. The cavity's section is the rectangle moved in by the wall, less the round
+/// hole and the rectangles grown by it, integrated in closed form between its corners; the
+/// cavity is that section, 20 less the wall deep.
+#[test]
+fn a_plate_whose_floor_comes_apart_round_a_hole_is_hollowed_whole() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    for (wall, removed) in [
+        (4.3, 2_339.108_910_5),
+        (4.6, 1_830.612_140_7),
+        (5.0, 1_388.550_206_2),
+    ] {
+        let b = make_box([-20.0, -14.0, 0.0], [40.0, 28.0, 20.0]).unwrap();
+        let b = cut(b, make_cylinder([-3.0, 6.0, -1.0], 4.0, 22.0).unwrap());
+        let b = cut(b, make_box([6.0, 3.0, -1.0], [12.0, 5.0, 22.0]).unwrap());
+        let b = cut(b, make_box([-4.0, -5.0, -1.0], [13.0, 11.0, 22.0]).unwrap());
+        let before = volume(&b);
+        let o = order(&b);
+        let open = faces_on_plane_z(&b, &o, 20.0);
+        shell(&b, &o, &open, -wall).unwrap_or_else(|e| panic!("wall {wall}: {e}"));
+        let got = before - volume(&b);
+        assert!(rel(got, removed) < 1e-8, "wall {wall}: {got} not {removed}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "wall {wall}: {}", report.text);
+        assert!(b.is_manifold_solid().unwrap(), "wall {wall}");
+    }
+}
+
 /// #33411: drafting the +X face of a 20 x 20 x 20 mm cube inward about the top neutral plane
 /// (z = 20) swallows an adjacent 1.5 x 1.5 mm chamfer on the bottom +X edge once the angle
 /// exceeds `atan(1.5 / 20) ≈ 4.289 deg`, leaving a valid 6-face, 12-edge slanted wedge with

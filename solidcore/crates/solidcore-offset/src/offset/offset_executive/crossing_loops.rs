@@ -112,10 +112,12 @@ use crate::surface::surface::exact_pieces::{common_trim_interval, trim_unsnapped
 use crate::surface::surface::p1::{map_to_2d, zone_tol_3d};
 use crate::surface::surface::p4::NoObject;
 use crate::topology::brep::p1 as bp1;
+use crate::topology::brep::p2::ArenaNotifyState;
 use crate::topology::brep::p3::{delete_face_with_body_identity, DeleteFaceOptions};
 use crate::topology::brep::p5::{make_edge_in_face, EdgeInFace};
 use crate::topology::brep::p7::{
-    make_face_with_curve_owners, make_face_with_curves_with_kernel_context, FaceCurvesInput,
+    make_face_with_curve_owners, make_face_with_curves, make_face_with_curves_with_kernel_context,
+    FaceCurvesInput,
 };
 use crate::topology::brep::p9::{make_vertex_loop, make_vertex_split_edge_with_state};
 use crate::topology::edge::{self, NotificationStores, NotifyState};
@@ -163,6 +165,9 @@ struct LoopStretch {
     /// (not upstream) of a face of one loop, the stretch it goes on to in the loop it
     /// closes into (`classify_one_loop`), so that two loops through one crossing stay apart.
     follows: Option<usize>,
+    /// (not upstream, solidcraft#34146) of a face whose loops cross themselves, the first
+    /// stretch of the outer loop of the new face it bounds (`classify_self_crossing_face`).
+    outer: Option<usize>,
 }
 
 /// A crossing of the loops of an offset face that is not resolved
@@ -864,46 +869,54 @@ fn loop_follower(stretches: &[LoopStretch], index: usize) -> Result<usize> {
     Ok(first)
 }
 
+/// A closed run of stretches that crosses nothing, itself included, and whether it winds round
+/// the way an outer loop does.
+struct Cycle {
+    chain: Vec<usize>,
+    positive: bool,
+}
+
 /// (not upstream, solidcraft#34146) Sorts the stretches of an inset face whose loops cross
-/// themselves the way [`classify_one_loop`] sorts one loop: at a crossing a stretch goes on
-/// to the other pass, and past a vertex of its own loop to the next stretch of that loop.
-/// A cycle that uses the outer loop is kept where its certified signed area is positive and
-/// wound the other way where it is negative. A cycle of hole stretches only is kept either
-/// way: wound like a hole it stays a hole, and wound like an outer loop the island rule
-/// splits it off.
+/// themselves. At every crossing a stretch goes on to the other pass, as [`classify_one_loop`]
+/// goes, so the loops come apart into cycles that cross nowhere: any two lie apart or one
+/// inside the other. The loops wind round a point once for every outer-wound cycle it lies in,
+/// less once for every hole-wound one, and the face is where they wind round once. So with
+/// `level` that count just outside a cycle, an outer-wound cycle at level 0 is an outer loop of
+/// the face and a hole-wound one at level 1 is a hole, of the innermost such outer loop round it.
+/// A hole-wound cycle inside no other bounds a region the loops wind round the other way
+/// (`floor`). Every other cycle bounds nothing: where two holes overlap, the lens they share
+/// is inside the hole they make together.
 ///
 /// # Errors
 ///
 /// [`LoopCrossing::StretchUnclassified`] where a crossing has no single other pass, a cycle
-/// does not close, or a loop's area has no certified sign; those of the trims.
+/// does not close, its area has no certified sign or it lies on another; those of the trims
+/// and of the faces made to tell whether one cycle lies in another.
 fn classify_self_crossing_face(
-    kernel: &Kernel,
+    kernel: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
     stretches: &mut [LoopStretch],
     uvs: &[Curve],
+    zone_tol: f64,
 ) -> Result<()> {
     let n = stretches.len();
     let mut next = Vec::new();
     for i in 0..n {
         let follower = loop_follower(stretches, i)?;
-        if at(stretches, i)?.end < 0 {
+        let end = at(stretches, i)?.end;
+        if end < 0 {
             next.push(follower);
             continue;
         }
-        let end = at(stretches, i)?.end;
-        let mut other = None;
-        for tt in 0..n {
-            if tt == follower {
-                continue;
-            }
-            if at(stretches, tt)?.start == end {
-                if other.is_some() {
-                    return Err(unresolved(LoopCrossing::StretchUnclassified));
-                }
-                other = Some(tt);
-            }
-        }
-        next.push(other.ok_or_else(|| unresolved(LoopCrossing::StretchUnclassified))?);
+        let mut others = (0..n)
+            .filter(|&tt| tt != follower && stretches.get(tt).is_some_and(|t| t.start == end));
+        let (Some(other), None) = (others.next(), others.next()) else {
+            return Err(unresolved(LoopCrossing::StretchUnclassified));
+        };
+        next.push(other);
     }
+    let mut cycles: Vec<Cycle> = Vec::new();
     let mut done = vec![false; n];
     for seed in 0..n {
         if *at(&done, seed)? {
@@ -919,39 +932,156 @@ fn classify_self_crossing_face(
         if ss != seed {
             return Err(unresolved(LoopCrossing::StretchUnclassified));
         }
-        let mut has_outer = false;
-        for &tt in &chain {
-            if at(stretches, tt)?.loop_index == 0 {
-                has_outer = true;
-                break;
+        let positive = match chain_orientation(kernel, stretches, uvs, &chain)? {
+            OrientType::Same => true,
+            OrientType::Opposite => false,
+            OrientType::Unknown => return Err(unresolved(LoopCrossing::StretchUnclassified)),
+        };
+        cycles.push(Cycle { chain, positive });
+    }
+    let around = cycles_around(kernel, b, f, stretches, uvs, &cycles, zone_tol)?;
+    // an outer loop of the face: outer-wound, and the loops wind round nothing just outside it
+    let mut level: Vec<i64> = Vec::new();
+    for list in &around {
+        let mut wound = 0;
+        for &j in list {
+            wound += if at(&cycles, j)?.positive { 1 } else { -1 };
+        }
+        level.push(wound);
+    }
+    for (i, cycle) in cycles.iter().enumerate() {
+        let (list, level_here) = (at(&around, i)?, *at(&level, i)?);
+        let mut outer = None;
+        if cycle.positive {
+            if level_here == 0 {
+                outer = Some(i);
+            }
+        } else if level_here == 1 {
+            // the innermost: the one inside the most others
+            let mut deepest = 0;
+            for &j in list {
+                let depth = at(&around, j)?.len() + 1;
+                if at(&cycles, j)?.positive && *at(&level, j)? == 0 && depth > deepest {
+                    deepest = depth;
+                    outer = Some(j);
+                }
+            }
+            if outer.is_none() {
+                return Err(unresolved(LoopCrossing::StretchUnclassified));
             }
         }
-        let orient = chain_orientation(kernel, stretches, uvs, &chain)?;
-        let (keep, floor) = if has_outer {
-            match orient {
-                OrientType::Same => (true, false),
-                OrientType::Opposite => (false, true),
-                OrientType::Unknown => {
-                    return Err(unresolved(LoopCrossing::StretchUnclassified));
-                }
-            }
-        } else {
-            match orient {
-                OrientType::Same | OrientType::Opposite => (true, false),
-                OrientType::Unknown => {
-                    return Err(unresolved(LoopCrossing::StretchUnclassified));
-                }
-            }
+        let first = match outer {
+            Some(j) => at(&cycles, j)?.chain.first().copied(),
+            None => None,
         };
-        for &tt in &chain {
+        for &tt in &cycle.chain {
             let follows = Some(*at(&next, tt)?);
             let stretch = at_mut(stretches, tt)?;
-            stretch.keep = keep;
-            stretch.floor = floor;
+            stretch.keep = first.is_some();
+            stretch.floor = !cycle.positive && list.is_empty();
             stretch.follows = follows;
+            stretch.outer = first;
         }
     }
     Ok(())
+}
+
+/// For each of `cycles` of offset face `f`, the others it lies in: each is made a face of its
+/// own on a copy of the surface, in a B-rep of their own, and the middles of the other cycles'
+/// stretches are tested against its loop. A cycle crosses no other, so one middle off the
+/// other's loop tells.
+///
+/// # Errors
+///
+/// [`LoopCrossing::StretchUnclassified`] for a cycle with every middle on another; those of the
+/// trims, the face construction and the tests.
+fn cycles_around(
+    kernel: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    stretches: &[LoopStretch],
+    uvs: &[Curve],
+    cycles: &[Cycle],
+    zone_tol: f64,
+) -> Result<Vec<Vec<usize>>> {
+    let uv_domain = b.face(f)?.uv_domain;
+    let mut around = vec![Vec::new(); cycles.len()];
+    for (j, cycle) in cycles.iter().enumerate() {
+        kernel.check_cancelled(OP)?;
+        let mut input = FaceCurvesInput {
+            loops: vec![cycle.chain.len()],
+            ..FaceCurvesInput::default()
+        };
+        let (mut curves_3d, mut uv_curves) = (Vec::new(), Vec::new());
+        for &ss in &cycle.chain {
+            let stretch = at(stretches, ss)?;
+            let mut curve_3d = edge_curve(b, edge_of(b, stretch.edgeuse)?)?.copy(kernel)?;
+            let mut uv_curve = at(uvs, stretch.uv)?.copy(kernel)?;
+            let interval = common_trim_interval(
+                kernel,
+                &[&curve_3d, &uv_curve],
+                Extent1d::from_min_max(stretch.lo, stretch.hi),
+                OP,
+            )?;
+            trim_unsnapped(kernel, &mut curve_3d, interval, OP)?;
+            trim_unsnapped(kernel, &mut uv_curve, interval, OP)?;
+            curves_3d.push(Some(curve_3d));
+            uv_curves.push(uv_curve);
+            input
+                .orientations
+                .push(eu::orientation(b, stretch.edgeuse)?);
+        }
+        input.curves_3d = Some(curves_3d);
+        input.uv_curves = Some(uv_curves);
+        let surface = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?.copy(kernel)?;
+        let mut alone = Brep::new_with_infinite_region()?;
+        crate::topology::brep::p2::set_tolerance(kernel, &mut alone, b.tolerance(), true, true)?;
+        let region = alone.infinite_region();
+        let mut state = ArenaNotifyState::new(&alone);
+        let mut env = state.env(None);
+        let key_of = env.key_of;
+        let made = make_face_with_curves(
+            kernel,
+            &mut alone,
+            region,
+            input,
+            surface,
+            &uv_domain,
+            if cycle.positive {
+                OrientType::Same
+            } else {
+                OrientType::Opposite
+            },
+            Some(true),
+            &|face| key_of(EntityRef::Face(face)),
+            &mut env,
+        )?;
+        let l = face_outer_loop(&alone, present(made.face, NO_NEW_FACE)?)?;
+        for (i, other) in cycles.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let mut inside = None;
+            for &ss in &other.chain {
+                let stretch = at(stretches, ss)?;
+                let uv3 =
+                    at(uvs, stretch.uv)?.evaluate_point(kernel, 0.5 * (stretch.lo + stretch.hi))?;
+                let uv = Point2::new(uv3.x, uv3.y);
+                match contains_uv_point(kernel, &mut alone, l, None, uv, zone_tol)?.containment {
+                    PointContainment::Inside => inside = Some(true),
+                    PointContainment::Outside => inside = Some(false),
+                    _ => continue,
+                }
+                break;
+            }
+            match inside {
+                Some(true) => at_mut(&mut around, i)?.push(j),
+                Some(false) => {}
+                None => return Err(unresolved(LoopCrossing::StretchUnclassified)),
+            }
+        }
+    }
+    Ok(around)
 }
 
 /// Whether any loop in `loop_edgeuses` crosses itself ([`loop_crosses_itself`]).
@@ -1860,6 +1990,7 @@ impl OffsetExecutive {
                     mid,
                     same,
                     follows: None,
+                    outer: None,
                 });
                 from = to;
                 from_node = to_node;
@@ -1872,10 +2003,11 @@ impl OffsetExecutive {
         // into that wind round the right way (`classify_one_loop`). A face of more than
         // one loop that also crosses itself closes the same way: containment cannot place
         // a stretch of a loop that crosses itself.
+        let self_cut = !one_loop && cuts_include_same_loop(&cuts, &loop_of)?;
         if one_loop {
             classify_one_loop(kernel, &mut stretches, &uvs)?;
-        } else if cuts_include_same_loop(&cuts, &loop_of)? {
-            classify_self_crossing_face(kernel, &mut stretches, &uvs)?;
+        } else if self_cut {
+            classify_self_crossing_face(kernel, b, f, &mut stretches, &uvs, zone_tol)?;
         } else {
             for ss in 0..stretches.len() {
                 let stretch = at(&stretches, ss)?;
@@ -2077,6 +2209,11 @@ impl OffsetExecutive {
                      one or refused as leaving no way",
                 )?;
             }
+            if self_cut {
+                outer = at(&stretches, ss)?
+                    .outer
+                    .is_some_and(|o| chain.contains(&o));
+            }
             new_loops.push(chain);
             new_loop_is_outer.push(outer);
         }
@@ -2093,7 +2230,7 @@ impl OffsetExecutive {
         // loop orientation test). An island stands whether or not a stretch of the outer
         // loop is left round it.
         let mut islands: Vec<usize> = Vec::new();
-        if !one_loop {
+        if !one_loop && !self_cut {
             for (ll, chain) in new_loops.iter().enumerate() {
                 if new_loop_is_outer.get(ll).copied().unwrap_or(false) {
                     continue;
@@ -2111,12 +2248,28 @@ impl OffsetExecutive {
         // comes apart is made one face per outer loop, and only without holes; an island
         // is made first, a face of its one loop, and the holes go to the face around it
         // only where none lies inside an island)
-        if outer_loops.len() > 1 && !hole_loops.is_empty() {
+        // (not in the fork, solidcraft#34146) where the loops crossed themselves each hole knows
+        // its outer loop, and each outer loop is made a face with its own holes
+        if !self_cut && outer_loops.len() > 1 && !hole_loops.is_empty() {
             return Err(unresolved(LoopCrossing::ComesApartAroundHole));
         }
         let mut face_loops: Vec<(Vec<usize>, bool)> =
             islands.iter().map(|&ll| (vec![ll], true)).collect();
-        if outer_loops.len() > 1 {
+        if self_cut {
+            let outer_of = |ll: usize| -> Result<Option<usize>> {
+                let first = at(&new_loops, ll)?.first().copied();
+                Ok(at(&stretches, present(first, NO_STRETCH)?)?.outer)
+            };
+            for &ll in &outer_loops {
+                let mut order = vec![ll];
+                for &hole in &hole_loops {
+                    if outer_of(hole)? == outer_of(ll)? {
+                        order.push(hole);
+                    }
+                }
+                face_loops.push((order, false));
+            }
+        } else if outer_loops.len() > 1 {
             face_loops.extend(outer_loops.iter().map(|&ll| (vec![ll], false)));
         } else if !outer_loops.is_empty() {
             face_loops.push((
