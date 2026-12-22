@@ -14270,14 +14270,14 @@ fn a_round_as_large_as_the_round_it_runs_along_is_refused_not_failed() {
     }
 }
 
-/// #17224: a sphere of radius 25 with a cylinder of radius 15 cut through it along Y, its axis 10.1
-/// above the centre, so the cylinder comes out at the top and meets the sphere in one loop of three
-/// edges (split where the cylinder's seam, at +X, crosses it). Rounding the loop, the two rounds
-/// that meet at a seam vertex end on one section where their contact lines cross the seam. The
-/// ball touching the cylinder on the seam (x = 15, z = 10.1) and the sphere inside has radius
-/// (297.99 - y^2) / 80, at most 3.725: a larger round's contact line never reaches the seam, and
-/// it failed there with "Unable to Compute Geometry". It is refused naming the largest radius
-/// that fits (297.99 / 80 less the fit margin, 3.724 mm, which builds); 2 mm builds as before.
+/// #17224 / #34107: a sphere of radius 25 cut by a cylinder of radius 15 along y at z = 10.1 (0.1
+/// above the centre) comes out at the top and meets the sphere in one loop of three edges (split
+/// where the cylinder's arbitrary seam at +X crosses it). Previously, rounding past
+/// r = 297.99 / 80 = 3.724875 failed/refused because the rolling ball's contact line lies below
+/// z = 10.1 and never reaches that seam, even though geometrically a rolling ball of radius r fits
+/// around the entire loop up to r < 10.05. Turning the swallowed cylinder seam out of the blend
+/// zone lets both r = 2 (36554.03) and r = 6 (29812.24781, matching the seam-free geometry) build
+/// as valid solids.
 fn sphere_with_a_cylindrical_cut() -> Session {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": true}));
@@ -14302,28 +14302,46 @@ fn a_round_whose_contact_line_misses_the_seam_it_joins_across_names_the_radius_t
     let mut s = sphere_with_a_cylindrical_cut();
     run(&mut s, "solid.fillet", json!({"edges": loop_edges, "radius": 2}));
     assert!(rel(volume(&mut s), 36554.03) < 1e-5, "{}", volume(&mut s));
-    // The kernel's own refusal: without the search that builds candidates to confirm the size.
+
+    // Past the old cylinder-seam bound (297.99 / 80 = 3.725 mm): turning the swallowed seam builds
+    // the exact valid solid at r = 6 (truth 29812.24781 mm^3).
     let mut s = sphere_with_a_cylindrical_cut();
-    s.set_validation(solidcraft_kernel::Validation::Off);
-    let e = s.execute("solid.fillet", &json!({"edges": loop_edges, "radius": 6})).unwrap_err().to_string();
-    assert!(!e.contains("Unable to Compute Geometry"), "{e}");
-    assert!(e.contains("larger than the faces beside its edges allow"), "{e}");
-    // The size named: the largest ball touching the seam, 297.99 / 80 at y = 0, less the fit
-    // margin (a thousand of the edge's tolerances, about 1.2e-5 here: 0.012).
-    let named: f64 = e
-        .split_once("it builds at a radius of ")
-        .and_then(|(_, rest)| rest.split_once(" mm"))
-        .and_then(|(n, _)| n.parse().ok())
-        .unwrap_or_else(|| panic!("no radius named: {e}"));
-    let bound = 297.99 / 80.0;
-    assert!(named < bound && bound - named < 0.02, "named {named}, bound {bound}: {e}");
-    // The size named builds: its contact line crosses the seam just inside the bound.
-    let mut s = sphere_with_a_cylindrical_cut();
-    if let Err(e) = s.execute("solid.fillet", &json!({"edges": loop_edges, "radius": named})) {
-        panic!("the named radius {named} does not build: {e}");
-    }
+    run(&mut s, "solid.fillet", json!({"edges": loop_edges, "radius": 6}));
     let v = volume(&mut s);
-    assert!(v > 0.0 && v < 36554.03, "{v}");
+    assert!(rel(v, 29812.24781) < 1e-5, "r=6 volume {v}");
+    for b in &s.model.state().bodies {
+        assert!(b.body.validity().is_empty(), "{}: {:?}", b.name, b.body.validity());
+    }
+}
+
+/// #26811 / #34107: the slanted flat (cylinder r 100, h 100, seam at 35.128°, cut by y + 0.4 z = 60)
+/// with its +X edge rounded at 3.5, 4.91 and 10, saved with the 0.67.1 release CLI alongside its
+/// seam-free (180°) twins: reopens cleanly at this head, each round's volume matches its twin to
+/// 1e-9, and settling the background recheck emits no "came out differently" note.
+#[test]
+fn a_slanted_flat_round_saved_by_0_67_1_reopens_matching_its_twin() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-slanted-flat-seam-0.67.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "unexpected recheck note: {said}");
+    let measure = run(&mut opened, "inspect.measure", json!({}));
+    let vol_of = |name: &str| {
+        measure["bodies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|b| b["name"].as_str() == Some(name))
+            .and_then(|b| b["volume_mm3"].as_f64())
+            .unwrap_or_else(|| panic!("missing body {name} in {measure}"))
+    };
+    for (seam, twin) in [("Seam3_5", "Twin3_5"), ("Seam4_91", "Twin4_91"), ("Seam10", "Twin10")] {
+        let (v_seam, v_twin) = (vol_of(seam), vol_of(twin));
+        assert!(rel(v_seam, v_twin) < 1e-9, "{seam} ({v_seam}) vs {twin} ({v_twin})");
+    }
+    for b in &opened.model.state().bodies {
+        assert!(b.body.validity().is_empty(), "{}: {:?}", b.name, b.body.validity());
+    }
 }
 
 fn block_with_a_square_notch() -> Session {
