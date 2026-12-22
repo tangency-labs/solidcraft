@@ -8335,17 +8335,31 @@ fn strips_then_the_rest(
         Blend::Round => RunOutKind::Round,
         _ => return Ok(None),
     };
-    let Some(places) = native_places(body, order, edges)? else {
+    // read on a copy, which keeps the body's own order of edges, so that `body` is not opened
+    // where there is no strip
+    let (copy, copied_order) = match order {
+        Some(o) => body
+            .copy_with_order(o)
+            .map(|(copy, mapped)| (copy, Some(mapped)))?,
+        None => (body.copy()?, None),
+    };
+    let found = with_body("blend_strips", &copy, |k, b| {
+        let native = b.edge_list().to_vec();
+        let listed = copied_order.as_ref().map_or(&native, |o| &o.edges);
+        let picked: Option<Vec<EdgeId>> = edges.iter().map(|&i| listed.get(i).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(Ok::<_, Error>(None));
+        };
+        let places: Option<Vec<usize>> = picked
+            .iter()
+            .map(|e| native.iter().position(|n| n == e))
+            .collect();
+        let pairs = swallowed_strips(k, b, &picked, run_out, each)?;
+        Ok(Ok(places.map(|places| (places, pairs))))
+    })??;
+    let Some((places, pairs)) = found else {
         return Ok(None);
     };
-    let pairs = measure_body("blend_strips", body, |k, b| {
-        let native = b.edge_list().to_vec();
-        let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
-        let Some(picked) = picked else {
-            return Ok(Ok::<_, Error>(Vec::new()));
-        };
-        Ok(Ok(swallowed_strips(k, b, &picked, run_out, each)?))
-    })??;
     if pairs.is_empty() {
         return Ok(None);
     }
