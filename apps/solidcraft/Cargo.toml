@@ -192,9 +192,6 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 # its display (src/space_mouse/lcd.rs); serde, serde_json and base64, all already in the tree.
 smed-client = "0.2.1"
 
-[build-dependencies]
-embed-resource = "3.0.11"
-
 [dev-dependencies]
 # Every command family installed when a test binary loads (engine-app's `test-support`), so no
 # test has to call solidcraft_engine_app::install() itself.

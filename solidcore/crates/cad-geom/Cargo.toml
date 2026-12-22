@@ -24,5 +24,9 @@ serde = { version = "1", features = ["derive"] }
 # std's methods call the platform's C library.
 libm = "0.2.16"
 
+[dev-dependencies]
+# The expected measures' written form (`expected_measure`), as the kernel cases write it.
+serde_json = { workspace = true }
+
 [lints]
 workspace = true
