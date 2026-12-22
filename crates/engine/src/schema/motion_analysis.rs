@@ -109,7 +109,8 @@ pub struct InterferenceParams {
     #[serde(default)]
     pub exclude_pairs: Option<Vec<[ExcludeRef; 2]>>,
     /// How many samples, from 2 to 1000 (rounded). Default: the study's steps + 1, at most
-    /// 1000. With fewer than that, not every step is checked (the reply's `note`).
+    /// 1000. With fewer than the study's steps + 1, however long it is, not every step is
+    /// checked (the reply's `note`).
     #[serde(default, deserialize_with = "interference_samples", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "interference_samples_schema")]
     pub samples: Option<f64>,
