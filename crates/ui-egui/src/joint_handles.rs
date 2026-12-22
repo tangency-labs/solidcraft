@@ -63,7 +63,7 @@ enum Frames {
     /// `step`: the drag's undo step once a frame put it on top of the history, as the history's
     /// length then and the design the step goes back to. The length tells it from an earlier step
     /// that goes back to the same design: hiding or showing something leaves the design as it was.
-    Applied { step: Option<(usize, Arc<Document>)>, checkpoint: Option<u64> },
+    Applied { step: Option<(usize, Arc<Document>)>, checkpoint: Option<u64>, history: u64 },
 }
 
 #[derive(Clone, Debug)]
@@ -343,6 +343,12 @@ pub(crate) fn close(app: &mut SolveApp) {
     app.menu.joint_move_warning = None;
 }
 
+/// An accepted Undo or Redo ends ownership even if it returns to the same undo step.
+fn owns_applied_history(app: &SolveApp, step: &Option<(usize, Arc<Document>)>, history: u64) -> bool {
+    app.session.history_traversals() == history
+        && step.as_ref().is_none_or(|(len, doc)| app.session.undo.len() == *len && app.session.undo.last().is_some_and(|s| Arc::ptr_eq(&s.doc, doc)))
+}
+
 pub(crate) fn cancel(app: &mut SolveApp) -> bool {
     if app.menu.joint_move_warning.take().is_some() {
         return true;
@@ -353,10 +359,11 @@ pub(crate) fn cancel(app: &mut SolveApp) -> bool {
         app.viewport.joint_motions = None;
         match d.frames {
             Frames::Shown(_) => {}
-            Frames::Applied { step, checkpoint } => {
+            Frames::Applied { step, checkpoint, history } => {
+                let owns_step = step.is_some() && owns_applied_history(app, &step, history);
                 if let Some(checkpoint) = checkpoint {
-                    let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint":checkpoint}));
-                } else if step.is_some() {
+                    let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint":checkpoint,"forget":!owns_step}));
+                } else if owns_step {
                     let _ = app.run("edit.undo", json!({}));
                 }
             }
@@ -523,7 +530,7 @@ pub(crate) fn start_drag(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some(start) = start else { return false };
     let frames = if on_the_design(app, axis.planar_pivot.is_some()) {
         let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|v| v["checkpoint"].as_u64());
-        Frames::Applied { step: None, checkpoint }
+        Frames::Applied { step: None, checkpoint, history: app.session.history_traversals() }
     } else {
         let s = &app.session;
         Frames::Shown(Box::new(Shown {
@@ -649,9 +656,7 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
             app.viewport.joint_handles = Some(mode);
             return;
         }
-        Frames::Applied { step: Some((len, doc)), .. }
-            if !(app.session.undo.len() == *len && app.session.undo.last().is_some_and(|s| Arc::ptr_eq(&s.doc, doc))) =>
-        {
+        Frames::Applied { step, history, .. } if !owns_applied_history(app, step, *history) => {
             mode.drag = Some(d);
             app.viewport.joint_handles = Some(mode);
             end_drag(app);
@@ -670,8 +675,14 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
     if let Some(amount) = amount.filter(|v| v.is_finite() && v.abs() < 1e8) {
         let mut wanted = d.initial + amount / d.axis.scale;
         if let Some(mut reach) = d.turn.clone() {
+            if let Some((lo, hi)) =
+                app.session.doc.assembly.joints.iter().find(|j| j.id == d.axis.joint).and_then(|j| j.limits.get(d.axis.index).copied().flatten())
+            {
+                wanted = wanted.clamp(lo.min(hi), lo.max(hi));
+            }
             if let Some((local, direction)) = reach.axis {
-                reach.axis = Some((local, cad_geom::path::rotate_about(direction, Vec3::ZERO, d.axis.axis, amount)));
+                let turn = (wanted - d.initial) * d.axis.scale;
+                reach.axis = Some((local, cad_geom::path::rotate_about(direction, Vec3::ZERO, d.axis.axis, turn)));
             }
             match &mut d.frames {
                 Frames::Shown(sh) => {
@@ -784,7 +795,8 @@ pub(crate) fn end_drag(app: &mut SolveApp) {
                     }
                     let mut params = turn_params(&reach, &d.world);
                     params["from"] = solidcraft_engine::cmd::reach_from(&sh.design, &joints::joint_values(&sh.pose.assembly));
-                    let _ = app.run("joint.reach", params);
+                    let result = app.run("joint.reach", params.clone());
+                    crate::issue_report::ticket::record_released(app, "joint.reach", &params, &result);
                 } else if Arc::ptr_eq(&sh.design, &app.session.doc)
                     && let Some(reached) = sh.last_value
                     && (reached - d.initial).abs() > 1e-10
@@ -1061,13 +1073,60 @@ mod tests {
         let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes.iter().find(|a| a.angular).unwrap().clone();
         let r = radius(&projection(&h), &axis).unwrap();
         let from = angle_point(&h, &axis, r, 135.);
-        let to = angle_point(&h, &axis, r, 165.);
+        let reaches = |h: &Harness| h.app.issue_report.steps.iter().filter(|s| s["command"] == "joint.reach").count();
+        let before = reaches(&h);
         pointer(&mut h, from, true);
-        move_to(&mut h, to);
-        assert!((drag_data(&h).actual.to_degrees() - 12.).abs() < 0.002);
+        // Turning past a full revolution must keep the upper stop, even when the target
+        // direction coincides with the initial direction again.
+        for degrees in (165..=525).step_by(30) {
+            let to = angle_point(&h, &axis, r, f64::from(degrees));
+            move_to(&mut h, to);
+            assert!((drag_data(&h).actual.to_degrees() - 12.).abs() < 0.002, "at {degrees} degrees");
+        }
+        assert_eq!(reaches(&h), before, "preview frames are not report steps");
+        let to = angle_point(&h, &axis, r, 525.);
         pointer(&mut h, to, false);
+        assert_eq!(reaches(&h), before + 1, "the release is recorded once");
+        let recorded = h.app.issue_report.steps.iter().rev().find(|s| s["command"] == "joint.reach").unwrap();
+        assert!(recorded["params"]["from"].is_array());
         let value = joints::joint_values(&h.app.session.doc.assembly)[&joint][2].to_degrees();
         assert!(value.abs() <= 12.0001);
+    }
+
+    #[test]
+    fn planar_live_drag_cancel_preserves_accepted_history() {
+        for redo in [false, true] {
+            let (mut h, joint) = assembly("planar", Vec3::Z, false);
+            h.app.run("joint.drive", json!({"joint":joint,"index":0,"value":25})).unwrap();
+            h.app.run("contact.enable_sets", json!({"enabled":true})).unwrap();
+            h.app.start("occurrence.move");
+            h.frames(3);
+            let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes.iter().find(|a| a.angular).unwrap().clone();
+            let r = radius(&projection(&h), &axis).unwrap();
+            let from = angle_point(&h, &axis, r, 135.);
+            let to = angle_point(&h, &axis, r, 175.);
+            let before = h.app.session.doc.to_json();
+            pointer(&mut h, from, true);
+            move_to(&mut h, to);
+            assert!(matches!(drag_data(&h).frames, Frames::Applied { .. }));
+            let turned = h.app.session.doc.to_json();
+            assert_ne!(turned, before);
+            h.app.run("edit.undo", json!({})).unwrap();
+            if redo {
+                h.app.run("edit.redo", json!({})).unwrap();
+            }
+            let expected = if redo { turned } else { before };
+            assert_eq!(h.app.session.doc.to_json(), expected);
+            let undo = h.app.session.undo.len();
+            let redo_steps = h.app.session.redo.len();
+            // Cancel can arrive before another pointer motion notices the history change.
+            assert!(cancel(&mut h.app));
+            assert!(!active(&h.app));
+            assert_eq!(h.app.session.doc.to_json(), expected);
+            assert_eq!(h.app.session.undo.len(), undo);
+            assert_eq!(h.app.session.redo.len(), redo_steps);
+            pointer(&mut h, to, false);
+        }
     }
 
     /// Idle Joint Move handles brighten under the pointer, which only a frame draws: pointer
