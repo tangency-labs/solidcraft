@@ -2222,7 +2222,7 @@ fn within_knots(
     if !(lo <= hi && x.lo >= lo - rounding(lo) && x.hi <= hi + rounding(hi)) {
         return None;
     }
-    Some([x.lo.clamp(lo, hi), x.hi.clamp(lo, hi)])
+    Some([x.lo.max(lo).min(hi), x.hi.max(lo).min(hi)])
 }
 
 /// The point of pcurve `c` at `t` (`None` outside its interval or for a malformed record).
