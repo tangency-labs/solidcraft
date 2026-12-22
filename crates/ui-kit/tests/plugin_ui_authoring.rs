@@ -3,7 +3,7 @@
 //! reads a `ui_version` 2 panel. Plugins that copied the file keep building and drawing.
 
 use serde_json::{Value, json};
-use solidcraft_ui_kit::plugin_ui::{check, legacy};
+use solidcraft_ui_kit::plugin_ui::checked;
 
 #[allow(dead_code)]
 #[macro_use]
@@ -18,7 +18,7 @@ fn declared(name: &str) -> bool {
 
 /// A version 2 tree checked as the app checks it before drawing.
 fn check_v2(tree: &Value) -> Result<(), solidcraft_ui_kit::plugin_ui::Refusal> {
-    check(&legacy::upgrade(tree, "plugin-panel:drill:main"), &declared)
+    checked(tree, 2, "plugin-panel:drill:main", &declared).map(drop)
 }
 
 #[test]

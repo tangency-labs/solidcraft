@@ -13,6 +13,8 @@
 //! Trees of UI version 2 (the old hand-written vocabulary) are rewritten into kit calls by
 //! [`legacy`] before they are drawn.
 
+use std::borrow::Cow;
+
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -529,19 +531,20 @@ pub fn package_picture(ui: &egui::Ui, path: &str) -> Option<egui::TextureHandle>
     pictures(ui.ctx(), path)
 }
 
+/// The tree [`draw`] draws for `root`: its size checked as the plugin wrote it, rewritten by [`legacy`]
+/// when the panel is of UI version 2, and its shape checked.
+pub fn checked<'a>(root: &'a Value, version: u32, prefix: &str, entry: &dyn Fn(&str) -> bool) -> Result<Cow<'a, Value>, Refusal> {
+    check_size(root, 0, &mut 0)?;
+    let root = if version < VERSION { Cow::Owned(legacy::upgrade(root, prefix)?) } else { Cow::Borrowed(root) };
+    check(&root, entry)?;
+    Ok(root)
+}
+
 /// Check `root` and draw it with the kit, returning the events the user sent this frame. A refused
 /// tree draws the refusal instead, in the panel's hint style, and sends nothing. `version` is the
 /// panel's UI version: version 2 trees are rewritten by [`legacy`] first.
 pub fn draw(ui: &mut egui::Ui, root: &Value, version: u32, host: &Host<'_>, entry: &dyn Fn(&str) -> bool) -> Result<Vec<Fired>, Refusal> {
-    check_size(root, 0, &mut 0)?;
-    let upgraded;
-    let root = if version < VERSION {
-        upgraded = legacy::upgrade(root, host.prefix)?;
-        &upgraded
-    } else {
-        root
-    };
-    check(root, entry)?;
+    let root = &*checked(root, version, host.prefix, entry)?;
     let panel = egui::Id::unique(("plugin-ui-panel", host.prefix));
     ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("plugin-ui-panel"), panel));
     ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique(("plugin-ui-pictures", panel)), host.pictures.clone()));
