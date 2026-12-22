@@ -10,8 +10,6 @@ version = "0.1.0"
 rust-version = "1.85"
 
 [workspace.dependencies]
-# The app pins the same (root Cargo.toml); test-only here.
-serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 # Third-party crates: each version is stated once here, and every crate that uses one
 # inherits it with `workspace = true` and lists its own features. cadmpeg-ir stays in
@@ -21,7 +19,8 @@ libm = "0.2.16"
 miniz_oxide = "0.9"
 rayon = "1.12"
 serde = "1"
-serde_json = "1"
+# The app pins the same (root Cargo.toml).
+serde_json = { version = "1", features = ["float_roundtrip"] }
 spade = { version = "2.15", default-features = false }
 
 # Lints shared by every crate that opts in with `[lints] workspace = true`.
