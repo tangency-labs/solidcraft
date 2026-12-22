@@ -269,8 +269,13 @@ mod tests {
     /// A cut of `kind` through `points` on a plane drawn at 1:2, turned `angle` radians, about (100, 50)
     /// on the sheet.
     fn cut(kind: SectionKind, points: &[(f64, f64)], arrows: ArrowSide, angle: f64) -> Cut {
+        cut_at(0.5, kind, points, arrows, angle)
+    }
+
+    /// [`cut`] on a plane drawn at `scale`.
+    fn cut_at(scale: f64, kind: SectionKind, points: &[(f64, f64)], arrows: ArrowSide, angle: f64) -> Cut {
         let line = CuttingLine::new(kind, points.iter().map(|(x, y)| Vec2::new(*x, *y)).collect(), arrows).unwrap();
-        let map = Similarity2::new(0.5, angle, Vec2::ZERO).unwrap();
+        let map = Similarity2::new(scale, angle, Vec2::ZERO).unwrap();
         let drawn = CutState { view: 7, parent: 3, line, map, centre: Vec2::new(100.0, 50.0), letter_half: None };
         Cut { points: drawn.points_mm(), arrows: drawn.line.arrows(), drawn }
     }
@@ -365,6 +370,20 @@ mod tests {
         let along = short.points[1] - short.points[0];
         assert!(short.reshape(Grip::End(1), Vec2::ZERO, along * 0.5, NONE).release().is_ok(), "longer");
         assert!(short.reshape(Grip::End(1), Vec2::ZERO, along * -0.5, NONE).release().is_err(), "shorter");
+    }
+
+    /// The least length is the sheet's, not the part's: a line a few micrometres long across a tiny part
+    /// drawn large is a fine line, and one 40 mm long across a big part drawn small can't be seen.
+    #[test]
+    fn a_lines_least_length_is_measured_on_the_sheet() {
+        for scale in [0.01, 0.5, 1.0, 100.0] {
+            // On the sheet at every scale: (90, 50) to (110, 50).
+            let half = 10.0 / scale;
+            let full = cut_at(scale, SectionKind::Full, &[(-half, 0.0), (half, 0.0)], ArrowSide::Right, 0.0);
+            let end_at = |x: f64| full.reshape(Grip::End(1), Vec2::ZERO, Vec2::new(x, 50.0) - full.points[1], NONE).release();
+            assert!(end_at(90.6).is_ok(), "0.6 mm on the sheet at {scale}: {:?}", end_at(90.6));
+            assert!(end_at(90.4).is_err(), "0.4 mm on the sheet at {scale}");
+        }
     }
 
     #[test]
