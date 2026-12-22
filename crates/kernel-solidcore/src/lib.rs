@@ -54,7 +54,7 @@ pub use build::{
     sweep, sweep_whole_sides, sweep_with,
 };
 pub use carried_section::{PathEnd, sweep_smooth};
-pub use helix::{loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, sweep_helix, sweep_helix_radial};
+pub use helix::{loft_sections_to_point, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, sweep_helix, sweep_helix_radial};
 /// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
 /// (`crates/kernel`) ask a registered kernel first.
 pub use offset_backend::transform_face;
@@ -162,6 +162,7 @@ mod issue_871_tests;
 #[cfg(test)]
 mod join_between_caps_tests;
 pub use solidcore_ops::joint_offset;
+pub use solidcore_ops::with_voids_kept;
 pub mod loft_blend;
 mod loft_centerline;
 #[cfg(test)]
@@ -261,6 +262,7 @@ mod sweep_api;
 mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
+mod swept_face;
 mod swept_volume;
 pub use foot_blend::foot_blend_body;
 mod text;
@@ -561,6 +563,8 @@ pub use ops::behind_planes_with;
 pub use ops::half_space;
 pub use ops::half_space_body_sized;
 pub use ops::half_space_body_sized_with;
+pub use ops::half_space_part;
+pub use ops::half_space_part_with;
 pub use ops::half_space_with;
 pub use ops::intersect_prism;
 pub use ops::join_apart;
@@ -872,7 +876,7 @@ pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
-pub use surfaces::{check_round_picks, rounded_parts, sewn_along_whole_edges, sewn_seams};
+pub use surfaces::{check_round_picks, faces_crossed_from, rounded_parts, sewn_along_whole_edges, sewn_seams};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepOptions;
 pub use sweep_path::SweepOrientation;
