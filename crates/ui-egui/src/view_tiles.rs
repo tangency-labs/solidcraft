@@ -1352,10 +1352,11 @@ mod tests {
     #[test]
     fn selection_preview_refreshes_a_deferred_model_before_reading_bodies() {
         let mut s = solidcraft_engine::Session::default();
+        // Editing a sketch rolls the timeline back to it. Preview a body that still exists there.
+        s.execute("solid.box", &json!({"length":5,"width":5,"height":5,"body_name":"Box"})).unwrap();
         let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].clone();
         let line = s.execute("sketch.line", &json!({"points":[[0,0],[40,0]]})).unwrap()["curves"][0].as_str().unwrap().to_owned();
         s.execute("sketch.finish", &json!({})).unwrap();
-        s.execute("solid.box", &json!({"length":5,"width":5,"height":5,"body_name":"Box"})).unwrap();
         s.execute("sketch.edit", &json!({"sketch":sketch})).unwrap();
         s.execute("sketch.drag", &json!({"entity":format!("{line}.end"),"from":[40,0],"to":[45,3],"live":true})).unwrap();
         assert!(s.model.is_stale());
