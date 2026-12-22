@@ -6600,6 +6600,22 @@ fn piece_end_gap(
     Ok(Some(ends))
 }
 
+/// (#35649 review) What a piece's ends may stand off the target after they move onto a knot
+/// line ([`surface_piece`]'s `budget`): `limit` less `extra`, the target's own rounding and a
+/// cone's residual, which the end check adds after, rounded down, and 0 where `extra` takes
+/// all of it (the ends then keep their feet). All of `limit` where `extra` is 0: there is
+/// nothing to leave, and the interval difference would still round a step down. With `limit`
+/// itself whatever `extra` was, a snapped pair within it could pass it once `extra` was added,
+/// where the original feet would not.
+/// Pinned by `the_snap_budget_leaves_the_rounding_the_end_check_adds`.
+fn snap_budget(limit: f64, extra: f64) -> f64 {
+    if extra <= 0.0 {
+        return limit;
+    }
+    let room = (Ivl::from(limit) - Ivl::from(extra)).lo;
+    room.max(0.0)
+}
+
 /// `x` cut to `[a, b]` (both ends of `x` past it become its ends): the map's exact values lie
 /// between its exact ends, which lie in `[a, b]`, so cutting the enclosure keeps them.
 fn clamp_ivl(x: Ivl, a: f64, b: f64) -> Ivl {
@@ -6851,13 +6867,14 @@ pub(crate) fn curve_piece_gap_bound(
     let Some(extra) = plus_net_offset(err + target_err, net_off) else {
         return Ok(None);
     };
+    let budget = snap_budget(limit, extra);
     let mut worst = 0.0_f64;
     let mut made = stack.len();
     while let Some((a, b, depth, parent)) = stack.pop() {
         let mid = 0.5 * (a + b);
         let last = depth >= MAX_DEPTH || !(a < mid && mid < b) || made + 2 > MAX_PIECES;
         let mut slack = f64::INFINITY;
-        match target_piece(&cn, range, &prepared, (a, b), limit) {
+        match target_piece(&cn, range, &prepared, (a, b), budget) {
             Ok(Some(p)) => {
                 let bound = (Ivl::from(p.ends) + Ivl::from(p.with_slack) + Ivl::from(extra)).hi;
                 if !bound.is_finite() {
@@ -14840,6 +14857,24 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(g <= limit, "{g:e} against {limit:e}");
+    }
+
+    /// (#35649 review) The snap's budget leaves the target's own rounding to the end check: it
+    /// is at most `limit - extra` (so a pair snapped within it stays within `limit` once
+    /// `extra` is added), all of `limit` where there is no rounding, and 0 where the rounding
+    /// takes all of it. Before the review the budget was `limit` whatever `extra` was.
+    #[test]
+    fn the_snap_budget_leaves_the_rounding_the_end_check_adds() {
+        for (limit, extra) in [(1e-5, 3e-6), (1e-5, 1e-12), (2.5e-4, 1e-7)] {
+            let budget = snap_budget(limit, extra);
+            assert!(
+                budget > 0.0 && budget <= limit - extra,
+                "{budget:e} for {limit:e}, {extra:e}"
+            );
+        }
+        assert_eq!(snap_budget(1e-5, 0.0), 1e-5);
+        assert_eq!(snap_budget(1e-5, 1e-5), 0.0);
+        assert_eq!(snap_budget(1e-5, 2e-5), 0.0);
     }
 
     /// (#35649 review) The same steep surface with ends `2^-43` either side of the knot line and

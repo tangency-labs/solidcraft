@@ -2943,7 +2943,8 @@ fn tangent_offsets(
     let Some(curve) = edge::curve(b, e)? else {
         return Ok(None);
     };
-    let edge_run = (curve, &edge::interval(b, e)?, edge::tolerance(b, e)?);
+    let tol = edge::tolerance(b, e)?;
+    let edge_run = (curve, &edge::interval(b, e)?, tol);
     if !net::nets_tangent_along_edge(k, a, c, sine, edge_run)? {
         return Ok(None);
     }
@@ -2960,7 +2961,16 @@ fn tangent_offsets(
             }
         }
     }
-    Ok(Some(round_up(da.abs() / sqrt(1.0 - sine * sine))))
+    Ok(Some(tangent_reach(da, sine, tol)))
+}
+
+/// (#35649 review) The reach from a point of an edge to the meeting of two offsets by one
+/// distance `d` tangent along the row the edge runs within `tol` of: the row's `|d| / cos θ`
+/// (`sine` the tangency tolerance's sine), rounded up, plus `tol`, the edge's distance from
+/// that row, by which the meeting can stand farther from the edge's point (each sum rounded
+/// up). Pinned by `a_tangent_reach_covers_the_edge_off_its_row`.
+fn tangent_reach(d: f64, sine: f64, tol: f64) -> f64 {
+    round_up(round_up(d.abs() / sqrt(1.0 - sine * sine)) + tol)
 }
 
 /// A piece's point and tangent with their rates, as the net certificates take them.
@@ -8938,6 +8948,21 @@ mod tests {
             assert!(actual.lo <= expected && expected <= actual.hi, "{actual:?}");
             assert!(actual.hi - actual.lo < 1e-12, "{actual:?}");
         }
+    }
+
+    /// (#35649 review) The tangent reach covers the edge's distance from the row the offsets
+    /// share: with d = 0.1 and a 0.5 degree tolerance the row gives 0.10000381, and an edge
+    /// 1e-5 off the row has the meeting up to 1e-5 farther, so the reach is at least
+    /// 0.10001381 (and no more than that, rounded up). Before the review it was the row's alone.
+    #[test]
+    fn a_tangent_reach_covers_the_edge_off_its_row() {
+        // sin 0.5 degrees
+        let sine = 0.008_726_535_498_373_935;
+        let row = 0.1 / sqrt(1.0 - sine * sine);
+        let reach = tangent_reach(-0.1, sine, 1e-5);
+        assert!(reach >= row + 1e-5, "{reach:e} against {row:e}");
+        assert!(reach <= row + 1e-5 + 1e-15, "{reach:e} against {row:e}");
+        assert!(tangent_reach(0.1, sine, 0.0) >= row);
     }
 
     /// The R5 rounds of a 10 mm S-bend draft to opposite slopes. At height

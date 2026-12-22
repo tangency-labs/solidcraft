@@ -258,6 +258,15 @@ pub(crate) fn cusps_healed(name: &str, body: &Body, detail: &str) -> Result<Opti
     }
 }
 
+/// (#35649 review) Whether the shell's mated second try failed in a way that is the answer
+/// rather than one more refusal of the wall: a stop or an internal failure, which the thinner
+/// walls pass on at once, or a failure whose code is a defect (the kernel's own mating step
+/// failed), which the first refusal's words would hide behind a wall the user should change.
+/// Pinned by `a_defect_of_the_mated_retry_is_its_answer`.
+fn second_try_answers(e: &crate::KernelError) -> bool {
+    matches!(e, crate::KernelError::Stopped(_) | crate::KernelError::Internal(_)) || crate::failure::code_for(e).is_some_and(|c| c.class == "defect")
+}
+
 /// (#34749 review) Whether the cusp-healed body `made` keeps the numbering of `body`, the shell's
 /// result, so the history read from that result names the same faces, edges and vertices of
 /// it: no edge split, every face where it was (the heal's `face_source` the identity), and as
@@ -377,8 +386,8 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
             let first = seen.borrow().clone();
             let code = crate::failure::code_for(&e);
             match solidcore_ops::session::mating_parted_tangent_edges(true, || run(t)) {
-                // a stop or an internal failure of the second try is the answer
-                Err(e @ (crate::KernelError::Stopped(_) | crate::KernelError::Internal(_))) => Err(e),
+                // a stop, an internal failure or a defect of the second try is the answer
+                Err(second) if second_try_answers(&second) => Err(second),
                 Err(_) => {
                     *seen.borrow_mut() = first;
                     Err(crate::failure::remember(e, code))
@@ -908,4 +917,28 @@ fn with_edge_walls(mut h: History) -> History {
         }
     }
     h
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    /// (#35649 review) The shell's mated second try answers for itself where it failed in a way
+    /// that is no refusal of the wall: a stop, an internal failure, or a failure whose code is a
+    /// defect (the kernel's own mating step); a refusal of the second try, or a failure with no
+    /// code, leaves the first try's refusal. Before the review a defect gave way to the first
+    /// refusal's words.
+    #[test]
+    fn a_defect_of_the_mated_retry_is_its_answer() {
+        use crate::KernelError as E;
+        use crate::failure::{ErrorCode, remember};
+        let code = |class: &str| Some(ErrorCode { call: "offset".into(), kind: 7, operation: "offset::mate".into(), class: class.into() });
+        assert!(second_try_answers(&E::Stopped("x".into())));
+        assert!(second_try_answers(&E::Internal("x".into())));
+        let defect = remember(E::Failed("SMLib shell: the mating step failed".into()), code("defect"));
+        assert!(second_try_answers(&defect), "a defect of the second try");
+        let refusal = remember(E::Failed("SMLib shell: the wall is too thick".into()), code("refusal"));
+        assert!(!second_try_answers(&refusal), "a refusal of the second try");
+        assert!(!second_try_answers(&E::Failed("SMLib shell: no code".into())));
+    }
 }
