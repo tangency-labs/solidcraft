@@ -1633,3 +1633,54 @@ fn a_round_past_a_mitred_slot_end_strip_rolls_onto_the_plane_beyond() {
         assert!((got - expected).abs() < 5e-3, "R{radius}: {got} mm^3, expected {expected}");
     }
 }
+
+fn fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name)
+}
+
+fn total_volume(s: &mut Session) -> f64 {
+    run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap()
+}
+
+/// `tunnel-rim-round-0.69.0.sc` was saved by SolidCraft 0.69.0: a block cut by a tunnel whose
+/// arch climbs 13 degrees ahead of x = 0, its end cut off by a wall turned 3 degrees, and a
+/// 0.3 mm round on the wall's rim up the tunnel's side and arch, which 0.69.0 refused ("the
+/// fillet is larger than the faces beside its edges allow"): along the sliver behind x = 0 the
+/// ball's contact crosses the seam between the side and the arch. Opened now, the round builds
+/// (each piece of the rim edge rolls over whole): the rebuild says the body came out differently,
+/// keeps it as saved, and Undo shows the rounded one, about 0.1176 mm3 smaller, with the round's
+/// two new faces.
+#[test]
+fn a_rim_round_across_a_climbing_tunnel_seam_saved_by_0_69_0_now_builds() {
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": fixture("tunnel-rim-round-0.69.0.sc")}));
+    let saved = total_volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("9 faces saved, 11 rebuilt"), "{said}");
+    assert!((total_volume(&mut opened) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let round = opened.doc.features.iter().find(|f| f.name == "Rim round").map(|f| f.id).unwrap();
+    assert!(opened.model.result(round).is_some_and(|r| r.error.is_none()));
+    let state = opened.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
+    drop(state);
+    // the block less both tunnels and the wall, as 0.69.0 saved it without the round
+    let taken = saved - total_volume(&mut opened);
+    assert!((taken - 0.1176).abs() < 0.01, "{taken}");
+}
+
+/// `offset-face-beside-round-0.69.0.sc` was saved by SolidCraft 0.69.0: a 20 x 20 x 10 block, a
+/// 2 mm round on one top edge and the face beside it moved out 1 mm, the round put back on the
+/// moved face. Opened now, it rebuilds as saved: the split at seam crossings never runs for a
+/// put-back round.
+#[test]
+fn an_offset_face_beside_a_round_saved_by_0_69_0_opens_unchanged() {
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": fixture("offset-face-beside-round-0.69.0.sc")}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    // 20 x 21 x 10, less a quarter-round of 2 mm along 20 mm
+    let expected = 4200.0 - 20.0 * (4.0 - std::f64::consts::PI);
+    assert!((total_volume(&mut opened) - expected).abs() < 1e-6, "{}", total_volume(&mut opened));
+}

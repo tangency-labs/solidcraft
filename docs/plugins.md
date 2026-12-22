@@ -1286,8 +1286,12 @@ key is the argument the plugin receives. The design follows the
 ```
 
 - **What it takes.** `accept` lists one or more of `profile`, `edge`, `face`, `body`,
-  `sketch_point` and `sketch_curve`. Sketch points and curves are picked with their sketch, because
-  ids repeat from one sketch to the next. A profile field takes profiles from any number of
+  `sketch_point`, `sketch_curve` and `vertex`. Sketch points and curves are picked with their sketch, because
+  ids repeat from one sketch to the next. A `vertex` field takes a body's vertices, the snap
+  points that hovering an edge or a face wakes (a hole's centre, an edge's middle and ends, a
+  face's centre), the design's origin and the snap points of a sketch curve (its middle, ends and
+  centre), so a plugin can take a run of points clicked on the model, such as the corners
+  of a route. A component's origin is not taken there; with the dialog's Preview the result follows each click. A profile field takes profiles from any number of
   sketches; the plugin decides what it accepts. The annotation has exactly `version` (1) and `accept`.
   An unknown version or category, or any other keyword on the property (`uniqueItems`, a detailed
   `items` schema), leaves Run off with the note to run the entry from the agent or the CLI.
@@ -1300,7 +1304,10 @@ key is the argument the plugin receives. The design follows the
   `{"type": "face", ...}`, `{"type": "body", "name": "Body1"}`,
   `{"type": "profile", "sketch": 2, "index": 0}`,
   `{"type": "external_sketch_point", "sketch": 2, "id": "p3"}` and
-  `{"type": "external_sketch_curve", "sketch": 2, "id": "c1"}`, in pick order. `items`, if given,
+  `{"type": "external_sketch_curve", "sketch": 2, "id": "c1"}` and
+  `{"type": "vertex", "body": "Body1", "point": [x, y, z]}` (the world point; a snap point's
+  `body` is the one it was woken on; a point on no body, such as the origin or a sketch line's
+  middle, has `"body": ""`), in pick order. `items`, if given,
   is only `{"type": "object"}`.
 - **Reserved lists.** Without the annotation, `bodies` and `body_ids` take bodies and send their
   names (`items` may be `{"type": "string"}`), and `selection`, `target` and `targets` take edges,
@@ -1316,7 +1323,9 @@ key is the argument the plugin receives. The design follows the
   the view or changing the selection does not. Picking runs no plugin code; Run sends the picks
   through the same `plugin.run` request. Programs calling `plugin.run` pass the same references
   themselves; nothing fills them from the selection. Populated forms for editing stored operations
-  retain stale picks and validate them beside their fields, so they can be corrected.
+  retain stale picks and validate them beside their fields, so they can be corrected. A vertex
+  pick is the exception: it keeps the world point it was picked at, and the check only asks that
+  its body is still there (or that it names none), so a corner that has moved since is not seen.
 
 ### Seating a custom fastener
 
@@ -2301,6 +2310,12 @@ reads and writes its files' bytes through the `storage` interface (`plugin.wit`)
   writes a large file in parts) and `storage.delete_blob {name}` change only the running plugin's
   own data, and only from its run: the whole run is one undo step, and a failed run changes
   nothing. Called from anywhere else they are refused. A `read` entry can't call them.
+- **Key order.** `storage.set` and `storage.patch` save the main document as JSON with each
+  object's keys sorted by name, so `storage.get` returns `{"a": 2, "b": 1}` after you set
+  `{"b": 1, "a": 2}`. A document that no write has touched keeps its saved bytes, and
+  `storage.get-document` returns them unchanged. Array order is kept.
+  Data whose meaning depends on the order of an object's keys should be stored as an array of
+  entries instead.
 - **Formats.** Every write saves the data in the plugin's `data_format`. When `storage.get` says
   `format` is lower than `plugin_format`, the data is from an older version of the plugin: the
   plugin reads it, converts it and writes it back, which saves it in the new format as one undo
