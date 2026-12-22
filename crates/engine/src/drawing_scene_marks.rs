@@ -64,7 +64,8 @@ fn missing(status: solidcraft_doc::drawing::dimension::Status) -> String {
 
 /// Straight centre-mark and centreline strokes in `marks`, in their view-local paper coordinates,
 /// for linear dimensions anchored to a hole or circle centre to start their extension lines a gap
-/// past the end of the centre mark or centreline.
+/// past the end of the centre mark or centreline. A cross drawn with a gap gives its whole strokes
+/// too, as if it had none: its arms alone don't run through the centre, so nothing would start past them.
 pub(super) fn centre_strokes(marks: &[Mark]) -> Vec<(Vec2, Vec2)> {
     let mut strokes = Vec::new();
     for mark in marks {
@@ -72,6 +73,7 @@ pub(super) fn centre_strokes(marks: &[Mark]) -> Vec<(Vec2, Vec2)> {
             continue;
         }
         let Some(group) = &mark.group else { continue };
+        let first = strokes.len();
         for item in &group.items {
             if let Item::Stroke { path, .. } = item {
                 for seg in path {
@@ -80,6 +82,14 @@ pub(super) fn centre_strokes(marks: &[Mark]) -> Vec<(Vec2, Vec2)> {
                     }
                 }
             }
+        }
+        // The four arms come first, in [`ARMS`] order, each from its inner end out, then the small cross
+        // if it has one ([`drawing_centre_mark::styled_strokes`]).
+        if matches!(mark.kind, ObjectKind::CentreMark)
+            && let Some(&[(_, plus_x), (_, plus_y), (_, minus_x), (_, minus_y), ref small @ ..]) = strokes.get(first..)
+            && matches!(small.len(), 0 | 2)
+        {
+            strokes.extend([(minus_x, plus_x), (minus_y, plus_y)]);
         }
     }
     strokes

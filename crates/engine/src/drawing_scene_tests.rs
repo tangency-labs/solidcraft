@@ -13058,6 +13058,8 @@ fn a_centre_dimension_follows_the_style_and_the_kinds_its_marks_follow() {
         (defaults, json!({"kinds": {"holes": true}}), 13.0),
         (set, json!({"view": parent, "enabled": true, "kinds": {"holes": false}}), 1.0),
         (set, json!({"view": parent, "enabled": true, "inherit": true}), 13.0),
+        // With a gap in the mark, past its arm's outer end still.
+        (style, json!({"gap_mm": 1, "mark_mm": 2}), 13.0),
     ] {
         run(&mut s, command, params.clone());
         assert!(extract(&mut s, sheet).unwrap().stale_dimensions.contains(&dimension), "{command} {params} must have it read again");
