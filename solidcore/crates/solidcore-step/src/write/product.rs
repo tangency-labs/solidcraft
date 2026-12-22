@@ -110,6 +110,11 @@ pub struct Exported {
     pub vertex_ids: Vec<Vec<Vec<u64>>>,
 }
 
+/// The FILE_NAME preprocessor version SolidCraft's exports write. The reader knows its own files
+/// by it: a surface model of closed shells only, in such a file, is a closed surface
+/// (`crate::topology`), where in another system's file it is taken as the solid it encloses.
+pub const PREPROCESSOR: &str = "SolidCraft";
+
 /// Header fields. Each is written as given; an empty field is written as an empty string.
 #[derive(Clone, Debug, Default)]
 pub struct Header {
@@ -1560,7 +1565,8 @@ mod tests {
         }
         assert!(record.material_regions().is_empty());
 
-        let text = bodies(vec![body("ShellBox", &record)], &Header::default()).unwrap();
+        let own_header = Header { preprocessor_version: PREPROCESSOR.into(), ..Default::default() };
+        let text = bodies(vec![body("ShellBox", &record)], &own_header).unwrap();
         assert!(!text.contains("MANIFOLD_SOLID_BREP("), "closed surface must not write MANIFOLD_SOLID_BREP:\n{text}");
         assert!(text.contains("SHELL_BASED_SURFACE_MODEL('ShellBox',"), "missing SHELL_BASED_SURFACE_MODEL:\n{text}");
         assert!(text.contains("CLOSED_SHELL("), "closed surface must keep its CLOSED_SHELL:\n{text}");
@@ -1590,7 +1596,7 @@ mod tests {
         let open_shell_idx = mixed.shells.len() as u32;
         mixed.shells.push(solidcore_record::brep::Shell::Faces { faces: vec![open_face], wires: Vec::new() });
         mixed.regions[0].shells.push(open_shell_idx);
-        let mixed_text = bodies(vec![body("MixedSurface", &mixed)], &Header::default()).unwrap();
+        let mixed_text = bodies(vec![body("MixedSurface", &mixed)], &own_header).unwrap();
         assert!(!mixed_text.contains("MANIFOLD_SOLID_BREP("), "{mixed_text}");
         let mixed_ex = p21::parse(&mixed_text).unwrap();
         let models: Vec<u64> = mixed_ex.entities.iter().filter(|(_, e)| e.name() == "SHELL_BASED_SURFACE_MODEL").map(|(id, _)| *id).collect();
