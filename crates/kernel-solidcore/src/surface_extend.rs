@@ -167,10 +167,10 @@ const VARYING_SUPPORTED: &str = "not supported yet: a distance that varies along
 ///   ([`crate::surfaces::extend_each`]);
 /// - any other sheet or mode: the picks with one distance extended together, as one extension by
 ///   that distance, group after group in the order each distance first appears; the result's
-///   history is over `[body]`. Two picks of one edge at two distances are refused, and so is a
-///   law extension of two edges that meet at a vertex at different distances (one strip mitres a
-///   corner at one length only: not supported yet). A reach that varies along its edge is not
-///   supported yet there.
+///   history is over `[body]`. Refused at two distances: two picks of one edge, two edges that are
+///   extended together ([`one_distance_together`]), and in a law extension two edges that meet at
+///   a vertex (one strip mitres a corner at one length only: not supported yet). A reach that
+///   varies along its edge is not supported yet there.
 ///
 /// A constant reach must be positive and at most a kilometre, as one distance must; one that
 /// varies runs from `start` to `end`, neither negative, not both zero, between the edge's two
@@ -240,24 +240,24 @@ pub fn extend_surface_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach], opts
         return crate::surfaces::extend_each(body, at, reaches).map(|out| (out, Vec::new()));
     }
     // The picks by distance, each distance in the order it first appears.
-    let mut groups: Vec<(f64, Vec<Vec3>, Vec<usize>)> = Vec::new();
-    for ((p, r), (e, _)) in at.iter().zip(reaches).zip(&picked) {
+    let mut groups: Vec<ByDistance> = Vec::new();
+    for ((p, r), edge) in at.iter().zip(reaches).zip(&picked) {
         match groups.iter_mut().find(|(d, _, _)| *d == r.start) {
             Some((_, points, edges)) => {
                 points.push(*p);
-                edges.push(*e);
+                edges.push(*edge);
             }
-            None => groups.push((r.start, vec![*p], vec![*e])),
+            None => groups.push((r.start, vec![*p], vec![*edge])),
         }
     }
     for (i, (_, _, edges)) in groups.iter().enumerate() {
         for (_, points, others) in groups.iter().skip(i + 1) {
-            for e in edges {
-                if let Some(p) = others.iter().zip(points).find_map(|(f, p)| (f == e).then_some(p)) {
+            for (e, _) in edges {
+                if let Some(p) = others.iter().zip(points).find_map(|((f, _), p)| (f == e).then_some(p)) {
                     return Err(KernelError::Invalid(format!("the edge at {p} is picked twice with two different distances: give each edge one")));
                 }
                 if opts.mode == ExtendMode::Law {
-                    for f in others {
+                    for (f, _) in others {
                         if shared_end(&record, *e, *f)?.is_some() {
                             return Err(KernelError::Invalid(
                                 "not supported yet: a law extension of two edges that meet at a corner, at different distances (give them one distance, or extend them one at a time)"
@@ -268,6 +268,9 @@ pub fn extend_surface_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach], opts
                 }
             }
         }
+    }
+    if opts.mode != ExtendMode::Law && body.face_count() > 1 {
+        one_distance_together(body, &groups)?;
     }
     // Group after group, each the extension by its distance of the body the one before made; the
     // history composed back onto `body`.
@@ -286,6 +289,36 @@ pub fn extend_surface_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach], opts
         out = next;
     }
     Ok((out.with_checked_history(history, &record::counts(&[body])), notes))
+}
+
+/// The picks of [`extend_surface_each`] with one distance: it, their points, and their edges, each
+/// with its face.
+type ByDistance = (f64, Vec<Vec3>, Vec<(usize, usize)>);
+
+/// Refuses two distances on edges of `body` that are extended together: an edge that runs on
+/// smoothly into the picked one on the next face, which grows with it ([`grown`]), so that the
+/// two distances would add up on both; and one across a crease, which has to grow as far, or whose
+/// line the extension takes. What [`grown`] refuses is left to the extension, which says why.
+fn one_distance_together(body: &Body, groups: &[ByDistance]) -> Result<()> {
+    let picked: BTreeMap<usize, (usize, Vec3)> = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(group, (_, points, edges))| edges.iter().zip(points).map(move |((e, _), p)| (*e, (group, *p))))
+        .collect();
+    for (group, (_, points, edges)) in groups.iter().enumerate() {
+        let Ok(run) = grown(body, body.record(), edges) else { continue };
+        let moved = run.faces.values().flatten().copied().chain(run.along.iter().map(|a| a.cont)).chain(run.crease.map(|c| c.cont));
+        for e in moved {
+            if let (Some((other, q)), Some(p)) = (picked.get(&e), points.first())
+                && *other != group
+            {
+                return Err(KernelError::Invalid(format!(
+                    "not supported yet: two distances on edges that are extended together, their faces joined beside them (picked at {p} and {q}): give them one distance"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// [`extend_surface`] up to a whole body (`opts.limit` [`ExtendLimit::UpToBody`]), with the target
@@ -5666,6 +5699,40 @@ mod tests {
         let varying = [EdgeReach { start: 1.0, end: 2.0, between: ends }, EdgeReach::constant(1.0)];
         let e = extend_surface_each(&s, &at, &varying, &law(0.0, ExtendLimit::Distance(1.0))).unwrap_err();
         assert!(e.to_string().contains("not supported yet: a distance that varies along an edge"), "{e}");
+    }
+
+    /// #34041, edges that are extended together take one distance. The top edges of the three
+    /// spline spans ([`spline_spans`]) run on into each other, so extending one moves all: 0.69.2,
+    /// asked for 1 on one and then 1.5 on the next, moves both by 2.5. So 1 and 1.5 on two of them
+    /// are refused, in every mode that grows the faces, whichever comes first and with the span
+    /// between them not picked, naming a pick of each; so are the L's two top edges at 1 and 1.5,
+    /// across its crease ([`a_crease_grows_only_when_both_edges_are_picked`]). One distance on both
+    /// builds, 22 tall by 2; so do a span's top by 2 and the sheet's end by 3, which don't go
+    /// together: 22 tall and 3 longer along the end's tangent, x.
+    #[test]
+    fn edges_extended_together_take_one_distance() {
+        let s = spline_spans();
+        let top = |x: f64, y: f64| Vec3::new(x, y, 20.0);
+        let (first, middle, last) = (top(7.5, 2.5), top(22.5, 2.5), top(37.5, 2.5));
+        let by = |s: &Body, at: [Vec3; 2], d: [f64; 2], mode: ExtendMode| {
+            let opts = with(mode, ExtendLimit::Distance(1.0), true);
+            extend_surface_each(s, &at, &d.map(EdgeReach::constant), &opts).map(|(out, _)| out).map_err(|e| e.to_string())
+        };
+        let l =
+            vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) }, Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(10.0, 10.0) }];
+        let l = crate::extrude_sheet(&Plane::XY, &[l], 0.0, 20.0).unwrap();
+        for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+            for (body, at) in [(&s, [middle, first]), (&s, [first, middle]), (&s, [first, last]), (&l, [top(5.0, 0.0), top(10.0, 5.0)])] {
+                let e = by(body, at, [1.0, 1.5], mode).unwrap_err();
+                assert!(e.contains("two distances on edges that are extended together"), "{mode:?} {at:?}: {e}");
+                assert!(at.iter().all(|p| e.contains(&p.to_string())), "{mode:?} {at:?}: {e}");
+            }
+            let one = by(&s, [middle, first], [2.0, 2.0], mode).unwrap();
+            assert!((measure(&one).unwrap().bbox.max.z - 22.0).abs() < 1e-6, "{mode:?}");
+        }
+        let apart = by(&s, [middle, Vec3::new(45.0, 5.0, 10.0)], [2.0, 3.0], ExtendMode::Tangent).unwrap();
+        let bb = measure(&apart).unwrap().bbox;
+        assert!((bb.max.z - 22.0).abs() < 1e-6 && (bb.max.x - 48.0).abs() < 1e-6, "{bb:?}");
     }
 
     /// #34041, the places of a distance that varies are the edge's two ends, each as near as a

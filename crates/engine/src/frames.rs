@@ -370,11 +370,20 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
 /// placement of that body, which is looked for in the model before the feature: a later one may
 /// have removed it. The feature's own component's frame comes last there, for a command given the
 /// point as it is saved. Any other pick is in the component's frame alone.
-pub(crate) fn saved_pick_frames(s: &Session, feature: &solidcraft_doc::Feature, body: Option<&str>, on_body: bool) -> Vec<Mat> {
+///
+/// `named` is what the edit calls that body. Where it is one of its placements by its world name
+/// (`Sheet`, `Sheet (Part:2)`), the edit's picks are read there and nowhere else ([`frame_at`]),
+/// so only that placement counts: a point can be one pick through it and another through the next.
+pub(crate) fn saved_pick_frames(s: &Session, feature: &solidcraft_doc::Feature, body: Option<&str>, named: Option<&str>, on_body: bool) -> Vec<Mat> {
     let mut frames: Vec<Mat> = Vec::new();
     if on_body {
-        for (world, own, _, _, m) in s.placed_document().body_frames_with_source(&s.model.state_before(feature.id)) {
-            if body.is_none_or(|body| body == own || body == world) && !frames.contains(&m) {
+        let mut placed = s.placed_document().body_frames_with_source(&s.model.state_before(feature.id));
+        placed.retain(|(world, own, ..)| body.is_none_or(|body| body == own || body == world));
+        if placed.iter().any(|(world, ..)| Some(world.as_str()) == named) {
+            placed.retain(|(world, ..)| Some(world.as_str()) == named);
+        }
+        for (.., m) in placed {
+            if !frames.contains(&m) {
                 frames.push(m);
             }
         }

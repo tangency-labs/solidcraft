@@ -5240,9 +5240,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("extend_target").or_insert_with(|| json!(true));
     }
     // The Extend window has one distance box, which shows the first edge's (#34041), and gives
-    // the picks back where they are shown. An edit that leaves the box at that (as stored, or as
-    // a stored length) keeps each pick's own distance, and one that varies along its edge,
-    // whatever picks are added, taken away or reordered (matched by point, as #34044's Surface
+    // the picks back where they are shown. An edit that leaves the box at that (read in the
+    // design's units, `is_stored_length`) keeps each pick's own distance, and one that varies
+    // along its edge, whatever picks are added, taken away or reordered (matched by point, as #34044's Surface
     // Offset does), and a new pick takes the box's; each goes as a stored length so that a bare
     // number stays millimetres in a design of other units. A varying distance's places are saved
     // with the picks and given back where they are shown, as the constructor reads both. An edit
@@ -5260,12 +5260,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         let given: Vec<cad_values::Vec3> = picks.iter().filter_map(crate::params::vec3).collect();
         let saved: Vec<cad_values::Vec3> = edges.iter().map(|p| p.0).collect();
         // on the sheet since #32918 (`picks_on_bodies`), else where the component is
-        let frames = crate::frames::saved_pick_frames(s, &old, Some(&**body), *picks_on_bodies);
+        let named = parameters.get("body").and_then(Value::as_str);
+        let frames = crate::frames::saved_pick_frames(s, &old, Some(&**body), named, *picks_on_bodies);
         let kept = crate::frames::match_saved_picks(&given, &saved, &frames);
-        extend_box_kept = parameters
-            .get("distance")
-            .and_then(|given| crate::params::expr(&json!({ "d": given }), "d"))
-            .is_some_and(|given| given == *distance || stored_length(distance).as_str() == Some(given.as_str()));
+        extend_box_kept = super::varying_size::is_stored_length(s, parameters.get("distance"), distance);
         // (an edit with no picks is `surface.extend`'s to refuse)
         if extend_box_kept && !given.is_empty() {
             let own = |from: &Option<usize>| {
@@ -6234,7 +6232,7 @@ fn dropped_edge_distances(trial: &Session, old: &FeatureKind, given: &[cad_value
     // a pick's own: the first's distance is the box's, so only one that varies is
     let own = |i: usize| -> Option<String> {
         let start = i.checked_sub(1).and_then(|k| edge_distances.get(k)).unwrap_or(distance);
-        match varying.iter().find(|v| v.edge == i).and_then(|v| v.places.then.last()) {
+        match varying.iter().find(|v| v.edge == i).and_then(|v| v.places.then.last()).filter(|last| last.size != *start) {
             Some(last) => Some(format!("{} to {}", length(start), length(&last.size))),
             None => (start != distance).then(|| length(start)),
         }

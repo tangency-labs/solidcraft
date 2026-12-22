@@ -65,14 +65,16 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // cage in a field of its own named `definition`, beside its other fields, as the design file and
     // the exported script have it (#24962). Unwrapping that field loses the cage, so a feature that
     // is refused unwrapped is read again as written, and kept when its kind holds the `definition`.
-    let (mut feature, step_raw) = {
+    let ((mut feature, dropped), step_raw) = {
         let unwrapped = step_feature(raw, true, &s.doc);
-        match recorded_feature(cmd, &unwrapped) {
+        match recorded_feature(cmd, &unwrapped, &s.doc) {
             Ok(f) => (f, unwrapped),
             Err(e) => {
                 let verbatim = step_feature(raw, false, &s.doc);
-                match recorded_feature(cmd, &verbatim) {
-                    Ok(f) if raw.contains_key("definition") && serde_json::to_value(&f).is_ok_and(|v| v.get("definition").is_some()) => (f, verbatim),
+                match recorded_feature(cmd, &verbatim, &s.doc) {
+                    Ok(f) if raw.contains_key("definition") && serde_json::to_value(&f.0).is_ok_and(|v| v.get("definition").is_some()) => {
+                        (f, verbatim)
+                    }
                     _ => return Err(e),
                 }
             }
@@ -84,11 +86,12 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     s.refresh();
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let r = s.model.result(id);
+    let said: Vec<String> = dropped.into_iter().chain(r.and_then(|r| r.warning.clone())).collect();
     let reply = AddResult {
         feature: id,
         name,
         error: r.and_then(|r| r.error.clone()),
-        warning: r.and_then(|r| r.warning.clone()),
+        warning: (!said.is_empty()).then(|| said.join("; ")),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
@@ -200,9 +203,17 @@ fn resolve_plane_refs(v: &mut Value, doc: &Document) {
 }
 
 /// The feature, through the checks a design file gets when it opens (numbers, sketch sizes, 3D
-/// curves, face attachments…), so a script step can hold nothing a design could not.
-fn recorded_feature(cmd: &str, raw: &Map<String, Value>) -> Result<Feature> {
+/// curves, face attachments…), so a script step can hold nothing a design could not. With it, what
+/// to say of its sizes that were dropped: a feature as a design file has it says what its sizes
+/// were saved with ([`solidcraft_doc::SavedWith`]), which is checked against `doc`, the design it goes
+/// into. The one-feature design below has none of the features before it, and nobody sees its
+/// load warnings.
+fn recorded_feature(cmd: &str, raw: &Map<String, Value>, doc: &Document) -> Result<(Feature, Option<String>)> {
     let mut raw = raw.clone();
+    let saved_with: Option<solidcraft_doc::SavedWith> = match raw.remove("distances_saved_with") {
+        None => None,
+        Some(note) => serde_json::from_value(note).map_err(|e| bad(cmd, format!("invalid feature: `distances_saved_with`: {e}")))?,
+    };
     // A hand-written step may leave out the id and the name: they are then given new ones.
     raw.entry("id").or_insert(json!(0));
     raw.entry("name").or_insert(json!(""));
@@ -224,7 +235,8 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>) -> Result<Feature> {
     let mut d = Document::from_json(&design.to_string()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     let mut f = d.features.pop().ok_or_else(|| bad(cmd, "invalid feature"))?;
     f.param_names = inputs;
-    Ok(f)
+    let dropped = saved_with.and_then(|saved_with| solidcraft_doc::settle_recorded(&mut f, saved_with, doc));
+    Ok((f, dropped))
 }
 
 fn has_edge_picks(kind: &FeatureKind) -> bool {

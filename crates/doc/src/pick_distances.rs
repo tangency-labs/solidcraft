@@ -18,13 +18,13 @@
 
 use std::collections::BTreeMap;
 
+use cad_geom::constraint::values::distinct_points;
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
-use solidcraft_geom::Vec3Geom as _;
 
 use crate::expr::is_bare_number;
-use crate::{Expr, Feature, FeatureKind, Position};
+use crate::{Document, Expr, Feature, FeatureKind, Position};
 
 /// The one distance, the picks and the settings that a feature's other distances were saved with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -95,7 +95,7 @@ fn each(kind: &FeatureKind) -> (Vec<String>, usize) {
         }
     }
     let starts = std::iter::once(first).chain(edge_distances).chain(std::iter::repeat(first));
-    let named = starts.zip(ends).take(count).map(|(start, end)| match end {
+    let named = starts.zip(ends).take(count).map(|(start, end)| match end.filter(|end| *end != start) {
         Some(end) => format!("{} to {}", shown(start), shown(end)),
         None => shown(start),
     });
@@ -132,7 +132,7 @@ impl Own<'_> {
                 && was.settings == self.settings
                 && shown(&was.distance) == shown(self.distance)
                 && was.picks.len() == self.picks.len()
-                && was.picks.iter().zip(&self.picks).all(|(a, b)| a.0.dist(*b) <= SAME_PICK)
+                && was.picks.iter().zip(&self.picks).all(|(a, b)| !distinct_points(a.0, *b, SAME_PICK))
         })
     }
 }
@@ -142,20 +142,36 @@ impl Own<'_> {
 pub(crate) fn settle(features: &mut [Feature]) -> Vec<String> {
     let mut said = Vec::new();
     for feature in features {
-        let stale = own(feature).is_some_and(|own| !own.as_saved());
-        if stale {
-            let (each, count) = each(&feature.kind);
-            let more = count.saturating_sub(each.len());
-            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-            said.push(format!(
-                "{}: changed in an older SolidCraft, which reads one size for the whole feature: the sizes it had ({}{more}) are dropped, and it builds as that version built it",
-                feature.name,
-                each.join(", ")
-            ));
-        }
-        take(&mut feature.kind, stale);
+        said.extend(settle_one(feature).map(|dropped| format!("{}: {dropped}", feature.name)));
     }
     said
+}
+
+/// [`settle`] one feature.
+fn settle_one(feature: &mut Feature) -> Option<String> {
+    let stale = own(feature).is_some_and(|own| !own.as_saved());
+    let said = stale.then(|| {
+        let (each, count) = each(&feature.kind);
+        let more = count.saturating_sub(each.len());
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        format!(
+            "changed in an older SolidCraft, which reads one size for the whole feature: the sizes it had ({}{more}) are dropped, and it builds as that version built it",
+            each.join(", ")
+        )
+    });
+    take(&mut feature.kind, stale);
+    said
+}
+
+/// Settle a feature given on its own, as a design's file has it (`timeline.add`), to go into
+/// `_design` (not read: a Surface Extend's distances go with nothing of another feature's).
+/// `saved_with` is what the file says its distances go with. What to say of those dropped, which
+/// a feature read as a design of its own would lose with that design's warnings.
+pub fn settle_recorded(feature: &mut Feature, saved_with: SavedWith, _design: &Document) -> Option<String> {
+    if let FeatureKind::SurfaceExtend { distances_saved_with, .. } = &mut feature.kind {
+        *distances_saved_with = Some(saved_with);
+    }
+    settle_one(feature)
 }
 
 /// Leave out of `raw`, a feature of a newer build's file, the distances [`settle`] dropped from

@@ -135,7 +135,7 @@ fn distances_go_with_the_settings_they_were_saved_in() {
 }
 
 /// Of a long list the warning names the first eight and says how many more there are: 20,000
-/// edges, edge i from 5 to i + 1, listed from the last, with a second one for edge 0 that is not
+/// edges, edge i from 5 to i + 1 (5 all along for the fifth), listed from the last, with a second one for edge 0 that is not
 /// its first.
 #[test]
 fn a_long_list_of_dropped_distances_is_named_by_its_first_few() {
@@ -154,7 +154,7 @@ fn a_long_list_of_dropped_distances_is_named_by_its_first_few() {
     file["features"][0]["distance"] = json!("7");
     let opened = Document::from_json(&file.to_string()).unwrap();
     let [said] = opened.load_warnings.as_slice() else { panic!("{:?}", opened.load_warnings) };
-    let named: Vec<String> = (1..=8).map(|end| format!("5 mm to {end} mm")).collect();
+    let named: Vec<String> = (1..=8).map(|end| if end == 5 { "5 mm".into() } else { format!("5 mm to {end} mm") }).collect();
     assert!(said.contains(&format!("({} and 19992 more)", named.join(", "))), "{said}");
 }
 
@@ -174,4 +174,37 @@ fn dropped_distances_do_not_come_back_with_a_newer_builds_file() {
     let back = back["features"][0].as_object().unwrap();
     assert_eq!(back["glow"], json!(3));
     assert!(["edge_distances", "varying", "distances_saved_with"].iter().all(|k| !back.contains_key(*k)), "{back:?}");
+}
+
+/// A Surface Extend given on its own (`timeline.add`), as its file has it, keeps its distances in
+/// any design; one an older build made 7, or gave other picks, loses them and says which.
+#[test]
+fn distances_given_on_their_own_are_kept_or_said_to_be_dropped() {
+    let edits: [(&str, fn(&mut Value), bool); 3] = [
+        ("as saved", |_| {}, true),
+        ("the distance", |f| f["distance"] = json!("7"), false),
+        ("a pick taken away", |f| f["edges"] = json!([[20, 10, 0]]), false),
+    ];
+    for (what, edit, kept) in edits {
+        let mut f = saved(&each())["features"][0].clone();
+        edit(&mut f);
+        let saved_with = serde_json::from_value(f.as_object_mut().unwrap().remove("distances_saved_with").unwrap()).unwrap();
+        let mut feature: crate::Feature = serde_json::from_value(f).unwrap();
+        let said = crate::settle_recorded(&mut feature, saved_with, &Document::new("Another"));
+        assert_eq!(said.is_none(), kept, "{what}: {said:?}");
+        assert!(said.is_none_or(|said| said.contains("(5 mm, 10 mm to 12 mm) are dropped")), "{what}");
+        let FeatureKind::SurfaceExtend { edge_distances, varying, distances_saved_with, .. } = &feature.kind else { panic!("{what}") };
+        assert_eq!((edge_distances.is_empty(), varying.is_empty(), distances_saved_with.is_none()), (!kept, !kept, true), "{what}");
+    }
+}
+
+/// A distance given at both ends of its edge and the same at each is named once.
+#[test]
+fn one_distance_at_both_ends_is_named_once() {
+    let dropped = through_an_older_build(|f| {
+        f["varying"][0]["places"]["then"][0]["size"] = json!("10");
+        f["distance"] = json!("7");
+    });
+    let [said] = dropped.load_warnings.as_slice() else { panic!("{:?}", dropped.load_warnings) };
+    assert!(said.contains("(5 mm, 10 mm)"), "{said}");
 }
