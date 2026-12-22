@@ -9647,6 +9647,17 @@ fn fillet_variable_impl(
             let laws = if chain.len() == 1 {
                 vec![law.clone()]
             } else {
+                // A vertex inside the chain is a seam's, not an end the law can start from.
+                if let VariableStart::Vertex(start) = start {
+                    let Some(&v) = b.vertex_list().get(start) else {
+                        return Ok(Err(Error::Argument));
+                    };
+                    for &piece in chain.iter().skip(1) {
+                        if room::runs_back(b, piece, v)?.is_some() {
+                            return Ok(Err(Error::Argument));
+                        }
+                    }
+                }
                 let edge = b.edge(e)?;
                 let curve = edge.curve.as_ref().ok_or_else(|| {
                     SolidError::invalid_input("fillet_variable", "an edge without a curve")
@@ -9669,7 +9680,9 @@ fn fillet_variable_impl(
                     "a radius law across seams requires one open chain: split a closed loop at a physical end",
                 )));
                 };
-                laws
+                laws.into_iter()
+                    .map(|law| law.with_section(section))
+                    .collect()
             };
             // (#24765) a closed edge whose law has a corner where the edge closes: the round's two
             // ends there are two circles of one ball, which the closed round joins only where they
