@@ -2024,9 +2024,12 @@ fn closed_back_across(
     Ok((once && back_edge == edge && back == this_orig).then_some(other))
 }
 
-/// Whether offset face `f` closed to nothing: `IsDegenerate`, or (not upstream, #32548) a
-/// flat face each of whose edges is within its tolerance as [`contact_reach`] reads it, which
-/// `IsDegenerate` reads sharply.
+/// Whether offset face `f` closed to nothing: `IsDegenerate`, or (not upstream) a flat face that
+/// `IsDegenerate` finds so with its edges' tolerances read as [`contact_reach`] reads them, the
+/// smallest for the whole face: every edge that short (#32548), or the two sides of a strip that
+/// close together (#33059). Read sharply, a face exactly as wide as the tolerance closed or
+/// stayed by the last digits of its place, and one that stayed could fail the body's check, which
+/// measures its own copies of the sides.
 ///
 /// # Errors
 ///
@@ -2040,20 +2043,21 @@ fn closes_to_nothing(kernel: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
         .surface
         .as_ref()
         .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
-    let edges = face4::edges(b, f, None, false, None)?;
-    if !flat || edges.is_empty() {
+    if !flat {
         return Ok(false);
     }
-    for e in edges {
-        let (Some(curve), Some(v)) = (edge::curve(b, e)?, edge::start_vertex(b, e)?) else {
+    let mut zone: Option<f64> = None;
+    for e in face4::edges(b, f, None, false, None)? {
+        let Some(v) = edge::start_vertex(b, e)? else {
             return Ok(false);
         };
         let reach = contact_reach(b.edge(e)?.tolerance, b.vertex(v)?.point.max_dimension());
-        if !curve.is_degenerate(kernel, reach, Some(&edge::interval(b, e)?))? {
-            return Ok(false);
-        }
+        zone = Some(zone.map_or(reach, |least| least.min(reach)));
     }
-    Ok(true)
+    let Some(zone) = zone else {
+        return Ok(false);
+    };
+    face3::is_degenerate(kernel, b, f, false, Some(zone))
 }
 
 /// Not upstream (#33059): the faces left round offset face `strip`, which closed to nothing

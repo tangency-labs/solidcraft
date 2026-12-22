@@ -10040,7 +10040,7 @@ mod drafts {
     /// sides are all within the tolerance, to rounding (32 roundings of the largest coordinate,
     /// about 7e-14 at 20), is dropped before the stitch and the block ends in a point: read
     /// sharply, the sides of a top of 0.00001 fell on either side of it. A strip 10 long and
-    /// 0.00001 wide stays, as before. The rows of [`DRAFTED_TOPS_STILL_REFUSED`] are left out.
+    /// 0.00001 wide ends in a ridge the same way (#33059).
     /// (The block, then per top its width, the angle atan((b - width) / 2c), and its faces.)
     #[test]
     fn four_sides_drafted_until_the_top_is_a_square_of_about_a_tolerance() {
@@ -10103,7 +10103,7 @@ mod drafts {
                 [30.0, 20.0, 20.0],
                 vec![
                     (9.9e-6, 0.463_647_411_000_786_55, 5),
-                    (10.0e-6, 0.463_647_409_000_786_16, 6),
+                    (10.0e-6, 0.463_647_409_000_786_16, 5),
                     (10.1e-6, 0.463_647_407_000_785_7, 6),
                     (12.0e-6, 0.463_647_369_000_777_24, 6),
                 ],
@@ -10127,12 +10127,6 @@ mod drafts {
             let s = (w - top) / (2.0 * h);
             let want = a * w * h - s * h * h * (a + w) + 4.0 / 3.0 * s * s * h * h * h;
             for c in [[0.0; 3], [1000.0, -2000.0, 500.0]] {
-                let refused = DRAFTED_TOPS_STILL_REFUSED
-                    .iter()
-                    .any(|&(size, t, place, _)| size == [a, w, h] && t == top && place == c);
-                if refused {
-                    continue;
-                }
                 let at = format!("{a} x {w} x {h}, top {top} at {c:?}");
                 let b = match draft_to_a_top([a, w, h], c, angle) {
                     Ok(b) => b,
@@ -10166,75 +10160,12 @@ mod drafts {
         draft(&b, &o, &sides, c, Z, Z, angle).map(|()| b)
     }
 
-    /// The rows of [`four_sides_drafted_until_the_top_is_a_square_of_about_a_tolerance`] that are
-    /// refused, as on main, by causes not found yet: the strip exactly a tolerance wide at the
-    /// far place, and a top 5e-6 longer than wide at three widths. (The block, the top's width,
-    /// the place, the angle.)
-    const DRAFTED_TOPS_STILL_REFUSED: [([f64; 3], f64, [f64; 3], f64); 7] = [
-        (
-            [30.0, 20.0, 20.0],
-            10.0e-6,
-            [1000.0, -2000.0, 500.0],
-            0.463_647_409_000_786_16,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            7.0e-6,
-            [0.0; 3],
-            0.643_500_996_793_275,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            7.0e-6,
-            [1000.0, -2000.0, 500.0],
-            0.643_500_996_793_275,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            9.9e-6,
-            [0.0; 3],
-            0.643_500_950_393_265_6,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            9.9e-6,
-            [1000.0, -2000.0, 500.0],
-            0.643_500_950_393_265_6,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            10.0e-6,
-            [0.0; 3],
-            0.643_500_948_793_265_1,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            10.0e-6,
-            [1000.0, -2000.0, 500.0],
-            0.643_500_948_793_265_1,
-        ),
-    ];
-
-    /// The rows of [`DRAFTED_TOPS_STILL_REFUSED`], which should build: refused as on main by the
-    /// body's check (16002 test 34, 16011), cause not found.
-    #[test]
-    #[ignore = "refused as on main (#32548): the strip at the far place and the oblong top, cause not found"]
-    fn drafted_tops_still_refused_as_on_main_build() {
-        all_fixes();
-        let mut failed = Vec::new();
-        for ([a, w, h], top, c, angle) in DRAFTED_TOPS_STILL_REFUSED {
-            if let Err(e) = draft_to_a_top([a, w, h], c, angle) {
-                failed.push(format!("{a} x {w} x {h}, top {top} at {c:?}: {e:?}"));
-            }
-        }
-        assert!(failed.is_empty(), "{}", failed.join("\n"));
-    }
-
     /// #33059: a top at most a tolerance wide and longer than that closes to a ridge along its
     /// middle line, wherever the block stands and however it is turned. Each end wall used to keep
     /// the corner of one side or the other, by the order its short edge closed: on a top with
     /// a diagonal under 0.00002 the two corners across it were glued, and the ridge, on one side,
-    /// was off the other wall by more than its own length allows.
+    /// was off the other wall by more than its own length allows. A strip exactly a tolerance wide
+    /// was kept or closed by the last digits of its coordinates, and refused at 22 of 54 places.
     /// (The block, then per top its width, the angle atan((b - width) / 2c), and its faces.)
     #[test]
     fn four_sides_drafted_until_the_top_is_a_strip_within_a_tolerance_wide_end_in_a_ridge() {
@@ -10246,24 +10177,37 @@ mod drafts {
                     (6.0e-6, 0.643_501_012_793_277_5, 5),
                     (7.0e-6, 0.643_500_996_793_275, 5),
                     (9.9e-6, 0.643_500_950_393_265_6, 5),
+                    (10.0e-6, 0.643_500_948_793_265_1, 5),
                     (10.01e-6, 0.643_500_948_633_265_1, 6),
                 ],
             ),
             (
                 [30.000_002, 30.0, 20.0],
-                vec![(9.9e-6, 0.643_500_950_393_265_6, 5)],
+                vec![
+                    (9.9e-6, 0.643_500_950_393_265_6, 5),
+                    (10.0e-6, 0.643_500_948_793_265_1, 5),
+                ],
             ),
             (
                 [0.300_005, 0.3, 0.2],
-                vec![(9.9e-6, 0.643_485_268_605_104_2, 5)],
+                vec![
+                    (9.9e-6, 0.643_485_268_605_104_2, 5),
+                    (10.0e-6, 0.643_485_108_601_283_4, 5),
+                ],
             ),
             (
                 [30_000.000_005, 30_000.0, 20_000.0],
-                vec![(9.9e-6, 0.643_501_108_634_884_3, 5)],
+                vec![
+                    (9.9e-6, 0.643_501_108_634_884_3, 5),
+                    (10.0e-6, 0.643_501_108_633_284_4, 5),
+                ],
             ),
             (
                 [30.0, 20.0, 20.0],
-                vec![(10.01e-6, 0.463_647_408_800_786_1, 6)],
+                vec![
+                    (10.0e-6, 0.463_647_409_000_786_16, 5),
+                    (10.01e-6, 0.463_647_408_800_786_1, 6),
+                ],
             ),
         ];
         let places = [
