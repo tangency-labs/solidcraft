@@ -1519,7 +1519,8 @@ fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode, measure: 
 /// `trim_extend::shrink`, through SMLib's `shrink_sheet`). The face is the face it was, bounded
 /// differently. Refused: a law extension (it builds a strip off the edges, which has no inside to
 /// pull back into), the usual picks ([`picked_edges`]: an edge between two faces, an edge of a
-/// hole), a sheet of several faces (not supported yet), and a distance that reaches the face's
+/// hole), a sheet of several faces and an edge that ends at an inner corner of the face (neither
+/// supported yet), and a distance that reaches the face's
 /// far side or folds a curved edge's offset, naming the longest pull-back that builds.
 fn pulled_back(body: &Body, record: &brep::Brep, at: &[Vec3], distance: f64, mode: ExtendMode) -> Result<Body> {
     if mode == ExtendMode::Law {
@@ -1549,7 +1550,18 @@ fn pulled_back(body: &Body, record: &brep::Brep, at: &[Vec3], distance: f64, mod
         [p] => Some(*p),
         _ => None,
     };
-    let sheet = sheet.shrink_sheet(&points, reach, distance).map_err(|e| pull_back_error(e, one, distance))?;
+    let sheet = sheet.shrink_sheet(&points, reach, distance).map_err(|e| {
+        // Which of several edges is not supported: the first that is refused so alone.
+        let at = match &e {
+            solidcraft_smlib::Error::Unported(_) if one.is_none() => middles
+                .iter()
+                .zip(&points)
+                .find(|(_, p)| matches!(sheet.shrink_sheet(&[**p], reach, distance), Err(solidcraft_smlib::Error::Unported(_))))
+                .map(|(m, _)| *m),
+            _ => one,
+        };
+        pull_back_error(e, at, distance)
+    })?;
     let (out, order) = body_from_smlib_ordered(&sheet)?;
     let history = match (ob, order) {
         (Some(ob), Some(or)) => sheet.history().map_err(|e| failed("history", e))?.history(&[ob], &or).ok().map(|mut h| {

@@ -808,10 +808,7 @@ fn unsupported_at(k: &mut Kernel, (b, f): &(Brep, FaceId), at: [f64; 2], d: f64)
     match shrink_trim(k, b, *f, &[e], d) {
         Err(SolidError::Unsupported { reason, .. }) => reason,
         Err(e) => panic!("{at:?} by {d}: {e:?}"),
-        Ok(mut out) => panic!(
-            "{at:?} by {d} built: {}",
-            area(k, &mut out.brep, out.face)
-        ),
+        Ok(mut out) => panic!("{at:?} by {d} built: {}", area(k, &mut out.brep, out.face)),
     }
 }
 
