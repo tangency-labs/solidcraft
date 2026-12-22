@@ -31,9 +31,9 @@ enum K {
     ActiveTool,
     /// A point that places new geometry: into the active component's frame.
     Make,
-    /// A Thicken's `taper` (#34045): its points `from` and `to`, each into the active component's
-    /// frame, where the slab is made; its end thickness stays.
-    Taper,
+    /// Surface Thicken's `thickness` (#34045): a length, which stays, or `{from, start, to, end}`,
+    /// its points `from` and `to` each into the active component's frame, where the slab is made.
+    ThickenThickness,
     /// A point on the object an extrude or a revolve runs to or from: as `Make`, after a point
     /// on a part whose move is not captured goes from where the part is shown to where the design
     /// has it ([`pending_pick_frame`]), which is where the feature measures to it.
@@ -270,8 +270,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // plane given by points.
         // Its tool face and curves it reads in its own component, as the whole trim was taken.
         "surface.trim" => &[("keep", Picks), ("keep_with", Picks), ("plane", Plane), ("tool", ActiveTool), ("curves", ActiveTool)],
-        // A Thicken makes its slab in the active component's frame, and a taper's points go there.
-        "surface.thicken" => &[("taper", Taper)],
+        // A Thicken makes its slab in the active component's frame: a varying thickness's points go there.
+        "surface.thicken" => &[("thickness", ThickenThickness)],
         // An extension grows its sheet in the sheet's own frame, as a trim cuts it (#32918): the
         // edges go there, and what it runs up to is read from there (`K::UpTo`).
         "surface.extend" => &[("edges", Picks), ("body", Body), ("up_to", UpTo)],
@@ -881,8 +881,8 @@ impl Mapper<'_> {
         changed.then_some(Value::Object(out))
     }
 
-    /// [`K::Taper`]: a Thicken's taper with its two points read in the active component's frame.
-    fn taper(&mut self, v: &Value) -> Option<Value> {
+    /// [`K::ThickenThickness`]: a varying thickness with its two points in the active component's frame.
+    fn thicken_thickness(&mut self, v: &Value) -> Option<Value> {
         let frame = self.f.active;
         let mut out = v.as_object()?.clone();
         let mut changed = false;
@@ -1907,14 +1907,14 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     if !picks || (!placed(s) && !axis_edit && grouped_thread.is_none() && !copying && !copy_edit) {
         return Ok(None);
     }
-    // Commands whose entries only map into the active component's frame (Make, Taper, Dir,
-    // PrimitiveAxis, ActivePicks) never read world geometry: an identity active frame needs no mapping at all,
+    // Commands whose entries only map into the active component's frame (Make,
+    // ThickenThickness, Dir, PrimitiveAxis, ActivePicks) never read world geometry: an identity active frame needs no mapping at all,
     // and a moved active frame needs no `world_state()` build.
     let active_only = !table(id).is_empty()
         && !matches!(id, "library.apply" | "timeline.redefine" | "sketch.redefine" | "solid.move")
         && !PICKED_PLANES.contains(&id)
         && grouped_thread.is_none()
-        && table(id).iter().all(|(_, k)| matches!(k, Make | Taper | Dir | PrimitiveAxis | ActivePicks));
+        && table(id).iter().all(|(_, k)| matches!(k, Make | ThickenThickness | Dir | PrimitiveAxis | ActivePicks));
     if active_only && is_identity(&s.active_component_frame()) {
         return Ok(None);
     }
@@ -2224,15 +2224,15 @@ fn map_local_with_input(
                 inner[key] = saved;
             }
         }
-        // A Thicken's taper given back with both points as saved (`timeline.inspect` reports them
-        // in the feature's frame) stays there too, whatever its end thickness (#34045).
+        // A Thicken's varying thickness given back with both points as saved (`timeline.inspect`
+        // reports them in the feature's frame) stays there too, whatever its thicknesses (#34045).
         if let (solidcraft_doc::FeatureKind::Thicken { taper: Some(saved), .. }, "surface.thicken") = (&feature.kind, cmd)
-            && let Some(given) = params.get("params").and_then(|p| p.get("taper"))
+            && let Some(given) = params.get("params").and_then(|p| p.get("thickness"))
             && [("from", saved.from.0), ("to", saved.to.0)]
                 .iter()
                 .all(|(key, at)| given.get(*key).is_some_and(|given| same_coordinates(given, &pt(*at))))
         {
-            inner["taper"] = given.clone();
+            inner["thickness"] = given.clone();
         }
         // Edit Feature gives a reference edge or circle it finds nowhere in the world back at its
         // saved point (`hole_refs::restore`, `cylinder_references_now`), which is in the feature's
@@ -2546,7 +2546,7 @@ fn map_local_with_input(
                 // A new box's corner or centre went with its sizes.
                 Make if box_done => None,
                 Make => m.make(v),
-                Taper => m.taper(v),
+                ThickenThickness => m.thicken_thickness(v),
                 Object if face_profile(obj) => m.object_point(v, true),
                 Object => m.object_point(v, false),
                 SheetPoints => m.sheet_points(v, body.as_deref()),

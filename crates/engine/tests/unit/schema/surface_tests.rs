@@ -96,7 +96,6 @@ fn schemas_and_the_key_check_agree() {
             "new_component",
             "operation",
             "symmetric",
-            "taper",
             "target_features",
             "targets",
             "thickness",

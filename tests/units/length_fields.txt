@@ -1714,10 +1714,11 @@ surface.ruled .far<RuledFar>[][] Point3
 surface.stitch .tolerance LengthExpr
 surface.sweep .path_edges<PathEdgePoints>[] Point3
 surface.sweep .profiles<Profiles>[].point Point2
-surface.thicken .taper<ThickenTaperParam>.from Point3
-surface.thicken .taper<ThickenTaperParam>.to Point3
-surface.thicken .taper<ThickenTaperParam>.to_thickness LengthExpr
 surface.thicken .thickness LengthExpr
+surface.thicken .thickness.end LengthExpr
+surface.thicken .thickness.from Point3
+surface.thicken .thickness.start LengthExpr
+surface.thicken .thickness.to Point3
 surface.trim .keep Point3
 surface.trim .keep[] Point3
 surface.trim .keep_with Point3

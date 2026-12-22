@@ -167,15 +167,10 @@ pub struct ThickenParams {
     /// Upstream features whose live created surface bodies are thickened.
     #[serde(default)]
     pub body_features: Option<super::types::FeatureRefList<true>>,
-    /// How thick, along each surface's normal; negative: against it. With `taper`: the thickness
-    /// at `taper.from`.
-    pub thickness: LengthExpr,
-    /// A thickness that changes across the sheet: `thickness` at `from`, changing at a constant
-    /// rate along the line to `to_thickness` at `to`, and on at that rate past them. It must stay
-    /// on one side of zero over the whole sheet. Flat sheets only for now. Default: none,
-    /// `thickness` everywhere.
-    #[serde(default)]
-    pub taper: Option<ThickenTaperParam>,
+    // Kept as given: the handler reads its forms (one length, or one that varies across the sheet).
+    #[serde(deserialize_with = "thicken_thickness")]
+    #[schemars(schema_with = "thicken_thickness_schema")]
+    pub thickness: Value,
     /// True: half the thickness each side of the surface. Default: false.
     #[serde(default)]
     pub symmetric: Option<bool>,
@@ -212,17 +207,56 @@ pub struct ThickenParams {
     pub common: FeatureCommon,
 }
 
-/// Surface Thicken's `taper` (#34045): where the thickness is `thickness`, where it is
-/// `to_thickness`, and that end thickness.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ThickenTaperParam {
-    /// Where the thickness is the command's `thickness`: a point in world coordinates, in mm.
-    pub from: Point3,
-    /// Where it is `to_thickness`: a point in world coordinates, in mm; not `from`.
-    pub to: Point3,
-    /// The thickness at `to`; negative, as `thickness`, against the normal, and of its sign.
-    pub to_thickness: LengthExpr,
+/// Surface Thicken's `thickness` in its varying form (#34045), `{from, start, to, end}`: the form the
+/// surface tools share (#34041), with both points given, since a sheet has no ends of its own.
+/// `Err` with what is wrong, for the contract and the handler alike.
+pub(crate) fn varying_thickness(o: &serde_json::Map<String, Value>) -> Result<(), String> {
+    const KEYS: [&str; 4] = ["from", "start", "to", "end"];
+    if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
+        return Err(format!("a varying `thickness` takes `from`, `start`, `to` and `end`, not `{k}`"));
+    }
+    for k in KEYS {
+        let v = o.get(k).filter(|v| !v.is_null()).ok_or_else(|| format!("a varying `thickness` needs `{k}`"))?;
+        if matches!(k, "from" | "to") {
+            params::vec3(v).ok_or_else(|| format!("a varying `thickness`'s `{k}` must be a point [x, y, z]"))?;
+        } else {
+            params::expr(&json!({ "t": v }), "t").ok_or_else(|| format!("a varying `thickness`'s `{k}` {}", params::expr_problem(Some(v))))?;
+        }
+    }
+    if o.get("from").and_then(params::vec3) == o.get("to").and_then(params::vec3) {
+        return Err("a varying `thickness` needs `from` and `to` at two different points".into());
+    }
+    Ok(())
+}
+
+/// Surface Thicken's `thickness`: a length, or an object, the varying form ([`varying_thickness`]).
+fn thicken_thickness<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    let v = Value::deserialize(d)?;
+    match &v {
+        Value::Object(o) => varying_thickness(o).map_err(|m| D::Error::custom(whole(m)))?,
+        length => {
+            LengthExpr::deserialize(length.clone()).map_err(D::Error::custom)?;
+        }
+    }
+    Ok(v)
+}
+
+fn thicken_thickness_schema(generator: &mut SchemaGenerator) -> Schema {
+    let length = generator.subschema_for::<LengthExpr>();
+    let point = point_schema(generator);
+    json_schema!({
+        "description": "How thick, along each surface's normal; negative: against it. One length, or one that varies across the sheet.",
+        "anyOf": [
+            length.clone(),
+            {
+                "type": "object",
+                "description": "A thickness that varies across the sheet: `start` at the point `from`, `end` at the point `to` (world coordinates, in mm), linear between along the line through them and on at that rate past them. It must stay on one side of zero over the whole sheet. Flat sheets only for now.",
+                "properties": {"from": point.clone(), "start": length.clone(), "to": point, "end": length},
+                "required": ["from", "start", "to", "end"],
+                "additionalProperties": false
+            }
+        ]
+    })
 }
 
 /// Points on the faces to offset, 1 to 10 000, with the handler's message for anything else.

@@ -5005,17 +5005,21 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("start_offset").or_insert_with(|| stored_length(start));
     }
-    // The Thicken window has no control for a thickness that varies (#34045): an edit that names
-    // no `taper` keeps the stored one (its end thickness as a stored length); `"taper": null`
-    // takes it away. The stored points are in the feature's component's frame, as `frames` leaves
-    // points the edit names, so they go in as they are.
-    if let FeatureKind::Thicken { taper: Some(taper), .. } = &old.kind
+    // The Thicken window has one thickness box, which shows a varying thickness's `start` (#34045):
+    // an edit that leaves it at that (as stored, or as a stored length) keeps the thickness
+    // varying, as Surface Extend's does; one that changes it makes that the thickness everywhere.
+    // The stored points are in the feature's component's frame, as `frames` leaves points the edit
+    // names, so they go in as they are.
+    if let FeatureKind::Thicken { thickness, taper: Some(taper), .. } = &old.kind
         && cid == "surface.thicken"
         && let Some(parameters) = params.as_object_mut()
+        && parameters
+            .get("thickness")
+            .and_then(|given| crate::params::expr(&json!({ "t": given }), "t"))
+            .is_some_and(|given| given == *thickness || stored_length(thickness).as_str() == Some(given.as_str()))
     {
-        parameters
-            .entry("taper")
-            .or_insert_with(|| json!({"from": *taper.from, "to": *taper.to, "to_thickness": stored_length(&taper.to_thickness)}));
+        let varying = json!({"from": *taper.from, "start": stored_length(thickness), "to": *taper.to, "end": stored_length(&taper.to_thickness)});
+        parameters.insert("thickness".into(), varying);
     }
     // The Extrude windows have no control for how a taper closes sharp corners, and the Surface
     // Extrude window none for a second side: an edit that names neither keeps the stored ones,
