@@ -122,8 +122,9 @@ component's occurrence is found where it stands.
 
 - **Standard:** the drawing's drafting profile picks it (RFC 0025 4.6): `asme_y14_5` draws
   `AwsA2_4_2020`; the ISO profiles draw `Iso2553_2019B` for a weld saved as system B and
-  `Iso2553_2019A` for any other, its identification line below when the view reads the weld as
-  on the other side only. A weld saved to another standard is drawn anyway, and
+  `Iso2553_2019A` for any other. System A's identification line is always below the continuous
+  line, as the 3D symbol draws it (ISO 2553:2019 4.7.1 A): the side shows by which line the symbol
+  sits on. A weld saved to another standard is drawn anyway, and
   `drawing.weld.inspect` warns of it, unless its sizes have no form in the drawing's standard (an
   ISO fillet sized by its throat has none in AWS A2.4): then nothing is drawn for it, and inspect
   says why in its warnings.

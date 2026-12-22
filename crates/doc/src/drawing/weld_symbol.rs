@@ -78,23 +78,23 @@ impl Drawing {
     }
 
     /// The convention this drawing draws `weld`'s symbol in ([`convention`]).
-    pub fn weld_convention(&self, weld: &WeldRecord, other_side_only: bool) -> Convention {
-        convention(self.drafting_profile(), &weld.settings.symbol_standard, other_side_only)
+    pub fn weld_convention(&self, weld: &WeldRecord) -> Convention {
+        convention(self.drafting_profile(), &weld.settings.symbol_standard)
     }
 }
 
 /// The convention a drawing with `profile` draws a weld whose symbol standard is `standard` in (RFC
 /// 0025 4.6): AWS A2.4 on the ASME profile; else ISO 2553, system B for a weld saved as system B and
-/// system A for any other, its identification line below when the symbol as the view reads it has a
-/// weld on the other side only.
-pub fn convention(profile: &DraftingProfile, standard: &str, other_side_only: bool) -> Convention {
+/// system A for any other. System A's identification line is always below the continuous line, as
+/// the 3D symbol draws it (ISO 2553:2019 4.7.1 A): the side shows by the line the symbol sits on.
+pub fn convention(profile: &DraftingProfile, standard: &str) -> Convention {
     if profile.id == AWS_PROFILE {
         return Convention::AwsA2_4_2020;
     }
     if standard == "iso2553_2019_b" {
         return Convention::Iso2553_2019B;
     }
-    Convention::Iso2553_2019A { identification: if other_side_only { IdentificationLine::Below } else { IdentificationLine::Above } }
+    Convention::Iso2553_2019A { identification: IdentificationLine::Below }
 }
 
 /// A weld symbol's weld as the model has it now ([`Document::resolve_weld_symbols`]): never saved.

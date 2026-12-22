@@ -2586,8 +2586,7 @@ fn drawn_weld_symbols<'a>(
             }
             _ => (weld.clone(), None),
         };
-        let other_side_only = seen.arrow_side.is_none() && seen.other_side.is_some();
-        let convention = convention(profile, standard, other_side_only);
+        let convention = convention(profile, standard);
         // Centred on the view, as its frame is: the scene moves it to the view's centre.
         let paper = crate::drawing_weld_paper::weld_symbol_group(
             symbol.id,

@@ -93,18 +93,17 @@ fn a_weld_symbol_goes_with_its_view() {
 }
 
 /// The drafting profile picks the convention (RFC 0025 4.6): ISO 2553 on an ISO profile, system B
-/// for a weld saved as B and system A for any other, its identification line below for a weld on
-/// the other side only; AWS A2.4 on the ASME profile, whatever the weld was saved in.
+/// for a weld saved as B and system A for any other, its identification line always below; AWS A2.4
+/// on the ASME profile, whatever the weld was saved in.
 #[test]
 fn the_drafting_profile_picks_the_convention() {
     let [iso_point, iso_comma, asme] = DraftingProfile::built_ins().clone();
     for iso in [&iso_point, &iso_comma] {
-        assert_eq!(convention(iso, "iso2553_2019_a", false), Convention::Iso2553_2019A { identification: IdentificationLine::Above });
-        assert_eq!(convention(iso, "iso2553_2019_a", true), Convention::Iso2553_2019A { identification: IdentificationLine::Below });
-        assert_eq!(convention(iso, "aws_a2_4_2020", false), Convention::Iso2553_2019A { identification: IdentificationLine::Above });
-        assert_eq!(convention(iso, "iso2553_2019_b", true), Convention::Iso2553_2019B);
+        assert_eq!(convention(iso, "iso2553_2019_a"), Convention::Iso2553_2019A { identification: IdentificationLine::Below });
+        assert_eq!(convention(iso, "aws_a2_4_2020"), Convention::Iso2553_2019A { identification: IdentificationLine::Below });
+        assert_eq!(convention(iso, "iso2553_2019_b"), Convention::Iso2553_2019B);
     }
     for standard in ["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"] {
-        assert_eq!(convention(&asme, standard, true), Convention::AwsA2_4_2020);
+        assert_eq!(convention(&asme, standard), Convention::AwsA2_4_2020);
     }
 }

@@ -75,8 +75,8 @@ Butt keeps face, side and process even when penetration `s` is empty.
 (default), `iso2553_2019_b` or `aws_a2_4_2020`. JIS, GB and GOST are listed
 as unavailable. Each new graphic saves `symbol_standard`, so changing the
 preference does not reinterpret existing graphics. The panel uses the same
-convention: ISO A puts the identification line above for arrow side and below
-for other side. All conventions keep the arrow leader. The symbol and shared
+convention: ISO A always puts the identification line below, whichever side
+is welded. All conventions keep the arrow leader. The symbol and shared
 action bar remain pinned below the scrolling form. **New weld bead** is a framed
 icon-and-label button at the left, using the existing weld bead icon; **Cancel**
 and **OK** form the normal pair on the right. At narrow widths the left label

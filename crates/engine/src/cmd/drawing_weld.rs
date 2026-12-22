@@ -171,13 +171,13 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
     let (lands, arrow, why) = crate::drawing_scene::weld_symbol_now(s, d, id).unwrap_or((None, None, reading.why()));
     let profile = d.drafting_profile();
     let (status, name, drawn_to, point, mut warnings) = match &reading {
-        Reading::Found { symbol: weld, name, standard, tie } => {
-            let drawn = convention(profile, standard, weld.arrow_side.is_none() && weld.other_side.is_some());
+        Reading::Found { name, standard, tie, .. } => {
+            let drawn = convention(profile, standard);
             let status = if lands.is_some() { "ok" } else { "hidden" };
             (status, Some(name.clone()), Some(drawn), Some(tie.at(symbol.along.unwrap_or(0.5))), standard_warning(standard, drawn))
         }
-        Reading::JointLost { symbol: weld, name, standard } => {
-            let drawn = convention(profile, standard, weld.arrow_side.is_none() && weld.other_side.is_some());
+        Reading::JointLost { name, standard, .. } => {
+            let drawn = convention(profile, standard);
             ("joint_lost", Some(name.clone()), Some(drawn), None, standard_warning(standard, drawn))
         }
         Reading::NoSymbol { name } => ("no_symbol", Some(name.clone()), None, None, Vec::new()),
