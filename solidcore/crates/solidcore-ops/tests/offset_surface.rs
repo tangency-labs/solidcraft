@@ -699,12 +699,9 @@ fn issue_32235_shell_fully_rounded_block_far_from_origin() {
 /// hundredth: the rows that test leaves out. The volumes are its hand values,
 /// `16200 + 2151 pi` and a millionth of it, each met to 1e-9 of itself.
 ///
-/// The small block's integrals are asked to 1e-7, not 1e-9: at 1e-8 they do not converge
-/// (`SM_ERR`), though the value is right. A coordinate at 2e5 is stored to 3e-11. That puts the
-/// trims of some of the cavity's rounds up to 7e-10 of a parameter past their surface, which is
-/// then kept extended by a strip 1e-5 of a parameter wide. The strip's derivatives are
-/// differences of points so rounded, off by some 4e-4 of their size, so an integral over it
-/// settles no closer. With those trims moved back onto the side the same body converges at 1e-8.
+/// The integrals are asked to 1e-8, as the applications ask them. The small block's did not
+/// converge there while its cavity's rounds were kept on their extension for trims that pass
+/// their surface by up to 7e-10 of a parameter, which is the rounding of a coordinate at 2e5.
 #[test]
 fn issue_32235_shell_rounded_oblong_block_far_from_origin() {
     use solidcore_ops::{blend, pick, shell, Blend, CheckLevel, Corners};
@@ -715,7 +712,7 @@ fn issue_32235_shell_rounded_oblong_block_far_from_origin() {
             .0
     };
     let [x, y, z] = [100_000.0, -200_000.0, 50_000.0];
-    for (s, accuracy) in [(1.0, 1e-9), (0.01, 1e-7)] {
+    for s in [1.0, 0.01] {
         let [a, b, c] = [60.0 * s, 40.0 * s, 25.0 * s];
         let (r, t, want) = (5.0 * s, 3.0 * s, (16200.0 + 2151.0 * PI) * s * s * s);
         let body = make_box([x, y, z], [a, b, c]).unwrap();
@@ -735,7 +732,7 @@ fn issue_32235_shell_rounded_oblong_block_far_from_origin() {
         let body = rt(&body);
         let report = body.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{a} x {b} x {c}: {}", report.text);
-        let got = body.volume(accuracy).unwrap();
+        let got = body.volume(1e-8).unwrap();
         assert!(
             (got - want).abs() <= 1e-9 * want,
             "{a} x {b} x {c}: vol={got:.12} vs want={want:.12}"

@@ -275,6 +275,11 @@ type TrimPoint = ([f64; 2], f64);
 /// straightened trim is kept only where its image on the face is proved within `accept` of
 /// the edge curve `curve` over `edge` ([`trim_distance_bound`]).
 ///
+/// A side collapsed only within the surface's tolerance is taken here where the trim's first two
+/// control points coincide on it: the check refuses that trim whatever its image is, and its
+/// image, being within the tolerance, is no reason for the second try below to replace it
+/// (solidcraft#32235, a trim that ran down `u = 1` to 5e-4 off the pole and jumped to `u = 0`).
+///
 /// The first control point off the side may be no guide itself: a vertex whose stored point is
 /// a rounding off the pole has an arbitrary parameter there, and so has the fit's tangent from
 /// it. Far from the origin that took a corner ball's trim from `u = -0.5` at the pole through a
@@ -341,7 +346,7 @@ fn straighten_pole_ends(
         .map(|(_, axis, at)| (axis, at))
         .collect()
     };
-    let singular = of(exact);
+    let (singular, collapsed) = (of(exact), of(sides));
     let cpts = trim.control_points()?;
     // each control point's parameters and weight (1 for a non-rational trim)
     let mut points: Vec<TrimPoint> = Vec::new();
@@ -360,7 +365,12 @@ fn straighten_pole_ends(
         let Some(&(first, _)) = points.get(index(0)) else {
             return Ok(uv);
         };
-        let Some(&(axis, at)) = singular.iter().find(|&&(axis, at)| {
+        let stacked = points.get(index(1)).is_some_and(|(second, _)| {
+            let apart = first.iter().zip(second).map(|(a, b)| (a - b).abs());
+            apart.zip(eps).all(|(d, e)| d <= e)
+        });
+        let ends_on = if stacked { &collapsed } else { &singular };
+        let Some(&(axis, at)) = ends_on.iter().find(|&&(axis, at)| {
             first
                 .get(axis)
                 .zip(eps.get(axis))
@@ -440,7 +450,7 @@ fn straighten_pole_ends(
         }
     }
     let ranges = [[u.min(), u.max()], [v.min(), v.max()]];
-    if let Some(moved) = end_span_on_its_own_parameter(trim, &points, &of(sides), ranges, eps)? {
+    if let Some(moved) = end_span_on_its_own_parameter(trim, &points, &collapsed, ranges, eps)? {
         let (straightened, gap) = measured(&moved, floor)?;
         if let Some(gap) = gap.filter(|&g| g <= accept) {
             // A bound above `floor` stands over the distance by a thousandth of it or by
@@ -8733,7 +8743,8 @@ mod tests {
     /// within the surface's tolerance and not exactly. There, where only the second try works, a
     /// trim whose second point is 1e-6 off also stays: it is at most 4e-8 from the edge, and the
     /// two are told apart from 1e-7 up. One 1e-4 off, 4e-6 from the edge, is put right though
-    /// that is within the 1e-5 it is held to.
+    /// that is within the 1e-5 it is held to. A trim whose first two points coincide at the pole,
+    /// at `u = 1`, has them spread evenly along `u = 0`, on either patch.
     #[test]
     fn a_trim_thrown_off_the_surface_at_a_pole_takes_its_own_parameter() {
         use crate::nurbs::b_spline_surface::BSplineSurface;
@@ -8758,17 +8769,19 @@ mod tests {
         };
         assert_eq!((sides(&exact).0, sides(&rounded)), (true, (false, true)));
         let edge = Extent1d::from_min_max(0.0, 1.0);
-        let run = |surface: &Surface, us: [f64; 7], reversed: bool| -> Vec<[f64; 2]> {
-            let vs = [
-                0.0,
-                1.0 / 24.0,
-                1.0 / 12.0,
-                0.125,
-                5.0 / 12.0,
-                17.0 / 24.0,
-                1.0,
-            ];
-            let mut uv: Vec<[f64; 2]> = us.iter().zip(vs).map(|(&u, v)| [u, v]).collect();
+        let vs = [
+            0.0,
+            1.0 / 24.0,
+            1.0 / 12.0,
+            0.125,
+            5.0 / 12.0,
+            17.0 / 24.0,
+            1.0,
+        ];
+        let run = |surface: &Surface, us: [f64; 7], second: f64, reversed: bool| {
+            let mut given = vs;
+            given[1] = second;
+            let mut uv: Vec<[f64; 2]> = us.iter().zip(given).map(|(&u, v)| [u, v]).collect();
             let (mut knot, mut line) = (0.125, [Point3::ZERO, Point3::new(1.0, 0.0, 0.0)]);
             if reversed {
                 uv.reverse();
@@ -8790,7 +8803,7 @@ mod tests {
             for (g, v) in got.iter().zip(vs) {
                 assert!((g[1] - v).abs() <= 1e-15, "{g:?}: v {v}");
             }
-            got
+            got.iter().map(|g| g[0]).collect::<Vec<f64>>()
         };
         for (surface, reversed) in [
             (&exact, false),
@@ -8798,9 +8811,9 @@ mod tests {
             (&rounded, false),
             (&rounded, true),
         ] {
-            let us = |us: [f64; 7]| -> Vec<f64> {
-                run(surface, us, reversed).iter().map(|g| g[0]).collect()
-            };
+            let us = |us: [f64; 7]| run(surface, us, vs[1], reversed);
+            let stacked = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            assert_eq!(run(surface, stacked, 0.0, reversed), [0.0; 7], "{reversed}");
             let thrown = [-0.5, 40.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             assert_eq!(us(thrown), [0.0; 7], "{reversed}");
             assert_eq!(us([0.0; 7]), [0.0; 7], "{reversed}");

@@ -213,6 +213,67 @@ fn thread_cylinder_extension_trims(
     Ok(trims)
 }
 
+/// Whether the trims of `face`, on its extended surface, pass its original domain `original` by
+/// no more than its coordinates' rounding: each control point of a trim that lies outside is, on
+/// the surface, within [`ROUNDING_ULPS`] of the face's largest coordinate of the nearest point of
+/// the domain. `false` for a trim that is no polynomial B-spline.
+///
+/// Such a trim is on the side: far from the origin the curve is stored no closer. Kept on the
+/// extension it would run in the first strip past the side, 1e-5 of the domain wide, whose
+/// derivatives are differences of points stored to the same rounding: at 2e5 they are off by 4e-4
+/// of their size there, and the body's volume, though right, did not converge at the 1e-8 the
+/// applications ask (solidcraft#32235). The distance is taken at the points themselves, as one
+/// rounding is many more parameters beside a ball's pole than away from it.
+///
+/// # Errors
+///
+/// Those of the face's trims, its surface and its evaluation.
+fn passes_by_rounding(k: &Kernel, b: &Brep, face: FaceId, original: &Extent2d) -> Result<bool> {
+    use crate::math::Point2;
+    let surface = present(
+        b.face(face)?.surface.as_ref(),
+        OP_EXTENDED,
+        OFFSET_FACE_NO_SURFACE,
+    )?;
+    let (u, v) = (original.u_interval(), original.v_interval());
+    for (_, trim) in face_trims(b, face, |_| true)? {
+        let Some(base) = trim.b_spline_base() else {
+            return Ok(false);
+        };
+        let (points, weights) = base.control_polygon()?;
+        if !weights.is_empty() {
+            return Ok(false);
+        }
+        for point in points {
+            if !point.x.is_finite() || !point.y.is_finite() {
+                return Ok(false);
+            }
+            let (past, side) = (
+                Point2::new(point.x, point.y),
+                Point2::new(u.clamp_value(point.x), v.clamp_value(point.y)),
+            );
+            if past == side {
+                continue;
+            }
+            let (p, q) = (
+                surface.evaluate_point(k, side)?,
+                surface.evaluate_point(k, past)?,
+            );
+            let largest = p.x.abs().max(p.y.abs()).max(p.z.abs());
+            let gap = (q - p).length();
+            if gap.is_nan() || gap > ROUNDING_ULPS * f64::EPSILON * largest {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The rounding [`passes_by_rounding`] allows, in units of the largest coordinate's last place:
+/// a point of a rational surface is a quotient of sums of nine or more rounded products, each
+/// stored to half a unit, and two such points are compared.
+const ROUNDING_ULPS: f64 = 8.0;
+
 /// Recover the trims on a certified thread-end round when the fitted UV
 /// curve extends past the original net. A clamped nonrational control
 /// polygon lies inside the box. Every changed trim must still meet its
@@ -4743,8 +4804,16 @@ impl OffsetExecutive {
                 } else {
                     None
                 };
+                // (not upstream, solidcraft#32235: trims that pass the original domain by their
+                // rounding alone are on its side, and are made again on it)
                 let (trim_domain, kept_trims) = match &round_trims {
                     Some(trims) => (&original_domain, trims),
+                    None if trim_domain
+                        .is_contained_by(&extension_domain, crate::math::EFF_ZERO)
+                        && passes_by_rounding(kernel, &temporary, id, &original_domain)? =>
+                    {
+                        (&original_domain, &kept_trims)
+                    }
                     None => (&trim_domain, &kept_trims),
                 };
                 let _ = choose_extended_domain(
