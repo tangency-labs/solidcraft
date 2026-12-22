@@ -5216,30 +5216,43 @@ fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value
     Ok(())
 }
 
-/// The copies an edited pattern of components keeps when it is given the placements picked
-/// (#34928): for each listing of the edit, in its order, the block of copies of the old listing of
-/// the same component copied from the same placement. `None` when a listing copies a placement the
-/// pattern did not, or copies none: its copies are all placed again, as when its components change.
-fn kept_pattern_copies(
+/// The copies of a pattern of components edited by the placements picked (#34928), listing by
+/// listing in the edit's order: the old block of copies of the same component copied from the same
+/// placement, with its ids and joints, or for a placement the pattern did not copy before the block
+/// `placed` for it, the copies the edit's own constructor placed. `None` when the edit both adds a
+/// placement and changes how many copies each has, so that the blocks differ in length: every copy
+/// is then the constructor's, as when the pattern's components change.
+fn edited_pattern_copies(
     doc: &solidcraft_doc::Document,
     (before, was_seeded, copies): (&[u64], &[u64], &[u64]),
-    (after, seeds): (&[u64], &[u64]),
+    (after, seeds, placed): (&[u64], &[u64], &[u64]),
 ) -> Option<Vec<u64>> {
     let per = copies.len().checked_div(before.len())?;
+    let placed_per = placed.len().checked_div(after.len())?;
     let source = |components: &[u64], seeds: &[u64], listing: usize| doc.pattern_seed_at(components, seeds, listing).map(|o| o.id);
+    let block = |of: &[u64], listing: usize, per: usize| {
+        let start = listing.saturating_mul(per);
+        of.get(start..start.saturating_add(per)).map(<[u64]>::to_vec)
+    };
     let mut used = vec![false; before.len()];
-    let mut kept = Vec::with_capacity(after.len().saturating_mul(per));
+    let mut edited = Vec::with_capacity(after.len().saturating_mul(per));
     for (listing, component) in after.iter().enumerate() {
-        let seed = source(after, seeds, listing)?;
-        let old = (0..before.len())
-            .find(|old| used.get(*old) == Some(&false) && before.get(*old) == Some(component) && source(before, was_seeded, *old) == Some(seed))?;
-        if let Some(slot) = used.get_mut(old) {
-            *slot = true;
+        let old = source(after, seeds, listing).and_then(|seed| {
+            (0..before.len())
+                .find(|old| used.get(*old) == Some(&false) && before.get(*old) == Some(component) && source(before, was_seeded, *old) == Some(seed))
+        });
+        match old {
+            Some(old) => {
+                if let Some(slot) = used.get_mut(old) {
+                    *slot = true;
+                }
+                edited.extend(block(copies, old, per)?);
+            }
+            None if placed_per == per => edited.extend(block(placed, listing, per)?),
+            None => return None,
         }
-        let start = old.saturating_mul(per);
-        kept.extend_from_slice(copies.get(start..start.saturating_add(per))?);
     }
-    Some(kept)
+    Some(edited)
 }
 
 fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
@@ -6038,21 +6051,22 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 // The constructor built a temporary pattern. Rebuild the edited feature with its
                 // original placements so a spacing or count edit keeps its surviving ids. Given
                 // the placements picked, each listing still copied from the same placement keeps
-                // its copies, and one no longer picked loses them (#34928).
-                let kept = if picked_placements {
-                    kept_pattern_copies(
+                // its copies, one newly picked takes the constructor's, and one no longer picked
+                // loses its own (#34928).
+                let edited = if picked_placements {
+                    edited_pattern_copies(
                         &trial.doc,
                         (components.as_slice(), was_seeded.as_slice(), occurrences.as_slice()),
-                        (after.as_slice(), seeds.as_slice()),
+                        (after.as_slice(), seeds.as_slice(), copies.as_slice()),
                     )
                 } else {
                     (*after == *components).then(|| occurrences.clone())
                 };
-                match kept {
-                    Some(kept) => {
-                        let lost = occurrences.iter().copied().filter(|copy| !kept.contains(copy));
-                        let temporary = std::mem::replace(copies, kept.clone());
-                        temporary.into_iter().chain(lost).collect::<Vec<u64>>()
+                match edited {
+                    Some(edited) => {
+                        let stay: std::collections::HashSet<u64> = edited.iter().copied().collect();
+                        let temporary = std::mem::replace(copies, edited);
+                        temporary.into_iter().chain(occurrences.iter().copied()).filter(|copy| !stay.contains(copy)).collect::<Vec<u64>>()
                     }
                     None => occurrences.clone(),
                 }
