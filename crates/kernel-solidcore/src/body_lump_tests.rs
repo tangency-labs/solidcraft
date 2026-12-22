@@ -514,3 +514,35 @@ fn a_face_pick_on_a_refused_record_falls_back_to_the_triangles() {
     let wall = measured.face_at(Vec3::new(50.0, 0.0, 0.5), 1e-9).unwrap();
     assert_eq!(face, wall, "the face the triangles give");
 }
+
+/// Two rays through one kept session hit, to the bit, what each hits of a body built afresh.
+#[test]
+fn two_rays_through_one_kept_session_hit_as_two_fresh_ones() {
+    let build = || crate::cylinder(Vec3::new(10.0, 10.0, 0.0), Vec3::Z, 4.0, 10.0).unwrap();
+    let bits =
+        |h: Vec<solidcraft_kernel_api::FaceHit>| h.iter().map(|h| (h.face, h.point.map(f64::to_bits), h.distance.to_bits())).collect::<Vec<_>>();
+    let body = build();
+    let mut queries = body.queries();
+    for (o, d) in [([-5.0, 10.0, 5.0], [1.0, 0.0, 0.0]), ([11.0, 11.0, 20.0], [0.0, 0.0, -1.0])] {
+        let kept = bits(queries.face_hits_by_ray(o, d).unwrap());
+        assert_eq!(kept.len(), 2, "ray {o:?} {d:?}");
+        assert_eq!(kept, bits(build().face_hits_by_ray(o, d).unwrap()), "ray {o:?} {d:?}");
+    }
+}
+
+/// A stopped job's ray stops, in a kept session and alone, and the session answers again after.
+#[test]
+fn a_stopped_job_stops_a_ray() {
+    let body = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+    let mut queries = body.queries();
+    let (o, d) = ([10.0, 10.0, 20.0], [0.0, 0.0, -1.0]);
+    // (asked once first, so the stop meets the ray and not the making of the body's exact form)
+    assert_eq!(queries.face_hits_by_ray(o, d).unwrap().len(), 2);
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    let kept = stop.within(|| queries.face_hits_by_ray(o, d));
+    assert!(matches!(kept, Err(KernelError::Stopped(_))), "{kept:?}");
+    let alone = stop.within(|| body.face_hits_by_ray(o, d));
+    assert!(matches!(alone, Err(KernelError::Stopped(_))), "{alone:?}");
+    assert_eq!(queries.face_hits_by_ray(o, d).unwrap().len(), 2);
+}

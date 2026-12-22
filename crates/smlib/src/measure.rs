@@ -70,7 +70,7 @@ impl Borrow<core::Body> for Held {
 
 impl PointQueries {
     /// The queries of `brep`; nothing is made until the first point.
-    pub fn new(brep: Arc<Brep>) -> PointQueries {
+    pub fn of_body(brep: Arc<Brep>) -> PointQueries {
         PointQueries { queries: BodyQueries::new(Held(Arc::clone(&brep))), brep }
     }
 

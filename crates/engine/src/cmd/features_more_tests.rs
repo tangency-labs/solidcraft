@@ -1100,10 +1100,12 @@ fn ribs_and_webs_build_beside_and_onto_imported_mesh_bodies() {
                         !b.body.is_mesh() && b.body.exact_bounds().is_ok_and(|bb| if normal { bb.max.z.abs() < 1e-8 } else { bb.max.y.abs() < 1e-8 })
                     })
                     .expect("the rib built");
-                let bb = rib.body.exact_bounds().unwrap();
-                let end = if normal { bb.min.z } else { bb.min.y };
+                // Short of x = 50 only the rib and the wall it meets: beside an imported wall
+                // the unrelated box at x = 100 can be in the rib's body, and reaches -6.
+                let mesh = rib.mesh();
+                let end = mesh.positions.iter().filter(|p| p.x < 50.0).map(|p| if normal { p.z } else { p.y }).fold(f64::INFINITY, f64::min);
                 // A join onto the exact wall includes its full depth. A mesh wall is kept
-                // separately, so the new exact rib's bound shows main's overlap directly.
+                // separately, so the new exact rib's end shows the overlap directly.
                 let want = if !onto_mesh {
                     -6.0
                 } else if normal {
@@ -1111,7 +1113,7 @@ fn ribs_and_webs_build_beside_and_onto_imported_mesh_bodies() {
                 } else {
                     -4.5
                 };
-                assert!((end - want).abs() < 1e-7, "normal={normal}, mesh={onto_mesh}: {bb:?}");
+                assert!((end - want).abs() < 1e-7, "normal={normal}, mesh={onto_mesh}: {end}");
             }
         }
     }

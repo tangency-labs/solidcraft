@@ -1029,14 +1029,25 @@ fn finite_point(p: Vec3) -> Result<()> {
     Err(KernelError::Invalid(format!("point classification: the point {p} is not finite")))
 }
 
+/// A body's retained exact form as the holder of its [`solidcore_ops::BodyQueries`].
+#[derive(Debug)]
+struct FormBody(OpsForm);
+
+impl std::borrow::Borrow<solidcore_ops::Body> for FormBody {
+    fn borrow(&self) -> &solidcore_ops::Body {
+        &self.0.0
+    }
+}
+
 /// The body behind [`Body::queries`]. [`Body::face_hits_by_ray`] and [`Body::classify_point`] are
 /// this for one question; what a call sets up of the kernel's forms of the body (its search
 /// structures, its faces' caches, the classifier) is kept for the next.
 #[derive(Debug)]
 struct QueriesOf<'a> {
     body: &'a Body,
-    /// The form the rays are cast at, held so that the caches it keeps last as long as this.
-    rays: Option<OpsForm>,
+    /// The form the rays are cast at, with the kernel's session on it, which keeps the rays'
+    /// search structures and face caches.
+    rays: Option<(OpsForm, solidcore_ops::BodyQueries<FormBody>)>,
     points: Option<solidcraft_smlib::PointQueries>,
 }
 
@@ -1071,12 +1082,16 @@ impl solidcraft_kernel_api::BodyQueries for QueriesOf<'_> {
             hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
             return Ok(hits);
         }
-        let form = match &mut self.rays {
-            Some(form) => form,
-            none => none.insert(body.exact_form("faces along a ray")?),
+        let (form, queries) = match &mut self.rays {
+            Some(rays) => rays,
+            none => {
+                let form = body.exact_form("faces along a ray")?;
+                none.insert((form.clone(), solidcore_ops::BodyQueries::new(FormBody(form))))
+            }
         };
-        let (body, order) = &**form;
-        let hits = body.face_hits_by_ray(order, origin, direction).map_err(|e| ops_failure("faces along a ray", e))?;
+        // (under the job's stop token: a direct ops call has none of its own)
+        let hits =
+            crate::watch::under_stop(|| queries.face_hits_by_ray(&form.1, origin, direction)).map_err(|e| ops_failure("faces along a ray", e))?;
         Ok(hits.into_iter().map(|h| solidcraft_kernel_api::FaceHit { face: h.face, point: h.point, distance: h.distance }).collect())
     }
 
@@ -1100,7 +1115,7 @@ impl solidcraft_kernel_api::BodyQueries for QueriesOf<'_> {
         }
         let points = match &mut self.points {
             Some(points) => points,
-            none => none.insert(solidcraft_smlib::PointQueries::new(body.smlib()?)),
+            none => none.insert(solidcraft_smlib::PointQueries::of_body(body.smlib()?)),
         };
         let class = points.classify_point([p.x, p.y, p.z]).map_err(|e| crate::smlib_error("SMLib point classification", e))?;
         Ok(point_class(class))

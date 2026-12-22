@@ -240,8 +240,9 @@ impl KeptFaceCaches {
         let mut services = BrepFaceServices::with_edit(brep, caches);
         let res = f(&mut services);
         let caches = services.into_caches();
+        // (`built_before` is sorted, as in `solve_mutable_brep_point_kept`)
         let built = built_faces(&caches)
-            .filter(|face| !built_before.contains(face))
+            .filter(|face| built_before.binary_search(face).is_err())
             .count();
         self.put(&key, caches, built);
         res
