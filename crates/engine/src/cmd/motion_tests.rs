@@ -7396,6 +7396,149 @@ fn explode_show_keeps_a_move_equal_to_a_saved_views() {
     assert_eq!(s.pending_moves, moved);
 }
 
+/// #33064: refusing a sweep or interference check past the 256-body cap reports the total,
+/// largest-first per-member counts and limit, and only tells the caller to list `occurrences`
+/// when `occurrences` was not given.
+#[test]
+fn contact_sweep_too_many_bodies_reports_counts_limit_and_advice() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 400, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Rail"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [10, 5, 20], "operation": "new", "body_name": "BaseCube"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["BaseCube"], "dir1": [1, 0, 0], "count1": 16, "spacing1": 5, "dir2": [0, 1, 0], "count2": 10, "spacing2": 5}),
+    );
+
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Carriage"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 100], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [2, 2, 120], "operation": "new", "body_name": "CarriageCube"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["CarriageCube"], "dir1": [1, 0, 0], "count1": 10, "spacing1": 3, "dir2": [0, 1, 0], "count2": 10, "spacing2": 3}),
+    );
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    assert_eq!(s.model.state().bodies.len(), 262);
+
+    run(
+        &mut s,
+        "joint.create",
+        json!({
+            "type": "slider",
+            "name": "X",
+            "a": {"occurrence": "Base:1", "point": [0, 0, 0], "z": [1, 0, 0]},
+            "b": {"occurrence": "Carriage:1", "point": [0, 0, 100], "z": [1, 0, 0]}
+        }),
+    );
+    run(&mut s, "motion.study", json!({"name": "Slide", "steps": 4, "keys": [{"joint": "X", "points": [[0, 0], [4, 50]]}]}));
+
+    let expected_counts = "too many bodies for a contact sweep: 262 (Base:1: 161, Carriage:1: 101), at most 256";
+
+    // Explicit `occurrences` + `against`: counts largest first, limit, and advice about narrowing them (not "list the `occurrences`").
+    let with_against = s
+        .execute("joint.sweep", &json!({"joint": "X", "from": 0, "to": 50, "step": 5, "occurrences": ["Carriage:1"], "against": ["Base:1"]}))
+        .unwrap_err()
+        .to_string();
+    assert!(with_against.contains(expected_counts), "{with_against}");
+    assert!(!with_against.contains("list the `occurrences`"), "{with_against}");
+    assert!(with_against.contains("(list fewer or smaller parts in `occurrences` or `against`)"), "{with_against}");
+
+    // Explicit `occurrences` without `against`: advises narrowing `occurrences`.
+    let with_occurrences = s
+        .execute("joint.sweep", &json!({"joint": "X", "from": 0, "to": 50, "step": 5, "occurrences": ["Carriage:1", "Base:1"]}))
+        .unwrap_err()
+        .to_string();
+    assert!(with_occurrences.contains(expected_counts), "{with_occurrences}");
+    assert!(!with_occurrences.contains("list the `occurrences`"), "{with_occurrences}");
+    assert!(with_occurrences.contains("(list fewer or smaller parts in `occurrences`)"), "{with_occurrences}");
+
+    // Omitted `occurrences`: keeps the "list the `occurrences`" advice alongside the counts and limit.
+    let without_occurrences = s.execute("joint.sweep", &json!({"joint": "X", "from": 0, "to": 50, "step": 5})).unwrap_err().to_string();
+    assert!(without_occurrences.contains(expected_counts), "{without_occurrences}");
+    assert!(without_occurrences.contains("(check fewer parts: list the `occurrences`)"), "{without_occurrences}");
+
+    // `joint.find_limits` and `motion.interference` share `checked_pairs` and format the refusal the same way.
+    let find_limits =
+        s.execute("joint.find_limits", &json!({"joint": "X", "occurrences": ["Carriage:1"], "against": ["Base:1"]})).unwrap_err().to_string();
+    assert!(find_limits.contains(expected_counts), "{find_limits}");
+    assert!(!find_limits.contains("list the `occurrences`"), "{find_limits}");
+    assert!(find_limits.contains("(list fewer or smaller parts in `occurrences` or `against`)"), "{find_limits}");
+
+    let interf_given =
+        s.execute("motion.interference", &json!({"study": "Slide", "occurrences": ["Carriage:1"], "against": ["Base:1"]})).unwrap_err().to_string();
+    assert!(interf_given.contains(expected_counts), "{interf_given}");
+    assert!(!interf_given.contains("list the `occurrences`"), "{interf_given}");
+    assert!(interf_given.contains("(list fewer or smaller parts in `occurrences` or `against`)"), "{interf_given}");
+
+    let interf_all = s.execute("motion.interference", &json!({"study": "Slide"})).unwrap_err().to_string();
+    assert!(interf_all.contains(expected_counts), "{interf_all}");
+    assert!(interf_all.contains("(check fewer parts: list the `occurrences`)"), "{interf_all}");
+}
+
+/// #33064: when more than five members contribute past the 256-body cap, only the five largest
+/// are named followed by a summary, `route.check` reports the same breakdown, and a listed subset
+/// within the cap is still accepted.
+#[test]
+fn contact_sweep_too_many_bodies_truncates_many_members_and_accepts_within_limit() {
+    let mut s = Session::default();
+    let specs = [("P1", 30), ("P2", 50), ("P3", 40), ("P4", 35), ("P5", 45), ("P6", 60), ("P7", 20)];
+    for (idx, (name, count)) in specs.iter().enumerate() {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": idx == 0}));
+        let y = (idx as i64) * 200;
+        let seed = format!("{name}Seed");
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [0, y, 0], "body_name": seed}));
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies": [seed], "dir1": [1, 0, 0], "count1": count, "spacing1": 5}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    assert_eq!(s.model.state().bodies.len(), 280);
+
+    run(
+        &mut s,
+        "joint.create",
+        json!({
+            "type": "slider",
+            "name": "Slide",
+            "a": {"occurrence": "P1:1", "point": [0, 0, 0], "z": [1, 0, 0]},
+            "b": {"occurrence": "P2:1", "point": [0, 200, 0], "z": [1, 0, 0]}
+        }),
+    );
+
+    let err = s.execute("joint.sweep", &json!({"joint": "Slide", "from": 0, "to": 10, "step": 5})).unwrap_err().to_string();
+    assert!(
+        err.contains("too many bodies for a contact sweep: 280 (P6:1: 60, P2:1: 50, P5:1: 45, P3:1: 40, P4:1: 35, ... (+2 more)), at most 256"),
+        "{err}"
+    );
+    assert!(err.contains("(check fewer parts: list the `occurrences`)"), "{err}");
+
+    let route_err = s
+        .execute(
+            "route.check",
+            &json!({
+                "anchors": [{"occurrence": "P1:1", "point": [0, 0, 10]}, {"occurrence": "P2:1", "point": [0, 200, 10]}],
+                "od": 4,
+                "against": ["P1:1", "P2:1", "P3:1", "P4:1", "P5:1", "P6:1", "P7:1"],
+                "joint": "Slide",
+                "from": 0,
+                "to": 10,
+                "samples": 2
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        route_err.contains("too many bodies for a route check: 280 (P6:1: 60, P2:1: 50, P5:1: 45, P3:1: 40, P4:1: 35, ... (+2 more)), at most 256"),
+        "{route_err}"
+    );
+
+    // Listing a subset within the 256-body cap (50 + 30 = 80 bodies) still succeeds.
+    let ok = run(&mut s, "joint.sweep", json!({"joint": "Slide", "from": 0, "to": 10, "step": 5, "occurrences": ["P2:1"], "against": ["P1:1"]}));
+    assert!(ok["stopped_at"].is_null(), "{ok}");
+}
+
 /// #26898: a view is still reported as shown beside a move not captured yet (#32484), and Undo
 /// reports the view whose placements it brings back.
 #[test]

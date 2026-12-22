@@ -407,10 +407,15 @@ pub(super) fn checked_pairs(s: &Session, p: &Value, cmd: &str) -> Result<Contact
         }
         (None, false) => everything(),
     };
+    let advice = match (p.get("occurrences").is_some(), against.is_some()) {
+        (false, _) => "check fewer parts: list the `occurrences`",
+        (true, true) => "list fewer or smaller parts in `occurrences` or `against`",
+        (true, false) => "list fewer or smaller parts in `occurrences`",
+    };
     let mut geometry = ContactGeometry::of_sets(s, &sets).map_err(|e| match e {
         // Already says what to change on the body it names.
         EngineError::BadParams { msg, .. } if msg.contains(TOO_FINELY_MESHED) => bad(cmd, msg),
-        EngineError::BadParams { msg, .. } => bad(cmd, format!("{msg} (check fewer parts: list the `occurrences`)")),
+        EngineError::BadParams { msg, .. } => bad(cmd, format!("{msg} ({advice})")),
         e => e,
     })?;
     if let Some((a, b)) = &crossing {
