@@ -1068,7 +1068,8 @@ pub fn boundary_distance(k: &Kernel, a: &mut Brep, b: &mut Brep, width: f64) -> 
 /// Bracket the minimum distance between the solids, including their interiors. A solid
 /// inside the other has zero gap, with the same material point returned for both.
 /// A decided gap has absolute width at most `width` in model units. `No` proves that
-/// the solids are farther apart than `cutoff`, up to the rounding of the distance.
+/// the solids are farther apart than `cutoff`. Within the rounding allowance at the
+/// inclusive cutoff, `Yes` can enclose a gap on either side of it.
 ///
 /// # Errors
 /// Invalid width or cutoff, or failures preparing, classifying or measuring the faces.
@@ -1103,11 +1104,17 @@ pub fn solid_gap(
     // At the inclusive cutoff include the error allowance of distance_up. The
     // coordinate sum and the distance each contribute at most six times scale,
     // multiplied by gamma(5). Gamma(64) covers those terms and their rounding.
-    let limit = cutoff + gamma(64) * scale;
+    let limit = if cutoff.is_finite() {
+        round_up(cutoff + (gamma(64) * scale).min(width * 0.125))
+    } else {
+        cutoff
+    };
     let origin = box_pair_origin(a_box, b_box);
     let pa = Prepared::prepare(k, a, origin, false, Some(CALL))?;
     let pb = Prepared::prepare(k, b, origin, false, Some(CALL))?;
-    let stop = |lower: f64, upper: f64| lower > limit || (upper <= limit && upper <= lower + width);
+    let stop = |lower: f64, upper: f64| {
+        lower > cutoff || (upper.is_finite() && upper <= limit && round_up(upper - lower) <= width)
+    };
     let (lower, upper, witness, done) = bracket(k, a, &pa, b, &pb, limit, MAX_PAIRS, &stop)?;
     if lower > 0.0
         && boxes_apart(
@@ -1134,7 +1141,7 @@ pub fn solid_gap(
     }
     let verdict = if !done {
         Verdict::Undecided
-    } else if lower > limit {
+    } else if lower > cutoff {
         Verdict::No
     } else {
         Verdict::Yes

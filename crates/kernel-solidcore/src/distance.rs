@@ -850,13 +850,12 @@ pub fn solid_gap_at(
             Err(solidcore_ops::Error::Cancelled) => return Err(KernelError::Stopped("gap measurement cancelled".into())),
             Err(e) => return Err(failed(&e)),
         };
-        if gap.witness.is_none() {
-            return Ok(BodyGap::WorkLimit);
+        match placement.answer(gap) {
+            Ok(Some((distance, at))) => Ok(BodyGap::Within { distance, at: at.map(Vec3::from) }),
+            Ok(None) => Ok(BodyGap::Apart),
+            Err(solidcore_ops::Error::ContactUndecided { .. }) => Ok(BodyGap::WorkLimit),
+            Err(e) => Err(failed(&e)),
         }
-        Ok(match placement.answer(gap) {
-            Some((distance, at)) => BodyGap::Within { distance, at: at.map(Vec3::from) },
-            None => BodyGap::Apart,
-        })
     })
 }
 

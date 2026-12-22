@@ -103,7 +103,11 @@ impl GapPlacement {
     }
 
     /// Read the local gap at the world cutoff and restore its world witness points.
-    pub fn answer(&self, gap: Gap) -> Option<(f64, [[f64; 3]; 2])> {
+    /// A gap straddling the cutoff within the rounding allowance is reported at the cutoff.
+    ///
+    /// # Errors
+    /// The gap is undecided if its witness is absent or the world bracket is too wide.
+    pub fn answer(&self, gap: Gap) -> Result<Option<(f64, [[f64; 3]; 2])>> {
         let bound = Interval {
             lo: gap.lower,
             hi: gap.upper,
@@ -116,19 +120,28 @@ impl GapPlacement {
         } else {
             bound
         };
-        let at = gap.witness?;
         if bound.lo > self.world_cutoff {
-            return None;
+            return Ok(None);
         }
+        let Some(at) = gap
+            .witness
+            .filter(|_| round_up(bound.hi - bound.lo) <= self.precision)
+        else {
+            return Err(Error::ContactUndecided {
+                other: 0,
+                lower: bound.lo,
+                upper: bound.hi,
+            });
+        };
         let distance = if bound.lo <= 0.0 && bound.hi <= self.precision {
             0.0
         } else {
             bound.hi.min(self.world_cutoff)
         };
-        Some((
+        Ok(Some((
             distance,
             at.map(|point| translated_point(point, self.origin)),
-        ))
+        )))
     }
 }
 
