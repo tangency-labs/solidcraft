@@ -379,8 +379,12 @@ struct Reader {
     unreadable: HashMap<u64, Option<String>>,
     /// The tessellated solids and shells that only show an exact body the file gives too: they
     /// keep their place among the part's bodies, as an unreadable one does, and are not imported
-    /// a second time as a mesh.
-    shown_exactly: HashSet<u64>,
+    /// a second time as a mesh. Each with the items that body may be read as: once every other
+    /// solid is converted and none of them gave a body, the triangles come in after all
+    /// ([`Reader::plan_fallbacks`]).
+    shown_exactly: HashMap<u64, Vec<u64>>,
+    /// The planned solid each one planned again stands for: its body goes in that one's place.
+    again: HashMap<usize, usize>,
     /// Items the file converts exactly once (see `index`): keeping their parts would hold a
     /// second copy of the whole import for nothing.
     once: HashSet<u64>,
@@ -471,7 +475,8 @@ impl Reader {
             rep_owner: HashMap::new(),
             walk_owner: None,
             unreadable: HashMap::new(),
-            shown_exactly: HashSet::new(),
+            shown_exactly: HashMap::new(),
+            again: HashMap::new(),
             once: HashSet::new(),
             shown: HashMap::new(),
             uses: HashMap::new(),
@@ -652,7 +657,7 @@ impl Reader {
         }
         self.solid_items = solid_items;
         self.shown_exactly = tessellated::shown_exactly(ex, &faced, item_reps.keys().copied()).into_iter().collect();
-        self.unreadable.extend(self.shown_exactly.iter().map(|item| (*item, None)));
+        self.unreadable.extend(self.shown_exactly.keys().map(|item| (*item, None)));
         // An INVISIBILITY record names styled items, representations or layers; a representation
         // hides every item it lists, including the representations it is linked to, and a layer
         // (PRESENTATION_LAYER_ASSIGNMENT) every item assigned to it.
@@ -1249,8 +1254,31 @@ impl Reader {
         self.convert_window(single, None)
     }
 
+    /// Plan the tessellations whose exact body gave none, each instance of them again: the
+    /// triangles are then all there is of the part. Whether there is any; only once for each.
+    fn plan_fallbacks(&mut self) -> bool {
+        let read: HashSet<u64> = self.bodies.iter().map(|b| b.source_item).collect();
+        let lost: HashSet<u64> =
+            self.shown_exactly.iter().filter(|(_, by)| !by.iter().any(|item| read.contains(item))).map(|(item, _)| *item).collect();
+        self.shown_exactly.retain(|item, _| !lost.contains(item));
+        self.unreadable.retain(|item, _| !lost.contains(item));
+        let again: Vec<(usize, Planned)> = self
+            .plan
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| lost.contains(&p.item))
+            .map(|(i, p)| (i, Planned { item: p.item, units: p.units, batch: p.batch }))
+            .collect();
+        let any = !again.is_empty();
+        for (i, planned) in again {
+            self.again.insert(self.plan.len(), i);
+            self.plan.push(planned);
+        }
+        any
+    }
+
     fn convert_window(&mut self, single: bool, mut queue: Option<&mut parallel::Queue>) -> bool {
-        if self.converted >= self.plan.len() {
+        if self.converted >= self.plan.len() && !self.plan_fallbacks() {
             return false;
         }
         if self.stop() {
@@ -1374,7 +1402,7 @@ impl Reader {
                             format!("solid '{name}': {missing} face(s) could not be meshed and are not shown"),
                         );
                     }
-                    if let Some(slot) = self.made.get_mut(i) {
+                    if let Some(slot) = self.made.get_mut(self.again.get(&i).copied().unwrap_or(i)) {
                         *slot = Some(self.bodies.len());
                     }
                     let color = self.colors.get(&item).copied();
@@ -1465,7 +1493,7 @@ impl Reader {
     /// The warnings (worded as `warnings`, in their order) by kind and part, and how many of the
     /// file's parts came in as closed solids.
     fn report(&self, warnings: &[String], single_root: bool) -> ImportReport {
-        let parts = self.plan.iter().map(|p| p.item).filter(|i| !self.shown_exactly.contains(i)).collect::<HashSet<_>>().len();
+        let parts = self.plan.iter().map(|p| p.item).filter(|i| !self.shown_exactly.contains_key(i)).collect::<HashSet<_>>().len();
         let solids = self.bodies.iter().filter(|b| b.closed && b.refused.is_none()).map(|b| b.source_item).collect::<HashSet<_>>().len();
         // The products holding each part, at every place the file puts it (each once, in order).
         let mut paths: HashMap<u64, Vec<&[String]>> = HashMap::new();
@@ -1732,7 +1760,7 @@ impl Reader {
                     .zip(items)
                     .filter(|(b, _)| !self.bodies.get(**b).is_some_and(|b| b.hidden))
                     .map(|(b, item)| PartItem { item, body: Some(*b) });
-                let left_out = left_out.iter().filter(|l| !self.shown_exactly.contains(&l.item));
+                let left_out = left_out.iter().filter(|l| !self.shown_exactly.contains_key(&l.item));
                 let items = shown.chain(left_out.map(|l| PartItem { item: l.item, body: None })).collect();
                 Part { definition: *pd, name: self.given_product_name(*pd).unwrap_or_default(), assembly: *assembly, items }
             })

@@ -54,32 +54,48 @@ pub fn is_faced(e: &Entity) -> bool {
     matches!(e.name(), "TESSELLATED_SOLID" | "TESSELLATED_SHELL")
 }
 
-/// Those of `tessellated` (solids and shells) that only show an exact body the file gives too: the
-/// B-rep they or one of their faces are linked to is part of one of the `listed` representation
-/// items.
-pub fn shown_exactly(ex: &Exchange, tessellated: &[u64], listed: impl Iterator<Item = u64>) -> Vec<u64> {
+/// Those of `tessellated` (solids and shells) that only show an exact body the file gives too:
+/// they, or every one of their faces, are linked to B-rep of the `listed` representation items.
+/// Each with those bodies and their shells, any of which may be the item a body is read as: where
+/// none of them gives a body, the triangles are all there is of the part.
+pub fn shown_exactly(ex: &Exchange, tessellated: &[u64], listed: impl Iterator<Item = u64>) -> Vec<(u64, Vec<u64>)> {
     if tessellated.is_empty() {
         return Vec::new();
     }
-    // The listed bodies with their shells and faces.
-    let mut exact = HashSet::new();
-    let mut queue: Vec<u64> = listed.filter(|id| ex.get(*id).is_some_and(|e| topology::is_solid_item(e.name()))).collect();
-    while let Some(id) = queue.pop() {
-        let Some(e) = ex.get(id) else { continue };
-        if !exact.insert(id) || !(topology::is_solid_item(e.name()) || e.name().ends_with("_SHELL")) {
-            continue;
-        }
-        for p in e.params() {
-            queue.extend(p.as_ref_id());
-            queue.extend(p.as_list().unwrap_or_default().iter().filter_map(Param::as_ref_id));
+    // The listed body each solid, shell and face is of, and each body's solid and shells.
+    let mut body_of: HashMap<u64, u64> = HashMap::new();
+    let mut bodies: HashMap<u64, Vec<u64>> = HashMap::new();
+    for body in listed.filter(|id| ex.get(*id).is_some_and(|e| topology::is_solid_item(e.name()))) {
+        let mut queue = vec![body];
+        while let Some(id) = queue.pop() {
+            let Some(e) = ex.get(id) else { continue };
+            if body_of.contains_key(&id) {
+                continue;
+            }
+            body_of.insert(id, body);
+            if !(topology::is_solid_item(e.name()) || e.name().ends_with("_SHELL")) {
+                continue;
+            }
+            bodies.entry(body).or_default().push(id);
+            for p in e.params() {
+                queue.extend(p.as_ref_id());
+                queue.extend(p.as_list().unwrap_or_default().iter().filter_map(Param::as_ref_id));
+            }
         }
     }
-    let linked = |e: &Entity, at: usize| e.params().get(at).and_then(Param::as_ref_id).is_some_and(|id| exact.contains(&id));
-    let shows = |e: &Entity| {
-        let faces = e.params().get(1).and_then(Param::as_list).unwrap_or_default();
-        linked(e, 2) || faces.iter().filter_map(Param::as_ref_id).filter_map(|id| ex.get(id)).any(|f| is_piece(f) && linked(f, 4))
+    let linked = |e: &Entity, at: usize| e.params().get(at).and_then(Param::as_ref_id).and_then(|id| body_of.get(&id).copied());
+    let shows = |e: &Entity| -> Option<Vec<u64>> {
+        if let Some(body) = linked(e, 2) {
+            return bodies.get(&body).cloned();
+        }
+        // A face without a link is shown by nothing else, so the whole item comes in for it.
+        let pieces = e.params().get(1).and_then(Param::as_list).unwrap_or_default().iter().map(|p| p.as_ref_id().and_then(|id| ex.get(id)));
+        let faces = pieces.filter(|f| f.is_none_or(|f| !(f.name().ends_with("_EDGE") || f.name().ends_with("_VERTEX"))));
+        let of: Option<HashSet<u64>> = faces.map(|f| linked(f?, 4)).collect();
+        let shown: Vec<u64> = of?.iter().filter_map(|body| bodies.get(body)).flatten().copied().collect();
+        (!shown.is_empty()).then_some(shown)
     };
-    tessellated.iter().copied().filter(|id| ex.get(*id).is_some_and(shows)).collect()
+    tessellated.iter().filter_map(|id| Some((*id, shows(ex.get(*id)?)?))).collect()
 }
 
 /// The triangles of tessellated item `id`, its coordinates in file units scaled by `len`

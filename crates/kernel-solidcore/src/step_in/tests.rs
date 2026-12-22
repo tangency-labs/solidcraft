@@ -3404,6 +3404,30 @@ fn ap242_tessellation_of_an_exact_solid_is_not_imported_twice() {
     let apart = both(BOX_SOLID);
     assert_eq!(apart.bodies.len(), 2);
     assert_eq!(apart.bodies.iter().filter(|b| b.body.is_mesh()).count(), 1);
+    // Only one of the three faces is linked: the other two would be lost with the item.
+    let text = tessellated_plate(MILLIMETRES, BOX_SOLID).replace(TAIL, &format!("{}{exact}{TAIL}", cube_entities()));
+    let face =
+        text.replace("#782=COMPLEX_TRIANGULATED_FACE('',#780,4,((0.,0.,-1.)),$", "#782=COMPLEX_TRIANGULATED_FACE('',#780,4,((0.,0.,-1.)),#411");
+    assert_ne!(face, text);
+    assert_eq!(step_import(&face).unwrap().bodies.len(), 2);
+}
+
+/// Where the exact solid a tessellation is linked to cannot be read, the triangles come in, in the
+/// part's place and with the exact solid's warning. With one worker and with several.
+#[test]
+fn ap242_tessellation_stands_in_for_an_exact_solid_that_cannot_be_read() {
+    let exact = "#101=MANIFOLD_SOLID_BREP('',#102);\n#102=CLOSED_SHELL('',());\n\
+        #60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    let text = tessellated_plate(MILLIMETRES, "TESSELLATED_SOLID('',(#781,#782,#783),#101)").replace(TAIL, &format!("{exact}{TAIL}"));
+    for workers in [1, 8] {
+        let imp = step_import_with_workers(&text, workers).unwrap();
+        assert_eq!(imp.bodies.len(), 1);
+        assert!(imp.bodies[0].body.is_mesh() && imp.bodies[0].closed);
+        assert_eq!((imp.bodies[0].name.as_str(), imp.bodies[0].source_item), ("Plate", 770));
+        assert!(rel(measure(&imp.bodies[0].body).unwrap().volume, 6.0) < 1e-12);
+        assert_eq!(imp.tree[0].bodies, [0]);
+        assert!(imp.warnings.iter().any(|w| w.contains("not imported")), "{:?}", imp.warnings);
+    }
 }
 
 #[test]

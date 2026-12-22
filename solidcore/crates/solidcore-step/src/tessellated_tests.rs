@@ -115,21 +115,34 @@ fn edges_and_vertices_are_not_faces_left_out() {
     assert_eq!((t.triangles.len(), t.left_out.len()), (12, 0));
 }
 
-/// A tessellation shows an exact body when it, or one of its faces, is linked to a B-rep that a
-/// representation of the file lists.
+/// A tessellation shows an exact body when it, or every one of its faces, is linked to a B-rep
+/// that a representation of the file lists. It names that body's solid and shell.
 #[test]
 fn a_tessellation_linked_to_a_listed_solid_shows_it() {
     let brep = "#20=MANIFOLD_SOLID_BREP('',#21);\n#21=CLOSED_SHELL('',(#22));\n#22=ADVANCED_FACE('',(),#23,.T.);\n#23=PLANE('',#24);\n";
-    let shows = |text: &str, listed: &[u64]| !shown_exactly(&file(&(text.to_string() + brep)), &[1], listed.iter().copied()).is_empty();
+    let shows = |text: &str, listed: &[u64]| match shown_exactly(&file(&(text.to_string() + brep)), &[1], listed.iter().copied()).as_slice() {
+        [] => false,
+        [(1, by)] => {
+            assert_eq!(by, &[20, 21]);
+            true
+        }
+        other => panic!("{other:?}"),
+    };
     let solid = BOX.replace("(#11,#12,#13),$", "(#11,#12,#13),#20");
     let shell = BOX.replace("SOLID('',(#11,#12,#13),$", "SHELL('',(#11,#12,#13),#21");
-    let face = BOX.replace("#11=COMPLEX_TRIANGULATED_FACE('',#10,8,(),$", "#11=COMPLEX_TRIANGULATED_FACE('',#10,8,(),#22");
-    for text in [&solid, &shell, &face] {
+    let one_face = BOX.replace("#11=COMPLEX_TRIANGULATED_FACE('',#10,8,(),$", "#11=COMPLEX_TRIANGULATED_FACE('',#10,8,(),#22");
+    // The two faces without a link are in no exact body: nothing of the item is left out.
+    assert!(!shows(&one_face, &[20]));
+    let faces = one_face
+        .replace(",$,(3,4,2,1)", ",#22,(3,4,2,1)")
+        .replace("#13=COMPLEX_TRIANGULATED_FACE('',#10,8,(),$", "#13=COMPLEX_TRIANGULATED_FACE('',#10,8,(),#22");
+    assert_eq!(faces.matches(",#22,").count(), 3, "{faces}");
+    for text in [&solid, &shell, &faces] {
         assert!(shows(text, &[20]), "{text}");
         // The B-rep is in no representation, so only the triangles come in.
         assert!(!shows(text, &[]), "{text}");
     }
     assert!(!shows(BOX, &[20]));
     // A face linked to a surface alone has no exact body.
-    assert!(!shows(&face.replace("#22,(),((5", "#23,(),((5"), &[20]));
+    assert!(!shows(&faces.replace("#22,(),((5", "#23,(),((5"), &[20]));
 }
