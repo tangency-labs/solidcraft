@@ -16,9 +16,10 @@
 //!   them, so any kernel takes any body.
 //! - **Configuration:** the kernel runs with the opt-in fixes the application names
 //!   ([`set_fixes`], by `UpstreamFixes` flag name); which ones is the application's choice, never
-//!   ops'. Everything else about the kernel (its tolerances, context, caches) is the kernel's
-//!   default: ops offers no way to change it, so every kernel the session makes is configured
-//!   alike ([`fresh`]). Each call takes them as it starts. A thread may name its own
+//!   ops'. One that names none runs with none, or in a build with the feature `all-fixes` with
+//!   every one from its first call on. Everything else about the kernel (its tolerances,
+//!   context, caches) is the kernel's default: ops offers no way to change it, so every kernel
+//!   the session makes is configured alike ([`fresh`]). Each call takes them as it starts. A thread may name its own
 //!   ([`set_thread_fixes`]), so tests with different fixes run side by side without racing
 //!   (#2983).
 //! - **Panics:** a panic inside a call is caught; the call's kernel, which it may have left
@@ -47,7 +48,7 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
-use solidcore::kernel::{CancelToken, Kernel, KernelOptions, UpstreamFixes};
+use solidcore::kernel::{CancelToken, ContactReadings, Kernel, KernelOptions, UpstreamFixes};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::BrepEdit;
@@ -220,6 +221,48 @@ pub fn certifies() -> bool {
     CERTIFY.with(Cell::get)
 }
 
+/// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]),
+/// putting back the thread's own after it, also when `f` panics.
+fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
+    struct Restore(ContactReadings);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONTACTS.with(|c| c.replace(std::mem::take(&mut self.0)));
+        }
+    }
+    let _restore = Restore(CONTACTS.with(|c| c.replace(readings)));
+    f()
+}
+
+/// `attempt`, an operation whose booleans may fail because an intersection took a narrow strip
+/// where two surfaces coincide for a line along which they touch, or the other way round
+/// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480). Near the tolerance
+/// the two cannot always be told apart, so where the first answer does not stand (`stands`) and
+/// some contact was in doubt, the operation runs again with every such contact read the other
+/// way. The first answer that stands is returned, and the first of all where none does, with
+/// its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
+///
+/// `stands` is asked of an answer only where a contact was in doubt. It is to be `true` for
+/// stopped work, which is then passed on and not tried again.
+pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let readings = ContactReadings::default();
+    let first = reading_contacts(readings.clone(), &mut attempt);
+    let mut others = readings.others().peekable();
+    if others.peek().is_none() || stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    for other in others {
+        let answer = reading_contacts(ContactReadings::by(other), &mut attempt);
+        if stands(&answer) {
+            return answer;
+        }
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
 /// The names of the fixes the kernel runs with now.
 #[must_use]
 pub fn fixes() -> Vec<&'static str> {
@@ -237,7 +280,20 @@ fn current_fixes() -> UpstreamFixes {
     FIXES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .unwrap_or_default()
+        .unwrap_or_else(unnamed_fixes)
+}
+
+/// The fixes of a process that has named none: every one of them in a build with the feature
+/// `all-fixes`, none without it. An application whose choice is all of them turns the feature on,
+/// so that its first call runs with them as every later one does: named by a call
+/// ([`set_fixes`]) they reach only the calls after it, and the same operation came out
+/// differently before and after.
+fn unnamed_fixes() -> UpstreamFixes {
+    if cfg!(feature = "all-fixes") {
+        UpstreamFixes::all()
+    } else {
+        UpstreamFixes::default()
+    }
 }
 
 /// Installs the failure callback (`None` removes it). It runs with no lock held; a call to ops
@@ -323,6 +379,7 @@ where
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let (fixes, certify) = (current_fixes(), certifies());
+    let contacts = CONTACTS.with(|c| c.borrow().clone());
     let (fuel, token) = (crate::fuel::current(), crate::cancel::current());
     let run_loop = || loop {
         if stop.load(Ordering::Acquire) {
@@ -346,9 +403,11 @@ where
     let as_caller = || {
         with_thread_fixes(fixes, || {
             certifying(certify, || {
-                crate::fuel::within(fuel, || match &token {
-                    Some(t) => crate::cancel::within(t, run_loop),
-                    None => run_loop(),
+                reading_contacts(contacts.clone(), || {
+                    crate::fuel::within(fuel, || match &token {
+                        Some(t) => crate::cancel::within(t, run_loop),
+                        None => run_loop(),
+                    });
                 });
             });
         });
@@ -482,6 +541,7 @@ where
         let cancel = k.cancel.clone();
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
+        let contacts = k.contact_readings().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
         let memos = k.shared_memos();
         let call = CURRENT.with(Cell::get);
@@ -517,6 +577,7 @@ where
                 let stop = &stop;
                 let memos = &memos;
                 let cancel = cancel.clone();
+                let contacts = contacts.clone();
                 handles.push(scope.spawn(move || {
                     CURRENT.with(|c| c.set(call));
                     IN_CALL.with(|d| d.set(1));
@@ -528,6 +589,7 @@ where
                     wk.cancel.clone_from(&cancel);
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
+                    wk.set_contact_readings(contacts);
                     #[cfg(test)]
                     let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
                     run_loop(&mut wk);
@@ -612,6 +674,9 @@ thread_local! {
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
     /// This thread's "Certify geometry" ([`certifying`]).
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
+    /// How this thread's calls read contacts ([`settling_contacts`]).
+    static CONTACTS: std::cell::RefCell<ContactReadings> =
+        std::cell::RefCell::new(ContactReadings::default());
     /// How many kernel calls this thread is inside: a panic now is caught ([`run_on`]).
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
     /// Whether this thread is running the failure callback.
@@ -694,6 +759,18 @@ pub(crate) type Note = Option<(u16, &'static str, ErrorClass, &'static str)>;
 /// The note of the call running on this thread, to put back with [`note_back`].
 pub(crate) fn note() -> Note {
     NOTED.try_with(Cell::get).ok().flatten()
+}
+
+/// The failure code this thread holds for [`take_failure_code`], kept: an attempt that may
+/// fail on calls of its own takes it before, and puts it back with [`code_back`] where it gives
+/// up, so the code stays the failure the caller is answered with.
+pub(crate) fn code_now() -> Option<FailureCode> {
+    CODE.with(Cell::get)
+}
+
+/// Puts back a code taken with [`code_now`], forgetting any set since.
+pub(crate) fn code_back(c: Option<FailureCode>) {
+    CODE.with(|cell| cell.set(c));
 }
 
 /// Puts back a note taken with [`note`], forgetting what was noted since.
@@ -985,6 +1062,7 @@ fn run_with<T: Answer>(
     start_clean(&mut k);
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
+    k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
     let tank = crate::fuel::limit(call).map(CancelToken::with_fuel);

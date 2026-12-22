@@ -82,7 +82,7 @@ struct ResolvedContributor {
 
 impl ResolvedContributor {
     fn effective_mean(&self) -> f64 {
-        self.sign * self.dim_mid + self.coat_shift
+        self.sign * self.dim_mid + self.coat_shift + 0.0
     }
 
     fn worst_case_half_band(&self) -> f64 {
@@ -304,7 +304,7 @@ fn resolve_contributor(
             if !t.is_finite() || t < 0.0 {
                 return Err(bad(CMD, format!("contributors[{idx}] (`{label}`): `tolerance` must be finite and >= 0")));
             }
-            (t, -t)
+            (t, 0.0 - t)
         }
         (None, plus_opt, minus_opt) => {
             let plus = plus_opt.unwrap_or(0.0);
@@ -360,10 +360,11 @@ fn resolve_contributor(
     let dim_sigma = std_dev_from_half_band(dim_half, distribution, sigma_level);
 
     let coat_mag = f64::from(coating_surfaces) * coating_thickness;
+    // `+ 0.0` turns a negative zero (no coating, or a zero dimension times a negative sign) into a plain zero.
     let coat_shift = match coating_effect {
         CoatingEffect::ReduceClearance => -sign.abs() * coat_mag,
         CoatingEffect::AddToDimension => sign * coat_mag,
-    };
+    } + 0.0;
     let coat_half = sign.abs() * f64::from(coating_surfaces) * coating_tolerance;
     let coat_sigma = std_dev_from_half_band(coat_half, distribution, sigma_level);
 
