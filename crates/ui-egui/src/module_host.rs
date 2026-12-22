@@ -283,6 +283,11 @@ impl SolveApp {
         input: bool,
     ) {
         use crate::ui_intent::Module;
+        // A view window's closed box is not the one an agent reads: that would hide an open box
+        // in another window.
+        if self.view_windows.is_child() && !self.ui.palette_open {
+            return;
+        }
         self.module_presentation.search_painted = Some((ctx.cumulative_frame_nr(), self.session.uid));
         let closed = (!self.ui.palette_open).then_some(self.sbox.query_revision);
         if closed.is_some() && self.module_presentation.closed_search_revision == closed && self.module_presentation.search.is_some() {

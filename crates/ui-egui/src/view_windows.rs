@@ -82,6 +82,8 @@ struct Host {
     view_placement: Option<(u64, u64)>,
     menu: crate::context_menu::MenuState,
     preview: crate::preview::PreviewState,
+    /// This window's Search commands box.
+    search: crate::shortcut_box::WindowSearch,
     panels: crate::panel_runtime::PopOutPanels,
     ribbon_reveal: crate::ui_kit::reveal::State,
     ribbon_focus_pending: bool,
@@ -1666,6 +1668,7 @@ impl Host {
             view_placement: None,
             menu: Default::default(),
             preview: Default::default(),
+            search: Default::default(),
             panels: Default::default(),
             ribbon_reveal: Default::default(),
             ribbon_focus_pending: false,
@@ -1834,6 +1837,7 @@ impl Host {
         std::mem::swap(&mut app.docs.view_placement, &mut self.view_placement);
         std::mem::swap(&mut app.menu, &mut self.menu);
         std::mem::swap(&mut app.preview, &mut self.preview);
+        self.search.swap(app);
     }
 }
 

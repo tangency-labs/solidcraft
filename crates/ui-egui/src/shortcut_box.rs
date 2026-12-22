@@ -111,6 +111,37 @@ fn end_preview(app: &mut SolveApp) {
     }
 }
 
+/// The search box of one window while another window is drawn: open or closed, and what is typed
+/// in it. The recent and pinned commands belong to the app.
+#[derive(Default)]
+pub(crate) struct WindowSearch {
+    open: bool,
+    at: Option<Pos2>,
+    index: usize,
+    text: String,
+    query_revision: u64,
+    focus: bool,
+    closing_text: String,
+    moved: bool,
+    reveal: Option<Reveal>,
+}
+
+impl WindowSearch {
+    /// Exchanges the app's current search box with this window's.
+    pub(crate) fn swap(&mut self, app: &mut SolveApp) {
+        use std::mem::swap;
+        swap(&mut app.ui.palette_open, &mut self.open);
+        swap(&mut app.sbox.at, &mut self.at);
+        swap(&mut app.sbox.index, &mut self.index);
+        swap(&mut app.sbox.text, &mut self.text);
+        swap(&mut app.sbox.query_revision, &mut self.query_revision);
+        swap(&mut app.sbox.focus, &mut self.focus);
+        swap(&mut app.sbox.closing_text, &mut self.closing_text);
+        swap(&mut app.sbox.moved, &mut self.moved);
+        swap(&mut app.sbox.reveal, &mut self.reveal);
+    }
+}
+
 impl ShortcutBox {
     pub(crate) fn set_query(&mut self, query: String) {
         if query != self.text {
@@ -366,15 +397,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let open = app.ui.palette_open;
     // Respect egui's instant/reduced animation policy, with a 120 ms upper bound.
     let progress = ctx.animate_bool_with_time_and_easing(
-        egui::Id::unique("sc_search_expansion"),
+        ui_kit::CommandSearch::window_id(ctx, "sc_search_expansion"),
         open,
         ctx.global_style().animation_time.clamp(0.0, 0.12),
         egui::emath::easing::cubic_out,
     );
     let ribbon = ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("sc_ribbon_search")));
     if !open {
+        let field_id = ui_kit::CommandSearch::window_id(ctx, "sc_sbox_text");
         app.sbox.focus = false;
-        ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("sc_sbox_text")));
+        ctx.memory_mut(|m| m.surrender_focus(field_id));
         if progress == 0.0 {
             app.sbox.at = None;
         }

@@ -90,6 +90,14 @@ impl CommandSearch {
         t.radius_xl.saturating_sub(t.space_6 as u8)
     }
 
+    /// The id `name` has in `ctx`'s current window. egui keeps animations and carets by id for all
+    /// windows together, so an open box and a closed one need ids of their own.
+    pub fn window_id(ctx: &egui::Context, name: &str) -> egui::Id {
+        let id = egui::Id::unique(name);
+        let window = ctx.viewport_id();
+        if window == egui::ViewportId::ROOT { id } else { id.with(window) }
+    }
+
     pub fn field(
         ui: &mut Ui,
         value: &mut String,
@@ -104,7 +112,8 @@ impl CommandSearch {
         let SearchFieldGeometry { height, radius, progress } = geometry;
         let spacing = FieldSpacing::at(progress);
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-        let focused = open && (focus || ui.memory(|m| m.has_focus(egui::Id::unique("sc_sbox_text"))));
+        let field_id = Self::window_id(ui.ctx(), "sc_sbox_text");
+        let focused = open && (focus || ui.memory(|m| m.has_focus(field_id)));
         let ink = if invalid {
             t.form_error
         } else if focused {
@@ -162,7 +171,7 @@ impl CommandSearch {
                     super::fields::text_input(egui::TextEdit::singleline(value))
                         .min_size(vec2(0.0, height))
                         .margin(vec2(spacing.editor_margin, 0.0))
-                        .id(egui::Id::unique("sc_sbox_text"))
+                        .id(field_id)
                         .char_limit(limit)
                         .interactive(open)
                         .frame(egui::Frame::NONE)
