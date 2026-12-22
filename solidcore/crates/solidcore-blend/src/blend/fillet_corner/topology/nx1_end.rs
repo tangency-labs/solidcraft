@@ -25,6 +25,7 @@
 //! otherwise, as upstream, the first side's, whatever its surface. There is no recursion.
 
 mod foot;
+pub(crate) mod reach;
 
 use std::collections::BTreeMap;
 
@@ -2396,6 +2397,12 @@ impl FilletCorner {
                     Some(edge) => tangent_end_extension_sides(k, target, surface, face, edge)?,
                     _ => &BoxSide::ALL,
                 };
+                self.end_extension = Some(reach::EndExtension {
+                    face,
+                    sides: extension_sides,
+                    how: extension,
+                    distance: ext_dist,
+                });
                 surface
                     .extended_sides(k, extension_sides, extension, ext_dist)?
                     .surface

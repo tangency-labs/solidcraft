@@ -561,6 +561,17 @@ the turn the source leaves open there, as an analytic's round its axis, and said
 A side refused as `NotExact` with no distance named (it stands far out on the sides before it) is
 refused naming the longest of d/2ⁱ at which every side extends.
 
+Round the axis of a cone, cylinder, sphere or torus (a revolved circle arc too) each side turns on no
+farther than a quarter of the turn the source leaves open, so its two sides never lap. A caller that
+knows how far round its work goes names it: `Surface::extended_sides_to_hold` takes runs (`AxisRun`,
+from a point over the source to a point past a side, the short way round). Runs that end within the
+reach a side has without them change nothing. Where one does not, let aᵢ be the turn the runs take
+past side i and l = open − a₀ − a₁. Side i then turns aᵢ + l/4. Every run is held, and the two sides
+together stay l/2 short of lapping. A side with a run is turned on in arcs of a quarter turn at most,
+each a new span of the analytic's own rows joined at a full knot: the source's last conic continued
+Natural reaches its parameter's infinity short of half a turn. Runs that leave nothing open are
+refused as `OverATurn`.
+
 ### 6.5 A caller keeping its face's own net
 
 A caller that keeps a face's UV trims on the extended surface needs the face's own parameters,
