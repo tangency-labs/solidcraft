@@ -190,10 +190,6 @@ separate copy at `vendor/egui-wgpu` before egui was vendored as a whole):
   eframe's painter hands the frame to (`crates/ui-kit/src/blur_native.rs`). Our own runner's
   painter (`crates/window-gpu`) has the same hook without a patch; this one goes when the app
   runs there by default.
-- `src/renderer.rs`: `Callback::downcast_ref` (and `CallbackTrait: Any`). A rounded card clips the
-  view's tile and product-highlight pictures by wrapping their callbacks in one that delegates to
-  them (`crates/viewport-egui/src/rounded.rs`), and tests count the kinds of paint callbacks a
-  frame emitted (`crates/ui-egui/src/gpu.rs`). egui-wgpu keeps a callback's contents private.
 
 ## winit 0.30.13 (Apache-2.0, © The winit contributors, https://github.com/rust-windowing/winit)
 
