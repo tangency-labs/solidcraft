@@ -801,7 +801,7 @@ impl Brep {
 
     /// [`Brep::shell_faces`], with each place where a feature the shell left solid leaves the
     /// wall thicker than asked (its faces cannot be offset by the wall): none for most shells.
-    pub fn shell_faces_with_walls(&self, open: &[usize], thickness: f64) -> Result<(Brep, Vec<ThickWall>)> {
+    pub fn shell_faces_with_walls(&self, open: &[usize], thickness: f64) -> Result<(Brep, Vec<crate::ThickWall>)> {
         let mut walls = Vec::new();
         let r = core::offset::shell_faces(self.core(), open, thickness).map(|(made, thick)| {
             walls = thick;
