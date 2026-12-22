@@ -349,10 +349,20 @@ fn sweep_end_on_the_lens(
 /// `sqrt(r^2 - d^2)` either side of that point, so an edge of the plane's face that ends
 /// at the touch meets the cone at a vertex the rim and the wall do not have. This is the
 /// section as one hyperbola through the touch, its branch on the plane over the cone's
-/// whole height and sweep, `x = d / tan(a) cosh u` along the axis from the apex and
-/// `y = d sinh u` square to it: within the rim's contact tolerance of the cone below the
-/// rim, on the cone above it. `None` keeps the general intersector: no lens within that
-/// tolerance, the apex inside the height, or the touch off the sweep.
+/// whole height and sweep, `x = d / tan(a) cosh u` along the axis and `y = d sinh u` square
+/// to it. Its vertex is the touch itself (#36333): the section of the plane with the cone
+/// moved along its axis by `lens / tan(a)` toward the far rim, on the plane exactly and
+/// `lens` inside the cone's wall all along (radially), whose vertex lies on the rim's plane
+/// at the foot of the axis, the chord's midpoint that the rim's edge and a line edge of the
+/// plane's face touch at by the contact rule. The exact section's vertex lies `lens / sin(a)`
+/// below the rim instead, and it crosses the rim's plane, and so the rim and that line edge,
+/// at the lens's two ends: within the tolerance of both edges all across the lens, it met
+/// each edge where the rounding put the solve (at the touch, at a crossing or past it, one
+/// point per edge, 2e-5 apart for a prism's flat 2.4e-10 inside a cone ring's rim of radius
+/// 8), and the merge related an edge to a vertex that is not its end. The branch is two
+/// pieces that meet at the touch, so each edge meets it at a piece's end, the one point every
+/// site reads. `None` keeps the general intersector: no lens within that tolerance, the
+/// apex inside the height, or the touch off the sweep.
 ///
 /// # Errors
 ///
@@ -416,7 +426,9 @@ fn section_touching_a_rim(
     let dir = if distance > 0.0 { -normal } else { normal };
     let start = cone.rev().start_angle_deg();
     let end = cone.rev().end_angle_deg();
-    let mut u_range = Extent1d::from_min_max(-det::acosh(far / d), det::acosh(far / d));
+    // the moved cone's radius at the far rim, `lens` under the cone's own
+    let reach = det::acosh((far - lens) / d);
+    let mut u_range = Extent1d::from_min_max(-reach, reach);
     if end - start < 360.0 - ang_tol {
         if !angle_in_sweep(cone, axis, dir, ang_tol)? {
             return Ok(None);
@@ -453,18 +465,29 @@ fn section_touching_a_rim(
     } else {
         -1.0
     };
-    let apex = origin + apex_h * axis;
     let (a, b) = (d / slope.abs(), d);
-    let curve = Curve::from(crate::curve::hyperbola::Hyperbola::new(
-        apex - distance * normal,
-        sigma * axis,
-        axis.cross(normal).unitize_or_z(),
-        u_range,
-        a,
-        b,
-        3,
-    ));
-    let pieces = plane.trim_curve_to_plane_domain(k, other_domain, &curve, tol)?;
+    // the centre `a` from the vertex, which lies on the rim's plane at the foot of the axis
+    let center = origin + (near_h - sigma * a) * axis - distance * normal;
+    let branch = |range: Extent1d| {
+        Curve::from(crate::curve::hyperbola::Hyperbola::new(
+            center,
+            sigma * axis,
+            axis.cross(normal).unitize_or_z(),
+            range,
+            a,
+            b,
+            3,
+        ))
+    };
+    // the two pieces either side of the touch (one where the sweep ends at it)
+    let halves = [
+        Extent1d::from_min_max(u_range.min(), u_range.max().min(0.0)),
+        Extent1d::from_min_max(u_range.min().max(0.0), u_range.max()),
+    ];
+    let mut pieces = Vec::new();
+    for half in halves.into_iter().filter(|h| h.min() < h.max()) {
+        pieces.extend(plane.trim_curve_to_plane_domain(k, other_domain, &branch(half), tol)?);
+    }
     for piece in &pieces {
         if !resolves_its_vertex(piece.natural_interval(), u_range, a, b) {
             return Ok(None);
