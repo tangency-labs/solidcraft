@@ -1040,6 +1040,47 @@ fn a_fold_over_a_hole_keeps_the_hole() {
     }
 }
 
+/// Two triangles on one side, (0, 0) to (10, 0), the second folded back over the first: they
+/// leave a face when the second's third corner lies inside the first triangle. On its boundary
+/// or past it the net boundary touches or crosses itself, off its plane the two are no fold, and
+/// two triangles that meet at one corner only pinch there.
+#[test]
+fn a_fold_leaves_a_face_only_where_its_net_boundary_is_simple() {
+    let net = |corner: Vec3, triangles: Vec<[u32; 3]>, facing: f64| {
+        let mesh = TriMesh {
+            positions: vec![
+                Vec3::ZERO,
+                Vec3::new(10., 0., 0.),
+                Vec3::new(5., 8., 0.),
+                corner,
+                Vec3::new(3., 12., 0.),
+                Vec3::new(7., 12., 0.),
+            ],
+            triangles,
+        };
+        let all: Vec<_> = (0..mesh.triangles.len()).collect();
+        faceted::net_region(&mesh, &all, (Vec3::Z * facing, 0.), &mut 0).unwrap()
+    };
+    let up = Some((Vec3::Z, 0.));
+    let down = Some((-Vec3::Z, 0.));
+    let inside = Vec3::new(5., 2., 0.);
+    let fold = vec![[0, 1, 2], [1, 0, 3]];
+    let turned = vec![[1, 0, 2], [0, 1, 3]];
+    // The face looks the way the larger triangle does, whichever way the plane given looks.
+    for facing in [1., -1.] {
+        assert_eq!(net(inside, fold.clone(), facing), up);
+        assert_eq!(net(inside, turned.clone(), facing), down);
+    }
+    for (what, corner) in [
+        ("on the boundary", Vec3::new(7.5, 4., 0.)),
+        ("past the boundary", Vec3::new(12., 4., 0.)),
+        ("off the plane", Vec3::new(5., 2., 1e-3)),
+    ] {
+        assert_eq!(net(corner, fold.clone(), 1.), None, "{what}");
+    }
+    assert_eq!(net(inside, vec![[0, 1, 2], [2, 5, 4]], 1.), None, "a pinch");
+}
+
 /// A cube with one edge chamfered 5e-6 mm across: the chamfer is a face of its own, thinner than
 /// the kernel's tolerance, and its plane's box must still keep its opposite sides apart.
 #[test]
