@@ -4166,6 +4166,36 @@ mod tests {
         h.frames(3);
     }
 
+    /// #35866: a Chamfer whose picks stand for more edges than one feature takes (two faces of a
+    /// plate with many slots, 1368 edges) says so before OK, the count and the limit in the words,
+    /// and OK waits; 1001 points along one edge reach the same refusal cheaply.
+    #[test]
+    fn a_chamfer_of_more_edges_than_one_feature_takes_says_how_many_before_ok() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        sample(&mut h);
+        let Some(Sel::Edge { body, index, .. }) = edge_sel(&h.app.session, Vec3::new(5.0, 0.0, 5.0)) else { panic!("no edge") };
+        h.app.session.selection = vec![Sel::Edge { body: body.clone(), index, point: Vec3::new(5.0, 0.0, 5.0) }];
+        h.step(&json!({"start":"solid.chamfer"})).unwrap();
+        h.frames(4);
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Fillet { chamfer: true, .. })), "the Chamfer window");
+        let limit = solidcraft_engine::schema::MAX_EDGE_PICKS;
+        let picks: Vec<Sel> = (0..=limit)
+            .map(|i| Sel::Edge { body: body.clone(), index, point: Vec3::new(0.005 + 9.99 * i as f64 / limit as f64, 0.0, 5.0) })
+            .collect();
+        h.app.dialog.as_mut().unwrap().inputs.first_mut().unwrap().items = picks;
+        h.frames(3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.preview.busy {
+            assert!(std::time::Instant::now() < deadline, "the preview did not finish");
+            h.frames(1);
+        }
+        h.frames(2);
+        let shown = h.app.dialog.as_ref().and_then(|d| d.error.clone()).or_else(|| h.app.preview.error.clone()).unwrap_or_default();
+        assert!(shown.contains("1001 edges") && shown.contains("at most 1000"), "the count and the limit before OK: {shown:?}");
+        assert!(!h.app.viewport.corner_ok, "OK waits for fewer edges");
+    }
+
     /// Corners shows only once three rounded edges meet at a corner; Curvature (a smooth patch) writes
     /// `corner: g2`, its Setback (untouched: the command's 1.5 × radius) goes to that corner as
     /// `setbacks`, and Tangent (a rolling ball) writes neither.
