@@ -73,3 +73,100 @@ fn a_box_corner_s_ball_is_r_in_from_each_face() {
     .unwrap();
     assert_eq!(c, [-3.0, -3.0, -3.0]);
 }
+
+/// The pcurve of each end of a linear variable round's cone, on the cone's net, is that end's
+/// arc at the same parameter, all along it: in a wedge of 170 to 45 degrees the round turns
+/// about 10 to 135 degrees, one of the kernel's circle spans under 91 and two past it, where the
+/// pcurve is two pieces. Whichever end is the larger, and for radii growing slowly or fast.
+#[test]
+fn a_cone_round_s_end_pcurves_are_its_end_arcs() {
+    let piece = |knots: &[f64], t: f64| {
+        // the Bezier piece of `t` between the distinct knots, and the parameter in it
+        let mut ends = knots.to_vec();
+        ends.dedup();
+        let i = ends
+            .windows(2)
+            .position(|w| t <= w[1])
+            .unwrap_or(ends.len() - 2);
+        (i, (t - ends[i]) / (ends[i + 1] - ends[i]), ends.len() - 1)
+    };
+    let length = 20.0;
+    let mut two_spans = 0;
+    for wedge in [45.0_f64, 60.0, 80.0, 89.0, 90.0, 91.0, 120.0, 150.0, 170.0] {
+        let w = wedge.to_radians();
+        let (sin, cos) = (det::sin(w), det::cos(w));
+        // the material lies between the half planes at 0 and at `w` about z
+        let near = plane([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let far = plane([0.0; 3], [0.0, 0.0, 1.0], [cos, sin, 0.0]);
+        let sides = [
+            Side {
+                plane: &near,
+                outward: true,
+                forward: false,
+            },
+            Side {
+                plane: &far,
+                outward: true,
+                forward: true,
+            },
+        ];
+        let (a, b) = ([0.0; 3], [0.0, 0.0, length]);
+        let bottom = plane(a, [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        let top = plane(b, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        for radii in [[2.0, 5.0], [5.0, 2.0], [1.0, 8.0], [3.0, 3.1]] {
+            let round = Round::linear(a, b, sides, radii).unwrap();
+            let ends = [
+                round.open_end(a, &bottom, true).unwrap(),
+                round.open_end(b, &top, true).unwrap(),
+            ];
+            let face = round_face(&round, [&ends[0], &ends[1]], [true, true]).unwrap();
+            let Surface::RationalSpline {
+                u_knots,
+                homogeneous: net,
+                ..
+            } = &face.net
+            else {
+                panic!("{:?}", face.net)
+            };
+            for (end, (arc, from)) in ends
+                .iter()
+                .zip(face.arcs.iter().zip([face.u0_side, 1 - face.u0_side]))
+            {
+                let (_, form) = round
+                    .section(end, end.contacts[from], end.contacts[1 - from])
+                    .unwrap();
+                let Curve::RationalSpline { homogeneous, .. } = &form else {
+                    panic!("{form:?}")
+                };
+                let Curve2::RationalSpline {
+                    knots,
+                    homogeneous: flat,
+                } = arc
+                else {
+                    panic!("{arc:?}")
+                };
+                for i in 0..=64 {
+                    let t = f64::from(i) / 64.0;
+                    let (k, s, pieces) = piece(knots, t);
+                    two_spans += usize::from(pieces == 2);
+                    let cubic: Vec<[f64; 4]> = flat[3 * k..3 * k + 4]
+                        .iter()
+                        .map(|h| [h[0], h[1], 0.0, h[2]])
+                        .collect();
+                    let [u, v, _] = bezier(&cubic, s).unwrap();
+                    let (k, s, _) = piece(u_knots, u);
+                    let row = |j: usize| -> V3 {
+                        let row: Vec<[f64; 4]> =
+                            net[2 * k..2 * k + 3].iter().map(|c| c[j]).collect();
+                        bezier(&row, s).unwrap()
+                    };
+                    let on_cone = add(row(0), scale(sub(row(1), row(0)), v));
+                    let on_arc = bezier(homogeneous, t).unwrap();
+                    let gap = norm(sub(on_cone, on_arc));
+                    assert!(gap < 1e-12, "{wedge} {radii:?} at {t}: {gap:e}");
+                }
+            }
+        }
+    }
+    assert!(two_spans > 0, "no round here turns past one span");
+}

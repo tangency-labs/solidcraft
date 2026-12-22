@@ -1242,9 +1242,19 @@ fn cone_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<RoundFac
             let weight = times([mu0, 1.0], w);
             let u = times([ua * mu0, ub], w);
             let v = times([mu0, 1.0], vw);
-            let start = usize::from(k > 0);
+            // a later piece shares the last one's end point, but the changes of parameter give
+            // that point another weight in each: scaled to the last one's weight (which leaves
+            // the piece's curve and parameter as they are), its first control is the last one's
+            // and is left out
+            let (start, joined) = match points.last() {
+                Some([_, _, before]) => (1, before / weight[0]),
+                None => (0, 1.0),
+            };
+            if !(joined.is_finite() && exceeds(joined, 0.0)) {
+                return None;
+            }
             for ((uc, vc), wc) in u.iter().zip(&v).zip(&weight).skip(start) {
-                points.push([*uc, *vc, *wc]);
+                points.push([uc * joined, vc * joined, wc * joined]);
             }
             knots.extend([b, b, b]);
         }

@@ -31488,6 +31488,112 @@ fn rolling_ball_cut(
         * length
 }
 
+/// The area of a linear variable round's face on the upright edge of a wedge `angle` (radians)
+/// wide, `length` long, from radius `r0` at its foot to `r1` at its top: the cone about the
+/// balls' centres' line, from the line it touches one side along to the other's, between the
+/// planes of the two ends. From the apex, a line of the cone at angle phi about its axis meets
+/// the plane at height z at the distance `(z - apex) / (the line's rise)`, so the area is half
+/// the sine of the cone's half-angle times the integral over phi of the two distances' squares'
+/// difference. The integrand is smooth: Simpson's rule over 2000 steps has it to rounding.
+fn cone_round_area(angle: f64, length: f64, r0: f64, r1: f64) -> f64 {
+    let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let along = |p: [f64; 3], q: [f64; 3], s: f64| [0, 1, 2].map(|i| p[i] + s * q[i]);
+    let unit = |p: [f64; 3]| p.map(|x| x / dot(p, p).sqrt());
+    let half = 0.5 * angle;
+    // the ball of radius r at height z touches both sides, its centre on their bisector
+    let centre = |r: f64, z: f64| [r * half.cos() / half.sin(), r, z];
+    // (turned so that one side is y = 0; the bisector is then at `half` to it)
+    let (c0, c1) = (centre(r0, 0.0), centre(r1, length));
+    let run = along(c1, c0, -1.0);
+    let axis = unit(run);
+    let apex = along(c0, run, -r0 / (r1 - r0));
+    let sine = (r1 - r0) / dot(run, run).sqrt();
+    let cosine = (1.0 - sine * sine).sqrt();
+    // where the foot's ball touches each side, seen from the axis
+    let across = |p: [f64; 3]| {
+        let v = along(p, apex, -1.0);
+        along(v, axis, -dot(v, axis))
+    };
+    let far = [-angle.sin(), angle.cos(), 0.0];
+    let first = across(along(c0, [0.0, -1.0, 0.0], r0));
+    let last = across(along(c0, far, r0));
+    let e1 = unit(first);
+    let e2 = unit(along(last, e1, -dot(last, e1)));
+    let turn = dot(last, e2).atan2(dot(last, e1));
+    let strip = |phi: f64| {
+        let round = along(e1.map(|x| x * phi.cos()), e2, phi.sin());
+        let rise = along(axis.map(|x| x * cosine), round, sine)[2];
+        let (low, high) = ((0.0 - apex[2]) / rise, (length - apex[2]) / rise);
+        high * high - low * low
+    };
+    let n = 2000;
+    let step = turn / f64::from(n);
+    let sum: f64 = (0..=n)
+        .map(|i| {
+            let weight = match i {
+                0 => 1.0,
+                i if i == n => 1.0,
+                i if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            weight * strip(step * f64::from(i))
+        })
+        .sum();
+    0.5 * sine * sum * step / 3.0
+}
+
+/// The cone of a linear variable round has the closed form's area ([`cone_round_area`]) and the
+/// part the rolling ball's volume ([`rolling_ball_cut`]), whatever the angle of its edge: where
+/// the round turns past 91 degrees (an edge sharper than some 89) the cone's net has two spans,
+/// and a boundary drawn wrong on the second left the area off by up to 0.023 mm2 with the
+/// volume right.
+#[test]
+fn a_linear_variable_round_has_its_cone_s_area_at_any_edge_angle() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let side = 60.0;
+    for (degrees, length, r0, r1) in [
+        (45.0_f64, 20.0, 2.0, 5.0),
+        (60.0, 20.0, 2.0, 5.0),
+        (80.0, 20.0, 2.0, 5.0),
+        (90.0, 10.0, 1.0, 3.0),
+        (90.0, 20.0, 1.0, 8.0),
+        (91.0, 20.0, 2.0, 5.0),
+        (120.0, 20.0, 2.0, 5.0),
+        (150.0, 20.0, 2.0, 5.0),
+    ] {
+        let angle = degrees.to_radians();
+        let (sin, cos) = angle.sin_cos();
+        let corners = [[0.0; 3], [side, 0.0, 0.0], [side * cos, side * sin, 0.0]];
+        let outline: Vec<Curve> = (0..3)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 3],
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let b = &extrude(&outline, up, length, 0.0, DraftCorner::default(), true).unwrap();
+        let e = edge_at(b, [0.0, 0.0, 0.5 * length]);
+        fillet_variable_from(b, e, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1]).unwrap();
+        let case = format!("{degrees} degrees, {length} long, {r0} to {r1}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+        let whole = 0.5 * side * side * sin * length;
+        let normals = [[0.0, -1.0, 0.0], [-sin, cos, 0.0]];
+        let want = whole - rolling_ball_cut([0.0; 3], up, length, normals, true, [r0, r1]);
+        let got = volume(b);
+        assert!(rel(got, want) < 1e-9, "{case}: volume {got} vs {want}");
+        let (record, order) = b.to_record().unwrap();
+        let cones: Vec<usize> = (0..record.faces.len())
+            .filter(|&i| matches!(record.faces[i].surface, S::Cone { .. }))
+            .collect();
+        assert_eq!(cones.len(), 1, "{case}");
+        let got = b.face_area(&order, cones[0], 1e-10).unwrap();
+        let want = cone_round_area(angle, length, r0, r1);
+        eprintln!("{case}: area {got:.10} vs {want:.10} ({:.1e})", got - want);
+        assert!(rel(got, want) < 1e-8, "{case}: area {got} vs {want}");
+    }
+}
+
 /// A variable round of a linear law on a straight edge between planes is its rolling ball's
 /// envelope, a right circular cone about the balls' centres' line, built in closed form
 /// (`exact_round::cone`): on brep-bench's cube edge (1 to 2, and the same from the edge's other
