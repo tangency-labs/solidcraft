@@ -268,6 +268,7 @@ const ANSWERING: &[&str] = &[
     "project_curves",
     "face_section",
     "loft",
+    "loft_with",
     "sweep_stations",
     "loft_to_point",
     "loft_to_point_tangent",
@@ -467,7 +468,8 @@ fn every_entry_point_answers() {
     let lifted: Vec<Curve> = (0..4)
         .map(|i| Curve::Line { start: [square[i][0], square[i][1], 9.0], end: [square[(i + 1) % 4][0], square[(i + 1) % 4][1], 9.0] })
         .collect();
-    says("loft", Brep::loft(&[lines.clone(), lifted], 1, true));
+    says("loft", Brep::loft(&[lines.clone(), lifted.clone()], 1, true));
+    says("loft_with", Brep::loft_with(&[lines.clone(), lifted], 1, true, Default::default()));
     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     says("sweep_stations", Brep::sweep_stations(&lines, &[Affine { m: i3, t: [0.0; 3] }, Affine { m: i3, t: [0.0, 0.0, 2.0] }], Ends::Capped));
     says("loft_to_point", Brep::loft_to_point(&lines, p(5.0, 5.0, 12.0)));
