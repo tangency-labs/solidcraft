@@ -5741,7 +5741,7 @@ impl Session {
                     return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name)));
                 }
             }
-            let (Some(before), Some(k)) = (solved_before.get(&r.id), r.state.sketch(r.id)) else { continue };
+            let Some(before) = solved_before.get(&r.id) else { continue };
             // A sketch that failed keeps its last solved geometry, so its own values read as
             // before. What the edit asked of it is the design's sketch with the new values, and
             // the points placed by parameters are compared with where they were before the edit
@@ -5755,6 +5755,16 @@ impl Session {
                 self.doc.apply_dimension_values(&vals, &mut trial).map_err(|e| e.to_string())?;
                 self.doc.apply_point_values(&vals, &mut trial).map_err(|e| e.to_string())?;
                 Ok((own_values(&trial), placed_points(&trial)))
+            };
+            // One whose new values could not be applied at all has no geometry in the model.
+            let Some(k) = r.state.sketch(r.id) else {
+                if !keep
+                    && r.error.is_some()
+                    && let Err(e) = asked()
+                {
+                    return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name)));
+                }
+                continue;
             };
             let failed = r.error.is_some() || !k.report.keeps_orientation();
             if own_values(&k.sketch) == *before {
