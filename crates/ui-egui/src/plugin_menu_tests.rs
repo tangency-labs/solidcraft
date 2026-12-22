@@ -2623,7 +2623,7 @@ fn conditional_selection_fields_stop_picking_when_hidden_or_disabled() {
 
 #[test]
 fn annotated_and_reserved_lists_become_selection_fields() {
-    use crate::selection::{BODIES, EDGES, EXTERNAL_POINTS, FACES, PROFILES, SKETCH_LINES};
+    use crate::selection::{BODIES, EDGES, EXTERNAL_POINTS, FACES, PROFILES, SKETCH_LINES, SNAP_POINTS, VERTICES};
     let fields = form(&pick_schema()).expect("drawn");
     let kinds: Vec<(&str, &Kind)> = fields.iter().map(|(f, _)| (f.key.as_str(), &f.kind)).collect();
     assert_eq!(kinds[0], ("edges", &Kind::Selection { accept: EDGES, min: 1, max: None, names: false }));
@@ -2635,6 +2635,13 @@ fn annotated_and_reserved_lists_become_selection_fields() {
     assert!(
         matches!(form(&every).unwrap()[0].0.kind, Kind::Selection { accept, .. } if accept == PROFILES | EDGES | FACES | BODIES | EXTERNAL_POINTS | SKETCH_LINES),
         "each category is its pick kind"
+    );
+    let points = json!({"type":"object","properties":{"corners":{"type":"array","minItems":2,
+        "x-solidcraft-selection":{"version":1,"accept":["vertex"]}}}});
+    assert_eq!(
+        form(&points).unwrap()[0].0.kind,
+        Kind::Selection { accept: VERTICES | SNAP_POINTS, min: 2, max: None, names: false },
+        "a vertex field takes vertices and the snap points hovering wakes (a hole's centre)"
     );
     // The lists the manifest reserves are selection fields without the annotation.
     let reserved = |key: &str, items: Value| {
