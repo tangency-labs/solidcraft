@@ -2253,6 +2253,78 @@ fn a_projection_past_a_round_wall_s_edge_stops_where_the_wall_turns_away() {
     assert!(!p.cut, "a fold is no cut");
 }
 
+/// Lines at z = 25 projected onto the whole cylinder of radius 20, which closes on itself at
+/// (20, 0). From (-30, 40) to (5, 40) along -y the projection runs round the outline at
+/// (-20, 0): each side of it is a piece of its own, the near one from there to (5, √375) and the
+/// far one to (5, -√375). From (40, -30) to (40, 30) along -x it runs across where the cylinder
+/// closes: the near side comes in two pieces that meet there, between (0, -20) and (0, 20). No
+/// piece turns from one side to the other, and none is cut: every end is the line's, the
+/// outline, or where another piece goes on.
+#[test]
+fn a_projection_round_a_whole_cylinder_keeps_each_side_apart() {
+    let (b, order) = round_wall(TAU);
+    let h = 375f64.sqrt();
+    // The outline is found to sqrt(2 R 1e-6) along the wall, as on the half wall above.
+    let near = 6.4e-3;
+    for (from, to, dir, want) in [
+        (
+            [-30.0, 40.0, 25.0],
+            [5.0, 40.0, 25.0],
+            [0.0, -1.0, 0.0],
+            [[-20.0, 0.0], [5.0, h]],
+        ),
+        (
+            [40.0, -30.0, 25.0],
+            [40.0, 30.0, 25.0],
+            [-1.0, 0.0, 0.0],
+            [[0.0, -20.0], [0.0, 20.0]],
+        ),
+    ] {
+        let seg = [line(from, to)];
+        let pieces = project_curves_past_face(&b, &order, 0, &seg, dir, 1e-6).unwrap();
+        // How far toward the line a point is: above 0 on the near side.
+        let toward = |q: [f64; 3]| -(q[0] * dir[0] + q[1] * dir[1]);
+        let mut near_ends = Vec::new();
+        for p in &pieces {
+            assert!(!p.cut, "{p:?}");
+            let made = match &p.whole {
+                Some((c, _)) => vec![c],
+                None => p.on_face.iter().map(|(c, _)| c).collect(),
+            };
+            for c in made {
+                let sides: Vec<f64> = cartesian(c).into_iter().map(toward).collect();
+                assert!(
+                    sides.iter().all(|s| *s > -near) || sides.iter().all(|s| *s < near),
+                    "one side only: {sides:?}"
+                );
+                if sides.iter().sum::<f64>() > 0.0 {
+                    near_ends.extend(curve_ends(c).map(|q| [q[0], q[1]]));
+                }
+            }
+        }
+        // The near side's ends, less those where two pieces meet.
+        let apart = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).abs().max((p[1] - q[1]).abs());
+        let loose: Vec<[f64; 2]> = near_ends
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                !near_ends
+                    .iter()
+                    .enumerate()
+                    .any(|(j, q)| j != *i && apart(**p, *q) < near)
+            })
+            .map(|(_, p)| *p)
+            .collect();
+        assert_eq!(loose.len(), 2, "{near_ends:?}");
+        for w in want {
+            assert!(
+                loose.iter().any(|p| apart(*p, w) < near),
+                "{w:?} in {loose:?}"
+            );
+        }
+    }
+}
+
 /// The parabola y = 100 (x - 6)² from x = 0 to 10 at z = 10 (as a Bézier: (0, 3600), (5, -2400),
 /// (10, 1600)) projected along -z onto the flat sheet x 0..6.5, y 0..100 at z = 0. On the sheet
 /// it runs from x = 5 (y = 100) through its vertex to x = 6.5; its tangent swings from one side

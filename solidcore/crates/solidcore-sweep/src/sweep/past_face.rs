@@ -62,6 +62,10 @@ const SAMPLES: usize = 256;
 /// projection.
 const FOLD: f64 = 1e-3;
 
+/// The cosine between the directions two curves leave their shared end in, below which one goes
+/// on as the other (opposite to within 2.6 degrees).
+const RUNS_ON: f64 = -0.999;
+
 /// The sharp turns of the source followed between two neighbouring samples.
 const TURNS: usize = 16;
 
@@ -136,18 +140,15 @@ pub fn project_past_face(
     let continued = continued_projections(k, b, face, curve, dir, tolerance)?;
 
     let mut out: Vec<PastFace> = Vec::new();
-    // each of `out`'s two ends, and whether it is a fold
-    let mut reached: Vec<[(Point3, bool); 2]> = Vec::new();
+    // each of `out`'s two ends
+    let mut reached: Vec<[End; 2]> = Vec::new();
     // (continuation index, its stretch, the index in `out`) for the stretches already made
     let mut made: Vec<(usize, Extent1d, usize)> = Vec::new();
     for (piece, folds) in parts_between_folds(k, on, dir)? {
         let ivl = piece.natural_interval();
         let mid = piece.evaluate_point(k, ivl.mid())?;
         let mut alone = |piece: Curve| -> Result<()> {
-            reached.push([
-                (piece.evaluate_point(k, ivl.min())?, folds[0]),
-                (piece.evaluate_point(k, ivl.max())?, folds[1]),
-            ]);
+            reached.push(ends_of(k, &piece, ivl, folds)?);
             out.push(PastFace {
                 on_face: vec![piece],
                 whole: None,
@@ -199,10 +200,7 @@ pub fn project_past_face(
             }
         }
         made.push((i, stretch, out.len()));
-        reached.push([
-            (whole.evaluate_point(k, stretch.min())?, folded[0]),
-            (whole.evaluate_point(k, stretch.max())?, folded[1]),
-        ]);
+        reached.push(ends_of(k, whole, stretch, folded)?);
         out.push(PastFace {
             on_face: vec![piece],
             whole: Some(kept),
@@ -210,24 +208,49 @@ pub fn project_past_face(
         });
     }
     // An end short of the source's own and not at a fold is cut, unless the projection goes on
-    // from it: two curves split where the surface closes on itself (its seam) meet there.
-    let goes_on = |at: (usize, usize), p: Point3| {
+    // from it: two curves split where the surface closes on itself (its seam) meet there, each
+    // leaving as the other arrives (two that only meet, at a cone's apex, do not).
+    let goes_on = |at: (usize, usize), p: &End| {
         reached.iter().enumerate().any(|(o, two)| {
-            two.iter()
-                .enumerate()
-                .any(|(e, &(q, _))| (o, e) != at && q.distance(p) <= near)
+            two.iter().enumerate().any(|(e, q)| {
+                (o, e) != at && q.at.distance(p.at) <= near && q.out.dot(p.out) < RUNS_ON
+            })
         })
     };
     for (o, two) in reached.iter().enumerate() {
         let cut = two
             .iter()
             .enumerate()
-            .any(|(e, &(p, fold))| !fold && !ending(p) && !goes_on((o, e), p));
+            .any(|(e, p)| !p.fold && !ending(p.at) && !goes_on((o, e), p));
         if let Some(made) = out.get_mut(o) {
             made.cut = cut;
         }
     }
     Ok(out)
+}
+
+/// An end of a curve made: where it is, the unit direction the curve leaves its other points in
+/// there (zero where it has no tangent), and whether it is a fold.
+struct End {
+    at: Point3,
+    out: Vec3,
+    fold: bool,
+}
+
+/// The two ends of `c` over `ivl`, `folds` saying which are folds.
+fn ends_of(k: &Kernel, c: &Curve, ivl: Extent1d, folds: [bool; 2]) -> Result<[End; 2]> {
+    let end = |t: f64, sign: f64, fold: bool| -> Result<End> {
+        let d = c.evaluate(k, t, 1, false, false)?;
+        Ok(End {
+            at: c.evaluate_point(k, t)?,
+            out: d.get(1).copied().and_then(unit).unwrap_or_default() * sign,
+            fold,
+        })
+    };
+    Ok([
+        end(ivl.min(), -1.0, folds[0])?,
+        end(ivl.max(), 1.0, folds[1])?,
+    ])
 }
 
 /// Each of `on` cut where it turns back at the surface's outline seen along unit `dir`

@@ -3297,9 +3297,10 @@ fn project_to_surface_past_the_edge_keeps_to_the_near_side_of_a_whole_cylinder()
     run(&mut s, "solid.extrude", json!({"distance": 50}));
     // SMLib makes projected curves to a millionth of the body's size; a few times that. Near the
     // outline that is sqrt(2 R tol) along the wall.
-    let tol = 4.0 * 60.0 * 1e-6;
+    let tol: f64 = 4.0 * 60.0 * 1e-6;
     let at_outline = (2.0 * 20.0 * tol).sqrt();
-    for (face_y, to, end) in [(20.0, 5.0, [5.0, 375f64.sqrt()]), (20.0, 30.0, [20.0, 0.0]), (-20.0, 5.0, [5.0, -(375f64.sqrt())])] {
+    let cases: [(f64, f64, [f64; 2]); 3] = [(20.0, 5.0, [5.0, 375f64.sqrt()]), (20.0, 30.0, [20.0, 0.0]), (-20.0, 5.0, [5.0, -(375f64.sqrt())])];
+    for (face_y, to, end) in cases {
         // On XZ the sketch's y runs along world -Z: the line is at z = 20; the other is beside
         // the wall, x 40..60. The sketch stands in front of the picked side.
         let src = run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 2.0 * face_y}))["sketch"].as_u64().unwrap();
