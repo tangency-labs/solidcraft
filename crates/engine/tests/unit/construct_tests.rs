@@ -718,6 +718,25 @@ fn a_point_added_where_a_tangent_plane_touches_leaves_it_as_it_was() {
     }
 }
 
+/// #36438: a point that leaves a hole's wall for the round on its rim keeps the plane facing the
+/// way it faced on the wall (away from the axis), so the plane does not turn over at the seam.
+#[test]
+fn a_tangent_plane_at_a_point_keeps_its_side_round_a_hole_rim() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "center": [0, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [0, 0, -20], "operation": "cut"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 10, 10]], "radius": 2}));
+    // On the round 10 degrees from the wall: the round's tube is about (0, 12, 8), radius 2.
+    let t = 10.0_f64.to_radians();
+    let on_round = [0.0, 12.0 - 2.0 * t.det_cos(), 8.0 + 2.0 * t.det_sin()];
+    for (name, at) in [("Wall", [0.0, 10.0, 0.0]), ("Round", on_round)] {
+        run(&mut s, "construct.plane.tangent", json!({"face": {"face": [0, 10, 0]}, "point": {"point": at}, "name": name}));
+    }
+    let (wall, round) = (plane(&s, "Wall"), plane(&s, "Round"));
+    assert!(wall.normal().dot(Vec3::Y) > 0.999, "{wall:?}");
+    assert!(round.normal().dot(wall.normal()) > 0.9, "the plane turned over at the seam: {round:?}");
+}
+
 /// #26900: a tangent plane placed at a corner in a moved component touches at the corner where it is
 /// shown, not at the corner of the other box that would be there unmoved.
 #[test]

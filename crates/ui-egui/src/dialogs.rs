@@ -18613,8 +18613,8 @@ mod construct_ask_tests {
         assert!(commands[0].1.to_string().contains("\"Q\""), "{commands:?}");
     }
 
-    /// #26900: At point is optional, so it takes no pick by itself: a reference plane picked keeps its
-    /// row active, and an edit of a plane without a point takes none from what is selected.
+    /// #36438: At point offers snap points, as Offset Plane's Through point does, and sends one as
+    /// the snap it is, so the plane follows the edge it was taken from.
     #[test]
     fn tangent_plane_takes_a_snap_point_at_point() {
         use solidcraft_engine::snap::{SnapKind, SnapPoint};
@@ -18628,14 +18628,17 @@ mod construct_ask_tests {
         h.app.viewport.snapped = vec![(edge, SnapPoint { at: middle, kind: SnapKind::Middle, body: "B".into() })];
         let d = h.app.dialog.as_mut().expect("the dialog opens");
         d.inputs[0].items = vec![Sel::Face { body: "B".into(), index: 0, point: Vec3::new(20.0, 0.0, 10.0) }];
-        assert_ne!(d.inputs[2].accept & selection::SNAP_POINTS, 0, "At point offers snap points");
+        // A snap point is on no body: the row takes it only if it accepts snap points.
+        let sel = d.inputs[2].accepts(&Hit::Vertex { body: String::new(), point: middle }, None, |_, _| false).expect("At point takes a snap point");
         d.active = 2;
-        d.pick(&h.app.session, Sel::Vertex { body: "B".into(), point: middle });
-        assert_eq!(d.inputs[2].items.len(), 1, "At point takes a snap point");
+        d.pick(&h.app.session, sel);
+        assert_eq!(d.inputs[2].items.len(), 1);
         let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
         assert_eq!(commands[0].1["point"]["type"], "snap", "{commands:?}");
     }
 
+    /// #26900: At point is optional, so it takes no pick by itself: a reference plane picked keeps its
+    /// row active, and an edit of a plane without a point takes none from what is selected.
     #[test]
     fn tangent_plane_takes_a_point_only_when_asked() {
         let mut h = Harness::new();
