@@ -1233,7 +1233,8 @@ impl<'a> TangentTracer<'a> {
     /// sides. Surfaces that coincide around `p` and part farther out (a spline that runs
     /// along a plane for some spans and then leaves it, #36480) pass it too, but their gap
     /// is nothing but rounding inside the coincident region, and its order in the distance
-    /// rises towards the region's edge ([`grows_as_one_power`]). Only steps that stay inside
+    /// rises towards the region's edge ([`grows_as_one_power`]); of a region too narrow for that,
+    /// more than one point is met ([`Self::meets_twice`]). Only steps that stay inside
     /// the first surface's domain and drop inside the second's count: a step past the end of a
     /// coincident region parts from it on one side, at the edge of a domain.
     ///
@@ -1268,10 +1269,45 @@ impl<'a> TangentTracer<'a> {
                 *product = ahead * behind;
             }
             if counted && grows_as_one_power(products) {
-                return Ok(true);
+                return Ok(!self.meets_twice(k, p, d, r / 16.0, products, floor)?);
             }
         }
         Ok(false)
+    }
+
+    /// Not the fork's (#36480): whether the surfaces meet at more than one point of the line
+    /// through `p` along `d`, nearer to `p` than `r`: a coincident region narrower than `r`,
+    /// where a contact along a curve meets that line once. `products` are those of
+    /// [`Self::touches_in_higher_order`], the last at `r`. The points are `p` and those at
+    /// `r / 4`, `r / 16` and so on both ways, as long as the order of the gap's growth
+    /// foretells a gap well above `floor`, its rounding; they meet where it is within `floor`.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Cancelled`] (and `OutOfFuel`) from the evaluations and the drops.
+    fn meets_twice(
+        &self,
+        k: &Kernel,
+        p: &TcPt,
+        d: Vec3,
+        r: f64,
+        [_, mid, near]: [f64; 3],
+        floor: f64,
+    ) -> Result<bool> {
+        let meets = |s: f64| -> Result<usize> {
+            Ok(usize::from(
+                self.gap_along(k, p, d, s)?.is_some_and(|g| g <= floor),
+            ))
+        };
+        let shrink = (near / mid).sqrt();
+        let (mut s, mut foretold) = (r / 4.0, near.sqrt() * shrink);
+        let mut met = meets(0.0)?;
+        while met < 2 && foretold > 1e3 * floor {
+            met += meets(s)? + meets(-s)?;
+            s /= 4.0;
+            foretold *= shrink;
+        }
+        Ok(met >= 2)
     }
 
     /// Not the fork's (#33606): for [`Self::touches_in_higher_order`], how far the first
@@ -1761,11 +1797,11 @@ mod tests {
     /// #36480: a cubic strip that lies in the plane for `|x| <= w / 2` (the four control
     /// heights of that span are 0) and leaves it on both sides with equal curvature
     /// coincides with it at the origin, also where that span is narrower than the probe's
-    /// largest radius (0.256): it was read as touching along a line. `z = x^4` and
-    /// `z = x^6` do touch along the line `x = 0` (#33606): two directions.
+    /// largest radius (0.256) or its smallest (0.004): it was read as touching along a line.
+    /// `z = x^4` and `z = x^6` do touch along the line `x = 0` (#33606): two directions.
     #[test]
     fn a_strip_flat_over_one_span_is_coincident_and_a_quartic_touches_along_a_line() {
-        for w in [0.3, 0.1, 0.02, 0.008] {
+        for w in [0.3, 0.1, 0.02, 0.008, 0.002] {
             let h = w / 2.0;
             let knots = [-1.0, -1.0, -1.0, -1.0, -0.6, -h, h, 0.6, 1.0, 1.0, 1.0, 1.0];
             for side in [1.0, -1.0] {
