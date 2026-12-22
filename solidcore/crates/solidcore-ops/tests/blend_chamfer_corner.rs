@@ -20,9 +20,8 @@ use solidcore::primitive::api_primitives::{create_box, create_cone, create_cylin
 use solidcore_ops::session;
 use solidcore_ops::sweep::{extrude, loft_to_point, Curve, DraftCorner};
 use solidcore_ops::{
-    blend, blend_ordered, blend_with, boolean::boolean, chamfer_sides_facing, make_box, Blend,
-    BlendOptions, Body, BooleanOp, ChamferCorner, ChamferSecond, CheckLevel, Corners, Error,
-    FitKind, Order,
+    blend, blend_ordered, blend_with, chamfer_sides_facing, make_box, Blend, BlendOptions, Body,
+    ChamferCorner, ChamferSecond, CheckLevel, Corners, Error, FitKind, Order,
 };
 
 /// The record's edge indices (the order `blend_ordered` reads) of the edges from `a` to `b`, each
@@ -1943,10 +1942,12 @@ fn an_octahedron_s_chamfers_along_a_face_not_their_edge_s_are_refused() {
 /// upright edge at the origin and its top edge along x = 0 chamfered 0.8, one after the other. Both
 /// run into the end of its long top edge along y = 0, so the executives refuse a chamfer of 2
 /// there; only the half-space cut could build it.
-fn block_with(l: f64, other: Option<(Body, BooleanOp)>) -> Body {
+fn block_with(l: f64, other: Option<(Body, solidcore_ops::BooleanOp)>) -> Body {
     let mut b = make_box([0.0; 3], [l, 10.0, 10.0]).unwrap();
     if let Some((other, op)) = other {
-        b = boolean(b, other, op).unwrap().unwrap();
+        b = solidcore_ops::boolean::boolean(b, other, op)
+            .unwrap()
+            .unwrap();
     }
     for p in [[0.0, 0.0, 5.0], [0.0, 5.0, 10.0]] {
         let e = edge_at(&b, p);
@@ -1979,6 +1980,7 @@ fn long_edge_chamfered(b: &Body) -> [(Body, Result<(), Error>); 2] {
 /// a wall standing on it 5 back from the edge.
 #[test]
 fn a_chamfer_running_into_two_earlier_ones_cuts_its_half_space() {
+    use solidcore_ops::BooleanOp;
     all_fixes();
     let gap = make_box([20.0, -1.0, 5.0], [3.0, 12.0, 6.0]).unwrap();
     let wall = make_box([5.0, 5.0, 10.0], [15.0, 5.0, 10.0]).unwrap();
@@ -2018,6 +2020,7 @@ fn a_chamfer_running_into_two_earlier_ones_cuts_its_half_space() {
 /// the edge's end, lower than the chamfer reaches, where it took the lower block's edge.
 #[test]
 fn a_chamfer_is_not_cut_as_its_half_space_under_a_post_or_past_a_groove_or_a_step() {
+    use solidcore_ops::BooleanOp;
     all_fixes();
     let square = make_box([10.0, 0.4, 9.0], [0.3, 0.3, 6.0]).unwrap();
     let round = solidcore_ops::make_cylinder([10.0, 0.5, 9.0], 0.2, 6.0).unwrap();
