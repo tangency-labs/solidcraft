@@ -40,8 +40,10 @@ use crate::math::{det, max2, Point2, Point3, Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::query::edge::closest_point;
+use crate::query::edge_turn;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::{global_point_solve_starts, NoObject};
@@ -2107,6 +2109,62 @@ fn three_planes(planes: [(Point3, Vec3); 3]) -> Option<Point3> {
     Some(sum * (1.0 / det))
 }
 
+/// Whether the corner `v0` of `original` is convex: each of its `edges` leaves it inside the
+/// tangent plane there of each of its `faces` (each with the sign that turns its surface's
+/// normal out of the body), or along it within the angle of this `sine`, as an edge between
+/// two tangent faces does. `false` where a direction or a normal is undefined.
+///
+/// # Errors
+///
+/// Those of the topology queries and the evaluations.
+fn convex_corner(
+    kernel: &Kernel,
+    original: &Brep,
+    v0: VertexId,
+    edges: &[EdgeId],
+    faces: &[(FaceId, f64)],
+    sine: f64,
+) -> Result<bool> {
+    let p0 = original.vertex(v0)?.point;
+    let mut leaving = Vec::with_capacity(edges.len());
+    for &e in edges {
+        let Some(d) = edge_turn::leaving(kernel, original, e, v0)? else {
+            return Ok(false);
+        };
+        leaving.push(d);
+    }
+    for &(f, sign) in faces {
+        let Some(surface) = original.face(f)?.surface.as_ref() else {
+            return Ok(false);
+        };
+        let feet = global_point_solve_starts(
+            kernel,
+            surface,
+            &surface.natural_uv_domain_with_nurb(kernel)?,
+            SolverOperation::Minimize,
+            p0,
+            original.tolerance(),
+            SolutionRequested::Single,
+        )?;
+        let Some(foot) = feet.first() else {
+            return Ok(false);
+        };
+        let normal = surface.evaluate_normal(
+            kernel,
+            Vec2::new(foot.parameters[0], foot.parameters[1]),
+            Side::Left,
+            Side::Left,
+        )?;
+        let Ok(outward) = (normal * sign).unitize() else {
+            return Ok(false);
+        };
+        if leaving.iter().any(|&d| outward.dot(d) > sine) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// How a corner of the original splits in the offset (see
 /// [`OffsetExecutive::split_corner_vertices`]): the edges on face `b` end where `a`,
 /// `b` and `c` meet (`t_b`), the others where `c`, `d` and `a` meet (`t_d`).
@@ -3967,6 +4025,9 @@ impl OffsetExecutive {
     /// changes the operation's outcome or names an intermediate body's ids.
     /// Generalization of [`corner_split`] to a 4-face, 4-edge corner where one or more
     /// faces are curved (e.g. a chamfer blend meeting a plane, cylinder, and cone).
+    /// Like it, only at a convex corner ([`convex_corner`]): at one with a concave edge (a
+    /// block's corner a loft wall flares out from) an end inside the fourth face's offset may
+    /// be the one the offset leaves out.
     #[allow(clippy::too_many_lines)]
     fn curved_corner_split(
         &mut self,
@@ -4024,6 +4085,27 @@ impl OffsetExecutive {
         if all_planar {
             return Ok(None);
         }
+        // out of the body: the offset's surface runs as the input's, whose normal points into
+        // the body where the face stands the other way round on it (solidcore#3776: a loft's
+        // walls, whose corner then split between the wrong two faces)
+        let mut outward_signs = Vec::with_capacity(4);
+        for &f in &faces {
+            let outside = face2::outer_faceuse(original, f)?;
+            outward_signs.push(if outside == face2::upward_faceuse(original, f)? {
+                1.0
+            } else {
+                -1.0
+            });
+        }
+        let around: Vec<(FaceId, f64)> = faces
+            .iter()
+            .copied()
+            .zip(outward_signs.iter().copied())
+            .collect();
+        let sine = det::sin(self.tangency_tol_degrees().to_radians());
+        if !convex_corner(kernel, original, v0, &edges, &around, sine)? {
+            return Ok(None);
+        }
 
         let mut edge_end_pts: Vec<Point3> = Vec::new();
         let mut max_margin = 0.0_f64;
@@ -4066,8 +4148,7 @@ impl OffsetExecutive {
 
         let mut exts = Vec::with_capacity(4);
         let mut doms = Vec::with_capacity(4);
-        let mut outward_signs = Vec::with_capacity(4);
-        for (&of, &sheet) in faces.iter().zip(&sheets) {
+        for &sheet in &sheets {
             let srf = b
                 .face(sheet)?
                 .surface
@@ -4080,14 +4161,8 @@ impl OffsetExecutive {
                 .get_create_extended_surface(kernel, key, &srf, margin)?
                 .clone();
             let dom = ext.natural_uv_domain_with_nurb(kernel)?;
-            let _ = of;
-            let sign = match face2::upward_faceuse(b, sheet)? {
-                Some(fu) if b.faceuse(fu)?.orientation == OrientType::Opposite => -1.0,
-                _ => 1.0,
-            };
             exts.push(ext);
             doms.push(dom);
-            outward_signs.push(sign);
         }
 
         let on_surf = |kernel: &Kernel, idx: usize, pt: Point3| -> Result<bool> {
@@ -4126,12 +4201,7 @@ impl OffsetExecutive {
             };
             let uv = Vec2::new(sol.parameters[0], sol.parameters[1]);
             let foot = ext.evaluate_point(kernel, uv)?;
-            let n = ext.evaluate_normal(
-                kernel,
-                uv,
-                crate::nurbs::knots::Side::Left,
-                crate::nurbs::knots::Side::Left,
-            )?;
+            let n = ext.evaluate_normal(kernel, uv, Side::Left, Side::Left)?;
             let Ok(n) = (n * sign).unitize() else {
                 return Ok(false);
             };
