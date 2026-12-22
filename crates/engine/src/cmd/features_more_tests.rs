@@ -9174,6 +9174,130 @@ fn a_surface_loft_through_a_3d_arc_and_a_spline_labels_each_point_on_its_curve()
 }
 
 #[cfg(feature = "solidcore")]
+/// A connector can be asked for on 3D sections where one is a spline and the other lines, before
+/// and after one is stored (#34055): the spline is several pieces and still one run. A is the line
+/// (0,0,0) to (14,0,4), then a spline through (22,0,9) to (30,0,-3); B is the lines (0,20,0),
+/// (15,20,4), (30,20,0). Both lie in planes, so the same sections in planar sketches give what to
+/// expect: the same points. What is asked for is stored, and the loft builds with it.
+#[test]
+fn a_connector_is_offered_on_3d_sections_of_a_spline_and_lines() {
+    let mut s = Session::default();
+    let (line, spline) = ([[0, 0], [14, 4]], [[14, 4], [22, 9], [30, -3]]);
+    let polyline = [[0, 0], [15, 4], [30, 0]];
+    let raised = |points: &[[i32; 2]], y: i32| json!({"points": points.iter().map(|p| [p[0], y, p[1]]).collect::<Vec<_>>()});
+    let made = |v: Value| v["curves"].as_array().unwrap().clone();
+    let mut sections = Vec::new();
+    for space in [true, false] {
+        let mut pair = Vec::new();
+        for (name, y) in [("A", 0), ("B", 20)] {
+            let name = format!("{name}{space}");
+            let mut curves = Vec::new();
+            if space {
+                run(&mut s, "sketch.create3d", json!({"name": name}));
+            } else {
+                run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+            }
+            let mut draw = |curve: &str, points: &[[i32; 2]]| {
+                let (id, p) =
+                    if space { (format!("sketch.{curve}3d"), raised(points, y)) } else { (format!("sketch.{curve}"), json!({"points": points})) };
+                curves.extend(made(run(&mut s, &id, p)));
+            };
+            if y == 0 {
+                draw("line", &line);
+                draw("spline", &spline);
+            } else {
+                draw("line", &polyline);
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            pair.push(json!({"sketch": name, "curves": curves}));
+        }
+        sections.push(pair);
+    }
+    let points = |c: &Value| -> Vec<[f64; 3]> {
+        c.as_array().unwrap_or_else(|| panic!("nothing offered: {c}")).iter().map(|p| std::array::from_fn(|i| p["at"][i].as_f64().unwrap())).collect()
+    };
+    for (section, curve, fraction) in [(0, 0, 0.5), (0, 1, 0.3), (1, 0, 0.6), (1, 1, 0.5)] {
+        let mut offered = Vec::new();
+        for pair in &sections {
+            let stored = json!([[{"curve": pair[0]["curves"][1], "at": 0.7}, {"curve": pair[1]["curves"][1], "at": 0.75}]]);
+            for connectors in [json!([]), stored] {
+                let mut params = json!({"sections": pair, "connectors": connectors, "body_name": "Asked"});
+                let at = json!({"section": section, "curve": pair[section]["curves"][curve], "fraction": fraction});
+                let h = run(&mut s, "surface.loft.handles", json!({"params": params, "at": at}));
+                assert_eq!(h["problems"], json!([]), "{h}");
+                offered.push(points(&h["proposed"]));
+                let new: Vec<Value> = h["proposed"].as_array().unwrap().iter().map(|p| json!({"curve": p["curve"], "at": p["fraction"]})).collect();
+                params["connectors"].as_array_mut().unwrap().push(json!(new));
+                run(&mut s, "surface.loft", params);
+            }
+        }
+        for k in 0..2 {
+            for (p, q) in offered[k].iter().flatten().zip(offered[k + 2].iter().flatten()) {
+                assert!((p - q).abs() < 1e-6, "asked at {fraction} of curve {curve} of section {section}: {:?} vs {:?}", offered[k], offered[k + 2]);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "solidcore")]
+/// Every pair a surface loft shows by itself can be stored as it is shown, also where two curves
+/// of a section meet with a small gap (#34055). A's curves meet 0.0005 mm apart, first at the
+/// start of a line, then of an arc.
+#[test]
+fn every_pair_a_3d_surface_loft_shows_can_be_stored_beside_a_small_gap() {
+    for curved in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create3d", json!({"name": "A"}));
+        run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 2]]}));
+        if curved {
+            run(&mut s, "sketch.arc3d", json!({"start": [10, 0.0005, 2], "through": [16, 1, 4], "end": [20, 0, 0]}));
+        } else {
+            run(&mut s, "sketch.line3d", json!({"points": [[10, 0.0005, 2], [20, 0, 0]]}));
+        }
+        run(&mut s, "sketch.line3d", json!({"points": [[20, 0, 0], [30, 5, 6]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create3d", json!({"name": "B"}));
+        run(&mut s, "sketch.line3d", json!({"points": [[0, 20, 0], [10, 20, 2], [20, 20, 0], [30, 25, 6]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let curves = json!(["w1", "w2", "w3"]);
+        let sections = json!([{"sketch": "A", "curves": curves}, {"sketch": "B", "curves": curves}]);
+        let h = run(&mut s, "surface.loft.handles", json!({"params": {"sections": sections, "body_name": "L"}}));
+        let shown = h["connectors"].as_array().unwrap();
+        assert_eq!(shown.len(), 2, "{h}");
+        for c in shown {
+            let stored: Vec<Value> = c["points"].as_array().unwrap().iter().map(|p| json!({"curve": p["curve"], "at": p["fraction"]})).collect();
+            run(&mut s, "surface.loft", json!({"sections": sections, "connectors": [stored], "body_name": "L"}));
+        }
+    }
+}
+
+#[cfg(feature = "solidcore")]
+/// A planar surface loft without connectors shows the pairs it makes too (#34055). A is the lines
+/// (0,0), (10,5), (20,0), (30,5) at z = 0 and B (0,0), (15,5), (30,0) at z = 20: B's second line is
+/// halved, at (22.5,2.5), so the pairs are (10,5) with (15,5) and (20,0) with (22.5,2.5).
+#[test]
+fn a_planar_surface_loft_without_connectors_shows_its_pairs() {
+    let mut s = Session::default();
+    let mut sections = Vec::new();
+    for (name, z, points) in [("A", 0, json!([[0, 0], [10, 5], [20, 0], [30, 5]])), ("B", 20, json!([[0, 0], [15, 5], [30, 0]]))] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        let curves = run(&mut s, "sketch.line", json!({"points": points}))["curves"].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        sections.push(json!({"sketch": name, "curves": curves}));
+    }
+    let h = run(&mut s, "surface.loft.handles", json!({"params": {"sections": sections, "body_name": "L"}}));
+    let shown = h["connectors"].as_array().unwrap();
+    let wanted = [[[10.0, 5.0, 0.0], [15.0, 5.0, 20.0]], [[20.0, 0.0, 0.0], [22.5, 2.5, 20.0]]];
+    assert_eq!(shown.len(), wanted.len(), "{h}");
+    for (c, want) in shown.iter().zip(wanted) {
+        assert!(c["stored"].is_null(), "{c}");
+        for (p, q) in c["points"].as_array().unwrap().iter().zip(want) {
+            assert!((0..3).all(|i| (p["at"][i].as_f64().unwrap() - q[i]).abs() < 1e-9), "{c}, wanted {want:?}");
+        }
+    }
+}
+
+#[cfg(feature = "solidcore")]
 /// A surface loft without connectors that builds is not warned about connectors (#34055). Through
 /// closed 3D sections, which take none yet, the handles are refused, as before, and the dialog
 /// shows nothing. Through open ones past the exact loft's 4096 pieces a section (nine 500-point

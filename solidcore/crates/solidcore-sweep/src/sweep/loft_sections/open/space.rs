@@ -30,9 +30,11 @@
 
 use cad_geom::bezier::{split, HPoint, SpaceBezier};
 use cad_geom::path::PathSpan;
+use cad_geom::space_section::span_beziers;
 use cad_values::Seg2 as SketchSeg;
 
-use super::super::{SectionPoint, ShownConnector, OP};
+use super::super::points::{eval_at, nearest_on_curve, run_curve, spans_curve};
+use super::super::{runs, SectionPoint, ShownConnector, MIN_EDGE, OP};
 use super::{matched_open, OpenSection, OpenSeg};
 use crate::error::{Result, SolidError};
 use crate::math::Vec3;
@@ -328,12 +330,24 @@ pub fn match_open_space_loft_sections(
     })
 }
 
+/// A matched piece as the exact curve the skin takes it as.
+fn piece_curve(span: &PathSpan) -> Option<runs::SectionCurve> {
+    let spans: Vec<Vec<[f64; 4]>> = span_beziers(span)?
+        .iter()
+        .map(|b| b.ctrl().iter().map(|h| [h.x, h.y, h.z, h.w]).collect())
+        .collect();
+    spans_curve(&spans)
+}
+
 /// The points a loft through open sections in space pairs with `point` on section `section`: one
-/// on every section, in loft order (`point` itself on its own), through the sections matched as
-/// [`match_open_space_loft_sections`] matches them with `connectors`. The point lies on one
-/// matched piece, and each other section's is its piece of the same place in the match at the
-/// same parameter, on the given piece it is part of. `None` for a section or a piece that is not
-/// there, or sections matched to different numbers of pieces.
+/// on every section, in loft order (`point` itself on its own). As for planar sections
+/// ([`super::super::points::paired_points`]), the sections are matched as
+/// [`match_open_space_loft_sections`] matches them with `connectors`, and their matched pieces
+/// made into runs as the skin takes them ([`runs::loft_runs`]): a spline is one run of several
+/// pieces, so the sections need not have as many pieces. The point is found on the run it lies on,
+/// and each other section's is its run of the same column at the same parameter, on a given piece
+/// that run is made of. `None` for a section or a piece that is not there, or runs refused (that
+/// cannot be brought to one count).
 ///
 /// # Errors
 /// Those of the match, and `InvalidInput` for a fraction not in [0, 1].
@@ -355,41 +369,59 @@ pub fn space_paired_points(
     let Some(own) = given.get(section).and_then(|s| s.spans.get(point.piece)) else {
         return Ok(None);
     };
-    let at = own.point_at(point.fraction);
+    let at = v3(own.point_at(point.fraction));
     let (matched, _) = matched_open(&given, joins, connectors, max_segments)?;
-    let count = matched.first().map_or(0, |(spans, _, _)| spans.len());
-    if matched.iter().any(|(spans, _, _)| spans.len() != count) {
+    let run_sections: Option<Vec<runs::RunSection>> = matched
+        .iter()
+        .map(|(spans, _, joins)| {
+            Some(runs::RunSection {
+                pieces: spans.iter().map(piece_curve).collect::<Option<_>>()?,
+                joins: joins.clone(),
+            })
+        })
+        .collect();
+    let Some(Ok(columns)) = run_sections.map(|s| runs::loft_runs(&s, false, true)) else {
         return Ok(None);
-    }
-    // The matched piece the point is on, of those cut from its own piece, and its place there.
+    };
+    // The given pieces of section `k` that `run` is made of.
+    let pieces_of = |k: usize, run: &runs::SectionRun| -> Vec<usize> {
+        let from = matched.get(k).map_or(&[][..], |(_, from, _)| from);
+        let pieces = run.pieces.iter().filter_map(|i| from.get(*i));
+        pieces.flatten().copied().collect()
+    };
+    // The run the point is on, of those made of its own piece, and its place there.
     let mut best: Option<(usize, f64, f64)> = None;
-    for (i, (span, from)) in matched
-        .get(section)
-        .into_iter()
-        .flat_map(|(spans, from, _)| spans.iter().zip(from))
-        .enumerate()
-    {
-        if from.contains(&point.piece) {
-            let (t, gap) = span.nearest(at);
-            if best.is_none_or(|b| gap < b.2) {
-                best = Some((i, t, gap));
-            }
+    for (r, run) in columns.get(section).into_iter().flatten().enumerate() {
+        if !pieces_of(section, run).contains(&point.piece) {
+            continue;
+        }
+        let near = run_curve(&run.curve).and_then(|c| nearest_on_curve(&c, at));
+        if let Some((t, gap)) = near.filter(|n| best.is_none_or(|b| n.1 < b.2)) {
+            best = Some((r, t, gap));
         }
     }
-    let Some((i, t, _)) = best else {
+    let Some((r, t, _)) = best.filter(|b| b.2 <= MIN_EDGE * at.length().max(1.0)) else {
         return Ok(None);
     };
     Ok(given
         .iter()
-        .zip(&matched)
+        .zip(&columns)
         .enumerate()
-        .map(|(k, (sec, (spans, from, _)))| {
+        .map(|(k, (sec, runs))| {
             if k == section {
                 return Some(point);
             }
-            let piece = *from.get(i)?.first()?;
-            let (fraction, _) = sec.spans.get(piece)?.nearest(spans.get(i)?.point_at(t));
-            Some(SectionPoint { piece, fraction })
+            let run = runs.get(r)?;
+            let q = eval_at(&run_curve(&run.curve)?, t)?;
+            let q = cad_values::Vec3::new(q.x, q.y, q.z);
+            let mut near: Option<(SectionPoint, f64)> = None;
+            for piece in pieces_of(k, run) {
+                let (fraction, gap) = sec.spans.get(piece)?.nearest(q);
+                if near.is_none_or(|n| gap < n.1) {
+                    near = Some((SectionPoint { piece, fraction }, gap));
+                }
+            }
+            near.map(|n| n.0)
         })
         .collect())
 }

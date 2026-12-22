@@ -134,7 +134,24 @@ pub fn profile_fraction(
 /// A matched piece as the curve its runs are made from: its homogeneous Bézier spans placed in
 /// space on its plane, end to end on a knot vector of full multiplicity over [0, 1].
 fn section_curve(s: &LoftSection, seg: &Seg2) -> Option<runs::SectionCurve> {
-    let spans = seg.spans()?;
+    let spans: Vec<Vec<[f64; 4]>> = seg
+        .spans()?
+        .iter()
+        .map(|sp| {
+            sp.iter()
+                .map(|h| {
+                    let at = s.origin * h[2] + s.x * h[0] + s.y * h[1];
+                    [at.x, at.y, at.z, h[2]]
+                })
+                .collect()
+        })
+        .collect();
+    spans_curve(&spans)
+}
+
+/// Bézier spans of one degree, end to end (homogeneous control points), as one curve on [0, 1]
+/// with an equal share of it each. `None` for no spans, spans of degree 0 or of several degrees.
+pub(super) fn spans_curve(spans: &[Vec<[f64; 4]>]) -> Option<runs::SectionCurve> {
     let degree = spans.iter().map(|sp| sp.len().saturating_sub(1)).max()?;
     if degree == 0 || spans.iter().any(|sp| sp.len() != degree + 1) {
         return None;
@@ -143,13 +160,7 @@ fn section_curve(s: &LoftSection, seg: &Seg2) -> Option<runs::SectionCurve> {
     let mut knots = vec![0.0; degree + 1];
     let mut points: Vec<[f64; 4]> = Vec::new();
     for (i, sp) in spans.iter().enumerate() {
-        for (j, h) in sp.iter().enumerate() {
-            if i > 0 && j == 0 {
-                continue;
-            }
-            let at = s.origin * h[2] + s.x * h[0] + s.y * h[1];
-            points.push([at.x, at.y, at.z, h[2]]);
-        }
+        points.extend(sp.iter().skip(usize::from(i > 0)));
         if i + 1 < count {
             let k = (i + 1) as f64 / count as f64;
             knots.extend(std::iter::repeat_n(k, degree));
@@ -164,7 +175,7 @@ fn section_curve(s: &LoftSection, seg: &Seg2) -> Option<runs::SectionCurve> {
 }
 
 /// A run's curve as the kernel's NURBS curve.
-fn run_curve(c: &runs::SectionCurve) -> Option<NCurve> {
+pub(super) fn run_curve(c: &runs::SectionCurve) -> Option<NCurve> {
     let cpts = c
         .points
         .iter()
@@ -174,7 +185,7 @@ fn run_curve(c: &runs::SectionCurve) -> Option<NCurve> {
 }
 
 /// The point of `c` at `t`, read from the span on its right (from the left at its end).
-fn eval_at(c: &NCurve, t: f64) -> Option<Vec3> {
+pub(super) fn eval_at(c: &NCurve, t: f64) -> Option<Vec3> {
     let last = c.knots().last().copied()?;
     let side = if t >= last { Side::Right } else { Side::Left };
     c.eval(t, side).ok()
@@ -182,7 +193,7 @@ fn eval_at(c: &NCurve, t: f64) -> Option<Vec3> {
 
 /// The parameter of the point of `c` nearest `p` and its distance: the nearest of nine points
 /// on each knot span, refined by a golden-section search beside it.
-fn nearest_on_curve(c: &NCurve, p: Vec3) -> Option<(f64, f64)> {
+pub(super) fn nearest_on_curve(c: &NCurve, p: Vec3) -> Option<(f64, f64)> {
     let gap = |t: f64| eval_at(c, t).map_or(f64::INFINITY, |q| (q - p).length());
     let mut breaks: Vec<f64> = c.knots().to_vec();
     breaks.dedup();
