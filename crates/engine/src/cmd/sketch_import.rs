@@ -350,6 +350,15 @@ fn dpi_of(p: &Value, cmd: &str, svg: bool) -> Result<f64> {
     v.as_f64().filter(|d| (1.0..=10000.0).contains(d)).ok_or_else(|| bad(cmd, "`dpi` must be a number from 1 to 10000 (dots per inch)"))
 }
 
+/// Entity kinds with their counts, as words: `2 HATCH and 1 SOLID`.
+fn entity_list(kinds: &[(String, usize)]) -> String {
+    let parts: Vec<String> = kinds.iter().map(|(name, n)| format!("{n} {name}")).collect();
+    match parts.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => parts.join(""),
+    }
+}
+
 fn read_drawing(p: &Value, cmd: &str, svg: bool) -> Result<Drawing> {
     let text = source_text(p, cmd, svg)?;
     let dpi = dpi_of(p, cmd, svg)?;
@@ -357,7 +366,11 @@ fn read_drawing(p: &Value, cmd: &str, svg: bool) -> Result<Drawing> {
         solidcraft_io::read_svg_drawing_at(&text, dpi)
             .map(|d| (d.geometry, d.warnings.iter().map(ToString::to_string).chain(d.left_out.warnings()).collect()))
     } else {
-        solidcraft_io::read_dxf(&text).map(|g| (g, Vec::new()))
+        solidcraft_io::read_dxf_counting(&text).map(|(g, left_out)| {
+            let note = (!left_out.is_empty())
+                .then(|| format!("{} entities are not read (a flat import takes lines, arcs, circles, polylines, ellipses, splines, points and text in model space)", entity_list(&left_out)));
+            (g, note.into_iter().collect())
+        })
     }
     .map_err(|e| drawing_error(p, svg, e.to_string()))?;
     let Some(bounds) = bounds_of(&geom) else {
@@ -610,12 +623,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         let mut reply = super::sketch_3d::insert_drawing_3d(s, p, cmd, &geom3, by_layer)?;
         let mut notes: Vec<String> = Vec::new();
         if !skipped.is_empty() {
-            let parts: Vec<String> = skipped.iter().map(|(name, n)| format!("{n} {name}")).collect();
-            let list = match parts.split_last() {
-                Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-                _ => parts.join(""),
-            };
-            notes.push(format!("{list} entities are not read in 3D (only lines, polylines and points are)"));
+            notes.push(format!("{} entities are not read in 3D (only lines, polylines and points are)", entity_list(&skipped)));
         }
         if flattened + left > 0 {
             notes.push(format!(
@@ -1534,6 +1542,23 @@ mod tests {
         let id = r["sketch"].as_u64().unwrap();
         assert!(!super::sketch_store::read(&s.doc, id).unwrap().view.three_d);
         assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("three_d")), "{r}");
+    }
+
+    /// A flat DXF import says which entity kinds it left out, as the 3D import and the SVG import
+    /// do: ones a sketch has no curve for, and paper space (here the second LINE).
+    #[test]
+    fn a_flat_dxf_import_names_the_entity_kinds_it_leaves_out() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n10\n21\n0\n\
+                   0\nHATCH\n10\n0\n20\n0\n0\nSOLID\n10\n0\n20\n0\n11\n1\n21\n0\n12\n0\n22\n1\n0\nSOLID\n10\n5\n20\n5\n\
+                   0\nLINE\n67\n1\n10\n0\n20\n0\n11\n3\n21\n3\n0\nENDSEC\n0\nEOF\n";
+        let r = Session::default().execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap();
+        assert_eq!(r["curves"], 1, "{r}");
+        let words: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
+        assert!(words.iter().any(|w| w.contains("1 HATCH, 1 LINE and 2 SOLID entities are not read")), "{words:?}");
+        // A drawing that leaves nothing out has no such note.
+        let plain = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n";
+        let r = Session::default().execute("sketch.insert_dxf", &json!({"text": plain})).unwrap();
+        assert!(r.get("warnings").and_then(|w| w.as_array()).is_none_or(|w| w.iter().all(|w| !w.as_str().unwrap().contains("not read"))), "{r}");
     }
 
     /// Arcs, circles and the curved segments of polylines come in as true 3D arcs.

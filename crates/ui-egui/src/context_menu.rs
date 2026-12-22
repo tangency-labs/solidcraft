@@ -195,7 +195,7 @@ pub enum Target {
     /// The cage of the T-spline Surface being edited: Split in Four, Finish, Cancel (#446).
     TsplineCage,
     /// A component's Bodies, Sketches or Construction folder, under the design (`scope` `c0`)
-    /// or a placement (`o:<path>`).
+    /// or a placement (`o:<path>`), or the design's Canvases folder (`c0`).
     Folder {
         component: u64,
         folder: String,
@@ -4082,8 +4082,9 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
                 folder == "annotations" && (doc.annotations.planes.iter().any(|p| p.component == *id) || (*id == 0 && !doc.notes.is_empty()));
             // the design's weld folders are there while it has a weld (W41)
             let welds = ["welds", "weld_symbols"].contains(&folder.as_str()) && *id == 0 && !doc.welds.is_empty();
+            let canvases = folder == "canvases" && *id == 0 && !doc.canvases.is_empty();
             component(*id)
-                && (["bodies", "sketches", "construction"].contains(&folder.as_str()) || annotations || welds)
+                && (["bodies", "sketches", "construction"].contains(&folder.as_str()) || annotations || welds || canvases)
                 && crate::browser::scope_shows(app, scope, *id)
         }
         Target::Joint { id } => doc.assembly.joints.iter().any(|j| j.id == *id),
@@ -4509,6 +4510,7 @@ mod tests {
             "ui.groupContentsVisible",
             "ui.bodiesFolderVisible",
             "ui.sketchesFolderVisible",
+            "ui.canvasesFolderVisible",
             "ui.originAll",
             "ui.originPart",
             "ui.lookAt",
