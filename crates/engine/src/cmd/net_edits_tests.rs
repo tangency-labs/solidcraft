@@ -40,6 +40,27 @@ fn count(s: &mut Session, body: &str, at: [f64; 3]) -> (u64, u64) {
     (net["count"]["u"].as_u64().unwrap(), net["count"]["v"].as_u64().unwrap())
 }
 
+/// The way the face at `at` faces there, from its control net: the control point nearest `at`,
+/// the net's chords through it in u and in v, their cross product, turned round where the face
+/// runs against its surface (`same_sense` false). Swapping u and v flips both the cross product
+/// and `same_sense`, so the result does not depend on how the face numbers its net.
+fn outward(s: &mut Session, body: &str, at: [f64; 3]) -> [f64; 3] {
+    let net = run(s, "model.control_net", json!({"body": body, "face": at}));
+    let p: Vec<Vec<[f64; 3]>> = serde_json::from_value(net["control_points"].clone()).unwrap();
+    let d = |q: [f64; 3]| (0..3).map(|k| (q[k] - at[k]).powi(2)).sum::<f64>();
+    let (i, j) = (0..p.len()).flat_map(|i| (0..p[i].len()).map(move |j| (i, j))).min_by(|a, b| d(p[a.0][a.1]).total_cmp(&d(p[b.0][b.1]))).unwrap();
+    let chord = |a: [f64; 3], b: [f64; 3]| [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let du = chord(p[i.saturating_sub(1)][j], p[(i + 1).min(p.len() - 1)][j]);
+    let dv = chord(p[i][j.saturating_sub(1)], p[i][(j + 1).min(p[i].len() - 1)]);
+    let n = [du[1] * dv[2] - du[2] * dv[1], du[2] * dv[0] - du[0] * dv[2], du[0] * dv[1] - du[1] * dv[0]];
+    let sense = if net["same_sense"] == json!(false) { -1.0 } else { 1.0 };
+    n.map(|c| sense * c)
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
 /// A fit-point spline through `points` in a new sketch on `plane`; its curve id.
 fn spline(s: &mut Session, plane: Value, name: &str, points: Value, periodic: bool) -> String {
     run(s, "sketch.create", json!({"plane": plane, "name": name}));
@@ -169,12 +190,15 @@ fn a_dense_loft_saved_by_0_69_0_reopens_on_the_knots_it_needs() {
     assert_eq!(count(&mut s, "Wave", on), (2, 129), "built here as 0.69.0 built it");
     assert_eq!(face_count(&s, "Wave"), 8);
     assert!((area(&s, "Wave") - saved).abs() < 1e-9 * saved, "{} vs {saved}", area(&s, "Wave"));
+    let faces_then = outward(&mut s, "Wave", on);
 
     let mut fresh = Session::default();
     dense_loft(&mut fresh);
     assert_eq!(count(&mut fresh, "Wave", on), (2, 112), "a new loft of the same sections");
     assert_eq!(face_count(&fresh, "Wave"), 5);
     assert!((area(&fresh, "Wave") - saved).abs() < 1e-6 * saved, "{} vs {saved}", area(&fresh, "Wave"));
+    let faces_now = outward(&mut fresh, "Wave", on);
+    assert!(dot(faces_then, faces_now) > 0.0, "a new loft faces the way the saved one does: {faces_then:?} vs {faces_now:?}");
 }
 
 /// The dense loft as SolidCraft 0.69.0 saved it, with an Edit Face that drags its lower edge
@@ -185,9 +209,10 @@ fn a_dense_loft_saved_by_0_69_0_reopens_on_the_knots_it_needs() {
 /// loft is marked `union_knots` (`format/pending/surface-loft-union-knots.rs`): it is built on
 /// the same union, so the window shows the design as saved, the rebuild beside it finds nothing
 /// different, and every feature builds. Without the mark the loft is skinned on the knots its
-/// sections need, 2 × 112 (T3's count), and the field, which moves a side, no longer finds the
-/// net it was made on: the Edit Face fails (`net_changed`), which is why saved lofts keep the
-/// union. A new loft gets the lighter net.
+/// sections need, 2 × 112 (T3's count), in 5 faces where 0.69.0 made 8, and the face under the
+/// Edit Face's pick is no longer the surface its field was made on: it runs the other way
+/// (`same_sense` true where the edit recorded false), so the Edit Face fails before it reaches
+/// the net, which is why saved lofts keep the union. A new loft gets the lighter net.
 #[test]
 fn a_dense_loft_with_an_edit_face_saved_by_0_69_0_opens_as_saved_and_a_new_loft_is_lighter() {
     fn loft(f: &&mut Value) -> bool {
@@ -216,7 +241,7 @@ fn a_dense_loft_with_an_edit_face_saved_by_0_69_0_opens_as_saved_and_a_new_loft_
     }
     let unmarked = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     let failed: Vec<String> = unmarked.model.results.iter().filter_map(|r| r.error.clone()).collect();
-    assert!(failed.len() == 1 && failed[0].contains("net_changed"), "{failed:?}");
+    assert!(failed.len() == 1 && failed[0].contains("Edit Face can't follow its face: it was reversed"), "{failed:?}");
 
     let mut fresh = Session::default();
     dense_loft(&mut fresh);
