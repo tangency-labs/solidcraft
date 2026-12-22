@@ -363,20 +363,21 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
     )
 }
 
-/// The placements that take a point saved in a feature of `component` to where Edit Feature shows
-/// it. A pick saved `on_body` is in the frame of the body it is on (`body`, else any body), one
-/// frame per placement of that body; the feature's own component's frame comes last there, for
-/// a command given the point as it is saved. Any other pick is in the component's frame alone.
-pub(crate) fn saved_pick_frames(s: &Session, component: u64, body: Option<&str>, on_body: bool) -> Vec<Mat> {
+/// The placements that take a point saved in `feature` to where Edit Feature shows it. A pick
+/// saved `on_body` is in the frame of the body it is on (`body`, else any body), one frame per
+/// placement of that body, which is looked for in the model before the feature: a later one may
+/// have removed it. The feature's own component's frame comes last there, for a command given the
+/// point as it is saved. Any other pick is in the component's frame alone.
+pub(crate) fn saved_pick_frames(s: &Session, feature: &solidcraft_doc::Feature, body: Option<&str>, on_body: bool) -> Vec<Mat> {
     let mut frames: Vec<Mat> = Vec::new();
     if on_body {
-        for (world, own, m) in s.body_frames().iter() {
-            if body.is_none_or(|body| body == own || body == world) && !frames.contains(m) {
-                frames.push(*m);
+        for (world, own, _, _, m) in s.placed_document().body_frames_with_source(&s.model.state_before(feature.id)) {
+            if body.is_none_or(|body| body == own || body == world) && !frames.contains(&m) {
+                frames.push(m);
             }
         }
     }
-    let m = component_frame(s, component);
+    let m = component_frame(s, feature.component);
     if !frames.contains(&m) {
         frames.push(m);
     }
@@ -385,7 +386,7 @@ pub(crate) fn saved_pick_frames(s: &Session, component: u64, body: Option<&str>,
 
 /// Where `component` is shown: at the placement it is edited in while it is the active one, else
 /// at its first.
-pub(crate) fn component_frame(s: &Session, component: u64) -> Mat {
+pub fn component_frame(s: &Session, component: u64) -> Mat {
     if component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(component) }
 }
 

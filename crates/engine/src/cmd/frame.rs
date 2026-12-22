@@ -1157,7 +1157,7 @@ fn multi_trim(s: &mut Session, p: &Value) -> Result<Value> {
     // A gap is an input of the frame, named as when the frame is made with it. Each name stays
     // with its own corner's gap, as through a timeline edit; a new gap takes a new name.
     if let Some(changed) = s.doc.feature(id).cloned() {
-        let names = super::edit::matching_input_names(s, &f, &changed);
+        let names = super::edit::matching_input_names(s, &f, &changed, None);
         if let Some(slot) = s.doc_mut().feature_mut(id) {
             slot.param_names = names;
         }
