@@ -422,6 +422,7 @@ fn check_wall_bar_round(body: crate::Body, radius: f64, exact: f64) {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_wall_ended_round_keeps_a_remote_round_hole() {
     let pi = std::f64::consts::PI;
     // The r=2 removal band stops at y=2, before the hole's y=2.5 rim. Drilling removes
@@ -439,6 +440,7 @@ fn a_wall_ended_round_keeps_a_one_mm_far_hole() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_wall_ended_round_keeps_a_hole_past_the_wall() {
     let pi = std::f64::consts::PI;
     // The hole at x=56 lies beyond the round's x=40 end. No removed volumes overlap.
@@ -475,6 +477,7 @@ fn a_wall_ended_round_keeps_a_remote_countersink() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_wall_wider_than_the_round_keeps_building_with_a_hole() {
     let pi = std::f64::consts::PI;
     // w=3: union 6600+140*3. The r=2 band and through hole remain disjoint.
@@ -521,6 +524,7 @@ fn a_round_wider_than_the_bar_has_no_room() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_plain_plate_with_a_round_hole_keeps_building() {
     crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
         .unwrap();
@@ -581,6 +585,7 @@ fn a_plain_plate_with_a_round_hole_keeps_building() {
 }
 
 /// Intersection of one bore and the quarter-round removal, derived independently.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn crossing_bore_overlap() -> f64 {
     // At y in [2.5,3], multiply bore chord 2sqrt(1.5²-(y-4)²) by
     // removed height 3-sqrt(9-(y-3)²). Set y=2.5+t² to remove the endpoint
@@ -630,6 +635,7 @@ fn replay_volume(body: &crate::Body, expected: f64) {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_wall_ended_round_crosses_a_through_hole() {
     let body = drill_bar(wall_bar(1.0), 10.0, 4.0, 1.5);
     replay_round(&body);
@@ -644,6 +650,7 @@ fn a_wall_ended_round_crosses_a_through_hole() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_wall_ended_round_crosses_two_through_holes() {
     let body = drill_bar(drill_bar(wall_bar(1.0), 10.0, 4.0, 1.5), 25.0, 4.0, 1.5);
     replay_round(&body);
@@ -657,6 +664,7 @@ fn a_wall_ended_round_crosses_two_through_holes() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_wall_ended_round_crosses_a_hole_on_its_other_support() {
     let body = wall_bar(1.0);
     let tool = crate::make_cylinder([0.0; 3], 1.5, 30.0).unwrap();
@@ -739,7 +747,7 @@ impl solidcore::geom::attribute::AttributeHandlers for BoreHistory {}
 
 #[test]
 fn a_wall_ended_round_keeps_the_bore_wall_history() {
-    use solidcore::geom::attribute::{ids, Attribute, Behavior};
+    use solidcore::geom::attribute::{Attribute, Behavior, ids};
     const HISTORY: u64 = ids::USER_1 + 509;
     let body = drill_bar(wall_bar(1.0), 10.0, 4.0, 1.5);
     // A second, rectangular through hole supplies genuine side edges shared
@@ -845,6 +853,7 @@ fn a_wall_ended_round_keeps_the_bore_wall_history() {
 /// hole the round crosses from being filled and cut again. The part stands 500 mm out, where
 /// readings of one bore differ by more than they do at the origin.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_wall_ended_round_crosses_a_through_hole_beside_a_blind_one() {
     let body = crate::boolean::boolean(
         drill_bar(wall_bar(1.0), 10.0, 4.0, 1.5),
