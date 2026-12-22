@@ -1034,6 +1034,97 @@ fn screw_sweep_of_turns_that_overlap_cuts_their_union() {
     assert!((got - want).abs() <= 1e-9 * want, "{got} vs {want}");
 }
 
+/// Regression for #34613: a 3 x H rectangular section (r in [6, 9], z in [0, H]) coiled
+/// 3 turns about Z must build as a single valid manifold solid with the exact volume whether
+/// the pitch sits just under or just over the section's height (including within 2e-5 of H
+/// and right on the 1e-5 arrangement/stitch boundary).
+#[test]
+fn screw_sweep_pitch_within_tolerance_of_section_height_builds() {
+    let section = polygon(&[
+        [6.0, 0.0, 0.0],
+        [9.0, 0.0, 0.0],
+        [9.0, 0.0, 1.0],
+        [6.0, 0.0, 1.0],
+    ]);
+    for &walls in &[ScrewWalls::Pieces, ScrewWalls::Joined] {
+        for &pitch in &[
+            0.9_f64, 0.999, 0.9999, 0.99998, 0.999985, 0.9999899, 0.99999, 0.999995, 1.0, 1.000005,
+            1.00001, 1.000015, 1.00002, 1.1,
+        ] {
+            let tol = (pitch * 1e-4).clamp(1e-6, 1e-2);
+            let options = ScrewSweepOptions {
+                law: None,
+                tolerance: tol,
+                walls,
+            };
+            let (body, curves) =
+                screw_sweep_faces_with(&section, [0.0; 3], Z, pitch, 3.0, &options).unwrap_or_else(
+                    |e| panic!("{walls:?} pitch {pitch}: screw_sweep_faces_with failed: {e:?}"),
+                );
+            assert!(
+                body.is_manifold_solid().unwrap(),
+                "{walls:?} pitch {pitch}: coil is not a manifold solid"
+            );
+            assert_eq!(
+                body.solid_count().unwrap(),
+                1,
+                "{walls:?} pitch {pitch}: expected 1 solid"
+            );
+            assert_eq!(
+                curves.len(),
+                body.counts().unwrap()[0],
+                "{walls:?} pitch {pitch}: face-to-curve map length mismatch"
+            );
+            // Turns within B-rep tolerance (1e-5) fuse into one solid of axial height H + 2*pitch;
+            // turns past 1e-5 stay separate with total swept height 3*H.
+            let want = if pitch - 1.0 <= 1e-5 {
+                45.0 * (1.0 + 2.0 * pitch) * PI
+            } else {
+                135.0 * PI
+            };
+            let got = body.volume(1e-9).unwrap();
+            assert!(
+                (got - want).abs() <= 1e-7 * want,
+                "{walls:?} pitch {pitch}: volume {got} vs expected {want}"
+            );
+        }
+    }
+
+    // Section height 0.5 exercises multi-turn shift rounding right on the 1e-5 boundary (0.49999).
+    let half = polygon(&[
+        [6.0, 0.0, 0.0],
+        [9.0, 0.0, 0.0],
+        [9.0, 0.0, 0.5],
+        [6.0, 0.0, 0.5],
+    ]);
+    for &pitch in &[0.49998_f64, 0.49999, 0.5, 0.50001, 0.50002] {
+        let tol = (pitch * 1e-4).clamp(1e-6, 1e-2);
+        let options = ScrewSweepOptions {
+            law: None,
+            tolerance: tol,
+            walls: ScrewWalls::Pieces,
+        };
+        let (body, curves) = screw_sweep_faces_with(&half, [0.0; 3], Z, pitch, 3.0, &options)
+            .unwrap_or_else(|e| panic!("H=0.5 pitch {pitch}: failed: {e:?}"));
+        assert!(
+            body.is_manifold_solid().unwrap(),
+            "H=0.5 pitch {pitch}: coil is not a manifold solid"
+        );
+        assert_eq!(body.solid_count().unwrap(), 1);
+        assert_eq!(curves.len(), body.counts().unwrap()[0]);
+        let want = if pitch - 0.5 <= 1e-5 {
+            45.0 * (0.5 + 2.0 * pitch) * PI
+        } else {
+            67.5 * PI
+        };
+        let got = body.volume(1e-9).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-7 * want,
+            "H=0.5 pitch {pitch}: volume {got} vs expected {want}"
+        );
+    }
+}
+
 macro_rules! cases {
     ($($m:ident),* $(,)?) => {$(
         #[test]
@@ -6383,6 +6474,42 @@ fn open_arc_and_circle_extrude_walls_follow_tangent_cross_sweep_direction() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// #31048. The tangents at the join point in different directions for both a right
+/// angle and a turn of atan(1/10). The same corner can be inside one degree-one spline.
+#[test]
+fn a_sweep_turning_with_a_bent_linear_path_is_refused_by_name() {
+    rig_fixes();
+    let join = [10.0, 0.0, 0.0];
+    let right = [line([0.0; 3], join), line(join, [10.0, 10.0, 0.0])];
+    let shallow = [line([0.0; 3], join), line(join, [20.0, 1.0, 0.0])];
+    let spline = [Curve::Nurbs {
+        degree: 1,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 1.0],
+            [10.0, 10.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+    }];
+    let straight = [line([0.0; 3], join), line(join, [20.0, 0.0, 0.0])];
+    for frame in [SweepFrame::Follow, SweepFrame::Upright(Z)] {
+        sweep_placed(&rod(), &straight, frame, true).unwrap();
+    }
+    for path in [&right[..], &shallow[..], &spline[..]] {
+        for frame in [SweepFrame::Follow, SweepFrame::Upright(Z)] {
+            let e = sweep_placed(&rod(), path, frame, true).unwrap_err();
+            assert!(!e.is_generic_kernel_failure(), "{frame:?} {path:?}: {e:?}");
+            assert!(
+                matches!(e, Error::Refused { reason, .. } if reason.contains("straight path")),
+                "{frame:?} {path:?}: {e}"
+            );
+            let code = solidcore_ops::session::take_failure_code().unwrap();
+            assert_eq!(code.call, "sweep");
+            assert_ne!(code.kind, solidcore_ops::FailureCode::OPS);
         }
     }
 }

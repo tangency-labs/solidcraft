@@ -913,7 +913,7 @@ fn heal_selection_joining(body: &Body, faces: &[usize], join: Join<'_>) -> Resul
         return Err(fail(format!("there is no face {bad} (the body has {n})")));
     }
     if del.len() >= n {
-        return Err(fail("that would delete every face"));
+        return Err(fail("that would delete every face of the body: to remove the body, select the body itself (not its faces) and delete it"));
     }
     let size = body.size().max(1e-9);
     if let Some(joined) = guard("delete face", || rejoin_split_pieces(body, &rec, &del, size, join))? {

@@ -350,6 +350,11 @@ pub struct FilletCorner {
     /// (`finish_nx1_end`). The executive's extended surfaces are shared by all its corners, so
     /// a face having one does not make it this corner's end face.
     pub(crate) end_face: Option<FaceId>,
+    /// Not upstream: how this End's end face was continued by its topology, before its rails
+    /// were traced
+    /// ([`reach_rail_ends`](crate::blend::fillet_corner::topology::nx1_end::reach::reach_rail_ends)).
+    pub(crate) end_extension:
+        Option<crate::blend::fillet_corner::topology::nx1_end::reach::EndExtension>,
     /// Not upstream: the ring of the Mitre turn that ends on the end face between its side
     /// edges ([`crate::blend::blend_corner::end_face_mitre`]), set by its topology on the
     /// blend corner that is one (two blended edges next to each other round a vertex of
@@ -743,6 +748,7 @@ impl FilletCorner {
             seam_short_of_rails: None,
             seam_cap: None,
             end_face: None,
+            end_extension: None,
             end_face_mitre: None,
             pinch: false,
             join_tol_deg: 0.0,
