@@ -1,0 +1,1 @@
+offset: Move and Offset Faces use the updated circular fillet solver when rebuilding rounds that taper to a point (solidcore #3750)

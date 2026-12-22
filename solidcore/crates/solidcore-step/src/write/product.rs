@@ -82,6 +82,10 @@ pub struct Material {
 
 /// A part or assembly: its own bodies and placed child products.
 pub struct ExportProduct<'a> {
+    /// `PRODUCT.id`; empty means no part number.
+    pub part_number: String,
+    /// `PRODUCT_DEFINITION_FORMATION.id`.
+    pub revision: String,
     /// The product's name; `Part` when blank.
     pub name: String,
     /// The product's own bodies, in its frame.
@@ -99,7 +103,8 @@ pub struct Exported {
     /// An unreachable product has no body maps; a face used by no shell has id 0.
     pub face_ids: Vec<Vec<Vec<u64>>>,
     /// `EDGE_CURVE` entity ids, indexed as `face_ids` by product and body, then record edge.
-    /// An edge used by no written face has id 0.
+    /// An edge used by no written face has id 0, and so has a whole sphere's seam, unless it was
+    /// asked for ([`bodies_keeping_edges`]).
     pub edge_ids: Vec<Vec<Vec<u64>>>,
     /// `VERTEX_POINT` entity ids, indexed as `face_ids` by product and body, then record vertex.
     /// A vertex no written edge ends at has id 0.
@@ -109,6 +114,10 @@ pub struct Exported {
 /// Header fields. Each is written as given; an empty field is written as an empty string.
 #[derive(Clone, Debug, Default)]
 pub struct Header {
+    /// Part number for a single-part export; empty means unspecified.
+    pub part_number: String,
+    /// Revision in `PRODUCT_DEFINITION_FORMATION.id` for a single-part export; empty means unspecified.
+    pub revision: String,
     /// FILE_NAME name (the file's own name).
     pub file_name: String,
     /// FILE_NAME time stamp (ISO 8601), empty when unknown.
@@ -265,6 +274,19 @@ pub fn products_with_face_names(
     header: &Header,
     face_name: impl Fn(usize, usize, usize) -> String,
 ) -> Result<Exported> {
+    products_naming(products, root, header, face_name, |_, _, _| false)
+}
+
+/// [`products_with_face_names`], writing as an EDGE_CURVE each edge `keep_edge` picks (by product,
+/// body and record edge index) because something added to the file refers to it: a whole sphere's
+/// seam is otherwise left out ([`topology`]).
+fn products_naming(
+    products: &[ExportProduct],
+    root: usize,
+    header: &Header,
+    face_name: impl Fn(usize, usize, usize) -> String,
+    keep_edge: impl Fn(usize, usize, usize) -> bool,
+) -> Result<Exported> {
     if products.is_empty() || root >= products.len() {
         return Err(ExportError::Nothing);
     }
@@ -373,11 +395,19 @@ pub fn products_with_face_names(
     let mut vertex_ids: Vec<Vec<Vec<u64>>> = products.iter().map(|_| Vec::new()).collect();
     for &(pi, p) in &reached {
         let name = product_name(p);
-        let prod = w.add_distinct("PRODUCT", &[s(&name), s(&name), s(""), refs(&[pctx])]);
+        let prod = w.add_distinct("PRODUCT", &[s(&p.part_number), s(&name), s(""), refs(&[pctx])]);
         product_ids.push(prod);
-        let pdf = w.add_distinct("PRODUCT_DEFINITION_FORMATION", &[s(""), s(""), r(prod)]);
+        let pdf = w.add_distinct("PRODUCT_DEFINITION_FORMATION", &[s(&p.revision), s(""), r(prod)]);
         let d = w.add_distinct("PRODUCT_DEFINITION", &[s("design"), s(""), r(pdf), r(pdctx)]);
         let pds = w.add_distinct("PRODUCT_DEFINITION_SHAPE", &[s(""), s(""), r(d)]);
+        // A named property distinguishes an explicit identifier such as BODY-1 from a
+        // generated display name. An absent identifier stays empty in PRODUCT.id.
+        if !p.part_number.is_empty() {
+            let property = w.add_distinct("PROPERTY_DEFINITION", &[s("part_number"), s(""), r(d)]);
+            let item = w.add_distinct("DESCRIPTIVE_REPRESENTATION_ITEM", &[s(""), s(&p.part_number)]);
+            let rep = w.add_distinct("REPRESENTATION", &[s(""), refs(&[item]), r(ctx)]);
+            w.add_distinct("PROPERTY_DEFINITION_REPRESENTATION", &[r(property), r(rep)]);
+        }
         let mut items = vec![origin];
         items.extend(placements.get(pi).into_iter().flatten().copied());
         let srep = w.add_distinct("SHAPE_REPRESENTATION", &[s(&name), refs(&items), r(ctx)]);
@@ -402,8 +432,10 @@ pub fn products_with_face_names(
         let mut product_vertices = Vec::new();
         for (bi, b) in p.bodies.iter().enumerate() {
             let before = w.non_finite();
-            let written = topology::brep_with_face_names(&mut GeomWriter::new(&mut w), b.record, &b.name, &|fi| face_name(pi, bi, fi))
-                .map_err(|reason| ExportError::Body { name: b.name.clone(), reason })?;
+            let written = topology::brep_with_face_names(&mut GeomWriter::new(&mut w), b.record, &b.name, &|fi| face_name(pi, bi, fi), &|e| {
+                keep_edge(pi, bi, e)
+            })
+            .map_err(|reason| ExportError::Body { name: b.name.clone(), reason })?;
             if w.non_finite() != before {
                 return Err(ExportError::NotFinite { name: b.name.clone() });
             }
@@ -661,10 +693,14 @@ fn style(w: &mut Writer, item: u64, colour: &Colour) -> u64 {
     let fasc = w.add("FILL_AREA_STYLE_COLOUR", &[s(""), r(rgb)]);
     let fas = w.add("FILL_AREA_STYLE", &[s(""), refs(&[fasc])]);
     let ssfa = w.add("SURFACE_STYLE_FILL_AREA", &[r(fas)]);
-    // See-through looks add a transparency (1 = invisible) to the side style.
+    // A see-through look states its transparency (1 = invisible) as a rendering property:
+    // `SURFACE_STYLE_TRANSPARENT` belongs to the rendering properties, and readers that follow
+    // the schema read it from `SURFACE_STYLE_RENDERING_WITH_PROPERTIES`, not from the side
+    // style directly (#33772).
     let sides = if opacity < 1.0 {
         let tr = w.add("SURFACE_STYLE_TRANSPARENT", &[Param::Real((1.0 - opacity as f64).clamp(0.0, 1.0))]);
-        vec![ssfa, tr]
+        let rendering = w.add("SURFACE_STYLE_RENDERING_WITH_PROPERTIES", &[Param::Enum("NORMAL_SHADING".into()), r(rgb), refs(&[tr])]);
+        vec![ssfa, rendering]
     } else {
         vec![ssfa]
     };
@@ -698,10 +734,26 @@ pub fn bodies_with_face_ids(bodies: Vec<ExportBody<'_>>, header: &Header) -> Res
 ///
 /// As [`products`].
 pub fn bodies_with_face_names(bodies: Vec<ExportBody<'_>>, header: &Header, face_name: impl Fn(usize, usize) -> String) -> Result<Exported> {
+    bodies_keeping_edges(bodies, header, face_name, |_, _| false)
+}
+
+/// [`bodies_with_face_names`], with each edge `keep_edge` picks (by body and record edge index)
+/// written as an EDGE_CURVE even where it is a whole sphere's seam, for a caller that adds
+/// something to the file that refers to it (a dimension, a datum).
+///
+/// # Errors
+///
+/// As [`products`].
+pub fn bodies_keeping_edges(
+    bodies: Vec<ExportBody<'_>>,
+    header: &Header,
+    face_name: impl Fn(usize, usize) -> String,
+    keep_edge: impl Fn(usize, usize) -> bool,
+) -> Result<Exported> {
     let name =
         if header.file_name.is_empty() { "Part".to_string() } else { strip_suffix(strip_suffix(&header.file_name, ".step"), ".stp").to_string() };
-    let p = ExportProduct { name, bodies, children: Vec::new() };
-    products_with_face_names(&[p], 0, header, |_, body, face| face_name(body, face))
+    let p = ExportProduct { part_number: header.part_number.clone(), revision: header.revision.clone(), name, bodies, children: Vec::new() };
+    products_naming(&[p], 0, header, |_, body, face| face_name(body, face), |_, body, edge| keep_edge(body, edge))
 }
 
 /// `name` without every trailing `suffix`, compared without regard to ASCII case.
@@ -777,7 +829,7 @@ mod tests {
         assert!(text.contains("AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF"));
         assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 2, "{text}");
         assert!(text.contains("MANIFOLD_SOLID_BREP('Block'") && text.contains("MANIFOLD_SOLID_BREP('Pin'"));
-        assert!(text.contains("PRODUCT('parts','parts'"));
+        assert!(text.contains("PRODUCT('','parts'"));
         assert_eq!(solidcore_bodies(&[], &Header::default()), Err(ExportError::Nothing));
     }
 
@@ -800,11 +852,19 @@ mod tests {
         let bx = solidcore_ops::make_box([0.0; 3], [1.0, 2.0, 3.0]).unwrap();
         let (record, _) = bx.to_record().unwrap();
         let part = ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Part".into(),
             bodies: vec![ExportBody { name: "B".into(), record: &record, color: None, faces: Vec::new(), layer: String::new(), material: None }],
             children: vec![],
         };
-        let root = ExportProduct { name: "Root".into(), bodies: vec![], children: vec![(1, m, String::new())] };
+        let root = ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Root".into(),
+            bodies: vec![],
+            children: vec![(1, m, String::new())],
+        };
         products(&[root, part], 0, &Header::default())
     }
 
@@ -850,8 +910,10 @@ mod tests {
     fn a_body_the_root_does_not_reach_is_nothing_to_export() {
         let bx = solidcore_ops::make_box([0.0; 3], [1.0, 2.0, 3.0]).unwrap();
         let (record, _) = bx.to_record().unwrap();
-        let root = ExportProduct { name: "Root".into(), bodies: vec![], children: vec![] };
+        let root = ExportProduct { part_number: String::new(), revision: String::new(), name: "Root".into(), bodies: vec![], children: vec![] };
         let stray = ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Stray".into(),
             bodies: vec![ExportBody { name: "B".into(), record: &record, color: None, faces: Vec::new(), layer: String::new(), material: None }],
             children: vec![],
@@ -873,6 +935,8 @@ mod tests {
         assert!(text.contains("FILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','',(''),(''),'','','');\n"), "{text}");
         assert!(!text.contains("SolidCraft"), "{text}");
         let header = Header {
+            part_number: String::new(),
+            revision: String::new(),
             file_name: "f.step".into(),
             time_stamp: "2026-11-12T00:00:00".into(),
             author: "a".into(),
@@ -901,11 +965,19 @@ mod tests {
         let on = |name: &str, layer: &str| ExportBody { layer: layer.into(), ..body(name, &record) };
         let list = [
             ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Root".into(),
                 bodies: vec![on("A", "Panels"), on("B", "Frame/Rails"), on("C", ""), on("D", "  ")],
                 children: vec![(1, IDENTITY, String::new())],
             },
-            ExportProduct { name: "Child".into(), bodies: vec![on("E", "Panels")], children: vec![] },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Child".into(),
+                bodies: vec![on("E", "Panels")],
+                children: vec![],
+            },
         ];
         let text = products(&list, 0, &Header::default()).unwrap();
         let ex = p21::parse(&text).unwrap();
@@ -937,11 +1009,19 @@ mod tests {
         faces.reverse();
         let list = [
             ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Root".into(),
                 bodies: vec![body("Air", &record), body("Steel", &record)],
                 children: vec![(1, IDENTITY, String::new())],
             },
-            ExportProduct { name: "Insert".into(), bodies: vec![body("Magnet", &record)], children: vec![] },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Insert".into(),
+                bodies: vec![body("Magnet", &record)],
+                children: vec![],
+            },
         ];
         let header = Header::default();
         let original = products_with_face_ids(&list, 0, &header).unwrap();
@@ -969,13 +1049,27 @@ mod tests {
         faces.reverse();
         let order: Vec<_> = faces.iter().map(|face| face.face as usize).collect();
         let list = [
-            ExportProduct { name: "Unused".into(), bodies: vec![body("Unused", &record)], children: vec![] },
             ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Unused".into(),
+                bodies: vec![body("Unused", &record)],
+                children: vec![],
+            },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Root".into(),
                 bodies: vec![body("First", &record), body("Second", &record)],
                 children: vec![(2, IDENTITY, String::new())],
             },
-            ExportProduct { name: "Child".into(), bodies: vec![body("Third", &record)], children: vec![] },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Child".into(),
+                bodies: vec![body("Third", &record)],
+                children: vec![],
+            },
         ];
         let written = products_with_face_ids(&list, 1, &Header::default()).unwrap();
         assert_eq!(written.text, products(&list, 1, &Header::default()).unwrap());
@@ -998,8 +1092,20 @@ mod tests {
     fn edge_ids_name_the_edge_curve_of_each_record_edge() {
         let record = box_record();
         let list = [
-            ExportProduct { name: "Unused".into(), bodies: vec![body("Unused", &record)], children: vec![] },
-            ExportProduct { name: "Root".into(), bodies: vec![body("First", &record), body("Second", &record)], children: vec![] },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Unused".into(),
+                bodies: vec![body("Unused", &record)],
+                children: vec![],
+            },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Root".into(),
+                bodies: vec![body("First", &record), body("Second", &record)],
+                children: vec![],
+            },
         ];
         let written = products_with_face_ids(&list, 1, &Header::default()).unwrap();
         assert_eq!(written.edge_ids.iter().map(Vec::len).collect::<Vec<_>>(), vec![0, 2]);
@@ -1028,7 +1134,13 @@ mod tests {
     #[test]
     fn vertex_ids_name_the_vertex_point_of_each_record_vertex() {
         let record = box_record();
-        let list = [ExportProduct { name: "Root".into(), bodies: vec![body("First", &record), body("Second", &record)], children: vec![] }];
+        let list = [ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Root".into(),
+            bodies: vec![body("First", &record), body("Second", &record)],
+            children: vec![],
+        }];
         let written = products_with_face_ids(&list, 0, &Header::default()).unwrap();
         assert_eq!(written.vertex_ids.iter().map(Vec::len).collect::<Vec<_>>(), vec![2]);
         let ex = p21::parse(&written.text).unwrap();
@@ -1111,6 +1223,8 @@ mod tests {
             .map(|i| {
                 let last = i + 1 == levels;
                 ExportProduct {
+                    part_number: String::new(),
+                    revision: String::new(),
                     name: format!("P{i}"),
                     bodies: if last { vec![body("B", record)] } else { vec![] },
                     children: if last { vec![] } else { vec![(i + 1, IDENTITY, String::new()), (i + 1, IDENTITY, String::new())] },
@@ -1147,17 +1261,31 @@ mod tests {
         let record = box_record();
         let tree = |m: usize| -> Vec<ExportProduct<'_>> {
             let mut list = vec![ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Root".into(),
                 bodies: vec![],
                 children: vec![(1, IDENTITY, String::new()), (31, IDENTITY, String::new())],
             }];
             for i in 1..=30 {
                 let children = if i == 30 { vec![] } else { vec![(i + 1, IDENTITY, String::new())] };
-                list.push(ExportProduct { name: format!("X{i}"), bodies: if i == 30 { vec![body("B", &record)] } else { vec![] }, children });
+                list.push(ExportProduct {
+                    part_number: String::new(),
+                    revision: String::new(),
+                    name: format!("X{i}"),
+                    bodies: if i == 30 { vec![body("B", &record)] } else { vec![] },
+                    children,
+                });
             }
             for j in 0..m {
                 let next = if j + 1 == m { 1 } else { 32 + j };
-                list.push(ExportProduct { name: format!("Y{j}"), bodies: vec![], children: vec![(next, IDENTITY, String::new())] });
+                list.push(ExportProduct {
+                    part_number: String::new(),
+                    revision: String::new(),
+                    name: format!("Y{j}"),
+                    bodies: vec![],
+                    children: vec![(next, IDENTITY, String::new())],
+                });
             }
             list
         };
@@ -1188,11 +1316,23 @@ mod tests {
     fn an_unnamed_occurrence_of_a_blank_product_is_named_part() {
         let record = box_record();
         let list = [
-            ExportProduct { name: "Root".into(), bodies: vec![], children: vec![(1, IDENTITY, String::new())] },
-            ExportProduct { name: " ".into(), bodies: vec![body("B", &record)], children: vec![] },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Root".into(),
+                bodies: vec![],
+                children: vec![(1, IDENTITY, String::new())],
+            },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: " ".into(),
+                bodies: vec![body("B", &record)],
+                children: vec![],
+            },
         ];
         let text = products(&list, 0, &Header::default()).unwrap();
-        assert!(text.contains("PRODUCT('Part','Part'"), "{text}");
+        assert!(text.contains("PRODUCT('','Part'"), "{text}");
         assert!(text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Part:1','Part:1'"), "{text}");
     }
 
@@ -1222,6 +1362,35 @@ mod tests {
         assert_eq!(with(None, vec![(faces, ok.clone())]), Err(ExportError::Face { name: "B".into(), face: faces, faces }));
     }
 
+    /// A see-through look states its transparency inside a rendering style, as the CAx-IF
+    /// recommended practice for colours has it (#33772): `SURFACE_STYLE_TRANSPARENT` is a
+    /// rendering-properties member, and a side style that lists it directly is dropped by readers
+    /// that follow the schema. The record reader reads transparency only under a rendering style,
+    /// so reading it back proves where the writer put it.
+    #[test]
+    fn see_through_transparency_is_written_inside_a_rendering_style() {
+        let record = box_record();
+        let glass = Colour { rgb: [0.1, 0.2, 0.6], opacity: 0.5, name: String::new() };
+        let with_colour = |colour: Colour| {
+            bodies(
+                vec![ExportBody { name: "B".into(), record: &record, color: Some(colour), faces: Vec::new(), layer: String::new(), material: None }],
+                &Header::default(),
+            )
+            .unwrap()
+        };
+        let text = with_colour(glass.clone());
+        assert_eq!(text.matches("SURFACE_STYLE_TRANSPARENT(").count(), 1, "{text}");
+        assert!(text.contains("SURFACE_STYLE_RENDERING_WITH_PROPERTIES(.NORMAL_SHADING.,"), "{text}");
+        let ex = solidcore_record::step::p21::parse(&text).unwrap();
+        let structure = solidcore_record::step::product::read(&ex).unwrap();
+        let transparencies: Vec<f64> = structure.styles.iter().flat_map(|item| item.surface.iter()).filter_map(|style| style.transparency).collect();
+        assert_eq!(transparencies, [0.5], "{:?}", structure.styles);
+        // An opaque body writes neither a transparency nor a rendering style.
+        let opaque = with_colour(Colour { opacity: 1.0, ..glass });
+        assert!(!opaque.contains("SURFACE_STYLE_TRANSPARENT"), "{opaque}");
+        assert!(!opaque.contains("SURFACE_STYLE_RENDERING_WITH_PROPERTIES"), "{opaque}");
+    }
+
     /// The part is named after the file without its `.step` or `.stp`, in any case.
     #[test]
     fn the_part_name_drops_the_extension_in_any_case() {
@@ -1236,7 +1405,7 @@ mod tests {
             ("step", "step"),
         ] {
             let text = bodies(vec![body("B", &record)], &Header { file_name: file.into(), ..Default::default() }).unwrap();
-            assert!(text.contains(&format!("PRODUCT({0},{0}", string(part))), "{file}: {text}");
+            assert!(text.contains(&format!("PRODUCT('',{}", string(part))), "{file}: {text}");
         }
     }
 

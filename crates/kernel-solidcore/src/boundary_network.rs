@@ -30,18 +30,19 @@ use crate::{KernelError, PathSeg, PointPath, Result};
 pub const CROSS_TOLERANCE: f64 = 0.01;
 /// How far the surface may stray from its curves (mm).
 pub const FIT_TOLERANCE: f64 = 1e-4;
-/// Most points picking the edges of one curve.
-pub const MAX_EDGE_PICKS: usize = 10_000;
-/// Most sketch curves one curve of a boundary surface chains.
-pub const MAX_CHAIN_CURVES: usize = 1000;
-/// Most curves in one direction of a network.
-pub const MAX_NETWORK_CURVES: usize = ops_net::MAX_BOUNDARY_CURVES;
-/// The smallest tangent strength of a G1 or G2 curve (the kernel's,
-/// `solidcore::nurbs::network::MIN_STRENGTH`).
-pub const MIN_TANGENT_STRENGTH: f64 = ops_net::MIN_STRENGTH;
-/// The largest tangent strength of a G1 or G2 curve (the kernel's,
-/// `solidcore::nurbs::network::MAX_STRENGTH`).
-pub const MAX_TANGENT_STRENGTH: f64 = ops_net::MAX_STRENGTH;
+/// Most curves in one direction of a network: kernel-api's, so every build names it.
+pub use solidcraft_kernel_api::op_values::MAX_NETWORK_CURVES;
+/// Most points picking the edges of one curve, and most sketch curves one curve of a boundary
+/// surface chains: kernel-api's, so every build names them.
+pub use solidcraft_kernel_api::op_values::{MAX_CHAIN_CURVES, MAX_EDGE_PICKS};
+// kernel-api repeats solidcore's number; the two must agree.
+const _: () = assert!(MAX_NETWORK_CURVES == ops_net::MAX_BOUNDARY_CURVES);
+/// The smallest and largest tangent strength of a G1 or G2 curve: kernel-api's, so every build
+/// names them (the kernel's, `solidcore::nurbs::network::{MIN_STRENGTH, MAX_STRENGTH}`).
+pub use solidcraft_kernel_api::op_values::{MAX_TANGENT_STRENGTH, MIN_TANGENT_STRENGTH};
+// kernel-api repeats solidcore's numbers; they must agree.
+const _: () = assert!(MIN_TANGENT_STRENGTH.to_bits() == ops_net::MIN_STRENGTH.to_bits());
+const _: () = assert!(MAX_TANGENT_STRENGTH.to_bits() == ops_net::MAX_STRENGTH.to_bits());
 
 /// The network's continuity for a curve's, refused past what a network builds
 /// ([`Construction::Network`]).
@@ -268,6 +269,15 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
         R::CrossOutOfOrder => invalid("the curves cross out of order".into()),
         R::SamePlace => invalid("two curves cross the others at the same place".into()),
         R::OnEachOther { a, b } => invalid(format!("{} and {} lie on each other", label(a), label(b))),
+        // a failure of the kernel's fit, not of the input: still a failure, now with its reason
+        R::FitFailed { what, failure } => {
+            let fit = match what {
+                Some(Fitted::Curve(c)) => format!("the fit of {}", label(c)),
+                Some(Fitted::CrossTangent(c)) => format!("the fit of the cross-boundary tangent along {}", label(c)),
+                None => "the fit of the surface through the curves".to_owned(),
+            };
+            KernelError::Failed(format!("boundary surface: {fit} failed: {failure}"))
+        }
     }
 }
 
@@ -1663,7 +1673,7 @@ mod tests {
 
     /// The 3D sketch path of one drawn spline through `fit`.
     fn drawn(fit: Vec<Vec3>) -> PointPath {
-        PointPath { pieces: vec![crate::PathPiece::Spline { fit, reversed: false }] }
+        PointPath { pieces: vec![crate::PointPiece::Spline { fit, reversed: false }] }
     }
 
     fn on_path<'a>(label: &str, path: &'a PointPath) -> BoundaryCurve<'a> {
@@ -1732,9 +1742,9 @@ mod tests {
             let circle = solidcore_record::brep::Curve::Circle { frame, radius: 10.0 };
             PointPath {
                 pieces: vec![
-                    crate::PathPiece::Spans(crate::curve_path(&circle, [0.0, FRAC_PI_2]).unwrap()),
-                    crate::PathPiece::Polyline(vec![Vec3::new(0.0, 10.0, z), Vec3::new(-10.0, 10.0, z)]),
-                    crate::PathPiece::Spline {
+                    crate::PointPiece::Spans(crate::curve_path(&circle, [0.0, FRAC_PI_2]).unwrap()),
+                    crate::PointPiece::Polyline(vec![Vec3::new(0.0, 10.0, z), Vec3::new(-10.0, 10.0, z)]),
+                    crate::PointPiece::Spline {
                         fit: vec![Vec3::new(-10.0, 10.0, z), Vec3::new(-20.0, 8.0, z), Vec3::new(-30.0, 2.0, z)],
                         reversed: false,
                     },
@@ -1759,7 +1769,7 @@ mod tests {
         // an arc that turns nothing has no length: it is no curve to prove
         let still = PathSeg::Arc { a: Vec3::new(10.0, 0.0, 0.0), center: Vec3::ZERO, axis: Vec3::new(0.0, 0.0, 1.0), angle: 0.0 };
         let mut with_still = low.clone();
-        with_still.pieces.insert(0, crate::PathPiece::Spans(vec![still]));
+        with_still.pieces.insert(0, crate::PointPiece::Spans(vec![still]));
         assert_eq!(path_pieces(&with_still).unwrap().len(), pieces.len());
         let body = boundary_surface(&[on_path("U1", &low), on_path("U2", &high)], &[]).unwrap();
         assert_eq!((body.face_count(), body.edge_count()), (1, 4));
