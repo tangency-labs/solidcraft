@@ -1165,7 +1165,7 @@ fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
             &mut s,
             "sketch.create",
             json!({"plane": {
-            "origin": [0, 17.025885, -4.019285], "x_dir": [1, 0, 0],
+            "origin": [0, 16.431062, -4.823142], "x_dir": [1, 0, 0],
             "y_dir": [0, 0.803857, -0.594823]}}),
         );
         run(
@@ -1175,7 +1175,11 @@ fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
             "p0": [-7.5, -7.5], "p1": [7.5, 7.5], "radius": 3}),
         );
         run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.extrude", json!({"distance": 25, "operation": "cut", "targets": ["Block"]}));
+        // Start one unnormalised axis vector earlier and cut that much further:
+        // the old start left the low wall above z=0 (-4.019285 + 7.5*0.594823
+        // = 0.4418875), so it was absent from the mouth's tangent chain.
+        // Moving along (0, b, c) preserves y_c and both closed-form sections.
+        run(&mut s, "solid.extrude", json!({"distance": 26, "operation": "cut", "targets": ["Block"]}));
         let before = volume(&mut s);
         let wall_names = {
             let state = s.model.state();
