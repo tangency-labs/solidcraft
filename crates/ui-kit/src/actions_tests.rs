@@ -277,3 +277,36 @@ fn positioned_shared_buttons_center_text_and_respect_disabled_clicks_in_both_the
     }
     solidcraft_theme::set_dark(previous);
 }
+
+#[test]
+fn icon_toggle_paints_and_reports_its_on_state() {
+    let t = solidcraft_theme::Tokens::get();
+    let rect = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(32.0, 32.0));
+    for on in [false, true] {
+        let ctx = context();
+        ctx.enable_accesskit();
+        let clicked = std::cell::Cell::new(false);
+        let run = |events| {
+            raw_frame(&ctx, egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
+                clicked.set(icon_toggle_at(ui, rect, "close", "Show the Browser", on).clicked());
+            })
+        };
+        run(vec![]);
+        let output = run(vec![]);
+        let lit = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r) if r.rect == rect && r.fill == t.selected_bg));
+        assert_eq!(lit, on, "on {on}: the selected fill shows exactly while on");
+        let update = output.platform_output.accesskit_update.as_ref().unwrap();
+        let node = update
+            .nodes
+            .iter()
+            .map(|(_, node)| node)
+            .find(|node| node.label() == Some("Show the Browser"))
+            .expect("the toggle is in the accessibility tree");
+        assert_eq!(node.role(), egui::accesskit::Role::Button);
+        let toggled = if on { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False };
+        assert_eq!(node.toggled(), Some(toggled), "on {on}: it reports its state");
+        run(pointer(rect.center(), true));
+        run(pointer(rect.center(), false));
+        assert!(clicked.get(), "on {on}: a click reaches the caller");
+    }
+}
