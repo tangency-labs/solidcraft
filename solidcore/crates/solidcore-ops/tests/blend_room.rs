@@ -2353,6 +2353,69 @@ fn a_strip_with_something_beside_it_is_not_cut_through_that() {
     assert!(rounded >= 5, "{rounded} parts rounded");
 }
 
+/// Both edges of an uneven corner cut (`x` along one side of a 20 cube's corner, `y` along the
+/// other) rounded wider than the cut (#36478). The ball rolls off the cut onto the faces beyond,
+/// so the round is the whole corner's, `(1 - pi/4) r^2` a length, whichever side is the longer;
+/// the executives rounded one of the edges and left the other. With a boss on the cut the part
+/// stays one piece, its boss on it.
+#[test]
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+fn both_edges_of_an_uneven_strip_are_rounded_and_a_boss_on_it_stays_on() {
+    all_fixes();
+    let mut with_boss = 0;
+    for (x, y, r) in [
+        (1.0_f64, 3.0_f64, 5.0),
+        (3.0, 1.0, 5.0),
+        (0.5, 2.0, 5.0),
+        (0.2, 0.6, 1.5),
+        (0.2, 0.6, 2.5),
+    ] {
+        let part = || {
+            let cut = [
+                (0.0, 0.0),
+                (20.0, 0.0),
+                (20.0, 20.0),
+                (x, 20.0),
+                (0.0, 20.0 - y),
+            ];
+            prism(&cut, 20.0)
+        };
+        let round = |b: &Body| {
+            let edges = [edge_at(b, [x, 20.0, 5.0]), edge_at(b, [0.0, 20.0 - y, 5.0])];
+            blend(b, Blend::Round, &edges, &[r; 2], &[], Corners::Filled)
+        };
+        let b = part();
+        round(&b).unwrap_or_else(|e| panic!("{x} x {y}, {r}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let want = 8000.0 - 20.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+        let got = b.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-9 * want,
+            "{x} x {y}, {r}: {got} vs {want}"
+        );
+
+        // the boss square to the cut at its middle, rooted 1 into the part
+        let n = (x * x + y * y).sqrt();
+        let out = [-y / n, x / n, 0.0];
+        let base = [0.5 * x - out[0], 20.0 - 0.5 * y - out[1], 10.0];
+        let boss = make_cylinder([0.0; 3], 0.3 * n, 4.0).unwrap();
+        let b = with_tool(part(), placed(boss, base, out), BooleanOp::Union);
+        let before = b.volume(1e-12).unwrap();
+        if round(&b).is_ok() {
+            with_boss += 1;
+            let (record, _) = b.to_record().unwrap();
+            assert_eq!(
+                record.shells.len(),
+                1,
+                "{x} x {y}, {r}: the boss came loose"
+            );
+        } else {
+            assert_eq!(b.volume(1e-12).unwrap(), before, "{x} x {y}, {r}");
+        }
+    }
+    assert!(with_boss >= 4, "{with_boss} parts with a boss rounded");
+}
+
 /// A boss or a hole on the strip itself, or a notch splitting one of its edges with one part of
 /// it picked, leaves both blends refused, the part untouched, as before the strip was planned
 /// (#36478): the boss was left floating, and the part of the edge that was not picked was blended

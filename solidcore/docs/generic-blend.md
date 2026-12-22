@@ -712,7 +712,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   The two long edges of a flat strip blended so wide that their bands into the strip together
   reach past its width swallow it, where the faces beyond the strip make a convex corner past it
   (between parallel faces, a box end's sides, the full round and the refusal past it stay the
-  executives'). This is tried only after every other construction has refused, and only for a
+  executives'). Chamfers are tried so only after every other construction has refused. Rounds are
+  tried so first: between uneven corners the executives can build one of the two rounds and leave
+  the other edge as it was, without a refusal. Either is planned only for a
   strip of four straight edges with nothing on it, both edges picked whole and nothing else picked,
   ending on the same two flat faces, with no other edge within the blends' bands on the faces
   beyond (`blend::run_out::plan_past_swallowed_strip`): a prism runs on along its edge's line, so a

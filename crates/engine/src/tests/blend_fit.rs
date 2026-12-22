@@ -1390,6 +1390,26 @@ fn a_reduced_strip_round_saved_by_0_69_0_says_it_came_out_differently() {
     assert!(round.error.is_none() && round.warning.is_none(), "rebuilt with nothing reduced: {:?}", round.warning);
 }
 
+/// A design saved by the 0.69.0 release (#36478): a 20 cube's corner cut 1 x 3, both edges of the
+/// cut rounded 5. 0.69.0 rounded one of them and left the other as it was, saying nothing. The
+/// ball rolls off the cut onto the faces beyond it, so the round is the uncut corner's:
+/// 8000 - 20 (1 - pi/4) 5^2. The design opens as saved, the rebuild says it came out differently
+/// and keeps it, and Undo gives the right round.
+#[test]
+fn an_uneven_strip_round_saved_by_0_69_0_says_it_came_out_differently() {
+    let saved_volume = 7921.930171068047;
+    let want = 8000.0 - 20.0 * (1.0 - PI / 4.0) * 25.0;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/uneven-strip-round-0.69.0.sc");
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - want).abs() < 1e-6, "rebuilt: {} vs {want}", volume(&mut opened));
+}
+
 /// A strip's end edge picked besides its two sides (#36478: a 20 cube's upright edge chamfered 1,
 /// rounds of 1.722, which the strip is too narrow for). Taking the strip out takes its end edge
 /// with it, and the corner's round alone (8000 - 20 (1 - pi/4) 1.722^2 = 7987.273) left that pick
@@ -1412,14 +1432,17 @@ fn a_strip_s_end_edge_rounded_with_its_sides_is_not_left_out() {
 /// to 20), both blended wider than half the strip. Each blend stops at its edge's ends: a chamfer
 /// `d` of a 135 degree edge takes `d^2 sin(135) / 2` a length, a round `r` `r^2 (tan(pi/8) -
 /// pi/8)`, off the 7703 of the notched part. The chamfered one then has the strip moved out by
-/// 0.2, whose saved volume is 0.69.0's own. They open and rebuild to the same shape.
+/// 0.2, whose saved volume is 0.69.0's own. So is the last one's: a corner cut 1 x 3 with a boss
+/// on it, both edges rounded 5, one sound piece. They open and rebuild to the same shape.
 #[test]
 fn blends_of_strip_edges_apart_saved_by_0_69_0_rebuild_as_saved() {
     let round = 7703.0 - 16.0 * 5.2 * 5.2 * ((PI / 8.0).det_tan() - PI / 8.0);
     let chamfer = 7703.0 - 16.0 * 0.5 * 2.2 * 2.2 * 0.5_f64.sqrt();
-    for (file, saved, later) in
-        [("strip-edges-apart-chamfer-0.69.0.sc", 7680.9047272912785, true), ("strip-edges-apart-round-0.69.0.sc", round, false)]
-    {
+    for (file, saved, later) in [
+        ("strip-edges-apart-chamfer-0.69.0.sc", 7680.9047272912785, true),
+        ("strip-edges-apart-round-0.69.0.sc", round, false),
+        ("uneven-strip-boss-round-0.69.0.sc", 7931.70494683819, false),
+    ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
         let mut opened = Session::default();
         run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));

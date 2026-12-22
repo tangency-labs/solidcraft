@@ -4195,6 +4195,16 @@ fn blend_routes(
             }
             Ok(None) | Err(_) => {}
         }
+        // two rounds on the long edges of a narrow flat strip, wider than it: one round of the
+        // corner beyond, where what that takes off is known in closed form. Before the
+        // executives, which can build a strip between uneven corners with one of the two edges
+        // left as it was and say nothing (tangency-labs/solidcraft#36478)
+        if kind == Blend::Round {
+            if let Some(blended) = blend_swallowed_strip(body, order, kind, edges, &each, options)?
+            {
+                return Ok(blended);
+            }
+        }
     }
     let mut crossing = Vec::new();
     // whether a session built an Auto turn other than as the Mitre: where none did, the blend
@@ -4519,41 +4529,19 @@ fn blend_routes(
                 }
                 Ok(None) | Err(_) => {}
             }
-            // (not upstream) the two long edges of a narrow flat strip blended wider than it: the
-            // strip is swallowed, where what that takes off is known in closed form
-            // ([`blend_running_out`], tangency-labs/solidcraft#36478). Only here, so that a blend
-            // of the strip's edges that builds keeps its result
-            if in_turn == InTurn::No && corners == Corners::Filled && !any_swept(turn, edge_turns) {
-                let note = crate::session::note();
-                let code = crate::session::code_now();
-                match crate::attempts::run_opt("ops.blend.running_out_strip", || {
-                    blend_running_out(
-                        body,
-                        order,
-                        kind,
-                        edges,
-                        &each,
-                        options.contract,
-                        options.judge,
-                        RunOutPlan::PastSwallowedStrip,
-                    )
-                }) {
-                    Ok(Some(made)) => {
-                        return Ok(Blended {
-                            dropped: vec![false; edges.len()],
-                            holes: Vec::new(),
-                            made,
-                        });
-                    }
-                    Err(
-                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
-                    ) => {
-                        return Err(e);
-                    }
-                    Ok(None) | Err(_) => {
-                        crate::session::note_back(note);
-                        crate::session::code_back(code);
-                    }
+            // (not upstream) two chamfers on the long edges of a narrow flat strip, wider than it:
+            // they meet in a crease along it, where what that takes off is known in closed form
+            // (tangency-labs/solidcraft#36478). Only here, so that chamfers that build keep their
+            // result; the rounds were tried before the executives
+            if kind == Blend::Chamfer
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && !any_swept(turn, edge_turns)
+            {
+                if let Some(blended) =
+                    blend_swallowed_strip(body, order, kind, edges, &each, options)?
+                {
+                    return Ok(blended);
                 }
             }
             // (not upstream) a convex blend whose bands swallow a face with two or more of its
@@ -8240,6 +8228,48 @@ fn blend_running_out(
     Ok(Some(made))
 }
 
+/// The blends of a narrow flat strip's two long edges that swallow it, where the cut is proved
+/// ([`RunOutPlan::PastSwallowedStrip`]); `None`, `body` and the kernel error noted so far as they
+/// were, where it is not or its making fails.
+///
+/// # Errors
+/// [`Error::Cancelled`], [`Error::OutOfFuel`] and [`Error::ChangedMeanwhile`] only.
+fn blend_swallowed_strip(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    each: &[f64],
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    let note = crate::session::note();
+    let code = crate::session::code_now();
+    match crate::attempts::run_opt("ops.blend.running_out_strip", || {
+        blend_running_out(
+            body,
+            order,
+            kind,
+            edges,
+            each,
+            options.contract,
+            options.judge,
+            RunOutPlan::PastSwallowedStrip,
+        )
+    }) {
+        Ok(Some(made)) => Ok(Some(Blended {
+            dropped: vec![false; edges.len()],
+            holes: Vec::new(),
+            made,
+        })),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Ok(None) | Err(_) => {
+            crate::session::note_back(note);
+            crate::session::code_back(code);
+            Ok(None)
+        }
+    }
+}
+
 /// Which plan [`blend_running_out`] asks the kernel for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RunOutPlan {
@@ -8249,8 +8279,8 @@ enum RunOutPlan {
     /// Before the executives: a convex chain whose mitred bands swallow one of its edges
     /// ([`solidcore::blend::run_out::plan_past_swallowed_edges`]).
     PastSwallowedEdges,
-    /// After the executives refused: the two long edges of a narrow flat strip their blends
-    /// swallow ([`solidcore::blend::run_out::plan_past_swallowed_strip`]).
+    /// The two long edges of a narrow flat strip their blends swallow, rounds before the
+    /// executives and chamfers after they refused ([`solidcore::blend::run_out::plan_past_swallowed_strip`]).
     PastSwallowedStrip,
     /// After the executives refused: edges ending on a narrow curved face
     /// ([`solidcore::blend::run_out::plan`]).
