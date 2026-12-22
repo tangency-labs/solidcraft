@@ -190,7 +190,7 @@ fn distances_given_on_their_own_are_kept_or_said_to_be_dropped() {
         edit(&mut f);
         let saved_with = serde_json::from_value(f.as_object_mut().unwrap().remove("distances_saved_with").unwrap()).unwrap();
         let mut feature: crate::Feature = serde_json::from_value(f).unwrap();
-        let said = crate::settle_recorded(&mut feature, saved_with, &Document::new("Another"));
+        let said = crate::settle_recorded(&mut feature, saved_with);
         assert_eq!(said.is_none(), kept, "{what}: {said:?}");
         assert!(said.is_none_or(|said| said.contains("(5 mm, 10 mm to 12 mm) are dropped")), "{what}");
         let FeatureKind::SurfaceExtend { edge_distances, varying, distances_saved_with, .. } = &feature.kind else { panic!("{what}") };

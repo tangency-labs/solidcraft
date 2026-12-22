@@ -373,14 +373,15 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
 ///
 /// `named` is what the edit calls that body. Where it is one of its placements by its world name
 /// (`Sheet`, `Sheet (Part:2)`), the edit's picks are read there and nowhere else ([`frame_at`]),
-/// so only that placement counts: a point can be one pick through it and another through the next.
+/// so that placement is the only one, without the component's either: a point can be one pick
+/// through it and another through the next.
 pub(crate) fn saved_pick_frames(s: &Session, feature: &solidcraft_doc::Feature, body: Option<&str>, named: Option<&str>, on_body: bool) -> Vec<Mat> {
     let mut frames: Vec<Mat> = Vec::new();
     if on_body {
         let mut placed = s.placed_document().body_frames_with_source(&s.model.state_before(feature.id));
         placed.retain(|(world, own, ..)| body.is_none_or(|body| body == own || body == world));
-        if placed.iter().any(|(world, ..)| Some(world.as_str()) == named) {
-            placed.retain(|(world, ..)| Some(world.as_str()) == named);
+        if let Some((.., m)) = placed.iter().find(|(world, ..)| Some(world.as_str()) == named) {
+            return vec![*m];
         }
         for (.., m) in placed {
             if !frames.contains(&m) {

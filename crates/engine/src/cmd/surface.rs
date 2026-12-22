@@ -7404,6 +7404,32 @@ mod tests {
         }
     }
 
+    /// A new pick on the placement an edit names is not a saved pick of the first one (#34041).
+    /// The 20 × 20 sheet in a part placed twice, the second 20 mm along x, its edges y = 20 and
+    /// x = 20 by 5 and 10. (20, 10) is where the first placement shows x = 20's pick, and on the
+    /// second (`Sheet (Part:2)`) the edge x = 0, picked anew: alone, with the box left at 5, it
+    /// takes 5 (25 · 20 = 500), not x = 20's 10 (600). On the first (`Sheet`) it keeps its 10.
+    #[test]
+    fn extend_edit_reads_a_new_pick_on_the_placement_it_names() {
+        for active in ["root", "Part"] {
+            for (body, own, want) in [("Sheet", "10", 600.0), ("Sheet (Part:2)", "5", 500.0)] {
+                let mut s = Session::default();
+                run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+                sheet_20(&mut s);
+                let edges = json!([[10, 20, 0], [20, 10, 0]]);
+                run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": edges, "distance": [5, 10], "name": "Each"}));
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [20, 0, 0]}));
+                run(&mut s, "component.activate", json!({"component": active}));
+                let params = json!({"body": body, "edges": [[20, 10, 0]], "distance": "5"});
+                run(&mut s, "timeline.redefine", json!({"feature": "Each", "command": "surface.extend", "params": params}));
+                assert_eq!(saved_feature(&s, "Each")["distance"], own, "{active}, {body}");
+                let got = own_area_and_box(&s, "Sheet").0;
+                assert!((got - want).abs() < 1e-9, "{active}, {body}: {got}");
+            }
+        }
+    }
+
     /// `timeline.add` of a Surface Extend with distances of its edges' own (#34041), the 20 × 20
     /// sheet's x = 20 and y = 20 by 5 and 10 (750), onto the same sheet: as `timeline.inspect` has
     /// it, and as the design's file has it, with what the distances were saved with, it builds the

@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
 use crate::expr::is_bare_number;
-use crate::{Document, Expr, Feature, FeatureKind, Position};
+use crate::{Expr, Feature, FeatureKind, Position};
 
 /// The one distance, the picks and the settings that a feature's other distances were saved with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -163,11 +163,10 @@ fn settle_one(feature: &mut Feature) -> Option<String> {
     said
 }
 
-/// Settle a feature given on its own, as a design's file has it (`timeline.add`), to go into
-/// `_design` (not read: a Surface Extend's distances go with nothing of another feature's).
-/// `saved_with` is what the file says its distances go with. What to say of those dropped, which
-/// a feature read as a design of its own would lose with that design's warnings.
-pub fn settle_recorded(feature: &mut Feature, saved_with: SavedWith, _design: &Document) -> Option<String> {
+/// Settle a feature given on its own, as a design's file has it (`timeline.add`): `saved_with` is
+/// what the file says its distances go with. What to say of those dropped, which a feature read as
+/// a design of its own would lose with that design's warnings.
+pub fn settle_recorded(feature: &mut Feature, saved_with: SavedWith) -> Option<String> {
     if let FeatureKind::SurfaceExtend { distances_saved_with, .. } = &mut feature.kind {
         *distances_saved_with = Some(saved_with);
     }
