@@ -3916,6 +3916,13 @@ impl SolveApp {
             }
             _ => {}
         }
+        // Set Current View as Home captures the on-screen camera, like the ViewCube menu's
+        // `ui.setHome` action (#35165), leaving the active tool and ribbon tab untouched.
+        // Programmatic `view.set_home` still takes an explicit camera.
+        if id == "view.set_home" {
+            view_gizmo::set_home(self);
+            return;
+        }
         // A display toggle leaves the current modelling tool and camera in place, and the ribbon
         // where it is: F6, the navigation bar and the navigator never went through `start`, so
         // command search and the VIEW tab's menus must not move the tab either (#10540).
@@ -6634,6 +6641,7 @@ impl SolveApp {
         self.synthetic_input(raw);
         finite_input(raw);
         self.hold_click_after_typing(raw);
+        self.hold_second_primary_gesture(raw);
         self.held_click.extend(later);
         issue_report::hold_input(self, raw);
         self.pointers.hold_tool_tap(!self.held_click.is_empty() || raw.events.iter().any(issue_report::typing));
@@ -6670,6 +6678,30 @@ impl SolveApp {
                 self.held_pen_release = self.pen_release.take();
                 self.held_pen_line_press = self.viewport.pen_line_press.take();
             }
+        }
+    }
+
+    /// With the Dimension tool on, a frame takes one whole Primary gesture: a press that follows
+    /// a Primary release in the same frame (a slow frame) waits for the next frame, with the
+    /// events after it. Each value drag is then handled in its own frame, in order, and its press
+    /// is matched against the values as the frame before drew them: two drags batched in one
+    /// frame were paired press to release out of order, and the second press was matched against
+    /// where the first value had been before it moved (#29997 review).
+    fn hold_second_primary_gesture(&mut self, raw: &mut egui::RawInput) {
+        if !self.held_click.is_empty() || !self.tool.as_ref().is_some_and(|t| t.kind == tools::Kind::Dimension) {
+            return;
+        }
+        let mut released = false;
+        let second = raw.events.iter().position(|e| match e {
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, .. } => released,
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => {
+                released = true;
+                false
+            }
+            _ => false,
+        });
+        if let Some(i) = second {
+            self.held_click = raw.events.split_off(i);
         }
     }
 
@@ -7873,6 +7905,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "view.perspective",
     "view.render_focus",
     "view.scale_bar",
+    "view.set_home",
     "view.shots_strip",
 ];
 

@@ -42,6 +42,20 @@ impl Body {
         !self.is_mesh() && (topo.edges.iter().any(|e| e.uses.len() == 1) || topo.material_regions().is_empty())
     }
 
+    /// A copy of a closed body whose non-infinite regions are marked void so STEP and IGES
+    /// export it as a closed surface rather than a solid, keeping colour, paint and material.
+    /// Returns a shallow clone when the body is already a surface.
+    pub fn as_closed_surface(&self) -> Result<Body> {
+        if self.is_surface() {
+            return Ok(self.clone());
+        }
+        let mut record = self.try_record()?.clone();
+        for reg in record.regions.iter_mut().skip(1) {
+            reg.void = true;
+        }
+        Ok(Body::from_record(record)?.with_color(self.color()).with_paint(self.paint().cloned()).with_material(self.material().cloned()))
+    }
+
     /// The number of open boundary edges, read from exact topology. A face's periodic seam
     /// is used twice and is not open. Mesh bodies and topology the kernel cannot read are errors.
     pub fn open_edge_count(&self) -> Result<usize> {

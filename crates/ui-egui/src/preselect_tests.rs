@@ -4822,6 +4822,41 @@ fn the_patch_tool_takes_a_3d_spline() {
 }
 
 #[test]
+fn editing_a_patch_on_3d_loops_keeps_the_order_they_were_picked_in() {
+    // #35243: a Patch on two 3D loops, picked second loop first, comes back into the dialog and is
+    // confirmed unchanged: it must send the same `profiles_3d`, in the stored order (the bodies'
+    // names follow it), not the sketch's.
+    let mut app = app_with(json!([
+        {"command": "sketch.create", "params": {"plane": "XY"}},
+        {"command": "sketch.options", "params": {"sketch_3d": true}},
+        {"command": "sketch.line3d", "params": {"points": [[0, 0, 0], [10, 0, 10]]}},
+        {"command": "sketch.line3d", "params": {"points": [[10, 0, 10], [10, 10, 10]]}},
+        {"command": "sketch.line3d", "params": {"points": [[10, 10, 10], [0, 10, 0]]}},
+        {"command": "sketch.line3d", "params": {"points": [[0, 10, 0], [0, 0, 0]]}},
+        {"command": "sketch.line3d", "params": {"points": [[30, 0, 0], [40, 0, 10]]}},
+        {"command": "sketch.line3d", "params": {"points": [[40, 0, 10], [40, 10, 10]]}},
+        {"command": "sketch.line3d", "params": {"points": [[40, 10, 10], [30, 10, 0]]}},
+        {"command": "sketch.line3d", "params": {"points": [[30, 10, 0], [30, 0, 0]]}},
+        {"command": "sketch.finish", "params": {}}
+    ]));
+    let sk = app.session.doc.features.last().unwrap().id;
+    let st = app.session.model.state();
+    let ss = st.sketch(sk).unwrap();
+    assert_eq!(ss.profiles_3d.len(), 2, "two separate planar 3D loops");
+    let curve_of = |loop_index: usize| ss.profiles_3d[loop_index].outer_curves[0].clone();
+    let (first, second) = (curve_of(0), curve_of(1));
+    let mut d = start(&mut app, vec![], "surface.patch");
+    d.inputs[0].items = vec![Sel::SketchCurve { id: second, sketch: Some(sk) }, Sel::SketchCurve { id: first, sketch: Some(sk) }];
+    let cmds = apply_commands(&app, &d).unwrap();
+    assert_eq!(cmds[0].1, json!({"sketch": sk, "profiles_3d": [1, 0]}), "the loops in the order they were picked");
+    app.session.execute(&cmds[0].0, &cmds[0].1).unwrap();
+    let fid = app.session.doc.features.last().unwrap().id;
+    let back = crate::dialogs::for_feature(&app, fid, None).unwrap();
+    let again = apply_commands(&app, &back).unwrap();
+    assert_eq!(again[0].1["params"], cmds[0].1, "an unchanged edit sends the same loops in the same order");
+}
+
+#[test]
 fn split_body_by_a_planar_face_follows_edits_and_reopens_on_the_saved_body() {
     for surface in [false, true] {
         for moved in [false, true] {

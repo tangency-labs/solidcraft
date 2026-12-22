@@ -123,8 +123,8 @@ pub(super) struct RadiusCornerSurface {
 enum NotedFor {
     /// Its radius law's corners (#22141).
     LawCorners,
-    /// A higher-order radius law. The split must find its definition even on a transposed face.
-    ProceduralLawCorners,
+    /// A higher-order radius law must split at every change of slope, even on a transposed face.
+    SmoothLawCorners,
     /// A chamfer's chord creases (#16651): found again by its definition too, and it must be.
     ChordCreases,
     /// A round's rail creases: found again by its definition too, and split only where the body
@@ -183,7 +183,7 @@ impl FilletSession<'_> {
                             } else {
                                 (knots, Vec::new())
                             },
-                            noted_for: NotedFor::ProceduralLawCorners,
+                            noted_for: NotedFor::SmoothLawCorners,
                         });
                         continue;
                     }
@@ -485,12 +485,12 @@ impl FilletSession<'_> {
                 self.build_law_corners(k, &pieces, kept)?;
             }
         }
-        // A missing chamfer or higher-order law face would leave a crease inside one face.
-        // Rail splits are optional and have their own solid check.
+        // A missing chamfer or smooth law face would keep a crease inside one face.
+        // Rail creases are optional and checked separately after the split.
         for (entry, found) in noted.iter().zip(&found) {
             if matches!(
                 entry.noted_for,
-                NotedFor::ChordCreases | NotedFor::ProceduralLawCorners
+                NotedFor::SmoothLawCorners | NotedFor::ChordCreases
             ) && !found
             {
                 return Err(defect(

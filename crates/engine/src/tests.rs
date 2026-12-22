@@ -2295,6 +2295,7 @@ mod nudge_slivers;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
+mod patch_plate_plug_saved;
 mod path_scope;
 mod patterned_cut_saved;
 mod pleat_join;
@@ -2305,6 +2306,7 @@ mod robustness;
 mod rounded_loft_face;
 mod sphere_lens;
 mod spiral_join;
+mod spline_corner_side_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod sweep_into_itself;
@@ -13208,6 +13210,24 @@ fn targeted_cut_keeps_an_overlapping_body_that_is_not_a_target() {
     let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
     assert_eq!(names, ["Frame", "Mesh"]);
     assert!(rel(volume(&mut s), 50.0 * 50.0 * 5.0 - 30.0 * 30.0 * 5.0 + 900.0) < 1e-6);
+}
+
+/// The cap rests on the ring. Only the cap touches the extruded pin.
+#[test]
+fn extrude_join_keeps_a_ring_clear_of_the_pin_separate() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 4.5, "operation": "new", "body_name": "Ring"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.25, "height": 7, "base": [0, 0, -1], "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 1.5, "base": [0, 0, 4.5], "operation": "new", "body_name": "Cap"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 4.5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": -3, "operation": "join"}));
+
+    assert_eq!(s.model.state().bodies.len(), 2);
+    let v = |name: &str| s.model.state().body(name).unwrap().measure().unwrap().volume;
+    assert!(rel(v("Ring"), PI * (36.0 - 4.25 * 4.25) * 4.5) < 1e-6);
+    assert!(rel(v("Cap"), PI * (36.0 * 1.5 + 16.0 * 3.0)) < 1e-6);
 }
 
 /// A join with explicit `targets` merges into those bodies only; a touched non-target stays (#259).
