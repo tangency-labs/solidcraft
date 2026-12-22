@@ -40,6 +40,11 @@ impl EditStart {
     }
 }
 
+/// A dry run (`dry_run: true`) works on a copy of the session, so it finishes no open edit.
+pub(crate) fn not_a_dry_run(params: &Value) -> bool {
+    params.get("dry_run").and_then(Value::as_bool) != Some(true)
+}
+
 /// A move that records no history (`capture: false`) is a pending placement, not a new edit.
 pub(crate) fn captures_history(params: &Value) -> bool {
     params.get("capture").and_then(Value::as_bool) != Some(false)
