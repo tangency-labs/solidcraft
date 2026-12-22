@@ -148,11 +148,26 @@ pub fn expr(p: &Value, k: &str) -> Option<Expr> {
     }
 }
 
+/// What a message says of a number [`num`] refuses for its size.
+const NUMBER_RANGE: &str = "must be a number between -1e9 and 1e9";
+
+/// Whether `v` is a number, for a message about a value [`num`] has refused: it is one that is
+/// too large for it, so the message must not say it isn't a number.
+pub fn out_of_range(v: Option<&Value>) -> bool {
+    matches!(v, Some(Value::Number(n)) if n.as_f64().is_some_and(f64::is_finite))
+}
+
+/// Why `v` isn't a plain number, for the message: a number out of range says so, as
+/// [`expr_problem`] does for an expression parameter, rather than that it isn't a number.
+pub fn number_problem(v: Option<&Value>) -> &'static str {
+    if out_of_range(v) { NUMBER_RANGE } else { "must be a number" }
+}
+
 /// Why `v` isn't an expression parameter, for the message: a number out of range or a text too
 /// long says so, rather than that it isn't a number or an expression at all.
 pub fn expr_problem(v: Option<&Value>) -> &'static str {
     match v {
-        Some(Value::Number(n)) if n.as_f64().is_some_and(f64::is_finite) => "must be a number between -1e9 and 1e9",
+        Some(Value::Number(n)) if n.as_f64().is_some_and(f64::is_finite) => NUMBER_RANGE,
         Some(Value::String(s)) if s.len() > 4096 => "must be an expression of at most 4096 characters",
         _ => "must be a number or an expression",
     }
