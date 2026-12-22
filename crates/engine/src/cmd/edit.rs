@@ -2638,7 +2638,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A hole's `direction: null` (#24113): back to the way a hole made without a `direction` drills, against the
     // outward normal of the face its position lies on, kept as numbers like any direction.
-    if clear_direction && let FeatureKind::Hole { position, at, direction, .. } = &mut nf.kind {
+    if clear_direction && let FeatureKind::Hole { position, at, .. } = &nf.kind {
         if unbuilt_before {
             return Err(picks_past_marker(cmd, &f.name, "the face the hole starts on"));
         }
@@ -2653,16 +2653,17 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
             None => position.0,
         };
-        // The bodies whose faces decide, as `solid.hole` chooses them: those named, every body for
-        // `*`, else the bodies a pick at the position met.
-        let scope: Vec<String> = match (nf.participants.iter().any(|b| b == "*"), nf.participants.is_empty()) {
-            (true, _) => Vec::new(),
-            (false, true) => super::features::picked_bodies(s, spot).unwrap_or_default(),
-            (false, false) => nf.participants.clone(),
-        };
+        // The bodies whose faces decide are those the hole is evaluated on: the ones it names, every
+        // body for `*`, and for a hole that names none those it cuts by default, not another
+        // component's body with a face through the position (#34880 review). Pinned by
+        // `resetting_the_direction_of_a_hole_naming_no_body_reads_the_face_of_the_body_it_cuts`.
         let st = s.model.state_before(id);
+        let scope = if nf.participants.iter().any(|b| b == "*") { Vec::new() } else { solidcraft_doc::hole_reference::reference_scope(&st, &nf) };
         let face = solidcraft_doc::hole_direction_at(&st, spot, &scope);
-        *direction = solidcraft_doc::dir_expr(face.ok_or_else(|| bad(cmd, "no face at the hole's position, so it has no normal to drill along"))?);
+        let normal = solidcraft_doc::dir_expr(face.ok_or_else(|| bad(cmd, "no face at the hole's position, so it has no normal to drill along"))?);
+        if let FeatureKind::Hole { direction, .. } = &mut nf.kind {
+            *direction = normal;
+        }
     }
     // New reference edges for a hole (#37), or reference edges re-sent: the names of the edges there now.
     if let (FeatureKind::Hole { references: a, position, .. }, FeatureKind::Hole { references: b, .. }) = (&nf.kind, &f.kind) {

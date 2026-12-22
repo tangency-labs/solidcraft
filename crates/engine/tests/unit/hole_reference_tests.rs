@@ -1834,3 +1834,33 @@ fn a_hole_naming_its_body_measures_its_reference_circle_on_that_body() {
     assert!(!in_b(6.3 + 2.3) && !in_b(6.3 - 2.3), "B is drilled about (6.3, 0)");
     assert!(in_b(6.3 + 2.7) && in_b(6.3 - 2.7), "B is solid beside the bore");
 }
+
+/// #34880 review: `direction: null` on a hole that names no bodies reads the face on the bodies the
+/// hole cuts. Part P's block A (20 x 40 x 20, made first) has its side x = 30 through the hole's
+/// centre (30, 20, 10) on the top of the root's plate B (50 x 40 x 10). The hole, started in the
+/// air and moved there by the origin offset, cuts B; its direction reset, it still drills down
+/// into B. Before, every body counted, and the side of A, which the hole does not cut, decided.
+#[test]
+fn resetting_the_direction_of_a_hole_naming_no_body_reads_the_face_of_the_body_it_cuts() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "P"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 20, "corner": [30, 0, 0], "operation": "new", "body_name": "A"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "B"}));
+    let r = run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 8, 40], "direction": [0, 0, -1], "depth": 4, "diameter": 5, "name": "Bore", "references": [{"origin": true, "offset": [30, 20]}]}),
+    );
+    assert_eq!(r["changed_bodies"], json!(["B"]), "{r}");
+    assert!(s.doc.features.last().unwrap().participants.is_empty(), "the hole is stored naming no bodies");
+    let reset = s.execute("timeline.edit", &json!({"feature": "Bore", "set": {"direction": null}}));
+    assert!(reset.is_ok(), "the reset reads the face of B, the body the hole cuts: {reset:?}");
+    let solidcraft_doc::FeatureKind::Hole { direction, .. } = &s.doc.find_feature("Bore").unwrap().kind else { panic!("a hole") };
+    let d = solidcraft_doc::literal_dir(direction).unwrap();
+    assert!((d - Vec3::new(0.0, 0.0, -1.0)).len() < 1e-9, "the reset reads the face of B, the body the hole cuts: {d:?}");
+    // Read on B alone: A stands over half of the bore.
+    let b = s.model.state().body("B").unwrap().body.clone();
+    let inside = |x: f64| b.classify_point(Vec3::new(x, 20.0, 8.0)).unwrap() == solidcraft_kernel::PointClass::Inside;
+    assert!(!inside(30.0) && !inside(28.0) && !inside(32.0) && inside(27.0) && inside(33.0), "the bore still goes down into B at (30, 20)");
+}
