@@ -40,10 +40,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::blend::blend_corner::end::END_RUNS_ON_PAST_END_FACE;
 use crate::blend::fillet_corner::p1::keeping_cause;
 use crate::blend::fillet_executive::p1::ExecutiveObjects;
 use crate::blend::fillet_executive::session::ball_regular::{BallCheck, BallStation};
+use crate::blend::fillet_executive::session::CORNER_FIT_SIZED;
 use crate::blend::fillet_geom::p1::{FilStatus, FilletCornerType, FilletEdgeType, FilletErrorType};
+use crate::blend::fillet_geom::p5::SIDE_FACE_INTERSECTION_FAILED;
 use crate::blend::fillet_solver::p1::FilletSurfaceGenerator;
 use crate::blend::fillet_solver::p5::RailsFit;
 use crate::boolean::topology_intersector::p1::TopologyIntersector;
@@ -4356,9 +4359,17 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     /// so no later pass builds that round in place of this one. A round of the front top edge
     /// of a slab 3 wide running into a drum of radius 4 is the case: past 3 the overflow
     /// refuses naming 3 less the margin, and from about 5.9 its corner fails first, until now
-    /// with no size. Pinned by `issue_2401_refusal_sizes`'s
-    /// `an_overflow_into_a_wider_drum_whose_corner_fails_names_where_the_round_stays_on_its_faces`:
-    /// without it, those radii are refused with no size.
+    /// with no size. Two more failures of that stage are sized the same way: a corner edge
+    /// where the round fails to meet the drum's side face ([`SIDE_FACE_INTERSECTION_FAILED`],
+    /// at 5.5), and an End whose rail runs on past its side edge onto the face its end face
+    /// runs into ([`END_RUNS_ON_PAST_END_FACE`], a slab ending in a round end as wide as it,
+    /// past 3), noted with no size where it was found, its message kept. Pinned by
+    /// `issue_2401_refusal_sizes`'s
+    /// `an_overflow_into_a_wider_drum_whose_corner_fails_names_where_the_round_stays_on_its_faces`
+    /// and `blend_room`'s
+    /// `a_round_whose_corner_edge_misses_the_drum_names_where_it_stays_on_its_faces` and
+    /// `a_round_into_a_tall_round_end_names_where_it_stays_on_its_faces`: without it, those
+    /// radii are refused with no size.
     ///
     /// # Errors
     /// The refusal, or `failed`; those of the sizing.
@@ -4368,11 +4379,22 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         access: &mut impl BrepCreationAccess<O>,
         failed: SolidError,
     ) -> Result<()> {
-        // (#10843) the corner's edges, computed once this pass built its rounds
-        let edges = self.error.comment == "Fillet Corner Error: Vertex Computation Failure";
+        // (#10843) the corner's edges, computed once this pass built its rounds: a vertex
+        // there, an edge where a round meets a side face, or an End whose rail runs on past
+        // its side edge onto the face its end face runs into, refused with no size
+        let vertex_problem = self.error.code == 3; // SM_FILERR_VERTEX_PROBLEM
+        let runs_on = self.error.code == FilletErrorType::NoRoom as i32
+            && self.fit_radius < 0.0
+            && self.error.comment == END_RUNS_ON_PAST_END_FACE;
+        let edges = (vertex_problem
+            && self.error.comment == "Fillet Corner Error: Vertex Computation Failure")
+            || (self.error.code == 5 // SM_FILERR_BAD_INT
+                && self.error.comment == SIDE_FACE_INTERSECTION_FAILED)
+            || runs_on;
         if failed.is_cancelled()
-            || self.error.code != 3 // SM_FILERR_VERTEX_PROBLEM
-            || !(edges || self.error.comment == "Fillet Corner Error: Unable to Compute Geometry")
+            || !(edges
+                || (vertex_problem
+                    && self.error.comment == "Fillet Corner Error: Unable to Compute Geometry"))
         {
             return Err(failed);
         }
@@ -4396,42 +4418,13 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 }
             }
         }
-        // the least size past which a round meeting the corner leaves its faces, and that round
-        let mut least: Option<(f64, O)> = None;
-        for &solver in &solvers {
-            let Some(fit) = access.creation_solver_fit(solver)? else {
-                continue;
-            };
-            let Some([d0, d1]) = fit.offsets else {
-                continue;
-            };
-            // only a bound at a smooth edge of the face: past a cliff the overflow's
-            // construction builds the round (on the face continued, trimmed at the cliff's
-            // far face), which another pass may take; that is not this refusal's to decide.
-            // At the corner's edges this pass has built it already (#10843)
-            let Some(FaceFit {
-                size: limit,
-                kind: FitKind::Radius,
-                smooth_bound,
-                ..
-            }) = access.creation_largest_size_on_its_faces(k, solver, None)?
-            else {
-                continue;
-            };
-            if !(smooth_bound || edges) {
-                continue;
-            }
-            // a ball: both offsets its radius; within the edge's tolerance of the bound, the
-            // blend is at it, not past it; a NaN radius or bound refuses nothing
-            let radius = smos_max(d0.abs(), d1.abs());
-            if radius.partial_cmp(&(limit + fit.tolerance)) != Some(std::cmp::Ordering::Greater) {
-                continue;
-            }
-            if least.is_none_or(|(l, _)| limit < l) {
-                least = Some((limit, solver));
-            }
-        }
-        let Some((limit, solver)) = least else {
+        // the least size past which a round meeting the corner leaves its faces, and that
+        // round; only a bound at a smooth edge of the face: past a cliff the overflow's
+        // construction builds the round (on the face continued, trimmed at the cliff's far
+        // face), which another pass may take; that is not this refusal's to decide. At the
+        // corner's edges this pass has built it already (#10843)
+        let Some((limit, solver)) = Self::least_round_past_its_faces(k, access, &solvers, edges)?
+        else {
             return Err(failed);
         };
         let (code, status, comment) = (
@@ -4450,11 +4443,64 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let edge = access.geometry_edge(solver)?;
         let refused = self.record_no_room(
             NoRoomReason::RailLeavesFace,
-            "Fillet Error: a round meeting a corner whose geometry failed is larger than its faces allow: its rail leaves the face it rolls on",
+            if runs_on {
+                END_RUNS_ON_PAST_END_FACE
+            } else {
+                CORNER_FIT_SIZED
+            },
         );
         self.error.edge = Some(edge);
         // the corner's failure is kept as the refusal's cause
         refused.map_err(|refusal| keeping_cause(refusal, failed))
+    }
+
+    /// Among `solvers`, the least size past which a blend leaves its faces
+    /// ([`BrepCreationAccess::creation_largest_size_on_its_faces`], `LargestSizeOnItsFaces`,
+    /// sized as a radius) where its size, the larger of its offsets (a ball's radius), passes
+    /// that bound by more than its edge's tolerance, and that blend: within the tolerance of
+    /// the bound the blend is at it, not past it. A bound at a cliff counts only with
+    /// `any_bound`, else only one at a smooth edge of the face ([`FaceFit::smooth_bound`]).
+    /// `None` where every blend lies within its bound or none is sized; a NaN size or bound
+    /// refuses nothing. Shared by the corner's refusal ([`Self::refuse_corner_past_its_fit`],
+    /// #26589) and the trim's (#10843), so both name the same size for the same rails.
+    ///
+    /// # Errors
+    /// Those of the sizing.
+    pub(super) fn least_round_past_its_faces(
+        k: &mut Kernel,
+        access: &mut impl BrepCreationAccess<O>,
+        solvers: &[O],
+        any_bound: bool,
+    ) -> Result<Option<(f64, O)>> {
+        let mut least: Option<(f64, O)> = None;
+        for &solver in solvers {
+            let Some(fit) = access.creation_solver_fit(solver)? else {
+                continue;
+            };
+            let Some([d0, d1]) = fit.offsets else {
+                continue;
+            };
+            let Some(FaceFit {
+                size: limit,
+                kind: FitKind::Radius,
+                smooth_bound,
+                ..
+            }) = access.creation_largest_size_on_its_faces(k, solver, None)?
+            else {
+                continue;
+            };
+            if !(smooth_bound || any_bound) {
+                continue;
+            }
+            let radius = smos_max(d0.abs(), d1.abs());
+            if radius.partial_cmp(&(limit + fit.tolerance)) != Some(std::cmp::Ordering::Greater) {
+                continue;
+            }
+            if least.is_none_or(|(l, _)| limit < l) {
+                least = Some((limit, solver));
+            }
+        }
+        Ok(least)
     }
 
     /// Refuse blends whose bands on a face they share overlap, away from any corner that

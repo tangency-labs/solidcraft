@@ -3179,6 +3179,30 @@ impl FilletSession<'_> {
                         let face = FilletObject::Topology(FilletBody::Target, EntityRef::Face(f));
                         self.executive
                             .note_fit_on_face(k, &mut self.objects, face)?;
+                        // (#10843) nothing on `f` bounds the rails (a slab ending in a ball, the
+                        // rail past the sphere): the least size past which a blend leaves any
+                        // of its faces, below which no rail runs past a face's boundary at all.
+                        // Pinned by `blend_room`'s
+                        // `a_round_past_a_ball_at_its_end_names_where_it_stays_on_its_faces`
+                        if self.executive.fit_radius < 0.0 {
+                            let solvers = self.executive.solvers.clone();
+                            if let Some((limit, solver)) =
+                                FilletExecutive::least_round_past_its_faces(
+                                    k,
+                                    &mut self.objects,
+                                    &solvers,
+                                    true,
+                                )?
+                            {
+                                self.executive.note_open_fit(
+                                    &self.objects,
+                                    true,
+                                    limit,
+                                    crate::blend::fillet_executive::FitKind::Radius,
+                                    solver,
+                                )?;
+                            }
+                        }
                         return refuse_no_room(
                             note,
                             NoRoomReason::RailRunsPastFaceIntoMaterial,

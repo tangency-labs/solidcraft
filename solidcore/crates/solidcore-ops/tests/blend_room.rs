@@ -2207,3 +2207,68 @@ fn a_round_of_a_tiny_flat_s_edges_swallows_it() {
     let got = b.volume(1e-12).unwrap();
     assert!((got - want).abs() < 1e-9 * want, "volume {got} vs {want}");
 }
+
+/// #10843: the slab 40 x 3 x 10 at the origin with `end` united at its +x end.
+fn slab_ending_in(
+    end: impl FnOnce(&mut solidcore::Kernel) -> solidcore::Result<solidcore::Brep>,
+) -> Body {
+    use solidcore::boolean::api_brep::boolean_union;
+    use solidcore::primitive::api_primitives::create_box;
+    built(|k| {
+        let slab = create_box(k, Vec3::new(0.0, 0.0, 0.0), 40.0, 3.0, 10.0)?;
+        let end = end(k)?;
+        boolean_union(k, slab, end)
+    })
+}
+
+/// #10843: the slab's front top edge rounded `r`, refused as too large: the size it names,
+/// which ops built at, and why.
+fn round_front_top_refused(b: &Body, r: f64) -> (f64, Option<RoomReason>) {
+    let e = edge_at(b, [10.0, 0.0, 10.0]);
+    match blend(b, Blend::Round, &[e], &[r], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            why,
+            builds: true,
+            ..
+        }) => (size, why),
+        other => panic!("r {r}: not refused with a size that builds: {other:?}"),
+    }
+}
+
+/// #10843: the slab ending in a round end of radius 1.5, as wide as the strip and tangent to
+/// its front and back, standing 16 high, above the slab's top. The front face runs on smoothly
+/// into the end, and past 3 (the strip's width) the round's top rail leaves the top face. At
+/// 3.5 and 5 the End's rail runs on past its side edge onto the face the end runs into, which
+/// was refused naming no size; it now names the size under 3, which builds (2.99 builds,
+/// 2.995 does not). On the old code both are refused with no size.
+#[test]
+fn a_round_into_a_tall_round_end_names_where_it_stays_on_its_faces() {
+    use solidcore::primitive::api_primitives::create_cylinder;
+    all_fixes();
+    for r in [3.5, 5.0] {
+        let b = slab_ending_in(|k| create_cylinder(k, Vec3::new(40.0, 1.5, 0.0), 1.5, 16.0));
+        let (size, why) = round_front_top_refused(&b, r);
+        assert_eq!(why, Some(RoomReason::RailLeavesFace), "r {r}");
+        assert!(2.98 < size && size < 3.0, "r {r}: {size}");
+    }
+}
+
+/// #10843: the slab ending in a ball of radius 3 about (40, 1.5, 7), whose top just touches
+/// the slab's top. The ball meets the front face y = 0 in a circle up to z = 7 + sqrt(6.75),
+/// so the round's front rail, at z = 10 - r, stays off the ball only while
+/// r <= 3 - sqrt(6.75) = 0.4019. At 6 the rail runs past the sphere, a face that is not
+/// planar, into the material, which the trim refused naming no size (5 already names one).
+/// It now names the size under that bound, which builds. On the old code: "not refused with a
+/// size that builds".
+#[test]
+fn a_round_past_a_ball_at_its_end_names_where_it_stays_on_its_faces() {
+    use solidcore::primitive::api_primitives::create_sphere;
+    all_fixes();
+    let limit = 3.0 - det::sqrt(6.75);
+    let b = slab_ending_in(|k| create_sphere(k, Vec3::new(40.0, 1.5, 7.0), 3.0));
+    let (size, why) = round_front_top_refused(&b, 6.0);
+    assert_eq!(why, Some(RoomReason::RunsIntoMaterial));
+    assert!(limit - 0.011 < size && size < limit, "{size} vs {limit}");
+}

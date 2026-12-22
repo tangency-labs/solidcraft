@@ -838,11 +838,15 @@ fn corner_record_fillet_error(
             Some(ExecutiveErrorObject::FilletVertex(fv1)),
             Some(ExecutiveErrorObject::FilletVertex(fv2)),
         ],
-        Some(
-            "SmFilletEdge::CalcFilletIntSideFace(): failure to calculate intersection of fillet surface with side face",
-        ),
+        Some(SIDE_FACE_INTERSECTION_FAILED),
     );
 }
+
+/// The comment `corner_record_fillet_error` notes: a corner edge where a round meets a side
+/// face could not be computed. The executive sizes such a corner as it sizes a corner vertex
+/// that failed at its edges (#10843).
+pub const SIDE_FACE_INTERSECTION_FAILED: &str =
+    "SmFilletEdge::CalcFilletIntSideFace(): failure to calculate intersection of fillet surface with side face";
 
 /// `SmFilletEdge::UpdateSplitFace(pOrigFace, pNewFace)` (unit `blend.fillet_geom_p2`,
 /// [`FilletBrep::update_edge_split_face`]); `SmFilletGeom::UpdateSplitFace` ignores
