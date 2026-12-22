@@ -58,9 +58,10 @@ this format.
   parameter) is left out of the export and named.
 - A rule may also give `relief_width`, `relief_depth`, `corner_relief`, `corner_relief_shape`
   (`notch`, `round`, `rectangular` or `tear`), `bend_relief_shape` (`rectangular`, `obround` or
-  `tear`), `hem_gap`, `gap` and `angle_display` (`bend` or `included`), the values of
-  `sheet.manage_rules`. Imported into personal rules, what a rule leaves out takes SolidCraft's
-  default rule's value.
+  `tear`), `hem_gap` and `gap`, the values of `sheet.manage_rules`. Imported into personal rules,
+  what a rule leaves out takes SolidCraft's default rule's value.
+- Packs written up to 0.69 also give `angle_display` (`bend` or `included`). It is the design's
+  setting now (`sheet.bend_notes.angles`): `bend` is passed over, and `included` is named as skipped.
 - Values are expressions, as in the manager. Lengths carry their unit (`1.5 mm`, `0.0598 in`),
   since a pack goes into designs of any unit, and may use the rule's own `Thickness`
   (`0.8 * Thickness`). They may not use a design's parameters.
@@ -88,7 +89,7 @@ is not valid JSON or has unmatched CSV quotes, lacks a required value, has a len
 unit, a parameter definition (`T = 2 mm`), a parameter other than `Thickness`, a thickness
 outside 0 to 10000 mm, a K-factor outside 0 to 1, a bend radius of 0 or less, text over its
 length or with line breaks, an unknown unfold method, an out-of-range or missing 90° unfold
-value, an unknown corner relief shape or angle display, or two rules of one name.
+value, an unknown corner relief shape, or two rules of one name.
 
 ## Newer packs
 

@@ -383,6 +383,16 @@ fn a_newer_pack_is_read_for_what_this_version_knows_and_names_the_rest() {
     assert_eq!(read.pack.rules[0].rule.k_factor, "0.4");
 }
 
+#[test]
+fn a_pack_from_before_bend_note_angles_were_the_designs_names_only_a_choice_it_loses() {
+    // Every pack 0.69 wrote has the field; bend angles are what a design reads anyway.
+    for (display, skipped) in [("bend", &[][..]), ("included", &["angle_display"])] {
+        let row = format!(r#"{{"name":"A","thickness":"2 mm","k_factor":"0.4","bend_radius":"2 mm","angle_display":"{display}"}}"#);
+        let read = read(format!(r#"{{"format":"solidcraft-sheet-rules","rules":[{row}]}}"#).as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(read.skipped, skipped, "{display}");
+    }
+}
+
 fn refused(text: &str) -> String {
     match read(text.as_bytes()) {
         Ok(r) => panic!("read {text}: {r:?}"),
@@ -426,7 +436,6 @@ fn hostile_packs_are_refused_with_what_to_change() {
         (row(r#""thickness":"-2 mm","k_factor":"0.4","bend_radius":"2 mm""#), "thickness must be more than 0"),
         (row(r#""thickness":"2 deg","k_factor":"0.4","bend_radius":"2 mm""#), "rule 1 of the pack (`R`)"),
         (row(r#""thickness":"2 mm","k_factor":"0.4","bend_radius":"2 mm","corner_relief_shape":"star""#), "notch, round"),
-        (row(r#""thickness":"2 mm","k_factor":"0.4","bend_radius":"2 mm","angle_display":"x""#), "bend or included"),
         (row(r#""thickness":"2 mm","bend_radius":"2 mm","unfold_method":"magic","unfold_value":"3.5 mm""#), "k_factor, deduction or allowance"),
         (row(r#""thickness":"2 mm","bend_radius":"2 mm","unfold_method":"deduction""#), "unfold_value"),
         (row(r#""thickness":"2 mm","bend_radius":"2 mm","unfold_value":"3.5 mm""#), "unfold_method"),

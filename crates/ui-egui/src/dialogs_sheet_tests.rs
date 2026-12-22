@@ -855,12 +855,14 @@ fn rules_dialog_picks_the_corner_relief_shape() {
     }
 }
 
-/// The rule manager's angle display: picked in the dialog, it reaches the rule and the bend notes
-/// of the part made with it, and the dialog shows it the next time.
+/// The Flat Pattern panel's angle display is the design's: picked there, the panel's bends and the
+/// bend notes read it at once, one undo step takes it back, and the rules don't ask for it.
 #[test]
-fn rules_dialog_sets_how_bend_angles_read() {
+fn the_flat_pattern_panel_sets_how_bend_angles_read() {
     for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
         let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1600, "height": 1200}));
         h.call("ui.set", json!({"layout":mode}));
         h.app.run("sheet.manage_rules", json!({"name": "AL2", "thickness": "2 mm", "bend_radius": "1 mm", "active": true})).unwrap();
         h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
@@ -868,35 +870,29 @@ fn rules_dialog_sets_how_bend_angles_read() {
         h.app.run("sketch.finish", json!({})).unwrap();
         h.app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
         h.app.run("sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20, "angle": "58 deg"})).unwrap();
-        let shown = |app: &SolveApp| match app.dialog.as_ref().map(|d| &d.kind) {
-            Some(Kind::Sheet(Sm::Rules { angles, .. })) => Some(*angles),
-            _ => None,
+        // The bend's row in the panel and its note in the DXF.
+        let reads = |h: &mut crate::scenario::Harness| {
+            let row = painted_texts(h).into_iter().find(|t| t.starts_with("Up ")).unwrap_or_default();
+            let dxf = h.app.session.execute("sheet.export_dxf", &json!({"bend_notes": true})).unwrap();
+            let note = dxf["dxf"].as_str().unwrap_or_default().lines().map(str::trim).find(|l| l.starts_with("B1 ")).unwrap_or_default().to_string();
+            (row, note)
         };
-        let note = |app: &mut SolveApp| {
-            let dxf = app.session.execute("sheet.export_dxf", &json!({"bend_notes": true})).unwrap();
-            dxf["dxf"].as_str().unwrap_or_default().lines().map(str::trim).find(|l| l.starts_with("B1 ")).map(str::to_string)
-        };
-        assert_eq!(note(&mut h.app).as_deref(), Some("B1 UP 58%%d R1"));
-        h.step(&json!({"start": "sheet.manage_rules"})).unwrap();
-        h.frames(3);
-        assert_eq!(shown(&h.app), Some(0), "a rule starts with bend angles");
+        h.step(&json!({"start": "sheet.flat_pattern"})).unwrap();
+        h.frames(4);
+        let (row, note) = reads(&mut h);
+        assert!(row.starts_with("Up 58.0°") && note == "B1 UP 58%%d R1", "{row}, {note}");
         h.step(&json!({"click": {"handle": "dialog:Angle Display"}})).unwrap();
         h.step(&json!({"click": {"handle": "dialog:Angle Display:Included"}})).unwrap();
-        assert_eq!(shown(&h.app), Some(1));
-        h.step(&json!({"widget": "OK"})).unwrap();
-        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
-        assert_eq!(h.app.session.doc.sheet_rule(None).angle_display, "included");
-        assert_eq!(note(&mut h.app).as_deref(), Some("B1 UP 122%%d R1"));
+        h.frames(4);
+        let (row, note) = reads(&mut h);
+        assert!(row.starts_with("Up 122.0°") && note == "B1 UP 122%%d R1", "{row}, {note}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(4);
+        let (row, note) = reads(&mut h);
+        assert!(row.starts_with("Up 58.0°") && note == "B1 UP 58%%d R1", "{row}, {note}");
         h.step(&json!({"start": "sheet.manage_rules"})).unwrap();
         h.frames(3);
-        assert_eq!(shown(&h.app), Some(1), "the dialog shows the rule's display");
-        // Back to bend angles; the rule's other values are as they were.
-        h.step(&json!({"click": {"handle": "dialog:Angle Display"}})).unwrap();
-        h.step(&json!({"click": {"handle": "dialog:Angle Display:Bend"}})).unwrap();
-        h.step(&json!({"widget": "OK"})).unwrap();
-        let rule = h.app.session.doc.sheet_rule(None);
-        assert_eq!((rule.angle_display.as_str(), rule.thickness.as_str()), ("bend", "2 mm"));
-        assert_eq!(note(&mut h.app).as_deref(), Some("B1 UP 58%%d R1"));
+        assert!(crate::scenario::rects("dialog:row:Angle Display").is_empty(), "the rules window has no Angle Display");
     }
 }
 

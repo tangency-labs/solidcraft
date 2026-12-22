@@ -254,8 +254,6 @@ pub static COMMANDS: &[CommandSpec] = &[
          bend_relief_shape?: rectangular|obround|tear (the bend relief beside a bend's end where the base runs on: a slot relief_width wide and \
          relief_depth past the bend line, default rectangular; obround rounds its inner end and needs relief_depth at least half relief_width; \
          tear removes nothing and cuts the flat pattern along the bend's end); \
-         angle_display?: bend|included (how the DXF bend notes read the bend angles: the bend angle, default, or the included angle \
-         left between the bend's sides, 180° less it; the bend table gives both, and a flange's `angle` is always the bend angle); \
          unfold_method?: k_factor|deduction|allowance (where the bends' K-factor comes from: k_factor, default, or worked out from \
          unfold_value, a press brake chart's 90° bend deduction or allowance for this thickness and radius); unfold_value? (length expression); \
          active?: bool; delete?: bool (refused while a sheet metal feature uses the rule); material?: text (the material the rule is for, a label saved with it); \
@@ -295,8 +293,8 @@ pub static COMMANDS: &[CommandSpec] = &[
               the bend notes' radii and the pocket layers' depths in inches too), \
             curves?: exact|arcs (default exact: an ellipse as ELLIPSE, splines, text outlines and other Béziers as SPLINE; arcs: tangent arcs and lines within 0.001 mm, for machines that read only those), \
              text?: cut|etch (default cut: letters that text cut through the sheet are cut contours on layer TEXT; etch: single contours on layer ETCH and the sheet keeps its material there; text machined to a depth is always on ETCH), \
-             bend_notes?: bool (default false: a note beside each bend line on layer BEND_NOTES, `B1 UP 90° R1`, its angle the included angle \
-              when the body's rule has angle_display: included), note_height?: mm (default 3), \
+             bend_notes?: bool (default false: a note beside each bend line on layer BEND_NOTES, `B1 UP 90° R1`, its angle read as \
+              sheet.bend_notes.angles sets it for the design), note_height?: mm (default 3), \
              hardware_notes?: bool (default false: the file is the sheet and its mounting holes, with no mention of the press-in hardware; true: a note beside each press-in hardware hole on layer HARDWARE, `M3 nut`, as high as note_height, with layers: roles), \
              bend_lines?: bool (default true; false leaves BEND_UP and BEND_DOWN out, for a cutter that would cut them), \
              markings?: bool (default true; false leaves the letter contours on TEXT/ETCH and the bend notes out, for a cutter that would etch them), \
@@ -1844,6 +1842,9 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut rule =
         s.doc.sheet.rules.iter().find(|r| r.name == name).cloned().unwrap_or_else(|| SheetRule { name: name.clone(), ..s.doc.sheet_rule(None) });
+    if p.get("angle_display").is_some_and(|v| !v.is_null()) {
+        return Err(bad(cmd, "`angle_display` is gone: a design says how all its bend notes read their angles (`sheet.bend_notes.angles`)"));
+    }
     let before: Vec<(&'static str, String)> = rule.fields().into_iter().map(|(k, e, _)| (k, e.clone())).collect();
     let picked = library_material(cmd, p, &mut rule)?;
     // A bare length is in the design's unit, as the Sheet Metal Rules dialog saves it: `0.05` is
@@ -1888,10 +1889,6 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(shape) = p.get("bend_relief_shape").filter(|v| !v.is_null()) {
         let shape = shape.as_str().and_then(sheet::BendReliefShape::parse);
         rule.bend_relief_shape = shape.ok_or_else(|| bad(cmd, "`bend_relief_shape` must be rectangular, obround or tear"))?.name().into();
-    }
-    if let Some(display) = p.get("angle_display").filter(|v| !v.is_null()) {
-        let display = display.as_str().and_then(sheet::AngleDisplay::parse);
-        rule.angle_display = display.ok_or_else(|| bad(cmd, "`angle_display` must be bend or included"))?.name().into();
     }
     let (units, written) = typed_rule_units(s, p, rule.fields(), &before, &rule.units).map_err(|why| bad(cmd, why))?;
     rule.units = units;
@@ -2525,8 +2522,6 @@ fn surface_dxf_at(
     profile: Option<&solidcraft_io::DxfExportProfile>,
 ) -> Result<String> {
     let sk = &sk.shown();
-    let rule = s.doc.sheet_rule(Some(&sk.rule));
-    let display = sheet::AngleDisplay::parse(&rule.angle_display).unwrap_or_default();
     let mut beads = Vec::with_capacity(sk.beads.len());
     for b in &sk.beads {
         let line = sk.bead_outline(b)?;
@@ -2545,7 +2540,7 @@ fn surface_dxf_at(
         rolls: sk.roll_lines.iter().map(|l| (l.start, l.end)).collect(),
         slits: sk.slits.iter().map(|[a, b]| (*a, *b)).collect(),
         hardware: sk.hardware_holes().into_iter().map(|h| (h.center, h.radius, hardware_note(h))).collect(),
-        display,
+        display: s.doc.bend_note_angles,
         thickness: sk.thickness,
         beads,
     };

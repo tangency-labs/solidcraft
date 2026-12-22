@@ -4544,15 +4544,14 @@ fn bend_table_exports_shop_dimensions_and_tracks_parameter_changes() {
     assert!(empty.execute("sheet.export_bend_table", &json!({})).is_err());
 }
 
-/// A 100 x 60 base of the 2 mm rule `Shop` (R 1, K 0.5, its `angle_display` as given; none leaves
-/// it out) with a 20 mm edge flange at `deg` on its y = 0 edge.
+/// A 100 x 60 base of the 2 mm rule `Shop` (R 1, K 0.5) with a 20 mm edge flange at `deg` on its
+/// y = 0 edge, the design's bend notes reading their angles as `display` says when it is given.
 fn shop_bend(deg: f64, display: Option<&str>) -> Session {
     let mut s = Session::default();
-    let mut rule = json!({"name": "Shop", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "active": true});
-    if let Some(d) = display {
-        rule["angle_display"] = json!(d);
+    run(&mut s, "sheet.manage_rules", json!({"name": "Shop", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "active": true}));
+    if let Some(display) = display {
+        run(&mut s, "sheet.bend_notes.angles", json!({"display": display}));
     }
-    run(&mut s, "sheet.manage_rules", rule);
     base(&mut s, 100.0, 60.0);
     run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20, "angle": format!("{deg} deg")}));
     s
@@ -4609,7 +4608,7 @@ fn bend_notes_are_added_once_per_bend_and_read_their_text_from_the_bend() {
     assert!(s.doc.bend_notes.is_empty());
     run(&mut s, "edit.redo", json!({}));
     assert_eq!(s.doc.bend_notes.iter().map(|n| n.id).collect::<Vec<_>>(), [id]);
-    // The rule reading included angles reads the note so: a 58° bend is 122°.
+    // A design reading included angles reads the note so: a 58° bend is 122°.
     let mut included = shop_bend(58.0, Some("included"));
     run(&mut included, "sheet.bend_notes.add", json!({}));
     assert_eq!(run(&mut included, "bend_note.list", json!({}))["notes"][0]["text"], "B1 UP 122° R1");
@@ -4668,7 +4667,7 @@ fn bend_notes_on_a_moved_and_turned_part_are_on_its_bends() {
 
 #[test]
 fn the_bend_table_gives_the_included_angle_beside_the_bend_angle() {
-    // 180° less the bend angle whatever the rule shows: a 58° bend leaves 122°, a 90° one 90°.
+    // 180° less the bend angle whatever the notes show: a 58° bend leaves 122°, a 90° one 90°.
     for (deg, included) in [(58.0, 122.0), (90.0, 90.0)] {
         for display in [None, Some("bend"), Some("included")] {
             let mut s = shop_bend(deg, display);
@@ -4696,51 +4695,68 @@ fn the_bend_table_gives_the_included_angle_beside_the_bend_angle() {
     }
 }
 
+/// How bend notes read their angles is the design's setting: checked, saved, undone, kept by a
+/// script, and no rule's. Changing it builds no body again.
 #[test]
-fn the_angle_display_is_a_rule_setting_checked_saved_and_undone() {
+fn the_designs_bend_notes_read_bend_or_included_angles() {
     let mut s = shop_bend(58.0, None);
-    let display = |s: &mut Session| {
-        let r = run(s, "sheet.rules", json!({}));
-        (r["rules"][0]["rule"]["angle_display"].clone(), r["rules"][0]["values"]["angle_display"].clone())
-    };
-    assert_eq!(display(&mut s), (json!("bend"), json!("bend")));
-    assert_eq!(bend_notes(&mut s), ["B1 UP 58%%d R1"]);
-    // A design whose rules read bend angles saves as it did before the setting.
-    let before = s.doc.to_json();
-    assert!(!before.contains("angle_display"), "{before}");
-    // Only the two words are displays; a refused one changes nothing and makes no rule.
-    for wrong in [json!("deflection"), json!("press brake"), json!(""), json!(122), json!(true)] {
-        for name in ["Shop", "Other"] {
-            let e = s.execute("sheet.manage_rules", &json!({"name": name, "angle_display": wrong})).map(|_| ()).unwrap_err().to_string();
-            assert!(e.contains("`angle_display` must be bend or included"), "{e}");
-            assert_eq!(s.doc.to_json(), before, "{name}: {wrong}");
-        }
+    let display = |s: &mut Session| run(s, "sheet.bend_notes.angles", json!({}))["display"].clone();
+    assert_eq!((display(&mut s), bend_notes(&mut s)), (json!("bend"), vec!["B1 UP 58%%d R1".to_string()]));
+    let (before, undo, built) = (s.doc.to_json(), s.undo.len(), s.model.state());
+    assert!(!before.contains("bend_note_angles"), "bend angles are the default, and save nothing: {before}");
+    // Only the two words are displays; a refused one, and the one it has, change nothing.
+    for wrong in [json!("deflection"), json!(""), json!(122), json!(true)] {
+        let e = s.execute("sheet.bend_notes.angles", &json!({"display": wrong})).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("must be bend or included"), "{e}");
     }
-    let undo = s.undo.len();
-    let r = run(&mut s, "sheet.manage_rules", json!({"name": "Shop", "angle_display": " Included "}));
-    assert_eq!((&r["rule"]["angle_display"], &r["values"]["angle_display"]), (&json!("included"), &json!("included")));
+    run(&mut s, "sheet.bend_notes.angles", json!({"display": "bend"}));
+    assert_eq!((s.doc.to_json(), s.undo.len()), (before, undo));
+    assert_eq!(run(&mut s, "sheet.bend_notes.angles", json!({"display": " Included "}))["display"], "included");
     assert_eq!(bend_notes(&mut s), ["B1 UP 122%%d R1"]);
-    // Other settings leave it alone, and so does null.
-    run(&mut s, "sheet.manage_rules", json!({"name": "Shop", "hem_gap": "0.02 mm", "angle_display": null}));
-    assert_eq!(display(&mut s), (json!("included"), json!("included")));
-    // Saved with the design and read back; a design saved without it reads bend angles.
-    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
-    assert_eq!(saved["sheet"]["rules"][0]["angle_display"], "included");
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
-    assert_eq!(display(&mut reopened).0, "included");
+    assert!(std::sync::Arc::ptr_eq(&s.model.state().surface_sheets[0], &built.surface_sheets[0]), "the sheet was built again");
+    // A rule doesn't say it, and changing one leaves it alone.
+    let e = s.execute("sheet.manage_rules", &json!({"name": "Shop", "angle_display": "bend"})).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("`angle_display` is gone") && e.contains("sheet.bend_notes.angles"), "{e}");
+    run(&mut s, "sheet.manage_rules", json!({"name": "Shop", "hem_gap": "0.02 mm"}));
+    assert_eq!(display(&mut s), "included");
+    // Saved with the design, and in its script.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert_eq!(bend_notes(&mut reopened), ["B1 UP 122%%d R1"]);
-    if let Some(rule) = saved["sheet"]["rules"][0].as_object_mut() {
-        rule.remove("angle_display");
-    }
-    let mut older = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
-    assert_eq!(display(&mut older), (json!("bend"), json!("bend")));
-    assert_eq!(bend_notes(&mut older), ["B1 UP 58%%d R1"]);
-    // Undone like the rule's other changes.
-    assert_eq!(s.undo.len(), undo + 2);
+    let script = run(&mut s, "timeline.export_script", json!({}))["commands"].as_array().cloned().unwrap_or_default();
+    assert!(script.contains(&json!({"command": "sheet.bend_notes.angles", "params": {"display": "included"}})), "{script:?}");
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
-    assert_eq!(display(&mut s).0, "bend");
     assert_eq!(bend_notes(&mut s), ["B1 UP 58%%d R1"]);
+}
+
+/// 0.69.1 saved the display in each rule. A design with such a rule writes the note it did, with
+/// nothing to say about it, and the rule has lost the field.
+#[test]
+fn a_design_saved_with_a_rule_of_included_angles_writes_the_same_bend_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("included.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-included-angles-0.69.1.sc")).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert_eq!((bend_notes(&mut s), &s.doc.load_warnings), (vec!["B1 UP 122%%d R1".to_string()], &vec![]));
+    assert!(!s.doc.to_json().contains("angle_display"));
+    // A second rule whose part reads bend angles: one of the two has to change, and is named.
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    saved.as_object_mut().unwrap().remove("bend_note_angles");
+    saved["format"] = json!("solidcraft/98");
+    saved["format_pending"] = json!([]);
+    saved["sheet"]["rules"][0]["angle_display"] = json!("included");
+    let plain = json!({"name": "Plain", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "1 mm"});
+    saved["sheet"]["rules"].as_array_mut().unwrap().push(plain);
+    let mut second = saved["features"].as_array().unwrap().iter().find(|f| f["type"] == "sheet_base").unwrap().clone();
+    (second["id"], second["name"], second["rule"]) = (json!(900), json!("Second"), json!("Plain"));
+    saved["features"].as_array_mut().unwrap().push(second);
+    let opened = solidcraft_doc::Document::from_json(&saved.to_string()).unwrap();
+    assert!(
+        opened.load_warnings.iter().any(|w| w.contains("as included angles") && w.ends_with("the other way: Plain")),
+        "{:?}",
+        opened.load_warnings
+    );
 }
 
 /// The bend table's allowance and the flat size of the last sheet body.

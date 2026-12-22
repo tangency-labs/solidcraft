@@ -832,7 +832,6 @@ fn rule_contract_keys_and_readers_match() {
         input_schema_for::<ManageRulesParams>(),
         &[
             "active",
-            "angle_display",
             "bend_method",
             "bend_radius",
             "bend_relief_shape",
@@ -872,8 +871,8 @@ fn rule_contract_keys_and_readers_match() {
         ("sheet.manage_rules", json!({"name": true})),
         ("sheet.manage_rules", json!({"name": "  "})),
         ("sheet.manage_rules", json!({"name": "a".repeat(129)})),
-        ("sheet.manage_rules", json!({"name": "R", "angle_display": "outer"})),
-        ("sheet.manage_rules", json!({"name": "R", "angle_display": 5})),
+        ("sheet.bend_notes.angles", json!({"display": "outer"})),
+        ("sheet.bend_notes.angles", json!({"display": 5})),
         ("sheet.manage_rules", json!({"name": "R", "corner_relief_shape": "oval"})),
         ("sheet.manage_rules", json!({"name": "R", "bend_relief_shape": "round"})),
         ("sheet.manage_rules", json!({"name": "R", "thickness": -1})),
@@ -894,20 +893,20 @@ fn rule_replies_match_the_output_schemas_without_warnings() {
             "sheet.manage_rules",
             json!({"name": "  Metric  ", "thickness": 2, "k_factor": "0.4", "bend_radius": "Thickness / 2",
             "relief_width": 1, "relief_depth": "Thickness", "corner_relief": 3, "corner_relief_shape": " Round ",
-            "bend_relief_shape": " Obround ", "hem_gap": 0.1, "gap": "Thickness / 2", "angle_display": " INCLUDED ", "active": true}),
+            "bend_relief_shape": " Obround ", "hem_gap": 0.1, "gap": "Thickness / 2", "active": true}),
         ),
         (
             "sheet.manage_rules",
             json!({"name": "Metric", "thickness": "3 mm", "k_factor": 0.5, "bend_radius": 1,
             "relief_width": "1 mm", "relief_depth": 2, "corner_relief": "3 mm", "corner_relief_shape": "tear",
-            "bend_relief_shape": "TEAR", "hem_gap": "0.2 mm", "gap": 2, "angle_display": "BeNd", "active": false, "delete": false}),
+            "bend_relief_shape": "TEAR", "hem_gap": "0.2 mm", "gap": 2, "active": false, "delete": false}),
         ),
         ("sheet.manage_rules", json!({"name": "Other"})),
         (
             "sheet.manage_rules",
             json!({"name": "Other", "thickness": null, "k_factor": null, "bend_radius": null,
             "relief_width": null, "relief_depth": null, "corner_relief": null, "corner_relief_shape": null,
-            "bend_relief_shape": null, "hem_gap": null, "gap": null, "angle_display": null, "unfold_method": null, "unfold_value": null,
+            "bend_relief_shape": null, "hem_gap": null, "gap": null, "unfold_method": null, "unfold_value": null,
             "active": null, "delete": null}),
         ),
         ("sheet.rules", json!({})),
@@ -926,7 +925,6 @@ fn rule_replies_match_the_output_schemas_without_warnings() {
         if let Some(rule) = b.get("rule") {
             let saved = off.doc.sheet.rules.iter().find(|r| json!(r.name) == rule["name"]).unwrap();
             let mut old = json!(saved);
-            old["angle_display"] = json!(saved.angle_display);
             old["unfold_method"] = json!(saved.unfold_method);
             old["unfold_value"] = json!(saved.unfold_value);
             assert_eq!(*rule, old);

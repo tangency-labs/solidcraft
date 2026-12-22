@@ -1193,9 +1193,6 @@ pub struct ManageRulesParams {
     pub hem_gap: Option<LengthExpr>,
     /// Gap between meeting flanges. Ignored when deleting.
     pub gap: Option<LengthExpr>,
-    /// How DXF bend notes show angles: bend or included, ignoring case and surrounding blanks.
-    /// Ignored when deleting.
-    pub angle_display: Option<AngleDisplayParam>,
     /// Where the bends' K-factor comes from: k_factor (the rule's `k_factor`), or deduction or
     /// allowance (worked out from `unfold_value`), ignoring case and surrounding blanks.
     /// Ignored when deleting.
@@ -1292,7 +1289,7 @@ impl JsonSchema for RuleName {
     }
 }
 
-/// A rule's bend-note angle display, checked by the same parser as the handler.
+/// How bend notes read their angles, checked by the same parser as the saved setting.
 #[derive(Debug)]
 pub struct AngleDisplayParam(pub solidcraft_doc::sheet::AngleDisplay);
 
@@ -1340,8 +1337,8 @@ impl JsonSchema for UnfoldMethodParam {
     }
 }
 
-/// A saved rule's expressions, including the default bend-angle display and unfold method which
-/// the saved design omits. These are expressions, not evaluated values.
+/// A saved rule's expressions, including the default unfold method, which the saved design omits.
+/// These are expressions, not evaluated values.
 #[derive(Debug, serde::Serialize, JsonSchema)]
 pub struct RuleReply {
     pub name: String,
@@ -1355,7 +1352,6 @@ pub struct RuleReply {
     pub bend_relief_shape: String,
     pub hem_gap: String,
     pub gap: String,
-    pub angle_display: String,
     /// The material the rule is for; left out when none is set.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub material: String,
@@ -1378,7 +1374,6 @@ impl From<&solidcraft_doc::sheet::SheetRule> for RuleReply {
             bend_relief_shape: r.bend_relief_shape.clone(),
             hem_gap: r.hem_gap.clone(),
             gap: r.gap.clone(),
-            angle_display: r.angle_display.clone(),
             material: r.material.clone(),
             unfold_method: r.unfold_method.clone(),
             unfold_value: r.unfold_value.clone(),
@@ -1400,7 +1395,6 @@ pub struct RuleValuesReply {
     pub bend_relief_shape: String,
     pub hem_gap: f64,
     pub gap: f64,
-    pub angle_display: String,
 }
 
 impl From<solidcraft_doc::sheet::RuleValues> for RuleValuesReply {
@@ -1416,7 +1410,6 @@ impl From<solidcraft_doc::sheet::RuleValues> for RuleValuesReply {
             bend_relief_shape: r.bend_relief_shape.name().into(),
             hem_gap: r.hem_gap,
             gap: r.gap,
-            angle_display: r.angle_display.name().into(),
         }
     }
 }

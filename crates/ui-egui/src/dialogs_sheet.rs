@@ -95,9 +95,8 @@ const RELIEF_SHAPE_LABELS: [&str; 4] = ["Notch", "Round", "Rectangular", "Tear"]
 /// The bend relief shapes the manager offers (the rule's `bend_relief_shape`) and their labels.
 pub(crate) const BEND_RELIEF_SHAPES: [&str; 3] = ["rectangular", "obround", "tear"];
 const BEND_RELIEF_SHAPE_LABELS: [&str; 3] = ["Rectangular", "Obround", "Tear"];
-/// How the manager's rule reads bend angles in the DXF bend notes (the rule's `angle_display`)
-/// and their labels.
-pub(crate) const ANGLE_DISPLAYS: [&str; 2] = ["bend", "included"];
+/// How the design's bend notes read their angles (`sheet.bend_notes.angles`) and their labels.
+const ANGLE_DISPLAYS: [&str; 2] = ["bend", "included"];
 const ANGLE_DISPLAY_LABELS: [&str; 2] = ["Bend", "Included"];
 /// The manager's unfold choice for a rule's `unfold_method` (the K-factor for an unknown one).
 pub(crate) fn unfold_index(method: &str) -> usize {
@@ -562,8 +561,6 @@ crate::dialog_descriptor::dialog_descriptors! {
                 relief: usize,
                 /// The bend relief shape (index into `BEND_RELIEF_SHAPES`).
                 bend_relief: usize,
-                /// How bend angles read (index into `ANGLE_DISPLAYS`).
-                angles: usize,
                 /// Where the K-factor comes from (index into `UNFOLD_METHODS`).
                 unfold: usize,
                 active: bool,
@@ -733,7 +730,6 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                     values: Vec::new(),
                     relief: 0,
                     bend_relief: 0,
-                    angles: 0,
                     unfold: 0,
                     active: true,
                     loaded: None,
@@ -1707,7 +1703,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
             rule_combo(app, host, "sm_rec_rule", rule);
             enter |= render(host, [Field::expr("sm_rec_new_rule", "New Rule", new_rule, solidcraft_ui_text::tr_label("none: the rule above"))]);
         }
-        Sm::Rules { pick, name, values, relief, bend_relief, angles, unfold, active, loaded, material } => {
+        Sm::Rules { pick, name, values, relief, bend_relief, unfold, active, loaded, material } => {
             let rules = rule_list(app);
             crate::rule_editor::rule_editor! {
                 host, "sm_rules", rules, pick, name, active, loaded;
@@ -1732,7 +1728,6 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                     ];
                     *relief = RELIEF_SHAPES.iter().position(|s| s.eq_ignore_ascii_case(base.corner_relief_shape.trim())).unwrap_or(0);
                     *bend_relief = BEND_RELIEF_SHAPES.iter().position(|s| s.eq_ignore_ascii_case(base.bend_relief_shape.trim())).unwrap_or(0);
-                    *angles = ANGLE_DISPLAYS.iter().position(|d| d.eq_ignore_ascii_case(base.angle_display.trim())).unwrap_or(0);
                     *unfold = unfold_index(&base.unfold_method);
                     *active = app.session.doc.sheet_rule(None).name == base.name || *pick >= rules.len();
                     material.clone_from(&base.material);
@@ -1766,7 +1761,6 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                     if let Some(before) = switched_from.filter(|before| before != unfold) {
                         switch_unfold(&app.session.doc, main, extra, before, *unfold);
                     }
-                    render(host, [Field::choice("sm_angle_display", "Angle Display", angles, &ANGLE_DISPLAY_LABELS)]);
                 }
             }
             let mut delete = false;
@@ -1814,13 +1808,27 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                             Field::value("sm_flat_bend_count", "Bends", &bend_count),
                         ],
                     );
+                    // The bends' angles read as the design's bend notes read them, a setting of the
+                    // design: changing it is an undo step of its own.
+                    let angles = app.session.doc.bend_note_angles;
+                    if !bends.is_empty() {
+                        let shown = ANGLE_DISPLAYS.iter().position(|d| *d == angles.name()).unwrap_or(0);
+                        let mut picked = shown;
+                        render(host, [Field::choice("sm_flat_angle_display", "Angle Display", &mut picked, &ANGLE_DISPLAY_LABELS)]);
+                        if picked != shown
+                            && let Some(display) = ANGLE_DISPLAYS.get(picked)
+                            && let Err(e) = app.run("sheet.bend_notes.angles", json!({"display": display}))
+                        {
+                            app.set_status(e, true);
+                        }
+                    }
                     for b in bends.iter().take(50) {
                         let number = b["bend"].as_u64().unwrap_or(0);
                         let up = b["direction"] == "up";
                         let value = format!(
                             "{} {:.1}°  R{}",
                             if up { "Up" } else { "Down" },
-                            b["angle_deg"].as_f64().unwrap_or(0.0),
+                            angles.of(b["angle_deg"].as_f64().unwrap_or(0.0)),
                             crate::prefs::show_mm(app, b["radius"].as_f64().unwrap_or(0.0), 1)
                         );
                         render(host, [Field::value(&format!("bend_{number}"), &format!("  Bend {number}"), &value)]);
@@ -2779,7 +2787,7 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             }
             ("sheet.convert", p)
         }
-        Sm::Rules { pick, name, values, relief, bend_relief, angles, unfold, active, material, .. } => {
+        Sm::Rules { pick, name, values, relief, bend_relief, unfold, active, material, .. } => {
             let rules = rule_list(app);
             let fields = RULE_FIELDS.iter().map(|(key, _)| *key).zip(values);
             let mut p = crate::rule_editor::params(rules.get(*pick).map(|r| r.name.as_str()), name, *active, fields)?;
@@ -2791,7 +2799,6 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             }
             p["corner_relief_shape"] = json!(RELIEF_SHAPES.get(*relief).copied().unwrap_or("notch"));
             p["bend_relief_shape"] = json!(BEND_RELIEF_SHAPES.get(*bend_relief).copied().unwrap_or("rectangular"));
-            p["angle_display"] = json!(ANGLE_DISPLAYS.get(*angles).copied().unwrap_or("bend"));
             p["unfold_method"] = json!(UNFOLD_METHODS.get(*unfold).copied().unwrap_or("k_factor"));
             ("sheet.manage_rules", p)
         }

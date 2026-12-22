@@ -64,7 +64,7 @@ pub struct ShownBendNote {
 
 impl Document {
     /// The bend note `note` shows on `model` (this design's): its bend found by its face's name,
-    /// with the bend's own text, as its sheet's rule reads the angle. A face no longer there, or no
+    /// with the bend's own text, its angle as the design's notes read it. A face no longer there, or no
     /// longer round a bend of its sheet, reads lost.
     pub fn bend_note_shown(&self, model: &Model, note: &BendNote) -> std::result::Result<ShownBendNote, Status> {
         if !note.face.path.is_empty() {
@@ -76,7 +76,7 @@ impl Document {
         let (bend, radius) = self.noted_bend(model, note, &bends)?;
         // The bend's middle, moved across the sheet onto the named face.
         let anchor = round_axis(bend.at, bend.axis, radius).unwrap_or(bend.at);
-        Ok(ShownBendNote { text: self.bend_text(sheet, &bend.info, 1.0, 3), anchor, axis: bend.axis })
+        Ok(ShownBendNote { text: bend.info.note(self.bend_note_angles, 1.0, 3), anchor, axis: bend.axis })
     }
 
     /// The text of each bend of sheet-metal body `body` (the design's own) that one of its shown
@@ -94,7 +94,7 @@ impl Document {
         let mut texts: Vec<(usize, String)> = notes
             .iter()
             .filter_map(|note| self.noted_bend(model, note, &bends).ok())
-            .map(|(bend, _)| (bend.info.index, self.bend_text(sheet, &bend.info, scale, digits)))
+            .map(|(bend, _)| (bend.info.index, bend.info.note(self.bend_note_angles, scale, digits)))
             .collect();
         texts.sort_by_key(|(index, _)| *index);
         texts.dedup_by_key(|(index, _)| *index);
@@ -121,13 +121,6 @@ impl Document {
             bend.axis = (crate::apply_point(&frame, bend.axis.0), crate::apply_vector(&frame, bend.axis.1));
         }
         Ok(bends)
-    }
-
-    /// Bend `info`'s note, its angle as `sheet`'s rule reads it and its radius times `scale` (units
-    /// per mm) to at most `digits` decimals: `B1 UP 90° R1`.
-    fn bend_text(&self, sheet: &crate::SurfaceSheet, info: &crate::sheet::BendInfo, scale: f64, digits: usize) -> String {
-        let display = crate::sheet::AngleDisplay::parse(&self.sheet_rule(Some(&sheet.rule)).angle_display).unwrap_or_default();
-        info.note(display, scale, digits)
     }
 
     /// The inner face of each bend of sheet-metal body `body` (the design's own), by persistent

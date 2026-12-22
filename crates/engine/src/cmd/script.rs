@@ -537,6 +537,9 @@ fn timeline_steps(
     if let Some(active) = doc.sheet.active.as_deref().filter(|a| !doc.sheet.rules.iter().any(|r| r.name == *a)) {
         out.push(step("sheet.manage_rules", json!({"name": active, "active": true})));
     }
+    if !doc.bend_note_angles.is_bend() {
+        out.push(step("sheet.bend_notes.angles", json!({"display": doc.bend_note_angles.name()})));
+    }
     for rule in &doc.plastic.rules {
         let mut p = serde_json::to_value(rule).map_err(|e| EngineError::Other(e.to_string()))?;
         millimetre_lengths(&mut p, rule.fields().map(|(name, _, kind)| (name, kind)));

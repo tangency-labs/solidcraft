@@ -348,6 +348,10 @@ pub fn pending_names() -> Vec<String> {
 /// them.
 const UNIT_WORD_PARAMS: &str = "unit_word_params";
 
+/// Where the step that gave the design its `bend_note_angles` lists the sheet metal rules whose
+/// parts' bend notes read their angles the other way before it, for [`decode`] to name.
+const BEND_NOTES_READ_OTHERWISE: &str = "bend_notes_read_otherwise";
+
 /// List under [`UNIT_WORD_PARAMS`] which of `words` name a parameter, a text parameter or a
 /// feature input of `v`, in the order of `words`, after the names an earlier step listed (a
 /// damaged list is refused, as `read` refuses it). The names are read once, each looked up in
@@ -904,8 +908,16 @@ pub(crate) fn decode(
     DESIGN.upgrade(&mut v, version, applied)?;
     let unit_words = solidcraft_format::take_names(&mut v, UNIT_WORD_PARAMS, "design")?.unwrap_or_default();
     let recovered = solidcraft_format::take_names(&mut v, "recovered_unit_word_params", "design")?.unwrap_or_default();
+    let read_otherwise = solidcraft_format::take_names(&mut v, BEND_NOTES_READ_OTHERWISE, "design")?.unwrap_or_default();
     validate_design_value(&v)?;
-    let d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    let mut d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    if !read_otherwise.is_empty() {
+        d.load_warnings.push(format!(
+            "Sheet metal: a design's bend notes all read their angles one way now, here as {} angles. The parts of these rules read them the other way: {}",
+            d.bend_note_angles.name(),
+            read_otherwise.join(", ")
+        ));
+    }
     finish_decode(d, drawings, legacy_wires, &unit_words, &recovered)
 }
 

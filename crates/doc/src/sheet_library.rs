@@ -25,7 +25,7 @@ use std::sync::OnceLock;
 use serde_json::{Map, Value, json};
 
 use crate::expr;
-use crate::sheet::{AngleDisplay, BendReliefShape, ReliefShape, SheetRule, UnfoldMethod};
+use crate::sheet::{BendReliefShape, ReliefShape, SheetRule, UnfoldMethod};
 
 /// The `format` a JSON pack names.
 pub const FORMAT: &str = "solidcraft-sheet-rules";
@@ -63,7 +63,6 @@ const COLUMNS: &[&str] = &[
     "corner_relief_shape",
     "hem_gap",
     "gap",
-    "angle_display",
     "bend_relief_shape",
 ];
 
@@ -459,8 +458,11 @@ fn pack_rule(row: usize, fields: &[(&str, String)], skipped: &mut Skipped) -> Re
     if !plain_text(name, MAX_NAME) {
         return Err(fail("the name must be at most 128 characters on one line".into()));
     }
-    for (key, _) in fields {
-        if !known_field(key) {
+    for (key, value) in fields {
+        // Every pack written up to 0.69 says how the rule's bend notes read their angles, now the
+        // design's setting. `bend` says nothing a design doesn't have already.
+        let bend_angles = key.eq_ignore_ascii_case("angle_display") && matches!(value.trim(), "" | "bend");
+        if !known_field(key) && !bend_angles {
             skipped.add(key);
         }
     }
@@ -521,9 +523,6 @@ fn pack_rule(row: usize, fields: &[(&str, String)], skipped: &mut Skipped) -> Re
     if let Some(shape) = get("bend_relief_shape") {
         rule.bend_relief_shape =
             BendReliefShape::parse(shape).ok_or_else(|| fail("`bend_relief_shape` must be rectangular, obround or tear".into()))?.name().into();
-    }
-    if let Some(display) = get("angle_display") {
-        rule.angle_display = AngleDisplay::parse(display).ok_or_else(|| fail("`angle_display` must be bend or included".into()))?.name().into();
     }
     let no_parameters = std::collections::BTreeMap::new();
     let values = crate::Document::default().rule_values(&no_parameters, &rule).map_err(|e| fail(e.to_string()))?;
@@ -656,7 +655,6 @@ fn rule_json(r: &PackRule) -> Value {
         row.insert("unfold_method".into(), json!(rule.unfold_method));
     }
     row.insert("corner_relief_shape".into(), json!(rule.corner_relief_shape));
-    row.insert("angle_display".into(), json!(rule.angle_display));
     if BendReliefShape::parse(&rule.bend_relief_shape).is_some_and(|shape| shape != BendReliefShape::Rectangular) {
         row.insert("bend_relief_shape".into(), json!(rule.bend_relief_shape));
     }
@@ -718,7 +716,6 @@ pub fn write_csv(pack: &RulePack) -> String {
                     }
                 }
                 "corner_relief_shape" => &rule.corner_relief_shape,
-                "angle_display" => &rule.angle_display,
                 "bend_relief_shape" => &rule.bend_relief_shape,
                 key => rule.fields().into_iter().find(|(k, _, _)| *k == key).map_or("", |(_, text, _)| text.as_str()),
             }

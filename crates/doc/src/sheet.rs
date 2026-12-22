@@ -114,11 +114,6 @@ pub struct SheetRule {
     /// Gap between flanges that meet at a corner.
     #[serde(default = "rule_gap")]
     pub gap: String,
-    /// How the bend angles of its parts read in the DXF bend notes: `bend` (how far the sheet
-    /// turns from flat) or `included` (the angle left between the bend's two sides, as a press
-    /// brake is set). A choice, not an expression; saved only when it isn't `bend`.
-    #[serde(default = "rule_angle_display", skip_serializing_if = "is_bend_display")]
-    pub angle_display: String,
     /// The material the rule is for (`Aluminium 5052-H32`), as the standard library or a rule
     /// pack names it, or as typed. A label for the people reading the design: nothing is
     /// computed from it. Saved only when it is set (#18304).
@@ -144,7 +139,7 @@ pub struct SheetRule {
 
 impl SheetRule {
     /// The expressions, by field name (as commands name them), with the kind each evaluates to.
-    /// (`corner_relief_shape`, `angle_display` and `unfold_method` are choices, not expressions.)
+    /// (`corner_relief_shape` and `unfold_method` are choices, not expressions.)
     /// `unfold_value` may be empty: only a `deduction` or `allowance` rule reads it.
     pub fn fields(&self) -> [(&'static str, &String, Kind); 9] {
         [
@@ -222,14 +217,6 @@ pub(crate) const KNIFE_EDGE: &str =
 fn rule_hem_gap() -> String {
     "0.01 mm".into()
 }
-fn rule_angle_display() -> String {
-    AngleDisplay::Bend.name().into()
-}
-/// A rule that reads bend angles as bend angles leaves the setting out of the design, which
-/// then saves as it did before the setting existed.
-fn is_bend_display(s: &str) -> bool {
-    AngleDisplay::parse(s) == Some(AngleDisplay::Bend)
-}
 fn rule_unfold_method() -> String {
     UnfoldMethod::KFactor.name().into()
 }
@@ -258,7 +245,6 @@ impl SheetRule {
             bend_relief_shape: rule_bend_relief_shape(),
             hem_gap: rule_hem_gap(),
             gap: rule_gap(),
-            angle_display: rule_angle_display(),
             material: String::new(),
             unfold_method: rule_unfold_method(),
             unfold_value: String::new(),
@@ -266,8 +252,8 @@ impl SheetRule {
         }
     }
 
-    /// A rule named `name` with the default rule's reliefs, gaps and angle display, for a pack
-    /// row or library entry that gives only some values.
+    /// A rule named `name` with the default rule's reliefs and gaps, for a pack row or library
+    /// entry that gives only some values.
     pub fn named(name: &str) -> SheetRule {
         SheetRule { name: name.into(), ..SheetRule::steel() }
     }
@@ -438,8 +424,9 @@ pub struct JunctionRelief {
     pub depth: f64,
 }
 
-/// How a rule's bend angles read in the DXF bend notes (a rule's `angle_display`). The bend
-/// table gives both angles, and a flange's `angle` is always the bend angle.
+/// How a design's bend notes read their angles ([`Document::bend_note_angles`]), in its flat
+/// patterns' DXFs, its drawings and beside its bends. The bend table gives both angles, and a
+/// flange's `angle` is always the bend angle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AngleDisplay {
@@ -556,7 +543,6 @@ pub struct RuleValues {
     pub bend_relief_shape: BendReliefShape,
     pub hem_gap: f64,
     pub gap: f64,
-    pub angle_display: AngleDisplay,
 }
 
 /// A sheet rule's thickness is less than this (mm).
@@ -673,8 +659,6 @@ impl Document {
                 .ok_or_else(|| DocError::Invalid(format!("unknown bend relief shape `{}` (rectangular, obround or tear)", r.bend_relief_shape)))?,
             hem_gap: with_t(&r.hem_gap, Kind::Length)?,
             gap: with_t(&r.gap, Kind::Length)?,
-            angle_display: AngleDisplay::parse(&r.angle_display)
-                .ok_or_else(|| DocError::Invalid(format!("unknown bend angle display `{}` (bend or included)", r.angle_display)))?,
         };
         // Each value named on its own (#9625). A radius of 0 is refused (see [`KNIFE_EDGE`]).
         if !(0.0..=1.0).contains(&v.k_factor) {
@@ -1352,28 +1336,23 @@ mod tests {
     }
 
     #[test]
-    fn the_rule_names_how_its_bend_angles_read() {
-        // A rule saved before the setting existed reads bend angles, and saves as it did.
-        let old: SheetRule = serde_json::from_str(r#"{"name":"Old","thickness":"2 mm","k_factor":"0.5","bend_radius":"1 mm"}"#).unwrap();
-        assert_eq!(old.angle_display, "bend");
-        assert_eq!(SheetRule::steel().angle_display, "bend");
-        assert!(serde_json::to_value(&old).unwrap().get("angle_display").is_none());
-        let (doc, vals) = (Document::default(), std::collections::BTreeMap::new());
-        assert_eq!(doc.rule_values(&vals, &old).unwrap().angle_display, AngleDisplay::Bend);
-        for (text, display) in [("included", AngleDisplay::Included), (" Included ", AngleDisplay::Included), ("BEND", AngleDisplay::Bend)] {
-            let rule = SheetRule { angle_display: text.into(), ..old.clone() };
-            assert_eq!(doc.rule_values(&vals, &rule).unwrap().angle_display, display);
-            assert_eq!(AngleDisplay::parse(display.name()), Some(display));
-        }
-        // An included rule is saved with the setting and read back the same.
-        let included = SheetRule { angle_display: "included".into(), ..old.clone() };
-        let saved = serde_json::to_value(&included).unwrap();
-        assert_eq!(saved["angle_display"], "included");
-        assert_eq!(serde_json::from_value::<SheetRule>(saved).unwrap(), included);
-        // No other word is a display.
-        for text in ["deflection", "inside", ""] {
-            let err = doc.rule_values(&vals, &SheetRule { angle_display: text.into(), ..old.clone() }).unwrap_err().to_string();
-            assert!(err.contains(&format!("unknown bend angle display `{text}` (bend or included)")), "{err}");
+    fn a_design_says_how_its_bend_notes_read_their_angles() {
+        // Bend angles are the default, and a design that has them saves nothing about it.
+        let mut doc = Document::default();
+        assert_eq!(doc.bend_note_angles, AngleDisplay::Bend);
+        assert!(!doc.to_json().contains("bend_note_angles"));
+        doc.bend_note_angles = AngleDisplay::Included;
+        let saved: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+        assert_eq!(saved["bend_note_angles"], "included");
+        assert_eq!(Document::from_json(&saved.to_string()).unwrap().bend_note_angles, AngleDisplay::Included);
+        for (text, display) in [
+            ("included", Some(AngleDisplay::Included)),
+            (" Included ", Some(AngleDisplay::Included)),
+            ("BEND", Some(AngleDisplay::Bend)),
+            ("inside", None),
+            ("", None),
+        ] {
+            assert_eq!(AngleDisplay::parse(text), display, "`{text}`");
         }
     }
 

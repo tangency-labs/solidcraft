@@ -96,7 +96,7 @@ fn library_json(h: &Harness) -> Value {
 fn row(name: &str) -> Value {
     json!({"name":name,"thickness":"2 mm","k_factor":"0.44","bend_radius":"Thickness","relief_width":"Thickness",
         "relief_depth":"Thickness * 0.5","corner_relief":"Thickness * 4.0","corner_relief_shape":"notch","hem_gap":"0.01 mm",
-        "gap":"Thickness","angle_display":"bend"})
+        "gap":"Thickness"})
 }
 
 #[test]
@@ -109,7 +109,7 @@ fn a_personal_rule_saved_in_one_design_is_added_to_another_by_ok() {
         library_json(&h),
         json!([{"name":"CRS 1.6","thickness":"1.6 mm","k_factor":"0.42","bend_radius":"1.6 mm","relief_width":"Thickness",
             "relief_depth":"Thickness * 0.5","corner_relief":"Thickness * 4.0","corner_relief_shape":"notch","hem_gap":"0.01 mm",
-            "gap":"Thickness","angle_display":"bend"}])
+            "gap":"Thickness"}])
     );
     assert!(h.app.session.doc.sheet.rules.is_empty(), "saving a personal rule is a preference, not a design change");
 
@@ -123,7 +123,7 @@ fn a_personal_rule_saved_in_one_design_is_added_to_another_by_ok() {
             "sheet.manage_rules".to_string(),
             json!({"name":"CRS 1.6","active":true,"thickness":"1.6 mm","k_factor":"0.42","bend_radius":"1.6 mm","relief_width":"Thickness",
                 "relief_depth":"Thickness * 0.5","corner_relief":"Thickness * 4.0","hem_gap":"0.01 mm","gap":"Thickness",
-                "corner_relief_shape":"notch","bend_relief_shape":"rectangular","angle_display":"bend","unfold_method":"k_factor"})
+                "corner_relief_shape":"notch","bend_relief_shape":"rectangular","unfold_method":"k_factor"})
         )]
     );
     other.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();

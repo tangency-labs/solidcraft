@@ -7793,6 +7793,11 @@ pub struct Document {
     /// read from the bend. Off until asked for (`sheet.bend_notes.add`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bend_notes: Vec<crate::bend_notes::BendNote>,
+    /// How the design's bend notes read their angles, in its flat patterns' DXFs, its drawings and
+    /// beside its bends: as bend angles (how far the sheet turns from flat) or included angles
+    /// (left between a bend's two sides, as a press brake is set). Saved only when included.
+    #[serde(default, skip_serializing_if = "crate::sheet::AngleDisplay::is_bend")]
+    pub bend_note_angles: crate::sheet::AngleDisplay,
     /// What was hidden when the design was saved. A session takes it from here when the design
     /// opens and keeps the live state itself (`browser.visibility`: saved, and undone like any
     /// other change), so a document in a session leaves this empty; the session puts it back when
@@ -8375,6 +8380,7 @@ impl Document {
             weld_symbol_look: None,
             weld_execution_class: None,
             bend_notes: Vec::new(),
+            bend_note_angles: Default::default(),
             visibility: Visibility::default(),
             weld_sequence: Vec::new(),
             drawings: Vec::new(),
@@ -8857,6 +8863,7 @@ impl Document {
             weld_execution_class,
             weld_symbol_look,
             bend_notes,
+            bend_note_angles,
             visibility,
             weld_sequence,
             drawings,
@@ -8889,6 +8896,7 @@ impl Document {
             && *weld_symbol_look == other.weld_symbol_look
             && *weld_sequence == other.weld_sequence
             && *bend_notes == other.bend_notes
+            && *bend_note_angles == other.bend_note_angles
             && *timeline_groups == other.timeline_groups
             && *marker == other.marker
             && *metadata == other.metadata

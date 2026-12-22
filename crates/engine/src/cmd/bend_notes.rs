@@ -1,7 +1,8 @@
 //! Bend notes (RFC 0025, §4.6): a sheet-metal bend's note shown at the bend in the model. Off until
 //! asked for: `sheet.bend_notes.add` adds one per bend of a body as one undo step. A note keeps only
-//! where it shows; its text is read from the bend (`bend_note.list`), and deleting one removes the
-//! placement and nothing else.
+//! where it shows; its text is read from the bend (`bend_note.list`), its angle as the design's
+//! notes read theirs (`sheet.bend_notes.angles`), and deleting one removes the placement and
+//! nothing else.
 
 use cad_values::Vec3;
 use serde_json::Value;
@@ -12,13 +13,14 @@ use solidcraft_doc::model_ref::Status;
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::bend_notes::{
-    BendNoteDeleteParams, BendNoteDeleted, BendNoteItem, BendNoteListParams, BendNotePlaceParams, BendNotePlaced, BendNotesAddParams, BendNotesAdded,
-    BendNotesList,
+    BendNoteAngles, BendNoteAnglesParams, BendNoteDeleteParams, BendNoteDeleted, BendNoteItem, BendNoteListParams, BendNotePlaceParams,
+    BendNotePlaced, BendNotesAddParams, BendNotesAdded, BendNotesList,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
 const ADD: TypedContract<BendNotesAddParams> = TypedContract::new();
+const ANGLES: TypedContract<BendNoteAnglesParams> = TypedContract::new();
 const PLACE: TypedContract<BendNotePlaceParams> = TypedContract::new();
 const DELETE: TypedContract<BendNoteDeleteParams> = TypedContract::new();
 const LIST: TypedContract<BendNoteListParams> = TypedContract::new();
@@ -29,6 +31,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ADD)
         .output(output_schema_for::<BendNotesAdded>)
         .params("body?: a sheet metal body (default: the last one) → body, notes: [id] (one per bend that has none yet, in the bend table's order; one undo step)"),
+    CommandSpec::new("sheet.bend_notes.angles", "Bend Note Angles", crate::checked!("sheet.bend_notes.angles", angles))
+        .icon("drawing_note")
+        .contract(&ANGLES)
+        .output(output_schema_for::<BendNoteAngles>)
+        .params(
+            "display?: bend|included (how the design's bend notes read their angles, in its flat patterns' DXFs, its drawings and beside its bends: \
+             the bend angle, default, or the included angle left between a bend's sides, 180° less it; the bend table gives both, and a flange's \
+             `angle` is always the bend angle) → display",
+        ),
     CommandSpec::new("bend_note.place", "Move Bend Note", crate::checked!("bend_note.place", place))
         .icon("move")
         .contract(&PLACE)
@@ -76,6 +87,16 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         ids.push(id);
     }
     serde_json::to_value(BendNotesAdded { body, notes: ids }).map_err(|e| bad(CMD, e.to_string()))
+}
+
+fn angles(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "sheet.bend_notes.angles";
+    let params: BendNoteAnglesParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    // Asking for what it already is changes nothing (no undo step), and no body is built again.
+    if let Some(display) = params.display.map(|d| d.0).filter(|d| *d != s.doc.bend_note_angles) {
+        s.doc_mut().bend_note_angles = display;
+    }
+    serde_json::to_value(BendNoteAngles { display: s.doc.bend_note_angles.name().into() }).map_err(|e| bad(CMD, e.to_string()))
 }
 
 fn index(s: &Session, id: u64, cmd: &str) -> Result<usize> {

@@ -22,6 +22,24 @@ pub struct BendNotesAdded {
     pub notes: Vec<ObjectId>,
 }
 
+/// Say how the design's bend notes read their angles, or ask.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BendNoteAnglesParams {
+    /// `bend` (how far the sheet turns from flat) or `included` (the angle left between a bend's two
+    /// sides, 180° less it, as a press brake is set), ignoring case and surrounding blanks. Left out:
+    /// only the reply, nothing changes.
+    #[serde(default)]
+    pub display: Option<super::sheet::AngleDisplayParam>,
+}
+
+/// The result of `sheet.bend_notes.angles`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BendNoteAngles {
+    /// How the design's bend notes read their angles now: `bend` or `included`.
+    pub display: String,
+}
+
 /// Move a bend note's label. What is left out stays as it is.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

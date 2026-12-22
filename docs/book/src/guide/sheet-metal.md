@@ -732,17 +732,18 @@ which, and no file is written. The file format: `docs/formats/dxf-profiles.md`.
 
 A bend's angle is how far the sheet turns from flat. Many press brakes are set by the
 **included angle** instead: the angle left between the bend's two sides, 180° less the bend
-angle. A 90° bend is 90° either way, but a 58° bend is set as 122°. The rule's `angle_display`
-(Angle Display in Sheet Metal Rules) says which one the DXF's bend notes give: `bend` (Bend,
-the default) or `included` (Included). Under an `included` rule the note of a 58°
-bend reads `B1 UP 122° R1`. The bend table gives both angles whatever the rule says, in columns
-of their own (`angle_deg` and `included_angle_deg`), so neither is taken for the other. The
-setting does not change the flange angle yet: `angle` in `sheet.flange` and in the Flange dialog
-is always the bend angle, so a 122° included angle is a flange at `180 deg - 122 deg`. A design
-keeps the setting in its rule, so templates made from it read their bends the same way.
+angle. A 90° bend is 90° either way, but a 58° bend is set as 122°. A design says which one its
+bend notes give, in the DXF, on its drawings and beside its bends: Angle Display in the Flat
+Pattern window, or `sheet.bend_notes.angles`, is `bend` (Bend, the default) or `included`
+(Included). With `included` the note of a 58° bend reads `B1 UP 122° R1`, and the Flat Pattern
+window lists it so. The bend table gives both angles whatever the setting, in columns of their own
+(`angle_deg` and `included_angle_deg`), so neither is taken for the other. The setting does not
+change the flange angle: `angle` in `sheet.flange` and in the Flange dialog is always the bend
+angle, so a 122° included angle is a flange at `180 deg - 122 deg`. It is saved with the design,
+so templates made from it read their bends the same way.
 
 ```json
-{"command":"sheet.manage_rules","params":{"name":"Sheet 2 mm","angle_display":"included"}}
+{"command":"sheet.bend_notes.angles","params":{"display":"included"}}
 {"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"angle":"180 deg - 122 deg"}}
 {"command":"sheet.export_dxf","params":{"path":"bracket-flat.dxf","bend_notes":true}}
 ```

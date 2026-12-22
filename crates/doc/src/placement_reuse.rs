@@ -1391,6 +1391,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         weld_symbol_look: _,
         weld_execution_class: _,
         bend_notes: _,
+        bend_note_angles: _,
         // The names of deleted features only label error messages.
         deleted_feature_names: _,
     } = a;
