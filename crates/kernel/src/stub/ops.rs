@@ -2427,6 +2427,14 @@ pub fn sewn_along_whole_edges(_sewn: &Body) -> Result<bool> {
     refused("whether a seam is sewn along whole edges")
 }
 
+/// The faces of `solid` a seam with `sheet` runs across, from the face at `at`, as one surface body.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn faces_crossed_from(_solid: &Body, _sheet: &Body, _at: Vec3, _extend: bool) -> Result<Option<Body>> {
+    refused("the faces a seam crosses")
+}
+
 /// The seams two surface bodies were sewn along in `sewn`, each as its edges.
 ///
 /// # Errors
@@ -2442,4 +2450,9 @@ pub fn sewn_seams(_sewn: &Body) -> Result<Vec<Vec<usize>>> {
 /// Always, in the stub build.
 pub fn sewn_seam_changing_chamfer_side(_sewn: &Body, _seams: &[Vec<Vec3>], _flip: bool) -> Result<Option<usize>> {
     refused("chamfer sides")
+}
+
+/// `f` as it is: the stub refuses every blend.
+pub fn with_voids_kept<T>(f: impl FnOnce() -> T) -> T {
+    f()
 }

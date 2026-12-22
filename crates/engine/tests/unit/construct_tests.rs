@@ -697,6 +697,46 @@ fn planes_through_a_corner_in_a_moved_component_take_the_corner_where_it_is_show
     assert!(parallel(pl.normal(), Vec3::X) && on_plane(&pl, Vec3::new(100.0, 10.0, 10.0)), "{pl:?}");
 }
 
+/// #36438: a point added to a tangent plane where it already touches changes nothing, the way the
+/// plane faces included: in a hole as on a shaft, it faces as the surface without the point does
+/// (away from the axis), so a sketch on it extrudes to the same side.
+#[test]
+fn a_point_added_where_a_tangent_plane_touches_leaves_it_as_it_was() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "center": [0, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [0, 0, -20], "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [50, 0, 0], "operation": "new"}));
+    for (name, at) in [("Hole", [0.0, 10.0, 5.0]), ("Shaft", [50.0, 5.0, 5.0])] {
+        let params = json!({"face": {"face": at}, "at": at, "name": name});
+        run(&mut s, "construct.plane.tangent", params);
+        let before = plane(&s, name);
+        let with_point = json!({"face": {"face": at}, "at": at, "point": {"point": at}});
+        run(&mut s, "timeline.redefine", json!({"feature": name, "command": "construct.plane.tangent", "params": with_point}));
+        let after = plane(&s, name);
+        assert!(near(after.origin, before.origin) && after.normal().dot(before.normal()) > 0.999, "{name}: {before:?} became {after:?}");
+        assert!(after.normal().dot(Vec3::Y) > 0.999, "{name}: faces away from the axis: {after:?}");
+    }
+}
+
+/// #36438: a point that leaves a hole's wall for the round on its rim keeps the plane facing the
+/// way it faced on the wall (away from the axis), so the plane does not turn over at the seam.
+#[test]
+fn a_tangent_plane_at_a_point_keeps_its_side_round_a_hole_rim() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "center": [0, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [0, 0, -20], "operation": "cut"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 10, 10]], "radius": 2}));
+    // On the round 10 degrees from the wall: the round's tube is about (0, 12, 8), radius 2.
+    let t = 10.0_f64.to_radians();
+    let on_round = [0.0, 12.0 - 2.0 * t.det_cos(), 8.0 + 2.0 * t.det_sin()];
+    for (name, at) in [("Wall", [0.0, 10.0, 0.0]), ("Round", on_round)] {
+        run(&mut s, "construct.plane.tangent", json!({"face": {"face": [0, 10, 0]}, "point": {"point": at}, "name": name}));
+    }
+    let (wall, round) = (plane(&s, "Wall"), plane(&s, "Round"));
+    assert!(wall.normal().dot(Vec3::Y) > 0.999, "{wall:?}");
+    assert!(round.normal().dot(wall.normal()) > 0.9, "the plane turned over at the seam: {round:?}");
+}
+
 /// #26900: a tangent plane placed at a corner in a moved component touches at the corner where it is
 /// shown, not at the corner of the other box that would be there unmoved.
 #[test]
@@ -1062,6 +1102,97 @@ fn plane_tangent_to_the_cut_face_of_a_split() {
     run(&mut s, "construct.plane.tangent", json!({"face": {"face": [10, 17.5, 5.5]}, "point": {"point": [10, 30, 9]}, "name": "P"}));
     let t = plane(&s, "P");
     assert!(parallel(t.normal(), Vec3::X) && near(t.origin, Vec3::new(10.0, 30.0, 9.0)), "{t:?}");
+}
+
+/// A box 30 x `W` x 10, `W` = 40, split at x = 10: both halves have side faces `F1:-y` and
+/// `F1:+y`. The halves' names: the one from x = 0 to 10, then the one from 10 to 30.
+fn split_with_a_width() -> (Session, [String; 2]) {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "40"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": "W", "height": 10, "operation": "new"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    let state = s.model.state();
+    let of = |volume: f64| state.bodies.iter().find(|b| (b.measure().unwrap().volume - volume).abs() < 1e-6).unwrap().name.clone();
+    let halves = [of(4000.0), of(8000.0)];
+    drop(state);
+    (s, halves)
+}
+
+/// #33219: a midplane between the side faces of one half of a split body was lost when a parameter
+/// moved a face, because both halves' faces have the same name. The plane is at half the width for
+/// either half, also when the pick gives no body, or gives the half that is not at the point.
+#[test]
+fn a_midplane_on_a_split_body_follows_its_width() {
+    let (mut s, [near_half, far_half]) = split_with_a_width();
+    let picks = [
+        (5, Some(&near_half), &near_half),
+        (20, Some(&far_half), &far_half),
+        (5, None, &near_half),
+        (20, None, &far_half),
+        (5, Some(&far_half), &near_half),
+    ];
+    for (i, (x, given, _)) in picks.iter().enumerate() {
+        let pick = |y: i32| match given {
+            Some(body) => json!({"body": body, "face": [x, y, 5]}),
+            None => json!({"face": [x, y, 5]}),
+        };
+        run(&mut s, "construct.plane.midplane", json!({"a": pick(0), "b": pick(40), "name": format!("M{i}")}));
+    }
+    // Each pick is saved with the half it lies on.
+    for (i, (_, _, held)) in picks.iter().enumerate() {
+        let name = format!("M{i}");
+        let feature = s.doc.features.iter().find(|f| f.name == name).unwrap();
+        let solidcraft_doc::FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::Midplane { a, b, .. } } = &feature.kind else {
+            panic!("{name}: a midplane")
+        };
+        for side in [a, b] {
+            assert!(
+                matches!(&**side, solidcraft_doc::construct::GeoRef::Face { body: Some(on), name: Some(_), .. } if *on == **held),
+                "{name}: {side:?}"
+            );
+        }
+    }
+    for width in [50.0, 30.0, 40.0] {
+        run(&mut s, "parameters.change", json!({"name": "W", "expression": width.to_string()}));
+        for i in 0..picks.len() {
+            let m = plane(&s, &format!("M{i}"));
+            assert!(parallel(m.normal(), Vec3::Y) && on_plane(&m, Vec3::new(3.0, width / 2.0, 7.0)), "width {width}, M{i}: {m:?}");
+        }
+    }
+}
+
+/// #33219: a design saved before the half was kept has only the face's name and the point. Both
+/// halves' side faces lie on one plane and face the same way, so the plane read from them follows
+/// the width. The cut faces face each other: a plane read from one is still refused, not guessed.
+#[test]
+fn a_plane_saved_without_its_half_follows_the_width() {
+    let (mut s, [near_half, _]) = split_with_a_width();
+    let side = |y: i32| json!({"body": near_half, "face": [5, y, 5]});
+    run(&mut s, "construct.plane.midplane", json!({"a": side(0), "b": side(40), "name": "M"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": side(40), "name": "T"}));
+    let cut = json!({"body": near_half, "face": [10, 20, 5]});
+    run(&mut s, "construct.plane.midplane", json!({"a": cut, "b": {"body": near_half, "face": [0, 20, 5]}, "name": "Cut"}));
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    fn forget_bodies(v: &mut Value) -> usize {
+        match v {
+            Value::Object(o) => {
+                let held = o.get("type") == Some(&json!("face")) && o.remove("body").is_some();
+                usize::from(held) + o.values_mut().map(forget_bodies).sum::<usize>()
+            }
+            Value::Array(a) => a.iter_mut().map(forget_bodies).sum(),
+            _ => 0,
+        }
+    }
+    assert_eq!(forget_bodies(&mut doc), 4, "both sides of M, T and the cut face");
+    let mut old = crate::session();
+    old.doc = solidcraft_doc::Document::from_json(&doc.to_string()).unwrap().into();
+    old.refresh();
+    run(&mut old, "parameters.change", json!({"name": "W", "expression": "50"}));
+    let m = plane(&old, "M");
+    assert!(parallel(m.normal(), Vec3::Y) && on_plane(&m, Vec3::new(3.0, 25.0, 7.0)), "{m:?}");
+    let t = plane(&old, "T");
+    assert!(parallel(t.normal(), Vec3::Y) && on_plane(&t, Vec3::new(3.0, 50.0, 7.0)), "{t:?}");
+    assert!(construction_planes(&old).iter().all(|p| p.1 != "Cut"), "a cut face is not guessed");
 }
 
 /// #26900: an `at` the command cannot read is refused, not dropped. `at` takes a point in
