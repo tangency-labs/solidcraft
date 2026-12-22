@@ -273,7 +273,7 @@ impl Document {
             }
         }
         // The same walk as the renewal, which renews nothing without a design to read.
-        self.rebind_faces(None, None, 0, &ModelState::default(), After::Now(&ModelState::default()), &seen, &|_| true);
+        self.rebind_faces(None, None, None, &ModelState::default(), After::Now(&ModelState::default()), &seen, &|_| true);
         let held = held.into_inner();
         if held.is_empty() {
             return notes;
@@ -289,7 +289,7 @@ impl Document {
                 (target.origin_feature == feature && matches!(target.certificate, Some(crate::config::FaceCertificate::Imported { .. })))
                     .then(|| target.name.clone())
             };
-            *note = self.rebind_faces(Some(&snapshot), None, feature, before, After::Now(after), &pick, &|_| true);
+            *note = self.rebind_faces(Some(&snapshot), None, Some(feature), before, After::Now(after), &pick, &|_| true);
         }
         notes
     }
@@ -314,7 +314,7 @@ impl Document {
             (target.origin_feature == feature && matches!(target.certificate, Some(crate::config::FaceCertificate::Imported { .. })))
                 .then(|| target.name.clone())
         };
-        let notes = images.rebind_faces(Some(self), None, feature, before, After::Now(after), &pick, &|_| false);
+        let notes = images.rebind_faces(Some(self), None, Some(feature), before, After::Now(after), &pick, &|_| false);
         self.canvases = images.canvases;
         notes
     }
@@ -348,6 +348,35 @@ impl Document {
         before: &ModelState,
         after: After<'_>,
     ) -> Vec<String> {
+        self.rebind_body_faces(before_doc, body, feature, Some(feature), renamed, before, after)
+    }
+
+    /// The other way round: the base feature `base` goes, and the body the features before it build
+    /// takes its place again. `renamed` gives each of the base feature's face names the name of the
+    /// face it is on that body, whichever feature made it.
+    pub fn rebind_unfrozen_faces_with(
+        &mut self,
+        before_doc: &Document,
+        body: &str,
+        base: u64,
+        renamed: &std::collections::BTreeMap<String, String>,
+        before: &ModelState,
+        after: After<'_>,
+    ) -> Vec<String> {
+        self.rebind_body_faces(before_doc, body, base, None, renamed, before, after)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "the two public forms, and which feature the faces become")]
+    fn rebind_body_faces(
+        &mut self,
+        before_doc: &Document,
+        body: &str,
+        feature: u64,
+        maker: Option<u64>,
+        renamed: &std::collections::BTreeMap<String, String>,
+        before: &ModelState,
+        after: After<'_>,
+    ) -> Vec<String> {
         let pick = |target: &ConfigFaceTarget| {
             if target.body != body {
                 return None;
@@ -361,20 +390,21 @@ impl Document {
         #[cfg(test)]
         rebind_tests::count(|c| c.clones += 1);
         let doc = self.clone();
-        self.rebind_faces(Some(&doc), Some(before_doc), feature, before, after, &pick, &|id| later.contains(&id))
+        self.rebind_faces(Some(&doc), Some(before_doc), maker, before, after, &pick, &|id| later.contains(&id))
     }
 
     /// The face attachments `pick` names a face of `feature`'s for (by its name there), given that
     /// face's certificate in `after`, with sketches on them kept where they were in `before`.
     /// `doc` is a copy of this design to read while its attachments are written, `before_doc` the
     /// design `before` was evaluated from, when it is not this one. Only the features `moves`
-    /// takes have their attachments moved. With no `doc` nothing is renewed: the walk only asks
+    /// takes have their attachments moved. With no `feature`, the names are faces any feature made.
+    /// With no `doc` nothing is renewed: the walk only asks
     /// `pick` about every attachment.
     fn rebind_faces(
         &mut self,
         doc: Option<&Document>,
         before_doc: Option<&Document>,
-        feature: u64,
+        feature: Option<u64>,
         before: &ModelState,
         after: After<'_>,
         pick: &dyn Fn(&ConfigFaceTarget) -> Option<String>,
@@ -473,7 +503,7 @@ impl Document {
                 let new = new_bodies.get_or_init(|| by_name(after())).get(target.body.as_str()).copied().ok_or_else(missing)?;
                 // A linked face told from its siblings only by a positional tie number (`#k`)
                 // must be that exact face after the update, never a sibling sharing its stem.
-                let tie_numbered = linked && crate::naming::is_tie_numbered_link_face(&name, feature);
+                let tie_numbered = linked && feature.is_some_and(|feature| crate::naming::is_tie_numbered_link_face(&name, feature));
                 let indices: Vec<usize> = crate::naming::faces_with_stem(new, &name)
                     .into_iter()
                     .filter(|&index| !tie_numbered || crate::naming::face_has_name(new, index, &name))
@@ -497,7 +527,8 @@ impl Document {
                 };
                 let mut certificate = None;
                 for index in indices {
-                    if !matches!(new.body.face_sources().and_then(|sources| sources.get(index)), Some(Some(solidcraft_kernel::FaceSource::Imported { producer: Some(id), .. })) if *id == feature)
+                    if let Some(feature) = feature
+                        && !matches!(new.body.face_sources().and_then(|sources| sources.get(index)), Some(Some(solidcraft_kernel::FaceSource::Imported { producer: Some(id), .. })) if *id == feature)
                     {
                         return Err(missing());
                     }
@@ -512,6 +543,8 @@ impl Document {
             match certificate() {
                 Ok(certificate) => {
                     target.certificate = Some(certificate);
+                    // A face of no one feature's is its name's maker's.
+                    let feature = feature.or_else(|| crate::persistent_name::made_by(&name)).unwrap_or_default();
                     target.name = name;
                     target.origin_feature = feature;
                     if linked && target.name.starts_with(&format!("F{feature}:face:")) {
