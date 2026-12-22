@@ -1168,8 +1168,11 @@ impl SurfaceSheet {
         self.sheet.joints.iter().find_map(|joint| {
             let JointKind::Rip(rip) = &joint.kind else { return None };
             [(joint.a.panel, true), (joint.b.panel, false)].into_iter().filter(|(panel, _)| *panel == i).find_map(|(_, on_a)| {
-                let band = lap_band(rip, on_a, t).filter(|band| band.cut > ON_LAP && band.into.dot(into) > 0.0)?;
+                let band = lap_band(rip, on_a, t).filter(|band| band.cut > ON_LAP)?;
                 let [(s0, n0), (s1, n1)] = end.map(|p| band.at(p));
+                if band.at(end[0] + into).1 <= n0 {
+                    return None;
+                }
                 let on_line = [n0, n1].into_iter().all(|n| (n - band.cut).abs() <= ON_LAP);
                 let past = [0.0, band.length].into_iter().any(|s| (s - s0) * (s - s1) < 0.0);
                 if !(on_line && past) {
