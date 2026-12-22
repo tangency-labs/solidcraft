@@ -3562,7 +3562,7 @@ fn meet_touching_or_crossing(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &st
 }
 
 /// What a curve is called in a message about a corner's sides.
-fn kind_name(c: &Curve) -> &'static str {
+pub(super) fn kind_name(c: &Curve) -> &'static str {
     match c.kind {
         CurveKind::Line { .. } => "a line",
         CurveKind::Arc { .. } => "an arc",
