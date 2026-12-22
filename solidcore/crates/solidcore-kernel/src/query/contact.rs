@@ -1277,7 +1277,17 @@ pub fn solid_gap(
     let origin = box_pair_origin(a_box, b_box);
     let pa = Prepared::prepare(k, a, origin, false, Some(SOLID_GAP))?;
     let pb = Prepared::prepare(k, b, origin, false, Some(SOLID_GAP))?;
+    let floor = planar_gap_floor(k, a, &pa, b, &pb)?;
+    if floor > cutoff {
+        return Ok(Contact {
+            verdict: Verdict::No,
+            lower: floor,
+            upper: f64::INFINITY,
+            witness: None,
+        });
+    }
     let stop = |lower: f64, upper: f64| {
+        let lower = lower.max(floor);
         lower > cutoff || (upper.is_finite() && upper <= limit && round_up(upper - lower) <= width)
     };
     let (lower, upper, witness, done) = bracket(
@@ -1291,7 +1301,9 @@ pub fn solid_gap(
         Projection::ToPlanarTrim,
         &stop,
     )?;
-    if lower > 0.0
+    let lower = lower.max(floor);
+    if floor == 0.0
+        && lower > 0.0
         && boxes_apart(
             (a_box.0.to_array(), a_box.1.to_array()),
             (b_box.0.to_array(), b_box.1.to_array()),
@@ -1336,6 +1348,50 @@ fn solid_overlap(p: Point3) -> Contact {
         upper: 0.0,
         witness: Some([p, p]),
     }
+}
+
+/// A positive separation between the bodies' projected trim bounds holds for their
+/// interiors too. In a face-to-corner approach this can give the distance without
+/// subdividing the wider boxes of the untrimmed face pieces.
+fn planar_gap_floor(
+    k: &Kernel,
+    a: &mut Brep,
+    pa: &Prepared,
+    b: &mut Brep,
+    pb: &Prepared,
+) -> Result<f64> {
+    let mut normals: Vec<Vec3> = Vec::new();
+    for face in pa.faces.iter().chain(&pb.faces) {
+        k.check_cancelled(SOLID_GAP)?;
+        let SurfaceKind::Plane(plane) = face.surface.kind() else {
+            return Ok(0.0);
+        };
+        let Ok(n) = plane.position().z_axis().unitize() else {
+            continue;
+        };
+        if normals.len() < MAX_SEPARATING_NORMALS
+            && !normals.iter().any(|&axis| n == axis || n == -axis)
+        {
+            normals.push(n);
+        }
+    }
+    let mut best = 0.0_f64;
+    for n in normals {
+        let len = cad_geom::interval::norm3_upper(n.to_array());
+        if !(len > 0.0 && len.is_finite()) {
+            continue;
+        }
+        let (Some((a0, a1)), Some((b0, b1))) = (
+            depth_extent_along(k, a, pa, n)?,
+            depth_extent_along(k, b, pb, n)?,
+        ) else {
+            continue;
+        };
+        let ab = Interval::point(b0).sub(Interval::point(a1)).lo;
+        let ba = Interval::point(a0).sub(Interval::point(b1)).lo;
+        best = best.max(round_down(ab.max(ba) / len));
+    }
+    Ok(best)
 }
 
 /// Whether the depth bracket decides the answer at the caller's tolerance.
