@@ -1752,7 +1752,20 @@ pub fn projected_profile(st: &ModelState, receiver: u64, picks: &[&str]) -> Opti
             end = next ^ 1;
         }
     }
-    if loops != 1 + src.profiles.get(index)?.region.holes.len() {
+    let region = &src.profiles.get(index)?.region;
+    if loops != 1 + region.holes.len() {
+        return None;
+    }
+    // From Object's automatic operation probes through the region interior. On a cylinder,
+    // a point on the perimeter gives a different start height and can turn an outward boss
+    // into a Cut. Project that same interior point in the direction the wire landed.
+    let origin = src.plane.to_world(region.interior_point());
+    let normal = src.plane.normal();
+    let behind = solidcraft_kernel::affine::distance_along(origin.into(), normal.into(), point.into()) < 0.0;
+    let direction = if behind { -normal } else { normal };
+    let hits = target.body.face_hits_by_ray(origin.into(), direction.into()).ok()?;
+    let point = Vec3::from(hits.first().filter(|hit| hit.face == face)?.point);
+    if crate::eval::object_face_at_level(st, None, point, &src.plane)? != (bi, face) {
         return None;
     }
     Some(ProjectedProfile { sketch, index, body: body.clone(), face, point })

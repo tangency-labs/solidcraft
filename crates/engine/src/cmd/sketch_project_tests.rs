@@ -8551,6 +8551,9 @@ fn project_to_surface_extrudes_a_closed_profile_from_the_cylinder_and_reopens() 
     let wire = result["links"][0]["wires"][0].as_str().unwrap();
     let picked = solidcraft_doc::project::projected_profile(&s.model.state(), dst, &[wire]).unwrap();
     assert_eq!((picked.sketch, picked.index), (src, 0));
+    let plane = s.model.state().sketch(src).unwrap().plane;
+    let interior = plane.to_world(s.model.state().sketch(src).unwrap().profiles[0].region.interior_point());
+    assert!((picked.point.x - interior.x).abs() < 1e-6 && (picked.point.z - interior.z).abs() < 1e-6);
     run(&mut s, "sketch.finish", json!({}));
     let made = run(&mut s, "solid.extrude", json!({"sketch":dst,"distance":3,"operation":"new","body_name":"Boss"}));
     assert!(made["warning"].is_null(), "{made}");

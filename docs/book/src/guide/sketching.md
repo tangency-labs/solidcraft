@@ -359,7 +359,8 @@ the sketch unchanged.
 To start a boss on a cylinder, project a closed profile along **Source sketch** onto
 one cylindrical face. Finish the receiving sketch, select it in the Browser, and start
 **Extrude**. The original profile and **From Object** face are filled in for you.
-Use **One Side** and **Distance** with no taper. Both ends follow the cylinder.
+Use **One Side** and **Distance** with no taper. Choose **New Body** for a separate
+boss or **Join** to add it to the cylinder. Both ends follow the cylinder.
 The same shortcut works on a plane. It needs one complete profile in the root component.
 A clipped arc alone cannot define a solid.
 
