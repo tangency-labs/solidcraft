@@ -1852,8 +1852,8 @@ const TANGENT_POINT_FACES: usize = 10_000;
 
 /// A plane tangent to the picked `face` where the point `point_ref` is (#26900). The point must
 /// lie on that face, or on a face joined to it across smooth edges, to about the body's own
-/// tolerance. The plane touches it at its exact point nearest the point, with the face's exact
-/// normal there. A point on the picked face keeps that face, so the pick says which is meant where
+/// tolerance. The plane touches it at its exact point nearest the point, facing as a plane
+/// touching there without a point does. A point on the picked face keeps that face, so the pick says which is meant where
 /// several meet; off it, the nearest face of the chain wins rather than the first the walk reaches,
 /// because the chain is transitive and its faces need only meet within `TANGENT_CHAIN`, so the
 /// order the walk returns says nothing about which plane is right. A point on none of them is
@@ -1871,7 +1871,12 @@ fn tangent_at_point(ctx: &Ctx, face: &GeoRef, point_ref: &GeoRef) -> Result<Plan
     let reach = (b.body.size() * 1e-6).max(crate::name_lookup::on_tolerance(b));
     let touch = |f: usize| -> Result<Option<(f64, Plane)>> {
         let Some(c) = kernel::point_closest(p, &b.body, kernel::Members::Faces(&[f]))?.filter(|c| c.distance <= reach) else { return Ok(None) };
-        let n = b.body.face_normal_at(f, c.to)?.ok_or_else(|| bad("the face has no normal where the point is"))?;
+        // The way a plane touching without a point faces: a round surface's away from its axis or
+        // centre, in a hole too (#36438); any other face's out of the material.
+        let n = match kernel::face_surface(&b.body, f).filter(|s| !s.is_lemon()) {
+            Some(s) => kernel::datum::surface_foot_and_normal(s, c.to).map_err(|e| worded(Asked::Tangent, e))?.1,
+            None => b.body.face_normal_at(f, c.to)?.ok_or_else(|| bad("the face has no normal where the point is"))?,
+        };
         Ok(Plane::from_normal(c.to, n).map(|plane| (c.distance, plane)))
     };
     // The picked face is the one the user meant, so a point on it keeps it.

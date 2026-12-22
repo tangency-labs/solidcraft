@@ -280,7 +280,7 @@ crate::dialog_descriptor::dialog_descriptors! {
         } => json!({"angle": angle, "direction_only": direction_only});
         // With a reference plane, the plane touches where the face turns towards it (#8822); with
         // a point, where the point is, following it round a smooth side (#26900).
-        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), ("Reference plane", PLANES | PLANAR_FACES, false), ("At point", selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS, false)],
+        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), ("Reference plane", PLANES | PLANAR_FACES, false), ("At point", selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS, false)],
             FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { angle, .. } }) {
             angle: String = "0 deg".into() => angle.as_ref().map_or_else(|| "0 deg".to_string(), ToString::to_string),
         } => json!({"angle": angle});
@@ -18615,6 +18615,27 @@ mod construct_ask_tests {
 
     /// #26900: At point is optional, so it takes no pick by itself: a reference plane picked keeps its
     /// row active, and an edit of a plane without a point takes none from what is selected.
+    #[test]
+    fn tangent_plane_takes_a_snap_point_at_point() {
+        use solidcraft_engine::snap::{SnapKind, SnapPoint};
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "B"})).unwrap();
+        h.step(&json!({"start": "construct.plane.tangent"})).unwrap();
+        h.frames(1);
+        // The middle of the front bottom edge, on the front face.
+        let middle = Vec3::new(20.0, 0.0, 0.0);
+        let edge = Sel::Edge { body: "B".into(), index: 0, point: Vec3::new(10.0, 0.0, 0.0) };
+        h.app.viewport.snapped = vec![(edge, SnapPoint { at: middle, kind: SnapKind::Middle, body: "B".into() })];
+        let d = h.app.dialog.as_mut().expect("the dialog opens");
+        d.inputs[0].items = vec![Sel::Face { body: "B".into(), index: 0, point: Vec3::new(20.0, 0.0, 10.0) }];
+        assert_ne!(d.inputs[2].accept & selection::SNAP_POINTS, 0, "At point offers snap points");
+        d.active = 2;
+        d.pick(&h.app.session, Sel::Vertex { body: "B".into(), point: middle });
+        assert_eq!(d.inputs[2].items.len(), 1, "At point takes a snap point");
+        let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(commands[0].1["point"]["type"], "snap", "{commands:?}");
+    }
+
     #[test]
     fn tangent_plane_takes_a_point_only_when_asked() {
         let mut h = Harness::new();

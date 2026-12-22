@@ -697,6 +697,27 @@ fn planes_through_a_corner_in_a_moved_component_take_the_corner_where_it_is_show
     assert!(parallel(pl.normal(), Vec3::X) && on_plane(&pl, Vec3::new(100.0, 10.0, 10.0)), "{pl:?}");
 }
 
+/// #36438: a point added to a tangent plane where it already touches changes nothing, the way the
+/// plane faces included: in a hole as on a shaft, it faces as the surface without the point does
+/// (away from the axis), so a sketch on it extrudes to the same side.
+#[test]
+fn a_point_added_where_a_tangent_plane_touches_leaves_it_as_it_was() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "center": [0, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [0, 0, -20], "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [50, 0, 0], "operation": "new"}));
+    for (name, at) in [("Hole", [0.0, 10.0, 5.0]), ("Shaft", [50.0, 5.0, 5.0])] {
+        let params = json!({"face": {"face": at}, "at": at, "name": name});
+        run(&mut s, "construct.plane.tangent", params);
+        let before = plane(&s, name);
+        let with_point = json!({"face": {"face": at}, "at": at, "point": {"point": at}});
+        run(&mut s, "timeline.redefine", json!({"feature": name, "command": "construct.plane.tangent", "params": with_point}));
+        let after = plane(&s, name);
+        assert!(near(after.origin, before.origin) && after.normal().dot(before.normal()) > 0.999, "{name}: {before:?} became {after:?}");
+        assert!(after.normal().dot(Vec3::Y) > 0.999, "{name}: faces away from the axis: {after:?}");
+    }
+}
+
 /// #26900: a tangent plane placed at a corner in a moved component touches at the corner where it is
 /// shown, not at the corner of the other box that would be there unmoved.
 #[test]
