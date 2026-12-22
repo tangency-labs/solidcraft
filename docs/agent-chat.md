@@ -416,8 +416,9 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
   `https://api.cheaperinference.com/v1`, UnoRouter `https://api.unorouter.com/v1`, LLMTR
   `https://llmtr.com/v1`, Morse `https://inference.trymorse.ai/v1`, Atlas Cloud
   `https://api.atlascloud.ai/v1`, Atlara `https://api.atlara.ai/v1`, bf16.ai
-  `https://api.bf16.ai/v1`, AI/ML API `https://api.aimlapi.com/v1`, OpenRouter
-  `https://openrouter.ai/api/v1`) or **Custom URL**. Enter the model name and an optional key.
+  `https://api.bf16.ai/v1`, Hopscotch `https://api.hopscotchlabs.ai/v1`, AI/ML API
+  `https://api.aimlapi.com/v1`, OpenRouter `https://openrouter.ai/api/v1`) or **Custom URL**.
+  Enter the model name and an optional key.
   When the provider offers more than one, choose its **API protocol**:
   **OpenAI Chat Completions** (`{base}/chat/completions`), **OpenAI Responses** (`{base}/responses`)
   or **Anthropic Messages** (`{base}/v1/messages`). DeepSeek and Qwen default to OpenAI Chat

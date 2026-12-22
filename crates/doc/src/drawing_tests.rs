@@ -91,6 +91,7 @@ pub(crate) fn plate() -> Drawing {
             edges: edges.map(String::from).to_vec(),
             centre: false,
             end_of_first: None,
+            extreme: None,
             path: Vec::new(),
         })
     };
@@ -117,12 +118,14 @@ pub(crate) fn plate() -> Drawing {
             decimals: 1,
             override_text,
             tolerance: None,
+            role: Default::default(),
             last_good: None,
             from_model: None,
             text_height: None,
             length_format: None,
             first_end: None,
             second_end: None,
+            extension_from_point: false,
         })]);
     }
     let id = d.allocate_id(&mut id_source).unwrap();

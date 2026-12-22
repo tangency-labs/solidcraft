@@ -28,6 +28,7 @@ fn schemas_and_the_key_check_agree() {
             "sketch",
             "tool",
             "tool_bodies",
+            "tool_body_features",
             "tool_faces",
             "tool_plane",
             "tool_sheet",
@@ -149,6 +150,19 @@ fn strict_keeps_todays_errors() {
         let off = error(ParamCheck::Off);
         assert!(off.is_some(), "{id} {p} should fail today");
         assert_eq!(error(ParamCheck::Strict), off, "{id} {p}");
+    }
+}
+
+/// #28993: a sketch tool with neither `line` nor `curves` names both ways of giving one. The
+/// engine takes a whole chain in `curves`, so a refusal that names `line` alone hides it, and the
+/// dialog that reads this contract offers one curve because of it.
+#[test]
+fn a_sketch_tool_with_no_curve_names_both_line_and_curves() {
+    let (_, cuts, _, _) = design(ParamCheck::Off);
+    for p in [json!({"body": "B", "sketch": cuts}), json!({"body": "B", "sketch": cuts, "curves": []})] {
+        let e = design(ParamCheck::Off).0.execute("solid.split_body", &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("{p} should fail"));
+        assert!(e.contains("`line`"), "{p}: {e}");
+        assert!(e.contains("`curves`"), "{p}: {e}");
     }
 }
 
@@ -542,7 +556,7 @@ fn split_body_by_several_surface_bodies_refuses_what_cannot_cut() {
     s.execute("solid.box", &json!({"corner": [30, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Block"})).unwrap();
     let tool = json!({"body": "AtX3", "point": [3, 2, 10]});
     for (p, says) in [
-        (json!({"body": "Cube", "tool": tool, "tool_bodies": ["AtX8"]}), "needs `tool_sheet` \"body\""),
+        (json!({"body": "Cube", "tool": tool, "tool_bodies": ["AtX8"]}), "`tool_bodies` and `tool_body_features` need `tool_sheet` \"body\""),
         (json!({"body": "Cube", "plane": "XY", "tool_bodies": ["AtX8"]}), "needs a face `tool`"),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Nope"]}), "no body `Nope`"),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Block"]}), "not a surface body"),

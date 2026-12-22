@@ -554,6 +554,7 @@ pub const PROVIDERS: &[ApiProvider] = &[
     ApiProvider { name: "Atlas Cloud", protocols: &[on(ApiProtocol::OpenAiChat, "https://api.atlascloud.ai/v1")] },
     ApiProvider { name: "Atlara", protocols: &[on(ApiProtocol::OpenAiChat, "https://api.atlara.ai/v1")] },
     ApiProvider { name: "bf16.ai", protocols: &[on(ApiProtocol::OpenAiChat, "https://api.bf16.ai/v1")] },
+    ApiProvider { name: "Hopscotch", protocols: &[on(ApiProtocol::OpenAiChat, "https://api.hopscotchlabs.ai/v1")] },
     // AI/ML API lists image, video and speech models too; the picker keeps the chat ones (#20006).
     ApiProvider { name: "AI/ML API", protocols: &[on(ApiProtocol::OpenAiChat, "https://api.aimlapi.com/v1")] },
     ApiProvider {
@@ -782,6 +783,7 @@ mod tests {
         assert_eq!(url("Atlas Cloud", ApiProtocol::OpenAiChat), "https://api.atlascloud.ai/v1");
         assert_eq!(url("Atlara", ApiProtocol::OpenAiChat), "https://api.atlara.ai/v1");
         assert_eq!(url("bf16.ai", ApiProtocol::OpenAiChat), "https://api.bf16.ai/v1");
+        assert_eq!(url("Hopscotch", ApiProtocol::OpenAiChat), "https://api.hopscotchlabs.ai/v1");
         // #11816: Google's OpenAI-compatible endpoint, with the key sent only over HTTPS.
         assert_eq!(url("Google Gemini", ApiProtocol::OpenAiChat), "https://generativelanguage.googleapis.com/v1beta/openai");
         assert_eq!(provider("Google Gemini").protocols.len(), 1, "native Gemini is a separate follow-up");
