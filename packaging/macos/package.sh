@@ -141,6 +141,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Keep in sync with LSMinimumSystemVersion in Info.plist.in.
 export MACOSX_DEPLOYMENT_TARGET=11.0
 
+# The newest installed Xcode 26, by the version inside the bundle and not its name: Xcode.app can be
+# one too. Betas are left out.
+newest_xcode_26() {
+  local app version
+  for app in /Applications/Xcode*.app; do
+    case "$app" in *[Bb]eta*) continue ;; esac
+    version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist" 2>/dev/null || true)"
+    case "$version" in 26 | 26.*) printf '%s %s\n' "$version" "$app" ;; esac
+  done | sort -V | tail -n 1 | cut -d ' ' -f 2-
+}
+
 # macOS draws an app's windows in the style of the SDK the app was linked with: an app linked with an
 # SDK older than 26 gets small window buttons and window corners on macOS 26. The macos-15 runners
 # have Xcode 26 but select Xcode 16, so use the newest Xcode 26 unless the caller chose a toolchain.
@@ -148,7 +159,7 @@ export MACOSX_DEPLOYMENT_TARGET=11.0
 if [ -z "${DEVELOPER_DIR:-}" ] && [ -z "${SDKROOT:-}" ]; then
   sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
   if [ "${sdk_version%%.*}" -lt 26 ]; then
-    xcode="$(printf '%s\n' /Applications/Xcode_26*.app | grep -Ei '/Xcode_26(\.[0-9]+)*\.app$' | sort -V | tail -n 1 || true)"
+    xcode="$(newest_xcode_26)"
     if [ -n "$xcode" ]; then
       export DEVELOPER_DIR="$xcode/Contents/Developer"
     else
