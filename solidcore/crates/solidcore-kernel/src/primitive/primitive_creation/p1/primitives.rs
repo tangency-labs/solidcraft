@@ -76,11 +76,12 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::math::Vec3;
+use crate::math::{Point3, Vec3};
 use crate::math::{EFF_ZERO, EFF_ZERO_DEG};
 use crate::nurbs::b_spline_curve::p1::{BSplineCurve, NurbCircleParam};
 use crate::nurbs::b_spline_surface::p1::BSplineSurface;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::cone::p1::Cone;
 use crate::surface::plane::p1::Plane;
 use crate::surface::sphere::Sphere;
@@ -215,8 +216,9 @@ fn stitch_with_keys(
 /// - the solid is convex, so every point of it off a face's plane is on that face's inner
 ///   side, and the side of the face away from such a point is outside.
 ///
-/// The stitch's end searches as ever. Without `outside` the solid is stitched as every
-/// stitch is, and so is every cone.
+/// The stitch's end reads the infinite region off `outside` too, where the shell closed
+/// (no ray either). Without `outside` the solid is stitched as every stitch is, and so is
+/// every cone.
 fn stitch_solid(k: &mut Kernel, b: &mut Brep, outside: Option<FaceuseId>) -> Result<()> {
     stitch_faces_of(k, b, &crate::topology::loopuse::notify_ref, outside)
 }
@@ -312,7 +314,6 @@ fn side_away_from(
     (face, at): (FaceId, [f64; 2]),
     (inside_face, inside): (FaceId, [f64; 2]),
 ) -> Option<FaceuseId> {
-    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use crate::nurbs::knots::Side;
     let record = b.face(face).ok()?;
     let surface = record.surface.as_ref()?;
@@ -451,7 +452,6 @@ fn trimmed_face(
     domain: Extent2d,
     notifications: &mut NotifyEnv<'_>,
 ) -> Result<FaceId> {
-    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     detailed_face(
         k,
         b,
@@ -466,6 +466,65 @@ fn trimmed_face(
         domain,
         notifications,
     )
+}
+
+/// [`create_face_id`] of a whole sphere or torus made alone in an empty B-rep
+/// ([`is_empty`]), whose face closes the solid by itself: `outside` is the orientation of
+/// the face use outside that solid ([`outward_orientation`]), and the face's split of the
+/// infinite region takes that face use's half as the infinite one with no ray fired
+/// ([`crate::topology::brep::p8::create_face_from_surface_outside`]); `None` searches.
+/// With no search, the face's seams are given the trims the search leaves on them
+/// ([`crate::heal::stitch::p2::seam_trims`]).
+fn closed_face(
+    k: &mut Kernel,
+    b: &mut Brep,
+    surface: Surface,
+    domain: Extent2d,
+    outside: Option<OrientType>,
+) -> Result<FaceId> {
+    let face = with_face_env(k, b, |k, b, fenv| {
+        crate::topology::brep::p8::create_face_from_surface_outside(
+            k, b, surface, &domain, outside, fenv,
+        )
+    })?;
+    if outside.is_some() {
+        crate::heal::stitch::p2::seam_trims(k, b)?;
+    }
+    Ok(face)
+}
+
+/// The orientation, relative to `surface`, of the face use outside the solid a whole closed
+/// surface bounds, for a surface whose every point `p` has the point `centre(p)` of the
+/// solid within its normal's reach: a sphere's centre, or the point of a ring torus's
+/// middle circle nearest `p` (the middle of its tube there). The surface normal at a point
+/// of `domain` clear of its poles and seams then points straight away from that point
+/// (outward, [`OrientType::Same`]) or straight at it (inward, [`OrientType::Opposite`]).
+/// `None` where the normal is not within 60 degrees of either (no such surface, or one
+/// that cannot be evaluated there): the split then searches as ever.
+fn outward_orientation(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    centre: impl Fn(Point3) -> Point3,
+) -> Option<OrientType> {
+    use crate::nurbs::knots::Side;
+    let uv = domain.evaluate(0.37, 0.41);
+    let point = surface.evaluate_point(k, uv).ok()?;
+    let normal = surface
+        .evaluate_normal(k, uv, Side::Right, Side::Right)
+        .ok()?;
+    let away = point - centre(point);
+    let reach = normal.length() * away.length();
+    let along = normal.dot(away);
+    if !(reach.is_finite() && reach > 0.0) {
+        None
+    } else if along > 0.5 * reach {
+        Some(OrientType::Same)
+    } else if along < -0.5 * reach {
+        Some(OrientType::Opposite)
+    } else {
+        None
+    }
 }
 
 fn create_face_id(
@@ -533,7 +592,6 @@ pub(super) fn detailed_face_with_owners(
     notifications: &mut NotifyEnv<'_>,
     owners: &mut Vec<Option<crate::topology::EdgeId>>,
 ) -> Result<FaceId> {
-    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use crate::topology::brep::p7::{make_face_with_curve_owners, FaceCurvesInput};
     let loops = boundary
         .curve_loops
@@ -1004,9 +1062,17 @@ impl PrimitiveCreation {
         let editing = brep.editing_enabled();
         brep.set_editing_enabled(true);
         let result = (|| {
+            // (not upstream) alone in the B-rep, the sphere's outside is the side its
+            // normal points away from its centre
+            let alone = is_empty(brep);
             let surface = sphere_surface(k, frame, radius)?;
             let domain = surface.base().base().natural_uv_domain();
-            sphere_face(k, brep, &surface, domain).map(|_| ())
+            let surface = Surface::from(surface);
+            let centre = frame.origin();
+            let outside = alone
+                .then(|| outward_orientation(k, &surface, &domain, |_| centre))
+                .flatten();
+            closed_face(k, brep, surface, domain, outside).map(|_| ())
         })();
         brep.set_editing_enabled(editing);
         result
@@ -1032,6 +1098,7 @@ impl PrimitiveCreation {
         let editing = brep.editing_enabled();
         brep.set_editing_enabled(true);
         let result = (|| {
+            let alone = is_empty(brep);
             let horn = (minor == major).then(|| Extent2d::from_bounds(0.0, -180.0, 360.0, 180.0));
             let torus = Torus::create_canonical(
                 k,
@@ -1042,7 +1109,23 @@ impl PrimitiveCreation {
                 horn.as_ref(),
             )?;
             let domain = torus.base().base().natural_uv_domain();
-            torus_face(k, brep, &torus, domain).map(|_| ())
+            // (not upstream) a ring torus alone in the B-rep: its outside is the side its
+            // normal points away from the middle of its tube
+            let ring = alone && minor > 0.0 && minor < major;
+            let surface = Surface::from(torus);
+            let (origin, axis) = (frame.origin(), frame.z_axis());
+            let tube_middle = |p: Point3| {
+                let off = p - origin;
+                let radial = off - axis * off.dot(axis);
+                match radial.unitize() {
+                    Ok(radial) => origin + radial * major,
+                    Err(_) => p,
+                }
+            };
+            let outside = ring
+                .then(|| outward_orientation(k, &surface, &domain, tube_middle))
+                .flatten();
+            closed_face(k, brep, surface, domain, outside).map(|_| ())
         })();
         brep.set_editing_enabled(editing);
         result
@@ -1774,7 +1857,6 @@ impl PrimitiveCreation {
         tolerance: f64,
         notifications: &mut NotifyEnv<'_>,
     ) -> Result<()> {
-        use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
         use crate::nurbs::crv_basic::ConicType;
         use crate::nurbs::crv_common::{circ_arc, Arc};
         use crate::nurbs::srf_common::revolved_srf;
@@ -1958,10 +2040,10 @@ impl PrimitiveCreation {
 /// of a quadratic in the axial coordinate, not linear in it (WR-776).
 #[must_use]
 pub(crate) fn coplanar_with_axis(
-    axis_base: crate::math::Point3,
+    axis_base: Point3,
     axis: Vec3,
-    start: crate::math::Point3,
-    end: crate::math::Point3,
+    start: Point3,
+    end: Point3,
     tol: f64,
 ) -> bool {
     let line = end - start;
@@ -1983,7 +2065,7 @@ pub fn analytic_rotational_sweep(
     k: &mut Kernel,
     brep: &mut Brep,
     curve: &Curve,
-    axis_base: crate::math::Point3,
+    axis_base: Point3,
     axis: Vec3,
 ) -> Result<()> {
     use crate::curve::curve::Curve;
