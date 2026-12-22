@@ -1379,6 +1379,23 @@ fn fillet_fitted(
 ) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>), kernel::KernelError> {
     #[cfg(test)]
     cost_tests::count(|c| c.blends += 1);
+    // A radius asked exactly may open a cavity into its round. A reduced round stops short of the
+    // cavity, and a tapered one is built as it was before a round could open one, so the features
+    // after it in a saved design find the cavity they were made on.
+    match fit {
+        crate::FilletFit::Exact => fillet_as_fitted(body, edges, r, fit, turn),
+        _ => kernel::with_voids_kept(|| fillet_as_fitted(body, edges, r, fit, turn)),
+    }
+}
+
+/// [`fillet_fitted`]'s work.
+fn fillet_as_fitted(
+    body: &kernel::Body,
+    edges: &[Vec3],
+    r: f64,
+    fit: crate::FilletFit,
+    turn: kernel::FilletTurn,
+) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>), kernel::KernelError> {
     match kernel::fillet_removing(body, edges, r, turn) {
         Ok((b, gone)) => Ok((b, None, gone)),
         // SMLib's refusal already computes the largest fitting radius from the cause's own
@@ -4703,6 +4720,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved sheets made from surfaces predating a cut keeping the left of two equal halves of a
         // lone panel rebuild once, with the features after them (the chain includes `prev`).
         "sheet-equal-halves-31750".hash(&mut h);
+        // Saved sheets predating a hole or notch drawn under a bend being cut on through the bend
+        // (#20684) rebuild once, with the features after them: sheet kinds have no kernel result
+        // number to say so.
+        "sheet-cut-under-bend-20684".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Face(_)), .. })
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
@@ -17836,7 +17857,11 @@ fn resolve_edges(
             .collect()
     };
     // An edge whose distance cannot be measured is not near.
-    let dist = |p, e| kernel::edge_distance(b, e, p).ok().flatten().unwrap_or(f64::INFINITY);
+    let dist = |p, e| {
+        #[cfg(test)]
+        cost_tests::count(|c| c.pick_edge_measures += 1);
+        kernel::edge_distance(b, e, p).ok().flatten().unwrap_or(f64::INFINITY)
+    };
     let (mut out, mut moved, mut lost) = (Vec::new(), 0usize, 0usize);
     for (k, &p) in pts.iter().enumerate() {
         if candidates(p, tight).into_iter().any(|e| dist(p, e) <= tight) {
@@ -19033,7 +19058,8 @@ fn blend_raw(
             law_by_law(input, edges, start.0, &law, *tangent_chain, warning)?
         }
         FeatureKind::Fillet { fit: crate::FilletFit::Taper, .. } => {
-            let (b, tapers) = kernel::fillet_tapered(&mb.body, edges, r)?;
+            // No cavity opens into it, as in [`fillet_fitted`].
+            let (b, tapers) = kernel::with_voids_kept(|| kernel::fillet_tapered(&mb.body, edges, r))?;
             if let Some(note) = tapered_note(&tapers) {
                 append_warning(warning, note);
             }

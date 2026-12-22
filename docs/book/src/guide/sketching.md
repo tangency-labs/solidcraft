@@ -469,6 +469,14 @@ another line, or a tangency. The dimension shows the distance they set. This wor
 offsets of lines, arcs and circles. A rounded convex outline whose corners can retire, and an
 offset of a spline, ellipse or conic, keep a driving distance.
 
+A dimension placed on one of an offset's own curves drives the offset's sources: the side of
+an offset rectangle dimensioned to a new length resizes the source rectangle to keep the
+offset's distance, as if the source side were dimensioned to that length plus twice the
+offset distance. This works where the offset's curves can be held one offset of their
+sources while the sketch solves — lines, arcs, and chains of them. An offset of a lone
+circle, a rounded convex outline or a spline keeps its curves derived from the source, so a
+dimension on those measures only: it is refused as driving or placed as a reference.
+
 Offsets of smooth ellipses, conics and splines follow their source after dimension changes,
 dragging and reopening a design. Their stored cubic spline has a whole-span normal-distance
 error bound of 0.002 mm. Singular tangents, curvature cusps, possible self-intersections and
@@ -804,6 +812,14 @@ so the constraint to change or remove is easy to find. Constraints that are only
 by others, still holding) keep their usual look. Preferences › Sketch › **Conflicting geometry in
 the conflict colour** (on by default) turns this off: then only the glyphs and dimensions of the
 failing constraints are red, as in earlier versions.
+
+With **Constraints** visible and no tool or dialog open, the Sketch Palette offers
+**Select redundant constraints** when the solver finds individual geometric constraints
+implied by others. For example, two horizontal lines are already parallel. Select the
+redundant constraints to highlight their symbols, then press **Delete** to remove them
+or **Esc** to clear the selection. One undo restores the deleted constraints.
+The selection leaves out dimensions, constraints held by groups or owned by patterns,
+and shared midpoint symbols whose deletion could remove other constraints.
 
 ## Profiles
 
