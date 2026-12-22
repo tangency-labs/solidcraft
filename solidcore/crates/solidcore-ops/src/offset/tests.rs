@@ -19863,7 +19863,7 @@ fn barrel_hipped_block(eave: f64) -> Body {
 /// way and the walls and the roof's planes the other.
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn barrel_hipped_volume(eave: f64, d: f64, from: f64) -> f64 {
-    let slope = 8.0 / 15.0;
+    let slope = 8.0 / 15.0_f64;
     let across = |z: f64| {
         let up = z - (eave - 15.0);
         ((25.0 + d) * (25.0 + d) - up * up).sqrt().min(20.0 + d)
