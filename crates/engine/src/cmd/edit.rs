@@ -4802,6 +4802,24 @@ fn keep_pick_clamped_for_the_same_picks(before: &Feature, after: &mut Feature) {
     }
 }
 
+/// A loft's saved connectors taken at the nearest place of a section (`nearest`) stay so through an
+/// edit or a redefine that leaves them and the sections as they were, so the loft keeps its shape;
+/// one given anew, or on other sections, is on the curve it names.
+fn keep_connectors_nearest_for_the_same_points(before: &Feature, after: &mut Feature) {
+    let (was, now) = match (&before.kind, &mut after.kind) {
+        (FeatureKind::Loft { sections: s0, connectors: c0, .. }, FeatureKind::Loft { sections, connectors, .. }) if s0 == sections => {
+            (c0, connectors)
+        }
+        (FeatureKind::SurfaceLoft { sections: s0, connectors: c0, .. }, FeatureKind::SurfaceLoft { sections, connectors, .. }) if s0 == sections => {
+            (c0, connectors)
+        }
+        _ => return,
+    };
+    for c in now {
+        c.nearest = was.iter().any(|w| w.nearest && w.points == c.points);
+    }
+}
+
 /// Is `id` a pair id Frame Member `old` gave and has since taken out (below its `next_pair`, and
 /// none of its pairs' now)? Stored references to that tube must not find another one.
 fn removed_pair_id(old: &FeatureKind, id: &str) -> bool {
@@ -5767,6 +5785,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_from_level_on_the_same_face(s, &old, &mut new);
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     keep_scale_thread_records(&old, &mut new);
+    keep_connectors_nearest_for_the_same_points(&old, &mut new);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);

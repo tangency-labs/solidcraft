@@ -2,7 +2,8 @@
 //! place of the section nearest it, whichever curve that was on: where a section crosses itself
 //! exactly there, that could be another curve, and the walls joined the wrong points (#36244).
 //! This step marks every saved connector `nearest`, so a design saved before keeps the shape it
-//! was saved with. A connector given anew, or edited, has no mark. The last release opens a design
+//! was saved with, also through an edit that leaves its connectors and sections as they were. A
+//! connector given anew, moved or on other sections has no mark. The last release opens a design
 //! with this change with a warning about the newer format and takes every connector at the nearest
 //! place, as it always did.
 use serde_json::Value;

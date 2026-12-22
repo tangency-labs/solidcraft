@@ -8824,7 +8824,8 @@ fn a_connector_on_a_planar_curve_of_a_section_that_leaves_its_plane() {
 /// nothing. It used to be taken on `w1`, and the walls came out 506 mm2 larger.
 ///
 /// `loft-connector-crossing-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI, which made
-/// 3625.757921 mm2 of it. Opened now it keeps that shape, rebuilt too, until it is edited.
+/// 3625.757921 mm2 of it. Opened now it keeps that shape, rebuilt too, until a
+/// connector or a section of it is changed.
 #[test]
 fn a_connector_where_a_section_crosses_itself_is_on_the_curve_it_names() {
     let area = |s: &mut Session, name: &str| run(s, "inspect.measure", json!({"bodies": [name]}))["bodies"][0]["area_mm2"].as_f64().unwrap();
@@ -8844,8 +8845,20 @@ fn a_connector_where_a_section_crosses_itself_is_on_the_curve_it_names() {
     assert!(saved - plain > 500.0, "0.69.0 took the point on `w1`: {plain}");
     run(&mut s, "surface.loft", json!({"sections": sections, "connectors": connectors, "body_name": "Joined"}));
     assert!((area(&mut s, "Joined") - plain).abs() < 1e-6 * plain, "{} vs {plain}", area(&mut s, "Joined"));
-    // An edit that says nothing of the connectors keeps them, on their curves.
-    run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": {"sections": sections, "body_name": "L"}}));
+    // An edit that says nothing of the connectors, or gives the same ones, keeps the saved shape.
+    let mut edit = |more: Value| {
+        let mut params = json!({"sections": sections, "body_name": "L"});
+        params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": params}));
+        area(&mut s, "L")
+    };
+    for same in [json!({}), json!({"connectors": connectors})] {
+        let kept = edit(same.clone());
+        assert!((kept - saved).abs() < 1e-6 * saved, "{same}: {kept} vs {saved}");
+    }
+    // Taken away and given anew, it is on its curve.
+    edit(json!({"connectors": []}));
+    edit(json!({"connectors": connectors}));
     assert!((area(&mut s, "L") - plain).abs() < 1e-6 * plain, "edited: {} vs {plain}", area(&mut s, "L"));
 
     // The same sections drawn in 3D sketches, and a planar one beside a 3D one.
