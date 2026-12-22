@@ -274,6 +274,8 @@ mod tests {
 
     /// [`cut`] on a plane drawn at `scale`.
     fn cut_at(scale: f64, kind: SectionKind, points: &[(f64, f64)], arrows: ArrowSide, angle: f64) -> Cut {
+        // A refusal is read as it is shown.
+        crate::i18n::install();
         let line = CuttingLine::new(kind, points.iter().map(|(x, y)| Vec2::new(*x, *y)).collect(), arrows).unwrap();
         let map = Similarity2::new(scale, angle, Vec2::ZERO).unwrap();
         let drawn = CutState { view: 7, parent: 3, line, map, centre: Vec2::new(100.0, 50.0), letter_half: None };
