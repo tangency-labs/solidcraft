@@ -9225,8 +9225,9 @@ fn a_connector_is_offered_on_3d_sections_of_a_spline_and_lines() {
                 let at = json!({"section": section, "curve": pair[section]["curves"][curve], "fraction": fraction});
                 let h = run(&mut s, "surface.loft.handles", json!({"params": params, "at": at}));
                 assert_eq!(h["problems"], json!([]), "{h}");
-                offered.push(points(&h["proposed"]));
-                let new: Vec<Value> = h["proposed"].as_array().unwrap().iter().map(|p| json!({"curve": p["curve"], "at": p["fraction"]})).collect();
+                offered.push(points(&h["proposed"]["points"]));
+                let new: Vec<Value> =
+                    h["proposed"]["points"].as_array().unwrap().iter().map(|p| json!({"curve": p["curve"], "at": p["fraction"]})).collect();
                 params["connectors"].as_array_mut().unwrap().push(json!(new));
                 run(&mut s, "surface.loft", params);
             }
