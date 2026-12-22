@@ -3351,6 +3351,7 @@ pub(crate) mod param_rows_tests {
         static RULES_READ: Cell<usize> = const { Cell::new(0) };
         static WORDS_READ: Cell<usize> = const { Cell::new(0) };
         static TEXT_SEARCHES: Cell<usize> = const { Cell::new(0) };
+        static TEXTS_INDEXED: Cell<usize> = const { Cell::new(0) };
     }
 
     /// A search of the parameter list by name on this thread ([`Document::param`]).
@@ -3361,6 +3362,12 @@ pub(crate) mod param_rows_tests {
     /// A search of the text parameter list by name on this thread ([`Document::text_param`]).
     pub(crate) fn count_text_search() {
         TEXT_SEARCHES.set(TEXT_SEARCHES.get() + 1);
+    }
+
+    /// Text parameters put into a name index on this thread
+    /// ([`crate::text_params::TextLookup`]).
+    pub(crate) fn count_texts_indexed(n: usize) {
+        TEXTS_INDEXED.set(TEXTS_INDEXED.get() + n);
     }
 
     /// A rule's expression read for the names it uses on this thread
@@ -3792,6 +3799,66 @@ pub(crate) mod param_rows_tests {
         assert_eq!(h.used_by.len(), texts);
         assert_eq!(h.used_by.first().map(String::as_str), Some("t0"));
         assert_eq!(h.used_by.last().map(String::as_str), Some("t999"));
+    }
+
+    /// What `parameters.add` asks the document for a new text parameter: add it, evaluate the
+    /// numbers, and read what it comes to. Reading it built an index of every text parameter, so
+    /// adding many cost the square of their number on top of the rest (#29895). One text that
+    /// reads a number asks for fewer names than are indexed for, however long the list is.
+    #[test]
+    fn adding_a_text_parameter_indexes_no_thing_like_the_number_of_text_parameters() {
+        for texts in [10, 2000] {
+            let mut doc = Document::new("many texts");
+            doc.params = vec![Param { name: "h".into(), expr: "5 mm".into(), unit: "mm".into(), comment: String::new(), model: false }];
+            doc.text_params = (0..texts)
+                .map(|i| TextParam { name: format!("t{i}"), text: "'S' + number(h, 0)".into(), comment: String::new(), built: true })
+                .collect();
+            TEXTS_INDEXED.set(0);
+            doc.add_user_param("added", "'S' + number(h, 0)", Some("text"), None).unwrap();
+            let (vals, _) = doc.param_values();
+            assert_eq!(doc.text_value("added", &vals).unwrap(), "S5");
+            assert_eq!(TEXTS_INDEXED.get(), 0, "{texts} texts: {}", TEXTS_INDEXED.get());
+        }
+    }
+
+    /// The names read by a scan and those read through the index, which takes over after a few
+    /// ([`crate::text_params::TextLookup`]), give the same texts and the same refusals (#29895).
+    #[test]
+    fn texts_read_the_same_before_and_after_the_names_are_indexed() {
+        let mut doc = Document::new("mixed");
+        doc.add_user_param("h", "5 mm", None, None).unwrap();
+        doc.add_user_param("t0", "'S' + number(h, 0)", Some("text"), None).unwrap();
+        // A chain far longer than the names found by a scan: each text reads the one before.
+        for i in 1..20 {
+            doc.add_user_param(&format!("t{i}"), &format!("t{} + '-' + number(h, 0)", i - 1), Some("text"), None).unwrap();
+        }
+        let (vals, _) = doc.param_values();
+        let chained = format!("S5{}", "-5".repeat(19));
+        TEXTS_INDEXED.set(0);
+        assert_eq!(doc.text_value("t19", &vals).unwrap(), chained);
+        assert_eq!(TEXTS_INDEXED.get(), 20, "the chain is read through the index");
+        assert_eq!(doc.text_value("t1", &vals).unwrap(), "S5-5");
+        assert_eq!(doc.eval_words("t19 + '/' + t0", &vals).unwrap(), format!("{chained}/S5"));
+        // A duplicate name adds nothing.
+        let before = doc.clone();
+        for (name, unit) in [("t3", Some("text")), ("h", Some("text")), ("t3", None)] {
+            let refused = doc.add_user_param(name, "'x'", unit, None).unwrap_err().to_string();
+            assert!(refused.ends_with(&format!("there is already a parameter `{name}`")), "{refused}");
+        }
+        assert!(doc == before);
+        // A loop is refused when it is read, before and after the index takes over.
+        doc.set_text_param("t0", "t19 + ''", None).unwrap();
+        for name in ["t0", "t19"] {
+            let refused = doc.text_value(name, &vals).unwrap_err().to_string();
+            assert!(refused.contains(&format!("in a circle: {name} → ")) && refused.ends_with(&format!(" → {name}")), "{refused}");
+        }
+        // Of two texts that share a name, as a design file can hold, the first is read, whether
+        // the name is found by a scan or through the index.
+        let text = |name: &str, text: &str, built: bool| TextParam { name: name.into(), text: text.into(), comment: String::new(), built };
+        let mut twice = Document::new("twice");
+        twice.text_params = vec![text("a", "first", false), text("a", "second", false)];
+        assert_eq!(twice.text_value("a", &vals).unwrap(), "first");
+        assert_eq!(twice.eval_words("a + ".repeat(12).trim_end_matches(" + "), &vals).unwrap(), "first".repeat(12));
     }
 
     /// User parameter `p0`, `rules` sheet metal rules and `rules` plastic rules, and `features`
