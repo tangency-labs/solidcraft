@@ -888,7 +888,14 @@ fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f
             let along = ss.plane.to_world(p + dir) - ss.plane.to_world(p);
             let first = t * 1e-3;
             let met = st.bodies.iter().filter(|b| inside(b, p, 0.0) && inside(b, p + dir * first, 0.0)).find_map(|b| {
-                let out = b.body.fire_ray(ss.plane.to_world(p + dir * first), along).ok()??.depth + first;
+                // The ray starts a little inside, so one back from there first finds the end's own
+                // wall, not the far side of a gap narrower than that.
+                let from = ss.plane.to_world(p + dir * first);
+                let back = b.body.fire_ray(from, along * -1.0).ok()??.depth;
+                if back < first - 1e-6 {
+                    return None;
+                }
+                let out = b.body.fire_ray(from, along).ok()??.depth + first;
                 (1..=60).map(|i| t * f64::from(i) / 60.0).take_while(|d| *d <= out).find(|d| both(p + dir * *d)).map(|d| (d, out))
             });
             let Some((d, out)) = met else { continue };
