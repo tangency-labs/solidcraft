@@ -365,7 +365,7 @@ static THREEMF_TAGGED: FormatSpec = FormatSpec {
     export: Some(ExportSpec { command: "file.export", format: Some("3mf-tagged"), options: &[], scope: ExportScope::Bodies, lossless: false }),
 };
 
-/// Writing is GLB only (one file); the glTF row above reads both, and stays the row a
+/// Writing is GLB only (one file); the glTF row reads both, comes first, and stays the row a
 /// `.glb` path finds first.
 static GLB: FormatSpec = FormatSpec {
     id: "glb",

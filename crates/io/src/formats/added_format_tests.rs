@@ -69,7 +69,8 @@ fn reach(read: &crate::MeshFeature) -> (f64, String) {
 #[test]
 fn one_row_adds_a_format_to_every_list_and_every_way_in() {
     assert!(!crate::is_mesh_path("a.tri") && !open_extensions(true).contains(&"tri"));
-    with(&[&TRIANGLES], || {
+    static ROWS: &[&FormatSpec] = &[&TRIANGLES];
+    with(ROWS, || {
         assert!(crate::is_mesh_path("a.TRI") && !crate::is_step_path("a.tri"));
         assert_eq!(import_for_path("a.tri").map(|f| f.id), Some("tri"));
         assert!(open_extensions(true).contains(&"tri") && import_extensions(true).contains(&"tri"));
@@ -83,7 +84,8 @@ fn one_row_adds_a_format_to_every_list_and_every_way_in() {
 
 #[test]
 fn formats_that_share_an_extension_are_told_apart_by_content() {
-    with(&[&TRIANGLES, &OTHER], || {
+    static ROWS: &[&FormatSpec] = &[&TRIANGLES, &OTHER];
+    with(ROWS, || {
         assert_eq!(reach(&crate::mesh_import_feature(b"tri1 1", "a.tri").unwrap()).1, "tri1");
         assert_eq!(reach(&crate::mesh_import_feature(b"tri2 1", "a.tri").unwrap()).1, "tri2");
         let refused = crate::mesh_import_feature(b"else 1", "dir/a.tri").err().map(|e| e.to_string());
