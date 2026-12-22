@@ -1,0 +1,1 @@
+offset: the blend run-out module's past-narrow-side plan takes chamfers kept at the far edge (blend-chamfer-keeps-step-foot); the offset put-back shares the crate
