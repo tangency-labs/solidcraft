@@ -845,7 +845,8 @@ impl NurbsFailure {
     pub const fn kind(&self) -> ErrorKind {
         match self {
             Self::BSpline(b) => b.kind(),
-            Self::CurveDefinition
+            Self::BentLinearTrajectory
+            | Self::CurveDefinition
             | Self::Degree
             | Self::DegreeTooHigh { .. }
             | Self::DerivativeOrder { .. }
@@ -861,7 +862,6 @@ impl NurbsFailure {
             | Self::WeightOutOfRange { .. } => ErrorKind::InvalidInput,
             Self::Singular | Self::ZeroDerivative => ErrorKind::Degenerate,
             Self::NotConverged => ErrorKind::NotConverged,
-            Self::BentLinearTrajectory => ErrorKind::InvalidInput,
             Self::Parameter | Self::ParameterOutside { .. } => ErrorKind::OutsideDomain,
             Self::CallFailed
             | Self::Geometry
