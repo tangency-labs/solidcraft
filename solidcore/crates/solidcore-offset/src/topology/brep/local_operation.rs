@@ -2072,41 +2072,50 @@ fn local_operation_on(
     // outside along a line (a notch's wall tangent to it) into a region of its own, made
     // material: its void flag is read from the faces again (`p5::set_alternating_void_flags`)
     p5::set_alternating_void_flags(b)?;
-    cover_remeasured_gaps(k, b)?;
-    refuse_unsound(k, b, &mut input)?;
+    match refuse_unsound(k, b, &mut input) {
+        Err(e) if !e.is_unported_or_cancelled() => {
+            if !cover_remeasured_gaps(k, b)? {
+                return Err(e);
+            }
+            refuse_unsound(k, b, &mut input)?;
+        }
+        r => r?,
+    }
     Ok(Some(()))
 }
 
 /// (not upstream, tangency-labs/solidcraft#36673) Raises the tolerance of each vertex whose
-/// farthest edge end lies past half of it by no more than rounding
-/// ([`vertex_tol_covering_gap`](crate::geom::tol::vertex_tol_covering_gap)'s pad).
+/// farthest edge end lies at half of it to within rounding
+/// ([`vertex_tol_covering_gap`](crate::geom::tol::vertex_tol_covering_gap)'s pad), and says
+/// whether it raised any. For a body the final gate refused, before it is asked again.
 ///
 /// Where two edges of a moved face meet at a very blunt angle (large rounds that meet each
 /// other: about 1 degree), their ends lie further apart than the body's tolerance, and the
-/// merge gives the vertex exactly twice that gap. The final gate measures the gap again on the
-/// body the faces were moved into and passes it up to half the tolerance, so the last bit of
-/// the distance decided whether the body was refused. A gap past the pad is no rounding: it
-/// is left for the gate to report.
+/// merge gives the vertex exactly twice that gap. The gate measures the gap again on the body
+/// the faces were moved into and passes it up to half the tolerance, so the last bits of the
+/// distance decided whether the body was refused. A gap past the pad is no rounding: it is
+/// left for the gate to report.
 ///
 /// # Errors
 ///
 /// Those of the topology queries and of the curves' evaluation.
-fn cover_remeasured_gaps(k: &Kernel, b: &mut Brep) -> Result<()> {
+fn cover_remeasured_gaps(k: &Kernel, b: &mut Brep) -> Result<bool> {
+    let mut raised = false;
     for v in bp1::vertices(b, None)? {
         let (at, tolerance) = {
             let vertex = b.vertex(v)?;
             (vertex.point, vertex.tolerance)
         };
         let gap = p9::farthest_end_gap(k, b, v)?;
-        if gap <= tolerance / 2.0 {
-            continue;
-        }
-        if 2.0 * gap <= crate::geom::tol::vertex_tol_covering_gap(tolerance / 2.0, at) {
-            let cover = crate::geom::tol::vertex_tol_covering_gap(gap, at);
+        let cover = crate::geom::tol::vertex_tol_covering_gap(gap, at);
+        if tolerance < cover
+            && 2.0 * gap <= crate::geom::tol::vertex_tol_covering_gap(tolerance / 2.0, at)
+        {
             crate::topology::vertex::set_tolerance(b, v, cover, true, true)?;
+            raised = true;
         }
     }
-    Ok(())
+    Ok(raised)
 }
 
 /// (not upstream) The local operation's final gate: the body it built is refused when it
@@ -6897,9 +6906,10 @@ mod tests {
         );
     }
 
-    /// A vertex whose tolerance is twice its farthest edge end's gap to the last bit, as the merge
-    /// leaves it, passes the check after the cover whichever way the gap was rounded; one whose
-    /// gap is really wider keeps its tolerance (tangency-labs/solidcraft#36673).
+    /// A vertex whose tolerance is twice its farthest edge end's gap to the last bits, as the
+    /// merge leaves it, is given the pad whichever way the gap was rounded; one whose gap is
+    /// really wider, or well within half its tolerance, keeps its tolerance
+    /// (tangency-labs/solidcraft#36673).
     #[test]
     fn a_vertex_gap_past_its_tolerance_by_rounding_is_covered() {
         let mut k = Kernel::default();
@@ -6909,12 +6919,13 @@ mod tests {
         let gap = p9::farthest_end_gap(&k, &b, v).unwrap();
         assert!((gap - 6.5e-5).abs() < 1e-12, "{gap:e}");
         for (tolerance, covered) in [
-            (2.0 * gap, false),
+            (2.0 * gap, true),
             (2.0 * gap * (1.0 - f64::EPSILON), true),
             (1.99 * gap, false),
+            (2.01 * gap, false),
         ] {
             b.vertex_mut(v).unwrap().tolerance = tolerance;
-            cover_remeasured_gaps(&k, &mut b).unwrap();
+            assert_eq!(cover_remeasured_gaps(&k, &mut b).unwrap(), covered);
             let now = b.vertex(v).unwrap().tolerance;
             assert_eq!(now > tolerance, covered, "{tolerance:e} became {now:e}");
             assert!(
