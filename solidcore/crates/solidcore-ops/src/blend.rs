@@ -8654,6 +8654,14 @@ fn chamfer_sides_impl(
     let refused = match chamfer_sides_by_executives(
         body, order, edges, along, distance, second, contract, in_turn,
     ) {
+        // invalid input (a face that is not its edge's) stands: the cut is not told the faces
+        // picked, and would build past the mistake
+        Err(
+            e @ Error::BlendFailed {
+                class: solidcore::error::ErrorKind::InvalidInput,
+                ..
+            },
+        ) => return Err(e),
         Err(e @ (Error::NoRoom | Error::TooLarge { .. } | Error::BlendFailed { .. })) => e,
         other => return other,
     };
