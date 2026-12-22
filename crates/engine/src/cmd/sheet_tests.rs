@@ -2,6 +2,7 @@ use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
+use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_io::DxfShape;
@@ -10788,6 +10789,101 @@ fn perforation_runs_through_bends_and_survives_fold_unfold_and_reopen() {
     let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert_eq!(flat(&mut reopened)["perforations"][0]["count"].as_u64(), Some(count));
     assert!(rel(volume(&mut reopened), volume_folded) < 1e-9);
+}
+
+/// The centres of the sheet's perforation holes in the flat, as its DXF has them.
+fn hole_centres(s: &mut Session) -> Vec<Vec2> {
+    let dxf = run(s, "sheet.export_dxf", json!({}))["dxf"].as_str().unwrap_or_default().to_string();
+    perforation_circles(&dxf).into_iter().map(|(x, y, _)| Vec2::new(x, y)).collect()
+}
+
+/// Whether each of `holes` is one of `among`.
+fn all_among(holes: &[Vec2], among: &[Vec2]) -> bool {
+    holes.iter().all(|h| among.iter().any(|a| a.dist(*h) < 1e-6))
+}
+
+/// #34180: a field's rows are laid out from a panel, not from the flat's corner: flanges made after the field on the
+/// edges the flat's corner lies on, and a change of a flange made before it, leave every hole of the plate where it
+/// is. The field runs on over the flanges, its holes cut into their walls too.
+#[test]
+fn perforations_stay_on_their_panel_when_the_flat_changes() {
+    for cut in ["annotate", "model"] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "Tall", "expression": "20 mm"}));
+        outline_blank(&mut s, json!([[0, 0], [100, 0], [100, 60], [0, 60]]));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[100, 30, 0.8]], "height": "Tall", "angle": 90, "position": "outside"}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 60, 0.8]], "height": "Tall", "angle": 90, "position": "outside"}));
+        let field = run(&mut s, "sheet.perforate", json!({"diameter": "4", "pitch": "9", "margin": "2", "cut": cut}));
+        let on_plate = |holes: &[Vec2]| -> Vec<Vec2> { holes.iter().copied().filter(|h| h.x < 95.0 && h.y < 55.0).collect() };
+        let made = hole_centres(&mut s);
+        let plate = on_plate(&made);
+        assert!(plate.len() > 40 && plate[0].dist(Vec2::new(4.0, 4.0)) < 1e-6, "{cut}: from the plate's corner, {:?}", plate.first());
+        assert!(made.iter().any(|h| h.x > 102.0) && made.iter().any(|h| h.y > 62.0), "{cut}: holes in both walls");
+        // A wall made before the field grows: its rows run on up it.
+        run(&mut s, "parameters.change", json!({"name": "Tall", "expression": "33.7 mm"}));
+        let taller = hole_centres(&mut s);
+        assert!(taller.len() > made.len() && all_among(&plate, &taller), "{cut}: {} holes, then {}", made.len(), taller.len());
+        // Walls made after it, on the edges at the flat's corner: every hole stays, and there are more.
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[0, 30, 0.8]], "height": 15, "angle": 90, "position": "inside"}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 0, 0.8]], "height": 12, "angle": 90, "position": "inside"}));
+        let folded = hole_centres(&mut s);
+        let past = |h: &Vec2| h.x > 6.0 && h.y > 6.0;
+        let kept: Vec<Vec2> = plate.iter().copied().filter(past).collect();
+        assert!(kept.len() > 30 && all_among(&kept, &folded), "{cut}: a hole of the plate moved");
+        assert!(folded.iter().any(|h| h.x < -2.0) && folded.iter().any(|h| h.y < -2.0), "{cut}: holes in the new walls");
+        assert!(no_errors_or_warnings(&s), "{cut}: {:?}", s.model.results);
+        // An edit of the field keeps its rows where they start, and its saved design opens the same.
+        let params = json!({"diameter": "4", "pitch": "18", "margin": "2", "pattern": "square", "cut": cut});
+        run(&mut s, "timeline.redefine", json!({"feature": field["feature"], "command": "sheet.perforate", "params": params}));
+        let wider = hole_centres(&mut s);
+        assert!(wider.iter().any(|h| h.dist(Vec2::new(22.0, 22.0)) < 1e-6), "{cut}: {wider:?}");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(hole_centres(&mut reopened), wider);
+    }
+}
+
+/// A 60 x 40 x 1 plate perforated (Ø4 every 13 mm, 2 clear, cut into the solid) and then flanged on its left and
+/// front edges, saved by 0.69.1, which started the rows from the corner of the finished flat: at its (-12.927, -9.927)
+/// plus 4. Opened, as saved and with its results at this build's numbers, every hole is where 0.69.1 has it, and stays
+/// there when a third flange moves the flat's corner.
+#[test]
+fn a_perforated_and_flanged_plate_saved_by_0_69_1_keeps_every_hole() {
+    let want: Vec<Vec2> = [
+        [17.073009, -5.926991],
+        [30.073009, -5.926991],
+        [43.073009, -5.926991],
+        [10.573009, 5.331339],
+        [23.573009, 5.331339],
+        [36.573009, 5.331339],
+        [49.573009, 5.331339],
+        [-8.926991, 16.58967],
+        [4.073009, 16.58967],
+        [17.073009, 16.58967],
+        [30.073009, 16.58967],
+        [43.073009, 16.58967],
+        [-2.426991, 27.848],
+        [10.573009, 27.848],
+        [23.573009, 27.848],
+        [36.573009, 27.848],
+        [49.573009, 27.848],
+    ]
+    .iter()
+    .map(|&[x, y]| Vec2::new(x, y))
+    .collect();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/perforated-then-flanged-0.69.1.sc");
+    let dir = tempfile::tempdir().unwrap();
+    for file in [path.clone(), crate::tests::retagged(&path, dir.path())] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{file:?}: {said:?}");
+        let holes = hole_centres(&mut s);
+        assert!(holes.len() == want.len() && all_among(&want, &holes), "{file:?}: {holes:?}");
+        assert!((volume(&mut s) - 3256.084215).abs() < 1e-4, "{file:?}: {}", volume(&mut s));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[0, 20, 15]], "height": 16, "angle": 90, "position": "inside"}));
+        let more = hole_centres(&mut s);
+        assert!(more.len() > want.len() && all_among(&want, &more), "{file:?}: {more:?}");
+    }
 }
 
 /// A 100 x 60 x 0.8 sheet with a field of Ø4 holes on an 8 mm staggered grid, 2 from the edges, its holes in

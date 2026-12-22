@@ -4846,6 +4846,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // the cached sheet lacks it, and its holes would be measured unscaled.
         "sheet-perforation-scale-32359".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SheetPerforate { .. }) {
+        // Saved perforation fields predating rows laid out from a panel, not from the flat's corner
+        // (#34180), are laid out again once: the cached sheet has no rows.
+        "sheet-perforation-rows-34180".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SheetFlange { .. }) {
         // Saved flanges predating a return turned outward keeping the rule's gap off the wall
         // beside (#31196) rebuild once, so a design that comes out differently says so.

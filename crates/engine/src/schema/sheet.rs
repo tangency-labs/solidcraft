@@ -788,7 +788,9 @@ pub struct HardwareInfo {
 
 /// Add a field of round perforations over a whole flat sheet, or inside a sketch's outline: holes
 /// in the flat pattern, the DXF (layer PERFORATION) and the measured volume, and with `cut: model`
-/// in the solid too. `participants` changes nothing.
+/// in the solid too. Over a whole sheet its rows start from the lower-left corner of the panel the
+/// flat is taken from and run on over the others; no later change of the flat moves them on that
+/// panel. `participants` changes nothing.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PerforateParams {

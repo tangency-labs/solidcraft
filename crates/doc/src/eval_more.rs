@@ -2097,6 +2097,31 @@ impl Document {
     }
 }
 
+impl Document {
+    /// This design with each perforation field over a whole sheet that keeps no start for its rows
+    /// (a design saved before fields kept one, whose rows started from the corner of the finished
+    /// flat) given the start that leaves its holes where `model`, this design's evaluation, has
+    /// that corner: from then on they stay on their panel, whatever changes the flat. None where
+    /// no field lacks one.
+    pub fn with_perforation_starts(&self, model: &Model) -> Option<Document> {
+        let mut out: Option<Document> = None;
+        let last = model.state();
+        for f in &self.features {
+            let FeatureKind::SheetPerforate { start: None, sketch: None, .. } = &f.kind else { continue };
+            let made = |s: &crate::SurfaceSheet| s.perforations.iter().find(|p| p.feature == f.id).and_then(|p| s.field_corner(p));
+            let Some((body, corner)) = last.surface_sheets.iter().find_map(|s| Some((&s.body, made(s)?))) else { continue };
+            // The panel as the field is laid out on it: a bend made later moves its corner.
+            let before = model.state_before(f.id);
+            let Some(Ok(Some(from))) = before.surface_sheets.iter().find(|s| &s.body == body).map(crate::SurfaceSheet::rows_corner) else { continue };
+            if let Some(FeatureKind::SheetPerforate { start, .. }) = out.get_or_insert_with(|| self.clone()).feature_mut(f.id).map(|x| &mut x.kind) {
+                let Vec2 { x, y } = corner - from;
+                *start = Some([x, y]);
+            }
+        }
+        out
+    }
+}
+
 /// Builds a sheet made from surfaces again after a change to it, and puts its body in place, its
 /// faces named from what the sheet says each was made for (see `lineage::sheet_lineage`).
 fn rebuild_surface_sheet(st: &mut ModelState, i: usize) -> Result<()> {
@@ -2692,7 +2717,7 @@ pub(super) fn sheet_eval(
             rebuild_surface_sheet(st, i)
         }
         FeatureKind::SheetPath { edge, body, .. } => Err(no_free_edge(doc, st, body, Some(edge.0), f.component)),
-        FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, body, sketch, profiles, cut } => {
+        FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, body, sketch, profiles, cut, start } => {
             // Without a body name the field goes on the newest sheet.
             let i = match body {
                 Some(n) => st.surface_sheets.iter().position(|s| &s.body == n),
@@ -2742,19 +2767,13 @@ pub(super) fn sheet_eval(
                 append_warning(warning, "the perforation's outline does not overlap the sheet, so it holds no holes".into());
             }
             let sh = st.surface_sheets.get_mut(i).ok_or_else(|| DocError::Invalid("sheet".into()))?;
-            sh.perforations.push(crate::sheet::SheetPerforation {
-                feature: f.id,
-                diameter: d,
-                pitch,
-                margin,
-                square,
-                from_right: false,
-                outline,
-                model,
-            });
             // It keeps clear of the bends the sheet has now; a bend made later runs through it.
             let joints = sh.sheet.joints.len();
             sh.perforation_joints.push((f.id, joints));
+            let rows = crate::sheet::PerforationRows::default();
+            let mut field = crate::sheet::SheetPerforation { feature: f.id, diameter: d, pitch, margin, square, rows, outline, model };
+            field.rows = sh.perforation_rows(&field, *start)?;
+            sh.perforations.push(field);
             // Cut into the solid: the body is built again with the holes (#732).
             if model { rebuild_surface_sheet(st, i) } else { Ok(()) }
         }

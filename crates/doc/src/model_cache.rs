@@ -2042,7 +2042,7 @@ impl Model {
     ///
     /// When `saved` is a thinned model cache whose final active state is kept and every
     /// soundness precondition holds (no errored or posed features, no active rollback, no
-    /// capture-position timeline, no driven parameters, no unsettled legacy folds, every
+    /// capture-position timeline, no driven parameters, no unsettled legacy sheet features, every
     /// feature's `skipped` flag matches `doc`, and `doc_fingerprint` proves no feature,
     /// parameter, placement, import or saved feature fingerprint changed), the final state is
     /// adopted directly without calling [`Model::evaluate`] to reconstruct omitted intermediate
@@ -2381,7 +2381,7 @@ impl Model {
             && doc.marker.is_none_or(|m| m >= doc.features.len())
             && !has_capture_position
             && !doc.has_driven_params()
-            && !has_unsettled_fold(doc)
+            && !has_unsettled_sheet_feature(doc)
             && skipped_matches_doc
             && final_state_kept(&results)
             && doc_fingerprint_matches(records, doc, &vals, &import_digests, ctx, &results);
@@ -2592,10 +2592,18 @@ fn final_state_kept(results: &[FeatureResult]) -> bool {
     results.get(last_active..).is_some_and(|tail| tail.iter().all(|r| !r.unkept))
 }
 
-/// Whether `doc` holds any legacy sheet fold/jog whose staying side must still be settled from
-/// `model.state_before(f.id)` on open ([`Document::with_fold_sides`]).
-fn has_unsettled_fold(doc: &Document) -> bool {
-    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::SheetFold { stays: None, .. } | FeatureKind::SheetJog { stays: None, .. }))
+/// Whether `doc` holds any legacy sheet fold/jog whose staying side, or perforation field whose
+/// rows' start, must still be settled from `model.state_before(f.id)` on open
+/// ([`Document::with_fold_sides`], [`Document::with_perforation_starts`]).
+fn has_unsettled_sheet_feature(doc: &Document) -> bool {
+    doc.features.iter().any(|f| {
+        matches!(
+            f.kind,
+            FeatureKind::SheetFold { stays: None, .. }
+                | FeatureKind::SheetJog { stays: None, .. }
+                | FeatureKind::SheetPerforate { start: None, sketch: None, .. }
+        )
+    })
 }
 
 /// A failing sketch's lost projections as its record keeps them.

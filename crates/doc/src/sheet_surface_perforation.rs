@@ -3,10 +3,12 @@
 //! but those of a field cut into the solid (`cut: model`) that go through a flat panel, which the
 //! body has ([`modelled_holes`]).
 //! A hole lies where its field's grid puts it on the developed flat, clear of the bends the sheet
-//! had when the field was made (see [`SurfaceSheet::perforation_holes`]). On a flat panel it is a
-//! cylinder through the thickness; a bend made after the field runs through it and bends it with
-//! the sheet; a hole on a tab a cut left of a zone rides flat with the tab's panel. What each hole
-//! takes out, and which go into the solid, is solidcore's ([`solidcraft_feature_sheet_metal::hole_masses`],
+//! had when the field was made (see [`SurfaceSheet::perforation_holes`]). The grid's rows are laid
+//! out from the panel the flat is taken from ([`SurfaceSheet::perforation_rows`]), so nothing made
+//! later moves them on it. On a flat panel a hole is a cylinder through the thickness; a bend made
+//! after the field runs through it and bends it with the sheet; a hole on a tab a cut left of a
+//! zone rides flat with the tab's panel. What each hole takes out, and which go into the solid, is
+//! solidcore's ([`solidcraft_feature_sheet_metal::hole_masses`],
 //! [`solidcraft_feature_sheet_metal::cut_holes`]): here the sheet's panels, their material in the flat and its
 //! bends' zones are gathered for it, and its refusals are worded.
 
@@ -14,8 +16,53 @@ use std::collections::HashSet;
 
 use cad_values::{Loop2, Region2, Vec2};
 use solidcraft_feature_sheet_metal::{Development, HoleBend, HoleMass, HolePanel, HoleRefusal, Surface};
+use solidcraft_geom::Aabb2;
 
+use crate::sheet::{PerforationRows, SheetPerforation};
 use crate::{DocError, Result, SurfaceSheet};
+
+impl SurfaceSheet {
+    /// The corner of the panel the flat is taken from, its lower left as the flat is read: what the
+    /// rows of a field over the whole sheet are laid out from. None where a cut took the panel.
+    pub(crate) fn rows_corner(&self) -> Result<Option<Vec2>> {
+        let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
+        let panel = self.places.iter().position(|p| *p == Some(self.flat)).and_then(|i| dev.panels.get(i)?.as_ref());
+        Ok(panel.and_then(|p| lower_left(&crate::sheet_surface_cuts::loop_box(&p.region.outer))))
+    }
+
+    /// The lower left corner, as the flat is read, of what field `p` spans: the whole flat, or its
+    /// outline's part of it.
+    pub(crate) fn field_corner(&self, p: &SheetPerforation) -> Option<Vec2> {
+        lower_left(&crate::sheet::perforated_box(&self.regions, &self.zones_before(p.feature), p.outline.as_deref()))
+    }
+
+    /// Where the rows of a new field `p` lie in the flat: the first hole is margin clear of the
+    /// corner of the field's outline or, for a field over the whole sheet, of the point `start`
+    /// along and across the rows from the corner of the panel the flat is taken from. With no
+    /// `start` (a design from before fields kept one, until it is opened) they start from the
+    /// flat's own corner, as such a field's did.
+    pub(crate) fn perforation_rows(&self, p: &SheetPerforation, start: Option<[f64; 2]>) -> Result<PerforationRows> {
+        let corner = match start.filter(|_| p.outline.is_none()) {
+            Some([u, v]) => self.rows_corner()?.map(|c| c + Vec2::new(u, v)),
+            None => None,
+        };
+        let clear = p.diameter / 2.0 + p.margin;
+        let read = corner
+            .or_else(|| self.field_corner(p))
+            .map_or(PerforationRows::default(), |c| PerforationRows { at: c + Vec2::new(clear, clear), ..PerforationRows::default() });
+        Ok(read.turned_over(as_read))
+    }
+}
+
+/// A point of the flat as the flat is read, or one of that in the flat (see [`SurfaceSheet::shown`]).
+fn as_read(p: Vec2) -> Vec2 {
+    Vec2::new(p.x, -p.y)
+}
+
+/// The lower left corner, as the flat is read, of the box `b` in the flat.
+fn lower_left(b: &Aabb2) -> Option<Vec2> {
+    (b.min.x <= b.max.x && b.min.y <= b.max.y).then(|| as_read(Vec2::new(b.min.x, b.max.y)))
+}
 
 /// The least margin of a perforation cut into the solid (mm): no hole touches an edge, a cut-out
 /// or a bend's zone there.
@@ -78,18 +125,16 @@ struct FlatHole {
     radius: f64,
 }
 
-/// Every hole of `sk`'s fields in the developed flat: the flat as it is read, mirrored back.
+/// Every hole of `sk`'s fields in the developed flat.
 fn flat_holes(sk: &SurfaceSheet) -> Vec<FlatHole> {
-    let shown = sk.shown();
-    shown
-        .perforations
+    sk.perforations
         .iter()
         .flat_map(|p| {
-            shown.perforation_holes(p).into_iter().enumerate().map(move |(index, h)| FlatHole {
+            sk.perforation_holes(p).into_iter().enumerate().map(move |(index, centre)| FlatHole {
                 feature: p.feature,
                 index,
                 model: p.model,
-                centre: Vec2::new(h.x, -h.y),
+                centre,
                 radius: p.diameter / 2.0,
             })
         })
@@ -174,8 +219,7 @@ pub(crate) fn hole_masses(sk: &SurfaceSheet) -> Result<Vec<HoleMass>> {
         return Err(invalid());
     }
     // Each field's numbers before its grid is laid out: a pitch no wider than a hole makes none.
-    let shown = sk.shown();
-    for p in &shown.perforations {
+    for p in &sk.perforations {
         if !([p.diameter, p.pitch, p.margin].iter().all(|v| v.is_finite()) && p.diameter > 0.0 && p.pitch > p.diameter && p.margin >= 0.0) {
             return Err(invalid());
         }
@@ -241,7 +285,7 @@ mod tests {
     use solidcraft_kernel::{BoolOp, boolean, extrude};
 
     use super::*;
-    use crate::sheet::{BendReliefShape, PolyRegion, ReliefShape, SheetPerforation};
+    use crate::sheet::{BendReliefShape, PolyRegion, ReliefShape};
     use crate::sheet_surface_convert::{ConvertRule, SheetFaces, convert_surfaces};
     use crate::{IDENTITY, ModelBody};
 
@@ -295,13 +339,24 @@ mod tests {
             convert_surfaces(&mb, &|_| Ok(rule), &[Vec3::new(0.0, 0.0, 50.0)], SheetFaces::Sheet { face: None, skip: &[] }, &[], false, &IDENTITY)
                 .unwrap();
         let (mut sheet, _) = SurfaceSheet::converted("PerfBracket", "T1", &conv, 1, &crate::naming::face_names(&mb)).unwrap();
-        let perf =
-            SheetPerforation { feature: 10, diameter: 4.0, pitch: 10.0, margin: 3.0, square: true, from_right: false, outline: None, model: false };
+        let mut perf = SheetPerforation {
+            feature: 10,
+            diameter: 4.0,
+            pitch: 10.0,
+            margin: 3.0,
+            square: true,
+            rows: PerforationRows::default(),
+            outline: None,
+            model: false,
+        };
         sheet.perforation_joints.push((10, sheet.sheet.joints.len()));
+        perf.rows = sheet.perforation_rows(&perf, Some([0.0, 0.0])).unwrap();
         sheet.perforations.push(perf.clone());
 
-        let expected_holes = sheet.shown().perforation_holes(&perf).len();
+        let expected_holes = sheet.perforation_holes(&perf).len();
         assert!(expected_holes > 20, "expected >20 perforation holes, got {expected_holes}");
+        let shown = sheet.shown();
+        assert_eq!(shown.perforation_holes(&shown.perforations[0]).len(), expected_holes, "the flat as it is read has the same holes");
         let masses = hole_masses(&sheet).unwrap();
         assert_eq!(masses.len(), expected_holes);
         let expected_vol = PI * 2.0 * 2.0 * 2.0;
@@ -343,9 +398,18 @@ mod tests {
         let in_flat = at.region(&piece);
         sheet.loose.push(crate::Loose { panel: 0, region: piece });
         sheet.regions.push(in_flat.clone());
-        let perf =
-            SheetPerforation { feature: 10, diameter: 2.0, pitch: 5.0, margin: 1.0, square: true, from_right: false, outline: None, model: true };
+        let mut perf = SheetPerforation {
+            feature: 10,
+            diameter: 2.0,
+            pitch: 5.0,
+            margin: 1.0,
+            square: true,
+            rows: PerforationRows::default(),
+            outline: None,
+            model: true,
+        };
         sheet.perforation_joints.push((10, sheet.sheet.joints.len()));
+        perf.rows = sheet.perforation_rows(&perf, Some([0.0, 0.0])).unwrap();
         sheet.perforations.push(perf);
 
         let all = flat_holes(&sheet);
