@@ -87,7 +87,7 @@ pub struct RouteAnchorParam {
     pub normal: Option<[f64; 3]>,
 }
 
-/// A planar wall the cable leans on, anchored to a part.
+/// A plane or cylinder the cable leans on, anchored to a part.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = wall_occurrence_and_plane)]
 pub struct RouteWallParam {
@@ -99,15 +99,14 @@ pub struct RouteWallParam {
     #[serde(default, deserialize_with = "some_point", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "point_schema")]
     pub point: Option<Value>,
-    /// The plane's normal, `[x, y, z]` of any length above 0, naming the cable's own side of
-    /// the wall. Read where `point` is.
+    /// A nonzero direction `[x, y, z]` read where `point` is. It points towards the cable's
+    /// side of a plane or along a cylinder's axis.
     #[serde(default)]
     pub normal: Option<[f64; 3]>,
     /// A rounded wall: the cylinder of this radius (mm, above 0) about the axis `normal`
     /// through `point`, the cable outside it — the cylinder runs its whole axis, so keep the
-    /// cable near the corner's plane. Without it the wall is a plane. A rounded wall props the
-    /// cable's bend open where it touches: the cable's centreline keeps at least the wall's
-    /// radius there, plus the cable's own.
+    /// cable near the corner's plane. Without it the wall is a plane. At contact, the distance
+    /// from the cylinder's axis to the cable's centreline is the sum of their radii.
     #[serde(default)]
     pub radius: Option<f64>,
 }
@@ -140,10 +139,8 @@ pub struct RouteCheckParams {
     /// The smallest bend radius every anchor without its own allows, in mm (above 0).
     #[serde(default)]
     pub radius: Option<f64>,
-    /// The cable's outside diameter, in mm (above 0). An explicit `od` requires `against` or
-    /// `solved_against`.
-    /// The tube around the route is checked against these parts. The parts the route's anchors sit on usually
-    /// stay out of that list: the cable passes through their glands.
+    /// The cable's outside diameter, in mm (above 0). The wall holds the cable's centreline
+    /// half this distance from its surface. Defaults to the saved route's diameter.
     #[serde(default)]
     pub od: Option<f64>,
     /// Check clearance against these parts and their descendants. Give `od` or use the saved
@@ -155,12 +152,9 @@ pub struct RouteCheckParams {
     /// or with `radius` a rounded one — a cylinder of that radius about the axis `normal`
     /// through `point`, the cable outside it. Both are read where the part `occurrence` places
     /// them and turn with it; the cable's own side of a plane is the one `normal` names. The
-    /// solve at each pose the motion reaches finds the cable's equilibrium leaning on the wall:
-    /// one touch, pushed and never pulled. Where the cable would take the wall along a stretch
-    /// (a contact interval), the pose says so and is never passed off as clear. A rounded wall
-    /// props the cable's bend open where it touches: the cable's centreline keeps at least the
-    /// wall's radius there, plus the cable's own. Needs the route's `lengths` and an `od`; the
-    /// bends, the self-contact and `solved_against` all read the leaned shape.
+    /// wall can push, never pull, at a touch or along a stretch. A pose the solver cannot hold
+    /// has no solved shape and does not count as clear. Needs the route's `lengths` and an `od`;
+    /// the bends, self-contact and `solved_against` all read the leaned shape.
     #[serde(default)]
     pub wall: Option<RouteWallParam>,
     /// Check the solved cable's body for overlap against these parts and their descendants, at
@@ -556,7 +550,7 @@ pub struct RouteShape {
     /// With a saved route: whether the chain followed the installation the user accepted
     /// (`route.accept`). `true`: the first pose was seeded from it; `false`: the route holds an
     /// acceptance but it could not seed (its saved centreline does not read back — re-accept
-    /// it), so the solve started cold; `null`: the route holds no acceptance.
+    /// it), so the solve started cold. Omitted when there is no accepted installation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub followed_accepted: Option<bool>,
     /// With a `wall`: what the cable did at every pose the motion reached.
@@ -572,10 +566,9 @@ pub enum RouteWallSample {
     Free { sample: usize },
     /// The cable leans on the wall: the stretch it rests on, in world mm at that pose — from
     /// where the cable first takes the wall to where it leaves it, the cable's centreline, a
-    /// cable radius off the wall's own surface. A touch is a stretch whose ends meet. The
-    /// cable's tightest bend radius along the stretch (mm) follows — a rounded wall props it
-    /// open, the cable keeping at least the wall's own radius plus the cable's. `null` where
-    /// the cable is straight along the stretch (no bend to read).
+    /// cable radius off the wall's own surface. A touch is a stretch whose ends meet.
+    /// `bend_mm` gives the tightest bend radius along the stretch, including its ends.
+    /// Omitted when the cable is straight there.
     Contact {
         sample: usize,
         from: [f64; 3],

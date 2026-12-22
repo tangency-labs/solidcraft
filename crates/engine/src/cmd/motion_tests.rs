@@ -5352,6 +5352,7 @@ fn hairpin_accepted() -> (Session, Value) {
         json!({"route": "Hairpin", "od": 4, "solved_against": ["Side block:1", "Mirror block:1"], "joint": "Turn", "from": 0, "to": 0, "samples": 2}),
     );
     assert!(cold["shape"]["followed_accepted"].is_null(), "{cold}");
+    assert!(cold["shape"].get("displacement").is_none(), "{cold}");
     assert!(
         cold["solved_interference"]["samples"].as_array().unwrap().iter().all(|sample| sample["parts"]
             .as_array()
@@ -5397,6 +5398,25 @@ fn an_accepted_installation_follows_through_save_and_reopen() {
     for sample in samples {
         assert_eq!(verdict(sample, "Mirror block:1")["result"], "overlap", "{checked}");
         assert_eq!(verdict(sample, "Side block:1")["result"], "no_overlap", "{checked}");
+    }
+    // The 60 mm cable cannot reach a wall 1,012 mm below its anchors. Adding that wall
+    // must not switch back to the cold fold and lose the overlap on the mirror side.
+    let far = run(
+        &mut s,
+        "route.check",
+        json!({
+            "route": "Hairpin", "od": 4, "solved_against": ["Side block:1", "Mirror block:1"],
+            "joint": "Turn", "from": 0, "to": 0, "samples": 2,
+            "wall": {"occurrence": "A:1", "point": [0, 0, -1000], "normal": [0, 0, 1]}
+        }),
+    );
+    assert_eq!(far["shape"]["followed_accepted"], true, "{far}");
+    assert_eq!(far["shape"]["displacement"], checked["shape"]["displacement"], "{far}");
+    for i in 0..2 {
+        assert_eq!(far["shape"]["wall"][i]["result"], "free", "{far}");
+        let sample = &far["solved_interference"]["samples"][i];
+        assert_eq!(verdict(sample, "Mirror block:1")["result"], "overlap", "{far}");
+        assert_eq!(verdict(sample, "Side block:1")["result"], "no_overlap", "{far}");
     }
     // The Cable body follows the accepted installation too: at the symmetric pose it lies on
     // the mirror side, where its cold rebuild of the same route stands on neither.
@@ -5565,12 +5585,28 @@ fn a_wall_bends_the_cable_a_keep_out_only_flags() {
     }
     let parts = leaned["solved_interference"]["samples"][0]["parts"].as_array().unwrap();
     assert_eq!(parts[0]["result"], "no_overlap", "{leaned}");
-    // Deeper into the swing the cable takes the wall along a stretch: the interval named,
-    // its two ends apart (a touch's meet). This pose's answer is held — the assertion says
-    // so, not the any-of arm that would pass it refused.
+    // At −2° this plane blocks only two adjacent nodes (one 10π/160 mm step).
+    // Their free arms still bend away from the plane at lift-off. There is
+    // no resolved stretch: the old >0.5 mm straight required end moments.
+    assert_eq!(wall[2]["result"], "unsupported", "{leaned}");
+    assert!(wall[2]["reason"].as_str().is_some_and(|s| s.contains("stretch")), "{leaned}");
+    assert_eq!(leaned["shape"]["samples"][2]["result"], "wall_refused", "{leaned}");
+    assert!(leaned["shape"]["samples"][2].get("tightest_mm").is_none());
+    assert_eq!(leaned["solved_interference"]["samples"][2]["unbuilt"], wall[2]["reason"], "{leaned}");
+
+    // Same swing and sample, with the wall another 2.5 mm into the bow.
+    // Now there is a real interval, both ends on the centreline plane.
+    let inv = std::f64::consts::FRAC_1_SQRT_2;
+    let closer = json!({"occurrence":"A:1", "point":[4.0*inv,20.0-4.0*inv,12.0], "normal":[-inv,inv,0.0]});
+    let leaned = run(&mut s, "route.check", json!({"route":"Hinge cable", "od":2, "wall":closer, "joint":"Turn", "from":0, "to":-2, "samples":3}));
+    let wall = leaned["shape"]["wall"].as_array().unwrap();
     assert_eq!(wall[2]["result"], "contact", "{leaned}");
     let from = wall[2]["from"].as_array().unwrap();
     let to = wall[2]["to"].as_array().unwrap();
+    for end in [from, to] {
+        let past = (end[0].as_f64().unwrap() + 20.0 - end[1].as_f64().unwrap()) * inv;
+        assert!((past - 3.0).abs() < 1e-6, "{leaned}");
+    }
     let dx = from[0].as_f64().unwrap() - to[0].as_f64().unwrap();
     let dy = from[1].as_f64().unwrap() - to[1].as_f64().unwrap();
     let apart = (dx * dx + dy * dy).sqrt();
@@ -5620,6 +5656,37 @@ fn a_deep_parallel_dip_is_held_along_the_wall() {
     let dy = from[1].as_f64().unwrap() - to[1].as_f64().unwrap();
     let spread = (dx * dx + dy * dy).sqrt();
     assert!(spread > 5.0, "the stretch spans the dip: {spread}, {checked}");
+}
+
+#[test]
+fn a_taut_cable_cannot_cross_a_rounded_wall_between_nodes() {
+    let mut s = arm();
+    // The cable is as long as its chord. It has no slack to clear a cylinder whose axis
+    // comes closer than 2.5 mm (0.5 mm wall radius plus 2 mm cable radius).
+    let check = |y: f64| {
+        json!({
+            "anchors": [{"occurrence": "A:1", "point": [0, 0, 20]}, {"occurrence": "B:1", "point": [320, 0, 20]}],
+            "current_pose": true, "lengths": [320], "od": 4, "solved_against": ["A:1"],
+            "wall": {"occurrence": "A:1", "point": [161, y, 0], "normal": [0, 0, 1], "radius": 0.5}
+        })
+    };
+    let clear = run(&mut s, "route.check", check(2.6));
+    assert_eq!(clear["shape"]["samples"][0]["result"], "solved", "{clear}");
+    assert_eq!(clear["shape"]["wall"][0]["result"], "free", "{clear}");
+    // At y = 2.4 the nearest nodes (x = 160 and 162) are still 2.6 mm from the axis,
+    // but the midpoint cuts 0.1 mm into the wall. No body can be checked at this pose.
+    let hit = run(&mut s, "route.check", check(2.4));
+    let sample = &hit["shape"]["samples"][0];
+    let wall = &hit["shape"]["wall"][0];
+    assert_eq!(sample["result"], "wall_refused", "{hit}");
+    assert_eq!(wall["result"], "unsupported", "{hit}");
+    assert!(wall["reason"].as_str().is_some_and(|why| !why.is_empty()), "{hit}");
+    assert_eq!(sample["reason"], wall["reason"], "{hit}");
+    assert_eq!(hit["routed_mm"], json!([null]), "{hit}");
+    let overlap = &hit["solved_interference"];
+    assert_eq!(overlap["undecided"], 1, "{hit}");
+    assert_eq!(overlap["samples"][0]["unbuilt"], wall["reason"], "{hit}");
+    assert_eq!(overlap["samples"][0]["parts"], json!([]), "{hit}");
 }
 
 /// The R20 hinge with a rounded wall grazing its arc's midpoint from the concave side: a
@@ -5676,11 +5743,8 @@ fn a_rounded_wall_touches_and_props_the_cables_bend() {
     }
 }
 
-/// The hairpin's fold against a rounded wall: a small rounding (0.5 mm, the cable's 2 mm on
-/// top) touches the fold at its tip — one point, the fold's own bend standing (7.5 mm, well
-/// above the rounding's 2.5) — where a rounding the fold would wrap around (7 mm, 9 mm with
-/// the cable) is a contact interval, refused with the reason. One fold, two honest answers:
-/// what a point touch can hold, and what only an interval can.
+/// The hairpin can touch a small rounding at its tip. It cannot wrap the larger rounding
+/// without changing which way it runs around the cylinder.
 #[test]
 fn a_small_rounding_touches_the_fold_a_big_one_cannot_hold() {
     let mut s = r20_hinge(0.0);
@@ -5718,16 +5782,52 @@ fn a_small_rounding_touches_the_fold_a_big_one_cannot_hold() {
     assert_eq!(samples[1]["result"], "contact", "{touched}");
     let bend = samples[1]["bend_mm"].as_f64().unwrap();
     assert!((2.5 * 0.95..10.0).contains(&bend), "the fold's own bend at the touch: {bend}, {touched}");
-    // The big rounding: the fold would wrap it — a contact interval, refused with the reason.
-    let wrapped = run(
+    // At −15° the free fold winds clockwise around the R9 centreline cylinder. Even
+    // ignoring the clamp directions, the shortest path on this side is two tangents and
+    // the arc between them (23.526 + 33.044 + 4.931 mm). Leaving the plane cannot help:
+    // projection along the cylinder axis only shortens a path.
+    let (sin, cos) = 15f64.to_radians().det_sin_cos();
+    let r = 7.0 + 2.0;
+    let (cx, cy) = (tip[0].as_f64().unwrap(), tip[1].as_f64().unwrap() - (r - 0.1));
+    let (ax, ay) = (-cx, 10.0 - cy);
+    let (bx, by) = (30.0 * sin - cx, 30.0 * cos - cy);
+    let (da, db) = (ax.det_hypot(ay), bx.det_hypot(by));
+    let sweep = std::f64::consts::TAU - (by.det_atan2(bx) - ay.det_atan2(ax));
+    let arc = r * (sweep - (r / da).det_acos() - (r / db).det_acos());
+    let shortest = (da * da - r * r).sqrt() + arc + (db * db - r * r).sqrt();
+    assert!(shortest > 60.0, "the wrap needs {shortest} mm");
+    let refused = run(
         &mut s,
         "route.check",
         json!({"route": "Hairpin", "od": 4, "wall": wall(7.0), "solved_against": ["A:1"], "joint": "Turn", "from": -15, "to": -15, "samples": 2}),
     );
+    assert_eq!(refused["shape"].get("tightest"), Some(&Value::Null), "{refused}");
+    assert_eq!(refused["routed_mm"], json!([null, null]), "{refused}");
+    for i in 0..2 {
+        let sample = &refused["shape"]["samples"][i];
+        let wall = &refused["shape"]["wall"][i];
+        assert_eq!(sample["result"], "wall_refused", "{refused}");
+        assert_eq!(wall["result"], "unsupported", "{refused}");
+        assert!(wall["reason"].as_str().is_some_and(|why| why.contains("wrap")), "{refused}");
+        assert_eq!(sample["reason"], wall["reason"], "{refused}");
+        assert!(sample.get("tightest_mm").is_none(), "{refused}");
+        assert!(wall.get("bend_mm").is_none(), "{refused}");
+        assert_eq!(refused["solved_interference"]["samples"][i]["unbuilt"], wall["reason"], "{refused}");
+    }
+}
+
+#[test]
+fn the_hinge_cable_wraps_a_rounded_wall_at_rest() {
+    let mut s = r20_hinge(0.0);
+    // The R17 wall plus the OD2 cable's radius puts the centreline on R18. Move the
+    // wall 0.05 mm into the free R20 arc at its midpoint, along the radius there.
+    let off = (18.0 - 0.05) * std::f64::consts::FRAC_1_SQRT_2;
+    let axis = [4.142 - off, 15.858 + off, 12.0];
+    let wall = json!({"occurrence": "A:1", "point": axis, "normal": [0, 0, 1], "radius": 17});
+    let wrapped =
+        run(&mut s, "route.check", json!({"route": "Hinge cable", "od": 2, "wall": wall, "joint": "Turn", "from": 0, "to": 0, "samples": 2}));
     let samples = wrapped["shape"]["wall"].as_array().unwrap();
-    // The fold wraps the big rounding, both poses of the sweep: the stretch it takes, its
-    // two ends apart (a touch's meet), the cable lying along the wall's own arc. The
-    // assertion says the wrap is held - not the any-of arm that would pass it refused.
+    assert_eq!(samples.len(), 2, "{wrapped}");
     for (i, w) in samples.iter().enumerate() {
         assert_eq!(w["result"], "contact", "pose {i} holds the wrap: {wrapped}");
         let from = w["from"].as_array().unwrap();
@@ -5736,6 +5836,12 @@ fn a_small_rounding_touches_the_fold_a_big_one_cannot_hold() {
         let dy = from[1].as_f64().unwrap() - to[1].as_f64().unwrap();
         let apart = (dx * dx + dy * dy).sqrt();
         assert!(apart > 0.5, "pose {i} takes a wrap, not a touch: {apart}, {wrapped}");
+        assert_eq!(wrapped["shape"]["samples"][i]["result"], "solved", "{wrapped}");
+        assert!(w["bend_mm"].as_f64().is_some_and(|bend| bend > 0.0), "{wrapped}");
+        for end in [from, to] {
+            let radius = (end[0].as_f64().unwrap() - axis[0]).det_hypot(end[1].as_f64().unwrap() - axis[1]);
+            assert!((radius - 18.0).abs() < 0.05, "pose {i} leaves the wall at R{radius}: {wrapped}");
+        }
     }
 }
 

@@ -44,11 +44,10 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      against (a sampled surface gap, not a collision certificate); solved_against: [parts] the body the route's lengths solve at \
      each reached pose is checked for overlap against (every body under them, up to 256; needs the lengths; poses not reached, shapes not solved and bodies not built \
      are reported as not checked, never as clear; not with `against` — call twice to compare); wall?: {occurrence: id|name or occurrence path, \
-     point: [x,y,z] on the plane, normal: [x,y,z] naming the cable's own side} — a planar wall the \
-     cable leans on, read where the part places it and turning with it: the solve at each reached \
-     pose finds the cable's equilibrium leaning on it (one touch, pushed and never pulled; a \
-     stretch the cable would take along it held with its two lift-off ends, never passed off as \
-     clear); the bends, the self-contact and `solved_against` all read the leaned shape (shape.wall \
+     point: [x,y,z], normal: [x,y,z], radius?: mm} — a plane through `point` with `normal` on the cable's side, \
+     or with `radius` a cylinder about the axis `normal` through `point`, with the cable outside it. \
+     The wall moves with its part and can push, never pull, at a touch or along a stretch. \
+     Needs `lengths` and `od`; the bends, self-contact and `solved_against` all read the leaned shape (shape.wall \
      says what the cable did at each pose: free | contact {from, to, bend_mm?} — a touch's ends \
      meet, a stretch's are apart, the bend a rounded wall props open | unsupported {reason} | \
      not_solved); \
@@ -73,7 +72,8 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      `anchors` — one a span in mm, with each anchor's direction? and slides? as `route.create` takes them — or a saved route's own: \
      the curve of least bending through the anchors that holds the lengths, solved at every pose from the one before) \
      {samples: [{result: solved, sample, tightest_mm} | {result: too_short, sample, first, last, deficit_mm} | {result: unsettled, \
-     sample, residual_mm}], tightest: {sample, span, radius_mm, at}, poses_below_radius? (with `radius`), self_contact? (with an \
+     sample, residual_mm} | {result: straightened, sample, span, anchor} | {result: wall_refused, sample, reason}], \
+     tightest: {sample, span, radius_mm, at} or null, poses_below_radius? (with `radius`), self_contact? (with an \
      od: {sample, distance_mm, at} or null)}, solved_interference? (with `solved_against`) {samples: [{sample, requested: [{joint, \
      values}], reached: [{joint, values}], unbuilt?: why no cable body stands at the pose, parts: [{part, body, result: overlap|no_overlap|\
      uncertain|unchecked, reason?, volume_mm3?}]}] (every pose the motion reached; past `stopped_at` none were visited), decided, \
@@ -266,8 +266,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         && params.motion.joint.is_none()
         && s.doc.assembly.studies.get(super::study_index(s, p, cmd)?).is_some_and(|m| m.has_model_keys());
     // Only `against` asks for clearance, and only `solved_against` for the solved body's
-    // overlap. Saved OD is a fallback for either check, not a request on its own. An explicitly
-    // supplied OD still needs targets as it does for an ad-hoc route.
+    // overlap. Supplying a diameter alone does not request either check.
     let clearance = match p.get("against") {
         Some(raw) => {
             if p.get("solved_against").is_some() {

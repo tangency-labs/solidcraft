@@ -2,9 +2,9 @@
 //! energy that passes through every anchor, keeps each held length, and leaves an anchor along
 //! its direction where one is given. A tie holds the length of the spans on either side of it;
 //! a sliding anchor (a ring or guide) lets length move between its two spans, holding only their
-//! sum. The cable is an inextensible elastic rod without twist, gravity or contact: the shape is
+//! sum. The cable is an inextensible elastic rod without twist or gravity: the shape is
 //! a discrete elastica, solved by Newton's method on the segments' unit directions with the
-//! spans' closures as constraints. Seeded with the shape of a nearby pose, the solve follows
+//! spans' closures and any active normal contacts as constraints. Seeded from a nearby pose it follows
 //! the same branch (a loop stays on the side it was on), so a motion study reads one cable.
 //!
 //! What the shape is then checked for: its tightest bends against the cable's minimum radius,
@@ -13,7 +13,6 @@
 use cad_geom::arc_fit::biarc;
 use cad_geom::det::DetMath;
 pub use cad_geom::path::PathSpan;
-use cad_geom::vec_geom::line_point_distance;
 use cad_geom::vector::{EFF_ZERO_SQ, angle_between};
 use cad_values::Vec3;
 use solidcraft_math::Vec3Geom;
@@ -279,8 +278,8 @@ impl Shape {
             if !(span.length_mm > 0.0) {
                 continue;
             }
-            let h = span.length_mm / span.tangents.len().max(1) as f64;
-            for (i, &t) in span.tangents.iter().enumerate() {
+            for (i, (&t, pair)) in span.tangents.iter().zip(span.points.windows(2)).enumerate() {
+                let h = (pair[1] - pair[0]).len();
                 if let Some((before, h_before)) = previous {
                     let turn = before.cross(t).len().det_atan2(before.dot(t));
                     let half = (0.5 * turn).det_sin();
@@ -317,22 +316,21 @@ impl Shape {
         let mut segments = Vec::new();
         let mut along = 0.0;
         for (s, span) in self.spans.iter().enumerate() {
-            let h = span.length_mm / span.tangents.len().max(1) as f64;
             for (i, pair) in span.points.windows(2).enumerate() {
-                segments.push(((s, i), pair[0], pair[1], along + 0.5 * h));
-                along += h;
+                segments.push(((s, i), pair[0], pair[1], along));
+                along += (pair[1] - pair[0]).len();
             }
         }
         let mut best: Option<Contact> = None;
         for (k, m) in near_pairs(&segments, diameter) {
             let (first, a0, a1, sa) = segments[k];
             let (second, b0, b1, sb) = segments[m];
-            if sb - sa <= 2.0 * diameter {
+            if sb + (b1 - b0).len() - sa <= 2.0 * diameter {
                 continue;
             }
             #[cfg(test)]
             PREDICATE_CALLS.with(|c| c.set(c.get() + 1));
-            let (distance, at) = segment_distance(a0, a1, b0, b1);
+            let (distance, at) = segment_distance(a0, a1, b0, b1, 2.0 * diameter - (sb - sa));
             if distance < diameter && best.as_ref().is_none_or(|c| distance < c.distance_mm) {
                 best = Some(Contact { first, second, distance_mm: distance, at });
             }
@@ -396,21 +394,15 @@ pub fn lengths_for_cut(points: &[Vec3], cut: f64) -> Option<Vec<f64>> {
     Some(chords.iter().map(|c| c + spare * c / total).collect())
 }
 
-/// A planar wall a cable leans on: the plane through `point`, the cable's own side of it the
-/// one its unit `normal` names — the cable stays where the wall's clearance is zero or above.
-/// The plane's own geometry lives in cad-geom with the kernel's shared maths.
+/// A plane or cylinder. The permitted side has non-negative clearance.
 pub use cad_geom::lean_geom::LeanWall as Wall;
-use cad_geom::lean_geom::normal_turn;
-use cad_geom::lean_geom::{
-    GuideProfile, angle_on, cyl_basis, cyl_point, cyl_tangent, line_param, normal_share, plane_shadow, shadow_dir, slid_off, tangent_shares,
-    turn_share,
-};
+use cad_geom::lean_geom::{GuideProfile, cyl_basis, normal_share, tangent_shares};
 
 /// A shape solved leaning on a wall, and where the cable touches it.
 #[derive(Clone, Debug)]
 pub struct WallShape {
     pub shape: Shape,
-    /// The node held to the plane, and where it is, or `None`: the cable stands clear.
+    /// The touch or supported stretch, or `None` if the cable stands clear.
     pub contact: Option<WallContact>,
 }
 
@@ -461,129 +453,17 @@ pub fn shape_along_guide(
     if !(profile.radius.is_finite() && profile.radius > 0.0) {
         return Err(WallError::Unsupported("a guide's corner radius must be a finite mm above 0"));
     }
-    // Cold, as the wall entry's own free solve: the crossing pattern is the pose's own,
-    // not the chain's (a leaned seed lands the free solve through the wall at places the
-    // cold shape does not cross).
-    let free = shape(anchors, lengths, None, options).map_err(WallError::Free)?;
-    let total: f64 = lengths.iter().sum();
-    let tol = -1e-7 * total.max(1.0);
-    // The deepest crossing on the guide's own surface, and the contiguous run around it.
-    let crossing = |sh: &Shape| -> Option<(usize, usize, f64)> {
-        sh.spans
-            .iter()
-            .enumerate()
-            .flat_map(|(span, sp)| {
-                sp.points
-                    .iter()
-                    .skip(1)
-                    .take(sp.points.len().saturating_sub(2))
-                    .enumerate()
-                    .map(move |(node, p)| (span, node + 1, profile.clearance(*p)))
-            })
-            .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
-            .filter(|&(_, _, depth)| depth < tol)
-    };
-    let Some((deep_span, deep_node, _)) = crossing(&free) else {
-        return Ok(WallShape { shape: free, contact: None });
-    };
-    let run = |sh: &Shape| -> WallOn {
-        let mut first = deep_node;
-        let mut last = deep_node;
-        let points = &sh.spans[deep_span].points;
-        while first > 1 && profile.clearance(points[first - 1]) < tol {
-            first -= 1;
-        }
-        while last + 2 < points.len() && profile.clearance(points[last + 1]) < tol {
-            last += 1;
-        }
-        WallOn { span: deep_span, held: vec![first, last] }
-    };
-    let block = run(&free);
-    let surface = RestingSurface::guide(profile);
-    let interval_gate = -ARC_TOL;
-    if let Some(Interval::Stretch(shape, contact)) = resting_interval_on(anchors, lengths, &surface, seed, &free, &block, interval_gate, options) {
-        return Ok(WallShape { shape, contact: Some(contact) });
+    let surface = Support::Guide(profile);
+    if !profile.join.is_finite()
+        || !profile.centre.is_finite()
+        || !profile.along.is_finite()
+        || (profile.along.len2() - 1.0).abs() > 1e-9
+        || ((profile.join - profile.centre).len() - profile.radius).abs() > 1e-9 * profile.radius
+        || normal_share(profile.join - profile.centre, profile.along).abs() > 1e-9 * profile.radius
+    {
+        return Err(WallError::Unsupported("the guide needs a unit tangent and a perpendicular corner radius"));
     }
-    // The interval collapsed or could not be held: a cable that only touches the guide -
-    // passing over its corner, bowing clear - is the other answer, and for a corner the
-    // cable would rather touch than wrap (a tight corner's bend costs more than the bow).
-    if anchors.len() == 2 && lengths.len() == 1 {
-        let ends = [anchors[0], anchors[1]];
-        // The guide is a solid obstacle: a touch's arcs passing through its corner are a
-        // cut, not a landing's bulge - and the free cable hugs the guide's own boundary
-        // by design, so its dip is no scale here. The tolerance is the fixed one, the
-        // discretisation's own noise alone.
-        let gate = -ARC_TOL;
-        if let Some((t, sh)) = resting_touch(&ends, lengths[0], &surface, gate, options) {
-            let p = (surface.at)(t);
-            let idx = sh.spans[0]
-                .points
-                .iter()
-                .enumerate()
-                .min_by(|a, b| (*a.1 - p).len().partial_cmp(&(*b.1 - p).len()).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            return Ok(WallShape { shape: sh, contact: Some(WallContact { span: 0, first: idx, last: idx }) });
-        }
-    }
-    // The resting interval could not be held: the geometric length budget says whether the
-    // cable could ever lie along this guide - the least the route needs, against what it
-    // has. The least is the reference's own shortest upper route: the chord to the support,
-    // the support's own path, the chord away - its minimum over the two stations, the
-    // golden sections again, pure geometry this time.
-    let at = |t: f64| (surface.at)(t);
-    let t_of = |p: Vec3| (surface.t_of)(p);
-    let a = anchors[0].point;
-    let b = anchors[1].point;
-    // A chord counts only where it clears the guide: a chord cutting the corner is not a
-    // route the cable could take, and the budget would read shorter than the guide's own
-    // geometry demands. The tangent chords (the reference's own departure) clear; the
-    // cutting ones dip - their midpoints say so.
-    let chord_clears = |from: Vec3, to: Vec3| -> bool { profile.segment_clears(from, to, -1e-9) };
-    let needed = |t1: f64, t2: f64| -> f64 {
-        let (p1, p2) = (at(t1), at(t2));
-        if !chord_clears(a, p1) || !chord_clears(p2, b) {
-            return f64::INFINITY;
-        }
-        (p1 - a).len() + (surface.length)(t1, t2) + (b - p2).len()
-    };
-    let t1 = t_of(free.spans[deep_span].points[block.first()]);
-    let t2 = t_of(free.spans[deep_span].points[block.last()]);
-    let width = (t2 - t1).abs().max(1.0);
-    let mut best = (t1, t2, needed(t1, t2));
-    for k in 0..=6 {
-        let w = width * (1.0 - k as f64 / 6.0) / 2.0;
-        let mid = (t1 + t2) / 2.0;
-        let cand = (mid - w.max(0.25), mid + w.max(0.25));
-        let v = needed(cand.0, cand.1);
-        if v < best.2 {
-            best = (cand.0, cand.1, v);
-        }
-    }
-    for _round in 0..16 {
-        let before = (best.0, best.1);
-        for which in 0..2 {
-            let (lo, hi) = if which == 0 { (best.0 - width, best.1) } else { (best.0, best.1 + width) };
-            if !(hi > lo) {
-                continue;
-            }
-            let point = |t: f64| if which == 0 { (t, best.1) } else { (best.0, t) };
-            let (t, v) = golden_least(lo, hi, 1e-4 * width, 30, |t| {
-                let (u, v) = point(t);
-                needed(u, v)
-            });
-            if v < best.2 {
-                best = if which == 0 { (t, best.1, v) } else { (best.0, t, v) };
-            }
-        }
-        if (best.0 - before.0).abs() < 1e-4 * width && (best.1 - before.1).abs() < 1e-4 * width {
-            break;
-        }
-    }
-    if best.2.is_finite() && best.2 > total + 1e-7 * total.max(1.0) {
-        return Err(WallError::Free(ShapeError::TooShort { first: 0, last: 0, deficit_mm: best.2 - total }));
-    }
-    Err(WallError::Unsupported("no resting interval was found on the guide that fits the cable length"))
+    supported(anchors, lengths, seed, surface, options)
 }
 
 /// Solve the cable's shape through `anchors`, holding `lengths` (one a span; across a sliding
@@ -611,7 +491,7 @@ pub fn shape(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, opt
     }
     let runs: Vec<Vec<usize>> = runs.into_iter().filter(|r| r.len() > 1).collect();
     if runs.is_empty() {
-        return solved_free(tied(anchors, lengths, seed, options, None, None));
+        return tied(anchors, lengths, seed, options, None).map(|(shape, _)| shape);
     }
     if lengths.iter().any(|l| !l.is_finite()) || anchors.iter().any(|a| !a.point.is_finite()) {
         return Err(ShapeError::Invalid("anchors and lengths must be finite, lengths not below 0"));
@@ -644,7 +524,7 @@ pub fn shape(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, opt
     // least: golden-section search on the pair's split, each trial a solve with the lengths
     // held, seeded with the best shape so far. The energy is smooth in the split, so the search
     // finds the least, a span pulled straight included.
-    let mut best = solved_free(tied(anchors, &share, seed, options, None, None))?;
+    let (mut best, _) = tied(anchors, &share, seed, options, None)?;
     let mut iterations = best.iterations;
     const GOLD: f64 = 0.618_033_988_749_894_8;
     for _sweep in 0..8 {
@@ -661,7 +541,7 @@ pub fn shape(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, opt
                     let mut ls = share.clone();
                     ls[s] = x;
                     ls[t] = total - x;
-                    let sh = solved_free(tied(anchors, &ls, Some(from), options, None, None)).ok()?;
+                    let (sh, _) = tied(anchors, &ls, Some(from), options, None).ok()?;
                     *count += sh.iterations;
                     Some(sh)
                 };
@@ -711,147 +591,40 @@ pub fn shape(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, opt
     Ok(best)
 }
 
-/// The shape with every span's length held.
-/// How the solve itself came out: the shape (free, or leaning, with its touch), or why the
-/// wall could not be held — a refusal the caller words for its reader, or a lean that did not
-/// settle.
-enum TiedOutcome {
-    Solved(Shape, Option<WallContact>),
-    Refused(&'static str),
-    Unsettled { iterations: usize, residual_mm: f64 },
+/// A guide has a different supporting surface on each side of its corner.
+#[derive(Clone, Copy)]
+enum Support {
+    Wall(Wall),
+    Guide(GuideProfile),
 }
 
-/// A solve without a wall cannot be refused; this is the proof the compiler cannot make, so
-/// the code says it: a refusal here is the solve's own inconsistency, an error, never a
-/// crash.
-fn solved_free(outcome: Result<TiedOutcome, ShapeError>) -> Result<Shape, ShapeError> {
-    match outcome? {
-        TiedOutcome::Solved(shape, _) => Ok(shape),
-        TiedOutcome::Refused(why) => Err(ShapeError::Invalid(why)),
-        TiedOutcome::Unsettled { iterations, residual_mm } => Err(ShapeError::Unsettled { iterations, residual_mm }),
-    }
-}
-
-/// The solve itself: the free shape, or leaning on a wall. With a wall, the free solve runs
-/// first; where it dips under, the dipping node is held to the wall's surface and the solve
-/// runs again — the hold kept only while it pushes, moved where the leaned shape crosses
-/// elsewhere. One solve call site, run once free and at most eight times leaning.
-/// The resting interval on a plane wall: the cable takes the wall from one lift-off point to
-/// another, lying along it. The free arcs land and leave tangentially (their anchors' own
-/// directions along the wall), the wall's own straight path runs between, and the cable's
-/// whole length holds: the length split searched inside, each lift-off point outside — the
-/// golden sections the sliding anchors' sharing already uses, one dimension a lift-off point.
-/// `None` where this is not its case (a rounded wall, a route of more spans than one), and
-/// the caller's own machinery answers.
-///
-/// This is the formulation the node-held chase could not carry: at a stretch's answer every
-/// held node's row is near dependent in the others (the cable tangent to the wall all along),
-/// the KKT singular exactly there. Here the stretch is the wall's own geometry, not a
-/// constraint on it, and the unknowns are two scalar lift-off positions.
-/// The surface a resting interval lies along: its own path walked one way, and its
-/// clearance anywhere. A plane's line, a cylinder's arc, a guide's line-and-corner - the
-/// path's own length between parameters is the surface's own, whatever its parametrisation.
-/// The free arcs' own tolerance against the wall: a fixed mm, the stretch's own
-/// rests-on-the-wall check's own value (0.05) - an order above the discretisation's
-/// measured noise, an order below anything a reader would see, and the same at any cable
-/// length. Not a fraction of the node spacing: a 500 mm cable's spacing would have let
-/// 5.6 mm through, and the reply still called it a contact. Where the resting answer
-/// cannot meet it the pose is refused with its reason, as the dip was refused before.
-const ARC_TOL: f64 = 0.05;
-
-struct RestingSurface {
-    /// Whether the parameter wraps (a cylinder's angle): the block across the branch cut
-    /// reads reversed, and the short way round must be taken.
-    angular: bool,
-    at: Box<dyn Fn(f64) -> Vec3>,
-    dir: Box<dyn Fn(f64) -> Vec3>,
-    t_of: Box<dyn Fn(Vec3) -> f64>,
-    length: Box<dyn Fn(f64, f64) -> f64>,
-    clearance: Box<dyn Fn(Vec3) -> f64>,
-}
-
-impl RestingSurface {
-    /// A plane wall's own line: the chord's shadow through the deepest crossing.
-    fn plane(wall: &Wall, a: Vec3, b: Vec3, deepest: Vec3) -> Option<Self> {
-        let Wall::Plane { point, normal } = *wall else { return None };
-        let along = shadow_dir(b - a, normal)?;
-        let base = plane_shadow(deepest, point, normal);
-        let plane = Wall::Plane { point, normal };
-        Some(RestingSurface {
-            angular: false,
-            at: Box::new(move |t| base + along * t),
-            dir: Box::new(move |_| along),
-            t_of: Box::new(move |p| line_param(base, along, p)),
-            length: Box::new(|t1, t2| t2 - t1),
-            clearance: Box::new(move |p| plane.clearance(p)),
-        })
+impl Support {
+    fn at(self, p: Vec3) -> Wall {
+        match self {
+            Self::Wall(wall) => wall,
+            Self::Guide(profile) => profile.wall_at(p),
+        }
     }
 
-    /// A cylinder's own arc: the angle round its axis through the deepest crossing. The
-    /// angle wraps; the caller takes the short way.
-    fn cylinder(wall: &Wall, deepest: Vec3) -> Option<Self> {
-        let Wall::Cylinder { origin, axis, radius } = *wall else { return None };
-        let (radial, side) = cyl_basis(origin, unit_direction(axis)?, deepest)?;
-        let wall = Wall::Cylinder { origin, axis, radius };
-        Some(RestingSurface {
-            angular: true,
-            at: Box::new(move |t| cyl_point(origin, radial, side, radius, t)),
-            dir: Box::new(move |t| cyl_tangent(radial, side, t)),
-            t_of: Box::new(move |p| angle_on(radial, side, origin, p)),
-            length: Box::new(move |t1, t2| radius * (t2 - t1)),
-            clearance: Box::new(move |p| wall.clearance(p)),
-        })
+    fn clearance(self, p: Vec3) -> f64 {
+        self.at(p).clearance(p)
     }
 
-    /// A guide's own path: the straight support meeting the corner's arc.
-    fn guide(profile: GuideProfile) -> Self {
-        RestingSurface {
-            angular: false,
-            at: Box::new(move |t| profile.point(t)),
-            dir: Box::new(move |t| profile.tangent(t)),
-            t_of: Box::new(move |p| profile.param(p)),
-            length: Box::new(|t1, t2| t2 - t1),
-            clearance: Box::new(move |p| profile.clearance(p)),
+    fn segment_clears(self, a: Vec3, b: Vec3, tol: f64) -> bool {
+        match self {
+            Self::Wall(wall) => wall.segment_clearance(a, b) >= -tol,
+            Self::Guide(profile) => profile.segment_clears(a, b, -tol),
         }
     }
 }
 
-/// A search that narrowed the landing to a touch is distinct from one that
-/// found no candidate at all (`None`). Only a stretch supplies a shape.
-enum Interval {
-    Stretch(Shape, WallContact),
-    Collapsed,
-}
+/// The clearance cap is a backstop, not a budget the solver can spend on a bend.
+const ARC_TOL: f64 = 0.05;
+const NO_STRETCH: &str = "the cable would take the wall along a stretch the hold cannot keep";
+const NO_LANDING: &str = "no resting interval was found on the guide that fits the cable length";
 
-fn resting_interval(
-    anchors: &[ShapeAnchor],
-    lengths: &[f64],
-    wall: &Wall,
-    seed: Option<&Shape>,
-    free: &Shape,
-    block: &WallOn,
-    options: ShapeOptions,
-) -> Option<Interval> {
-    // A wall's own gate: the node spacing's own scale. A landing's bulge sits under it
-    let gate = -ARC_TOL;
-    // The surface by the wall's own variant - a plane's line, a cylinder's arc - the
-    // construction failure (a chord parallel to the wall, an axis of no length) the
-    // answer then and there. (A plane-first try with a fallback never reached the
-    // cylinder: the plane's own None short-circuited the whole dispatch, and the
-    // cylinder's resting was dead code - the review found it.)
-    let (deep_span, deep_node, _) = deepest_crossing(free, wall)?;
-    let deepest = free.spans[deep_span].points[deep_node];
-    let surface = match wall {
-        Wall::Plane { .. } => RestingSurface::plane(wall, anchors[0].point, anchors[1].point, deepest)?,
-        Wall::Cylinder { .. } => RestingSurface::cylinder(wall, deepest)?,
-    };
-    resting_interval_on(anchors, lengths, &surface, seed, free, block, gate, options)
-}
-
-/// The golden-section search's own dance: the least of `f` over `[lo, hi]`, the bracket
-/// narrowing by the golden ratio until `tol` or `steps`, answered as the station and its
-/// value. (The runs' length sharing searches the same way - its own copy predates this
-/// helper, kept as it was.)
+/// The length split at a sliding eye is the only search parameter. Every
+/// evaluation solves the *whole* cable, with the eye at its specified position.
 fn golden_least(mut lo: f64, mut hi: f64, tol: f64, steps: usize, mut f: impl FnMut(f64) -> f64) -> (f64, f64) {
     const GOLD: f64 = 0.618_033_988_749_894_8;
     let (mut x1, mut x2) = (hi - GOLD * (hi - lo), lo + GOLD * (hi - lo));
@@ -875,587 +648,399 @@ fn golden_least(mut lo: f64, mut hi: f64, tol: f64, steps: usize, mut f: impl Fn
     if f1 <= f2 { (x1, f1) } else { (x2, f2) }
 }
 
-/// The touch on a surface: a cable that passes over one point of it and bows clear - for a
-/// wall the cable would rather touch than wrap (a tight corner's bend costs more than the
-/// bow; a shallow dip's ceiling barely engaged). The station searched along the surface, the
-/// length split inside, exactly the interval's own goldens with the wall's own span fallen
-/// away. The arcs must clear the surface everywhere they run - the gate's tolerance reads
-/// the local physics (the node spacing's own scale), passed by the caller.
-fn resting_touch(ends: &[ShapeAnchor; 2], total: f64, surface: &RestingSurface, gate: f64, options: ShapeOptions) -> Option<(f64, Shape)> {
-    let (a, b) = (ends[0].point, ends[1].point);
-    let spacing = total / options.segments.max(1) as f64;
-    let touch = |t: f64| -> Option<Shape> {
-        let p = (surface.at)(t);
-        let anchors3 = [
-            ShapeAnchor { point: a, hold: Hold::Tied, direction: ends[0].direction },
-            ShapeAnchor { point: p, hold: Hold::Tied, direction: None },
-            ShapeAnchor { point: b, hold: Hold::Tied, direction: ends[1].direction },
-        ];
-        let chord1 = (p - a).len();
-        let chord2 = (b - p).len();
-        if chord1 + chord2 > total * (1.0 + 1e-12) {
-            return None;
-        }
-        // The touch's gate is unwindowed: there is no interval to collapse (the window's
-        // own purpose), and a touch's arcs bulge where they will - the bulge through the
-        // wall anywhere is a violation. The tolerance is the same local physics as the
-        // interval's, a shade wider (the touch's arcs approach from farther round).
-        let clears = |sh: &Shape| sh.spans.iter().flat_map(|sp| sp.points.iter()).all(|q| (surface.clearance)(*q) >= gate);
-        let (lo, hi) = (chord1, total - chord2);
-        if !(hi > lo) {
-            return None;
-        }
-        let mut last: Option<Shape> = None;
-        let mut split = |x: f64| {
-            let lengths3 = [x, total - x];
-            match shape(&anchors3, &lengths3, last.as_ref(), options) {
-                Ok(sh) if clears(&sh) => {
-                    last = Some(sh);
-                    last.as_ref().map_or(f64::INFINITY, |sh| sh.energy)
-                }
-                _ => f64::INFINITY,
-            }
-        };
-        let _ = golden_least(lo, hi, 1e-5 * total.max(1.0), 40, &mut split);
-        last.filter(|sh| sh.energy < f64::INFINITY)
-    };
-    // The station's search range: the dip's own width on the surface (the touch lies
-    // where the cable would cross), with room either side.
-    let span = (-gate).max(spacing).max(1.0);
-    let width = 4.0 * span;
-    let mut best: Option<(f64, Shape)> = None;
-    for k in 0..=6 {
-        let t = -width + 2.0 * width * k as f64 / 6.0;
-        if let Some(sh) = touch(t)
-            && best.as_ref().is_none_or(|(_, b): &(f64, Shape)| b.energy > sh.energy)
-        {
-            best = Some((t, sh));
-        }
-    }
-    let (t, seed_shape) = best.as_ref()?;
-    let lo = t - width;
-    let hi = t + width;
-    let (t_new, e_new) = golden_least(lo, hi, 1e-4 * width, 30, |t| touch(t).map_or(f64::INFINITY, |sh| sh.energy));
-    if e_new < seed_shape.energy
-        && let Some(sh) = touch(t_new)
-    {
-        best = Some((t_new, sh));
-    }
-    best
-}
-
-fn resting_interval_on(
-    anchors: &[ShapeAnchor],
-    lengths: &[f64],
-    surface: &RestingSurface,
-    seed: Option<&Shape>,
-    free: &Shape,
-    block: &WallOn,
-    gate: f64,
-    options: ShapeOptions,
-) -> Option<Interval> {
-    if anchors.len() != 2 || lengths.len() != 1 {
-        return None;
-    }
-    let (a, b, total) = (anchors[0].point, anchors[1].point, lengths[0]);
-    let at = |t: f64| (surface.at)(t);
-    let dir = |t: f64| (surface.dir)(t);
-    let t_of = |p: Vec3| (surface.t_of)(p);
-    let mut t1 = t_of(free.spans[block.span].points[block.first()]);
-    let mut t2 = t_of(free.spans[block.span].points[block.last()]);
-    // A cylinder's angle wraps: a block across the branch cut reads reversed. The wrap
-    // taken is the short way - the block's own arc, not its complement round the cylinder.
-    // A plane's line does not wrap: its distance is its own, however far apart.
-    if surface.angular {
-        while t2 < t1 - std::f64::consts::PI {
-            t2 += std::f64::consts::TAU;
-        }
-        while t2 > t1 + std::f64::consts::PI {
-            t2 -= std::f64::consts::TAU;
-        }
-        // The cable travels the block from its first crossing to its last: a cylinder's
-        // angle runs either way with its axis, and the axis is the caller's to write -
-        // the run's own order is the answer's, not the axis's.
-        if t2 < t1 {
-            std::mem::swap(&mut t1, &mut t2);
-        }
-    }
-    // The block's own extent on the wall's line: the gate's window, where the interval
-    // could be - a collapsed candidate droops through it, a true interval's arcs clear it.
-    // The gate's tolerance reads the local physics, not the cable's total length: a
-    // quarter of the dip the wall is answering (a collapse's droop follows the free dip
-    // itself, far past a quarter; a landing's bulge sits far under it), plus a quarter of
-    // the node spacing (the discretisation's own noise). Both scale with the geometry, so
-    // the gate's answer is the same at any scale - the scale record's own counterexample
-    // taught it.
-    if t2 <= t1 + 1e-6 {
-        return None;
-    }
-    let width = t2 - t1;
-
-    // The search's own warm chain: each trial's 3-span solve seeded with the last feasible
-    // one, across stations and splits alike - a cold solve lands in the hanging basin (the
-    // wall-blind minimum, its excess dipped through the wall), and the strict gate refuses
-    // what a warm start answers standing. The chain starts from the caller's seed where one
-    // came: the previous pose's own answer, the motion's continuity.
-    let mut last: Option<Shape> = seed.cloned();
-    // The energy at a pair of lift-off points: the wall's own path between, the length split
-    // searched inside. `INFINITY` where the arcs cannot reach, dip under, or no split settles.
-    //
-    // A shape counts only where its free arcs stand clear of the wall along the interval's
-    // own extent: without this gate the least energy is the interval collapsed away - the
-    // free shape's own route, wall or no wall. The arcs' nodes beyond the interval (towards
-    // the anchors, which the fixture may sit under the wall's plane) are not the interval's
-    // business; the wall's own span is not gated either - it is the contact, its micro-sag
-    // the solve's own fidelity at the wall's tightness.
-    let mut evaluate = |t1: f64, t2: f64| -> f64 {
-        let (p1, p2) = (at(t1), at(t2));
-        let wall_len = (surface.length)(t1, t2);
-        // An interval of less than a node's spacing is a touch - the touch's own
-        // machinery answers it, and the golden's refinement is not the one to collapse
-        // into it (it did, at the strict gate: the energy of a collapsed pair reads low,
-        // a free route with a point on the wall).
-        if wall_len < total / options.segments.max(1) as f64 {
-            return f64::INFINITY;
-        }
-        let free_len = total - wall_len;
-        let chord1 = (p1 - a).len();
-        let chord2 = (b - p2).len();
-        if chord1 + chord2 > free_len * (1.0 + 1e-12) {
-            return f64::INFINITY;
-        }
-        let anchors3 = [
-            ShapeAnchor { point: a, hold: Hold::Tied, direction: anchors[0].direction },
-            ShapeAnchor { point: p1, hold: Hold::Tied, direction: Some(dir(t1)) },
-            ShapeAnchor { point: p2, hold: Hold::Tied, direction: Some(dir(t2)) },
-            ShapeAnchor { point: b, hold: Hold::Tied, direction: anchors[1].direction },
-        ];
-        let (lo, hi) = (chord1, free_len - chord2);
-        if !(hi - lo > 1e-9 * free_len.max(1.0)) {
-            return f64::INFINITY;
-        }
-        // Each trial seeded with the search's warm chain (the outer `last`): the split's
-        // neighbours are close, and so are the golden's stations.
-        let mut split = |x: f64| {
-            let lengths3 = [x, wall_len, free_len - x];
-            // Every free-arc node, wherever it runs: a droop outside the crossing block is
-            // still a droop (the window that once exempted it taught the scale record its
-            // lesson).
-            let worst_of = |sh: &Shape| {
-                [0, 2]
-                    .iter()
-                    .flat_map(|&i| sh.spans.get(i))
-                    .flat_map(|sp| sp.points.iter())
-                    .map(|p| (surface.clearance)(*p))
-                    .fold(f64::INFINITY, f64::min)
-            };
-            // The gate as a penalty, not a wall: an arc that dips past the tolerance reads
-            // its energy plus the dip, scaled to dominate - the golden descends the
-            // penalty to a feasible pair first and the energy within it after (the strict
-            // gate taught this: the feasible pair sits a stone's throw from the least
-            // infeasible one, and the INF the gate once returned kept the search from
-            // ever taking the step).
-            const PENALTY: f64 = 1e6;
-            match shape(&anchors3, &lengths3, last.as_ref(), options) {
-                Ok(sh) => {
-                    let worst = worst_of(&sh);
-                    if worst >= gate {
-                        last = Some(sh);
-                        last.as_ref().map_or(f64::INFINITY, |sh| sh.energy)
-                    } else {
-                        sh.energy + PENALTY * (gate - worst)
-                    }
-                }
-                _ => f64::INFINITY,
-            }
-        };
-        golden_least(lo, hi, 1e-5 * free_len.max(1.0), 40, &mut split).1
-    };
-
-    // Each lift-off point in turn, golden: the pair with the least energy.
-    const GOLD: f64 = 0.618_033_988_749_894_8;
-    // The first feasible pair. The block's own ends first; a wrap's solved contact reaches
-    // past them (widen), a plane's shallow dip rests inside them (narrow, towards the
-    // deepest crossing) - whichever side the answer lies, a few steps find a start.
-    let mut best = (t1, t2, evaluate(t1, t2));
-    // The first anchor's own station on the surface: an eye placed on the support itself
-    // rests from where it stands - the contact reaching back to the cable's own start.
-    let t_a = t_of(a);
-    if best.2.is_infinite() {
-        // A hair past the anchor's station: the span from the anchor to the first station
-        // is real, not a coincident pair the solve cannot carry.
-        best = (t_a + 0.25, t2, evaluate(t_a + 0.25, t2));
-    }
-    let mid = (t1 + t2) / 2.0;
-    for k in 0..=6 {
-        if !best.2.is_infinite() {
-            break;
-        }
-        let w = width * (1.0 - k as f64 / 6.0) / 2.0;
-        let (w1, w2) = (mid - w.max(0.25), mid + w.max(0.25));
-        best = (w1, w2, evaluate(w1, w2));
-    }
-    for k in 1..=4 {
-        if !best.2.is_infinite() {
-            break;
-        }
-        let (w1, w2) = (t1 - width * 0.5 * k as f64, t2 + width * 0.5 * k as f64);
-        best = (w1, w2, evaluate(w1, w2));
-    }
-    if best.2.is_infinite() {
-        return None;
-    }
-    let bound = 2.0 * width + 5.0;
-    for _round in 0..24 {
-        let before = (best.0, best.1);
-        for which in 0..2 {
-            let (lo, hi) = if which == 0 { (best.0.min(t_a) - bound, best.1 - 1e-3) } else { (best.0 + 1e-3, best.1 + bound) };
-            if !(hi > lo) {
-                continue;
-            }
-            let point = |t: f64| if which == 0 { (t, best.1) } else { (best.0, t) };
-            let (t, f) = golden_least(lo, hi, 1e-4 * width.max(1.0), 40, |t| {
-                let (u, v) = point(t);
-                evaluate(u, v)
-            });
-            if f < best.2 {
-                best = if which == 0 { (t, best.1, f) } else { (best.0, t, f) };
-            }
-        }
-        if (best.0 - before.0).abs() < 1e-4 * width.max(1.0) && (best.1 - before.1).abs() < 1e-4 * width.max(1.0) {
-            break;
-        }
-    }
-    if best.2.is_infinite() {
-        return None;
-    }
-    // The best pair's own shape, seeded through the split's search once more, and the answer
-    // assembled back into the route's own single span.
-    let (p1, p2) = (at(best.0), at(best.1));
-    let wall_len = (surface.length)(best.0, best.1);
-    // An interval narrower than half a millimetre is a touch in disguise - the free arcs'
-    // least-energy landing, the wall barely taken - and the touch is the chase's own case,
-    // answered there. Not an interval pretending to be one.
-    if wall_len < 0.5 {
-        return Some(Interval::Collapsed);
-    }
-    let free_len = total - wall_len;
-    let anchors3 = [
-        ShapeAnchor { point: a, hold: Hold::Tied, direction: anchors[0].direction },
-        ShapeAnchor { point: p1, hold: Hold::Tied, direction: Some(dir(best.0)) },
-        ShapeAnchor { point: p2, hold: Hold::Tied, direction: Some(dir(best.1)) },
-        ShapeAnchor { point: b, hold: Hold::Tied, direction: anchors[1].direction },
-    ];
-    let mut lo = (p1 - a).len();
-    let mut hi = free_len - (b - p2).len();
-    if !(hi > lo) {
-        return None;
-    }
-    let mut best_shape: Option<Shape> = None;
-    let mut x1 = hi - GOLD * (hi - lo);
-    let mut x2 = lo + GOLD * (hi - lo);
-    // The rebuild seeds from the search's own last feasible shape: a cold solve lands in
-    // the hanging basin (the wall-blind minimum, its excess dipped through the wall), and
-    // the gate would refuse what the search had just found a standing answer for.
-    let seed_shape = last.clone();
-    let tried = |x: f64| -> Option<Shape> {
-        let lengths3 = [x, wall_len, free_len - x];
-        let clears =
-            |sh: &Shape| [0, 2].iter().flat_map(|&i| sh.spans.get(i)).flat_map(|sp| sp.points.iter()).all(|p| (surface.clearance)(*p) >= gate);
-        shape(&anchors3, &lengths3, seed_shape.as_ref(), options).ok().filter(clears)
-    };
-    let mut s1 = tried(x1);
-    let mut s2 = tried(x2);
-    for _ in 0..40 {
-        if hi - lo <= 1e-5 * free_len.max(1.0) {
-            break;
-        }
-        let (e1, e2) = (s1.as_ref().map_or(f64::INFINITY, |sh| sh.energy), s2.as_ref().map_or(f64::INFINITY, |sh| sh.energy));
-        if e1 <= e2 {
-            hi = x2;
-            (x2, s2) = (x1, s1.take());
-            x1 = hi - GOLD * (hi - lo);
-            s1 = tried(x1);
-        } else {
-            lo = x1;
-            (x1, s1) = (x2, s2.take());
-            x2 = lo + GOLD * (hi - lo);
-            s2 = tried(x2);
-        }
-    }
-    for sh in [s1, s2].into_iter().flatten() {
-        if best_shape.as_ref().map_or(f64::INFINITY, |b: &Shape| b.energy) >= sh.energy {
-            best_shape = Some(sh);
-        }
-    }
-    let sh = best_shape?;
-    let spacing = total / options.segments.max(1) as f64;
-
-    // The three spans back into one: the free arc, the wall's own path, the free arc, the
-    // joints shared. The wall's own path is not the middle span's solved nodes - it is the
-    // surface's exact geometry, sampled at the spacing (a curved wall's solved span sags a
-    // discretisation's own depth inside it; the surface's samples do not). The contact is
-    // the wall's own path, from the first lift-off point to the last.
-    let (f1, _, f2) = (&sh.spans[0], &sh.spans[1], &sh.spans[2]);
-    let steps = ((surface.length)(best.0, best.1) / spacing).ceil().max(1.0) as usize;
-    let path: Vec<Vec3> = (0..=steps).map(|i| (surface.at)(best.0 + (best.1 - best.0) * i as f64 / steps as f64)).collect();
-    let mut points = f1.points.clone();
-    points.pop();
-    points.extend_from_slice(&path);
-    points.pop();
-    points.extend_from_slice(&f2.points);
-    let first = f1.points.len() - 1;
-    let last = first + path.len() - 1;
-    let span = SpanShape::from_points(total, points)?;
-    Some(Interval::Stretch(
-        Shape { spans: vec![span], energy: sh.energy, iterations: sh.iterations, taut: sh.taut },
-        WallContact { span: block.span, first, last },
-    ))
-}
-
+/// Solve one active set. Only true anchor directions are fixed. With one
+/// closure per span and only normal reactions, the force across a held node
+/// changes by λ n, so both tangential components agree at each lift-off. No
+/// extra tangent row can supply an unreported couple or a pulling reaction.
 fn tied(
     anchors: &[ShapeAnchor],
     lengths: &[f64],
     seed: Option<&Shape>,
     options: ShapeOptions,
-    wall: Option<&Wall>,
-    free: Option<Shape>,
-) -> Result<TiedOutcome, ShapeError> {
-    // The wall, read once, its own measure canonical (the caller, `shape_with_wall`, has
-    // already read it so); the hold, when there is one: the wall it leans on and the nodes it
-    // holds, together — a hold without a wall cannot exist. The held set starts as the
-    // deepest crossing alone and grows only where the solve dips still: a touch stays one
-    // node, a stretch the cable lies along holds its ends and wherever it would dip between
-    // them — never the whole stretch, which the solve could not carry.
-    let wall = wall.cloned();
-    let mut held: Option<(Wall, WallOn)> = None;
-    // The wall's own measure of a crossing: a node under the surface by more than rounding.
-    let length = cable_scale(lengths);
-    let tol = -1e-7 * length;
-    // The multiplier prices clearance (mm) in bending energy (1/mm).
-    // Treat λL² ≤ 1e-9 as non-pulling at any cable scale.
-    let pull = 1e-9 / (length * length);
-    // A free shape given in (already solved, sliding anchors' lengths shared out): where it
-    // dips under the wall, hold the dipping node; where it does not, it stands as it is.
-    if let (Some(wall), Some(given)) = (&wall, &free) {
-        held = deepest_crossing(given, wall).filter(|&(_, _, depth)| depth < tol).map(|(span, node, _)| (*wall, WallOn { span, held: vec![node] }));
-        if held.is_none() {
-            return Ok(TiedOutcome::Solved(given.clone(), None));
-        }
-    }
-    let mut free = free;
-    // The crossing block of the free solve: the one stretch the cable would take, the
-    // boundary between growing the hold and a second place.
-    let block = match (&wall, &free) {
-        (Some(wall), Some(free)) => crossing_run(free, wall, tol),
-        _ => None,
-    };
-    let mut touch_crosses = false;
-    for round in 0..48 {
-        let seed = free.as_ref().or(seed);
-        let problem = match Problem::new(anchors, lengths, seed, options, held.clone()) {
-            Ok(problem) => problem,
-            // A wall the free solve could take is the design's own doing, not the pose's.
-            Err(ShapeError::Invalid(why)) if free.is_some() => return Ok(TiedOutcome::Refused(why)),
-            Err(e) => return Err(e),
-        };
-        let mut state = problem.start(seed);
-        let solved = match problem.solve(&mut state, options.max_iterations) {
-            Ok(iterations) => problem.shape(&state, iterations),
-            Err(ShapeError::Unsettled { iterations, residual_mm }) if free.is_some() => {
-                // Never read a shape or reactions from the unfinished iterate. Try
-                // the independent interval solve, then the block's ends if different.
-                if let (Some((wall, on)), Some(free), Some(run)) = (&held, &free, &block) {
-                    match resting_interval(anchors, lengths, wall, seed, free, run, options) {
-                        Some(Interval::Stretch(shape, contact)) => return Ok(TiedOutcome::Solved(shape, Some(contact))),
-                        _ if (run.first(), run.last()) != (on.first(), on.last()) => {
-                            held = Some((*wall, run.clone()));
-                            continue;
-                        }
-                        // The settled touch still crossed the wall, yet the search
-                        // narrowed the interval below the minimum stretch width.
-                        Some(Interval::Collapsed) if touch_crosses => {
-                            return Ok(TiedOutcome::Refused("the cable would take the wall along a stretch the hold cannot keep"));
-                        }
-                        _ => {}
-                    }
-                }
-                return Ok(TiedOutcome::Unsettled { iterations, residual_mm });
-            }
-            Err(e) => return Err(e),
-        };
-        if free.is_none() {
-            // The free solve: where it dips under the wall, hold the dipping node there.
-            match &wall {
-                None => return Ok(TiedOutcome::Solved(solved, None)),
-                Some(wall) => {
-                    held = deepest_crossing(&solved, wall)
-                        .filter(|&(_, _, depth)| depth < tol)
-                        .map(|(span, node, _)| (*wall, WallOn { span, held: vec![node] }));
-                    if held.is_none() {
-                        return Ok(TiedOutcome::Solved(solved, None));
-                    }
-                    free = Some(solved);
-                }
-            }
-        } else {
-            // A lean. The wall pushes the cable to its own side at every held node: an end
-            // that pulls lets go, and a middle hold that pulls would have the cable leave
-            // the wall inside the stretch — two touches, not one.
-            let (wall, on) = match &held {
-                Some((wall, on)) => (*wall, on.clone()),
-                None => return Ok(TiedOutcome::Refused("a lean without a wall")),
-            };
-            // Every hold that pulls lets go — an end or the middle alike: the cable would
-            // leave the wall there. A hold that comes back after letting go is the stretch
-            // the solve cannot settle, caught by the round bound below.
-            // The worst puller lets go, one a round - a pair that both pulls (the block's
-            // ends over-held past the true lift-off) shrinks inward towards the answer.
-            let worst = state.reaction[..on.held.len()]
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-                .filter(|&(_, r)| *r > pull)
-                .map(|(idx, _)| idx);
-            if let Some(idx) = worst
-                && on.held.len() > 1
-            {
-                let mut held_set = on.held.clone();
-                held_set.remove(idx);
-                held = Some((wall, WallOn { span: on.span, held: held_set }));
-                continue;
-            }
-            if worst.is_some() {
-                return Ok(TiedOutcome::Refused("the wall's hold on the cable would pull it onto the wall"));
-            }
-            // Where the cable still dips: within the stretch it is held there too; beside it
-            // the stretch grows; away from it, it is a second place, more than one contact.
-            let dipper = deepest_crossing(&solved, &wall).filter(|&(_, _, depth)| depth < tol);
-            match dipper {
-                Some((span, node, _))
-                    if span == on.span && block.as_ref().is_some_and(|b| b.span == span && node >= b.first() && node <= b.last()) =>
-                {
-                    touch_crosses |= !on.is_stretch();
-                    // A chase that runs past its patience is the deep stretch's own answer:
-                    // the cable lies along the wall between the crossing block's ends — hold
-                    // those, not one dipper more.
-                    if round >= 12
-                        && let Some(run) = &block
-                        // Only when the block's ends are not already the hold - the same
-                        // set rebuilt from the same seed answers the same, and the rounds
-                        // between would only spend the budget (the review found the
-                        // repeat).
-                        && (run.first(), run.last()) != (on.first(), on.last())
-                    {
-                        held = Some((wall, run.clone()));
-                        continue;
-                    }
-                    let mut held_set = on.held.clone();
-                    if !held_set.contains(&node) {
-                        held_set.push(node);
-                        held_set.sort_unstable();
-                        held = Some((wall, WallOn { span: on.span, held: held_set }));
-                        continue;
-                    }
-                    // The dipper is already held and still dips: the hold cannot keep it up.
-                    return Ok(TiedOutcome::Refused("the cable would take the wall along a stretch the hold cannot keep"));
-                }
-                Some(_) => {
-                    // Two crossings at once are one stretch the cable would take - the
-                    // resting interval's own block spans them both, and its formulation
-                    // answers what the node-held chase cannot carry. (The strict gate
-                    // taught this: a pose seeded from the last one's wrap reads its
-                    // through-wall continuation as two crossings, and the refusal let the
-                    // same pose answer two ways, cold and seeded.)
-                    if let Some(free_ref) = free.as_ref()
-                        && let Some(block_ref) = block.as_ref()
-                        && let Some(Interval::Stretch(rested, contact)) =
-                            resting_interval(anchors, lengths, &wall, seed, free_ref, block_ref, options)
-                    {
-                        return Ok(TiedOutcome::Solved(rested, Some(contact)));
-                    }
-                    return Ok(TiedOutcome::Refused("the cable would take the wall at more than one place at once"));
-                }
-                None => {
-                    // Stable: the hold keeps the whole cable off the wall. The touch, read
-                    // with a check: nothing here should be able to crash.
-                    let empty = Vec::new();
-                    let points = solved.spans.get(on.span).map(|sp| &sp.points).unwrap_or(&empty);
-                    return match (points.get(on.first()), points.get(on.last())) {
-                        (Some(from), Some(to)) => {
-                            // A stretch the hold keeps may bow off the wall's own plane -
-                            // the sparse hold leaves its middle free, and a bow either way
-                            // is an equilibrium the chase can sit in. It is not the least
-                            // one: the resting interval's planar decomposition is, and the
-                            // energy says which. (The bow record taught this: a seeded
-                            // motion jumping between bowed and planar answers, each pose's
-                            // a valid equilibrium, none of them the minimum.)
-                            let spacing = lengths.iter().sum::<f64>() / options.segments.max(1) as f64;
-                            let bowed = on.is_stretch()
-                                && (*to - *from).len() > 1e-9
-                                && points[on.first()..=on.last()].iter().any(|p| line_point_distance(*from, *to - *from, *p) > spacing);
-                            if bowed
-                                && let Some(free_ref) = free.as_ref()
-                                && let Some(block_ref) = block.as_ref()
-                                && let Some(Interval::Stretch(rested, contact)) =
-                                    resting_interval(anchors, lengths, &wall, seed, free_ref, block_ref, options)
-                                && rested.energy < solved.energy
-                            {
-                                return Ok(TiedOutcome::Solved(rested, Some(contact)));
-                            }
-                            Ok(TiedOutcome::Solved(solved, Some(WallContact { span: on.span, first: on.first(), last: on.last() })))
-                        }
-                        _ => Ok(TiedOutcome::Refused("the touch is not on the cable")),
-                    };
-                }
-            }
-        }
-    }
-    // The chase has run out of rounds: before refusing, the stretch's own resting answer -
-    // the wall's path between two lift-off points, a formulation the node-held set cannot
-    // carry (its rows near dependent at the answer) but this can.
-    if let (Some(wall), Some(free), Some(block)) = (&wall, &free, &block)
-        && let Some(Interval::Stretch(shape, contact)) = resting_interval(anchors, lengths, wall, seed, free, block, options)
-    {
-        return Ok(TiedOutcome::Solved(shape, Some(contact)));
-    }
-    Ok(TiedOutcome::Refused("the cable would take the wall along a stretch the hold cannot keep"))
+    wall: Option<(Support, WallOn)>,
+) -> Result<(Shape, Vec<f64>), ShapeError> {
+    let problem = Problem::new(anchors, lengths, seed, options, wall)?;
+    let mut state = problem.start(seed);
+    let iterations = problem.solve(&mut state, options.max_iterations)?;
+    Ok((problem.shape(&state, iterations), state.reaction))
 }
 
-/// The cable's deepest crossing of the wall, as (span, node, clearance below it): the least of
-/// every interior node's clearance. Anchor positions are not the cable's to move: a crossing
-/// at an anchor is an input the wall asks of the design itself.
-fn deepest_crossing(shape: &Shape, wall: &Wall) -> Option<(usize, usize, f64)> {
+fn deepest_crossing(shape: &Shape, surface: Support) -> Option<(usize, usize, f64)> {
     shape
         .spans
         .iter()
         .enumerate()
         .flat_map(|(span, s)| {
-            s.points.iter().enumerate().skip(1).take(s.points.len().saturating_sub(2)).map(move |(node, p)| (span, node, wall.clearance(*p)))
+            s.points.iter().enumerate().skip(1).take(s.points.len().saturating_sub(2)).map(move |(node, p)| (span, node, surface.clearance(*p)))
         })
-        .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+        .min_by(|a, b| a.2.total_cmp(&b.2))
 }
 
-/// The run of crossing nodes that contains the deepest crossing: every interior node under
-/// the wall by more than `tol`, taken as one contiguous run. A single crossing node is a run
-/// of one — today's touch.
-fn crossing_run(shape: &Shape, wall: &Wall, tol: f64) -> Option<WallOn> {
-    let deepest = deepest_crossing(shape, wall)?;
-    if deepest.2 >= tol {
+fn supported(
+    anchors: &[ShapeAnchor],
+    lengths: &[f64],
+    seed: Option<&Shape>,
+    surface: Support,
+    options: ShapeOptions,
+) -> Result<WallShape, WallError> {
+    let tol = (1e-9 * cable_scale(lengths)).min(ARC_TOL);
+    if anchors.iter().any(|a| surface.clearance(a.point) < -tol) {
+        return Err(WallError::Unsupported("the wall passes through an anchor: the clamp is not the cable's to move"));
+    }
+    // A distant wall must not change the installation, even at a symmetric pose.
+    let free = shape(anchors, lengths, seed, options).map_err(WallError::Free)?;
+    if let Support::Wall(wall @ Wall::Cylinder { .. }) = surface
+        && let Some(prev) = seed.filter(|p| p.spans.len() == free.spans.len())
+    {
+        for (was, now) in prev.spans.iter().zip(&free.spans) {
+            // Close the contour along the two anchor motions. Unloading
+            // the cable must not unwind a turn, even if it now stands clear.
+            let mut contour = was.points.clone();
+            contour.extend(now.points.iter().rev().copied());
+            if let Some(p) = contour.first().copied() {
+                contour.push(p);
+            }
+            if wall.wrap_angle(&contour).is_some_and(|a| a.abs() > std::f64::consts::PI) {
+                return Err(WallError::Unsupported("the cable cannot keep its wrap on this side of the wall"));
+            }
+        }
+    }
+    if deepest_crossing(&free, surface).is_none_or(|(_, _, gap)| gap >= -tol) {
+        return checked(free, None, surface, tol);
+    }
+    if let [_, inside @ .., _] = anchors
+        && inside.iter().any(|a| a.hold == Hold::Sliding)
+    {
+        let [a, ring, b] = anchors else {
+            return Err(WallError::Unsupported("a lean through a sliding anchor and other interior anchors is not solved yet"));
+        };
+        let total = lengths.iter().sum::<f64>();
+        let reach = |from: Vec3, to: Vec3| match surface {
+            Support::Guide(profile) => profile.shortest_length(from, to).unwrap_or((to - from).len()),
+            _ => (to - from).len(),
+        };
+        let lo = reach(a.point, ring.point);
+        let hi = total - reach(ring.point, b.point);
+        if lo > hi + tol {
+            return Err(WallError::Free(ShapeError::TooShort { first: 0, last: 1, deficit_mm: lo - hi }));
+        }
+        let shared = free.spans.iter().map(|sp| sp.length_mm).collect::<Vec<_>>();
+        let mut best = lean(anchors, &shared, free.clone(), surface, options, seed);
+        if hi > lo {
+            let mut samples = Vec::new();
+            let mut trial = |x: f64| {
+                let split = [x, total - x];
+                let Ok((start, _)) = tied(anchors, &split, Some(&free), options, None) else { return f64::INFINITY };
+                let Ok(solved) = lean(anchors, &split, start, surface, options, None) else { return f64::INFINITY };
+                let energy = solved.shape.energy;
+                samples.push(x);
+                if !best.as_ref().is_ok_and(|old| old.shape.energy <= energy) {
+                    best = Ok(solved);
+                }
+                energy
+            };
+            trial(lo);
+            trial(hi);
+            let resolution = 1e-5 * total;
+            golden_least(lo, hi, resolution, 40, trial);
+            // A computed minimum at the edge of a failed trial is not a
+            // resting split. Require a resolved bracket or an actual end.
+            if let Ok(solution) = &best {
+                let x = solution.shape.spans[0].length_mm;
+                let bracketed = |dir: f64| samples.iter().any(|&t| (t - x) * dir > 0.0 && (t - x).abs() <= resolution);
+                if (x > lo + tol && !bracketed(-1.0)) || (x < hi - tol && !bracketed(1.0)) {
+                    return Err(WallError::Unsupported("no resting length split was found through the sliding anchor"));
+                }
+            }
+        }
+        if matches!(best, Err(WallError::Free(ShapeError::TooShort { .. }))) {
+            // The deficit of one trial share is not a shortage of the pool.
+            return Err(WallError::Unsupported(NO_LANDING));
+        }
+        return best;
+    }
+    lean(anchors, lengths, free, surface, options, seed)
+}
+
+/// Pins (and clamps along the chord) leave a whole neutral mode: rotating
+/// the bow about the chord preserves every length, direction and turn. At a
+/// plane, start the active solve with that rotation instead of compressing
+/// the bow into an unstable, higher-energy planar elastica. Newton still
+/// verifies the resulting contact, including any other nodes it may block.
+fn turn_bow(anchors: &[ShapeAnchor], sp: &mut SpanShape, wall: Wall, node: usize) -> Option<()> {
+    let ([a, b], Wall::Plane { normal, .. }) = (anchors, wall) else { return None };
+    let axis = unit_direction(b.point - a.point)?;
+    if anchors.iter().filter_map(|a| a.direction.and_then(unit_direction)).any(|d| (d - axis).len().min((d + axis).len()) > 1e-12) {
         return None;
     }
-    let span = deepest.0;
-    let points = &shape.spans[span].points;
-    let under = |node: usize| points.get(node).is_some_and(|p| wall.clearance(*p) < tol);
-    let mut first = deepest.1;
-    while first > 1 && under(first - 1) {
-        first -= 1;
+    let p = sp.points[node];
+    let (radial, _) = cyl_basis(a.point, axis, p)?;
+    let (up, side) = cyl_basis(Vec3::ZERO, axis, normal)?;
+    let height = normal_share(p - a.point, radial);
+    let cosine = -wall.clearance(p - radial * height) / (height * normal_share(up, normal));
+    if !(-1.0..=1.0).contains(&cosine) {
+        return None;
     }
-    let mut last = deepest.1;
-    while last + 2 < points.len() && under(last + 1) {
-        last += 1;
+    let sine = (1.0 - cosine * cosine).sqrt().copysign(normal_share(side, radial));
+    let turn = minimal_rotation(radial, up * cosine + side * sine);
+    for t in &mut sp.tangents {
+        *t = turn(*t);
     }
-    Some(WallOn { span, held: vec![first, last] })
+    Some(())
+}
+
+/// Active-set Newton on the original mesh. Follow the last settled shape
+/// when a node enters or leaves the set: the same set on a new branch need
+/// not answer the same way. There is no nested search over fictitious clamps.
+fn lean(
+    anchors: &[ShapeAnchor],
+    lengths: &[f64],
+    mut current: Shape,
+    surface: Support,
+    options: ShapeOptions,
+    seed: Option<&Shape>,
+) -> Result<WallShape, WallError> {
+    let tol = (1e-9 * cable_scale(lengths)).min(ARC_TOL);
+    let Some((span, node, _)) = deepest_crossing(&current, surface).filter(|x| x.2 < -tol) else {
+        return checked(current, None, surface, tol);
+    };
+    let cable = &current.spans[span];
+    let mut held = vec![node];
+    let mut winding = None;
+    // The free solve tells us whether and where to constrain the rod, but
+    // can flatten away the side on which it was installed. For the first
+    // constrained step transport the original seed, on the same mesh.
+    let mut initial = seed
+        .filter(|sh| sh.spans.len() == current.spans.len() && sh.spans.iter().zip(&current.spans).all(|(a, b)| a.tangents.len() == b.tangents.len()));
+    match surface {
+        Support::Wall(wall @ Wall::Cylinder { .. }) => {
+            // The other way round a cylinder is not the installed cable. Even
+            // without clamped directions the tangent–arc–tangent bound applies.
+            if wall.wrap_length(&cable.points).is_some_and(|min| min > cable.length_mm + tol) {
+                return Err(WallError::Unsupported("the cable cannot wrap this side of the wall at its held length"));
+            }
+            winding = wall.wrap_angle(&cable.points);
+        }
+        Support::Guide(profile) => {
+            let a = anchors[span].point;
+            let b = anchors[span + 1].point;
+            if let Some(min) = profile.shortest_length(a, b) {
+                if min > cable.length_mm + tol {
+                    return Err(WallError::Free(ShapeError::TooShort { first: span, last: span, deficit_mm: min - cable.length_mm }));
+                }
+                // Near the taut limit the deepest node of the free bow can be
+                // unreachable. Start halfway between the two tangent stations;
+                // this is an initial index only, never a prescribed landing.
+                let h = cable.length_mm / cable.tangents.len() as f64;
+                if cable.length_mm - min < h {
+                    let leg = |p: Vec3| ((p - profile.centre).len2() - profile.radius * profile.radius).max(0.0).sqrt();
+                    let i = ((cable.length_mm + leg(a) - leg(b)) / (2.0 * h)).round() as usize;
+                    if i > 0 && i < cable.tangents.len() {
+                        held[0] = i;
+                    }
+                }
+            }
+        }
+        Support::Wall(wall) => {
+            if turn_bow(anchors, &mut current.spans[span], wall, node).is_some() {
+                initial = None;
+            }
+        }
+    }
+    if current.spans[span].pulled_straight() {
+        return Err(WallError::Unsupported("the wall meets a span pulled straight"));
+    }
+    // A clamp's first step is fixed. No active set can move it.
+    let points = &current.spans[span].points;
+    if (anchors[span].direction.is_some() && surface.clearance(points[1]) < -tol)
+        || (anchors[span + 1].direction.is_some() && surface.clearance(points[points.len() - 2]) < -tol)
+    {
+        return Err(WallError::Unsupported(if matches!(surface, Support::Guide(_)) { NO_LANDING } else { NO_STRETCH }));
+    }
+    let pull = 1e-9 / cable_scale(lengths).det_powi(2);
+    let mut steps = current.iterations;
+    let mut shift = 0.0;
+    let mut previous = None;
+    for _ in 0..48 {
+        let on = WallOn { span, held: held.clone(), shift };
+        let start = initial.take().unwrap_or(&current);
+        let (next, reactions) = tied(anchors, lengths, Some(start), options, Some((surface, on))).map_err(|err| match err {
+            ShapeError::Unsettled { iterations, residual_mm } => WallError::Unsettled { iterations, residual_mm },
+            other => WallError::Free(other),
+        })?;
+        steps += next.iterations;
+        current = next;
+        if let Some((idx, _)) = reactions.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).filter(|(_, r)| **r > pull) {
+            held.remove(idx);
+            if held.is_empty() {
+                return Err(WallError::Unsupported("the wall's hold on the cable would pull it onto the wall"));
+            }
+            continue;
+        }
+        if let Some((s, k, _)) = deepest_crossing(&current, surface).filter(|x| x.2 < -tol) {
+            if s != span {
+                return Err(WallError::Unsupported("the cable would take the wall at more than one place at once"));
+            }
+            let Err(idx) = held.binary_search(&k) else { return Err(WallError::Unsupported(NO_STRETCH)) };
+            held.insert(idx, k);
+            shift = 0.0;
+            previous = None;
+            continue;
+        }
+        if let (Some(before), Support::Wall(wall)) = (winding, surface)
+            && !wall.wrap_angle(&current.spans[span].points).is_some_and(|after| (after - before).abs() < std::f64::consts::PI)
+        {
+            return Err(WallError::Unsupported("the cable cannot keep its wrap on this side of the wall"));
+        }
+        // At a single rounded support the exact touch generally falls
+        // *between* mesh stations. Move the station until the two arms
+        // meet tangentially, re-solving the full rod after every move.
+        // This moves no anchor and introduces no extra force or couple.
+        if let [k] = held.as_slice()
+            && let Some((slope, rate)) = touch_slope(&current.spans[span], *k, surface)
+            && slope.abs() > 1e-7
+            && rate > 0.0
+        {
+            let h = current.spans[span].length_mm / current.spans[span].tangents.len() as f64;
+            // Start locally. Subsequent secants include the change in
+            // direction of both free arms as the station moves.
+            let change = previous.map(|(x, y): (f64, f64)| (slope - y) / (shift - x)).filter(|r| *r > 0.0).unwrap_or(rate);
+            let limit = if previous.is_some() { 0.5 * h } else { 0.1 * h };
+            previous = Some((shift, slope));
+            shift -= (slope / change).clamp(-limit, limit);
+            if shift.abs() >= h {
+                return Err(WallError::Unsupported(NO_STRETCH));
+            }
+            continue;
+        }
+        current.iterations = steps;
+        let contact = WallContact { span, first: held[0], last: held[held.len() - 1] };
+        return checked(current, Some(contact), surface, tol);
+    }
+    let gap = deepest_crossing(&current, surface).map_or(0.0, |(_, _, g)| (-g).max(0.0));
+    Err(WallError::Unsettled { iterations: steps, residual_mm: gap })
+}
+
+/// First and second derivatives of the normal gap along a cable at a
+/// rounded touch. Across a guide join the next station can be on the arc.
+fn touch_slope(sp: &SpanShape, k: usize, surface: Support) -> Option<(f64, f64)> {
+    let p = sp.points[k];
+    let n = surface.at(p).outward(p)?;
+    let (axis, radius) = [p, sp.points[k - 1], sp.points[k + 1]].iter().find_map(|&p| match surface.at(p) {
+        Wall::Cylinder { axis, radius, .. } if radius > 0.0 => Some((axis, radius)),
+        _ => None,
+    })?;
+    let left = sp.tangents[k - 1];
+    let right = sp.tangents[k];
+    let a = (p - sp.points[k - 1]).len();
+    let b = (p - sp.points[k + 1]).len();
+    let tangent = unit_direction(left * b + right * a)?;
+    let rate = cad_geom::lean_geom::turn_share(tangent, axis) / radius + 2.0 * normal_share(right - left, n) / (a + b);
+    Some((normal_share(tangent, n), rate))
+}
+
+/// Only report a contiguous contact on the actual, settled mesh. The closures,
+/// bends, free-flight clearance and energy all refer to these same points.
+fn checked(shape: Shape, contact: Option<WallContact>, surface: Support, tol: f64) -> Result<WallShape, WallError> {
+    // A rotation about a pinned chord can just graze a plane at zero
+    // reaction. It is still the same touch on the next, identical pose.
+    let contact = contact.or_else(|| {
+        deepest_crossing(&shape, surface).and_then(|(span, k, gap)| {
+            let sp = &shape.spans[span];
+            (gap.abs() <= tol && surface.clearance(sp.points[k - 1]) > tol && surface.clearance(sp.points[k + 1]) > tol).then_some(WallContact {
+                span,
+                first: k,
+                last: k,
+            })
+        })
+    });
+    if let Some(c) = contact
+        && surface.clearance(shape.spans[c.span].points[c.first]).abs() > tol
+    {
+        return Err(WallError::Unsupported(NO_STRETCH));
+    }
+    if let Some(c) = contact
+        && c.first != c.last
+    {
+        let sp = &shape.spans[c.span];
+        let h = sp.length_mm / sp.tangents.len() as f64;
+        if sp.points[c.first..=c.last].iter().any(|&p| surface.clearance(p).abs() > tol)
+            || shape.bends().iter().any(|b| b.radius_mm < shape.spans[b.span].length_mm / shape.spans[b.span].tangents.len() as f64)
+        {
+            return Err(WallError::Unsupported(NO_STRETCH));
+        }
+        // A lift-off is resolved from the turn on either side. A bend that
+        // turns through a sweep arc in less than two steps on the free arm
+        // lacks the two independent samples needed for that check.
+        for arm in [&sp.tangents[..c.first], &sp.tangents[c.last..]] {
+            if arm.windows(3).any(|w| (w[2] - w[0]).len() > 2.0 * (0.5 * SWEEP_ARC_TURN).det_sin()) {
+                return Err(WallError::Unsupported(NO_STRETCH));
+            }
+        }
+        // Normal curvature must reach the wall's to within the change in
+        // curvature over one mesh step. A cable can still bow *in* the plane.
+        for (i, j) in [(c.first, c.first.saturating_sub(1)), (c.last, c.last + 1)] {
+            let wall = surface.at(sp.points[i]);
+            let Some(n) = wall.outward(sp.points[i]) else { return Err(WallError::Unsupported(NO_STRETCH)) };
+            let curvature = |k: usize| -> Option<f64> {
+                let before = *sp.tangents.get(k.checked_sub(1)?)?;
+                let after = *sp.tangents.get(k)?;
+                Some(normal_share(after - before, n) / h)
+            };
+            let (Some(edge), Some(outside)) = (curvature(i), curvature(j)) else { return Err(WallError::Unsupported(NO_STRETCH)) };
+            let target = match wall {
+                Wall::Plane { .. } => 0.0,
+                Wall::Cylinder { axis, radius, .. } => {
+                    let t = sp.tangents[if i == c.first { i } else { i - 1 }];
+                    -cad_geom::lean_geom::turn_share(t, axis) / radius
+                }
+            };
+            if (edge - target).abs() > (edge - outside).abs() + 4.0 * tol / (h * h) {
+                return Err(WallError::Unsupported(NO_STRETCH));
+            }
+        }
+    }
+    for (s, sp) in shape.spans.iter().enumerate() {
+        for (i, pair) in sp.points.windows(2).enumerate() {
+            if surface.segment_clears(pair[0], pair[1], tol) {
+                continue;
+            }
+            // A chord of a sampled arc is inside it by the sagitta. On a
+            // supported arc use its radius; immediately beyond lift-off the
+            // free arm must itself bend enough to explain the discrepancy.
+            // Straight runs have zero allowance, even beside a cylinder.
+            let Some(c) = contact.filter(|c| c.span == s) else {
+                return Err(WallError::Unsupported("the cable crosses the wall between nodes"));
+            };
+            let h = (pair[1] - pair[0]).len();
+            let t = sp.tangents[i];
+            let mid = (pair[0] + pair[1]) * 0.5;
+            let n = surface.at(mid).outward(mid).unwrap_or(Vec3::ZERO);
+            let before = i.checked_sub(1).and_then(|k| sp.tangents.get(k)).map_or(0.0, |&b| normal_share(b - t, n));
+            let after = sp.tangents.get(i + 1).map_or(0.0, |&b| normal_share(t - b, n));
+            let mut bend = before.max(after).max(0.0);
+            if i >= c.first && i < c.last {
+                // The step through a guide join can start on the flat and
+                // finish over the corner, or vice versa.
+                if let Some(radius) = pair.iter().find_map(|&p| match surface.at(p) {
+                    Wall::Cylinder { radius, .. } => Some(radius),
+                    Wall::Plane { .. } => None,
+                }) {
+                    bend = h / radius;
+                }
+            }
+            // h/(2R) = sin(theta/2). Rationalise 1-cos(theta/2) to
+            // retain precision near a straight segment.
+            if !(bend <= 1.0) {
+                return Err(WallError::Unsupported(NO_STRETCH));
+            }
+            let sag = h * bend / (4.0 * (1.0 + (1.0 - 0.25 * bend * bend).sqrt()));
+            if !surface.segment_clears(pair[0], pair[1], (sag + tol).min(ARC_TOL)) {
+                return Err(WallError::Unsupported("the cable crosses the wall between nodes"));
+            }
+        }
+    }
+    Ok(WallShape { shape, contact })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1475,30 +1060,11 @@ struct Pair {
 struct WallOn {
     /// The span the cable rests on.
     span: usize,
-    /// The nodes held to the wall's surface, sparse and sorted: a touch holds one, a stretch
-    /// the cable lies along holds its ends and wherever the solve would dip between them —
-    /// never the whole stretch, which the solve could not carry.
+    /// Active normal constraints in increasing node order.
     held: Vec<usize>,
-}
-
-impl WallOn {
-    /// Whether the hold is a stretch the cable lies along (two ends apart), whose ends leave
-    /// the wall along it — a touch of one node does not.
-    fn is_stretch(&self) -> bool {
-        self.last() > self.first()
-    }
-    /// The wall's rows: one a held node, and a stretch's two end tangents.
-    fn rows(&self) -> usize {
-        self.held.len() + usize::from(self.is_stretch()) * 2
-    }
-    /// The set's first node.
-    fn first(&self) -> usize {
-        self.held.first().copied().unwrap_or(0)
-    }
-    /// The set's last node.
-    fn last(&self) -> usize {
-        self.held.last().copied().unwrap_or(0)
-    }
+    /// Material distance by which to shift an isolated touch. Zero for
+    /// stretches, which keep the uniform mesh on the whole span.
+    shift: f64,
 }
 
 struct Problem {
@@ -1507,6 +1073,8 @@ struct Problem {
     lengths: Vec<f64>,
     /// Segments a span.
     n: Vec<usize>,
+    /// Length of every segment. Uniform except across a moving touch.
+    steps: Vec<Vec<f64>>,
     /// The span's first and last directions where an anchor fixes them (unit).
     fixed_start: Vec<Option<Vec3>>,
     fixed_end: Vec<Option<Vec3>>,
@@ -1518,9 +1086,8 @@ struct Problem {
     unknowns: usize,
     /// Each span's three closure rows, unless it is frozen.
     closure_row: Vec<Option<usize>>,
-    /// The wall's row in the constraint system, when the solve leans on one: the wall itself
-    /// and the node it holds.
-    wall: Option<(Wall, WallOn)>,
+    /// The supporting surface and active nodes, one normal row each.
+    wall: Option<(Support, WallOn)>,
     constraints: usize,
     scale: f64,
     taut: bool,
@@ -1540,7 +1107,7 @@ impl Problem {
         lengths: &[f64],
         seed: Option<&Shape>,
         options: ShapeOptions,
-        wall: Option<(Wall, WallOn)>,
+        wall: Option<(Support, WallOn)>,
     ) -> Result<Self, ShapeError> {
         let count = anchors.len();
         if count < 2 {
@@ -1570,7 +1137,7 @@ impl Problem {
             return Err(ShapeError::Invalid("anchors too far apart to measure"));
         }
         let total: f64 = lengths.iter().sum();
-        let scale = total.max(points.iter().map(|p| p.len()).fold(1.0, f64::max));
+        let scale = total.max(1e-9);
         let mut frozen = vec![false; spans];
         let mut held = lengths.to_vec();
         let mut taut = false;
@@ -1634,7 +1201,7 @@ impl Problem {
                 })
             })
             .collect();
-        // The wall's row comes after the closures' (its index is `constraints − 1`, the last).
+        // The wall rows come after the closures.
         // A wall on a span pulled straight holds nothing: its directions are not unknowns, so
         // the row would have no columns to keep it.
         if let Some((_, on)) = &wall
@@ -1643,7 +1210,15 @@ impl Problem {
             return Err(ShapeError::Invalid("a wall a taut span would lean on cannot change its straight"));
         }
         if let Some((_, on)) = &wall {
-            row += on.rows();
+            row += on.held.len();
+        }
+        let mut steps: Vec<_> = held.iter().zip(&n).map(|(&l, &count)| vec![l / count as f64; count]).collect();
+        if let Some((_, on)) = &wall
+            && on.shift != 0.0
+        {
+            let (left, right) = steps[on.span].split_at_mut(on.held[0]);
+            left.fill(left[0] + on.shift / left.len() as f64);
+            right.fill(right[0] - on.shift / right.len() as f64);
         }
         let floor = 1e-9 * scale;
         let mut pairs = Vec::new();
@@ -1655,20 +1230,20 @@ impl Problem {
             if !(held[s] > 0.0) {
                 continue;
             }
-            let h = (held[s] / n[s] as f64).max(floor);
-            for i in 0..n[s] - 1 {
-                pairs.push(Pair { a: (s, i), b: (s, i + 1), inv_h: 1.0 / h });
+            for (i, pair) in steps[s].windows(2).enumerate() {
+                pairs.push(Pair { a: (s, i), b: (s, i + 1), inv_h: 1.0 / (0.5 * (pair[0] + pair[1])).max(floor) });
             }
             if let Some((b, h_b)) = before {
-                pairs.push(Pair { a: (b, n[b] - 1), b: (s, 0), inv_h: 2.0 / (h_b + h) });
+                pairs.push(Pair { a: (b, n[b] - 1), b: (s, 0), inv_h: 2.0 / (h_b + steps[s][0].max(floor)) });
             }
-            before = Some((s, h));
+            before = Some((s, steps[s][n[s] - 1].max(floor)));
         }
         Ok(Self {
             anchors: points,
             chords,
             lengths: held,
             n,
+            steps,
             fixed_start,
             fixed_end,
             frozen,
@@ -1716,7 +1291,7 @@ impl Problem {
             }
             t.push(ts);
         }
-        State { t, mu: vec![Vec3::new(0.0, 0.0, 0.0); spans], reaction: vec![0.0; self.wall.as_ref().map_or(0, |(_, on)| on.rows())] }
+        State { t, mu: vec![Vec3::new(0.0, 0.0, 0.0); spans], reaction: vec![0.0; self.wall.as_ref().map_or(0, |(_, on)| on.held.len())] }
     }
 
     /// Equal segments on a circular arc of the span's length that closes on its anchors, bowed
@@ -1772,8 +1347,12 @@ impl Problem {
         let mut c = vec![0.0; self.constraints];
         for s in 0..self.chords.len() {
             if let Some(r) = self.closure_row[s] {
-                let sum = st.t[s].iter().fold(Vec3::new(0.0, 0.0, 0.0), |acc, &v| acc + v);
-                let miss = sum * (self.lengths[s] / self.n[s] as f64) - self.chords[s];
+                let sum = if self.wall.as_ref().is_some_and(|(_, on)| on.span == s && on.shift != 0.0) {
+                    st.t[s].iter().zip(&self.steps[s]).fold(Vec3::ZERO, |acc, (&v, &h)| acc + v * h)
+                } else {
+                    st.t[s].iter().fold(Vec3::ZERO, |acc, &v| acc + v) * self.steps[s][0]
+                };
+                let miss = sum - self.chords[s];
                 c[r] = miss.x;
                 c[r + 1] = miss.y;
                 c[r + 2] = miss.z;
@@ -1784,45 +1363,69 @@ impl Problem {
             for (idx, &k) in on.held.iter().enumerate() {
                 c[base + idx] = wall.clearance(self.node_position(st, on.span, k));
             }
-            // A stretch's ends leave the wall along it: the end segments lie in the wall's
-            // plane, their share along the normal zero.
-            if on.is_stretch() {
-                let span = on.span;
-                if let Some(&t) = st.t[span].get(on.first())
-                    && let Some(normal) = self.node_normal(st, wall, span, on.first())
-                {
-                    c[base + on.held.len()] = normal_share(t, normal);
-                }
-                if on.last() > 0
-                    && let Some(&t) = st.t[span].get(on.last() - 1)
-                    && let Some(normal) = self.node_normal(st, wall, span, on.last())
-                {
-                    c[base + on.held.len() + 1] = normal_share(t, normal);
-                }
-            }
         }
         c
     }
 
     /// The closure rows' count: the wall's rows come after them.
     fn closure_count(&self) -> usize {
-        self.constraints - self.wall.as_ref().map_or(0, |(_, on)| on.rows())
+        self.constraints - self.wall.as_ref().map_or(0, |(_, on)| on.held.len())
     }
 
-    /// The wall's unit normal at a node, naming the cable's side. `None` where the wall has
-    /// no normal there.
-    fn node_normal(&self, st: &State, wall: &Wall, span: usize, node: usize) -> Option<Vec3> {
-        wall.outward(self.node_position(st, span, node))
+    fn node_normal(&self, st: &State, surface: Support, span: usize, node: usize) -> Option<Vec3> {
+        let p = self.node_position(st, span, node);
+        surface.at(p).outward(p)
     }
 
     /// The node's world position: the span's anchor plus its first `node` segments.
     fn node_position(&self, st: &State, span: usize, node: usize) -> Vec3 {
-        let h = self.lengths[span] / self.n[span] as f64;
         let mut p = self.anchors[span];
-        for t in st.t[span].iter().take(node) {
+        for (t, &h) in st.t[span].iter().zip(&self.steps[span]).take(node) {
             p += *t * h;
         }
         p
+    }
+
+    fn normals(&self, st: &State) -> Vec<Option<Vec3>> {
+        match &self.wall {
+            Some((surface, on)) => on.held.iter().map(|&k| self.node_normal(st, *surface, on.span, k)).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// A wall row reads every direction before its node, projected on the
+    /// normal there. Projection, Newton and the force check share these rows.
+    fn jacobian(&self, st: &State, normals: &[Option<Vec3>]) -> Vec<f64> {
+        let nx = self.unknowns;
+        let mut a = vec![0.0; self.constraints * nx];
+        for (s, ts) in st.t.iter().enumerate() {
+            let Some(r) = self.closure_row[s] else { continue };
+            for (i, &t) in ts.iter().enumerate() {
+                let h = self.steps[s][i];
+                let Some(ci) = self.tangent_col[s][i] else { continue };
+                let (u, v) = tangent_basis(t);
+                for (x, w) in [u, v].iter().enumerate() {
+                    for (axis, comp) in [w.x, w.y, w.z].iter().enumerate() {
+                        a[(r + axis) * nx + ci + x] = h * comp;
+                    }
+                }
+                if let Some((_, on)) = &self.wall
+                    && on.span == s
+                {
+                    for (idx, &k) in on.held.iter().enumerate() {
+                        if i >= k {
+                            continue;
+                        }
+                        let Some(n) = normals[idx] else { continue };
+                        let [x, y] = tangent_shares(u, v, n);
+                        let base = (self.closure_count() + idx) * nx + ci;
+                        a[base] = h * x;
+                        a[base + 1] = h * y;
+                    }
+                }
+            }
+        }
+        a
     }
 
     /// The model at `st`, in the unknowns (each free direction's two turns in its tangent
@@ -1830,17 +1433,12 @@ impl Problem {
     /// energy's gradient, and the closures' Jacobian (`m × nx`), row-major.
     fn model(&self, st: &State) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
         let nx = self.unknowns;
-        // The held set's normals, read where the solve leaves each held node: a plane's never
-        // move, a cylinder's turn with the touch.
-        let held_normals: Vec<Option<Vec3>> = match &self.wall {
-            Some((wall, on)) => on.held.iter().map(|&k| self.node_normal(st, wall, on.span, k)).collect(),
-            None => Vec::new(),
-        };
+        let held_normals = self.normals(st);
         let spans = self.chords.len();
         let zero = Vec3::new(0.0, 0.0, 0.0);
         let mut h = vec![0.0; nx * nx];
         let mut g = vec![0.0; nx];
-        let mut a = vec![0.0; self.constraints * nx];
+        let a = self.jacobian(st, &held_normals);
         let mut g_t: Vec<Vec<Vec3>> = (0..spans).map(|s| vec![zero; self.n[s]]).collect();
         for p in &self.pairs {
             let diff = st.t[p.a.0][p.a.1] - st.t[p.b.0][p.b.1];
@@ -1866,8 +1464,8 @@ impl Problem {
             }
         }
         for (s, gradients) in g_t.iter().enumerate() {
-            let step = self.lengths[s] / self.n[s] as f64;
             for (i, &gradient) in gradients.iter().enumerate() {
+                let step = self.steps[s][i];
                 let Some(ci) = self.tangent_col[s][i] else { continue };
                 let t = st.t[s][i];
                 // The sphere's own curvature, with the closures' multipliers and the wall's
@@ -1888,88 +1486,30 @@ impl Problem {
                 let (u, v) = tangent_basis(t);
                 g[ci] = gradient.dot(u);
                 g[ci + 1] = gradient.dot(v);
-                if let Some(r) = self.closure_row[s] {
-                    for (x, ux) in [u, v].iter().enumerate() {
-                        for (axis, comp) in [ux.x, ux.y, ux.z].iter().enumerate() {
-                            a[(r + axis) * nx + ci + x] = step * comp;
-                        }
-                    }
+            }
+        }
+        // Curvature of signed clearance matters to the stability test. For a
+        // cylinder, D²gap = b bᵀ / r with b the circumferential unit tangent.
+        if let Some((surface, on)) = &self.wall {
+            for (idx, &k) in on.held.iter().enumerate() {
+                let p = self.node_position(st, on.span, k);
+                let Wall::Cylinder { origin, axis, radius } = surface.at(p) else { continue };
+                let Some((_, b)) = cyl_basis(origin, axis, p) else { continue };
+                let w = st.reaction[idx] / (radius + surface.clearance(p));
+                if w == 0.0 {
+                    continue;
                 }
-                // The wall's rows, one a held node: that node's clearance, the span's
-                // directions before it, their shares along the wall's normal there.
-                if let Some((_, on)) = &self.wall
-                    && on.span == s
-                {
-                    for (idx, &k) in on.held.iter().enumerate() {
-                        if i >= k {
-                            continue;
-                        }
-                        let Some(normal) = held_normals[idx] else { continue };
-                        let (u, v) = tangent_basis(t);
-                        let [share_u, share_v] = tangent_shares(u, v, normal);
-                        let row = (self.closure_count() + idx) * nx;
-                        a[row + ci] = step * share_u;
-                        a[row + ci + 1] = step * share_v;
-                    }
-                    // A stretch's end tangents: their one segment's share along the normal -
-                    // each end's row at its OWN end's normal - and, where the wall is
-                    // rounded, the endpoint's own normal TURNING as its position moves (a
-                    // cylinder's normal is its position's: the shape operator 1/r, applied
-                    // to whatever moves the endpoint - the last end's own segment, the
-                    // first end's every earlier one). A plane's normal never turns, and
-                    // these terms are zero there.
-                    if on.is_stretch() {
-                        let end_rows = (self.closure_count() + on.held.len()) * nx;
-                        if i == on.first() {
-                            let end_normal = held_normals.first().copied().flatten().unwrap_or_else(|| Vec3::new(0.0, 1.0, 0.0));
-                            let (u, v) = tangent_basis(t);
-                            let [share_u, share_v] = tangent_shares(u, v, end_normal);
-                            a[end_rows + ci] = share_u;
-                            a[end_rows + ci + 1] = share_v;
-                            // The first end's endpoint sits where the EARLIER segments put
-                            // it: each of their direction shares turns the normal the
-                            // tangent row reads.
-                            if let Some((wall, _)) = &self.wall
-                                && let Some(n) = held_normals.first().copied().flatten()
-                            {
-                                let step = self.lengths[on.span] / self.n[on.span] as f64;
-                                for j in 0..on.first() {
-                                    let Some(cj) = self.tangent_col[on.span].get(j).copied().flatten() else { continue };
-                                    let (uj, vj) = tangent_basis(st.t[on.span][j]);
-                                    for (dir, col) in [(uj, cj), (vj, cj + 1)] {
-                                        a[end_rows + col] += normal_turn(wall, t, n, dir, step);
-                                    }
-                                }
-                            }
-                        }
-                        if i + 1 == on.last() {
-                            let end_normal = held_normals.last().copied().flatten().unwrap_or_else(|| Vec3::new(0.0, 1.0, 0.0));
-                            let (u, v) = tangent_basis(t);
-                            let [share_u, share_v] = tangent_shares(u, v, end_normal);
-                            a[end_rows + nx + ci] = share_u;
-                            a[end_rows + nx + ci + 1] = share_v;
-                            // The last end's endpoint moves with EVERY segment up to its
-                            // own (the node it lands on is the whole run's end): each
-                            // direction share that moves it also turns the normal the row
-                            // reads - its own segment's (u and v perpendicular to t, the
-                            // tangent's own share of the turn dropping out) and every
-                            // earlier one's.
-                            if let Some((wall, _)) = &self.wall
-                                && let Some(n) = held_normals.last().copied().flatten()
-                            {
-                                let step = self.lengths[on.span] / self.n[on.span] as f64;
-                                for (dir, col) in [(u, ci), (v, ci + 1)] {
-                                    a[end_rows + nx + col] += normal_turn(wall, t, n, dir, step);
-                                }
-                                for j in 0..on.last() - 1 {
-                                    let Some(cj) = self.tangent_col[on.span].get(j).copied().flatten() else { continue };
-                                    let (uj, vj) = tangent_basis(st.t[on.span][j]);
-                                    for (dir, col) in [(uj, cj), (vj, cj + 1)] {
-                                        a[end_rows + nx + col] += normal_turn(wall, t, n, dir, step);
-                                    }
-                                }
-                            }
-                        }
+                let mut row = Vec::new();
+                for i in 0..k {
+                    let Some(ci) = self.tangent_col[on.span][i] else { continue };
+                    let (u, v) = tangent_basis(st.t[on.span][i]);
+                    let [x, y] = tangent_shares(u, v, b);
+                    let h = self.steps[on.span][i];
+                    row.extend([(ci, x * h), (ci + 1, y * h)]);
+                }
+                for &(i, x) in &row {
+                    for &(j, y) in &row {
+                        h[i * nx + j] += w * x * y;
                     }
                 }
             }
@@ -1978,9 +1518,9 @@ impl Problem {
     }
 
     /// Damping can make a Newton step arbitrarily small without balancing the cable.
-    /// Check the undamped KKT equation at the returned directions, using all rows
-    /// (including end tangencies). Each component of ∇E + Aᵀλ must be within 1e-9
-    /// of the bending stiffness. `tied` releases pulling nodes before reporting contact.
+    /// Check the undamped equation at the returned directions. Every component
+    /// of ∇E + Aᵀλ must be within 1e-9 of the bending stiffness. `lean` releases
+    /// pulling nodes before reporting contact.
     fn stationary(&self, st: &State, lambda: &[f64], stiffness: f64) -> bool {
         let (_, g, a) = self.model(st);
         g.iter().enumerate().all(|(i, gradient)| {
@@ -2082,7 +1622,7 @@ impl Problem {
                 }
             }
             if let Some((_, on)) = &self.wall {
-                let rows = on.rows();
+                let rows = on.held.len();
                 next.reaction = lambda[m - rows..].to_vec();
             }
             *st = next;
@@ -2094,9 +1634,13 @@ impl Problem {
             }
             let miss = self.residual(st).iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
             if step == 1.0 && full_turn < 1e-10 && miss < 1e-9 * self.scale && (self.wall.is_none() || self.stationary(st, lambda, stiffness)) {
-                if escapes < 6
-                    && let Some(away) = self.downhill(st, stiffness)
-                {
+                if let Some(away) = self.downhill(st, stiffness) {
+                    if escapes >= 6 {
+                        if self.wall.is_some() {
+                            return Err(ShapeError::Unsettled { iterations: iteration, residual_mm: miss });
+                        }
+                        return Ok(iteration);
+                    }
                     escapes += 1;
                     damping = 0.0;
                     continue_from(self, st, &away);
@@ -2187,13 +1731,34 @@ impl Problem {
     /// correction is a 3 × 3 solve a span, `A Aᵀ = h² Σ (I − t tᵀ)`, and each direction moves by
     /// `−h (I − t tᵀ) y` and is renormalised. `None` when a span cannot be brought back.
     fn project(&self, mut st: State) -> Option<State> {
-        // A wall's correction alternates with the closures' (each moves the other's span), and
-        // a wall held 5 mm under needs the alternation to run its course.
-        let rounds = if self.wall.is_some() { 300 } else { 30 };
-        for _ in 0..rounds {
+        // Independent corrections undo one another near lift-off. Solve the
+        // small Gram system for closure and all active gaps in one projection.
+        // Without contact keep the independent 3x3 blocks below.
+        for _ in 0..30 {
             let c = self.residual(&st);
             if c.iter().fold(0.0_f64, |m, v| m.max(v.abs())) <= 1e-12 * self.scale {
                 return Some(st);
+            }
+            if self.wall.is_some() {
+                let nx = self.unknowns;
+                let m = self.constraints;
+                let normals = self.normals(&st);
+                if normals.iter().any(Option::is_none) || m > nx {
+                    return None;
+                }
+                let a = self.jacobian(&st, &normals);
+                let mut gram = vec![0.0; m * m];
+                for i in 0..m {
+                    for j in 0..=i {
+                        let v = (0..nx).map(|k| a[i * nx + k] * a[j * nx + k]).sum();
+                        gram[i * m + j] = v;
+                        gram[j * m + i] = v;
+                    }
+                }
+                let y = lu_solve(&mut gram, m, c)?;
+                let d: Vec<_> = (0..nx).map(|i| (0..m).map(|r| -a[r * nx + i] * y[r]).sum()).collect();
+                st = self.moved(&st, &d, 1.0)?;
+                continue;
             }
             for s in 0..self.chords.len() {
                 let Some(r) = self.closure_row[s] else { continue };
@@ -2221,54 +1786,6 @@ impl Problem {
                     *t = (*t - along * h).normalized()?;
                 }
             }
-            // The held run back onto the wall's surface, the same least change of
-            // directions: each held node in turn, every direction before it turning along
-            // the wall's normal there as far as it can, `A Aᵀ` now a scalar a node.
-            if let Some((wall, on)) = &self.wall {
-                // A stretch's end tangents back into the wall's plane: the end segment turns
-                // along the normal as far as it can.
-                if on.is_stretch() {
-                    for (row, seg, node) in [(on.held.len(), on.first(), on.first()), (on.held.len() + 1, on.last() - 1, on.last())] {
-                        let c = self.residual(&st);
-                        let miss = c[self.closure_count() + row];
-                        if miss.abs() > 0.0
-                            && let Some(&t) = st.t[on.span].get(seg)
-                            && let Some(normal) = self.node_normal(&st, wall, on.span, node)
-                            && let Some(slid) = slid_off(t, normal, miss)
-                            && let Some(slot) = st.t[on.span].get_mut(seg)
-                        {
-                            *slot = slid;
-                        }
-                    }
-                }
-                for idx in 0..on.held.len() {
-                    let k = on.held[idx];
-                    let c = self.residual(&st);
-                    let miss = c[self.closure_count() + idx];
-                    if miss.abs() > 0.0
-                        && let Some(normal) = self.node_normal(&st, wall, on.span, k)
-                    {
-                        let span = on.span;
-                        let h = self.lengths[span] / self.n[span] as f64;
-                        let mut denom = 0.0;
-                        for (i, t) in st.t[span].iter().enumerate() {
-                            if i >= k || self.tangent_col[span][i].is_none() {
-                                continue;
-                            }
-                            denom += h * h * turn_share(*t, normal);
-                        }
-                        if denom > 1e-18 * self.scale * self.scale {
-                            let y = miss / denom;
-                            for (i, t) in st.t[span].iter_mut().enumerate() {
-                                if i >= k || self.tangent_col[span][i].is_none() {
-                                    continue;
-                                }
-                                *t = slid_off(*t, normal, y * h)?;
-                            }
-                        }
-                    }
-                }
-            }
         }
         let miss = self.residual(&st).iter().fold(0.0_f64, |m, v| m.max(v.abs()));
         (miss <= 1e-9 * self.scale).then_some(st)
@@ -2292,11 +1809,10 @@ impl Problem {
     fn shape(&self, st: &State, iterations: usize) -> Shape {
         let mut spans = Vec::with_capacity(self.chords.len());
         for s in 0..self.chords.len() {
-            let h = self.lengths[s] / self.n[s] as f64;
             let mut points = Vec::with_capacity(self.n[s] + 1);
             let mut p = self.anchors[s];
             points.push(p);
-            for &v in &st.t[s] {
+            for (&v, &h) in st.t[s].iter().zip(&self.steps[s]) {
                 p += v * h;
                 points.push(p);
             }
@@ -2343,8 +1859,9 @@ fn minimal_rotation(from: Vec3, to: Vec3) -> impl Fn(Vec3) -> Vec3 {
     move |v: Vec3| v * cos + axis.cross(v) * sin + axis * (axis.dot(v) * (1.0 - cos))
 }
 
-/// The distance between segments `p0 p1` and `q0 q1`, and the midpoint of their nearest points.
-fn segment_distance(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) -> (f64, Vec3) {
+/// Closest non-neighbouring pair. At distances x,y along the two segments
+/// the travel test is y−x > limit. The caller excludes an empty feasible set.
+fn segment_distance(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3, limit: f64) -> (f64, Vec3) {
     let (d1, d2, r) = (p1 - p0, q1 - q0, p0 - q0);
     let (a, e, f) = (d1.len2(), d2.len2(), d2.dot(r));
     let (s, t) = if a <= 1e-300 && e <= 1e-300 {
@@ -2370,7 +1887,21 @@ fn segment_distance(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) -> (f64, Vec3) {
             (s, t)
         }
     };
-    let (cp, cq) = (p0 + d1 * s, q0 + d2 * t);
+    let (l1, l2) = (a.sqrt(), e.sqrt());
+    let (cp, cq) = if t * l2 - s * l1 > limit {
+        (p0 + d1 * s, q0 + d2 * t)
+    } else {
+        // Squared distance is convex. If the unrestricted closest pair
+        // lies in the excluded triangle, minimise on its cut y = x+limit.
+        // Take the first representable distance inside the allowed side.
+        let cut = limit.next_up().min(l2);
+        let u = if l1 > 0.0 { d1 / l1 } else { Vec3::ZERO };
+        let v = if l2 > 0.0 { d2 / l2 } else { Vec3::ZERO };
+        let (lo, hi) = ((-cut).max(0.0), l1.min(l2 - cut));
+        let dir = u - v;
+        let x = if dir.len2() > 0.0 { (normal_share(q0 - p0 + v * cut, dir) / dir.len2()).max(lo).min(hi) } else { lo };
+        (p0 + u * x, q0 + v * (x + cut))
+    };
     ((cp - cq).len(), (cp + cq) * 0.5)
 }
 
@@ -2559,6 +2090,109 @@ mod tests {
     }
 
     #[test]
+    fn a_stretch_cannot_stand_in_for_two_landings() {
+        let (anchors, lengths) = r20();
+        // The two clamps aim across the plane. The old split folded a free arc
+        // through more than 60 degrees in one step and called it a single landing.
+        let result = shape_with_wall(&anchors, &lengths, None, &chord_wall(0.586), ShapeOptions::default());
+        assert!(matches!(result, Err(WallError::Unsupported(why)) if why.contains("stretch")), "{:?}", result.map(|w| w.contact));
+    }
+
+    #[test]
+    fn a_pinned_stretch_does_not_depend_on_the_unit_of_length() {
+        let options = ShapeOptions::default();
+        let solve = |k: f64| {
+            let chord = 100.0 * k;
+            let anchors = [tied(v(0.0, 0.0, 0.0)), tied(v(chord, 0.0, 0.0))];
+            let lengths = [chord * 1.001];
+            let free = shape(&anchors, &lengths, None, options).unwrap();
+            let mid = free.spans[0].points[options.segments / 2];
+            let bulge = v(0.0, mid.y, mid.z);
+            let wall = Wall::Plane { point: bulge * 0.7, normal: -bulge.normalized().unwrap() };
+            let w = shape_with_wall(&anchors, &lengths, None, &wall, options).unwrap();
+            assert!(heights(&w.shape, &wall).iter().all(|h| *h >= -1e-9 * lengths[0]));
+            let c = w.contact.unwrap();
+            assert_eq!((c.first, c.last), (options.segments / 2, options.segments / 2));
+            let again = shape_with_wall(&anchors, &lengths, Some(&w.shape), &wall, options).unwrap();
+            assert_eq!(again.contact.map(|p| (p.first, p.last)), Some((c.first, c.last)));
+            // A rigid rotation about the chord fits without changing any
+            // angle: no extra energy can be required to touch this plane.
+            assert!((w.shape.energy - free.energy).abs() * lengths[0] < 1e-8);
+            w.shape.energy * lengths[0]
+        };
+        let a = solve(1.0);
+        for k in [0.1, 30.0] {
+            let b = solve(k);
+            assert!((a - b).abs() < 1e-8, "dimensionless energies {a} and {b}");
+        }
+    }
+
+    #[test]
+    fn a_bow_clamped_along_its_chord_can_turn_without_an_interval_search() {
+        let x = v(1.0, 0.0, 0.0);
+        let ends = [0.0, 100.0].map(|d| ShapeAnchor { point: x * d, hold: Hold::Tied, direction: Some(x) });
+        let options = ShapeOptions::default();
+        let free = shape(&ends, &[130.0], None, options).unwrap();
+        let mid = free.spans[0].points[options.segments / 2];
+        let off = v(0.0, mid.y, mid.z);
+        let wall = Wall::Plane { point: off * 0.5, normal: -off.normalized().unwrap() };
+        let w = shape_with_wall(&ends, &[130.0], None, &wall, options).unwrap();
+        assert!((w.shape.energy - free.energy).abs() < 1e-10);
+        assert!(heights(&w.shape, &wall).iter().all(|h| *h >= -1e-7));
+        // Count work, not wall time. The rotated minimum needs only a
+        // stationarity check, not another search over possible landings.
+        assert!(w.shape.iterations <= free.iterations + 2);
+    }
+
+    #[test]
+    fn lifting_a_stretch_edge_cannot_release_bending_energy() {
+        let (anchors, lengths) = r20();
+        let wall = chord_wall(3.0);
+        let w = shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default()).unwrap();
+        let c = w.contact.unwrap();
+        assert!(c.last > c.first);
+        let p = &w.shape.spans[0].points;
+        // Rotate one edge node around its two neighbours. This keeps both
+        // lengths and all other nodes, including the clamps, exactly fixed.
+        let energy = |q: &[Vec3]| {
+            let t = q.windows(2).map(|w| (w[1] - w[0]).normalized().unwrap()).collect::<Vec<_>>();
+            t.windows(2).map(|u| (u[0] - u[1]).len2()).sum::<f64>()
+        };
+        for i in [c.first, c.last] {
+            let d = (p[i + 1] - p[i - 1]).normalized().unwrap();
+            let r = p[i] - p[i - 1];
+            let r = r - d * d.dot(r);
+            for a in [-0.01_f64, 0.01] {
+                let mut q = p.clone();
+                q[i] += r * (a.det_cos() - 1.0) + d.cross(r) * a.det_sin();
+                if wall.clearance(q[i]) > 0.0 {
+                    assert!(energy(&q) >= energy(p) - 1e-12, "edge {i} needs the wall to pull");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_guide_bend_reads_the_actual_corner_not_the_mean_node_spacing() {
+        let profile = GuideProfile { join: v(-8.0, 2.0, 0.0), along: v(1.0, 0.0, 0.0), centre: v(-8.0, -8.0, 0.0), radius: 10.0 };
+        // The long straight run must not dilute the short steps around R8 + OD/2.
+        let points = [-40.0, 0.0, 0.5, 1.0, 1.5].map(|s| profile.point(s)).to_vec();
+        let length = points.windows(2).map(|w| (w[1] - w[0]).len()).sum();
+        let span = SpanShape::from_points(length, points).unwrap();
+        let cable = Shape { spans: vec![span], energy: 0.0, iterations: 0, taut: false };
+        let bends = cable.bends_tighter_than(11.0);
+        assert_eq!(bends.len(), 2);
+        assert!(bends.iter().all(|b| (b.radius_mm - 10.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn a_guide_cannot_hide_a_clamp_inside_the_support() {
+        let profile = GuideProfile { join: v(-8.0, 2.0, 0.0), along: v(1.0, 0.0, 0.0), centre: v(-8.0, -8.0, 0.0), radius: 10.0 };
+        let ends = [tied(v(-12.0, 1.9, 0.0)), tied(v(-12.0, 33.9, 0.0))];
+        assert!(matches!(shape_along_guide(&ends, &[32.0], None, profile, ShapeOptions::default()), Err(WallError::Unsupported(_))));
+    }
+
+    #[test]
     fn capped_wall_solve_is_not_contact() {
         let (anchors, lengths) = r20();
         // Three steps settle the free quarter circle, but not the extra bend needed
@@ -2577,8 +2211,8 @@ mod tests {
         let options = ShapeOptions::default();
         let wall = chord_wall(5.5);
         let free = shape(&anchors, &lengths, None, options).unwrap();
-        let on = WallOn { span: 0, held: vec![options.segments / 2] };
-        let problem = Problem::new(&anchors, &lengths, Some(&free), options, Some((wall, on))).unwrap();
+        let on = WallOn { span: 0, held: vec![options.segments / 2], shift: 0.0 };
+        let problem = Problem::new(&anchors, &lengths, Some(&free), options, Some((Support::Wall(wall), on))).unwrap();
         let mut st = problem.start(Some(&free));
         let stiffness = 2.0 * options.segments as f64 / lengths[0];
         let multipliers = |s: &State| [s.mu[0].x, s.mu[0].y, s.mu[0].z, s.reaction[0]];
@@ -2672,6 +2306,47 @@ mod tests {
     }
 
     #[test]
+    fn pulling_a_cable_taut_cannot_move_it_through_a_cylinder() {
+        let x = v(1.0, 0.0, 0.0);
+        let anchors = |d: f64| [tied(-x * d), tied(x * d)];
+        let o = ShapeOptions::default();
+        let s = shape(&anchors(10.0), &[21.0], None, o).unwrap();
+        let mid = s.spans[0].points[o.segments / 2];
+        let up = v(0.0, mid.y, mid.z).normalized().unwrap();
+        let wall = Wall::Cylinder { origin: up * 1.5, axis: x.cross(up), radius: 0.5 };
+        let start = shape_with_wall(&anchors(10.0), &[21.0], Some(&s), &wall, o).unwrap();
+        assert!(start.contact.is_none());
+        let end = shape_with_wall(&anchors(10.5), &[21.0], Some(&start.shape), &wall, o);
+        assert!(matches!(end,Err(WallError::Unsupported(why)) if why.contains("wrap")), "{end:?}");
+    }
+
+    #[test]
+    fn a_point_touch_does_not_borrow_the_walls_curvature() {
+        let (anchors, lengths) = r20();
+        let o = ShapeOptions::default();
+        let free = shape(&anchors, &lengths, None, o).unwrap();
+        let p = &free.spans[0].points;
+        let i = o.segments / 2;
+        let t = (p[i + 1] - p[i]).normalized().unwrap();
+        let z = v(0.0, 0.0, 1.0);
+        let origin = p[i] + t * 0.08 - t.cross(z) * (1.0_f64 - 0.08 * 0.08).sqrt();
+        let wall = Wall::Cylinder { origin, axis: z, radius: 1.000001 };
+        assert!(wall.segment_clearance(p[i], p[i + 1]) < -0.003);
+        // The chord next to a point contact on this R20 cable can dip by
+        // about h²/(8*20) = 0.00024, not the R1 wall's 0.0048 mm.
+        let s = shape_with_wall(&anchors, &lengths, None, &wall, o).unwrap();
+        let c = s.contact.expect("the free arc crosses the wall");
+        assert_eq!(c.first, c.last);
+        let pts = &s.shape.spans[0].points;
+        assert!(pts.windows(2).all(|w| wall.segment_clearance(w[0], w[1]) >= -0.0003));
+        let length = pts.windows(2).map(|w| (w[1] - w[0]).len()).sum::<f64>();
+        assert!((length - lengths[0]).abs() < 1e-8);
+        let q = pts[c.first];
+        let tangent = (pts[c.first + 1] - pts[c.first - 1]).normalized().unwrap();
+        assert!(tangent.dot(q - origin).abs() < 1e-4);
+    }
+
+    #[test]
     fn a_rounded_wall_props_the_cables_bend_open_at_the_touch() {
         let (anchors, lengths) = r20();
         let options = ShapeOptions::default();
@@ -2718,12 +2393,8 @@ mod tests {
 
     #[test]
     fn a_wall_across_a_sliding_anchors_spans_is_solved_as_one() {
-        // A sliding route whose free solve dips under the wall: the sliding share and the
-        // lean are one problem, and the resting interval answers it as one — a sliding
-        // anchor holds no position of its own, the wall's touch takes its place, and the
-        // length across the run is shared out by the wall's own hold (never either half
-        // solved first: unshared lengths come back too short where the free solve shared
-        // them out).
+        // The eye fixes a point, not a share of the cable. The ceiling changes
+        // both shares, without moving the eye to the point of contact.
         let anchors = vec![
             ShapeAnchor { point: v(-10.0, 10.0, 0.0), hold: Hold::Tied, direction: None },
             ShapeAnchor { point: v(0.0, 16.0, 0.0), hold: Hold::Sliding, direction: None },
@@ -2734,7 +2405,7 @@ mod tests {
         // the cable's own side below it (the anchors at y = 10 stand clear).
         let wall = Wall::Plane { point: v(0.0, 16.4, 0.0), normal: v(0.0, -1.0, 0.0) };
         let free = shape(&anchors, &lengths, None, ShapeOptions::default()).unwrap();
-        assert!(deepest_crossing(&free, &wall).is_some_and(|(_, _, depth)| depth < 0.0), "the free solve dips");
+        assert!(deepest_crossing(&free, Support::Wall(wall)).is_some_and(|(_, _, depth)| depth < 0.0), "the free solve dips");
         let leaned = shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default()).unwrap();
         // The touch on the ceiling: the bow pressed to one point, the run's whole length
         // still held (the shares redistributed by the wall's own hold), the answer's spans
@@ -2746,17 +2417,11 @@ mod tests {
         let held: f64 = leaned.shape.spans.iter().map(|sp| sp.length_mm).sum();
         assert!((held - 26.0).abs() < 1e-9, "the run's whole length: {held}");
         assert_eq!(leaned.shape.spans.len(), 2, "the route's own two spans");
-        // No energy claim against the free solve here: the free solve's own share search is
-        // a golden section from the given shares, a local answer, and the wall's touch
-        // redistributes them from its own starting points - the leaned shape can bend less
-        // than a locally-shared free one. The physics is carried by the checks above and
-        // below: the touch on the ceiling, the whole length held, nothing through it.
-        // No node pokes through the ceiling beyond the gate's own local physics: a
-        // landing's bulge (the arc bulging towards its own turn) is the resting answer's
-        // own fidelity, and the gate reads the dip and the spacing, not the total length.
+        assert_eq!(leaned.shape.spans[0].points.last(), Some(&anchors[1].point));
+        assert_eq!(leaned.shape.spans[1].points.first(), Some(&anchors[1].point));
         for sp in &leaned.shape.spans {
             for p in &sp.points {
-                assert!(wall.clearance(*p) >= -ARC_TOL, "a node through the ceiling: {p:?}");
+                assert!(wall.clearance(*p) >= -1e-7, "a node through the ceiling: {p:?}");
             }
         }
     }
@@ -2853,31 +2518,22 @@ mod tests {
                             assert!(w.contact.is_some(), "the loaded pose holds: {deg}°, {w:?}");
                         }
                         let Some(touch) = w.contact else { continue };
-                        // The loaded phase's wrap is a stretch, its ends apart; a corner the
-                        // cable barely touches (either rounding's shallow poses) it would
-                        // rather touch than wrap - a tight corner's bend costs more than
-                        // the bow over it, and the barely-loaded one's shadow barely
-                        // clears. (The in-plane projection of the guide's clearance
-                        // taught -17° this: its old interval's arc bowed off the plane,
-                        // its shadow cutting the corner the 3D distance excused.)
-                        let ends = (&w.shape.spans[touch.span].points[touch.first], &w.shape.spans[touch.span].points[touch.last]);
-                        if !pinches && deg <= -29.0 {
-                            assert!((*ends.1 - *ends.0).len() > 0.5, "a stretch taken, not a touch: {deg}°");
-                        }
-                        // The prop's claim is the wrap's own: past the reference's
-                        // stationary angle (−17.1° for R8) the corner is loaded and the
-                        // cable's bend along it keeps the corner's own radius. Before it
-                        // the contact is the top support's own line, the corner barely
-                        // taken, and no prop is claimed.
+                        // The tangent–arc–tangent construction bounds length, not
+                        // equilibrium. A pinned rod can take a gentler bend and
+                        // touch once. Forcing it to wrap would apply a couple.
+                        let sp = &w.shape.spans[touch.span];
+                        assert!(sp.points.iter().all(|p| profile.clearance(*p) >= -1e-7));
+                        assert!(profile.clearance(sp.points[touch.first]).abs() < 1e-7);
                         if deg <= -29.0 {
-                            let bend = w
-                                .shape
-                                .bends()
-                                .into_iter()
-                                .filter(|bd| bd.span == touch.span && bd.node > touch.first && bd.node < touch.last)
-                                .map(|bd| bd.radius_mm)
-                                .fold(f64::INFINITY, f64::min);
-                            assert!(bend >= h * 0.9, "the corner props the bend to its own radius: {bend} at {deg}°");
+                            assert_eq!(touch.first, touch.last, "a pinned touch at {deg}°");
+                            let bend = w.shape.tightest().unwrap().radius_mm;
+                            assert!(bend > h, "the bow is gentler than the corner: {bend} at {deg}°");
+                            // Four successive nodes tracking a planar circle
+                            // alone cost two turns of energy h_step / radius².
+                            // The entire R8 bow at −29° costs less than that.
+                            if !pinches && deg == -29.0 {
+                                assert!(w.shape.energy < 2.0 * sp.length_mm / (sp.tangents.len() as f64 * h * h));
+                            }
                         }
                     }
                     Err(WallError::Free(ShapeError::TooShort { deficit_mm, .. })) => {
@@ -2893,6 +2549,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_resolved_guide_wrap_has_the_corners_curvature() {
+        // An R20 free bend pressed 0.05 mm into a concentric-side R18
+        // corner. Scale to the same R8 + OD/2 guide as the fixed cut.
+        let (mut anchors, lengths) = r20();
+        let scale = 10.0 / 18.0;
+        for a in &mut anchors {
+            a.point = a.point * scale;
+        }
+        let q = (2.0 + 0.05) * std::f64::consts::FRAC_1_SQRT_2;
+        let centre = v(-10.0 + q, 30.0 - q, 12.0) * scale;
+        let profile = GuideProfile { join: centre - v(0.0, 10.0, 0.0), centre, along: v(1.0, 0.0, 0.0), radius: 10.0 };
+        let solved = shape_along_guide(&anchors, &[lengths[0] * scale], None, profile, ShapeOptions::default()).unwrap();
+        let c = solved.contact.unwrap();
+        let points = &solved.shape.spans[0].points;
+        assert!((points[c.first] - points[c.last]).len() > 0.5);
+        assert!(points[c.first..=c.last].iter().all(|p| profile.clearance(*p).abs() < 1e-7));
+        let inside = solved.shape.bends().into_iter().filter(|b| b.node > c.first && b.node < c.last).collect::<Vec<_>>();
+        assert!(!inside.is_empty());
+        assert!(inside.iter().all(|b| (b.radius_mm - 10.0).abs() < 1e-5));
     }
 
     #[test]
@@ -2924,42 +2602,27 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "the bow record, run by hand: the chase's held stretch may hammock off the wall between its sparse holds - the cable lifting between contacts, and the true minimum (the energy comparison in the chase now verifies it: the hammock 0.25 against the resting's full-contact 1.17 on this fixture). The record's heights vary per pose - the chase's hold sets move with the crossing pattern, the hammocks bob - the display's continuity is the open follow-up"]
-    fn the_bow_record_the_interval_jumps_between_equilibria() {
-        // The record's own fact, corrected by the energy comparison now in the chase: the
-        // held stretch's off-plane height is a HAMMOCK - the cable lifting between the
-        // sparse holds, and the true minimum of the pose (the resting's full-contact
-        // decomposition measured higher every time). The R20 deep dip swept through
-        // deepening walls, each pose seeded from the last, the middle node's height
-        // recorded: +4.3, 0, +3.8, +3.6, -3.3, +3.0, 0, 0 mm - the hammocks bob with the
-        // hold sets, and the planar answers interleave where the chase's basin sat flat.
+    fn the_bow_stays_on_the_installed_side_as_the_wall_moves() {
+        // Mirror images have identical energy. Returning the other one
+        // half way through a motion would invent a displacement and can
+        // move the cable straight through a neighbouring part.
         let (anchors, lengths) = r20();
         let mut seed: Option<Shape> = None;
         let mut bows = Vec::new();
         for k in 0..8 {
             let w = chord_wall(3.0 + k as f64 * 0.25);
-            match shape_with_wall(&anchors, &lengths, seed.as_ref(), &w, ShapeOptions::default()) {
-                Ok(sh) => {
-                    let touch = sh.contact.expect("the interval holds");
-                    let mid = (touch.first + touch.last) / 2;
-                    let bow = sh.shape.spans[touch.span].points[mid].z - 12.0;
-                    bows.push(bow);
-                    seed = Some(sh.shape);
-                }
-                Err(_) => bows.push(f64::NAN),
-            }
+            let sh = shape_with_wall(&anchors, &lengths, seed.as_ref(), &w, ShapeOptions::default()).unwrap();
+            let touch = sh.contact.expect("the interval holds");
+            let mid = (touch.first + touch.last) / 2;
+            let bow = sh.shape.spans[touch.span].points[mid].z - 12.0;
+            bows.push(bow);
+            seed = Some(sh.shape);
         }
-        eprintln!("bow off-plane across poses: {bows:?}");
+        assert!(bows.windows(2).all(|w| w[0] * w[1] > 0.0), "{bows:?}");
     }
 
     #[test]
-    fn the_end_tangency_rows_jacobian_matches_the_residuals_turn() {
-        // The end-tangency rows' Jacobian carries the normal's own turn under the
-        // endpoint's move on a cylinder (the shape operator 1/r) - the last end's own
-        // segment, the first end's every earlier one. Verified the rigorous way, free of
-        // any solve's convergence: the analytic rows against the residual's own finite
-        // difference, on a helical hold whose tangent carries an axis share (t·â ≠ 0,
-        // where the terms are live; a planar wrap's are zero and proves nothing).
+    fn the_contact_rows_jacobian_matches_the_residuals_turn() {
         let wall = Wall::Cylinder { origin: v(0.0, 0.0, 0.0), axis: v(0.0, 0.0, 1.0), radius: 10.0 };
         // A helical seed: 40 nodes rising along the cylinder, one turn.
         let n = 40;
@@ -2974,14 +2637,13 @@ mod tests {
             ShapeAnchor { point: points[0], hold: Hold::Tied, direction: None },
             ShapeAnchor { point: points[n - 1], hold: Hold::Tied, direction: None },
         ];
-        let held = WallOn { span: 0, held: (5..n - 5).step_by(4).collect() };
-        let problem = Problem::new(&anchors, &[polyline], Some(&seed), ShapeOptions::default(), Some((wall, held.clone()))).unwrap();
-        let st = problem.start(Some(&seed));
-        let (_, _, a) = problem.model(&st);
+        let held = WallOn { span: 0, held: (5..n - 5).step_by(4).collect(), shift: 0.0 };
+        let problem = Problem::new(&anchors, &[polyline], Some(&seed), ShapeOptions::default(), Some((Support::Wall(wall), held.clone()))).unwrap();
+        let mut st = problem.start(Some(&seed));
+        st.reaction.fill(-1.0);
+        let (h, _, a) = problem.model(&st);
         let nx = problem.unknowns;
-        let rows = problem.closure_count() + held.held.len();
-        // The finite difference of each tangency row against every segment's (u, v), the
-        // central difference, against the analytic row.
+        // Every actual clearance row, including both lift-off nodes.
         let eps = 1e-5;
         for j in 0..n {
             let Some(cj) = problem.tangent_col[0].get(j).copied().flatten() else { continue };
@@ -2995,12 +2657,23 @@ mod tests {
                 };
                 let rp = perturb(1.0);
                 let rm = perturb(-1.0);
-                for (row, name) in [(rows, "first"), (rows + 1, "last")] {
+                // Check the change of normal too: a constant normal at a
+                // cylinder would give the right Jacobian but wrong stability.
+                let d = 1e-3;
+                let lagrangian = |x: f64| {
+                    let mut q = State { t: st.t.clone(), mu: st.mu.clone(), reaction: st.reaction.clone() };
+                    q.t[0][j] = (t0 + dir * x).normalized().unwrap();
+                    problem.energy(&q) - problem.residual(&q)[problem.closure_count()..].iter().sum::<f64>()
+                };
+                let second = (lagrangian(d) - 2.0 * lagrangian(0.0) + lagrangian(-d)) / (d * d);
+                assert!((h[col * nx + col] - second).abs() < 1e-4, "{j} {col} {second}");
+                for (idx, name) in held.held.iter().enumerate() {
+                    let row = problem.closure_count() + idx;
                     let numeric = (rp[row] - rm[row]) / (2.0 * eps);
                     let analytic = a[row * nx + col];
                     assert!(
                         (numeric - analytic).abs() < 1e-4 * numeric.abs().max(1.0),
-                        "the {name} tangency row's Jacobian at segment {j} column {col}: analytic {analytic:.9}, numeric {numeric:.9}"
+                        "contact {name} Jacobian at segment {j} column {col}: analytic {analytic:.9}, numeric {numeric:.9}"
                     );
                 }
             }
@@ -3522,12 +3195,9 @@ mod contact_tests;
 // ---------------------------------------------------------------------------------------------
 // Leaning on a wall
 
-/// The shape a cable of set lengths takes through its anchors leaning on a planar `wall`: the
-/// equilibrium of [`shape`] where the cable may touch the plane, pushed and never pulled. The
-/// solve holds one node of the cable to the plane at a time — solve free, and where the shape
-/// crosses the wall, hold the crossing node there and solve again, keeping the hold only while
-/// it pushes. The seed is followed as [`shape`] follows it, so a motion reads one cable pose to
-/// pose, leaning and leaving as it goes.
+/// Equilibrium of [`shape`] against a plane or cylinder. Add a normal
+/// constraint at the deepest crossing and release any that pull. Follow
+/// the installation across poses, including when the cable leaves the wall.
 ///
 /// What is not solved here is said, never passed off as clear: a cable that would cross the
 /// wall at more than one place at once, or lean on a span pulled straight, is
@@ -3542,6 +3212,9 @@ pub fn shape_with_wall(
     // The wall read once, its own measure canonical: a unit normal, a unit axis, a radius
     // that is finite and not below zero.
     let wall = match *wall {
+        Wall::Plane { point, .. } | Wall::Cylinder { origin: point, .. } if !point.is_finite() => {
+            return Err(WallError::Unsupported("a wall needs a finite point"));
+        }
         Wall::Plane { point, normal } => {
             Wall::Plane { point, normal: unit_direction(normal).ok_or(WallError::Unsupported("a wall's normal has no length"))? }
         }
@@ -3552,97 +3225,9 @@ pub fn shape_with_wall(
             Wall::Cylinder { origin, axis: unit_direction(axis).ok_or(WallError::Unsupported("a wall's axis has no length"))?, radius }
         }
     };
-    // A clamp under the wall is the design's own conflict, not a solve to attempt: the anchor
-    // is not the cable's to move, and the pose would otherwise come back as a confusing
-    // numerical failure — or, a hair under, as a lean that never notices.
-    if anchors.iter().any(|a| wall.clearance(a.point) < -1e-7 * cable_scale(lengths)) {
-        return Err(WallError::Unsupported("the wall passes through an anchor: the clamp is not the cable's to move"));
-    }
-    // A wall across a sliding anchor's spans is one problem the solve does not take yet: the
-    // sliding share and the lean would have to be solved together, and solving either first
-    // answers the other wrong. Said so, before any of it.
-    // The free solve, as `shape` solves it — sliding anchors' lengths shared out — so a cable
-    // that never touches the wall is answered by the same shape `shape` would give. It runs
-    // cold: the crossing pattern the lean reads is the pose's own, not the chain's — a seed
-    // from the last pose's LEANED shape lands the free solve near it, through the wall at
-    // places the cold shape does not cross, and the same pose answers two ways (the strict
-    // gate's fold taught this: cold a wrap, seeded a double crossing).
-    let free = shape(anchors, lengths, None, options).map_err(WallError::Free)?;
-    // Where the free solve dips under the wall, the lean holds; a wall across a sliding
-    // anchor's spans is one problem the solve does not take yet — the sliding share and the
-    // lean would have to be solved together, and solving either first answers the other wrong.
-    // Said so before any of it. A sliding route clear of the wall keeps `shape`'s own answer.
-    if deepest_crossing(&free, &wall).is_some_and(|(_, _, depth)| depth < -1e-7 * cable_scale(lengths)) {
-        let interior: Vec<&ShapeAnchor> = anchors.iter().skip(1).take(anchors.len().saturating_sub(2)).collect();
-        let sliding = interior.iter().all(|a| a.hold == Hold::Sliding);
-        if !interior.is_empty() && !sliding {
-            // A mixed route - a sliding anchor and a tied one between the ends: the tied
-            // anchor's point is the cable's to pass through, and the ends-only
-            // decomposition would drop it. Said so, never a shape that silently loses a
-            // constraint.
-            return Err(WallError::Unsupported(
-                "a wall across a route of both sliding and tied anchors is not solved yet: the tied anchor between them is not the solve's to drop",
-            ));
-        }
-        if sliding && !interior.is_empty() {
-            // The sliding share and the lean are one problem, and the resting interval
-            // answers it as one: the wall's own path between two lift-off points, the whole
-            // run's length the budget. A sliding anchor holds no position of its own — the
-            // wall's span takes its place, and the length split searched inside the resting
-            // is the sliding share, redistributed by the wall's own hold.
-            let total: f64 = lengths.iter().sum();
-            let Some(last) = anchors.last() else {
-                return Err(WallError::Unsupported("a route needs its last anchor"));
-            };
-            let ends = [anchors[0], *last];
-            let tol = -1e-7 * cable_scale(lengths);
-            if let Some(block) = crossing_run(&free, &wall, tol)
-                && let Some((deep_span, deep_node, _)) = deepest_crossing(&free, &wall)
-            {
-                let deepest = free.spans[deep_span].points[deep_node];
-                let surface =
-                    RestingSurface::plane(&wall, ends[0].point, ends[1].point, deepest).or_else(|| RestingSurface::cylinder(&wall, deepest));
-                if let Some(surface) = surface {
-                    let gate = -ARC_TOL;
-                    if let Some(Interval::Stretch(shape, contact)) =
-                        resting_interval_on(&ends, &[total], &surface, seed, &free, &block, gate, options)
-                    {
-                        // The assembled answer is the run's own single span; the block's
-                        // span was the free solve's, a different counting.
-                        return Ok(WallShape { shape, contact: Some(WallContact { span: 0, ..contact }) });
-                    }
-                    // The interval collapsed or could not be held: the touch is the other
-                    // answer, the ceiling barely taken.
-                    let gate = -ARC_TOL;
-                    if let Some((t, sh)) = resting_touch(&ends, total, &surface, gate, options) {
-                        let p = (surface.at)(t);
-                        let idx = sh.spans[0]
-                            .points
-                            .iter()
-                            .enumerate()
-                            .min_by(|a, b| (*a.1 - p).len().partial_cmp(&(*b.1 - p).len()).unwrap_or(std::cmp::Ordering::Equal))
-                            .map(|(i, _)| i)
-                            .unwrap_or(0);
-                        return Ok(WallShape { shape: sh, contact: Some(WallContact { span: 0, first: idx, last: idx }) });
-                    }
-                }
-            }
-            return Err(WallError::Unsupported(
-                "a wall across a sliding anchor's spans could not be held: the sliding share and the lean are one problem",
-            ));
-        }
-    }
-    match tied(anchors, lengths, seed, options, Some(&wall), Some(free)) {
-        Ok(TiedOutcome::Solved(shape, contact)) => Ok(WallShape { shape, contact }),
-        Ok(TiedOutcome::Refused(why)) => Err(WallError::Unsupported(why)),
-        Ok(TiedOutcome::Unsettled { iterations, residual_mm }) => Err(WallError::Unsettled { iterations, residual_mm }),
-        Err(ShapeError::Invalid(why)) if why.contains("a wall a taut span") => Err(WallError::Unsupported("the wall meets a span pulled straight")),
-        Err(e) => Err(WallError::Free(e)),
-    }
+    supported(anchors, lengths, seed, Support::Wall(wall), options)
 }
 
-/// The cable's deepest crossing of the wall, as (span, node, clearance below it): the least of
-/// every interior node's clearance. Anchor positions are not the cable's to move: a crossing
 /// The cable's own scale, for tolerances that must not ask more of a small cable than a big
 /// one: the length it holds, and nowhere it lies — a wall's tolerance is as tight a
 /// millimetre from the origin as a kilometre away.
