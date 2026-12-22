@@ -76,8 +76,9 @@ fn names_saved_before_exact_history_ask_for_their_faces_again() {
         let r = s.model.result(feature(name).id).unwrap_or_else(|| panic!("{name}"));
         r.error.as_deref().and_then(solidcraft_engine::doc::reselect_parts).map(|(f, reference)| (f.to_string(), reference.to_string()))
     };
-    assert_eq!(asked("Round"), Some(("Round".into(), "?F2:side:l2|F2:top#2".into())));
-    assert_eq!(asked("Bevel"), Some(("Bevel".into(), "?F2:side:l4|F2:top#1".into())));
+    let lost_edge = r#"edge where side face of "Block" meets top face of "Block""#;
+    assert_eq!(asked("Round"), Some(("Round".into(), lost_edge.into())));
+    assert_eq!(asked("Bevel"), Some(("Bevel".into(), lost_edge.into())));
     assert_eq!(asked("Raise"), Some(("Raise".into(), "?F2:top#1".into())));
     for r in s.model.results.iter().filter(|r| !["Round", "Bevel", "Raise"].contains(&r.name.as_str())) {
         assert!(r.error.is_none(), "{}: {:?}", r.name, r.error);
@@ -97,7 +98,13 @@ fn body_names_saved_before_exact_history_open_marked_and_evaluate() {
     assert!(s.doc.features.iter().all(|f| f.shell_piece_order), "every saved feature keeps the shell order");
     for r in &s.model.results {
         let asked = r.error.as_deref().and_then(solidcraft_engine::doc::reselect_parts);
-        assert!(r.error.is_none() || asked.is_some_and(|(_, reference)| reference.starts_with('?')), "{}: {:?}", r.name, r.error);
+        let lost_edge = r#"edge where side face of "Block" meets top face of "Block""#;
+        assert!(r.error.is_none() || asked.is_some_and(|(_, reference)| reference == lost_edge), "{}: {:?}", r.name, r.error);
+    }
+    // The saved edge names are still marked as from before format 14.
+    for name in ["NearRound", "FarBevel"] {
+        let feature = s.doc.features.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("{name}"));
+        assert!(feature.edge_names.iter().all(|n| n.starts_with('?')), "{name}: {:?}", feature.edge_names);
     }
     let state = s.model.state();
     for name in ["Body1", "Body1 (1)"] {

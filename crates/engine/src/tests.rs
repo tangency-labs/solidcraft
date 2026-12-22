@@ -7351,7 +7351,7 @@ mod naming {
         run(&mut s, "timeline.roll_to", json!({"feature": "Hole"}));
         notch(&mut s, [36.0, 12.0], [44.0, 18.0]);
         run(&mut s, "timeline.roll_to", json!({}));
-        assert_eq!(reselect(&s, "Round").as_deref(), Some("F2:side:l2|F2:top"));
+        assert_eq!(reselect(&s, "Round").as_deref(), Some(r#"edge where side face of "Block" meets top face of "Block""#));
     }
 
     /// A fillet on a piece of a split edge, its notch then suppressed: the edge is whole again, and
@@ -7383,7 +7383,7 @@ mod naming {
         run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, 30]], "ids": ["right"]}));
         let r: Result<Value, _> = s.execute("sketch.finish", &json!({}));
         assert!(r.is_ok() || r.is_err());
-        assert_eq!(reselect(&s, "Round").as_deref(), Some("F2:side:l2|F2:top"));
+        assert_eq!(reselect(&s, "Round").as_deref(), Some(r#"edge where side face of "Block" meets top face of "Block""#));
     }
 
     fn face_names(s: &mut Session, body: &str) -> Vec<String> {

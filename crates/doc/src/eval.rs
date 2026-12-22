@@ -16663,6 +16663,7 @@ fn trusted_edge_name(f: &Feature, i: usize, p: Vec3) -> Option<&str> {
 /// The refusal for a blend edge that is gone, naming it by the features its faces came from and
 /// never by its saved topology name.
 fn lost_blend_edge(doc: &Document, name: &str) -> DocError {
+    use crate::lost_edge::{LostEdge, LostFace};
     use crate::persistent_name::{Base, EdgeName, Role};
     let bare = crate::naming::legacy_name(name).unwrap_or(name);
     let faces = EdgeName::parse(bare).ok().and_then(|edge| {
@@ -16680,17 +16681,22 @@ fn lost_blend_edge(doc: &Document, name: &str) -> DocError {
                     _ => return None,
                 };
                 let feature = doc.feature(feature.0)?;
-                Some(format!("{role} face of {}", feature.name))
+                Some(LostFace { role, feature: feature.name.clone() })
             })
             .collect::<Option<Vec<_>>>()
     });
-    let reference = if let Some([first, second]) = faces.as_deref() {
-        format!("edge where {first} meets {second}")
+    let lost = if let Some([first, second]) = faces.as_deref() {
+        LostEdge::Between(first.clone(), second.clone())
     } else {
-        let names = edge_maker_ids(name).into_iter().filter_map(|id| doc.feature(id).map(|f| f.name.as_str())).collect::<Vec<_>>();
-        if names.is_empty() { "edge from a deleted feature".to_string() } else { format!("edge made by {}", names.join(", ")) }
+        let ids = edge_maker_ids(name);
+        let names: Vec<String> = ids.iter().filter_map(|id| doc.feature(*id).map(|f| f.name.clone())).collect();
+        match (ids.is_empty(), names.is_empty()) {
+            (true, _) => LostEdge::Picked,
+            (false, true) => LostEdge::DeletedSource,
+            (false, false) => LostEdge::MadeBy(names),
+        }
     };
-    DocError::reselect(reference)
+    DocError::reselect(lost.to_string())
 }
 
 /// The upstream feature ids that directly made the faces of edge name `name`: each face's base

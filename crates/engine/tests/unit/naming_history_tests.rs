@@ -187,7 +187,8 @@ fn edges_numbered_between_two_faces_are_not_all_taken_for_the_one_left_there() {
 
     change(&mut s, "channel_floor", "6 mm");
     let asked = reselect(&s, "Chamfer");
-    assert!(asked.as_ref().is_some_and(|name| chamfer.edge_names.contains(name)), "{asked:?}, {:?}", error(&s, "Chamfer"));
+    let lost = r#"edge where side face of "Block" meets top face of "Pocket""#;
+    assert_eq!(asked.as_deref(), Some(lost), "{:?}", error(&s, "Chamfer"));
     assert_eq!(chamfered(&s), [false; 3], "no pocket's edge is chamfered for another's");
 
     change(&mut s, "channel_floor", "5 mm");
@@ -241,7 +242,8 @@ fn a_numbered_edge_past_the_last_piece_is_the_piece_its_pick_lies_on() {
     // middle of the front wall (on no edge): nothing tells which piece was meant.
     for pick in [[12.0, 0.0, 10.0], [12.0, 0.0, 7.0]] {
         let s = pocket_chamfer_reopened(saved, pick);
-        assert!(reselect(&s, "Chamfer").is_some_and(|name| name.ends_with("~7")), "{pick:?}: {:?}", error(&s, "Chamfer"));
+        let lost = r#"edge where side face of "Block" meets top face of "Pocket""#;
+        assert_eq!(reselect(&s, "Chamfer").as_deref(), Some(lost), "{pick:?}: {:?}", error(&s, "Chamfer"));
         assert_eq!(chamfered(&s), [false; 3], "{pick:?}");
     }
 }
@@ -1283,7 +1285,8 @@ fn a_round_saved_with_the_other_caps_number_finds_its_edge_at_its_pick() {
 
     // The same name picked on the other line (`~1`): named otherwise, so the pick does not decide.
     let elsewhere = rod_round_reopened(&s, &saved, rod_line(-1.0));
-    assert_eq!(reselect(&elsewhere, "Round").as_deref(), Some(saved.as_str()));
+    let lost = r#"edge where side face of "Rod" meets top face of "Plate""#;
+    assert_eq!(reselect(&elsewhere, "Round").as_deref(), Some(lost));
 }
 
 /// The volumes of the design's bodies, by name.
@@ -1411,7 +1414,8 @@ fn one_fillet_over_stacked_boxes_saved_named_on_the_lower_asks_for_the_upper_edg
     feature.edge_names = old_names.clone();
     feature.edge_refs = old_refs;
     s.refresh();
-    assert_eq!(reselect(&s, "Rounds").as_ref(), old_names.get(1));
+    let lost = r#"edge where side face of "Lower" meets top face of "Lower""#;
+    assert_eq!(reselect(&s, "Rounds").as_deref(), Some(lost));
     assert!(solid_at(&s, [24.8, -24.8, 20.0]) && solid_at(&s, [-24.8, -24.8, 45.0]), "nothing is rounded");
 }
 
@@ -1485,7 +1489,8 @@ fn a_round_saved_on_a_whole_closed_edge_builds_again_where_a_seam_split_it() {
     // A pick on the ring's top rim, an edge the saved name never named: the reference asks for
     // the saved edge again, and nothing is rounded.
     let mut cold = reopen(vec![[-30.0, 0.0, -20.0]]);
-    assert_eq!(reselect(&cold, "Round").as_deref(), Some(whole));
+    let lost = r#"edge where side face of "Ring" meets side face of "Wedge""#;
+    assert_eq!(reselect(&cold, "Round").as_deref(), Some(lost));
     assert!((volume(&mut cold) - sharp).abs() < 1e-6 * sharp, "nothing is rounded");
 }
 

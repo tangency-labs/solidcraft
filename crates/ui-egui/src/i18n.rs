@@ -507,6 +507,35 @@ fn save_limit_guidance(locale: Locale, after: &str) -> String {
     }
 }
 
+/// A blend edge that is gone, described in `locale`: each feature's name is shown as a name is
+/// ([`LocaleNames::given_name`]), apart from the words around it.
+fn lost_edge(locale: Locale, edge: &solidcraft_engine::doc::lost_edge::LostEdge) -> Option<String> {
+    use solidcraft_engine::doc::lost_edge::{LostEdge, LostFace};
+    let face = |face: &LostFace| -> Option<String> {
+        let key = match face.role {
+            "top" => "diagnostic.edge_face_top",
+            "bottom" => "diagnostic.edge_face_bottom",
+            "start" => "diagnostic.edge_face_start",
+            "end" => "diagnostic.edge_face_end",
+            "base" => "diagnostic.edge_face_base",
+            "side" => "diagnostic.edge_face_side",
+            _ => return None,
+        };
+        Some(locale.format(key, &[("feature", &locale.given_name(&face.feature))]))
+    };
+    Some(match edge {
+        LostEdge::Between(first, second) => {
+            tr!(locale, "diagnostic.edge_between_faces", first = &face(first)?, second = &face(second)?)
+        }
+        LostEdge::MadeBy(features) => {
+            let names: Vec<String> = features.iter().map(|name| locale.given_name(name)).collect();
+            tr!(locale, "diagnostic.edge_made_by", features = &names.join(", "))
+        }
+        LostEdge::DeletedSource => tr!(locale, "diagnostic.edge_deleted_source").to_string(),
+        LostEdge::Picked => tr!(locale, "diagnostic.edge_picked").to_string(),
+    })
+}
+
 impl LocaleNames for Locale {
     fn given_name(self, text: &str) -> String {
         default_name(self, text).unwrap_or_else(|| solidcraft_ui_text::bidi::visual(text).into_owned())
@@ -526,27 +555,7 @@ impl LocaleNames for Locale {
             return message;
         }
         if let Some((feature, reference)) = solidcraft_engine::doc::reselect_parts(text) {
-            let face = |text: &str| -> Option<String> {
-                let (role, feature) = text.split_once(" face of ")?;
-                let key = match role {
-                    "top" => "diagnostic.edge_face_top",
-                    "bottom" => "diagnostic.edge_face_bottom",
-                    "start" => "diagnostic.edge_face_start",
-                    "end" => "diagnostic.edge_face_end",
-                    "base" => "diagnostic.edge_face_base",
-                    "side" => "diagnostic.edge_face_side",
-                    _ => return None,
-                };
-                Some(self.format(key, &[("feature", &self.given_name(feature))]))
-            };
-            let described = reference
-                .strip_prefix("edge where ")
-                .and_then(|text| {
-                    let (first, second) = text.split_once(" meets ")?;
-                    Some(tr!(self, "diagnostic.edge_between_faces", first = &face(first)?, second = &face(second)?))
-                })
-                .or_else(|| reference.strip_prefix("edge made by ").map(|features| tr!(self, "diagnostic.edge_made_by", features = features)))
-                .or_else(|| (reference == "edge from a deleted feature").then(|| tr!(self, "diagnostic.edge_deleted_source").to_string()));
+            let described = solidcraft_engine::doc::lost_edge::LostEdge::read(reference).and_then(|edge| lost_edge(self, &edge));
             return tr!(
                 self,
                 "diagnostic.reselect_reference",
@@ -1378,6 +1387,34 @@ mod tests {
             // Right-to-left text comes back in display order, so only what it holds is checked.
             assert!(translated.contains("Fillet {2}") && translated.contains("`F4:side:c1#1|F4:top`"), "{language}: {translated}");
         }
+    }
+
+    #[test]
+    fn a_lost_edge_keeps_each_feature_name_apart_from_the_words_around_it() {
+        use solidcraft_engine::doc::DocError;
+        use solidcraft_engine::doc::lost_edge::{LostEdge, LostFace};
+        install();
+        let face = |role, feature: &str| LostFace { role, feature: feature.to_string() };
+        let message = |edge: LostEdge| DocError::reselect(edge.to_string()).in_feature("Fillet1").to_string();
+        let between = message(LostEdge::Between(face("top", "Stock meets Fixture"), face("side", "Stock meets Fixture")));
+        let en = Locale::for_language("en").diagnostic(&between);
+        assert!(en.contains("edge where top face of Stock meets Fixture meets side face of Stock meets Fixture"), "{en}");
+        let made = message(LostEdge::MadeBy(vec!["Extrude3".to_string(), "Plate, left".to_string()]));
+        for language in ["de", "ja", "ko", "vi", "zh"] {
+            let locale = Locale::for_language(language);
+            let translated = locale.diagnostic(&between);
+            assert!(translated.contains("Stock meets Fixture") && !translated.contains("face of"), "{language}: {translated}");
+            // A default name is translated; a custom one, commas and all, is kept.
+            let translated = locale.diagnostic(&made);
+            let extrude = locale.given_name("Extrude3");
+            assert!(translated.contains(&extrude) && translated.contains("Plate, left"), "{language}: {translated}");
+            assert!(!translated.contains("edge made by") && !translated.contains('"'), "{language}: {translated}");
+        }
+        // Right-to-left names come back in display order.
+        let hebrew = Locale::for_language("he");
+        let name = "לוח עליון קטן";
+        let translated = hebrew.diagnostic(&message(LostEdge::MadeBy(vec![name.to_string()])));
+        assert!(translated.contains(&hebrew.given_name(name)), "{translated}");
     }
 
     #[test]

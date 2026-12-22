@@ -1307,7 +1307,7 @@ fn a_lost_fillet_edge_names_its_source_faces_after_an_upstream_edit() {
     run(&mut s, "sketch.finish", json!({}));
     let error = shell_error(&s, id).expect("the original straight edge is gone");
     assert!(error.contains("Fillet1") && error.contains("Extrude3"), "{error}");
-    assert!(error.contains("side face") && error.contains("reselect"), "{error}");
+    assert!(error.contains("side face of \"Extrude3\"") && error.contains("reselect"), "{error}");
     for feature in &s.doc.features {
         assert!(!error.contains(&format!("F{}:", feature.id)), "{error}");
     }
