@@ -1621,6 +1621,22 @@ pub(crate) fn read_held<T: Answer>(
     answer.0.map(|(value, _)| value)
 }
 
+/// Take a new selection only on a finished body. Check under the same lock as
+/// the read in case the preceding edit unwound while the caller was waiting.
+/// Once selected, the body changing or being left unfinished invalidates the pick.
+pub(crate) fn read_for_selection<T>(
+    call: &'static str,
+    body: &Body,
+    read: impl FnOnce(&crate::body::BodyGuard<'_>) -> T,
+) -> Result<T> {
+    read_locked(body, |held| {
+        if body.is_poisoned() {
+            return Err(unfinished(call));
+        }
+        Ok(read(held))
+    })
+}
+
 /// Reads a body within a running kernel call. Release the unchanged body before sending
 /// a panic on to the session, so a failed read does not poison the input.
 pub(crate) fn read_locked<'body, T>(

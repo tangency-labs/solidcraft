@@ -3338,9 +3338,9 @@ fn blend_impl_tried(
     // the caller's pass of the body as it comes in, taken once by its level-2 check
     // ([`blend_expect`]) and never forwarded to a blend of another body
     // Keep the selection through retries and the diagnostics of the refusal.
-    let (mut selected, checked) = crate::session::read_locked(body, |b| {
+    let (mut selected, checked) = crate::session::read_for_selection("blend", body, |b| {
         (b.content(), options.input_checked.then(|| b.write_stamps()))
-    });
+    })?;
     let _checked = EntryChecked::of(checked);
     let options = BlendOptions {
         input_checked: false,
@@ -8773,7 +8773,7 @@ fn chamfer_sides_impl(
     contract: Contract,
     in_turn: InTurn,
 ) -> Result<()> {
-    let mut selected = body.content();
+    let mut selected = crate::session::read_for_selection("chamfer_sides", body, |b| b.content())?;
     let once = |selection: &mut Content| {
         chamfer_sides_once(
             body, selection, order, edges, along, distance, second, contract, in_turn,

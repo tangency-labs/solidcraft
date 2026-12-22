@@ -1310,6 +1310,28 @@ fn a_cancelled_install_keeps_a_concurrent_move() {
 }
 
 #[test]
+fn a_new_blend_cannot_select_an_unfinished_body() {
+    let plate = crate::make_box([0.; 3], [40., 30., 6.]).unwrap();
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = plate.lock();
+        panic!("lost the editor");
+    }));
+    assert!(interrupted.is_err() && plate.is_poisoned());
+    let prior = crate::session::failed_so_far();
+    for kind in [Blend::Round, Blend::Chamfer] {
+        assert!(matches!(
+            blend(&plate, kind, &[0], &[1.], &[], Corners::Filled),
+            Err(Error::Internal(reason)) if reason.contains("left unfinished")
+        ));
+    }
+    assert!(matches!(
+        chamfer_sides_facing(&plate, &[0], 1., ChamferSecond::Distance(1.), [1., 0., 0.]),
+        Err(Error::Internal(reason)) if reason.contains("left unfinished")
+    ));
+    assert_eq!(crate::session::failed_so_far(), prior);
+}
+
+#[test]
 fn a_poisoned_selection_refuses_both_copy_orders() {
     let plate = crate::make_box([0.; 3], [40., 30., 6.]).unwrap();
     let selected = plate.content();
