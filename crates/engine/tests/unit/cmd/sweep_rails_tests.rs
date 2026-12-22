@@ -187,3 +187,64 @@ fn a_rail_of_curves_from_two_sketches_sweeps_the_same_frustum() {
     let m = measure(&s, "Frustum");
     assert!((m.volume - volume).abs() < 2e-3 * volume, "volume {} vs {volume}", m.volume);
 }
+
+/// Parallel rails must preserve the exact sweep: area 60 times path length
+/// 20 + 40*pi/6 + 20. Joining identical solids preserves that volume too.
+#[test]
+fn parallel_rails_on_a_curved_path_preserve_sweep_and_union_volume() {
+    for fit in ["stretch", "scale"] {
+        let mut s = crate::session();
+        for (name, offset) in [("Path", 0), ("RailR", 10), ("RailL", -10)] {
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": name, "offset": offset}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]]}));
+            run(
+                &mut s,
+                "sketch.arc.center_point",
+                json!({
+                    "center": [-40, 20], "start": "l1.end",
+                    "end": ["-40 mm + 40 mm * cos(30 deg)", "40 mm"]
+                }),
+            );
+            run(
+                &mut s,
+                "sketch.line",
+                json!({"points": ["a1.end", [
+                    "-40 mm + 40 mm * cos(30 deg) - 20 mm * sin(30 deg)",
+                    "40 mm + 20 mm * cos(30 deg)"
+                ]]}),
+            );
+            run(&mut s, "sketch.solve", json!({}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        for name in ["ProfA", "ProfB"] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(
+                &mut s,
+                "sketch.line",
+                json!({"points": [
+                    [-10, -1.5], [10, -1.5], [10, 1.5], [-10, 1.5], [-10, -1.5]
+                ]}),
+            );
+            run(&mut s, "sketch.solve", json!({}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let expected = 60.0 * (40.0 + 40.0 * PI / 6.0);
+        for (profile, body) in [("ProfA", "SweepA"), ("ProfB", "SweepB")] {
+            let mut params = json!({"sketch": profile, "path_sketch": "Path",
+                "path": ["l1", "a1", "l2"], "operation": "new_body", "body_name": body});
+            if body == "SweepB" {
+                params["rails"] = json!([
+                    {"sketch": "RailR", "curves": ["l1", "a1", "l2"]},
+                    {"sketch": "RailL", "curves": ["l1", "a1", "l2"]}
+                ]);
+                params["rail_fit"] = json!(fit);
+            }
+            run(&mut s, "solid.sweep", params);
+            let m = measure(&s, body);
+            assert!((m.volume - expected).abs() < 1e-3, "{fit} {body}: {} vs {expected}", m.volume);
+        }
+        run(&mut s, "solid.combine", json!({"target": "SweepA", "tools": ["SweepB"]}));
+        let m = measure(&s, "SweepA");
+        assert!((m.volume - expected).abs() < 1e-3, "{fit} union: {} vs {expected}", m.volume);
+    }
+}

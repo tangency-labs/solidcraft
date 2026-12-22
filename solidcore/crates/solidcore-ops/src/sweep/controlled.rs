@@ -437,3 +437,14 @@ fn not_traced(why: NotTraced) -> &'static str {
         }
     }
 }
+
+/// Whether the rails impose exactly the path's rigid transport, from their analytic pieces.
+#[must_use]
+pub fn rigid_rails(path: &[Piece], rails: &[Vec<Piece>]) -> bool {
+    let path: Vec<_> = path.iter().map(kernel_piece).collect();
+    let rails: Vec<Vec<_>> = rails
+        .iter()
+        .map(|r| r.iter().map(kernel_piece).collect())
+        .collect();
+    stations::rigid_translated_rails(&path, &rails)
+}
