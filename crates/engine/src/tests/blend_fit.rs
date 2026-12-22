@@ -1444,7 +1444,7 @@ fn blends_of_strip_edges_apart_saved_by_0_69_0_rebuild_as_saved() {
         ("uneven-strip-boss-round-0.69.0.sc", 7931.70494683819, false),
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
-        let mut opened = Session::default();
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
         assert!((volume(&mut opened) - saved).abs() < 1e-6, "{file}: shown as saved: {}", volume(&mut opened));
         let said = opened.settle_recheck(true).join(" ");
