@@ -37,10 +37,13 @@ impl SideDistance {
     /// (`a` where neither is nearer).
     #[must_use]
     pub fn at_ends(&self, a: Vec3, b: Vec3) -> [f64; 2] {
-        if a.dist(self.from) <= b.dist(self.from) {
-            [self.start, self.end]
-        } else {
+        // Which side of the middle `from` is on, along the side. The two distances themselves round
+        // to one number when `from` is far off.
+        let past_middle = (self.from - a) + (self.from - b);
+        if past_middle.dot(b - a) > 0.0 {
             [self.end, self.start]
+        } else {
+            [self.start, self.end]
         }
     }
 }
@@ -384,6 +387,23 @@ mod tests {
             };
             assert_eq!(d.at_ends(a, b), want, "{from:?}");
         }
+    }
+
+    /// A point so far off that its distances to the two ends round to one number still has a
+    /// nearer end: from (2^27 + 1, 1) both squared distances to (1, 0) and (1, 1) are 2^54.
+    #[test]
+    fn a_far_point_still_has_a_nearer_end() {
+        let (a, b) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0));
+        let from = |x: f64, y: f64| SideDistance {
+            start: 2.0,
+            end: 7.0,
+            from: Vec3::new(x, y, 0.0),
+        };
+        let far = 134_217_729.0;
+        assert_eq!(from(far, 1.0).at_ends(a, b), [7.0, 2.0]);
+        assert_eq!(from(far, 0.0).at_ends(a, b), [2.0, 7.0]);
+        assert_eq!(from(far, 0.5).at_ends(a, b), [2.0, 7.0]);
+        assert_eq!(from(-far, 1.0).at_ends(a, b), [7.0, 2.0]);
     }
 
     /// Moves that leave no outline say why:
