@@ -151,12 +151,12 @@ impl FilletLaw {
             ));
         };
         let (sa, sb) = (face_surface(b, fa)?, face_surface(b, fb)?);
-        let da = surface_closest_point(k, sa, on)?.closest.distance;
-        let db = surface_closest_point(k, sb, on)?.closest.distance;
+        let da = surface_closest_point(k, &sa, on)?.closest.distance;
+        let db = surface_closest_point(k, &sb, on)?.closest.distance;
         let (on, other, other_face) = if da <= db {
-            (Side3 { surface: sa }, Side3 { surface: sb }, fb)
+            (Side3 { surface: &sa }, Side3 { surface: &sb }, fb)
         } else {
-            (Side3 { surface: sb }, Side3 { surface: sa }, fa)
+            (Side3 { surface: &sb }, Side3 { surface: &sa }, fa)
         };
         // the chain's edges with their part of the law, in the chain's order
         let total: f64 = shares.iter().sum();
@@ -244,10 +244,12 @@ fn two_faces(b: &Brep, edges: &[EdgeId]) -> Result<Option<[FaceId; 2]>> {
     Ok(pair.filter(|[f, g]| f != g))
 }
 
-/// The surface of face `f`.
-fn face_surface(b: &Brep, f: FaceId) -> Result<&Surface> {
+/// The surface of face `f`, as a copy of its own to evaluate: a B-spline surface a face holds
+/// answers a closest point through that face's trimmed cache only, a copy on its own.
+fn face_surface(b: &Brep, f: FaceId) -> Result<Surface> {
     topo_face::surface(b, f)?
-        .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))
+        .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))?
+        .clone_for_evaluation()
 }
 
 /// The points of face `f`'s vertices: where the face stands off another.

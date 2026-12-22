@@ -1937,6 +1937,91 @@ mod tests {
         }
     }
 
+    /// A hold line on a freeform surface, or across from one (#30367): A is the spline through
+    /// (y, z) = (-20, -3), (-8, 0.5), (0, 0), (9, -1.5), (20, -5) extruded along x -10..10, B the
+    /// plane sheet y = 0 crossing it along the x axis, kept at y > 0 and z > 0. The line is drawn
+    /// on z = 0 and held to A (B second) or on y = 0 and held to B (A second). A point of it
+    /// belongs to the held surface's nearest point: on B that is the point itself; on A it is the
+    /// nearest point of the spline in the same section x, taken from A's own edge at 1e-6. The
+    /// round's edge on the held surface passes within 0.002 mm of every one.
+    #[test]
+    fn surface_fillet_holds_the_round_to_a_line_with_a_freeform_surface() {
+        type P = [f64; 3];
+        fn nearest(line: &[P], p: P) -> (f64, P) {
+            let mut best = (f64::INFINITY, p);
+            for w in line.windows(2) {
+                let d: P = std::array::from_fn(|i| w[1][i] - w[0][i]);
+                let dd: f64 = d.iter().map(|x| x * x).sum();
+                let t = if dd > 0.0 { ((0..3).map(|i| (p[i] - w[0][i]) * d[i]).sum::<f64>() / dd).clamp(0.0, 1.0) } else { 0.0 };
+                let q: P = std::array::from_fn(|i| w[0][i] + t * d[i]);
+                let far = (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f64>().sqrt();
+                if far < best.0 {
+                    best = (far, q);
+                }
+            }
+            best
+        }
+        let edges = |s: &Session, body: &str, tol: f64| -> Vec<Vec<P>> {
+            let st = s.world_state().unwrap();
+            let lines = st.body(body).unwrap().body.edge_polylines(tol).unwrap();
+            lines.into_iter().map(|l| l.into_iter().map(|p| [p.x, p.y, p.z]).collect()).collect()
+        };
+        let lines = [
+            ("straight", "sketch.line", json!({"points": [[-10, 3], [10, 3]]})),
+            ("skew", "sketch.line", json!({"points": [[-10, 2], [10, 4]]})),
+            ("past the ends", "sketch.line", json!({"points": [[-12, 1.8], [12, 4.2]]})),
+            ("arc", "sketch.arc.three_point", json!({"start": [-10, 4], "through": [0, 2], "end": [10, 4]})),
+            ("spline", "sketch.spline.fit_point", json!({"points": [[-10, 3], [-4, 2.5], [3, 3.5], [10, 3]]})),
+        ];
+        for held in ["A", "B"] {
+            for (name, command, params) in &lines {
+                let what = format!("{name}, held to {held}");
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Profile"}));
+                run(&mut s, "sketch.spline.fit_point", json!({"points": [[-20, -3], [-8, 0.5], [0, 0], [9, -1.5], [20, -5]], "ids": ["s1"]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(
+                    &mut s,
+                    "surface.extrude",
+                    json!({"sketch": "Profile", "curves": ["s1"], "distance": 20, "direction": "symmetric", "body_name": "A"}),
+                );
+                sheet(&mut s, "XZ", "B", [-10.0, -10.0], [10.0, 10.0]);
+                run(&mut s, "sketch.create", json!({"plane": if held == "A" { "XY" } else { "XZ" }, "name": "Hold"}));
+                let drawn = run(&mut s, command, params.clone());
+                run(&mut s, "sketch.finish", json!({}));
+                assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 1, "{what}");
+                let profile = edges(&s, "A", 1e-6).into_iter().find(|l| l.iter().all(|p| (p[0] - 10.0).abs() < 1e-9)).unwrap();
+                let (a, b) = (json!({"body": "A", "point": [0, 9, -1.5]}), json!({"body": "B", "point": [0, 0, 8]}));
+                let (first, second) = if held == "A" { (a, b) } else { (b, a) };
+                let curve = drawn["created"]["curves"][0].clone();
+                run(&mut s, "surface.fillet", json!({"a": first, "b": second, "hold": {"sketch": "Hold", "curves": [curve]}}));
+                let made = edges(&s, held, 1e-6);
+                let mut worst = 0f64;
+                for i in 0..=36 {
+                    let x = -9.0 + 0.5 * f64::from(i);
+                    let at = match *name {
+                        "straight" => 3.0,
+                        "skew" | "past the ends" => 3.0 + 0.1 * x,
+                        "arc" => 28.0 - (26.0f64 * 26.0 - x * x).sqrt(),
+                        // the spline is measured at the points it is drawn through
+                        _ => match [(-4.0, 2.5), (3.0, 3.5)].into_iter().find(|(px, _)| *px == x) {
+                            Some((_, v)) => v,
+                            None => continue,
+                        },
+                    };
+                    let want = if held == "A" {
+                        let (_, q) = nearest(&profile, [10.0, at, 0.0]);
+                        [x, q[1], q[2]]
+                    } else {
+                        [x, 0.0, at]
+                    };
+                    worst = made.iter().map(|l| nearest(l, want).0).fold(f64::INFINITY, f64::min).max(worst);
+                }
+                assert!(worst < 2e-3, "{what}: {worst}");
+            }
+        }
+    }
+
     /// A hold line on the solid of the pair or on the sheet standing on it (#30367): the box and
     /// sheet of `surface_fillet_rounds_a_sheet_standing_on_a_solid_face`, the line 2 from the top
     /// and 3 from the sheet, along the seam (y 0..10) at x = 3, z = 2. Held to the box's top its
