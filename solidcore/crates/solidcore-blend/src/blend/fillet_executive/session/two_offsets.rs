@@ -255,7 +255,7 @@ fn face_reaches(
     t: f64,
     bend: f64,
     along: f64,
-) -> Result<Option<crate::topology::FaceId>> {
+) -> Result<Option<FaceId>> {
     let o = BinormalOptions::default();
     let into = evaluate_binormal(k, b, own, t, false, &o)?
         .binormal
@@ -275,7 +275,7 @@ fn face_holds(
     toward: Vec3,
     bend: f64,
     along: f64,
-) -> Result<Option<crate::topology::FaceId>> {
+) -> Result<Option<FaceId>> {
     let Some(face) = eu1::face(b, own)? else {
         return Ok(None);
     };
@@ -962,7 +962,7 @@ impl FilletSession<'_> {
     }
 
     /// The refusal of a chamfer of `edge` that `face` beside it is in the way of.
-    fn larger_than_face(&mut self, edge: EdgeId, face: crate::topology::FaceId) -> SolidError {
+    fn larger_than_face(&mut self, edge: EdgeId, face: FaceId) -> SolidError {
         use crate::blend::fillet_executive::NoRoomReason;
         use crate::error::blend::BlendFailure;
 
