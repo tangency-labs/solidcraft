@@ -16430,40 +16430,42 @@ fn issue_33496_cut_along_tear_relief_slit() {
 
     // Slanted cuts starting at the slit corner (200, -39) (PR #33586 review): must keep the bend
     // (1 shell, 2 cylinder faces, exact volume).
-    let slanted_cases: &[(&str, &[[f64; 2]], f64, f64, f64)] = &[
+    let slanted_cases = [
         (
             "slanted_1",
-            &[
+            [
                 [200.0, -39.0],
                 [200.0, -20.5],
                 [230.0, -20.5],
                 [210.0, -37.0],
-            ],
+            ]
+            .as_slice(),
             0.0,
             5.0,
             v_total - 680.0,
         ),
         (
             "slanted_2",
-            &[
+            [
                 [200.0, -39.0],
                 [200.0, -25.0],
                 [229.9, -25.0],
                 [214.8, -37.0],
-            ],
+            ]
+            .as_slice(),
             1.0,
             4.0,
             v_total - 566.0,
         ),
         (
             "slanted_3",
-            &[[200.0, -39.0], [200.0, -25.0], [209.5, -27.0]],
+            [[200.0, -39.0], [200.0, -25.0], [209.5, -27.0]].as_slice(),
             1.0,
             4.0,
             v_total - 133.0,
         ),
     ];
-    for &(case_name, poly, z_top, depth, want_vol) in slanted_cases {
+    for (case_name, poly, z_top, depth, want_vol) in slanted_cases {
         for &(mode, use_rt) in &[("direct", false), ("round_tripped", true)] {
             let label = format!("sheet_flange {mode} {case_name}");
             let plate = make_sheet_flange_tear_plate();
