@@ -20,8 +20,9 @@ use solidcore::primitive::api_primitives::{create_box, create_cone, create_cylin
 use solidcore_ops::session;
 use solidcore_ops::sweep::{extrude, loft_to_point, Curve, DraftCorner};
 use solidcore_ops::{
-    blend, blend_ordered, blend_with, chamfer_sides_facing, make_box, Blend, BlendOptions, Body,
-    ChamferCorner, ChamferSecond, CheckLevel, Corners, Error, FitKind, Order,
+    blend, blend_ordered, blend_with, boolean::boolean, chamfer_sides_facing, make_box, Blend,
+    BlendOptions, Body, BooleanOp, ChamferCorner, ChamferSecond, CheckLevel, Corners, Error,
+    FitKind, Order,
 };
 
 /// The record's edge indices (the order `blend_ordered` reads) of the edges from `a` to `b`, each
@@ -1935,5 +1936,98 @@ fn an_octahedron_s_chamfers_along_a_face_not_their_edge_s_are_refused() {
         solidcore_ops::chamfer_sides(&b, &[e], &[face], d, ChamferSecond::Distance(d))
             .unwrap_or_else(|e| panic!("step {i} at {p:?}: {e:?}"));
         body = b;
+    }
+}
+
+/// A box of length `l`, 10 wide and 10 high at the origin, `other` joined to or cut from it, its
+/// upright edge at the origin and its top edge along x = 0 chamfered 0.8, one after the other. Both
+/// run into the end of its long top edge along y = 0, so the executives refuse a chamfer of 2
+/// there; only the half-space cut could build it.
+fn block_with(l: f64, other: Option<(Body, BooleanOp)>) -> Body {
+    let mut b = make_box([0.0; 3], [l, 10.0, 10.0]).unwrap();
+    if let Some((other, op)) = other {
+        b = boolean(b, other, op).unwrap().unwrap();
+    }
+    for p in [[0.0, 0.0, 5.0], [0.0, 5.0, 10.0]] {
+        let e = edge_at(&b, p);
+        let (d, up) = (0.8, [0.0, 0.0, 1.0]);
+        chamfer_sides_facing(&b, &[e], d, ChamferSecond::Distance(d), up).unwrap();
+    }
+    b
+}
+
+/// The long edge of [`block_with`] chamfered 2, by `chamfer_sides` and by `blend`, each on its own
+/// copy.
+fn long_edge_chamfered(b: &Body) -> [(Body, Result<(), Error>); 2] {
+    let at = [5.0, 0.0, 10.0];
+    let one = b.copy().unwrap();
+    let e = edge_at(&one, at);
+    let up = [0.0, 0.0, 1.0];
+    let r = chamfer_sides_facing(&one, &[e], 2.0, ChamferSecond::Distance(2.0), up);
+    let two = b.copy().unwrap();
+    let e = edge_at(&two, at);
+    let s = blend(&two, Blend::Chamfer, &[e], &[2.0], &[], Corners::Filled).map(|_| ());
+    [(one, r), (two, s)]
+}
+
+/// The plain block is convex, so its long edge's chamfer is cut: with y and u = 10 - z it takes
+/// y + u <= 2 along the block, 2 x 20 = 40, less what the two earlier chamfers had taken of that,
+/// x <= 0.8 - min(y, u): `4 (the integral over m from 0 to 0.8 of (1 - m)(0.8 - m))`, 0.938667.
+#[test]
+fn a_chamfer_running_into_two_earlier_ones_cuts_its_half_space() {
+    all_fixes();
+    let b = block_with(20.0, None);
+    let before = b.volume(1e-12).unwrap();
+    let want = 40.0 - 4.0 * (0.64 - 0.576 + 0.512 / 3.0);
+    for (made, r) in long_edge_chamfered(&b) {
+        r.unwrap();
+        assert!(made.check(CheckLevel::All).unwrap().is_valid());
+        let took = before - made.volume(1e-12).unwrap();
+        assert!((took - want).abs() < 1e-9 * before, "{took} vs {want}");
+    }
+}
+
+/// The half-space cut takes only what the picked edge's chamfer takes, so it is not made where the
+/// part is not convex all along the edge's line, and the executives' refusal stands, the body as it
+/// was: under a post on the chamfer's band, square or round, which the cut left floating as a piece
+/// of its own, and across a groove past the edge's end, shallower than the chamfer, where the cut
+/// ran on under the groove and took the edge beyond it, which nobody picked.
+#[test]
+fn a_chamfer_is_not_cut_as_its_half_space_under_a_post_or_across_a_groove() {
+    all_fixes();
+    let square = make_box([10.0, 0.4, 9.0], [0.3, 0.3, 6.0]).unwrap();
+    let round = solidcore_ops::make_cylinder([10.0, 0.5, 9.0], 0.2, 6.0).unwrap();
+    let groove = |depth: f64| make_box([20.0, -1.0, 10.0 - depth], [3.0, 12.0, 2.0]).unwrap();
+    for (what, b) in [
+        (
+            "square post",
+            block_with(20.0, Some((square, BooleanOp::Union))),
+        ),
+        (
+            "round post",
+            block_with(20.0, Some((round, BooleanOp::Union))),
+        ),
+        (
+            "groove 0.5",
+            block_with(30.0, Some((groove(0.5), BooleanOp::Subtract))),
+        ),
+        (
+            "groove 1.5",
+            block_with(30.0, Some((groove(1.5), BooleanOp::Subtract))),
+        ),
+    ] {
+        let (before, _) = b.copy().unwrap().to_record().unwrap();
+        for (i, (made, r)) in long_edge_chamfered(&b).into_iter().enumerate() {
+            assert!(
+                matches!(
+                    r,
+                    Err(Error::NoRoom | Error::TooLarge { .. } | Error::BlendFailed { .. })
+                ),
+                "{what} {i}: {r:?}, {} shells, {} mm3",
+                made.to_record().unwrap().0.shells.len(),
+                made.volume(1e-12).unwrap()
+            );
+            assert!(made.to_record().unwrap().0 == before, "{what} {i}: changed");
+        }
     }
 }

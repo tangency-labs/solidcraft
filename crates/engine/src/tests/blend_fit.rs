@@ -1479,3 +1479,35 @@ fn a_bottom_offset_beside_a_chamfer_round_saved_by_0_69_0_opens_unchanged() {
     let got = volume(&mut opened);
     assert!((got - want).abs() < 1e-6, "{got} vs {want}");
 }
+
+/// Two blocks 10 wide and 10 high, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save
+/// --allow-errors`), their upright edge at the origin and top edge along x = 0 chamfered 0.8 and
+/// then the long top edge along y = 0 by the parameter `bevel`, raised from 0.3 to 2, which the
+/// release refused as too large for the faces beside it, keeping the block without it:
+/// - `chamfer-under-a-post-refused-0.69.0.sc`: 20 long, a 0.3 mm square post 5 high on the band;
+/// - `chamfer-across-a-slot-refused-0.69.0.sc`: 30 long, a slot 3 wide and 0.5 deep across it from
+///   x = 20, past the edge's end.
+///
+/// Cutting the chamfer's plane right through would leave the post floating, or take the edge past
+/// the slot too. The rebuild refuses both as the release did: nothing came out differently, and
+/// the block is as saved. The two earlier chamfers take 3.2 each, less the 0.8^3 / 3 they share.
+#[test]
+fn a_chamfer_0_69_0_refused_under_a_post_or_across_a_slot_stays_refused_when_opened() {
+    let corner = 6.4 - 0.512 / 3.0;
+    for (file, saved) in [
+        ("chamfer-under-a-post-refused-0.69.0.sc", 2000.0 - corner + 0.45),
+        ("chamfer-across-a-slot-refused-0.69.0.sc", 3000.0 - corner - 15.0),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let refused = |s: &Session| feature_error(s, "Front bevel").is_some_and(|e| e.contains("larger than the faces beside its edges"));
+        assert!(refused(&s), "{file}: 0.69.0 refused it: {:?}", feature_error(&s, "Front bevel"));
+        assert!(rel(volume(&mut s), saved) < 1e-9, "{file}: shown as saved: {}", volume(&mut s));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{file}: {said}");
+        run(&mut s, "parameters.change", json!({"name": "bevel", "expression": "1.9 mm"}));
+        assert!(refused(&s), "{file}: still refused: {:?}", feature_error(&s, "Front bevel"));
+        assert!(rel(volume(&mut s), saved) < 1e-9, "{file}: the same at 1.9, built afresh: {}", volume(&mut s));
+    }
+}
