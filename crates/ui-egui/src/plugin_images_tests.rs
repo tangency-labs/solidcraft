@@ -443,7 +443,7 @@ fn a_panel_picture_never_leaves_its_package() {
     std::fs::create_dir_all(dir.join("pictures")).unwrap();
     std::fs::write(dir.join("pictures/ok.png"), png(8, 4)).unwrap();
     std::fs::write(root.join("secret.png"), png(8, 4)).unwrap();
-    assert_eq!(package_picture(&dir, "pictures/ok.png").unwrap().size, [8, 4]);
+    assert_eq!(package_picture(&dir, "pictures/ok.png").unwrap().size(), [8, 4]);
 
     let absolute = root.join("secret.png").to_string_lossy().into_owned();
     // On Unix a backslash or a colon is an ordinary character of a name, so files with these very
@@ -505,7 +505,7 @@ fn a_panel_picture_is_read_off_the_window_thread_and_again_after_an_update() {
         assert!(panel_picture(&ctx, &dir, approval, "a.png").is_none(), "not read while the window draws");
         for _ in 0..1000 {
             if let Some(texture) = panel_picture(&ctx, &dir, approval, "a.png") {
-                return texture.size();
+                return texture.resolution();
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -513,7 +513,7 @@ fn a_panel_picture_is_read_off_the_window_thread_and_again_after_an_update() {
     };
     assert_eq!(wait("one"), [8, 4]);
     std::fs::write(dir.join("a.png"), png(6, 6)).unwrap();
-    assert_eq!(panel_picture(&ctx, &dir, "one", "a.png").unwrap().size(), [8, 4]);
+    assert_eq!(panel_picture(&ctx, &dir, "one", "a.png").unwrap().resolution(), [8, 4]);
     assert_eq!(wait("two"), [6, 6]);
 
     for index in 0..MAX_PANEL_PICTURES * 2 {
