@@ -227,7 +227,8 @@ fn a_shell_leaves_a_dome_solid_only_where_it_is_no_wider_than_two_walls() {
                 assert!((hollow - 54.0 * 54.0 * 14.0).abs() < 1e-6, "{case}: a hollow of {hollow}");
             } else {
                 let said = made.map(|v| v.to_string()).expect_err(&case).to_string();
-                let names = if smooth { "the offset is refused at face".to_owned() } else { format!("comes to a sharp crease or point at (-0, 0, {h})") };
+                let names =
+                    if smooth { "the offset is refused at face".to_owned() } else { format!("comes to a sharp crease or point at (-0, 0, {h})") };
                 assert!(said.contains(&names), "{case}: {said}");
             }
         }

@@ -643,7 +643,8 @@ fn take_off(
     // a feature with room for a cavity is not one the wall fills
     Ok(match feature_wall_room(k, &mut feature, &[], wall)? {
         WallRoom::NotShown { .. }
-            if void || !thicker_under_a_cap(k, b, faces, &capped, &caps(b, &capped, faces), wall)? =>
+            if void
+                || !thicker_under_a_cap(k, b, faces, &capped, &caps(b, &capped, faces), wall)? =>
         {
             Some((base, feature))
         }
