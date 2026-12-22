@@ -214,17 +214,17 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
     Err(why)
 }
 
-/// Whether the boundary of `swept` is one the swept volume of `solid` under `motion` can have,
-/// judged at a point inside each of its faces. The motion is steady, so the volume it sweeps:
+/// Whether the boundary of `swept` is free of what the swept volume of `solid` under `motion`
+/// cannot have, judged at a point inside each of its faces. The motion is steady, so:
 ///
-/// - moves out only through the solid's boundary at the motion's end: a point there, carried
-///   back, lies on the solid's own boundary. A face still at its start that moves out is one
-///   whose sweep is missing;
-/// - moves in only through the solid's boundary at its start;
-/// - has no boundary inside the solid, where it starts or where it ends.
+/// - a face of the solid where it starts that moves out of it is inside what it sweeps: one left
+///   in the boundary is a face whose sweep the union lost;
+/// - so is a face of the solid where it ends that moves into it;
+/// - no point of the boundary is inside the solid, where it starts or where it ends.
 ///
 /// Every face of the union lies in one face of its operands, so which of them it lies in is the
-/// same all over it, and one point tells.
+/// same all over it, and one point tells. The walls the edges sweep are on neither boundary
+/// between their ends.
 ///
 /// # Errors
 /// Those of [`Body::to_record`], [`Body::face_internal_points`],
@@ -250,12 +250,13 @@ fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool>
         let Some(normal) = swept.face_normal_at_point(&order, i, p)? else {
             continue;
         };
-        let at = match motion.side(p, normal.value) {
-            Side::Front => end,
-            Side::Back => start,
-            Side::Along => continue,
+        let on = |at: PointClass| at == PointClass::OnBoundary;
+        let left = match motion.side(p, normal.value) {
+            Side::Front => on(start) && !on(end),
+            Side::Back => on(end) && !on(start),
+            Side::Along => false,
         };
-        if at != PointClass::OnBoundary {
+        if left {
             return Ok(false);
         }
     }
