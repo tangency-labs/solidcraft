@@ -377,11 +377,13 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
     ctx.data_mut(|d| d.insert_temp(popup_id(), popup));
     let Some(crate::params_dialog::Suggestion { text: pick, kind, .. }) = pick else { return false };
     let chars: Vec<char> = text.chars().collect();
-    // A parameter takes the place of a plain value (`5 mm`), wherever the caret is in it: joined
-    // to the number it would mean nothing (#36847). The sketch dimension box does the same with a
+    // A parameter takes the place of a plain value (`5 mm`) the caret is beside: joined to the
+    // number it would mean nothing (#36847). A leading `=` stays: sketch Text reads what follows
+    // it as an expression, and the name alone as words. The sketch dimension box does the same with a
     // dimension clicked for its name.
     let replaces_value = matches!(kind.as_str(), "parameter" | "group") && solidcraft_engine::doc::expr::is_literal(text);
-    let (start, cursor) = if replaces_value { (0, chars.len()) } else { (start, cursor) };
+    let value_at = chars.iter().position(|c| !c.is_whitespace()).filter(|i| chars.get(*i) == Some(&'=')).map_or(0, |i| i + 1);
+    let (start, cursor) = if replaces_value { (value_at, chars.len()) } else { (start, cursor) };
     let before: String = chars.get(..start).map(|s| s.iter().collect()).unwrap_or_default();
     // Replace the rest of this same token too, including a stale path
     // suffix. Never consume a decimal operand (such as `.5`), the next
@@ -959,9 +961,10 @@ mod tests {
         }
     }
 
-    /// #36847: a parameter picked while the box holds a plain value replaces that value, wherever
-    /// the caret is, by key or by a press. A function there, and anything picked within an
-    /// expression, still goes in at the caret.
+    /// #36847: a parameter picked while the box holds a plain value replaces that value, with the
+    /// caret before the number or after it, by key or by a press. A leading `=` stays, which makes
+    /// sketch Text an expression. A function there, and anything picked within an expression, still
+    /// goes in at the caret.
     #[test]
     fn a_picked_parameter_replaces_a_plain_value() {
         let open = |text: &str, caret: usize, pick: &str| {
@@ -979,6 +982,8 @@ mod tests {
             ("5 mm", 0, "width", "width"),
             ("5 mm", 2, "width", "width"),
             ("-2.5", 0, "width", "width"),
+            ("=5 mm", 3, "width", "=width"),
+            ("= 5 mm", 1, "width", "=width"),
             ("5 mm + wi", 9, "width", "5 mm + width"),
             ("5 wi", 4, "width", "5 width"),
             ("5 m", 3, "min(", "5 min("),
