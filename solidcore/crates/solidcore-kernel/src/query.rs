@@ -40,6 +40,7 @@ pub mod like_features;
 pub mod line_contact;
 mod line_meeting;
 pub mod r#loop;
+pub mod moved_face;
 pub mod normal;
 pub mod offset_wall;
 pub mod path_plane;
