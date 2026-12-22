@@ -575,7 +575,7 @@ fn a_meshes_only_export_keeps_its_colliders_on_the_meshes() {
     let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
     let mut model = galvanometer(&frame, &needle, &[], 0);
     model.structure.as_mut().unwrap().parts[1].collision = solidcraft_doc::CollisionShape::Box;
-    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new() });
+    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new(), base_frame: None });
     let options = ExportOptions { physics: true, meshes_only: true, ..options("design.usda") };
     let written = |model: &ExportModel| {
         let out = export(model, Format::Usd, &options).unwrap();
