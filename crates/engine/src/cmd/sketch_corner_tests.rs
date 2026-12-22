@@ -349,6 +349,43 @@ fn a_chamfer_where_two_lines_lie_in_line_is_refused() {
     }
 }
 
+/// A chamfer distance of zero or less is refused as a wrong size, not as "too large for these
+/// lines" (which is what a corner too short for the distance says), for each of the three chamfers.
+#[test]
+fn a_chamfer_distance_of_zero_or_less_is_refused_as_not_positive() {
+    let mut s = new_sketch();
+    let c = curves(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})));
+    let n = sk(&s).curves.len();
+    let cases = [
+        ("sketch.chamfer.equal_distance", json!({"distance": 0}), "distance"),
+        ("sketch.chamfer.equal_distance", json!({"distance": -1}), "distance"),
+        ("sketch.chamfer.two_distance", json!({"distance": 0, "distance2": 2}), "distance"),
+        ("sketch.chamfer.two_distance", json!({"distance": 2, "distance2": 0}), "distance2"),
+        ("sketch.chamfer.two_distance", json!({"distance": 2, "distance2": -3}), "distance2"),
+        ("sketch.chamfer.distance_angle", json!({"distance": 0, "angle": 45}), "distance"),
+        ("sketch.chamfer.distance_angle", json!({"distance": -2, "angle": 45}), "distance"),
+    ];
+    for (cmd, mut p, name) in cases {
+        p["a"] = json!(c[0]);
+        p["b"] = json!(c[1]);
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{name}` must be positive")), "{cmd} {p}: {e}");
+        assert_eq!(sk(&s).curves.len(), n, "{cmd} {p}");
+        // The same distances on several corners at once are refused alike.
+        let mut many = p.clone();
+        many["points"] = json!([{"a": c[0], "b": c[1]}, {"a": c[1], "b": c[2]}]);
+        if let Some(o) = many.as_object_mut() {
+            o.remove("a");
+            o.remove("b");
+        }
+        let e = s.execute(cmd, &many).unwrap_err().to_string();
+        assert!(e.contains("must be positive"), "{cmd} {many}: {e}");
+    }
+    // A corner too short for a positive distance still says so.
+    let e = s.execute("sketch.chamfer.equal_distance", &json!({"a": c[0], "b": c[1], "distance": 25})).unwrap_err().to_string();
+    assert!(e.contains("too large"), "{e}");
+}
+
 /// A round that would use up a whole arc is refused, as one too large for two lines is: a
 /// quarter arc of radius 5 running into a line along it, rounded with radius 5, was left as an
 /// arc of no length (found by a local trim fuzzer).

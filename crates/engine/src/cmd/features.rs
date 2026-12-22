@@ -161,7 +161,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "centerline?: {sketch, curves: [ids in order]} (one chain of lines and arcs meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
             "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
             "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
-            "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; not with rails, an apex, a centerline, connectors or an end angle or strength); ",
+            "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with one or two rails the end leaves square and the loft follows the rails from there; not with three or more rails, an apex, a centerline, connectors or an end angle or strength); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them)",
             feature_common_doc!(all_bodies_touched),
         )),
@@ -475,7 +475,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "steep_flank?: start|end (buttress threads only: the series buttress_metric and buttress_inch, and a custom S or Butt profile; default end: the steep flank of the screw's teeth faces the thread's end, the way its axis points); ",
             "starts?: 1..8 (lead = starts x pitch: that many grooves, each a turn's starts-th further round; a designation that gives the lead gives the starts); ",
             "ease_out?: expr|standard|short (modelled threads: the inner end, away from where the thread starts, fades out over this length (shorter than a turn too), its section moving out of the material as it turns; standard 2.5 P, short 1.25 P per ISO 3508; it lies past the full-form length, up to a shoulder's clearance; at a free end, inside the face; without it the groove stops square there, ending in its own profile; the start never fades: it runs off its free end, plain or chamfered (`tip`)); ",
-            "tip?: none|start|both (any thread, cosmetic or modelled: start chamfers the end the thread starts from, which must be free, both each free end the thread reaches; on a shaft ISO 4753's chamfered end, the last teeth tapering into the cone, in a hole a countersunk entry; chamfer_angle?: angle expr to the axis, default 45 deg; chamfer_depth?: expr, radial, on a shaft from the major diameter, in a hole from the minor; default for a metric shaft down to the external minor diameter d3 = d - 1.226869 P (ISO 724), the largest ISO 4753 allows, for every other thread as far past its root in proportion to its depth (1.226869 / 1.082532 of it)); ",
+            "tip?: none|start|end|both (any thread, cosmetic or modelled: start or end chamfers only the start or far end respectively, which must be free. Both chamfers each free end the thread reaches; on a shaft ISO 4753's chamfered end, the last teeth tapering into the cone, in a hole a countersunk entry; chamfer_angle?: angle expr to the axis, default 45 deg; chamfer_depth?: expr, radial, on a shaft from the major diameter, in a hole from the minor; default for a metric shaft down to the external minor diameter d3 = d - 1.226869 P (ISO 724), the largest ISO 4753 allows, for every other thread as far past its root in proportion to its depth (1.226869 / 1.082532 of it)); ",
             "extent?: full|length|up_to (default: length when `length` is given, up_to when `up_to` is, else full: the whole face); ",
             "length?: expr (from where the thread starts: the end it starts at, or `offset` in from it); ",
             "offset?: length expr (default 0: how far in from the end it starts at (`from`) the thread starts, leaving that much of the face plain, a lead-in on a bolt or a plain stretch below a hole's mouth; `length` and `up_to` are measured from there, a length past the face's far end stops there, and the runout stays at the inner end; 0 or more and shorter than the face; not with `tip: start`, whose chamfer needs a free end, and not on a taper pipe thread, whose standard diameter is set at the pipe's end or the hole's mouth); ",
@@ -1542,6 +1542,11 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             if !bends.is_empty() =>
         {
             (Vec::new(), solidcraft_doc::sheet::bend_edge_names(&s.model.state(), body, &solidcraft_doc::plain(bends)))
+        }
+        // A patch on edges and a boundary surface through edges find them again by name when a
+        // change before them moves them (#33103).
+        FeatureKind::Patch { .. } | FeatureKind::SurfaceNetwork { .. } => {
+            (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind))
         }
         _ => (Vec::new(), Vec::new()),
     };
@@ -4292,6 +4297,16 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "give `distance2` or `angle`, not both"));
     }
     let flip = bool_(p, "flip").unwrap_or(false);
+    // How the chamfers close a corner where every edge is chamfered (#14244): a new chamfer is
+    // mitred unless asked, as every chamfer was before the option.
+    let corner = match str_(p, "corner").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("mitre" | "miter") => solidcraft_doc::ChamferCorner::Mitre,
+        Some("chamfer") => solidcraft_doc::ChamferCorner::Chamfer,
+        Some(o) => return Err(bad(cmd, format!("unknown corner `{o}` (mitre or chamfer)"))),
+    };
+    if corner == solidcraft_doc::ChamferCorner::Chamfer && (distance2.is_some() || angle.is_some()) {
+        return Err(bad(cmd, solidcraft_doc::CHAMFER_CORNER_EQUAL_ONLY));
+    }
     add_feature(
         s,
         p,
@@ -4304,6 +4319,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             body: picks.body.map(BodyName::from),
             tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
             measure: solidcraft_doc::ChamferMeasure::NEW,
+            corner,
         },
     )
 }
@@ -5468,8 +5484,12 @@ fn placed_occurrences(s: &Session, reply: &mut Value) {
     let made = pattern_occurrences_of(s, reply);
     if made.is_empty() {
         let mut doc = (*s.doc).clone();
-        if let Err(e) = solidcraft_doc::reconcile_component_patterns(&mut doc, &s.model.state()) {
-            append_reply_warning(reply, &format!("no copy was placed: {e}"));
+        let why = match solidcraft_doc::reconcile_component_patterns(&mut doc, &s.model.state()) {
+            Ok(failed) => failed.iter().map(|(id, e)| format!("component pattern {}: {e}", id.0)).collect::<Vec<_>>().join("; "),
+            Err(e) => e.to_string(),
+        };
+        if !why.is_empty() {
+            append_reply_warning(reply, &format!("no copy was placed: {why}"));
         }
     }
     reply["occurrences"] = json!(made);
@@ -8448,7 +8468,6 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             }
         }
     }
-    let before = s.model.state();
     let reply = add_feature(
         s,
         &p,
@@ -8494,12 +8513,6 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if off_face && measure_from == solidcraft_doc::HoleMeasure::EntryFace && reply.get("note").is_none() {
         return Err(no_face());
     }
-    if let Some(id) = reply.get("feature").and_then(Value::as_u64)
-        && let Some(f) = s.doc.feature(id)
-        && hole_needs_through_recess_check(&f.kind)
-    {
-        check_hole_through_recess(s, &before, f, cmd)?;
-    }
     Ok(reply)
 }
 
@@ -8528,30 +8541,6 @@ pub(super) fn check_hole_tip_angle_on(s: &Session, kind: &FeatureKind, cmd: &str
         }
         _ => Ok(()),
     }
-}
-
-/// Whether a hole feature needs the through-all counterbore / head-clearance exit depth check.
-pub(super) fn hole_needs_through_recess_check(kind: &FeatureKind) -> bool {
-    matches!(
-        kind,
-        FeatureKind::Hole {
-            depth: None,
-            to: None,
-            hole: solidcraft_doc::HoleKind::Counterbore { .. } | solidcraft_doc::HoleKind::Countersink { head_clearance: Some(_), .. },
-            ..
-        }
-    )
-}
-
-/// Refuse a through-all counterbore or countersink head clearance that reaches or passes the far
-/// exit face of the material it cuts (#9088).
-pub(super) fn check_hole_through_recess(
-    s: &Session,
-    before: &solidcraft_doc::ModelState,
-    feature: &solidcraft_doc::Feature,
-    cmd: &str,
-) -> Result<()> {
-    solidcraft_doc::hole_through_recess_check(&s.doc, before, feature).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// A hole's seat on its far side, where it comes out of the part (#17908): `far` as
@@ -9629,7 +9618,19 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
     }
     let (connectors, leave) = loft_shape_params(p, cmd, sections.len())?;
     let continuity = loft_continuity_param(p, cmd)?;
-    Ok(FeatureKind::Loft { sections, operation, targets, target_features, rails, rail_fit, centerline, connectors, leave, continuity })
+    Ok(FeatureKind::Loft {
+        sections,
+        operation,
+        targets,
+        target_features,
+        rails,
+        rail_fit,
+        centerline,
+        connectors,
+        leave,
+        continuity,
+        rails_leaning: false,
+    })
 }
 
 /// The curve ids of a centerline belong to one sketch, unlike a guide rail's.
@@ -9791,9 +9792,12 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     let tip = match str_(p, "tip") {
         None | Some("none") => ThreadTip::None,
         Some("start") => ThreadTip::Start,
+        Some("end") => ThreadTip::End,
         Some("both") => ThreadTip::Both,
-        Some("chamfer") => return Err(bad(cmd, "tip `chamfer` is now `both` (every free end) or `start` (the end the thread starts from)")),
-        Some(t) => return Err(bad(cmd, format!("unknown tip `{t}` (none, start or both)"))),
+        Some("chamfer") => {
+            return Err(bad(cmd, "tip `chamfer` is now `both` (every free end), `start` (the start only) or `end` (the far end only)"));
+        }
+        Some(t) => return Err(bad(cmd, format!("unknown tip `{t}` (none, start, end or both)"))),
     };
     let angled = |key: &str, kind: Kind| -> Result<Option<Expr>> {
         let e = expr(p, key);
@@ -9805,7 +9809,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     let chamfer_angle = angled("chamfer_angle", Kind::Angle)?;
     let chamfer_depth = angled("chamfer_depth", Kind::Length)?;
     if tip == ThreadTip::None && (chamfer_angle.is_some() || chamfer_depth.is_some()) {
-        return Err(bad(cmd, "`chamfer_angle` and `chamfer_depth` go with a chamfered tip (`tip: start` or `both`)"));
+        return Err(bad(cmd, "`chamfer_angle` and `chamfer_depth` go with a chamfered tip (`tip: start`, `end` or `both`)"));
     }
     if p.get("ease_in").is_some() {
         return Err(bad(

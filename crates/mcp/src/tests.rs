@@ -6174,10 +6174,12 @@ fn batch_steps_may_name_tools() {
             {"command": "list_commands", "params": {"filter": "solid.box"}},
             {"command": "execute", "params": {"command": "solid.sphere", "params": {"radius": 2, "center": [100, 0, 0]}}},
             {"command": "describe_command", "params": {"id": "solid.box"}},
+            {"command": "describe_command", "params": {"id": "solid.box", "schemas": true}},
         ]}),
     );
-    assert_eq!(r["completed"], 5, "{r}");
-    assert!(r["results"][4]["input"]["properties"].get("operation").is_some(), "{r}");
+    assert_eq!(r["completed"], 6, "{r}");
+    assert!(r["results"][4]["input"].is_string(), "{r}");
+    assert!(r["results"][5]["input"]["properties"].get("operation").is_some(), "{r}");
     let ids: Vec<&str> = r["results"][2].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
     assert!(!ids.is_empty() && ids.iter().all(|id| id.contains("solid.box")), "{ids:?}");
     assert!(volume(&mut s) > 4000.0);
@@ -8501,6 +8503,104 @@ fn bridged_pending_wait_emits_progress_notifications_when_progress_token_supplie
     // Between reply 1 and reply 2 (no progressToken): zero progress notifications.
     assert_eq!(reply2_idx, reply1_idx + 1, "no progress notifications without progressToken: {messages:?}");
     assert!(messages[reply2_idx]["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("\"filleted\": true"));
+}
+
+/// Long bridged `batch` calls (`Request::once`) emit MCP `notifications/progress` while waiting
+/// for the app's reply when `_meta.progressToken` is supplied, preserve the reply unchanged, and
+/// emit none when `_meta.progressToken` is omitted (#32750).
+#[test]
+fn bridged_batch_emits_progress_notifications_before_reply_when_progress_token_supplied() {
+    solidcraft_engine_app::install();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    struct ChannelWriter {
+        buf: Vec<u8>,
+        full: Arc<Mutex<Vec<u8>>>,
+        line_tx: mpsc::Sender<String>,
+    }
+    impl std::io::Write for ChannelWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.full.lock().unwrap().extend_from_slice(data);
+            self.buf.extend_from_slice(data);
+            while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=pos).collect();
+                if let Ok(text) = std::str::from_utf8(&line) {
+                    let trimmed = text.trim_end_matches(['\r', '\n']);
+                    if !trimmed.is_empty() {
+                        let _ = self.line_tx.send(trimmed.to_string());
+                    }
+                }
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    let line_rx = Arc::new(Mutex::new(line_rx));
+    let batch_calls = AtomicUsize::new(0);
+    let (addr, _) = scripted_app(move |req| match req["method"].as_str() {
+        Some("engine.batch") => {
+            if batch_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let rx = line_rx.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut observed = 0usize;
+                while observed < 3 {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    assert!(!left.is_zero(), "timed out waiting for 3 progress notifications");
+                    let line = rx.recv_timeout(left).expect("timed out waiting for progress notification");
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    if msg.get("method").and_then(Value::as_str) == Some("notifications/progress") {
+                        observed += 1;
+                    }
+                }
+            }
+            json!({"ok": true, "result": {"ok": true, "results": [{"ok": true, "batch_done": true}]}})
+        }
+        _ => json!({"ok": true, "result": {}}),
+    });
+
+    let mut remote = crate::Remote::connect(&addr).unwrap();
+    remote.set_progress_interval(Duration::from_millis(25));
+    let mut s = Server::new(Box::new(remote));
+
+    let steps = json!({"commands": [{"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}]});
+    let lines = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "batch", "arguments": steps, "_meta": {"progressToken": "batch-1"}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "batch", "arguments": steps}}),
+    ];
+    let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let writer = ChannelWriter { buf: Vec::new(), full: Arc::clone(&output), line_tx };
+    s.serve(std::io::Cursor::new(input), writer).unwrap();
+    let raw_output = std::mem::take(&mut *output.lock().unwrap());
+    let messages: Vec<Value> = String::from_utf8(raw_output).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+
+    let reply1_idx = messages.iter().position(|m| m.get("id") == Some(&json!(1))).expect("reply 1");
+    let reply2_idx = messages.iter().position(|m| m.get("id") == Some(&json!(2))).expect("reply 2");
+    let first_progress = &messages[..reply1_idx];
+    assert!(first_progress.len() >= 3, "expected >= 3 progress notifications during batch wait: {messages:?}");
+    let mut last = 0u64;
+    for note in first_progress {
+        assert_eq!(note["jsonrpc"], "2.0");
+        assert_eq!(note["method"], "notifications/progress");
+        assert_eq!(note["params"]["progressToken"], "batch-1");
+        let p = note["params"]["progress"].as_u64().expect("monotonic integer progress");
+        assert!(p > last, "progress must increase: {first_progress:?}");
+        last = p;
+        assert!(note["params"]["message"].as_str().is_some_and(|m| !m.is_empty()), "{note}");
+    }
+    assert_ne!(messages[reply1_idx]["result"]["isError"], true, "{}", messages[reply1_idx]);
+    assert!(messages[reply1_idx]["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("\"batch_done\": true"));
+
+    // Between reply 1 and reply 2 (no progressToken): zero progress notifications.
+    assert_eq!(reply2_idx, reply1_idx + 1, "no progress notifications without progressToken: {messages:?}");
+    assert_ne!(messages[reply2_idx]["result"]["isError"], true, "{}", messages[reply2_idx]);
+    assert!(messages[reply2_idx]["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("\"batch_done\": true"));
 }
 
 /// Out-of-band MCP `notifications/cancelled` cancels a matching in-flight bridged call via
@@ -11202,11 +11302,43 @@ fn strict_mcp_suggestions_guide_common_agent_mistakes_without_fuzzing() {
     // Unknown command ranking: dot-prefix, namespace primary verb, CAD synonyms, solidcraft. prefix, describe parity.
     assert!(err_text(&mut s, "execute", json!({"command": "sketch.line.two_point", "params": {}})).contains("closest: `sketch.line`"));
     assert!(err_text(&mut s, "execute", json!({"command": "body.appearance", "params": {}})).contains("closest: `appearance.assign`"));
+    assert!(err_text(&mut s, "execute", json!({"command": "material.set", "params": {}})).contains("closest: `material.assign`"));
     assert!(err_text(&mut s, "execute", json!({"command": "solid.fuse", "params": {}})).contains("closest: `solid.combine`"));
+    assert!(err_text(&mut s, "execute", json!({"command": "body.move", "params": {}})).contains("closest: `solid.move`"));
+    assert!(err_text(&mut s, "execute", json!({"command": "solid.translate", "params": {}})).contains("closest: `solid.move`"));
     assert!(err_text(&mut s, "execute", json!({"command": "feature.update", "params": {}})).contains("closest: `timeline.edit`"));
     assert!(err_text(&mut s, "execute", json!({"command": "solidcraft.skill_reference", "params": {}})).contains("is an MCP tool"));
+    let e = err_text(&mut s, "execute", json!({"command": "solidcraft.undo", "params": {}}));
+    assert!(e.starts_with("unknown command `solidcraft.undo`") && e.contains("`edit.undo`"), "{e}");
+    let e = err_text(&mut s, "execute", json!({"command": "sketch.color.set", "params": {}}));
+    assert!(!e.contains("appearance.assign"), "{e}");
+    let e = err_text(&mut s, "execute", json!({"command": "component.color.set", "params": {}}));
+    assert!(!e.contains("appearance.assign"), "{e}");
+    let e = err_text(&mut s, "execute", json!({"command": "sketch.intersect.body", "params": {}}));
+    assert!(e.contains("closest: `sketch.intersect`") && !e.contains("solid.combine"), "{e}");
     assert!(err_text(&mut s, "describe_command", json!({"id": "timeline.update"})).contains("did you mean `timeline.edit`"));
     assert!(err_text(&mut s, "describe_command", json!({"id": "body.set_appearance"})).contains("did you mean `appearance.assign`"));
+    let e = err_text(&mut s, "describe_command", json!({"id": "solid.box{length:1}"}));
+    assert!(e.contains("did you mean `solid.box`") && !e.contains("in `params`"), "{e}");
+
+    // End-to-end MCP tools/call: misspelled tool suggests closest tool; core_tools suggests call_command (not execute).
+    let r = call(&mut s, 901, "tools/call", json!({"name": "list_command", "arguments": {}}));
+    let msg = r["error"]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("did you mean `list_commands`") && !msg.contains("list.command"), "{r}");
+    let mut cs = core_server();
+    let r = call(&mut cs, 902, "tools/call", json!({"name": "timeline.edit", "arguments": {}}));
+    let msg = r["error"]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("call_command") && !msg.contains("execute"), "{r}");
+
+    // document.activate with `index` points to `document_id` (not non-existent `document`/`tab_id`).
+    let e = err_text(&mut s, "execute", json!({"command": "document.activate", "params": {"index": 0}}));
+    assert!(e.contains("document_id") && !e.contains("tab_id"), "{e}");
+
+    // Batch describe_command shares the compact default and `schemas: true` opt-in.
+    let b_compact = tool(&mut s, "batch", json!({"commands": [{"command": "describe_command", "params": {"id": "solid.box"}}]}));
+    assert!(b_compact["results"][0]["input"].is_string(), "{b_compact}");
+    let b_full = tool(&mut s, "batch", json!({"commands": [{"command": "describe_command", "params": {"id": "solid.box", "schemas": true}}]}));
+    assert!(b_full["results"][0]["input"]["properties"].is_object(), "{b_full}");
 
     // Dotted feature.field on set_parameter (direct and batch) errors with timeline.inspect / timeline.edit hint,
     // while valid namespaced user parameters (e.g. `servo.width`) succeed in both.
@@ -11226,7 +11358,7 @@ fn strict_mcp_suggestions_guide_common_agent_mistakes_without_fuzzing() {
     let servo_width = listed["parameters"].as_array().and_then(|ps| ps.iter().find(|p| p["name"] == "servo.width"));
     assert_eq!(servo_width.and_then(|p| p["value"].as_f64()), Some(35.0), "{listed}");
 
-    // Batch preflight enriches strict parameter rejections without fuzzing.
+    // Batch preflight and run_script enrich strict parameter rejections without fuzzing.
     let e = err_text(
         &mut s,
         "batch",
@@ -11237,13 +11369,37 @@ fn strict_mcp_suggestions_guide_common_agent_mistakes_without_fuzzing() {
     let e = err_text(&mut s, "batch", json!({"commands": [{"command": "solid.box", "params": {"center": [0, 0, 5], "size": [40, 30, 10]}}]}));
     assert!(e.contains("unknown key `size`") && e.contains("length") && e.contains("width") && e.contains("height"), "{e}");
 
-    // Appearance object under `appearance` is strictly rejected instead of silently clearing to null.
+    let e = err_text(&mut s, "execute", json!({"command": "solid.box", "params": {"center": [0, 0, 5], "size": [40, 30, 10]}}));
+    assert!(e.contains("length") && e.contains("width") && e.contains("height"), "{e}");
+
+    tool(&mut s, "execute", json!({"command": "sketch.create", "params": {"plane": "XY"}}));
+    let e = err_text(&mut s, "execute", json!({"command": "sketch.constraint.horizontal", "params": {"entity": "l1"}}));
+    assert!(e.contains("pass `line:") && e.contains("not `entity`"), "{e}");
+    tool(&mut s, "execute", json!({"command": "sketch.finish", "params": {}}));
+
+    let e = err_text(&mut s, "run_script", json!({"source": "solid.box({center: [0, 0, 5], size: [40, 30, 10]});"}));
+    assert!(e.contains("unknown key `size`") && e.contains("length") && e.contains("width") && e.contains("height"), "{e}");
+
+    // Appearance object under `appearance` is strictly rejected across execute, call_command, and batch.
     tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
     let e = err_text(&mut s, "execute", json!({"command": "appearance.assign", "params": {"bodies": ["Body1"], "appearance": {"color": "#2f353d"}}}));
     assert!(e.contains("preset name string") && e.contains("top-level keys"), "{e}");
+    let e =
+        err_text(&mut cs, "call_command", json!({"id": "appearance.assign", "params": {"bodies": ["Body1"], "appearance": {"color": "#2f353d"}}}));
+    assert!(e.contains("preset name string") && e.contains("top-level keys"), "{e}");
+    let e = err_text(
+        &mut s,
+        "batch",
+        json!({"commands": [{"command": "appearance.assign", "params": {"bodies": ["Body1"], "appearance": {"color": "#2f353d"}}}]}),
+    );
+    assert!(e.contains("preset name string") && e.contains("top-level keys"), "{e}");
 
-    // Missing body in body_topology lists existing bodies.
+    // Missing body in body_topology lists existing bodies on both unfiltered and filtered paths.
     let e = err_text(&mut s, "body_topology", json!({"body": "Cube"}));
+    assert!(e.contains("no body `Cube`") && e.contains("existing bodies: `Body1`"), "{e}");
+    let e = err_text(&mut s, "body_topology", json!({"body": "Cube", "face_normal": [0, 0, 1]}));
+    assert!(e.contains("no body `Cube`") && e.contains("existing bodies: `Body1`"), "{e}");
+    let e = err_text(&mut s, "body_topology", json!({"body": "Cube", "edges": {"min_length": 1}}));
     assert!(e.contains("no body `Cube`") && e.contains("existing bodies: `Body1`"), "{e}");
 
     // Degree-valued FOV on screenshot is rejected with a radians hint.

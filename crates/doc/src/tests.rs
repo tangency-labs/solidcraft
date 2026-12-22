@@ -10411,6 +10411,7 @@ fn knife_chamfer_doc(d: f64, measure: crate::ChamferMeasure) -> Document {
             body: None,
             tangent_chain: true,
             measure,
+            corner: crate::ChamferCorner::Mitre,
         },
         None,
     )
