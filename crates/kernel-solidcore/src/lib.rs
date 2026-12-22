@@ -73,7 +73,7 @@ pub use splitface::{
 pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
 pub use surfaces::{loft_sheet_end_frames, loft_shown};
-pub use swept_volume::swept_volume;
+pub use swept_volume::{swept_volume, swept_volume_along};
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 #[cfg(test)]
@@ -315,7 +315,7 @@ pub use blend::tangent_chain_closes;
 pub use blend::tangent_chain_edges;
 pub use blend::with_fit_note;
 pub use blend::without_fit_note;
-pub use blend::{FilletOverflow, chamfers_as_before_scope, fillet_overflow_scope};
+pub use blend::{ChamferCorner, FilletOverflow, chamfer_corner_scope, chamfers_as_before_scope, fillet_overflow_scope};
 pub use blend_corner::fillet_radii;
 pub use blend_variable::RadiusSpline;
 pub use blend_variable::Taper;
@@ -585,6 +585,7 @@ pub use point_path::piece_points;
 pub use point_path::piece_spans;
 pub use point_path::point_path_points;
 pub use point_path::project_onto_face;
+pub use point_path::projection_folds;
 pub use point_path::sketch_record_curve;
 pub use polybool::faceted_boolean;
 pub use polyhedron::HalfSpace;
@@ -651,6 +652,8 @@ pub use solidcraft_kernel_api::body_values::{SeamExtreme, SeamExtremes};
 pub use solidcraft_kernel_api::measure::ParallelTurnError;
 pub use solidcraft_kernel_api::op_values::{Contact, ContactKind, OpenStretch, RunArc};
 pub use solidcraft_kernel_api::op_values::{Straight, StraightBy};
+/// What [`chamfer_corner_scope`] holds.
+pub use solidcraft_smlib::ChamferCornerScope;
 /// What [`fillet_overflow_scope`] holds.
 pub use solidcraft_smlib::OverflowScope as OverflowScopeHandle;
 pub use solidcraft_smlib::hold_a_kernel;

@@ -323,6 +323,7 @@ mod boundary_dialog_tests;
 pub(crate) mod display_lod;
 mod drawing_balloon_tool_panel;
 mod drawing_center_line_tool_panel;
+mod drawing_check_job;
 mod drawing_detail_tool_panel;
 pub mod drawing_jobs;
 mod drawing_parts_list_tool_panel;
@@ -499,6 +500,7 @@ mod sketch_text_move;
 pub mod sketch_tools;
 mod sketch_transform_ui;
 mod sketch_view;
+pub(crate) mod small_window;
 pub mod smart_extrude;
 #[cfg(test)]
 mod smart_extrude_ui_tests;
@@ -527,6 +529,7 @@ use solidcraft_ui_kit::theme_options;
 mod test_pictures;
 #[cfg(test)]
 mod thin_extrude_tests;
+pub mod thread_sizes;
 pub mod tickets;
 pub mod timeline;
 pub mod timeline_2d;
@@ -547,6 +550,7 @@ use solidcraft_ui_intent as ui_intent;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
 mod ui_kit_guard_tests;
+pub(crate) mod undo_merge;
 pub mod update;
 #[cfg(feature = "usage-stats")]
 pub mod usage_stats;
@@ -1021,6 +1025,10 @@ pub struct SolveApp {
     pub(crate) sketch_notices: sketch_notice::State,
     pub(crate) prepared_edit_starts: std::collections::BTreeMap<u64, String>,
     pub(crate) sketch_finish_processing: bool,
+    /// Session and sketch whose plane field is hovered.
+    pub(crate) hovered_sketch_plane: Option<(u64, u64)>,
+    /// Operation serial, session and sketch for a pending Finish from the plane field.
+    redefine_after_finish: Option<(u64, u64, u64)>,
     pub(crate) sketch_refreshes: std::collections::BTreeMap<u64, sketch_view::ModelRefresh>,
     pub(crate) stopped_sketch_refreshes: std::collections::BTreeSet<u64>,
     pub(crate) sketch_edit_sequences: std::collections::BTreeMap<u64, u64>,
@@ -1081,6 +1089,10 @@ pub struct SolveApp {
     pub(crate) thickness_measuring: Option<thickness_job::Measuring>,
     /// A drawing view being drawn on a worker (see [`drawing_jobs`]).
     drawing_job: Option<drawing_jobs::Drawing>,
+    /// Check Drawing checking beside the window ([`drawing_check_job`]).
+    drawing_check: Option<drawing_check_job::Checking>,
+    /// A dropped check's worker, still running.
+    drawing_check_dropped: Option<std::sync::mpsc::Receiver<drawing_check_job::Checked>>,
     /// A drawing being read for the Insert SVG/DXF window, on a worker (see
     /// [`dialogs_insert_drawing`]); the operations panel shows it while it runs.
     pub(crate) insert_read: Option<dialogs_insert_drawing::InsertRead>,
@@ -1299,6 +1311,8 @@ pub struct SolveApp {
     pub import_options: Option<import_options::Ask>,
     /// Files waiting for the current import dialog, in the order they were received.
     pub(crate) import_options_waiting: std::collections::VecDeque<import_options::Prompt>,
+    /// The picks of several files in File > Open that wait for a file's answer.
+    pub(crate) open_picks: Vec<import_options::Pick>,
     /// A linked design waiting for the configuration chosen in its saved file.
     pub(crate) insert_design_options: Option<insert_design_options::Ask>,
     /// Keep its components, as last chosen in Insert Design's panel (`dialogs_insert_design`):
@@ -1628,6 +1642,8 @@ impl SolveApp {
             sketch_edit_sequences: Default::default(),
             view_ribbons: Default::default(),
             sketch_finish_processing: false,
+            hovered_sketch_plane: None,
+            redefine_after_finish: None,
             sketch_refreshes: Default::default(),
             stopped_sketch_refreshes: Default::default(),
             view_gizmo: view_gizmo::State::default(),
@@ -1657,6 +1673,8 @@ impl SolveApp {
             verifying: None,
             thickness_measuring: None,
             drawing_job: None,
+            drawing_check: None,
+            drawing_check_dropped: None,
             insert_read: None,
             dropped_pick: None,
             starting_drop: false,
@@ -1760,6 +1778,7 @@ impl SolveApp {
             revision_dialog: None,
             import_options: None,
             import_options_waiting: Default::default(),
+            open_picks: Vec::new(),
             insert_design_options: None,
             insert_design_keeps_components: false,
             plugin_menu: Default::default(),
@@ -4496,6 +4515,7 @@ impl SolveApp {
             t.spline_degree = sketch_palette::spline_degree(self);
             self.tool = Some(t);
             self.set_tool_hint(tools::hint(id));
+            sketch3d::tool_started(self);
             return;
         }
         // Insert Fastener and Standard Parts open the parts gallery first: a part is picked there,
@@ -4995,16 +5015,16 @@ impl SolveApp {
     /// The camera goes where the "When a sketch ends" preference says (#7038); by default it
     /// stays where it is, however the sketch is left.
     pub fn finish_sketch(&mut self) {
-        self.leave_sketch("sketch.finish");
+        self.leave_sketch("sketch.finish", None);
     }
 
     /// Cancel Sketch (#3838): leave the sketch without its changes. When the command refuses (the
     /// undo history no longer leads back to where the sketch was opened), the sketch stays open.
     pub fn cancel_sketch(&mut self) {
-        self.leave_sketch("sketch.cancel");
+        self.leave_sketch("sketch.cancel", None);
     }
 
-    fn leave_sketch(&mut self, command: &str) {
+    fn leave_sketch(&mut self, command: &str, redefine: Option<(u64, u64)>) {
         // Finish Sketch adds a spline that is still being placed, as a right-click does (#7958);
         // a spline the command refuses keeps the sketch open with its points. Cancel Sketch
         // leaves without what was not finished.
@@ -5012,12 +5032,32 @@ impl SolveApp {
             return;
         }
         self.prepare_sketch_exit();
-        if self.session.sketch_restore_marker().is_some() {
+        let serial = operations::serial();
+        let result = if self.session.sketch_restore_marker().is_some() {
             // Finishing now restores the marker in the engine: evaluate the complete
             // command ahead so rebuilding later features stays off the window thread.
-            let _ = self.run_heavy(command, json!({}));
+            self.run_heavy_as(command, json!({}), serial)
         } else {
-            let _ = self.run(command, json!({}));
+            self.run(command, json!({}))
+        };
+        if let Some((uid, sketch)) = redefine {
+            self.redefine_after_finish = Some((serial, uid, sketch));
+            if !self.heavy_waiting(serial) {
+                self.finish_plane_change(serial, &result);
+            }
+        }
+    }
+
+    /// A Finish may run now, wait behind a dimension edit, or compute again.
+    /// Only the operation confirmed in the palette can open the plane picker.
+    fn finish_plane_change(&mut self, serial: u64, result: &Result<Value, String>) {
+        if let Some((_, uid, sketch)) = self.redefine_after_finish.take_if(|(pending, _, _)| *pending == serial)
+            && uid == self.session.uid
+            && let Ok(out) = result
+            && out.get("sketch").and_then(Value::as_u64) == Some(sketch)
+            && self.session.doc.feature(sketch).is_some()
+        {
+            browser::redefine_sketch(self, sketch);
         }
     }
 
@@ -5527,18 +5567,19 @@ impl SolveApp {
         let _ = file_load::begin_request(self, request);
     }
 
-    /// Ask for a file to open: a design, a CAD or mesh file, or a KiCad board.
+    /// Ask for one or more files to open: designs, CAD or mesh files, or KiCad boards.
     pub fn pick_open_file(&mut self) {
-        self.pick_open(|app, path| {
-            if let Some(path) = path {
-                if app.asks_svg_placement(&path) {
-                    dialogs_insert_drawing::start_open(app, path);
+        self.pick_open_many_for(&[], |app, paths| match paths.as_slice() {
+            [] => app.file_load.home_at_start = false,
+            [path] => {
+                if app.asks_svg_placement(path) {
+                    dialogs_insert_drawing::start_open(app, path.clone());
                 } else {
-                    app.open_chosen_file(&path);
+                    app.open_chosen_file(path);
                 }
-            } else {
-                app.file_load.home_at_start = false;
             }
+            // Several: each asks what it asks when picked alone, and they open in the order picked.
+            _ => import_options::open_several(app, paths),
         });
     }
 
@@ -6191,6 +6232,11 @@ impl SolveApp {
     pub fn logic(&mut self, ctx: &egui::Context) {
         // The frame starts first: a frame stuck anywhere in its logic is written down (#32464).
         frame_watch::begin(self);
+        if self.hovered_sketch_plane.is_some()
+            && !solidcraft_ui_registry::rect_of("sketch_palette:plane").is_some_and(|rect| ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p)))
+        {
+            self.hovered_sketch_plane = None;
+        }
         prefs::level_key::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
@@ -6237,6 +6283,7 @@ impl SolveApp {
         also_export::tick(self, ctx);
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
+        drawing_check_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);
         timeline::tick_feature_checks(self, ctx);
@@ -6761,6 +6808,7 @@ impl SolveApp {
             self.home.open = false;
         }
         self.ui.layout.publish(ui.ctx());
+        small_window::update(self, ui.ctx());
         self.preferences.dialog_buttons.publish(ui.ctx());
         self.preferences.toast_place.publish(ui.ctx());
         scenario::clear_handles();
@@ -6857,11 +6905,16 @@ impl SolveApp {
         self.viewport.host_windows = ui_kit::Container::host_window_regions(ui.ctx());
         viewport::refresh_layout(self, ui.ctx());
         // Before the dialog: a click on the view's OK or Cancel is for this frame's dialog.
-        if self.view_windows.child_tool_owner(self.docs.current_tab()).is_none() {
+        let tool_here = self.view_windows.child_tool_owner(self.docs.current_tab()).is_none();
+        if tool_here {
             view_confirm::show(self, ui.ctx());
-            dialogs::show(self, ui.ctx());
         } else {
             self.viewport.host_confirm = None;
+        }
+        // After the confirm, whose footprint the buttons keep clear of; before the dialog.
+        small_window::show_buttons(self, ui.ctx());
+        if tool_here {
+            dialogs::show(self, ui.ctx());
         }
         issue_report::CadInput::block(self, ui, report_input);
         params_dialog::show(self, ui.ctx());
@@ -6921,6 +6974,12 @@ impl SolveApp {
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
+        // Form mode's jobs run first, whichever views draw the cage: a Finish or preview started
+        // from the card in a tiled window lands there too. The view then draws the cage with the
+        // design, as it draws an open sketch (`viewport::show_view`).
+        if forms_prototype::open(self) {
+            forms_prototype::tick(self, ui.ctx());
+        }
         if view_tiles::shown(self) && (self.preferences.workspace_follows_view || !drawing_workspace::active(self)) {
             view_tiles::show(self, ui);
         } else if self.docs.views.active().kind == solidcraft_views::ViewKind::Sheet && !dialogs_sheet::flat_active(self) {
@@ -6942,11 +7001,6 @@ impl SolveApp {
             // The model view is not drawn, so no shown dimension can be double-clicked.
             dim_view::set_model_drawn(Vec::new());
             render_workspace::show(self, ui);
-        } else if self.session.forms_prototype.is_some() {
-            // Form mode draws the cage with the design around it in the main view, with the
-            // ribbon, browser and timeline as they are in a sketch.
-            dim_view::set_model_drawn(Vec::new());
-            forms_prototype::show(self, ui);
         } else {
             viewport::show(self, ui);
         }

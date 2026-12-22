@@ -325,8 +325,8 @@ fn corner_join_command_uses_real_flange_source_names_and_rolls_back_missing_sour
 #[test]
 fn corner_join_command_defaults_and_inactive_overlap_match_saved_parameters() {
     for (kind, expected) in [
-        (None, "butt"),
-        (Some(Value::Null), "butt"),
+        (None, "miter"),
+        (Some(Value::Null), "miter"),
         (Some(json!("butt")), "butt"),
         (Some(json!("miter")), "miter"),
         (Some(json!("full_overlap")), "full_overlap"),

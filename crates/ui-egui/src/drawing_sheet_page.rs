@@ -1128,6 +1128,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         "hover": hit.map(|h| json!({"object": encode(h.object), "kind": kind_name(h.kind), "on_edge": h.on_edge, "lit": lit.contains(&h.object)})),
         "error": app.drawing_workspace.page.marks.as_ref().and_then(|m| m.error.clone()),
     }));
+    // The operations under way, with their X, in the focused view only: a card beside it leaves
+    // them to that view. The sheet draws no frame-rate readout for the panel to stack on.
+    if !app.viewport.card {
+        app.frame_rate.top = None;
+        crate::operations::show(app, ui, canvas);
+    }
     // The shared toasts, as the model and render pages show them: what a command or an export or
     // print just said, which the sheet would otherwise leave unseen.
     crate::viewport::transient_messages(app, ui, canvas, None);

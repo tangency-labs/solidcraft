@@ -251,6 +251,38 @@ pub fn line_point_distance(line_point: Vec3, line_dir: Vec3, point: Vec3) -> f64
     foot.distance(point)
 }
 
+/// The point of the line through `through` along `axis` nearest the line of the ray from
+/// `origin` along `direction`, no farther than `reach` from `through`: where a pointer's ray
+/// through the view crosses an axis line drawn through a point. `axis` and `direction` need not
+/// be unit. `None` for an axis or a direction of no length ([`Vec3Geom::normalized`]), for an
+/// axis whose direction is within `end_on` of the ray's (the absolute cosine of the angle
+/// between them is `end_on` or more: the axis is seen end on, as a dot), and for numbers that
+/// are not finite.
+///
+/// With unit `a` and `d`, `c = a·d` and `w = through - origin`, the squared distance
+/// `|w + s·a - t·d|²` is least where `s = (c·(d·w) - a·w) / (1 - c²)`; `s` is held to
+/// `[-reach, reach]`.
+#[must_use]
+pub fn axis_line_nearest_ray(
+    through: Vec3,
+    axis: Vec3,
+    origin: Vec3,
+    direction: Vec3,
+    end_on: f64,
+    reach: f64,
+) -> Option<Vec3> {
+    let a = axis.normalized()?;
+    let d = direction.normalized()?;
+    let c = a.dot(d);
+    // Also refuses a cosine that is not finite, and an `end_on` that is not a number.
+    if !c.is_finite() || end_on.is_nan() || c.abs() >= end_on {
+        return None;
+    }
+    let w = through - origin;
+    let s = (c * d.dot(w) - a.dot(w)) / (1.0 - c * c);
+    (s.is_finite() && reach.is_finite()).then(|| through + a * s.clamp(-reach.abs(), reach.abs()))
+}
+
 /// The key of the point of `points` nearest `to` (each given with its key): of points equally
 /// near, the first; points whose distance is not finite are passed over. None when none is left.
 #[must_use]
@@ -576,6 +608,28 @@ mod tests {
             turned_quarters(Vec2::new(0.1, 0.2), Vec2::ZERO, 1),
             Vec2::new(-0.2, 0.1)
         );
+    }
+
+    /// The Z line through (1, 2, 3), seen by a ray along -Y from (5, 10, 7): the nearest point
+    /// of the line is level with the ray, (1, 2, 7). Held to a reach of 2 it stops at (1, 2, 5).
+    /// A ray along Z sees the line end on; so does one within the cosine limit of it.
+    #[test]
+    fn an_axis_line_meets_the_ray_where_the_two_pass_nearest() {
+        let v = Vec3::new;
+        let (through, z) = (v(1., 2., 3.), v(0., 0., 2.));
+        let near = |o, d, reach| axis_line_nearest_ray(through, z, o, d, 0.999, reach);
+        assert_eq!(
+            near(v(5., 10., 7.), v(0., -3., 0.), 1e6),
+            Some(v(1., 2., 7.))
+        );
+        assert_eq!(
+            near(v(5., 10., 7.), v(0., -3., 0.), 2.),
+            Some(v(1., 2., 5.))
+        );
+        assert_eq!(near(v(5., 10., 7.), v(0., 0., -1.), 1e6), None);
+        assert_eq!(near(v(5., 10., 7.), v(0.01, 0., 1.), 1e6), None);
+        assert_eq!(near(v(5., 10., 7.), v(0., 0., 0.), 1e6), None);
+        assert_eq!(near(v(f64::NAN, 10., 7.), v(0., -1., 0.), 1e6), None);
     }
 
     #[test]
