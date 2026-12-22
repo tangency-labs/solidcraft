@@ -172,6 +172,12 @@ fn crosses(k: &mut Kernel, b: &Brep, f: FaceId, from: &Surface, to: &Surface) ->
         let by = if shares { clearance } else { -clearance };
         let bbox = face_box(k, b, g)?;
         let plane = face_plane(b, g)?;
+        if plane.is_some_and(|(at, n)| {
+            let mut left = still.iter().flat_map(|s| &s.points);
+            left.all(|&p| (p - at).dot(n).abs() <= clearance)
+        }) {
+            continue;
+        }
         let near = |s: &&Span| {
             bbox.as_ref().is_none_or(|x| overlap(&s.bbox, x, by))
                 && plane.is_none_or(|(at, n)| {
