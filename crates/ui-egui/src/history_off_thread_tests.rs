@@ -2199,7 +2199,7 @@ fn a_finished_listener_asks_for_one_frame_to_show_its_answer() {
     asked.lock().unwrap().clear();
     app.now = 0.14;
     crate::plugin_events::tick_with_spawner_for_test(&mut app, &frame(), |_, _| None);
-    assert!(!asked.lock().unwrap().contains(&now), "one frame is enough");
+    assert!(asked.lock().unwrap().is_empty(), "one frame is enough");
 }
 
 #[test]
