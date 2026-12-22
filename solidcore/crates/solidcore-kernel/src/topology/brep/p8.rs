@@ -2184,11 +2184,17 @@ mod tests {
         assert_eq!(lines, 4);
     }
 
-    /// The trims of a face made on `surface` over `domain` are the rectangle's four sides,
-    /// each once and none projected: a degree-one spline between two corners of `domain`, bit
+    /// The trims of a face made on `surface` over `domain` are the rectangle's four sides
+    /// (without the two at the ends of `v` or `u` where these are `poles`: a pole's side is a
+    /// point and makes no edge), each once and none projected: a degree-one spline between two corners of `domain`, bit
     /// for bit (a pcurve stays inside its surface's domain), proved within its edge's
     /// tolerance of the edge's curve over the whole interval.
-    fn keeps_its_four_sides_proved(name: &str, surface: &Surface, domain: &Extent2d) {
+    fn keeps_its_sides_proved(
+        name: &str,
+        surface: &Surface,
+        domain: &Extent2d,
+        poles: Option<SurfParamType>,
+    ) {
         let (made, b) = with_brep(|k, b, fenv| {
             create_face_in_region_from_surface(k, b, None, Some(surface.clone()), domain, fenv)
         });
@@ -2230,20 +2236,19 @@ mod tests {
         }
         sides.sort_unstable();
         let (l, h) = (false, true);
-        assert_eq!(
-            sides,
-            [
-                [(l, l), (l, h)],
-                [(l, l), (h, l)],
-                [(l, h), (h, h)],
-                [(h, l), (h, h)]
-            ],
-            "{name}"
-        );
+        let mut want = Vec::new();
+        if poles != Some(SurfParamType::U) {
+            want.extend([[(l, l), (l, h)], [(h, l), (h, h)]]);
+        }
+        if poles != Some(SurfParamType::V) {
+            want.extend([[(l, l), (h, l)], [(l, h), (h, h)]]);
+        }
+        want.sort_unstable();
+        assert_eq!(sides, want, "{name}");
     }
 
     /// A cylinder, a cone, a sphere and a torus keep their natural sides with a proof over the
-    /// whole interval, the seam once on each side of the period and a pole's side included.
+    /// whole interval, the seam once on each side of the period.
     #[test]
     fn natural_sides_are_kept_and_proved_over_their_whole_edges() {
         use crate::surface::cone::Cone;
@@ -2255,13 +2260,13 @@ mod tests {
         let x = Vec3::new(1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0);
         let y = Vec3::new(2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0);
         let degrees = |v0, v1| Extent2d::from_points(Point2::new(0.0, v0), Point2::new(360.0, v1));
-        let mut surfaces: Vec<(String, Surface)> = Vec::new();
+        let mut surfaces: Vec<(String, Surface, Option<SurfParamType>)> = Vec::new();
         for swap in [false, true] {
             for (name, top) in [("cylinder", 2.0), ("cone", 0.5)] {
                 let mut cone =
                     Cone::new_bounded(origin, x, y, 2.0, top, 0.0, 360.0, 3.0, swap, false, false);
                 cone.make_nurb(&k).unwrap();
-                surfaces.push((format!("{name}, swapped {swap}"), Surface::from(cone)));
+                surfaces.push((format!("{name}, swapped {swap}"), Surface::from(cone), None));
             }
             let sphere = Sphere::new(
                 &k,
@@ -2276,7 +2281,16 @@ mod tests {
                 },
             )
             .unwrap();
-            surfaces.push((format!("sphere, swapped {swap}"), Surface::from(sphere)));
+            let poles = if swap {
+                SurfParamType::U
+            } else {
+                SurfParamType::V
+            };
+            surfaces.push((
+                format!("sphere, swapped {swap}"),
+                Surface::from(sphere),
+                Some(poles),
+            ));
             let torus = Torus::new(
                 &k,
                 origin,
@@ -2291,11 +2305,11 @@ mod tests {
                 },
             )
             .unwrap();
-            surfaces.push((format!("torus, swapped {swap}"), Surface::from(torus)));
+            surfaces.push((format!("torus, swapped {swap}"), Surface::from(torus), None));
         }
-        for (name, surface) in &surfaces {
+        for (name, surface, poles) in &surfaces {
             let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
-            keeps_its_four_sides_proved(name, surface, &domain);
+            keeps_its_sides_proved(name, surface, &domain, *poles);
         }
     }
 
@@ -2316,7 +2330,7 @@ mod tests {
         let net = Net::new(twisted, 1, 1, knots(), knots()).unwrap();
         let surface = Surface::from(BSplineSurface::from_nurb(net, false));
         let domain = Extent2d::from_points(Point2::new(-1.0, -1.0), Point2::new(0.1, 0.1));
-        keeps_its_four_sides_proved("a net to 0.1", &surface, &domain);
+        keeps_its_sides_proved("a net to 0.1", &surface, &domain, None);
     }
 
     /// The iso curves of an offset surface are fits with a parameter of their own, so the UV
