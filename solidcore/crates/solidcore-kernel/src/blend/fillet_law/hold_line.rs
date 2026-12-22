@@ -52,6 +52,9 @@ const SAME_POINT: f64 = 1e-6;
 /// How far off the end of a surface, as a share of the chain, a point of the line is past it.
 const OFF_END: f64 = 1e-7;
 
+/// How near a side of a surface's parameter box, as a share of the box, a (u, v) is on it.
+const AT_SIDE: f64 = 1e-9;
+
 /// Bisections that find where the line runs off the end of its surface.
 const END_STEPS: usize = 60;
 
@@ -84,13 +87,19 @@ struct Side3<'a> {
 }
 
 impl Side3<'_> {
-    /// The point of the surface nearest `p`, and the surface's unit normal there.
-    fn foot(&self, k: &Kernel, p: Vec3) -> Result<(Vec3, Vec3)> {
+    /// The point of the surface nearest `p`, and its (u, v).
+    fn nearest(&self, k: &Kernel, p: Vec3) -> Result<(Vec3, Point2)> {
         let near = surface_closest_point(k, self.surface, p)?;
         let uv =
             near.uvs.first().copied().ok_or_else(|| {
                 SolidError::invalid_input(OP, "a closest point without its (u, v)")
             })?;
+        Ok((near.closest.point, uv))
+    }
+
+    /// The point of the surface nearest `p`, and the surface's unit normal there.
+    fn foot(&self, k: &Kernel, p: Vec3) -> Result<(Vec3, Vec3)> {
+        let (q, uv) = self.nearest(k, p)?;
         let n = self
             .surface
             .evaluate_normal(k, Point2::new(uv.x, uv.y), Side::Left, Side::Left)?;
@@ -98,15 +107,42 @@ impl Side3<'_> {
         if !(len.is_finite() && len > 0.0) {
             return Err(SolidError::invalid_input(OP, "a face's normal vanishes"));
         }
-        Ok((near.closest.point, n * (1.0 / len)))
+        Ok((q, n * (1.0 / len)))
     }
 
     /// Whether `p` lies past an end of the surface, by more than `slack`: its nearest point is
-    /// then on the surface's boundary, off to the side of the normal there.
+    /// then on a side of the surface's parameter box, and `p` off beyond that side, square to
+    /// the normal. A nearest point inside the box, or one on a side with `p` over it, is found
+    /// only to the solve's tolerance: how far it slid along the surface is not past an end.
     fn past_end(&self, k: &Kernel, p: Vec3, slack: f64) -> Result<bool> {
-        let (q, n) = self.foot(k, p)?;
+        let (q, uv) = self.nearest(k, p)?;
+        let box_ = self.surface.natural_uv_domain_with_nurb(k)?;
+        let (_, du, dv) = self.surface.evaluate_1st_derivatives(k, uv, true, true)?;
         let w = p - q;
-        Ok((w - n * w.dot(n)).length() > slack)
+        for (at, lo, hi, along, across) in [
+            (uv.x, box_.min.x, box_.max.x, du, dv),
+            (uv.y, box_.min.y, box_.max.y, dv, du),
+        ] {
+            let near = AT_SIDE * (hi - lo);
+            let out = if at - lo <= near {
+                -1.0
+            } else if hi - at <= near {
+                1.0
+            } else {
+                continue;
+            };
+            // the direction in the surface square to that side, out over it
+            let Ok(side) = across.unitize() else {
+                continue;
+            };
+            let Ok(beyond) = (along - side * along.dot(side)).unitize() else {
+                continue;
+            };
+            if w.dot(beyond) * out > slack {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -244,12 +280,14 @@ fn two_faces(b: &Brep, edges: &[EdgeId]) -> Result<Option<[FaceId; 2]>> {
     Ok(pair.filter(|[f, g]| f != g))
 }
 
-/// The surface of face `f`, as a copy of its own to evaluate: a B-spline surface a face holds
-/// answers a closest point through that face's trimmed cache only, a copy on its own.
+/// The surface of face `f`, as a copy no face owns: the closest point on a B-spline surface a
+/// face owns is searched through that face's trims, which a surface alone does not reach.
 fn face_surface(b: &Brep, f: FaceId) -> Result<Surface> {
-    topo_face::surface(b, f)?
+    let mut surface = topo_face::surface(b, f)?
         .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))?
-        .clone_for_evaluation()
+        .clone_for_evaluation()?;
+    let _ = surface.set_owner(None);
+    Ok(surface)
 }
 
 /// The points of face `f`'s vertices: where the face stands off another.
