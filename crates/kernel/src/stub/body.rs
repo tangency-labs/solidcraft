@@ -318,6 +318,21 @@ impl Body {
         }
     }
 
+    /// Bounds guaranteed to contain every point of `self`, paired with whether they are exact.
+    ///
+    /// # Errors
+    /// As [`Body::exact_bounds`].
+    pub fn conservative_bounds(&self) -> Result<(cad_geom::Aabb3, bool)> {
+        self.exact_bounds().map(|bb| (bb, true))
+    }
+
+    /// Identity of the bounds cell that would be measured if [`Body::conservative_bounds`] ran
+    /// now, or `None` when bounds are already available without calling the kernel.
+    #[must_use]
+    pub fn cold_bounds_key(&self) -> Option<usize> {
+        None
+    }
+
     /// The box its kernel gives, to frame a view; empty (counted) where it gives none.
     #[must_use]
     pub fn outline_bounds(&self) -> cad_geom::Aabb3 {

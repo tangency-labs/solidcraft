@@ -247,6 +247,53 @@ fn a_smooth_face_with_a_c0_knot_offsets_and_thickens() {
     assert!(!slab.is_surface(), "a solid slab");
 }
 
+/// A spline turned about an axis keeps its offset as its definition too, past a quarter turn as
+/// within it (#28775): its certified net is its circles turned, whose knots between the arcs and
+/// at the profile's joints turn the normal only as the face's own do. The quintic profile
+/// (−10,2) (−10,4) (−5,6) (5,6) (10,4) (10,2) turned 60°, 180° and 360° about x and moved ±0.5 is
+/// one face, proved, on a rational base, nothing fitted, and reads back; its widest point (the
+/// profile's middle, 5.125 from the axis, on +y where the turn starts) moves by 0.5. The plain
+/// offset ([`OffsetRecord::Net`]) states no definition and has its area. Moved 0.3 more it is the
+/// face by 0.8, and the half turn's offset thickens to a solid.
+#[test]
+fn a_turned_spline_keeps_its_offset_as_its_definition() {
+    use solidcore_record::brep::Surface;
+    use solidcore_record::{Plane, Seg2, Vec2};
+    let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+    for (at, (x, y)) in p.iter_mut().zip([(-10.0, 2.0), (-10.0, 4.0), (-5.0, 6.0), (5.0, 6.0), (10.0, 4.0), (10.0, 2.0)]) {
+        *at = Vec2::new(x, y);
+    }
+    let chain = vec![vec![Seg2::Bezier { n: 5, p }]];
+    for degrees in [60.0_f64, 180.0, 360.0] {
+        let base = crate::surfaces::revolve_sheet(&Plane::XY, &chain, Vec2::ZERO, Vec2::new(1.0, 0.0), 0.0, degrees.to_radians()).unwrap();
+        let widest = measure(&base).unwrap().bbox.max.y;
+        for d in [0.5, -0.5] {
+            let off = offset_surface(&base, &[0], d, 0.01).unwrap_or_else(|e| panic!("{degrees}, {d}: {e}"));
+            assert_eq!(off.face_count(), 1, "{degrees}, {d}");
+            let info = face_debug(&off, 0).unwrap();
+            let of = info.offset.unwrap_or_else(|| panic!("{degrees}, {d}: kept as an offset: {info:?}"));
+            assert_eq!((of.distance.abs(), of.base.rational, info.proved), (0.5, true, Some(true)), "{degrees}, {d}");
+            assert!(off.fitted_faces().is_empty(), "{degrees}, {d}: {:?}", off.fitted_faces());
+            let m = measure(&off).unwrap();
+            assert!(((m.bbox.max.y - widest).abs() - 0.5).abs() < 1e-4, "{degrees}, {d}: {} from {widest}", m.bbox.max.y);
+            let back = Body::from_record(off.record().clone()).unwrap();
+            assert!(back.smlib().is_ok(), "{degrees}, {d}: {:?}", back.smlib_refusal());
+
+            let plain = plain_offset(&base, &[0], d, 0.01).unwrap();
+            assert!(!matches!(plain.record().faces[0].surface, Surface::Blend { .. }), "{degrees}, {d}: no definition");
+            let area = measure(&plain).unwrap().area;
+            assert!((m.area - area).abs() <= 1e-6 * area, "{degrees}, {d}: {area} plain, {} kept", m.area);
+        }
+        let off = offset_surface(&base, &[0], 0.5, 0.01).unwrap();
+        let twice = offset_surface(&off, &[0], 0.3, 0.01).unwrap();
+        let of = face_debug(&twice, 0).unwrap().offset.unwrap_or_else(|| panic!("{degrees}: composed"));
+        assert!((of.distance.abs() - 0.8).abs() < 1e-12, "{degrees}: {}", of.distance);
+        if degrees == 180.0 {
+            assert!(!crate::thicken(&off, 0.3, false).unwrap().is_surface(), "a solid slab");
+        }
+    }
+}
+
 /// The zero, NaN and too-far distances and a plane are as before: a copy, a refusal, the plane
 /// moved exactly with no bound.
 #[test]

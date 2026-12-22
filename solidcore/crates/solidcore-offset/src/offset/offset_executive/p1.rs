@@ -1563,12 +1563,14 @@ impl OffsetExecutive {
             let offset = composed.as_ref().unwrap_or(implicit);
             // a base only C0 at a knot gives a net that keeps that knot (its parametrisation is the
             // base's): left for the writer to fit as it always has, without certifying a net only
-            // to put it aside ([`has_interior_c0_knot`]; a crease inside the face is such a knot)
+            // to put it aside ([`has_interior_c0_knot`]; a crease inside the face is such a knot).
+            // Not a surface of revolution: its net is its circles turned (#28775), whose such
+            // knots the writer keeps, so its certificate is tried
             if keep_implicit {
                 let base = offset
                     .extended_base_surface()
                     .unwrap_or_else(|| offset.base_surface());
-                if has_interior_c0_knot(kernel, base)? {
+                if has_interior_c0_knot(kernel, base)? && !is_turned(kernel, base)? {
                     continue;
                 }
             }
@@ -1593,9 +1595,9 @@ impl OffsetExecutive {
             // were made on the kept sheet's own offset: its kept trims are raised by its proved
             // distance from that ([`composed_sheet_reach`]), never by less than its own bound
             let made = match made {
-                Ok((net, bound)) if composed.is_some() => {
+                Ok((net, bound, circle_joints)) if composed.is_some() => {
                     composed_sheet_reach(kernel, implicit, &net)
-                        .map(|reach| (net, bound.max(reach)))
+                        .map(|reach| (net, bound.max(reach), circle_joints))
                 }
                 made => made,
             };
@@ -1619,14 +1621,16 @@ impl OffsetExecutive {
             };
             let (approximation, bound) = match made {
                 // a net with a full-multiplicity interior knot is left for the writer to fit, as
-                // it always has been ([`has_interior_c0_knot`])
-                Ok((net, _))
+                // it always has been ([`has_interior_c0_knot`]), unless it is its base's circles
+                // turned: across each such knot its normal turns exactly as the base's does, and
+                // the writer writes that net too (#28775, [`certified_offset_surface_with_joints`])
+                Ok((net, _, false))
                     if uncertifiable == Uncertifiable::KeepImplicit
                         && has_interior_c0_knot(kernel, &net)? =>
                 {
                     continue
                 }
-                Ok(made) => made,
+                Ok((net, bound, _)) => (net, bound),
                 // the face stays the exact offset it is, for its writer to stand a net in for
                 // it as it always has; a cancel, an empty tank and an unported step end the
                 // work, as they end the writer's
@@ -4757,9 +4761,10 @@ fn on_patches_of(
 
 /// What [`OffsetExecutive::replace_implicit_offsets_where`] does with a face whose offset has
 /// no certified sheet it can keep: a base only `C0` at a knot (a crease inside it, or a smooth
-/// face whose knot is only `C0` in its parameter, such as a revolved spline's at its quarter
-/// knots; [`has_interior_c0_knot`]), a net certified with such a knot, a base with no B-spline
-/// form, a net the budget does not certify, an offset of a sheet whose definition it can't be put on
+/// face whose knot is only `C0` in its parameter; [`has_interior_c0_knot`]) that is not a surface
+/// of revolution, a net certified with such a knot that is not its base's circles turned
+/// (#28775: [`certified_offset_surface_with_joints`]), a base with no B-spline form, a net the
+/// budget does not certify, an offset of a sheet whose definition it can't be put on
 /// ([`first_base_offset`]). Not upstream (solidcraft#32919).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Uncertifiable {
@@ -4774,10 +4779,11 @@ pub enum Uncertifiable {
 /// Whether `net`, a B-spline, has an interior knot of multiplicity its degree or more in either
 /// direction, where it is only `C0` in its parameter. A surface with no NURB has none.
 ///
-/// A certified offset net with such a knot is not written as the face (the body's writer fits
-/// the offset instead; [`Uncertifiable::KeepImplicit`] leaves the face for it): there the base
-/// is only `C0` in its parameter (a revolution's circle at its quarter knots) though tangent
-/// continuous, and the net keeps the knot `C0`. Its certificate bounds the net's distance from
+/// A certified offset net with such a knot is not written as the face, unless it is its base's
+/// circles turned ([`certified_offset_surface_with_joints`]). The body's writer fits the offset
+/// instead ([`Uncertifiable::KeepImplicit`] leaves the face for it): there the base is only `C0`
+/// in its parameter though tangent continuous, and the net keeps the knot `C0`. The certificate
+/// of a net that is no turn of its base's circles bounds the net's distance from
 /// the offset, not its normal, so the net can turn its normal at that knot, and an offset of the
 /// written face (a thicken of an offset sheet: an emboss's slab) would meet a knot it cannot
 /// prove tangent continuous and refuse the face as creased, though the face is smooth.
@@ -4808,6 +4814,22 @@ pub fn has_interior_c0_knot(kernel: &Kernel, net: &Surface) -> Result<bool> {
         deg > 0 && interior.chunk_by(|a, b| a == b).any(|run| run.len() >= deg)
     };
     Ok(c0(nurb.u_knots(), p) || c0(nurb.v_knots(), q))
+}
+
+/// Whether `base` is a surface of revolution as its offset's construction recognises one
+/// (#28775, [`crate::offset::construction::sheets::is_revolution`]): the only base whose certified
+/// net may be its circles turned. A surface with no NURB is none. Not upstream (solidcraft#32919).
+///
+/// # Errors
+///
+/// Those of making the surface's NURB ([`crate::topology::brep::p3::with_nurb`]).
+fn is_turned(kernel: &Kernel, base: &Surface) -> Result<bool> {
+    Ok(crate::topology::brep::p3::with_nurb(kernel, base)?
+        .and_then(|part| {
+            part.gw_nurb()
+                .map(crate::offset::construction::sheets::is_revolution)
+        })
+        .unwrap_or(false))
 }
 
 /// How closely, against the offset distance, [`OffsetExecutive::replace_implicit_offsets`]
@@ -4909,6 +4931,28 @@ pub fn certified_offset_surface(
     // sheets are ([`offset_sheet_surface`]): an export of an imported degree-12 loft's offset spent
     // over a minute proving a net no one asked to be proved
     offset_sheet_surface(kernel, offset, tolerance, tolerance, kernel.uncertified())
+        .map(|(net, bound, _)| (net, bound))
+}
+
+/// [`certified_offset_surface`], and whether the net is its base's circles turned (#28775,
+/// `CertifiedOffset::circle_joints`): its every joint of full multiplicity, where the net is only
+/// `C0` in its parameter, is one of two kinds, and its normal turns across each exactly as the
+/// base's does. It is one of the base's circles, or a knot of the profile: a simple interior knot
+/// of a cubic profile becomes a full-multiplicity knot of the net along the profile, not an
+/// angular joint, and there the net holds the offset's one-sided derivatives (tangent continuous
+/// where the profile is, a crease only where the base's is). A general net's normal can turn at
+/// such a joint within its bound.
+///
+/// # Errors
+///
+/// Those of [`certified_offset_surface`].
+pub fn certified_offset_surface_with_joints(
+    kernel: &Kernel,
+    offset: &OffsetSurface,
+    tolerance: f64,
+) -> Result<(Surface, f64, bool)> {
+    // as [`certified_offset_surface`]: sampled with "Certify geometry" off
+    offset_sheet_surface(kernel, offset, tolerance, tolerance, kernel.uncertified())
 }
 
 /// [`certified_offset_surface`], or with `sampled` (a shell or a thicken with "Certify geometry"
@@ -4926,7 +4970,7 @@ fn offset_sheet_surface(
     tolerance: f64,
     coarsest: f64,
     sampled: bool,
-) -> Result<(Surface, f64)> {
+) -> Result<(Surface, f64, bool)> {
     // get SmOffsetSurface base (use extended surface if there is one)
     let base = offset
         .extended_base_surface()
@@ -4968,6 +5012,7 @@ fn offset_sheet_surface(
     let net =
         crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(made.surface.clone(), false);
     let distance = offset.offset_distance();
+    let circle_joints = made.circle_joints;
     if unproved {
         // the bound sampled, stated as it is: nothing proved to remember
         let sheet = crate::surface::offset_definition::sampled_sheet_surface(
@@ -4976,7 +5021,7 @@ fn offset_sheet_surface(
             distance,
             made.bound,
         )?;
-        return Ok((sheet, made.bound));
+        return Ok((sheet, made.bound, made.circle_joints));
     }
     // "Certify geometry" off (`Kernel::uncertified`): the bound the construction proved itself,
     // not proved again on the sheet. On: the bound the sheet's record states and its reader
@@ -5009,7 +5054,7 @@ fn offset_sheet_surface(
         distance,
         bound,
     )?;
-    Ok((sheet, bound))
+    Ok((sheet, bound, circle_joints))
 }
 
 /// The failure of p1 for `cause`, with the cause's status (that of the site it replaced).
@@ -7438,6 +7483,66 @@ mod tests {
         assert!(matches!(kind(kept), SurfaceKind::OffsetSurface(_)));
     }
 
+    /// #32919: a face of revolution turned past a quarter has a knot of full multiplicity between
+    /// its circle's arcs, and its certified net is its circles turned (#28775), which the writer
+    /// writes with that knot: under `KeepImplicit` it gets that sheet with its definition, not
+    /// left implicit as another base with such a knot is. The base is the half cylinder of radius
+    /// 5 about z, 10 tall (two quarter arcs, weights 1, 1/√2, 1), its offset by 0.25 the one of
+    /// radius 4.75 or 5.25 (the side its normal is on), which every point of the sheet keeps.
+    #[test]
+    fn keep_implicit_gives_a_turned_face_its_circles_turned() {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use crate::surface::offset_surface::OffsetSurface;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        // the control points of the half circle, homogeneous
+        let arc = [
+            (5.0, 0.0, 1.0),
+            (5.0 * w, 5.0 * w, w),
+            (0.0, 5.0, 1.0),
+            (-5.0 * w, 5.0 * w, w),
+            (-5.0, 0.0, 1.0),
+        ];
+        let rows: Vec<Vec<CPoint>> = arc
+            .iter()
+            .map(|&(x, y, w)| vec![CPoint::new(x, y, 0.0, w), CPoint::new(x, y, 10.0 * w, w)])
+            .collect();
+        let circle = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let half = Nurb::new(rows, 2, 1, circle, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let mut kernel = Kernel::default();
+        let base = Surface::from(BSplineSurface::from_nurb(half, false));
+        assert!(has_interior_c0_knot(&kernel, &base).unwrap());
+        assert!(is_turned(&kernel, &base).unwrap());
+        assert!(!is_turned(&kernel, &plane(0.0)).unwrap());
+        let offset = OffsetSurface::new(&kernel, 0.25, base, true, 0).unwrap();
+        let mut brep = Brep::new();
+        let (f, _) = add_face(&mut brep, Surface::from(offset));
+        let (mut records, mut attributes) =
+            (topology::NotifyRecords::new(), AttributeStore::default());
+        OffsetExecutive::replace_implicit_offsets_where(
+            &mut kernel,
+            &mut brep,
+            1.0e-6,
+            Uncertifiable::KeepImplicit,
+            &mut NotificationStores {
+                records: &mut records,
+                attributes: &mut attributes,
+                key_of: &loopuse::notify_ref,
+            },
+        )
+        .unwrap();
+        let sheet = brep.face(f).unwrap().surface.clone().unwrap();
+        assert!(!matches!(sheet.kind(), SurfaceKind::OffsetSurface(_)));
+        assert_eq!(sheet.offset_definition().unwrap().distance(), 0.25);
+        assert!(has_interior_c0_knot(&kernel, &sheet).unwrap());
+        for i in 0..=8 {
+            let uv = Vec2::new(f64::from(i) / 8.0, 0.5);
+            let p = sheet.evaluate_point(&kernel, uv).unwrap();
+            let moved = (crate::math::det::hypot(p.x, p.y) - 5.0).abs();
+            assert!((moved - 0.25).abs() < 1.0e-6, "{moved} at {uv:?}");
+        }
+    }
+
     /// A bilinear patch has no interior knot; a plane's B-spline form none either.
     #[test]
     fn a_patch_without_interior_knots_has_no_c0_knot() {
@@ -9348,7 +9453,9 @@ mod tests {
             .unwrap()
             .first_deriv
             .unwrap();
-        assert_eq!(stalled.length(), 0.0);
+        // no speed there: what is left is the direction the use leaves the point in, at the
+        // length a zero tangent is given (#33566)
+        assert!(stalled.length() < 1e-10, "{stalled:?}");
         keep_source_tolerances(&k, &original, u, e, &mut result, u, e, 1e-6).unwrap();
         assert_eq!(edge::tolerance(&result, e).unwrap(), 5e-4);
         assert_eq!(vertex::tolerance(&result, start).unwrap(), 1e-3);

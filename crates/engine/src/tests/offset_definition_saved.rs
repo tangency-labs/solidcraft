@@ -155,7 +155,7 @@ fn a_rebuild_surface_0_69_2_saved_on_an_offset_still_rebuilds_it() {
 }
 
 /// The skin offset now, by 2 ("Off"), and what edits its net. Its net reads, said to stand for an
-/// offset, untrimmed and open to an edit. An Edit Face and Form-mode Edit Face refuse it without
+/// offset, untrimmed and open to an edit, and given back as it prints makes a plain sheet. An Edit Face and Form-mode Edit Face refuse it without
 /// Convert to freeform, naming that. With it the Edit Face is made and the face is a plain spline;
 /// Form mode gets to the net, too large for its mesh budget, as 0.69.2's fitted net of this offset
 /// is. A Rebuild Surface needs no such choice, and gives the 15 x 7 points it gives the
@@ -177,6 +177,11 @@ fn a_new_offset_is_read_and_edited_on_its_certified_net() {
     let second = make(&mut s, "Untouched");
     assert!(first["control_points"] == second["control_points"], "the same offset gives the same net");
     make(&mut s, "Refitted");
+    // the read as it prints makes a sheet on that very net, a plain spline (Surface from Net)
+    let copied = run(&mut s, "surface.from_net", json!({"net": first, "body_name": "Copied"}));
+    assert_eq!(copied["surface"].as_str(), Some("spline"), "{copied}");
+    let (kept, copy) = (area(&mut s, "Untouched"), area(&mut s, "Copied"));
+    assert!(rel(copy, kept) < 1e-6, "{kept} kept, {copy} on its net");
 
     // the whole first row moved: an edit that is made only on the very net it was made on
     let points = &first["control_points"];

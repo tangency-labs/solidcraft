@@ -821,37 +821,30 @@ fn max_zone_tol(b: &Brep) -> Result<f64> {
 /// net can turn its normal at that knot. An offset of the written face (a thicken of an offset
 /// sheet: an emboss's slab) then meets a knot it cannot prove tangent continuous and refuses the
 /// face as creased, though the face is smooth. `zone` is the face's tolerance in the record,
-/// which that gate proves the net's joints within ([`net_is_tangent_continuous`]).
+/// which that gate proves the net's joints within ([`net_is_tangent_continuous`]). A net that is
+/// its base's circles turned (#28775: the offset of a surface of revolution, built as one) is
+/// written: its every such knot is one of the base's circles or a profile knot where the net holds
+/// the offset's one-sided derivatives, and across each its normal turns exactly as the base's does
+/// (a crease only where the base's face has one). The base's own face is written with those knots
+/// too.
 fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64, zone: f64) -> Result<Surface> {
-    // an offset of a base only C0 at a knot has a certified net that keeps the knot, which is not
-    // written: the fit is chosen from the base, before any certificate is tried (#32919)
-    if !offset_of_c0_base(k, surface)? {
-        match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
-            Ok(Some((net, bound)))
-                if bound <= tol
-                    && (!has_interior_c0_knot(k, &net)?
-                        || (base_is_tangent_continuous(k, surface)? && net_is_tangent_continuous(k, surface, &net, zone)?)) =>
-            {
-                return Ok(net);
-            }
-            Err(e) if e.is_unported_or_cancelled() => return Err(sc("certified_offset_net")(e)),
-            Ok(_) | Err(_) => {}
+    match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
+        Ok(Some((net, bound, circle_joints)))
+            if bound <= tol
+                && (circle_joints
+                    || !has_interior_c0_knot(k, &net)?
+                    || (base_is_tangent_continuous(k, surface)? && net_is_tangent_continuous(k, surface, &net, zone)?)) =>
+        {
+            return Ok(net);
         }
+        Err(e) if e.is_unported_or_cancelled() => return Err(sc("certified_offset_net")(e)),
+        Ok(_) | Err(_) => {}
     }
     surface
         .approximate_surface(k, approx_tol3d(k, tol), 5, true)
         .map_err(sc("SmSurface::ApproximateSurface"))?
         .surface
         .ok_or_else(|| bad("a face surface SMLib could not convert to a B-spline"))
-}
-
-/// Whether `surface` is an implicit offset whose base (its extended base where it has one) has an
-/// interior `C0` knot ([`has_interior_c0_knot`]): its certified net would keep that knot.
-fn offset_of_c0_base(k: &Kernel, surface: &Surface) -> Result<bool> {
-    match surface.kind() {
-        SurfaceKind::OffsetSurface(o) => has_interior_c0_knot(k, o.extended_base_surface().unwrap_or_else(|| o.base_surface())),
-        _ => Ok(false),
-    }
 }
 
 /// Whether `surface` is an implicit offset whose base has no knot of multiplicity its degree
@@ -891,9 +884,9 @@ fn net_is_tangent_continuous(k: &Kernel, surface: &Surface, net: &Surface, tol: 
     Ok(solidcore_ops::offset::offset_joints_meet(nurb, offset.offset_distance(), tol).unwrap_or(false))
 }
 
-/// Whether `net` has an interior `C0` knot, where a certified offset net is not written
-/// ([`solidcore_ops::offset::has_interior_c0_knot`], the test an offset that
-/// keeps its faces' definitions leaves such a face implicit by).
+/// Whether `net` has an interior `C0` knot, where a certified offset net that is not its base's
+/// circles turned is not written ([`solidcore_ops::offset::has_interior_c0_knot`], the test an
+/// offset that keeps its faces' definitions leaves such a face implicit by).
 fn has_interior_c0_knot(k: &Kernel, net: &Surface) -> Result<bool> {
     solidcore_ops::offset::has_interior_c0_knot(k, net).map_err(sc("has_interior_c0_knot"))
 }

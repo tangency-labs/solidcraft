@@ -255,6 +255,20 @@ fn smooth_joint(
     moved
 }
 
+/// `b` in homogeneous coordinates with the weight of `a`, the two points of one row of a drafted
+/// wall, so that the wall between them is ruled linearly. The two rows' offsets of a circle's arc
+/// are turned on the same circles (#28777 review), so their weights agree to the rounding of the
+/// knots each was refined by; what the change of weight moves the row is within the wall's
+/// certificate, which reads the row as it is here. Points without weights are left as they are.
+fn on_weight_of(a: CPoint, b: CPoint) -> CPoint {
+    if a.w == b.w {
+        return b;
+    }
+    let weight = |c: CPoint| if c.w == NOW { 1.0 } else { c.w };
+    let scale = weight(a) / weight(b);
+    CPoint::new(b.x * scale, b.y * scale, b.z * scale, a.w)
+}
+
 /// Not upstream (#22809): the drafted surface of a face on `source`, a surface swept
 /// straight along the pull (the side of an extruded outline), about a neutral plane across
 /// the pull. Each point C(u) of the section on the neutral plane moves along the section's
@@ -265,7 +279,7 @@ fn smooth_joint(
 /// ([`certified_offset`]) of the source continued to the wall by that row's distance, their
 /// knots merged and made tangent continuous at the offsets' joints where the wall still
 /// certifies ([`smooth_joints`]), then certified as a whole ([`wall_distance`]) within
-/// [`wall_target`]. The net keeps the source's parameters (its straight direction stretched
+/// [`wall_target`]. A circle's arc has turned, rational offsets, and so a rational wall. The net keeps the source's parameters (its straight direction stretched
 /// past the face by [`WALL_MARGIN`]), so the face's trims stay on it. Both rows' offsets
 /// must be proved regular ([`certify_regular`]): the offset distance is linear in the height
 /// and each point's regularity `1 - d k` linear in the distance, so the two rows prove the
@@ -332,7 +346,7 @@ fn drafted_extrusion(
                 "a drafted wall's offset has no row",
             ));
         };
-        rows.push(vec![a, b]);
+        rows.push(vec![a, on_weight_of(a, b)]);
     }
     // the rows made tangent continuous at their joints, each point moved no more than
     // a row's own bound, and kept where the wall still certifies; otherwise the rows as built
@@ -817,6 +831,7 @@ pub fn drafted_through(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::Point2;
     use crate::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
     use crate::query::api_queries::face_bounding_box;
     use crate::surface::procedural_blend::convert::{draft_rebuild, draft_to_record};
@@ -913,6 +928,55 @@ mod tests {
         let mut corner = net(1.0);
         assert!(!smooth_joints(&mut corner, &knots, 3, 1e-6));
         assert_eq!(corner, net(1.0));
+    }
+
+    /// #28777 (review): a wall whose section is a circle's arc, kept as a spline. Its offsets are
+    /// the turned ones, rational, so the drafted wall is rational too: drafted 5 degrees about
+    /// `z = 0`, the quarter cylinder of radius 10 is the cone of radius `10 - z tan 5 degrees`,
+    /// and narrows to either side of the neutral plane alike.
+    #[test]
+    fn a_spline_quarter_cylinder_drafts_to_its_cone() {
+        let k = Kernel::default();
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let row = |x: f64, y: f64, w: f64| {
+            vec![
+                CPoint::new(x * w, y * w, 0.0, w),
+                CPoint::new(x * w, y * w, 20.0 * w, w),
+            ]
+        };
+        let net = Nurb::new(
+            vec![row(10.0, 0.0, 1.0), row(10.0, 10.0, w), row(0.0, 10.0, 1.0)],
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        for swapped in [false, true] {
+            let mut net = net.clone();
+            if swapped {
+                net.swap_uv();
+            }
+            let source = Surface::from(BSplineSurface::from_nurb(net, false));
+            // the net's normal is outward, its transpose's inward
+            let wall = drafted_extrusion(&k, &source, !swapped, &up())
+                .unwrap()
+                .unwrap();
+            let definition = DraftDefinition::create(&k, &source, !swapped, up()).unwrap();
+            assert!(definition.recertify(&k, &wall).unwrap() <= wall_target(&k));
+            let form = as_b_spline(&k, &wall).unwrap().unwrap();
+            for i in 0..=8 {
+                for j in 0..=4 {
+                    let (s, t) = (f64::from(i) / 8.0, f64::from(j) / 4.0);
+                    let (u, v) = if swapped { (t, s) } else { (s, t) };
+                    let p = form.evaluate_point(Point2::new(u, v)).unwrap();
+                    let want = 10.0 - p.z * det::tan(THETA);
+                    let got = det::hypot(p.x, p.y);
+                    assert!((got - want).abs() <= wall_target(&k), "{got} vs {want}");
+                    assert!((p.z - 20.0 * t).abs() <= 1e-12);
+                }
+            }
+        }
     }
 
     #[test]

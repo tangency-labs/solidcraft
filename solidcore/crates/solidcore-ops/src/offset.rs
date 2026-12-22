@@ -41,7 +41,8 @@ use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
 };
 use solidcore::offset::offset_executive::p1::{
-    certified_offset_surface, has_interior_c0_knot as net_has_interior_c0_knot, Uncertifiable,
+    certified_offset_surface_with_joints, has_interior_c0_knot as net_has_interior_c0_knot,
+    Uncertifiable,
 };
 use solidcore::offset::offset_executive::p2::{
     inset_cutting_necks, local_operation_simple, offset_brep_simple, shell_brep_simple,
@@ -138,8 +139,9 @@ impl Body {
 
 /// Whether `net`, a B-spline, has an interior knot of multiplicity its degree or more in either
 /// direction, where it is only `C0` in its parameter; a surface with no NURB has none. A
-/// certified offset net with such a knot is not written as the face: the writer fits the offset
-/// instead ([`solidcore::offset::offset_executive::p1::has_interior_c0_knot`]).
+/// certified offset net with such a knot is not written as the face, unless it is its base's
+/// circles turned ([`certified_offset_net`]'s flag): the writer fits the offset instead
+/// ([`solidcore::offset::offset_executive::p1::has_interior_c0_knot`]).
 ///
 /// # Errors
 /// The kernel's, making the surface's NURB.
@@ -153,6 +155,13 @@ pub fn has_interior_c0_knot(k: &Kernel, net: &Surface) -> solidcore::Result<bool
 /// base's parametrisation, with the certified bound of that distance
 /// ([`solidcore::offset::offset_executive::p1::certified_offset_surface`]; the net a shell or a
 /// thicken puts in an offset face's place). `None` for a surface that is not an implicit offset.
+/// The flag says whether the net is the base's circles turned (#28775): then its every joint of
+/// full multiplicity, where the net is only `C0` in its parameter, is one of two kinds, and its
+/// normal turns across each exactly as the base's does. It is one of the base's circles, or a
+/// knot of the profile: a simple interior knot of a cubic profile becomes a full-multiplicity
+/// knot of the net along the profile, not an angular joint, and there the net holds the offset's
+/// one-sided derivatives (tangent continuous where the profile is, a crease only where the base's
+/// is). A general net's normal can turn at such a joint within its bound.
 ///
 /// # Errors
 /// The kernel's: a base with no B-spline form (an offset of an offset), a net not certified within
@@ -161,10 +170,10 @@ pub fn certified_offset_net(
     k: &Kernel,
     surface: &Surface,
     tolerance: f64,
-) -> solidcore::Result<Option<(Surface, f64)>> {
+) -> solidcore::Result<Option<(Surface, f64, bool)>> {
     match surface.kind() {
         SurfaceKind::OffsetSurface(offset) => {
-            certified_offset_surface(k, offset, tolerance).map(Some)
+            certified_offset_surface_with_joints(k, offset, tolerance).map(Some)
         }
         _ => Ok(None),
     }
