@@ -1390,6 +1390,27 @@ fn a_reduced_strip_round_saved_by_0_69_0_says_it_came_out_differently() {
     assert!(round.error.is_none() && round.warning.is_none(), "rebuilt with nothing reduced: {:?}", round.warning);
 }
 
+/// A design saved by the 0.69.0 release (#36573): a sphere of 50 joined with a 20 x 20 x 75 box from
+/// its centre, one upright edge leaving the sphere at its pole, the three edges there rounded 4. The
+/// same corner on the sphere's equator has the same volume (solidcore-ops
+/// `a_corner_on_the_spheres_pole_rounds_as_one_on_its_equator`). It opens and rebuilds as saved.
+#[test]
+fn a_round_at_a_spheres_pole_saved_by_0_69_0_rebuilds_as_saved() {
+    let saved = 534750.2515719859;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pole-corner-round-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-3, "shown as saved: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()));
+    let mut fresh = Session::default();
+    run(&mut fresh, "solid.sphere", json!({"radius": 50}));
+    run(&mut fresh, "solid.box", json!({"length": 20, "width": 20, "height": 75, "operation": "join"}));
+    run(&mut fresh, "solid.fillet", json!({"edges": [[8, 0, 49.35585071701227], [0, 8, 49.35585071701227], [0, 0, 60]], "radius": 4}));
+    assert!((volume(&mut fresh) - saved).abs() < 1e-3, "built fresh: {}", volume(&mut fresh));
+}
+
 fn drafted_tray_fixture(name: &str) -> String {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name).to_string_lossy().into_owned()
 }

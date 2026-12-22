@@ -152,7 +152,10 @@ pub fn sphere_seam_turns_off_chain(
 /// the widest gap the face's vertices leave round the axis: there it crosses the face's edges
 /// between their vertices, as a seam that meets a round's edge in its middle (a tangent seam,
 /// which the session builds). The turn splits the edges it crosses ([`turn_seams`]); the caller
-/// adds the chain's pieces to the chain. A sphere takes no turn where that gap is under twice
+/// adds the chain's pieces to the chain. A sphere takes no turn where such a corner lies on its
+/// axis (a pole, tangency-labs/solidcraft#36573): the seam ends there at every angle, so the turn
+/// cannot take it off the corner, and only puts it into the middle of one of the rounds there.
+/// Nor where that gap is under twice
 /// [`SEAM_CLEARANCE_DEG`], or another face lies on the turned sphere already. A seam through
 /// a vertex of two edges besides it (a round's edge split at the seam) is not a corner and
 /// takes no turn here ([`seams_back`] leaves spheres turned).
@@ -192,6 +195,7 @@ pub fn sphere_seam_turns_off_corners(
         let edges = face4::edges(b, f, None, false, None)?;
         let mut seam_at = None;
         let mut seam_at_corner = false;
+        let mut corner_on_axis = false;
         let mut windows: Vec<(f64, f64)> = Vec::new();
         for &e in &edges {
             let (start, end) = edge::start_end_vertices(b, e)?;
@@ -213,11 +217,13 @@ pub fn sphere_seam_turns_off_corners(
                 }
             }
             for v in [start, end].into_iter().flatten() {
-                seam_at_corner |=
-                    chain_vertices.contains(&v) && vertex::edges(b, v, None)?.len() >= 4;
+                if chain_vertices.contains(&v) && vertex::edges(b, v, None)?.len() >= 4 {
+                    seam_at_corner = true;
+                    corner_on_axis |= angle_about(&position, vertex::point(b, v)?).is_none();
+                }
             }
         }
-        if !seam_at_corner {
+        if !seam_at_corner || corner_on_axis {
             continue;
         }
         let (Some(seam_at), Some((gap, width))) = (seam_at, widest_gap(&mut windows)) else {
