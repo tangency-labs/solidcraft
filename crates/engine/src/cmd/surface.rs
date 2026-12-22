@@ -10107,8 +10107,8 @@ mod tests {
     /// the sheet is shown: 1 at x = 7 rising to 3 at x = 27 is t = 1 + x/10 where the sheet is
     /// drawn (0…20), so 800 (read as drawn, it would be 1 at x = 7: t = 0.3 + x/10 and 520). A
     /// redefine that gives the start back keeps the saved points as they are (800), as does one
-    /// that gives them as saved, and another's points are read where the sheet is shown too: to 5
-    /// at x = 27, 1200.
+    /// that gives them as saved (in either form; to 5 at the saved x = 20, 1200), and another's
+    /// points are read where the sheet is shown too: to 5 at x = 27, 1200.
     #[test]
     fn a_varying_thickness_in_a_moved_part_is_read_where_the_sheet_is_shown() {
         let mut s = Session::default();
@@ -10130,6 +10130,7 @@ mod tests {
             (json!(1), 800.0, "its start given back"),
             (along_x(0.0, 1.0, 20.0, 3.0), 800.0, "given back as saved"),
             (along_x(7.0, 1.0, 27.0, 5.0), 1200.0, "given where the sheet is shown"),
+            (json!({"from": {"x": 0, "y": 0, "z": 0}, "start": 1, "to": {"x": 20, "y": 0, "z": 0}, "end": 5}), 1200.0, "saved points as objects"),
             (json!({"from": {"x": 7, "y": 0, "z": 0}, "start": 1, "to": {"x": 27, "y": 0, "z": 0}, "end": 3}), 800.0, "points as objects"),
             (json!({"from": {"x": 7, "y": 0, "z": 0}, "start": 1, "to": [27, 0, 0], "end": 5}), 1200.0, "one of each"),
         ] {

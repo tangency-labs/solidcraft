@@ -2226,12 +2226,11 @@ fn map_local_with_input(
             }
         }
         // A Thicken's varying thickness given back with both points as saved (`timeline.inspect`
-        // reports them in the feature's frame) stays there too, whatever its thicknesses (#34045).
+        // reports them in the feature's frame) stays there too, whatever its thicknesses, each point
+        // read as the command reads it, `[x, y, z]` or `{x, y, z}` (#34045).
         if let (solidcraft_doc::FeatureKind::Thicken { taper: Some(saved), .. }, "surface.thicken") = (&feature.kind, cmd)
             && let Some(given) = params.get("params").and_then(|p| p.get("thickness"))
-            && [("from", saved.from.0), ("to", saved.to.0)]
-                .iter()
-                .all(|(key, at)| given.get(*key).is_some_and(|given| same_coordinates(given, &pt(*at))))
+            && [("from", saved.from.0), ("to", saved.to.0)].iter().all(|(key, at)| given.get(*key).and_then(crate::params::vec3) == Some(*at))
         {
             inner["thickness"] = given.clone();
         }
