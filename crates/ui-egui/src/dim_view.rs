@@ -171,7 +171,7 @@ pub(super) struct Edit {
     /// drops them.
     params: std::collections::BTreeMap<String, String>,
     /// The text a box on a drawing's sheet opened with; empty for every other box.
-    opened: String,
+    opened_with: String,
     /// A drawing's dimension or note, edited on its sheet with the same box: `expr` is its text
     /// and `param` what the box is headed. None: a sketch dimension's value.
     sheet: Option<SheetText>,
@@ -498,7 +498,7 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
 fn open_draft(param: String, expr: String, draft: DimensionDraft) {
     EDIT.with(|edit| {
         *edit.borrow_mut() = Some(Edit {
-            opened: String::new(),
+            opened_with: String::new(),
             param,
             expr,
             at: None,
@@ -546,7 +546,7 @@ pub fn begin_live(app: &mut SolveApp, entities: Vec<String>, pointer: Option<Pos
     let live = Some(Live { origin: pointer, moved: false, typed: false });
     EDIT.with(|edit| {
         *edit.borrow_mut() = Some(Edit {
-            opened: String::new(),
+            opened_with: String::new(),
             param,
             expr,
             at: None,
@@ -1266,7 +1266,7 @@ fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
     let expr = app.session.doc.param(&param).map(|p| p.expr.clone()).unwrap_or_default();
     EDIT.with(|e| {
         *e.borrow_mut() = Some(Edit {
-            opened: String::new(),
+            opened_with: String::new(),
             param,
             expr,
             at: Some(d.text.center()),
@@ -1390,7 +1390,7 @@ fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bo
     };
     EDIT.with(|e| {
         *e.borrow_mut() = Some(Edit {
-            opened: String::new(),
+            opened_with: String::new(),
             param,
             expr,
             at: Some(d.text.center()),
@@ -1423,7 +1423,7 @@ fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bo
 pub(crate) fn edit_sheet_text(target: SheetText, title: &str, text: String, at: Pos2) {
     EDIT.with(|e| {
         *e.borrow_mut() = Some(Edit {
-            opened: text.clone(),
+            opened_with: text.clone(),
             param: title.to_owned(),
             expr: text,
             at: Some(at),
@@ -2450,7 +2450,7 @@ pub fn edit_param(app: &SolveApp, param: &str) {
     let expr = app.session.doc.param(param).map(|p| p.expr.clone()).unwrap_or_default();
     EDIT.with(|e| {
         *e.borrow_mut() = Some(Edit {
-            opened: String::new(),
+            opened_with: String::new(),
             param: param.to_string(),
             expr,
             at: None,
@@ -3100,7 +3100,7 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
             // Only confirming Create variable after a refusal substitutes a definition.
             let submitted = e.expr.clone();
             let result = if let Some(target) = e.sheet.clone() {
-                change_sheet_text(app, target, &e.expr, &e.opened)
+                change_sheet_text(app, target, &e.expr, &e.opened_with)
             } else if let Some(draft) = &e.draft {
                 if draft.valid(app) {
                     draft
