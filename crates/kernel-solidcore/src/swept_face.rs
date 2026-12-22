@@ -83,8 +83,8 @@ enum Swept {
 
 /// The body that `moved` should be, where `moved` is `body` with its flat faces `flat` moved by
 /// `along` their outward normals and one ran through, or onto, faces of `body` it is not
-/// beside. Untold where a face's neighbours do not run square to it (a drafted pocket), or two
-/// of the faces sweep one space.
+/// beside. Untold where a face's neighbours do not run square to it (a drafted or a slanted
+/// pocket), or two of the faces sweep one space.
 ///
 /// # Errors
 /// The move cuts the body into more pieces than it had, or a stop.
@@ -104,6 +104,11 @@ fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: &B
     let same = |a: f64, b: f64| (a - b).abs() <= SWEPT_SHARE * space + BODY_SHARE * before;
     if !same(after, before + space.copysign(along)) {
         return Ok(Swept::Untold);
+    }
+    for (face, plane) in flat {
+        if !carried_straight(body, *face, plane.normal() * along, moved)? {
+            return Ok(Swept::Untold);
+        }
     }
     let how = if along < 0.0 { BoolOp::Cut } else { BoolOp::Union };
     let mut made: Option<Body> = None;
@@ -133,6 +138,38 @@ fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: &B
     let faces: Vec<usize> = flat.iter().map(|(face, _)| *face).collect();
     let history = made.history().cloned();
     Ok(Swept::Trimmed(Box::new(crate::offset_backend::moved_faces(made, history, body, &faces))))
+}
+
+/// Whether `face` came to lie in `moved` where `by` carries it: each corner of it on a corner of
+/// the face it was, and each edge's middle on an edge. Between two walls that lean the same way
+/// it keeps its size, so the volume agrees, but it slides sideways on its way.
+fn carried_straight(body: &Body, face: usize, by: Vec3, moved: &Body) -> Result<bool> {
+    let tol = 10.0 * body.tolerance().max(moved.tolerance());
+    let around = |b: &Body, f: usize| -> Vec<usize> {
+        b.record().edges.iter().enumerate().filter(|(_, e)| faces_of(e).contains(&f)).map(|(i, _)| i).collect()
+    };
+    let edges = around(body, face);
+    let corners = |b: &Body, edges: &[usize]| -> Vec<Vec3> {
+        let r = b.record();
+        let ends = edges.iter().filter_map(|&e| r.edges.get(e)).flat_map(|e| e.vertices.iter());
+        ends.filter_map(|&v| r.vertices.get(v as usize)).map(|v| Vec3::from(v.point)).collect()
+    };
+    let was = corners(body, &edges);
+    for f in pieces(moved, face) {
+        let now = around(moved, f);
+        if corners(moved, &now).into_iter().any(|p| !was.iter().any(|w| (p - by).distance(*w) <= tol)) {
+            return Ok(false);
+        }
+        for e in now {
+            let Some(Some(p)) = unless_stopped(crate::curvature_comb::edge_middle(moved, e))? else { return Ok(false) };
+            let p = p - by;
+            let Some(Some(c)) = unless_stopped(body.closest_to_point(&[], &edges, [p.x, p.y, p.z]))? else { return Ok(false) };
+            if p.distance(Vec3::from(c.to)) > tol {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// The faces of `moved` that the history says are pieces of `face`.
@@ -172,9 +209,14 @@ fn met_by(body: &Body, face: usize, faces: &[usize], moved: &Body) -> Vec<usize>
 /// the walls of the part, which mostly run along the normal.
 const LEANS: [(f64, f64); 2] = [(0.0131, 0.0173), (-0.0191, 0.0117)];
 
+/// How far from a place on a passed face towards the middle of that face more lines are drawn: a
+/// face that reaches past the moved one on every side comes closest to it at its own edge, and
+/// a line through an edge does not tell.
+const INWARD: [f64; 2] = [0.03, 0.3];
+
 /// Whether faces of `moved` run through each other where `face` moved: on a line past the moved
 /// face, or past one of the faces `near` where it comes closest to the moved one or to the middle
-/// of its way, the part takes a place away twice or fills it twice
+/// of its way (or a little further in on that face, [`INWARD`]), the part takes a place away twice or fills it twice
 /// ([`solidcore_ops::probe::Probe::layers_along`]). Both leaning lines there must say so, and
 /// `body` itself must not, or it is no fault of the move.
 fn overlaps(body: &Body, face: usize, plane: &Plane, near: &BTreeSet<usize>, moved: &Body) -> Result<bool> {
@@ -188,9 +230,18 @@ fn overlaps(body: &Body, face: usize, plane: &Plane, near: &BTreeSet<usize>, mov
     from.extend(swept_box(body, face, moved).map(|b| (b.min + b.max) * 0.5));
     let mut places = from.clone();
     for &g in near {
+        let on = |p: Vec3| -> Result<Option<Vec3>> {
+            Ok(unless_stopped(body.closest_to_point(&[g], &[], [p.x, p.y, p.z]))?.flatten().map(|c| Vec3::from(c.to)))
+        };
+        let middle = unless_stopped(body.point_inside_face(g))?;
         for p in &from {
-            let closest = unless_stopped(body.closest_to_point(&[g], &[], [p.x, p.y, p.z]))?.flatten();
-            places.extend(closest.map(|c| Vec3::from(c.to)));
+            let Some(closest) = on(*p)? else { continue };
+            places.push(closest);
+            for part in INWARD {
+                if let Some(middle) = middle {
+                    places.extend(on(closest + (middle - closest) * part)?);
+                }
+            }
         }
     }
     let reach = 2.0 * (body.size() + moved.size());

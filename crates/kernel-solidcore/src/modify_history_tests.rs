@@ -500,6 +500,61 @@ fn a_floor_turned_or_drafted_past_a_bore_or_past_a_hollow_is_refused() {
     }
 }
 
+/// #36367 review: a slot (2 x 1) or a pocket from the side that the turned floor passes whole, off
+/// the floor's middle and reaching out past the floor on both sides or on one, is refused; so is
+/// a bore that a drafted pocket's floor passes to land on the underside itself. With nothing
+/// passed the same moves build.
+#[test]
+fn a_floor_moved_past_a_slot_or_onto_the_underside_past_a_bore_is_refused() {
+    let cut = |a: &Body, b: &Body| boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let slot = box_solid(Vec3::new(18.0, -1.0, 3.0), Vec3::new(20.0, 51.0, 4.0)).unwrap();
+    let side = box_solid(Vec3::new(-1.0, 21.5, 3.0), Vec3::new(22.0, 23.5, 4.0)).unwrap();
+    let bore = cylinder(Vec3::new(-1.0, 25.0, 2.5), Vec3::X, 1.0, 62.0).unwrap();
+    let walls = [Vec3::new(17.0, 25.0, 12.0), Vec3::new(31.0, 25.0, 12.0)];
+    let draft = |b: &Body| crate::draft(b, &walls, &Plane { origin: Vec3::Z * 20.0, ..Plane::XY }, Vec3::Z, 6_f64.to_radians()).unwrap();
+    let floor = Vec3::new(24.0, 25.0, 5.0);
+    let moved = |b: &Body, by: f64, turn: f64| crate::transform_face(b, floor, Vec3::Z * by, floor, Vec3::Y, turn.to_radians());
+    for (b, by, turn) in [(cut(&pocketed(), &slot), -4.0, 2.0), (cut(&pocketed(), &side), -4.0, 2.0), (draft(&cut(&pocketed(), &bore)), -5.0, 0.0)] {
+        let e = moved(&b, by, turn).map(|r| r.measured_volume()).unwrap_err().to_string();
+        assert!(e.contains("the face would pass through another face of the body"), "{by} {turn}: {e}");
+    }
+    for (b, by, turn) in [(cut(&pocketed(), &slot), -0.5, 2.0), (pocketed(), -4.0, 2.0), (draft(&pocketed()), -5.0, 0.0)] {
+        assert!(moved(&b, by, turn).is_ok(), "{by} {turn}");
+    }
+}
+
+/// #36367 review: between two walls that lean 1 in 2 the same way the floor keeps its size and
+/// slides 2.25 sideways as it goes 4.5 down. A bore (radius 0.5, across the block at z 1.5) on the
+/// side it slides away from is clear of it, so the body is the block less the pocket and all of
+/// the bore, 60000 - 14 x 10 x 19.5 - pi 0.5^2 x 50; one on the other side is passed whole and
+/// refused.
+#[test]
+fn a_floor_between_walls_that_lean_the_same_way_slides_as_it_goes() {
+    let want = 60000.0 - 14.0 * 10.0 * 19.5 - std::f64::consts::PI * 0.25 * 50.0;
+    let neutral = Plane { origin: Vec3::Z * 5.0, ..Plane::XY };
+    let floor = Vec3::new(24.0, 25.0, 5.0);
+    let lean = 0.5_f64.atan();
+    for lean in [lean, -lean] {
+        let one = crate::draft(&pocketed(), &[Vec3::new(17.0, 25.0, 12.0)], &neutral, Vec3::Z, lean).unwrap();
+        let pocket = crate::draft(&one, &[Vec3::new(31.0, 25.0, 12.0)], &neutral, Vec3::Z, -lean).unwrap();
+        assert!((pocket.measured_volume().unwrap() - 57900.0).abs() < 1e-6, "{}", pocket.measured_volume().unwrap());
+        let mut built = 0;
+        for x in [17.7, 30.3] {
+            let bore = cylinder(Vec3::new(x, -1.0, 1.5), Vec3::Y, 0.5, 52.0).unwrap();
+            let b = boolean(&pocket, &bore, BoolOp::Cut).unwrap().unwrap();
+            match crate::transform_face(&b, floor, Vec3::Z * -4.5, floor, Vec3::Z, 0.0) {
+                Ok(r) => {
+                    let got = r.measured_volume().unwrap();
+                    assert!((got - want).abs() < 1e-6, "{x}: {got} not {want}");
+                    built += 1;
+                }
+                Err(e) => assert!(e.to_string().contains("the face would pass through another face of the body"), "{x}: {e}"),
+            }
+        }
+        assert_eq!(built, 1);
+    }
+}
+
 /// #36367 review: two pockets' floors moved together past one bore. Each takes away 10 x 10 x 4.5
 /// less the 10 mm of bore it passed: 60000 - 2 x 1500 - 2 x 450 - pi x (60 - 20).
 #[test]

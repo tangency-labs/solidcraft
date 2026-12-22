@@ -10,6 +10,9 @@ use crate::math::Vec3;
 
 /// The least cosine between a line and a face's normal for the line to cross the face.
 const CROSSES: f64 = 1e-3;
+/// The least cosine between one face's normal and the other's turned round for the two to lie on
+/// each other where a line meets both.
+const BACK_TO_BACK: f64 = 1.0 - 1e-12;
 
 /// A line outside a body, from which [`layers`] counts.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,18 +35,32 @@ pub fn line(through: Vec3, direction: Vec3, reach: f64) -> Option<Line> {
 /// The least and the most layers of material a line along the unit `direction` runs in, from the
 /// distance along it and the outward normal at each place it meets a face, in any order. `None`
 /// where the line does not tell: it touches a face without crossing it, meets two within `tol`
-/// of each other (an edge), or is not outside again at its end.
+/// of each other (an edge), or is not outside again at its end. Two faces that lie on each
+/// other back to back, as a pocket's floor moved onto the underside does, are no edge: what
+/// one starts the other ends, so the two together change nothing.
 #[must_use]
 pub fn layers(direction: Vec3, met: &[(f64, Vec3)], tol: f64) -> Option<[i32; 2]> {
-    let mut met = met.to_vec();
+    let unit = |m: &(f64, Vec3)| m.0.is_finite().then_some((m.0, m.1.normalized()?));
+    let mut met = met.iter().map(unit).collect::<Option<Vec<_>>>()?;
     met.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let apart = |w: &[(f64, Vec3)]| matches!(w, [a, b] if b.0 - a.0 > tol);
-    if !met.windows(2).all(apart) {
-        return None;
-    }
+    let apart = |a: &(f64, Vec3), b: &(f64, Vec3)| b.0 - a.0 > tol;
     let (mut now, mut least, mut most) = (0, 0, 0);
-    for (_, normal) in met {
-        let across = normal.normalized()?.dot(direction);
+    let mut left = met.as_slice();
+    while let [first, rest @ ..] = left {
+        left = rest;
+        let (_, normal) = first;
+        let across = normal.dot(direction);
+        if let [second, after @ ..] = rest
+            && !apart(first, second)
+        {
+            let back_to_back = normal.dot(second.1) < -BACK_TO_BACK;
+            let alone = after.first().is_none_or(|next| apart(second, next));
+            if !(back_to_back && alone && across.abs() > CROSSES) {
+                return None;
+            }
+            left = after;
+            continue;
+        }
         if across.abs() <= CROSSES {
             return None;
         }
@@ -75,6 +92,17 @@ mod tests {
         assert_eq!(layers(UP, &raised, 1e-6), Some([0, 2]));
     }
 
+    /// The pocket sunk onto the underside itself: floor and underside, back to back at 10,
+    /// change nothing, and a bore left whole above them still is a layer too few.
+    #[test]
+    fn two_faces_back_to_back_change_nothing() {
+        let onto = [(10.0, DOWN), (10.0, UP), (11.5, UP), (13.5, DOWN)];
+        assert_eq!(layers(UP, &onto, 1e-6), Some([-1, 0]));
+        assert_eq!(layers(UP, &onto[..2], 1e-6), Some([0, 0]));
+        let three = [(10.0, DOWN), (10.0, UP), (10.0, UP), (13.5, DOWN)];
+        assert_eq!(layers(UP, &three, 1e-6), None);
+    }
+
     #[test]
     fn a_line_that_does_not_tell_has_no_answer() {
         let side = Vec3::new(1.0, 0.0, 0.0);
@@ -82,7 +110,9 @@ mod tests {
             layers(UP, &[(1.0, DOWN), (2.0, side), (3.0, UP)], 1e-6),
             None
         );
-        assert_eq!(layers(UP, &[(1.0, DOWN), (1.0, UP)], 1e-6), None);
+        let leaning = Vec3::new(0.1, 0.0, 1.0);
+        assert_eq!(layers(UP, &[(1.0, DOWN), (1.0, leaning)], 1e-6), None);
+        assert_eq!(layers(UP, &[(1.0, DOWN), (1.0, DOWN), (2.0, UP)], 1e-6), None);
         assert_eq!(layers(UP, &[(1.0, DOWN)], 1e-6), None);
         assert_eq!(layers(UP, &[(f64::NAN, DOWN), (1.0, UP)], 1e-6), None);
         assert_eq!(layers(UP, &[(1.0, Vec3::ZERO), (2.0, UP)], 1e-6), None);
