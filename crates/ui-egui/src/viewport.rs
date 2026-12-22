@@ -7097,6 +7097,16 @@ pub(crate) fn pick_for_tool(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> 
     scoped_hits(app, proj, pos, PickOptions::default()).unwrap_or_default()
 }
 
+/// [`pick_for_tool`] for sketch snapping: the same hits, but a point cloud's samples outside the
+/// sketch's Point Cloud Slab are left out before the nearest is chosen (#8809), so the sample the
+/// snap takes is the nearest one the slab shows.
+pub(crate) fn pick_for_snap(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
+    if let Some(hit) = &app.viewport.select_other.forced {
+        return vec![hit.clone()];
+    }
+    scoped_hits(app, proj, pos, PickOptions { cloud_snap: true, ..PickOptions::default() }).unwrap_or_default()
+}
+
 /// Like [`pick_for_tool`], passing the active `tool` explicitly while `tools::on_click` has taken
 /// it out of `app.tool` (#25717). Excludes idle MID selection, matching hover while the tool is
 /// active.
@@ -7287,6 +7297,10 @@ struct PickOptions<'a> {
     inner_faces: bool,
     feedback: Option<&'a egui::Context>,
     tool: Option<&'a crate::tools::Tool>,
+    /// Sketch snapping's pick ([`pick_for_snap`]): a cloud's samples the sketch's Point Cloud
+    /// Slab hides (#8809) are no candidates, so a shown sample behind one under the cursor still
+    /// takes the snap. Ordinary picking finds them.
+    cloud_snap: bool,
     #[cfg(test)]
     linear_bodies: bool,
 }
@@ -8001,6 +8015,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // defer hover scans and repaint once ready.
     let mut best_cloud = Near::new(all);
     let cloud_max = if through || wireframe { None } else { hidden_from.map(|t| t + slack) };
+    let snap_slab = if options.cloud_snap { crate::point_clouds::sketch_slab(app) } else { None };
     for raw_cloud in solidcraft_engine::view::shown_point_clouds(s) {
         if raw_cloud.is_empty() {
             continue;
@@ -8022,6 +8037,13 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let (a, b) = crate::pick_index::reach(proj, pos, px);
         if let Some((hit, dd)) =
             solidcraft_engine::point_cloud_pick::pick_cloud_screen(&cloud, index.as_deref(), o, d, a, b, cloud_max, &section, |w| {
+                // A sample the slab hides is no candidate at all: it neither wins nor sets the
+                // front band that would leave out a shown sample behind it.
+                if snap_slab.as_ref().is_some_and(|(plane, half)| {
+                    solidcraft_engine::point_cloud_pick::project_onto_sketch(w, plane).is_none_or(|p| p.off_plane.abs() > *half)
+                }) {
+                    return None;
+                }
                 proj.to_screen(w).map(|sp| sp.distance(pos)).filter(|d| *d <= px)
             })
         {

@@ -387,3 +387,27 @@ fn the_sketch_palette_switches_the_snap_under_snap() {
         assert_eq!(h.app.preferences.sketch_snap_to_point_clouds, on);
     }
 }
+
+/// With the Point Cloud Slab on (#8809), a sample it hides, in front of a shown one under the
+/// cursor, doesn't keep the shown one from the snap: the snap's pick leaves hidden samples out
+/// before it chooses the nearest. The hidden sample lies 20 mm nearer the eye on the cursor's ray
+/// (the view is parallel, so every ray runs the same way), well past a slab of 8 that keeps
+/// [`SAMPLE`], 7 off the plane. With the slab off, the nearer sample takes the snap.
+#[test]
+fn a_hidden_sample_in_front_of_a_shown_one_does_not_take_the_snap() {
+    let (_, proj, at) = fixture(true, true);
+    let (_, d) = proj.ray(at);
+    let front: [f32; 3] = std::array::from_fn(|k| SAMPLE[k] - (20.0 * [d.x, d.y, d.z][k]) as f32);
+    assert!(f64::from(front[2]) - PLANE_ORIGIN[2] > 8.0, "the front sample lies outside the slab: {front:?}");
+    let snapped = |slab: bool| {
+        let (mut h, proj, at) = fixture_with(true, cloud_of(&[front, SAMPLE], true));
+        h.app.preferences.sketch_point_cloud_slab = slab;
+        h.app.preferences.sketch_point_cloud_slab_mm = 8.0;
+        crate::viewport::sketch_point_at(&h.app, &proj, at).unwrap().0
+    };
+    let p = snapped(true);
+    assert!(near(p, PROJECTED), "the shown sample behind takes the snap: {p:?}");
+    let p = snapped(false);
+    let front_projected = [f64::from(front[0]) - PLANE_ORIGIN[0], f64::from(front[1]) - PLANE_ORIGIN[1]];
+    assert!(near(p, front_projected), "with no slab the nearer sample does: {p:?}, want {front_projected:?}");
+}
