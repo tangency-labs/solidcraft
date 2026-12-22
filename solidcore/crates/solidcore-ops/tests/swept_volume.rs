@@ -2154,7 +2154,7 @@ fn a_bar_turned_very_close_to_its_axis_is_built_or_refused_by_name() {
     }
 }
 
-/// A motion of two hundred turns, cancelled while its region is built, stops soon after.
+/// A motion of a hundred and fifty turns, cancelled while its region is built, stops soon after.
 #[test]
 fn a_motion_of_many_turns_is_cancelled_part_way() {
     use solidcore_ops::cancel::{within, CancelToken};
@@ -2164,7 +2164,7 @@ fn a_motion_of_many_turns_is_cancelled_part_way() {
             Motion::Turn {
                 point: [0.0; 3],
                 axis: [0.0, 0.0, 1.0],
-                angle: 200.0 * TAU,
+                angle: 150.0 * TAU,
             },
             Motion::Slide {
                 by: [30.0, 0.0, 0.0],

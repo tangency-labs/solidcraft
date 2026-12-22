@@ -116,6 +116,9 @@ pub enum Refusal {
     OutOfPlane,
     /// A path or an envelope that no curve fits within the tolerance.
     Fit,
+    /// A section, its motion or its plane so far from the origin that rounding hides what is no
+    /// smaller than the tolerance.
+    FarFromOrigin,
     /// The caller's stop, asked while the region a section sweeps is built.
     Cancelled,
     /// The region a section sweeps takes more work to build and show right than is done for one.
@@ -149,6 +152,9 @@ impl Refusal {
             Refusal::OutOfPlane => "swept volume: the motion leaves the plane of the section",
             Refusal::Fit => {
                 "swept volume: a path the section's boundary runs along does not fit within the tolerance"
+            }
+            Refusal::FarFromOrigin => {
+                "swept volume: the section or its motion is too far from the origin for its numbers to hold the tolerance"
             }
             Refusal::Cancelled => "swept volume: stopped by the caller",
             Refusal::TooMuchWork => {

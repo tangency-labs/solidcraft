@@ -38,6 +38,9 @@ const TURN_PER_INTERVAL: f64 = core::f64::consts::PI / 12.0;
 const LEAST_INTERVALS: usize = 8;
 /// The most intervals.
 const MOST_INTERVALS: usize = 4096;
+/// How far an edge may move, in the tolerance, while its envelope runs from one end of it to the
+/// other, for that to be at once.
+const AT_ONCE: f64 = 0.25;
 /// Samples of an edge's `e × v` at its ends over one interval, before each sign change is
 /// bisected.
 const SIGN_SAMPLES: usize = 64;
@@ -57,7 +60,7 @@ const NEAR: f64 = 20.0;
 /// The work ([`Flat::spend`]) between two asks whether to stop, some hundredths of a second, and
 /// the most done before the region is refused.
 const POLL: u64 = 1 << 20;
-const MOST_WORK: u64 = 1 << 34;
+const MOST_WORK: u64 = 1 << 33;
 /// The work of fitting a curve over one interval.
 const FIT_WORK: usize = 1024;
 /// Bisections of a sign change, and the deepest a fitted piece is halved.
@@ -372,6 +375,7 @@ fn sign_changes(g: &impl Fn(f64) -> f64, grid: &[f64]) -> Vec<f64> {
 ///   [`Refusal::SurfaceKind`] for fewer than three corners;
 /// - [`Refusal::Motion`] for moves that are not finite, [`Refusal::OutOfPlane`] for ones that do
 ///   not keep the plane on itself, [`Refusal::Fit`] for a curve that does not fit;
+/// - [`Refusal::FarFromOrigin`] for numbers too large to hold the tolerance;
 /// - [`Refusal::Region`] where the loops are not shown to bound the region swept, and
 ///   [`Refusal::TooMuchWork`] where that takes more than is done for one region.
 pub fn region_loops(
@@ -419,6 +423,9 @@ pub fn region_loops_until(
     #[allow(clippy::cast_precision_loss)]
     let grid: Vec<f64> = (0..=count).map(|k| k as f64 / count as f64).collect();
     let mut cover = super::certify::Cover::of(&flat, polygon, &grid);
+    if cover.is_lost(tolerance.min(MODEL_TOL)) {
+        return Err(Refusal::FarFromOrigin);
+    }
     for part in FITS {
         let fit = part * tolerance;
         let limits = super::certify::Limits {
@@ -461,18 +468,38 @@ fn boundary_curves(
     let corners = polygon.len();
     let mut error = 0.0f64;
     let mut curves: Vec<Vec<Seg>> = Vec::new();
-    // each edge's cuts: where its envelope reaches either end
+    // each edge's cuts: where its envelope reaches either end, and where it runs along all of the
+    // edge at once
     let mut edge_cuts: Vec<Vec<f64>> = Vec::new();
+    let still = |a: P2, b: P2, s: f64, t: f64| {
+        // a whole turn brings an edge back too: that is not at once, so no more than one of the
+        // grid's instants may lie between
+        let between = |g: &&f64| **g > s.min(t) && **g < s.max(t);
+        let at_once = grid.iter().filter(between).nth(1).is_none();
+        at_once
+            && [a, b]
+                .iter()
+                .all(|p| dist2(flat.at(*p, s), flat.at(*p, t)) <= AT_ONCE * tolerance)
+    };
     for i in 0..corners {
         let (a, b) = (
             *polygon.get(i).ok_or(Refusal::SurfaceKind)?,
             *polygon.get(after(i, corners)).ok_or(Refusal::SurfaceKind)?,
         );
-        let mut cuts = Vec::new();
-        for end in 0..2 {
+        let changes = [0, 1].map(|end| {
             let g = |t: f64| flat.jacobians(a, b, t).get(end).copied().unwrap_or(0.0);
-            cuts.extend(sign_changes(&g, grid));
+            sign_changes(&g, grid)
+        });
+        // the whole edge turns back where it moves along itself (a tool wholly ahead of its frame
+        // at an inflection of the path): it is swept from both sides up to there
+        let [of_a, of_b] = &changes;
+        for &s in of_a {
+            if let Some(&t) = of_b.iter().find(|&&t| still(a, b, s, t)) {
+                let t = 0.5 * (s + t);
+                curves.push(vec![Seg::Line(flat.at(a, t), flat.at(b, t))]);
+            }
         }
+        let mut cuts = changes.concat();
         cuts.sort_by(f64::total_cmp);
         edge_cuts.push(cuts);
     }
@@ -590,7 +617,10 @@ fn boundary_curves(
                 *w.first().ok_or(Refusal::Motion)?,
                 *w.get(1).ok_or(Refusal::Motion)?,
             );
-            if t1 - t0 <= 0.0 || flat.envelope(a, b, 0.5 * (t0 + t1)).is_none() {
+            if t1 - t0 <= 0.0
+                || still(a, b, t0, t1) && still(a, b, t0, 0.5 * (t0 + t1))
+                || flat.envelope(a, b, 0.5 * (t0 + t1)).is_none()
+            {
                 continue;
             }
             // an envelope that stays on the edge's end over the stretch is that corner's path,
@@ -934,7 +964,13 @@ mod tests {
             match region_loops(&moves, plane, &hexagon, 1e-7 * 4.0 * w) {
                 Ok((loops, _)) => assert_eq!(loops.len(), 2, "{c:?} {d}"),
                 Err(e) => {
-                    assert_eq!(e, Refusal::Region, "{c:?} {d}");
+                    let lost = c[0] > 1e6;
+                    let why = if lost {
+                        Refusal::FarFromOrigin
+                    } else {
+                        Refusal::Region
+                    };
+                    assert_eq!(e, why, "{c:?} {d}");
                     assert!(d < 1e-2, "{c:?} {d} refused");
                 }
             }
@@ -1101,5 +1137,33 @@ mod tests {
             Err(Refusal::Region)
         );
         assert_eq!(regions_of(&[away]), Err(Refusal::Region));
+    }
+
+    /// A square carried two, three and four whole turns about a point beside it sweeps the ring it
+    /// sweeps in one, between its nearest and furthest points' circles: after each turn an edge is
+    /// back where it was, and is not taken not to have moved.
+    #[test]
+    fn whole_turns_more_than_one_leave_the_hole_one_does() {
+        let (_, plane, square) = square_turned();
+        for turns in [1.0, 2.0, 3.0, 4.0] {
+            // about a point 0.3 past the middle of the square's right side
+            let (x, y) = square
+                .iter()
+                .fold((f64::MIN, 0.0), |(x, y), p| (p[0].max(x), y + 0.25 * p[1]));
+            let c = [x + 0.3, y];
+            let spun = Moves {
+                steps: vec![Motion::Turn {
+                    point: [c[0], c[1], 0.0],
+                    axis: [0.0, 0.0, 1.0],
+                    angle: turns * core::f64::consts::TAU,
+                }],
+            };
+            let (loops, _) = region_loops(&spun, plane, &square, 1e-7).unwrap();
+            let r = square.iter().map(|p| dist2(*p, c)).fold(0.0, f64::max);
+            let area = core::f64::consts::PI * (r * r - 0.09);
+            assert_eq!(loops.len(), 2, "{turns}");
+            let got = loops_area(&loops);
+            assert!((got - area).abs() <= 1e-5, "{turns}: {got} {area}");
+        }
     }
 }
