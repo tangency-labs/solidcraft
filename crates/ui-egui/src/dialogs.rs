@@ -13,7 +13,7 @@ use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{
     AxisRef, Direction, DomeShape, FeatureKind, FilletStyle, HoleKind, Operation, PatternAddress, PatternDistance, PatternKind, PatternMember,
-    PlaneRef, ProfileSel, ThinSide,
+    PlaneRef, ProfileSel, RibEndMode, ThinSide,
 };
 use solidcraft_engine::geom::Aabb3;
 
@@ -520,6 +520,10 @@ crate::dialog_descriptor::dialog_descriptors! {
                 normal: bool,
                 /// Run the curves' open ends on to the body.
                 extend: bool,
+                start_mode: usize,
+                start_offset: String,
+                end_mode: usize,
+                end_offset: String,
                 /// Grow to both sides of the curves (or of the sketch plane).
                 symmetric: bool,
             },
@@ -1737,6 +1741,10 @@ impl Dialog {
                     flip: false,
                     normal: false,
                     extend: false,
+                    start_mode: 0,
+                    start_offset: String::new(),
+                    end_mode: 0,
+                    end_offset: String::new(),
                     symmetric: false,
                 },
                 vec![SelInput::new("Curves", CURVES, true)],
@@ -9693,6 +9701,8 @@ fn round_size(s: &Session, radius: &str) -> (&'static str, String) {
     }
 }
 
+const RIB_END_MODES: [RibEndMode; 4] = [RibEndMode::Auto, RibEndMode::Sketch, RibEndMode::Distance, RibEndMode::Support];
+
 /// A stored value as its edit field shows it (#1936): a bare number is written with the unit the
 /// engine reads it in, "2" as "2 mm" for a length and "5" as "5 deg" for an angle, so the field
 /// and the on-canvas tag name the unit as the other dialogs do. The number keeps its stored text.
@@ -11951,7 +11961,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("construct.plane.at_angle", p)
         }
-        Kind::Rib { web, thickness, depth, flip, normal, extend, symmetric } => {
+        Kind::Rib { web, thickness, depth, flip, normal, extend, start_mode, start_offset, end_mode, end_offset, symmetric } => {
             need(0, "open sketch curves")?;
             let curves = sels(d, 0).curve_ids();
             let sketch = picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?;
@@ -11963,6 +11973,17 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 p["symmetric"] = json!(true);
             }
             put(&mut p, &[("depth", depth)]);
+            for (key, mode, distance, value) in
+                [("start_mode", start_mode, "start_offset", start_offset), ("end_mode", end_mode, "end_offset", end_offset)]
+            {
+                let Some(mode) = RIB_END_MODES.get(*mode) else { continue };
+                if *mode != RibEndMode::Auto {
+                    p[key] = json!(mode);
+                }
+                if matches!(mode, RibEndMode::Distance | RibEndMode::Support) {
+                    put(&mut p, &[(distance, value)]);
+                }
+            }
             (if *web { "solid.web" } else { "solid.rib" }, p)
         }
         Kind::Emboss { offset_x, offset_y, angle, .. } => {
@@ -16346,7 +16367,22 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, symmetric, .. } => {
+        FeatureKind::Rib {
+            sketch,
+            curves,
+            thickness,
+            depth,
+            flip,
+            web,
+            normal,
+            extend,
+            start_mode,
+            start_offset,
+            end_mode,
+            end_offset,
+            symmetric,
+            ..
+        } => {
             let mut d = start(if *web { "solid.web" } else { "solid.rib" })?;
             d.kind = Kind::Rib {
                 web: *web,
@@ -16355,6 +16391,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 flip: *flip,
                 normal: *normal,
                 extend: *extend,
+                start_mode: RIB_END_MODES.iter().position(|m| m == start_mode).unwrap_or_default(),
+                start_offset: start_offset.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
+                end_mode: RIB_END_MODES.iter().position(|m| m == end_mode).unwrap_or_default(),
+                end_offset: end_offset.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 symmetric: *symmetric,
             };
             if let Some(inp) = d.inputs.first_mut() {

@@ -1583,9 +1583,149 @@ pub fn boundary_area_and_probes(
     (area.abs() * 0.5, probes)
 }
 
+/// The outward tangent at an open path end, in space. The segments run in
+/// traversal order. The second item of each pair identifies the source curve.
+pub fn path_end_ray(
+    plane: &cad_values::Plane,
+    path: &[(Seg2, usize)],
+    start: bool,
+) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
+    let (point, direction) = if start {
+        let segment = path.first()?.0;
+        (segment.start(), -segment.start_tangent())
+    } else {
+        let segment = path.last()?.0;
+        (segment.end(), segment.end_tangent())
+    };
+    Some((plane.to_world(point), plane.dir_to_world(direction)))
+}
+
+/// Trim an open path by arc length at its two ends. A negative distance adds
+/// a straight tangent. The retained pieces keep their curve index. No path
+/// remains when the two inward trims consume its length.
+pub fn trim_open_path(
+    path: &[(Seg2, usize)],
+    [start, end]: [f64; 2],
+) -> Option<Vec<(Seg2, usize)>> {
+    // Speed is constant along a line or an arc. For the other spans invert the
+    // integral of the speed by bisection, retaining the curve itself via part().
+    let parameter = |s: &Seg2, length: f64, distance: f64| {
+        if distance <= 0. {
+            return 0.;
+        }
+        if distance >= length {
+            return 1.;
+        }
+        if matches!(s, Seg2::Line { .. } | Seg2::Arc { .. }) {
+            return distance / length;
+        }
+        let (mut lo, mut hi) = (0., 1.);
+        for _ in 0..52 {
+            let mid = 0.5 * (lo + hi);
+            if s.part(0., mid).length() < distance {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let &(first, first_id) = path.first()?;
+    let &(last, last_id) = path.last()?;
+    let (a, b) = (first.start(), last.end());
+    if !start.is_finite() || !end.is_finite() || a.dist(b) <= 1e-6 {
+        return None;
+    }
+    let total: f64 = path.iter().map(|(seg, _)| seg.length()).sum();
+    let (from, to) = (start.max(0.), total - end.max(0.));
+    if !total.is_finite() || to - from <= crate::sketch::DIRECTION_EPS {
+        return None;
+    }
+    let mut kept = Vec::new();
+    let mut at = 0.;
+    for (segment, id) in path {
+        let length = segment.length();
+        let next = at + length;
+        if next.min(to) > at.max(from) {
+            let lo = if from <= at {
+                0.
+            } else {
+                parameter(segment, length, from - at)
+            };
+            let hi = if to >= next {
+                1.
+            } else {
+                parameter(segment, length, to - at)
+            };
+            kept.push((segment.part(lo, hi), *id));
+        }
+        at = next;
+    }
+    // Lengthen an existing straight span directly, leaving one face along its side.
+    // A curved end gets a separate straight tangent.
+    if start < 0. {
+        let tip = a + first.start_tangent() * start;
+        if let Some((Seg2::Line { a, .. }, _)) = kept.first_mut() {
+            *a = tip;
+        } else {
+            kept.insert(0, (Seg2::Line { a: tip, b: a }, first_id));
+        }
+    }
+    if end < 0. {
+        let tip = b - last.end_tangent() * end;
+        if let Some((Seg2::Line { b, .. }, _)) = kept.last_mut() {
+            *b = tip;
+        } else {
+            kept.push((Seg2::Line { a: b, b: tip }, last_id));
+        }
+    }
+    Some(kept)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trim_open_path_crosses_spans_and_keeps_the_arc() {
+        let path = [
+            (
+                Seg2::Line {
+                    a: Vec2::new(10., -4.),
+                    b: Vec2::new(10., 0.),
+                },
+                7,
+            ),
+            (
+                Seg2::Arc {
+                    center: Vec2::ZERO,
+                    radius: 10.,
+                    start: 0.,
+                    sweep: FRAC_PI_2,
+                },
+                9,
+            ),
+        ];
+        let kept = trim_open_path(&path, [6., 3.]).unwrap();
+        assert!(matches!(kept.as_slice(), [(Seg2::Arc { .. }, 9)]));
+        assert!((kept[0].0.length() - (10. * FRAC_PI_2 - 5.)).abs() < 1e-10);
+        assert!(trim_open_path(&path, [10., 10.]).is_none());
+        let extended = trim_open_path(&path, [-2., 0.]).unwrap();
+        assert_eq!(extended.len(), 2);
+        assert_eq!(extended[0].0.start(), Vec2::new(10., -6.));
+
+        // The same quarter circle as a rational quadratic has nonuniform speed.
+        // Both distances are arc lengths even when they trim the same span.
+        let quarter = Seg2::Conic {
+            a: Vec2::new(10., 0.),
+            apex: Vec2::new(10., 10.),
+            b: Vec2::new(0., 10.),
+            w: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let conic = trim_open_path(&[(quarter, 9)], [2., 3.]).unwrap();
+        assert!(conic[0].0.start().dist(kept[0].0.start()) < 1e-10);
+        assert!(conic[0].0.end().dist(kept[0].0.end()) < 1e-10);
+    }
 
     fn square(x: f64, y: f64, size: f64) -> Loop2 {
         Loop2::polygon(&[

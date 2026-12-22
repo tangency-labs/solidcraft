@@ -76,6 +76,27 @@ pub enum MorphMapMode {
     Translate,
 }
 
+/// How one end of a wall follows the open sketch path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum RibEndMode {
+    /// Keep the wall's Extend ends setting.
+    #[default]
+    Auto,
+    /// Stop at the sketch endpoint.
+    Sketch,
+    /// Positive distances trim along the path. Negative ones extend along the tangent.
+    Distance,
+    /// Run to the nearest support along the tangent, less any clearance.
+    Support,
+}
+
+impl RibEndMode {
+    fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
 /// An ordered set of planes and the piece to retain in a body trim.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct PlaneTrim {
@@ -2853,6 +2874,16 @@ pub enum FeatureKind {
         /// where their curves end (#13019).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
+        #[serde(default, skip_serializing_if = "RibEndMode::is_auto")]
+        start_mode: RibEndMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Start offset")]
+        start_offset: Option<Expr>,
+        #[serde(default, skip_serializing_if = "RibEndMode::is_auto")]
+        end_mode: RibEndMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "End offset")]
+        end_offset: Option<Expr>,
         /// The wall's side along its curves follows them exactly, one face per spline or
         /// ellipse, as Extrude's walls do; with a depth that the body does not cut short, so
         /// does the far side. A rib along the normal: both its sides are the curves' exact

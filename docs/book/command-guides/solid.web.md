@@ -14,8 +14,11 @@ Add a grid of thin walls from several open sketch lines at once, each filled out
 | Direction | In plane: each wall fills within the sketch plane, Thickness across the plane. Normal: each wall grows along the sketch's normal, Thickness across its line. | Normal for walls standing in a pocket. |
 | Thickness | How thick each wall is. It starts at 2 mm. | 0.080 in for the ribs of a lightened pocket. |
 | Depth | How far each wall fills from the sketch. Empty means to the next face of the part. | Leave it empty to run the walls down to the floor. |
+| Start and End | Choose where each selected curve stops without changing the sketch. Automatic follows Extend ends. Sketch end keeps the original endpoint. | Set both to Distance to shorten a divider. |
+| Start offset and End offset | Distance trims inward along the path. A negative value extends the wall along its end tangent. The trims must leave part of the path. | With a 40 mm path, enter 3 mm and 5 mm to leave a 32 mm wall. |
+| Start gap and End gap | To support runs along the tangent to the nearest solid. Leave the gap blank for contact or enter a nonnegative clearance. | Enter 1 mm to stop just short of the support. |
 | Flip | Fill toward the other side of the sketch. | Turn it on if the preview grows away from the part. |
-| Extend ends (In plane only) | Off: each wall ends where its line ends. On: each line's open ends run on to the next face of the part, so a wall can reach the side even when its line stops short of it. A thin side can be skipped, so check the preview. It isn't shown when Direction is Normal. | Turn it on for In plane walls that meet a curved side. |
+| Extend ends (In plane only) | Applies to Automatic ends. Off: each wall ends where its line ends. On: each line's open ends run on to the next face of the part, so a wall can reach the side even when its line stops short of it. A thin side can be skipped, so check the preview. It isn't shown when Direction is Normal. | Turn it on for In plane walls that meet a curved side. |
 
 #### Try it: divide a tray into four
 

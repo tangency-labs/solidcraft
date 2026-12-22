@@ -95,11 +95,15 @@ fn schemas_and_the_key_check_agree() {
             "curves",
             "depth",
             "direction",
+            "end_mode",
+            "end_offset",
             "extend",
             "flip",
             "name",
             "participants",
             "sketch",
+            "start_mode",
+            "start_offset",
             "symmetric",
             "thickness",
             "touching",
@@ -399,6 +403,29 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
     for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
         let error = bracket(level).execute("solid.rib", &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains("`depth`"), "{p}: {error}");
+    }
+}
+
+#[test]
+fn rib_path_end_contract_checks_both_modes_and_lengths() {
+    let schema = input_schema_for::<RibParams>();
+    let schema = schema.as_value();
+    for id in ["solid.rib", "solid.web"] {
+        let valid = with(&with(&rib(), "start_mode", json!("distance")), "start_offset", json!("1 mm"));
+        assert!(conforms(schema, schema, &valid));
+        assert!(crate::schema::issues(id, &valid).is_empty());
+        for (key, v) in [
+            ("start_mode", json!("nearest")),
+            ("end_mode", json!({"auto":null})),
+            ("end_mode", json!(false)),
+            ("start_offset", json!(true)),
+            ("end_offset", json!(1e10)),
+        ] {
+            let p = with(&valid, key, v);
+            assert!(!conforms(schema, schema, &p), "{id} {p}");
+            assert!(!crate::schema::issues(id, &p).is_empty(), "{id} {p}");
+            assert!(bracket(ParamCheck::Strict).execute(id, &p).is_err(), "{p}");
+        }
     }
 }
 

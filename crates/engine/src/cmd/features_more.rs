@@ -3,15 +3,15 @@
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::expr::Kind;
-use solidcraft_doc::{AlignFrame, FeatureKind};
+use solidcraft_doc::{AlignFrame, FeatureKind, RibEndMode};
 use solidcraft_doc::{BodyName, Expr, SketchId};
 use solidcraft_doc::{Dir, DomeShape, FacePick, Position};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
 use super::features::{
-    add_face_feature, add_feature, axis_expr_param, built_length, check_expr, feature_sketch, length_operands, plane_param, point_param,
-    typed_length_unit,
+    add_face_feature, add_feature, axis_expr_param, built_length, check_expr, feature_sketch, length_operands, optional_expr, plane_param,
+    point_param, typed_length_unit,
 };
 use crate::params::{bad, bool_, expr, expr_problem, req_expr, str_, string_list, vec3};
 use crate::schema::align::AlignParams;
@@ -53,13 +53,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rib")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); flip?: bool (fill to the other side); direction?: in_plane|normal (grow across the sketch plane, the default, or along its normal); extend?: bool (run the curves' open ends on to the body; default false); whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false)", feature_common_doc!())),
+        .params(concat!("sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); flip?: bool (fill to the other side); direction?: in_plane|normal (grow across the sketch plane, the default, or along its normal); extend?: bool (run the curves' open ends on to the body; default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false)", feature_common_doc!())),
     CommandSpec::new("solid.web", "Web", crate::checked!("solid.web", web)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("web")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); flip?: bool; direction?: in_plane|normal; extend?: bool (default false); whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false)", feature_common_doc!())),
+        .params(concat!("sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); flip?: bool; direction?: in_plane|normal; extend?: bool (default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false)", feature_common_doc!())),
     CommandSpec::new("solid.emboss", "Emboss", crate::checked!("solid.emboss", emboss)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("emboss")
@@ -285,7 +285,50 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
     };
-    add_feature(s, p, FeatureKind::Rib { sketch: SketchId(sketch), curves, thickness, depth, flip, web, normal, extend, whole_curves, symmetric })
+    let end = |mode_key: &str, offset_key: &str| -> Result<_> {
+        let mode = match p.get(mode_key) {
+            None => RibEndMode::Auto,
+            Some(v) => match v.as_str() {
+                Some("auto") => RibEndMode::Auto,
+                Some("sketch") => RibEndMode::Sketch,
+                Some("distance") => RibEndMode::Distance,
+                Some("support") => RibEndMode::Support,
+                _ => return Err(bad(cmd, format!("`{mode_key}` must be auto, sketch, distance or support"))),
+            },
+        };
+        let offset = optional_expr(p, offset_key, cmd)?;
+        if let Some(value) = &offset {
+            if !matches!(mode, RibEndMode::Distance | RibEndMode::Support) {
+                return Err(bad(cmd, format!("`{offset_key}` needs distance or support mode")));
+            }
+            check_expr(s, value, Kind::Length, cmd, offset_key)?;
+        } else if mode == RibEndMode::Distance {
+            return Err(bad(cmd, format!("distance mode needs `{offset_key}`")));
+        }
+        Ok((mode, offset))
+    };
+    let (start_mode, start_offset) = end("start_mode", "start_offset")?;
+    let (end_mode, end_offset) = end("end_mode", "end_offset")?;
+    add_feature(
+        s,
+        p,
+        FeatureKind::Rib {
+            sketch: SketchId(sketch),
+            curves,
+            thickness,
+            depth,
+            flip,
+            web,
+            normal,
+            extend,
+            start_mode,
+            start_offset,
+            end_mode,
+            end_offset,
+            whole_curves,
+            symmetric,
+        },
+    )
 }
 
 fn rib(s: &mut Session, p: &Value) -> Result<Value> {

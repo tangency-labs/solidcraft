@@ -532,6 +532,32 @@ pub struct EdgeRayPoint {
     pub distance: f64,
 }
 
+/// Distance to the first solid on the ray. A point on or inside any support
+/// already meets it. Both queries run on the kernel holding each solid.
+///
+/// # Errors
+/// Propagates a failed classification or ray query.
+pub fn first_support_distance<B: Copy, E, H: IntoIterator<Item = f64>>(
+    solids: impl IntoIterator<Item = B>,
+    origin: solidcore_record::Vec3,
+    direction: solidcore_record::Vec3,
+    outside: impl Fn(B, solidcore_record::Vec3) -> std::result::Result<bool, E>,
+    hits: impl Fn(B, [f64; 3], [f64; 3]) -> std::result::Result<H, E>,
+) -> std::result::Result<Option<f64>, E> {
+    let mut nearest = None;
+    for body in solids {
+        if !outside(body, origin)? {
+            return Ok(Some(0.));
+        }
+        for distance in hits(body, origin.into(), direction.into())? {
+            if distance.is_finite() && distance > 0. && nearest.is_none_or(|d| distance < d) {
+                nearest = Some(distance);
+            }
+        }
+    }
+    Ok(nearest)
+}
+
 /// A point where a ray meets a face ([`Body::face_hits_by_ray`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FaceHit {
@@ -4654,6 +4680,35 @@ pub(crate) mod tests {
             edges: k.edge_list().to_vec(),
             vertices: k.vertex_list().to_vec(),
         }
+    }
+
+    #[test]
+    fn first_support_distance_uses_the_nearest_forward_body() {
+        use solidcore_record::Vec3 as Point;
+
+        let support = |x| make_box([x, -1.0, -1.0], [1.0, 2.0, 2.0]).unwrap();
+        let (near, far, behind, touching) =
+            (support(3.0), support(6.0), support(-3.0), support(0.0));
+        let distance = |solids: &[&Body]| {
+            first_support_distance(
+                solids.iter().copied(),
+                Point::ZERO,
+                Point::X,
+                |body, p| {
+                    body.classify_point(p.into())
+                        .map(|class| class == PointClass::Outside)
+                },
+                |body, at, along| {
+                    body.face_hits_by_ray(&kernel_order(body), at, along)
+                        .map(|hits| hits.into_iter().map(|hit| hit.distance))
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(distance(&[&far, &near]), Some(3.0));
+        assert_eq!(distance(&[&near, &far]), Some(3.0));
+        assert_eq!(distance(&[&near, &touching]), Some(0.0));
+        assert_eq!(distance(&[&behind]), None);
     }
 
     #[test]

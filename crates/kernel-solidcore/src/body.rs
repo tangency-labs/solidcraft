@@ -6804,6 +6804,20 @@ fn straight(s: solidcore_ops::measure::Straight) -> crate::Straight {
     }
 }
 
+/// Distance to the nearest solid along a ray, zero when already in contact.
+///
+/// # Errors
+/// A solid refused the classification or the ray query.
+pub fn first_support_distance<'a>(solids: impl IntoIterator<Item = &'a Body>, origin: Vec3, direction: Vec3) -> Result<Option<f64>> {
+    solidcore_ops::measure::first_support_distance(
+        solids,
+        origin,
+        direction,
+        |body, point| body.classify_point(point).map(|class| class == PointClass::Outside),
+        |body, at, along| body.face_hits_by_ray(at, along).map(|hits| hits.into_iter().map(|hit| hit.distance)),
+    )
+}
+
 /// The stretches of a contact's `run` (from [`Body::contacts_with`]) that every body of `others`
 /// leaves open beside it, each in turn on what the ones before left
 /// ([`solidcore_ops::edge_contacts::open_stretches_among`]); a mesh body among them cuts nothing.

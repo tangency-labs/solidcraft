@@ -715,6 +715,84 @@ fn rib_finds_a_tray_floor_whatever_the_tray_length() {
     }
 }
 
+/// #36666: changing either end of the wall leaves the shared 40 mm sketch line alone.
+#[test]
+fn rib_path_ends_trim_the_wall_and_follow_sketch_edits() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    for (command, normal) in [("solid.rib", false), ("solid.web", true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":60,"width":40,"height":5,"corner":[0,0,0],"body_name":"Plate"}));
+        let y = if normal { [0, 1, 0] } else { [0, 0, 1] };
+        run(&mut s, "sketch.create", json!({"plane":{"origin":[0,20,15],"x_dir":[1,0,0],"y_dir":y},"name":"R"}));
+        run(&mut s, "sketch.line", json!({"points":[[10,0],[50,0]],"ids":["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = s.doc.to_json();
+        let mut params = json!({"sketch":"R","curves":["l1"],"thickness":2,
+            "start_mode":"distance","start_offset":"3 mm","end_mode":"distance","end_offset":5});
+        if normal {
+            params["direction"] = json!("normal");
+        }
+        let plate = 60. * 40. * 5.;
+        run(&mut s, command, params.clone());
+        assert!(rel(volume(&mut s) - plate, 32. * 2. * 10.) < 1e-8);
+        let probes = [12.9, 13.1, 44.9, 45.1].map(|x| Vec3::new(x, 20., 10.));
+        let state = s.model.state();
+        assert_eq!(state.body("Plate").unwrap().body.classify_points(&probes).unwrap(), [Outside, Inside, Inside, Outside]);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(rel(volume(&mut reopened) - plate, 640.) < 1e-8);
+        run(&mut reopened, "sketch.edit", json!({"sketch":"R"}));
+        run(&mut reopened, "sketch.move_point", json!({"point":"l1.end","to":[54,0]}));
+        run(&mut reopened, "sketch.finish", json!({}));
+        assert!(rel(volume(&mut reopened) - plate, 36. * 2. * 10.) < 1e-8);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before);
+        params["start_offset"] = json!(35);
+        let err = s.execute(command, &params).unwrap_err();
+        assert!(err.to_string().contains("longer than"), "{err}");
+        assert_eq!(s.doc.to_json(), before);
+        let mut missing = params.clone();
+        missing["start_mode"] = json!("support");
+        missing["start_offset"] = json!("");
+        let err = s.execute(command, &missing).unwrap_err();
+        assert!(err.to_string().contains("no support"), "{err}");
+        assert_eq!(s.doc.to_json(), before);
+        params["start_offset"] = json!(-3);
+        run(&mut s, command, params);
+        assert!(rel(volume(&mut s) - plate, 38. * 2. * 10.) < 1e-8);
+    }
+}
+
+#[test]
+fn rib_path_ends_find_the_nearest_support_and_leave_a_gap() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":60,"width":40,"height":25,"corner":[-30,-20,0]}));
+        run(&mut s, "solid.shell", json!({"thickness":2,"faces":[[0,0,25]]}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":12,"name":"R"}));
+        run(&mut s, "sketch.line", json!({"points":[[-20,8],[20,8]],"ids":["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let tray = volume(&mut s);
+        let mut p = json!({"name":"Wall","sketch":"R","curves":["l1"],"thickness":2,"direction":"normal",
+            "start_mode":"support","start_offset":-1,"end_mode":"sketch"});
+        assert!(s.execute(command, &p).is_err());
+        p["start_offset"] = json!("");
+        run(&mut s, command, p.clone());
+        assert!(rel(volume(&mut s) - tray, 48. * 2. * 10.) < 1e-8);
+        run(&mut s, "edit.undo", json!({}));
+        p["start_offset"] = json!(2);
+        run(&mut s, command, p.clone());
+        // The inside walls stand at x = ±28, floor at z = 2. Only the start moves to -26.
+        assert!(rel(volume(&mut s) - tray, 46. * 2. * 10.) < 1e-8);
+        run(&mut s, "edit.undo", json!({}));
+        p["end_mode"] = json!("support");
+        p["end_offset"] = json!(3);
+        run(&mut s, command, p);
+        assert!(rel(volume(&mut s) - tray, 51. * 2. * 10.) < 1e-8);
+        run(&mut s, "solid.mirror", json!({"features":["Wall"],"plane":"XZ"}));
+        assert!(rel(volume(&mut s) - tray, 2. * 51. * 2. * 10.) < 1e-8);
+    }
+}
+
 /// A rib meets a face that curves across its thickness along both of its faces, not only on its
 /// mid plane (#18261). A tube (outside radius 10, bore 7) stands on a plate; a rib 12 thick on
 /// XZ runs from a line at x = 25 to the tube. On the mid plane the tube is at x = 10, at the
