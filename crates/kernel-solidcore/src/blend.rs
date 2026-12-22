@@ -460,13 +460,16 @@ fn carries_a_face<T>(found: std::result::Result<Vec<T>, solidcore_ops::Error>) -
 
 /// What `instead` builds after a blend failed with `e`, or, where it builds nothing, `e` with
 /// the code it had before (`instead`'s own calls that fail replace the kernel's record of the
-/// last failure, so `e` would lose its code). A failure of `instead` itself is its own.
+/// last failure, so `e` would lose its code). A failed construction keeps a named size
+/// refusal: it explains what to change, whereas the fallback built no replacement body.
 fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Option<T>>) -> Result<T> {
     let code = crate::failure::code_for(&e);
-    match instead()? {
-        Some(built) => Ok(built),
-        None if cancelled() => Err(crate::watch::cancelled_error("blend")),
-        None => Err(crate::failure::remember(e, code)),
+    match instead() {
+        Ok(Some(built)) => Ok(built),
+        _ if cancelled() => Err(crate::watch::cancelled_error("blend")),
+        Err(KernelError::Failed(_)) if matches!(&e, KernelError::TooLarge(_)) && e.largest_fit().is_some() => Err(crate::failure::remember(e, code)),
+        Err(failed) => Err(failed),
+        Ok(None) => Err(crate::failure::remember(e, code)),
     }
 }
 
@@ -2252,6 +2255,10 @@ mod tests {
         let own = || Err::<Option<u8>, _>(remember(KernelError::Failed("the carried round failed".into()), Some(fallback.clone())));
         let e = or_refused(refused(), own).unwrap_err();
         assert_eq!((code_for(&e), e), (Some(fallback.clone()), KernelError::Failed("the carried round failed".into())));
+        let named =
+            KernelError::TooLarge(format!("the fillet is larger than the faces beside its edges allow; {}", largest_fit_note("radius", 0.625)));
+        assert_eq!(or_refused(named.clone(), own), Err(named.clone()));
+        assert_eq!(or_refused(named, || Ok(Some(3_u8))), Ok(3));
         clear();
     }
 
