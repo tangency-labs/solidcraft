@@ -5824,7 +5824,7 @@ fn dipping_arch_round(b: &Body, bump: f64, r: f64) {
                 .distance;
             (e, d)
         })
-        .min_by(|a, b| a.1.total_cmp(b.1))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
         .unwrap();
     let zone = solidcore::topology::edge::tolerance(&brep, middle).unwrap();
     assert!(
