@@ -24113,6 +24113,7 @@ fn feature_tools_with_constructor(
             rails,
             rail_fit,
             whole_curves,
+            rails_sampled,
             ..
         } => {
             let ss = require_sketch(doc, st, sketch.0, "sketch")?;
@@ -24158,7 +24159,7 @@ fn feature_tools_with_constructor(
                 .and_then(|p| kernel::point_path_points(p).first().copied())
                 .or_else(|| segs.first().map(kernel::PathSeg::start))
                 .unwrap_or(start);
-            let rigid = if points.is_none() {
+            let rigid = if !*rails_sampled && points.is_none() {
                 analytic_sweep_rails(doc, st, rails, f.component, path_start)
                     .ok()
                     .flatten()

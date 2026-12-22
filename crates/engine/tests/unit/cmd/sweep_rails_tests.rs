@@ -248,3 +248,58 @@ fn parallel_rails_on_a_curved_path_preserve_sweep_and_union_volume() {
         assert!((m.volume - expected).abs() < 1e-3, "{fit} union: {} vs {expected}", m.volume);
     }
 }
+
+/// `sweep-rails-later-steps-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: four
+/// sweeps of a 20 x 3 profile along lines and R40 arcs of 30°, each with rails 10 to both sides,
+/// and a later step picking a wall or an edge of each. 0.69.0 fitted one wall along the whole
+/// path, and opened now the sweeps are marked `rails_sampled` and keep it.
+///
+/// Offset is 1 out on the outer curved wall (radius 41.5) of the path line 20, arc, line 20. By
+/// hand: the sweep's 60 (40 + 40 pi/6), 20 x 40 more over the straight runs, and
+/// 20 (pi/12) (42.5² - 41.5²) over the arc, 4896.46; 0.69.0's sampled wall gives 4896.16. Shell
+/// opens that wall 0.5 thick, Fillet rounds one of its long edges 1 without its tangent chain,
+/// and Flat offsets a flat side 1 on a path of three lines of 10 and two arcs.
+#[test]
+fn later_steps_on_a_railed_sweep_saved_by_0_69_0_keep_their_walls() {
+    let saved =
+        [("Offset", 4896.163926738103, 6), ("Shell", 803.0361911283097, 11), ("Fillet", 3643.1919242724857, 7), ("Flat", 4528.519223352009, 6)];
+    let by_hand = 60.0 * (40.0 + 40.0 * PI / 6.0) + 800.0 + 20.0 * PI / 12.0 * (42.5 * 42.5 - 41.5 * 41.5);
+    assert!((saved[0].1 - by_hand).abs() < 0.5, "{by_hand}");
+    let check = |s: &mut Session| {
+        for (body, volume, faces) in saved {
+            let m = measure(s, body);
+            assert!((m.volume - volume).abs() < 1e-6 * volume, "{body}: {} vs {volume}", m.volume);
+            assert_eq!(face_names(s, body).len(), faces, "{body}");
+        }
+    };
+    let marks = |s: &Session| {
+        s.doc
+            .features
+            .iter()
+            .filter_map(|f| match f.kind {
+                solidcraft_doc::FeatureKind::Sweep { rails_sampled, .. } => Some(rails_sampled),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sweep-rails-later-steps-0.69.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(marks(&s), [true; 4]);
+    check(&mut s);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("differently"), "{said}");
+    // Rebuilt from the design alone, as this build saves it.
+    let mut s2 = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(marks(&s2), [true; 4], "the mark is saved");
+    check(&mut s2);
+    // Rails set as they were keep the mark; another rail fit makes the sweep anew, and says so.
+    let id = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sweep { .. })).unwrap().id;
+    let rails = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"]["rails"].clone();
+    let same = run(&mut s, "timeline.edit", json!({"feature": id, "set": {"rails": rails}}));
+    assert!(marks(&s)[0] && same.get("note").is_none(), "{same}");
+    check(&mut s);
+    let moved = run(&mut s, "timeline.edit", json!({"feature": id, "set": {"rail_fit": "stretch"}}));
+    assert_eq!(marks(&s), [false, true, true, true]);
+    assert!(moved["note"].as_str().is_some_and(|n| n.contains("guide rails")), "{moved}");
+}
