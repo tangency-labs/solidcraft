@@ -16147,7 +16147,7 @@ fn desktop_panel_windows_reserve_ids_only_after_commit_and_fit_the_current_monit
     let ctx = egui::Context::default();
     let min = Size { width: 200.0, height: 100.0 };
     let max = Size { width: 900.0, height: 900.0 };
-    let builder = adapter.builder(&host, &instance, "Panel".into(), max, (min, max)).unwrap();
+    let builder = adapter.builder(&ctx, &host, &instance, "Panel".into(), max, (min, max)).unwrap();
     let size = builder.inner_size.unwrap();
     let origin = builder.position.unwrap();
     assert!(monitor.contains_rect(egui::Rect::from_min_size((origin.to_vec2() * 2.0).to_pos2(), size * 2.0)));
@@ -16421,14 +16421,14 @@ fn a_dropped_window_opens_at_the_shown_place_kept_on_its_monitor() {
     adapter.prepare(&create).unwrap();
     adapter.commit(&create);
     adapter.place(&ctx, &instance, shown);
-    let builder = adapter.builder(&host, &instance, "Panel".into(), preferred, bounds).unwrap();
+    let builder = adapter.builder(&ctx, &host, &instance, "Panel".into(), preferred, bounds).unwrap();
     assert_eq!(builder.position, Some(shown.min));
     assert_eq!(builder.inner_size, Some(egui::vec2(360.0, 440.0)));
     // Past the monitor's edge: shown and opened at the same kept-on-screen place.
     let edge = adapter.landing(&ctx, &instance, egui::pos2(900.0, 700.0), preferred, bounds).unwrap();
     assert!(edge.max.x <= 1000.0 && edge.max.y <= 800.0, "{edge:?}");
     adapter.place(&ctx, &instance, edge);
-    let builder = adapter.builder(&host, &instance, "Panel".into(), preferred, bounds).unwrap();
+    let builder = adapter.builder(&ctx, &host, &instance, "Panel".into(), preferred, bounds).unwrap();
     assert_eq!(builder.position, Some(edge.min));
 
     // The drag shows the window itself at the landing, passed through and above
@@ -16443,12 +16443,12 @@ fn a_dropped_window_opens_at_the_shown_place_kept_on_its_monitor() {
     let other = InstanceId::new("other-panel").unwrap();
     let landing = adapter.landing(&ctx, &other, egui::pos2(100.0, 80.0), preferred, bounds).unwrap();
     assert_eq!(landing, egui::Rect::from_min_size(egui::pos2(100.0, 80.0), content + frame));
-    let (dropped, window) = adapter.drop_window(&ctx, &other, "Other".into(), landing);
+    let (dropped, window) = adapter.drop_window(&other, "Other".into(), landing);
     assert_eq!((window.position, window.inner_size), (Some(landing.min), Some(content)));
     assert_eq!((window.mouse_passthrough, window.window_level, window.active), (Some(true), Some(egui::WindowLevel::AlwaysOnTop), Some(false)));
     // It is the window Pop out to window opens: the system's own title bar.
     assert_eq!((window.decorations, window.fullsize_content_view, window.title_shown), (None, None, None));
-    assert_eq!(adapter.drop_window(&ctx, &other, "Other".into(), landing).0, dropped, "one window for the whole drag");
+    assert_eq!(adapter.drop_window(&other, "Other".into(), landing).0, dropped, "one window for the whole drag");
     // It is drawn only once the OS has created it, visible but not activated: shown
     // later, a hidden window would take the app's focus and cancel the drag.
     assert!(adapter.drop_ready(&ctx, &window).is_err(), "no OS windows where viewports are embedded");
@@ -16474,10 +16474,10 @@ fn a_dropped_window_opens_at_the_shown_place_kept_on_its_monitor() {
     assert_eq!(adapter.adopt(&opened, &other), Some(dropped));
     assert_eq!(adapter.viewport_id(&opened), Some(dropped));
     adapter.place(&ctx, &other, landing);
-    let window = adapter.builder(&opened, &other, "Other".into(), preferred, bounds).unwrap();
+    let window = adapter.builder(&ctx, &opened, &other, "Other".into(), preferred, bounds).unwrap();
     assert_eq!((window.mouse_passthrough, window.window_level), (Some(false), Some(egui::WindowLevel::Normal)));
     assert_eq!((window.position, window.inner_size), (Some(landing.min), Some(content)));
-    assert_ne!(adapter.drop_window(&ctx, &other, "Other".into(), landing).0, dropped, "the next drag shows a new window");
+    assert_ne!(adapter.drop_window(&other, "Other".into(), landing).0, dropped, "the next drag shows a new window");
     // The window's content has its card's size, with the window's row of actions
     // in the header's place: the body keeps its size. A panel from the bottom
     // strip opens in the shape of a new side column instead.

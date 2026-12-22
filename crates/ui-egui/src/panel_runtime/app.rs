@@ -651,7 +651,7 @@ impl AppPanelRuntime {
                 }
                 let title = self.runtime.instance_presentation(active)?.title;
                 let preferred = window_size(section.size, (min, max));
-                let Some(builder) = desktop.builder(&host, active, title, preferred, (min, max)) else { return Ok(()) };
+                let Some(builder) = desktop.builder(ctx, &host, active, title, preferred, (min, max)) else { return Ok(()) };
                 let Some(viewport) = desktop.viewport_id(&host) else { return Ok(()) };
                 let action = match desktop.ready(ctx, &host, &builder) {
                     Ok(false) => return Ok(()),
@@ -809,7 +809,7 @@ impl AppPanelRuntime {
         self.drop_fit = bootstrap;
         let Some(outer) = landing else { return };
         let title = self.runtime.instance_presentation(&instance).map(|presentation| presentation.title).unwrap_or_default();
-        let (viewport, builder) = desktop.drop_window(ctx, &instance, title, outer);
+        let (viewport, builder) = desktop.drop_window(&instance, title, outer);
         // Drawing needs the OS window: until it exists, nothing is shown.
         if !desktop.drop_ready(ctx, &builder).unwrap_or(false) {
             return;

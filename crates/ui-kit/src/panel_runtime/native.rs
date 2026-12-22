@@ -108,6 +108,7 @@ impl DesktopNativeAdapter {
 
     pub fn builder(
         &self,
+        ctx: &egui::Context,
         host: &HostId,
         instance: &InstanceId,
         title: String,
@@ -259,13 +260,7 @@ impl DesktopNativeAdapter {
     /// The window a drag shows at `outer` for `instance`: the same window it
     /// will open in, but passed through by the pointer, above other windows and
     /// not activated while the drag lasts.
-    pub fn drop_window(
-        &self,
-        ctx: &egui::Context,
-        instance: &InstanceId,
-        title: String,
-        outer: egui::Rect,
-    ) -> (egui::ViewportId, egui::ViewportBuilder) {
+    pub fn drop_window(&self, instance: &InstanceId, title: String, outer: egui::Rect) -> (egui::ViewportId, egui::ViewportBuilder) {
         let mut state = self.0.borrow_mut();
         let viewport = match &state.drop {
             Some((shown, viewport)) if shown == instance => *viewport,
