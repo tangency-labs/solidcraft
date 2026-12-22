@@ -16660,8 +16660,8 @@ fn trusted_edge_name(f: &Feature, i: usize, p: Vec3) -> Option<&str> {
     }
 }
 
-/// The refusal for a blend edge that is gone, naming it by the features its faces came from and
-/// never by its saved topology name.
+/// The refusal for a blend edge that is gone: it keeps the saved name, and also describes the edge
+/// by the features its faces came from.
 fn lost_blend_edge(doc: &Document, name: &str) -> DocError {
     use crate::lost_edge::{LostEdge, LostFace};
     use crate::persistent_name::{Base, EdgeName, Role};
@@ -16696,7 +16696,7 @@ fn lost_blend_edge(doc: &Document, name: &str) -> DocError {
             (false, false) => LostEdge::MadeBy(names),
         }
     };
-    DocError::reselect(lost.to_string())
+    DocError::reselect_described(name, lost.to_string())
 }
 
 /// The upstream feature ids that directly made the faces of edge name `name`: each face's base

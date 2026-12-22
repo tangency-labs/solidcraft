@@ -56,7 +56,7 @@ impl std::fmt::Display for LostEdge {
 
 impl LostEdge {
     /// The description read back from the reference of a reselect message
-    /// ([`crate::reselect_parts`]); `None` for any other reference.
+    /// ([`crate::reselect_lost`]); `None` for any other text.
     pub fn read(reference: &str) -> Option<Self> {
         match reference {
             DELETED => return Some(LostEdge::DeletedSource),

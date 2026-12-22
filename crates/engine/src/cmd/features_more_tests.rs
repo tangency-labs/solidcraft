@@ -4633,8 +4633,7 @@ fn a_fillet_saved_on_a_piece_of_a_tapered_side_that_is_whole_now_asks_for_its_ed
     }
     let fillet = s.doc.find_feature("Fillet2").unwrap().id;
     let error = s.model.result(fillet).unwrap().error.clone().unwrap();
-    let lost = r#"edge where side face of "Extrude2" meets top face of "Extrude2""#;
-    assert_eq!(solidcraft_doc::reselect_parts(&error), Some(("Fillet2", lost)), "{error}");
+    assert_eq!(solidcraft_doc::reselect_parts(&error), Some(("Fillet2", "F4:side:c1#1|F4:top#[F4:side:c1]")), "{error}");
     // In closed form: the 80 × 40 × 20 block, the 20 × 20 boss 10 high tapered 5° in (a frustum,
     // top 20 − 20 tan 5° square: 3660.251034), the Ø16 boss tapered alike (a cone frustum, top
     // radius 8 − 10 tan 5°: 1798.751833); less the R1 round along a sloping corner (the corner's

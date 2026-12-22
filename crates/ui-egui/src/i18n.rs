@@ -555,7 +555,10 @@ impl LocaleNames for Locale {
             return message;
         }
         if let Some((feature, reference)) = solidcraft_engine::doc::reselect_parts(text) {
-            let described = solidcraft_engine::doc::lost_edge::LostEdge::read(reference).and_then(|edge| lost_edge(self, &edge));
+            // Where the message describes what is gone, that is shown in place of the saved name.
+            let described = solidcraft_engine::doc::reselect_lost(text)
+                .and_then(solidcraft_engine::doc::lost_edge::LostEdge::read)
+                .and_then(|edge| lost_edge(self, &edge));
             return tr!(
                 self,
                 "diagnostic.reselect_reference",
@@ -1395,10 +1398,11 @@ mod tests {
         use solidcraft_engine::doc::lost_edge::{LostEdge, LostFace};
         install();
         let face = |role, feature: &str| LostFace { role, feature: feature.to_string() };
-        let message = |edge: LostEdge| DocError::reselect(edge.to_string()).in_feature("Fillet1").to_string();
+        let message = |edge: LostEdge| DocError::reselect_described("F4:top", edge.to_string()).in_feature("Fillet1").to_string();
         let between = message(LostEdge::Between(face("top", "Stock meets Fixture"), face("side", "Stock meets Fixture")));
         let en = Locale::for_language("en").diagnostic(&between);
         assert!(en.contains("edge where top face of Stock meets Fixture meets side face of Stock meets Fixture"), "{en}");
+        assert!(!en.contains("F4:top"), "{en}");
         let made = message(LostEdge::MadeBy(vec!["Extrude3".to_string(), "Plate, left".to_string()]));
         for language in ["de", "ja", "ko", "vi", "zh"] {
             let locale = Locale::for_language(language);

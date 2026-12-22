@@ -1306,9 +1306,10 @@ fn a_lost_fillet_edge_names_its_source_faces_after_an_upstream_edit() {
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 6], [40, 0]]}));
     run(&mut s, "sketch.finish", json!({}));
     let error = shell_error(&s, id).expect("the original straight edge is gone");
-    assert!(error.contains("Fillet1") && error.contains("Extrude3"), "{error}");
-    assert!(error.contains("side face of \"Extrude3\"") && error.contains("reselect"), "{error}");
+    let lost = solidcraft_doc::reselect_lost(&error).expect("the message says what is gone");
+    assert!(error.contains("Fillet1") && error.contains("reselect"), "{error}");
+    assert!(lost.contains("side face of \"Extrude3\""), "{error}");
     for feature in &s.doc.features {
-        assert!(!error.contains(&format!("F{}:", feature.id)), "{error}");
+        assert!(!lost.contains(&format!("F{}:", feature.id)), "{error}");
     }
 }
