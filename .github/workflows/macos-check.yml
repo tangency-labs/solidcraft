@@ -1,0 +1,37 @@
+# macOS check: does the workspace still compile, and pass its lints, on a Mac? The other pull request checks build on
+# Linux and for Windows, so code under `#[cfg(target_os = "macos")]` was first compiled by the
+# release build.
+#
+# Only for an approved pull request (approved-for-ci) that changes something macOS: a file named for
+# it, a line of app, crate or vendored code or of a Cargo.toml that names it or its libraries, or
+# their versions in Cargo.lock. That is fewer than one merge a day. It needs a real Mac, since some
+# dependencies compile C against Apple's SDK.
+#
+# GitHub's own Mac runner, free for a public repository: about 20 minutes, with nothing cached.
+# Clippy over the libraries and binaries that ship; nothing is linked or run. It is not part of
+# ci.yml, so the required `ci` check does not wait for it.
+#
+# On `pull_request`, so a fork's run gets no secrets and a read-only token; no secret is named here.
+name: macOS check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A push replaces the pull request's running check; on the same commit a second run waits for the
+# first. A label other than approved-for-ci starts a run that does nothing, in a group of its own.
+concurrency:
+  group: macos-check-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'approved-for-ci' && format('-ignored-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
+
+jobs:
+  # The jobs are in a file of their own because of their names on the commit: a run that does nothing
+  # adds a skipped "macOS", and the real results are "macOS / ...", which it therefore never replaces.
+  macos:
+    name: macOS
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'approved-for-ci') && (github.event.action != 'labeled' || github.event.label.name == 'approved-for-ci'))
+    uses: ./.github/workflows/macos-check-jobs.yml
