@@ -803,9 +803,10 @@ fn boundary_of(
                 if edge.is_rational() || iso.is_rational() {
                     // A polynomial one against a rational one has no proof here.
                     return (edge.is_rational() && iso.is_rational())
-                        .then(|| {
+                        .then(|| -> Option<(f64, Curve2)> {
                             let natural = [[u0, u1], [v0, v1]];
-                            rational_along(&edge, &iso, reversed, [t0, t1], (dir, at), natural)
+                            let held = (dir, at, pace_across(nl, dir, at)?);
+                            rational_along(&edge, &iso, reversed, [t0, t1], held, natural)
                         })
                         .flatten();
                 }
@@ -841,15 +842,30 @@ fn boundary_of(
 }
 
 /// The pcurve of a rational edge along the boundary curve `iso` (the parameter of the other
-/// direction than `dir` held at `at`) at the edge's own pace, and its proved gap: a rational
-/// spline of degree 1 ([`mobius`]). A rim held as a circle on a face whose net writes the circle
-/// as arcs (#33440).
+/// direction than `dir` held at `at`, across which the patch moves at most `across` mm a unit) at
+/// the edge's own pace, and its proved gap: a rational spline of degree 1 ([`mobius`]). A rim held
+/// as a circle on a face whose net writes the circle as arcs (#33440).
+///
+/// Claim: the gap bounds the edge's distance from the lift of the pcurve *as stored*, its numbers
+/// taken as the real numbers they are.
+///
+/// Proof. [`mobius`] bounds the edge against the lift of the map through its own breaks `x_k`,
+/// `at` held exactly. A stored point is `h / w_k` with `h` a double near `x_k w_k`, off `x_k` by
+/// `ε_k = |x_k w_k - h| / w_k`. The numerator is the remainder of a rounded product, a double (but
+/// for an underflow, allowed for by four subnormal steps), so one fused multiply-add gives it
+/// exactly and the quotient rounds once. The pcurve's weights are positive, so at every parameter
+/// each coordinate is a convex combination of its stored values, off the intended one by at most
+/// the largest `ε_k` of that coordinate. The boundary moves at most [`Mobius`]' `pace` a unit of
+/// its parameter and the patch at most `across` a unit of the other, so the lift moves by at most
+/// `ε pace + ε' across`, `ε` and `ε'` the largest of the running and of the held coordinate. The
+/// sum is rounded up by `γ₈`. The term is nothing on knots near zero (1e-13 mm) and what counts on
+/// knots far from zero against their spacing (1e-6 mm at 1e6 with a span of 0.01 and 0.3 m).
 fn rational_along(
     edge: &NlCurve,
     iso: &NlCurve,
     reversed: bool,
     interval: [f64; 2],
-    (dir, at): (Direction, f64),
+    (dir, at, across): (Direction, f64, f64),
     [ru, rv]: [[f64; 2]; 2],
 ) -> Option<(f64, Curve2)> {
     let m = mobius(edge, iso, reversed, interval)?;
@@ -863,22 +879,73 @@ fn rational_along(
             .or_else(|| near.into_iter().find(|h| h / w >= lo && h / w <= hi))
             .unwrap_or(h)
     };
-    let homogeneous = m
-        .iso
-        .iter()
-        .zip(&m.weights)
-        .map(|(g, w)| {
-            if dir == Direction::U {
-                [weighted(*g, *w, ru), weighted(at, *w, rv), *w]
-            } else {
-                [weighted(at, *w, ru), weighted(*g, *w, rv), *w]
-            }
-        })
-        .collect();
+    let off = |x: f64, h: f64, w: f64| {
+        if x == 0.0 && h == 0.0 {
+            0.0
+        } else {
+            (x.mul_add(w, -h).abs() + 4.0 * f64::from_bits(1)) / w
+        }
+    };
+    let (mut off_run, mut off_held) = (0.0_f64, 0.0_f64);
+    let mut homogeneous = Vec::new();
+    for (g, w) in m.iso.iter().zip(&m.weights) {
+        let (run_range, held_range) = if dir == Direction::U {
+            (ru, rv)
+        } else {
+            (rv, ru)
+        };
+        let (run, held) = (weighted(*g, *w, run_range), weighted(at, *w, held_range));
+        off_run = off_run.max(off(*g, run, *w));
+        off_held = off_held.max(off(at, held, *w));
+        homogeneous.push(if dir == Direction::U {
+            [run, held, *w]
+        } else {
+            [held, run, *w]
+        });
+    }
+    let gap = (m.gap + off_run * m.pace + off_held * across) * (1.0 + gamma(8));
+    if !gap.is_finite() {
+        return None;
+    }
     let mut knots = vec![*m.params.first()?];
     knots.extend(&m.params);
     knots.push(*m.params.last()?);
-    Some((m.gap, Curve2::RationalSpline { knots, homogeneous }))
+    Some((gap, Curve2::RationalSpline { knots, homogeneous }))
+}
+
+/// The most (mm) the clamped patch `nl` moves per unit of the parameter that is held at its end
+/// `at` along the side running in `dir`, in the knot span at that end.
+///
+/// With the running parameter fixed the patch is a rational B-spline of degree `q` in the held
+/// one, `C = Σ N_j w_j P_j / D`: each `P_j` in the hull of the net, each `w_j` within its weights
+/// `[w_min, w_max]`. Then `C' = Σ N_j' w_j (P_j - C) / D`, `D ≥ w_min`, and by the derivative
+/// formula of B-splines `Σ |N_j'| ≤ 2 q / g`, `g` the width of the span the parameter is in. No
+/// two points of the hull are farther apart than twice the farthest of the net from its first, so
+/// `|C'| ≤ 2 q (w_max / w_min) 2 R / g`, rounded up.
+fn pace_across(nl: &NlSurface, dir: Direction, at: f64) -> Option<f64> {
+    let (p, q) = nl.degrees();
+    let (degree, knots) = if dir == Direction::U {
+        (q, nl.v_knots())
+    } else {
+        (p, nl.u_knots())
+    };
+    let width = knots
+        .iter()
+        .map(|k| (k - at).abs())
+        .filter(|g| *g > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    let first = point_of(&nl.cpt(0, 0).ok()?)?;
+    let (mut reach, mut least, mut most) = (0.0_f64, f64::INFINITY, 0.0_f64);
+    for i in 0..=nl.n() {
+        for j in 0..=nl.m() {
+            let c = nl.cpt(i, j).ok()?;
+            let (at, w) = (point_of(&c)?, if c.w == NOW { 1.0 } else { c.w });
+            reach = reach.max(norm_up(at.x - first.x, at.y - first.y, at.z - first.z)?);
+            (least, most) = (least.min(w), most.max(w));
+        }
+    }
+    let pace = 4.0 * degree as f64 * (most / least) * reach / width * (1.0 + gamma(16));
+    pace.is_finite().then_some(pace)
 }
 
 /// A curve whose weights are all exactly 1 as the polynomial curve it is (the weighted

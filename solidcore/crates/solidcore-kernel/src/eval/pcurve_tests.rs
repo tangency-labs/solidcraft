@@ -4029,6 +4029,189 @@ fn a_circle_on_a_patch_that_writes_it_as_uneven_arcs_has_its_exact_pcurve() {
     }
 }
 
+/// The ruled patch between two rational nets, at `held[0]` and `held[1]` of the direction
+/// across, the nets along u, or along v where `turned`.
+fn ruled(nets: &[Vec<[f64; 4]>; 2], along: Vec<f64>, held: [f64; 2], turned: bool) -> Surface {
+    let across = vec![held[0], held[0], held[1], held[1]];
+    if turned {
+        return Surface::RationalSpline {
+            u_knots: across,
+            v_knots: along,
+            homogeneous: nets.to_vec(),
+        };
+    }
+    Surface::RationalSpline {
+        u_knots: along,
+        v_knots: across,
+        homogeneous: nets[0]
+            .iter()
+            .zip(&nets[1])
+            .map(|(a, b)| vec![*a, *b])
+            .collect(),
+    }
+}
+
+/// How far the parameter a stored point stands for (its weighted coordinate over its weight, as
+/// real numbers) is from the double `x` nearest it: the remainder of the product is a double, and
+/// a fused multiply-add gives it with no rounding.
+fn stored_off(x: f64, weighted: f64, weight: f64) -> f64 {
+    x.mul_add(weight, -weighted).abs() / weight
+}
+
+/// The gap is that of the pcurve as it is stored. A point of it is held as a product with its
+/// weight, whose rounding moves the lift: by nothing to speak of on knots near zero, but by up to
+/// half a step of doubles at the knot over the span's width, times the span's length, where the
+/// knots lie far from zero. The deviation at a break is known in closed form, so it is not
+/// measured through an evaluation that rounds as much: the edge is at the boundary's own knot
+/// there, and the boundary leaves it at `2 r sin(h / 2)` mm a span (`h` the arc's angle, a
+/// quadratic arc's end speed). The patch's other parameter, the one held, is a product too: across
+/// the straight rulings it moves the lift by their length over the patch's width in it.
+#[test]
+fn the_gap_covers_the_rounding_of_the_stored_pcurve() {
+    // Along: a quarter rim of 1 m as five arcs on knots 1e6 + 0.01 i.
+    let (r, spans, start, width) = (1000.0, 5_u32, 1e6, 0.01);
+    let h = FRAC_PI_2 / f64::from(spans);
+    let at: Vec<f64> = (0..=spans).map(|k| f64::from(k) * h).collect();
+    let knots: Vec<f64> = (0..=spans).map(|k| start + width * f64::from(k)).collect();
+    let mut along = vec![knots[0]];
+    for k in &knots {
+        along.extend([*k; 2]);
+    }
+    along.push(knots[knots.len() - 1]);
+    let rim = |z: f64| Curve::RationalSpline {
+        knots: vec![0., 0., 0., 1., 1., 1.],
+        homogeneous: arcs(r, z, &[0.0, FRAC_PI_2]),
+    };
+    let nets = [arcs(r, 0.0, &at), arcs(r, 50.0, &at)];
+    for turned in [false, true] {
+        let patch = ruled(&nets, along.clone(), [0.0, 1.0], turned);
+        let found = boundary_iso(&patch, &rim(0.0), [0., 1.], 1e-3)
+            .unwrap()
+            .expect("the rim is the patch's side");
+        let Curve2::RationalSpline { homogeneous, .. } = &found.pcurve else {
+            panic!("a rational pcurve: {:?}", found.pcurve);
+        };
+        assert_eq!(homogeneous.len(), knots.len());
+        let mut worst = 0.0_f64;
+        for (q, k) in homogeneous.iter().zip(&knots) {
+            let off = stored_off(*k, q[usize::from(turned)], q[2]);
+            worst = worst.max(off / width * 2.0 * r * det::sin(0.5 * h));
+        }
+        assert!(worst > 1e-7, "the case rounds enough to tell: {worst}");
+        assert!(found.gap >= worst, "{worst} mm off, gap {}", found.gap);
+        // Not by much more: a step of doubles at the knots over a span, at the bound's speed.
+        assert!(found.gap < 1e-4, "gap {}", found.gap);
+    }
+    // Across: the rulings 3.5 m long over a held parameter of 1000.1 to 1000.11.
+    let (height, held) = (3500.0, [1000.1, 1000.11]);
+    let at: Vec<f64> = [0.0, 0.4, 0.400_005, 0.8].to_vec();
+    let nets = [arcs(40.0, 0.0, &at), arcs(40.0, height, &at)];
+    for turned in [false, true] {
+        let patch = ruled(&nets, arc_knots(3), held, turned);
+        for (side, x) in held.into_iter().enumerate() {
+            let rim = Curve::RationalSpline {
+                knots: vec![0., 0., 0., 1., 1., 1.],
+                homogeneous: arcs(40.0, height * side as f64, &[0.0, 0.8]),
+            };
+            let found = boundary_iso(&patch, &rim, [0., 1.], 1e-3)
+                .unwrap()
+                .expect("the rim is the patch's side");
+            let Curve2::RationalSpline { homogeneous, .. } = &found.pcurve else {
+                panic!("a rational pcurve: {:?}", found.pcurve);
+            };
+            let worst = homogeneous
+                .iter()
+                .map(|q| stored_off(x, q[usize::from(!turned)], q[2]))
+                .fold(0.0, f64::max)
+                / (held[1] - held[0])
+                * height;
+            assert!(worst > 1e-9, "the case rounds enough to tell: {worst}");
+            assert!(found.gap >= worst, "{worst} mm off, gap {}", found.gap);
+        }
+    }
+}
+
+/// Two arcs on the same three control points with middle weights 1e-4 apart are two curves, and
+/// the gap says how far apart: no difference of points shows it, only the weights' term does.
+/// The middle of the arc `(P0 + 2 w P1 + P2) / (2 + 2 w)` moves by `|2 P1 - P0 - P2| dw / (2 (1 + w)^2)`.
+#[test]
+fn the_gap_covers_a_difference_of_weights_alone() {
+    let (w, dw) = (det::cos(0.25 * PI), 1e-4);
+    let side = |z: f64| {
+        vec![
+            homogeneous([1., 0., z], 1.0),
+            homogeneous([1., 1., z], w),
+            homogeneous([0., 1., z], 1.0),
+        ]
+    };
+    let ends = vec![0., 0., 0., 1., 1., 1.];
+    let patch = ruled(&[side(0.0), side(5.0)], ends.clone(), [0.0, 1.0], false);
+    let mut other = side(0.0);
+    other[1] = homogeneous([1., 1., 0.], w - dw);
+    let edge = Curve::RationalSpline {
+        knots: ends,
+        homogeneous: other,
+    };
+    // |2 P1 - P0 - P2| = |(1, 1)|; the two weights' factors bracket the exact difference.
+    let apart = 2.0_f64.sqrt() * dw / (2.0 * (1.0 + w) * (1.0 + w));
+    let found = boundary_iso(&patch, &edge, [0., 1.], 1e-3)
+        .unwrap()
+        .expect("within a micrometre");
+    assert!(found.gap >= apart, "{apart} mm apart, gap {}", found.gap);
+    let on = SurfaceEval::new(&patch).unwrap();
+    let edge_at = CurveEval::new(&edge).unwrap();
+    for i in 0..=1000 {
+        let t = f64::from(i) / 1000.0;
+        let lifted = on.point(eval(&found.pcurve, t).unwrap()).unwrap();
+        let off = lifted.dist(edge_at.point(t).unwrap());
+        assert!(off <= found.gap, "{off} mm off at {t}, gap {}", found.gap);
+    }
+    assert_eq!(
+        boundary_iso(&patch, &edge, [0., 1.], 0.9 * apart).unwrap(),
+        None
+    );
+}
+
+/// An edge with knots of its own, on a side along u and along v, either way round: the pcurve has
+/// a point at every knot of either curve, once where both have one there.
+#[test]
+fn a_rim_with_knots_of_its_own_has_a_break_at_every_knot_of_either_curve() {
+    let (r, height) = (25.0, 60.0);
+    let net_at = [0.0, 0.3, 0.7, 1.4];
+    let nets = [arcs(r, 0.0, &net_at), arcs(r, height, &net_at)];
+    for turned in [false, true] {
+        let patch = ruled(&nets, arc_knots(3), [0.0, 1.0], turned);
+        let on = SurfaceEval::new(&patch).unwrap();
+        for reversed in [false, true] {
+            // Knots at 0.7 (the net's own), 0.2 and 1.1 (inside its spans).
+            let mut edge_at = vec![0.0, 0.2, 0.7, 1.1, 1.4];
+            if reversed {
+                edge_at.reverse();
+            }
+            let edge = Curve::RationalSpline {
+                knots: arc_knots(4),
+                homogeneous: arcs(r, height, &edge_at),
+            };
+            let found = boundary_iso(&patch, &edge, [0., 4.], 1e-9)
+                .unwrap()
+                .expect("the rim is the patch's side");
+            assert_eq!(found.side, if turned { 3 } else { 1 });
+            let Curve2::RationalSpline { homogeneous, .. } = &found.pcurve else {
+                panic!("a rational pcurve: {:?}", found.pcurve);
+            };
+            // 0, 0.2, 0.3, 0.7, 1.1, 1.4: the net has 0.3 alone, the edge 0.2 and 1.1.
+            assert_eq!(homogeneous.len(), 6, "{homogeneous:?}");
+            let curve = CurveEval::new(&edge).unwrap();
+            for i in 0..=4000 {
+                let t = 4.0 * (f64::from(i) / 4000.0);
+                let lifted = on.point(eval(&found.pcurve, t).unwrap()).unwrap();
+                let off = lifted.dist(curve.point(t).unwrap());
+                assert!(off <= found.gap, "{off} mm off at {t}, gap {}", found.gap);
+            }
+        }
+    }
+}
+
 /// A face's parameter box drops the sides it does not hold before they are ranked: the line is the
 /// face's boundary only where the box holds it.
 #[test]

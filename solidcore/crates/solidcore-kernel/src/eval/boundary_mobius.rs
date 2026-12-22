@@ -42,6 +42,10 @@
 //!    `C` is a convex combination of the `P_i`.
 //! 3. The powers `r^i`, the quotients and their extremes are at most `4 p + 8` operations, so the
 //!    computed `M / m` is taken up by `γ_(8 p + 16) + 8 η`.
+//!
+//! This bounds the edge against the lift of the map at the breaks `γ_k` themselves. The pcurve
+//! stores products `h = fl(γ_k w_k)`, which stand for `h / w_k`, off `γ_k` by `ε`: `super::pcurve`
+//! adds what that moves the lift, `ε` times [`Mobius::pace`] (its `rational_along`).
 
 use super::boundary_reparam::{nearest, point, samples_over};
 use crate::geom::tol::scaled_zero2;
@@ -68,8 +72,11 @@ pub(super) struct Mobius {
     pub(super) iso: Vec<f64>,
     /// The pcurve's weights there.
     pub(super) weights: Vec<f64>,
-    /// A bound of the edge's distance from the lift of the pcurve at every parameter.
+    /// A bound of the edge's distance, at every parameter, from the lift of the map with exactly
+    /// these numbers: how a pcurve rounds them is not in it.
     pub(super) gap: f64,
+    /// The most the boundary moves (mm) per unit of its own parameter.
+    pub(super) pace: f64,
 }
 
 /// The proved map and gap of `edge` over `[t0, t1]` (the whole of its domain or a part of it)
@@ -111,6 +118,7 @@ pub(super) fn mobius(
         iso: values,
         weights,
         gap,
+        pace: on_iso.pace,
     })
 }
 
@@ -172,13 +180,16 @@ struct Spans {
     error: [f64; 2],
     /// How far rounding a piece's ends moves the curve (module docs, 2).
     shift: f64,
+    /// The largest speed (module docs, 2) per unit of the curve's parameter: over its span's width.
+    pace: f64,
 }
 
 impl Spans {
     fn of(c: &NlCurve) -> Option<Self> {
         let p = c.degree();
         let mut pieces = Vec::new();
-        let (mut size, mut heaviest, mut speed) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut size, mut heaviest) = (0.0_f64, 0.0_f64);
+        let (mut speed, mut pace) = (0.0_f64, 0.0_f64);
         for piece in c.decompose_bez().ok()? {
             let k = piece.knots();
             let range = [*k.first()?, *k.last()?];
@@ -209,7 +220,9 @@ impl Spans {
                     across = across.max(between(*a, *b)?);
                 }
             }
-            speed = speed.max(2.0 * p as f64 * (most / least) * across);
+            let here = 2.0 * p as f64 * (most / least) * across;
+            speed = speed.max(here);
+            pace = pace.max(here / (range[1] - range[0]) * (1.0 + gamma(16)));
             pieces.push((range, points));
         }
         if pieces.is_empty() {
@@ -225,6 +238,7 @@ impl Spans {
             pieces,
             error: [c * size, c * heaviest],
             shift: 2.0 * gamma(2) * speed,
+            pace,
         })
     }
 
