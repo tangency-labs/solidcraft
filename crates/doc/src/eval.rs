@@ -12927,7 +12927,7 @@ impl Model {
                 // A kind whose work no routed operation marks names its family whatever it ran
                 // (`model_cache::required_family`): its saved result then stands only under this
                 // build's number for it.
-                let results = results.map(|u| model_cache::required_family(&f.kind).map_or(u, |family| u.with(family)));
+                let results = results.map(|u| model_cache::required_family(&f.kind, vals).map_or(u, |family| u.with(family)));
                 let internal = matches!(r, Err(kernel::KernelError::Internal(_)));
                 // What it changed, when that is only what it read: kept for whatever the rest of the
                 // model holds, and its bodies are known by what it read.

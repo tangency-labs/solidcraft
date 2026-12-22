@@ -2313,6 +2313,7 @@ mod spiral_join;
 mod spline_corner_side_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
+mod surface_offset_apart_saved;
 mod sweep_into_itself;
 mod thin_lens_saved;
 mod torus_junction_saved;
