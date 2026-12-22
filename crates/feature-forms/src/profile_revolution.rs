@@ -45,7 +45,8 @@ pub struct RevolveSettings {
     pub segments: usize,
     /// Segments around the axis, 1 to 256, and at least 3 for a full turn. A profile that meets
     /// the axis takes the next multiple of 8 for a full turn, and of two for each started quarter
-    /// of a partial one. The cage has at most [`MAX_CAGE_FACES`] faces.
+    /// of a partial one. Each segment spans less than a half turn, so a profile off the axis
+    /// takes at least 2 from a half turn up. The cage has at most [`MAX_CAGE_FACES`] faces.
     pub around: usize,
     /// The change of direction in degrees, 1 to 180, above which the profile has a sharp corner,
     /// and above which a profile that leaves the axis makes a pointed tip.
@@ -91,7 +92,9 @@ impl RevolveSettings {
 
     /// Whether each setting is in its range. How many faces the cage has depends on the profile:
     /// the grids at a pole take fewer than the rings they replace, and a pointed tip and closed
-    /// ends take more, so the cage's faces are counted when it is built.
+    /// ends take more, so the cage's faces are counted when it is built. Whether each segment
+    /// around the axis spans less than a half turn is seen then too: a profile on the axis raises
+    /// their number.
     pub fn validate(&self) -> Result<()> {
         if self.turn(Vec3::ZERO, Vec3::Z).in_range() { Ok(()) } else { Err(refusal(Refused::Settings)) }
     }
@@ -153,6 +156,7 @@ fn refusal(refused: Refused) -> super::SubdivisionError {
         Refused::CurveMeetsAxis => bad("the curve through the profile's points swings onto or across the axis: use more segments along the profile"),
         Refused::TwoPoles => bad("a profile that meets the axis at both ends needs at least 3 segments"),
         Refused::PoleCaps => bad("closed ends need a profile that stays off the axis: turn Close ends off, or make a full turn"),
+        Refused::WideStep => bad("each segment around the axis must span less than a half turn: use more segments around the axis"),
         Refused::Settle => bad("the controls near the axis did not settle: change the segment counts"),
         Refused::Faces(faces) => bad(&format!(
             "this turn has {faces} cage faces and a Form Revolve takes at most {MAX_CAGE_FACES}: use fewer segments along the profile or around the axis"
@@ -459,6 +463,17 @@ mod tests {
         let arc = [half_circle()];
         let two = RevolveSettings { segments: 2, ..Default::default() };
         assert!(refused(&two, &arc).contains("meets the axis at both ends needs at least 3 segments"));
+        // One segment around the axis for a half turn: the line's two rings would lie across the
+        // axis from each other. The half circle meets the axis and takes four segments by itself.
+        let wide = RevolveSettings { angle: 180.0, around: 1, ..Default::default() };
+        assert!(wide.validate().is_ok());
+        let said = refused(&wide, &line);
+        assert!(
+            said.contains("each segment around the axis must span less than a half turn") && said.contains("use more segments around the axis"),
+            "{said}"
+        );
+        // Five rings of the 15 stations between the rims, a cell from each pole, and a quad to each of two quarters at each pole.
+        assert_eq!(about_z(&wide, &arc, std::slice::from_ref(&whole)).unwrap().faces.len(), 4 * 14 + 2 * 2);
         let bent = [edge("bent", &[[10.0, 0.0], [20.0, 0.0], [20.0, 10.0]])];
         let one = RevolveSettings { segments: 1, ..Default::default() };
         let said = refused(&one, &bent);

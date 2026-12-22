@@ -414,6 +414,9 @@ pub enum Refused {
     TwoPoles,
     /// With closed ends on a partial turn: a side of the closed profile lies on the axis.
     PoleCaps,
+    /// A step of the turn around the axis is a half turn or more: its two rings lie across the
+    /// axis from each other, or nearer the other way round.
+    WideStep,
     /// The controls near the axis did not settle.
     Settle,
     /// The turn takes more quads than it may have: how many it takes.

@@ -209,7 +209,8 @@ pub struct Revolve {
     pub segments: Option<usize>,
     /// Segments around the axis, 1..256 (16), and at least 3 for a full turn. A profile that
     /// meets the axis takes the next multiple of 8 for a full turn, and of two for each started
-    /// quarter of a partial one. The cage has at most 1875 faces.
+    /// quarter of a partial one. Each segment spans less than a half turn, so a profile off the
+    /// axis takes at least 2 from a half turn up. The cage has at most 1875 faces.
     pub around: Option<usize>,
     /// The change of direction in degrees above which the profile has a sharp corner, and above
     /// which a profile that leaves the axis makes a pointed tip, 1..180 (30).
