@@ -1563,6 +1563,7 @@ mod tests {
             setup: Default::default(),
             gpu_job: None,
             recovery: Default::default(),
+            native_window: None,
             window_frames: 0,
             starting: Some(d.clone()),
             backend_attempt: Some((path.clone(), attempt)),
