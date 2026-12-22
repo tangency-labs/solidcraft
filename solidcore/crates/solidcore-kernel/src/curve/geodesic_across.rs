@@ -4,7 +4,7 @@
 //!
 //! Not upstream. Each station is shot first on the curve's own face ([`geodesic_end`], so one
 //! whose geodesic stays on that face's parameter box ends exactly where the single-face offset
-//! puts it). Where it leaves the box it is shot in legs ([`geodesic_from`], which stops at the
+//! puts it). Where it leaves the box it is shot in legs ([`geodesic_leg`], which stops at the
 //! box's side): at the side, a face joined to this one (the caller's `joined`) whose surface holds
 //! that point within the tolerance, and whose trims hold it (the caller's `on_face`), takes it on
 //! from that point, along the leg's direction there, for the length left. Each leg is read
@@ -136,13 +136,20 @@ pub fn geodesic_offset_across(
         tolerance,
     };
     let crossed = std::cell::Cell::new(false);
+    // each station shot once: a fit that doubles its stations asks for the ones it had again, and
+    // for the middles it measured at as stations
+    let shot = std::cell::RefCell::new(std::collections::BTreeMap::new());
     // the fit's own error type: this module's refusals as kernel ones
     let end_at = |t: f64| {
+        if let Some(&end) = shot.borrow().get(&t.to_bits()) {
+            return Ok(end);
+        }
         let mut c = false;
         let end = across.end_at(t, &mut c).map_err(GeodesicError::Kernel)?;
         if c {
             crossed.set(true);
         }
+        shot.borrow_mut().insert(t.to_bits(), end);
         Ok(end)
     };
     let offset = fitted(
@@ -167,6 +174,43 @@ pub fn geodesic_offset_across(
         offset,
         crossed: crossed.get(),
     })
+}
+
+/// Whether the geodesics of [`geodesic_offset_across`] stay on the faces over a sliver of the
+/// curve, `interval`, which a caller looking for the runs that stay asks of many: shot at its two
+/// ends alone, to the same settling, with no fit between them (over a sliver the offset's
+/// stations between the ends say nothing the ends do not).
+///
+/// # Errors
+/// As [`geodesic_offset_across`]'s but the fit's: a geodesic leaving the faces, the two ends
+/// folded over each other.
+#[allow(clippy::too_many_arguments)]
+pub fn geodesics_stay_across(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    faces: &[(&Surface, Extent2d)],
+    joined: &[Vec<usize>],
+    on_face: &dyn Fn(usize, Point3) -> bool,
+    distance: f64,
+    side: Side,
+    tolerance: f64,
+    max_legs: usize,
+) -> Result<()> {
+    let across = Across {
+        k,
+        curve,
+        faces,
+        on_face,
+        max_legs,
+        joined,
+        distance,
+        side,
+        tolerance,
+    };
+    let (a, ta) = across.end_at(interval.min(), &mut false)?;
+    let (b, tb) = across.end_at(interval.max(), &mut false)?;
+    unfolded(&[a, b], &[ta, tb]).map_err(GeodesicError::into_solid_error)
 }
 
 /// The geodesic shooting of one offset across the region (module notes).
@@ -272,28 +316,19 @@ impl Across<'_> {
                 1.0
             };
             // a geodesic that starts on the box's side moving out has run nothing on this face
-            let (ran, q, along) = match geodesic_leg(k, surface, domain, p, w, left, self.tolerance)
-            {
-                Ok((leg, end, way)) => {
-                    // a leg running over its face's trims has left the faces
-                    let ivl = leg.curve.natural_interval();
-                    for i in 1..=LEG_SAMPLES {
-                        #[allow(clippy::cast_precision_loss)] // LEG_SAMPLES is small
-                        let t =
-                            ivl.min() + (ivl.max() - ivl.min()) * (i as f64 / LEG_SAMPLES as f64);
-                        let d = leg.curve.evaluate(k, t, 0, false, true)?;
-                        if !d.first().is_some_and(|&x| self.on(face, x)) {
+            let (ran, q, along) =
+                match geodesic_leg(k, surface, domain, p, w, left, self.tolerance, LEG_SAMPLES) {
+                    Ok(leg) => {
+                        // a leg running over its face's trims has left the faces
+                        if !leg.along.iter().all(|&x| self.on(face, x)) {
                             return Err(leaves());
                         }
+                        (leg.run, leg.end, leg.way)
                     }
-                    // its end and direction there as integrated, not the fit's: the next
-                    // leg starts along the geodesic's own direction
-                    (ivl.max(), end, way)
-                }
-                Err(e) if e.to_string().contains("at its start") => (0.0, p, w),
-                Err(GeodesicError::Overrun(Overrun::Leaves)) => return Err(leaves()),
-                Err(e) => return Err(e.into_solid_error()),
-            };
+                    Err(e) if e.to_string().contains("at its start") => (0.0, p, w),
+                    Err(GeodesicError::Overrun(Overrun::Leaves)) => return Err(leaves()),
+                    Err(e) => return Err(e.into_solid_error()),
+                };
             let (n1, _) = self.normal(face, q)?.ok_or_else(leaves)?;
             let out = along.cross(n1) * sign;
             if ran >= left - settle {

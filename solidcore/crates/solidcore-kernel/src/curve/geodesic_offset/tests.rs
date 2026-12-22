@@ -855,7 +855,7 @@ fn a_geodesic_legs_end_direction_is_the_integrated_one() {
     let (s, dom) = wall(&mut k);
     let a = std::f64::consts::FRAC_PI_6;
     let (ca, sa) = (det::cos(a), det::sin(a));
-    let (_, end, way) = geodesic_leg(
+    let leg = geodesic_leg(
         &k,
         &s,
         &dom,
@@ -863,11 +863,23 @@ fn a_geodesic_legs_end_direction_is_the_integrated_one() {
         Vec3::new(0.0, ca, sa),
         8.0,
         1e-4,
+        32,
     )
     .unwrap();
+    let (end, way) = (leg.end, leg.way);
     let th = 8.0 * ca / 5.0;
     let want = Vec3::new(5.0 * det::cos(th), 5.0 * det::sin(th), 1.0 + 8.0 * sa);
     assert!(end.distance(want) <= 1e-5, "{end:?} vs {want:?}");
     let tangent = Vec3::new(-ca * det::sin(th), ca * det::cos(th), sa);
     assert!(way.distance(tangent) <= 1e-5, "{way:?} vs {tangent:?}");
+    // its points: the helix at every 8 / 32, the last its end
+    assert!((leg.run - 8.0).abs() <= 1e-12, "{}", leg.run);
+    assert_eq!(leg.along.len(), 32);
+    for (i, p) in leg.along.iter().enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let s = 8.0 * (i as f64 + 1.0) / 32.0;
+        let th = s * ca / 5.0;
+        let want = Vec3::new(5.0 * det::cos(th), 5.0 * det::sin(th), 1.0 + s * sa);
+        assert!(p.distance(want) <= 1e-5, "{i}: {p:?} vs {want:?}");
+    }
 }

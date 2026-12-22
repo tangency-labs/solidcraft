@@ -31,7 +31,7 @@
 use std::collections::BTreeMap;
 
 use solidcore::curve::from_parameters::{from_parameters, record_of};
-use solidcore::curve::geodesic_across::geodesic_offset_across;
+use solidcore::curve::geodesic_across::{geodesic_offset_across, geodesics_stay_across};
 use solidcore::curve::geodesic_offset::Side;
 use solidcore::query::edge_turn::turn_at;
 use solidcore::query::tangent_edge::Tangency;
@@ -263,6 +263,53 @@ fn offset_across_faces_legs(
     on_face: &dyn Fn(usize, [f64; 3]) -> bool,
     max_legs: usize,
 ) -> Result<AcrossOffset> {
+    let made = across_faces(
+        body, order, face, curve, range, distance, side, tolerance, angle, on_face, max_legs, false,
+    )?;
+    made.ok_or(Error::Exception)
+}
+
+/// Whether the geodesics of [`offset_across_faces`] stay on the faces over `range`, a sliver of
+/// the curve: only its two ends are shot and no offset is fitted, for a caller that asks it of
+/// many slivers to find the runs whose geodesics stay.
+///
+/// # Errors
+/// As [`offset_across_faces`], but the fit's: a geodesic leaving the region above all.
+#[allow(clippy::too_many_arguments)]
+pub fn stays_across_faces(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curve: &Curve,
+    range: [f64; 2],
+    distance: f64,
+    side: OffsetSide,
+    tolerance: f64,
+    angle: f64,
+    on_face: &dyn Fn(usize, [f64; 3]) -> bool,
+) -> Result<()> {
+    across_faces(
+        body, order, face, curve, range, distance, side, tolerance, angle, on_face, MAX_LEGS, true,
+    )
+    .map(|_| ())
+}
+
+/// [`offset_across_faces`], or with `probe` [`stays_across_faces`] (which makes no offset).
+#[allow(clippy::too_many_arguments)]
+fn across_faces(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curve: &Curve,
+    range: [f64; 2],
+    distance: f64,
+    side: OffsetSide,
+    tolerance: f64,
+    angle: f64,
+    on_face: &dyn Fn(usize, [f64; 3]) -> bool,
+    max_legs: usize,
+    probe: bool,
+) -> Result<Option<AcrossOffset>> {
     let positive = |x: f64| x.is_finite() && x > 0.0;
     if !positive(distance) || !coord_ok(&[distance]) || !positive(tolerance) || !angle_ok(angle) {
         return Err(Error::Argument);
@@ -327,6 +374,22 @@ fn offset_across_faces_legs(
         }
         // the caller reads its faces by record index
         let on = |i: usize, p: Point3| records.get(i).is_some_and(|&r| on_face(r, [p.x, p.y, p.z]));
+        if probe {
+            return Ok(geodesics_stay_across(
+                k,
+                &made.curve,
+                &made.interval,
+                &faces,
+                &joined,
+                &on,
+                distance,
+                side,
+                tolerance,
+                max_legs,
+            )
+            .map(|()| None)
+            .map_err(crate::error::status));
+        }
         let made_across = match geodesic_offset_across(
             k,
             &made.curve,
@@ -348,11 +411,11 @@ fn offset_across_faces_legs(
         }
         let held = record_of(k, fit, &fit.natural_interval())?;
         Ok(match solidcore_convert::record_curve(held.curve) {
-            Ok(c) => Ok(AcrossOffset {
+            Ok(c) => Ok(Some(AcrossOffset {
                 curve: c,
                 deviation: worst,
                 crossed: made_across.crossed,
-            }),
+            })),
             Err(Invalid(why)) => Err(Error::Record(why.to_owned())),
         })
     })?

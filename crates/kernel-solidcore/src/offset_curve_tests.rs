@@ -428,29 +428,28 @@ fn an_offset_from_the_picked_edge_alone_is_not_continued() {
     assert!(!r.continued, "{r:?}");
 }
 
-/// Carrying on that fails says so and keeps the face's own offset. On the issue's sheet (#34046) a
-/// line on the plane from (14, 0, 5) to (17, 0, 9), 5 long along (3, 4) / 5, offset 5 toward +x
-/// along (4, -3) / 5 is the line (18, 0, 2)-(21, 0, 6) unrolled: it crosses onto the cylinder at
-/// x = 20, 2/3 along. The curvature jumps there (the plane's 0 to the cylinder's (3/5)² / 10), so
-/// no cubic through the kernel's 1025 stations is within 1e-9 of it (its spans are 0.005 long: an
-/// error of about 0.036 · 0.005² / 30 = 3e-8), though every sliver of it is. It stays on the plane,
-/// as before #34046, where the offset is straight: (18, 0, 2)-(20, 0, 14/3), 10/3 long, with a
-/// warning. At the usual tolerance it is carried on, 5 long, without one.
+/// Carrying on that fails says so and keeps the face's own offset. A plane 200 long (y = 0) runs
+/// smoothly through a quarter cylinder R0.25 about (200, 0.25) into the plane x = 200.25, 200 tall.
+/// The line on the first plane from (100, 0, 50) to (160, 0, 130), 100 long along (3, 4) / 5, offset
+/// 80 toward +x along (4, -3) / 5 is the line (164, 0, 2)-(224, 0, 82) unrolled: it crosses onto the
+/// cylinder at x = 200, 3/5 along. The curvature jumps there (the plane's 0 to the cylinder's
+/// (3/5)² / 0.25 = 1.44), so no cubic through the kernel's 1025 stations, 0.098 apart, is within
+/// 1e-4 of it (an error of about 1.44 · 0.098² / 30 = 5e-4), though every sliver of it is. It stays
+/// on the plane, as before #34046, where the offset is straight: (164, 0, 2)-(200, 0, 50), 60 long,
+/// with a warning.
 #[test]
 fn an_offset_that_cannot_be_carried_on_stays_on_its_face_and_says_why() {
-    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
-    let body = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }, quarter]], 0.0, 10.0).unwrap();
-    let on_plane = Vec3::new(10.0, 0.0, 5.0);
-    let plane = (0..2).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(on_plane, 1e-6).is_some()).unwrap();
-    let line = [(brep::Curve::Line { start: [14.0, 0.0, 5.0], end: [17.0, 0.0, 9.0] }, [0.0, 1.0])];
-    let toward = Vec3::new(18.0, 0.0, 4.0);
-    let r = offset_on_face(&body, plane, OffsetFrom::Curves(&line), 5.0, toward, TOL).unwrap();
+    let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+    let quarter = Seg2::Arc { center: Vec2::new(200.0, 0.25), radius: 0.25, start: -PI / 2.0, sweep: PI / 2.0 };
+    let profile = vec![line([0.0, 0.0], [200.0, 0.0]), quarter, line([200.25, 0.25], [200.25, 100.0])];
+    let body = extrude_sheet(&Plane::XY, &[profile], 0.0, 200.0).unwrap();
+    let toward = Vec3::new(180.0, 0.0, 50.0);
+    let plane = (0..3).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(toward, 1e-6).is_some()).unwrap();
+    let source = [(brep::Curve::Line { start: [100.0, 0.0, 50.0], end: [160.0, 0.0, 130.0] }, [0.0, 1.0])];
+    let r = offset_on_face(&body, plane, OffsetFrom::Curves(&source), 80.0, toward, TOL).unwrap();
     let total: f64 = r.curves.iter().map(length).sum();
-    assert!((total - 5.0).abs() < 1e-3 && r.warnings.is_empty(), "{total} {r:?}");
-
-    let r = offset_on_face(&body, plane, OffsetFrom::Curves(&line), 5.0, toward, 1e-9).unwrap();
-    let total: f64 = r.curves.iter().map(length).sum();
-    assert!((total - 10.0 / 3.0).abs() < 1e-4, "{total} {r:?}");
+    assert!((total - 60.0).abs() < 1e-3, "{total} {r:?}");
+    assert!(r.curves.iter().all(|c| points(c, 16).iter().all(|p| p.y.abs() < 1e-6 && p.x < 200.0 + 1e-3)), "{r:?}");
     assert!(r.clipped, "{r:?}");
     assert_eq!(r.warnings.len(), 1, "{r:?}");
     assert!(r.warnings[0].contains("not carried on across a smooth edge") && r.warnings[0].contains("tolerance"), "{r:?}");
@@ -484,4 +483,88 @@ fn a_piece_of_the_chain_that_folds_is_said() {
     assert!((total - 20.0).abs() < 1e-3 && r.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.y - 5.0).abs() < 1e-6)), "{total} {r:?}");
     assert!(!r.continued, "{r:?}");
     assert!(r.warnings.iter().any(|w| w.contains("folds over itself")), "{r:?}");
+}
+
+/// A stop met anywhere in an offset comes back as a stop, never as an offset with a part missing.
+/// On the issue's sheet (#34046), from the plane's bottom edge (its chain runs on along the
+/// cylinder's arc) and from that offset's own two curves (the second a part on the joined
+/// cylinder): cancelled at any of 32 polls spread over the whole call, the last among them, it is
+/// `Stopped`; with a limit on each kernel call's work, from none up, it is `Stopped` until the
+/// limit is enough for every call, and then what it is without one.
+#[test]
+fn a_stop_in_any_part_of_an_offset_comes_back_as_a_stop() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    use solidcore_ops::fuel::{self, Fuel};
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let body = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }, quarter]], 0.0, 10.0).unwrap();
+    let on_plane = Vec3::new(10.0, 0.0, 9.0);
+    let plane = (0..2).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(on_plane, 1e-6).is_some()).unwrap();
+    let edge = || offset_on_face(&body, plane, OffsetFrom::Edge(Vec3::new(10.0, 0.0, 0.0)), 5.0, on_plane, TOL);
+    let first = edge().unwrap();
+    assert!(first.continued, "{first:?}");
+    let curves = || offset_on_face(&body, plane, OffsetFrom::Curves(&first.curves), 3.0, on_plane, TOL);
+    let calls: [(&str, &dyn Fn() -> Result<FaceOffset>); 2] = [("edge", &edge), ("curves", &curves)];
+    let mut lost = Vec::new();
+    for (from, call) in calls {
+        let whole = call().unwrap();
+        assert!(whole.continued && whole.warnings.is_empty(), "{from}: {whole:?}");
+        let counting = CancelToken::after_polls(u64::MAX);
+        assert_eq!(cancel::within(&counting, call).unwrap(), whole, "{from}");
+        let polls = counting.polls().unwrap();
+        assert!(polls >= 32, "{from}: {polls} polls");
+        for i in 1..=32 {
+            let at = polls * i / 32;
+            let r = cancel::within(&CancelToken::after_polls(at), call);
+            if !matches!(r, Err(KernelError::Stopped(_))) {
+                lost.push(format!("{from}, cancelled at poll {at} of {polls}: {r:?}"));
+            }
+        }
+        let mut stopped = 0;
+        for limit in std::iter::once(0).chain((0..40).map(|i| 1u64 << i)) {
+            match fuel::within(Fuel::Limit(limit), call) {
+                Err(KernelError::Stopped(_)) => stopped += 1,
+                Ok(r) if r == whole => break,
+                r => lost.push(format!("{from}, {limit} units a call: {r:?}")),
+            }
+        }
+        if stopped == 0 {
+            lost.push(format!("{from}: no limit stopped it"));
+        }
+    }
+    assert!(lost.is_empty(), "{} stops lost:\n{}", lost.len(), lost.join("\n"));
+}
+
+/// An offset that folds where its source bends more tightly than the distance is made in bounded
+/// work (#35320, minutes before). A spline on the plane of the issue's sheet (#34046), 60 tall
+/// here, through (2, 12), (9, 21), (16, 30), (18, 31.5) and (19.5, 32) in x and z, its smallest
+/// radius 4.4 near (18, 31.5), offset 8 toward (18, 20): it folds, so the runs that stay are
+/// searched for and fitted up to where the fold starts, some of their geodesics crossing onto the
+/// cylinder. The work is counted in the kernel's polls (a poll a step of each geodesic carried on),
+/// the same on every machine: about 84,000, against 6 million with each probe and leg fitted.
+#[test]
+fn an_offset_that_folds_beside_a_smooth_edge_is_made_in_bounded_work() {
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let body = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }, quarter]], 0.0, 60.0).unwrap();
+    let toward = Vec3::new(18.0, 0.0, 20.0);
+    let plane = (0..2).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(toward, 1e-6).is_some()).unwrap();
+    // the C2 cubic through those points with no curvature at its ends, on their chord lengths
+    let end = 26.884647;
+    let points = [
+        [2.0, 0.0, 12.0],
+        [4.396271, 0.0, 14.95412],
+        [9.188813, 0.0, 20.862359],
+        [13.66872, 0.0, 28.029257],
+        [17.660379, 0.0, 31.503025],
+        [18.986303, 0.0, 31.861224],
+        [19.5, 0.0, 32.0],
+    ];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 11.401754, 22.803509, 25.303509, end, end, end, end];
+    let source = [(brep::Curve::Spline { knots, points: points.to_vec() }, [0.0, end])];
+    let counting = solidcore_ops::cancel::CancelToken::after_polls(u64::MAX);
+    let r = solidcore_ops::cancel::within(&counting, || offset_on_face(&body, plane, OffsetFrom::Curves(&source), 8.0, toward, TOL)).unwrap();
+    let polls = counting.polls().unwrap();
+    assert!(r.clipped && !r.curves.is_empty(), "{r:?}");
+    // the reason some of it is missing: a fold, not the outline
+    assert!(r.warnings.len() == 1 && r.warnings[0].contains("folds"), "{r:?}");
+    assert!(polls <= 500_000, "{polls} polls");
 }

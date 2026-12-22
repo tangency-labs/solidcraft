@@ -588,28 +588,49 @@ fn offset_curve_at_a_large_tolerance_refuses_a_curve_1_mm_off_the_face() {
 
 /// Where carrying on fails, the reply says why. On the issue's sheet the straight 3D sketch curve
 /// (14, 0, 5)-(17, 0, 9), 5 long, offset 5 toward +x along (4, -3) / 5 runs (18, 0, 2)-(21, 0, 6)
-/// unrolled, across the smooth edge x = 20 at 2/3 of it. At the usual tolerance it is carried on
-/// (5 long) and nothing is said; at 1e-9 no fit follows it across (the curvature jumps at the
-/// edge), so it stays on the plane, straight to (20, 0, 14/3) and 10/3 long, with the reason.
+/// unrolled, across the smooth edge x = 20 at 2/3 of it: it is carried on and nothing is said. On a
+/// plane 200 long into a quarter cylinder R0.25 and a plane up from it, 200 tall, the line
+/// (100, 0, 50)-(160, 0, 130), offset 80 along (4, -3) / 5, is (164, 0, 2)-(224, 0, 82) unrolled:
+/// over so small a cylinder no fit follows it within 1e-4 (the curvature jumps by 1.44 at the
+/// edge), so it stays on the plane, straight to (200, 0, 50) and 60 long, with the reason.
 #[test]
 fn offset_curve_says_why_it_was_not_carried_on() {
+    // the straight 3D sketch curve through three points, then the sketch the offset goes in
+    let source = |s: &mut Session, points: Value| -> String {
+        run(s, "sketch.create3d", json!({"name": "L"}));
+        let r = run(s, "sketch.spline3d.control_point", json!({ "points": points }));
+        run(s, "sketch.finish", json!({}));
+        run(s, "sketch.create3d", json!({"name": "O"}));
+        r["curves"][0].as_str().unwrap().to_string()
+    };
     let mut s = crate::session();
     tangent_sheet(&mut s, &[arc()]);
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "sketch.create3d", json!({"name": "L"}));
-    let r = run(&mut s, "sketch.spline3d.control_point", json!({"points": [[14, 0, 5], [15.5, 0, 7], [17, 0, 9]]}));
-    let curve = r["curves"][0].as_str().unwrap().to_string();
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "sketch.create3d", json!({"name": "O"}));
-    let call =
-        |tolerance: f64| json!({"face": [18, 0, 4], "body": "W", "from": {"sketch": "L", "curve": curve}, "distance": 5, "tolerance": tolerance});
-    let r = run(&mut s, "surface.offset_curve", call(1e-4));
+    let curve = source(&mut s, json!([[14, 0, 5], [15.5, 0, 7], [17, 0, 9]]));
+    let r = run(
+        &mut s,
+        "surface.offset_curve",
+        json!({"face": [18, 0, 4], "body": "W", "from": {"sketch": "L", "curve": curve}, "distance": 5, "tolerance": 1e-4}),
+    );
     let total: f64 = wire_points(&s, &r, 400).iter().map(|p| length(p)).sum();
     assert!((total - 5.0).abs() < 1e-3, "{total} {r}");
     assert!(r.get("warnings").is_none(), "{r}");
-    let r = run(&mut s, "surface.offset_curve", call(1e-9));
+
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [200, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [200, 0.25], "start": [200, 0], "end": [200.25, 0.25]}));
+    run(&mut s, "sketch.line", json!({"points": [[200.25, 0.25], [200.25, 100]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "a1", "l2"], "distance": 200, "body_name": "W"}));
+    let curve = source(&mut s, json!([[100, 0, 50], [130, 0, 90], [160, 0, 130]]));
+    let r = run(
+        &mut s,
+        "surface.offset_curve",
+        json!({"face": [180, 0, 50], "body": "W", "from": {"sketch": "L", "curve": curve}, "distance": 80, "tolerance": 1e-4}),
+    );
     let total: f64 = wire_points(&s, &r, 400).iter().map(|p| length(p)).sum();
-    assert!((total - 10.0 / 3.0).abs() < 1e-4, "{total} {r}");
+    assert!((total - 60.0).abs() < 1e-3, "{total} {r}");
     let said = r["warnings"].as_array().unwrap();
     assert_eq!(said.len(), 1, "{r}");
     assert!(said[0].as_str().unwrap().contains("not carried on across a smooth edge"), "{r}");

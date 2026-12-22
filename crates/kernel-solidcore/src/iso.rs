@@ -105,6 +105,12 @@ impl TrimSpan<'_> {
     }
 }
 
+/// The kernel's refusal to read a face's trims; stopped work stays a stop, so a caller
+/// does not take the face for one that cannot be read.
+fn unread(e: solidcore_ops::Error) -> KernelError {
+    if crate::body::ops_stopped(&e) { KernelError::Stopped(format!("iso curve: {e}")) } else { KernelError::Failed(format!("iso curve: {e}")) }
+}
+
 impl<'a> FaceTrims<'a> {
     pub(crate) fn new(body: &'a Body, face: usize) -> Result<FaceTrims<'a>> {
         let f = body.record().faces.get(face).ok_or_else(|| KernelError::Invalid(format!("the body has no face {face}")))?;
@@ -116,7 +122,7 @@ impl<'a> FaceTrims<'a> {
             let (mut first, mut last) = (None, None);
             for edge in edges {
                 let curve = &edge.pcurve;
-                let mut stations = solidcore_ops::pcurve::monotone_breaks(curve).map_err(|e| KernelError::Failed(format!("iso curve: {e}")))?;
+                let mut stations = solidcore_ops::pcurve::monotone_breaks(curve).map_err(unread)?;
                 if !edge.forward {
                     stations.reverse();
                 }
