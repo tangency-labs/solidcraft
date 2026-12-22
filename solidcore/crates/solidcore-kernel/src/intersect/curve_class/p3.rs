@@ -116,7 +116,7 @@
 //!   whose stub still names `curve.curve_p2`) is [`curve_is_degenerate`] here for the one
 //!   case this file needs (an explicit tolerance).
 
-use crate::curve::curve::p2::{Curve, CurveKind};
+use crate::curve::curve::p2::{Curve, CurveKind, CurvePieces};
 use crate::error::{ignore_status, EntityRef, Result, SolidError};
 use crate::geom::certified::{next_down, next_up};
 use crate::geom::extent1d::Extent1d;
@@ -3276,10 +3276,15 @@ fn piece_within_band(
     band: f64,
 ) -> Result<bool> {
     // written so that a NaN bound refuses
-    Ok(
-        pieces_apart_bound(k, curve, interval, edge_curve, edge_params, band)?
-            .is_some_and(|d| d < band),
-    )
+    Ok(pieces_apart_bound(
+        k,
+        &Pieces::of(curve),
+        interval,
+        &Pieces::of(edge_curve),
+        edge_params,
+        band,
+    )?
+    .is_some_and(|d| d < band))
 }
 
 /// A piece of a curve enclosed about its chord `[a, b]`: every point of the piece within
@@ -3303,6 +3308,23 @@ impl Tube {
             b: self.a,
             eb: self.ea,
             rho: self.rho,
+        }
+    }
+}
+
+/// A curve whose pieces [`piece_tube`] encloses, one after another.
+#[derive(Clone, Copy)]
+struct Pieces<'c> {
+    curve: &'c Curve,
+    /// The curve's certified control points ([`Curve::pieces`]), where it has them.
+    hulls: Option<CurvePieces<'c>>,
+}
+
+impl<'c> Pieces<'c> {
+    fn of(curve: &'c Curve) -> Self {
+        Self {
+            curve,
+            hulls: curve.pieces(),
         }
     }
 }
@@ -3349,8 +3371,13 @@ const CRV_ON_SURF_TUBE_PIECES: usize = 256;
 /// # Errors
 ///
 /// Those of the end evaluations, of the surface's copy and of the enclosure.
-fn piece_tube(k: &Kernel, curve: &Curve, interval: &Extent1d, tol: f64) -> Result<Option<Tube>> {
-    if let Some(points) = curve.piece_hull_points(interval) {
+fn piece_tube(
+    k: &Kernel,
+    &Pieces { curve, hulls }: &Pieces<'_>,
+    interval: &Extent1d,
+    tol: f64,
+) -> Result<Option<Tube>> {
+    if let Some(points) = hulls.and_then(|h| h.hull_points(interval)) {
         let (Some(&(a, ea)), Some(&(b, eb))) = (points.first(), points.last()) else {
             return Ok(None);
         };
@@ -3456,9 +3483,9 @@ fn chord_line(a: Point3, b: Point3, t0: f64, t1: f64, dim: u64) -> Option<Curve>
 /// Those of [`piece_tube`].
 fn pieces_apart_bound(
     k: &Kernel,
-    curve: &Curve,
+    curve: &Pieces<'_>,
     interval: &Extent1d,
-    other: &Curve,
+    other: &Pieces<'_>,
     other_params: [f64; 2],
     tol: f64,
 ) -> Result<Option<f64>> {
@@ -3531,11 +3558,12 @@ pub(crate) fn curve_runs_along(
     let mut pending = vec![(t0, t1, s0, s1)];
     let mut bounded = 0_usize;
     let mut circle_pair: Option<Option<CoplanarCircles>> = None;
+    let (mine, theirs) = (Pieces::of(curve), Pieces::of(other));
     while let Some((t0, t1, s0, s1)) = pending.pop() {
         let piece = Extent1d::from_min_max(t0, t1);
         // written so that a NaN bound refuses; two coplanar circles' arcs are proved in closed
         // form when their chords' enclosures are not tight enough
-        if pieces_apart_bound(k, curve, &piece, other, [s0, s1], tol)?.is_some_and(|d| d < tol)
+        if pieces_apart_bound(k, &mine, &piece, &theirs, [s0, s1], tol)?.is_some_and(|d| d < tol)
             || circle_pair
                 .get_or_insert_with(|| CoplanarCircles::prepare(curve, other, tol))
                 .as_mut()
@@ -4395,12 +4423,13 @@ fn run_along_gap_bound(
     let reversed =
         start.distance(other.evaluate_point(k, u1)?) < start.distance(other.evaluate_point(k, u0)?);
     let (s0, s1) = if reversed { (u1, u0) } else { (u0, u1) };
+    let (mine, theirs) = (Pieces::of(curve), Pieces::of(other));
     let bound = |t0: f64, t1: f64, s0: f64, s1: f64| -> Result<Option<f64>> {
         let b = pieces_apart_bound(
             k,
-            curve,
+            &mine,
             &Extent1d::from_min_max(t0, t1),
-            other,
+            &theirs,
             [s0, s1],
             tol,
         )?;
