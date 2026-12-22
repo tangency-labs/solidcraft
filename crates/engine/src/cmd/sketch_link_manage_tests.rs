@@ -1590,7 +1590,8 @@ fn deleting_part_of_a_text_removes_it_and_leaves_the_rest_as_plain_curves() {
         after.points[after.curves[c].kind.ends().unwrap().0].id.clone()
     };
     // As the app's Delete key asks for it: what a projection would keep linked, a text cannot.
-    run(&mut s, "sketch.delete", json!({"entities":[point],"preserve_projection_link":true}));
+    let r = run(&mut s, "sketch.delete", json!({"entities":[point],"preserve_projection_link":true}));
+    assert_eq!(r["broken_links"][0]["link"], second.as_str(), "the text broken off is listed: {r}");
     let last = read(&s);
     assert!(last.point_index(&point).is_none(), "the point is gone");
     assert!(last.curves.len() < after.curves.len(), "and the curves ending at it");

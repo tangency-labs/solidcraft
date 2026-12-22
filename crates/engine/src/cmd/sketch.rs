@@ -6780,7 +6780,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             sk.refresh_offsets()?;
         }
         sk.constraints.retain(|c| !cons.contains(&c.id));
-        let (kept, broken) =
+        let (kept, mut broken) =
             if preserve { super::sketch_links::omit_removed(sk, &pieces, &curves, &points, cmd)? } else { (Default::default(), Vec::new()) };
         // The source edge's name of each curve of a link that stays, by curve id, while its names
         // stand one for one for its curves: the curves going take theirs with them (below).
@@ -6819,6 +6819,9 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         // whole link, deleted curves and all, as normal geometry.
         for (id, before) in &linked {
             if sk.link(id).is_some() && !kept.contains(id) && size(sk, id) < *before {
+                if preserve && sk.link(id).is_some_and(|l| l.kind == solidcraft_sketch::LinkKind::Text) {
+                    broken.push((id.clone(), "part of a text cannot be left out of it".to_string()));
+                }
                 sk.break_link(id)?;
             }
         }
