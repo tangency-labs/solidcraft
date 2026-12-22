@@ -141,6 +141,7 @@ impl BodyEdges {
 /// [`resuffixed_edge`]).
 /// `Err` explains when there is none: no such edge, the named edge split into several, one of
 /// several edges whose faces now bound one edge elsewhere, or a name saved before format 14.
+/// It also reports an exact distance query that was stopped.
 pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
     if legacy_name(name).is_some() {
         return Err(format!("edge `{name}` was named by a build before format 14"));
@@ -153,15 +154,13 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
         lookup.faces_of(i).is_some_and(|fs| fs.iter().all(|f| faces.verified(*f as usize)))
             && edges.names.get(i).is_some_and(|n| strip_edge_number(n).len() == n.len())
     };
-    let exact = |i: usize| -> Result<EdgeHit, String> {
-        let on = lookup.near(i, near);
-        lookup
-            .middle(i)
-            .map(|p| EdgeHit { edge: i, point: if on { near } else { p }, verified: verified(i), on_point: on })
-            .ok_or_else(|| "edge".into())
+    let on_edge = |i| lookup.near(i, near).map_err(|e| e.to_string());
+    let exact = |i: usize, on| -> Result<EdgeHit, String> {
+        let point = if on { Some(near) } else { lookup.middle(i) };
+        point.map(|point| EdgeHit { edge: i, point, verified: verified(i), on_point: on }).ok_or_else(|| "edge".into())
     };
     if let Some(i) = edges.find_exact(name) {
-        return exact(i);
+        return exact(i, on_edge(i)?);
     }
     // By the faces it separates: the best way any edge matches.
     let wanted = strip_edge_number(name);
@@ -199,10 +198,13 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
     // When the faces of several numbered edges bound one edge now, every one of their names
     // finds the faces of that edge: taking it for each would put them all on one edge (#13332).
     match cands.as_slice() {
-        [i] if numbered && !lookup.near(*i, near) => {
-            Err(format!("edge `{name}` was one of several between its faces, and the one left is elsewhere"))
+        [i] => {
+            let on = on_edge(*i)?;
+            if numbered && !on {
+                return Err(format!("edge `{name}` was one of several between its faces, and the one left is elsewhere"));
+            }
+            exact(*i, on)
         }
-        [i] => exact(*i),
         _ => resuffixed_edge(b, lookup.faces(), &faces, wanted, near, false)
             .map(resuffixed)
             .or_else(|| numbered.then(|| retied_piece(b, &faces, &edges.names, &cands, wanted, near)).flatten().map(|i| Ok(at_pick(i))))
@@ -1412,14 +1414,25 @@ impl<'a> LookupEdges<'a> {
     }
 
     /// Whether the picked point `near` lies on edge `i`, within a pick's reach ([`pick_reach`]):
-    /// on a B-rep, of its exact curve as [`solidcraft_kernel::edge_distance`] measures it (a
-    /// periodic face's seam or a pole, which it does not measure, is never near); on a mesh body,
-    /// of its polyline. Then a reference keeps it.
-    fn near(&self, i: usize, near: Vec3) -> bool {
-        let reach = pick_reach(self.b);
+    /// on a B-rep, of its exact curve as [`solidcraft_kernel::edge_distance`] measures it, and of
+    /// its display polyline if the kernel gives no distance or refuses the query
+    /// ([`unmeasured_edge_near`]); on a mesh body, of its polyline. A stopped query ends the lookup.
+    fn near(&self, i: usize, near: Vec3) -> solidcraft_kernel::Result<bool> {
         match &self.mesh_body {
-            Some(m) => m.edges.get(i).is_some_and(|e| e.windows(2).any(|w| near.dist_to_segment(w[0], w[1]) < reach)),
-            None => solidcraft_kernel::edge_distance(&self.b.body, i, near).ok().flatten().is_some_and(|d| d < reach),
+            Some(m) => Ok(edge_near(self.b, m, i, near)),
+            None => match solidcraft_kernel::edge_distance(&self.b.body, i, near) {
+                Ok(Some(d)) => Ok(d < pick_reach(self.b)),
+                Err(e @ solidcraft_kernel::KernelError::Stopped(_)) => Err(e),
+                Ok(None) | Err(_) => {
+                    if solidcraft_kernel::stop_token().is_some_and(|token| token.is_cancelled())
+                        || solidcraft_kernel::watch::cancelled()
+                        || crate::progress::cancelled()
+                    {
+                        return Err(solidcraft_kernel::KernelError::Stopped("edge lookup cancelled".into()));
+                    }
+                    Ok(unmeasured_edge_near(self.b, i, near))
+                }
+            },
         }
     }
 
@@ -1438,6 +1451,14 @@ impl<'a> LookupEdges<'a> {
 /// An imported mesh body's mesh, whose edges are the body's edges; `None` for a B-rep.
 fn mesh_body_edges(b: &ModelBody) -> Option<Arc<Mesh>> {
     b.body.is_mesh().then(|| b.mesh())
+}
+
+/// Whether the picked point `near` lies within a pick's reach of the display polyline of edge `i`
+/// of B-rep `b`, when [`solidcraft_kernel::edge_distance`] gives no distance or refuses the query.
+/// This preserves the lookup's earlier answer for seams, poles and failed measurements. A stopped
+/// or cancelled query skips this fallback.
+fn unmeasured_edge_near(b: &ModelBody, i: usize, near: Vec3) -> bool {
+    edge_near(b, &b.mesh(), i, near)
 }
 
 /// Whether the picked point `near` lies on edge `i` of body `b` (whose mesh is `m`): then a
@@ -4192,6 +4213,120 @@ mod tests {
         assert!(hit.edge == i && !hit.on_point, "`{name}`: the point is past reach of the exact rim");
         assert_eq!(Some(hit.point), solidcraft_kernel::edge_middle(&body.body, i).unwrap());
         assert!(locate_edge(body, &format!("{name}~1"), inside).is_err());
+    }
+
+    #[test]
+    fn a_saved_point_on_a_seam_the_kernel_does_not_measure_is_on_it_by_its_display_polyline() {
+        use crate::{Document, Model, dir_expr, point_expr};
+        // A flat disc: its round side is one periodic face, closed along a straight seam.
+        let mut doc = Document::default();
+        let disc = FeatureKind::Cylinder {
+            base: point_expr(Vec3::ZERO),
+            axis: dir_expr(Vec3::Z),
+            radius: "50".into(),
+            height: "2".into(),
+            operation: Operation::NewBody,
+            references: Vec::new(),
+        };
+        doc.add_feature(disc, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let body = &st.bodies[0];
+        let names = edge_name_index(body);
+        let topology = body.body.topology();
+        let m = body.mesh();
+        let [i] = (0..topology.edge_count()).filter(|&i| topology.edge_faces(i).len() == 1).collect::<Vec<_>>()[..] else {
+            panic!("the side should close along one seam: {:?}", names.names)
+        };
+        let name = names.names[i].clone();
+        assert!(!name.is_empty(), "the seam has a name: {:?}", names.names);
+        // A point on the seam's display polyline: the kernel's exact edge distance leaves a seam
+        // out, so the polyline, which runs along the straight seam, measures it.
+        let pick = edge_mid(&m, i).unwrap();
+        assert_eq!(solidcraft_kernel::edge_distance(&body.body, i, pick).unwrap(), None, "the kernel does not measure the seam `{name}`");
+        let hit = locate_edge(body, &name, pick).unwrap_or_else(|e| panic!("`{name}`: {e}"));
+        assert_eq!(hit.edge, i, "`{name}`");
+        assert!(hit.on_point, "`{name}`: the point lies on the seam's polyline");
+        assert_eq!(hit.point, pick, "`{name}`");
+        // Twice the reach out from the axis, the point is off the seam: the name finds its middle.
+        let out = Vec3::new(pick.x, pick.y, 0.).normalized().unwrap();
+        let far = pick + out * (2.0 * pick_reach(body));
+        let hit = locate_edge(body, &name, far).unwrap();
+        assert!(hit.edge == i && !hit.on_point, "`{name}`: the point is past reach of the seam");
+        assert_eq!(Some(hit.point), solidcraft_kernel::edge_middle(&body.body, i).unwrap());
+    }
+
+    #[test]
+    fn a_numbered_edge_keeps_its_pick_when_the_exact_distance_query_fails() {
+        use solidcraft_kernel::api::{BackendError, BackendId, Exported, HeldBody, HeldMesh, HeldTopology, topology::of_record};
+
+        #[derive(Debug)]
+        struct HeldBox {
+            topology: HeldTopology,
+            mesh: HeldMesh,
+        }
+
+        impl HeldBody for HeldBox {
+            fn backend(&self) -> BackendId {
+                BackendId("held test box")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Err(BackendError::Failed("test box cannot export an exact record".into()))
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn counts(&self) -> Option<(usize, usize)> {
+                Some((self.topology.faces.len(), self.topology.edges.len()))
+            }
+            fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
+                Some(Ok(self.topology.clone()))
+            }
+            fn tessellate(&self, _chord: f64, _angle: Option<f64>) -> Option<Result<HeldMesh, BackendError>> {
+                Some(Ok(self.mesh.clone()))
+            }
+        }
+
+        // The backend can draw the box and answer topology queries without exporting a record.
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
+        let topology = of_record(solid.try_record().unwrap());
+        let mesh = solid.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+        let point = |p: Vec3| [p.x, p.y, p.z];
+        let mesh = HeldMesh {
+            positions: mesh.positions.into_iter().map(point).collect(),
+            normals: mesh.normals.into_iter().map(point).collect(),
+            triangles: mesh.triangles,
+            tri_face: mesh.tri_face.into_iter().map(u64::from).collect(),
+            edges: mesh.edges.into_iter().map(|edge| edge.into_iter().map(point).collect()).collect(),
+            edge_faces: mesh.edge_faces.iter().map(|faces| faces.iter().map(|&f| u64::from(f)).collect()).collect(),
+            edge_ids: topology.edges.iter().map(|edge| edge.id).collect(),
+            ..HeldMesh::default()
+        };
+        let body = ModelBody::new("HeldBox".into(), solidcraft_kernel::Body::held(Arc::new(HeldBox { topology, mesh })), 1);
+        let i = 0;
+        let pick = edge_mid(&body.mesh(), i).unwrap();
+        assert_eq!(body.body.topology().edge_faces(i).len(), 2);
+        assert!(matches!(solidcraft_kernel::edge_distance(&body.body, i, pick), Err(solidcraft_kernel::KernelError::Failed(_))));
+
+        let name = &edge_name_index(&body).names[i];
+        let numbered = format!("{name}~1");
+        assert!(name.contains('|'), "{name}");
+        assert!(edge_name_index(&body).find_exact(&numbered).is_none(), "{numbered}");
+        let hit = locate_edge(&body, &numbered, pick).unwrap_or_else(|e| panic!("`{numbered}`: {e}"));
+        assert_eq!(hit.edge, i);
+        assert!(hit.on_point);
+        assert_eq!(hit.point, pick);
+        assert!(locate_edge(&body, &numbered, Vec3::new(100., 100., 100.)).is_err());
+
+        let stop = solidcraft_kernel::Stop::new();
+        stop.stop();
+        stop.within(|| {
+            for name in [name.as_str(), &numbered] {
+                let error = locate_edge(&body, name, pick).unwrap_err();
+                assert_eq!(error, "the operation failed: edge lookup cancelled", "{name}");
+            }
+        });
     }
 
     fn blend_named_box(old_form_on_body: bool) -> ModelBody {

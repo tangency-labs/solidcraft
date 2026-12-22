@@ -6149,6 +6149,31 @@ fn batch_runs_a_script_file() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// #34235: a script file's `timeline.add` steps get the design format its `about` names, as
+/// `solidcraft-cli run` and `engine.script` give them, so `batch` with `path` replays the file as
+/// they do; a step that names its own format, and every other step, is left as written.
+#[test]
+fn a_script_file_gives_its_steps_its_format() {
+    use solidcraft_engine::io::vfs::{self, PathScope};
+    let root = vfs::temp_dir().join(format!("solidcraft-mcp-script-format-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let add = json!({"command": "timeline.add", "params": {"feature": {"type": "box"}}});
+    let own = json!({"command": "timeline.add", "params": {"feature": {"type": "box"}, "format": "solidcraft/84"}});
+    let other = json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}});
+    let about = json!({"format": "solidcraft/80"});
+    let path = root.join("script.json");
+    let steps = |script: &Value| {
+        std::fs::write(&path, script.to_string()).unwrap();
+        vfs::scoped(Some(PathScope::new([root.clone()])), || crate::tools::batch_file_steps(&json!({"path": path.to_string_lossy()}))).unwrap()
+    };
+    let read = steps(&json!({"about": about, "commands": [add, own, other]}));
+    assert_eq!(read[0]["params"], json!({"feature": {"type": "box"}, "format": "solidcraft/80"}));
+    assert_eq!((&read[1], &read[2]), (&own, &other));
+    assert_eq!(steps(&json!({"commands": [add]})), vec![add], "a script that says no format");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Batch steps may name the tools an agent knows: `list_commands` and `set_parameter` run as
 /// engine.commands (filtered as the tool filters) and parameters.change; tools that can't be
 /// steps fail the batch before anything is sent.
