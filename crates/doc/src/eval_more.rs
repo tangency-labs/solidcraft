@@ -508,9 +508,7 @@ fn rib_tool(
     let drawn = pts.first().copied().zip(pts.last().copied());
     let meshes: Vec<_> = st.bodies.iter().map(|b| b.mesh()).collect();
     let reach = meshes.iter().map(|m| m.bounds()).fold(0.0f64, |acc, bb| acc.max((bb.max - bb.min).len()));
-    if extend {
-        extend_rib_ends(st, ss, &mut pts, t, reach);
-    }
+    extend_rib_ends(st, ss, &mut pts, t, reach, extend);
     let (Some(a), Some(b)) = (pts.first().copied(), pts.last().copied()) else { return Err(DocError::Invalid("empty rib curve".into())) };
     let chord = (b - a).normalized().ok_or_else(|| DocError::Invalid("a closed or zero-length rib curve".into()))?;
     let tol = 1e-7 * (1.0 + reach);
@@ -859,46 +857,59 @@ fn exact_rib_outline(
     Some((Region2 { outer: lp, holes: Vec::new() }, outline))
 }
 
-/// Run a rib curve's open ends (`pts`, in sketch coordinates) on in their own direction until they
-/// meet the bodies, and on until the wall's two faces, `t` apart about the sketch plane, are in
-/// the material too, so a curved face is reached across the whole thickness (#13019). Decided on
-/// the bodies' exact faces. An end already on or in the material, or facing none within `reach`,
-/// stays where it is.
-fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f64, reach: f64) {
+/// Runs the ends of a rib's curves on into the material they meet, until both faces of the wall,
+/// `t` / 2 to each side of the sketch plane, are in it. An end already in the material at the
+/// sketch plane but not at both faces always is: one drawn exactly on a round wall touches it
+/// along one line, and the rib would leave a sliver of air to each side (#29931). It stays where
+/// it is when the wall does not reach both faces within the thickness (an end in a body thinner
+/// than the rib, or along its side). An end short of the material is run on only with `extend`
+/// (#13019), and not where it faces none within `reach`. Decided on the bodies' exact faces.
+fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f64, reach: f64, extend: bool) {
     let normal = ss.plane.normal();
     // A point the kernel cannot place counts as outside: the end then stays or runs on no further.
     let solid = |q: Vec2, off: f64| {
         let w = ss.plane.to_world(q) + normal * off;
         st.bodies.iter().any(|b| matches!(b.body.classify_point(w), Ok(c) if c != kernel::PointClass::Outside))
     };
+    let both = |q: Vec2| solid(q, t * 0.5) && solid(q, -t * 0.5);
     let step = (reach / 200.0).max(1e-3);
     for at_start in [true, false] {
         let n = pts.len();
         let (end, inner) = if at_start { (0, 1) } else { (n.saturating_sub(1), n.saturating_sub(2)) };
         let (Some(p), Some(q)) = (pts.get(end).copied(), pts.get(inner).copied()) else { continue };
         let Some(dir) = (p - q).normalized() else { continue };
-        if solid(p, 0.0) {
-            continue;
-        }
-        let Some(k) = (1..=200).map(f64::from).find(|k| solid(p + dir * (k * step), 0.0)) else { continue };
-        // Refine between the last outside and the first inside step.
-        let (mut lo, mut hi) = ((k - 1.0) * step, k * step);
-        for _ in 0..30 {
-            let m = 0.5 * (lo + hi);
-            if solid(p + dir * m, 0.0) { hi = m } else { lo = m }
-        }
-        // On until both faces of the wall are in the material (a face curving away across the
-        // thickness), at most the thickness further.
-        let mut h = hi + t * 0.05;
-        for i in 0..=20 {
-            let d = hi + t * f64::from(i) / 20.0;
-            let c = p + dir * d;
-            if solid(c, t * 0.5) && solid(c, -t * 0.5) {
-                h = d + t * 0.05;
-                break;
+        let h = if solid(p, 0.0) {
+            if both(p) {
+                continue;
             }
-            h = d;
-        }
+            // Without a gap on the way: a body beyond one is not the one the end is on.
+            let met = (1..=20).map(|i| t * f64::from(i) / 20.0).take_while(|d| solid(p + dir * *d, 0.0)).find(|d| both(p + dir * *d));
+            let Some(d) = met else { continue };
+            d + t * 0.05
+        } else {
+            if !extend {
+                continue;
+            }
+            let Some(k) = (1..=200).map(f64::from).find(|k| solid(p + dir * (k * step), 0.0)) else { continue };
+            // Refine between the last outside and the first inside step.
+            let (mut lo, mut hi) = ((k - 1.0) * step, k * step);
+            for _ in 0..30 {
+                let m = 0.5 * (lo + hi);
+                if solid(p + dir * m, 0.0) { hi = m } else { lo = m }
+            }
+            // On until both faces of the wall are in the material (a face curving away across the
+            // thickness), at most the thickness further.
+            let mut h = hi + t * 0.05;
+            for i in 0..=20 {
+                let d = hi + t * f64::from(i) / 20.0;
+                if both(p + dir * d) {
+                    h = d + t * 0.05;
+                    break;
+                }
+                h = d;
+            }
+            h
+        };
         let tip = p + dir * h;
         if at_start {
             pts.insert(0, tip);

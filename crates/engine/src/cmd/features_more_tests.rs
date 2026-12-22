@@ -1022,6 +1022,77 @@ fn emboss_and_deboss_on_a_face() {
     assert!(s.execute("solid.emboss", &json!({"sketch": "Logo", "depth": 1, "mode": "sideways"})).is_err());
 }
 
+/// Ribs drawn up to a round boss: on a radius 90 plate 8 thick stands a radius 40 boss, 60 high, and
+/// each 6 mm rib's curves run from the boss's wall at z = 50 out to x = 60 and down to the plate at
+/// x = 80. An end on the wall used to touch it along one line, with a sliver face to each side of it,
+/// and copies of such a rib could fail to join (#29931).
+///
+/// One rib adds its outline, 42 x 60 + 42 x 20 / 2, times 6, less the part the boss takes: 42 times the
+/// integral of sqrt(1600 - y^2) over y from -3 to 3, which is 3 sqrt(1591) + 1600 asin(3 / 40). The boss
+/// and the plate have 5 faces, and each rib adds its two sides, its top and its slope.
+fn assert_ribs_on_a_boss(s: &mut Session, ribs: u32) {
+    let pi = std::f64::consts::PI;
+    let one = 6.0 * (42.0 * 60.0 + 420.0) - 42.0 * (3.0 * 1591.0_f64.sqrt() + 1600.0 * 0.075_f64.asin());
+    let want = pi * (90.0 * 90.0 * 8.0 + 40.0 * 40.0 * 52.0) + f64::from(ribs) * one;
+    let got = volume(s);
+    assert!((got - want).abs() < 1e-6, "{ribs} ribs: {got} vs {want}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    assert_eq!(state.bodies[0].body.face_count(), 5 + 4 * ribs as usize, "{ribs} ribs: no slivers");
+}
+
+#[test]
+fn a_rib_whose_end_is_drawn_on_a_round_wall_meets_it_across_the_whole_thickness() {
+    for extend in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 90, "height": 8, "base": [0, 0, 0], "operation": "new", "body_name": "Body1"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 40, "height": 60, "base": [0, 0, 0], "operation": "join"}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+        run(&mut s, "sketch.line", json!({"points": [[40, 50], [60, 50], [80, 8]], "ids": ["top", "slope"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.rib", json!({"thickness": 6, "curves": ["top", "slope"], "extend": extend, "name": "Rib1"}));
+        assert_ribs_on_a_boss(&mut s, 1);
+        run(
+            &mut s,
+            "solid.pattern.circular",
+            json!({"features": ["Rib1"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "angle": "360 deg", "count": 8}),
+        );
+        assert_ribs_on_a_boss(&mut s, 8);
+    }
+}
+
+/// An end in a post thinner than the rib has no material at the rib's faces to run on to, so it is not
+/// run out of the post's far side, at x = 10.
+#[test]
+fn a_rib_ending_in_a_post_thinner_than_itself_stays_on_its_side() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 4, "corner": [0, -10, 0], "operation": "new", "body_name": "Body1"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 2, "height": 20, "corner": [10, -1, 4], "operation": "join"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+    run(&mut s, "sketch.line", json!({"points": [[12, 14], [40, 14]], "ids": ["top"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"thickness": 6, "curves": ["top"], "extend": true}));
+    assert!(in_body(&s, "Body1", [20.0, 2.5, 9.0]), "the rib");
+    assert!(!in_body(&s, "Body1", [9.5, 2.5, 9.0]) && !in_body(&s, "Body1", [9.5, 0.0, 9.0]), "past the post");
+}
+
+/// `rib-ends-on-round-wall-0.69.0.sc` was saved by the 0.69.0 release: the eight ribs of
+/// [`assert_ribs_on_a_boss`], with two slivers at each. It rebuilds without them; where the rebuild
+/// says it came out differently it keeps the saved shape, and Undo shows the new one.
+#[test]
+fn ribs_ending_on_a_round_wall_saved_by_0_69_0_rebuild_without_slivers() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-ends-on-round-wall-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(opened.model.state().bodies[0].body.face_count(), 53, "shown as saved");
+    let said = opened.settle_recheck(true).join(" ");
+    if said.contains("came out differently") {
+        assert_eq!(opened.model.state().bodies[0].body.face_count(), 53, "kept as saved");
+        run(&mut opened, "edit.undo", json!({}));
+    }
+    assert_ribs_on_a_boss(&mut opened, 8);
+}
+
 /// `rib-slanted-wall-0.63.0.sc` was saved by SolidCraft 0.63.0 from the design above, when the
 /// rib left a wedge of air against the short boss. Opened now, the rebuild says it came out
 /// differently, keeps it as saved, and Undo shows it filled.
