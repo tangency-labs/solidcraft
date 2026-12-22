@@ -2106,6 +2106,80 @@ pub fn match_open_loft_sections(
     )
 }
 
+/// An open loft section in space for [`match_open_space_loft_sections`] (its pieces, end to
+/// end), and such sections as matched (the kernel's `sweep::loft_sections::open`).
+pub use solidcore::sweep::loft_sections::open::{
+    SpaceLoftMatch as LoftSpaceMatch, SpaceMatchedSection as LoftSpaceMatchedSection,
+    SpaceSection as LoftSpaceSection,
+};
+
+/// What [`match_open_space_loft_sections`] gives.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LoftSpaceMatched {
+    /// The sections matched.
+    Matched(LoftSpaceMatch),
+    /// The match would give a section more than `max_segments` pieces: valid sections the
+    /// caller builds another way.
+    TooLarge,
+    /// The connectors are refused.
+    Refused(LoftPointRefusal),
+}
+
+/// Open loft sections in space (drawn as 3D curves, or a body's edges) matched as planar ones
+/// are by [`match_open_loft_sections`] (the kernel's
+/// `sweep::loft_sections::open::match_open_space_loft_sections`): each turned to run the way the
+/// one before it does, cut at the connectors (one point a section: a piece and the fraction of
+/// its own parameter, as [`space_loft_section_point`] gives it), and given the same number of
+/// runs in every strip between them. Each matched piece is exactly part of the given piece it
+/// comes from.
+///
+/// # Errors
+/// [`Error::Argument`] for a section refused (no sections, no pieces, a piece that does not
+/// evaluate).
+pub fn match_open_space_loft_sections(
+    sections: &[LoftSpaceSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<LoftSectionPoint>],
+    max_segments: usize,
+) -> Result<LoftSpaceMatched> {
+    use solidcore::sweep::loft_sections as kl;
+    match kl::open::match_open_space_loft_sections(sections, joins, connectors, max_segments) {
+        Ok(m) => Ok(LoftSpaceMatched::Matched(m)),
+        Err(e) if kl::too_large(&e) => Ok(LoftSpaceMatched::TooLarge),
+        Err(e) => match LoftPointRefusal::of(&e) {
+            Some(r) => Ok(LoftSpaceMatched::Refused(r)),
+            None => Err(argument_or_status(e)),
+        },
+    }
+}
+
+/// The point of an open loft section in space nearest `point`: its piece and the fraction of
+/// that piece's own parameter (as [`match_open_space_loft_sections`] takes it), and the
+/// distance. `None` for a section with no pieces (the kernel's
+/// `sweep::loft_sections::open::space_section_point_nearest`).
+///
+/// # Errors
+/// [`Error::Argument`] for a point that is not finite or a piece that does not evaluate.
+pub fn space_loft_section_point(
+    section: &LoftSpaceSection,
+    point: [f64; 3],
+) -> Result<Option<(LoftSectionPoint, f64)>> {
+    solidcore::sweep::loft_sections::open::space_section_point_nearest(section, point.into())
+        .map_err(argument_or_status)
+}
+
+/// The point at `fraction` (0 to 1) of a curve drawn as the spans `spans`, each span taking the
+/// same part of the fraction at its own parameter, as a connector's point on a drawn curve is
+/// placed. `None` for no spans, a fraction that is not a number, or a span that does not
+/// evaluate (the kernel's `sweep::loft_sections::open::space_curve_point`).
+#[must_use]
+pub fn space_loft_curve_point(
+    spans: &[cad_geom::path::PathSpan],
+    fraction: f64,
+) -> Option<[f64; 3]> {
+    solidcore::sweep::loft_sections::open::space_curve_point(spans, fraction).map(Into::into)
+}
+
 /// The point of `section` as given nearest `point` (in space): its piece and the fraction of
 /// that piece's own parameter, and the distance (off the plane included). `None` for a section
 /// with no pieces (the kernel's `sweep::loft_sections::points::section_point_nearest`).
@@ -3182,7 +3256,8 @@ pub const LOFT_END_MOST_ORDER: usize = solidcore::sweep::skin_ends::SQUARE_MOST_
 /// # Errors
 /// [`Error::Argument`] for a section or number refused, both ends free, a weight that is not a
 /// number above 0 and an order outside 1 to [`LOFT_END_MOST_ORDER`]; the kernel's status
-/// (sections that are not closed planar loops, an end whose next section's centre lies in its
+/// (an end section or its neighbour that does not span a unique plane, open sections when
+/// `cap` is true or a drafted end is asked, an end whose next section's centre lies in its
 /// plane); [`Error::Empty`], [`Error::NotSolid`].
 pub fn loft_with_ends(sections: &[Vec<Curve>], cap: bool, ends: [LoftEnd; 2]) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES {

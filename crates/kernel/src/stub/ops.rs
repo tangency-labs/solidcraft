@@ -378,6 +378,14 @@ pub fn sweep(_plane: &Plane, _region: &Region2, _path: &[PathSeg]) -> Result<Bod
     refused("sweep")
 }
 
+/// Everything a body passes through as it is carried along a path without turning.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn swept_volume_along(_b: &Body, _path: &[PathSeg]) -> Result<Body> {
+    refused("swept volume")
+}
+
 /// How a smooth sweep's ends finish, cad-geom's, as the solidcore build names it.
 pub use cad_geom::carried::PathEnd;
 
@@ -1091,6 +1099,16 @@ pub fn project_onto_face(
     _direction: Vec3,
 ) -> Result<Vec<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
     refused("project onto face")
+}
+
+/// The parameters inside `interval` where the record curve `curve` (a curve
+/// [`project_onto_face`] made), seen along `direction`, turns back on itself: where it crosses
+/// the outline of the face it lies on, seen that way.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn projection_folds(_curve: &solidcraft_kernel_api::record::brep::Curve, _interval: [f64; 2], _direction: Vec3) -> Result<Vec<f64>> {
+    refused("projection folds")
 }
 
 /// A tool grown for a cut's clearance: the faces of the closed solid `b` (every face, or the
@@ -2166,6 +2184,14 @@ pub type Grown = solidcraft_kernel_api::op_values::Grown<Body>;
 /// Always, in the stub build.
 pub fn delete_faces_grown(_body: &Body, _faces: &[usize]) -> Result<Grown> {
     refused("delete faces grown")
+}
+
+/// The solid that the faces `faces` of `body` stand for.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn face_set_tool(_body: &Body, _faces: &[usize]) -> std::result::Result<crate::FaceSetTool, crate::FaceSetRefusal> {
+    Ok(refused("face set tool")?)
 }
 
 /// The uniform prism `body` is along `plane`'s normal, when its record proves it one.

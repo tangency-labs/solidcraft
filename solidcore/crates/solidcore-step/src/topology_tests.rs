@@ -2723,7 +2723,7 @@ fn a_band_on_a_spline_closed_in_both_parameters_keeps_its_face() {
             }
         }
     }
-    let (surface, _) = crate::write::topology::surface(&form).unwrap();
+    let (surface, _) = crate::write::topology::surface(&form, 0.0).unwrap();
     let mut writer = Writer::new();
     let id = GeomWriter::new(&mut writer).surface(&surface);
     let w = W { s: writer.data(), n: writer.len() as u64 };
@@ -6951,6 +6951,54 @@ fn a_spline_surface_on_unclamped_knots_is_not_closed() {
         [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [1e-5, 0.0]].iter().map(|&[x, y]| vec![[x, y, 0.0], [x, y, 5.0]]).collect();
     let unclamped = BSurface::Spline { u_knots: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], v_knots: vec![0.0, 0.0, 1.0, 1.0], points };
     assert!(closed_within(&unclamped, 1e-3).is_none());
+}
+
+/// solidcraft#32924 moved STEP import's spline-surface conversion into `solidcore_nurbs::net`
+/// unchanged, for `surface.from_net` to share. A rational surface on uniform (unclamped) u knots,
+/// read from a file, is still the record its closed form gives, bit for bit: the weighted products
+/// `[x·w, y·w, z·w, w]`, and the quadratic clamped to its domain [2, 4] by inserting each end
+/// once, which halves its first and last control legs (ratios 1/2 and 0, so every value is exact)
+/// and keeps the inner points.
+#[test]
+fn a_rational_spline_surface_on_uniform_knots_imports_as_its_exact_clamped_record() {
+    let p = [[0.0, 0.0, 0.0], [10.0, 0.0, 4.0], [20.0, 0.0, 4.0], [30.0, 0.0, 0.0]];
+    let w = [1.0, 2.0, 4.0, 1.0];
+    let mut data = String::new();
+    let (mut rows, mut weights) = (Vec::new(), Vec::new());
+    for (i, q) in p.iter().enumerate() {
+        let ids: Vec<String> = (0..2)
+            .map(|j| {
+                let id = 20 + 2 * i + j;
+                write!(data, "#{id}=CARTESIAN_POINT('',({},{},{}));", real(q[0]), real(10.0 * j as f64), real(q[2])).unwrap();
+                format!("#{id}")
+            })
+            .collect();
+        rows.push(format!("({})", ids.join(",")));
+        weights.push(format!("({},{})", real(w[i]), real(w[i])));
+    }
+    writeln!(
+        data,
+        "#10=(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((1,1,1,1,1,1,1),(2,2),(0.,1.,2.,3.,4.,5.,6.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE());",
+        rows.join(","),
+        weights.join(",")
+    )
+    .unwrap();
+    let exch = parse(&data);
+    let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+    let crate::geom::Surface::BSpline(b) = &*s else { panic!("a B-spline surface") };
+    let BSurface::RationalSpline { u_knots, v_knots, homogeneous } = map_bspline_surface(b).unwrap() else { panic!("a rational record") };
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&u_knots), bits(&[2.0, 2.0, 2.0, 3.0, 4.0, 4.0, 4.0]));
+    assert_eq!(bits(&v_knots), bits(&[0.0, 0.0, 1.0, 1.0]));
+    let h = |i: usize, j: usize| [p[i][0] * w[i], 10.0 * j as f64 * w[i], p[i][2] * w[i], w[i]];
+    let mid = |a: [f64; 4], b: [f64; 4]| [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2]), 0.5 * (a[3] + b[3])];
+    assert_eq!(homogeneous.len(), 4);
+    for j in 0..2 {
+        let want = [mid(h(0, j), h(1, j)), h(1, j), h(2, j), mid(h(2, j), h(3, j))];
+        for (i, (row, want)) in homogeneous.iter().zip(&want).enumerate() {
+            assert_eq!(row.get(j).map(|c| bits(c)), Some(bits(want)), "({i}, {j})");
+        }
+    }
 }
 
 /// A cubic along x whose third control point steps back `back` mm against the polygon's way
