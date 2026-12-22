@@ -463,6 +463,26 @@ pub fn set_tolerance(
     Ok(())
 }
 
+/// Every face of `b` whose tolerance is below the body's (not upstream), raised to it with its
+/// edges ([`set_tolerance`], tolerances only grow): the check holds a face's tolerance at the
+/// body's or above (`SmBrep` Test #6). A body whose tolerance an offset raised to cover a net it
+/// fitted coarser (a runaway fit of an imported loft's offset) keeps its other faces, the ones
+/// the operation copied from its input, at the tolerance they had; this states them at the
+/// body's. No face of a body whose faces already are is touched.
+///
+/// # Errors
+///
+/// Those of the face walk and [`set_tolerance`].
+pub fn raise_faces_to_body_tolerance(b: &mut Brep) -> Result<()> {
+    let body = b.tolerance();
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        if b.face(f)?.tolerance < body {
+            set_tolerance(b, f, body, true, true)?;
+        }
+    }
+    Ok(())
+}
+
 /// `delete pFace`: `~SmFace` notifies `SM_NO_DESTRUCTION` (`Notify(op, this, NULL,
 /// NULL)` through the face's context, `GetContext()`: the environment's, else `k`'s;
 /// no trim cache), whose status it ignores ([`SolidError::Unported`] propagates); the
@@ -893,7 +913,9 @@ impl LoopOrientationSampler<'_> {
 
 /// The orientation of the closed UV loop of `uv_curves` (curve `i` taken backwards where
 /// `senses[i]` is false) from the sign of its certified signed area
-/// ([`loop_area_sign`]): `Same` above 0, `Opposite` below, `Unknown` where the enclosure
+/// ([`loop_area_sign`]; first from the control polygons of the curves' Bézier pieces where
+/// they decide it, [`crate::mass::loop_area::bezier_hull_area_sign`], the same sign without
+/// a Taylor model per span): `Same` above 0, `Opposite` below, `Unknown` where the enclosure
 /// holds 0 or a curve has no NURBS form. With `bounds`, it receives the samples of
 /// upstream's `ComputeProjectedLoopOrientation` walk, as before (the box only; its
 /// orientation is not used).
@@ -927,6 +949,14 @@ pub fn uv_loop_orientation(
         return Err(null("ComputeLoopOrientation: fewer senses than curves"));
     }
     let lp: Vec<(&NurbsCurve, bool)> = nurbs.iter().zip(senses.iter().copied()).collect();
+    // the control polygons first: a sign they decide is the area's, so the one certified
+    if let Some(positive) = crate::mass::loop_area::bezier_hull_area_sign(&lp) {
+        return Ok(if positive {
+            OrientType::Same
+        } else {
+            OrientType::Opposite
+        });
+    }
     Ok(match loop_area_sign(k, &lp)? {
         LoopAreaSign::Positive(_) => OrientType::Same,
         LoopAreaSign::Negative(_) => OrientType::Opposite,
@@ -2643,10 +2673,11 @@ const CAP_SAMPLES: u32 = 8;
 fn cap_centre_within_tolerance(
     k: &Kernel,
     curve: &Curve,
-    surfaces: [(&Surface, &Extent2d, Option<&Curve>); 2],
+    surfaces: [(&Surface, &Extent2d, Option<&Curve>, SideObject); 2],
+    context: &mut SidedFaceServices<'_>,
     tol: f64,
 ) -> Result<Option<Point3>> {
-    match cap_centre_samples(k, curve, surfaces, tol) {
+    match cap_centre_samples(k, curve, surfaces, context, tol) {
         Ok(centre) => Ok(centre),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(None),
@@ -2657,7 +2688,8 @@ fn cap_centre_within_tolerance(
 fn cap_centre_samples(
     k: &Kernel,
     curve: &Curve,
-    surfaces: [(&Surface, &Extent2d, Option<&Curve>); 2],
+    surfaces: [(&Surface, &Extent2d, Option<&Curve>, SideObject); 2],
+    context: &mut SidedFaceServices<'_>,
     tol: f64,
 ) -> Result<Option<Point3>> {
     let ivl = curve.natural_interval();
@@ -2679,7 +2711,9 @@ fn cap_centre_samples(
             return Ok(None);
         }
         let mut normals = [Vec3::new(0.0, 0.0, 0.0); 2];
-        for ((surface, domain, uv_curve), normal) in surfaces.iter().zip(normals.iter_mut()) {
+        for (&(surface, domain, uv_curve, handle), normal) in
+            surfaces.iter().zip(normals.iter_mut())
+        {
             let guess_uv = match uv_curve {
                 Some(uv) => {
                     let uv_ivl = uv.natural_interval();
@@ -2693,7 +2727,14 @@ fn cap_centre_samples(
                 guess_uv,
                 ..DropPointOptions::default()
             };
-            let drop = surface.drop_point::<NoObject>(k, point, domain, &options)?;
+            let drop = surface.drop_point_with_context(
+                k,
+                point,
+                domain,
+                &options,
+                Some(handle),
+                context,
+            )?;
             if !drop.success {
                 return Ok(None);
             }
@@ -2709,9 +2750,15 @@ fn cap_centre_samples(
     // tangent curve, along which the surfaces do not cross, has its centre of curvature
     // far from them)
     let centre = centre * (1.0 / f64::from(CAP_SAMPLES));
-    for (surface, domain, _) in &surfaces {
-        let drop =
-            surface.drop_point::<NoObject>(k, centre, domain, &DropPointOptions::default())?;
+    for &(surface, domain, _, handle) in &surfaces {
+        let drop = surface.drop_point_with_context(
+            k,
+            centre,
+            domain,
+            &DropPointOptions::default(),
+            Some(handle),
+            context,
+        )?;
         if !drop.success || drop.gap > tol {
             return Ok(None);
         }
@@ -2752,10 +2799,11 @@ fn crossing_beside_tangent_contact(
     k: &Kernel,
     crossing: &Curve,
     tangent: &Curve,
-    surfaces: &[(&Surface, Extent2d); 2],
+    surfaces: &[(&Surface, Extent2d, SideObject); 2],
+    context: &mut SidedFaceServices<'_>,
     tol: f64,
 ) -> Result<bool> {
-    match crossing_beside_tangent_samples(k, crossing, tangent, surfaces, tol) {
+    match crossing_beside_tangent_samples(k, crossing, tangent, surfaces, context, tol) {
         Ok(beside) => Ok(beside),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(false),
@@ -2767,7 +2815,8 @@ fn crossing_beside_tangent_samples(
     k: &Kernel,
     crossing: &Curve,
     tangent: &Curve,
-    surfaces: &[(&Surface, Extent2d); 2],
+    surfaces: &[(&Surface, Extent2d, SideObject); 2],
+    context: &mut SidedFaceServices<'_>,
     tol: f64,
 ) -> Result<bool> {
     if tol.is_nan() || tol <= 0.0 {
@@ -2799,9 +2848,15 @@ fn crossing_beside_tangent_samples(
             // quadratic across the band (larger between the curves than at them) refuses
             let mid = (point + to.evaluate_point(k, near.parameter)?) * 0.5;
             let mut band = 0.0;
-            for (surface, domain) in surfaces {
-                let drop =
-                    surface.drop_point::<NoObject>(k, mid, domain, &DropPointOptions::default())?;
+            for &(surface, ref domain, handle) in surfaces {
+                let drop = surface.drop_point_with_context(
+                    k,
+                    mid,
+                    domain,
+                    &DropPointOptions::default(),
+                    Some(handle),
+                    context,
+                )?;
                 if !drop.success {
                     return Ok(false);
                 }
@@ -2811,12 +2866,15 @@ fn crossing_beside_tangent_samples(
                 return Ok(false);
             }
             let mut normals = [Vec3::new(0.0, 0.0, 0.0); 2];
-            for ((surface, domain), normal) in surfaces.iter().zip(normals.iter_mut()) {
-                let drop = surface.drop_point::<NoObject>(
+            for (&(surface, ref domain, handle), normal) in surfaces.iter().zip(normals.iter_mut())
+            {
+                let drop = surface.drop_point_with_context(
                     k,
                     point,
                     domain,
                     &DropPointOptions::default(),
+                    Some(handle),
+                    context,
                 )?;
                 if !drop.success {
                     return Ok(false);
@@ -3146,25 +3204,24 @@ pub fn face_intersect_breps_cached(
             &other_copy
         };
         let (domain, other_domain) = (face2::uv_domain(b, f)?, face2::uv_domain(ob, other)?);
-        let r = {
-            let [this_caches, other_caches] = &mut face_caches;
-            let taken = |slot: &mut Option<&mut FaceIntersectCaches>| {
-                slot.as_deref_mut()
-                    .map(|c| core::mem::take(&mut c.surfaces))
-                    .unwrap_or_default()
-            };
-            let mut services = vec![BrepFaceServices::with_caches(this_brep, taken(this_caches))];
-            if let Some(ob) = other_brep.as_deref_mut() {
-                services.push(BrepFaceServices::with_caches(ob, taken(other_caches)));
-            }
-            let other_index = usize::from(other_side);
-            let mut sided = SidedFaceServices(services);
+        let [this_caches, other_caches] = &mut face_caches;
+        let taken = |slot: &mut Option<&mut FaceIntersectCaches>| {
+            slot.as_deref_mut()
+                .map(|c| core::mem::take(&mut c.surfaces))
+                .unwrap_or_default()
+        };
+        let mut services = vec![BrepFaceServices::with_caches(this_brep, taken(this_caches))];
+        if let Some(ob) = other_brep.as_deref_mut() {
+            services.push(BrepFaceServices::with_caches(ob, taken(other_caches)));
+        }
+        let other_index = usize::from(other_side);
+        let this_handle = SideObject(0, CacheObject::Surface(f));
+        let other_handle = SideObject(other_index, CacheObject::Surface(other));
+        let mut sided = SidedFaceServices(services);
+        let step: Result<()> = (|| {
             let r = surface.global_surface_intersect_with_context(
                 k,
-                [
-                    Some(SideObject(0, CacheObject::Surface(f))),
-                    Some(SideObject(other_index, CacheObject::Surface(other))),
-                ],
+                [Some(this_handle), Some(other_handle)],
                 &mut sided,
                 &domain,
                 other_surface,
@@ -3172,121 +3229,124 @@ pub fn face_intersect_breps_cached(
                 use_surface_edges,
                 Some(approx_tol_3d),
                 Some(ang_tol_rad),
-            );
-            // hand the caches back for the next call
-            for (service, slot) in sided.0.into_iter().zip(face_caches.iter_mut()) {
-                if let Some(slot) = slot.as_deref_mut() {
-                    slot.surfaces = service.into_caches();
-                }
-            }
-            r?
-        };
-        curves_3d = r.curves_3d;
-        uv_curves1 = r.surface1_uv_curves;
-        uv_curves2 = r.surface2_uv_curves;
-        curve_types = r.curve_types;
-        curve_own_edges.clear();
-        curve_edge_tols.clear();
+            )?;
+            curves_3d = r.curves_3d;
+            uv_curves1 = r.surface1_uv_curves;
+            uv_curves2 = r.surface2_uv_curves;
+            curve_types = r.curve_types;
+            curve_own_edges.clear();
+            curve_edge_tols.clear();
 
-        // A crossing curve that bounds a cap within the tolerance is a touch at the
-        // B-rep's tolerance (not upstream; WR-79, #2412): it becomes the touching point at
-        // the cap's centre, once for all the pieces of one cap.
-        let mut caps: Vec<Point3> = Vec::new();
-        let mut ii = 0;
-        while ii < curves_3d.len() {
-            let touching = curve_types.get(ii) == Some(&TsectCurveType::Touching);
-            let cap = match curves_3d.get(ii) {
-                Some(curve) if !touching => cap_centre_within_tolerance(
-                    k,
-                    curve,
-                    [
-                        (
-                            &surface,
-                            &domain,
-                            uv_curves1.get(ii).and_then(Option::as_ref),
-                        ),
-                        (
-                            other_surface,
-                            &other_domain,
-                            uv_curves2.get(ii).and_then(Option::as_ref),
-                        ),
-                    ],
-                    approx_tol_3d,
-                )?,
-                _ => None,
-            };
-            let Some(centre) = cap else {
+            // A crossing curve that bounds a cap within the tolerance is a touch at the
+            // B-rep's tolerance (not upstream; WR-79, #2412): it becomes the touching point at
+            // the cap's centre, once for all the pieces of one cap.
+            let mut caps: Vec<Point3> = Vec::new();
+            let mut ii = 0;
+            while ii < curves_3d.len() {
+                let touching = curve_types.get(ii) == Some(&TsectCurveType::Touching);
+                let cap = match curves_3d.get(ii) {
+                    Some(curve) if !touching => cap_centre_within_tolerance(
+                        k,
+                        curve,
+                        [
+                            (
+                                &surface,
+                                &domain,
+                                uv_curves1.get(ii).and_then(Option::as_ref),
+                                this_handle,
+                            ),
+                            (
+                                other_surface,
+                                &other_domain,
+                                uv_curves2.get(ii).and_then(Option::as_ref),
+                                other_handle,
+                            ),
+                        ],
+                        &mut sided,
+                        approx_tol_3d,
+                    )?,
+                    _ => None,
+                };
+                let Some(centre) = cap else {
+                    ii += 1;
+                    continue;
+                };
+                if caps.iter().any(|c| c.distance(centre) <= approx_tol_3d) {
+                    // another piece of a cap already made a point
+                    remove_intersection_entry(
+                        &mut curves_3d,
+                        &mut uv_curves1,
+                        &mut uv_curves2,
+                        &mut curve_types,
+                        ii,
+                    );
+                    continue;
+                }
+                caps.push(centre);
+                let point = BSplineCurve::create_degenerate_curve(3, centre)?;
+                if let Some(slot) = curves_3d.get_mut(ii) {
+                    *slot = Curve::from(point);
+                }
+                for uv in [&mut uv_curves1, &mut uv_curves2] {
+                    if let Some(slot) = uv.get_mut(ii) {
+                        *slot = None;
+                    }
+                }
+                if let Some(slot) = curve_types.get_mut(ii) {
+                    *slot = TsectCurveType::Touching;
+                }
                 ii += 1;
-                continue;
-            };
-            if caps.iter().any(|c| c.distance(centre) <= approx_tol_3d) {
-                // another piece of a cap already made a point
-                remove_intersection_entry(
-                    &mut curves_3d,
-                    &mut uv_curves1,
-                    &mut uv_curves2,
-                    &mut curve_types,
-                    ii,
+            }
+
+            // (not upstream, #15049) a crossing beside a tangent curve of the same contact goes
+            let surfaces = [
+                (&surface, domain, this_handle),
+                (other_surface, other_domain, other_handle),
+            ];
+            let mut ii = 0;
+            while ii < curves_3d.len() {
+                let crossing = matches!(
+                    curve_types.get(ii),
+                    Some(TsectCurveType::Crossing | TsectCurveType::NearTangent)
                 );
-                continue;
-            }
-            caps.push(centre);
-            let point = BSplineCurve::create_degenerate_curve(3, centre)?;
-            if let Some(slot) = curves_3d.get_mut(ii) {
-                *slot = Curve::from(point);
-            }
-            for uv in [&mut uv_curves1, &mut uv_curves2] {
-                if let Some(slot) = uv.get_mut(ii) {
-                    *slot = None;
-                }
-            }
-            if let Some(slot) = curve_types.get_mut(ii) {
-                *slot = TsectCurveType::Touching;
-            }
-            ii += 1;
-        }
-    }
-    // (not upstream, #15049) a crossing beside a tangent curve of the same contact goes
-    if !curves_are_edges {
-        let b: &Brep = this_brep;
-        let ob: &Brep = other_brep.as_deref().unwrap_or(b);
-        let surfaces = [
-            (surface_of(b, f)?, face2::uv_domain(b, f)?),
-            (surface_of(ob, other)?, face2::uv_domain(ob, other)?),
-        ];
-        let mut ii = 0;
-        while ii < curves_3d.len() {
-            let crossing = matches!(
-                curve_types.get(ii),
-                Some(TsectCurveType::Crossing | TsectCurveType::NearTangent)
-            );
-            let mut beside = false;
-            if crossing {
-                for (jj, keep) in curves_3d.iter().enumerate() {
-                    if jj == ii || curve_types.get(jj) != Some(&TsectCurveType::Tangent) {
-                        continue;
-                    }
-                    let Some(drop) = curves_3d.get(ii) else {
-                        break;
-                    };
-                    if crossing_beside_tangent_contact(k, drop, keep, &surfaces, zone_tol)? {
-                        beside = true;
-                        break;
+                let mut beside = false;
+                if crossing {
+                    for (jj, keep) in curves_3d.iter().enumerate() {
+                        if jj == ii || curve_types.get(jj) != Some(&TsectCurveType::Tangent) {
+                            continue;
+                        }
+                        let Some(drop) = curves_3d.get(ii) else {
+                            break;
+                        };
+                        if crossing_beside_tangent_contact(
+                            k, drop, keep, &surfaces, &mut sided, zone_tol,
+                        )? {
+                            beside = true;
+                            break;
+                        }
                     }
                 }
+                if beside {
+                    remove_intersection_entry(
+                        &mut curves_3d,
+                        &mut uv_curves1,
+                        &mut uv_curves2,
+                        &mut curve_types,
+                        ii,
+                    );
+                    continue;
+                }
+                ii += 1;
             }
-            if beside {
-                remove_intersection_entry(
-                    &mut curves_3d,
-                    &mut uv_curves1,
-                    &mut uv_curves2,
-                    &mut curve_types,
-                    ii,
-                );
-                continue;
+            Ok(())
+        })();
+        // hand the caches back for the next call
+        for (service, slot) in sided.0.into_iter().zip(face_caches.iter_mut()) {
+            if let Some(slot) = slot.as_deref_mut() {
+                slot.surfaces = service.into_caches();
             }
-            ii += 1;
         }
+        step?;
     }
     for (ii, curve) in curves_3d.iter().enumerate() {
         let curve_type = curve_types

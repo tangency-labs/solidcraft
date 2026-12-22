@@ -5,6 +5,10 @@ use solidcraft_engine::forms_prototype::BrowserTransform;
 use solidcraft_engine::forms_prototype::validation::BrowserCheck;
 #[cfg(target_arch = "wasm32")]
 use solidcraft_ui_egui::forms_prototype::BrowserPreview;
+#[cfg(target_arch = "wasm32")]
+use solidcraft_ui_egui::preview::BrowserGearPreview;
+
+pub mod mesh_wire;
 
 const MAGIC: &[u8; 4] = b"SCF1";
 const HEADER: usize = 13;
@@ -18,6 +22,13 @@ pub enum Kind {
     Previewed,
     Transform,
     Transformed,
+    Mesh,
+    Meshed,
+    /// History commands to evaluate ahead of the page ([`solidcraft_engine::browser_ahead`]).
+    Ahead,
+    Aheaded,
+    Gear,
+    GearPreviewed,
 }
 impl Kind {
     fn byte(self) -> u8 {
@@ -30,12 +41,21 @@ impl Kind {
             Self::Previewed => 5,
             Self::Transform => 6,
             Self::Transformed => 7,
+            Self::Mesh => 8,
+            Self::Meshed => 9,
+            Self::Ahead => 10,
+            Self::Aheaded => 11,
+            Self::Gear => 12,
+            Self::GearPreviewed => 13,
         }
     }
 
     fn max_payload(self) -> usize {
         match self {
             Self::Ready | Self::Failed => 0,
+            Self::Mesh | Self::Meshed => mesh_wire::LIMIT,
+            Self::Ahead => solidcraft_engine::browser_ahead::MAX_REQUEST,
+            Self::Aheaded => solidcraft_engine::browser_ahead::MAX_REPLY,
             Self::Check | Self::Checked => BrowserCheck::MAX_PAYLOAD,
             Self::Transform => BrowserTransform::MAX_REQUEST,
             Self::Transformed => BrowserTransform::MAX_REPLY,
@@ -43,8 +63,12 @@ impl Kind {
             Self::Preview => BrowserPreview::MAX_REQUEST,
             #[cfg(target_arch = "wasm32")]
             Self::Previewed => BrowserPreview::MAX_REPLY,
+            #[cfg(target_arch = "wasm32")]
+            Self::Gear => BrowserGearPreview::MAX_REQUEST,
+            #[cfg(target_arch = "wasm32")]
+            Self::GearPreviewed => BrowserGearPreview::MAX_REPLY,
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Preview | Self::Previewed => BrowserCheck::MAX_PAYLOAD,
+            Self::Preview | Self::Previewed | Self::Gear | Self::GearPreviewed => BrowserCheck::MAX_PAYLOAD,
         }
     }
 }
@@ -74,6 +98,12 @@ pub fn read(bytes: &[u8]) -> Result<(Kind, u64, &[u8]), &'static str> {
         (Some(5), 1.., false) => Kind::Previewed,
         (Some(6), 1.., false) => Kind::Transform,
         (Some(7), 1.., false) => Kind::Transformed,
+        (Some(8), 1.., false) => Kind::Mesh,
+        (Some(9), 1.., false) => Kind::Meshed,
+        (Some(10), 1.., false) => Kind::Ahead,
+        (Some(11), 1.., false) => Kind::Aheaded,
+        (Some(12), 1.., false) => Kind::Gear,
+        (Some(13), 1.., false) => Kind::GearPreviewed,
         _ => return Err("invalid Form CAD worker frame"),
     };
     if payload.len() > kind.max_payload() {
@@ -86,7 +116,14 @@ pub fn read(bytes: &[u8]) -> Result<(Kind, u64, &[u8]), &'static str> {
 pub fn frame_bytes(value: wasm_bindgen::JsValue) -> Result<Vec<u8>, &'static str> {
     use wasm_bindgen::JsCast;
     let bytes: js_sys::Uint8Array = value.dyn_into().map_err(|_| "Form CAD worker frame must be bytes")?;
-    let maximum = BrowserPreview::MAX_REPLY.max(BrowserTransform::MAX_REQUEST).max(BrowserTransform::MAX_REPLY).max(BrowserCheck::MAX_PAYLOAD);
+    let maximum = BrowserPreview::MAX_REPLY
+        .max(BrowserTransform::MAX_REQUEST)
+        .max(BrowserTransform::MAX_REPLY)
+        .max(BrowserGearPreview::MAX_REQUEST)
+        .max(BrowserGearPreview::MAX_REPLY)
+        .max(BrowserCheck::MAX_PAYLOAD)
+        .max(mesh_wire::LIMIT)
+        .max(solidcraft_engine::browser_ahead::MAX_REPLY);
     if bytes.length() as usize > HEADER + maximum {
         return Err("Form CAD worker frame exceeds its transfer limit");
     }
@@ -124,5 +161,50 @@ mod tests {
             oversized.resize(HEADER + limit + 1, 0);
             assert!(read(&oversized).is_err());
         }
+    }
+
+    #[test]
+    fn gear_preview_request_and_reply_check_job_identity_and_transfer_bounds() {
+        for kind in [Kind::Gear, Kind::GearPreviewed] {
+            let bytes = frame(kind, 31, b"gear preview").unwrap();
+            assert_eq!(read(&bytes), Ok((kind, 31, b"gear preview".as_slice())));
+            assert!(read(&frame(kind, 0, b"missing job identity").unwrap()).is_err());
+            assert!(read(&frame(kind, 31, &[]).unwrap()).is_err());
+            assert!(frame(kind, 31, &vec![0; kind.max_payload() + 1]).is_err());
+            let mut oversized = bytes;
+            oversized.resize(HEADER + kind.max_payload() + 1, 0);
+            assert!(read(&oversized).is_err());
+        }
+        assert_ne!(Kind::Gear.byte(), Kind::GearPreviewed.byte());
+        assert_ne!(Kind::Gear.byte(), Kind::Preview.byte());
+    }
+
+    #[test]
+    fn mesh_batches_preserve_reference_buffers_and_reject_stale_or_truncated_data() {
+        use super::mesh_wire::*;
+        use solidcraft_engine::{
+            doc::ModelBody,
+            kernel::{self, api::record::Vec3},
+        };
+        let make = || ModelBody::new("box".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(1., 2., 3.)).unwrap(), 1);
+        let mut request = Vec::new();
+        assert!(append(&mut request, &make()));
+        let response = generate(&request).unwrap();
+        let k = key("build", &request);
+        let mut cache = seal(&k, &response);
+        assert!(checked(&key("other", &request), &cache).is_none());
+        assert!(checked(&key("build", b"other"), &cache).is_none());
+        let mut batch = decode(checked(&k, &cache).unwrap(), 1).unwrap();
+        let body = make();
+        assert!(!body.reference_ready());
+        assert!(body.accept_reference(batch.pop().unwrap()));
+        assert!(body.reference_ready());
+        assert_eq!(format!("{:?}", body.mesh_in_place().0), format!("{:?}", make().mesh_in_place().0));
+        cache[32] ^= 1;
+        assert!(checked(&k, &cache).is_none());
+        assert!(decode(&[255; 16], 1).is_none());
+        assert!(decode(&response, 2).is_none());
+        assert!(decode(&response[..response.len() - 1], 1).is_none());
+        assert!(generate(&request[..request.len() - 1]).is_none());
     }
 }

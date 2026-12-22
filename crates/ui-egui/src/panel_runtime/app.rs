@@ -5,6 +5,11 @@ use super::*;
 
 pub(crate) struct CatalogueLayoutStore<'a>(pub(crate) &'a mut dyn commands::LayoutCatalogue);
 
+/// The refusal of a panel command while a saved layout waits to be restored. It names the one
+/// command that ends the wait (#32618).
+const RESTORE_PENDING: &str =
+    "the saved panel layout could not be restored yet, so panels cannot be changed; run Reset Layout to go back to the default layout";
+
 impl PanelLayoutStore for CatalogueLayoutStore<'_> {
     fn remembered_key(&self, workspace: &WorkspaceId) -> Option<&[u8]> {
         self.0.state().remembered(workspace).map(commands::StoredEnvelope::bytes)
@@ -341,8 +346,11 @@ impl AppPanelRuntime {
         catalogue.remember(&envelope, None, registry)?;
         self.restore_preference_catalogue(session, catalogue.state().clone(), envelope)?;
         if let Some(state) = &mut self.preferences {
-            let original = record.value();
-            state.rejected = record.rejected.or(Some(original));
+            // The record that waited is not kept beside the reset layouts (#32618): the next
+            // start would read it there, restore it over whatever was saved since, and wait
+            // again where it still cannot be placed. Its named layouts and other workspaces are
+            // in the catalogue above; only the arrangement the reset replaces is let go.
+            state.rejected = record.rejected;
             state.legacy = record.legacy;
             state.unread = record.unread;
             state.pending = None;
@@ -461,7 +469,7 @@ impl AppPanelRuntime {
         }
         let command = commands::parse_command(id, params)?;
         if !matches!(id, "panel.list" | "layout.get" | "layout.reset") && self.preferences.as_ref().is_some_and(|state| state.pending.is_some()) {
-            return Err(error(Rule::Availability, "saved panel layout restoration is pending; reset explicitly to recover"));
+            return Err(error(Rule::Availability, RESTORE_PENDING));
         }
         self.reconcile(session)?;
         if !matches!(&command, commands::PanelCommand::HeaderAction(_)) {
@@ -482,7 +490,7 @@ impl AppPanelRuntime {
     }
     pub fn command_batch(&mut self, session: &Session, steps: &[serde_json::Value]) -> PanelResult<serde_json::Value> {
         if self.preferences.as_ref().is_some_and(|state| state.pending.is_some()) {
-            return Err(error(Rule::Availability, "saved panel layout restoration is pending"));
+            return Err(error(Rule::Availability, RESTORE_PENDING));
         }
         if let Some(host) = &mut self.host {
             host.cancel_gesture();
@@ -549,7 +557,7 @@ impl AppPanelRuntime {
     }
     pub fn dispatch(&mut self, session: &Session, action: LayoutAction) -> PanelResult<LayoutReply> {
         if action != LayoutAction::Inspect && self.preferences.as_ref().is_some_and(|state| state.pending.is_some()) {
-            return Err(error(Rule::Availability, "saved panel layout restoration is pending"));
+            return Err(error(Rule::Availability, RESTORE_PENDING));
         }
         if let Some(host) = &mut self.host {
             host.cancel_gesture();
@@ -1833,6 +1841,9 @@ impl crate::SolveApp {
     /// The caller keeps the app bar, ribbon, existing
     /// viewport/navigation and late feature/system overlays in their normal flow.
     pub(crate) fn universal_workspace_ui(&mut self, ui: &mut egui::Ui) {
+        // The UI pass up to here (the prompts and questions shown over the design) is a step of
+        // its own, apart from the workspace's steps below.
+        crate::frame_watch::step(self, "before the workspace");
         // Capture before either ribbon or bottom chrome consumes root layout.
         // Rendering and picking always share this full domain below the app bar.
         let render_domain = ui.available_rect_before_wrap();
@@ -1856,7 +1867,14 @@ impl crate::SolveApp {
             backdrop.edge_frame(solidcraft_theme::Tokens::get().panel),
             ui.available_rect_before_wrap(),
         );
+        if crate::timeline::name_followed(self) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        crate::feature_dims::show_waiting(self);
         crate::timeline::follow_view_pick(self);
+        // The timeline follows what the view picked, and may name the feature of a picked face:
+        // a slow frame says whether it was there, in the panels' layout or in the view.
+        crate::frame_watch::step(self, "view pick");
         crate::dialogs::sync_feature_edit(self);
         if cfg!(not(target_arch = "wasm32")) && self.preferences.agent_chat_popped {
             // Keep the previous embedded-window rect for hover shortcuts.
@@ -1881,6 +1899,7 @@ impl crate::SolveApp {
         self.publish_tab_accent(ui.ctx());
         crate::browser::publish_row_prefs(self, ui.ctx());
         let prepared = self.prepare_workspace_panels(ui, render_domain, true);
+        crate::frame_watch::step(self, "panel layout");
         self.shell.content = Some(render_domain);
         if render_domain.is_positive() && render_domain.is_finite() {
             crate::preview::update(self, ui.ctx());
@@ -1917,6 +1936,7 @@ impl crate::SolveApp {
                     self.panel_runtime = Some(integration);
                 }
             });
+        crate::frame_watch::step(self, "panels");
         // Legacy drawing chrome needs the measured ribbon and Browser bounds.
         if crate::drawing_workspace::active(self)
             && self.preferences.drawing_sheets_visibility == "legacy"

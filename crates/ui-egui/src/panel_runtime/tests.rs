@@ -645,8 +645,11 @@ fn fully_valid_saved_record_restores_without_a_notice() {
     assert!(restored.status.is_none(), "nothing was reset, so nothing is reported");
 }
 
+/// A saved production layout restored in a window too small for its panels is applied as it was
+/// saved: the small window hides the panels that have no room, so nothing fails, nothing waits for
+/// a retry and nothing is reported. In a large window afterwards the layout is the saved one.
 #[test]
-fn saved_production_layout_retries_small_startup_without_a_recovery_notice() {
+fn saved_production_layout_starts_in_a_small_window_without_a_recovery_notice() {
     for keep_status in [false, true] {
         let mut h = crate::scenario::Harness::new();
         let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
@@ -657,8 +660,8 @@ fn saved_production_layout_retries_small_startup_without_a_recovery_notice() {
         let recovery = h.app.tr_by_id("prefs.panel_layout.recovery").to_string();
         h.frame();
         let runtime = h.app.panel_runtime.as_ref().unwrap();
-        assert_eq!(runtime.last_error().unwrap().rule, Rule::NoSpace);
-        assert!(runtime.preferences.as_ref().unwrap().pending.is_some());
+        assert!(runtime.last_error().is_none(), "{:?}", runtime.last_error());
+        assert!(runtime.preferences.as_ref().unwrap().pending.is_none(), "nothing waits for a larger window");
         if keep_status {
             h.app.set_status("An unrelated message", false);
         }
@@ -1144,6 +1147,63 @@ fn unchanged_pending_record_is_not_a_successful_restore_until_actual_admission_s
         app.panel_runtime.as_ref().unwrap().preferences.as_ref().unwrap().pending.is_none(),
         "capacity changes retry the actual saved arrangement"
     );
+}
+
+/// #32618: while a saved layout waits to be restored, the panels show the default arrangement
+/// as a fallback and every panel command is refused. Reset Layout was greyed out in the menu
+/// and in Preferences because that fallback equals the default, so nothing the user could
+/// reach ended the wait. It stays available now and the refusal names it.
+#[test]
+fn reset_layout_is_available_and_named_while_a_saved_layout_waits_to_be_restored() {
+    let mut source = crate::SolveApp::new(Default::default(), Default::default());
+    super::specimen::control_specimen(&mut source, &serde_json::json!({"preset":"overflow","remember":true})).unwrap();
+    let saved = source.prefs();
+    let mut app = crate::SolveApp::new(Default::default(), Default::default());
+    app.load_prefs(&saved);
+    super::specimen::control_specimen(&mut app, &serde_json::json!({"preset":"docks","remember":true})).unwrap();
+    let small = LogicalRect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 300.0, height: 200.0 } };
+    app.panel_runtime.as_mut().unwrap().prepare_host(&app.session, small).unwrap();
+    assert!(app.panel_runtime.as_ref().unwrap().preferences.as_ref().unwrap().pending.is_some());
+    let view = layout_preferences_view(&app).unwrap();
+    assert!(view.restore_pending);
+    let refused = app.run_panel_command("layout.workspace.select", &serde_json::json!({"workspace": view.selected_workspace.0})).unwrap_err();
+    assert_eq!(refused.rule, Rule::Availability);
+    assert!(refused.detail.contains("run Reset Layout"), "{}", refused.detail);
+    // Reset Layout itself is let through. In this fixture the wait is for room (a 300 x 200
+    // window), which the default arrangement lacks as well, so the reset is refused for that and
+    // not for the wait.
+    let reset = app.run_panel_command("layout.reset", &serde_json::json!({})).unwrap_err();
+    assert_eq!(reset.rule, Rule::NoSpace, "{}", reset.detail);
+}
+
+/// #32618: Reset Layout during the wait kept the record that waited beside the reset layouts,
+/// and the next start read it there, restored it over whatever had been saved since, and
+/// waited again. The wait is set by hand here on a window the default fits in (the record is
+/// the app's own, as a start would hold one it could not place yet): Reset Layout ends it,
+/// nothing is kept aside, and a layout saved afterwards is there at the next start, which
+/// does not wait.
+#[test]
+fn reset_layout_ends_a_waiting_restore_for_good() {
+    let mut app = remembered_preference_fixture();
+    let waiting = app.panel_runtime.as_ref().unwrap().preference_record().unwrap();
+    app.panel_runtime.as_mut().unwrap().preferences.as_mut().unwrap().pending = Some(waiting);
+    assert!(layout_preferences_view(&app).unwrap().restore_pending);
+    app.run_panel_command("layout.reset", &serde_json::json!({})).unwrap();
+    let state = app.panel_runtime.as_ref().unwrap().preferences.as_ref().unwrap();
+    assert!(state.pending.is_none() && !state.failed, "the reset ends the wait");
+    assert!(state.rejected.is_none(), "the record that waited is not kept aside: {:?}", state.rejected);
+    app.run_panel_command("layout.save", &serde_json::json!({"name":"After reset"})).unwrap();
+    let saved = app.prefs();
+    let stored = serde_json::from_str::<serde_json::Value>(&saved).unwrap()[PREFERENCES_KEY].clone();
+    assert!(stored.get("rejected").is_none(), "{stored}");
+    let mut next = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    next.load_prefs(&saved);
+    super::specimen::control_specimen(&mut next, &serde_json::json!({"preset":"docks","remember":true})).unwrap();
+    prepare_preference_fixture(&mut next);
+    let state = next.panel_runtime.as_ref().unwrap().preferences.as_ref().unwrap();
+    assert!(state.pending.is_none() && !state.failed && state.rejected.is_none(), "the next start does not wait");
+    assert_eq!(user_preset_names(&next), ["After reset"], "what was saved after the reset is kept");
+    assert!(!layout_preferences_view(&next).unwrap().restore_pending);
 }
 
 #[test]
@@ -4230,6 +4290,9 @@ fn raw_host_bounded_scroll_reaches_the_last_minimum_header_and_its_shared_action
     h.dispatch((0..24).map(|index| Mutation::Collapse { section: section(&format!("section-{index}")), collapsed: true }).collect()).unwrap();
     let mut raw = RawPanelHost::new(h, 2.0);
     raw.capacity.size = Size { width: 480.0, height: 320.0 };
+    // egui takes the first frame's window as measured before the zoom set above, so it is smaller
+    // than the capacity; the next frame's is not.
+    raw.frame(Vec::new(), false);
     raw.frame(Vec::new(), false);
     let before = raw.content.runtime.layout().inspect();
     let track = raw.host.frame().unwrap().controls.iter().find(|control| control.target == HostControlTarget::Scroll { horizontal: false }).unwrap();
@@ -4963,6 +5026,8 @@ fn raw_host_combined_native_dpi_and_ui_zoom_apply_scale_once_to_geometry_and_thr
     let mut raw = RawPanelHost::new(h, 1.0);
     raw.native_pixels_per_point = Some(2.0);
     raw.ctx.set_zoom_factor(1.5);
+    // The first frame's window is the one measured before the zoom.
+    raw.frame(Vec::new(), false);
     let (frame, output) = raw.frame(Vec::new(), false);
     assert_eq!(output.pixels_per_point, 3.0, "exercise native DPI and UI zoom together");
     assert_eq!(frame.layout.sections[0].outer.size, Size { width: 280.0, height: 240.0 });
@@ -14515,6 +14580,48 @@ fn plugin_panels_register_declared_zones_and_draw_virtual_table_actions() {
 }
 
 #[test]
+fn plugin_panel_toolbar_enabled_binding_gates_clicks() {
+    use solidcraft_engine::plugin::ui::*;
+    for (enabled, picked, expected) in [
+        (Some(serde_json::json!({"bind": "/picked"})), Some(false), 0),
+        (Some(serde_json::json!({"bind": "/picked"})), None, 0),
+        (Some(serde_json::json!({"bind": "/picked"})), Some(true), 1),
+        (Some(serde_json::json!({"bind": "bad"})), Some(true), 0),
+        (Some(serde_json::json!(false)), Some(true), 0),
+        (Some(serde_json::json!(true)), None, 1),
+        (None, None, 1),
+    ] {
+        let mut panel = plugin_table_snapshot();
+        let spec: ButtonSpec = serde_json::from_value({
+            let mut value = serde_json::json!({"label": "Edit", "entry": "edit"});
+            if let Some(enabled) = enabled {
+                value["enabled"] = enabled;
+            }
+            value
+        })
+        .unwrap();
+        panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Toolbar(vec![spec]) }] };
+        if let Some(picked) = picked {
+            panel.data.set_data(&[Datum { path: "/picked".into(), value: UiValue::Flag(picked) }]).unwrap();
+            panel.data.merge_frame();
+        }
+        let ctx = crate::fonts::test_context();
+        let mut actions = Vec::new();
+        let mut frame = |events| {
+            crate::test_support::frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                super::plugin::draw(ui, &panel, 0, &mut actions, "mm", 0);
+            });
+        };
+        frame(Vec::new());
+        let at = crate::scenario::rect_of("plugin-panel:machining:tools:button:edit").unwrap().center();
+        frame(crate::test_support::pointer(at, true));
+        frame(crate::test_support::pointer(at, false));
+        frame(Vec::new());
+        assert_eq!(actions.len(), expected, "enabled={:?}, picked={picked:?}", panel.panel.layout);
+    }
+}
+
+#[test]
 fn plugin_panel_toolbar_button_receives_selected_table_row() {
     use solidcraft_engine::plugin::ui::*;
     let mut panel = plugin_table_snapshot();
@@ -14522,7 +14629,7 @@ fn plugin_panel_toolbar_button_receives_selected_table_row() {
         root: 0,
         nodes: vec![
             Node { widget: Widget::Group(vec![1, 2]) },
-            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Edit".into(), icon: None, entry: "edit".into() }]) },
+            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Edit".into(), icon: None, entry: "edit".into(), enabled: None }]) },
             Node {
                 widget: Widget::Table(TableSpec {
                     bind: "/tools".into(),
@@ -14596,7 +14703,7 @@ fn plugin_panel_button_after_a_long_table_stays_in_the_panel_as_it_resizes() {
             on_edit: None,
         }),
     };
-    let apply = Node { widget: Widget::Button(ButtonSpec { label: "Apply".into(), icon: None, entry: "apply".into() }) };
+    let apply = Node { widget: Widget::Button(ButtonSpec { label: "Apply".into(), icon: None, entry: "apply".into(), enabled: None }) };
     // The issue's layouts (#26057): the button after the table in a group, and below it in a vertical split.
     let layouts = [
         vec![Node { widget: Widget::Group(vec![1, 2]) }, table.clone(), apply.clone()],
@@ -14654,8 +14761,8 @@ fn plugin_panel_text_and_buttons_start_where_a_table_card_does() {
     let mut panel = plugin_table_snapshot();
     let table = panel.panel.layout.nodes[0].clone();
     let text = Node { widget: Widget::Text("Operations, cut from the top down.".into()) };
-    let apply = Node { widget: Widget::Button(ButtonSpec { label: "Apply".into(), icon: None, entry: "apply".into() }) };
-    let bar = Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Check".into(), icon: None, entry: "check".into() }]) };
+    let apply = Node { widget: Widget::Button(ButtonSpec { label: "Apply".into(), icon: None, entry: "apply".into(), enabled: None }) };
+    let bar = Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Check".into(), icon: None, entry: "check".into(), enabled: None }]) };
     panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Group(vec![1, 2, 3, 4]) }, text, bar, table, apply] };
     let ctx = crate::fonts::test_context();
     let mut actions = Vec::new();
@@ -15057,7 +15164,7 @@ fn lone_docked_plugin_panel(
         root: 0,
         nodes: vec![
             Node { widget: Widget::Group(vec![1, 2, 3, 4]) },
-            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Add".into(), icon: None, entry: "add".into() }]) },
+            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Add".into(), icon: None, entry: "add".into(), enabled: None }]) },
             Node {
                 widget: Widget::Table(TableSpec {
                     bind: "/tools".into(),
@@ -15112,6 +15219,11 @@ fn plugin_panels_failed_open_does_not_starve_a_later_close() {
         }]))
         .unwrap();
     h.call("ui.resize", serde_json::json!({"width":350,"height":800}));
+    // The window's size hides the Browser. Its button shows it again, and then the Browser takes
+    // the room the blocked panel would need.
+    h.frames(2);
+    h.step(&serde_json::json!({"click":{"handle":"small_window:browser"}})).unwrap();
+    h.frames(2);
     let mut blocked = closing;
     blocked.panel.zones = vec![solidcraft_engine::plugin::ui::DockZone::Right];
     blocked.visibility_revision = 1;
@@ -15703,7 +15815,13 @@ fn production_sole_content_tracks_real_tree_folds_and_stops_at_column_capacity()
     assert!(folded < original_height - 20.0, "folding real content releases the unused space");
     let point = h.call("ui.at", serde_json::json!({"chevron":root}));
     h.call("ui.click", serde_json::json!({"x":point["result"][0],"y":point["result"][1]}));
-    h.call("ui.resize", serde_json::json!({"width":1600,"height":350}));
+    // Short, yet tall enough to keep the History along the bottom (below about 361 it goes); the
+    // ribbon folds to its tabs there, so a dozen more sketches keep the tree longer than its room.
+    for n in 0..12 {
+        h.app.run("sketch.create", serde_json::json!({"plane":"XY","name":format!("More {n}")})).unwrap();
+        h.app.run("sketch.finish", serde_json::json!({})).unwrap();
+    }
+    h.call("ui.resize", serde_json::json!({"width":1600,"height":400}));
     h.frames(6);
     let frame = h.app.universal_panel_frame().unwrap();
     let browser = frame.layout.sections.iter().find(|card| card.instance == id("browser")).unwrap();
@@ -17440,7 +17558,7 @@ fn plugin_panel_button_beside_an_unselected_item_list_sends_no_row() {
         root: 0,
         nodes: vec![
             Node { widget: Widget::Group(vec![1, 2]) },
-            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Refresh".into(), icon: None, entry: "show".into() }]) },
+            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Refresh".into(), icon: None, entry: "show".into(), enabled: None }]) },
             Node { widget: Widget::ItemList(ListSpec { bind: "/tools".into(), on_select: None }) },
         ],
     };
@@ -17493,7 +17611,7 @@ fn plugin_panel_button_sends_the_picked_row_beside_tables_without_selection() {
         root: 0,
         nodes: vec![
             Node { widget: Widget::Group(vec![1, 2, 3, 4]) },
-            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Edit".into(), icon: None, entry: "edit".into() }]) },
+            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Edit".into(), icon: None, entry: "edit".into(), enabled: None }]) },
             Node { widget: table("/tools", SelectionMode::Single) },
             Node { widget: table("/notes", SelectionMode::None) },
             Node { widget: Widget::ItemList(ListSpec { bind: "/warnings".into(), on_select: None }) },

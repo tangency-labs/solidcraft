@@ -57,6 +57,8 @@ use serde_json::{Value, json};
 
 use context::Context;
 
+pub use crate::undo_merge::UndoMark;
+use crate::undo_merge::merge_undo;
 use crate::{ControlRequest, SolveApp};
 use backend::{ChatBackend, Event, PermissionOption, PromptPart, ToolStatus};
 use solidcraft_ui_text::tr_by_id;
@@ -365,38 +367,12 @@ pub enum Item {
     },
 }
 
-/// Which undo step is the last one done: the history's depth and its top step. The chat keeps it
-/// as a [`Revision`] ([`UndoMark::revision`]) and never reads it; the host compares it with the
-/// history, since a section step leaves the design as it was.
-#[derive(Clone, Debug)]
-pub struct UndoMark {
-    depth: usize,
-    top: Option<Box<solidcraft_engine::Snapshot>>,
-}
-
+/// The chat keeps an [`UndoMark`] as a [`Revision`] ([`UndoMark::revision`]) and never reads it;
+/// the host compares it with the history, since a section step leaves the design as it was.
 impl UndoMark {
-    pub fn of(undo: &[solidcraft_engine::Snapshot]) -> Self {
-        // Not the model the step goes back to: the history drops that with the step or past its
-        // memory budget, and the chat keeps a mark for every message that changed the design.
-        let top = undo.last().cloned().map(|mut step| {
-            step.evaluated = None;
-            Box::new(step)
-        });
-        UndoMark { depth: undo.len(), top }
-    }
-
     /// `undo` as it is now, as the chat keeps it.
     pub fn revision(undo: &[solidcraft_engine::Snapshot]) -> Revision {
         Revision::of(&Arc::new(Self::of(undo)))
-    }
-
-    /// Whether `undo` is still as it was when marked.
-    pub fn is_at(&self, undo: &[solidcraft_engine::Snapshot]) -> bool {
-        self.depth == undo.len()
-            && match (&self.top, undo.last()) {
-                (Some(a), Some(b)) => same_step(a, b),
-                (a, b) => a.is_none() && b.is_none(),
-            }
     }
 
     /// Whether `mark` ([`UndoMark::revision`]) is where `undo` is now.
@@ -411,15 +387,6 @@ impl UndoMark {
             _ => None,
         })
     }
-}
-
-fn same_step(a: &solidcraft_engine::Snapshot, b: &solidcraft_engine::Snapshot) -> bool {
-    Arc::ptr_eq(&a.doc, &b.doc)
-        && a.label == b.label
-        && a.section == b.section
-        && a.visibility == b.visibility
-        && a.active_sketch == b.active_sketch
-        && a.pending_moves == b.pending_moves
 }
 
 /// The message being answered: what undo and the limits need.
@@ -718,6 +685,10 @@ pub struct AgentChat {
     /// Claude Code's plan folder for the running agent ([`acp::PLANS_FOLDER`] in its working
     /// folder): its writes there are allowed (see [`on_permission`]). `None` before it starts.
     plans: Option<std::path::PathBuf>,
+    /// Where Claude Code keeps the sessions it runs in its working folder
+    /// ([`acp::claude_project_dir`]): its reads of its own saved tool results there are allowed
+    /// (see [`on_permission`]). `None` before it starts.
+    results: Option<std::path::PathBuf>,
     /// Files still being read for the next message.
     pub(crate) loading: Vec<Loading>,
     /// Where the chat was drawn last frame (the panel, or its folded strip), for drops; `None`
@@ -1204,6 +1175,12 @@ impl AgentChat {
         }
         let shown = if *count > 1 { repeated } else { text };
         self.notice(shown, false);
+    }
+
+    /// Whether a card in the conversation waits for the person's answer (an approval or a
+    /// permission not answered yet): the card the panel keeps in view above the message box.
+    pub fn awaits_answer(&self) -> bool {
+        self.items.iter().any(|item| matches!(item, Item::Approval { answer: None, .. } | Item::Permission { answer: None, .. }))
     }
 
     /// Requests waiting for Allow or Deny.
@@ -1840,6 +1817,7 @@ pub(crate) fn connect_on(
     let plans = cwd.join(acp::PLANS_FOLDER);
     tidy_plans(&plans, std::time::SystemTime::now());
     chat.plans = Some(plans);
+    chat.results = acp::claude_dir().and_then(|claude| acp::claude_project_dir(&claude, &cwd));
     let start = backend::StartContext { cwd, bridge, tools: chat.tools_tx.clone(), wake: agent_wake(ctx) };
     let started: Result<Box<dyn ChatBackend>, String> = match entry.kind {
         agents::Kind::Acp if entry.argv.is_empty() => Err(tr!("ui.agent_chat_none_found").to_string()),
@@ -3717,8 +3695,9 @@ pub fn answer_permission(app: &mut SolveApp, index: usize, option: Option<&str>)
 /// `ai_permissions` is not locked by organization policy) explicitly configured in
 /// Preferences → Assistant → Allowed Folders (`reads`, see [`acp::read_path`]), and
 /// Claude Code writing its plan in its plan folder (`writes`, see [`is_plan_file`]) or reading it
-/// back. Claude Code's read and write tools are on only for these: any other read or write of
-/// Claude Code's is declined without asking, whatever the mode or a remembered answer. A question
+/// back, and Claude Code reading back a tool result it saved because it was too long to return
+/// whole ([`acp::is_tool_result`]). Claude Code's read and write tools are on only for these: any
+/// other read or write of Claude Code's is declined without asking, whatever the mode or a remembered answer. A question
 /// is Claude Code's when its adapter names one of those tools (`claude_tool`, [`acp::ClaudeCalls`]),
 /// whatever command started it, or when the agent is that adapter. A question that brings a plan
 /// to approve always goes to the user. Otherwise the mode or an earlier "always allow" may answer;
@@ -3751,10 +3730,13 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
     let plans = chat.plans.as_deref().filter(|_| claude);
     let plan_file = writes.as_deref().zip(plans).is_some_and(|(path, plans)| is_plan_file(plans, path));
     let plan_read = writes.is_none() && reads.as_deref().zip(plans).is_some_and(|(path, plans)| is_plan_file(plans, path));
+    // Only Claude Code saves a long tool result to read back; it is the agent's own output.
+    let results = chat.results.as_deref().filter(|_| claude);
+    let result_read = writes.is_none() && reads.as_deref().zip(results).is_some_and(|(path, project)| acp::is_tool_result(project, path));
     let named = |tools: &[&str]| claude_tool.as_deref().is_some_and(|tool| tools.contains(&tool));
     let claude_read = named(acp::CLAUDE_ASK_TOOLS)
         || (matches!(kind.as_deref(), Some("read" | "search")) && !acp::is_bridge_tool(&title, kind.as_deref()) && claude);
-    if !attached && !allowed_folder && !plan_read && claude_read {
+    if !attached && !allowed_folder && !plan_read && !result_read && claude_read {
         let reject = options.iter().find(|o| o.kind == "reject_once").or_else(|| options.iter().find(|o| o.kind.starts_with("reject")));
         if let Some(b) = chat.backend.as_mut() {
             b.answer_permission(key, reject.map(|o| o.id.as_str()));
@@ -3783,6 +3765,8 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         Some("in allowed folder")
     } else if plan_read {
         Some("plan read back")
+    } else if result_read {
+        Some("tool result read back")
     } else if plan_file {
         Some("plan file")
     } else if remembered {
@@ -4049,47 +4033,6 @@ fn merge_turn(undo: &mut Vec<solidcraft_engine::Snapshot>, turn: &Turn) -> usize
         return 0;
     };
     merge_undo(undo, &start_doc, &start, &tr!("ui.agent_chat_undo_label", message = &turn.label))
-}
-
-/// Merge the undo steps made since `start_doc` (with the history at `start`) into one, labelled
-/// `label`; how many steps it took in (0: none were made, the history no longer reaches that far, or
-/// they changed several parts of the design, whose steps are each undone in their own part).
-pub(crate) fn merge_undo(
-    undo: &mut Vec<solidcraft_engine::Snapshot>,
-    start_doc: &Arc<solidcraft_engine::doc::Document>,
-    start: &UndoMark,
-    label: &str,
-) -> usize {
-    if start.is_at(undo) {
-        return 0;
-    }
-    // The turn's first step follows the top step at its start; a full history drops its oldest
-    // steps, so look at or below where that was, and past it for the design the first step saved.
-    let below = 0..undo.len().min(start.depth);
-    let trimmed = undo.len() >= start.depth;
-    let first = match &start.top {
-        None => Some(0),
-        Some(top) => below.clone().rev().find(|&i| undo.get(i).is_some_and(|s| same_step(s, top))).map(|i| i + 1),
-    }
-    .or_else(|| below.rev().find(|&i| trimmed && undo.get(i).is_some_and(|s| Arc::ptr_eq(&s.doc, start_doc))));
-    let Some(first) = first.filter(|&f| f < undo.len()) else {
-        return 0;
-    };
-    let part = undo.get(first).map(|s| s.part);
-    if undo.iter().skip(first).any(|s| Some(s.part) != part) {
-        return 0;
-    }
-    let steps = undo.len() - first;
-    let grouped: usize = undo[first..].iter().map(|s| s.steps).sum();
-    // The merged step brings back the section as it was before the first step that changed it.
-    let section = undo.get(first..).and_then(|merged| merged.iter().find_map(|s| s.section.clone()));
-    undo.truncate(first + 1);
-    if let Some(s) = undo.get_mut(first) {
-        s.label = label.to_string();
-        s.steps = grouped.max(1);
-        s.section = s.section.take().or(section);
-    }
-    steps
 }
 
 /// Undo a message's changes from the conversation (only while they are the last thing done).

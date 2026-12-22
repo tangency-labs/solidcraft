@@ -188,6 +188,8 @@ pub enum Mo {
         scale: f64,
         preview: Option<Box<ExplodePreview>>,
         saved: Option<BTreeMap<u64, Mat>>,
+        /// The exploded view's placements shown before the dialog showed anything.
+        shown: Option<BTreeMap<u64, Mat>>,
         error: Option<String>,
     },
     Configurations {
@@ -654,7 +656,9 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 SelInput::new("Against", BODIES, true),
             ],
         ),
-        "explode.create" => (Mo::Explode { name: n("Exploded View", "explode.list"), scale: 1.0, preview: None, saved: None, error: None }, vec![]),
+        "explode.create" => {
+            (Mo::Explode { name: n("Exploded View", "explode.list"), scale: 1.0, preview: None, saved: None, shown: None, error: None }, vec![])
+        }
         "config.table" | "config.configure" => (Mo::Configurations { new_row: String::new(), error: None, rule_editor: Default::default() }, vec![]),
         _ => return None,
     };
@@ -883,6 +887,8 @@ pub struct Table {
     pub columns: Vec<String>,
     pub rows: Vec<(String, Vec<String>)>,
     pub active: Option<String>,
+    /// Placement labels by id, shared by the picker and the headers at this design revision.
+    pub occurrence_names: BTreeMap<u64, String>,
 }
 
 pub fn table(v: &Value) -> Table {
@@ -911,7 +917,7 @@ pub fn table(v: &Value) -> Table {
             Some((name, columns.iter().map(|c| cell(vals.and_then(|m| m.get(c)))).collect()))
         })
         .collect();
-    Table { columns, rows, active: v.get("active").and_then(Value::as_str).map(str::to_string) }
+    Table { columns, rows, active: v.get("active").and_then(Value::as_str).map(str::to_string), occurrence_names: BTreeMap::new() }
 }
 
 /// The unit a value of this kind is shown in.
@@ -931,7 +937,7 @@ pub fn column_parts(c: &str) -> (&str, &str) {
 /// The value a table cell edit sends: suppress columns take booleans, parameters expressions.
 pub fn cell_value(column: &str, text: &str) -> Value {
     match column_parts(column).0 {
-        "suppress" | "suppress_joint" | "suppress_folder" => match text.trim().to_ascii_lowercase().as_str() {
+        "suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder" => match text.trim().to_ascii_lowercase().as_str() {
             "suppressed" | "true" | "yes" | "1" | "off" => json!(true),
             "unsuppressed" | "false" | "no" | "0" | "on" => json!(false),
             _ => json!(text),
@@ -973,7 +979,13 @@ pub fn closed(app: &mut SolveApp, d: &mut Dialog, applied: bool) {
             restore(app, saved);
         }
         // OK shows the new view itself (explode.show).
-        Mo::Explode { saved, .. } if !applied => restore(app, saved),
+        Mo::Explode { saved, shown, .. } if !applied => {
+            let displayed = saved.is_some();
+            restore(app, saved);
+            if let Some(shown) = shown.take().filter(|_| displayed) {
+                app.session.exploded = shown;
+            }
+        }
         _ => {}
     }
 }
@@ -1194,7 +1206,7 @@ fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
             sc.execute(
                 "motion.export_animation",
                 // At the rate the dialog plays it, so the animation lasts as long as playing does.
-                &json!({"study": r["study"], "path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes, "fps": STEPS_PER_S, "background": bg}),
+                &json!({"study": r["study"], "path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes, "grid_base_mm": guides.ladder.base_unit, "grid_factor": guides.ladder.uniform_factor(), "fps": STEPS_PER_S, "background": bg}),
             )
         });
         match made {
@@ -1247,7 +1259,9 @@ fn preview_explode(
     };
     match moves {
         Ok(moves) => {
-            display(app, saved, moves);
+            // Marked as a view's: they are shown only, not moves of the user's to keep.
+            display(app, saved, moves.clone());
+            app.session.exploded = moves;
             *error = None;
         }
         Err(e) => *error = Some(e),
@@ -1378,12 +1392,16 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
             }
         }
         Mo::MotionStudy { .. } => enter = motion_study_rows(app, host, k, inputs),
-        Mo::Explode { name, scale, preview, saved, error } => {
+        Mo::Explode { name, scale, preview, saved, shown, error } => {
             host.show([
                 Field::text("explode_name", "Name", name, ""),
                 Field::numeric("explode_scale", Numeric::Continuous("Explode", scale, 0.0..=2.0)),
             ]);
             let revision = app.session.revision;
+            // The view shown before the dialog showed anything, for Cancel.
+            if saved.is_none() {
+                *shown = Some(app.session.exploded.clone());
+            }
             preview_explode(app, *scale, preview, saved, error);
             if revision != app.session.revision {
                 host.request_frame_after(std::time::Duration::ZERO);
@@ -2128,7 +2146,7 @@ mod tests {
                     preview: Box::default(),
                 }
             } else {
-                Mo::Explode { name: "E".into(), scale: 1.0, preview: None, saved, error: None }
+                Mo::Explode { name: "E".into(), scale: 1.0, preview: None, saved, shown: None, error: None }
             };
             let mut d = Dialog::new(Kind::Motion(mo), vec![]);
             closed(&mut app, &mut d, applied);
@@ -2208,6 +2226,8 @@ mod tests {
         assert_eq!(column_parts("suppress:Fillet1"), ("suppress", "Fillet1"));
         assert_eq!(cell_value("suppress:Fillet1", "Suppressed"), json!(true));
         assert_eq!(cell_value("suppress:Fillet1", "on"), json!(false));
+        assert_eq!(cell_value("suppress_occurrence:42", "off"), json!(true));
+        assert_eq!(cell_value("suppress_occurrence:42", "false"), json!(false));
         assert_eq!(cell_value("param:width", "90 mm"), json!("90 mm"));
     }
 
@@ -2418,7 +2438,9 @@ mod tests {
 
     #[test]
     fn configuration_component_and_face_pickers_start_fresh_and_clear_inherited() {
-        for (component, width) in [(true, 1400), (false, 900)] {
+        // 1000 wide: the view is narrower than the table's card (in a window under 960 the card
+        // lies along the view's bottom instead).
+        for (component, width) in [(true, 1400), (false, 1000)] {
             let mut h = crate::scenario::Harness::new();
             h.call("ui.resize", json!({"width":width,"height":720}));
             if component {
@@ -2507,7 +2529,9 @@ mod tests {
 
     #[test]
     fn configuration_table_actions_stay_on_one_line_at_normal_and_narrow_widths() {
-        for width in [1400, 900] {
+        // 1000 wide: the view is narrower than the table's card (in a window under 960 the card
+        // lies along the view's bottom instead).
+        for width in [1400, 1000] {
             let mut harness = crate::scenario::Harness::new();
             harness.call("ui.resize", json!({"width": width, "height": 720}));
             harness

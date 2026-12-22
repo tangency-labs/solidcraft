@@ -513,6 +513,12 @@ impl LocaleNames for Locale {
     }
 
     fn diagnostic(self, text: &str) -> String {
+        // A linked design's name is user text, even when it contains a backtick.
+        if let Some((before, after)) = Locale::new(&ENGLISH).text("diagnostic.bom_missing_suppressions").split_once("{design}")
+            && let Some(design) = text.strip_prefix(before).and_then(|rest| rest.strip_suffix(after))
+        {
+            return tr!(self, "diagnostic.bom_missing_suppressions", design = design);
+        }
         if let Some(message) = save_warning(self, text) {
             return message;
         }
@@ -601,7 +607,16 @@ impl LocaleNames for Locale {
         if let Some(message) = curve_pick_error(self, text) {
             return message;
         }
-        for id in ["diagnostic.pattern_circular_coordinate_range", "diagnostic.pattern_spacing_coordinate_range", "diagnostic.blend_open_rim"] {
+        for id in [
+            "diagnostic.pattern_circular_coordinate_range",
+            "diagnostic.pattern_spacing_coordinate_range",
+            "diagnostic.blend_open_rim",
+            "diagnostic.thread_flat_face",
+            "diagnostic.drawing_dimension_reads_zero_horizontal",
+            "diagnostic.drawing_dimension_reads_zero_vertical",
+            "diagnostic.drawing_dimension_reads_zero_along",
+            "diagnostic.drawing_dimension_reads_zero_end_on",
+        ] {
             if let Some(message) = translated_detail(self, text, id) {
                 return message;
             }
@@ -678,13 +693,20 @@ pub fn tr_engine_error(error: &str) -> String {
     // `EngineError::BadParams` carries `invalid parameters for `<command>`: ` in front.
     let text = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, text)| text);
     let locale = solidcraft_ui_text::locale();
-    if let Some(message) = revolve_axis_hint(locale, text).or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim")) {
+    if let Some(message) = revolve_axis_hint(locale, text)
+        .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))
+        .or_else(|| translated_detail(locale, text, "diagnostic.thread_flat_face"))
+    {
         return message;
     }
     for (english, id) in [
         ("Boundary Fill cell points must be away from tool boundaries", "boundary_fill.error.boundary_point"),
         ("Boundary Fill needs closed solid tools; open surface and mesh tools are not supported", "boundary_fill.error.closed_tools"),
         ("Boundary Fill did not produce a closed solid cell", "boundary_fill.error.open_cell"),
+        (
+            "This geometry comes after the sketch in the timeline. Choose earlier geometry or use a later sketch.",
+            "sketch.error.geometry_later_in_timeline",
+        ),
     ] {
         if text == english {
             return tr_by_id(id).to_string();
@@ -838,6 +860,7 @@ mod tests {
         let failure = PluginFailure {
             requested_limits: None,
             fixed_budget: false,
+            messages: Vec::new(),
             plugin: "Dutchman".into(),
             file: Some("cube.f3d".into()),
             exporting: false,
@@ -853,7 +876,7 @@ mod tests {
         let _scope = scope("de");
         let name = "A`; matching IDs: 99";
         let message = format!("ambiguous component `{name}`; matching IDs: 1, 3; use a numeric component ID");
-        let expected = format!("Mehrere Komponenten heißen `{name}`. Verwende eine numerische Komponenten-ID: 1, 3.");
+        let expected = format!("Mehrere Komponenten heißen `{name}`. Verwenden Sie eine numerische Komponenten-ID: 1, 3.");
         assert_eq!(super::tr_engine_error(&message), expected);
         assert_eq!(super::tr_engine_error(&format!("invalid parameters for `component.delete`: {message}")), expected);
         assert_eq!(super::tr_engine_error("another error"), "another error");
@@ -871,6 +894,53 @@ mod tests {
             let translated = format!("invalid input: {german}{after}");
             assert_eq!(super::tr_engine_error(&message), translated);
             assert_eq!(Locale::for_language("de").diagnostic(&format!("Fillet1: {message}")), format!("Fillet1: {translated}"));
+        }
+    }
+
+    #[test]
+    fn flat_face_thread_hint_is_translated_in_command_and_timeline_errors() {
+        install();
+        let _scope = scope("de");
+        let id = "diagnostic.thread_flat_face";
+        let english = Locale::for_language("en").text(id);
+        for language in ["de", "ja", "zh", "ko", "vi", "ar", "he"] {
+            let locale = Locale::for_language(language);
+            let translated = locale.text(id);
+            assert_ne!(english, translated, "{language}");
+            let message = format!("Thread1: invalid input: {english}");
+            assert_eq!(locale.diagnostic(&message), format!("Thread1: invalid input: {translated}"));
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+        }
+        assert_eq!(super::tr_engine_error(english), Locale::for_language("de").text(id));
+    }
+
+    /// A drawing dimension refused because it would read 0 gives its reason in the interface
+    /// language (#34609): the panel showed a Spanish lead-in followed by the engine's English. Each
+    /// reason the engine gives is the English text of its catalog message, and the Dimension tool's
+    /// panel (`tr_diagnostic`) puts the translation in its place, keeping what comes around it.
+    #[test]
+    fn a_drawing_dimension_that_reads_0_is_refused_in_the_interface_language() {
+        use super::LocaleNames;
+        use solidcraft_engine::doc::drawing::measure;
+
+        install();
+        for (engine, id) in [
+            (measure::READS_ZERO_HORIZONTAL, "diagnostic.drawing_dimension_reads_zero_horizontal"),
+            (measure::READS_ZERO_VERTICAL, "diagnostic.drawing_dimension_reads_zero_vertical"),
+            (measure::READS_ZERO_ALONG, "diagnostic.drawing_dimension_reads_zero_along"),
+            (measure::READS_ZERO_END_ON, "diagnostic.drawing_dimension_reads_zero_end_on"),
+        ] {
+            assert_eq!(Locale::for_language("en").text(id), engine, "{id}");
+            let message = format!("drawing view: {engine}");
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            for language in ["es", "de", "ja", "zh", "ko", "vi", "ar", "he"] {
+                let locale = Locale::for_language(language);
+                let translated = locale.text(id);
+                assert_ne!(engine, translated, "{language} {id}");
+                assert_eq!(locale.diagnostic(&message), format!("drawing view: {translated}"), "{language} {id}");
+            }
+            let _scope = scope("es");
+            assert_eq!(super::tr_diagnostic(engine), Locale::for_language("es").text(id));
         }
     }
 
@@ -925,7 +995,7 @@ mod tests {
             ("motion study", "motion.delete", "Bewegungsuntersuchungen", "ID der Bewegungsuntersuchung"),
         ] {
             let message = format!("ambiguous {kind} `{name}`; matching IDs: 1, 3; use a numeric {kind} ID");
-            let expected = format!("Mehrere {plural} heißen `{name}`. Verwende eine numerische {id_name}: 1, 3.");
+            let expected = format!("Mehrere {plural} heißen `{name}`. Verwenden Sie eine numerische {id_name}: 1, 3.");
             assert_eq!(super::tr_engine_error(&message), expected, "{kind}");
             assert_eq!(super::tr_engine_error(&format!("invalid parameters for `{command}`: {message}")), expected, "{kind}");
             let unknown = format!("ambiguous {kind} `{name}`; matching IDs: 1, 3; another reason");
@@ -956,7 +1026,7 @@ mod tests {
                 "sketch `{name}` comes after this sketch in the timeline, so its geometry cannot be used here. Move the source sketch earlier if its dependencies allow, or use a sketch after it."
             );
             let expected = format!(
-                "Die Skizze `{name}` liegt in der Zeitleiste nach dieser Skizze. Ihre Geometrie kann hier daher nicht verwendet werden. Verschiebe die Quellskizze nach vorne, wenn ihre Abhängigkeiten dies erlauben, oder verwende eine Skizze, die nach ihr liegt."
+                "Die Skizze `{name}` liegt im Verlauf nach dieser Skizze. Ihre Geometrie kann hier daher nicht verwendet werden. Verschieben Sie die Quellskizze nach vorne, wenn ihre Abhängigkeiten dies erlauben, oder verwenden Sie eine Skizze, die nach ihr liegt."
             );
             assert_eq!(super::tr_engine_error(&message), expected);
             for command in ["sketch.project", "sketch.intersect", "sketch.include_3d"] {
@@ -1210,6 +1280,7 @@ mod tests {
     fn save_cache_warnings_read_in_the_interface_language() {
         install();
         let messages = [
+            "Model cache not saved: a sketch is being edited; opening this design will rebuild its model.",
             "Model cache not saved: there are no evaluated bodies to cache; opening this design will rebuild its model.",
             "Model cache not saved: feature Fillet {1} has an error; opening this design will rebuild its model.",
             "Model cache saved partially: feature Fillet {1} has an error and was left out of the cache; opening this design will re-evaluate only that feature.",
@@ -1226,6 +1297,8 @@ mod tests {
             }
         }
         let zh = Locale::for_language("zh").diagnostic(messages[0]);
+        assert!(zh.contains("正在编辑草图") && zh.contains("重新构建模型"), "{zh}");
+        let zh = Locale::for_language("zh").diagnostic(messages[1]);
         assert!(zh.contains("没有可缓存的已求值实体") && zh.contains("重新构建模型"), "{zh}");
         // Right-to-left catalogs hand out display order, where the first clause in reading
         // order sits on the right. The size/limit reason must be read before the "raise the
@@ -1235,7 +1308,7 @@ mod tests {
         // Joining two display-order clauses used to put the guidance on the right, i.e. first
         // in reading order.
         for language in ["ar", "he"] {
-            let translated = Locale::for_language(language).diagnostic(messages[4]);
+            let translated = Locale::for_language(language).diagnostic(messages[5]);
             let guidance = translated.find("max-file-size").unwrap_or_else(|| panic!("{language}: no guidance anchor: {translated}"));
             let size = translated.find("12").unwrap_or_else(|| panic!("{language}: no size anchor: {translated}"));
             assert!(guidance < size, "{language}: limit clause must precede guidance in reading order: {translated}");
@@ -1956,9 +2029,12 @@ mod tests {
         install();
         let english = ENGLISH.messages();
         let is_weld = |id: &str| id.starts_with("ui.weld.");
+        // The joint plate's words are read by id too (#21885), so they're no label's other entry,
+        // and a label one of them shares ("Edges", "Arc") must read as the label's own too.
+        let by_id = |id: &str| is_weld(id) || id.starts_with("ui.joint_plate") || id.starts_with("ui.joint_rules");
         let mut shared: std::collections::BTreeMap<&str, (&str, Vec<&str>)> = std::collections::BTreeMap::new();
-        for (id, text) in english.iter().filter(|(id, text)| is_weld(id) && !text.contains('{')) {
-            let others: Vec<&str> = english.iter().filter(|(other, t)| *t == text && !is_weld(other)).map(|(other, _)| other.as_str()).collect();
+        for (id, text) in english.iter().filter(|(id, text)| by_id(id) && !text.contains('{')) {
+            let others: Vec<&str> = english.iter().filter(|(other, t)| *t == text && !by_id(other)).map(|(other, _)| other.as_str()).collect();
             if !others.is_empty() {
                 shared.entry(text.as_str()).or_insert((id.as_str(), others));
             }
@@ -1966,13 +2042,9 @@ mod tests {
         assert!(shared.len() > 40, "{}", shared.len());
         for catalog in LOCALES {
             let locale = Locale::new(catalog);
-            for (text, (weld_id, others)) in &shared {
+            for (text, (read_id, others)) in &shared {
                 let label = locale.label(text);
-                assert!(
-                    others.iter().any(|other| locale.text(other) == label),
-                    "{}: {text:?} reads {label:?}, the weld panel's {weld_id}",
-                    catalog.id
-                );
+                assert!(others.iter().any(|other| locale.text(other) == label), "{}: {text:?} reads {label:?}, the panel's {read_id}", catalog.id);
             }
         }
         let japanese = Locale::for_language("ja");

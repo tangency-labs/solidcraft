@@ -13,6 +13,7 @@ use crate::SolveApp;
 use crate::ui_kit;
 use crate::viewport::Proj;
 use solidcraft_engine::cmd::{PreparedTrace, TracePlacement};
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{blob::Blob, canvas::Canvas};
 use solidcraft_theme::Tokens;
 use std::sync::{Arc, Mutex, mpsc};
@@ -22,6 +23,7 @@ use std::sync::{Arc, Mutex, mpsc};
 pub(crate) struct TraceState {
     pub tolerances: Vec<f64>,
     pub active: Option<usize>,
+    independent_tolerances: bool,
     confirmed: Vec<[f64; 2]>,
     picks: Vec<TracePick>,
     next_pick: u64,
@@ -37,6 +39,7 @@ impl Default for TraceState {
         Self {
             tolerances: Vec::new(),
             active: None,
+            independent_tolerances: false,
             confirmed: Vec::new(),
             picks: Vec::new(),
             next_pick: 0,
@@ -77,7 +80,8 @@ struct SelectionRequest {
     picks: Vec<TracePick>,
     active: Option<usize>,
     resolution: u32,
-    shared_tolerance: f64,
+    added_tolerance: f64,
+    independent_tolerances: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -236,6 +240,8 @@ fn selection_key(panel: &crate::browser::CanvasPanel, c: &Canvas, frame: Option<
     }
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     base.hash(&mut hash);
+    added_tolerance(panel).to_bits().hash(&mut hash);
+    panel.trace_state.independent_tolerances.hash(&mut hash);
     for pick in &panel.trace_state.picks {
         pick.serial.hash(&mut hash);
         pick.toggle.hash(&mut hash);
@@ -249,7 +255,8 @@ fn selection_key(panel: &crate::browser::CanvasPanel, c: &Canvas, frame: Option<
 
 fn compute_selection(request: SelectionRequest) -> TraceResult {
     let started = web_time::Instant::now();
-    let SelectionRequest { canvas, frame, regions, prepared, old, picks, mut active, resolution, shared_tolerance } = request;
+    let SelectionRequest { canvas, frame, regions, prepared, old, picks, mut active, resolution, added_tolerance, independent_tolerances } = request;
+    let mut next_tolerance = added_tolerance;
     // Accepted regions retain their identity even if later tolerance changes make masks overlap.
     let confirmed = regions.iter().map(|region| region.0).collect();
     let mut result = compute_trace(canvas.clone(), frame, regions.clone(), prepared, old, confirmed, resolution);
@@ -303,7 +310,10 @@ fn compute_selection(request: SelectionRequest) -> TraceResult {
                 active = Some(index);
             }
         } else if selected.len() < MAX_TRACE_POINTS {
-            selected.push((pick.point, shared_tolerance, mask, None));
+            selected.push((pick.point, next_tolerance, mask, None));
+            if independent_tolerances {
+                next_tolerance = 20.0;
+            }
             active = Some(selected.len() - 1);
         } else {
             result.limit_reached = true;
@@ -321,7 +331,7 @@ fn compute_selection(request: SelectionRequest) -> TraceResult {
             if mask.tolerance == tolerance {
                 mask
             } else {
-                // Pick identity uses the reference tolerance; the preview uses the shared setting.
+                // Pick identity uses the reference tolerance, the preview uses the region's value.
                 RegionMask {
                     seed: mask.seed,
                     tolerance,
@@ -353,6 +363,7 @@ fn apply_selection(
     panel.points = selection.regions.iter().map(|region| region.0).collect();
     panel.trace_state.tolerances = selection.regions.iter().map(|region| region.1).collect();
     panel.trace_state.active = active;
+    load_active_tolerance(panel);
 
     panel.picked_both = !panel.points.is_empty();
     panel.trace_state.picks.clear();
@@ -490,7 +501,8 @@ fn update_trace(app: &SolveApp, ctx: &egui::Context, panel: &mut crate::browser:
         picks: panel.trace_state.picks.clone(),
         active: panel.trace_state.active,
         resolution,
-        shared_tolerance: finite_tolerance(panel.tolerance),
+        added_tolerance: added_tolerance(panel),
+        independent_tolerances: panel.trace_state.independent_tolerances,
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -640,7 +652,7 @@ fn update_overlay(ctx: &egui::Context, panel: &crate::browser::CanvasPanel, cach
 }
 
 /// Same image quad for every renderer; the active mask wins overlaps without accumulating alpha.
-pub(crate) fn trace_overlay(app: &SolveApp, canvas: u64) -> Option<crate::gpu::GpuImage> {
+pub(crate) fn trace_overlay(app: &SolveApp, canvas: ObjectId) -> Option<crate::gpu::GpuImage> {
     let panel = app.tree.canvas_panel.as_ref().filter(|p| p.trace && p.canvas == canvas && !p.points.is_empty())?;
     let c = app.session.doc.canvases.iter().find(|c| c.id == canvas && c.visible && c.opacity > 0.0)?;
     let mut cache = panel.trace_state.preview.lock().ok()?;
@@ -678,6 +690,8 @@ fn overlay_image(app: &SolveApp, c: &Canvas, overlay: &TraceOverlay) -> Option<c
         corners,
         opacity: 1.0,
         region: None,
+        moved_by: Vec::new(),
+        tiled: false,
     })
 }
 
@@ -793,15 +807,25 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             if m.trace {
                 ui.add_enabled_ui(!busy, |ui| {
                     sync_trace_regions(&mut m);
-                    store_shared_tolerance(&mut m);
+                    store_tolerance(&mut m);
                     trace_rows(ui, &mut m, trace_height);
                     let wheel_enabled = app.preferences.trace_tolerance_wheel;
                     if ui_kit::checkbox_row(ui, "trace_tolerance_wheel", tr!("browser.trace_tolerance_wheel_option"), wheel_enabled) {
                         app.preferences.trace_tolerance_wheel = !wheel_enabled;
                         reset_wheel(&mut m);
                     }
-                    ui_kit::row(ui, tr!("browser.trace_tolerance"), |ui| ui_kit::slider(ui, &mut m.tolerance, 0.0..=100.0, Default::default()));
-                    store_shared_tolerance(&mut m);
+                    if ui_kit::checkbox_row(ui, "trace_independent", tr!("browser.trace_independent"), m.trace_state.independent_tolerances) {
+                        m.trace_state.independent_tolerances = !m.trace_state.independent_tolerances;
+                        reset_wheel(&mut m);
+                    }
+                    let label = match m.trace_state.active {
+                        Some(i) if m.trace_state.independent_tolerances => {
+                            tr!("browser.trace_active_tolerance", number = &(i + 1).to_string()).to_string()
+                        }
+                        _ => tr!("browser.trace_tolerance").to_string(),
+                    };
+                    ui_kit::row(ui, &label, |ui| ui_kit::slider(ui, &mut m.tolerance, 0.0..=100.0, Default::default()));
+                    store_tolerance(&mut m);
                 });
             } else if picks {
                 ui_kit::text(ui, solidcraft_ui_text::tr_by_id(hint(&m)), ui_kit::Text::Note("calibrate_hint"));
@@ -861,13 +885,28 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                 if ui_kit::checkbox_row(ui, "canvas_follow_frame", tr!("browser.canvas_follow_frame"), false) {
                     follow = Some(true);
                 }
-                let (mut x, mut y, mut w, mut ang, mut op, mut flip) = (c.center.x, c.center.y, c.width, c.angle.to_degrees(), c.opacity, c.flip);
+                let (mut x, mut y, mut w, mut h, mut ang, mut op, mut flip) =
+                    (c.center.x, c.center.y, c.width, c.height(), c.angle.to_degrees(), c.opacity, c.flip);
                 let mut changed = false;
+                let mut height_changed = false;
+                let mut reset_height = false;
                 changed |=
                     ui_kit::row(ui, solidcraft_ui_text::tr_label("Center X"), |ui| ui_kit::length_field(ui, &mut x, &units, decimals)).changed();
                 changed |=
                     ui_kit::row(ui, solidcraft_ui_text::tr_label("Center Y"), |ui| ui_kit::length_field(ui, &mut y, &units, decimals)).changed();
                 changed |= ui_kit::row(ui, solidcraft_ui_text::tr_label("Width"), |ui| ui_kit::length_field(ui, &mut w, &units, decimals)).changed();
+                ui_kit::row(ui, solidcraft_ui_text::tr_label("Height"), |ui| {
+                    ui.horizontal(|ui| {
+                        if ui_kit::length_field(ui, &mut h, &units, decimals).changed() {
+                            changed = true;
+                            height_changed = true;
+                        }
+                        if c.height.is_some() && ui_kit::button(ui, solidcraft_ui_text::tr_label("Reset"), ui_kit::Button::Small).clicked() {
+                            changed = true;
+                            reset_height = true;
+                        }
+                    });
+                });
                 changed |= ui_kit::row(ui, solidcraft_ui_text::tr_label("Angle"), |ui| ui_kit::angle_field(ui, &mut ang)).changed();
                 changed |= ui_kit::row(ui, solidcraft_ui_text::tr_label("Opacity"), |ui| ui_kit::slider(ui, &mut op, 0.0..=1.0, Default::default()))
                     .changed();
@@ -876,7 +915,13 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     changed = true;
                 }
                 if changed {
-                    edit = Some(json!({ "canvas": name, "center": [x, y], "width": w.clamp(0.01, 1e6), "angle": ang, "opacity": op, "flip": flip }));
+                    let mut p = json!({ "canvas": name, "center": [x, y], "width": w.clamp(0.01, 1e6), "angle": ang, "opacity": op, "flip": flip });
+                    if reset_height {
+                        p["height"] = Value::Null;
+                    } else if height_changed || c.height.is_some() {
+                        p["height"] = json!(h.clamp(0.01, 1e6));
+                    }
+                    edit = Some(p);
                 }
             }
         });
@@ -957,6 +1002,241 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     app.tree.canvas_panel = if closed || action == ui_kit::Action::Cancel { None } else { Some(m) };
 }
 
+/// Screen positions of the direct Edit Canvas grips: centre/move, four corner/scale grips,
+/// rotation above the top edge, opacity below the bottom edge, both flip buttons, and four
+/// edge-midpoint stretch grips. Empty for locked or anchored canvases.
+fn edit_handles(c: &solidcraft_engine::doc::canvas::Canvas, plane: &Plane, proj: &Proj) -> Vec<(crate::browser::CanvasGripKind, Pos2)> {
+    use crate::browser::CanvasGripKind;
+    if c.locked || c.anchor.is_some() {
+        return Vec::new();
+    }
+    let [bl, br, tr, tl] = c.corners();
+    let top = (tl + tr) * 0.5;
+    let bottom = (bl + br) * 0.5;
+    let outward = top - c.center;
+    let rotation = top + outward * 0.25;
+    let along = (tr - tl) * 0.12;
+    let flip_h = rotation - along;
+    let flip_v = rotation + along;
+    let opacity = (bl - outward * 0.25) + (br - bl) * c.opacity.clamp(0.0, 1.0);
+    [
+        (CanvasGripKind::Move, c.center),
+        (CanvasGripKind::Scale, bl),
+        (CanvasGripKind::Scale, br),
+        (CanvasGripKind::Scale, tr),
+        (CanvasGripKind::Scale, tl),
+        (CanvasGripKind::Rotate, rotation),
+        (CanvasGripKind::Opacity, opacity),
+        (CanvasGripKind::FlipH, flip_h),
+        (CanvasGripKind::FlipV, flip_v),
+        (CanvasGripKind::StretchX, (br + tr) * 0.5),
+        (CanvasGripKind::StretchX, (bl + tl) * 0.5),
+        (CanvasGripKind::StretchY, top),
+        (CanvasGripKind::StretchY, bottom),
+    ]
+    .into_iter()
+    .filter_map(|(kind, point)| proj.to_screen(plane.to_world(point)).map(|screen| (kind, screen)))
+    .collect()
+}
+
+/// Whether a calibration marker or Edit Canvas grip owns the pointer.
+pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, screen: Pos2) -> bool {
+    if app.tool.is_some() {
+        return false;
+    }
+    let Some(panel) = app.tree.canvas_panel.as_ref() else { return false };
+    let doc = &app.session.doc;
+    let Some(c) = doc.canvases.iter().find(|c| c.id == panel.canvas) else { return false };
+    if panel.dragging.is_some() || (panel.edit_drag.is_some() && !c.locked && c.anchor.is_none()) {
+        return true;
+    }
+    let (vals, _) = doc.param_values();
+    let Ok(plane) = doc.canvas_plane(&vals, c, &app.session.model.state()) else { return false };
+    if panel.picks_points() {
+        [panel.a, panel.b]
+            .into_iter()
+            .any(|point| proj.to_screen(plane.to_world(Vec2::new(point[0], point[1]))).is_some_and(|p| (p - screen).length_sq() <= 144.0))
+    } else if !panel.trace {
+        !c.locked && c.anchor.is_none() && edit_handles(c, &plane, proj).into_iter().any(|(_, p)| (p - screen).length_sq() <= 144.0)
+    } else {
+        false
+    }
+}
+
+/// Start or continue dragging a calibration marker or direct-edit grip.
+pub(crate) fn drag(app: &mut SolveApp, proj: &Proj, screen: Option<Pos2>, pressed: bool, down: bool) -> bool {
+    if app.tool.is_some() {
+        return false;
+    }
+    let Some(mut panel) = app.tree.canvas_panel.clone() else { return false };
+    if panel.trace {
+        return false;
+    }
+    if !down {
+        let owned = panel.dragging.take().is_some() || panel.edit_drag.take().is_some();
+        if owned {
+            panel.depth = app.session.undo.len();
+        }
+        app.tree.canvas_panel = Some(panel);
+        return owned;
+    }
+    let doc = &app.session.doc;
+    let Some(c) = doc.canvases.iter().find(|c| c.id == panel.canvas).cloned() else { return false };
+    let (vals, _) = doc.param_values();
+    let Ok(plane) = doc.canvas_plane(&vals, &c, &app.session.model.state()) else { return false };
+    let Some(screen) = screen else { return panel.dragging.is_some() || panel.edit_drag.is_some() };
+
+    if panel.picks_points() {
+        if pressed && panel.dragging.is_none() {
+            panel.dragging = [panel.a, panel.b]
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, point)| {
+                    let marker = proj.to_screen(plane.to_world(Vec2::new(point[0], point[1])))?;
+                    Some(((marker - screen).length_sq(), i as u8))
+                })
+                .filter(|(d2, _)| *d2 <= 144.0)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, i)| i);
+        }
+        let Some(index) = panel.dragging else { return false };
+        let (origin, direction) = proj.ray(screen);
+        if let Some(world) = plane.intersect_ray(origin, direction) {
+            let local = plane.to_local(world);
+            if on_image(c.corners(), local) {
+                let point = [local.x, local.y];
+                if index == 0 {
+                    panel.a = point;
+                } else {
+                    panel.b = point;
+                }
+                panel.next = 1 - index;
+            }
+        }
+        app.tree.canvas_panel = Some(panel);
+        return true;
+    }
+
+    if c.locked || c.anchor.is_some() {
+        if panel.edit_drag.take().is_some() {
+            app.tree.canvas_panel = Some(panel);
+        }
+        return false;
+    }
+
+    use crate::browser::CanvasGripKind;
+    let (origin, direction) = proj.ray(screen);
+    let Some(world) = plane.intersect_ray(origin, direction) else { return panel.edit_drag.is_some() };
+    let local = plane.to_local(world);
+    if pressed && panel.edit_drag.is_none() {
+        let kind = edit_handles(&c, &plane, proj)
+            .into_iter()
+            .filter_map(|(kind, marker)| {
+                let d2 = (marker - screen).length_sq();
+                (d2 <= 144.0).then_some((d2, kind))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, kind)| kind);
+        if let Some(kind) = kind {
+            if matches!(kind, CanvasGripKind::FlipH | CanvasGripKind::FlipV) {
+                let mut params = json!({"canvas": c.id, "flip": !c.flip});
+                if kind == CanvasGripKind::FlipV {
+                    params["angle"] = json!(c.angle.to_degrees() + 180.0);
+                }
+                panel.edit_drag = Some(crate::browser::CanvasEditDrag {
+                    kind,
+                    depth: app.session.undo.len(),
+                    pointer: [local.x, local.y],
+                    center: [c.center.x, c.center.y],
+                    width: c.width,
+                    height: c.height(),
+                    angle: c.angle,
+                });
+                app.tree.canvas_panel = Some(panel);
+                let _ = app.run("canvas.edit", params);
+                return true;
+            }
+            panel.edit_drag = Some(crate::browser::CanvasEditDrag {
+                kind,
+                depth: app.session.undo.len(),
+                pointer: [local.x, local.y],
+                center: [c.center.x, c.center.y],
+                width: c.width,
+                height: c.height(),
+                angle: c.angle,
+            });
+        }
+    }
+    let Some(drag) = panel.edit_drag.as_ref() else { return false };
+    let start = Vec2::new(drag.pointer[0], drag.pointer[1]);
+    let centre = Vec2::new(drag.center[0], drag.center[1]);
+    let mut params = json!({"canvas": c.id});
+    match drag.kind {
+        CanvasGripKind::Move => {
+            let next = centre + (local - start);
+            params["center"] = json!([next.x, next.y]);
+        }
+        CanvasGripKind::Scale => {
+            let before = start.dist(centre);
+            let after = local.dist(centre);
+            if before > 1e-9 && after.is_finite() {
+                params["width"] = json!((drag.width * after / before).clamp(1e-6, 1e7));
+                if c.height.is_some() {
+                    params["height"] = json!((drag.height * after / before).clamp(1e-6, 1e7));
+                }
+            }
+        }
+        CanvasGripKind::Rotate => {
+            if let Some(turn) = solidcraft_kernel::affine::counterclockwise_sweep(centre, start, local) {
+                let signed = if turn > std::f64::consts::PI { turn - std::f64::consts::TAU } else { turn };
+                params["angle"] = json!((drag.angle + signed).to_degrees());
+            }
+        }
+        CanvasGripKind::Opacity => {
+            let (sin, cos) = cad_geom::det::sin_cos(drag.angle);
+            let sign = if c.flip { -1.0 } else { 1.0 };
+            let along = solidcraft_kernel::affine::distance_along(
+                [drag.center[0], drag.center[1], 0.0],
+                [cos * sign, sin * sign, 0.0],
+                [local.x, local.y, 0.0],
+            );
+            params["opacity"] = json!((along / drag.width + 0.5).clamp(0.0, 1.0));
+        }
+        CanvasGripKind::FlipH | CanvasGripKind::FlipV => return true,
+        CanvasGripKind::StretchX => {
+            let (sin, cos) = cad_geom::det::sin_cos(drag.angle);
+            let origin = [drag.center[0], drag.center[1], 0.0];
+            let axis = [cos, sin, 0.0];
+            let before = solidcraft_kernel::affine::distance_along(origin, axis, [drag.pointer[0], drag.pointer[1], 0.0]).abs();
+            let after = solidcraft_kernel::affine::distance_along(origin, axis, [local.x, local.y, 0.0]).abs();
+            if before > 1e-9 && after.is_finite() {
+                params["width"] = json!((drag.width * after / before).clamp(1e-6, 1e7));
+                if c.height.is_none() {
+                    params["height"] = json!(drag.height.clamp(1e-6, 1e7));
+                }
+            }
+        }
+        CanvasGripKind::StretchY => {
+            let (sin, cos) = cad_geom::det::sin_cos(drag.angle);
+            let origin = [drag.center[0], drag.center[1], 0.0];
+            let axis = [-sin, cos, 0.0];
+            let before = solidcraft_kernel::affine::distance_along(origin, axis, [drag.pointer[0], drag.pointer[1], 0.0]).abs();
+            let after = solidcraft_kernel::affine::distance_along(origin, axis, [local.x, local.y, 0.0]).abs();
+            if before > 1e-9 && after.is_finite() {
+                params["height"] = json!((drag.height * after / before).clamp(1e-6, 1e7));
+            }
+        }
+    }
+    let depth = drag.depth;
+    app.tree.canvas_panel = Some(panel);
+    if app.run("canvas.edit", params).is_ok() && app.session.undo.len() > depth + 1 {
+        let keep = app.session.undo.get(depth).cloned();
+        app.session.undo.truncate(depth);
+        app.session.undo.extend(keep);
+    }
+    true
+}
+
 /// The most regions one trace takes: the most points `canvas.to_sketch` accepts in `at`.
 const MAX_TRACE_POINTS: usize = 64;
 
@@ -975,16 +1255,39 @@ fn store_shared_tolerance(panel: &mut crate::browser::CanvasPanel) {
     panel.trace_state.tolerances.fill(panel.tolerance);
 }
 
-fn trace_params(panel: &mut crate::browser::CanvasPanel, canvas: u64) -> Value {
+fn added_tolerance(panel: &crate::browser::CanvasPanel) -> f64 {
+    if panel.trace_state.independent_tolerances && !panel.points.is_empty() { 20.0 } else { finite_tolerance(panel.tolerance) }
+}
+
+fn load_active_tolerance(panel: &mut crate::browser::CanvasPanel) {
+    if panel.trace_state.independent_tolerances {
+        let state = &panel.trace_state;
+        panel.tolerance = state.active.and_then(|i| state.tolerances.get(i)).copied().map_or(20.0, finite_tolerance);
+    }
+}
+
+fn store_tolerance(panel: &mut crate::browser::CanvasPanel) {
+    if !panel.trace_state.independent_tolerances {
+        store_shared_tolerance(panel);
+        return;
+    }
+    panel.tolerance = finite_tolerance(panel.tolerance);
+    let state = &mut panel.trace_state;
+    if let Some(value) = state.active.and_then(|i| state.tolerances.get_mut(i)) {
+        *value = panel.tolerance;
+    }
+}
+
+fn trace_params(panel: &mut crate::browser::CanvasPanel, canvas: ObjectId) -> Value {
     sync_trace_regions(panel);
-    store_shared_tolerance(panel);
+    store_tolerance(panel);
     let regions: Vec<_> =
         panel.points.iter().zip(&panel.trace_state.tolerances).map(|(at, tolerance)| json!({ "at": at, "tolerance": tolerance })).collect();
     json!({ "canvas": canvas, "regions": regions, "resolution": panel.trace_state.resolution })
 }
 
 fn activate_region(panel: &mut crate::browser::CanvasPanel, index: usize) {
-    store_shared_tolerance(panel);
+    store_tolerance(panel);
     if panel.trace_state.tolerances.get(index).is_some() {
         activate(panel, index);
     }
@@ -995,12 +1298,13 @@ fn activate(panel: &mut crate::browser::CanvasPanel, i: usize) {
     if i < panel.points.len() {
         panel.trace_state.focus_revision = panel.trace_state.focus_revision.wrapping_add(1);
         panel.trace_state.active = Some(i);
+        load_active_tolerance(panel);
     }
 }
 
 fn remove_region(panel: &mut crate::browser::CanvasPanel, i: usize) {
     sync_trace_regions(panel);
-    store_shared_tolerance(panel);
+    store_tolerance(panel);
     if i >= panel.points.len() {
         return;
     }
@@ -1012,6 +1316,7 @@ fn remove_region(panel: &mut crate::browser::CanvasPanel, i: usize) {
     panel.picked_both = !panel.points.is_empty();
     if panel.points.is_empty() {
         panel.trace_state.active = None;
+        load_active_tolerance(panel);
     } else {
         let active = panel.trace_state.active.unwrap_or(0);
         activate(panel, if active > i { active - 1 } else { active.min(panel.points.len() - 1) });
@@ -1096,7 +1401,7 @@ fn trace_rows(ui: &mut egui::Ui, panel: &mut crate::browser::CanvasPanel, availa
                 + t.space_4 * 2.0
         })
         .fold(0.0_f32, f32::max);
-    // The list gets the workspace height left after the fixed chrome, hint, status and slider.
+    // Reserve room for both options and the slider.
     let reserved = t.form_header_height
         + t.form_footer_height
         + t.space_24 * 2.0
@@ -1104,8 +1409,8 @@ fn trace_rows(ui: &mut egui::Ui, panel: &mut crate::browser::CanvasPanel, availa
         + status_height
         + performance_height
         + warning.rect.height()
-        + t.control_height * 2.0
-        + t.form_gap_y * 6.0;
+        + t.control_height * 4.0
+        + t.form_gap_y * 8.0;
     let list_height = (available_height.min(ui.ctx().content_rect().height()) - reserved).max(t.control_height);
     let colors = region_colors(panel.points.len(), panel.trace_state.active);
     let mut selected = None;
@@ -1358,12 +1663,15 @@ fn step_tolerance(panel: &mut crate::browser::CanvasPanel, notches: f64) {
         let base = finite_tolerance(panel.tolerance);
         *tolerance = (base + steps / 100.0).clamp(0.0, 100.0);
         panel.tolerance = *tolerance;
-        store_shared_tolerance(panel);
+        store_tolerance(panel);
     }
 }
 
 /// A viewport click while Calibrate is open: set Point A or B on the image (#9108).
 pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool, allow_toggle: bool) -> bool {
+    if app.tool.is_some() {
+        return false;
+    }
     let Some(mut panel) = app.tree.canvas_panel.clone() else {
         return false;
     };
@@ -1380,7 +1688,7 @@ pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool, al
     let Some((plane, point)) = canvas_point(app, &c, proj, screen, panel.trace) else { return false };
     if panel.trace {
         sync_trace_regions(&mut panel);
-        store_shared_tolerance(&mut panel);
+        store_tolerance(&mut panel);
         if add {
             if panel.trace_state.picks.len() >= MAX_TRACE_POINTS {
                 app.set_status(tr!("browser.trace_preview_loading"), false);
@@ -1426,13 +1734,9 @@ pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool, al
 /// Markers for the two calibration or straightening points on the image. Straighten also draws
 /// the line A–B; while it waits for Point B, the line follows the pointer from Point A (#11989).
 pub(crate) fn paint_marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    let Some(panel) = app.tree.canvas_panel.as_ref().filter(|p| p.picks_points() || p.trace) else {
-        return;
-    };
+    let Some(panel) = app.tree.canvas_panel.as_ref() else { return };
     let doc = &app.session.doc;
-    let Some(c) = doc.canvases.iter().find(|c| c.id == panel.canvas) else {
-        return;
-    };
+    let Some(c) = doc.canvases.iter().find(|c| c.id == panel.canvas) else { return };
     let (vals, _) = doc.param_values();
     let state = app.session.model.state();
     let anchored_plane = c.anchor.as_ref().filter(|_| panel.trace).and_then(|a| state.sketch(a.sketch).map(|sk| sk.plane));
@@ -1440,6 +1744,62 @@ pub(crate) fn paint_marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) 
         return;
     };
     let t = Tokens::get();
+    if !panel.picks_points() && !panel.trace {
+        use crate::browser::CanvasGripKind;
+        if c.locked || c.anchor.is_some() {
+            return;
+        }
+        let screens = c.corners().map(|point| proj.to_screen(plane.to_world(point)));
+        if let [Some(bl), Some(br), Some(tr), Some(tl)] = screens {
+            let outline = Stroke::new(1.5, t.sel_edge);
+            painter.line_segment([bl, br], outline);
+            painter.line_segment([br, tr], outline);
+            painter.line_segment([tr, tl], outline);
+            painter.line_segment([tl, bl], outline);
+            for point in [bl, br, tr, tl] {
+                painter.rect_filled(egui::Rect::from_center_size(point, vec2(9.0, 9.0)), 1.0, t.manipulator);
+            }
+        }
+        for (kind, point) in edit_handles(c, &plane, proj) {
+            match kind {
+                CanvasGripKind::Move => {
+                    painter.circle_stroke(point, 8.0, Stroke::new(2.0, t.manipulator));
+                    painter.line_segment([point - vec2(6.0, 0.0), point + vec2(6.0, 0.0)], Stroke::new(1.5, t.manipulator));
+                    painter.line_segment([point - vec2(0.0, 6.0), point + vec2(0.0, 6.0)], Stroke::new(1.5, t.manipulator));
+                }
+                CanvasGripKind::Scale => {}
+                CanvasGripKind::Rotate => {
+                    painter.circle_stroke(point, 7.0, Stroke::new(2.0, t.accent));
+                    painter.text(point + vec2(10.0, -8.0), egui::Align2::LEFT_BOTTOM, "↻", egui::FontId::proportional(t.font_body), t.accent);
+                }
+                CanvasGripKind::Opacity => {
+                    painter.circle_filled(point, 6.0, t.accent);
+                    painter.text(
+                        point + vec2(9.0, 10.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("{:.0}%", c.opacity * 100.0),
+                        egui::FontId::proportional(t.font_body),
+                        t.text,
+                    );
+                }
+                CanvasGripKind::FlipH | CanvasGripKind::FlipV => {
+                    painter.circle_filled(point, 9.0, t.manipulator);
+                    painter.circle_stroke(point, 9.0, Stroke::new(1.5, t.text));
+                    painter.text(
+                        point,
+                        egui::Align2::CENTER_CENTER,
+                        if kind == CanvasGripKind::FlipH { "↔" } else { "↕" },
+                        egui::FontId::proportional(t.font_body),
+                        t.text,
+                    );
+                }
+                CanvasGripKind::StretchX | CanvasGripKind::StretchY => {
+                    painter.rect_filled(egui::Rect::from_center_size(point, vec2(7.0, 7.0)), 1.0, t.sel_edge);
+                }
+            }
+        }
+        return;
+    }
     if panel.straighten {
         let a = proj.to_screen(plane.to_world(Vec2::new(panel.a[0], panel.a[1])));
         let b = if panel.next == 1 {
@@ -1450,6 +1810,21 @@ pub(crate) fn paint_marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) 
         };
         if let (Some(a), Some(b)) = (a, b) {
             painter.line_segment([a, b], Stroke::new(1.5, t.accent));
+        }
+    } else if !panel.trace {
+        let screens = [panel.a, panel.b].map(|point| proj.to_screen(plane.to_world(Vec2::new(point[0], point[1]))));
+        if let [Some(a), Some(b)] = screens {
+            painter.line_segment([a, b], Stroke::new(1.5, t.sel_edge));
+            let measured = Vec2::new(panel.a[0], panel.a[1]).dist(Vec2::new(panel.b[0], panel.b[1]));
+            if measured.is_finite() && measured > 1e-9 {
+                painter.text(
+                    a + (b - a) * 0.5 + vec2(0.0, -10.0),
+                    egui::Align2::CENTER_BOTTOM,
+                    crate::canvas::format_len(doc, measured),
+                    egui::FontId::proportional(t.font_body),
+                    t.text,
+                );
+            }
         }
     }
     if panel.trace {
@@ -1477,8 +1852,7 @@ pub(crate) fn paint_marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) 
             continue;
         };
         let active = panel.next as usize == i;
-        let stroke = Stroke::new(if active { 2.0 } else { 1.5 }, if active { t.accent } else { t.sel_edge });
-        painter.circle_stroke(screen, 7.0, stroke);
+        painter.circle_stroke(screen, 7.0, Stroke::new(if active { 2.0 } else { 1.5 }, if active { t.accent } else { t.sel_edge }));
         painter.circle_filled(screen, 2.5, if active { t.accent } else { t.sel_vertex });
         let label = if i == 0 { "A" } else { "B" };
         painter.text(
@@ -1508,7 +1882,9 @@ mod tests {
     use serde_json::json;
     use solidcraft_engine::geom::prelude::*;
 
-    fn canvas(h: &mut crate::scenario::Harness) -> u64 {
+    use super::ObjectId;
+
+    fn canvas(h: &mut crate::scenario::Harness) -> ObjectId {
         let mut image = image::RgbaImage::from_pixel(400, 200, image::Rgba([255, 255, 255, 255]));
         for (cx, cy, color) in [(100, 100, [200, 0, 0, 255]), (300, 100, [0, 0, 200, 255]), (200, 50, [0, 200, 0, 255])] {
             for y in cy - 10..=cy + 10 {
@@ -1520,13 +1896,13 @@ mod tests {
         let mut png = std::io::Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png).unwrap();
         let data = crate::scenario::image_file(png.get_ref());
-        h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap()
+        ObjectId::from_json(&h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"]).unwrap()
     }
 
     #[test]
     fn trace_preview_updates_keep_the_following_controls_in_place() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         panel.points = vec![[1.0, 1.0]];
         panel.trace_state.tolerances = vec![20.0];
         super::activate(&mut panel, 0);
@@ -1548,7 +1924,7 @@ mod tests {
     #[test]
     fn trace_list_grows_then_scrolls_without_widening_or_staggering_actions() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         let mut heights = Vec::new();
         for count in [3, 4, 5, 20] {
             panel.points = vec![[1.0, 1.0]; count];
@@ -1617,7 +1993,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.preferences.language = "fr".into();
         let _language = h.app.prepare_text(&h.ctx);
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 0);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::NIL);
         panel.points = vec![[0.0, 0.0]; 5];
         panel.trace_state.tolerances = vec![20.0; 5];
         let mut baseline: Option<egui::Rect> = None;
@@ -1819,7 +2195,7 @@ mod tests {
         let images = crate::ref_images::gpu_images(&h.app);
         assert_eq!(images.len(), 4, "each occurrence needs its picture followed by its overlay");
         for pair in images.as_chunks::<2>().0 {
-            assert_eq!(pair[0].id, c.id);
+            assert_eq!(pair[0].id, crate::ref_images::gpu_key(c.id));
             assert_eq!(pair[1].id, u64::MAX);
             assert_eq!(pair[0].corners, pair[1].corners);
         }
@@ -1925,9 +2301,133 @@ mod tests {
     }
 
     #[test]
+    fn trace_wheel_changes_only_the_active_region_and_restarts_at_a_fine_step() {
+        let h = crate::scenario::Harness::new();
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
+        panel.points = vec![[0.0, 0.0], [1.0, 1.0]];
+        panel.trace_state.tolerances = vec![12.0, 27.0];
+        panel.trace_state.independent_tolerances = true;
+        super::activate(&mut panel, 1);
+        super::accelerated_tolerance(&mut panel, 1.0, 1.0);
+        super::step_tolerance(&mut panel, 0.75);
+        assert!((panel.tolerance - 27.01).abs() < 1e-12);
+        assert_eq!(panel.trace_state.tolerances[0], 12.0);
+        super::activate_region(&mut panel, 0);
+        super::accelerated_tolerance(&mut panel, 1.0, 1.01);
+        super::step_tolerance(&mut panel, 0.25);
+        assert!((panel.tolerance - 12.01).abs() < 1e-12);
+        assert!((panel.trace_state.tolerances[1] - 27.01).abs() < 1e-12);
+    }
+
+    #[test]
+    fn trace_independent_values_follow_rows_and_command() {
+        let h = crate::scenario::Harness::new();
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(7));
+        assert!(!panel.trace_state.independent_tolerances);
+        panel.points = vec![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
+        super::sync_trace_regions(&mut panel);
+        panel.trace_state.independent_tolerances = true;
+        panel.tolerance = 35.0;
+        super::activate_region(&mut panel, 0);
+        assert_eq!(panel.tolerance, 20.0);
+        panel.tolerance = 7.0;
+        super::activate_region(&mut panel, 1);
+        assert_eq!(panel.trace_state.tolerances, vec![7.0, 20.0, 35.0]);
+        super::remove_region(&mut panel, 1);
+        assert_eq!(panel.tolerance, 35.0);
+        let params = super::trace_params(&mut panel, ObjectId::numbered(7));
+        assert_eq!(params["regions"], json!([{"at":[1.0,2.0],"tolerance":7.0},{"at":[5.0,6.0],"tolerance":35.0}]));
+        assert!(params.get("tolerance").is_none());
+        panel.tolerance = f64::NAN;
+        super::activate_region(&mut panel, usize::MAX);
+        assert_eq!(panel.trace_state.tolerances, vec![7.0, 20.0]);
+        super::remove_region(&mut panel, 1);
+        assert_eq!(panel.tolerance, 7.0);
+        super::remove_region(&mut panel, 0);
+        assert!(panel.trace_state.active.is_none());
+        assert_eq!(panel.tolerance, 20.0);
+    }
+
+    #[test]
+    fn trace_independent_additions_and_removal_keep_sibling_values() {
+        let mut h = crate::scenario::Harness::new();
+        let c = colored_canvas(&mut h);
+        let first = trace_point(&c, 20.0, 20.0);
+        let second = trace_point(&c, 60.0, 20.0);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
+        panel.trace_state.independent_tolerances = true;
+        panel.points = vec![first];
+        panel.trace_state.tolerances = vec![7.0];
+        super::activate(&mut panel, 0);
+        pending_pick(&mut panel, &c, second, true);
+        h.app.tree.canvas_panel = Some(panel);
+        finish_selection(&mut h);
+        let panel = h.app.tree.canvas_panel.as_mut().unwrap();
+        assert_eq!(panel.trace_state.tolerances, vec![7.0, 20.0]);
+        assert_eq!(panel.trace_state.active, Some(1));
+        assert_eq!(panel.tolerance, 20.0);
+        panel.tolerance = 32.0;
+        super::store_tolerance(panel);
+        pending_pick(panel, &c, second, true);
+        finish_selection(&mut h);
+        let panel = h.app.tree.canvas_panel.as_ref().unwrap();
+        assert_eq!(panel.points, vec![first]);
+        assert_eq!(panel.trace_state.tolerances, vec![7.0]);
+        assert_eq!(panel.tolerance, 7.0);
+    }
+
+    #[test]
+    fn trace_card_switches_between_shared_and_independent_tolerances() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.home.open = false;
+        let c = colored_canvas(&mut h);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
+        panel.points = vec![trace_point(&c, 20.0, 20.0), trace_point(&c, 60.0, 20.0)];
+        panel.picked_both = true;
+        panel.tolerance = 12.0;
+        h.app.tree.canvas_panel = Some(panel);
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.frames(6);
+        let toggle = json!({"click":{"handle":"sketch_palette:toggle:trace_independent"}});
+        assert!(h.widget("Tolerance").is_some());
+        h.step(&toggle).unwrap();
+        h.frames(2);
+        assert!(h.widget("Tolerance — Region 2").is_some());
+        let track = crate::scenario::rect_of("dialog:slider_track:Tolerance — Region 2").unwrap();
+        let start = egui::pos2(track.left() + track.width() * 0.12, track.center().y);
+        let end = egui::pos2(track.left() + track.width() * 0.65, track.center().y);
+        h.frame_with(vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ]);
+        h.frame_with(vec![egui::Event::PointerMoved(end)]);
+        h.frame_with(vec![egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }]);
+        h.frames(2);
+        let edited = h.app.tree.canvas_panel.as_ref().unwrap().tolerance;
+        assert!(edited > 50.0);
+        h.step(&json!({"widget":"Region 1"})).unwrap();
+        h.frames(2);
+        let panel = h.app.tree.canvas_panel.as_ref().unwrap();
+        assert_eq!(panel.tolerance, 12.0);
+        assert_eq!(panel.trace_state.tolerances, vec![12.0, edited]);
+        assert!(h.widget("Tolerance — Region 1").is_some());
+        h.step(&toggle).unwrap();
+        h.frames(2);
+        let panel = h.app.tree.canvas_panel.as_ref().unwrap();
+        assert_eq!(panel.trace_state.tolerances, vec![12.0, 12.0]);
+        assert!(h.widget("Tolerance").is_some());
+    }
+
+    #[test]
     fn trace_region_shared_tolerance_survives_row_selection_and_removal() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(7));
         panel.points = vec![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
         panel.picked_both = true;
         super::sync_trace_regions(&mut panel);
@@ -1956,12 +2456,12 @@ mod tests {
     #[test]
     fn trace_region_command_carries_the_shared_tolerance_for_every_region() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(7));
         panel.points = vec![[1.0, 2.0], [3.0, 4.0]];
         panel.trace_state.tolerances = vec![8.0, 25.0];
         panel.trace_state.active = Some(1);
         panel.tolerance = 40.0;
-        let params = super::trace_params(&mut panel, 7);
+        let params = super::trace_params(&mut panel, ObjectId::numbered(7));
         assert_eq!(
             params,
             json!({"canvas":7,"resolution":super::PreparedTrace::DEFAULT_RESOLUTION,"regions":[
@@ -1978,7 +2478,7 @@ mod tests {
     #[test]
     fn trace_region_shared_tolerance_clamps_and_ignores_invalid_rows() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(7));
         panel.points = vec![[1.0, 2.0], [3.0, 4.0]];
         super::sync_trace_regions(&mut panel);
         panel.tolerance = f64::NAN;
@@ -2215,6 +2715,196 @@ mod tests {
         }
     }
 
+    /// Direct viewport manipulation: gizmo handles, corner-scaling, drag, and flip buttons.
+    #[test]
+    fn edit_canvas_viewport_gizmo_scale_and_flip_handles() {
+        use crate::browser::CanvasGripKind;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let id = canvas(&mut h);
+
+        // Open Edit Canvas
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, false));
+        h.frames(6);
+
+        let rect = h.app.viewport.rect.expect("viewport");
+        let proj = crate::viewport::projection(&h.app, rect);
+        let c = h.app.session.doc.canvases[0].clone();
+        let (vals, _) = h.app.session.doc.param_values();
+        let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
+
+        // 1. Verify all 13 edit handles exist (center, 4 corners, rotate, opacity, 2 flip buttons, 2 side stretch, top & bottom stretch).
+        let handles = super::edit_handles(&c, &plane, &proj);
+        assert_eq!(handles.len(), 13, "expected 13 edit handles: center, 4 corners, rotate, opacity, flip_h, flip_v, stretch_x x2, stretch_y x2");
+
+        let kinds: Vec<CanvasGripKind> = handles.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                CanvasGripKind::Move,
+                CanvasGripKind::Scale,
+                CanvasGripKind::Scale,
+                CanvasGripKind::Scale,
+                CanvasGripKind::Scale,
+                CanvasGripKind::Rotate,
+                CanvasGripKind::Opacity,
+                CanvasGripKind::FlipH,
+                CanvasGripKind::FlipV,
+                CanvasGripKind::StretchX,
+                CanvasGripKind::StretchX,
+                CanvasGripKind::StretchY,
+                CanvasGripKind::StretchY,
+            ]
+        );
+
+        // Bottom stretch grip and opacity handle must not overlap at default 50% opacity.
+        let opacity_screen = handles.iter().find(|(k, _)| *k == CanvasGripKind::Opacity).unwrap().1;
+        let bottom_stretch_screen = handles.iter().rev().find(|(k, _)| *k == CanvasGripKind::StretchY).unwrap().1;
+        assert!((opacity_screen - bottom_stretch_screen).length() > 1.0, "opacity and bottom stretch handles must be distinct");
+
+        // Pointer ownership over handles
+        let center_screen = handles[0].1;
+        assert!(super::owns_pointer(&h.app, &proj, center_screen), "pointer over center handle must own pointer");
+
+        // 2. Click Flip Horizontal button
+        let flip_h_screen = handles.iter().find(|(k, _)| *k == CanvasGripKind::FlipH).unwrap().1;
+        assert!(!h.app.session.doc.canvases[0].flip);
+        assert!(super::drag(&mut h.app, &proj, Some(flip_h_screen), true, true));
+        assert!(super::drag(&mut h.app, &proj, Some(flip_h_screen), false, false));
+        assert!(h.app.session.doc.canvases[0].flip, "horizontal flip handle must toggle flip to true");
+
+        // Recompute handles after flip and click again to flip back
+        let c = h.app.session.doc.canvases[0].clone();
+        let handles = super::edit_handles(&c, &plane, &proj);
+        let flip_h_screen = handles.iter().find(|(k, _)| *k == CanvasGripKind::FlipH).unwrap().1;
+        assert!(super::drag(&mut h.app, &proj, Some(flip_h_screen), true, true));
+        assert!(super::drag(&mut h.app, &proj, Some(flip_h_screen), false, false));
+        assert!(!h.app.session.doc.canvases[0].flip, "second horizontal flip click must toggle flip back to false");
+
+        // 3. Click Flip Vertical button: toggles flip and adds 180 degrees
+        let c = h.app.session.doc.canvases[0].clone();
+        let handles = super::edit_handles(&c, &plane, &proj);
+        let flip_v_screen = handles.iter().find(|(k, _)| *k == CanvasGripKind::FlipV).unwrap().1;
+        let orig_angle = h.app.session.doc.canvases[0].angle;
+        assert!(super::drag(&mut h.app, &proj, Some(flip_v_screen), true, true));
+        let flipped_c = &h.app.session.doc.canvases[0];
+        assert!(flipped_c.flip, "vertical flip must toggle flip");
+        let angle_diff = (flipped_c.angle - (orig_angle + std::f64::consts::PI)).abs();
+        assert!(angle_diff < 1e-6 || (angle_diff - 2.0 * std::f64::consts::PI).abs() < 1e-6, "vertical flip must add 180 degrees");
+
+        // Verify flip ownership is retained through pointer release
+        assert!(super::owns_pointer(&h.app, &proj, flip_v_screen), "pointer owned while flip drag active");
+        assert!(super::drag(&mut h.app, &proj, Some(flip_v_screen), false, false), "release must be owned");
+        assert!(h.app.tree.canvas_panel.as_ref().unwrap().edit_drag.is_none(), "drag cleared on release");
+    }
+
+    /// Dragging move, scale, side stretch, bottom stretch, rotate and opacity grips, plus hiding
+    /// grips on locked and anchored canvases.
+    #[test]
+    fn edit_canvas_drag_grips_and_locked_or_anchored_suppression() {
+        use crate::browser::CanvasGripKind;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let id = canvas(&mut h);
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, false));
+        h.frames(6);
+
+        let rect = h.app.viewport.rect.expect("viewport");
+        let proj = crate::viewport::projection(&h.app, rect);
+        let (vals, _) = h.app.session.doc.param_values();
+        let plane = h.app.session.doc.canvas_plane(&vals, &h.app.session.doc.canvases[0], &h.app.session.model.state()).unwrap();
+        let to_screen = |p: super::Vec2| proj.to_screen(plane.to_world(p)).expect("projected point");
+
+        // 1. Move grip translates centre.
+        let c0 = h.app.session.doc.canvases[0].clone();
+        let handles = super::edit_handles(&c0, &plane, &proj);
+        let move_start = handles.iter().find(|(k, _)| *k == CanvasGripKind::Move).unwrap().1;
+        let move_end = to_screen(c0.center + super::Vec2::new(20.0, 10.0));
+        assert!(super::drag(&mut h.app, &proj, Some(move_start), true, true));
+        assert!(super::drag(&mut h.app, &proj, Some(move_end), false, true));
+        assert!(super::drag(&mut h.app, &proj, Some(move_end), false, false));
+        assert!((h.app.session.doc.canvases[0].center - (c0.center + super::Vec2::new(20.0, 10.0))).length() < 0.5);
+
+        // 2. Corner scale grip scales width uniformly while keeping height unset.
+        let c1 = h.app.session.doc.canvases[0].clone();
+        assert!(c1.height.is_none());
+        let handles = super::edit_handles(&c1, &plane, &proj);
+        let corner_start = handles.iter().find(|(k, _)| *k == CanvasGripKind::Scale).unwrap().1;
+        let [bl, _, _, _] = c1.corners();
+        let corner_end = to_screen(c1.center + (bl - c1.center) * 1.5);
+        assert!(super::drag(&mut h.app, &proj, Some(corner_start), true, true));
+        assert!(super::drag(&mut h.app, &proj, Some(corner_end), false, true));
+        assert!(super::drag(&mut h.app, &proj, Some(corner_end), false, false));
+        assert!((h.app.session.doc.canvases[0].width - c1.width * 1.5).abs() < 1.0);
+        assert!(h.app.session.doc.canvases[0].height.is_none(), "corner scale must not set explicit height");
+
+        // 3. Side stretch grip stretches width only (sets explicit height to keep height fixed).
+        let c2 = h.app.session.doc.canvases[0].clone();
+        let orig_h = c2.height();
+        let handles = super::edit_handles(&c2, &plane, &proj);
+        let side_start = handles.iter().find(|(k, _)| *k == CanvasGripKind::StretchX).unwrap().1;
+        let [_, br, tr, _] = c2.corners();
+        let side_mid = (br + tr) * 0.5;
+        let side_end = to_screen(c2.center + (side_mid - c2.center) * 1.4);
+        assert!(super::drag(&mut h.app, &proj, Some(side_start), true, true));
+        assert!(super::drag(&mut h.app, &proj, Some(side_end), false, true));
+        assert!(super::drag(&mut h.app, &proj, Some(side_end), false, false));
+        assert!((h.app.session.doc.canvases[0].width - c2.width * 1.4).abs() < 1.0);
+        assert!(h.app.session.doc.canvases[0].height.is_some(), "side stretch must fix height so only width changes");
+        assert!((h.app.session.doc.canvases[0].height() - orig_h).abs() < 0.5);
+
+        // 4. Bottom stretch grip stretches height only without changing width.
+        let c3 = h.app.session.doc.canvases[0].clone();
+        let handles = super::edit_handles(&c3, &plane, &proj);
+        let bottom_start = handles.iter().rev().find(|(k, _)| *k == CanvasGripKind::StretchY).unwrap().1;
+        let [bl, br, _, _] = c3.corners();
+        let bottom_mid = (bl + br) * 0.5;
+        let bottom_end = to_screen(c3.center + (bottom_mid - c3.center) * 1.3);
+        assert!(super::drag(&mut h.app, &proj, Some(bottom_start), true, true));
+        assert!(super::drag(&mut h.app, &proj, Some(bottom_end), false, true));
+        assert!(super::drag(&mut h.app, &proj, Some(bottom_end), false, false));
+        assert!((h.app.session.doc.canvases[0].width - c3.width).abs() < 1e-6, "bottom stretch must not change width");
+        assert!((h.app.session.doc.canvases[0].height() - c3.height() * 1.3).abs() < 1.0);
+
+        // 5. Opacity grip adjusts opacity.
+        let c4 = h.app.session.doc.canvases[0].clone();
+        let handles = super::edit_handles(&c4, &plane, &proj);
+        let opacity_start = handles.iter().find(|(k, _)| *k == CanvasGripKind::Opacity).unwrap().1;
+        let [_, br, _, _] = c4.corners();
+        let opacity_end = to_screen(br);
+        assert!(super::drag(&mut h.app, &proj, Some(opacity_start), true, true));
+        assert!(super::drag(&mut h.app, &proj, Some(opacity_end), false, true));
+        assert!(super::drag(&mut h.app, &proj, Some(opacity_end), false, false));
+        assert!(h.app.session.doc.canvases[0].opacity > 0.9, "dragging opacity grip to right edge should raise opacity");
+
+        // 6. Rotate grip turns the canvas.
+        let c5 = h.app.session.doc.canvases[0].clone();
+        let handles = super::edit_handles(&c5, &plane, &proj);
+        let rotate_start = handles.iter().find(|(k, _)| *k == CanvasGripKind::Rotate).unwrap().1;
+        let rotate_end = to_screen(c5.center + super::Vec2::new(-50.0, 50.0));
+        assert!(super::drag(&mut h.app, &proj, Some(rotate_start), true, true));
+        assert!(super::drag(&mut h.app, &proj, Some(rotate_end), false, true));
+        assert!(super::drag(&mut h.app, &proj, Some(rotate_end), false, false));
+        assert!((h.app.session.doc.canvases[0].angle - c5.angle).abs() > 0.1, "rotate drag must change canvas angle");
+
+        // 7. Locked canvas hides grips and refuses pointer ownership / drags.
+        let center_screen = to_screen(h.app.session.doc.canvases[0].center);
+        h.app.run("canvas.edit", json!({"canvas": id, "locked": true})).unwrap();
+        assert!(super::edit_handles(&h.app.session.doc.canvases[0], &plane, &proj).is_empty());
+        assert!(!super::owns_pointer(&h.app, &proj, center_screen));
+        assert!(!super::drag(&mut h.app, &proj, Some(center_screen), true, true));
+        assert!(h.app.tree.canvas_panel.as_ref().unwrap().edit_drag.is_none());
+
+        // 8. Anchored canvas also hides grips and refuses pointer ownership / drags.
+        h.app.run("canvas.edit", json!({"canvas": id, "locked": false})).unwrap();
+        h.app.run("canvas.frame_sketch", json!({"canvas": id})).unwrap();
+        let center_screen = to_screen(h.app.session.doc.canvases[0].center);
+        assert!(super::edit_handles(&h.app.session.doc.canvases[0], &plane, &proj).is_empty());
+        assert!(!super::owns_pointer(&h.app, &proj, center_screen));
+        assert!(!super::drag(&mut h.app, &proj, Some(center_screen), true, true));
+        assert!(h.app.tree.canvas_panel.as_ref().unwrap().edit_drag.is_none());
+    }
+
     /// Complete a captured selection job deterministically, without waiting for worker timing.
     fn finish_selection(h: &mut crate::scenario::Harness) {
         let mut panel = h.app.tree.canvas_panel.take().unwrap();
@@ -2237,7 +2927,8 @@ mod tests {
             picks: panel.trace_state.picks.clone(),
             active: panel.trace_state.active,
             resolution: panel.trace_state.resolution,
-            shared_tolerance: super::finite_tolerance(panel.tolerance),
+            added_tolerance: super::added_tolerance(&panel),
+            independent_tolerances: panel.trace_state.independent_tolerances,
         });
         assert!(!result.error);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2250,7 +2941,7 @@ mod tests {
     #[test]
     fn canvas_trace_preserves_the_512_px_default() {
         let h = crate::scenario::Harness::new();
-        let panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         assert_eq!(panel.trace_state.resolution, super::PreparedTrace::DEFAULT_RESOLUTION);
         assert_eq!(super::PreparedTrace::DEFAULT_RESOLUTION, 512);
     }
@@ -2258,7 +2949,7 @@ mod tests {
     #[test]
     fn removing_regions_keeps_other_tolerances_and_reselects_the_nearest_row() {
         let h = crate::scenario::Harness::new();
-        let mut p = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut p = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         p.points = vec![[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]];
         p.tolerance = 35.0;
         p.trace_state.tolerances = vec![35.0; 3];
@@ -2364,8 +3055,26 @@ mod tests {
             picks: panel.trace_state.picks.clone(),
             active: panel.trace_state.active,
             resolution: panel.trace_state.resolution,
-            shared_tolerance: super::finite_tolerance(panel.tolerance),
+            added_tolerance: super::added_tolerance(panel),
+            independent_tolerances: panel.trace_state.independent_tolerances,
         })
+    }
+
+    #[test]
+    fn trace_queued_additions_from_empty_use_the_initial_tolerance_only_for_the_first_independent_region() {
+        let mut h = crate::scenario::Harness::new();
+        let c = colored_canvas(&mut h);
+        let first = trace_point(&c, 20.0, 20.0);
+        let second = trace_point(&c, 60.0, 20.0);
+        for (independent, second_tolerance) in [(true, 20.0), (false, 7.0)] {
+            let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
+            panel.tolerance = 7.0;
+            panel.trace_state.independent_tolerances = independent;
+            pending_pick(&mut panel, &c, first, true);
+            pending_pick(&mut panel, &c, second, true);
+            let result = selection_result(&panel, &c, vec![]);
+            assert_eq!(result.selection.unwrap().regions, vec![(first, 7.0), (second, second_tolerance)]);
+        }
     }
 
     #[test]
@@ -2752,7 +3461,7 @@ mod tests {
     #[test]
     fn canvas_trace_wheel_accelerates_then_immediately_returns_to_fine_steps() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         panel.points = vec![[0.0, 0.0], [1.0, 1.0]];
         panel.tolerance = 3.9;
         panel.trace_state.tolerances = vec![3.9; 2];
@@ -2790,7 +3499,7 @@ mod tests {
     #[test]
     fn canvas_trace_wheel_steps_hundredths_for_all_selected_regions() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         panel.points = vec![[0.0, 0.0], [1.0, 1.0]];
         panel.tolerance = 3.9;
         panel.trace_state.tolerances = vec![3.9; 2];
