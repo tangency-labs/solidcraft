@@ -215,12 +215,7 @@ pub(super) fn point_at(session: Option<&mut Session>, panel: &str, target: Optio
         return Err(HostError::InvalidInput { field: "ui.point_at.target".into(), reason: "unknown host control".into() });
     }
     let session = session.ok_or_else(|| HostError::InvalidInput { field: "ui".into(), reason: "no active transaction".into() })?;
-    let open = session
-        .plugin_state
-        .ui_caller
-        .as_ref()
-        .and_then(|id| session.plugin_state.panel_open.get(&(id.clone(), panel.into())))
-        .copied();
+    let open = session.plugin_state.ui_caller.as_ref().and_then(|id| session.plugin_state.panel_open.get(&(id.clone(), panel.into()))).copied();
     let package = caller(Some(&mut *session), panel)?;
     if !package.point_at_granted {
         return Err(HostError::PermissionDenied { permission: "point-at@0.1 is not granted".into() });
