@@ -132,6 +132,15 @@ pub(crate) struct ViewScenes {
     origin_hidden_postponed: std::sync::atomic::AtomicBool,
 }
 
+#[cfg(test)]
+impl ViewportState {
+    /// The drag layer drawn now, by the key its scene was built for; `None` when no drag is drawn
+    /// as a layer.
+    pub(crate) fn drag_layer_for_test(&self) -> Option<u64> {
+        self.drag.as_ref().map(|_| self.moving_key)
+    }
+}
+
 impl ViewScenes {
     /// Drop a closed view's caches once. A later swap reactivates its fresh upload slots.
     pub(crate) fn retire_uploads(&mut self) {
@@ -14690,11 +14699,18 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
     obstacles.extend(app.operations.rect);
     let view = window_message_rect(app, viewport);
     let mut free = crate::viewport_layout::free_rect(view, &obstacles).shrink(t.space_8);
+    let mut fallback = None;
     if ToastPlace::current(ui.ctx()) == ToastPlace::Corner {
         free = corner_free(view, &obstacles);
+        // The corner itself, under a tool's window that ends above it, where the whole stack
+        // fits there; else where `corner_free` puts it, beside the window (#27918).
+        if let Some(band) = corner_band(view, &obstacles).filter(|band| *band != free) {
+            fallback = Some(free);
+            free = band;
+        }
     }
     crate::notice_host::prepare(app, ui.ctx());
-    shown.extend(crate::notice_host::paint(app, ui, free, None));
+    shown.extend(crate::notice_host::paint(app, ui, free, fallback, None));
     obstacles.extend_from_slice(&shown);
     // The navigation bar is the chip's anchor, so it doesn't count as something to move past.
     let nav = app.viewport.layout.as_ref().map(|l| l.navigation);
@@ -14771,6 +14787,42 @@ pub(crate) fn corner_free(view: Rect, obstacles: &[Rect]) -> Rect {
     }
     best
 }
+
+/// The bottom-right corner column's lowest free part, its full toast width, under whatever ends
+/// above it (a tool's window at the right edge): `None` where there is no room for a toast there,
+/// or nothing covers the column (where [`corner_free`] is the corner already).
+pub(crate) fn corner_band(view: Rect, obstacles: &[Rect]) -> Option<Rect> {
+    let t = Tokens::get();
+    let left = (view.right() - TOAST_WIDTH - 2.0 * t.space_8).max(view.left());
+    let column = Rect::from_min_max(pos2(left, view.top()), view.max);
+    let band = lowest_band(column, obstacles, 10.0 * t.space_8)?.shrink(t.space_8);
+    (band.width() >= TOAST_WIDTH - 0.5).then_some(band)
+}
+
+/// The lowest part of `column`, its full width, at least `height` tall, that no obstacle covers:
+/// from the column's bottom or an obstacle's top up to the next obstacle above. None where there
+/// is no such room.
+fn lowest_band(column: Rect, obstacles: &[Rect], height: f32) -> Option<Rect> {
+    if !column.is_finite() || !column.is_positive() {
+        return None;
+    }
+    let across: Vec<Rect> = obstacles
+        .iter()
+        .filter(|o| o.is_finite() && o.is_positive() && o.left() < column.right() && o.right() > column.left())
+        .take(MAX_BAND_OBSTACLES)
+        .copied()
+        .collect();
+    let mut bottoms: Vec<f32> =
+        std::iter::once(column.bottom()).chain(across.iter().map(|o| o.top()).filter(|y| *y > column.top() && *y < column.bottom())).collect();
+    bottoms.sort_by(|a, b| b.total_cmp(a));
+    bottoms.into_iter().find_map(|bottom| {
+        let top = across.iter().filter(|o| o.top() < bottom).map(|o| o.bottom()).fold(column.top(), f32::max);
+        (bottom - top >= height).then(|| Rect::from_min_max(pos2(column.left(), top), pos2(column.right(), bottom)))
+    })
+}
+
+/// [`lowest_band`] looks at no more obstacles than this, so a frame's work stays bounded.
+const MAX_BAND_OBSTACLES: usize = 64;
 
 /// A click on a joint's glyph: the joint becomes the pick, as its Browser row would (Ctrl/Cmd
 /// toggles, Shift adds). A plain click on the joint already picked alone keeps it picked, as a
@@ -14963,6 +15015,20 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
     let mut out: Vec<Sel> = Vec::new();
     let mut ink_paths = Vec::new();
     let to2 = |pts: &[Vec3]| -> Vec<Pos2> { pts.iter().filter_map(|p| proj.to_screen(*p)).collect() };
+    let takes_wire = |w: &solidcraft_engine::sketch::Wire| {
+        let pts = to2(&w.pts);
+        if pts.len() == w.pts.len() {
+            return bx.takes(&pts);
+        }
+        // A window needs the entire wire. For a crossing, clip each original segment
+        // separately so points behind the eye neither break a line nor join two runs.
+        bx.crossing
+            && w.pts.array_windows().any(|&[a, b]| {
+                let Some((start, end)) = line_in_view(&proj.vp, a, b - a) else { return false };
+                let (start, end) = (start.max(0.0), end.min(1.0));
+                start <= end && bx.takes(&to2(&[a.lerp(b, start), a.lerp(b, end)]))
+            })
+    };
     let sketch_dialog = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::SketchModify(_)));
     let accepts = app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept);
     if (app.dialog.is_none() || sketch_dialog)
@@ -15000,8 +15066,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         // marquee keeps to the plane's curves.
         if app.dialog.is_none() && !off("sketch") && !off("sketch_curves") {
             for w in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()) {
-                let pts = to2(&w.pts);
-                if (bx.crossing || pts.len() == w.pts.len()) && bx.takes(&pts) {
+                if takes_wire(w) {
                     out.push(Sel::SketchCurve { id: w.id.clone(), sketch: None });
                 }
             }
@@ -15226,18 +15291,26 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
     // An input that takes curves (Thin Extrude's profiles or curves, a Sweep path, Thin Revolve)
     // takes the visible curves of the shown sketches under a marquee as a click takes them, each
     // naming its sketch unless it is the sketch being edited (#17075).
-    if app.dialog.is_some()
+    if let Some(dialog) = &app.dialog
         && !sketch_dialog
         && accepts.is_some_and(|a| a & crate::selection::CURVES != 0 && a & crate::selection::SKETCH_LINES == 0)
         && !app.ui.pick_off.iter().any(|x| x == "sketch" || x == "sketch_curves")
     {
         let active = crate::sketch_view::active_sketch(app);
-        for sid in visible_sketches(app) {
+        let profile = dialog.sweep_path_profile_sketch(&app.session);
+        for sid in visible_sketches(app).into_iter().filter(|&sid| Some(sid) != profile) {
             let Some(ss) = st.sketch(sid) else { continue };
             let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
             for (i, c) in ss.sketch.curves.iter().enumerate() {
                 if shown.get(i).copied().unwrap_or(false) && box_takes_curve(app, ss, i, proj, &bx, false) {
                     out.push(crate::selection::curve_pick(&c.id, sid, active));
+                }
+            }
+            if dialog.accepts_sketch_path() {
+                for w in ss.sketch.wires.iter().filter(|w| crate::selection::path_wire(&ss.sketch, w)) {
+                    if takes_wire(w) {
+                        out.push(crate::selection::curve_pick(&w.id, sid, active));
+                    }
                 }
             }
         }
@@ -15273,8 +15346,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
                 for (_, w) in
                     ss.sketch.wires.iter().enumerate().filter(|(i, _)| frame && solidcraft_engine::doc::frame::is_member_wire(&ss.sketch, *i))
                 {
-                    let pts = to2(&w.pts);
-                    if (bx.crossing || pts.len() == w.pts.len()) && bx.takes(&pts) {
+                    if takes_wire(w) {
                         out.push(Sel::ExternalSketchCurve { sketch: sid, id: w.id.clone() });
                     }
                 }
@@ -17190,6 +17262,51 @@ mod tests {
         h.app.ui.pick_off.push("sketch_curves".into());
         box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-15.0, 75.0), screen(55.0, -15.0)), false, true);
         assert!(curves(&h).is_empty(), "filtered out");
+    }
+
+    #[test]
+    fn sweep_path_marquee_takes_only_the_finished_sketch_curves_in_the_box() {
+        let mut h = crate::scenario::Harness::new();
+        let profile = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[-4,-4],"p1":[4,4]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.run("sketch.create3d", json!({})).unwrap()["sketch"].as_u64().unwrap();
+        let lines = h.app.run("sketch.line3d", json!({"points":[[0,0,0],[20,0,10],[40,0,10]]})).unwrap();
+        let line = |i: usize| crate::selection::curve_pick(lines["curves"][i].as_str().unwrap(), sketch, None);
+        h.app.run("sketch.point3d", json!({"point":[10,4,5]})).unwrap();
+        h.app.run("sketch.brush_3d", json!({"points":[[5,-4,0],[35,-4,0]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[20,0,0],"distance":200}));
+        h.step(&json!({"call":"ui.start","params":{"command":"solid.sweep"}})).unwrap();
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Profile { sketch: profile, index: 0 }];
+        d.active = 1;
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let screen = |x, y| proj.to_screen(Vec3::new(x, y, 0.0)).unwrap();
+        let pick = |app: &mut SolveApp, x0, x1| {
+            box_select(app, &proj, BoxSel::from_drag(screen(x0, 10.0), screen(x1, -10.0)), false, true);
+            app.dialog.as_ref().unwrap().inputs[1].items.clone()
+        };
+        assert_eq!(pick(&mut h.app, -10.0, 25.0), [line(0)], "window excludes the second line, profile, point and ink");
+        assert_eq!(pick(&mut h.app, 25.0, 15.0), [line(0), line(1)], "crossing reaches both lines");
+        h.app.ui.pick_off.push("sketch_curves".into());
+        assert_eq!(pick(&mut h.app, -10.0, 25.0), [line(0), line(1)], "filtered box leaves the path unchanged");
+
+        // The first line passes through the centre of the view before going behind the eye.
+        h.app.ui.pick_off.clear();
+        h.app.dialog.as_mut().unwrap().inputs[1].items.clear();
+        let cam = Camera { target: Vec3::new(5.0, 0.0, 0.0), pitch: std::f64::consts::FRAC_PI_2, distance: 8.0, fov: 1.2, ..Default::default() };
+        let rect = proj.rect;
+        let proj = Proj { cam, vp: cam.view_proj(f64::from(rect.width() / rect.height()), 50.0), ..proj };
+        assert!(proj.to_screen(Vec3::new(20.0, 0.0, 10.0)).is_none());
+        box_select(&mut h.app, &proj, BoxSel::from_drag(rect.left_top(), rect.right_bottom()), false, true);
+        assert!(h.app.dialog.as_ref().unwrap().inputs[1].items.is_empty(), "a window requires the whole wire");
+        let half = vec2(8.0, 8.0);
+        let crossing = BoxSel::from_drag(rect.center() + half, rect.center() - half);
+        assert!(!crossing.rect.contains(proj.to_screen(Vec3::ZERO).unwrap()));
+        box_select(&mut h.app, &proj, crossing, false, true);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, [line(0)]);
     }
 
     #[test]
