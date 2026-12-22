@@ -2532,6 +2532,7 @@ impl SolveApp {
         // Every command, so a question asked before an agent's send can show what would start.
         solidcraft_engine::apps::set_targets(&self.preferences.app_targets);
         self.session.set_validation(self.preferences.validation);
+        self.session.view_up_axis = self.cam.up;
         workspace::command_receiver(self, id, &params)?;
         print_face_ui::sync(&mut self.session, &self.preferences);
         dialogs_library::sync(&mut self.session, &self.preferences);
@@ -2738,8 +2739,10 @@ impl SolveApp {
             }
             sheet_views::command_opened(self, id, v);
             brush_3d::forget_picks(self);
+            // What an edit says of the feature it changed: a Delete Face's own message, or the
+            // reply's note.
             if matches!(id, "face.delete" | "timeline.redefine")
-                && let Some(note) = delete::grown_note(self, v)
+                && let Some(note) = delete::grown_note(self, v).or_else(|| v.get("note").and_then(Value::as_str).map(str::to_string))
             {
                 self.set_status(note, false);
             }
