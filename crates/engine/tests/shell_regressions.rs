@@ -749,7 +749,13 @@ fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
         run(&mut s, "solid.box", json!({"length": 60000.0, "width": 40000.0, "height": 25000.0, "corner": at(0.0, 0.0, 0.0)}));
         run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 5000.0}));
         run(&mut s, "solid.shell", json!({"faces": [], "thickness": 3000.0}));
-        sound(&s);
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "corner at {o}: {errors:?}");
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 1, "corner at {o}: one body");
+        let body = &st.bodies[0].body;
+        assert_eq!(body.shell_count(), 2, "corner at {o}: the outside and the cavity");
+        assert!(body.validity().is_empty(), "corner at {o}: {:?}", body.validity());
         let got = volume(&s);
         assert!((got - want).abs() < 1e-9 * want, "corner at {o}: shell volume {got}, want {want}");
     }
