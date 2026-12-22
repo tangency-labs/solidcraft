@@ -382,9 +382,48 @@ pub fn combine_with_notifications(
     deleted_edge: &mut Option<EdgeId>,
     notifications: Option<&mut EditNotifyEnv<'_>>,
 ) -> Result<()> {
+    combine_vertices(k, b, survivor, deleted, deleted_edge, notifications, false)
+}
+
+/// Combine vertices in a fillet's imprinted intermediate body. An open lamina
+/// edge whose two ends were already placed at the same point may be squeezed
+/// if its entire curve lies inside the retained vertex zone plus the edge zone.
+/// The point and tolerance are the same as for the ordinary vertex combine.
+///
+/// # Errors
+///
+/// Those of combining and enclosing the edge, including cancellation.
+pub fn combine_imprinted_vertices(
+    k: &mut Kernel,
+    b: &mut Brep,
+    survivor: VertexId,
+    deleted: VertexId,
+    deleted_edge: &mut Option<EdgeId>,
+    notifications: &mut EditNotifyEnv<'_>,
+) -> Result<()> {
+    combine_vertices(
+        k,
+        b,
+        survivor,
+        deleted,
+        deleted_edge,
+        Some(notifications),
+        true,
+    )
+}
+
+fn combine_vertices(
+    k: &mut Kernel,
+    b: &mut Brep,
+    survivor: VertexId,
+    deleted: VertexId,
+    deleted_edge: &mut Option<EdgeId>,
+    notifications: Option<&mut EditNotifyEnv<'_>>,
+    imprinted: bool,
+) -> Result<()> {
     let Some(env) = notifications else {
         return plain_edit(k, b, |k, b, env| {
-            combine_with_notifications(k, b, survivor, deleted, deleted_edge, Some(env))
+            combine_vertices(k, b, survivor, deleted, deleted_edge, Some(env), imprinted)
         });
     };
     let mut notifications = Some(&mut *env);
@@ -442,7 +481,7 @@ pub fn combine_with_notifications(
         return Ok(());
     }
     let mut common = None;
-    for e in edges {
+    for &e in &edges {
         if crate::topology::edge::other_vertex(b, e, Some(survivor))? != Some(deleted) {
             continue;
         }
@@ -469,7 +508,22 @@ pub fn combine_with_notifications(
             target.tolerance,
             Some(record.tolerance),
         )?;
-        if length > target.minimum_edge_length {
+        let short_imprint = imprinted
+            && length > target.minimum_edge_length
+            && survivor != deleted
+            && b.vertex(survivor)?.point == b.vertex(deleted)?.point
+            && !edges
+                .iter()
+                .any(|other| *other != e && edges2.contains(other))
+            && keep_edge_on_error(crate::topology::edge::is_lamina(b, e))?
+            && keep_edge_on_error(imprinted_edge_in_vertex_zone(
+                k,
+                curve,
+                &record.interval,
+                record.tolerance,
+                target,
+            ))?;
+        if length > target.minimum_edge_length && !short_imprint {
             // Retain a long common edge; GlueVertices will close it.
             common = None;
         } else {
@@ -548,6 +602,51 @@ pub fn combine_with_notifications(
         true,
     ))?;
     crate::topology::brep::p1::update_vertex_edge_intervals(k, b, env, survivor)
+}
+
+/// A check of the imprinted squeeze that fails answers "do not squeeze": the edge is
+/// kept, as the ordinary combine keeps it, so the squeeze adds no failure. A
+/// cancellation still stops.
+fn keep_edge_on_error(check: Result<bool>) -> Result<bool> {
+    match check {
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(false),
+        ok => ok,
+    }
+}
+
+/// Enclose the imprinted curve from its closer endpoint. Squeezing this edge
+/// keeps both preflight vertex positions, which now coincide, and their zone.
+/// The exact endpoint lies within its evaluation rounding of the evaluated one
+/// ([`Curve::ends_with_rounding`]); a kind without that bound is not squeezed.
+fn imprinted_edge_in_vertex_zone(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    edge_tolerance: f64,
+    target: CoincidentVertexTarget,
+) -> Result<bool> {
+    use crate::geom::certified::{next_down, next_up};
+    use crate::nurbs::math::gamma;
+
+    k.check_cancelled(OP)?;
+    let Some((from, to, rounding)) = curve.ends_with_rounding(k, interval)? else {
+        return Ok(false);
+    };
+    let a = target.point.distance(from);
+    let z = target.point.distance(to);
+    let anchor = match (a <= edge_tolerance, z <= edge_tolerance) {
+        (true, false) if z.is_finite() => a,
+        (false, true) if a.is_finite() => z,
+        _ => return Ok(false),
+    };
+    let zone = next_down(target.tolerance + edge_tolerance);
+    if !(zone.is_finite() && zone > 0.0) {
+        return Ok(false);
+    }
+    let length = curve.length_bound(k, interval, edge_tolerance)?.upper;
+    let reach = next_up(length + next_up(next_up(anchor + rounding) * (1.0 + gamma(8))));
+    Ok(reach <= zone)
 }
 
 /// `Notify(SM_NO_MERGE_IN_BREP, pSurvivingVertex, pVertexToDelete, this)`
@@ -4716,6 +4815,16 @@ fn set_face_tolerance(
 mod tests {
     use super::*;
     use crate::topology::Vertex;
+
+    #[test]
+    fn a_failed_imprinted_squeeze_check_keeps_the_edge_and_a_cancel_stops() {
+        assert!(!keep_edge_on_error(Err(SolidError::invalid_input(OP, "check"))).unwrap());
+        assert!(!keep_edge_on_error(Err(SolidError::unported(OP, "check"))).unwrap());
+        assert!(keep_edge_on_error(Ok(true)).unwrap());
+        assert!(!keep_edge_on_error(Ok(false)).unwrap());
+        let e = keep_edge_on_error(Err(SolidError::cancelled(OP))).unwrap_err();
+        assert!(e.is_cancelled(), "{e:?}");
+    }
 
     /// A closed 1 x 2 x 3 box (stitched, no lamina edges).
     fn status_box(k: &mut Kernel) -> Brep {

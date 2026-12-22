@@ -1125,7 +1125,9 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
 /// ([`ExtendNote::SelfCrossingUnchecked`], [`crossing_verdict`]). A stop, or the kernel failing
 /// inside, still ends the work.
 fn runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)], mode: ExtendMode) -> Result<Option<ExtendNote>> {
-    let was = crate::face_surface(body, 0);
+    // A lemon (a turned barrel's side, #34092) had no analytic surface before it was read as a
+    // torus, and it meets the torus's outer sheet on the axis: it is checked as it was then.
+    let was = crate::face_surface(body, 0).filter(|s| !s.is_lemon());
     match &was {
         Some(crate::FaceSurface::Plane { .. }) => return Ok(None),
         Some(_) if mode == ExtendMode::Natural => return Ok(None),

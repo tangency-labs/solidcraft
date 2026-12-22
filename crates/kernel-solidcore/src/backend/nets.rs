@@ -4,6 +4,7 @@
 //! are the input's, each in its place.
 
 use solidcore_ops::continuity::ContinuityTolerances as OpsTolerances;
+use solidcore_ops::net_sheet::{NetSheet as OpsNetSheet, NetSheetRefusal as OpsSheetRefusal, Side as OpsSide};
 use solidcore_ops::surface_cvs::{
     CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceNet as OpsNet, FaceRebuild, FieldLock as OpsLock,
     FieldLocks as OpsLocks, GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape,
@@ -11,8 +12,9 @@ use solidcore_ops::surface_cvs::{
     offset_field,
 };
 use solidcraft_kernel_api::nets::{
-    Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, FieldLock, FieldLocks, GapLaw, GapOutlier, GapTrend,
-    KnotCheck, KnotSkip, NearPair, NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetShape, PointMove, RemovedKnot, RunGap,
+    BoxSide, Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, FieldLock, FieldLocks, GapLaw, GapOutlier,
+    GapTrend, KnotCheck, KnotSkip, NearPair, NetCheck, NetCrease, NetDirection, NetEdit, NetEditRefused, NetEdited, NetInput, NetShape, NetSheet,
+    NetSheetRefused, PointMove, RemovedKnot, RunGap,
 };
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
 
@@ -250,6 +252,61 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
     Ok((result, edited(report)))
 }
 
+/// solidcore's refusal of a net's sheet as the interface's: each by its own code and sentence.
+fn sheet_refused(r: OpsSheetRefusal) -> NetSheetRefused {
+    let why = r.to_string();
+    match r {
+        OpsSheetRefusal::Degenerate => NetSheetRefused::Degenerate(why),
+        OpsSheetRefusal::InternalPole => NetSheetRefused::InternalPole(why),
+        OpsSheetRefusal::Invalid(_) => NetSheetRefused::Invalid(why),
+        // stopped work (cancelled, out of fuel) is passed on as stopped, not as a failure
+        OpsSheetRefusal::Failed(e) if crate::body::ops_stopped(&e) => NetSheetRefused::Stopped(why),
+        OpsSheetRefusal::Failed(_) | OpsSheetRefusal::NotSpline => NetSheetRefused::Failed(why),
+        r => NetSheetRefused::Net { code: r.code(), why },
+    }
+}
+
+/// solidcore's account of a net's sheet as the interface's.
+fn net_sheet(s: OpsNetSheet) -> NetSheet {
+    let side = |p: OpsSide| match p {
+        OpsSide::UMin => BoxSide::UMin,
+        OpsSide::UMax => BoxSide::UMax,
+        OpsSide::VMin => BoxSide::VMin,
+        OpsSide::VMax => BoxSide::VMax,
+    };
+    NetSheet {
+        rational: s.rational,
+        degree: s.degree,
+        count: s.count,
+        knots: s.knots,
+        clamped_input: s.clamped_input,
+        closed: s.facts.closed,
+        poles: s.facts.poles.into_iter().map(side).collect(),
+        creases: s.facts.creases.into_iter().map(|c| NetCrease { direction: c.direction, value: c.value, multiplicity: c.multiplicity }).collect(),
+        kink_findings: s.facts.kink_findings,
+        edges: s.facts.edges,
+        vertices: s.facts.vertices,
+    }
+}
+
+/// The sheet on `net`: SMLib's traced call (so the kernel rig replays it), its body taken as the
+/// application's. A made body: no operands, its one face new. Stopped work is
+/// [`NetSheetRefused::Stopped`], whichever channel it comes back in.
+fn sheet_body(net: &NetInput) -> Result<(Body, NetSheet), NetSheetRefused> {
+    let failed = |e: crate::KernelError| match e {
+        crate::KernelError::Stopped(words) => NetSheetRefused::Stopped(words),
+        e => NetSheetRefused::Failed(e.to_string()),
+    };
+    let made = crate::guard("sheet from net", || {
+        solidcraft_smlib::Brep::sheet_from_net(net.degree, net.knots.clone(), &net.points, net.weights.as_deref())
+            .map_err(|e| crate::smlib_error("sheet from net: SMLib", e))
+    })
+    .map_err(failed)?;
+    let (sheet, account) = made.map_err(sheet_refused)?;
+    let body = crate::native::body_from_smlib(&sheet).map_err(failed)?;
+    Ok((body, net_sheet(account)))
+}
+
 /// `body` with face `face` displaced by `field` (Edit Face): the record solidcore makes taken back
 /// as a body, its history the identity with the face, and every face across a side the field
 /// moves, modified.
@@ -334,6 +391,10 @@ fn moves_field(body: &Body, face: usize, moves: &[PointMove], locks: FieldLocks)
 }
 
 impl ControlNets for Solidcore {
+    fn sheet_from_net(&self, net: &NetInput) -> Result<(Body, NetSheet), NetSheetRefused> {
+        sheet_body(net)
+    }
+
     fn field_face(&self, body: &Body, face: usize, field: &FaceField) -> Result<Body, NetEditRefused> {
         field_body(body, face, field)
     }
@@ -382,6 +443,14 @@ mod tests {
 
     use crate::backend::Solidcore;
 
+    /// The API's net limits are the kernel's own: a net the API lets through is one the kernel
+    /// takes by size, and the other way round.
+    #[test]
+    fn the_net_limits_are_the_kernels() {
+        assert_eq!(MAX_NET_POINTS, solidcore_ops::net_sheet::MAX_NET_POINTS);
+        assert_eq!(solidcraft_kernel_api::nets::MAX_NET_LINE_POINTS, solidcore_ops::net_sheet::MAX_LINE_POINTS);
+    }
+
     /// A box's faces are planes: each is refused by its kind, and a face past the six by its
     /// index; a mesh body has no exact face to read.
     #[test]
@@ -426,5 +495,53 @@ mod tests {
             assert_eq!(r.code(), "stopped");
         }
         assert!(matches!(super::edit_refused(EditRefusal::Failed(solidcore_ops::Error::Degenerate)), NetEditRefused::Failed(_)));
+    }
+
+    /// solidcraft#32946's review: a cancelled or out-of-fuel sheet is passed on as stopped work,
+    /// with its own code, not as a failure; another failure, and a surface that is not a spline,
+    /// stay `failed`.
+    #[test]
+    fn a_stopped_sheet_refusal_is_passed_on_as_stopped() {
+        use solidcore_ops::net_sheet::NetSheetRefusal;
+        use solidcraft_kernel_api::nets::NetSheetRefused;
+        for e in [solidcore_ops::Error::Cancelled, solidcore_ops::Error::OutOfFuel { op: "sheet_from_net", spent: 10, limit: 5 }] {
+            let r = super::sheet_refused(NetSheetRefusal::Failed(e));
+            assert!(matches!(r, NetSheetRefused::Stopped(_)), "{r:?}");
+            assert_eq!(r.code(), "stopped");
+        }
+        assert!(matches!(super::sheet_refused(NetSheetRefusal::Failed(solidcore_ops::Error::Degenerate)), NetSheetRefused::Failed(_)));
+        assert!(matches!(super::sheet_refused(NetSheetRefusal::NotSpline), NetSheetRefused::Failed(_)));
+    }
+
+    /// solidcraft#32946's review: a valid net under a stopped job is stopped work wherever the
+    /// stop falls: before the kernel starts (an already stopped scope) and at each of the
+    /// kernel's checks short of the one the sheet is made within, never a failure or a refusal.
+    #[test]
+    fn a_sheet_stopped_anywhere_is_passed_on_as_stopped() {
+        use solidcraft_kernel_api::nets::{NetInput, NetSheetRefused};
+        use solidcraft_smlib::stop;
+        let net = NetInput {
+            degree: [1, 1],
+            knots: None,
+            points: vec![vec![[0.0, 0.0, 0.0], [0.0, 10.0, 0.0]], vec![[10.0, 0.0, 0.0], [10.0, 10.0, 0.0]]],
+            weights: None,
+        };
+        let stopped = stop::Stop::new();
+        stopped.stop();
+        let r = stopped.within(|| Solidcore.sheet_from_net(&net));
+        assert!(matches!(r, Err(NetSheetRefused::Stopped(_))), "{:?}", r.err());
+        for polls in 1..=100_000_u64 {
+            let (made, spent) = stop::within_polls(polls, || Solidcore.sheet_from_net(&net));
+            match made {
+                Ok(_) => {
+                    assert!(!spent, "made, yet stopped at check {polls}");
+                    assert!(polls > 2, "stopped only before it started");
+                    return;
+                }
+                Err(NetSheetRefused::Stopped(_)) => assert!(spent, "check {polls}"),
+                Err(other) => panic!("stopped at check {polls}: {other:?} ({})", other.code()),
+            }
+        }
+        panic!("the sheet was not made within 100000 checks");
     }
 }
