@@ -1817,6 +1817,13 @@ pub struct TemporaryBrepTransform {
 }
 
 impl TemporaryBrepTransform {
+    /// The inverse placement that maps points from the temporarily shifted frame back to the
+    /// caller's model frame, if a shift was applied.
+    #[must_use]
+    pub(crate) fn inverse_placement(&self) -> Option<Axis2Placement> {
+        self.inverse
+    }
+
     /// Explicit destructor for a completed scope with borrowed operands. `false`
     /// identifies the primary operand and `true` the other; the callback applies
     /// the placement with its live context and notification/attribute state.
