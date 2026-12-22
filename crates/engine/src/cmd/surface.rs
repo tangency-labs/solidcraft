@@ -6284,7 +6284,7 @@ mod tests {
     /// Extend up to a whole body: the sheet 0…10 × 0…10 extended in x under two blocks made one
     /// body, whose near faces are at x = 15 (y up to 5) and x = 18 (y from 5): it stops on both,
     /// 5 · 15 + 5 · 18 = 165. A face of the same body alone takes its one plane: 150. Reopening
-    /// gives the same; a tangent extension is refused. A body covering half the edge stops it
+    /// gives the same; up to itself, in any mode, is refused. A body covering half the edge stops it
     /// on its near face's plane, extended (#31077): 10 · 30.
     #[test]
     fn extend_up_to_a_whole_body() {
@@ -6321,9 +6321,10 @@ mod tests {
     /// The script of #34037: a quarter cylinder sheet (r 10, from (10, 0) to (0, 10), 20 high),
     /// its end edge at (0, 10) extended up to the whole box whose near face is x = -15. Tangent
     /// runs off along -x: a 15 × 20 strip, 100π + 300 = 614.159, ending at x = -15 and staying at
-    /// y = 10, the same up to that face alone and reopened. Curvature bends with the cylinder and
-    /// meets a nearer box (x = -4) where it meets that box's face alone, longer than the straight
-    /// 4 mm (4 · 20 = 80 more).
+    /// y = 10, the same up to that face alone and reopened. A circle keeping its curvature is
+    /// itself, so Curvature goes on round the cylinder: up to a nearer box (x = -4), and to that
+    /// box's face alone, it adds 10 · 20 · asin(0.4), and the box at x = -15 it can never reach
+    /// (it turns back at x = -10), which is refused, the design as it was.
     #[test]
     fn extend_tangent_and_curvature_up_to_a_whole_body() {
         let quarter = 100.0 * std::f64::consts::PI;
@@ -6337,7 +6338,8 @@ mod tests {
         run(&mut s, "solid.box", json!({"corner": [-9, 0, -5], "length": 5, "width": 20, "height": 30, "body_name": "Near", "operation": "new"}));
         let ask = |mode: &str, up_to: Value| json!({"body": "QC", "edges": [[0, 10, 10]], "mode": mode, "up_to": up_to});
         for up_to in [json!({"body": "Box"}), json!({"body": "Box", "point": [-15, 10, 10]})] {
-            run(&mut s, "surface.extend", ask("tangent", up_to.clone()));
+            let reply = run(&mut s, "surface.extend", ask("tangent", up_to.clone()));
+            assert!(reply["warning"].is_null(), "{reply}");
             let a = area(&s, "QC");
             assert!((a - quarter - 300.0).abs() < 1e-3, "{up_to}: {a}");
             let bb = bbox(&s, "QC");
@@ -6346,14 +6348,19 @@ mod tests {
             assert!((area(&cold, "QC") - a).abs() < 1e-6, "{up_to}: reopened");
             run(&mut s, "edit.undo", json!({}));
         }
-        let mut curved = Vec::new();
+        let round = quarter + 200.0 * 0.4f64.det_asin();
         for up_to in [json!({"body": "Near"}), json!({"body": "Near", "point": [-4, 10, 10]})] {
             run(&mut s, "surface.extend", ask("curvature", up_to.clone()));
             assert!((bbox(&s, "QC").min.x + 4.0).abs() < 1e-6, "{up_to}: {:?}", bbox(&s, "QC"));
-            curved.push(area(&s, "QC"));
+            let a = area(&s, "QC");
+            assert!((a - round).abs() < 1e-3, "{up_to}: {a} vs {round}");
             run(&mut s, "edit.undo", json!({}));
         }
-        assert!((curved[0] - curved[1]).abs() < 1e-6 && curved[0] > quarter + 80.0, "{curved:?}");
+        let before = s.doc.features.len();
+        let e = s.execute("surface.extend", &ask("curvature", json!({"body": "Box"}))).unwrap_err().to_string();
+        assert!(e.contains("body"), "{e}");
+        assert_eq!(s.doc.features.len(), before);
+        assert!((area(&s, "QC") - quarter).abs() < 1e-3);
     }
 
     /// The script of #31077: the sheet 0…20 × 0…20 extended up to the whole box `Stop` (x 30…34,

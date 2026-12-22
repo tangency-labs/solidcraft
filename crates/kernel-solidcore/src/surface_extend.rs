@@ -254,12 +254,11 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
             Ok(alone(out))
         }),
         ExtendLimit::UpTo(tool) => up_to(body, at, &picked, tool, opts.mode).map(alone),
-        // Not returned early: a tangent refusal is taken below. Tangent and curvature runs are
-        // checked for running back through the face before the body stops them, as by a distance;
-        // a natural one is built as it was before the other modes went up to a body.
+        // Not returned early: a tangent refusal is taken below. A natural extension is built as it
+        // was before the other modes went up to a body, unchecked.
         ExtendLimit::UpToBody(target) => up_to_body(body, at, &picked, target, opts.mode).and_then(|(out, met)| {
-            if opts.mode != ExtendMode::Natural && body.face_count() == 1 && out.face_count() == 1 {
-                notes.extend(runs_back_through_nothing(body, &out, &picked, opts.mode)?);
+            if opts.mode != ExtendMode::Natural {
+                notes.extend(stopped_runs_back_through_nothing(body, &out, &picked, opts.mode)?);
             }
             Ok((out, met))
         }),
@@ -291,14 +290,19 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
                     })
                 }
                 ExtendLimit::UpTo(tool) => up_to(body, at, &picked, tool, ExtendMode::Natural).map(alone),
-                ExtendLimit::UpToBody(target) => up_to_body(body, at, &picked, target, ExtendMode::Natural),
+                ExtendLimit::UpToBody(target) => up_to_body(body, at, &picked, target, ExtendMode::Natural).and_then(|(out, met)| {
+                    notes.extend(stopped_runs_back_through_nothing(body, &out, &picked, opts.mode)?);
+                    Ok((out, met))
+                }),
                 _ => Err(KernelError::Invalid(m.clone())),
             };
             if straight_across(&record, &picked, reach, far_tolerance(body.size(), reach))? {
                 return grown(notes);
             }
             if let ExtendLimit::UpToBody(target) = opts.limit {
-                return law_up_to_body(body, at, &record, &edges, 0.0, target);
+                let (out, met) = law_up_to_body(body, at, &record, &edges, 0.0, target)?;
+                notes.extend(stopped_runs_back_through_nothing(body, &out, &picked, opts.mode)?);
+                return Ok((out, met));
             }
             let strip = match opts.limit {
                 ExtendLimit::Distance(d) => law(body, at, edges.len(), 0.0, d).map(alone),
@@ -1154,15 +1158,29 @@ fn runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)],
         return Ok(None);
     }
     let edges: Vec<usize> = picked.iter().map(|(e, _)| *e).collect::<BTreeSet<_>>().into_iter().collect();
-    let crosses = || -> Result<bool> {
-        for piece in extension_pieces(body, out, &edges)? {
-            if crosses_the_face(&piece, body)? {
-                return Ok(true);
-            }
+    crossing_verdict(extension_pieces(body, out, &edges).and_then(|pieces| any_crosses_the_face(&pieces, body)), halts)
+}
+
+/// [`runs_back_through_nothing`] for `out`, one-face `body` extended in `mode` up to a whole body and
+/// stopped there: read as it is kept, so a crossing past the body is none. A run-off sewn on as a
+/// strip (tangent, off an edge trimmed within a curved surface) is its own faces, each tested
+/// against the face as it was. A `body` of several faces is not tested, as by a distance.
+fn stopped_runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)], mode: ExtendMode) -> Result<Option<ExtendNote>> {
+    match (body.face_count(), out.face_count()) {
+        (1, 1) => runs_back_through_nothing(body, out, picked, mode),
+        (1, _) => crossing_verdict(off_the_face(body, out).and_then(|strips| any_crosses_the_face(&strips, body)), halts),
+        _ => Ok(None),
+    }
+}
+
+/// Whether one of `pieces`, an extension's, crosses `body`'s face ([`crosses_the_face`]).
+fn any_crosses_the_face(pieces: &[Body], body: &Body) -> Result<bool> {
+    for piece in pieces {
+        if crosses_the_face(piece, body)? {
+            return Ok(true);
         }
-        Ok(false)
-    };
-    crossing_verdict(crosses(), halts)
+    }
+    Ok(false)
 }
 
 /// What [`runs_back_through_nothing`] makes of its read `got`: a crossing found is refused; none
@@ -1362,13 +1380,20 @@ fn extension_pieces(body: &Body, out: &Body, edges: &[usize]) -> Result<Vec<Body
     let wires = edges.iter().map(|e| crate::point_path::edge_path(body, *e)).collect::<Result<Vec<_>>>()?;
     let tool = crate::splitface::curves3d_tool(out, &[0], wires, None)?;
     let Some((split, _, _)) = crate::splitface::split_counted_if_crossed(out, &[0], &tool)? else { return Ok(Vec::new()) };
-    let tol = on_tolerance(out, body);
+    off_the_face(body, &split)
+}
+
+/// The faces of `split` (one-face `body` extended, its extension apart as faces of its own) that
+/// are the extension's, each alone: those a point inside which does not lie on the face of `body`
+/// (within [`on_tolerance`]).
+fn off_the_face(body: &Body, split: &Body) -> Result<Vec<Body>> {
+    let tol = on_tolerance(split, body);
     let was = body.ops_body_result("a piece of the extension", || KernelError::Invalid("a mesh body has no faces to extend".into()))?;
     let (ops, order) = &*was;
     let r = split.record();
     let mut pieces = Vec::new();
     for f in 0..split.face_count() {
-        let piece = crate::surfaces::taken(&split, r, &[(f, false)])?;
+        let piece = crate::surfaces::taken(split, r, &[(f, false)])?;
         let inside = crate::surface_untrim::face_point(&piece, 0)?;
         let on =
             ops.point_on_face(order, 0, [inside.x, inside.y, inside.z], tol).map_err(|e| crate::body::ops_failure("a piece of the extension", e))?;
@@ -2715,7 +2740,7 @@ fn law_strip(body: &Body, at: &[Vec3], angle: f64, distance: f64) -> Result<Body
     let r = law_rulings(angle, distance)?;
     let chain = |e: KernelError| match e {
         KernelError::Invalid(m) if m.contains("chain") || m.contains("branch") || m.contains("loop") => {
-            KernelError::Invalid(format!("a law extension takes one chain of edges: {m}"))
+            KernelError::Invalid(format!("the strip off the edges takes one chain of them: {m}"))
         }
         e => e,
     };
@@ -4243,6 +4268,11 @@ mod tests {
             assert!(notes.is_empty(), "{what}: {notes:?}");
             ends(&out, 1, what);
         }
+        // A short run, 5 to a box at x = -5, is checked too.
+        let near = crate::box_solid(Vec3::new(-7.0, 0.0, -5.0), Vec3::new(-5.0, 20.0, 25.0)).unwrap();
+        let (out, notes) = extend_surface_noted(&c, &side, &with(ExtendMode::Tangent, ExtendLimit::UpToBody(&near), true)).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(rel(area(&out), 100.0 * PI + 100.0) < 1e-6, "{}", area(&out));
         let line = vec![Seg2::Line { a: Vec2::new(-15.0, 5.0), b: Vec2::new(-15.0, 15.0) }];
         let wall = crate::extrude_sheet(&Plane::XY, &[line], 5.0, 10.0).unwrap();
         let (out, grown, notes) = extend_surface_growing_target(&c, &side, &with(ExtendMode::Tangent, ExtendLimit::UpToBody(&wall), true)).unwrap();
@@ -4324,21 +4354,30 @@ mod tests {
     /// #34037: the hook of [`a_hooked_sheet_run_back_through_itself_is_never_passed_in_silence`],
     /// whose flat run-off from (4, 6) goes straight down and passes through the hook at
     /// (4, 0.34). A box with its top at y = 3 stops it short of that: 3 · 20 more. One with its
-    /// top at y = -4 is past it, refused as an extension by 10 is.
+    /// top at y = -4 is past it, refused as an extension by 10 is. The same with the hook cut by
+    /// the plane y + z = 16 (its edge at (4, 6) then z 0…10, trimmed within the surface, the hook
+    /// at (4, 0.34) up to z = 15.66): the run-off is a strip sewn on, 3 · 10 more or refused, as
+    /// it is tested against the hook as a face of its own.
     #[test]
     fn a_hooked_sheet_run_through_itself_to_a_whole_body_is_refused() {
         let v = Vec2::new;
         let hook = vec![Seg2::Cubic { p0: v(0.0, 0.0), p1: v(15.0, 0.0), p2: v(4.0, 12.0), p3: v(4.0, 6.0) }];
         let sheet = crate::extrude_sheet(&Plane::XY, &[hook], 0.0, 20.0).unwrap();
-        let to = |top: f64| {
-            let b = crate::box_solid(Vec3::new(3.0, top - 1.0, -5.0), Vec3::new(5.0, top, 25.0)).unwrap();
-            extend_surface_noted(&sheet, &[Vec3::new(4.0, 6.0, 10.0)], &with(ExtendMode::Tangent, ExtendLimit::UpToBody(&b), true))
-        };
-        let (short, notes) = to(3.0).unwrap();
-        assert!(notes.is_empty(), "{notes:?}");
-        assert!(rel(area(&short), area(&sheet) + 60.0) < 1e-4, "{} vs {} + 60", area(&short), area(&sheet)); // (measured on meshes)
-        let e = to(-4.0).unwrap_err().to_string();
-        assert!(e.contains("run back through the face it extends"), "{e}");
+        let slant = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 6.0, 10.0), Vec3::new(0.0, 1.0, 1.0)).unwrap());
+        let cut = crate::trim(&sheet, &slant, Vec3::new(4.0, 6.0, 1.0)).unwrap();
+        for (body, high, faces) in [(&sheet, 20.0, 1), (&cut, 10.0, 2)] {
+            let to = |top: f64| {
+                let b = crate::box_solid(Vec3::new(3.0, top - 1.0, -5.0), Vec3::new(5.0, top, 25.0)).unwrap();
+                extend_surface_noted(body, &[Vec3::new(4.0, 6.0, 5.0)], &with(ExtendMode::Tangent, ExtendLimit::UpToBody(&b), true))
+            };
+            let (short, notes) = to(3.0).unwrap();
+            assert!(notes.is_empty(), "{faces}: {notes:?}");
+            assert_eq!(short.face_count(), faces);
+            let want = area(body) + 3.0 * high;
+            assert!(rel(area(&short), want) < 1e-4, "{faces}: {} vs {want}", area(&short)); // (measured on meshes)
+            let e = to(-4.0).unwrap_err().to_string();
+            assert!(e.contains("run back through the face it extends"), "{faces}: {e}");
+        }
     }
 
     /// Up to a body smaller than the extension where the whole extension folds (CodeRabbit on

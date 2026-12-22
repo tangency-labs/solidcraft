@@ -611,8 +611,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     } else {
                         kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?
                     };
-                    // Never silent: a tangent or curvature extension that could not be checked for
-                    // running back through its face before the body stopped it.
+                    // Never silent: a tangent or curvature extension, stopped at the body, that could
+                    // not be checked for running back through its own face.
                     for said in notes.iter().filter_map(self_crossing_unchecked) {
                         super::append_warning(warning, said);
                     }
