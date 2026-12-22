@@ -43,6 +43,7 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::are_same_to_tol;
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::face_internal_point;
+use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p10::merge_curves_on_surface;
 use solidcore::topology::brep::p2::{is_manifold_solid, is_sheets};
 use solidcore::topology::brep::p3::{
@@ -269,13 +270,33 @@ pub fn split_face_by_curves(
     Ok((b, regions))
 }
 
+/// Whether `b` is one or more sheets ([`is_sheets`]), or a closed sheet: a closed manifold body
+/// that bounds empty space only (every region beside the infinite one void), as open sheets
+/// joined all round make one. A solid is neither.
+fn is_sheets_open_or_closed(k: &mut Kernel, b: &Brep) -> solidcore::Result<bool> {
+    if is_sheets(k, b)? {
+        return Ok(true);
+    }
+    if !is_manifold_solid(b)? {
+        return Ok(false);
+    }
+    let infinite = b.infinite_region();
+    for r in brep_p1::regions(b, None)? {
+        if Some(r) != infinite && b.region(r)?.is_void() != 1 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Sheet `body` imprinted with the complete bounded cutting `sheet` in a copy: the copy, its
 /// record order, the connected region of each record face (named by the region's lowest
 /// face), and the copy's tolerance. Faces are in one region when they meet at an edge the
 /// imprint did not make; the imprint's common edges delimit the regions. Original face joins
-/// remain traversable unless the cutter meets them. With `closed`, `body` may also be one
-/// closed manifold shell (a closed sheet), whose regions are cut the same way. Both operands
-/// are unchanged.
+/// remain traversable unless the cutter meets them. Either operand may be a closed sheet
+/// ([`is_sheets_open_or_closed`]). With `closed`, `body` may also be a closed manifold body
+/// that holds material (a closed sheet a caller keeps as one), whose regions are cut the same
+/// way. Both operands are unchanged.
 ///
 /// # Errors
 /// [`Error::Argument`] for the same operand twice or an operand that is not one or more sheets
@@ -303,14 +324,14 @@ fn sheet_regions(
     let (cut, common, tolerance) = run_on(name, &[("brep", body), ("sheet", sheet)], |k| {
         let mut a = {
             let b = body.lock();
-            if !(is_sheets(k, &b)? || (closed && is_manifold_solid(&b)?)) {
+            if !(is_sheets_open_or_closed(k, &b)? || (closed && is_manifold_solid(&b)?)) {
                 return Ok(Err(Error::Argument));
             }
             brep_copy(k, &b)?
         };
         let mut t = {
             let b = sheet.lock();
-            if !is_sheets(k, &b)? {
+            if !is_sheets_open_or_closed(k, &b)? {
                 return Ok(Err(Error::Argument));
             }
             brep_copy(k, &b)?
@@ -368,7 +389,8 @@ fn sheet_regions(
 /// connected regions nearest `points`. Intersections are the boolean's common edges, not
 /// extended face surfaces; original face joins remain traversable unless the cutter meets
 /// them ([`sheet_regions`]). Picks use distances to exact trimmed faces, with the body's own
-/// tolerance deciding an ambiguous pick on the cut. Both operands and their provenance are
+/// tolerance deciding an ambiguous pick on the cut. Either may be a closed sheet (a closed
+/// body with nothing inside), which a trim opens. Both operands and their provenance are
 /// preserved.
 ///
 /// # Errors

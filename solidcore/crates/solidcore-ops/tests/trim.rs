@@ -342,6 +342,44 @@ fn a_complete_sheet_splits_a_closed_sheet_into_open_regions() {
     assert_eq!(closed.counts().unwrap()[0], 6, "the target stays as it was");
 }
 
+/// A closed sheet that holds nothing (the box [0, 10]^3 with its inside void) is trimmed as an
+/// open one: by the plane z = 4 it keeps its bottom and the four walls' lower 40 each, 260, or
+/// its top and the walls' upper 60 each, 340, five faces with an open rim. It cuts as a sheet
+/// too: the plane, 20 x 20, keeps the 100 inside the box or the 300 outside. The same box as a
+/// solid stays refused, as the body and as the cutter.
+#[test]
+fn a_closed_sheet_with_nothing_inside_trims_and_is_trimmed() {
+    let solid = solidcore_ops::make_box([0.0; 3], [10.0; 3]).unwrap();
+    let (mut record, _) = solid.to_record().unwrap();
+    assert_eq!(record.regions.len(), 2);
+    record.regions[1].void = true;
+    let (closed, _) = Body::from_record(&record, true).unwrap();
+    let plane = planar_faces(&polygon(&[
+        [-5.0, -5.0, 4.0],
+        [15.0, -5.0, 4.0],
+        [15.0, 15.0, 4.0],
+        [-5.0, 15.0, 4.0],
+    ]))
+    .unwrap();
+    for (at, want) in [([5.0, 5.0, 0.0], 260.0), ([5.0, 5.0, 10.0], 340.0)] {
+        let kept = trim_sheet(&closed, &plane, &[at]).unwrap();
+        assert!(rel(area(&kept), want) < 1e-9, "{} vs {want}", area(&kept));
+        assert_eq!(kept.counts().unwrap()[0], 5, "a box's open half");
+        assert!(!kept.is_manifold_solid().unwrap(), "open again");
+    }
+    for (at, want) in [([5.0, 5.0, 4.0], 100.0), ([-4.0, -4.0, 4.0], 300.0)] {
+        let kept = trim_sheet(&plane, &closed, &[at]).unwrap();
+        assert!(rel(area(&kept), want) < 1e-9, "{} vs {want}", area(&kept));
+        assert_eq!(kept.counts().unwrap()[0], 1);
+    }
+    for (a, b) in [(&solid, &plane), (&plane, &solid)] {
+        assert_eq!(
+            trim_sheet(a, b, &[[5.0, 5.0, 4.5]]).err(),
+            Some(Error::Argument)
+        );
+    }
+}
+
 /// A split refuses what a whole-sheet trim refuses: a cutter that separates nothing, a solid
 /// cutter and the same sheet twice. A closed target the cutter misses separates nothing.
 #[test]
