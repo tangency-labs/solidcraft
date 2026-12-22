@@ -1045,14 +1045,28 @@ fn dragging_selected_occurrence_rows_onto_the_top_of_a_sibling_reorders_them_tog
     h.frames(3);
 
     let row = |id: u64| crate::scenario::handle_at(&format!("row:occurrence:{id}")).unwrap();
+    let undo = h.app.session.undo.len();
     let (from, to) = (row(d), row(a));
     assert_eq!(h.call("ui.drag", json!({"x0":from.x,"y0":from.y,"x1":to.x,"y1":to.y - 10.0,"steps":12}))["ok"], true);
     h.frames(3);
 
     let expected = [b, d, a, c].map(|id| solidcraft_engine::doc::BrowserEntry::item(&id.to_string())).to_vec();
     assert_eq!(h.app.session.doc.browser_order.get("0/components"), Some(&expected), "both selected rows move before A");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "flat sibling reorder is a single undo step");
     assert!(row(b).y < row(d).y && row(d).y < row(a).y && row(a).y < row(c).y, "the selected rows keep their relative order");
     assert!(h.app.session.doc.occurrences.iter().all(|o| o.parent == 0), "none moved into another");
+
+    // Reordering siblings displayed in non-ascending id order keeps their displayed order.
+    h.app.run("browser.order", json!({"folder": "components", "order": [b.to_string(), a.to_string(), c.to_string(), d.to_string()]})).unwrap();
+    h.app.run("select.set", json!({"items": [Sel::Occurrence { path: vec![b] }, Sel::Occurrence { path: vec![a] }]})).unwrap();
+    h.frames(3);
+    let undo = h.app.session.undo.len();
+    let (from, to) = (row(a), row(d));
+    assert_eq!(h.call("ui.drag", json!({"x0":from.x,"y0":from.y,"x1":to.x,"y1":to.y - 10.0,"steps":12}))["ok"], true);
+    h.frames(3);
+    let expected = [c, b, a, d].map(|id| solidcraft_engine::doc::BrowserEntry::item(&id.to_string())).to_vec();
+    assert_eq!(h.app.session.doc.browser_order.get("0/components"), Some(&expected), "dragged siblings keep displayed order");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "flat sibling reorder remains a single undo step");
 }
 
 /// #10218: the design's Sketches folder offers Move Sketches to the Part They're On for its
