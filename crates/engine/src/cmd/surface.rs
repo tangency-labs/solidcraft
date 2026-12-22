@@ -2148,17 +2148,13 @@ mod tests {
     /// (-10, 0), (0, -3), (10, 0), 60 tall. A level line at y = 7 still holds the round (the ball
     /// there touches 4.6 short of the side; past it the round is carried on, up to 0.6 mm2 off) and
     /// leaves 20 x 13 of the sheet; one at y = 12, 7.9 short, is refused with the reason.
-    ///
-    /// The arc 6 deep is on a circle of radius R = 34/3 about (0, h = 16/3), and the wall's cylinder
-    /// cuts the sheet all the way round it. Picked inside, the sheet above a line at y = 2 is
-    /// 20 h + (10 h + R^2 asin(10 / R)) - 20 x 2 = 258.82.
     #[test]
     fn surface_fillet_holds_the_round_along_a_hollow_seam_or_says_why_not() {
-        for (deep, y, pick, left) in [(3.0, 7.0, 19.0, Some(260.0)), (3.0, 12.0, 19.0, None), (6.0, 2.0, 10.0, Some(258.82))] {
+        for (y, left) in [(7.0, Some(260.0)), (12.0, None)] {
             let mut s = Session::default();
             sheet(&mut s, "XY", "A", [-10.0, -20.0], [10.0, 20.0]);
             run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall"}));
-            let wall = run(&mut s, "sketch.arc.three_point", json!({"start": [-10, 0], "through": [0, -deep], "end": [10, 0]}));
+            let wall = run(&mut s, "sketch.arc.three_point", json!({"start": [-10, 0], "through": [0, -3], "end": [10, 0]}));
             run(&mut s, "sketch.finish", json!({}));
             run(
                 &mut s,
@@ -2168,8 +2164,8 @@ mod tests {
             run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hold"}));
             let line = run(&mut s, "sketch.line", json!({"points": [[-20, y], [20, y]]}));
             run(&mut s, "sketch.finish", json!({}));
-            let params = json!({"a": {"body": "A", "point": [0, pick, 0]}, "b": {"body": "B", "point": [0, -deep, 29]}, "hold": {"sketch": "Hold", "curves": line["created"]["curves"]}});
-            let what = format!("{deep} deep, {y} off");
+            let params = json!({"a": {"body": "A", "point": [0, 19, 0]}, "b": {"body": "B", "point": [0, -3, 29]}, "hold": {"sketch": "Hold", "curves": line["created"]["curves"]}});
+            let what = format!("line at y = {y}");
             match (s.execute("surface.fillet", &params), left) {
                 (Ok(_), Some(want)) => {
                     let faces = run(&mut s, "model.select", json!({"kind": "face", "body": "A"}))["matches"].as_array().cloned().unwrap();
