@@ -210,7 +210,9 @@ use super::p1::SplitHints;
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_custom_solver::ConstantRadiusAssistedFs;
 use crate::blend::fillet_solver::edge_section::edge_section;
-use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType};
+use crate::blend::fillet_solver::p1::{
+    FilletSolver, FilletSolverOps, FilletSolverType, FilletSurfaceGeneratorType,
+};
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::{Curve, CurveKind};
@@ -406,6 +408,19 @@ impl RailRailSolvers<'_> {
                 .get(i)
                 .map(|(_, ops)| ops.solver())
                 .ok_or_else(|| SolidError::invalid_input(op, "unresolved fillet solver")),
+        }
+    }
+
+    /// Whether solver `i` rolls a round of one chord length (a constant-distance solver that
+    /// holds no chamfer's setbacks), whose radius is an unknown of its solves.
+    fn holds_a_chord(&self, i: usize) -> Result<bool> {
+        match self {
+            Self::Indexed(_) => Ok(false),
+            Self::Live(solvers) => match solvers.get(i) {
+                Some((_, ops)) => Ok(ops.solver_type()? == FilletSolverType::ConstDist
+                    && ops.solver().station_setbacks().is_none()),
+                None => Ok(false),
+            },
         }
     }
 
@@ -3213,6 +3228,23 @@ fn rails_crossing(rails: [RailAtVertex; 2], closing: Option<usize>) -> Point3 {
     }
 }
 
+/// Where the rails of two rounds that meet round the outside of a corner cross, to second
+/// order: of [`rail_crossings`]' the one behind the vertex along both rails and nearest their
+/// points at the vertex; `None` where they cross behind it nowhere (the inside of a corner).
+fn rails_crossing_behind(rails: [RailAtVertex; 2]) -> Option<Point3> {
+    let [r0, r1] = rails;
+    let (eu, ev) = (r0.leaving, r0.binormal);
+    let mid = (r0.at_vertex() + r1.at_vertex()) * 0.5 - r0.point;
+    let m = Point2::new(mid.dot(eu), mid.dot(ev));
+    rail_crossings(rails)?
+        .into_iter()
+        .flatten()
+        .filter(|&(_, ahead)| ahead == [false, false])
+        .map(|(x, _)| x)
+        .min_by(|a, b| a.distance(m).total_cmp(&b.distance(m)))
+        .map(|x| r0.point + eu * x.x + ev * x.y)
+}
+
 /// The crossings of two rails' osculating circles ([`rails_crossing`]) that lie ahead of the
 /// vertex along both rails ([`rail_crossings`]).
 fn crossings_ahead(rails: [RailAtVertex; 2]) -> Option<[Option<Point2>; 2]> {
@@ -3355,6 +3387,25 @@ fn second_order_rail_guess(
     let common = face_surface(target, face, OP)?;
     let rails = rails_at_vertex(k, target, common, pairs, ends, OP)?;
     foot_uv(k, common, rails_crossing(rails, closing), OP)
+}
+
+/// [`second_order_rail_guess`] round the outside of a corner ([`rails_crossing_behind`]).
+///
+/// # Errors
+/// As [`second_order_rail_guess`].
+fn behind_rail_guess(
+    k: &Kernel,
+    target: &Brep,
+    face: Option<FaceId>,
+    pairs: [(&FilletSolver, usize); 2],
+    ends: [Option<(EdgeId, f64, bool)>; 2],
+) -> Result<Option<Point2>> {
+    const OP: &str = OP_RAIL_RAIL;
+    let common = face_surface(target, face, OP)?;
+    let rails = rails_at_vertex(k, target, common, pairs, ends, OP)?;
+    rails_crossing_behind(rails)
+        .map(|p| foot_uv(k, common, p, OP))
+        .transpose()
 }
 
 /// Which of a corner's two rounded edges (`leavings`: the unit directions they leave the
@@ -3803,6 +3854,19 @@ impl FilletBrep {
                 closing,
             ))?
         };
+        // the crossing round the outside of a corner, for two rounds of one chord length
+        let behind_guess = if solvers.holds_a_chord(s1)? && solvers.holds_a_chord(s2)? {
+            ignore_status(behind_rail_guess(
+                k,
+                target,
+                face,
+                [(fs1, rail_index1), (fs2, rail_index2)],
+                ends,
+            ))?
+            .flatten()
+        } else {
+            None
+        };
         // two crossings within the filleted edges' tolerance are one
         let mut same_tol = 0.0_f64;
         for (e, _, _) in ends.iter().flatten() {
@@ -3831,6 +3895,30 @@ impl FilletBrep {
             hold_end_radii,
             OP,
         );
+        // Not upstream: a round of one chord length solves for its radius too, and its equations
+        // hold as well for the ball on the far side of both surfaces, of the radius reversed.
+        // Round the outside of a corner the rails cross behind the vertex, and the midpoint lies
+        // ahead of it, on that ball's side: the solve ran against the radius' bound of 0 and
+        // found no crossing. There it is solved again from the crossing itself.
+        let found = match (behind_guess, &found) {
+            (Some(guess), Ok(false)) => {
+                (tsect1, tsect2) = (start1.clone(), start2.clone());
+                solvers.rail_rail_intersect(
+                    k,
+                    target,
+                    s1,
+                    guess,
+                    rail_index1,
+                    s2,
+                    rail_index2,
+                    &mut tsect1,
+                    &mut tsect2,
+                    hold_end_radii,
+                    OP,
+                )
+            }
+            _ => found,
+        };
         // the second-order guess's crossing, where it is another one nearer the corner's vertex
         let found = match (second_guess, &found) {
             (Some(guess), Ok(true)) => {

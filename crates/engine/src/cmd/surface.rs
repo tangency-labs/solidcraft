@@ -2609,13 +2609,13 @@ mod tests {
     #[test]
     fn surface_fillet_sections_turn_corners_and_run_round_closed_seams() {
         let r2 = 2f64.sqrt();
-        for degrees in [0.0001f64, 0.1, 0.4, 1.9, 2.1, 10.0, 45.0, 90.0, 120.0] {
+        for degrees in [0.0001f64, 0.1, 0.4, 1.9, 2.1, 10.0, 45.0, 60.0, 90.0, 120.0] {
             let half = (degrees / 2.0).to_radians();
             let y = 20.0 * half.det_tan();
             for inner in [true, false] {
-                // (the chord corner of radius 1 on the outside of a turn of 90 degrees or more is
-                // one the kernel does not build)
-                for r in if !inner && degrees >= 90.0 { vec![2.0] } else { vec![1.0, 2.0] } {
+                // (round the outside of a sharp turn, more sizes: there the solve for a chord's
+                // corner could start on the wrong side of the wall)
+                for r in if !inner && degrees >= 45.0 { vec![0.5, 1.0, 1.5, 2.0, 2.5] } else { vec![1.0, 2.0] } {
                     let what = format!("radius {r}, {degrees} degrees, inside the turn {inner}");
                     let made = |kind: &str, size: f64| {
                         let mut s = Session::default();
