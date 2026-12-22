@@ -52,6 +52,7 @@ fn schemas_and_the_key_check_agree() {
         "name",
         "profile",
         "projection",
+        "reply",
         "revision_numbering",
         "tangent_edges",
         "text_height",
@@ -75,6 +76,18 @@ fn drawing_short_reply_matches_its_schema_with_strict_parameters() {
     let opened = s.execute("drawing.open", &json!({"drawing": made["id"], "reply": "short"})).unwrap();
     assert_eq!(opened, made);
     assert!(conforms(schema.as_value(), schema.as_value(), &opened), "{opened}");
+}
+
+#[test]
+fn drawing_set_short_reply_matches_its_schema_and_gives_the_font_as_inspect_does() {
+    let (mut s, _) = drawing_session(ParamCheck::Strict);
+    s.execute("drawing.create", &json!({"name": "Short", "reply": "short"})).unwrap();
+    let schema = output_schema_for::<DrawingSetShortReply>();
+    let set = s.execute("drawing.set", &json!({"font": "No Such Font 36128", "reply": "short"})).unwrap();
+    assert!(conforms(schema.as_value(), schema.as_value(), &set), "{set}");
+    let full = s.execute("drawing.inspect", &json!({})).unwrap();
+    assert_eq!((&set["font"], &set["font_note"]), (&full["font"], &full["font_note"]));
+    assert!(set["font_note"].is_string(), "{set}");
 }
 
 /// A template saved as a file, then applied from it, matches the output schemas with no warnings

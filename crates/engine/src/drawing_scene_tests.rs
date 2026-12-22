@@ -1663,6 +1663,25 @@ fn weighed_by_the_title_block() -> (Session, u64) {
     (opened_cold(&mut s), sheet)
 }
 
+/// The Note tool's preview reads every note on the sheet, a mass field's among them, and measures
+/// no body's volume.
+#[test]
+fn a_note_preview_beside_a_mass_field_measures_no_volume() {
+    let mut s = Session::default();
+    for i in 0..4 {
+        let name = format!("Block {i}");
+        let block = json!({"length": 10, "width": 10, "height": 10, "corner": [30 * i, 0, 0], "body_name": name, "operation": "new_body"});
+        run(&mut s, "solid.box", block);
+    }
+    run(&mut s, "drawing.create", json!({"reply": "short"}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    sheet_note(&mut s, sheet, [20.0, 80.0], json!([{"field": {"source": "component", "key": "mass"}}]));
+    let s = opened_cold(&mut s);
+    assert_eq!(unmeasured(&s), 4, "no body is weighed yet");
+    note_preview_scene(&s, &json!({"anchor": {"sheet": ids::encode(sheet)}, "at": [20, 40], "content": "General"})).unwrap();
+    assert_eq!(unmeasured(&s), 4);
+}
+
 /// How many bodies of the model have no volume kept yet.
 fn unmeasured(s: &Session) -> usize {
     s.model.state().bodies.iter().filter(|body| !body.has_cached_volume()).count()

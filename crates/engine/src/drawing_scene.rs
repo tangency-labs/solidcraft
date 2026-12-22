@@ -1277,7 +1277,7 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
     }
     extract(s, sheet)?;
     settle(s, d);
-    // Not part of `settle`, which the pickers share: they never weigh on the window's thread.
+    // Not part of `settle`, which the pickers share: they run on the window's thread.
     weigh_now(s);
     let shown = extract(s, sheet)?;
     // A held view's dimensions, notes and balloons are out of date with it: listed after the views,
@@ -1316,7 +1316,7 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
 
 /// Draws what is waiting on the sheet last extracted, as the sheet page would: each view once, then
 /// each view's dimensions once, so a script reads what the page shows.
-/// It measures no volume ([`step_within`] with no weighing): a reader that needs the mass does it
+/// It runs no weigh job ([`step_within`] with no weighing): a reader that needs the mass does it
 /// after ([`weigh_now`]).
 pub(crate) fn settle(s: &mut Session, d: &Drawing) {
     for _ in 0..=d.views.len().saturating_mul(2).saturating_add(d.sketches.len()).saturating_add(d.fills.len()) {
@@ -2528,6 +2528,12 @@ struct SheetText {
 /// Added on a copy of the session, so nothing is added and no undo step made. What the Note tool
 /// previews while the note follows the pointer.
 pub fn note_preview_scene(s: &Session, params: &serde_json::Value) -> Result<Scene> {
+    // Never weighing, as this is the window's thread: a mass not measured yet previews as an
+    // unmeasurable one's.
+    bom::without_weighing(|| read_note_preview(s, params)).0
+}
+
+fn read_note_preview(s: &Session, params: &serde_json::Value) -> Result<Scene> {
     const ADD: &str = "drawing.note.add";
     let mut copy = s.scratch();
     let reply = copy.execute(ADD, params)?;
@@ -2551,6 +2557,11 @@ pub fn note_preview_scene(s: &Session, params: &serde_json::Value) -> Result<Sce
 /// note. What the Revision Tag tool previews under the pointer; and whether its text still waits for
 /// a font to fall back to, so the preview is not yet the tag as it will be drawn.
 pub fn revision_tag_preview_scene(s: &Session, params: &serde_json::Value) -> Result<(Scene, bool)> {
+    // Without weighing, as [`note_preview_scene`]: it reads every note on the sheet.
+    bom::without_weighing(|| read_revision_tag_preview(s, params)).0
+}
+
+fn read_revision_tag_preview(s: &Session, params: &serde_json::Value) -> Result<(Scene, bool)> {
     const ADD: &str = "drawing.revision.tag.add";
     let mut copy = s.scratch();
     let reply = copy.execute(ADD, params)?;
@@ -4585,6 +4596,13 @@ pub fn standing(s: &mut Session, d: &Drawing) -> Standing {
     Standing { views, annotations }
 }
 
+/// The text cells of sheet `sheet`'s title block as the window's sheet shows them, read as
+/// [`extract`] reads them, without weighing: for editing one in place.
+pub fn title_cells(s: &mut Session, sheet: u64) -> Result<Vec<CellText>> {
+    extract(s, sheet)?;
+    Ok(s.drawing_scenes.last.as_ref().map(|last| last.cells.clone()).unwrap_or_default())
+}
+
 /// Sheet `sheet` of the drawing open, as the provider last drew it: at once, as nothing is drawn
 /// here. The first call for a sheet gives its border, with every view out of date.
 pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
@@ -4623,9 +4641,11 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
             (last.cells.clone(), last.text.clone(), last.notes.clone(), last.labels.clone(), last.tables.clone(), false, last.unweighed.clone())
         }
         None => {
-            // Never weighing a body here, as this is the window's thread: a mass whose volumes aren't
-            // measured shows as an unmeasurable one's, until [`step`] or [`begin`]'s job has them and
-            // this reads again. After a measure that left a body without its volume, it weighs once.
+            // The block, sheet notes, labels and tables are read without weighing, as this is the
+            // window's thread: a mass whose volumes aren't measured shows as an unmeasurable one's,
+            // until [`step`] or [`begin`]'s job has them and this reads again. After a measure that
+            // left a body without its volume, it weighs once. Known gap: a note on a view with a mass
+            // field still weighs, here ([`set_waiting_dimensions`]) and in [`step`].
             let read = || -> Result<_> {
                 let cells = cell_texts(s, &d, sheet);
                 let record = sheet_of(&d, sheet)?;

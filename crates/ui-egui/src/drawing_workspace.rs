@@ -913,12 +913,9 @@ pub(crate) fn edit_title_cell(app: &mut SolveApp, sheet: u64, point: Vec2, at: e
     use solidcraft_engine::doc::ids::encode;
     let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() else { return false };
     let Some(cell) = title_cell_at(&drawing, sheet, point) else { return false };
-    let Ok(read) = app.run("drawing.inspect", serde_json::json!({})) else { return false };
-    let text = read["sheets"]
-        .as_array()
-        .and_then(|sheets| sheets.iter().find(|s| s["id"].as_str() == Some(encode(sheet).as_str())))
-        .and_then(|s| s["title_block_cells"].as_array()?.iter().find(|c| c["name"].as_str() == Some(cell.name.as_str())))
-        .and_then(|c| c["text"].as_str().map(str::to_owned));
+    // The sheet's own cells, not `drawing.inspect`, which weighs on this thread (#36128).
+    let Ok(cells) = solidcraft_engine::drawing_scene::title_cells(&mut app.session, sheet) else { return false };
+    let text = cells.into_iter().find(|shown| shown.name == cell.name).map(|shown| shown.text);
     let Some(text) = text.filter(|text| !text.contains('\n')) else { return false };
     let title = cell.label.as_ref().map_or(cell.name.as_str(), |label| label.text.as_str()).to_owned();
     let mut overrides = serde_json::Map::new();
@@ -2204,6 +2201,90 @@ mod tests {
         assert_eq!(h.app.session.open_drawing, Some(id));
         assert!(unmeasured(&h), "opening its drawing measures none");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A box with a drawing, saved and opened from the file in a new window, its drawing open in
+    /// Drawing with no frame drawn, so no body is measured. `name` keeps each test's folder apart.
+    fn drawing_opened_cold(name: &str) -> Harness {
+        let dir = std::env::temp_dir().join(format!("solidcraft-drawing-{name}-cold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plate.solidcraft").to_string_lossy().into_owned();
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        h.app.run("drawing.create", serde_json::json!({"reply":"short"})).unwrap();
+        h.app.run("file.save", serde_json::json!({"path": path})).unwrap();
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("doc.open", serde_json::json!({"path": path})).unwrap();
+        let id = h.app.session.doc.drawings[0].id;
+        open_drawing(&mut h.app, id);
+        enter(&mut h.app, true).unwrap();
+        assert!(no_body_measured(&h), "a design just opened has no body measured");
+        let _ = std::fs::remove_dir_all(&dir);
+        h
+    }
+
+    fn no_body_measured(h: &Harness) -> bool {
+        let state = h.app.session.model.state();
+        !state.bodies.is_empty() && state.bodies.iter().all(|body| !body.has_cached_volume())
+    }
+
+    /// A drawing setting changed from the sheet's panel or the Drawing Settings window weighs no body
+    /// on the window's thread (#36128), and the window still gets the font's note.
+    #[test]
+    fn changing_a_drawing_setting_measures_no_volume() {
+        let mut h = drawing_opened_cold("set");
+        panels::change_drawing(&mut h.app, "tangent_edges", serde_json::json!("show"));
+        let drawing = h.app.session.drawing("test").unwrap();
+        assert_eq!(serde_json::to_value(drawing.tangent_edges).unwrap(), "show");
+        assert!(no_body_measured(&h), "the panel's change measures none");
+        let mut settings = drawing_settings::open(&h.app).unwrap();
+        drawing_settings::apply(&mut h.app, &mut settings, "font", serde_json::json!("No Such Font 36128"));
+        assert!(
+            matches!(&settings.font_note, Some((font, drawing_settings::Note::Ready(Some(_)))) if font == "No Such Font 36128"),
+            "the window has the font's note"
+        );
+        assert!(no_body_measured(&h), "the window's change measures none");
+    }
+
+    /// Editing a title block cell in place weighs no body on the window's thread (#36128), and a mass
+    /// cell left as it opened saves no typed text, though its volumes were measured meanwhile.
+    #[test]
+    fn editing_a_title_block_cell_measures_no_volume() {
+        crate::dim_view::cancel();
+        let mut h = drawing_opened_cold("cell");
+        let drawing = h.app.session.drawing("test").unwrap().clone();
+        let record = &drawing.sheets[0];
+        let layout = record.title_block_layout().unwrap().unwrap();
+        let cells = &record.title_block.as_ref().unwrap().cells;
+        let point = |name: &str| cells.iter().zip(&layout.cells).find(|(cell, _)| cell.name == name).unwrap().1.rect.center();
+        let sheet = record.id;
+        let typed_over = |h: &Harness| h.app.session.drawing("test").unwrap().sheets[0].title_block_overrides.clone();
+        let before = typed_over(&h);
+
+        assert!(edit_title_cell(&mut h.app, sheet, point("document_status"), egui::Pos2::ZERO));
+        assert!(no_body_measured(&h), "the double-click measures none");
+        crate::dim_view::enter_sheet_box(&mut h.app, Some("Released"));
+        assert_eq!(typed_over(&h).get("document_status").map(String::as_str), Some("Released"));
+        assert!(no_body_measured(&h), "Enter measures none");
+        assert!(edit_title_cell(&mut h.app, sheet, point("document_status"), egui::Pos2::ZERO));
+        let steps = h.app.session.undo.len();
+        crate::dim_view::enter_sheet_box(&mut h.app, None);
+        assert_eq!(h.app.session.undo.len(), steps, "left as it was, nothing changes");
+
+        let typed = typed_over(&h);
+        assert_eq!(typed.len(), before.len() + 1);
+        assert!(edit_title_cell(&mut h.app, sheet, point("mass"), egui::Pos2::ZERO));
+        crate::dim_view::enter_sheet_box(&mut h.app, None);
+        assert_eq!(typed_over(&h), typed, "nothing typed, nothing saved");
+        assert!(no_body_measured(&h));
+        assert!(edit_title_cell(&mut h.app, sheet, point("mass"), egui::Pos2::ZERO));
+        // As the sheet's job does while the box is open.
+        solidcraft_engine::doc::bom::measure_volumes(&h.app.session.model.state().bodies);
+        crate::dim_view::enter_sheet_box(&mut h.app, None);
+        assert_eq!(typed_over(&h), typed, "the unmeasured mass is not saved as typed text");
+        assert!(crate::dim_view::sheet_editing().is_none());
     }
 
     /// Leaving Drawing retains its document; undo follows the workspace receiving the command.
