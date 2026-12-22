@@ -2557,6 +2557,29 @@ fn variable_fillet_round_trip() {
 }
 
 #[test]
+fn variable_fillet_mixed_positions_round_trip_in_design_units() {
+    let mut app = boxed();
+    let point = app.run("construct.point.vertex", json!({"point":{"point":[20,0,20]},"name":"Guide"})).unwrap()["feature"].to_string();
+    let e = edge(&app, Vec3::new(20.0, 0.0, 20.0));
+    let mut d = start(&mut app, vec![e], "solid.fillet");
+    d.inputs[0].items.truncate(1);
+    d.extra.insert("type".into(), json!("variable"));
+    d.extra.insert("radius2".into(), json!("2 mm"));
+    d.extra.insert("continuity".into(), json!("g4"));
+    app.session.doc_mut().units = "in".into();
+    d.extra.insert("mid".into(), json!([[0.35, "2 mm"], [{"distance":"0.25"}, "1.5 mm"], [{"construct_point":point}, "2.5 mm"]]));
+    let expected = json!([[0.35, "2 mm"], [{"distance":"0.25 in"}, "1.5 mm"], [{"construct_point":point}, "2.5 mm"]]);
+    assert_eq!(apply_commands(&app, &d).unwrap()[0].1["mid"], expected);
+    let id = apply(&mut app, &d);
+    let reopened = crate::dialogs::for_feature(&app, id, None).unwrap();
+    assert_eq!(reopened.extra["mid"], expected);
+    assert_eq!(reopened.extra["continuity"], "g4");
+    let edit = apply_commands(&app, &reopened).unwrap();
+    assert_eq!(edit[0].1["params"]["mid"], expected);
+    assert_eq!(edit[0].1["params"]["continuity"], "g4");
+}
+
+#[test]
 fn variable_fillet_mid_radii_round_trip() {
     let mut app = boxed();
     let e0 = edge(&app, Vec3::new(40.0, 15.0, 20.0));

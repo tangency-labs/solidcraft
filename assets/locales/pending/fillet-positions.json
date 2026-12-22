@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.fillet_no_point": "Create a construction point before this fillet.",
+    "ui.fillet_position_by": "Position by",
+    "ui.fillet_position_tip": "Measure from the start of the edge or the entire open tangent chain. A construction point uses the nearest position along that path.",
+    "ui.fillet_select_point": "Select a point"
+  },
+  "ar": {
+    "ui.fillet_no_point": "أنشئ نقطة إنشاء قبل هذا التدوير.",
+    "ui.fillet_position_by": "تحديد الموضع حسب",
+    "ui.fillet_position_tip": "قِس من بداية الحافة أو سلسلة التماس المفتوحة بكاملها. تُحدّد نقطة الإنشاء أقرب موضع إليها على هذا المسار.",
+    "ui.fillet_select_point": "اختر نقطة"
+  },
+  "de": {
+    "ui.fillet_no_point": "Erstellen Sie vor dieser Rundung einen Konstruktionspunkt.",
+    "ui.fillet_position_by": "Position nach",
+    "ui.fillet_position_tip": "Ab dem Anfang der Kante oder der gesamten offenen Tangentenkette messen. Bei einem Konstruktionspunkt gilt die nächstgelegene Stelle auf diesem Pfad.",
+    "ui.fillet_select_point": "Punkt auswählen"
+  },
+  "he": {
+    "ui.fillet_no_point": "יש ליצור נקודת בנייה לפני עיגול זה.",
+    "ui.fillet_position_by": "מיקום לפי",
+    "ui.fillet_position_tip": "המדידה מתחילה בתחילת המקצוע או שרשרת ההשקה הפתוחה כולה. עבור נקודת בנייה נבחר המיקום הקרוב אליה ביותר לאורך המסלול.",
+    "ui.fillet_select_point": "בחירת נקודה"
+  },
+  "ja": {
+    "ui.fillet_no_point": "このフィレットより前に構築点を作成してください。",
+    "ui.fillet_position_by": "位置の指定方法",
+    "ui.fillet_position_tip": "エッジまたは開いた接線チェーン全体の始点から測定します。構築点を使う場合は、経路上でその点に最も近い位置を使います。",
+    "ui.fillet_select_point": "点を選択"
+  },
+  "ko": {
+    "ui.fillet_no_point": "이 필렛보다 앞에 구성점을 만드세요.",
+    "ui.fillet_position_by": "위치 지정 방식",
+    "ui.fillet_position_tip": "모서리 또는 열린 접선 체인 전체의 시작점에서 측정합니다. 구성점을 사용하면 경로에서 그 점에 가장 가까운 위치를 찾습니다.",
+    "ui.fillet_select_point": "점 선택"
+  },
+  "vi": {
+    "ui.fillet_no_point": "Tạo một điểm dựng trước khi bo tròn cạnh này.",
+    "ui.fillet_position_by": "Định vị theo",
+    "ui.fillet_position_tip": "Đo từ đầu cạnh hoặc đầu toàn bộ chuỗi tiếp tuyến hở. Với điểm dựng, vị trí được chọn là nơi gần điểm đó nhất trên đường đi.",
+    "ui.fillet_select_point": "Chọn một điểm"
+  },
+  "zh": {
+    "ui.fillet_no_point": "请在此圆角之前创建一个构造点。",
+    "ui.fillet_position_by": "定位方式",
+    "ui.fillet_position_tip": "从边或整条开放相切链的起点开始测量。使用构造点时，取整条路径上离该点最近的位置。",
+    "ui.fillet_select_point": "选择一个点"
+  }
+}

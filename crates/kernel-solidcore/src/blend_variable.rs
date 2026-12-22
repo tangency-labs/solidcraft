@@ -75,6 +75,45 @@ pub fn fillet_variable_spline(body: &Body, edge_at: Vec3, start: Vec3, spline: &
     crate::blend_smlib::fillet_variable(body, edge_at, start, spline)
 }
 
+/// Resolve measured stations for both preview and rebuild.
+pub fn fillet_stations(
+    body: &Body,
+    edges: &[usize],
+    start: Vec3,
+    stations: &[solidcraft_kernel_api::op_values::FilletStation],
+    smooth: bool,
+) -> Result<(f64, Vec<Option<f64>>)> {
+    use solidcore_ops::blend::FilletStation as Input;
+    use solidcraft_kernel_api::op_values::FilletStation as Station;
+    let form = body.ops_body_result("fillet", || unsupported("a fillet needs a solid"))?;
+    let (ops, order) = &*form;
+    let inputs: Vec<_> = stations
+        .iter()
+        .map(|&at| match at {
+            Station::Fraction(t) => Input::Fraction(t),
+            Station::Distance(d) => Input::Distance(d),
+            Station::Point(p) => Input::Point(p.into()),
+        })
+        .collect();
+    solidcore_ops::blend::fillet_stations(ops, order, edges, start.into(), &inputs, smooth, solidcraft_geom::LINEAR_TOL)
+        .map_err(|e| crate::body::ops_failure("measuring intermediate fillet radii", e))
+}
+
+/// Ordered edge directions and radius spline intervals for an open tangent chain.
+pub fn fillet_chain_spans(body: &Body, edges: &[usize], start: Vec3) -> Result<Vec<solidcraft_kernel_api::op_values::FilletChainSpan>> {
+    let form = body.ops_body_result("fillet", || unsupported("a fillet needs a solid"))?;
+    let (ops, order) = &*form;
+    let spans = solidcore_ops::blend::fillet_chain_spans(ops, order, edges, start.into())
+        .map_err(|e| crate::body::ops_failure("measuring the fillet chain", e))?;
+    spans
+        .into_iter()
+        .map(|span| {
+            let &edge = edges.get(span.index).ok_or_else(|| KernelError::Internal("missing fillet chain edge".into()))?;
+            Ok(solidcraft_kernel_api::op_values::FilletChainSpan { edge, reversed: span.reversed, interval: span.interval })
+        })
+        .collect()
+}
+
 /// Fillet the edges at `edges`, one tangent chain (as [`crate::tangent_chain`] gives it), with
 /// one radius `spline` along the whole chain: 0 at the chain's end nearest `start`, 1 at its
 /// other end, each edge taking the part its share of the chain's length gives, so the radius
