@@ -101,7 +101,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "solder_mask?: none|mesh (front and back solder mask with openings over pads; default none); ",
             "component_bodies?: mesh|solid (STEP component models; default mesh; solid keeps them as exact bodies, and VRML stays mesh); ",
             "representation?: mesh|brep (the board itself; default brep: a solid whose faces can be picked); ",
-            "read_only?: bool (a design: saving to its own file is refused, file.save_as keeps the changes elsewhere; read_only: true sets a clean already-open tab read-only when reused, or opens a separate tab if it has unsaved edits); ",
+            "read_only?: bool (a design: saving to its own file is refused, file.save_as keeps the changes elsewhere; read_only: true sets a clean already-open tab read-only when reused, or opens a separate tab if it has unsaved edits; a design whose file is read-only on disk opens read-only too, and the reply says read_only_on_disk); ",
             "linked_bodies?: all|folder (a design saved without the bodies of its linked designs and STEP files, file.save's `linked_bodies: false`: which linked files are read for them as it opens; default all; folder: only files in the design's own folder or below it, and the other links have no bodies until component.update_links reads them; warnings name each link not read); ",
             "verify?: bool (default false: a design's signature is checked and reported, `signature`) → open_elsewhere: {host, user, app, opened} when another SolidCraft has the design open (its lock file is fresh); ",
             "newer_file: {format, reads_up_to, unknown_changes, not_understood, notice} and warnings when a newer SolidCraft saved it: it opens all the same, and what this version can't read is named there and kept by saving; ",
@@ -406,7 +406,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "slicer: id or name from file.slicers, or a program the user added under Custom…; ",
             "bodies?: [names] (default: the selected bodies; in a 3MF, two or more bodies of one placed component are one object with parts, so the slicer keeps them where they are to each other, laid as one on the print face of its one body that has one); ",
             "wait?: block|return|no (default block: a slicer that drops a file at a cold start is started alone and the call waits up to 10 s for it to be ready, then sends; return: start it and answer {starting}; no: send now); ",
-            "single_instance?: bool (default true: PrusaSlicer, SuperSlicer and Cura load the file in the window that is open); ",
+            "single_instance?: bool (default true: PrusaSlicer, SuperSlicer and Cura load the file in the window that is open; OrcaSlicer and Bambu Studio do it only with their own setting for one window on, and the reply's one_window_setting names that setting when it is off); ",
             "format?: 3mf|stl|3mf-tagged|step (default 3mf, in millimetres; a 3MF that can't be written goes as STL; step: the bodies as exact B-rep with their colours, which the slicer meshes itself, for slicers that read STEP); ",
             "name?: the file's name without extension, as the slicer shows it (default: the body's name when one body is sent, else the design's, and a code that tells designs and body selections apart; a given name is used as it is, so two sends under one name share one file; not used with copy_to, whose file is named the same way without the code; refused when it is blank, over 240 bytes, starts or ends with a space or a dot, holds / \\ : * ? \" < > | or a control character, or is a name Windows keeps for a device, such as CON or NUL); ",
             "copy_to?: a folder to keep the file in instead (made if missing): it is named after the design, or the body when one is sent, with the next free -v<N>, and the reply has `version` and `copy`; ",
@@ -2954,6 +2954,27 @@ fn lock_file_advice(path: &str) -> Option<EngineError> {
     Some(EngineError::Other(format!("{path}: this is SolidCraft's lock file for {name}{holder}. Open {name} instead.")))
 }
 
+/// For an OBJ's material library (`.mtl`, written beside every OBJ export): that it holds only the
+/// materials of an OBJ model and that the `.obj` is the file to open, naming the one beside it
+/// when the caller may see it there (#34300). Outside the caller's folders, the scope's refusal
+/// (which says how to allow the folder) instead. `None` for any other extension.
+fn material_library_advice(path: &str) -> Option<EngineError> {
+    let file = std::path::Path::new(path);
+    if !file.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("mtl")) {
+        return None;
+    }
+    if let Err(refusal) = solidcraft_io::vfs::check(path) {
+        return Some(EngineError::Other(refusal.to_string()));
+    }
+    // A folder named like the model is not it: only a file counts, so `plane.OBJ` is still found.
+    let beside = ["obj", "OBJ"].into_iter().map(|ext| file.with_extension(ext)).find(|obj| solidcraft_io::vfs::is_file(&obj.to_string_lossy()));
+    let open = match beside.as_ref().and_then(|obj| obj.file_name()) {
+        Some(name) => format!("Open {} beside it instead.", name.to_string_lossy()),
+        None => "Open the .obj file it goes with instead.".to_string(),
+    };
+    Some(EngineError::Other(format!("{path}: this is a material library, which holds only the materials of an OBJ model. {open}")))
+}
+
 /// Whether `path`, one the caller may read, names nothing at all: not a file that is there and
 /// cannot be reached.
 fn nothing_at(path: &str) -> bool {
@@ -2982,6 +3003,9 @@ fn unreadable_design(path: &str, error: &solidcraft_io::IoError) -> EngineError 
         Ok(()) if nothing_at(path) => return EngineError::Other(format!("{path}: file not found")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return EngineError::Other(error.to_string()),
         _ => {}
+    }
+    if let Some(error) = material_library_advice(path) {
+        return error;
     }
     let extension = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default();
     if solidcraft_io::is_design_path(path) || solidcraft_io::is_drawing_path(path) {
@@ -3044,6 +3068,10 @@ fn opened_design(
     linked: Vec<String>,
     saved: Option<&solidcraft_doc::SavedModel>,
 ) -> Result<Value> {
+    // A file read-only on disk (a PDM marks checked-in files so) opens as `read_only` does: Save
+    // asks for a new file instead of replacing it.
+    let on_disk = !read_only && solidcraft_io::safe_write::is_read_only_on_disk(std::path::Path::new(path));
+    let read_only = read_only || on_disk;
     s.replace_design(opened);
     s.disk = disk;
     s.read_only = read_only;
@@ -3084,6 +3112,7 @@ fn opened_design(
         errors,
         name: s.doc.name.clone(),
         read_only: read_only.then_some(true),
+        read_only_on_disk: on_disk.then_some(true),
         open_elsewhere,
         newer_file: s.doc.newer_file.as_ref().map(|file| NewerFileReport {
             format: file.format,
@@ -3397,6 +3426,11 @@ fn write(
         if !overwrite && s.disk_changed() {
             return Err(EngineError::FileChangedOnDisk(path.to_owned()));
         }
+    }
+    // A file marked read-only on disk (a PDM marks checked-in files so) is never replaced: Unix
+    // would let the rename through. Refused before the drawings or the backup are written.
+    if !host_saving(s) && solidcraft_io::safe_write::is_read_only_on_disk(std::path::Path::new(path)) {
+        return Err(EngineError::Other(format!("{path}: the file is read-only on disk; save it to another file with file.save_as")));
     }
     // A check that stops at a link graph limit does not refuse the save; the reply says so, as
     // opening the saved file will.
@@ -9492,6 +9526,81 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(!ro.read_only);
         ro.execute("file.save", &json!({})).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A design whose file is read-only on disk opens read-only, as `read_only: true` does, and the
+    /// reply says why; saving to its own file is refused and the file stays byte for byte, while
+    /// Save As to another file works. A writable file opens as before (#35308).
+    #[test]
+    fn a_design_read_only_on_disk_opens_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("part.sc");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("file.save_as", &json!({"path": own})).unwrap();
+
+        let mut writable = Session::default();
+        let r = writable.execute("doc.open", &json!({"path": own})).unwrap();
+        assert!(r.get("read_only").is_none() && r.get("read_only_on_disk").is_none(), "{r}");
+        assert!(!writable.read_only);
+
+        let before = std::fs::read(&own).unwrap();
+        let mut permissions = std::fs::metadata(&own).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&own, permissions.clone()).unwrap();
+        let mut ro = Session::default();
+        let r = ro.execute("doc.open", &json!({"path": own})).unwrap();
+        assert_eq!((&r["read_only"], &r["read_only_on_disk"]), (&json!(true), &json!(true)), "{r}");
+        assert!(ro.read_only);
+        ro.execute("solid.sphere", &json!({"diameter": 4})).unwrap();
+        let e = ro.execute("file.save", &json!({"overwrite": true})).unwrap_err().to_string();
+        assert!(e.contains("read-only") && e.contains("file.save_as"), "{e}");
+        assert_eq!(std::fs::read(&own).unwrap(), before, "the read-only file is untouched");
+        let copy = dir.path().join("part copy.sc");
+        ro.execute("file.save_as", &json!({"path": copy})).unwrap();
+        assert!(!ro.is_dirty() && !ro.read_only && copy.is_file());
+
+        // Asked for read-only, the reply has no reason of the disk's to give.
+        let mut asked = Session::default();
+        let r = asked.execute("doc.open", &json!({"path": own, "read_only": true})).unwrap();
+        assert!(r["read_only"] == json!(true) && r.get("read_only_on_disk").is_none(), "{r}");
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&own, permissions).unwrap();
+    }
+
+    /// A file marked read-only on disk (mode 444, or the read-only attribute on Windows) is never
+    /// replaced by a save: it stays byte for byte, and Save As to another file still works. The
+    /// same file made writable again saves as before.
+    #[test]
+    fn a_save_over_a_file_read_only_on_disk_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("part.sc");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("file.save_as", &json!({"path": own})).unwrap();
+        let before = std::fs::read(&own).unwrap();
+        let mut permissions = std::fs::metadata(&own).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&own, permissions.clone()).unwrap();
+
+        s.execute("solid.sphere", &json!({"diameter": 4})).unwrap();
+        let e = s.execute("file.save", &json!({"overwrite": true})).unwrap_err().to_string();
+        assert!(e.contains("read-only on disk") && e.contains("file.save_as"), "{e}");
+        assert_eq!(std::fs::read(&own).unwrap(), before, "the read-only file is untouched");
+        assert!(!solidcraft_io::safe_write::backup_path(&own).exists(), "no backup was written");
+        assert!(s.is_dirty(), "nothing was saved");
+
+        let copy = dir.path().join("part copy.sc");
+        s.execute("file.save_as", &json!({"path": copy})).unwrap();
+        assert!(!s.is_dirty() && copy.exists());
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&own, permissions).unwrap();
+        s.execute("file.save_as", &json!({"path": own})).unwrap();
+        assert_ne!(std::fs::read(&own).unwrap(), before, "a writable file still saves");
     }
 
     /// The design's own file under another spelling (`dir/./part.sc`, and `PART.sc` where the file

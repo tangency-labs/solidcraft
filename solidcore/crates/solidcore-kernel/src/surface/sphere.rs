@@ -150,7 +150,7 @@ use crate::geom::geom_utility::p2::{
 };
 use crate::geom::tol::{are_same, are_same_to_tol, is_zero};
 use crate::geom::vector2d::Point2;
-use crate::geom::vector3d::{asin, sqrt, Point3, Vec3};
+use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{
@@ -2978,9 +2978,13 @@ impl Sphere {
         let d_y = vec.dot(y_axis);
         let d_z = vec.dot(z_axis);
 
+        // Not upstream (solidcraft#32271): the latitude from the height against the distance
+        // from the axis, not `asin(d_z / radius)`. Within sqrt(radius ulp(radius)) of a pole
+        // (1.35e-4 at radius 1e4) the height rounds to the radius, so `asin` gave the pole
+        // itself; off the poles the two agree to a few ulps.
         // Get Spherical Coordinates (degrees)
         let d_u = det::atan2(d_y, d_x) * 180.0 / PI; //  dU range:[-180 to 180]
-        let d_v = asin(d_z / self.radius) * 180.0 / PI; //  dV range:[-90 to 90]
+        let d_v = det::atan2(d_z, det::hypot(d_x, d_y)) * 180.0 / PI; //  dV range:[-90 to 90]
 
         // set output
         let mut uv = Point2::new(d_u, d_v);
@@ -3810,6 +3814,66 @@ mod tests {
             None,
         );
         assert_eq!(pole.location, LocationType::Pole);
+    }
+
+    /// solidcraft#32271: a point a hair from a pole of a large sphere inverts to its own place,
+    /// not the pole. Within sqrt(r ulp(r)) of a pole (1.35e-4 at r = 1e4) its height rounds to
+    /// the radius, and the latitude `asin(height / r)` was 90 degrees: the point was put on the
+    /// pole, its inversion `LocationType::Pole`, its parameters evaluating 6e-13 from the pole.
+    /// The points are 0.6 g and 0.8 g off the axis, so their longitude is no seam's.
+    #[test]
+    fn a_point_a_hair_from_a_pole_of_a_large_sphere_inverts_off_the_pole() {
+        let k = Kernel::default();
+        let r = 1e4;
+        let s = canonical(&k, r);
+        let o = frame().origin();
+        for g in [2e-5, 1e-4, 2e-4, 1e-3] {
+            for side in [1.0, -1.0] {
+                let p = o + Vec3::new(0.6 * g, 0.8 * g, side * sqrt(r * r - g * g));
+                let inv = s.step_inversion(&s.base.anal_uv_domain, p, 1e-5, None);
+                assert_eq!(
+                    inv.location,
+                    LocationType::Interior,
+                    "g {g}, side {side}: {inv:?}"
+                );
+                let back = s.evaluate_step_point(inv.uv).expect("eval");
+                assert!(
+                    back.distance(p) < 1e-9,
+                    "g {g}, side {side}: {back:?} for {p:?}"
+                );
+            }
+        }
+    }
+
+    /// solidcraft#32271: off the poles the latitude by `atan2` is the one `asin` gave, within
+    /// four of its epsilons (4 to 8 ulps). Measured with python's libm over 20000 points a band
+    /// at radius 2, 10 and 1e4: at most 4 ulps up to 60 degrees of latitude, and 8 to 11 from 75
+    /// to 85, where `asin` is the less exact of the two. The longitude is taken as before.
+    #[test]
+    fn the_latitude_off_the_poles_is_the_one_asin_gave() {
+        use crate::geom::vector3d::asin;
+        let k = Kernel::default();
+        let o = frame().origin();
+        for r in [2.0, 1e4] {
+            let s = canonical(&k, r);
+            for lat in [0.0, 1e-9, 0.5, 10.0, 30.0, 45.0, 60.0, -1e-9, -30.0, -60.0] {
+                for lon in [10.0, 90.0, 190.0, 300.0] {
+                    let p = s.evaluate_step_point(Point2::new(lon, lat)).expect("eval");
+                    let inv = s.step_inversion(&s.base.anal_uv_domain, p, 1e-9, None);
+                    // the latitude as it was taken before: the same vector scaled to the
+                    // radius (the frame's z axis is the world's), through `asin`
+                    let mut vec = p - o;
+                    vec *= r / vec.length();
+                    let was = asin(vec.z / r) * 180.0 / PI;
+                    let bound = 4.0 * f64::EPSILON * was.abs().max(f64::MIN_POSITIVE);
+                    assert!(
+                        (inv.uv.y - was).abs() <= bound,
+                        "r {r} ({lon}, {lat}): {} where asin gave {was}",
+                        inv.uv.y
+                    );
+                }
+            }
+        }
     }
 
     /// fork dfc7cb6 (`SmSphere::CreateTrimmedCircleSegments` and the other intersection

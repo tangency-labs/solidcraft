@@ -467,10 +467,15 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     let r = tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e))?;
     let (r, h) = finish_run(NAME, b, &sb, order, r)?;
-    Ok((moved_faces(r, h, b, &picked.input), picked.input))
+    let mut moved = moved_faces(r, h, b, &picked.input);
+    if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
+        moved = settled;
+    }
+    Ok((moved, picked.input))
 }
 
-fn moved_faces(r: Body, history: Option<History>, input: &Body, chosen: &[usize]) -> Body {
+/// `r` with `history`, the picked faces recorded as moved (Modified).
+pub(crate) fn moved_faces(r: Body, history: Option<History>, input: &Body, chosen: &[usize]) -> Body {
     let h = history.map(|mut h| {
         for f in &mut h.faces {
             if f.change == Change::Kept && f.origins.iter().any(|o| matches!(o, FaceOrigin::Face { face, .. } if chosen.contains(face))) {
@@ -505,7 +510,13 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
         return Ok(b.unchanged_step());
     }
     let (r, h) = finish_run(NAME, b, &sb, Some(order), r)?;
-    Ok(moved_faces(r, h, b, &[chosen]).with_split_lines(b.splits.clone()).inherit_regularization_protection(b))
+    let mut moved = moved_faces(r, h, b, &[chosen]);
+    // Not turned, a flat face moves by the part of the motion along its normal.
+    let along = b.planar_face(chosen).filter(|_| angle == 0.0).map(|plane| plane.height(plane.origin + translate));
+    if let Some(settled) = crate::swept_face::settled(NAME, b, &[chosen], along, &moved)? {
+        moved = settled;
+    }
+    Ok(moved.with_split_lines(b.splits.clone()).inherit_regularization_protection(b))
 }
 
 /// [`crate::thicken`] through SMLib: the sheet `b` grown by `thickness` along its faces'
