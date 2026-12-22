@@ -19,7 +19,7 @@ use serde_json::Value;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::coverage::{is_cap, made_by};
 use solidcraft_doc::drawing::dimension::{
-    AngleArm, CornerPick, Dimension, DimensionKind, EdgePick, ModelDimension, ModelEdge, ModelFace, Silhouette, Status,
+    AngleArm, CornerPick, Dimension, DimensionKind, EdgePick, ModelBodyIdentity, ModelDimension, ModelEdge, ModelFace, Silhouette, Status,
 };
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
 use solidcraft_doc::{Feature, FeatureKind, ModelState, SolvedSketch, ids, naming};
@@ -443,9 +443,11 @@ fn silhouette_sides(circles: TwoCircles) -> Vec<[SilhouetteSide; 2]> {
 fn walls(s: &Session, edge: &ModelEdge) -> Vec<ModelFace> {
     use solidcraft_kernel::{FaceSurface, face_surface};
     let state = s.model.state();
-    let Some(body) = state.bodies.iter().find(|b| b.name == edge.body && b.feature == edge.origin_feature && !b.body.is_mesh()) else {
-        return Vec::new();
+    let body = match &edge.identity {
+        Some(identity) => state.body_by_id(identity.id),
+        None => state.bodies.iter().find(|body| body.name == edge.body && body.feature == edge.origin_feature),
     };
+    let Some(body) = body.filter(|body| !body.body.is_mesh()) else { return Vec::new() };
     let Some(index) = naming::edge_names(body).iter().position(|name| *name == edge.name) else { return Vec::new() };
     let names = naming::face_names(body);
     let faces: Vec<u32> = body.body.topology().edge_uses(index).into_iter().flatten().map(|u| u.face).collect();
@@ -453,7 +455,13 @@ fn walls(s: &Session, edge: &ModelEdge) -> Vec<ModelFace> {
     for face in faces.into_iter().filter_map(|f| usize::try_from(f).ok()) {
         let round = matches!(face_surface(&body.body, face), Some(FaceSurface::Cylinder { .. }));
         let Some(name) = names.get(face).filter(|name| round && !name.is_empty()) else { continue };
-        let wall = ModelFace { body: body.name.clone(), origin_feature: body.feature, name: name.clone(), path: edge.path.clone() };
+        let wall = ModelFace {
+            identity: edge.identity.clone(),
+            body: body.name.clone(),
+            origin_feature: body.feature,
+            name: name.clone(),
+            path: edge.path.clone(),
+        };
         if !out.contains(&wall) {
             out.push(wall);
         }
@@ -492,7 +500,13 @@ fn extrude_distance(s: &Session, state: &ModelState, f: &Feature) -> std::result
         _ => None,
     });
     let (body, names) = caps.ok_or((SkipReason::NotFound, "its two caps aren't each one face of one body".to_string()))?;
-    let face = |name: &String| ModelFace { body: body.name.clone(), origin_feature: body.feature, name: name.clone(), path: Vec::new() };
+    let face = |name: &String| ModelFace {
+        identity: ModelBodyIdentity::capture(&s.doc, body),
+        body: body.definition_name().into(),
+        origin_feature: body.feature,
+        name: name.clone(),
+        path: Vec::new(),
+    };
     let [a, b] = &names;
     Ok(Measure::new(DimensionKind::Faces { a: face(a), b: face(b), direction: LinearDirection::Aligned }, expected))
 }
@@ -529,7 +543,13 @@ fn faces_apart(s: &Session, state: &ModelState, f: &Feature, label: &str, ends: 
         ends.iter().all(|end| names.iter().filter(|name| *name == end).count() == 1)
     });
     let body = found.ok_or((SkipReason::NotFound, "its two faces aren't each one face of one body".to_string()))?;
-    let face = |name: &String| ModelFace { body: body.name.clone(), origin_feature: body.feature, name: name.clone(), path: Vec::new() };
+    let face = |name: &String| ModelFace {
+        identity: ModelBodyIdentity::capture(&s.doc, body),
+        body: body.definition_name().into(),
+        origin_feature: body.feature,
+        name: name.clone(),
+        path: Vec::new(),
+    };
     let [a, b] = &ends;
     Ok(Measure::new(DimensionKind::Faces { a: face(a), b: face(b), direction: LinearDirection::Aligned }, expected))
 }
@@ -576,7 +596,13 @@ fn round_size(s: &Session, state: &ModelState, f: &Feature, label: &str, round: 
                 .flatten()
                 .and_then(|i| names.get(i));
             if let Some(name) = wall {
-                let face = ModelFace { body: body.name.clone(), origin_feature: body.feature, name: name.clone(), path: Vec::new() };
+                let face = ModelFace {
+                    identity: ModelBodyIdentity::capture(&s.doc, body),
+                    body: body.definition_name().into(),
+                    origin_feature: body.feature,
+                    name: name.clone(),
+                    path: Vec::new(),
+                };
                 measure.or = Some(Box::new(Measure::new(DimensionKind::Cylinder { face }, 2.0 * radius)));
             }
             return Ok(measure);

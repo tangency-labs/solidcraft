@@ -1,16 +1,69 @@
-//! References to the model by persistent name (RFC 0025, §4.4): an edge, a face or a point of a
-//! body, by its name, the feature that made the body and its occurrence path, and where such a
-//! reference stands with the model now ([`Status`]). Drawing dimensions, drawing GD&T and model
-//! annotations keep the same records; `drawing::dimension` re-exports them, and their saved shape is
-//! the one drawings have always written.
+//! References to an edge, face, or point of a body by its identity, occurrence path, and
+//! persistent topology name (RFC 0025, §4.4). Drawing dimensions, drawing GD&T, and model
+//! annotations share these records and [`Status`]. Older records retain their saved body names.
 
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
+
+use crate::{BodyId, Document, ModelBody};
+
+/// Document metadata written by a model generator. Keys identify bodies across independent
+/// runs, and values are the current build's BodyIds (`{ "feature": 4, "output": 0 }`).
+pub const BODY_SOURCE_KEYS: &str = "org.solidcraft.body-source-keys";
+
+/// The body of a geometric reference. An authored source key is optional and is only needed
+/// when a generator creates a new design from scratch and can assign different feature IDs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelBodyIdentity {
+    pub id: BodyId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_key: Option<String>,
+}
+
+impl ModelBodyIdentity {
+    pub(crate) fn valid_source_key(key: &str) -> bool {
+        !key.trim().is_empty() && key.len() <= 255 && !key.chars().any(char::is_control)
+    }
+
+    fn source_entries(doc: &Document) -> impl Iterator<Item = (&str, BodyId)> {
+        doc.metadata.get(BODY_SOURCE_KEYS).and_then(serde_json::Value::as_object).into_iter().flatten().filter_map(|(key, value)| {
+            let id = BodyId::deserialize(value).ok()?;
+            (id.feature != 0 && Self::valid_source_key(key)).then_some((key.as_str(), id))
+        })
+    }
+
+    /// Capture the body's stable identity. Only a source key explicitly assigned by the author
+    /// is eligible, and each body must have just one key for automatic capture.
+    pub fn capture(doc: &Document, body: &ModelBody) -> Option<Self> {
+        if body.id.feature == 0 {
+            return None;
+        }
+        let mut keys = Self::source_entries(doc).filter(|(_, id)| *id == body.id);
+        let source_key = keys.next().filter(|_| keys.next().is_none()).map(|(key, _)| key.to_owned());
+        Some(Self { id: body.id, source_key })
+    }
+
+    /// When a generator supplied a stable key, its current mapping is authoritative. A missing
+    /// key cannot fall back to a positional ID that another generated body might now occupy.
+    pub(crate) fn resolve(&self, doc: &Document) -> Option<BodyId> {
+        match &self.source_key {
+            Some(key) => {
+                let value = doc.metadata.get(BODY_SOURCE_KEYS)?.as_object()?.get(key)?;
+                let id = BodyId::deserialize(value).ok()?;
+                (id.feature != 0 && Self::valid_source_key(key)).then_some(id)
+            }
+            None => Some(self.id),
+        }
+    }
+}
 
 /// An edge of a body, by its persistent name.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelEdge {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<ModelBodyIdentity>,
     pub body: String,
     /// The feature that made the body.
     pub origin_feature: u64,
@@ -24,6 +77,8 @@ pub struct ModelEdge {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelFace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<ModelBodyIdentity>,
     pub body: String,
     /// The feature that made the body.
     pub origin_feature: u64,
@@ -175,6 +230,8 @@ impl From<ModelLine> for AngleArm {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BodyPoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<ModelBodyIdentity>,
     pub body: String,
     /// The feature that made the body.
     pub origin_feature: u64,
@@ -246,14 +303,14 @@ pub struct CrossingPoint {
 #[serde(untagged)]
 pub enum ModelPoint {
     Body(BodyPoint),
-    Intersection(IntersectionPoint),
+    Intersection(Box<IntersectionPoint>),
     Crossing(CrossingPoint),
 }
 
 impl ModelPoint {
     /// A virtual sharp at the intersection of two named lines.
     pub fn intersection(a: ModelLine, b: ModelLine) -> ModelPoint {
-        ModelPoint::Intersection(IntersectionPoint { intersection: LineIntersection { a, b } })
+        ModelPoint::Intersection(Box::new(IntersectionPoint { intersection: LineIntersection { a, b } }))
     }
 
     /// Whether this point names the centre of a circle or arc.
@@ -328,6 +385,22 @@ pub enum Reference<'a> {
 }
 
 impl<'a> Reference<'a> {
+    pub fn identity(self) -> Option<&'a ModelBodyIdentity> {
+        match self {
+            Reference::Edge(edge) => edge.identity.as_ref(),
+            Reference::Point(point) => point.identity.as_ref(),
+            Reference::Face(face) => face.identity.as_ref(),
+        }
+    }
+
+    pub fn origin_feature(self) -> u64 {
+        match self {
+            Reference::Edge(edge) => edge.origin_feature,
+            Reference::Point(point) => point.origin_feature,
+            Reference::Face(face) => face.origin_feature,
+        }
+    }
+
     /// The occurrences its body is placed through, as [`ModelEdge::path`].
     pub fn path(self) -> &'a [u64] {
         match self {

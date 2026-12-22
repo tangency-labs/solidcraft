@@ -17,6 +17,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
+use super::features::CombineBodyRef;
 use super::types::{Direction3, FaceRefs, FeatureCommon, FeatureRefList, PlaneParam, Point3, SketchRef, StringList, ToolFace, feature_common};
 
 /// Cut a body into pieces along a plane, a face of another body (its surface extended), or sketch
@@ -25,9 +26,9 @@ use super::types::{Direction3, FaceRefs, FeatureCommon, FeatureRefList, PlanePar
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SplitBodyParams {
-    /// The body to split, by name.
+    /// The body to split, by persistent identity or compatibility name.
     #[serde(deserialize_with = "body")]
-    pub body: String,
+    pub body: CombineBodyRef,
     /// The world point on or inside exactly one piece. That piece keeps the original body's name.
     /// Omit this point to use the usual piece order. Use it when keeping all pieces.
     #[serde(default)]
@@ -181,12 +182,13 @@ pub struct TrimPieceParams {
     pub at: Option<Point3>,
 }
 
-/// Split Body's `body`, with the handler's message for anything that isn't text.
-fn body<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    match Value::deserialize(d)? {
-        Value::String(s) => Ok(s),
-        _ => Err(D::Error::custom(whole("`body` is required"))),
+/// Split Body's `body`, with the handler's message for invalid selectors.
+fn body<'de, D: Deserializer<'de>>(d: D) -> Result<CombineBodyRef, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() {
+        return Err(D::Error::custom(whole("`body` is required")));
     }
+    CombineBodyRef::deserialize(value).map_err(|_| D::Error::custom(whole("`body` must be a body id or name")))
 }
 
 /// Split Body's `line`, with the handler's message for anything that isn't text. `null` is no

@@ -684,6 +684,7 @@ fn keep_bodies(s: &mut Session, saved_state: &ModelState, edited: Option<&[(Stri
         return (hardware, BTreeMap::new());
     }
     let clean = !s.document_differs();
+    let view_clean = s.visibility == s.saved_visibility;
     let before = Snapshot::of(s, LABEL);
     let mut warnings = hardware;
     let not_kept = |name: &str, why: &str, how: &str| {
@@ -818,8 +819,13 @@ fn keep_bodies(s: &mut Session, saved_state: &ModelState, edited: Option<&[(Stri
     }
     s.set_doc(doc);
     s.refresh();
+    s.pin_body_names();
+    s.sync_body_properties(None);
     if s.read_only && clean {
         s.saved = s.doc.clone();
+        if view_clean {
+            s.saved_visibility = s.visibility.clone();
+        }
         s.forget_dirty_answer();
     }
     s.undo.push(before);
@@ -1303,6 +1309,7 @@ impl Session {
         // that build's bodies back as this build's model. They are evaluated again instead.
         self.forget_step_evaluations();
         let clean = !self.document_differs();
+        let view_clean = self.visibility == self.saved_visibility;
         if let Some(KeptDesign { mut doc, model, said, first }) = kept {
             // Named after the file a save gave it meanwhile, as the design is now.
             doc.name.clone_from(&self.doc.name);
@@ -1316,8 +1323,13 @@ impl Session {
             }
             self.take_model(model);
             self.kept_watch.unedited(first);
+            self.pin_body_names();
+            self.sync_body_properties(None);
             if self.read_only && clean {
                 self.saved = self.doc.clone();
+                if view_clean {
+                    self.saved_visibility = self.visibility.clone();
+                }
                 self.forget_dirty_answer();
             }
             if changed {

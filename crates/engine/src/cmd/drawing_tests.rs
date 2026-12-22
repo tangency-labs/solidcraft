@@ -1567,7 +1567,7 @@ fn inspect_lists_each_sheets_views_in_order() {
         name: String::new(),
     })]);
     // Inspect only lists it, so the part it numbers needn't be in the design.
-    let edge = ModelEdge { body: "Block".into(), origin_feature: s.doc.features[0].id, name: "edge".into(), path: vec![1] };
+    let edge = ModelEdge { identity: None, body: "Block".into(), origin_feature: s.doc.features[0].id, name: "edge".into(), path: vec![1] };
     d.balloons.add([Arc::new(Balloon { id: balloon, view: right, edge, at: [20.0, 20.0], parts_list: None, along: None, tip: None })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));

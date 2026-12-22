@@ -166,7 +166,7 @@ fn find_canvas_replies_match_the_output_schema() {
 
 #[test]
 fn browser_schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<BodyRenameParams>(), &["bodies", "body", "name"]);
+    assert_keys(input_schema_for::<BodyRenameParams>(), &["bodies", "body", "body_id", "body_ids", "name"]);
     assert_keys(input_schema_for::<BrowserGroupParams>(), &["component", "folder", "items", "name", "parent"]);
     assert_keys(input_schema_for::<BrowserUngroupParams>(), &["group"]);
     assert_keys(input_schema_for::<BrowserRenameGroupParams>(), &["group", "name"]);
@@ -276,6 +276,9 @@ fn browser_strict_keeps_todays_errors_for_names() {
         ("body.rename", json!({"body": "Box", "name": null})),
         ("body.rename", json!({"body": "Box", "name": long})),
         ("body.rename", json!({"body": "Box"})),
+        ("body.rename", json!({"bodies": ["Box"], "name": 5})),
+        ("body.rename", json!({"body_id": {"feature": 1, "output": 0}, "name": 5})),
+        ("body.rename", json!({"body_ids": [{"feature": 1, "output": 0}], "name": null})),
         ("browser.rename_group", json!({"group": "@g", "name": ""})),
         ("browser.rename_group", json!({"group": "@g", "name": 5})),
         ("browser.rename_group", json!({"group": "@g", "name": long})),
@@ -312,7 +315,10 @@ fn the_browser_schemas_take_what_the_handlers_read() {
     };
     assert_eq!(required(input_schema_for::<BodyRenameParams>()), ["name"]);
     // And one body or a list of them (#12341).
-    assert_eq!(input_schema_for::<BodyRenameParams>().as_value()["anyOf"], json!([{"required": ["body"]}, {"required": ["bodies"]}]));
+    assert_eq!(
+        input_schema_for::<BodyRenameParams>().as_value()["anyOf"],
+        json!([{"required": ["body"]}, {"required": ["bodies"]}, {"required": ["body_id"]}, {"required": ["body_ids"]}])
+    );
     assert_eq!(required(input_schema_for::<BrowserGroupParams>()), Vec::<String>::new());
     assert_eq!(required(input_schema_for::<BrowserUngroupParams>()), ["group"]);
     assert_eq!(required(input_schema_for::<BrowserRenameGroupParams>()), ["group", "name"]);
@@ -339,6 +345,7 @@ fn the_browser_schemas_take_what_the_handlers_read() {
 #[test]
 fn the_visibility_reply_type_matches_the_design_s() {
     let v = solidcraft_doc::Visibility {
+        body_id_properties: Default::default(),
         hidden_bodies: vec!["A".into()],
         hidden_occurrences: vec![vec![1, 2]],
         hidden_origin: vec!["X".into()],

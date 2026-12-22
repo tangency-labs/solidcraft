@@ -4036,6 +4036,9 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let features: Vec<_> = s.doc.features.iter().enumerate().filter(|(_, f)| f.component == comp).collect();
     let position = features.first().map(|(index, _)| *index);
     let body_name = features.iter().flat_map(|(_, f)| &f.body_names).find(|name| !name.trim().is_empty()).cloned();
+    let body_producers: std::collections::BTreeSet<_> =
+        features.iter().filter(|(_, feature)| feature.body_names.iter().any(|name| !name.trim().is_empty())).map(|(_, feature)| feature.id).collect();
+    let properties = s.doc.body_properties.clone();
     let count = features.len();
     let before_marker = s.doc.marker.map_or(0, |marker| features.partition_point(|(index, _)| *index < marker));
     let ids: Vec<_> = features.into_iter().map(|(_, f)| f.id).collect();
@@ -4052,6 +4055,44 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let active = s.active_component;
     run(s, "component.activate", json!({"component": comp}))?;
     build(s, &part.family, &sh, mode, body_name.as_deref())?;
+    // Resize edits this part, rather than inserting an unrelated part under its old alias.
+    // Keep corresponding body producers; sketches retain new IDs so changed outlines do not
+    // silently give their old face names another meaning.
+    let generated: Vec<_> = s.doc.features.iter().filter(|feature| feature.component == comp).map(|feature| feature.id).collect();
+    let keep: std::collections::BTreeMap<_, _> = same_kinds_map(&old_kinds, &feature_kinds(s, &generated))
+        .into_iter()
+        .filter(|(old, _)| body_producers.contains(old))
+        .map(|(old, new)| (new, old))
+        .collect();
+    let d = s.doc_mut();
+    let none = std::collections::BTreeMap::new();
+    for feature in d.features.iter_mut().filter(|feature| feature.component == comp) {
+        feature.remap_references_in_place(&keep, &none, &none)?;
+        if let Some(&id) = keep.get(&feature.id) {
+            feature.id = id;
+        }
+    }
+    d.feature_body_ids = std::mem::take(&mut d.feature_body_ids)
+        .into_iter()
+        .map(|(feature, mut references)| {
+            for reference in references.values_mut() {
+                if let Some(&id) = keep.get(&reference.id.feature) {
+                    reference.id.feature = id;
+                }
+            }
+            (keep.get(&feature).copied().unwrap_or(feature), references)
+        })
+        .collect();
+    for id in d.blend_body_ids.values_mut().flatten() {
+        if let Some(&feature) = keep.get(&id.feature) {
+            id.feature = feature;
+        }
+    }
+    // Nested build commands projected temporary replacement identities. Restore the authored
+    // assignments before projecting the resized part with its established identity again.
+    d.body_properties = properties;
+    s.refresh();
+    s.sync_body_properties(None);
     let made: Vec<u64> = s.doc.features.iter().filter(|f| f.component == comp).map(|f| f.id).collect();
     let new_kinds = feature_kinds(s, &made);
     s.doc_mut().restore_feature_configuration(held, &same_kinds_map(&old_kinds, &new_kinds));
@@ -5893,7 +5934,9 @@ mod tests {
         run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"corner":[-10,-10,0]}));
         let part = run(&mut s, "parts.insert", json!({"family":"socket_head_cap_screw","size":"M8","length":20,"point":[0,0,10]}));
         let component = part["component"].as_u64().unwrap();
-        let combine = run(&mut s, "solid.combine", json!({"target":"Body1","tools":["Body2"],"operation":"cut","keep_tools":true}));
+        let body_id = s.model.state().body("Body2").unwrap().id;
+        let target_id = s.model.state().body("Body1").unwrap().id;
+        let combine = run(&mut s, "solid.combine", json!({"target":target_id,"tools":[body_id],"operation":"cut","keep_tools":true}));
         let combine = combine["feature"].as_u64().unwrap();
         let combine_position = s.doc.feature_index(combine);
         let part_position = |s: &Session| s.doc.features.iter().position(|f| f.component == component);
@@ -5901,6 +5944,8 @@ mod tests {
 
         run(&mut s, "parts.resize", json!({"component":component,"size":"M8","length":35}));
 
+        assert_eq!(s.model.state().body("Body2").unwrap().id, body_id, "resizing edits the existing part definition");
+        assert_eq!(s.doc.combine_body_ids[&combine].tools, [body_id]);
         assert_eq!(part_position(&s), original_position);
         assert_eq!(s.doc.feature_index(combine), combine_position);
         let cut = s.model.result(combine).unwrap();
@@ -5997,6 +6042,10 @@ mod tests {
             panic!("brass body missing")
         };
         assert_eq!(s.doc.body_material(&brass_body), "Brass");
+        let brass_id = s.model.state().body(&brass_body).unwrap().id;
+        run(&mut s, "body.rename", json!({"body_id": brass_id, "name": "Washer [Brass]"}));
+        run(&mut s, "appearance.assign", json!({"bodies": [&brass_body], "color": "#ccbbaa"}));
+        let look = s.doc.appearances.bodies[&brass_body].clone();
 
         // Resizing preserves material
         run(&mut s, "parts.resize", json!({"component": brass_comp, "size": "M10"}));
@@ -6004,6 +6053,23 @@ mod tests {
             panic!("resized body missing")
         };
         assert_eq!(s.doc.body_material(&resized_body), "Brass");
+        assert_eq!(s.model.state().body(&resized_body).unwrap().id, brass_id);
+        assert_eq!(s.doc.body_label(s.model.state().body_by_id(brass_id).unwrap()), "Washer [Brass]");
+        assert_eq!(s.doc.appearances.bodies[&resized_body], look);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.model.state().body(&brass_body).unwrap().id, brass_id);
+        assert_eq!(s.doc.body_material(&brass_body), "Brass");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.model.state().body(&resized_body).unwrap().id, brass_id);
+        assert_eq!(s.doc.body_material(&resized_body), "Brass");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resized-washer.sc");
+        run(&mut s, "file.save", json!({"path": path}));
+        let mut reopened = Session::default();
+        run(&mut reopened, "doc.open", json!({"path": path}));
+        assert_eq!(reopened.model.state().body(&resized_body).unwrap().id, brass_id);
+        assert_eq!(reopened.doc.body_material(&resized_body), "Brass");
+        assert_eq!(reopened.doc.appearances.bodies[&resized_body], look);
 
         // Unknown material error
         assert!(s.execute("parts.insert", &json!({"family":"hex_nut","size":"M6","material":"Vibranium"})).is_err());

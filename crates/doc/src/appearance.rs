@@ -347,12 +347,7 @@ impl Document {
         match target {
             AppearanceTarget::Body(name) | AppearanceTarget::Face { body: name, .. } => {
                 let body = state.body(name).ok_or_else(|| crate::DocError::Invalid(format!("no body `{name}`")))?;
-                let mut chain = self.body_appearance_chain(
-                    body.definition_name(),
-                    self.model_body_component(body),
-                    &BodyCreators::search(self),
-                    has_file_colour(body),
-                );
+                let mut chain = self.model_body_appearance_chain(body, self.model_body_component(body), &BodyCreators::search(self));
                 if let AppearanceTarget::Face { face, .. } = target {
                     if face >= body.body.face_count() {
                         return Err(crate::DocError::Invalid("unknown face index".into()));
@@ -373,19 +368,13 @@ impl Document {
                 // Legacy ownership can refer to a feature. Index it once, rather
                 // than scanning the timeline for each body of a large component.
                 let features: BTreeMap<_, _> = self.features.iter().rev().map(|f| (f.id, f.component)).collect();
-                let owner = |b: &&crate::ModelBody| {
-                    if b.transferred || b.source_name.is_some() {
-                        b.component
-                    } else {
-                        self.body_components.get(&b.name).copied().or_else(|| features.get(&b.feature).copied()).unwrap_or(0)
-                    }
-                };
                 let creators = BodyCreators::indexed(self);
-                let mut materials = state
-                    .bodies
-                    .iter()
-                    .filter(|b| owner(b) == id)
-                    .map(|b| self.resolved_body_material_with(b.definition_name(), &creators).and_then(|m| self.material_look(m)));
+                let mut materials =
+                    state.bodies.iter().filter(|b| self.model_body_component_with(b, |feature| features.get(&feature).copied()) == id).map(|b| {
+                        self.model_body_property_key(b)
+                            .and_then(|name| self.resolved_body_material_with(name, &creators))
+                            .and_then(|m| self.material_look(m))
+                    });
                 let material = materials.next().flatten().filter(|first| materials.all(|look| look.as_ref() == Some(first)));
                 Ok(AppearanceChain { face: None, body: None, component: self.appearances.components.get(&id).cloned(), material })
             }
@@ -401,18 +390,24 @@ impl Document {
     /// it did before imports brought materials. A material assigned since the import shows its
     /// look over the file colour, as it always has. Assigned face, body and component looks rank
     /// above both (#25169).
-    fn body_appearance_chain<'a>(&'a self, name: &str, component: u64, creators: &BodyCreators<'a>, file_colour: bool) -> AppearanceChain {
-        let file_wins = file_colour && self.material_from_file_with(name, creators);
+    fn body_appearance_chain<'a>(&'a self, name: Option<&str>, component: u64, creators: &BodyCreators<'a>, file_colour: bool) -> AppearanceChain {
         AppearanceChain {
             face: None,
-            body: self.appearances.bodies.get(name).cloned(),
+            body: name.and_then(|name| self.appearances.bodies.get(name)).cloned(),
             component: (component != 0).then(|| self.appearances.components.get(&component).cloned()).flatten(),
-            material: if file_wins {
-                None
-            } else {
-                self.resolved_body_material_with(name, creators).and_then(|material| self.material_look(material))
-            },
+            material: name
+                .filter(|name| !file_colour || !self.material_from_file_with(name, creators))
+                .and_then(|name| self.resolved_body_material_with(name, creators))
+                .and_then(|material| self.material_look(material)),
         }
+    }
+
+    fn model_body_appearance_chain<'a>(&'a self, body: &crate::ModelBody, component: u64, creators: &BodyCreators<'a>) -> AppearanceChain {
+        let mut chain = self.body_appearance_chain(self.model_body_property_key(body), component, creators, has_file_colour(body));
+        if chain.body.is_none() {
+            chain.body = self.configuration_body_role_look(body).cloned();
+        }
+        chain
     }
 
     /// Resolve a picked face through the same appearance chain used by the viewport.
@@ -468,6 +463,7 @@ impl Document {
         let mut out = Vec::new();
         for (b, owner) in state.bodies.iter().zip(owners) {
             let name = b.definition_name();
+            let property_key = self.model_body_property_key(b);
             if body_done.contains(name) {
                 continue;
             }
@@ -475,7 +471,7 @@ impl Document {
             // whether the body look shows.
             let mut covered = BTreeSet::new();
             let mut authored = Vec::new();
-            if let Some(list) = overrides.get(name) {
+            if let Some(list) = property_key.and_then(|key| overrides.get(key)) {
                 self.apply_face_overrides_from(b, list.iter().copied(), &mut authored);
             }
             covered.extend(authored.iter().map(|(face, _)| *face));
@@ -485,7 +481,7 @@ impl Document {
                 }
             }
             faces_done.insert(name.to_string());
-            let chain = self.body_appearance_chain(name, owner, &creators, has_file_colour(b));
+            let chain = self.model_body_appearance_chain(b, owner, &creators);
             if chain.body.is_some() || chain.component.is_some() || covered.range(..b.body.face_count()).count() >= b.body.face_count().max(1) {
                 continue;
             }
@@ -504,7 +500,7 @@ impl Document {
     /// Shared definition appearance for a computed occurrence body whose owning component is
     /// already known, its material found through `creators` (see [`Self::body_appearance_chain`]).
     pub(crate) fn model_body_look_in<'a>(&'a self, body: &crate::ModelBody, component: u64, creators: &BodyCreators<'a>) -> Option<Look> {
-        self.body_appearance_chain(body.definition_name(), component, creators, has_file_colour(body)).resolved().cloned()
+        self.model_body_appearance_chain(body, component, creators).resolved().cloned()
     }
 
     /// Shared definition appearance for a computed occurrence body.
@@ -528,7 +524,7 @@ impl Document {
     /// material's. This reads the design alone, by name, so it cannot see a colour the body has
     /// from its file; for a model body use [`Self::model_body_look`], which can.
     pub fn body_look(&self, name: &str, feature: u64) -> Option<Look> {
-        self.body_appearance_chain(name, self.body_component(name, feature), &BodyCreators::search(self), false).resolved().cloned()
+        self.body_appearance_chain(Some(name), self.body_component(name, feature), &BodyCreators::search(self), false).resolved().cloned()
     }
 
     /// Face appearances on a body: (point on the face, look).
@@ -548,7 +544,9 @@ impl Document {
     pub(crate) fn imported_face_colors(&self, b: &crate::ModelBody) -> Vec<(usize, Look)> {
         // An assigned body appearance replaces imported paint; design face appearances still win.
         let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
-        if self.appearances.bodies.contains_key(b.definition_name()) {
+        if self.model_body_property_key(b).is_some_and(|name| self.appearances.bodies.contains_key(name))
+            || self.configuration_body_role_look(b).is_some()
+        {
             Vec::new()
         } else {
             match b.body.paint() {
@@ -587,17 +585,19 @@ impl Document {
         by_body
     }
 
-    /// [`Self::face_colors`] using a pre-grouped slice of authored overrides for `b.definition_name()`.
+    /// [`Self::face_colors`] using a pre-grouped slice from the active body's property key.
     pub(crate) fn face_colors_with_overrides(&self, b: &crate::ModelBody, overrides: &[&FaceLook]) -> Vec<(usize, Look)> {
         let mut out = self.imported_face_colors(b);
-        if !overrides.is_empty() {
-            self.apply_face_overrides_from(b, overrides.iter().copied(), &mut out);
+        if let Some(name) = self.model_body_property_key(b) {
+            self.apply_face_overrides_from(b, overrides.iter().copied().filter(|face| face.body == name), &mut out);
         }
         out
     }
 
     fn apply_face_overrides(&self, b: &crate::ModelBody, out: &mut Vec<(usize, Look)>) {
-        self.apply_face_overrides_from(b, self.appearances.faces.iter().filter(|f| f.body == b.definition_name()), out);
+        if let Some(name) = self.model_body_property_key(b) {
+            self.apply_face_overrides_from(b, self.appearances.faces.iter().filter(|f| f.body == name), out);
+        }
     }
 
     fn apply_face_overrides_from<'a>(&self, b: &crate::ModelBody, overrides: impl IntoIterator<Item = &'a FaceLook>, out: &mut Vec<(usize, Look)>) {
@@ -614,6 +614,7 @@ impl Document {
                     continue;
                 };
                 let target = crate::config::ConfigFaceTarget {
+                    body_id: (b.id.feature != 0).then_some(b.id),
                     body: f.body.clone(),
                     origin_feature,
                     // A Split Face piece by its own name is that piece; any other name, the face.
@@ -1433,6 +1434,7 @@ mod tests {
                     continue;
                 };
                 let target = crate::config::ConfigFaceTarget {
+                    body_id: None,
                     body: f.body.clone(),
                     origin_feature,
                     name: if crate::history_names::names_split_piece(name) { name.clone() } else { crate::naming::strip_piece(name).into() },

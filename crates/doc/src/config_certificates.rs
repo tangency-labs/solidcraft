@@ -713,6 +713,7 @@ impl Document {
         let inverse = crate::mat_inverse(&body.source_transform).ok_or_else(|| DocError::Invalid("invalid definition placement".into()))?;
         Ok(crate::config::ConfigFaceTarget {
             body: body.definition_name().into(),
+            body_id: (body.id != crate::BodyId::default()).then_some(body.id),
             origin_feature: origin,
             name,
             point: crate::apply_point(&inverse, point),
@@ -901,6 +902,7 @@ impl Document {
                 return candidates.into_iter().find_map(|name| {
                     let target = crate::config::ConfigFaceTarget {
                         body: body.definition_name().into(),
+                        body_id: (body.id != crate::BodyId::default()).then_some(body.id),
                         origin_feature: origin,
                         name: name.to_string(),
                         point: crate::apply_point(&inverse, point),
@@ -928,6 +930,7 @@ impl Document {
         candidates.into_iter().find_map(|name| {
             let target = crate::config::ConfigFaceTarget {
                 body: body.definition_name().into(),
+                body_id: (body.id != crate::BodyId::default()).then_some(body.id),
                 origin_feature: origin,
                 name: name.to_string(),
                 point: crate::apply_point(&inverse, point),

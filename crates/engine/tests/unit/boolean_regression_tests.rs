@@ -218,6 +218,100 @@ fn a_two_sided_cut_on_a_bore_half_filled_by_a_plate_clears_the_bore() {
     assert!((volume(&s, "Part") - want).abs() < 1e-6 * want, "{} vs {want}", volume(&s, "Part"));
 }
 
+#[test]
+fn combine_with_body_ids_keeps_target_and_refuses_a_missing_tool_without_name_fallback() {
+    let mut s = Session::default();
+    for (name, x) in [("Base", 0), ("Tool", 5)] {
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name})).unwrap();
+    }
+    let before = s.model.state();
+    let (target, tool) = (before.body("Base").unwrap().id, before.body("Tool").unwrap().id);
+    for (id, label) in [(target, "  target Δ 🧱 label /  "), (tool, "  tool Δ 🧱 label /  ")] {
+        s.execute("body.rename", &json!({"body_id": id, "name": label})).unwrap();
+    }
+    let before_combine = s.doc.clone();
+    for tools in [vec![target], vec![tool, tool]] {
+        assert!(s.execute("solid.combine", &json!({"target": target, "tools": tools})).is_err());
+        assert_eq!(s.doc, before_combine);
+    }
+    let made = s.execute("solid.combine", &json!({"target": target, "tools": [tool]})).unwrap();
+    let made = made["feature"].as_u64().unwrap();
+    assert!((volume(&s, "Base") - 1500.0).abs() < 1e-6);
+    assert!(s.model.state().body_by_id(target).is_some());
+    assert!(s.model.state().body_by_id(tool).is_none());
+
+    let exported = s.execute("timeline.export_script", &json!({})).unwrap();
+    let mut replayed = Session::default();
+    replayed.run_script(&exported["script"]).unwrap();
+    assert_eq!(replayed.doc.combine_body_ids[&made], s.doc.combine_body_ids[&made]);
+    assert!((volume(&replayed, "Base") - 1500.0).abs() < 1e-6);
+
+    let json = s.doc.to_json_checked().unwrap();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&json).unwrap());
+    assert!((volume(&reopened, "Base") - 1500.0).abs() < 1e-6);
+    let missing = solidcraft_doc::BodyId { output: 100, ..tool };
+    reopened.doc_mut().combine_body_ids.get_mut(&made).unwrap().tools = vec![missing];
+    reopened.refresh();
+    assert!(reopened.model.result(made).unwrap().error.as_deref().is_some_and(|e| e.contains("Combine tool body id")));
+    assert!((volume(&reopened, "Base") - 1000.0).abs() < 1e-6);
+    assert!(reopened.model.state().body_by_id(tool).is_some());
+}
+
+#[test]
+fn combine_ids_follow_both_bodies_into_the_same_independent_placement() {
+    let mut s = crate::session();
+    let placed = s.execute("component.create", &json!({"name": "Part", "grounded": false, "activate": true})).unwrap();
+    let component = placed["component"].as_u64().unwrap();
+    let first = placed["occurrence"].as_u64().unwrap();
+    for (name, x) in [("Target", 0), ("Tool", 5)] {
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name}))
+            .unwrap();
+    }
+    let state = s.model.state();
+    let target = state.body("Target").unwrap().id;
+    let tool = state.body("Tool").unwrap().id;
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    let kept = s.execute("occurrence.copy", &json!({"occurrence": first, "translate": [40, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let reply = s.execute("solid.combine", &json!({"target": target, "tools": [tool]})).unwrap();
+    let feature = reply["feature"].as_u64().unwrap();
+    let binding = &s.doc.combine_body_ids[&feature];
+    assert_ne!(binding.target, target);
+    assert!(!binding.tools.contains(&tool));
+    let after = s.model.state();
+    let joined = after.body_by_id(binding.target).unwrap();
+    assert!((volume(&s, &joined.name) - 1500.0).abs() < 1e-6);
+    assert_eq!(after.bodies.len(), 3);
+    for id in [target, tool] {
+        let unchanged = after.body_by_id(id).unwrap();
+        assert_eq!(s.doc.model_body_component(unchanged), component);
+        assert!((volume(&s, &unchanged.name) - 1000.0).abs() < 1e-6);
+    }
+    assert!(s.doc.occurrences.iter().all(|o| o.id != first));
+    assert!(s.doc.occurrences.iter().any(|o| o.id == kept && o.component == component && o.transform[3][0] == 40.0));
+}
+
+#[test]
+fn combine_body_id_never_interprets_a_literal_wildcard_as_all_targets() {
+    let mut s = Session::default();
+    for (name, corner, length, width, height) in [("*", [0, 0, 0], 10, 10, 10), ("Unrelated", [20, 0, 0], 10, 10, 10), ("Tool", [5, 2, 2], 20, 3, 4)]
+    {
+        s.execute(
+            "solid.box",
+            &json!({
+                "body_name": name, "corner": corner, "length": length, "width": width, "height": height,
+            }),
+        )
+        .unwrap();
+    }
+    let before = s.model.state();
+    let target = before.body("*").unwrap().id;
+    let tool = before.body("Tool").unwrap().id;
+    s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": "cut"})).unwrap();
+    assert!((volume(&s, "*") - 940.0).abs() < 1e-6);
+    assert!((volume(&s, "Unrelated") - 1000.0).abs() < 1e-6);
+    assert!(s.model.state().body_by_id(target).is_some());
+}
+
 /// #25935: a circle lofted to a 100 x 25 rectangle 100 mm above it, shelled 2 mm with both ends
 /// open, and a 70 x 25 x 29.5 block joined across its top: the block's top lies in the rim's
 /// plane and its sides through the rectangle's long top edges. A ruling of the loft's corner wall
@@ -4152,6 +4246,15 @@ fn a_hole_in_a_notched_cross_cut_large_half_torus_is_cut() {
 /// suppressed.
 #[test]
 fn combine_with_pattern_tool_feature_tracks_count_changes_and_suppression() {
+    check_combine_with_pattern_tool_feature(false);
+}
+
+#[test]
+fn combine_body_ids_with_pattern_tool_feature_tracks_live_tools() {
+    check_combine_with_pattern_tool_feature(true);
+}
+
+fn check_combine_with_pattern_tool_feature(use_ids: bool) {
     let mut s = {
         let mut s = Session::default();
         s.param_check = crate::schema::ParamCheck::Strict;
@@ -4166,7 +4269,17 @@ fn combine_with_pattern_tool_feature_tracks_count_changes_and_suppression() {
     let pat_id = pat["feature"].as_u64().unwrap();
     assert_eq!(s.model.state().bodies.len(), 4, "Base + Boss + 2 pattern copies");
 
-    s.execute("solid.combine", &json!({"target": "Base", "tools": ["Boss"], "tool_features": ["BossPattern"], "operation": "join"})).unwrap();
+    let before = s.model.state();
+    let base_id = before.body("Base").unwrap().id;
+    let boss_id = before.body("Boss").unwrap().id;
+    let (target, tools) = if use_ids { (json!(base_id), json!([boss_id])) } else { (json!("Base"), json!(["Boss"])) };
+    let combine =
+        s.execute("solid.combine", &json!({"target": target, "tools": tools, "tool_features": ["BossPattern"], "operation": "join"})).unwrap();
+    let combine_id = combine["feature"].as_u64().unwrap();
+    if use_ids {
+        assert_eq!(s.doc.combine_body_ids[&combine_id].target, base_id);
+        assert_eq!(s.doc.combine_body_ids[&combine_id].tools, vec![boss_id]);
+    }
     assert_eq!(s.model.state().bodies.len(), 1, "all patterned copies are joined into Base");
     assert!((volume(&s, "Base") - 27_000.0).abs() < 1e-3, "120*20*10 + 3*1000 = 27000, got {}", volume(&s, "Base"));
 
@@ -4197,6 +4310,19 @@ fn combine_with_pattern_tool_feature_tracks_count_changes_and_suppression() {
     s_reloaded.model.evaluate(&s_reloaded.doc);
     assert_eq!(s_reloaded.model.state().bodies.len(), 1);
     assert!((volume(&s_reloaded, "Base") - 28_000.0).abs() < 1e-3);
+
+    if use_ids {
+        assert_eq!(s_reloaded.model.state().body("Base").unwrap().id, base_id);
+        s_reloaded.execute("timeline.delete", &json!({"feature": combine_id})).unwrap();
+        let dynamic_only = s_reloaded.execute("solid.combine", &json!({"target": base_id, "tool_features": [pat_id], "operation": "join"})).unwrap()
+            ["feature"]
+            .as_u64()
+            .unwrap();
+        assert!(s_reloaded.doc.combine_body_ids[&dynamic_only].tools.is_empty());
+        assert_eq!(s_reloaded.model.state().bodies.len(), 2);
+        assert!((volume(&s_reloaded, "Base") - 27_000.0).abs() < 1e-3);
+        assert!((volume(&s_reloaded, "Boss") - 1_000.0).abs() < 1e-3);
+    }
 }
 
 /// Dynamic feature-body selection works across `solid.move`, `solid.scale`, `solid.remove`,
@@ -6484,11 +6610,12 @@ fn feature_body_selection_split_tool_body_features() {
     // Unsuppress and remove MixedSplit, then test standalone feature-only `tool_body_features` (no `tool`).
     s.execute("timeline.suppress", &json!({"feature": pat_id, "suppressed": false})).unwrap();
     s.execute("timeline.delete", &json!({"feature": split_id})).unwrap();
+    let target = s.model.state().body("Block").unwrap().id;
     let feat_only_id = s
         .execute(
             "solid.split_body",
             &json!({
-                "body": "Block",
+                "body": target,
                 "tool_sheet": "body",
                 "tool_body_features": [pat_id],
                 "name": "FeatureOnlySplit"
@@ -6503,6 +6630,7 @@ fn feature_body_selection_split_tool_body_features() {
     let saved = serde_json::to_string(&*s.doc).unwrap();
     let loaded = solidcraft_doc::format::read(&saved).unwrap();
     assert_eq!(loaded.feature(feat_only_id).unwrap().kind.feature_body_ids(), vec![solidcraft_doc::FeatureId(pat_id)]);
+    assert!(matches!(loaded.feature(feat_only_id).unwrap().kind, solidcraft_doc::FeatureKind::Split { body_id: Some(id), .. } if id == target));
 }
 
 /// Runs `op` between a plate and a box flush with its lower side, and gives the total volume of

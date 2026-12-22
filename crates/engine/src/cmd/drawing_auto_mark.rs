@@ -105,15 +105,20 @@ fn exclude(s: &mut Session, p: &Value) -> Result<Value> {
     let request: ExcludeParams = crate::schema::read(EXCLUDE, p)?;
     let id = request.view.0;
     let view = s.drawing(EXCLUDE)?.view(id).ok_or_else(|| bad(EXCLUDE, "the drawing has no such view"))?;
-    if view.centre_marks.is_none() {
-        return Err(bad(EXCLUDE, "automatic centre marks are disabled on this view"));
-    }
+    let rule = view.centre_marks.as_ref().ok_or_else(|| bad(EXCLUDE, "automatic centre marks are disabled on this view"))?;
     crate::drawing_view::check_centre_view(s.drawing(EXCLUDE)?, id, "an automatic centre mark exclusion", EXCLUDE)?;
     let edge = s.doc.edge_reference(&s.model, &request.edge.pick, &request.edge.path).map_err(|e| bad(EXCLUDE, e.to_string()))?;
     let (marks, lines) = crate::drawing_scene::automatic_mark_candidates(s, id).map_err(|e| bad(EXCLUDE, e.to_string()))?;
     let sources = marks.iter().map(|mark| &mark.sources).chain(lines.iter().map(|line| &line.sources));
-    if !sources.into_iter().any(|sources| sources.contains(&edge)) {
+    if !sources.into_iter().flatten().any(|source| source.identity == edge.identity && source.path == edge.path && source.name == edge.name) {
         return Err(bad(EXCLUDE, "the edge is not part of an eligible automatic centre mark or line"));
+    }
+    let picked = resolve_exclusions(&s.doc, &s.model, std::slice::from_ref(&edge)).map_err(|e| bad(EXCLUDE, e.to_string()))?;
+    let saved = resolve_exclusions(&s.doc, &s.model, &rule.exclude).map_err(|e| bad(EXCLUDE, e.to_string()))?;
+    if let Some(location) = picked.first().and_then(|edge| edge.location())
+        && saved.iter().any(|edge| edge.location() == Some(location))
+    {
+        return answer(s, EXCLUDE, id, false);
     }
     let changed = s.edit_drawing(EXCLUDE, |d| {
         let i = d.view_index(id).ok_or_else(|| bad(EXCLUDE, "the drawing has no such view"))?;

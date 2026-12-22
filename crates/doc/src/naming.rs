@@ -889,7 +889,7 @@ fn warm_chain(b: &ModelBody, ready: fn(&ModelBody) -> bool, name: fn(&ModelBody)
 }
 
 /// Materializes `b`'s exact face names without meshing, caching them into `b.names.names`.
-fn resolve_names_no_mesh(b: &ModelBody, limit: usize) -> Option<Arc<Names>> {
+pub(crate) fn resolve_names_no_mesh(b: &ModelBody, limit: usize) -> Option<Arc<Names>> {
     if let Some(known) = b.names.names.get() {
         return Some(known.clone());
     }

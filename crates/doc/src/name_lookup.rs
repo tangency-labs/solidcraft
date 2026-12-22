@@ -2523,6 +2523,12 @@ pub(crate) fn locate_owned_face(st: &ModelState, body: &str, name: &str, p: Vec3
     locate_in(std::iter::once(owner), name, Some(p)).ok()
 }
 
+/// Resolve the face only on the already identified owner.
+pub(crate) fn locate_face_on_index(st: &ModelState, index: usize, name: &str, point: Vec3) -> Option<FaceHit> {
+    let owner = st.bodies.get(index).filter(|body| !body.body.is_mesh())?;
+    locate_in(std::iter::once((index, owner)), name, Some(point)).ok()
+}
+
 /// [`locate_face_on_body`] with the recovery of a thread's face: a round side (cylinder or cone) saved by
 /// 0.30.1 as a numbered piece (`F1:side#2`) or a round tool's wall under a later index
 /// (`F4:bore:side:1`) is found as the whole face it is now, when it is the only face of its stem

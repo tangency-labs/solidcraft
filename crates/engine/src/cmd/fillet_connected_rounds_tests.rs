@@ -46,6 +46,59 @@ fn reported_two_edge_round_on_a_74_by_50_by_45_block() {
 }
 
 #[test]
+fn a_face_fillet_replays_its_body_id_and_waits_during_suppression() {
+    let mut s = Session::default();
+    let source =
+        run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0],"body_name":"Body"}))["feature"].as_u64().unwrap();
+    let other =
+        run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20,"corner":[40,0,0],"body_name":"Other"}))["feature"].as_u64().unwrap();
+    let body = s.model.state().body("Body").unwrap().id;
+    let round = run(&mut s, "solid.fillet", json!({"faces":[[10,10,20]],"body_id":body,"radius":1}))["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.blend_body_ids[&round], [body]);
+    assert!(s.model.state().body_by_id(body).unwrap().body.face_count() > 6);
+
+    run(&mut s, "body.rename", json!({"body_id":body,"name":"Fasāde [🌿]"}));
+    run(&mut s, "timeline.edit", json!({"feature":round,"set":{"faces":[[10,10,0]]}}));
+    assert_eq!(s.doc.blend_body_ids[&round], [body]);
+    run(&mut s, "timeline.suppress", json!({"feature":source,"suppressed":true}));
+    let waiting = s.model.result(round).unwrap();
+    assert!(waiting.error.is_none());
+    assert!(waiting.warning.as_deref().is_some_and(|warning| warning.contains("waiting to blend")));
+    assert!(s.model.state().body_by_id(body).is_none());
+    assert_eq!(s.model.state().body("Other").unwrap().feature, other);
+
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.result(round).unwrap().error.is_none());
+    assert!(s.model.state().body_by_id(body).unwrap().body.face_count() > 6);
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.model.state().body_by_id(body).is_none());
+}
+
+#[test]
+fn a_body_id_blend_accepts_only_the_certified_split_descendant_at_the_pick() {
+    for (command, size) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":20,"height":20,"corner":[0,0,0],"body_name":"Body"}));
+        let parent = s.model.state().body("Body").unwrap().id;
+        let blend = run(&mut s, command, json!({"body_id":parent,"edges":[[10,0,20]],(size):1,"tangent_chain":false}))["feature"].as_u64().unwrap();
+        run(&mut s, "timeline.rollback", json!({"position":1}));
+        let split = run(&mut s, "solid.split_body", json!({"body":parent,"plane":{"origin":[20,0,0],"normal":[1,0,0]}}))["feature"].as_u64().unwrap();
+        run(&mut s, "timeline.rollback", json!({"position":"end"}));
+        let result = s.model.result(blend).unwrap();
+        assert!(result.error.is_none(), "{command}: {:?}", result.error);
+        assert_eq!(s.doc.blend_body_ids[&blend], [parent]);
+        let state = s.model.state();
+        assert!(state.body_by_id(parent).is_none());
+        assert_eq!(state.bodies.len(), 2);
+        for body in &state.bodies {
+            assert_eq!(body.id.feature, split);
+            let left = body.body.exact_bounds().unwrap().min.x < 10.;
+            assert_eq!(body.body.face_count() > 6, left, "{command}: {}", body.name);
+        }
+    }
+}
+
+#[test]
 fn issue1557_fillet_recomputes_and_survives_undo_and_reload() {
     for edges in [json!([[25, 0, 6]]), json!([[25, 0, 6], [24.287266336668306, 0.7127336633316916, 0.48266373325510686]])] {
         let mut s = bottom_rounds();
@@ -924,7 +977,7 @@ fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
         out.push(hit.q);
     }
     if given.is_some() {
-        return Ok(EdgePicks { points: out, body: given.map(str::to_string) });
+        return Ok(EdgePicks { points: out, body: given.map(str::to_string), body_ids: Vec::new() });
     }
     let mut bodies: Vec<(usize, String)> = Vec::new();
     for (i, name, ..) in &found {
@@ -976,7 +1029,7 @@ fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
             None
         }
     };
-    Ok(EdgePicks { points: out, body })
+    Ok(EdgePicks { points: out, body, body_ids: Vec::new() })
 }
 
 /// A block with one upright edge rounded, and a cylinder apart from it.

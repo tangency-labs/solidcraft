@@ -44,6 +44,7 @@ const RENAME_GROUP_CONTRACT: TypedContract<BrowserRenameGroupParams> = TypedCont
 const MOVE_CONTRACT: TypedContract<BrowserMoveParams> = TypedContract::new();
 const ORDER_CONTRACT: TypedContract<BrowserOrderParams> = TypedContract::new();
 const VISIBILITY_CONTRACT: TypedContract<BrowserVisibilityParams> = TypedContract::new();
+const BODY_LOCK_CONTRACT: TypedContract<crate::schema::browser::BrowserBodyLockParams> = TypedContract::new();
 const SHOW_HIDDEN_AT_CONTRACT: TypedContract<ShowHiddenAtParams> = TypedContract::new();
 const OPACITY_CONTRACT: TypedContract<BrowserOpacityParams> = TypedContract::new();
 const TOGGLE_CONTRACT: TypedContract<crate::schema::browser::BrowserToggleParams> = TypedContract::new();
@@ -73,7 +74,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rename")
         .contract(&RENAME_BODY_CONTRACT)
         .output(output_schema_for::<BodyRenamed>)
-        .params("body: its name, or bodies: several body names (each in turn gets the first of name, name (2), name (3)… that no other body has), name: the new name (features that use the bodies follow)"),
+        .params("body_id or body_ids: definition ids from document.inspect (change display labels); body or bodies: legacy body name selectors; name: the new label"),
     // The import and failed operations offer it for a part the modelling kernel refuses.
     CommandSpec::new("body.repair", "Repair Part", crate::checked!("body.repair", repair_body))
         .begins_edit()
@@ -189,6 +190,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SHOW_HIDDEN_AT_CONTRACT)
         .output(output_schema_for::<ShownHiddenBody>)
         .params("origin: [x, y, z] mm, direction: [x, y, z] (a ray in world space; the app casts it under the cursor when the command is started by its key, unbound by default) → {body, point}: shows the nearest hidden body the ray meets, found on its exact faces; pressed again, the next one behind it. Refused when no hidden body is on the ray"),
+    CommandSpec::new("browser.lock", "Toggle Body Lock", crate::checked!("browser.lock", lock_bodies))
+        .icon("ground")
+        .contract(&BODY_LOCK_CONTRACT)
+        .output(output_schema_for::<crate::schema::browser::BrowserBodyLockResult>)
+        .params("items: placed body keys; lock the group or unlock it if every body is locked"),
     CommandSpec::new("browser.visibility", "Show/Hide", crate::checked!("browser.visibility", visibility))
         .icon("eye")
         .contract(&VISIBILITY_CONTRACT)
@@ -1363,6 +1369,32 @@ fn show_hidden_at(s: &mut Session, p: &Value) -> Result<Value> {
     s.visibility.hidden_bodies.retain(|n| *n != body);
     s.refresh_display();
     serde_json::to_value(ShownHiddenBody { body, point }).map_err(|e| crate::EngineError::Other(e.to_string()))
+}
+
+fn lock_bodies(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "browser.lock";
+    let request: crate::schema::browser::BrowserBodyLockParams = serde_json::from_value(p.clone()).map_err(|error| bad(cmd, error.to_string()))?;
+    if request.items.is_empty() || request.items.len() > super::edit::MAX_SELECTION {
+        return Err(bad(cmd, "give a nonempty list of up to 10000 bodies"));
+    }
+    let state = s.model.state();
+    let frames = s.doc.body_frames_with_source(&state);
+    let names: HashSet<_> = frames.iter().map(|frame| frame.0.as_str()).collect();
+    let items: BTreeSet<_> = request.items.into_iter().collect();
+    if let Some(name) = items.iter().find(|name| !names.contains(name.as_str())) {
+        return Err(bad(cmd, format!("no body `{name}`")));
+    }
+    let locked = !items.iter().all(|body| s.visibility.locked_bodies.contains(body));
+    if locked {
+        for body in items {
+            if !s.visibility.locked_bodies.contains(&body) {
+                s.visibility.locked_bodies.push(body);
+            }
+        }
+    } else {
+        s.visibility.locked_bodies.retain(|name| !items.contains(name));
+    }
+    reply(cmd, crate::schema::browser::BrowserBodyLockResult { locked })
 }
 
 fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3366,6 +3398,9 @@ pub(super) fn body_name_has_control(name: &str) -> bool {
 /// Rename a body and update the later references that identify it, including exact gusset faces.
 fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "body.rename";
+    if p.get("body_id").is_some_and(|v| !v.is_null()) || p.get("body_ids").is_some_and(|v| !v.is_null()) {
+        return rename_body_labels(s, p);
+    }
     fn new_name<'a>(cmd: &str, p: &'a Value) -> Result<&'a str> {
         let name = str_(p, "name")
             .map(str::trim)
@@ -3379,8 +3414,11 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let Some(list) = p.get("bodies").filter(|v| !v.is_null()) else {
         let given = str_(p, "body").ok_or_else(|| bad(cmd, "`body` must be a body name"))?;
-        let renamed = rename_one(s, cmd, given, new_name(cmd, p)?, true)?;
-        return reply(cmd, renamed);
+        let (id, _, alias_shared) = body_to_rename(s, given)?;
+        if alias_shared {
+            return rename_body_labels(s, &json!({"body_id": id, "name": p.get("name")}));
+        }
+        return reply(cmd, rename_one(s, cmd, given, new_name(cmd, p)?, true)?);
     };
     // Several bodies with one name (#12341): each in turn takes the first of `name`,
     // `name (2)`, `name (3)`… that no other body has, all in this one command (one undo step;
@@ -3395,8 +3433,12 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
         .and_then(|a| a.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
         .ok_or_else(|| bad(cmd, format!("`bodies` must be a list of 1 to {max} body names")))?;
     let mut olds: Vec<String> = Vec::new();
-    for given in list {
-        let old = s.own_body_name(given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
+    let resolved = list.into_iter().map(|given| body_to_rename(s, given)).collect::<Result<Vec<_>>>()?;
+    if resolved.iter().any(|entry| entry.2) {
+        let ids = resolved.iter().map(|entry| entry.0).collect::<Vec<_>>();
+        return rename_body_labels(s, &json!({"body_ids": ids, "name": p.get("name")}));
+    }
+    for (_, old, _) in resolved {
         // Two placed copies of one body name the same body: it is renamed once.
         if !olds.contains(&old) {
             olds.push(old);
@@ -3445,6 +3487,81 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.finish_renames(&mut owed);
     let (body, name) = renamed.first().map(|r| (r.body.clone(), r.name.clone())).unwrap_or_default();
+    reply(cmd, BodyRenamed { body, name, renamed, param_warnings: Vec::new() })
+}
+
+/// A name is accepted at the API boundary. Only an alias with one historical owner can
+/// be rewritten for older scripts whose output uses the internal body names.
+fn body_to_rename(s: &Session, given: &str) -> Result<(solidcraft_doc::BodyId, String, bool)> {
+    let state = s.model.state();
+    let internal = s.body_id_for_selection(given);
+    let shown = state.bodies.iter().zip(s.doc.unique_body_labels(&state.bodies)).find(|(_, label)| label.as_ref() == given).map(|(body, _)| body.id);
+    if internal.zip(shown).is_some_and(|(internal, shown)| internal != shown) {
+        return Err(bad("body.rename", format!("`{given}` names more than one body; give its `body_id`")));
+    }
+    let id = shown.or(internal).ok_or_else(|| bad("body.rename", format!("no body `{given}`")))?;
+    let body = state.body_by_id(id).ok_or_else(|| bad("body.rename", format!("no body `{given}`")))?;
+    let reused = s
+        .model
+        .results
+        .iter()
+        .any(|result| result.state.body(&body.name).is_some_and(|other| other.id != id && !body.is_split_descendant_of(other.id)));
+    Ok((id, body.name.clone(), internal != Some(id) || reused))
+}
+
+fn rename_body_labels(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "body.rename";
+    let keys = ["body", "bodies", "body_id", "body_ids"];
+    if keys.iter().filter(|key| p.get(**key).is_some_and(|v| !v.is_null())).count() != 1 {
+        return Err(bad(cmd, "give exactly one of `body_id`, `body_ids`, `body` or `bodies`"));
+    }
+    let label = str_(p, "name").ok_or_else(|| bad(cmd, "`name` must be a string"))?;
+    let ids: Vec<solidcraft_doc::BodyId> = if let Some(id) = p.get("body_id").filter(|v| !v.is_null()) {
+        vec![serde_json::from_value(id.clone()).map_err(|_| bad(cmd, "invalid body id"))?]
+    } else {
+        serde_json::from_value(p.get("body_ids").cloned().ok_or_else(|| bad(cmd, "missing body ids"))?).map_err(|_| bad(cmd, "invalid body ids"))?
+    };
+    if ids.is_empty() || ids.len() > crate::schema::browser::MAX_RENAMED_BODIES {
+        return Err(bad(cmd, "invalid number of body ids"));
+    }
+    let state = s.model.state();
+    let labels = s.doc.unique_body_labels(&state.bodies);
+    let by_id: std::collections::BTreeMap<_, _> = state.bodies.iter().map(|body| body.id).zip(labels).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let ids: Vec<_> = ids.into_iter().filter(|id| seen.insert(*id)).collect();
+    let mut taken: HashSet<_> = by_id.iter().filter(|(id, _)| !seen.contains(*id)).map(|(_, label)| label.to_string()).collect();
+    let single = ids.len() == 1;
+    if single && taken.contains(label) {
+        return Err(bad(cmd, format!("another body is already named `{label}`")));
+    }
+    let mut next = 1;
+    let mut changes = Vec::new();
+    for id in ids {
+        let old = by_id
+            .get(&id)
+            .filter(|_| state.body_by_id(id).is_some())
+            .ok_or_else(|| bad(cmd, format!("unknown body id B{}.{}", id.feature, id.output)))?;
+        let name = loop {
+            let candidate = if next == 1 { label.to_string() } else { format!("{label} ({next})") };
+            next += 1;
+            if taken.insert(candidate.clone()) {
+                break candidate;
+            }
+        };
+        if name.chars().count() > MAX_BODY_NAME {
+            return Err(bad(cmd, "`name` must be at most 128 characters"));
+        }
+        changes.push((id, crate::schema::browser::RenamedBody { body: old.to_string(), name }));
+    }
+    let Some((_, first)) = changes.first() else { return Err(bad(cmd, "no body ids")) };
+    let body = first.body.clone();
+    let name = first.name.clone();
+    for (id, change) in &changes {
+        if change.body != change.name {
+            s.doc_mut().set_body_label(*id, change.name.clone());
+        }
+    }
+    let renamed = if changes.len() > 1 { changes.into_iter().map(|(_, change)| change).collect() } else { Vec::new() };
     reply(cmd, BodyRenamed { body, name, renamed, param_warnings: Vec::new() })
 }
 
@@ -3601,10 +3718,12 @@ fn follow_moved_body(s: &mut Session, old: &str, new: &str) {
         }
     }
     let mut opacity = (*v.opacity).clone();
-    opacity.rename_bodies(&BTreeMap::from([(old.to_string(), new.to_string())]), &BTreeSet::from([new.to_string()]));
+    let names = BTreeMap::from([(old.to_string(), new.to_string())]);
+    opacity.rename_bodies(&names, &BTreeSet::from([new.to_string()]));
     if opacity != *v.opacity {
         v.opacity = opacity.into();
     }
+    v.rename_body_view_aliases(&names);
 }
 
 /// Validate that `old` can be renamed to `name`: checks that `old` exists in `live_has`,
@@ -4088,15 +4207,19 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
     let previous = s.doc.clone();
     let st = s.model.state();
     let placed = s.doc.body_frames_with_source(&st);
-    let maker = st.body(&old).ok_or_else(|| bad(cmd, format!("no body `{old}`")))?.feature;
+    let body = st.body(&old).ok_or_else(|| bad(cmd, format!("no body `{old}`")))?;
     // A piece a join split off is still its first piece's feature's body, but its name is kept on
     // the join (#30840).
-    let fid = join_piece_owner(s, &st, &old).unwrap_or(maker);
+    let fid = join_piece_owner(s, &st, &old).unwrap_or(body.feature);
+    let id = body.id;
     let pairs = vec![(old.clone(), name.to_string())];
     let renames = BTreeMap::from([(old.clone(), name.to_string())]);
     apply_feature_body_renames(s, cmd, fid, &pairs, &renames, &st)?;
     // A sketch projecting the body in another placement of its component keeps it.
     super::sketch_project::follow_placed_renames(s.doc_mut(), &st, &placed, Some((&old, name)));
+    if cmd == "body.rename" {
+        s.doc_mut().set_body_label(id, name.to_owned());
+    }
     s.remember_body_rename(&previous, &old, name);
     if moved {
         // The command changed two names, so the refresh after it can't follow this rename on its
@@ -4672,6 +4795,190 @@ mod tests {
 
     fn names(s: &Session) -> Vec<String> {
         s.model.state().bodies.iter().map(|b| b.name.clone()).collect()
+    }
+
+    #[test]
+    fn body_id_labels_allow_symbols_and_refuse_duplicates_without_retargeting_references() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "Other"}));
+        let state = s.model.state();
+        let plate = state.body("Plate").unwrap().id;
+        let other = state.body("Other").unwrap().id;
+        assert_ne!(plate, other);
+
+        let label = "  */[🌿]\\|\t  ";
+        run(&mut s, "body.rename", json!({"body_id": plate, "name": label}));
+        run(&mut s, "select.set", json!({"items":[{"type":"body","body_id":plate}]}));
+        assert_eq!(s.selection, [crate::Sel::Body { name: "Plate".into() }]);
+        run(&mut s, "select.set", json!({"items":[{"type":"face","body_id":plate,"index":0}]}));
+        assert!(matches!(s.selection.as_slice(), [crate::Sel::Face { body, index: 0, .. }] if body == "Plate"));
+        let before = s.doc.clone();
+        let duplicate = s.execute("body.rename", &json!({"body_id": other, "name": label})).unwrap_err();
+        assert!(duplicate.to_string().contains("already named"));
+        assert_eq!(s.doc, before);
+        let numbered = format!("{label} (2)");
+        run(&mut s, "body.rename", json!({"body_ids": [other], "name": &numbered}));
+        let listed = run(&mut s, "document.inspect", json!({"bodies": true}));
+        let listed = listed["bodies"].as_array().unwrap();
+        assert_eq!(listed[0]["id"], json!(plate));
+        assert_eq!(listed[1]["id"], json!(other));
+        assert_eq!(listed[0]["label"], label);
+        assert_eq!(listed[1]["label"], numbered);
+        assert_eq!(names(&s), ["Plate", "Other"]);
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body_label(s.model.state().body_by_id(other).unwrap()), "Other");
+        run(&mut s, "edit.redo", json!({}));
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let saved = run(&mut reopened, "document.inspect", json!({"bodies": true}));
+        assert_eq!(saved["bodies"], json!(listed));
+        // Earlier development files may contain duplicate explicit labels. Both survive by ID
+        // and get uniquely displayed, including on a fresh rebuild of that old file.
+        reopened.doc_mut().set_body_label(other, label.into());
+        let restored = run(&mut reopened, "document.inspect", json!({"bodies": true}));
+        assert_eq!(restored["bodies"], json!(listed));
+    }
+
+    #[test]
+    fn body_id_display_state_restores_only_the_saved_body_and_undoes_in_one_step() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Fasāde"}));
+        let saved_id = s.model.state().bodies[0].id;
+        run(&mut s, "appearance.assign", json!({"bodies":["Fasāde"],"color":"#d01c1c"}));
+        let saved_look = s.doc.appearances.bodies["Fasāde"].clone();
+        run(&mut s, "browser.visibility", json!({"items":["Fasāde"],"visible":false}));
+        run(&mut s, "browser.opacity", json!({"bodies":["Fasāde"],"percent":45}));
+        run(&mut s, "display.save", json!({"name":"Salikums"}));
+        run(&mut s, "body.rename", json!({"body_id":saved_id,"name":"Fasāde 🚪"}));
+        run(&mut s, "browser.visibility", json!({"items":["Fasāde"],"visible":true}));
+        run(&mut s, "browser.opacity", json!({"bodies":["Fasāde"],"percent":100}));
+        run(&mut s, "browser.lock", json!({"items":["Fasāde"]}));
+        run(&mut s, "appearance.assign", json!({"bodies":["Fasāde"],"color":"#3366cc"}));
+        let before = s.doc.appearances.bodies["Fasāde"].clone();
+        assert_ne!(saved_look, before);
+        run(&mut s, "display.apply", json!({"name":"Salikums"}));
+        assert_eq!(s.visibility.hidden_bodies, ["Fasāde"]);
+        assert_eq!(s.visibility.locked_bodies, ["Fasāde"]);
+        assert_eq!(s.visibility.opacity.body("Fasāde"), 45);
+        assert_eq!(s.doc.appearances.bodies["Fasāde"], saved_look);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.visibility.hidden_bodies.is_empty());
+        assert_eq!(s.visibility.opacity.body("Fasāde"), 100);
+        assert_eq!(s.doc.appearances.bodies["Fasāde"], before);
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "browser.lock", json!({"items":["Fasāde"]}));
+        run(&mut s, "timeline.delete", json!({"feature":saved_id.feature}));
+        run(&mut s, "solid.box", json!({"length":6,"width":6,"height":6,"body_name":"Fasāde"}));
+        let replacement = s.model.state().bodies[0].id;
+        assert_ne!(replacement, saved_id);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(run(&mut reopened, "display.list", json!({}))["names"], json!(["Salikums"]));
+        run(&mut reopened, "display.apply", json!({"name":"Salikums"}));
+        assert!(reopened.visibility.hidden_bodies.is_empty());
+        assert_eq!(reopened.visibility.opacity.body("Fasāde"), 100);
+        assert!(!reopened.doc.appearances.bodies.contains_key("Fasāde"));
+    }
+
+    #[test]
+    fn display_state_rename_and_delete_are_atomic_undoable_and_persisted() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Panel"}));
+        let panel = s.model.state().body("Panel").unwrap().id;
+        run(&mut s, "appearance.assign", json!({"bodies": ["Panel"], "color": "#cc4411"}));
+        let closed_look = s.doc.appearances.bodies["Panel"].clone();
+        run(&mut s, "browser.visibility", json!({"items": ["Panel"], "visible": false}));
+        run(&mut s, "browser.opacity", json!({"bodies": ["Panel"], "percent": 40}));
+        run(&mut s, "display.save", json!({"name": "Closed"}));
+        run(&mut s, "browser.visibility", json!({"items": ["Panel"], "visible": true}));
+        run(&mut s, "browser.opacity", json!({"bodies": ["Panel"], "percent": 100}));
+        run(&mut s, "appearance.assign", json!({"bodies": ["Panel"], "color": "#2266cc"}));
+        run(&mut s, "display.save", json!({"name": "Open"}));
+        let original = s.doc.display_states.clone();
+        assert_ne!(original["Closed"], original["Open"]);
+        let view = s.visibility.clone();
+        let looks = s.doc.appearances.clone();
+        // A collision, missing source or invalid destination must not remove either payload,
+        // change the live display, or introduce a history step.
+        for (command, params) in [
+            ("display.rename", json!({"name": "Closed", "to": "Open"})),
+            ("display.rename", json!({"name": "Missing", "to": "New"})),
+            ("display.rename", json!({"name": "Closed", "to": "  "})),
+            ("display.delete", json!({"name": "Missing"})),
+        ] {
+            let before = s.doc.clone();
+            let history = (s.undo.len(), s.redo.len());
+            assert!(s.execute(command, &params).is_err(), "{command}: {params}");
+            assert_eq!(s.doc, before, "{command}: {params}");
+            assert_eq!(s.visibility, view);
+            assert_eq!((s.undo.len(), s.redo.len()), history);
+        }
+        let renamed = "Service access 🔧";
+        let history = s.undo.len();
+        let reply = run(&mut s, "display.rename", json!({"name": "Closed", "to": renamed}));
+        assert_eq!(reply["name"], renamed);
+        assert_eq!(s.undo.len(), history + 1);
+        assert_eq!(s.doc.display_states.len(), 2);
+        assert!(!s.doc.display_states.contains_key("Closed"));
+        assert_eq!(s.doc.display_states[renamed], original["Closed"]);
+        assert_eq!(s.doc.display_states["Open"], original["Open"]);
+        let renamed_states = s.doc.display_states.clone();
+        assert_eq!(s.visibility, view);
+        assert_eq!(s.doc.appearances, looks);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.display_states, original, "one Undo restores both state names and contents");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.display_states, renamed_states);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("renamed-display.sc");
+        run(&mut s, "file.save", json!({"path": path}));
+        let mut reopened = Session::default();
+        run(&mut reopened, "doc.open", json!({"path": path}));
+        assert_eq!(reopened.doc.display_states, renamed_states);
+        assert_eq!(reopened.model.state().body("Panel").unwrap().id, panel);
+        run(&mut reopened, "display.apply", json!({"name": renamed}));
+        assert_eq!(reopened.visibility.hidden_bodies, ["Panel"]);
+        assert_eq!(reopened.visibility.opacity.body("Panel"), 40);
+        assert_eq!(reopened.doc.appearances.bodies["Panel"], closed_look, "the renamed payload remains usable after native reopen");
+
+        let history = s.undo.len();
+        let reply = run(&mut s, "display.delete", json!({"name": renamed}));
+        assert_eq!(reply["name"], renamed);
+        assert_eq!(s.undo.len(), history + 1);
+        assert_eq!(run(&mut s, "display.list", json!({}))["names"], json!(["Open"]));
+        assert_eq!(s.doc.display_states["Open"], original["Open"]);
+        assert_eq!(s.visibility, view);
+        assert_eq!(s.doc.appearances, looks);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.display_states, renamed_states, "one Undo restores the deleted payload");
+        run(&mut s, "edit.redo", json!({}));
+        let deleted_states = s.doc.display_states.clone();
+        assert_eq!(deleted_states.len(), 1);
+        let path = dir.path().join("deleted-display.sc");
+        run(&mut s, "file.save", json!({"path": path}));
+        let mut reopened = Session::default();
+        run(&mut reopened, "doc.open", json!({"path": path}));
+        assert_eq!(reopened.doc.display_states, deleted_states);
+        assert_eq!(reopened.model.state().body("Panel").unwrap().id, panel);
+        let before = reopened.doc.clone();
+        assert!(reopened.execute("display.apply", &json!({"name": renamed})).is_err());
+        assert_eq!(reopened.doc, before, "reopening does not resurrect a deleted state");
+    }
+
+    #[test]
+    fn body_id_is_never_reissued_after_undo_and_reopen() {
+        let mut s = Session::default();
+        let box_params = json!({"length": 10, "width": 10, "height": 10});
+        run(&mut s, "solid.box", box_params.clone());
+        let first = s.model.state().bodies[0].id;
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.model.state().body_by_id(first).is_none());
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.design_saved(None).to_json()).unwrap());
+        run(&mut reopened, "solid.box", box_params);
+        let next = reopened.model.state().bodies[0].id;
+        assert_ne!(first, next);
+        assert!(reopened.execute("body.rename", &json!({"body_id": first, "name": "Stale request"})).is_err());
     }
 
     /// #24208: Show Hidden Body Under Cursor shows the nearest hidden body along the ray, found
@@ -6086,12 +6393,9 @@ mod tests {
         }
     }
 
-    /// The body being renamed shares its name with an earlier body a Join used up. The rename
-    /// moves every reference to its old name, the Join's tool too, so with the removed body moved
-    /// aside the Join would look for a body that is not there yet: the name stays refused and the
-    /// design is unchanged.
+    /// A later body that reuses a tool's alias can take a new label without changing the Join.
     #[test]
-    fn renaming_a_body_whose_name_an_earlier_body_had_to_a_removed_name_is_refused() {
+    fn body_id_rename_resolves_a_reused_name_without_changing_an_earlier_join() {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Keep"}));
         run(
@@ -6104,14 +6408,14 @@ mod tests {
         run(&mut s, "solid.remove", json!({"bodies": ["Base"], "name": "RemoveCube"}));
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 60, 0], "operation": "new", "body_name": "Plate"}));
         assert_eq!(names(&s), ["Keep", "Plate"]);
-        let before = serde_json::to_value(&*s.doc).unwrap();
-        let error = s.execute("body.rename", &json!({"body": "Plate", "name": "Base"})).unwrap_err().to_string();
-        assert!(error.contains("RemoveCube"), "{error}");
-        assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+        let plate = s.model.state().body("Plate").unwrap().id;
+        run(&mut s, "body.rename", json!({"body": "Plate", "name": "Base"}));
+        assert_eq!(s.doc.body_label(s.model.state().body_by_id(plate).unwrap()), "Base");
+        assert_eq!(names(&s), ["Keep", "Plate"]);
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "the Join still finds its tool");
-        // A list of one keeps the removed body where it is.
-        run(&mut s, "body.rename", json!({"bodies": ["Plate"], "name": "Base"}));
         assert_eq!(removed_by(&s, "RemoveCube"), ["Base"]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body_label(s.model.state().body_by_id(plate).unwrap()), "Plate");
     }
 
     /// A rename the user did not ask for, such as Relink's name sync, doesn't move a removed body

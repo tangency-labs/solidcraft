@@ -22,6 +22,73 @@ fn part(path: &Path, height: u32) {
     run(&mut s, "file.save", json!({"path": path}));
 }
 
+#[test]
+fn linked_body_reorder_keeps_certified_blend_edges_on_each_body() {
+    let dir = folder("body-id-blend-reorder");
+    let before = dir.join("before.sc");
+    let reordered = dir.join("reordered.sc");
+    let replacement = dir.join("replacement.sc");
+    let write = |path: &Path, bodies: [(&str, u32); 2]| {
+        let mut source = Session::default();
+        for (name, x) in bodies {
+            run(&mut source, "solid.box", json!({"body_name": name, "corner":[x,0,0], "length":10, "width":10, "height":10}));
+        }
+        run(&mut source, "file.save", json!({"path":path}));
+    };
+    write(&before, [("Stock", 0), ("Neighbour", 40)]);
+    write(&reordered, [("Neighbour", 40), ("Stock", 0)]);
+    write(&replacement, [("Neighbour", 40), ("Replacement", 0)]);
+
+    for (command, size, update) in [("solid.fillet", "radius", false), ("solid.chamfer", "distance", true)] {
+        let source = if update {
+            let file = dir.join("updated-in-place.sc");
+            std::fs::copy(&before, &file).unwrap();
+            file
+        } else {
+            before.clone()
+        };
+        let mut assembly = Session::default();
+        let link = run(&mut assembly, "component.insert_design", json!({"path":source}));
+        let component = link["component"].as_u64().unwrap();
+        let stock = assembly.model.state().body("Stock").unwrap().id;
+        let neighbour = assembly.model.state().body("Neighbour").unwrap().id;
+        let feature = run(&mut assembly, command, json!({"edges":[[10,5,10],[50,5,10]],size:1}))["feature"].as_u64().unwrap();
+        let names = assembly.doc.feature(feature).unwrap().edge_names.clone();
+        assert_eq!(assembly.doc.blend_body_ids[&feature], [stock, neighbour]);
+        assert_eq!(names.len(), 2);
+        assert!(names.iter().all(|n| n.contains(":link:")));
+        let volumes = |session: &Session| {
+            let state = session.model.state();
+            [stock, neighbour].map(|id| solidcraft_kernel::measure(&state.body_by_id(id).unwrap().body).unwrap().volume)
+        };
+        let original = volumes(&assembly);
+        assert!(original.iter().all(|volume| *volume < 999.0));
+
+        if update {
+            std::fs::copy(&reordered, &source).unwrap();
+            let result = run(&mut assembly, "component.update_links", json!({"component":component}));
+            assert_eq!(result["updated"].as_array().unwrap().len(), 1, "{result}");
+        } else {
+            run(&mut assembly, "component.relink", json!({"component":component,"path":reordered}));
+        }
+        let result = assembly.model.result(feature).unwrap();
+        assert!(result.error.is_none(), "{command}: {:?}", result.error);
+        assert_eq!(assembly.doc.blend_body_ids[&feature], [stock, neighbour]);
+        let rebound = &assembly.doc.feature(feature).unwrap().edge_names;
+        assert_eq!(rebound, &[names[1].clone(), names[0].clone()]);
+        for (actual, expected) in volumes(&assembly).into_iter().zip(original) {
+            assert!((actual - expected).abs() < 1e-6, "{command}: {actual} vs {expected}");
+        }
+
+        run(&mut assembly, "component.relink", json!({"component":component,"path":replacement}));
+        assert!(assembly.model.result(feature).unwrap().error.is_some());
+        let state = assembly.model.state();
+        assert!(state.body_by_id(stock).is_none());
+        let volume = solidcraft_kernel::measure(&state.body("Replacement").unwrap().body).unwrap().volume;
+        assert!((volume - 1000.0).abs() < 1e-6, "{command} rounded the replacement body: {volume}");
+    }
+}
+
 fn three_hole_plate() -> Session {
     let mut plate = Session::default();
     run(&mut plate, "solid.box", json!({"length": 100, "width": 40, "height": 10, "corner": [0, 0, 0]}));
@@ -2956,6 +3023,10 @@ fn linked_bodies(s: &Session, component: u64) -> std::collections::BTreeMap<Stri
         .collect()
 }
 
+fn linked_body_ids(s: &Session, component: u64) -> std::collections::BTreeMap<String, solidcraft_doc::BodyId> {
+    s.model.state().bodies.iter().filter(|b| b.component == component).map(|b| (b.name.clone(), b.id)).collect()
+}
+
 /// #21371: the issue's two versions of a design with three boxes. In the second, the first box
 /// is replaced by a new one built last, so the design lists the same number of bodies in
 /// another order. The assembly gave the middle box a name of its own.
@@ -2984,13 +3055,34 @@ fn assert_reordered(s: &Session, component: u64, what: &str) {
     assert!(!s.doc.materials.contains_key("PartA"), "{what}: deleted body material must be pruned");
 }
 
+fn assert_reordered_body_ids(s: &Session, component: u64, bracket: &str, before: &std::collections::BTreeMap<String, solidcraft_doc::BodyId>) {
+    let after = linked_body_ids(s, component);
+    assert_eq!(after[bracket], before["Bracket"]);
+    assert_eq!(after["PartC"], before["PartC"]);
+    assert!(!before.values().any(|id| *id == after["PartA_New"]));
+    assert_eq!(after.values().copied().collect::<std::collections::BTreeSet<_>>().len(), after.len());
+}
+
 #[test]
 fn relink_keeps_each_body_its_name_when_the_design_lists_its_bodies_in_another_order() {
     let dir = folder("reordered-relink");
     let (v1, v2) = reordered_versions(&dir);
     let (mut s, component) = reordered_assembly(&v1);
+    let before = linked_body_ids(&s, component);
     run(&mut s, "component.relink", json!({"component": component, "path": v2}));
     assert_reordered(&s, component, "relink");
+    assert_reordered_body_ids(&s, component, "Bracket", &before);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn relink_sync_names_does_not_change_surviving_body_ids() {
+    let dir = folder("reordered-relink-sync-ids");
+    let (v1, v2) = reordered_versions(&dir);
+    let (mut s, component) = reordered_assembly(&v1);
+    let before = linked_body_ids(&s, component);
+    run(&mut s, "component.relink", json!({"component": component, "path": v2, "names": "sync"}));
+    assert_reordered_body_ids(&s, component, "PartB", &before);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -2999,10 +3091,135 @@ fn update_links_keeps_each_body_its_name_when_the_design_lists_its_bodies_in_ano
     let dir = folder("reordered-update");
     let (v1, v2) = reordered_versions(&dir);
     let (mut s, component) = reordered_assembly(&v1);
+    let before = linked_body_ids(&s, component);
     // The design saved over in place.
     std::fs::copy(&v2, &v1).unwrap();
     run(&mut s, "component.update_links", json!({}));
     assert_reordered(&s, component, "update links");
+    assert_reordered_body_ids(&s, component, "Bracket", &before);
+    let replaced = linked_body_ids(&s, component)["PartA_New"];
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(linked_body_ids(&s, component), before);
+    run(&mut s, "component.update_links", json!({}));
+    assert_reordered_body_ids(&s, component, "Bracket", &before);
+    assert_ne!(linked_body_ids(&s, component)["PartA_New"], replaced);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn opening_a_link_without_embedded_bodies_remaps_and_saves_body_ids() {
+    let dir = folder("reordered-open-ids");
+    let (v1, v2) = reordered_versions(&dir);
+    let (mut s, component) = reordered_assembly(&v1);
+    let before = linked_body_ids(&s, component);
+    let bracket = before["Bracket"];
+    let label = "  Balsts [1] / : Δ 🧱  ";
+    run(&mut s, "body.rename", json!({"body_id": bracket, "name": label}));
+    let assembly = dir.join("assembly.sc");
+    run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": false}));
+    std::fs::copy(&v2, &v1).unwrap();
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": assembly}));
+    assert_reordered_body_ids(&opened, component, "Bracket", &before);
+    let after = linked_body_ids(&opened, component);
+    run(&mut opened, "file.save", json!({"path": assembly, "linked_bodies": true}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": assembly}));
+    assert_eq!(linked_body_ids(&reopened, component), after);
+    assert_eq!(reopened.doc.body_label(reopened.model.state().body_by_id(bracket).unwrap()), label);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn omitted_link_keeps_new_body_ids_until_its_source_changes_again() {
+    let dir = folder("left-out-ambiguous-ids");
+    let (part, assembly) = (dir.join("part.sc"), dir.join("assembly.sc"));
+    let save_boxes = |starts: [u32; 2]| {
+        let mut source = Session::default();
+        for x in starts {
+            run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+        }
+        run(&mut source, "file.save", json!({"path": part}));
+    };
+    save_boxes([0, 30]);
+    let original_source = std::fs::read(&part).unwrap();
+    let mut s = Session::default();
+    let component = run(&mut s, "component.insert_design", json!({"path": part}))["component"].as_u64().unwrap();
+    assert_eq!(s.doc.links[&component].source_names, ["part", "part"]);
+    let before = linked_body_ids(&s, component);
+    run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": false}));
+
+    save_boxes([60, 30]);
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": assembly}));
+    let after = linked_body_ids(&opened, component);
+    assert_eq!(before.len(), after.len());
+    assert!(after.values().all(|id| !before.values().any(|old| old == id)));
+    run(&mut opened, "file.save", json!({"path": assembly, "linked_bodies": false}));
+    // Saving a changed link keeps its embedded copy until Update Links takes in the source.
+    // Construct an omitted-payload fixture explicitly to exercise the stored identity digest.
+    let mut omitted = solidcraft_io::read_design(&std::fs::read(&assembly).unwrap()).unwrap();
+    let feature = omitted.links[&component].feature;
+    let solidcraft_doc::FeatureKind::Import { step, records, .. } = &mut omitted.feature_mut(feature).unwrap().kind else {
+        panic!("a linked solid uses an Import feature");
+    };
+    *step = "".into();
+    *records = None;
+    std::fs::write(&assembly, solidcraft_io::write_design_container(&omitted).unwrap()).unwrap();
+    assert_eq!(linked_payloads(&assembly), [false]);
+
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": assembly}));
+    assert_eq!(linked_body_ids(&reopened, component), after);
+    std::fs::write(&part, original_source).unwrap();
+    run(&mut reopened, "doc.open", json!({"path": assembly}));
+    let reverted = linked_body_ids(&reopened, component);
+    assert_eq!(reverted.len(), after.len());
+    assert!(reverted.values().all(|id| !before.values().chain(after.values()).any(|old| old == id)));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn linked_mesh_ids_follow_geometry_through_source_reorder_and_replacement() {
+    use solidcraft_doc::{FeatureKind, MeshData};
+
+    let dir = folder("reordered-mesh-ids");
+    let part = dir.join("part.sc");
+    let save_meshes = |meshes: &[(f64, &str)]| {
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"body_name": "Board", "length": 1, "width": 1, "height": 1}));
+        let meshes = meshes
+            .iter()
+            .map(|&(x, name)| MeshData {
+                name: name.into(),
+                positions: vec![x, 0., 0., x + 1., 0., 0., x, 1., 0., x, 0., 1.].into(),
+                triangles: vec![0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3].into(),
+                corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
+                color: None,
+            })
+            .collect();
+        source.doc_mut().add_feature(FeatureKind::MeshImport { file: "synthetic.stl".into(), meshes }, Some("Meshes")).unwrap();
+        source.refresh();
+        run(&mut source, "file.save", json!({"path": part}));
+    };
+    let ids_by_x = |s: &Session| -> std::collections::BTreeMap<i64, solidcraft_doc::BodyId> {
+        s.model.state().bodies.iter().filter(|b| b.body.is_mesh()).map(|b| (b.mesh_bounds().min.x.round() as i64, b.id)).collect()
+    };
+    save_meshes(&[(0., "A"), (30., "B"), (60., "C")]);
+    let mut assembly = Session::default();
+    run(&mut assembly, "component.insert_design", json!({"path": part}));
+    let before = ids_by_x(&assembly);
+    assert_eq!(before.keys().copied().collect::<Vec<_>>(), [0, 30, 60]);
+
+    save_meshes(&[(60., "Renamed C"), (0., "A"), (90., "B")]);
+    assert_eq!(run(&mut assembly, "component.update_links", json!({}))["updated"], json!(["part"]));
+    let after = ids_by_x(&assembly);
+    assert_eq!(after.keys().copied().collect::<Vec<_>>(), [0, 60, 90]);
+    assert_eq!(after[&0], before[&0]);
+    assert_eq!(after[&60], before[&60]);
+    assert!(!before.values().any(|old| *old == after[&90]));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -5920,7 +6137,7 @@ fn relink_sync_names_cycle_undo_and_redo_preserve_drawing_references() {
     d.balloons.add([std::sync::Arc::new(Balloon {
         id: b1_id,
         view: view_id,
-        edge: ModelEdge { body: "Beta".into(), origin_feature: beta_feat, name: beta_edge, path: vec![occ] },
+        edge: ModelEdge { identity: Default::default(), body: "Beta".into(), origin_feature: beta_feat, name: beta_edge, path: vec![occ] },
         at: [10.0, 10.0],
         parts_list: None,
         along: None,
@@ -5930,7 +6147,7 @@ fn relink_sync_names_cycle_undo_and_redo_preserve_drawing_references() {
     d.balloons.add([std::sync::Arc::new(Balloon {
         id: b2_id,
         view: view_id,
-        edge: ModelEdge { body: "Alpha".into(), origin_feature: alpha_feat, name: alpha_edge, path: vec![occ] },
+        edge: ModelEdge { identity: Default::default(), body: "Alpha".into(), origin_feature: alpha_feat, name: alpha_edge, path: vec![occ] },
         at: [20.0, 10.0],
         parts_list: None,
         along: None,
@@ -6061,9 +6278,27 @@ fn relink_sync_names_cycle_renames_drawing_centre_circles_and_undoes() {
         id: cc_id,
         view: view_id,
         holes: vec![
-            ModelEdge { body: "Beta".into(), origin_feature: beta_body.feature, name: beta_edges[0].clone(), path: vec![occ] },
-            ModelEdge { body: "Alpha".into(), origin_feature: alpha_body.feature, name: alpha_edges[0].clone(), path: vec![occ] },
-            ModelEdge { body: "Beta".into(), origin_feature: beta_body.feature, name: beta_edges[1].clone(), path: vec![occ] },
+            ModelEdge {
+                identity: Default::default(),
+                body: "Beta".into(),
+                origin_feature: beta_body.feature,
+                name: beta_edges[0].clone(),
+                path: vec![occ],
+            },
+            ModelEdge {
+                identity: Default::default(),
+                body: "Alpha".into(),
+                origin_feature: alpha_body.feature,
+                name: alpha_edges[0].clone(),
+                path: vec![occ],
+            },
+            ModelEdge {
+                identity: Default::default(),
+                body: "Beta".into(),
+                origin_feature: beta_body.feature,
+                name: beta_edges[1].clone(),
+                path: vec![occ],
+            },
         ],
         overshoot_mm: 2.0,
     })]);
@@ -6259,6 +6494,7 @@ fn relink_sync_names_cycle_save_as_and_undo_preserve_drawing_references() {
         id: b1_id,
         view: view_id,
         edge: ModelEdge {
+            identity: Default::default(),
             body: "Beta".into(),
             origin_feature: beta_body.feature,
             name: solidcraft_doc::naming::edge_names(beta_body)[0].clone(),
@@ -6274,6 +6510,7 @@ fn relink_sync_names_cycle_save_as_and_undo_preserve_drawing_references() {
         id: b2_id,
         view: view_id,
         edge: ModelEdge {
+            identity: Default::default(),
             body: "Alpha".into(),
             origin_feature: alpha_body.feature,
             name: solidcraft_doc::naming::edge_names(alpha_body)[0].clone(),
@@ -6344,6 +6581,7 @@ fn relink_sync_names_cycle_sketch_edit_with_later_features_undoes_and_redoes_dra
         id: b1_id,
         view: view_id,
         edge: ModelEdge {
+            identity: Default::default(),
             body: "Beta".into(),
             origin_feature: beta_body.feature,
             name: solidcraft_doc::naming::edge_names(beta_body)[0].clone(),
@@ -6359,6 +6597,7 @@ fn relink_sync_names_cycle_sketch_edit_with_later_features_undoes_and_redoes_dra
         id: b2_id,
         view: view_id,
         edge: ModelEdge {
+            identity: Default::default(),
             body: "Alpha".into(),
             origin_feature: alpha_body.feature,
             name: solidcraft_doc::naming::edge_names(alpha_body)[0].clone(),
@@ -6428,6 +6667,7 @@ fn relink_sync_names_cycle_model_and_drawing_undo_in_both_orders() {
         id: b1_id,
         view: view_id,
         edge: ModelEdge {
+            identity: Default::default(),
             body: "Beta".into(),
             origin_feature: beta_body.feature,
             name: solidcraft_doc::naming::edge_names(beta_body)[0].clone(),
@@ -6443,6 +6683,7 @@ fn relink_sync_names_cycle_model_and_drawing_undo_in_both_orders() {
         id: b2_id,
         view: view_id,
         edge: ModelEdge {
+            identity: Default::default(),
             body: "Alpha".into(),
             origin_feature: alpha_body.feature,
             name: solidcraft_doc::naming::edge_names(alpha_body)[0].clone(),

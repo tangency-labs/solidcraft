@@ -354,6 +354,7 @@ fn configuration_rows_follow_copied_parameters_material_and_strict_face_lineage(
     let source = box2(&mut s);
     let length = s.doc.feature(source).unwrap().param_names[0].clone();
     let target = solidcraft_doc::config::ConfigFaceTarget {
+        body_id: None,
         body: "Cube".into(),
         origin_feature: source,
         name: format!("F{source}:+z"),
@@ -392,6 +393,7 @@ fn configured_extrude_cap_copy_keeps_independent_semantic_lineage() {
     let feature = run(&mut s, "solid.extrude", json!({"distance":2}))["feature"].as_u64().unwrap();
     let body_name = s.model.state().bodies.last().unwrap().name.clone();
     let target = solidcraft_doc::config::ConfigFaceTarget {
+        body_id: None,
         body: body_name,
         origin_feature: feature,
         name: format!("F{feature}:top"),
@@ -2245,6 +2247,7 @@ fn paste_new_rebinds_config_face_column_after_external_move() {
     let box_id = run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Plate"}))["feature"].as_u64().unwrap();
     let target = solidcraft_doc::config::ConfigFaceTarget {
         body: "Plate".into(),
+        body_id: None,
         origin_feature: box_id,
         name: format!("F{box_id}:+z"),
         point: cad_values::Vec3::new(10.0, 10.0, 10.0),

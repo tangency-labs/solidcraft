@@ -5246,7 +5246,7 @@ struct Entry {
 }
 
 impl Entry {
-    fn body(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, world: String) -> Self {
+    fn body(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, world: String, label: String) -> Self {
         let form_editing = crate::forms_prototype::editing(app) == Some(b.feature);
         // A mesh body (an imported STL, 3MF, OBJ, …) has no faces to model on; an open shell is a
         // surface body, not a solid.
@@ -5265,11 +5265,11 @@ impl Entry {
             // A part the modelling kernel refuses says so (Repair Part is in its menu). A body of
             // the Form open in Form mode reads "(editing)", as an open sketch's row does.
             label: if b.body.smlib_refused().is_some() {
-                tr!("browser.needs_repair", name = &b.name)
+                tr!("browser.needs_repair", name = &label)
             } else if form_editing {
-                tr!("browser.sketch_editing", name = &b.name)
+                tr!("browser.sketch_editing", name = &label)
             } else {
-                b.name.clone()
+                label
             },
             icon,
             tip: Some(tip),
@@ -5405,12 +5405,15 @@ fn entries(app: &SolveApp, comp: u64, folder: &str) -> Vec<Entry> {
     let doc = &app.session.doc;
     let state = app.session.model.state();
     match folder {
-        "bodies" => model_body_indices(app, comp)
-            .into_iter()
-            .filter_map(|i| state.bodies.get(i))
-            .filter(|b| !app.session.body_removed_later(&b.name))
-            .map(|b| Entry::body(app, b, b.name.clone()))
-            .collect(),
+        "bodies" => {
+            let labels = doc.unique_body_labels(&state.bodies);
+            model_body_indices(app, comp)
+                .into_iter()
+                .filter_map(|i| Some((state.bodies.get(i)?, labels.get(i)?)))
+                .filter(|(b, _)| !app.session.body_removed_later(&b.name))
+                .map(|(b, label)| Entry::body(app, b, b.name.clone(), label.to_string()))
+                .collect()
+        }
         "sketches" => model_feature_indices(app, comp, true).into_iter().filter_map(|i| doc.features.get(i)).map(|f| Entry::sketch(app, f)).collect(),
         _ => model_feature_indices(app, comp, false).into_iter().filter_map(|i| doc.features.get(i)).map(|f| Entry::plane(app, f)).collect(),
     }

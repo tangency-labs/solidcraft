@@ -219,25 +219,27 @@ pub(super) fn centre_groups(
                 Some(Ok(shown)) => shown,
                 Some(Err(why)) => return Err(bad(CMD, format!("cannot scan shown bodies: {}", why.name()))),
             };
-            let (edges, candidates, lines) = scan(&shown.of_view(&drawing_view::DrawnView::new(s, view.clone())), &view)?;
+            let (edges, candidates, lines) = scan(&s.doc, &shown.of_view(&drawing_view::DrawnView::new(s, view.clone())), &view)?;
             let resolved = resolve_exclusions(&s.doc, &s.model, &rule.exclude).map_err(|e| bad(CMD, e.to_string()))?;
             let rims = lines.iter().flat_map(|line| line.indices.iter().zip(&line.sources));
             let by_index: BTreeMap<_, _> = edges
                 .iter()
                 .map(|edge| (edge.index, &edge.edge))
                 .chain(rims.map(|(index, edge)| (*index, edge)))
-                .map(|(index, edge)| ((edge.body.clone(), edge.origin_feature, edge.path.clone(), index), edge))
+                .filter_map(|(index, edge)| Some(((edge.identity.as_ref()?.id, edge.path.as_slice(), index), edge)))
                 .collect();
             let mut excluded = BTreeSet::new();
-            for (saved, found) in rule.exclude.iter().zip(resolved) {
-                if let Some(index) = found.edge_index
-                    && let Some(edge) = by_index.get(&(saved.body.clone(), saved.origin_feature, saved.path.clone(), index))
+            for found in &resolved {
+                if let Some(location) = found.location()
+                    && let Some(edge) = by_index.get(&location)
                 {
-                    excluded.insert((edge.body.clone(), edge.origin_feature, edge.path.clone(), edge.name.clone()));
+                    excluded.insert((location.0, edge.path.as_slice(), edge.name.as_str()));
                 }
             }
             let is_excluded = |sources: &[solidcraft_doc::drawing::dimension::ModelEdge]| {
-                sources.iter().any(|edge| excluded.contains(&(edge.body.clone(), edge.origin_feature, edge.path.clone(), edge.name.clone())))
+                sources.iter().any(|edge| {
+                    edge.identity.as_ref().is_some_and(|identity| excluded.contains(&(identity.id, edge.path.as_slice(), edge.name.as_str())))
+                })
             };
             let dropped: Vec<bool> = candidates.iter().map(|mark| is_excluded(&mark.sources)).collect();
             let mut out: Vec<Mark> = candidates
@@ -414,12 +416,16 @@ pub(super) fn candidates(s: &Session, id: u64) -> Result<(Vec<MarkCandidate>, Ve
         Err(Unmeasured::NoBodies) => return Ok((Vec::new(), Vec::new())),
         Err(why) => return Err(bad(CMD, format!("cannot scan shown bodies: {}", why.name()))),
     };
-    scan(&shown.of_view(&drawing_view::DrawnView::new(s, view.clone())), &view).map(|(_, marks, lines)| (marks, lines))
+    scan(&s.doc, &shown.of_view(&drawing_view::DrawnView::new(s, view.clone())), &view).map(|(_, marks, lines)| (marks, lines))
 }
 
 /// The shown bodies' circular edges, the marks they group into, and the centre lines of the round
 /// features the view sees from the side.
-fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec<MarkCandidate>, Vec<LineCandidate>)> {
+fn scan(
+    doc: &solidcraft_doc::Document,
+    shown: &ShownSet,
+    view: &ResolvedView,
+) -> Result<(Vec<CircularEdge>, Vec<MarkCandidate>, Vec<LineCandidate>)> {
     let mut edges = Vec::new();
     let mut lines = Vec::new();
     for item in &shown.bodies {
@@ -427,11 +433,20 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
         if body.body.is_mesh() {
             continue;
         }
-        edges.extend(circular_edges(body, &item.path, &view.basis).map_err(|e| bad(CMD, e.to_string()))?);
+        let identity = solidcraft_doc::model_ref::ModelBodyIdentity::capture(doc, body);
+        let mut arcs = circular_edges(body, &item.path, &view.basis).map_err(|e| bad(CMD, e.to_string()))?;
+        for arc in &mut arcs {
+            arc.edge.identity.clone_from(&identity);
+        }
+        edges.extend(arcs);
         if edges.len() > MAX_GROUP_EDGES {
             return Err(bad(CMD, format!("more than {MAX_GROUP_EDGES} automatic-mark edges to group")));
         }
-        lines.extend(axis_lines(body, &item.path, &view.basis).map_err(|e| bad(CMD, e.to_string()))?);
+        let mut axes = axis_lines(body, &item.path, &view.basis).map_err(|e| bad(CMD, e.to_string()))?;
+        for edge in axes.iter_mut().flat_map(|axis| &mut axis.sources) {
+            edge.identity.clone_from(&identity);
+        }
+        lines.extend(axes);
     }
     let marks = group_candidates(&edges).map_err(|e| bad(CMD, e.to_string()))?;
     Ok((edges, marks, lines))

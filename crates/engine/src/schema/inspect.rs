@@ -1133,6 +1133,13 @@ pub enum DocumentBodies {
 /// A body of the design: measured with `measure`, else with the feature that made it.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DocumentBody {
+    /// Persistent identity of the body definition. Placements share the definition's id.
+    #[schemars(with = "super::BodyIdSchema")]
+    pub id: solidcraft_doc::BodyId,
+    /// Path of this placement in the assembly, empty for root bodies.
+    pub occurrence_path: Vec<u64>,
+    /// Editable display label, disambiguated within the evaluated model.
+    pub label: String,
     #[serde(flatten)]
     pub detail: DocumentBodyDetail,
     /// Whether it is shown.

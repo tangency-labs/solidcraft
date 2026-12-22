@@ -68,6 +68,7 @@ browser.expand_visible            the browser tree: order, groups and folding
 browser.find                      the browser tree: search by name; crates/engine/src/browser_find_tests.rs
 browser.group                     the browser tree: order, groups and folding
 browser.isolate                   visibility only: crates/engine/src/cmd/browser.rs tests
+browser.lock                      selection locking only: crates/engine/src/cmd/browser.rs tests
 browser.move                      the browser tree: order, groups and folding
 browser.opacity                   display only: crates/engine/src/cmd/browser.rs tests
 browser.order                     the browser tree: order, groups and folding
@@ -129,6 +130,11 @@ diagnostics.profile               timing: where a command's time goes
 diagnostics.report_issue          problem reports: tested in issue_report.rs
 diagnostics.report_issue_status   problem reports: tested in issue_report.rs
 diagnostics.validation            a setting: when the body check runs
+display.apply                     saved visibility, opacity and appearance only: crates/engine/src/cmd/browser.rs tests
+display.delete                    display-state bookkeeping only: display_state_rename_and_delete_are_atomic_undoable_and_persisted in crates/engine/src/cmd/browser.rs
+display.list                      lists saved display states: crates/engine/src/cmd/browser.rs tests
+display.rename                    display-state bookkeeping only: display_state_rename_and_delete_are_atomic_undoable_and_persisted in crates/engine/src/cmd/browser.rs
+display.save                      captures visibility, opacity and appearance only: crates/engine/src/cmd/browser.rs tests
 doc.info                          the open design's file: crates/engine/src/schema/inspect_tests.rs, plugin/tests.rs
 doc.open                          opening and recovering documents
 doc.recover                       opening and recovering documents

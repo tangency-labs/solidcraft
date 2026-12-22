@@ -329,11 +329,12 @@ fn a_template_drops_centre_annotations_with_their_views() {
     let mut d = plate();
     let view = d.views[0].id;
     let mut ids = IdSource::seeded(9419);
-    let edge = ModelEdge { body: "Part".into(), origin_feature: 1, name: "rim".into(), path: Vec::new() };
+    let edge = ModelEdge { identity: None, body: "Part".into(), origin_feature: 1, name: "rim".into(), path: Vec::new() };
     let mark = d.allocate_id(&mut ids).unwrap();
     d.add_centre_marks([Arc::new(CentreMark { id: mark, view, edge, overshoot_mm: 2.0, end_overshoot_mm: None })]);
     let point = |name: &str| {
         ModelPoint::Body(BodyPoint {
+            identity: None,
             body: "Part".into(),
             origin_feature: 1,
             edges: vec![name.into()],
@@ -374,7 +375,10 @@ fn a_template_drops_gdt_and_symbols_with_their_views() {
     let mut d = plate();
     let (view, sheet) = (d.views[0].id, d.sheets[0].id);
     let mut ids = IdSource::seeded(26613);
-    let edge = || Controls::Edge { edge: ModelEdge { body: "Plate".into(), origin_feature: 1, name: "top".into(), path: Vec::new() }, along: None };
+    let edge = || Controls::Edge {
+        edge: ModelEdge { identity: None, body: "Plate".into(), origin_feature: 1, name: "top".into(), path: Vec::new() },
+        along: None,
+    };
     let datum = d.allocate_id(&mut ids).unwrap();
     d.datum_features.add([Arc::new(DatumFeature { id: datum, view, controls: edge(), at: [0.0, -20.0], letters: "A".into() })]);
     let frame = d.allocate_id(&mut ids).unwrap();

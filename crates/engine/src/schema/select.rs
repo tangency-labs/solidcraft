@@ -34,6 +34,8 @@ pub struct PartialPick {
 pub enum SelectItem {
     /// A complete selection item.
     Exact(Sel),
+    /// A body or sub-entity selected by the body's identity and optional placement.
+    ById { id: solidcraft_doc::BodyId, occurrence: Option<Vec<u64>>, pick: Value },
     /// A face (`face` true) or edge given by its body and one of an index or a point.
     Pick { face: bool, pick: PartialPick },
 }
@@ -43,8 +45,20 @@ pub enum SelectItem {
 /// edge with at most one of them is read as a [`PartialPick`], which reads only `body`, `index`
 /// and `point`.
 #[doc(hidden)]
-pub fn read_item(value: Value) -> Result<SelectItem, String> {
+pub fn read_item(mut value: Value) -> Result<SelectItem, String> {
     let kind = value.get("type").and_then(Value::as_str);
+    if matches!(kind, Some("body" | "face" | "edge" | "vertex")) && value.get("body_id").is_some() {
+        let fields = value.as_object_mut().ok_or("expected an object for the body pick")?;
+        if fields.contains_key("body") || fields.contains_key("name") {
+            return Err("give a body ID or a name for the pick".into());
+        }
+        let id = serde_json::from_value(fields.remove("body_id").ok_or("missing body ID")?).map_err(|error| error.to_string())?;
+        let occurrence = fields.remove("occurrence").map(serde_json::from_value).transpose().map_err(|error| error.to_string())?;
+        if occurrence.as_ref().is_some_and(|path: &Vec<u64>| path.len() > solidcraft_doc::MAX_PLACEMENT_DEPTH) {
+            return Err("the occurrence path is too long".into());
+        }
+        return Ok(SelectItem::ById { id, occurrence, pick: value });
+    }
     if !matches!(kind, Some("face" | "edge")) || (value.get("index").is_some() && value.get("point").is_some()) {
         return serde_json::from_value(value).map(SelectItem::Exact).map_err(|e| e.to_string());
     }
@@ -83,14 +97,29 @@ impl JsonSchema for SelectItem {
             v["anyOf"] = serde_json::json!([{"required": ["index"]}, {"required": ["point"]}]);
             v
         };
+        let by_id = |kind: &str, mut details: Value, required: &[&str]| {
+            details["body_id"] =
+                serde_json::json!({"type":"object", "properties":{"feature":count(),"output":count()}, "required":["feature","output"]});
+            details["occurrence"] = serde_json::json!({"type":"array", "items":count()});
+            variant(kind, "Pick by the body's ID and, when needed, its occurrence path.", details, required)
+        };
+        let entity_by_id = |kind: &str| {
+            let mut item = by_id(kind, serde_json::json!({"index":count(), "point":point()}), &["body_id"]);
+            item["anyOf"] = serde_json::json!([{"required":["index"]}, {"required":["point"]}]);
+            item
+        };
         json_schema!({
             "description": "What to select, by `type`. Keys a type doesn't read are ignored. A face or edge needs `body` and an `index` or a `point` (both are accepted); the engine finds the other.",
             "anyOf": [
                 variant("body", "A body, by name.", serde_json::json!({"name": text()}), &["name"]),
                 variant("joint_origin", "A named joint origin, by its exact name.", serde_json::json!({"name": text()}), &["name"]),
+                by_id("body", serde_json::json!({}), &["body_id"]),
                 pick("face", "A face of a body, by index or by a point on it (world mm, within Measure's pick tolerance)."),
                 pick("edge", "An edge of a body, by index or by a point on it (world mm, within Measure's pick tolerance)."),
+                entity_by_id("face"),
+                entity_by_id("edge"),
                 variant("vertex", "A vertex of a body, at a point.", serde_json::json!({"body": text(), "point": point()}), &["body", "point"]),
+                by_id("vertex", serde_json::json!({"point":point()}), &["body_id", "point"]),
                 variant("occurrence", "A placed component, by its path of occurrence ids.", serde_json::json!({"path": {"type": "array", "items": count()}}), &["path"]),
                 variant("feature", "A timeline feature, by id.", serde_json::json!({"id": count()}), &["id"]),
                 variant("sketch_curve", "A curve of the active sketch, by id; `sketch` names the sketch it is in.", serde_json::json!({"id": text(), "sketch": {"type": ["integer", "null"], "minimum": 0}}), &["id"]),

@@ -1597,6 +1597,11 @@ fn document_inspection_lists_every_body_placement_without_changing_the_design() 
             ("Box (Part:3)", [0.0, 50.0, 0.0], [10.0, 70.0, 30.0]),
         ],
     );
+    let page = run(&mut s, "document.inspect", json!({"measure":true, "limit":1, "offset":1}));
+    assert_eq!(page["bodies"], json!([full["bodies"][1]]), "{page}");
+    assert_eq!(page["bodies"][0]["id"], full["bodies"][0]["id"]);
+    assert_eq!(page["bodies"][0]["occurrence_path"], json!([second]));
+    assert_eq!(page["bodies_total"], 3);
     assert_eq!(full["sketches"].as_array().unwrap().len(), 1, "the sketch definition is not repeated");
     assert_eq!(full["sketches"][0]["name"], "Datum");
     assert_eq!(full["timeline"].as_array().unwrap().len(), 2, "the two authored features are not repeated");

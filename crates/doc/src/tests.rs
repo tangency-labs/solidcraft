@@ -4801,6 +4801,153 @@ fn cube(doc: &mut Document, corner: Vec3, size: [f64; 3], operation: Operation) 
     doc.add_feature(FeatureKind::Box { corner: point_expr(corner), length, width, height, operation, centred: false, turn: None }, None).unwrap()
 }
 
+#[test]
+fn split_rebuild_preserves_certified_piece_ids_and_labels() {
+    use solidcraft_geom::PlaneGeom;
+    use std::sync::Arc;
+
+    let mut doc = Document::new("Persistent split");
+    let base = cube(&mut doc, Vec3::ZERO, [20.0, 10.0, 12.0], Operation::NewBody);
+    doc.feature_mut(base).unwrap().body_names = vec!["Fasāde".into()];
+    let plane = Plane::new(Vec3::new(0.0, 0.0, 5.0), Vec3::X, Vec3::Y).unwrap();
+    let split = doc
+        .add_feature(
+            FeatureKind::Split {
+                body: "Fasāde".into(),
+                body_id: Some(BodyId { feature: base, output: 0 }),
+                keep_name_at: None,
+                plane_trim: None,
+                plane: PlaneRef::Custom { plane },
+                tool: None,
+                tool_plane: false,
+                tool_sheet: Default::default(),
+                tool_faces: Vec::new(),
+                tool_bodies: Vec::new(),
+                tool_body_features: Vec::new(),
+                sketch: None,
+                line: None,
+                curves: Vec::new(),
+                extend: true,
+                whole_curves: false,
+            },
+            None,
+        )
+        .unwrap();
+    let mut doc = Arc::new(doc);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.result(split).unwrap().error.is_none());
+    model.pin_split_body_slots(&mut doc);
+    assert!(!doc.split_body_slots[&split].is_empty());
+    let pieces = |model: &Model, doc: &Document| {
+        let state = model.state();
+        let mut pieces: Vec<_> =
+            state.bodies.iter().map(|body| (body.body.exact_bounds().unwrap().min.z, body.id, doc.body_label(body).into_owned())).collect();
+        pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+        pieces.into_iter().map(|(_, id, label)| (id, label)).collect::<Vec<_>>()
+    };
+    let before = pieces(&model, &doc);
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|(id, _)| id.feature == split));
+    assert_ne!(before[0].0, before[1].0);
+    let checkpoint = Arc::clone(&doc);
+    model.pin_split_body_slots(&mut doc);
+    assert!(Arc::ptr_eq(&checkpoint, &doc));
+
+    let mut reopened = Document::from_json(&doc.to_json()).unwrap();
+    let FeatureKind::Box { height, .. } = &mut reopened.feature_mut(base).unwrap().kind else { panic!("the source fixture must remain a box") };
+    *height = Expr::new("8");
+    let mut rebuilt = Model::new();
+    rebuilt.evaluate(&reopened);
+    assert!(rebuilt.result(split).unwrap().error.is_none());
+    assert_eq!(pieces(&rebuilt, &reopened), before);
+}
+
+#[test]
+fn legacy_split_body_labels_follow_explicit_requests_through_caches_and_nested_splits() {
+    use solidcraft_geom::PlaneGeom;
+
+    let mut doc = Document::new("Legacy split");
+    let base = cube(&mut doc, Vec3::ZERO, [20.0, 10.0, 10.0], Operation::NewBody);
+    doc.feature_mut(base).unwrap().body_names = vec!["Panel".into()];
+    let split_at = |body: &str, body_id, plane| FeatureKind::Split {
+        body: body.into(),
+        body_id,
+        keep_name_at: None,
+        plane_trim: None,
+        plane: PlaneRef::Custom { plane },
+        tool: None,
+        tool_plane: false,
+        tool_sheet: Default::default(),
+        tool_faces: Vec::new(),
+        tool_bodies: Vec::new(),
+        tool_body_features: Vec::new(),
+        sketch: None,
+        line: None,
+        curves: Vec::new(),
+        extend: true,
+        whole_curves: false,
+    };
+    let top = Plane::new(Vec3::new(0.0, 0.0, 5.0), Vec3::X, Vec3::Y).unwrap();
+    let split = doc.add_feature(split_at("Panel", None, top), None).unwrap();
+    let name = "Augša [āmurs] * /";
+    doc.feature_mut(split).unwrap().body_names = vec![name.into()];
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.result(split).unwrap().error.is_none());
+    let state = m.state();
+    let part = state.body(name).unwrap();
+    assert_eq!(doc.body_label(part), "Panel[2]", "an alias pinned without a request stays automatic");
+    let id = part.id;
+
+    doc.feature_mut(split).unwrap().set_requested_body_name(0, name);
+    let mut doc = Document::from_json(&doc.to_json()).unwrap();
+    m.evaluate(&doc);
+    assert_eq!(doc.body_label(m.state().body_by_id(id).unwrap()), name);
+    let saved = m.saved(&doc).unwrap();
+    let mut reopened = Model::adopt(&doc, &saved).unwrap();
+    assert_eq!(doc.body_label(reopened.state().body_by_id(id).unwrap()), name);
+
+    let side = Plane::new(Vec3::new(10.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap();
+    let nested = doc.add_feature(split_at(name, Some(id), side), None).unwrap();
+    reopened.evaluate(&doc);
+    assert!(reopened.result(nested).unwrap().error.is_none());
+    let shown = |m: &Model, doc: &Document| {
+        let state = m.state();
+        doc.unique_body_labels(&state.bodies).into_iter().map(std::borrow::Cow::into_owned).collect::<Vec<_>>()
+    };
+    let labels = shown(&reopened, &doc);
+    assert_eq!(labels, ["Panel[1]".to_string(), format!("{name}[1]"), format!("{name}[2]")]);
+    let mut rebuilt = Model::new();
+    rebuilt.evaluate(&doc);
+    assert_eq!(shown(&rebuilt, &doc), labels);
+
+    doc.set_body_label(id, "Pārdēvēta!".into());
+    assert_eq!(shown(&rebuilt, &doc), ["Panel[1]", "Pārdēvēta![1]", "Pārdēvēta![2]"]);
+}
+
+#[test]
+fn legacy_cut_split_body_labels_preserve_renamed_pieces_alongside_kept_material() {
+    let mut doc = Document::new("Legacy cut");
+    let base = cube(&mut doc, Vec3::ZERO, [20.0, 10.0, 10.0], Operation::NewBody);
+    doc.feature_mut(base).unwrap().body_names = vec!["Panel".into()];
+    let cut = cube(&mut doc, Vec3::new(9.0, -5.0, -5.0), [2.0, 20.0, 20.0], Operation::Cut);
+    let feature = doc.feature_mut(cut).unwrap();
+    feature.keep_removed = true;
+    feature.kept_names = vec!["Offcut".into()];
+    feature.body_names = vec!["Right bracket".into()];
+    feature.set_requested_body_name(0, "Right bracket");
+
+    let doc = Document::from_json(&doc.to_json()).unwrap();
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.result(cut).unwrap().error.is_none());
+    let state = m.state();
+    assert_eq!(doc.body_label(state.body("Panel").unwrap()), "Panel[1]");
+    assert_eq!(doc.body_label(state.body("Right bracket").unwrap()), "Right bracket");
+    assert_eq!(doc.body_label(state.body("Offcut").unwrap()), "Offcut");
+}
+
 /// The bodies of `doc` evaluated, by name with their volumes and pieces, and how feature
 /// `feature`'s join touched the pieces it split off.
 fn joined(doc: &Document, feature: u64) -> (Vec<(String, f64, usize)>, Option<KeptSeparate>) {
@@ -4978,6 +5125,7 @@ fn split_body_plane_trim_selects_one_of_two_disconnected_pieces_on_the_same_side
         .add_feature(
             FeatureKind::Split {
                 body: "Body1".into(),
+                body_id: None,
                 plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "5".into() },
                 keep_name_at: None,
                 plane_trim: None,
@@ -10261,11 +10409,11 @@ fn rename_body_keys_batch_swaps_and_rotates_cycles_simultaneously() {
     doc.body_components.insert("Motor".into(), 30);
     doc.print_faces.insert(
         "Motor (2)".into(),
-        ConfigFaceTarget { body: "Motor (2)".into(), origin_feature: 1, name: "top".into(), point: Vec3::ZERO, certificate: None },
+        ConfigFaceTarget { body_id: None, body: "Motor (2)".into(), origin_feature: 1, name: "top".into(), point: Vec3::ZERO, certificate: None },
     );
     doc.print_faces.insert(
         "Motor".into(),
-        ConfigFaceTarget { body: "Motor".into(), origin_feature: 1, name: "bot".into(), point: Vec3::ZERO, certificate: None },
+        ConfigFaceTarget { body_id: None, body: "Motor".into(), origin_feature: 1, name: "bot".into(), point: Vec3::ZERO, certificate: None },
     );
 
     // 3-cycle: Motor (2) -> Motor, Bracket -> Motor (2), Motor -> Bracket

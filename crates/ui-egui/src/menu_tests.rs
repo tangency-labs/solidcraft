@@ -112,6 +112,23 @@ fn empty_space_offers_view_items_and_greys_out_undo() {
     assert!(!app.origin_shown());
 }
 
+#[test]
+fn empty_space_can_save_and_apply_display_states() {
+    let mut app = sample_app();
+    let name = body(&app);
+    app.run("browser.visibility", json!({"visible":false,"items":[name]})).unwrap();
+    let items = context_menu::items(&app, &Target::Viewport);
+    let save = find(&find(&items, "Display States").children, "Save Display State");
+    context_menu::run_item(&mut app, &save, pos2(0.0, 0.0));
+    app.run("browser.visibility", json!({"visible":true,"items":[name]})).unwrap();
+    let items = context_menu::items(&app, &Target::Viewport);
+    let states = find(&items, "Display States");
+    let state = find(&states.children, "Display State 1");
+    let apply = find(&state.children, "Apply Display State");
+    context_menu::run_item(&mut app, &apply, pos2(0.0, 0.0));
+    assert_eq!(app.session.visibility.hidden_bodies, [name]);
+}
+
 /// Measure sits at the top level of the empty-space menu too (#27137), as it does on a face or
 /// an edge: it opens Measure, which asks for what to measure, one right-click away.
 #[test]
@@ -527,9 +544,8 @@ fn body_menu_isolates_renames_locks_and_deletes() {
     // Rename through the rename box.
     context_menu::run_item(&mut app, &find(&items, "Rename"), pos2(10.0, 10.0));
     context_menu::finish_rename(&mut app, Some("Base"), true).unwrap();
-    assert!(app.session.model.state().body("Base").is_some());
+    assert_eq!(app.session.body_label_for_selection(&b).as_deref(), Some("Base"));
     // Locked bodies can't be moved or deleted.
-    let t = Target::Body { name: "Base".into() };
     act(&mut app, &t, "Lock");
     let items = context_menu::items(&app, &t);
     assert!(!find(&items, "Delete").enabled && !find(&items, "Move/Copy").enabled);
@@ -537,6 +553,44 @@ fn body_menu_isolates_renames_locks_and_deletes() {
     let n = app.session.model.state().bodies.len();
     act(&mut app, &t, "Delete");
     assert_eq!(app.session.model.state().bodies.len(), n - 1);
+}
+
+#[test]
+fn split_body_ctrl_z_restores_the_original_id_label_and_geometry() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Panel"})).unwrap();
+    let source = h.app.session.model.state().bodies[0].id;
+    h.app.run("body.rename", json!({"body_id": source, "name": "Fasāde"})).unwrap();
+    let snapshot = |h: &mut crate::scenario::Harness| {
+        let report = h.app.run("document.inspect", json!({"measure": true})).unwrap();
+        let mut bodies = report["bodies"].as_array().unwrap().clone();
+        bodies.sort_by(|a, b| a["label"].as_str().cmp(&b["label"].as_str()));
+        (h.app.session.doc.features.len(), bodies)
+    };
+    let before = snapshot(&mut h);
+    assert_eq!(before.1.len(), 1);
+    assert_eq!(before.1[0]["id"], json!(source));
+    assert_eq!(before.1[0]["label"], "Fasāde");
+    assert!((before.1[0]["volume_mm3"].as_f64().unwrap() - 2000.0).abs() < 1e-6);
+
+    h.app.run("solid.split_body", json!({"body": source, "plane": {"origin": [7, 0, 0], "normal": [1, 0, 0]}})).unwrap();
+    let split = snapshot(&mut h);
+    assert_eq!(split.0, before.0 + 1);
+    assert_eq!(split.1.iter().map(|b| b["label"].as_str().unwrap()).collect::<Vec<_>>(), ["Fasāde[1]", "Fasāde[2]"]);
+    assert_ne!(split.1[0]["id"], split.1[1]["id"]);
+    assert!(split.1.iter().all(|body| body["id"] != json!(source)));
+    let mut volumes = split.1.iter().map(|body| body["volume_mm3"].as_f64().unwrap()).collect::<Vec<_>>();
+    volumes.sort_by(f64::total_cmp);
+    assert!((volumes[0] - 700.0).abs() < 1e-6 && (volumes[1] - 1300.0).abs() < 1e-6, "{volumes:?}");
+
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.frames(2);
+    assert_eq!(snapshot(&mut h), before, "Ctrl+Z restores the whole panel");
+
+    h.step(&json!({"key": "Z", "cmd": true, "shift": true})).unwrap();
+    h.frames(2);
+    assert_eq!(snapshot(&mut h), split, "Ctrl+Shift+Z restores the same pieces");
 }
 
 /// #12341: Rename on a body row that is part of a selection of several bodies renames the whole
@@ -548,7 +602,7 @@ fn body_menu_rename_on_a_selection_renames_every_selected_body() {
     for (i, n) in ["A", "B", "C"].iter().enumerate() {
         app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [10 * i, 0, 0], "body_name": n})).unwrap();
     }
-    let names = |app: &SolveApp| app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let names = |app: &SolveApp| app.session.model.state().bodies.iter().map(|b| app.session.doc.body_label(b).into_owned()).collect::<Vec<_>>();
     let has = |items: &[Item], label: &str| items.iter().any(|i| i.label == label);
     // With one body selected, the menu has Rename alone, as before.
     app.run("select.set", json!({"items": [{"type": "body", "name": "C"}]})).unwrap();
@@ -565,7 +619,7 @@ fn body_menu_rename_on_a_selection_renames_every_selected_body() {
     context_menu::finish_rename(&mut app, Some("Green"), true).unwrap();
     assert_eq!(names(&app), ["A", "B", "Green"]);
     // Rename Selected Bodies, beside it, renames both selected bodies.
-    let items = context_menu::items(&app, &Target::Body { name: "Green".into() });
+    let items = context_menu::items(&app, &Target::Body { name: "C".into() });
     let all = find(&items, "Rename Selected Bodies");
     assert!(all.enabled);
     assert_eq!(all.shortcut, "F2");
@@ -598,7 +652,7 @@ fn f2_on_several_selected_bodies_renames_them_all() {
     h.frames(1);
     h.step(&json!({"key": "Enter"})).unwrap();
     h.frames(2);
-    let names: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let names: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| h.app.session.doc.body_label(b).into_owned()).collect();
     assert_eq!(names, ["Test", "Test (2)", "Test (3)"], "status {:?}", h.app.status);
 }
 
@@ -2500,7 +2554,7 @@ fn double_click_on_a_body_row_renames_it_in_the_row() {
     h.call("ui.click", json!({"x": at.x, "y": at.y, "double": true}));
     h.frames(3);
     context_menu::finish_rename(&mut h.app, Some("Base"), true).unwrap();
-    assert!(h.app.session.model.state().body("Base").is_some());
+    assert_eq!(h.app.session.body_label_for_selection("Block").as_deref(), Some("Base"));
 }
 
 /// #25147: renaming one body to a name another body has takes the next free number, as several
@@ -2864,7 +2918,7 @@ fn typing_a_new_body_name_and_enter_renames_it() {
         h.frames(1);
         h.step(&json!({"key": confirm})).unwrap();
         h.frames(2);
-        let names: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        let names: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| h.app.session.doc.body_label(b).into_owned()).collect();
         assert_eq!(names, ["Lid"], "{confirm} renames the body; status {:?}", h.app.status);
     }
     // Escape still cancels.

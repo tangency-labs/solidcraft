@@ -510,6 +510,7 @@ fn annotation_check_lists_what_breaks_each_rule_with_its_fix_and_changes_nothing
 
     // A datum of the root on the plate's face; the hole gone; datum A deleted.
     let b = run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [120, 0, 5]}, "at": [20, -10]}))["id"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Plate", "name": "Mount [A] / 名称"}));
     run(&mut s, "timeline.delete", json!({"feature": "Hole"}));
     run(&mut s, "annotation.datum.delete", json!({"datum": a}));
     let before = s.doc.annotations.clone();

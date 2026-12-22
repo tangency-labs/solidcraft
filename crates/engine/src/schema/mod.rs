@@ -54,6 +54,14 @@ pub mod types;
 #[cfg(test)]
 pub(crate) mod tests;
 
+/// Wire schema for a design-scoped body definition identity.
+#[derive(schemars::JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BodyIdSchema {
+    pub feature: u64,
+    pub output: u64,
+}
+
 // The contracts, by command file.
 pub mod align;
 pub mod annotation;
@@ -76,6 +84,7 @@ pub mod construct;
 pub mod control_net;
 pub mod delete;
 pub mod diagnostics;
+pub mod display_state;
 pub mod documents;
 pub mod dogbone;
 pub mod drag_scope;

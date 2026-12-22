@@ -237,6 +237,7 @@ pub(super) struct Cache {
     /// The linked component that keeps an occurrence for its linked design, by the occurrence:
     /// looked up for every row, where asking the design each time would search every link.
     kept_by: HashMap<u64, u64>,
+    body_labels: Vec<String>,
     scheduled: usize,
     pub root: Node,
     pub root_bodies: Vec<String>,
@@ -274,6 +275,7 @@ impl Cache {
         self.ids.clear();
         self.occurrences.clear();
         self.kept_by.clear();
+        self.body_labels = app.session.doc.unique_body_labels(&state.bodies).into_iter().map(std::borrow::Cow::into_owned).collect();
         for (top, link) in &app.session.doc.links {
             for occurrence in link.tree.iter().flat_map(|tree| tree.occurrences.values()) {
                 self.kept_by.insert(*occurrence, *top);
@@ -312,6 +314,19 @@ impl Cache {
         let Some(change) = app.session.body_name_change().filter(|change| self.sketch.is_none() && change.follows(&self.doc, &self.model)) else {
             return false;
         };
+        let labels = app.session.doc.unique_body_labels(&state.bodies);
+        if self.body_labels.len() != labels.len()
+            || self
+                .body_labels
+                .iter()
+                .zip(&labels)
+                .zip(&state.bodies)
+                .any(|((old, new), body)| old.as_str() != new.as_ref() && body.name != change.new)
+        {
+            // A collision can change the label in a different folder from the renamed body.
+            return false;
+        }
+        self.body_labels = labels.into_iter().map(std::borrow::Cow::into_owned).collect();
         if let Some(name) = self.root_bodies.iter_mut().find(|name| **name == change.old) {
             name.clone_from(&change.new);
         }
@@ -440,7 +455,8 @@ impl Cache {
             let entry = match folder {
                 "bodies" => state.bodies.get(*i).filter(|b| !app.session.body_removed_later(&b.name)).map(|b| {
                     let world = path.map_or_else(|| b.name.clone(), |p| doc.world_body_name(&state, &b.name, component, p));
-                    Entry::body(app, b, world)
+                    let label = self.body_labels.get(*i).cloned().unwrap_or_else(|| b.name.clone());
+                    Entry::body(app, b, world, label)
                 }),
                 "sketches" => doc.features.get(*i).map(|f| Entry::sketch(app, f)),
                 _ => doc.features.get(*i).map(|f| Entry::plane(app, f)),

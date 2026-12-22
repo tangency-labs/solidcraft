@@ -1895,16 +1895,20 @@ fn a_body_renamed_in_the_browser_keeps_the_pattern_after_it() {
     let names = |h: &Harness| h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
     let mesh = |h: &Harness| h.app.session.model.state().bodies.first().map(|b| b.mesh());
     let before = mesh(&h);
+    let id = h.app.session.body_id_for_selection("Body1").unwrap();
     // What Enter does, without the frames after it that would see the rename in.
     let rename = h.app.menu.rename.take().unwrap();
-    let _ = crate::context_menu::commit_rename(&mut h.app, &rename);
+    crate::context_menu::commit_rename(&mut h.app, &rename).unwrap();
     assert!(h.app.computing_since().is_some(), "computing");
     assert_eq!(names(&h), ["Body1"], "the design is as it was while it computes");
     until_settled(&mut h);
-    assert_eq!(names(&h), ["Plate"]);
+    assert_eq!(names(&h), ["Body1"]);
+    assert_eq!(h.app.session.body_label_for_selection("Body1").as_deref(), Some("Plate"));
+    assert_eq!(h.app.session.body_id_for_selection("Body1"), Some(id));
+    assert!(h.app.session.model.results.iter().all(|result| result.error.is_none()));
     let kept = before.zip(mesh(&h)).is_some_and(|(a, b)| std::sync::Arc::ptr_eq(&a, &b));
     assert!(kept, "no feature computed again");
-    assert_eq!(h.app.session.visibility.locked_bodies, ["Plate"]);
+    assert_eq!(h.app.session.visibility.locked_bodies, ["Body1"]);
 }
 
 /// With the operations panel (the default), an agent's computing batch is a row named after the

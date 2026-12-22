@@ -1683,7 +1683,8 @@ impl Drawing {
             match p {
                 ModelPoint::Body(p) => name(&mut p.body, renames),
                 ModelPoint::Intersection(p) => {
-                    for line in [&mut p.intersection.a, &mut p.intersection.b] {
+                    let intersection = &mut p.intersection;
+                    for line in [&mut intersection.a, &mut intersection.b] {
                         match line {
                             ModelLine::Edge(e) => name(&mut e.body, renames),
                             ModelLine::Axis(f) => name(&mut f.body, renames),

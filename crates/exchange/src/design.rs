@@ -171,6 +171,7 @@ impl Design {
                     for body in &crossed {
                         let kind = solidcraft_doc::FeatureKind::Split {
                             body: solidcraft_doc::BodyName(body.0.clone()),
+                            body_id: state.body(body.as_ref()).map(|b| b.id).filter(|id| id.feature != 0),
                             plane: solidcraft_doc::PlaneRef::Custom { plane: cut_plane },
                             keep_name_at: None,
                             plane_trim: None,

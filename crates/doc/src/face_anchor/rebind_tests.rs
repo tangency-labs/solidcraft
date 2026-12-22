@@ -249,6 +249,7 @@ impl Document {
         for face in faces {
             if let Some(name) = &face.name {
                 let mut target = ConfigFaceTarget {
+                    body_id: None,
                     body: face.body.clone(),
                     origin_feature: crate::persistent_name::made_by(name).unwrap_or_default(),
                     name: name.clone(),
@@ -335,11 +336,14 @@ fn design_in(links: usize, anchored: &[usize], printed: Option<usize>, in_part: 
             .expect("an imported flat face");
         let picked = raw.body.face_plane(index).unwrap();
         if printed == Some(i) {
-            let target = doc.flat_face_target(raw, index).unwrap();
+            let mut target = doc.flat_face_target(raw, index).unwrap();
+            // The comparison exercises files saved before typed face targets.
+            target.body_id = None;
             doc.print_faces.insert(raw.name.clone(), target);
         }
         if anchored.contains(&i) {
-            let anchor = doc.capture_face_anchor(raw, index, &picked, &[], author, &author_path).unwrap();
+            let mut anchor = doc.capture_face_anchor(raw, index, &picked, &[], author, &author_path).unwrap();
+            anchor.target.body_id = None;
             assert!(matches!(anchor.target.certificate, Some(crate::config::FaceCertificate::Imported { .. })), "{:?}", anchor.target);
             assert_eq!(anchor.placement.is_some(), in_part, "an anchor in the part keeps where the source was placed");
             let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)), centred: false };

@@ -28,7 +28,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "feature: a feature as the design file and timeline.inspect hold it ({type, name?, id?, …}; the name is kept even when another \
          feature has it, the id is kept and refused when another feature has it, so later steps can refer to them); params?: [{name, expression, unit?, comment?}] (the model parameters its sketch \
-         dimensions use); the feature goes at the marker → feature, name, error, warning",
+         dimensions use); blend_body_ids?: saved body identities for the blend's edges; combine_body_ids?: saved identities for the Combine's target and tools; the feature goes at the marker → feature, name, error, warning",
     ),
     CommandSpec::new("timeline.export_script", "Export Command Script", crate::checked!("timeline.export_script", export_script))
         .icon("export")
@@ -79,8 +79,18 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let params = step_params(cmd, p.get("params"))?;
-    capture_pick_names(s, &step_raw, &mut feature);
+    let blend_bodies =
+        p.get("blend_body_ids").filter(|value| !value.is_null()).map(|value| recorded_blend_body_ids(cmd, value, &feature)).transpose()?;
+    let combine_bodies =
+        p.get("combine_body_ids").filter(|value| !value.is_null()).map(|value| recorded_combine_body_ids(cmd, value, &feature)).transpose()?;
+    capture_pick_names(s, &step_raw, &mut feature, blend_bodies.as_deref().unwrap_or_default());
     let id = s.doc_mut().insert_feature(feature, params)?;
+    if let Some(targets) = blend_bodies {
+        s.doc_mut().blend_body_ids.insert(id, targets);
+    }
+    if let Some(targets) = combine_bodies {
+        s.doc_mut().combine_body_ids.insert(id, targets);
+    }
     s.refresh();
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let r = s.model.result(id);
@@ -92,6 +102,41 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
+
+fn recorded_blend_body_ids(cmd: &str, value: &Value, feature: &Feature) -> Result<Vec<solidcraft_doc::BodyId>> {
+    let (FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. }) = &feature.kind else {
+        return Err(bad(cmd, "`blend_body_ids` belongs to a Fillet or Chamfer with edge picks"));
+    };
+    let picks = value
+        .as_array()
+        .filter(|picks| !picks.is_empty() && picks.len() <= 1000 && picks.len() == edges.len())
+        .ok_or_else(|| bad(cmd, "`blend_body_ids` must hold one body identity per saved edge"))?;
+    picks
+        .iter()
+        .map(|pick| {
+            serde_json::from_value::<solidcraft_doc::BodyId>(pick.clone())
+                .ok()
+                .filter(|id| id.feature != 0)
+                .ok_or_else(|| bad(cmd, "each blend body identity needs a nonzero feature id and an output number"))
+        })
+        .collect()
+}
+
+fn recorded_combine_body_ids(cmd: &str, value: &Value, feature: &Feature) -> Result<solidcraft_doc::CombineBodyIds> {
+    let FeatureKind::Combine { tools, .. } = &feature.kind else {
+        return Err(bad(cmd, "`combine_body_ids` belongs to a Combine"));
+    };
+    let binding: solidcraft_doc::CombineBodyIds =
+        serde_json::from_value(value.clone()).map_err(|_| bad(cmd, "`combine_body_ids` must hold a target id and tool ids"))?;
+    if binding.tools.is_empty()
+        || binding.tools.len() > crate::params::MAX_STRING_LIST
+        || binding.tools.len() != tools.len()
+        || std::iter::once(&binding.target).chain(&binding.tools).any(|id| id.feature == 0)
+    {
+        return Err(bad(cmd, "`combine_body_ids` must hold one valid id per Combine operand"));
+    }
+    Ok(binding)
 }
 
 /// A `timeline.add` step's feature, with what `timeline.inspect` reports beside it dropped, its type
@@ -249,7 +294,7 @@ fn has_edge_picks(kind: &FeatureKind) -> bool {
 /// non-editable metadata, and hand-written definitions supply only coordinates; #28744).
 /// Any `face_names`, `edge_names`, or `edge_refs` explicitly present in the recorded step (and
 /// `plain_face_names: true`) are kept verbatim so exported scripts replay unchanged.
-fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Feature) {
+fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Feature, blend_bodies: &[solidcraft_doc::BodyId]) {
     let need_edge_names = !step_raw.contains_key("edge_names") && f.edge_names.is_empty();
     let need_edge_refs = need_edge_names && !step_raw.contains_key("edge_refs") && f.edge_refs.is_empty();
     let need_face_names = !step_raw.contains_key("face_names") && !f.plain_face_names && f.face_names.is_empty() && !f.kind.face_points().is_empty();
@@ -262,17 +307,12 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
     if has_edge_picks {
         match &f.kind {
             FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } | FeatureKind::Dogbone { edges, body, .. } => {
-                if need_edge_refs {
-                    let refs = solidcraft_doc::edge_refs(&st, body, &solidcraft_doc::plain(edges));
-                    if !refs.is_empty() {
-                        f.edge_refs = refs;
-                    }
+                let (refs, names) = st.blend_edge_records(body, &solidcraft_doc::plain(edges), blend_bodies);
+                if need_edge_refs && !refs.is_empty() {
+                    f.edge_refs = refs;
                 }
-                if need_edge_names {
-                    let names = solidcraft_doc::edge_names_for(&st, body, &solidcraft_doc::plain(edges));
-                    if names.iter().any(|n| !n.is_empty()) {
-                        f.edge_names = names;
-                    }
+                if need_edge_names && names.iter().any(|n| !n.is_empty()) {
+                    f.edge_names = names;
                 }
             }
             FeatureKind::SheetFlange { edges, body, .. } if need_edge_names => {
@@ -852,6 +892,25 @@ fn timeline_steps(
                 }
                 remap_replay_refs(&mut feature, &comp_map, &occ_map)?;
                 let mut params = json!({"feature": feature});
+                let needs_nonreplayed_slots =
+                    |id: &solidcraft_doc::BodyId| doc.has_remapped_body_ids(id.feature) || doc.links.values().any(|link| link.feature == id.feature);
+                if let FeatureKind::Split { body_id: Some(id), .. } = &f.kind
+                    && needs_nonreplayed_slots(id)
+                {
+                    return Err(not_supported(&format!("a split with an identity on a linked or remapped body (`{}`)", f.name)));
+                }
+                if let Some(targets) = doc.blend_body_ids.get(&f.id) {
+                    if targets.iter().any(needs_nonreplayed_slots) {
+                        return Err(not_supported(&format!("a blend with an identity on a linked or remapped body (`{}`)", f.name)));
+                    }
+                    params["blend_body_ids"] = json!(targets);
+                }
+                if let Some(binding) = doc.combine_body_ids.get(&f.id) {
+                    if std::iter::once(&binding.target).chain(&binding.tools).any(needs_nonreplayed_slots) {
+                        return Err(not_supported(&format!("a Combine with an identity on a linked or remapped body (`{}`)", f.name)));
+                    }
+                    params["combine_body_ids"] = json!(binding);
+                }
                 if let (Some(list), Some(o)) = (brings.get(&f.id), params.as_object_mut()) {
                     let list: Vec<Value> = list
                         .iter()

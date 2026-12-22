@@ -10996,6 +10996,9 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
 }
 
 fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
+    if holds_missing_edges(d) && d.editing.is_some_and(|(id, _)| app.session.doc.blend_body_ids.contains_key(&id)) {
+        return Err(MISSING_EDGES.into());
+    }
     // Remove Tube on every tube of an edited Frame Member: OK deletes it, as `frame.remove_member`
     // does with its last tube. (All Lines with nothing loaded is a sketch that lost its lines,
     // not tubes taken out.)
@@ -12948,6 +12951,22 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let op = OPS.get(*operation).copied().unwrap_or("join");
             let mut p = json!({"target": target, "operation": op, "keep_tools": keep_tools});
             put_bodies_and_features(&mut p, sels(d, 1), "tools", "tool_features", Some(&target));
+            // Use definition IDs for exact picks. A further occurrence's selection key also
+            // carries its placement, which a definition ID alone would lose.
+            let state = d.editing.map_or_else(|| s.model.state(), |(feature, _)| s.model.state_before(feature));
+            let id = |name: &str| state.body(name).map(|body| body.id).filter(|id| id.feature != 0);
+            let tools: Vec<_> = sels(d, 1).body_names().into_iter().filter(|name| name != &target).collect();
+            if tools.is_empty() && d.extra.contains_key("missing_combine_tools") {
+                return Err("select tool bodies first".into());
+            }
+            if let Some(target_id) = id(target.as_str())
+                && let Some(tool_ids) = tools.iter().map(|name| id(name.as_str())).collect::<Option<Vec<_>>>()
+            {
+                p["target"] = json!(target_id);
+                if !tool_ids.is_empty() {
+                    p["tools"] = json!(tool_ids);
+                }
+            }
             // Only a cut takes an offset. A literal zero is the same as none; an expression that
             // is zero now (a parameter) is kept, so the cut follows it when it changes.
             let offset = offset.trim();
@@ -13157,7 +13176,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
     if matches!(d.kind, Kind::Fillet { .. }) {
         let groups = edges_by_body(s, sels(d, 0));
         if groups.len() > 1 {
-            if d.editing.is_some() {
+            if let Some((id, _)) = d.editing {
+                // A saved blend with per-pick bindings can already span bodies.
+                // Redefine it as a single feature, retaining its mixed edge/face intent.
+                if s.doc.blend_body_ids.contains_key(&id) {
+                    return Ok(vec![(cmd.to_string(), params)]);
+                }
                 return Err("pick edges on one body to edit this feature".into());
             }
             let fillet = matches!(d.kind, Kind::Fillet { chamfer: false, .. });
@@ -15023,7 +15047,41 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         FeatureKind::Fillet { edges, radius, body, .. } | FeatureKind::Chamfer { edges, distance: radius, body, .. } => {
+            use solidcraft_engine::doc::{ModelBody, apply_point, blend_edge_by_name, naming};
+
+            let before = s.model.state_before(f.id);
+            let ids = s.doc.blend_body_ids.get(&f.id);
+            let source_at = |i| before.body_by_id(*ids?.get(i)?);
+            let frames = ids.map(|_| s.doc.body_frames_with_source(&before));
+            let display_pick = |source: &ModelBody, point| {
+                let owner = s.doc.model_body_component(source);
+                let mut placements =
+                    frames.as_ref()?.iter().filter(|(_, definition, component, _, _)| definition == source.definition_name() && *component == owner);
+                let active_path = s.active_occurrence_path.as_deref().filter(|_| owner == s.active_component);
+                let (name, _, _, _, frame) = active_path
+                    .and_then(|path| placements.clone().find(|(_, _, _, candidate, _)| candidate.as_slice() == path))
+                    .or_else(|| placements.next())?;
+                Some((name.clone(), apply_point(frame, point)))
+            };
             let edge_pick = |i: usize, p: Vec3| {
+                if ids.is_some() {
+                    let source = source_at(i)?;
+                    let (index, point) = if let Some(hit) = blend_edge_by_name(source, &f, edges, i) {
+                        (hit.edge, hit.point)
+                    } else if f.edge_names.get(i).is_none_or(String::is_empty) {
+                        // An unnamed pick can still lie on an edge of its own body.
+                        let tolerance = 2.0 * source.display_tol();
+                        let (edge, d) = source.body.nearest_edge(p, tolerance).ok()??;
+                        if d > tolerance {
+                            return None;
+                        }
+                        (edge, p)
+                    } else {
+                        return None;
+                    };
+                    let (body, point) = display_pick(source, point)?;
+                    return Some(Sel::Edge { body, index, point });
+                }
                 blend_edge_refill(s, &f, body.as_deref(), edges, i)
                     .or_else(|| f.edge_names.get(i).and_then(|name| named_refill(s, body.as_deref(), name, p, true)))
                     .or_else(|| edge_sel(s, p))
@@ -15133,6 +15191,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         }
                         // The start was the first edge's last point: ends swapped.
                         let first_end = edges.first().and_then(|p| edge_pick(0, p.0)).and_then(|x| match x {
+                            Sel::Edge { index, .. } if ids.is_some() => source_at(0)?.mesh().edges.get(index).and_then(|e| e.last().copied()),
                             Sel::Edge { body, index, .. } => crate::open_meshing::session_world(s)
                                 .body(&body)
                                 .and_then(|b| b.mesh().edges.get(index).and_then(|e| e.last().copied())),
@@ -15147,13 +15206,21 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             // not looked up by its point here: the nearest edge would stand in for it, at any
             // distance, and OK would round that one or be refused for all. It is listed apart, in
             // red, with its point, and the list opens to show it (#26245).
-            let lost = solidcraft_engine::doc::lost_blend_picks(&s.doc, &s.model.state_before(f.id), &f).unwrap_or_default();
-            d.missing_edges = lost.iter().filter_map(|i| edges.get(*i).map(|p| p.0)).collect();
+            let lost = solidcraft_engine::doc::lost_blend_picks(&s.doc, &before, &f).unwrap_or_default();
+            let mut picks = Vec::new();
+            for (i, p) in edges.iter().enumerate() {
+                let pick = (!lost.contains(&i)).then(|| edge_pick(i, p.0)).flatten();
+                if let Some(pick) = pick {
+                    picks.push(pick);
+                } else if ids.is_some() || lost.contains(&i) {
+                    d.missing_edges.push(p.0);
+                }
+            }
             if !d.missing_edges.is_empty() {
                 d.listed = Some(0);
             }
             if let Some(inp) = d.inputs.first_mut() {
-                inp.items = edges.iter().enumerate().filter(|(i, _)| !lost.contains(i)).filter_map(|(i, p)| edge_pick(i, p.0)).collect();
+                inp.items = picks;
                 d.picked_edges = inp.items.clone();
             }
             // Radii of their own, one per edge (`edge_radii`, set by a command): kept with the point
@@ -15199,14 +15266,30 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 && let Some(input) = d.inputs.first_mut()
             {
                 for (i, face) in faces.iter().enumerate() {
-                    if let Some(sel) = f
-                        .face_names
-                        .get(i)
-                        .and_then(|name| named_refill(s, body.as_deref(), name, face.0, false))
-                        .or_else(|| face_sel_on(s, body.as_deref(), face.0))
-                    {
+                    let pick = if ids.is_some() {
+                        // Face owners follow the explicit edge owners in the saved binding.
+                        source_at(edges.len() + i).and_then(|source| {
+                            let (index, point) = match f.face_names.get(i).filter(|name| !name.is_empty()) {
+                                Some(name) => naming::face_on_body(source, name, face.0)?,
+                                None => (source.body.face_at_point(face.0).ok()??, face.0),
+                            };
+                            let (body, point) = display_pick(source, point)?;
+                            Some(Sel::Face { body, index, point })
+                        })
+                    } else {
+                        f.face_names
+                            .get(i)
+                            .and_then(|name| named_refill(s, body.as_deref(), name, face.0, false))
+                            .or_else(|| face_sel_on(s, body.as_deref(), face.0))
+                    };
+                    if let Some(sel) = pick {
                         d.picked_edges.push(sel.clone());
                         input.items.push(sel);
+                    } else if ids.is_some() {
+                        // A face stands for its boundary edges. Keep its missing intent in the
+                        // existing unresolved-pick list so OK cannot apply only the other picks.
+                        d.missing_edges.push(face.0);
+                        d.listed = Some(0);
                     }
                 }
             }
@@ -15877,12 +15960,20 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 input.items = offset_faces.iter().filter_map(|p| face_sel(&app.session, p.0)).collect();
                 d.inputs.push(input);
             }
-            if let Some(inp) = d.inputs.get_mut(0) {
-                inp.items = vec![Sel::Body { name: target.to_string() }];
-            }
-            if let Some(inp) = d.inputs.get_mut(1) {
-                inp.items = body_and_feature_sels(tools, tool_features);
-            }
+            let (target_picks, tool_picks) = if let Some(binding) = s.doc.combine_body_ids.get(&f.id) {
+                let before = s.model.state_before(f.id);
+                let pick = |id| before.body_by_id(id).map(|body| Sel::Body { name: body.name.clone() });
+                // Require a new tool selection if a saved ID is missing, including in a multi-tool Combine.
+                let tools = binding.tools.iter().copied().map(pick).collect::<Option<Vec<_>>>();
+                if tools.is_none() {
+                    d.extra.insert("missing_combine_tools".into(), json!(true));
+                }
+                (pick(binding.target).into_iter().collect(), tools.unwrap_or_default())
+            } else {
+                (vec![Sel::Body { name: target.to_string() }], body_and_feature_sels(tools, &[]))
+            };
+            d.inputs[0].items = target_picks;
+            d.inputs[1].items = tool_picks.into_iter().chain(tool_features.iter().map(|id| Sel::Feature { id: id.0 })).collect();
             d
         }
         FeatureKind::FingerJoint { bodies, count, clearance, inverted, edge_offset } => {
@@ -16514,16 +16605,19 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Split { body, plane_trim: Some(trim), .. } => {
+        FeatureKind::Split { body, body_id, plane_trim: Some(trim), .. } => {
             let mut d = start("solid.split_body")?;
             if let Some(inp) = d.inputs.first_mut() {
-                inp.items = vec![Sel::Body { name: body.to_string() }];
+                let source = s.model.state_before(f.id);
+                let key = body_id.map_or_else(|| Some(body.as_ref()), |id| source.body_by_id(id).map(|b| b.name.as_str()));
+                inp.items = key.into_iter().map(|name| Sel::Body { name: name.to_string() }).collect();
             }
             split_trim::restore(s, &mut d, trim);
             d
         }
         FeatureKind::Split {
             body,
+            body_id,
             plane,
             tool,
             tool_plane,
@@ -16539,7 +16633,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
         } => {
             let mut d = start("solid.split_body")?;
             if let Some(inp) = d.inputs.first_mut() {
-                inp.items = vec![Sel::Body { name: body.to_string() }];
+                let source = s.model.state_before(f.id);
+                let key = body_id.map_or_else(|| Some(body.as_ref()), |id| source.body_by_id(id).map(|b| b.name.as_str()));
+                inp.items = key.into_iter().map(|name| Sel::Body { name: name.to_string() }).collect();
             }
             // A chain saved without `line` (written by hand) shows its first curve as the tool.
             let first = line.as_ref().or(curves.first());

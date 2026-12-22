@@ -25,15 +25,16 @@ fn design() -> Document {
 }
 
 fn edge(name: &str) -> ModelEdge {
-    ModelEdge { body: "Body1".into(), origin_feature: 1, name: name.into(), path: Vec::new() }
+    ModelEdge { identity: None, body: "Body1".into(), origin_feature: 1, name: name.into(), path: Vec::new() }
 }
 
 fn face(name: &str) -> ModelFace {
-    ModelFace { body: "Body1".into(), origin_feature: 1, name: name.into(), path: Vec::new() }
+    ModelFace { identity: None, body: "Body1".into(), origin_feature: 1, name: name.into(), path: Vec::new() }
 }
 
 fn corner(edges: &[&str]) -> BodyPoint {
     BodyPoint {
+        identity: None,
         body: "Body1".into(),
         origin_feature: 1,
         edges: edges.iter().map(|e| e.to_string()).collect(),

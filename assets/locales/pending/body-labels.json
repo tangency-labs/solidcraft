@@ -1,0 +1,26 @@
+{
+  "en": {
+    "body.rename_pick_again": "Select the body again to rename it."
+  },
+  "ar": {
+    "body.rename_pick_again": "حدد الجسم مرة أخرى لإعادة تسميته."
+  },
+  "de": {
+    "body.rename_pick_again": "Wählen Sie den Körper erneut aus, um ihn umzubenennen."
+  },
+  "he": {
+    "body.rename_pick_again": "יש לבחור שוב את הגוף כדי לשנות את שמו."
+  },
+  "ja": {
+    "body.rename_pick_again": "名前を変更するボディをもう一度選択してください。"
+  },
+  "ko": {
+    "body.rename_pick_again": "이름을 바꿀 바디를 다시 선택하세요."
+  },
+  "vi": {
+    "body.rename_pick_again": "Chọn lại thân khối để đổi tên."
+  },
+  "zh": {
+    "body.rename_pick_again": "请重新选择要重命名的实体。"
+  }
+}

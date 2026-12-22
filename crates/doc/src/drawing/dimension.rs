@@ -111,8 +111,8 @@ use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_s
 
 use crate::appearance::{face_index_at, pick_tolerance};
 pub use crate::model_ref::{
-    AngleArm, AxisLine, BodyPoint, Candidate, CrossingPoint, EdgeCrossing, EdgeEnd, Extreme, IntersectionPoint, LineIntersection, ModelEdge,
-    ModelFace, ModelLine, ModelPoint, Reference, Status,
+    AngleArm, AxisLine, BodyPoint, Candidate, CrossingPoint, EdgeCrossing, EdgeEnd, Extreme, IntersectionPoint, LineIntersection, ModelBodyIdentity,
+    ModelEdge, ModelFace, ModelLine, ModelPoint, Reference, Status,
 };
 use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
 use crate::naming::{face_name_exact, face_names};
@@ -764,7 +764,7 @@ pub fn check_set_targets(set: SetKind, targets: usize) -> Result<()> {
 
 /// An edge reference's rules (a balloon's edge keeps them too).
 pub(crate) fn check_edge(edge: &ModelEdge) -> Result<()> {
-    check_body(&edge.body, edge.origin_feature, &edge.path)?;
+    check_body(Reference::Edge(edge))?;
     check_edge_name(&edge.name)
 }
 
@@ -775,7 +775,7 @@ fn check_flat_body(body: &str) -> Result<()> {
 
 /// A point reference's rules.
 pub(crate) fn check_face(face: &ModelFace) -> Result<()> {
-    check_body(&face.body, face.origin_feature, &face.path)?;
+    check_body(Reference::Face(face))?;
     check_reference_name(&face.name)
 }
 
@@ -810,7 +810,7 @@ fn check_dimension_point(point: &ModelPoint, direction: LinearDirection) -> Resu
 fn check_point_along(point: &ModelPoint, direction: Option<LinearDirection>) -> Result<()> {
     match point {
         ModelPoint::Body(point) => {
-            check_body(&point.body, point.origin_feature, &point.path)?;
+            check_body(Reference::Point(point))?;
             // A corner of one named edge is the end of it no other edge reaches, saved as such (#30320).
             let alone = point.end_of_first == Some(EdgeEnd::Alone);
             require(point.extreme.is_some() || point.extreme_along.is_none(), || {
@@ -859,9 +859,14 @@ fn check_point_along(point: &ModelPoint, direction: Option<LinearDirection>) -> 
 }
 
 /// The body a reference is on: its name, the feature that made it, and its occurrence path.
-fn check_body(body: &str, origin_feature: u64, path: &[u64]) -> Result<()> {
-    check_reference_name(body)?;
-    require(origin_feature != 0, || "a reference names the feature that made its body".into())?;
+fn check_body(reference: Reference<'_>) -> Result<()> {
+    check_reference_name(reference.body())?;
+    require(reference.origin_feature() != 0, || "a reference names the feature that made its body".into())?;
+    if let Some(identity) = reference.identity() {
+        require(identity.id.feature != 0, || "a body identity names a feature other than 0".into())?;
+        require(identity.source_key.as_deref().is_none_or(ModelBodyIdentity::valid_source_key), || "invalid body source key".into())?;
+    }
+    let path = reference.path();
     require(path.len() <= MAX_PLACEMENT_DEPTH && !path.contains(&0), || {
         format!("an occurrence path is at most {MAX_PLACEMENT_DEPTH} occurrences, none of them 0")
     })
@@ -1005,8 +1010,10 @@ impl Document {
     pub fn edge_reference(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<ModelEdge> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge(pick)?;
-        let (body, origin_feature, mut names) = picker.names(body, &[edge])?;
-        Ok(ModelEdge { body, origin_feature, name: names.remove(0), path: path.to_vec() })
+        let path = picker.saved_path(body)?;
+        let (body, origin_feature, identity, names) = picker.names(body, &[edge])?;
+        let name = names.into_iter().next().ok_or_else(|| DocError::Invalid(format!("edge {edge} has no name")))?;
+        Ok(ModelEdge { identity, body, origin_feature, name, path })
     }
 
     /// How far along `edge` (found on `model`, this design's) the point nearest `at` lies, as a
@@ -1022,10 +1029,11 @@ impl Document {
     pub fn face_reference(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<ModelFace> {
         let mut picker = Picker::new(self, model, path);
         let (body, face) = picker.face(pick)?;
+        let path = picker.saved_path(body)?;
         let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
         let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
         let name = name.ok_or_else(|| DocError::Invalid(format!("face {face} of `{}` has no name", b.name)))?;
-        Ok(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.to_vec() })
+        Ok(ModelFace { identity: ModelBodyIdentity::capture(self, b), body: b.name.clone(), origin_feature: b.feature, name, path })
     }
 
     /// The straight edge `pick` names, found as [`Document::edge_reference`] finds it: its two ends in
@@ -1123,9 +1131,9 @@ impl Document {
     /// on different surfaces).
     pub fn face_round(&self, model: &Model, face: &ModelFace) -> Option<RoundFace> {
         let lookup = Lookup::new(self, model);
-        let (i, _) = lookup.body(&face.body, face.origin_feature, &face.path).ok()?;
-        let b = lookup.state.bodies.get(i)?;
-        let (found, _) = faces_named(b, &face.name);
+        let found_body = lookup.body(Reference::Face(face)).ok()?;
+        let b = lookup.state.bodies.get(found_body.index)?;
+        let (found, _) = faces_named(b, &found_body.name(&face.name));
         let kinds: Vec<RoundFace> = found
             .iter()
             .map(|&f| match face_surface(&b.body, f) {
@@ -1528,6 +1536,14 @@ impl Document {
         Lookup::new(self, model).finds_one(reference)
     }
 
+    /// Ownership of the exact body a geometric reference still identifies, including
+    /// its saved occurrence path. A stale label cannot select another body's owner.
+    pub fn reference_body_component(&self, model: &Model, reference: Reference<'_>) -> Option<u64> {
+        let lookup = Lookup::new(self, model);
+        let matched = lookup.body(reference).ok()?;
+        lookup.state.bodies.get(matched.index).map(|body| self.model_body_component(body))
+    }
+
     /// Whether every reference `point` depends on still finds the one thing it names on `model`.
     pub fn finds_one_point(&self, model: &Model, point: &ModelPoint) -> bool {
         let mut lookup = Lookup::new(self, model);
@@ -1563,20 +1579,28 @@ impl Document {
                         "edge {edge} of `{body_name}` isn't straight or circular: give a straight edge or a cylinder or cone axis"
                     )));
                 }
-                let (body, origin_feature, mut names) = picker.names(body, &[edge])?;
-                let name = names.drain(..).next().ok_or_else(|| DocError::Invalid(format!("edge {edge} has no name")))?;
-                Ok(ModelLine::Edge(ModelEdge { body, origin_feature, name, path: path.clone() }))
+                let path = picker.saved_path(body)?;
+                let (body, origin_feature, identity, names) = picker.names(body, &[edge])?;
+                let name = names.into_iter().next().ok_or_else(|| DocError::Invalid(format!("edge {edge} has no name")))?;
+                Ok(ModelLine::Edge(ModelEdge { identity, body, origin_feature, name, path }))
             }
             LinePick::Axis { pick, path } => {
                 let mut picker = Picker::new(self, model, path);
                 let (body, face) = picker.face(pick)?;
+                let path = picker.saved_path(body)?;
                 let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
                 if !matches!(face_surface(&b.body, face), Some(FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. })) {
                     return Err(DocError::Invalid(format!("face {face} of `{}` has no axis: give a cylinder or cone face", b.name)));
                 }
                 let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
                 let name = name.ok_or_else(|| DocError::Invalid(format!("face {face} of `{}` has no name", b.name)))?;
-                Ok(ModelLine::Axis(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.clone() }))
+                Ok(ModelLine::Axis(ModelFace {
+                    identity: ModelBodyIdentity::capture(self, b),
+                    body: b.name.clone(),
+                    origin_feature: b.feature,
+                    name,
+                    path,
+                }))
             }
         }
     }
@@ -1679,11 +1703,12 @@ impl Document {
         };
         let centre = matches!(pick, CornerPick::Centre(_));
         let midpoint = matches!(pick, CornerPick::Midpoint(_));
-        let (body, origin_feature, edges) = picker.names(body, &edges)?;
+        let path = picker.saved_path(body)?;
+        let (body, origin_feature, identity, edges) = picker.names(body, &edges)?;
         // A corner of one edge is the end of it no other edge reaches (#30320), saved as such.
         let alone = !centre && !midpoint && edges.len() == 1;
         let end_of_first = if midpoint { Some(EdgeEnd::Midpoint) } else { alone.then_some(EdgeEnd::Alone) };
-        let point = BodyPoint { body, origin_feature, edges, centre, end_of_first, extreme: None, extreme_along: None, path: path.to_vec() };
+        let point = BodyPoint { identity, body, origin_feature, edges, centre, end_of_first, extreme: None, extreme_along: None, path };
         // A midpoint is found as it will be read: the middle of one whole straight edge.
         if midpoint && let Err(status) = Lookup::new(self, model).corner(&point) {
             let why = match status {
@@ -1742,10 +1767,11 @@ impl Document {
     fn extreme_at(&self, model: &Model, at: Vec3, path: &[u64], drawn: impl Fn(&str) -> bool, along: Vec3) -> Option<ModelPoint> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge_drawn(&EdgePick::Point(at), drawn).ok()?;
-        let (body, origin_feature, edges) = picker.names(body, &[edge]).ok()?;
+        let (body, origin_feature, identity, edges) = picker.names(body, &[edge]).ok()?;
         let mut lookup = Lookup::new(self, model);
         [Extreme::Low, Extreme::High].into_iter().find_map(|side| {
             let point = BodyPoint {
+                identity: identity.clone(),
                 body: body.clone(),
                 origin_feature,
                 edges: edges.clone(),
@@ -1799,8 +1825,9 @@ impl Document {
                 return Err(DocError::Invalid(format!("{} is where {} edges cross the section's cut", at(&EdgePick::Point(p)), several.len())));
             }
         };
-        let (name, origin_feature, mut names) = picker.names(body, &[e])?;
-        let edge = ModelEdge { body: name, origin_feature, name: names.remove(0), path: path.to_vec() };
+        let path = picker.saved_path(body)?;
+        let (name, origin_feature, identity, mut names) = picker.names(body, &[e])?;
+        let edge = ModelEdge { identity, body: name, origin_feature, name: names.remove(0), path };
         // It must be found again from its name, as the dimension will read it.
         let point = EdgeCrossing { edge, near: p };
         match Lookup::new(self, model).crossing(&point, Some(&Ok(plane))) {
@@ -1931,6 +1958,23 @@ pub(super) fn section_plane(view: &ResolvedView) -> Option<SectionPlane> {
         Ok(planes) => planes.first().copied().ok_or_else(|| "the section's cutting line has no plane".to_string()),
         Err(why) => Err(why.to_string()),
     })
+}
+
+struct MatchedBody {
+    index: usize,
+    frame: Mat,
+    ids: BTreeMap<u64, u64>,
+    bodies: BTreeMap<String, String>,
+}
+
+impl MatchedBody {
+    fn name<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.ids.is_empty() && self.bodies.is_empty() {
+            std::borrow::Cow::Borrowed(name)
+        } else {
+            std::borrow::Cow::Owned(crate::remap_topology(name, &self.ids, &self.bodies))
+        }
+    }
 }
 
 /// A curved surface a face lies on, in its body's own frame: the kinds a dimension reads by a face
@@ -2241,7 +2285,7 @@ pub(super) struct Edges {
     pub(super) pieces: Vec<(usize, Vec<Vec3>)>,
     pub(super) whole: bool,
     pub(super) exact: bool,
-    body: usize,
+    pub(super) body: usize,
     frame: Mat,
 }
 
@@ -2508,15 +2552,36 @@ impl<'a> Lookup<'a> {
 
     /// The body a reference names, as the model has it now: its index, and the frame its geometry
     /// is in through the reference's occurrence path.
-    fn body(&self, body: &str, feature: u64, path: &[u64]) -> std::result::Result<(usize, Mat), Status> {
-        let found = self.state.bodies.iter().enumerate().find(|(_, b)| b.name == body && b.feature == feature && !b.body.is_mesh());
-        let Some((i, b)) = found else {
+    fn body(&self, reference: Reference<'_>) -> std::result::Result<MatchedBody, Status> {
+        let body = reference.body();
+        let feature = reference.origin_feature();
+        let identity = reference.identity();
+        let id = identity
+            .map(|saved| saved.resolve(self.doc).ok_or_else(|| Status::lost(format!("the source key of body `{body}` no longer exists"))))
+            .transpose()?;
+        let matches = |b: &ModelBody| id.map_or_else(|| b.name == body && b.feature == feature, |id| b.id == id) && !b.body.is_mesh();
+        let mut found = self.state.bodies.iter().enumerate().filter(|(_, b)| matches(b));
+        let Some((index, b)) = found.next() else {
             let remade = self.state.bodies.iter().any(|b| b.name == body);
             let why = if remade { format!("body `{body}` is made by another feature now") } else { format!("body `{body}` no longer exists") };
-            return Err(gone(self.model, &[FeatureId(feature)], why));
+            return Err(gone(self.model, &[FeatureId(id.map_or(feature, |id| id.feature))], why));
         };
+        if found.next().is_some() {
+            return Err(Status::Ambiguous(Vec::new()));
+        }
+        let path = reference.path();
         let frame = self.doc.body_frame_at(b, path).map_err(|_| Status::lost("the occurrence its body is placed through no longer exists"))?;
-        Ok((i, frame))
+        let mut ids = BTreeMap::new();
+        if let Some(saved) = identity.filter(|saved| saved.source_key.is_some()) {
+            if saved.id.feature != b.id.feature {
+                ids.insert(saved.id.feature, b.id.feature);
+            }
+            if feature != b.feature && ids.insert(feature, b.feature).is_some_and(|id| id != b.feature) {
+                return Err(Status::lost("the body's source key no longer identifies its topology producer"));
+            }
+        }
+        let bodies = if identity.is_some() && body != b.name { BTreeMap::from([(body.to_string(), b.name.clone())]) } else { BTreeMap::new() };
+        Ok(MatchedBody { index, frame, ids, bodies })
     }
 
     /// How a reference to edge `name` of body `i` stands when it isn't found ([`gone`]): when lost,
@@ -2572,12 +2637,14 @@ impl<'a> Lookup<'a> {
     /// The edges `edge` names: the one edge, or the pieces of it. One piece is that edge, though not
     /// found exactly: a name saved from a split face finds it on a body with the one face.
     pub(super) fn edges(&mut self, edge: &ModelEdge) -> std::result::Result<Edges, Status> {
-        let (i, frame) = self.body(&edge.body, edge.origin_feature, &edge.path)?;
+        let found_body = self.body(Reference::Edge(edge))?;
+        let MatchedBody { index: i, frame, .. } = found_body;
+        let name = found_body.name(&edge.name);
         let names = self.names(i)?;
-        let (indices, named) = match names.matching(&edge.name) {
+        let (indices, named) = match names.matching(&name) {
             Some(EdgeMatch::Edge(e)) => (vec![e], true),
             Some(EdgeMatch::Pieces(pieces)) => (pieces, false),
-            None => return Err(self.lost_edge(i, &edge.name)),
+            None => return Err(self.lost_edge(i, &name)),
         };
         let whole = named || indices.len() == 1;
         let exact = named && indices.iter().all(|e| names.verified(*e));
@@ -2592,6 +2659,7 @@ impl<'a> Lookup<'a> {
             // An outermost point is found along its dimension's direction: here, its one circle.
             Reference::Point(point) if point.extreme.is_some() => {
                 let edge = point.edges.first().map(|name| ModelEdge {
+                    identity: point.identity.clone(),
                     body: point.body.clone(),
                     origin_feature: point.origin_feature,
                     name: name.clone(),
@@ -2600,10 +2668,10 @@ impl<'a> Lookup<'a> {
                 edge.and_then(|edge| self.edges(&edge).ok()).is_some_and(|found| self.exact_circle(&found).is_some())
             }
             Reference::Point(point) => self.corner(point).is_ok(),
-            Reference::Face(face) => {
-                let body = self.body(&face.body, face.origin_feature, &face.path).ok().and_then(|(i, _)| self.state.bodies.get(i));
-                body.is_some_and(|b| faces_named(b, &face.name).0.len() == 1)
-            }
+            Reference::Face(face) => self
+                .body(Reference::Face(face))
+                .ok()
+                .is_some_and(|found| self.state.bodies.get(found.index).is_some_and(|b| faces_named(b, &found.name(&face.name)).0.len() == 1)),
         }
     }
 
@@ -2625,8 +2693,8 @@ impl<'a> Lookup<'a> {
 
     /// How near two points on the body `edge` is on must be to be one ([`surface_tolerance`]).
     pub(super) fn tolerance(&self, edge: &ModelEdge) -> std::result::Result<f64, Status> {
-        let (i, _) = self.body(&edge.body, edge.origin_feature, &edge.path)?;
-        self.state.bodies.get(i).map(surface_tolerance).ok_or_else(|| Status::lost("its body no longer exists"))
+        let found = self.body(Reference::Edge(edge))?;
+        self.state.bodies.get(found.index).map(surface_tolerance).ok_or_else(|| Status::lost("its body no longer exists"))
     }
 
     /// The circle or arc that `piece` of `found` is, as the view through `basis` sees it face on:
@@ -2798,12 +2866,24 @@ impl<'a> Lookup<'a> {
         let ModelPoint::Body(bp) = point else { return Vec::new() };
         if bp.centre {
             let Some(name) = bp.edges.first() else { return Vec::new() };
-            let edge = ModelEdge { body: bp.body.clone(), origin_feature: bp.origin_feature, name: name.clone(), path: bp.path.clone() };
+            let edge = ModelEdge {
+                identity: bp.identity.clone(),
+                body: bp.body.clone(),
+                origin_feature: bp.origin_feature,
+                name: name.clone(),
+                path: bp.path.clone(),
+            };
             return self.edges(&edge).ok().and_then(|found| self.edge_on(&found, basis)).into_iter().collect();
         }
         let mut out = Vec::new();
         for name in &bp.edges {
-            let edge = ModelEdge { body: bp.body.clone(), origin_feature: bp.origin_feature, name: name.clone(), path: bp.path.clone() };
+            let edge = ModelEdge {
+                identity: bp.identity.clone(),
+                body: bp.body.clone(),
+                origin_feature: bp.origin_feature,
+                name: name.clone(),
+                path: bp.path.clone(),
+            };
             let Ok(found) = self.edges(&edge) else { continue };
             if !found.whole {
                 continue;
@@ -2927,17 +3007,19 @@ impl<'a> Lookup<'a> {
             Some(EdgeEnd::Midpoint) => return self.midpoint(point),
             _ => {}
         }
-        let (i, frame) = self.body(&point.body, point.origin_feature, &point.path)?;
+        let found_body = self.body(Reference::Point(point))?;
+        let MatchedBody { index: i, frame, .. } = found_body;
         let names = self.names(i)?;
         let mut exact = true;
         let mut ends: Vec<Vec<Vec3>> = Vec::with_capacity(point.edges.len());
         // The end of the first named edge the corner is, when it is one whole edge.
         let mut first_end = None;
-        for name in &point.edges {
-            let (indices, whole) = match names.matching(name) {
+        for saved in &point.edges {
+            let name = found_body.name(saved);
+            let (indices, whole) = match names.matching(&name) {
                 Some(EdgeMatch::Edge(e)) => (vec![e], true),
                 Some(EdgeMatch::Pieces(pieces)) => (pieces, false),
-                None => return Err(self.lost_edge(i, name)),
+                None => return Err(self.lost_edge(i, &name)),
             };
             exact &= whole && indices.iter().all(|e| names.verified(*e));
             if ends.is_empty()
@@ -2970,16 +3052,18 @@ impl<'a> Lookup<'a> {
     /// body reaches, read from the body's topology, as where a revolved face closes on its axis
     /// (#30320). Lost when it has no such end, or two, since then it names no one corner.
     fn lone_corner(&mut self, point: &BodyPoint) -> std::result::Result<(Vec3, bool), Status> {
-        let (i, frame) = self.body(&point.body, point.origin_feature, &point.path)?;
+        let found_body = self.body(Reference::Point(point))?;
+        let MatchedBody { index: i, frame, .. } = found_body;
         let state = Arc::clone(&self.state);
-        let name = point.edges.first().ok_or_else(|| Status::lost("its corner names no edge"))?;
+        let saved = point.edges.first().ok_or_else(|| Status::lost("its corner names no edge"))?;
+        let name = found_body.name(saved);
         let names = self.names(i)?;
-        let found = match names.matching(name) {
+        let found = match names.matching(name.as_ref()) {
             Some(EdgeMatch::Edge(e)) => Some((vec![e], names.verified(e))),
             Some(EdgeMatch::Pieces(pieces)) => Some((pieces, false)),
             None => None,
         };
-        let Some((indices, exact)) = found else { return Err(self.lost_edge(i, name)) };
+        let Some((indices, exact)) = found else { return Err(self.lost_edge(i, name.as_ref())) };
         let b = state.bodies.get(i).ok_or_else(|| Status::lost("its body no longer exists"))?;
         match lone_vertices(&b.body, &indices).as_slice() {
             [v] => {
@@ -2995,7 +3079,13 @@ impl<'a> Lookup<'a> {
     /// has no one middle: its pieces are listed, and none is chosen.
     fn midpoint(&mut self, point: &BodyPoint) -> std::result::Result<(Vec3, bool), Status> {
         let name = point.edges.first().ok_or_else(|| Status::lost("its midpoint names no edge"))?;
-        let edge = ModelEdge { body: point.body.clone(), origin_feature: point.origin_feature, name: name.clone(), path: point.path.clone() };
+        let edge = ModelEdge {
+            identity: point.identity.clone(),
+            body: point.body.clone(),
+            origin_feature: point.origin_feature,
+            name: name.clone(),
+            path: point.path.clone(),
+        };
         let found = self.edges(&edge)?;
         if !found.whole {
             return Err(Status::Ambiguous(edge_candidates(&edge.body, &found)));
@@ -3012,7 +3102,13 @@ impl<'a> Lookup<'a> {
     /// construction geometry finds a round edge's ([`as_circle`]).
     fn centre(&mut self, point: &BodyPoint) -> std::result::Result<(Vec3, bool), Status> {
         let name = point.edges.first().ok_or_else(|| Status::lost("its centre names no edge"))?;
-        let edge = ModelEdge { body: point.body.clone(), origin_feature: point.origin_feature, name: name.clone(), path: point.path.clone() };
+        let edge = ModelEdge {
+            identity: point.identity.clone(),
+            body: point.body.clone(),
+            origin_feature: point.origin_feature,
+            name: name.clone(),
+            path: point.path.clone(),
+        };
         let found = self.edges(&edge)?;
         let exact_centre = self.exact_circle(&found).map(|circle| apply_point(&found.frame, circle.center));
         match exact_centre.or_else(|| one_circle(&found.pieces)) {
@@ -3053,7 +3149,13 @@ impl<'a> Lookup<'a> {
         let along = along.ok_or_else(|| {
             Status::Unmeasurable(format!("edge `{name}`'s outermost point is found along a dimension's direction, and this one has none"))
         })?;
-        let edge = ModelEdge { body: point.body.clone(), origin_feature: point.origin_feature, name: name.clone(), path: point.path.clone() };
+        let edge = ModelEdge {
+            identity: point.identity.clone(),
+            body: point.body.clone(),
+            origin_feature: point.origin_feature,
+            name: name.clone(),
+            path: point.path.clone(),
+        };
         let found = self.edges(&edge)?;
         let Some(circle) = self.exact_circle(&found) else {
             return Err(if found.whole {
@@ -3115,15 +3217,17 @@ impl<'a> Lookup<'a> {
     /// face of the body on it: `kind` reads the surface wanted off it, and a face on no such
     /// surface isn't a `noun`.
     fn on_surface<T>(&mut self, face: &ModelFace, noun: &str, kind: impl Fn(&Curved) -> Option<T>) -> std::result::Result<(OnSurface, T), Status> {
-        let (i, frame) = self.body(&face.body, face.origin_feature, &face.path)?;
+        let found_body = self.body(Reference::Face(face))?;
+        let MatchedBody { index: i, frame, .. } = found_body;
         let state = Arc::clone(&self.state);
         let b = state.bodies.get(i).ok_or_else(|| Status::lost("its body no longer exists"))?;
-        let (found, exact) = faces_named(b, &face.name);
+        let name = found_body.name(&face.name);
+        let (found, exact) = faces_named(b, &name);
         let curved = self.curved.entry(i).or_insert_with(|| curved_of(b));
         let on = |f: &usize| curved.get(*f).copied().flatten();
         let isnt = || Status::Unmeasurable(format!("face `{}` isn't a {noun}", face.name));
         let first = match found.first() {
-            None => return Err(self.lost_face(i, &face.name)),
+            None => return Err(self.lost_face(i, &name)),
             Some(f) => on(f).ok_or_else(isnt)?,
         };
         let wanted = kind(&first).ok_or_else(isnt)?;
@@ -3262,11 +3366,13 @@ impl<'a> Lookup<'a> {
     /// The flat face `face` names, or the pieces it was cut into, all on one oriented plane. A face
     /// split on purpose (Split Face) is separate faces, so its pieces are listed and none is chosen.
     fn on_plane(&mut self, face: &ModelFace) -> std::result::Result<OnPlane, Status> {
-        let (i, frame) = self.body(&face.body, face.origin_feature, &face.path)?;
+        let found_body = self.body(Reference::Face(face))?;
+        let MatchedBody { index: i, frame, .. } = found_body;
         let state = Arc::clone(&self.state);
         let b = state.bodies.get(i).ok_or_else(|| Status::lost("its body no longer exists"))?;
-        let (found, exact) = faces_named(b, &face.name);
-        let Some(first) = found.first() else { return Err(self.lost_face(i, &face.name)) };
+        let name = found_body.name(&face.name);
+        let (found, exact) = faces_named(b, &name);
+        let Some(first) = found.first() else { return Err(self.lost_face(i, &name)) };
         let plane = b.body.planar_face(*first).ok_or_else(|| Status::Unmeasurable(format!("face `{}` isn't flat", face.name)))?;
         if self.doc.coplanar_pieces(b, &found, |_| true).is_err() {
             return Err(Status::Ambiguous(face_candidates(b, &found)));
@@ -3887,6 +3993,19 @@ impl<'a> Picker<'a> {
         Picker { doc, state: model.state(), path, placed: BTreeMap::new() }
     }
 
+    /// Pin the exact occurrence selected, including an implicit authoring placement.
+    fn saved_path(&self, index: usize) -> Result<Vec<u64>> {
+        if !self.path.is_empty() {
+            return Ok(self.path.to_vec());
+        }
+        let body = self.state.bodies.get(index).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
+        let Some(occurrence) = self.doc.occurrence_of(self.doc.model_body_component(body)) else { return Ok(Vec::new()) };
+        let path =
+            self.doc.occurrence_path(occurrence.id).ok_or_else(|| DocError::Invalid("the picked body's occurrence no longer exists".into()))?;
+        self.doc.placement_frame(&path)?;
+        Ok(path)
+    }
+
     /// Body `i`'s edges in the design's frame, worked out on first use.
     fn placed(&mut self, i: usize) -> Option<&Vec<Vec<Vec3>>> {
         if !self.placed.contains_key(&i) {
@@ -4085,11 +4204,11 @@ impl<'a> Picker<'a> {
 
     /// Body `body`'s `edges` as a reference names them: the body's name, the feature that made
     /// it, and each edge's persistent name.
-    fn names(&self, body: usize, edges: &[usize]) -> Result<(String, u64, Vec<String>)> {
+    fn names(&self, body: usize, edges: &[usize]) -> Result<(String, u64, Option<ModelBodyIdentity>, Vec<String>)> {
         let b = self.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
         let named = BodyEdges::new(b);
         let names = edges.iter().map(|e| named.name(*e).map(str::to_string).ok_or_else(|| DocError::Invalid(format!("edge {e} has no name"))));
-        Ok((b.name.clone(), b.feature, names.collect::<Result<_>>()?))
+        Ok((b.name.clone(), b.feature, ModelBodyIdentity::capture(self.doc, b), names.collect::<Result<_>>()?))
     }
 }
 

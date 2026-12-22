@@ -7,7 +7,7 @@ use solidcraft_doc::{
     AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation, PlaneRef,
     PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
 };
-use solidcraft_doc::{BodyName, ObjectRef, SketchId, SplitSheet};
+use solidcraft_doc::{BodyId, BodyName, CombineBodyIds, ObjectRef, SketchId, SplitSheet};
 use solidcraft_doc::{Dir, FacePick, Position};
 use solidcraft_geom::prelude::*;
 
@@ -238,7 +238,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "edges: [[x,y,z] point on edge | {body, index}] ; ",
             "radius: expr (required except with type: two_distance); ",
             "tangent_chain?: bool (default true: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
-            "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
+            "body_id?: {feature, output}; body?: the name of the body the edges are on (without either, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
             "type?: constant|curvature (alias g2: matches the curvature of both faces, including along a closed spline edge or between lofted spline faces, with the same section area as a circular round between planes. The radius sets the equivalent circular setback. Exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
             "distance?, distance2?: two positive setback expressions with type: two_distance; flip?: bool swaps their faces; ",
             "radius2?; ",
@@ -261,11 +261,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "edges: [[x,y,z] | {body, index}] ; ",
+            "body_id?: {feature, output}; ",
             "distance: expr; ",
             "tangent_chain?: bool (default true: each picked edge's tangent chain is cut with it; false: exactly the picked edges); ",
             "distance2?: expr (along the second face) | angle?: expr (from the first face); ",
             "flip?: bool (which face is first: by default the one facing up most); ",
-            "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them)",
+            "body?: the name of the body the edges are on (without either body or body_id, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them)",
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.combine", "Combine", crate::checked!("solid.combine", combine)).begins_edit()
@@ -274,8 +275,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&COMBINE_CONTRACT)
         .output(output_schema_for::<CombineResult>)
         .params(concat!(
-            "target: body; ",
-            "tools: [body]; ",
+            "target: body id {feature, output} or name; ",
+            "tools: [body ids or names]; ",
             "operation?: join|cut|intersect; ",
             "touching?: separate|one_body (what a join makes of pieces that share no face: separate, the default, makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body); ",
             "keep_tools?: bool; ",
@@ -553,7 +554,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SPLIT_BODY_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "body: name; keep_name_at?: [x,y,z] world point on or inside the piece that should keep the original body's name; ",
+            "body: {feature, output} or name; keep_name_at?: [x,y,z] world point on or inside the piece that should keep the original body's name; ",
             "trim_planes?: [planes] (one or more, timeline.redefine also accepts {saved_plane: zero-based index} to reuse a plane of the edited split), ",
             "trim_piece?: {sides: [bool], at?: [x,y,z]} (keep the piece on the chosen side of each plane, true for positive; at distinguishes disconnected pieces in the body's frame; omit trim_piece to split into all pieces) — or ",
             "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face), tool_sheet?: extended|faces|body, tool_bodies?: [names], tool_body_features?: [id|name] (upstream features whose live surface bodies cut as whole sheets) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through), whole_curves?: bool (default true: each run of spans of one spline or ellipse cuts as one face; false: a face per span, as splits saved before it keep)",
@@ -1466,6 +1467,46 @@ pub(super) fn checked_body_names(names: &mut [String]) -> std::result::Result<()
 
 /// `add_feature`; `world` is false when `kind` is already in the active component's frame.
 pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, world: bool) -> Result<Value> {
+    add_feature_with_blend_targets(s, p, kind, world, Vec::new())
+}
+
+fn add_feature_with_blend_targets(s: &mut Session, p: &Value, kind: FeatureKind, world: bool, blend_bodies: Vec<BodyId>) -> Result<Value> {
+    add_feature_with_targets(s, p, kind, world, blend_bodies, None)
+}
+
+pub(super) fn fillet_face_bindings(
+    state: &solidcraft_doc::ModelState,
+    body: &Option<solidcraft_doc::BodyName>,
+    faces: &[solidcraft_doc::FacePick],
+) -> Result<(Vec<BodyId>, Vec<String>)> {
+    let mut ids = Vec::with_capacity(faces.len());
+    let mut names = Vec::with_capacity(faces.len());
+    for face in faces {
+        let mut hit = None;
+        for owner in state.bodies.iter().filter(|owner| !owner.body.is_mesh() && body.as_ref().is_none_or(|body| body.0 == owner.name)) {
+            let Some(index) = owner.body.face_at_point(face.0).map_err(solidcraft_doc::DocError::from)? else {
+                continue;
+            };
+            if hit.is_some() {
+                return Err(EngineError::Other("fillet face is shared by several bodies: name its body".into()));
+            }
+            hit = Some((owner, index));
+        }
+        let (owner, index) = hit.ok_or_else(|| EngineError::Other("no body owns the selected fillet face".into()))?;
+        ids.push(owner.id);
+        names.push(solidcraft_doc::naming::face_names(owner).get(index).cloned().unwrap_or_default());
+    }
+    Ok((ids, names))
+}
+
+fn add_feature_with_targets(
+    s: &mut Session,
+    p: &Value,
+    kind: FeatureKind,
+    world: bool,
+    mut blend_bodies: Vec<BodyId>,
+    combine_bodies: Option<CombineBodyIds>,
+) -> Result<Value> {
     let name = str_(p, "name");
     // Body names as `body.rename` gives them: a longer one cannot hold a sketch on its faces, and
     // one with a control character leaves a design that does not save once an Emboss keeps it.
@@ -1509,10 +1550,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             if !edges.is_empty() =>
         {
             let st = s.model.state();
-            (
-                solidcraft_doc::edge_refs(&st, body, &solidcraft_doc::plain(edges)),
-                solidcraft_doc::edge_names_for(&st, body, &solidcraft_doc::plain(edges)),
-            )
+            st.blend_edge_records(body, &solidcraft_doc::plain(edges), &blend_bodies)
         }
         // Sheet metal edges are named by the sheet model.
         FeatureKind::SheetFlange { edges, body, .. } => {
@@ -1552,7 +1590,11 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     };
     let face_names = {
         let pts = kind.face_points();
-        if let FeatureKind::Emboss { face: Some(face), .. } = &kind {
+        if let FeatureKind::Fillet { body, faces, .. } = &kind {
+            let (ids, names) = fillet_face_bindings(&before, body, faces)?;
+            blend_bodies.extend(ids);
+            names
+        } else if let FeatureKind::Emboss { face: Some(face), .. } = &kind {
             let state = s.model.state();
             let body = state.body(&face.body).ok_or_else(|| EngineError::Other("selected cylinder body no longer exists".into()))?;
             let frame = face.body_frame(&s.doc, body).map_err(|e| EngineError::Other(e.to_string()))?;
@@ -1647,6 +1689,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let plate_face_history = matches!(kind, FeatureKind::TabSlot { .. });
     let comp = s.active_component;
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
+    if !blend_bodies.is_empty() {
+        s.doc_mut().blend_body_ids.insert(id, blend_bodies);
+    }
+    if let Some(bodies) = combine_bodies {
+        s.doc_mut().combine_body_ids.insert(id, bodies);
+    }
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
         f.plate_face_history = plate_face_history;
@@ -1734,7 +1782,38 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             s.model.refingerprint_shared(&s.doc, keep);
         }
     }
-    feature_reply(s, id, &before, false)
+    let reply = feature_reply(s, id, &before, false)?;
+    keep_split_parent_labels(s, id, &before);
+    Ok(reply)
+}
+
+/// A split inherits the label the person could see, including a suffix assigned to avoid an
+/// existing name. Save that value with the parent so its descendants keep it on a cold rebuild.
+fn keep_split_parent_labels(s: &mut Session, feature: u64, before: &solidcraft_doc::ModelState) {
+    let parents: std::collections::BTreeSet<_> = s
+        .model
+        .result(feature)
+        .into_iter()
+        .flat_map(|result| &result.state.bodies)
+        .filter(|body| body.id.feature == feature)
+        .filter_map(solidcraft_doc::ModelBody::split_parent_id)
+        .collect();
+    if parents.is_empty() {
+        return;
+    }
+    let labels: Vec<_> = before
+        .bodies
+        .iter()
+        .zip(s.doc.unique_body_labels(&before.bodies))
+        .filter(|(body, shown)| parents.contains(&body.id) && s.doc.body_label(body) != *shown)
+        .map(|(body, shown)| (body.id, shown.into_owned()))
+        .collect();
+    if !labels.is_empty() {
+        let doc = s.doc_mut();
+        for (id, label) in labels {
+            doc.set_body_label(id, label);
+        }
+    }
 }
 
 /// The reply of a command that made or changed (`existing`) the feature `id`, evaluated now: the feature's
@@ -1859,7 +1938,8 @@ fn edge_picks(s: &Session, id: u64) -> Vec<solidcraft_doc::BlendPick> {
     if edges.is_empty() {
         return Vec::new();
     }
-    let mut picks = solidcraft_doc::blend_picks(&s.model.state_before(id), body, &solidcraft_doc::plain(edges));
+    let targets = s.doc.blend_body_ids.get(&id).map_or(&[][..], Vec::as_slice);
+    let mut picks = s.model.state_before(id).blend_picks(body, &solidcraft_doc::plain(edges), targets);
     // The feature keeps its picks in its component's frame (`to_active_frame`); the call gave
     // them in the world, and that is the point it is told of: in a component moved 100 mm, a
     // pick at x 100 would else read x 0, a point the caller never wrote.
@@ -3473,6 +3553,19 @@ fn standing_references(
 pub(super) struct EdgePicks {
     pub(super) points: Vec<Vec3>,
     pub(super) body: Option<String>,
+    body_ids: Vec<BodyId>,
+}
+
+/// Resolve an explicit identity in the current definition state before resolving the picks.
+fn blend_body_arg<'a>(st: &'a solidcraft_doc::ModelState, p: &'a Value, cmd: &str) -> Result<Option<&'a str>> {
+    let name = str_(p, "body");
+    let Some(value) = p.get("body_id").filter(|v| !v.is_null()) else { return Ok(name) };
+    if name.is_some() {
+        return Err(bad(cmd, "give `body_id` or `body`, not both"));
+    }
+    let id: BodyId = serde_json::from_value(value.clone()).map_err(|_| bad(cmd, "`body_id` must contain feature and output numbers"))?;
+    let body = st.body_by_id(id).filter(|b| b.id.feature != 0).ok_or_else(|| bad(cmd, format!("no body with id {id:?}")))?;
+    Ok(Some(&body.name))
 }
 
 /// A body as a pick is looked up on: the model body, the name it is shown by, and the frame it
@@ -3541,7 +3634,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
     // A picked point must lie on an edge (within the distance the kernel re-finds an edge from)
     // of the body the feature names, or of any body: a pick far from every edge would round
     // whichever edge is nearest (#783).
-    let given = str_(p, "body");
+    let given = blend_body_arg(&st, p, cmd)?;
     let named = given.and_then(|n| st.bodies.iter().position(|b| b.name == n));
     // A pick's own body is the feature's, which keeps one.
     let agrees = |i: usize| -> Result<usize> {
@@ -3840,8 +3933,13 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         found.push((row.body, row.name.clone(), hit.q, shown, hit.d));
         out.push(point);
     }
+    let body_ids = if found.len() == out.len() {
+        found.iter().map(|(i, ..)| st.bodies.get(*i).map(|b| b.id).filter(|id| id.feature != 0)).collect::<Option<Vec<_>>>().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     if given.is_some() {
-        return Ok(EdgePicks { points: out, body: given.map(str::to_string) });
+        return Ok(EdgePicks { points: out, body: given.map(str::to_string), body_ids });
     }
     let mut bodies: Vec<(usize, String)> = Vec::new();
     for (i, name, ..) in &found {
@@ -3893,7 +3991,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             None
         }
     };
-    Ok(EdgePicks { points: out, body })
+    Ok(EdgePicks { points: out, body, body_ids })
 }
 
 /// Whether edges `meeting` of `b`, which meet at `at`, all lie on one tangent chain, the one a
@@ -4130,9 +4228,23 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.fillet";
-    let faces = if p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
-    let face_picked = (p.get("edges").is_none() && !faces.is_empty()).then(|| faces_body(s, p, &faces));
-    let picks = if let Some(picked) = &face_picked { EdgePicks { points: Vec::new(), body: picked.body.clone() } } else { edge_points(s, p, cmd)? };
+    let scoped_faces = if p.get("faces").is_some() && p.get("body_id").is_some_and(|id| !id.is_null()) {
+        let state = s.model.state();
+        let body = blend_body_arg(&state, p, cmd)?.ok_or_else(|| bad(cmd, "no body was selected for the fillet faces"))?;
+        let mut scoped = p.clone();
+        scoped["body"] = Value::String(body.to_string());
+        Some(scoped)
+    } else {
+        None
+    };
+    let face_input = scoped_faces.as_ref().unwrap_or(p);
+    let faces = if p.get("faces").is_some() { face_points(s, face_input, cmd)? } else { Vec::new() };
+    let face_picked = (p.get("edges").is_none() && !faces.is_empty()).then(|| faces_body(s, face_input, &faces));
+    let picks = if let Some(picked) = &face_picked {
+        EdgePicks { points: Vec::new(), body: picked.body.clone(), body_ids: Vec::new() }
+    } else {
+        edge_points(s, p, cmd)?
+    };
     // Each picked edge's own radius, in the order of `edges` (all rounded in one blend).
     let mut edge_radii = Vec::new();
     if let Some(list) = p.get("edge_radii") {
@@ -4296,7 +4408,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut out = match &face_picked {
         Some(picked) => add_face_feature(picked, s, p, kind)?,
-        None => add_feature(s, p, kind)?,
+        None => add_feature_with_blend_targets(s, p, kind, true, picks.body_ids)?,
     };
     // The radii the fillet used, when `fit: reduce` reduced it.
     if let Some(id) = out.get("feature").and_then(Value::as_u64)
@@ -4337,7 +4449,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     if corner == solidcraft_doc::ChamferCorner::Chamfer && (distance2.is_some() || angle.is_some()) {
         return Err(bad(cmd, solidcraft_doc::CHAMFER_CORNER_EQUAL_ONLY));
     }
-    add_feature(
+    add_feature_with_blend_targets(
         s,
         p,
         FeatureKind::Chamfer {
@@ -4351,6 +4463,8 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             measure: solidcraft_doc::ChamferMeasure::NEW,
             corner,
         },
+        true,
+        picks.body_ids,
     )
 }
 
@@ -4509,14 +4623,22 @@ fn separate_placements(
     let mut done: Vec<(String, String, Vec3)> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut target_component = None;
-    for i in 0..keys.len() {
-        let Some((name, is_target, key)) = keys.get(i).cloned() else {
-            break;
-        };
+    let mut separated = std::collections::BTreeMap::<(u64, Vec<u64>), std::collections::BTreeMap<String, (String, Vec3)>>::new();
+    for (name, is_target, key) in keys {
         let Some((comp, path, source)) = key else {
             names.push(name);
             continue;
         };
+        let occurrence_key = (comp, path.clone());
+        if let Some(bodies) = separated.get(&occurrence_key) {
+            let (copy, anchor) = bodies.get(&source).ok_or_else(|| bad(cmd, format!("`{name}` could not be found in its copy")))?;
+            done.push((name, copy.clone(), *anchor));
+            names.push(copy.clone());
+            continue;
+        }
+        if separated.keys().any(|(_, old_path)| path.starts_with(old_path)) {
+            return Err(bad(cmd, format!("`{name}` belongs to a subassembly of a copied placement; make that placement independent first")));
+        }
         let shared = placements.get_or_insert_with(|| combine_placements(s)).iter().filter(|(c, ..)| *c == comp).count() > 1;
         let own = if is_target { s.active_component == comp } else { keep_tools || Some(comp) == target_component };
         // A cut's or intersect's tool that is a further placement is kept, with a warning (#20040).
@@ -4532,14 +4654,10 @@ fn separate_placements(
             names.push(own_name.unwrap_or(name));
             continue;
         }
-        // The name now (earlier separations can renumber the placements), and where it stands.
-        let world = match frames.iter().find(|f| f.2 == comp && f.3 == path && f.1 == source) {
-            Some(f) => f.4,
-            None => {
-                names.push(name);
-                continue;
-            }
-        };
+        if !frames.iter().any(|f| f.2 == comp && f.3 == path && f.1 == source) {
+            names.push(name);
+            continue;
+        }
         let occurrence = match path.as_slice() {
             [only] => *only,
             _ => {
@@ -4556,9 +4674,10 @@ fn separate_placements(
                 format!("`{name}` is a placement with a joint: remove its joints first, as making it independent would delete them"),
             ));
         }
-        // The bodies of the placement, to find each one's copy in the independent one.
-        let bodies: Vec<String> = frames.iter().filter(|f| f.2 == comp && f.3 == path).map(|f| f.1.clone()).collect();
-        let index = bodies.iter().position(|b| *b == source);
+        // The independent copy contains every body of this placement. Remember their ranks
+        // so later operands on the same placement do not follow a now-reused world name.
+        let original: Vec<(String, Vec3)> =
+            frames.iter().filter(|f| f.2 == comp && f.3 == path).map(|f| (f.1.clone(), Vec3::new(f.4[3][0], f.4[3][1], f.4[3][2]))).collect();
         let made = s.execute("component.paste_new", &json!({"component": comp, "occurrence": occurrence}))?;
         let copy_comp = made["component"].as_u64().ok_or_else(|| bad(cmd, format!("`{name}` could not be copied")))?;
         let copy_occurrence = made["occurrence"].as_u64();
@@ -4570,24 +4689,26 @@ fn separate_placements(
         s.refresh();
         frames = combine_frames(s);
         placements = None;
-        let first = copy_occurrence.map(|o| vec![o]);
-        let copies: Vec<_> = frames.iter().filter(|f| f.2 == copy_comp && first.as_ref().is_none_or(|p| f.3.last() == p.last())).collect();
-        let copy = copies.get(index.unwrap_or(0)).map(|f| f.0.clone()).ok_or_else(|| bad(cmd, format!("`{name}` could not be found in its copy")))?;
-        // The placement is gone: a later body named at it is the same body of the copy. Looked up
-        // where it was, its name would mean another placement's body, or none.
-        for (_, _, later) in keys.iter_mut().skip(i.saturating_add(1)) {
-            if let Some((c, p, b)) = later
-                && *c == comp
-                && *p == path
-                && let Some(theirs) = bodies.iter().position(|x| x == b).and_then(|k| copies.get(k))
-            {
-                (*c, *p, *b) = (theirs.2, theirs.3.clone(), theirs.1.clone());
-            }
+        let copies: Vec<&str> = frames
+            .iter()
+            .filter(|f| f.2 == copy_comp && copy_occurrence.is_none_or(|occurrence| f.3.last() == Some(&occurrence)))
+            .map(|f| f.0.as_str())
+            .collect();
+        if copies.len() != original.len() {
+            return Err(bad(cmd, format!("the bodies of `{name}`'s copied placement do not match its original")));
         }
+        let count = original.len();
+        let bodies: std::collections::BTreeMap<_, _> =
+            original.into_iter().zip(copies).map(|((source, anchor), copy)| (source, (copy.to_string(), anchor))).collect();
+        if bodies.len() != count {
+            return Err(bad(cmd, format!("the bodies of `{name}`'s placement cannot be matched uniquely")));
+        }
+        let (copy, anchor) = bodies.get(&source).cloned().ok_or_else(|| bad(cmd, format!("`{name}` could not be found in its copy")))?;
+        separated.insert(occurrence_key, bodies);
         if is_target {
             target_component = Some(copy_comp);
         }
-        done.push((name.clone(), copy.clone(), Vec3::new(world[3][0], world[3][1], world[3][2])));
+        done.push((name, copy.clone(), anchor));
         names.push(copy);
     }
     let mut it = names.into_iter();
@@ -4603,10 +4724,52 @@ fn separate_placements(
     Ok((target, tools, done))
 }
 
+pub(super) fn resolve_combine_operands(
+    state: &solidcraft_doc::ModelState,
+    target: &Value,
+    tools: Option<&Value>,
+    cmd: &str,
+) -> Result<(String, Vec<String>, Option<CombineBodyIds>)> {
+    use crate::schema::features::{CombineBodyRef, tool_bodies};
+    let target: CombineBodyRef = serde_json::from_value(target.clone()).map_err(|_| bad(cmd, "`target` must be a body id or name"))?;
+    let tools = tools
+        .map(|value| tool_bodies(value.clone()))
+        .transpose()
+        .map_err(|e| bad(cmd, e.to_string().trim_start_matches('\u{1}')))?
+        .unwrap_or_default();
+    let pin = std::iter::once(&target).chain(&tools).any(|body| matches!(body, CombineBodyRef::Id(_)));
+    let resolve = |body| match body {
+        CombineBodyRef::Name(name) => {
+            let id = state.body(&name).map(|b| b.id).filter(|id| id.feature != 0);
+            Ok((name, id))
+        }
+        CombineBodyRef::Id(id) => {
+            let body = state.body_by_id(id).ok_or_else(|| bad(cmd, format!("no body with id B{}.{}", id.feature, id.output)))?;
+            Ok((body.name.clone(), Some(id)))
+        }
+    };
+    let (target, target_id) = resolve(target)?;
+    let (tools, ids): (Vec<_>, Vec<_>) = tools.into_iter().map(resolve).collect::<Result<Vec<_>>>()?.into_iter().unzip();
+    let ids = if pin {
+        let target = target_id.ok_or_else(|| bad(cmd, "the target must be an existing body definition when IDs are used"))?;
+        let tools =
+            ids.into_iter().collect::<Option<Vec<_>>>().ok_or_else(|| bad(cmd, "the tools must be existing body definitions when IDs are used"))?;
+        if tools.contains(&target) {
+            return Err(bad(cmd, "a body cannot be combined with itself"));
+        }
+        if tools.iter().collect::<std::collections::BTreeSet<_>>().len() != tools.len() {
+            return Err(bad(cmd, "a Combine tool body may only be given once"));
+        }
+        Some(CombineBodyIds { target, tools })
+    } else {
+        None
+    };
+    Ok((target, tools, ids))
+}
+
 fn combine(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.combine";
-    let target = str_(p, "target").ok_or_else(|| bad(cmd, "`target` must be a body name"))?.to_string();
-    let tools = string_list(cmd, p, "tools")?;
+    let (target, tools, body_ids) = resolve_combine_operands(&s.model.state(), &p["target"], p.get("tools"), cmd)?;
     let tool_features = feature_body_refs(s, p, "tool_features", cmd)?;
     if tools.is_empty() && tool_features.is_empty() {
         return Err(bad(cmd, "`tools` must list bodies"));
@@ -4671,9 +4834,19 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(at) = s.redefining.and_then(|id| s.doc.feature_index(id)) {
         s.doc_mut().marker = Some(at + 1);
     }
+    let body_ids = if body_ids.is_some() && !made_independent.is_empty() {
+        // The independent copies are new definitions and must keep their own IDs.
+        let state = s.model.state();
+        let identity = |name: &str| {
+            state.body(name).map(|body| body.id).filter(|id| id.feature != 0).ok_or_else(|| bad(cmd, format!("no body definition for `{name}`")))
+        };
+        Some(CombineBodyIds { target: identity(&target)?, tools: tools.iter().map(|name| identity(name)).collect::<Result<_>>()? })
+    } else {
+        body_ids
+    };
     // Where the one tool goes against the target (#23542).
     let placement = super::joints::constraint::combine_placement(s, p, &target, &tools, cmd)?;
-    let mut out = add_feature(
+    let mut out = add_feature_with_targets(
         s,
         p,
         FeatureKind::Combine {
@@ -4688,6 +4861,9 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
             offset_radius,
             placement,
         },
+        true,
+        Vec::new(),
+        body_ids,
     )?;
     if !made_independent.is_empty() {
         out["independent"] = json!(made_independent.iter().map(|(from, to, _)| json!({"body": from, "copy": to})).collect::<Vec<_>>());
@@ -5186,7 +5362,7 @@ fn construction_ids(s: &Session, cmd: &str, p: &Value, key: &str) -> Result<Vec<
 /// the sources' order.
 fn copy_keeps_appearance(s: &mut Session, reply: &Value, sources: &[String], cmd: &str) -> Result<()> {
     let id = reply.get("feature").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "the copy has no feature id"))?;
-    copy_keeps_appearance_for(s, id, sources, None, cmd)
+    copy_keeps_appearance_for(s, id, sources, None, &std::collections::HashSet::new(), cmd)
 }
 
 /// Seed bodies whose copies inherit body-level appearance, edge visibility, and collision shape
@@ -5253,21 +5429,53 @@ pub(crate) fn copy_pairs_for(s: &Session, id: u64, sources: &[String]) -> Option
 /// Copy each source body's body-level appearance and collision shape onto its copies created by
 /// feature `id`. Physical material is inherited dynamically via
 /// [`solidcraft_doc::Document::resolved_body_material`], so copies only carry an entry in
-/// `doc.materials` when explicitly overridden; re-seeding a copy clears any stale override from
-/// its previous seed so it and its downstream copies inherit from the new seed.
+/// `doc.materials` when explicitly overridden. A replacement seed initializes its new output;
+/// a reordered or restored Pattern identity keeps its own archived properties. Downstream
+/// references to a replaced identity require explicit reselection.
 pub(super) fn copy_keeps_appearance_for(
     s: &mut Session,
     id: u64,
     sources: &[String],
     previous_sources: Option<&std::collections::HashMap<String, String>>,
+    previous_pattern_copies: &std::collections::HashSet<BodyId>,
     cmd: &str,
 ) -> Result<()> {
     let Some(pairs) = copy_pairs_for(s, id, sources) else {
         return Err(bad(cmd, "the copy did not make the same number of bodies for each body it copied"));
     };
+    let preserved: std::collections::HashSet<_> = s
+        .model
+        .result(id)
+        .into_iter()
+        .flat_map(|result| &result.state.bodies)
+        .filter(|body| previous_pattern_copies.contains(&body.id))
+        .map(|body| body.name.clone())
+        .collect();
+    let restored: std::collections::HashSet<_> = s
+        .model
+        .result(id)
+        .into_iter()
+        .filter(|_| {
+            previous_sources.is_some() && s.doc.feature(id).is_some_and(|feature| matches!(feature.kind, FeatureKind::Pattern { join: false, .. }))
+        })
+        .flat_map(|result| &result.state.bodies)
+        .filter(|body| body.id.feature == id && !previous_pattern_copies.contains(&body.id) && s.doc.has_dormant_body_properties(body.id))
+        .map(|body| body.name.clone())
+        .collect();
     let mut appearance_changes: Vec<(String, Option<solidcraft_doc::appearance::Look>)> = Vec::new();
     for (copy, source) in pairs {
+        if restored.contains(&copy) {
+            // Returning to a previous Pattern source resurrects its original output ID.
+            // Reconciliation restores that owner's properties, including explicit clears.
+            continue;
+        }
         let same_source = previous_sources.and_then(|prev| prev.get(&copy)).is_some_and(|old| old == &source);
+        if !same_source && preserved.contains(&copy) && previous_sources.is_some_and(|prev| prev.values().any(|old| old == &source)) {
+            // Reordering a Pattern's inputs can give its copy another compatibility alias.
+            // The body property table projects the existing override onto that alias by ID.
+            // A replacement seed must still reset the copy's old properties.
+            continue;
+        }
         if !same_source {
             let previous_look = s.doc.appearances.bodies.get(&copy).cloned();
             let next_look = s.doc.appearances.bodies.get(&source).cloned();
@@ -7502,32 +7710,40 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 
+pub(super) fn split_body_source(state: &solidcraft_doc::ModelState, value: &Value, cmd: &str) -> Result<(String, Option<BodyId>)> {
+    use crate::schema::features::CombineBodyRef;
+    if value.is_null() {
+        return Err(bad(cmd, "`body` is required"));
+    }
+    let selector: CombineBodyRef = serde_json::from_value(value.clone()).map_err(|_| bad(cmd, "`body` must be a body id or name"))?;
+    let body = match selector {
+        CombineBodyRef::Name(name) => state.body(&name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?,
+        CombineBodyRef::Id(id) => state.body_by_id(id).ok_or_else(|| bad(cmd, format!("no body with id B{}.{}", id.feature, id.output)))?,
+    };
+    Ok((body.name.clone(), (body.id.feature != 0).then_some(body.id)))
+}
+
 /// Split Body: the pieces past the first, new bodies of their own, take the body's physical
 /// material and appearance, as the pieces a cut leaves do (#30359).
 fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
-    let reply = split_body_feature(s, p)?;
-    if let Some(body) = str_(p, "body") {
-        let pieces: Vec<(String, String)> = reply
-            .get("created_bodies")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|piece| *piece != body)
-            .map(|piece| (piece.to_string(), body.to_string()))
-            .collect();
-        carry_looks(s, &pieces);
-    }
+    let (body, body_id) = split_body_source(&s.model.state(), &p["body"], "solid.split_body")?;
+    let reply = split_body_feature(s, p, &body, body_id)?;
+    let pieces: Vec<(String, String)> = reply
+        .get("created_bodies")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|piece| *piece != body)
+        .map(|piece| (piece.to_string(), body.clone()))
+        .collect();
+    carry_looks(s, &pieces);
     Ok(reply)
 }
 
 /// The Split Body feature `p` asks for, added to the timeline.
-fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
+fn split_body_feature(s: &mut Session, p: &Value, body: &str, body_id: Option<BodyId>) -> Result<Value> {
     let cmd = "solid.split_body";
-    let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?.to_string();
-    if s.model.state().body(&body).is_none() {
-        return Err(bad(cmd, format!("no body `{body}`")));
-    }
     let keep_name_at = opt_vec3(cmd, p, "keep_name_at")?.map(Position);
     let trim_piece = p.get("trim_piece").filter(|piece| !piece.is_null());
     if let Some(planes) = p.get("trim_planes").filter(|planes| !planes.is_null()) {
@@ -7590,7 +7806,8 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             s,
             p,
             FeatureKind::Split {
-                body: BodyName(body),
+                body: BodyName(body.to_string()),
+                body_id,
                 plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
                 keep_name_at,
                 plane_trim: Some(solidcraft_doc::PlaneTrim { planes, keep_piece }),
@@ -7674,7 +7891,8 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             s,
             p,
             FeatureKind::Split {
-                body: BodyName(body),
+                body: BodyName(body.to_string()),
+                body_id,
                 plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
                 keep_name_at,
                 plane_trim: None,
@@ -7748,7 +7966,8 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             s,
             p,
             FeatureKind::Split {
-                body: BodyName(body),
+                body: BodyName(body.to_string()),
+                body_id,
                 plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
                 keep_name_at,
                 plane_trim: None,
@@ -7783,7 +8002,8 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             s,
             p,
             FeatureKind::Split {
-                body: BodyName(body),
+                body: BodyName(body.to_string()),
+                body_id,
                 plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
                 keep_name_at,
                 plane_trim: None,
@@ -7809,7 +8029,8 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         s,
         p,
         FeatureKind::Split {
-            body: BodyName(body),
+            body: BodyName(body.to_string()),
+            body_id,
             plane,
             keep_name_at,
             plane_trim: None,

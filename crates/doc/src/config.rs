@@ -357,6 +357,11 @@ impl Document {
 
     /// A column's current value in the design.
     pub fn config_current(&self, c: &Column) -> Option<String> {
+        if matches!(c, Column::Material(_) | Column::Appearance(_) | Column::FaceAppearance(_))
+            && self.configs.columns.iter().position(|column| column == c).is_some_and(|index| self.inactive_body_property_column(index))
+        {
+            return None;
+        }
         match c {
             // As a parameters export writes it, so that applying the cell gives back the same text.
             Column::Param(n) if self.text_param(n).is_some() => self.text_param(n).map(|p| crate::text_params::exported(&p.text, p.built)),
@@ -479,7 +484,7 @@ impl Document {
             })
             .collect();
         next.change_params_atomic(&changes).map_err(|e| DocError::Invalid(format!("configuration `{row}`: {e}")))?;
-        for (c, v) in self.configs.columns.iter().zip(&r.cells) {
+        for (index, (c, v)) in self.configs.columns.iter().zip(&r.cells).enumerate() {
             if v.len() > 4096 {
                 return Err(DocError::Invalid("configuration value too long".into()));
             }
@@ -505,22 +510,34 @@ impl Document {
                     let j = next.joint_mut(*id).ok_or_else(|| DocError::Unknown(format!("configuration `{row}`: joint {id} is gone")))?;
                     j.suppressed = on;
                 }
-                Column::Material(body) => match self.material_cell(v)? {
-                    Some(material) => {
-                        next.materials.insert(body.clone(), material);
+                Column::Material(body) => {
+                    let value = self.material_cell(v)?;
+                    next.record_configuration_body_property(index, crate::body_properties::ConfiguredBodyProperty::Material(value.clone()));
+                    if !self.inactive_body_property_column(index) {
+                        match value {
+                            Some(material) => {
+                                next.materials.insert(body.clone(), material);
+                            }
+                            None => {
+                                next.materials.remove(body);
+                            }
+                        }
                     }
-                    None => {
-                        next.materials.remove(body);
+                }
+                Column::Appearance(body) => {
+                    let value = appearance_cell(v)?;
+                    next.record_configuration_body_property(index, crate::body_properties::ConfiguredBodyProperty::Appearance(value.clone()));
+                    if !self.inactive_body_property_column(index) {
+                        match value {
+                            Some(look) => {
+                                next.appearances.bodies.insert(body.clone(), look);
+                            }
+                            None => {
+                                next.appearances.bodies.remove(body);
+                            }
+                        }
                     }
-                },
-                Column::Appearance(body) => match appearance_cell(v)? {
-                    Some(look) => {
-                        next.appearances.bodies.insert(body.clone(), look);
-                    }
-                    None => {
-                        next.appearances.bodies.remove(body);
-                    }
-                },
+                }
                 Column::ComponentAppearance(id) => {
                     if *id == 0 || !next.components.iter().any(|component| component.id == *id) {
                         return Err(DocError::Unknown(format!("component {id} is gone")));
@@ -535,17 +552,18 @@ impl Document {
                     }
                 }
                 Column::FaceAppearance(target) => {
-                    next.certify_config_face(target)?;
-                    next.appearances.faces.retain(|face| !target.matches(face));
-                    if let Some(look) = appearance_cell(v)? {
-                        next.appearances.faces.push(crate::appearance::FaceLook {
-                            body: target.body.clone(),
-                            point: target.point,
-                            look,
-                            name: Some(target.name.clone()),
-                            strict_name: true,
-                            certificate: target.certificate.clone(),
-                        });
+                    let value = appearance_cell(v)?;
+                    next.record_configuration_body_property(
+                        index,
+                        crate::body_properties::ConfiguredBodyProperty::FaceAppearance(target, value.clone()),
+                    );
+                    if !self.inactive_body_property_column(index) {
+                        next.certify_config_face(target)?;
+                        let alias = self.configuration_body_property_alias(index).unwrap_or(&target.body);
+                        next.appearances.faces.retain(|face| face.body != alias || !target.matches_lineage(face));
+                        if let Some(look) = value {
+                            next.appearances.faces.push(target.face_look(alias.into(), look));
+                        }
                     }
                 }
                 Column::SuppressFolder(id) => {
@@ -587,6 +605,69 @@ impl Document {
         next.propagate_copy_appearances(&seeds);
         *self = next;
         Ok(trace)
+    }
+
+    /// Two producers can share an explicit requested body name when the configuration table
+    /// proves that at least one is suppressed in every row.
+    pub fn configuration_alternative_producers(&self, first: u64, second: u64) -> bool {
+        self.configuration_producer_suppression(first, second).is_some_and(|mut rows| rows.all(|row| matches!(row, Some((a, b)) if a || b)))
+    }
+
+    /// Two producers fill the same requested role in alternate configurations when the table
+    /// contains one row choosing each producer on its own, or paired rules name both producers
+    /// with opposite values under the same parameter condition. Another row can show both.
+    pub fn configuration_variant_producers(&self, first: u64, second: u64) -> bool {
+        let Some(mut rows) = self.configuration_producer_suppression(first, second) else { return false };
+        let proven = rows.try_fold((false, false), |(chose_first, chose_second), row| {
+            let (a, b) = row?;
+            Some((chose_first || (!a && b), chose_second || (a && !b)))
+        });
+        matches!(proven, Some((true, true))) || (proven.is_some() && self.complementary_producer_rules(first, second))
+    }
+
+    fn complementary_producer_rules(&self, first: u64, second: u64) -> bool {
+        let mut drives = self.configs.rules.iter().filter(|rule| rule.enabled).enumerate().filter_map(|(index, rule)| match rule.effect {
+            RuleEffect::DriveSuppression { feature, value } if feature == first || feature == second => Some((index, feature, value, rule)),
+            _ => None,
+        });
+        let (Some((a, first, off, lhs)), Some((b, second, on, rhs)), None) = (drives.next(), drives.next(), drives.next()) else {
+            return false;
+        };
+        // Adjacent parameter rules see the same inputs because the first only changes
+        // suppression. Additional drives of either producer would make that pair ambiguous.
+        a + 1 == b
+            && first != second
+            && off != on
+            && matches!(lhs.condition, RuleCondition::Parameter { .. })
+            && lhs.condition == rhs.condition
+            && lhs.length_unit == rhs.length_unit
+    }
+
+    fn configuration_producer_suppression(&self, first: u64, second: u64) -> Option<impl Iterator<Item = Option<(bool, bool)>> + '_> {
+        let table = &self.configs;
+        if first == second || table.rows.is_empty() {
+            return None;
+        }
+        let driven = self.configuration_suppression_targets();
+        if !driven.contains(&first) || !driven.contains(&second) {
+            return None;
+        }
+        let columns = if table.rules.is_empty() && !table.columns.iter().any(|column| matches!(column, Column::SuppressFolder(_))) {
+            let column = |id| table.columns.iter().position(|column| *column == Column::Suppress(id));
+            Some((column(first)?, column(second)?))
+        } else {
+            None
+        };
+        Some(table.rows.iter().map(move |row| {
+            if let Some((a, b)) = columns {
+                let suppressed = |index: usize| row.cells.get(index).and_then(|cell| suppression_cell(cell.as_str()).ok());
+                return Some((suppressed(a)?, suppressed(b)?));
+            }
+            // Rules and folders can override feature cells. Use the same suppression as activation.
+            let mut trial = self.clone();
+            trial.apply_configuration(row.id).ok()?;
+            Some((trial.feature(first)?.suppressed, trial.feature(second)?.suppressed))
+        }))
     }
 
     /// Feature ids whose suppression is driven by the configuration table (a feature column,
@@ -818,39 +899,59 @@ impl Document {
             Some(None) => return false,
             None => None,
         };
-        self.configs.columns.iter().zip(&r.cells).all(|(c, v)| match c {
-            Column::Suppress(id) => match expected.as_ref() {
-                Some(expected) => self.feature(*id).is_some_and(|f| expected.feature(*id).is_some_and(|exp| f.suppressed == exp.suppressed)),
-                None => suppression_cell(v).is_ok_and(|on| self.feature(*id).is_some_and(|f| f.suppressed == on)),
-            },
-            Column::SuppressOccurrence(id) => {
-                self.occurrences.iter().any(|o| o.id == *id)
-                    && suppression_cell(v).is_ok_and(|on| self.configs.suppressed_occurrences.contains(id) == on)
-            }
-            Column::SuppressJoint(id) => match expected.as_ref() {
-                Some(expected) => self.joint(*id).is_some_and(|j| expected.joint(*id).is_some_and(|exp| j.suppressed == exp.suppressed)),
-                None => suppression_cell(v).is_ok_and(|on| self.joint(*id).is_some_and(|j| j.suppressed == on)),
-            },
-            Column::SuppressFolder(id) => expected.as_ref().is_some_and(|expected| self.folder_matches(expected, *id)),
-            Column::Param(name) if self.text_param(name).is_some() => self.text_param(name).is_some_and(|p| {
-                // Read as applying the row reads it: a text built from parameters, or a text as typed.
-                let built = self.builds_text(v);
-                p.built == built && p.text == if built { v.trim().to_string() } else { crate::text_params::unquote(v) }
-            }),
-            Column::Param(name) => {
-                let kind = self
-                    .features
-                    .iter()
-                    .find_map(|f| f.param_names.iter().position(|n| n == name).and_then(|k| f.kind.inputs().get(k).map(|input| input.2)));
-                let expected = kind.map_or_else(|| v.trim().to_string(), |kind| self.with_design_unit(v, kind));
-                self.config_current(c)
-                    .is_some_and(|current| current.chars().filter(|c| !c.is_whitespace()).eq(expected.chars().filter(|c| !c.is_whitespace())))
-            }
-            Column::Material(body) => self.material_cell(v).is_ok_and(|m| self.materials.get(body) == m.as_ref()),
-            Column::Appearance(body) => appearance_cell(v).is_ok_and(|look| self.appearances.bodies.get(body) == look.as_ref()),
-            Column::ComponentAppearance(id) => appearance_cell(v).is_ok_and(|look| self.appearances.components.get(id) == look.as_ref()),
-            Column::FaceAppearance(target) => appearance_cell(v).is_ok_and(|look| self.config_face_look(target) == look),
+        self.configs.columns.iter().zip(&r.cells).enumerate().all(|(index, (c, v))| {
+            self.inactive_body_property_column(index)
+                || match c {
+                    Column::Suppress(id) => match expected.as_ref() {
+                        Some(expected) => self.feature(*id).is_some_and(|f| expected.feature(*id).is_some_and(|exp| f.suppressed == exp.suppressed)),
+                        None => suppression_cell(v).is_ok_and(|on| self.feature(*id).is_some_and(|f| f.suppressed == on)),
+                    },
+                    Column::SuppressOccurrence(id) => {
+                        self.occurrences.iter().any(|o| o.id == *id)
+                            && suppression_cell(v).is_ok_and(|on| self.configs.suppressed_occurrences.contains(id) == on)
+                    }
+                    Column::SuppressJoint(id) => match expected.as_ref() {
+                        Some(expected) => self.joint(*id).is_some_and(|j| expected.joint(*id).is_some_and(|exp| j.suppressed == exp.suppressed)),
+                        None => suppression_cell(v).is_ok_and(|on| self.joint(*id).is_some_and(|j| j.suppressed == on)),
+                    },
+                    Column::SuppressFolder(id) => expected.as_ref().is_some_and(|expected| self.folder_matches(expected, *id)),
+                    Column::Param(name) if self.text_param(name).is_some() => self.text_param(name).is_some_and(|p| {
+                        // Read as applying the row reads it: a text built from parameters, or a text as typed.
+                        let built = self.builds_text(v);
+                        p.built == built && p.text == if built { v.trim().to_string() } else { crate::text_params::unquote(v) }
+                    }),
+                    Column::Param(name) => {
+                        let kind = self
+                            .features
+                            .iter()
+                            .find_map(|f| f.param_names.iter().position(|n| n == name).and_then(|k| f.kind.inputs().get(k).map(|input| input.2)));
+                        let expected = kind.map_or_else(|| v.trim().to_string(), |kind| self.with_design_unit(v, kind));
+                        self.config_current(c)
+                            .is_some_and(|current| current.chars().filter(|c| !c.is_whitespace()).eq(expected.chars().filter(|c| !c.is_whitespace())))
+                    }
+                    Column::Material(body) => self.material_cell(v).is_ok_and(|m| self.materials.get(body) == m.as_ref()),
+                    Column::Appearance(body) => appearance_cell(v).is_ok_and(|look| self.appearances.bodies.get(body) == look.as_ref()),
+                    Column::ComponentAppearance(id) => appearance_cell(v).is_ok_and(|look| self.appearances.components.get(id) == look.as_ref()),
+                    Column::FaceAppearance(target) => appearance_cell(v).is_ok_and(|look| self.config_face_look(target) == look),
+                }
         })
+    }
+}
+
+impl ConfigFaceTarget {
+    pub(crate) fn matches_lineage(&self, face: &crate::appearance::FaceLook) -> bool {
+        face.name.as_ref().is_some_and(|name| *name == self.name || crate::naming::strip_piece(name) == self.name)
+    }
+
+    pub(crate) fn face_look(&self, body: String, look: crate::appearance::Look) -> crate::appearance::FaceLook {
+        crate::appearance::FaceLook {
+            body,
+            point: self.point,
+            look,
+            name: Some(self.name.clone()),
+            strict_name: true,
+            certificate: self.certificate.clone(),
+        }
     }
 }
 

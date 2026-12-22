@@ -291,7 +291,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&SELECT_SET_CONTRACT)
         .output(output_schema_for::<SelectSetResult>)
-        .params("items: [{type: body|edge|face|feature|sketch_curve|sketch_point|profile, …} or {type: joint_origin, name} or {type: drawing, drawing, object: ids of the drawing open and of a selectable object (including a placed image or a revision tag) of it}], add?: bool; face/edge: body plus point [x,y,z] in world mm or index (both also accepted); a point uses Measure's pick tolerance, an index supplies a point on the item; invalid partial picks leave the selection unchanged"),
+        .params("items: [{type: body|edge|face|vertex|feature|sketch_curve|sketch_point|profile, …} or {type: joint_origin, name} or {type: drawing, drawing, object: ids of the open drawing and a selectable object (including a placed image or a revision tag)}], add?: bool; body/face/edge/vertex accept body_id: {feature, output} and occurrence?: [ids] for the placement; face/edge need a point [x,y,z] in world mm or an index (both also accepted); a point uses Measure's pick tolerance, an index supplies a point on the item; invalid picks leave the selection unchanged"),
     CommandSpec::new("select.filter", "Selection filter", crate::checked!("select.filter", select_filter)).icon("select").noundo().doc_only()
         .contract(&SELECT_FILTER_CONTRACT).output(output_schema_for::<SelectFilterResult>)
         .params("mode: body|face|component → validated UI pick granularity; headless echo only, no document edits or undo"),
@@ -604,6 +604,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
         }
     }
     snap.doc = Session::refreshed_sheet_fill_history_document(&s.doc, &snap.doc, snap.part, cmd)?;
+    snap.doc.reserve_undone_body_ids(&s.doc);
     let same = Arc::ptr_eq(&s.doc, &snap.doc);
     let entering_sketch = s.active_sketch != snap.active_sketch;
     let moved = s.active_sketch != snap.active_sketch
@@ -2549,6 +2550,35 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let set = &set;
     let mut v = before.clone();
     merge(&mut v, set, 0);
+    let updated_combine_ids = if matches!(f.kind, FeatureKind::Combine { .. }) && (set.get("target").is_some() || set.get("tools").is_some()) {
+        if unbuilt_before {
+            return Err(picks_past_marker(cmd, &f.name, "Combine bodies"));
+        }
+        if let Some(binding) = s.doc.combine_body_ids.get(&id) {
+            if set.get("target").is_none() {
+                v["target"] = json!(binding.target);
+            }
+            if set.get("tools").is_none() {
+                v["tools"] = json!(binding.tools);
+            }
+        }
+        let (target, tools, binding) = super::features::resolve_combine_operands(
+            &s.model.state_before(id),
+            &v["target"],
+            v.get("tools").filter(|tools| tools.as_array().is_none_or(|a| !a.is_empty())),
+            cmd,
+        )?;
+        v["target"] = json!(target);
+        v["tools"] = json!(tools);
+        Some(binding)
+    } else {
+        None
+    };
+    if matches!(f.kind, FeatureKind::Split { .. }) && set.get("body").is_some() {
+        let (body, identity) = super::features::split_body_source(&s.model.state_before(id), &v["body"], cmd)?;
+        v["body"] = json!(body);
+        v["body_id"] = json!(identity);
+    }
     // A saved hole that is given another direction takes it as given, as `timeline.redefine` does.
     if let FeatureKind::Hole { mirror_outward: true, direction: stored, .. } = &f.kind
         && set.get("mirror_outward").is_none()
@@ -2736,6 +2766,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // New edges for a blend (or edge points sent by an edit even at the same coordinates, as for
     // broken references re-picked via #16661): remember where they sit now (in the model before
     // the feature). An edit sending only radius, distance, or options leaves the names alone.
+    let mut new_blend_targets = None;
     if let (
         FeatureKind::Fillet { edges: a, body, .. } | FeatureKind::Chamfer { edges: a, body, .. } | FeatureKind::Dogbone { edges: a, body, .. },
         FeatureKind::Fillet { edges: b, body: was, .. }
@@ -2749,8 +2780,17 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.flush_deferred_edits();
         let before = s.model.state_before(id);
-        nf.edge_refs = solidcraft_doc::edge_refs(&before, body, &solidcraft_doc::plain(a));
-        nf.edge_names = solidcraft_doc::edge_names_for(&before, body, &solidcraft_doc::plain(a));
+        let points = solidcraft_doc::plain(a);
+        let identities = if matches!(nf.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }) {
+            let picked = before.blend_body_targets(body, &points);
+            if picked.is_none() && s.doc.blend_body_ids.contains_key(&id) {
+                return Err(bad(cmd, "reselect each blend edge on its own body"));
+            }
+            new_blend_targets.insert(picked.unwrap_or_default()).as_slice()
+        } else {
+            &[]
+        };
+        (nf.edge_refs, nf.edge_names) = before.blend_edge_records(body, &points, identities);
     }
     // A patch's or a boundary surface's edges picked anew: their names now (#33103). An edit of
     // anything else leaves the names alone, the picks being where the edges were, not where they are.
@@ -2962,7 +3002,35 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // equal the stored ones: that is how a broken reference is picked again (#16661), where
     // the stored name would be kept and fail the same way. An edit that sends no point (a new
     // thickness) leaves the names alone.
-    if nf.kind.face_points() != f.kind.face_points() || f.kind.face_point_fields().iter().any(|path| sets_path(set, path)) {
+    let face_picks_changed = nf.kind.face_points() != f.kind.face_points() || f.kind.face_point_fields().iter().any(|path| sets_path(set, path));
+    if let (FeatureKind::Fillet { edges, faces, body, .. }, FeatureKind::Fillet { edges: old_edges, body: old_body, .. }) = (&nf.kind, &f.kind)
+        && (face_picks_changed || body != old_body || new_blend_targets.is_some() && !faces.is_empty())
+    {
+        if unbuilt_before {
+            return Err(picks_past_marker(cmd, &f.name, "picked faces"));
+        }
+        s.flush_deferred_edits();
+        let before = s.model.state_before(id);
+        let old_targets = s.doc.blend_body_ids.get(&id);
+        let mut targets = new_blend_targets
+            .take()
+            .or_else(|| old_targets.and_then(|ids| ids.get(..old_edges.len())).map(<[_]>::to_vec))
+            .or_else(|| before.blend_body_targets(body, &solidcraft_doc::plain(edges)))
+            .filter(|ids| ids.len() == edges.len())
+            .ok_or_else(|| bad(cmd, "reselect each blend edge on its own body"))?;
+        if !face_picks_changed
+            && body == old_body
+            && let Some(ids) = old_targets.and_then(|ids| ids.get(old_edges.len()..)).filter(|ids| ids.len() == faces.len())
+        {
+            targets.extend_from_slice(ids);
+        } else {
+            let (ids, names) = super::features::fillet_face_bindings(&before, body, faces)?;
+            targets.extend(ids);
+            nf.face_names = names;
+            nf.plain_face_names = false;
+        }
+        new_blend_targets = Some(targets);
+    } else if face_picks_changed {
         if nf.kind.face_points().is_empty() {
             nf.face_names.clear();
         } else if unbuilt_before {
@@ -3018,6 +3086,12 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         std::collections::HashMap::new()
     };
+    let previous_pattern_copies: std::collections::HashSet<_> =
+        if copy_sources.is_some() && matches!(f.kind, FeatureKind::Pattern { join: false, .. }) {
+            s.model.result(id).into_iter().flat_map(|result| &result.state.bodies).filter(|body| body.id.feature == id).map(|body| body.id).collect()
+        } else {
+            std::collections::HashSet::new()
+        };
     let mut capture_removed_joints = std::collections::BTreeSet::new();
     let mut capture_edited = false;
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, FeatureKind::CapturePosition { moves, joints }) = (&f.kind, &nf.kind) {
@@ -3116,8 +3190,32 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         FeatureKind::Pattern { occurrences, .. } if !occurrences.is_empty() => occurrences.clone(),
         _ => Vec::new(),
     };
+    let reselected_references = reselected_body_references(&s.doc, &s.model.state_before(id), &nf, set);
     if let Some(slot) = s.doc_mut().feature_mut(id) {
         *slot = nf;
+    }
+    if let Some(references) = reselected_references {
+        if references.is_empty() {
+            s.doc_mut().feature_body_ids.remove(&id);
+        } else {
+            s.doc_mut().feature_body_ids.insert(id, references);
+        }
+    }
+    if let Some(targets) = new_blend_targets {
+        let bindings = &mut s.doc_mut().blend_body_ids;
+        if targets.is_empty() {
+            bindings.remove(&id);
+        } else {
+            bindings.insert(id, targets);
+        }
+    }
+    if let Some(binding) = updated_combine_ids {
+        let bindings = &mut s.doc_mut().combine_body_ids;
+        if let Some(binding) = binding {
+            bindings.insert(id, binding);
+        } else {
+            bindings.remove(&id);
+        }
     }
     if !old_pattern_occurrences.is_empty() && !s.doc.is_component_pattern(id) {
         s.doc_mut().remove_occurrences(&old_pattern_occurrences.into_iter().collect());
@@ -3147,7 +3245,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other(e));
     }
     if let Some(sources) = copy_sources {
-        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
+        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), &previous_pattern_copies, cmd);
     }
     reply(
         cmd,
@@ -3352,6 +3450,23 @@ fn sets_path(set: &Value, path: &str) -> bool {
 pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
     let (face, PartialPick { body, index, point }) = match read_item(value).map_err(|e| bad("select.set", e))? {
         SelectItem::Exact(sel) => return Ok(sel.in_edited_sketch(s)),
+        SelectItem::ById { id, occurrence, mut pick } => {
+            let cmd = "select.set";
+            let state = s.model.state();
+            let body =
+                state.body_by_id(id).filter(|body| body.id.feature != 0).ok_or_else(|| bad(cmd, format!("no body B{}.{}", id.feature, id.output)))?;
+            let frames = s.doc.body_frames_with_source(&state);
+            let mut matches = frames.iter().filter(|frame| frame.1 == body.name && occurrence.as_ref().is_none_or(|path| *path == frame.3));
+            let selected = matches.next().ok_or_else(|| bad(cmd, "the body has no matching occurrence"))?;
+            if matches.next().is_some() {
+                return Err(bad(cmd, "the body is placed more than once; give its occurrence path"));
+            }
+            if pick.get("type").and_then(Value::as_str) == Some("body") {
+                return Ok(Sel::Body { name: selected.0.clone() });
+            }
+            pick["body"] = Value::String(selected.0.clone());
+            return selection_item(s, pick);
+        }
         SelectItem::Pick { face, pick } => (face, pick),
     };
     let state = s.world_state()?;
@@ -5205,6 +5320,116 @@ fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value
     Ok(())
 }
 
+/// A deliberate body selection replaces its saved reference even when its alias is unchanged.
+/// Omitted selections retain their old identities, including references to missing bodies.
+fn reselected_body_references(
+    doc: &Document,
+    before: &solidcraft_doc::ModelState,
+    feature: &Feature,
+    params: &Value,
+) -> Option<BTreeMap<String, solidcraft_doc::FeatureBodyReference>> {
+    // BodyName operand fields in FeatureKind and command aliases for them. Nested face,
+    // axis, plane and profile picks carry the same `body` key through their own wrappers.
+    const PICKS: &[&str] = &[
+        "body",
+        "body_id",
+        "bodies",
+        "target",
+        "targets",
+        "target_bodies",
+        "tools",
+        "tool",
+        "tool_body",
+        "tool_bodies",
+        "face_body",
+        "face_bodies",
+        "participants",
+        "path_body",
+        "source_body",
+    ];
+    fn selected(value: &Value, before: &solidcraft_doc::ModelState, names: &mut std::collections::BTreeSet<String>) {
+        match value {
+            Value::String(name) => {
+                names.insert(name.clone());
+            }
+            Value::Array(values) => values.iter().for_each(|value| selected(value, before, names)),
+            Value::Object(_) => {
+                if let Ok(id) = serde_json::from_value::<solidcraft_doc::BodyId>(value.clone()) {
+                    if let Some(body) = before.body_by_id(id) {
+                        names.insert(body.name.clone());
+                    }
+                } else if let Some(body) = value.get("body") {
+                    selected(body, before, names);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn selections(
+        value: &Value,
+        before: &solidcraft_doc::ModelState,
+        kind: &FeatureKind,
+        names: &mut std::collections::BTreeSet<String>,
+        depth: usize,
+    ) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        let mut found = false;
+        match value {
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    // These scalar names also mean planes, points or feature members in
+                    // other commands. Only their actual BodyName variants select bodies.
+                    let body_role = depth == 0
+                        && match key.as_str() {
+                            "base" | "control" => matches!(kind, FeatureKind::SurfaceMorph { .. }),
+                            "member" => matches!(kind, FeatureKind::FrameCope { .. }),
+                            "with" => matches!(kind, FeatureKind::SurfaceTrim { .. }),
+                            _ => false,
+                        };
+                    if PICKS.contains(&key.as_str()) || body_role {
+                        selected(value, before, names);
+                        found = true;
+                    }
+                    found |= selections(value, before, kind, names, depth + 1);
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    found |= selections(value, before, kind, names, depth + 1);
+                }
+            }
+            _ => {}
+        }
+        found
+    }
+    let mut selected_names = std::collections::BTreeSet::new();
+    if !selections(params, before, &feature.kind, &mut selected_names, 0) {
+        return None;
+    }
+    let names: std::collections::BTreeSet<_> = feature.kind.input_bodies().into_iter().chain(feature.participants.iter().cloned()).collect();
+    let mut references = doc.feature_body_ids.get(&feature.id).cloned().unwrap_or_default();
+    references.retain(|name, _| names.contains(name));
+    let mut frames = None;
+    for name in names.intersection(&selected_names) {
+        let picked = before
+            .body(name)
+            .filter(|body| body.id.feature != 0)
+            .map(|body| solidcraft_doc::FeatureBodyReference { id: body.id, occurrence: Vec::new() })
+            .or_else(|| {
+                let frames = frames.get_or_insert_with(|| doc.body_frames_with_source(before));
+                let (_, source, _, path, _) = frames.iter().find(|frame| frame.0 == *name)?;
+                let id = before.body(source)?.id;
+                (id.feature != 0).then(|| solidcraft_doc::FeatureBodyReference { id, occurrence: path.clone() })
+            });
+        if let Some(picked) = picked {
+            references.insert(name.clone(), picked);
+        }
+    }
+    Some(references)
+}
+
 fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.redefine";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -5393,10 +5618,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Split Body's dialog omits the script's body-local name selector. Keep it when the split
     // still targets the same body and keeps all pieces. An explicit point or null takes precedence.
-    if let FeatureKind::Split { body, keep_name_at: Some(point), .. } = &old.kind
+    if let FeatureKind::Split { body, body_id, keep_name_at: Some(point), .. } = &old.kind
         && cid == "solid.split_body"
         && params.get("trim_piece").is_none_or(Value::is_null)
-        && str_(&params, "body") == Some(body.as_ref())
+        && (str_(&params, "body") == Some(body.as_ref())
+            || body_id.is_some_and(|id| {
+                params.get("body").and_then(|value| serde_json::from_value::<solidcraft_doc::BodyId>(value.clone()).ok()) == Some(id)
+            }))
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("keep_name_at").or_insert_with(|| json!(point));
@@ -5947,6 +6175,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    let reselected_before = trial.model.state_before(made);
     // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
     // each old seed whose component stays in the new list. A component it copied from two of its
     // placements (#34451) is named once, and stays listed once for each of them.
@@ -6173,6 +6402,23 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     trial.doc_mut().features.retain(|f| f.id != made);
+    trial.doc_mut().feature_body_ids.remove(&made);
+    if matches!(new.kind, FeatureKind::Combine { .. }) {
+        let bindings = &mut trial.doc_mut().combine_body_ids;
+        if let Some(bodies) = bindings.remove(&made) {
+            bindings.insert(id, bodies);
+        } else {
+            bindings.remove(&id);
+        }
+    }
+    if matches!(new.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }) {
+        let bindings = &mut trial.doc_mut().blend_body_ids;
+        if let Some(targets) = bindings.remove(&made) {
+            bindings.insert(id, targets);
+        } else {
+            bindings.remove(&id);
+        }
+    }
     // Made right after the edited feature, the trial joined the timeline folder holding both:
     // it leaves it too, or its id stays there, and is given out again below (#9373).
     for group in &mut trial.doc_mut().timeline_groups {
@@ -6221,6 +6467,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         std::collections::HashMap::new()
     };
+    let previous_pattern_copies: std::collections::HashSet<_> =
+        if copy_sources.is_some() && matches!(old.kind, FeatureKind::Pattern { join: false, .. }) {
+            s.model.result(id).into_iter().flat_map(|result| &result.state.bodies).filter(|body| body.id.feature == id).map(|body| body.id).collect()
+        } else {
+            std::collections::HashSet::new()
+        };
     let pattern_pinned: Vec<String> = if matches!(old.kind, FeatureKind::Pattern { .. })
         && params.get("body_name").is_none()
         && params.get("body_names").is_none()
@@ -6302,6 +6554,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         // A join that names how it treats pieces that share no face takes it; one that doesn't keeps its own.
         if params.get("touching").is_some_and(|v| !v.is_null()) {
             slot.touching = new.touching;
+        }
+    }
+    if let Some(feature) = trial.doc.feature(id)
+        && let Some(references) = reselected_body_references(&trial.doc, &reselected_before, feature, &p["params"])
+    {
+        if references.is_empty() {
+            trial.doc_mut().feature_body_ids.remove(&id);
+        } else {
+            trial.doc_mut().feature_body_ids.insert(id, references);
         }
     }
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, Some(FeatureKind::CapturePosition { joints: new_joints, .. })) =
@@ -6452,7 +6713,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // warning is the one the constructor met building it in the trial, at its place.
     let rolled_back = s.doc.marker.is_some_and(|marker| s.doc.feature_index(id).is_some_and(|index| index >= marker));
     if !rolled_back && let Some(sources) = copy_sources {
-        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
+        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), &previous_pattern_copies, cmd);
     }
     // A legacy Scale keeps its thread records, but the trial built it with the marker off and
     // its warning says they were dropped; the warning comes from a build with the marker back on.

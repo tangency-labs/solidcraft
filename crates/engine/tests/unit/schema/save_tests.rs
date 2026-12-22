@@ -288,7 +288,9 @@ fn cache_level_sets_how_hard_one_save_compresses_the_saved_model() {
         let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{e}"));
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).unwrap_or_else(|e| panic!("{e}"));
         let size = zip.by_name("cache/bodies.bin").unwrap_or_else(|e| panic!("{e}")).compressed_size();
-        assert_eq!(solidcraft_io::read_design(&bytes).unwrap_or_else(|e| panic!("{e}")), *s.doc);
+        let mut expected = (*s.doc).clone();
+        expected.body_ids = s.model.state().bodies.iter().map(|body| body.id).collect();
+        assert_eq!(solidcraft_io::read_design(&bytes).unwrap_or_else(|e| panic!("{e}")), expected);
         assert!(solidcraft_io::read_design_geometry(&bytes).is_some(), "{}", path.display());
         size
     };

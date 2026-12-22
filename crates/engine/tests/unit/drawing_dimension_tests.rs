@@ -13,13 +13,16 @@ use solidcraft_doc::ModelBody;
 use solidcraft_doc::appearance::face_index_at;
 use solidcraft_doc::drawing::centre_mark::CentreMark;
 use solidcraft_doc::drawing::dimension::{
-    Candidate, Dimension, DimensionKind, LabelKind, MAX_CANDIDATES, ModelEdge, ModelFace, ModelPoint, Resolved, Silhouette, Status, TextPlace,
+    Candidate, Dimension, DimensionKind, EdgePick, LabelKind, MAX_CANDIDATES, ModelEdge, ModelFace, ModelPoint, Resolved, Silhouette, Status,
+    TextPlace,
 };
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing::{Drawing, Source, Units};
 use solidcraft_doc::drawing_view::{Looking, ViewDirection, ViewOverrides};
 use solidcraft_doc::ids::IdSource;
+use solidcraft_doc::metadata::Owner;
+use solidcraft_doc::model_ref::{BODY_SOURCE_KEYS, Reference};
 use solidcraft_doc::naming::{edge_names, face_names};
 use solidcraft_geom::drawing_sheet::{Orientation, PaperSize, Sheet};
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide};
@@ -93,6 +96,65 @@ fn boxed() -> Fixture {
     Fixture { s, d, ids, front, right, feature }
 }
 
+#[test]
+fn drawing_edge_uses_body_identity_when_its_saved_label_changes() {
+    let f = boxed();
+    let mut edge = f.s.doc.edge_reference(&f.s.model, &EdgePick::Index { body: "Box".into(), index: 0 }, &[]).unwrap();
+    assert_eq!(edge.identity.as_ref().unwrap().id, f.body().id);
+    edge.body = "Cits ķermenis []!".into();
+    assert!(f.s.doc.finds_one(&f.s.model, Reference::Edge(&edge)));
+
+    let mut saved = serde_json::to_value(&edge).unwrap();
+    let restored: ModelEdge = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(restored, edge);
+    saved["identity"]["id"]["output"] = json!(9999);
+    saved["body"] = json!("Box");
+    let missing: ModelEdge = serde_json::from_value(saved).unwrap();
+    assert!(!f.s.doc.finds_one(&f.s.model, Reference::Edge(&missing)));
+
+    let mut legacy = edge;
+    legacy.identity = None;
+    legacy.body = "Box".into();
+    assert!(f.s.doc.finds_one(&f.s.model, Reference::Edge(&legacy)));
+}
+
+#[test]
+fn drawing_edge_follows_authored_body_key_across_independent_generation() {
+    let mut old = boxed();
+    let id = old.body().id;
+    old.s.doc_mut().metadata.set(Owner::Design, BODY_SOURCE_KEYS, json!({"outer-panel":id})).unwrap();
+    let edge = old.s.doc.edge_reference(&old.s.model, &EdgePick::Index { body: "Box".into(), index: 0 }, &[]).unwrap();
+    assert_eq!(edge.identity.as_ref().unwrap().source_key.as_deref(), Some("outer-panel"));
+
+    let mut generated = crate::session();
+    run(&mut generated, "solid.box", json!({"length": 8, "width": 4, "height": 3, "body_name": "Box"}));
+    run(&mut generated, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Fasāde"}));
+    let current = generated.model.state().bodies.iter().find(|body| body.name == "Fasāde").unwrap().id;
+    assert_ne!(id, current);
+    // The old ID is now in use by another body. A missing key must leave the dimension lost.
+    assert!(!generated.doc.finds_one(&generated.model, Reference::Edge(&edge)));
+    generated.doc_mut().metadata.set(Owner::Design, BODY_SOURCE_KEYS, json!({"outer-panel":current})).unwrap();
+    assert!(generated.doc.finds_one(&generated.model, Reference::Edge(&edge)));
+}
+
+#[test]
+fn drawing_edge_pins_the_implicit_occurrence_instead_of_switching_to_another() {
+    let mut s = crate::session();
+    let component = run(&mut s, "component.create", json!({"name":"Frame"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Panel"}));
+    let first = s.doc.occurrence_of(component).unwrap().id;
+    let edge = s.doc.edge_reference(&s.model, &EdgePick::Index { body: "Panel".into(), index: 0 }, &[]).unwrap();
+    assert_eq!(edge.path, [first]);
+
+    let mut doc = (*s.doc).clone();
+    let second = doc.add_occurrence(component, 0, solidcraft_doc::IDENTITY).unwrap();
+    doc.occurrences.retain(|occurrence| occurrence.id != first);
+    let changed = crate::session_new(doc);
+    assert!(changed.doc.occurrences.iter().any(|occurrence| occurrence.id == second));
+    assert!(changed.model.state().body_by_id(edge.identity.as_ref().unwrap().id).is_some());
+    assert!(!changed.doc.finds_one(&changed.model, Reference::Edge(&edge)));
+}
+
 impl Fixture {
     /// The box's body as the model has it now.
     fn body(&self) -> ModelBody {
@@ -117,7 +179,7 @@ impl Fixture {
     fn edge(&self, a: [f64; 3], b: [f64; 3]) -> ModelEdge {
         let to = Vec3::new(b[0], b[1], b[2]);
         let (name, ..) = self.edges_at(a).into_iter().find(|(_, p, q)| p.dist(to) < 1e-6 || q.dist(to) < 1e-6).unwrap();
-        ModelEdge { body: "Box".into(), origin_feature: self.feature, name, path: Vec::new() }
+        ModelEdge { identity: None, body: "Box".into(), origin_feature: self.feature, name, path: Vec::new() }
     }
 
     /// The box's edge whose every point is `radius` from `centre`: one of a circle's or an arc's.
@@ -126,20 +188,21 @@ impl Fixture {
         let c = Vec3::new(centre[0], centre[1], centre[2]);
         let lines = b.mesh().edges.clone();
         let (_, name) = lines.iter().zip(edge_names(&b)).find(|(line, _)| line.iter().all(|p| (p.dist(c) - radius).abs() < 1e-6)).unwrap();
-        ModelEdge { body: "Box".into(), origin_feature: self.feature, name, path: Vec::new() }
+        ModelEdge { identity: None, body: "Box".into(), origin_feature: self.feature, name, path: Vec::new() }
     }
 
     /// The box's face at `p`, by its name.
     fn face(&self, p: [f64; 3]) -> ModelFace {
         let b = self.body();
         let index = face_index_at(&b, Vec3::new(p[0], p[1], p[2])).unwrap();
-        ModelFace { body: "Box".into(), origin_feature: self.feature, name: face_names(&b)[index].clone(), path: Vec::new() }
+        ModelFace { identity: None, body: "Box".into(), origin_feature: self.feature, name: face_names(&b)[index].clone(), path: Vec::new() }
     }
 
     /// The box's corner at `p`, by the names of the edges that meet there.
     fn body_corner(&self, p: [f64; 3]) -> solidcraft_doc::drawing::dimension::BodyPoint {
         let edges = self.edges_at(p).into_iter().map(|(name, ..)| name).collect();
         solidcraft_doc::drawing::dimension::BodyPoint {
+            identity: None,
             body: "Box".into(),
             origin_feature: self.feature,
             edges,
@@ -440,7 +503,7 @@ fn a_variable_fillets_end_arcs_read_their_radius_face_on() {
             .zip(edge_names(&b))
             .find(|(line, name)| name.contains("blend") && line.len() > 2 && line.iter().all(|p| (p.x - x).abs() < 1e-6))
             .unwrap();
-        let edge = ModelEdge { body: "Box".into(), origin_feature: f.feature, name, path: Vec::new() };
+        let edge = ModelEdge { identity: None, body: "Box".into(), origin_feature: f.feature, name, path: Vec::new() };
         let id = f.add(right, radial(&edge), None);
         let r = f.resolve(id);
         assert!(matches!(&r.status, Status::Unmeasurable(why) if why.ends_with("isn't a circle or an arc")), "x = {x}: {r:?}");
@@ -469,6 +532,7 @@ fn one_piece_of_a_name_is_that_edge() {
     let length = f.add(f.front, DimensionKind::Length { edge: top, direction: LinearDirection::Aligned, reading: Reading::True }, None);
     let across = f.add(f.front, radial(&rim, true), None);
     let centre = ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+        identity: None,
         body: rim.body,
         origin_feature: rim.origin_feature,
         edges: vec![rim.name],
@@ -609,6 +673,7 @@ fn a_holes_centre_is_found_through_its_rim() {
     let hole = f.s.doc.features.last().unwrap().name.clone();
     let rim = f.round([40.0, 0.0, 15.0], 6.0);
     let centre = ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+        identity: None,
         body: rim.body,
         origin_feature: rim.origin_feature,
         edges: vec![rim.name],
@@ -647,6 +712,7 @@ fn a_suppressed_or_failed_feature_is_not_lost() {
     let rim = f.round([40.0, 0.0, 15.0], 6.0);
     let across = f.add(f.front, radial(&rim, true), None);
     let centre = ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+        identity: None,
         body: rim.body.clone(),
         origin_feature: rim.origin_feature,
         edges: vec![rim.name.clone()],
@@ -1003,7 +1069,8 @@ fn a_cones_angle_reads_between_its_silhouettes_where_its_faces_are() {
     run(&mut f.s, "solid.box", json!({"length": 15, "width": 30, "height": 25, "corner": [140, 5, -1], "operation": "cut", "targets": ["Half"]}));
     let half = f.s.model.state().bodies.iter().find(|b| b.name == "Half").unwrap().clone();
     let index = face_index_at(&half, Vec3::new(140.0 - 5.0 * FRAC_1_SQRT_2, 20.0 - 5.0 * FRAC_1_SQRT_2, 10.0)).unwrap();
-    let face = ModelFace { body: "Half".into(), origin_feature: half_feature, name: face_names(&half)[index].clone(), path: Vec::new() };
+    let face =
+        ModelFace { identity: None, body: "Half".into(), origin_feature: half_feature, name: face_names(&half)[index].clone(), path: Vec::new() };
     let not_whole = |r: &Resolved| matches!(&r.status, Status::Unmeasurable(why) if why.contains("isn't a whole cone in this view"));
     let front_view = f.front;
     let r = added(&mut f, front_view, DimensionKind::Cone { face: face.clone() });
@@ -1059,7 +1126,7 @@ fn auto_mark_exclusions_follow_the_existing_reference_statuses() {
     assert_eq!(read(&f)[0].status, Status::Suppressed);
     run(&mut f.s, "timeline.suppress", json!({"feature": name, "suppressed": false}));
     assert_eq!(read(&f)[0].status, Status::Ok);
-    let bad = ModelEdge { body: String::new(), ..edge.clone() };
+    let bad = ModelEdge { identity: None, body: String::new(), ..edge.clone() };
     assert!(resolve_exclusions(&f.s.doc, &f.s.model, &[bad]).is_err());
 }
 
