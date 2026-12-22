@@ -287,8 +287,8 @@ impl Motion {
     #[must_use]
     pub fn whole_turn(&self) -> Option<Motion> {
         let (point, axis, angle) = match *self {
-            Motion::Turn { point, axis, angle } => (point, axis, angle),
-            Motion::Screw {
+            Motion::Turn { point, axis, angle }
+            | Motion::Screw {
                 point,
                 axis,
                 angle,
