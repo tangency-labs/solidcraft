@@ -2803,9 +2803,9 @@ const LOOP_JOINT: f64 = 2e-5;
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for a loop that is not closed, has a gap between two curves wider
-/// than 2e-5 mm, encloses no area (a hole too), does not evaluate, has a curve shorter than
-/// 1e-6 mm (once its joints are closed too), or lies off the outline's plane by more than
-/// 1e-5 mm;
+/// than 2e-5 mm, encloses no area (a hole too, and once its joints are closed too), does not
+/// evaluate, has a curve shorter than 1e-6 mm (once its joints are closed too), or lies off the
+/// outline's plane by more than 1e-5 mm;
 /// [`KernelError::Failed`] ("not supported yet") for a rational curve of degree 3 or more;
 /// [`KernelError::TooLarge`] past 4096 pieces.
 pub fn flat_space_region(outer: &crate::PointPath, holes: &[crate::PointPath]) -> Result<(Plane, Region2, Vec<bool>, Vec<Vec<usize>>)> {
@@ -2873,6 +2873,13 @@ pub fn flat_space_region(outer: &crate::PointPath, holes: &[crate::PointPath]) -
         let mut segs = f.segs;
         if !close_joints(&mut segs, LOOP_JOINT) {
             return Err(invalid("a 3D sketch loop of a loft section has a gap: its curves must run end to end"));
+        }
+        // Closing the joints can flatten a thin loop onto a line: it must enclose an area still.
+        // (Judged in the plane's own coordinates, where the segments are exact.)
+        let closed: Vec<crate::PathSeg> = segs.iter().map(|s| crate::PathSeg::of_sketch(&Plane::XY, s)).collect();
+        if section_frame(&closed).is_none() {
+            let which = if k == 0 { "a 3D sketch loop" } else { "a hole of a 3D sketch loop" };
+            return Err(invalid(format!("{which} of a loft section encloses no area once its joints are closed")));
         }
         // A joint closed by moving a short curve's end can leave it no length.
         if let Some(i) = short_segment(&segs) {

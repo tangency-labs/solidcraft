@@ -24761,8 +24761,9 @@ fn path_points_picked(curves: &[PathCurve], start: Vec3) -> Result<Option<(kerne
 /// and its region there, the loop's exact curves with the loops inside it as holes (the kernel's
 /// `flat_space_region`); which segments run on from the segment before them as one curve,
 /// outline then holes, round each loop's seam too, as a planar section's; and each segment's
-/// curve id. The sketch's `profiles_3d` only says which curves bound the loop and which loops
-/// are its holes; its sampled region is not used.
+/// curve id. The sketch's `profiles_3d` only says which curves bound the loop, whether it runs
+/// along the whole of each (refused where it does not, its holes too), and which loops are its
+/// holes; its sampled region is not used.
 fn loft_loop_3d(ss: &SolvedSketch, sec: &crate::LoftSection) -> Result<(Plane, Region2, Vec<bool>, Vec<String>)> {
     let found = ss.profiles_3d.iter().find(|p| p.outline_ids() == sec.loop_3d).ok_or_else(|| {
         DocError::Invalid(format!(
@@ -24771,6 +24772,18 @@ fn loft_loop_3d(ss: &SolvedSketch, sec: &crate::LoftSection) -> Result<(Plane, R
             sec.loop_3d.join(", ")
         ))
     })?;
+    // The section is the loop's whole curves, end to end. Where the loop leaves part of one out
+    // they are not the loop (two curves that cross and meet at both ends make a figure eight, one
+    // lobe of it the loop), so it is refused by name.
+    let outline = std::iter::once(("flat 3D loop", &found.outer_curves, found.outer_whole));
+    let holes = found.hole_curves.iter().enumerate().map(|(k, ids)| ("hole in the flat 3D loop", ids, found.holes_whole.get(k) == Some(&true)));
+    if let Some((what, ids, _)) = outline.chain(holes).find(|(.., whole)| !whole) {
+        return Err(DocError::Invalid(format!(
+            "not supported yet: a loft section on the {what} of {} through {}, which uses only part of a curve: a curve crosses another or itself, or runs on past the loop. Draw the loop with curves that end where they meet",
+            ss.name,
+            ids.join(", ")
+        )));
+    }
     // A linked curve known only as its points (projected onto a face, an iso curve) would be
     // the chords between them, not its curve: refused unless the points lie on one line.
     for id in found.outer_curves.iter().chain(found.hole_curves.iter().flatten()) {

@@ -1608,7 +1608,8 @@ fn flat_space_region_is_a_loft_section_in_its_own_plane() {
 /// gap before a curve read as points, closed by the points reader on its own, is a gap as one
 /// between curves read exactly is (1e-4 refused, 1e-5 taken); a short line whose start a joint
 /// moves onto its end has no length left (one left 1e-3 long is taken); a hole of two lines
-/// there and back encloses no area. A hole drawn as a circle turning by −2π is the circle.
+/// there and back encloses no area, nor does a thin triangle that closing its joints flattens (one
+/// 1 tall is taken). A hole drawn as a circle turning by −2π is the circle.
 #[test]
 fn flat_space_region_refuses_what_closing_its_joints_would_hide() {
     use crate::{PathSeg, PointPath, PointPiece, flat_space_region};
@@ -1645,6 +1646,26 @@ fn flat_space_region_refuses_what_closing_its_joints_would_hide() {
     let flat = lines(&[Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0)]);
     let hole = flat_space_region(&square, &[flat]).unwrap_err();
     assert!(matches!(&hole, KernelError::Invalid(m) if m.contains("hole") && m.contains("encloses no area")), "{hole:?}");
+
+    // A triangle hole 2 long and `high` tall whose sides miss each other by 1e-5 at its top: the
+    // start of the second side moves onto the end of the first, at height `high`. With `high` 0
+    // that leaves three lines along one line, no area; with 1 a triangle of ½ · 2 · 1.
+    let thin = |high: f64| PointPath {
+        pieces: [
+            (Vec3::ZERO, Vec3::new(1.0, high, 0.0)),
+            (Vec3::new(1.0, high + 1e-5, 0.0), Vec3::new(2.0, 0.0, 0.0)),
+            (Vec3::new(2.0, 0.0, 0.0), Vec3::ZERO),
+        ]
+        .map(|(a, b)| PointPiece::Spans(vec![PathSeg::Line { a, b }]))
+        .to_vec(),
+    };
+    let flattened = flat_space_region(&square, &[thin(0.0)]).unwrap_err();
+    assert!(matches!(&flattened, KernelError::Invalid(m) if m.contains("hole") && m.contains("once its joints are closed")), "{flattened:?}");
+    let alone = flat_space_region(&thin(0.0), &[]).unwrap_err();
+    assert!(matches!(&alone, KernelError::Invalid(m) if !m.contains("hole") && m.contains("once its joints are closed")), "{alone:?}");
+    let (_, region, _, _) = flat_space_region(&square, &[thin(1.0)]).unwrap();
+    let [triangle] = &region.holes[..] else { panic!("one hole, not {}", region.holes.len()) };
+    assert!(close(triangle.signed_area(), -1.0, 1e-9), "{}", triangle.signed_area());
 
     let back = PointPath {
         pieces: vec![PointPiece::Spans(vec![PathSeg::Arc {

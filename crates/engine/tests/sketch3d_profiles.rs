@@ -259,6 +259,107 @@ fn a_solid_loft_through_3d_sketch_loops_refuses_what_it_cannot_build() {
     near(body_volume(&mut s, "Box"), 12_000.0, "the pyramid's square");
 }
 
+/// The curves of a 3D sketch in the plane at height z: a line through two points, a spline through
+/// more.
+fn flat_sketch(s: &mut Session, name: &str, z: f64, curves: &[&[[f64; 2]]]) {
+    run(s, "sketch.create3d", json!({ "name": name }));
+    for pts in curves {
+        let pts: Vec<[f64; 3]> = pts.iter().map(|[x, y]| [*x, *y, z]).collect();
+        run(s, if pts.len() == 2 { "sketch.line3d" } else { "sketch.spline3d" }, json!({ "points": pts }));
+    }
+    run(s, "sketch.finish", json!({}));
+}
+
+/// The square of half side `h` about the origin, as four lines.
+fn sides(h: f64) -> [[[f64; 2]; 2]; 4] {
+    [[[-h, -h], [h, -h]], [[h, -h], [h, h]], [[h, h], [-h, h]], [[-h, h], [-h, -h]]]
+}
+
+/// A solid loft between the 3D loops `pick` names in two copies of the sketch `curves`, at
+/// heights 0 and 30, is refused by name as using part of a curve, and changes nothing. If it is
+/// built instead, the failure says what was built.
+fn refuses_parts_of_curves(curves: &[&[[f64; 2]]], pick: impl Fn(&mut Session, &str) -> Value, want: &str) {
+    let mut s = crate::session();
+    flat_sketch(&mut s, "Lo", 0.0, curves);
+    flat_sketch(&mut s, "Hi", 30.0, curves);
+    let sections = [pick(&mut s, "Lo"), pick(&mut s, "Hi")];
+    let saved = s.doc.to_json();
+    match s.execute("solid.loft", &json!({ "sections": sections, "operation": "new", "body_name": "Wrong" })) {
+        Ok(built) => {
+            let measured = s.execute("inspect.measure", &json!({ "bodies": ["Wrong"] }));
+            panic!("built {built}, measured {measured:?}");
+        }
+        Err(e) => {
+            let e = e.to_string();
+            assert!(e.contains(want) && e.contains("only part of a curve"), "{e}");
+        }
+    }
+    assert_eq!(s.doc.to_json(), saved, "nothing changed");
+}
+
+/// Two splines that share both ends and cross between them: the sketch's one flat loop is a lobe
+/// of the figure eight, from x = −20 to the crossing at x = 4. The two whole curves close too, as
+/// the whole figure, which is no section: refused where the section names only the sketch.
+#[test]
+fn a_solid_loft_refuses_a_lobe_of_two_curves_that_cross() {
+    let up = [[-20.0, 0.0], [-8.0, 8.0], [4.0, 0.0], [8.0, -4.0], [12.0, 0.0]];
+    let down = up.map(|[x, y]: [f64; 2]| [x, -y]);
+    refuses_parts_of_curves(&[&up, &down], |_, name| json!({ "sketch": name }), "flat 3D loop of Lo through w1, w2");
+}
+
+/// One closed spline that crosses itself: its lobe is refused, not lofted as the whole curve.
+#[test]
+fn a_solid_loft_refuses_a_lobe_of_a_curve_that_crosses_itself() {
+    let own = [[12.0, 0.0], [8.0, 6.0], [0.0, 0.0], [-5.0, -4.0], [-8.0, 0.0], [-5.0, 4.0], [0.0, 0.5], [8.0, -6.0], [12.0, 0.0]];
+    refuses_parts_of_curves(&[&own], |_, name| json!({ "sketch": name, "profiles_3d": [0] }), "flat 3D loop of Lo through w1");
+}
+
+/// Half of a square split by a line down its middle has half of two sides (CodeRabbit on #33026):
+/// refused by name, not as curves that are not connected.
+#[test]
+fn a_solid_loft_refuses_half_of_a_divided_square() {
+    let square = sides(10.0);
+    let mut curves: Vec<&[[f64; 2]]> = square.iter().map(|l| &l[..]).collect();
+    curves.push(&[[0.0, -10.0], [0.0, 10.0]]);
+    refuses_parts_of_curves(&curves, |_, name| json!({ "sketch": name, "profiles_3d": [0] }), "flat 3D loop of Lo through");
+}
+
+/// A square round a figure eight: its holes are the figure's lobes, parts of curves too.
+#[test]
+fn a_solid_loft_refuses_holes_that_are_lobes_of_curves_that_cross() {
+    let up = [[-20.0, 0.0], [-8.0, 8.0], [4.0, 0.0], [8.0, -4.0], [12.0, 0.0]];
+    let down = up.map(|[x, y]: [f64; 2]| [x, -y]);
+    let square = sides(30.0);
+    let mut curves: Vec<&[[f64; 2]]> = square.iter().map(|l| &l[..]).collect();
+    curves.extend([&up[..], &down[..]]);
+    let holed = |s: &mut Session, name: &str| {
+        let si = run(s, "sketch.inspect", json!({ "sketch": name }));
+        let at = si["profiles_3d"].as_array().unwrap().iter().position(|p| p["holes"].as_array().is_some_and(|h| !h.is_empty()));
+        json!({ "sketch": name, "profiles_3d": [at.unwrap_or_else(|| panic!("{si}"))] })
+    };
+    refuses_parts_of_curves(&curves, holed, "hole in the flat 3D loop of Lo through w5, w6");
+}
+
+/// A square with a triangle drawn on the middle of one side still has all of that side: the loft
+/// through the square is the 20 × 20 × 30 box.
+#[test]
+fn a_solid_loft_takes_a_loop_other_curves_end_on() {
+    let mut s = crate::session();
+    let square = sides(10.0);
+    let mut curves: Vec<&[[f64; 2]]> = square.iter().map(|l| &l[..]).collect();
+    curves.extend([&[[10.0, -5.0], [18.0, 0.0]][..], &[[18.0, 0.0], [10.0, 5.0]][..]]);
+    flat_sketch(&mut s, "Lo", 0.0, &curves);
+    flat_sketch(&mut s, "Hi", 30.0, &curves);
+    let pick = |s: &mut Session, name: &str| {
+        let si = run(s, "sketch.inspect", json!({ "sketch": name }));
+        let at = si["profiles_3d"].as_array().unwrap().iter().position(|p| p["area_mm2"].as_f64().is_some_and(|a| (a - 400.0).abs() < 1e-6));
+        json!({ "sketch": name, "profiles_3d": [at.unwrap_or_else(|| panic!("{si}"))] })
+    };
+    let sections = [pick(&mut s, "Lo"), pick(&mut s, "Hi")];
+    run(&mut s, "solid.loft", json!({ "sections": sections, "operation": "new", "body_name": "Box" }));
+    near(body_volume(&mut s, "Box"), 12_000.0, "the square with a triangle on its side");
+}
+
 /// A solid loft section on a 3D sketch loop keeps its loop by the loop's curves: one more flat
 /// loop drawn in the sketch afterwards, in another plane, may take the loop's place in the
 /// sketch's list, and the loft still runs through it. A hole drawn with the sketch's own lines
