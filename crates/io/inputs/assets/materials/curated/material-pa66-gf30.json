@@ -1,0 +1,155 @@
+{
+  "id": "material-pa66-gf30",
+  "look": "appearance-abs-molded-pbr",
+  "card": {
+    "schema_version": 2,
+    "designation": "PA66-GF30",
+    "family": "polymer",
+    "description": "Röchling's grade Sustamid® 66 GF 30 black. A moisture note on the sheet says moisture lowers the modulus. No dry or conditioned state stated.\nRöchling technical data sheet. Column heading \"Guideline value\"; foot: the values are averages from regular statistical testing, to DIN EN 15860. No dry or conditioned state stated.",
+    "designations": [
+      "Sustamid® 66 GF 30 black"
+    ],
+    "sources": [
+      {
+        "id": "NEW-12",
+        "title": "Röchling, \"Technical Data Sheet Sustamid® 66 GF 30 black\", Release 22/01/2024, Version 4.0, PIM-ID 591030",
+        "kind": "public_reference",
+        "license": "Facts cited from Röchling's public page; the page is not copied or redistributed.",
+        "reference": "https://www.roechling.com/fileadmin/assets/Technical%20Data%20Sheet%20Sustamid%C2%AE%2066%20GF%2030%20black%20591030%20EN.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1320
+        },
+        "source_id": "NEW-12",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Guideline value\", average values; DIN EN ISO 1183-1",
+          "method": "DIN EN ISO 1183-1"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 4500000000
+        },
+        "source_id": "NEW-12",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "guideline value, average; DIN EN ISO 527",
+          "method": "DIN EN ISO 527"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 85000000
+        },
+        "source_id": "NEW-12",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "guideline value, average; \"yield stress\"; DIN EN ISO 527",
+          "method": "DIN EN ISO 527"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.05
+        },
+        "source_id": "NEW-12",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "guideline value, average; DIN EN ISO 527",
+          "method": "DIN EN ISO 527"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_d",
+          "value": 86
+        },
+        "source_id": "NEW-12",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "guideline value, average; DIN EN ISO 868; unit printed \"Shore D\" (\"scale D\")",
+          "method": "DIN EN ISO 868"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            0.24,
+            0.24,
+            0.24
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-12",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "guideline value, average; DIN 52612-1",
+          "method": "DIN 52612-1"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 1500
+        },
+        "source_id": "NEW-12",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "guideline value, average; row label \"Thermal capacity\"; DIN 52612",
+          "method": "DIN 52612"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.00005,
+            0.00005,
+            0.00005
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-12",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "guideline value, average; DIN 53752; no range or direction printed",
+          "method": "DIN 53752"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}
