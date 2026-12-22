@@ -712,9 +712,10 @@ gives a measured volume. The table marks estimates and unavailable volumes separ
 If the preview can only highlight affected faces, a note explains that the highlight
 may extend beyond the change.
 
-Save the report as a self-contained HTML file. The picture keeps the current view and
-filters, while the table includes every listed region. Closing the review leaves face
-colours and undo history alone.
+Saving the report writes an HTML file and a PNG beside it. Keep both files together
+when moving or sharing the report. The PNG keeps the current view and filters, while
+the table includes every listed region. Closing the review leaves face colours and
+undo history alone.
 
 For a programmatic comparison, run `inspect.compare`. Set `color` only if you want to
 change the design's face colours.

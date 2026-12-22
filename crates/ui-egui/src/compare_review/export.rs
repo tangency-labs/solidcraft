@@ -1,10 +1,13 @@
 //! Save the comparison and its current preview together. No window screenshot or design file.
 
 use std::fmt::Write as _;
+use std::io::{self, ErrorKind};
+use std::path::Path;
 
 use egui::ColorImage;
 use solidcraft_engine::CompareReview;
-use solidcraft_engine::io::{vfs, write_atomic};
+use solidcraft_engine::io::safe_write::{create_atomic, write_atomic_no_follow};
+use solidcraft_engine::io::vfs;
 use solidcraft_engine::schema::compare::{CompareSide, MeasuredBy};
 
 use super::{number, preview::Preview};
@@ -22,9 +25,8 @@ pub(super) fn save(app: &mut SolveApp, ctx: &egui::Context, review: &CompareRevi
         let Some(path) = path else { return };
         let access = vfs::ThreadContext::current();
         let work = move || {
-            let html = page.with_image(&image)?;
-            // The atomic writer routes browser saves through the host's download service.
-            access.run(|| vfs::check_write(&path).and_then(|()| write_atomic(path.as_ref(), html.as_bytes(), false))).map_err(|e| e.to_string())?;
+            let png = solidcraft_control_egui::screenshot::encode(&image, "view.png")?;
+            access.run(|| page.write(&path, &png)).map_err(|e| e.to_string())?;
             Ok(path)
         };
         #[cfg(target_arch = "wasm32")]
@@ -75,7 +77,7 @@ impl Page {
         let title = label!("cmd.inspect_compare");
         let mut header = format!(
             r#"<!doctype html><html lang="{}"><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'">
 <title>{title} — SolidCraft</title>
 <style>
 body{{font:1rem/1.45 system-ui,sans-serif;max-width:70rem;margin:2rem auto;padding:0 1rem;overflow-wrap:anywhere}}
@@ -118,7 +120,7 @@ th,td{{text-align:start;border-bottom:1px solid;padding:.45rem}} tr,img{{break-i
         if let Some(index) = view.selected {
             let _ = write!(header, " · {} {index}", label!("compare.region"));
         }
-        let _ = write!(header, r#"</div><img alt="{title}" src="data:image/png;base64,"#);
+        let _ = write!(header, r#"</div><img alt="{title}" src=""#);
 
         // The table always includes all listed regions, even when the picture isolates one.
         let mut table = String::new();
@@ -169,13 +171,44 @@ th,td{{text-align:start;border-bottom:1px solid;padding:.45rem}} tr,img{{break-i
         Self { header, table }
     }
 
-    fn with_image(self, image: &ColorImage) -> Result<String, String> {
-        let png = solidcraft_control_egui::screenshot::encode(image, "view.png")?;
-        let mut html = self.header;
-        html.push_str(&solidcraft_engine::doc::canvas::base64_encode(&png));
-        html.push_str("\">");
-        html.push_str(&self.table);
-        Ok(html)
+    fn write(mut self, path: &str, png: &[u8]) -> io::Result<()> {
+        vfs::check_write(path)?;
+        let report = Path::new(path);
+        let stem = report.file_stem().and_then(|s| s.to_str()).ok_or(ErrorKind::InvalidInput)?;
+        // The picker authorizes replacing the report only. Never replace a neighbouring
+        // picture, even on a repeat export or when another writer takes the name.
+        for n in 0..1000 {
+            let name = if n == 0 { format!("{stem}.png") } else { format!("{stem}-{n}.png") };
+            if report.file_name().and_then(|f| f.to_str()).is_some_and(|f| f.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            let image = report.with_file_name(&name);
+            let image_path = image.to_string_lossy();
+            vfs::check_write(&image_path)?;
+            if vfs::exists(&image_path) {
+                continue;
+            }
+            match create_atomic(&image, png) {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                result => result?,
+            }
+            // One relative URL segment, including when a file name contains #, % or quotes.
+            for byte in name.bytes() {
+                if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                    self.header.push(char::from(byte));
+                } else {
+                    let _ = write!(self.header, "%{byte:02X}");
+                }
+            }
+            self.header.push_str("\">");
+            self.header.push_str(&self.table);
+            let result = write_atomic_no_follow(report, self.header.as_bytes());
+            if result.is_err() {
+                let _ = vfs::remove(&image_path);
+            }
+            return result;
+        }
+        Err(ErrorKind::AlreadyExists.into())
     }
 }
 
@@ -185,7 +218,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn save_freezes_the_review_escapes_text_and_embeds_the_preview() {
+    fn save_freezes_the_review_escapes_text_and_links_the_preview() {
         let mut h = crate::scenario::Harness::new();
         for (name, height) in [("A", 2), ("B", 3)] {
             h.app.session.execute("solid.box", &json!({"body_name": name, "length": 10, "width": 4, "height": height})).unwrap();
@@ -203,7 +236,7 @@ mod tests {
         save(&mut h.app, &h.ctx, &review, &image, &view);
         *slot.borrow_mut() = Some(None);
         crate::file_picker::tick(&mut h.app, &h.ctx);
-        assert!(!h.app.file_picker_busy() && !path.exists());
+        assert!(!h.app.file_picker_busy() && !path.exists() && !path.with_extension("png").exists());
 
         view.split = true;
         save(&mut h.app, &h.ctx, &review, &image, &view);
@@ -215,13 +248,32 @@ mod tests {
             assert!(began.elapsed().as_secs() < 10, "the report export did not finish");
             std::thread::yield_now();
         }
-        let html = std::fs::read_to_string(path).unwrap();
+        let html = std::fs::read_to_string(&path).unwrap();
         assert!(html.contains("A &amp; &lt;script&gt;") && html.contains("&lt;/p&gt;&lt;script&gt;test") && !html.contains("<script>"));
         assert!(html.contains(&label!("compare.export.split")) && html.contains(&format!("{} 4", label!("compare.export.omitted"))));
         assert!(html.contains(&format!("<td>{}</td>", label!("compare.added"))) && html.contains(&format!("<td>{}</td>", number(40.0))));
-        let encoded = html.split_once("data:image/png;base64,").unwrap().1.split('"').next().unwrap();
-        let png = solidcraft_engine::doc::canvas::base64_decode(encoded).unwrap();
+        assert!(html.contains(r#"src="comparison.png""#) && html.contains("img-src 'self' file:;"));
+        assert!(!html.contains("data:") && !html.contains("base64"));
+        let png = std::fs::read(path.with_extension("png")).unwrap();
         assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8().as_raw(), &[255, 255, 255, 255, 0, 0, 0, 255]);
         assert_eq!(h.app.session.undo.len(), undo);
+    }
+
+    #[test]
+    fn report_links_a_safe_relative_name_and_preserves_existing_images() {
+        let h = crate::scenario::Harness::new();
+        let report = h.dir.join("part #2% & é.html");
+        let existing = report.with_extension("png");
+        std::fs::write(&existing, b"existing").unwrap();
+        let page = || Page { header: "src=\"".into(), table: String::new() };
+        page().write(report.to_str().unwrap(), b"new").unwrap();
+        assert_eq!(std::fs::read(existing).unwrap(), b"existing");
+        assert_eq!(std::fs::read(h.dir.join("part #2% & é-1.png")).unwrap(), b"new");
+        assert_eq!(std::fs::read_to_string(report).unwrap(), "src=\"part%20%232%25%20%26%20%C3%A9-1.png\">");
+
+        let blocked = h.dir.join("folder.html");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(page().write(blocked.to_str().unwrap(), b"new").is_err());
+        assert!(!blocked.with_extension("png").exists());
     }
 }
