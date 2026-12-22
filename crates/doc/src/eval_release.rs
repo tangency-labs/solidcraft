@@ -234,7 +234,7 @@ pub(super) struct HeldDisplay {
     /// The units of the stale states read on the last charge.
     passing: Vec<usize>,
     /// How many counted states hold each unit.
-    counts: HashMap<usize, usize>,
+    counts: super::ByAddress<usize>,
 }
 
 impl HeldDisplay {
@@ -244,7 +244,7 @@ impl HeldDisplay {
     pub(super) fn sync<'a>(&mut self, states: impl IntoIterator<Item = (&'a Arc<ModelState>, bool)>) -> Vec<usize> {
         let now: HashMap<usize, (&Arc<ModelState>, bool)> = states.into_iter().map(|(s, stale)| (Arc::as_ptr(s) as usize, (s, stale))).collect();
         // Whether each unit counted on or off was held before.
-        let mut was: HashMap<usize, bool> = HashMap::new();
+        let mut was: super::ByAddress<bool> = super::ByAddress::default();
         let counts = &mut self.counts;
         let mut off = |id: usize| {
             was.entry(id).or_insert(true);

@@ -3583,14 +3583,45 @@ struct Store<V> {
     budget: usize,
     /// The display units the values hold, by [`placed_mesh::DisplayUnit::id`]
     /// ([`Store::charge_display`]).
-    units: std::collections::HashMap<usize, HeldUnit>,
+    units: ByAddress<HeldUnit>,
     /// The units to charge again: put, left or taken back by the design, or let go by the value
     /// that paid for them.
-    dirty: std::collections::HashSet<usize>,
+    dirty: Addresses,
     /// The units of opposite hands by the cell they are made in ([`HeldUnit::cells`]): charged
     /// again when the cell joins or leaves the design.
-    in_cell: std::collections::HashMap<usize, Vec<usize>>,
+    in_cell: ByAddress<Vec<usize>>,
 }
+
+/// The hash of an address: one multiplication. Results are put and let go of with every body of
+/// their state, and SipHash of each body's units is most of that.
+#[derive(Debug, Default)]
+struct AddressHasher(u64);
+
+impl std::hash::Hasher for AddressHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_u64(u64::from(*b));
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        // An address's low bits are its alignment: the high half of the product goes under them.
+        let mixed = (self.0 ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = mixed ^ (mixed >> 32);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+
+/// A map and a set by address.
+type ByAddress<V> = std::collections::HashMap<usize, V, std::hash::BuildHasherDefault<AddressHasher>>;
+type Addresses = std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHasher>>;
 
 #[derive(Debug)]
 struct Stored<V> {
@@ -3697,7 +3728,7 @@ impl<V: Clone> Store<V> {
         self.remove(key);
         let worth = self.worth(ms, bytes);
         // The copies of a pattern share their definition's unit: the value holds it once.
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = Addresses::default();
         let units = display
             .iter()
             .filter(|unit| seen.insert(unit.id()))
@@ -40620,7 +40651,7 @@ mod cache_retention_tests {
         let live: std::collections::HashSet<usize> = model.results.iter().flat_map(|r| r.state.display_units()).map(|u| u.id()).collect();
         let cache = model.cache.lock().unwrap();
         let mut out = std::collections::BTreeSet::new();
-        let mut look = |store: &'static str, key: u64, units: Vec<placed_mesh::DisplayUnit>, charged: &std::collections::HashMap<usize, HeldUnit>| {
+        let mut look = |store: &'static str, key: u64, units: Vec<placed_mesh::DisplayUnit>, charged: &ByAddress<HeldUnit>| {
             for u in units {
                 let bytes = u.filled_bytes();
                 if bytes > 0 && !live.contains(&u.id()) && !charged.get(&u.id()).is_some_and(|h| h.payer.is_some() && h.bytes > 0) {
