@@ -1579,9 +1579,13 @@ pub fn largest_size_on_its_faces(
     };
     // not the fork's (#26589): whether the rail would roll over that edge (a smooth edge of
     // the face) rather than run off a cliff; an edge it cannot answer for (no radial mate, a
-    // sheet's free edge) counts as not smooth, so the fit still returns its size as before
-    let smooth_bound =
-        test_manifold_tangent_rollover(k, target, bound, tangency).is_ok_and(|(rolls, _)| rolls);
+    // sheet's free edge) counts as not smooth, so the fit still returns its size as before; a
+    // cancel is passed on, never taken for a bound that is not smooth (#36093 review)
+    let smooth_bound = match test_manifold_tangent_rollover(k, target, bound, tangency) {
+        Ok((rolls, _)) => rolls,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => false,
+    };
     Ok(Some(FaceFit {
         size,
         kind,
