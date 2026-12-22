@@ -1000,16 +1000,22 @@ fn heal_selection_joining(body: &Body, faces: &[usize], join: Join<'_>) -> Resul
         let refused = curved_refusal(&rec, by, f);
         if del.iter().any(|&g| matches!(surf_of(&rec, g), Some(Surf::Plane { .. }))) {
             // Extending the neighbours does not look at the rest of the part: a cone run on
-            // through other material (a pin's tip under an overhang) would overlap it.
-            // An error or a panic in the cone run leaves main's extension to heal, as before.
-            match guard("delete face", || cone_run(body, faces, false)) {
-                Ok(ConeRun::Healed(healed)) => return Ok(*healed),
+            // through other material (a pin's tip under an overhang) would overlap it. The cone
+            // run is asked for that alone: where nothing is in its way the extension is still the
+            // answer, since the cone run's union leaves one more edge and corner on the same
+            // shape, and a design saved with the extension's would open as changed. An error or
+            // a panic in the cone run leaves the extension to heal.
+            let cone = match guard("delete face", || cone_run(body, faces, false)) {
+                Ok(ConeRun::Healed(healed)) => Some(*healed),
                 Ok(ConeRun::Blocked) => return Err(fail(CONE_OVERLAP)),
-                Ok(ConeRun::Not) => {}
-                Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
-                Err(e) => log::debug!("delete_faces: the cone run failed: {e}"),
-            }
-            return guard("delete face", || heal_extending_curved(body, &rec, &del))?.ok_or(refused);
+                Ok(ConeRun::Not) => None,
+                Err(e) if stopped() => return Err(e),
+                Err(e) => {
+                    log::debug!("delete_faces: the cone run failed: {e}");
+                    None
+                }
+            };
+            return extension_or_cone(guard("delete face", || heal_extending_curved(body, &rec, &del)), cone, refused);
         }
         // Rounds fillet removal cannot take (one round in the middle of a tangent chain, its
         // neighbours rounds that must grow along their length): every neighbour extends on its
@@ -1367,6 +1373,18 @@ pub(crate) fn on_neighbours(body: &Body, result: Body, neighbour: impl Fn(usize)
     Ok(Some(result.with_history(History { operands: 1, faces, edges }, &[body])?))
 }
 
+/// The answer for a pick with a flat face beside a curved one: the neighbours' extension where it
+/// heals, the cone run's result (`cone`) where the extension does not, and else the extension's
+/// error or `refused`. A stop is passed on.
+fn extension_or_cone(extended: Result<Option<Body>>, cone: Option<Body>, refused: KernelError) -> Result<Body> {
+    match extended {
+        Ok(Some(healed)) => Ok(healed),
+        Err(e) if stopped() => Err(e),
+        Ok(None) => cone.ok_or(refused),
+        Err(e) => cone.ok_or(e),
+    }
+}
+
 /// Why a cone run on is refused where it would overlap the rest of the part.
 const CONE_OVERLAP: &str = "the chamfer's cone would run on into other material of the part";
 
@@ -1562,10 +1580,10 @@ fn cone_run_on(body: &Body, faces: &[usize]) -> Result<Option<ConeRunOn>> {
 /// ([`solidcore_ops::cone_plug::plug`], which checks the shape and gives the profile) is turned
 /// about the cone's axis and added to the body, which trims it against every other face of the
 /// part. Asked where the plain heal refuses and, for a pick with a flat face, before the plain heal
-/// that extends the neighbours (main's 3e37d80c39c), which does not look at the rest of the part.
-/// So it takes some picks that heal plain too, to the same shape (a blind hole's wall with its
-/// floor, a chamfered pin's or post's top). What changes for those: a pin under an overhang is
-/// refused instead of overlapping the roof.
+/// that extends the neighbours, which does not look at the rest of the part: a pin under an
+/// overhang is refused instead of overlapping the roof. Where nothing is in the cone's way the
+/// extension's own result is the answer there, and this one only where the extension fails
+/// ([`extension_or_cone`]).
 ///
 /// Where the cone runs on past a deleted floor, the cone below the floor is then taken away in
 /// the same way, but only with `past_floor`. Without it such a pick is [`ConeRun::Not`]: the plain
@@ -4162,8 +4180,9 @@ mod tests {
     }
 
     /// A chamfered pin's top alone (its only neighbour is the chamfer's cone): the cone runs on
-    /// to its apex 5 over the wall's top, a pointed pin. The plain heal gives it (the cone run is
-    /// asked before the neighbours are extended), and the chamfer and its run-on are one face.
+    /// to its apex 5 over the wall's top, a pointed pin. The neighbours' extension gives it, with
+    /// its 16 edges and 11 vertices: the cone run, asked first for an overlap, gives the same
+    /// shape with one more of each, and a pin saved before would open as changed.
     #[test]
     fn deleting_a_chamfered_pins_top_gives_the_pointed_pin() {
         use std::f64::consts::PI;
@@ -4176,12 +4195,40 @@ mod tests {
         let v = pointed.volume_at(1e-3).unwrap();
         assert!((v - want).abs() < 1e-6 * want, "{v} vs {want}");
         assert_eq!(pointed.face_count(), 8);
+        let edges_and_vertices = |b: &crate::Body| {
+            let rec = crate::native::brep_record(b).unwrap();
+            (rec.edges.len(), rec.vertices.len())
+        };
+        assert_eq!(edges_and_vertices(&pointed), (16, 11));
+        let cone = super::heal_by_cone(&chamfered, &top).unwrap().unwrap();
+        assert_eq!(edges_and_vertices(&cone), (17, 12), "the cone run's own result is told apart by these");
         assert_eq!(cone_faces(&pointed, false).len(), 1);
         assert_eq!(pointed.unmeshed_faces(), 0);
         assert!(widest_edge_tolerance(&pointed) <= widest_edge_tolerance(&chamfered), "{}", widest_edge_tolerance(&pointed));
         sound(&pointed);
         let b = pointed.exact_bounds().unwrap();
         assert!((b.max.z - 19.0).abs() < 1e-6, "{:?}", b.max);
+    }
+
+    /// The cone run's result is taken only where the neighbours' extension does not heal: it finds
+    /// nothing, or fails. With no cone either, the refusal or the extension's error stands.
+    #[test]
+    fn the_cone_run_answers_only_where_the_extension_does_not_heal() {
+        let chamfered = chamfered_pin();
+        let top = faces_where(&chamfered, |p| (p.z - 15.0).abs() < 1e-6);
+        let rec = crate::native::brep_record(&chamfered).unwrap();
+        let del: std::collections::BTreeSet<usize> = top.iter().copied().collect();
+        let extended = || super::heal_extending_curved(&chamfered, &rec, &del).unwrap();
+        let cone = || super::heal_by_cone(&chamfered, &top).unwrap();
+        let edges = |b: crate::Body| crate::native::brep_record(&b).unwrap().edges.len();
+        let refused = || super::fail("refused");
+        let failed = || Err(crate::KernelError::Failed("the extension failed".into()));
+        assert_eq!(edges(super::extension_or_cone(Ok(extended()), cone(), refused()).unwrap()), 16);
+        assert_eq!(edges(super::extension_or_cone(Ok(None), cone(), refused()).unwrap()), 17);
+        assert_eq!(edges(super::extension_or_cone(failed(), cone(), refused()).unwrap()), 17);
+        let said = |r: crate::Result<crate::Body>| r.map(|_| ()).unwrap_err().to_string();
+        assert_eq!(said(super::extension_or_cone(Ok(None), None, refused())), refused().to_string());
+        assert_eq!(said(super::extension_or_cone(failed(), None, refused())), failed().map(|_| ()).unwrap_err().to_string());
     }
 
     /// A post standing alone (r 10, 30 high, a 2 mm top chamfer): its top gives the post with a

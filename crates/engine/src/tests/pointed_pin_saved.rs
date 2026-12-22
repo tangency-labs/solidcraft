@@ -42,3 +42,30 @@ fn a_pointed_pin_under_an_overhang_saved_by_0_69_0_is_kept_and_its_refusal_said_
     assert!(overlap(&s), "{:?}", error_of(&s, "Delete"));
     assert!(rel(volume(&mut s), rebuilt) < 1e-6, "the rebuild keeps the chamfered pin: {} vs {rebuilt}", volume(&mut s));
 }
+
+/// `delete-face-pointed-pin-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save`):
+/// the same plate and chamfered pin with nothing over it, then a Delete Face on the pin's top. The
+/// tip meets nothing, so the rebuild gives what 0.69.0 saved, its 16 edges and 11 vertices too:
+/// the design opens with no message, and its body still follows the timeline.
+#[test]
+fn a_pointed_pin_saved_by_0_69_0_opens_with_no_message() {
+    use std::f64::consts::PI;
+    let pin = 6000.0 + 225.0 * PI + 125.0 * PI / 3.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-pointed-pin-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let counts = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        let k = &m["bodies"][0]["kernel"];
+        (k["faces"].as_u64().unwrap(), k["edges"].as_u64().unwrap(), k["vertices"].as_u64().unwrap())
+    };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.model.recomputed, 0, "shown as saved at once");
+    assert!(s.rechecking());
+    assert_eq!(counts(&mut s), (8, 16, 11), "as 0.69.0 saved it");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    assert!(s.doc.find_feature("Bracket Saved Model").is_none(), "no fixed copy is kept");
+    assert_eq!(error_of(&s, "Delete"), None);
+    assert_eq!(counts(&mut s), (8, 16, 11), "as rebuilt");
+    assert!(rel(volume(&mut s), pin) < 1e-6, "{} vs {pin}", volume(&mut s));
+}
