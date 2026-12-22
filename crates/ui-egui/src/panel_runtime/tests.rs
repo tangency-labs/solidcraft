@@ -17666,6 +17666,31 @@ fn designs_opened_one_after_another_keep_their_panels() {
     }
 }
 
+/// As above for a design that takes the place of the one in its tab (File > New over the control
+/// channel): nothing closes a tab, and the replaced design still gives its owner back. A design
+/// open in another tab keeps its panel content.
+#[test]
+fn designs_replaced_in_their_tab_keep_their_panels() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    super::production::enable_production(&mut app).unwrap();
+    app.panel_runtime.as_mut().unwrap().reconcile(&app.session).unwrap();
+    let one_design = app.panel_runtime().unwrap().controller_count();
+    crate::documents::new_tab(&mut app);
+    app.panel_runtime.as_mut().unwrap().reconcile(&app.session).unwrap();
+    let two_designs = app.panel_runtime().unwrap().controller_count();
+    assert!(two_designs > one_design, "the design in the other tab keeps its content: {one_design}, {two_designs}");
+    for opening in 0..40 {
+        let before = app.session.document_id.clone();
+        app.run("file.new", serde_json::json!({})).unwrap();
+        assert_ne!(app.session.document_id, before, "opening {opening}");
+        assert_eq!(app.docs.count(), 2, "opening {opening}");
+        let listed = app.run("panel.list", serde_json::json!({}));
+        assert!(listed.is_ok(), "opening {opening}: {listed:?}");
+        app.panel_runtime.as_mut().unwrap().reconcile(&app.session).unwrap();
+        assert_eq!(app.panel_runtime().unwrap().controller_count(), two_designs, "opening {opening}");
+    }
+}
+
 #[test]
 fn assistant_header_follow_opened_tabs_toggles_pref_and_pressed_state() {
     let mut h = production_content_harness(false, true);
