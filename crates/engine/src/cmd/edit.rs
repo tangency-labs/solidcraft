@@ -6034,31 +6034,17 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         // Preserve `unretried` for any feature so a live preview can retry certified (#29568).
         return Err(if blend || res.unretried { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
     }
-    // The pieces of a joined Pattern keep their names when other copies are skipped, or the copies
-    // move apart or together: the trial has the pieces now, and is built again with the names moved.
-    let layout = |s: &Session| s.model.result(id).filter(|r| r.error.is_none() && !r.skipped).map(|r| r.state.pattern_body_layout(id).cloned());
-    if matches!(old.kind, FeatureKind::Pattern { join: true, .. })
-        && params.get("body_name").is_none()
-        && params.get("body_names").is_none()
-        && let (Some(was_at), Some(now_at)) = (layout(s), layout(&trial))
-    {
-        let pieces = |s: &Session| solidcraft_doc::pattern_piece_places(&s.doc, &s.model.state_before(id), &s.model.result(id)?.state, id);
-        if let (Some(was), Some(now)) = (pieces(s), pieces(&trial))
-            && was.copies == now.copies
-        {
-            let later = trial.doc.features.iter().skip_while(|f| f.id != id).skip(1);
-            let asked = solidcraft_doc::highest_number_asked(later, &now.source);
-            let copies = now.copies.len();
-            let named = trial.doc_mut().feature_mut(id).is_some_and(|f| {
-                let taken = f.take_names_by_place(&old, copies, (&was.pieces, was_at.as_ref()), &was.names);
-                f.move_piece_names((&now.source, asked), copies, (&was.pieces, was_at.as_ref()), (&now.pieces, now_at.as_ref())) || taken
-            });
-            if named {
-                built_alone += trial.model.last_recomputed;
-                trial.refresh();
-            }
+    // The pieces of a joined Pattern keep their names, for the checks below. The names given with the
+    // edit are kept as they are.
+    s.note_pattern_pieces();
+    if params.get("body_name").is_none() && params.get("body_names").is_none() {
+        trial.take_noted_patterns(s);
+        if trial.follow_pattern_names(id) {
+            built_alone += trial.model.last_recomputed;
+            trial.refresh();
         }
     }
+    s.forget_noted_pattern(id);
     // What this edit rebuilt: the trial computed the edited feature and the features after it. The
     // session's evaluation below only takes those results from what the trial kept, so its own
     // counters read as "nothing was rebuilt" (#5694).

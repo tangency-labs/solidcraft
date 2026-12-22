@@ -50,6 +50,7 @@ pub mod occurrences;
 pub mod origins;
 pub mod panels;
 pub mod params;
+mod pattern_names;
 pub mod pick_pieces;
 pub mod plugin;
 pub mod point_cloud_pick;
@@ -1812,6 +1813,8 @@ pub struct Session {
     /// The design and model the last body-name pinning pass saw: a command that changes neither
     /// the features nor the model's results (a joint drag frame) has no new body to pin.
     names_pinned: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
+    /// The joined Patterns as their names were last settled ([`Session::settle_pattern_names`]).
+    noted_patterns: pattern_names::NotedPatterns,
     occurrence_visibility_cache: std::sync::Mutex<Option<occurrences::VisibilityCache>>,
     /// How opaque each body is drawn ([`Session::display_opacity`]): asked of every body several
     /// times a frame.
@@ -2854,6 +2857,7 @@ impl Session {
             joint_issues: Default::default(),
             hold_after_body_move: std::collections::BTreeSet::new(),
             names_pinned: None,
+            noted_patterns: Default::default(),
             occurrence_visibility_cache: Default::default(),
             opacity_cache: Default::default(),
             opacity_base: Default::default(),
@@ -5786,7 +5790,10 @@ impl Session {
         self.check_command(spec, params)?;
         // Only edits run on a design deferred edits left unevaluated.
         if spec.id != "timeline.edit" {
-            self.flush_deferred_edits();
+            if self.deferred_dirty {
+                self.flush_deferred_edits();
+                self.settle_pattern_names();
+            }
             self.deferred_edits.clear();
         }
         // welded parts move as one: the parts each weld's beads touch are those of the model as it
@@ -5876,7 +5883,11 @@ impl Session {
             if reads_model && (self.model.is_stale() || (self.sketch_finish_pending && !leaves_evaluation)) {
                 // Evaluated for the command to read: its checks end before it reads.
                 let background = std::mem::replace(&mut self.background_checks, false);
+                let finished = self.sketch_finish_pending && !self.model.is_stale();
                 self.refresh();
+                if finished {
+                    self.settle_pattern_names();
+                }
                 self.background_checks = background;
             }
         }
@@ -5905,6 +5916,7 @@ impl Session {
         }
         let open_drawing = self.open_drawing;
         let redo_watch_before = self.redo_watch.clone();
+        self.note_pattern_pieces();
         let mut before = Snapshot {
             part: open_drawing.filter(|_| match spec.part {
                 cmd::Part::Drawing => true,
@@ -6214,6 +6226,12 @@ impl Session {
                             self.revision += 1;
                         }
                         None => self.refresh_from(&previous_doc, matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")),
+                    }
+                    // Undo and redo put back the names with the design.
+                    if matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") || self.replacements != replacements {
+                        self.renote_patterns();
+                    } else if !render_only && !display_only && !is_save {
+                        self.settle_pattern_names();
                     }
                     // Now that `self.model` holds its new states, drop any kept step evaluation
                     // whose unshared footprint exceeds the byte budget (#29271).
@@ -6758,6 +6776,7 @@ impl Session {
             // large design (the rover, evaluated ahead) for no change in what it pins.
             made_bodies: MadeBodies::new(),
             names_pinned: None,
+            noted_patterns: self.noted_patterns.clone(),
             occurrence_visibility_cache: Default::default(),
             opacity_cache: Default::default(),
             opacity_base: self.visibility.opacity.clone(),
@@ -7041,6 +7060,7 @@ impl Session {
             hold_after_body_move: std::collections::BTreeSet::new(),
             made_bodies: MadeBodies::new(),
             names_pinned: None,
+            noted_patterns: Default::default(),
             occurrence_visibility_cache: Default::default(),
             opacity_cache: Default::default(),
             opacity_base: Default::default(),
@@ -7988,6 +8008,7 @@ impl Session {
         self.kept_sketches = computed.kept_sketches;
         merge_view(&mut self.visibility, &start, own);
         self.sketch_finish_pending = computed.sketch_finish_pending;
+        self.noted_patterns = computed.noted_patterns;
         self.sketch_by_person = computed.sketch_by_person;
         self.prepared_edit_source = computed.prepared_edit_source;
         self.prepared_edit_intent = computed.prepared_edit_intent;

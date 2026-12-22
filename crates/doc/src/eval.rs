@@ -26377,54 +26377,6 @@ pub fn pattern_marker_info_within(
     Ok(crate::PatternMarkerInfo { groups, markers, unavailable_members })
 }
 
-/// The pieces a pattern's Join left, by the copies in them ([`pattern_piece_places`]).
-pub struct PatternPieces {
-    /// The copies' addresses: only patterns with the same ones have the same copy in a place.
-    pub copies: Vec<PatternAddress>,
-    /// For each piece, the places of the copies in it.
-    pub pieces: Vec<Vec<usize>>,
-    /// The pieces' names.
-    pub names: Vec<String>,
-    /// The body copied from, after which copies without a name are numbered.
-    pub source: String,
-}
-
-/// For each piece the Join of pattern `id` left in `after` (its bodies, in order), the places of the
-/// copies in it: by the copies' centres, as the markers show them, on the model `before` it. `None`
-/// unless each copy made is clearly in one piece or in the body copied from, and each piece has one.
-pub fn pattern_piece_places(doc: &Document, before: &ModelState, after: &ModelState, id: u64) -> Option<PatternPieces> {
-    let f = doc.feature(id)?;
-    let FeatureKind::Pattern { pattern, features, bodies, placements, join: true, .. } = &f.kind else { return None };
-    let info = pattern_marker_info_within(doc, before, f.component, pattern, features, bodies, placements, doc.feature_index(id)).ok()?;
-    let made: Vec<usize> = match after.pattern_body_layout(id) {
-        Some(layout) if layout.copies_per_source == info.groups.len() => layout.made_slots.clone(),
-        Some(_) => return None,
-        None => (0..info.groups.len()).collect(),
-    };
-    let bounded = |b: &ModelBody| b.body.exact_bounds().ok().map(|bounds| bounds.inflated(1e-6));
-    let pieces: Vec<_> = after.bodies.iter().filter(|b| b.feature == id).map(|b| Some((b, bounded(b)?))).collect::<Option<_>>()?;
-    let source = |b: &&ModelBody| features.iter().any(|g| g.0 == b.feature) || bodies.iter().any(|n| *n == b.name);
-    let sources: Vec<_> = after.bodies.iter().filter(source).map(|b| Some((b, bounded(b)?))).collect::<Option<_>>()?;
-    let mut places = vec![Vec::new(); pieces.len()];
-    for place in made {
-        // Copy 1 is the original, so the copy in place 0 is number 2.
-        let marker = info.markers.iter().find(|m| m.slot == place.saturating_add(2))?;
-        let centre = (marker.positions[0] + marker.positions[1]) * 0.5;
-        let mut near: Vec<_> = pieces.iter().chain(&sources).enumerate().filter(|(_, (_, bounds))| bounds.contains(centre)).collect();
-        if near.len() > 1 {
-            near.retain(|(_, (b, _))| b.body.classify_point(centre).is_ok_and(|class| class == kernel::PointClass::Inside));
-        }
-        let [(k, _)] = near.as_slice() else { return None };
-        if let Some(piece) = places.get_mut(*k) {
-            piece.push(place);
-        }
-    }
-    let copies = info.groups.iter().map(|group| group.address.clone()).collect();
-    let names = pieces.iter().map(|(b, _)| b.name.clone()).collect();
-    let source = sources.first()?.0.name.clone();
-    places.iter().all(|piece| !piece.is_empty()).then_some(PatternPieces { copies, pieces: places, names, source })
-}
-
 fn pattern_source_bounds(
     doc: &Document,
     st: &ModelState,

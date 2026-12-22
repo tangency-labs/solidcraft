@@ -496,3 +496,82 @@ fn the_moves_of_two_pieces_whose_names_are_stored_in_order_stay_with_their_copie
         }
     }
 }
+
+/// Six plates 100 apart, each copy moved up by ten times its number. However the pattern is changed
+/// (its count with its skips, `timeline.edit`, a parameter, or a longer plate), each move is on a
+/// piece with its own copy, or on what is left of the piece it was on, or fails and says which body
+/// it misses.
+#[test]
+fn moves_stay_with_their_copies_whichever_command_changes_the_pattern() {
+    let row = |count: u32, skip: &[u32], spacing: &str| json!({"features": ["PlateBox"], "dir1": [1, 0, 0], "count1": count, "spacing1": spacing, "join": true, "skip": skip, "name": "Row"});
+    let start = |skip: &[u32]| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "sp", "expression": "100 mm"}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "name": "PlateBox", "body_name": "Plate"}));
+        run(&mut s, "solid.pattern.rectangular", row(6, skip, "sp"));
+        for (name, x, _) in pieces(&mut s).into_iter().skip(1) {
+            run(&mut s, "solid.move", json!({"bodies": [name], "translate": [0, 0, (x / 100 + 1) * 10], "name": format!("Lift {}", x / 100 + 1)}));
+        }
+        s
+    };
+    // The bodies moved up: both ends along x, and height.
+    let up = |s: &mut Session| -> Vec<(i64, i64, i64)> {
+        let m = run(s, "inspect.measure", json!({}));
+        let at = |b: &Value, end: &str, axis: usize| b["bbox"][end][axis].as_f64().unwrap().round() as i64;
+        let mut all: Vec<_> =
+            m["bodies"].as_array().unwrap().iter().map(|b| (at(b, "min", 0), at(b, "max", 0), at(b, "min", 2))).filter(|b| b.2 != 0).collect();
+        all.sort_unstable();
+        all
+    };
+    // The moves that failed; each names the body it misses.
+    let lost = |s: &Session| -> Vec<String> {
+        let lifts = s.doc.features.iter().filter(|f| f.name.starts_with("Lift"));
+        let failed = lifts.filter_map(|f| s.model.result(f.id).unwrap().error.as_ref().map(|e| (f.name.clone(), e.to_string())));
+        failed.map(|(name, e)| if e.contains("unknown body `Plate (") { name } else { panic!("{name}: {e}") }).collect()
+    };
+    let redefine = |s: &mut Session, count: u32, skip: &[u32], spacing: &str| {
+        run(s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": row(count, skip, spacing)}));
+    };
+    let lifts = |copies: &[u32]| copies.iter().map(|k| format!("Lift {k}")).collect::<Vec<_>>();
+
+    // Two more copies, others skipped, and 40 apart: copy 4 alone, and copies 6 to 8.
+    let mut s = start(&[2]);
+    assert_eq!(up(&mut s), [(200, 240, 30), (300, 340, 40), (400, 440, 50), (500, 540, 60)]);
+    redefine(&mut s, 8, &[3, 5], "40 mm");
+    assert_eq!((up(&mut s), lost(&s)), (vec![(120, 160, 40), (200, 320, 60)], lifts(&[3, 5])), "count 8");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((up(&mut s).len(), lost(&s).len()), (4, 0), "undone");
+
+    // The same with the count as it was, by `timeline.edit`.
+    let mut s = start(&[2]);
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.skip": [3, 5], "pattern.spacing1": "40 mm"}}));
+    assert_eq!((up(&mut s), lost(&s)), (vec![(120, 160, 40), (200, 240, 60)], lifts(&[3, 5])), "timeline.edit");
+
+    // Fewer copies, and as many as before again.
+    let mut s = start(&[2]);
+    redefine(&mut s, 4, &[2], "sp");
+    assert_eq!((up(&mut s), lost(&s)), (vec![(200, 240, 30), (300, 340, 40)], lifts(&[5, 6])), "count 4");
+    redefine(&mut s, 6, &[2], "sp");
+    assert_eq!((up(&mut s).len(), lost(&s).len()), (4, 0), "count 6 again");
+
+    // Together by the parameter: copies 5 and 6 are one piece, moved with copy 5. With copy 5
+    // skipped too, its move stays on what is left of the piece; copy 4 never had one.
+    let mut s = start(&[2, 4]);
+    run(&mut s, "parameters.change", json!({"name": "sp", "expression": "40 mm"}));
+    assert_eq!((up(&mut s), lost(&s)), (vec![(80, 120, 30), (160, 240, 50)], lifts(&[6])), "together");
+    redefine(&mut s, 6, &[3, 5], "sp");
+    assert_eq!((up(&mut s), lost(&s)), (vec![(200, 240, 50)], lifts(&[3, 6])), "copies 3 and 5 skipped");
+
+    // Together and apart again, by the parameter and by the length of the plate.
+    for (command, there, back) in [
+        ("parameters.change", json!({"name": "sp", "expression": "40 mm"}), json!({"name": "sp", "expression": "100 mm"})),
+        ("timeline.edit", json!({"feature": "PlateBox", "set": {"length": "100"}}), json!({"feature": "PlateBox", "set": {"length": "40"}})),
+    ] {
+        let mut s = start(&[2, 5]);
+        let apart = up(&mut s);
+        run(&mut s, command, there);
+        assert_eq!((up(&mut s).iter().map(|b| b.2).collect::<Vec<_>>(), lost(&s)), (vec![30, 60], lifts(&[4])), "{command}: copies 3 and 4 are one");
+        run(&mut s, command, back);
+        assert_eq!((up(&mut s), lost(&s)), (apart, vec![]), "{command}: apart again");
+    }
+}
