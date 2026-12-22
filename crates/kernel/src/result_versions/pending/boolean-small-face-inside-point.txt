@@ -1,0 +1,1 @@
+boolean: a merge places a face far smaller than its surface's domain by a point inside it, where the face was passed over (#24284)

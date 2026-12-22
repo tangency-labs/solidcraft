@@ -1581,21 +1581,22 @@ fn line_at(lo: f64, hi: f64, line: u32) -> f64 {
     (1.0 - param) * lo + param * hi
 }
 
-/// The extent [`interior_line_points`] spaces its lines over: the face's UV `domain`, or
-/// `trims`, a box whose every side holds a point of the face's trims ([`trim_points_box`]),
+/// The extent [`interior_line_points`] spaces its lines over, and the number of the first line
+/// it lays ([`line_at`]): the face's UV `domain`, from line 0 as upstream, or `trims`, a box whose every side holds a point of the face's trims ([`trim_points_box`]),
 /// when the domain's lines could all miss the face (not upstream, solidcraft#24284). A domain
 /// reaches past the trims by any amount: a cut leaves each piece the domain of the face it cut,
 /// and a surface built long and cut back keeps the long one.
 ///
 /// The interior of a face is one connected region, and its trims bound it. So an iso-parameter
 /// line between two points of the trims (in the parameter it holds constant) has the interior
-/// on both its sides, and meets it. The lines spaced over `trims`, but the first, all lie so.
-/// The domain's are kept, and with them the point found, when one of them does too, at least
-/// as far inside `trims` as those.
+/// on both its sides, and meets it. The lines spaced over `trims` all lie so but line 0, which
+/// may only touch the trims and is not laid. The domain's are kept, and with them the point
+/// found, when one of them lies so too, at least as far inside `trims` as line 1.
 ///
-/// (A face across its surface's seam with no seam edge is not one region in UV. Its trims lie
-/// at both ends of the domain, so its lines are the domain's.)
-fn line_spacing(domain: &Extent2d, trims: &Extent2d) -> Extent2d {
+/// This holds for a closed surface with no seam edge as well, where the interior may be the
+/// outside of the trims (a ball but for a hole): every line runs across the whole domain, so
+/// it meets the interior on the far side of the trims it crosses.
+fn line_spacing(domain: &Extent2d, trims: &Extent2d) -> (Extent2d, u32) {
     let meets = |[lo, hi]: [f64; 2], [first, last]: [f64; 2]| {
         let inside = line_at(first, last, 1)..=line_at(first, last, INTERIOR_LINES);
         (0..INTERIOR_LINES).any(|line| inside.contains(&line_at(lo, hi, line)))
@@ -1605,9 +1606,9 @@ fn line_spacing(domain: &Extent2d, trims: &Extent2d) -> Extent2d {
         |e: &Extent2d| [e.v_min(), e.v_max()],
     );
     if meets(v(domain), v(trims)) || meets(u(domain), u(trims)) {
-        *domain
+        (*domain, 0)
     } else {
-        *trims
+        (*trims, 1)
     }
 }
 
@@ -1615,8 +1616,9 @@ fn line_spacing(domain: &Extent2d, trims: &Extent2d) -> Extent2d {
 /// `domain`. Every side of it holds a point of the trims (or of `domain`). The boxes that hold
 /// the whole trims ([`super::p1::certified_uv_trim_domain`]) do not promise that: their sides
 /// may lie past the trims, where a line misses the face. `None` without trims to read: a face
-/// without edges, or one whose missing trims are not made here (in a Boolean,
-/// [`note_face_surface_cache`] leaves them to the classification).
+/// without edges, one with a trim that cannot be evaluated, or one whose missing trims are not
+/// made here (in a Boolean, or with a cache stored before, [`note_face_surface_cache`] leaves
+/// them to the classification).
 fn trim_points_box(
     k: &Kernel,
     b: &mut Brep,
@@ -1641,8 +1643,7 @@ fn trim_points_box(
                 match trim.evaluate_point(k, over.evaluate(at)) {
                     Ok(p) => points.add_point(Point2::new(p.x, p.y)),
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    // left out: the box is of the points there are
-                    Err(_) => {}
+                    Err(_) => return Ok(None),
                 }
             }
         }
@@ -1691,8 +1692,8 @@ fn interior_line_points(
     }
 
     // the lines' positions; each line runs across the whole domain
-    let spacing =
-        trim_points_box(k, b, f, &uv_dom)?.map_or(uv_dom, |trims| line_spacing(&uv_dom, &trims));
+    let (spacing, first_line) = trim_points_box(k, b, f, &uv_dom)?
+        .map_or((uv_dom, 0), |trims| line_spacing(&uv_dom, &trims));
 
     let mut classification: CurveClassification<UvLineHandle> = CurveClassification::new(k);
     let mut uv_objects = UvLineObjects::new(b, f);
@@ -1700,7 +1701,7 @@ fn interior_line_points(
 
     // first for constant U then V isoparameter lines
     for ii in 0..2 {
-        for jj in 0..INTERIOR_LINES {
+        for jj in first_line..first_line + INTERIOR_LINES {
             let (start, end) = if ii == 0 {
                 // constant V
                 let v = line_at(spacing.v_min(), spacing.v_max(), jj);
@@ -6065,8 +6066,8 @@ mod tests {
         let own = |u: [f64; 2], v: [f64; 2]| {
             let trims = Extent2d::from_bounds(u[0], v[0], u[1], v[1]);
             let spacing = line_spacing(&domain, &trims);
-            assert!(spacing == domain || spacing == trims, "{spacing:?}");
-            spacing == trims
+            assert!([(domain, 0), (trims, 1)].contains(&spacing), "{spacing:?}");
+            spacing == (trims, 1)
         };
         // between two of the domain's lines, both ways
         assert!(own([3.1, 3.9], [5.1, 5.9]));
@@ -6205,6 +6206,52 @@ mod tests {
             let ends = crate::topology::edge::vertices(&b, e, None).unwrap();
             ends.len() == 2 && raised.iter().all(|&v| ends.contains(&Some(v)))
         }));
+    }
+
+    /// The top of a post 0.4 square with a hole of radius 0.1 through its middle, cut out of a
+    /// block 21 square whose top's domain it keeps (#24284): it lies from 10.3 to 10.7 both
+    /// ways, between the domain's lines, 1 apart from the block's side. The first line over its
+    /// trims lies 1/21 of the way across, short of the hole, and the point 45 % along it, in
+    /// place and on the snapshot.
+    #[test]
+    fn a_small_holed_face_of_a_large_domain_has_an_internal_point() {
+        use crate::boolean::api_brep::{boolean_difference, boolean_intersection};
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 21.0, 21.0, 10.0).unwrap();
+        let post = create_box(&mut k, Point3::new(10.3, 10.3, -1.0), 0.4, 0.4, 12.0).unwrap();
+        let pin = create_cylinder(&mut k, Point3::new(10.5, 10.5, -2.0), 0.1, 14.0).unwrap();
+        let post = boolean_difference(&mut k, post, pin).unwrap();
+        let mut b = boolean_intersection(&mut k, block, post).unwrap();
+        let top = *b
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                crate::topology::face::p4::vertices(&b, f, None, false, None)
+                    .unwrap()
+                    .iter()
+                    .all(|&v| (b.vertex(v).unwrap().point.z - 10.0).abs() < 1e-9)
+            })
+            .unwrap();
+        let domain = uv_domain(&b, top).unwrap();
+        assert!(
+            (domain.u_max() - domain.u_min()).min(domain.v_max() - domain.v_min()) > 20.0,
+            "the block's domain: {domain:?}"
+        );
+        let there = |p: Point3| {
+            let across = [p.x, p.y].map(|x| {
+                let share = (x - 10.3) / 0.4;
+                share.min(1.0 - share)
+            });
+            let (low, high) = (across[0].min(across[1]), across[0].max(across[1]));
+            (p.z - 10.0).abs() < 1e-9
+                && (low - 1.0 / 21.0).abs() < 1e-6
+                && (high - 0.45).abs() < 1e-6
+        };
+        let snap = calculate_an_internal_point_snapshot(&k, &b, top).unwrap();
+        assert!(there(snap), "{snap:?}");
+        let p = calculate_an_internal_point(&k, &mut b, top).unwrap();
+        assert!(there(p), "{p:?}");
     }
 
     /// A whole ball's first constant-V line is its pole row, one point, on which the

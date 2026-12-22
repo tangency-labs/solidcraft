@@ -1,0 +1,1 @@
+blend: a blend with a face far smaller than its surface's domain finds a point inside it, where it was refused or the face was passed over (#24284)

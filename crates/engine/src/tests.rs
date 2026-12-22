@@ -2302,6 +2302,7 @@ mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
 mod rounded_loft_face;
+mod small_piece_saved;
 mod sphere_lens;
 mod spiral_join;
 mod step_ball_blind_hole_saved;

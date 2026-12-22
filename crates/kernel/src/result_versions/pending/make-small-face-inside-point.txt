@@ -1,0 +1,1 @@
+make: a sweep mitre that leaves a face far smaller than the wall it was cut from builds where it was refused (#24284)

@@ -77,6 +77,41 @@ fn a_small_corner_trims_off_a_plain_sheet() {
     }
 }
 
+/// A kept corner (legs 1 up the left edge and tan 15° along the top) worked on again: the level
+/// plane 0.1 below its top cuts off a strip from tan 15° wide to 0.9·tan 15°, 0.095·tan 15° in area.
+/// Untrim gives a corner of legs 0.1 and 0.1·tan 15° its whole rectangle, 0.01·tan 15°.
+#[test]
+fn a_small_corner_kept_trims_and_untrims_again() {
+    let corner = trim(&flat(0.0), &slope(2.0, 9.0), Vec3::new(2.0 + 0.3 * tan15(), 0.0, 9.9)).unwrap();
+    assert!((area(&corner) - tan15() / 2.0).abs() < 1e-9, "{}", area(&corner));
+    let strip = trim(&corner, &level(9.9), Vec3::new(2.0 + 0.3 * tan15(), 0.0, 9.95)).unwrap();
+    assert!((area(&strip) - 0.095 * tan15()).abs() < 1e-9, "{}", area(&strip));
+    let small = trim(&flat(0.0), &slope(2.0, 9.9), Vec3::new(2.0 + 0.03 * tan15(), 0.0, 9.99)).unwrap();
+    let whole = untrim(&small, 0, UntrimHoles::All, true, false).unwrap();
+    assert!((area(&whole) - 0.01 * tan15()).abs() < 1e-8, "{}", area(&whole));
+    assert_eq!((whole.face_count(), whole.edge_count()), (1, 4));
+}
+
+/// Split Face 0.1 from a corner of a box's top (18 × 10), by the upright plane at 45° through both
+/// sides: the two pieces are told apart by the side of the plane they lie on, and measure 0.005
+/// and 180 − 0.005.
+#[test]
+fn a_small_piece_of_a_split_face_is_told_by_its_side() {
+    let r =
+        Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(18.0, 0.0), Vec2::new(18.0, 10.0), Vec2::new(0.0, 10.0)]), holes: vec![] };
+    let block = extrude(&Plane::XY, &[r], 0.0, 10.0).unwrap().pop().unwrap();
+    let top = block.face_at(Vec3::new(9.0, 5.0, 10.0), 1e-6).unwrap();
+    let along = Vec3::new(FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0);
+    let tool = SplitTool::Plane(Plane { origin: Vec3::new(17.9, 0.0, 10.0), x: along, y: Vec3::new(0.0, 0.0, 1.0) });
+    let (split, from) = split_faces_with_map(&block, &[top], &tool).unwrap();
+    let small = split.face_at(Vec3::new(17.97, 0.03, 10.0), 1e-6).unwrap();
+    let large = split.face_at(Vec3::new(9.0, 5.0, 10.0), 1e-6).unwrap();
+    assert_ne!(small, large);
+    assert_eq!((from[small], from[large]), (top, top));
+    let sides = split_piece_sides(&split, &[small, large], &tool).unwrap();
+    assert_eq!(sides.sides, [vec![Some(true)], vec![Some(false)]]);
+}
+
 /// The same corner on a sheet extended from z = 2 down to z = −300, up to a plane, a face and a
 /// body, 18 · 310; and extended again, its left edge up to the plane x = −400, 420 · 310, the
 /// corner then the one that edge reached.
@@ -182,6 +217,6 @@ fn a_small_corner_trims_off_a_spline_sheet() {
         let whole = height * length(10.0);
         assert!((area(&sheet) - whole).abs() < 1e-8 * whole, "{what}: {} vs {whole}", area(&sheet));
         let rest = trim(&sheet, &cut, middle).unwrap_or_else(|e| panic!("{what}: {e}"));
-        assert!((area(&rest) - (area(&sheet) - corner)).abs() < 1e-5, "{what}: {} vs {}", area(&rest), whole - corner);
+        assert!((area(&rest) - (area(&sheet) - corner)).abs() < 1e-5, "{what}: {} vs {}", area(&rest), area(&sheet) - corner);
     }
 }
