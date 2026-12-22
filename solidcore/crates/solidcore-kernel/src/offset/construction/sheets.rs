@@ -4242,6 +4242,25 @@ pub fn certify_regular_on(
     certify_regular_counted(k, s, d, uv_box, face, least, &mut 0)
 }
 
+/// [`certify_regular_on`] (over the whole box where `face` is `None`) with its whole budget spent before it gives up: it goes on past a
+/// point where the normal vanishes (#3767), so it names a fold elsewhere on the face that
+/// [`certify_regular_on`] leaves unnamed there. Seconds, not milliseconds, on such a face: for
+/// a caller whose answer turns on whether the face folds (solidcraft#36479).
+///
+/// # Errors
+///
+/// Those of [`certify_regular`].
+pub fn certify_regular_in_full(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+    face: Option<&dyn FaceRegion>,
+) -> Result<Regularity> {
+    let face = face.unwrap_or(&WholeBox);
+    certify_regular_giving_up(k, s, d, uv_box, face, None, &mut 0, usize::MAX)
+}
+
 /// [`certify_regular_on`], adding to `examined` each box it searches: the tests bound with it
 /// the work spent next to a point the parameters cannot split.
 fn certify_regular_counted(
@@ -4252,6 +4271,25 @@ fn certify_regular_counted(
     face: &dyn FaceRegion,
     least: Option<LeastWall>,
     examined: &mut usize,
+) -> Result<Regularity> {
+    certify_regular_giving_up(k, s, d, uv_box, face, least, examined, MAX_FEW_STEP_BOXES)
+}
+
+/// [`certify_regular_counted`], giving up after `few_step_boxes` boxes a few steps of the
+/// parameters across once a box is left uncertified.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "certify_regular_on's six, the count and the cap"
+)]
+fn certify_regular_giving_up(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+    face: &dyn FaceRegion,
+    least: Option<LeastWall>,
+    examined: &mut usize,
+    few_step_boxes: usize,
 ) -> Result<Regularity> {
     let b = Binomials::new();
     let keep = face.needs_reach();
@@ -4365,12 +4403,12 @@ fn certify_regular_counted(
         // the normal vanishes, every box for thousands of steps of the parameters about it is too
         // small for its forms to part the normal's length from zero, and none proves a fold: split
         // down to single steps they spent the whole budget, 2-7 s a proof. Once a narrow patch's
-        // worth of boxes a few steps across ([`MAX_FEW_STEP_BOXES`]) has been searched with
+        // worth of boxes a few steps across (`few_step_boxes`) has been searched with
         // nothing found, the search is making no progress, and its answer is the one a spent
         // budget gives.
         if unsplittable && within_few_steps(range) {
             few_steps_searched += 1;
-            if few_steps_searched > MAX_FEW_STEP_BOXES {
+            if few_steps_searched > few_step_boxes {
                 return Ok(Regularity::NotCertified);
             }
         }
@@ -6599,6 +6637,45 @@ mod tests {
                 "d {d}: {examined} boxes examined"
             );
         }
+    }
+
+    /// solidcraft#36479: the patch above with one control point lifted, so that it is curved and
+    /// an offset past its radius folds away from the corner where its normal vanishes. Where the
+    /// short search gives up at that corner first, the search in full still names the fold; and
+    /// it never answers less than the short one.
+    #[test]
+    fn a_fold_past_a_vanishing_normal_is_named_by_the_search_in_full() {
+        let square = [0.0, 0.0, 1.0];
+        let linear = [0.0, 0.5, 1.0];
+        let knots = vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+        let k = Kernel::default();
+        let mut only_in_full = 0;
+        for lifted in [(0, 2), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)] {
+            let net = (0..3)
+                .map(|i| {
+                    (0..3)
+                        .map(|j| {
+                            let z = if (i, j) == lifted { 1.0 } else { 0.0 };
+                            let x = square[i] - square[j];
+                            CPoint::new(x, 2.0 * linear[i] * linear[j], z, 1.0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let patch = Nurb::new(net, 2, 2, knots.clone(), knots.clone()).unwrap();
+            for d in [0.5, -0.5, 3.0, -3.0] {
+                let short = certify_regular(&k, &patch, d, None).unwrap();
+                let full = certify_regular_in_full(&k, &patch, d, None, None).unwrap();
+                println!("{lifted:?} d {d}: {short:?}, in full {full:?}");
+                let folds = |r: &Regularity| matches!(r, Regularity::Folds { .. });
+                match short {
+                    Regularity::NotCertified => only_in_full += usize::from(folds(&full)),
+                    Regularity::Folds { .. } => assert!(folds(&full), "{lifted:?} d {d}: {full:?}"),
+                    Regularity::Regular => assert_eq!(full, Regularity::Regular),
+                }
+            }
+        }
+        assert!(only_in_full > 0, "the short search named every fold");
     }
 
     /// #3447 review (bherbruck): a patch one parameter step wide in v whose offset is regular

@@ -358,8 +358,20 @@ pub(crate) fn feature_wall_room(
     wall_room(k, b, open, wall, false, None, Margin::wall_fraction)
 }
 
-/// Whether taking the feature `feature` off `b` leaves a wall under it thicker than asked
-/// (solidcraft#36479): `base` is `b` without the feature, closed by the faces `caps` over its
+/// A wall a shell left thicker than asked, under a feature it kept solid
+/// ([`thicker_under_a_cap`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThickWall {
+    /// The point of the hollow's wall where the wall was measured.
+    pub at: Point3,
+    /// The point of the feature nearest to it.
+    pub outside: Point3,
+    /// How far apart the hollow and the outside of the body are there.
+    pub thickness: f64,
+}
+
+/// Where taking the feature `feature` off `b` leaves the wall under it thickest, when that is
+/// thicker than asked, `None` when no such place is found (solidcraft#36479): `base` is `b` without the feature, closed by the faces `caps` over its
 /// footprint. The hollow of `base` ends `wall` under a cap, as if the outside were there. That
 /// is the hollow of `b` only under a footprint no wider than two walls, where the walls of the
 /// feature's own sides meet. Under a wider one the hollow rises into the feature.
@@ -369,8 +381,9 @@ pub(crate) fn feature_wall_room(
 /// under it farther than the wall from every face of `b`: the hollow of `b` reaches past the
 /// hollow of `base` there. "Farther" is by the larger of [`RESOLUTION`] tolerances and a
 /// thousandth of the wall, as in [`feature_wall_room`]. The points are samples of the caps,
-/// each moved along its cap away from the nearest of those faces. A search, not a proof:
-/// `false` is no claim.
+/// each moved along its cap away from the nearest of those faces, and the thickest place met
+/// is the one given. A search, not a proof: `None` is no claim, and the wall can be thicker
+/// still elsewhere.
 ///
 /// # Errors
 /// Those of the classifications, evaluations and closest-point solves but operation failures,
@@ -382,13 +395,18 @@ pub(crate) fn thicker_under_a_cap(
     base: &Brep,
     caps: &[FaceId],
     wall: f64,
-) -> Result<bool> {
+) -> Result<Option<ThickWall>> {
     let tol = b.tolerance();
     let past = Margin::wall_fraction(wall, tol).found;
-    let (mut all, mut rest) = (FaceSet::new(), FaceSet::new());
+    let (mut own, mut rest) = (FaceSet::new(), FaceSet::new());
     for f in brep_p1::faces(b, None)? {
-        if !all.add(k, b, f)? || (!feature.contains(&f) && !rest.add(k, b, f)?) {
-            return Ok(false);
+        let set = if feature.contains(&f) {
+            &mut own
+        } else {
+            &mut rest
+        };
+        if !set.add(k, b, f)? {
+            return Ok(None);
         }
     }
     let mut samples: Vec<(Point3, Vec3, usize)> = Vec::new();
@@ -416,13 +434,24 @@ pub(crate) fn thicker_under_a_cap(
     let identity = query.effective_identity();
     let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
     let k: &Kernel = k;
+    let mut found: Option<ThickWall> = None;
     for (mut at, inward, _) in samples {
         k.check_cancelled(OP)?;
         let (mut d, mut rim) = rest.nearest(k, &objects, at)?;
         let mut stride = 0.9;
         for _ in 0..STEPS {
-            if d >= past && all.nearest(k, &objects, at + inward * wall)?.0 >= past {
-                return Ok(true);
+            if d >= past {
+                let under = at + inward * wall;
+                let (up, outside) = own.nearest(k, &objects, under)?;
+                let thickness = up.min(rest.nearest(k, &objects, under)?.0);
+                let thickest = found.map_or(past, |w| w.thickness);
+                if let Some(outside) = outside.filter(|_| thickness >= thickest) {
+                    found = Some(ThickWall {
+                        at: under,
+                        outside,
+                        thickness,
+                    });
+                }
             }
             let Some(from) = rim.filter(|_| d.is_finite()) else {
                 break;
@@ -444,7 +473,7 @@ pub(crate) fn thicker_under_a_cap(
             }
         }
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// [`shell_wall_room`] for a body its caller has proved a valid solid facing out

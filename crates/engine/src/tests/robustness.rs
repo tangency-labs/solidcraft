@@ -206,49 +206,85 @@ fn domed_plate(r: f64, h: f64, smooth: bool) -> Session {
     ]))
 }
 
-/// #36479: a dome on a plate stays solid in a shell of 3 only where its footprint is no wider
-/// than two walls. The widest circle in a half disc of radius `r` has radius `r / 2`: at 5.5
-/// that is 2.75, so the dome holds no cavity and the hollow is the plate's own, 54 x 54 x 14. At
-/// 8 it is 4 and at 20 it is 10: that hollow would leave the wall under the dome up to 8.5
-/// thick, so the shell is refused at the dome's face: with a smooth tip as in 0.69.0, whose
-/// offset is not certified, and with a pointed one, named by its point, which 0.69.0 built too
-/// thick.
+/// What the shell says of the wall under a dome of radius `r`, `h` high, its tip a point over the
+/// middle of the straight side (half a cone): that it is thicker than the 3 asked, at a point
+/// where it is exactly that thick. Checked against the cone: a point (x, y, -3) under it is the
+/// nearest of these from the outside: the slope, (3 + h (1 - ρ/r)) / √(1 + (h/r)²) with ρ its
+/// distance from the axis; the straight side's foot, √(y² + 9); the round rim, √((r - ρ)² + 9).
+fn says_the_wall_under_the_dome(warning: Option<&str>, r: f64, h: f64) {
+    let said = warning.unwrap_or_else(|| panic!("radius {r}, {h} high: nothing said"));
+    let (_, rest) = said.split_once("the wall under face ").unwrap_or_else(|| panic!("{said}"));
+    let (thick, rest) = rest.split_once(" is ").and_then(|(_, r)| r.split_once(" mm thick at (")).unwrap_or_else(|| panic!("{said}"));
+    let (at, rest) = rest.split_once(')').unwrap_or_else(|| panic!("{said}"));
+    assert!(rest.starts_with(", not 3 mm: that face cannot be moved in by 3 mm"), "{said}");
+    let thick: f64 = thick.parse().unwrap();
+    let at: Vec<f64> = at.split(", ").map(|v| v.parse().unwrap()).collect();
+    let (x, y, z) = (at[0], at[1], at[2]);
+    assert!((z + 3.0).abs() < 1e-9 && y > 0.0, "{said}");
+    let from_axis = x.hypot(y);
+    let slope = (3.0 + h * (1.0 - from_axis / r)) / (h / r).hypot(1.0);
+    let real = slope.min(y.hypot(3.0)).min((r - from_axis).hypot(3.0));
+    assert!((thick - real).abs() < 0.02 && thick > 3.01, "{said}: it is {real} thick there");
+}
+
+/// #36479: a dome on a plate stays solid in a shell of 3 with nothing said only where its
+/// footprint is no wider than two walls. The widest circle in a half disc of radius `r` has
+/// radius `r / 2`: at 5.5 that is 2.75, so the dome holds no cavity and the hollow is the plate's
+/// own, 54 x 54 x 14. At 8 it is 4 and at 20 it is 10: that hollow leaves the wall under the dome
+/// thicker than 3. With a smooth tip, whose offset is not certified, 0.69.0 refused the shell,
+/// and so does this one, at the dome's face. With a pointed tip 0.69.0 built it, so it still
+/// builds, the same hollow, and says where the wall is thicker and by how much.
 #[test]
-fn a_shell_leaves_a_dome_solid_only_where_it_is_no_wider_than_two_walls() {
+fn a_shell_leaves_a_wide_dome_solid_only_where_0_69_0_did_and_says_so() {
     for smooth in [true, false] {
-        for (r, h, solid) in [(2.5, 5.5, true), (5.5, 5.5, true), (8.0, 5.5, false), (20.0, 5.5, false), (20.0, 1.0, false)] {
+        for (r, h, wide) in [(2.5, 5.5, false), (5.5, 5.5, false), (8.0, 5.5, true), (20.0, 5.5, true), (20.0, 1.0, true)] {
             let mut s = domed_plate(r, h, smooth);
             let before = total_volume(&s);
             let made = s.execute("solid.shell", &json!({"faces": [], "thickness": 3, "body": "A"}));
             let case = format!("radius {r}, {h} high, smooth {smooth}");
-            if solid {
-                assert!(made.is_ok(), "{case}: {made:?}");
-                let hollow = before - total_volume(&s);
-                assert!((hollow - 54.0 * 54.0 * 14.0).abs() < 1e-6, "{case}: a hollow of {hollow}");
-            } else {
+            if wide && smooth {
                 let said = made.map(|v| v.to_string()).expect_err(&case).to_string();
-                let names =
-                    if smooth { "the offset is refused at face".to_owned() } else { format!("comes to a sharp crease or point at (-0, 0, {h})") };
-                assert!(said.contains(&names), "{case}: {said}");
+                assert!(said.contains("the offset is refused at face"), "{case}: {said}");
+                continue;
+            }
+            assert!(made.is_ok(), "{case}: {made:?}");
+            let hollow = before - total_volume(&s);
+            assert!((hollow - 54.0 * 54.0 * 14.0).abs() < 1e-6, "{case}: a hollow of {hollow}");
+            let warning = s.model.results.last().and_then(|r| r.warning.as_deref());
+            if wide {
+                says_the_wall_under_the_dome(warning, r, h);
+            } else {
+                assert_eq!(warning, None, "{case}");
             }
         }
     }
 }
 
 /// `shell-low-dome-pointed-0.69.0.sc`, saved by SolidCraft 0.69.0: that plate with the pointed
-/// dome of radius 20, 5.5 high, shelled 3. 0.69.0 left the dome solid, up to 8.5 thick
-/// (32327.917 mm³). The design opens showing the part it was saved with and keeps showing it,
-/// with the shell marked by the reason it no longer builds, the dome's point.
+/// dome of radius 20, 5.5 high, shelled 3. 0.69.0 left the dome solid and said nothing
+/// (32327.917 mm³). The design opens as saved, rebuilds to the same part, and says where the
+/// wall is thicker. So it does after a later edit, the plate made 4 thicker: the outside grows
+/// by 60 x 60 x 4 and the hollow by 54 x 54 x 4.
 #[test]
-fn a_shell_saved_by_0_69_0_with_a_wide_dome_left_solid_opens_as_saved() {
+fn a_shell_saved_by_0_69_0_with_a_wide_dome_left_solid_rebuilds_the_same_and_through_an_edit() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-low-dome-pointed-0.69.0.sc");
+    let saved = 32327.91730631626;
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path}));
-    assert!((total_volume(&s) - 32327.91730631626).abs() < 1e-6, "as saved: {}", total_volume(&s));
+    assert!((total_volume(&s) - saved).abs() < 1e-6, "as saved: {}", total_volume(&s));
+    let check = |s: &Session, volume: f64, when: &str| {
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{when}: {errors:?}");
+        assert!((total_volume(s) - volume).abs() < 1e-6, "{when}: {}", total_volume(s));
+        let warnings: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.as_deref()).collect();
+        assert_eq!(warnings.len(), 1, "{when}: {warnings:?}");
+        says_the_wall_under_the_dome(warnings.first().copied(), 20.0, 5.5);
+    };
     s.settle_recheck(true);
-    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
-    assert!(errors.len() == 1 && errors[0].contains("sharp crease or point at (-0, 0, 5.5)"), "{errors:?}");
-    assert!((total_volume(&s) - 32327.91730631626).abs() < 1e-6, "still shown: {}", total_volume(&s));
+    check(&s, saved, "rebuilt");
+    let plate = json!({"length": 60, "width": 60, "height": 24, "corner": [-30, -30, -24], "name": "A", "body_name": "A"});
+    run(&mut s, "timeline.redefine", json!({"feature": "A", "command": "solid.box", "params": plate}));
+    check(&s, saved + 60.0 * 60.0 * 4.0 - 54.0 * 54.0 * 4.0, "edited");
 }
 
 /// A shell thicker than a small chamfer can survive (#17130, robustness seeds 12 and 324): a

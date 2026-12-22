@@ -286,7 +286,14 @@ fn in_smlib_order(op: &str, faces: &[usize], order: &Order) -> Result<Vec<usize>
 }
 
 /// [`crate::shell`] through SMLib: walls of `thickness` inside, open at the selected faces.
+#[cfg(test)]
 pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
+    shell_with_walls(b, open, thickness).map(|(made, _)| made)
+}
+
+/// [`crate::shell`] through SMLib, with each place where a feature it left solid leaves the wall
+/// thicker than asked.
+pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ThickWall>)> {
     if !(thickness.is_finite() && thickness > 1e-6) {
         return Err(KernelError::Invalid("shell thickness must be positive".into()));
     }
@@ -301,15 +308,15 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     // alone (the plain call's contract), so this check is the one the result gets.
     let attempt = |t: f64| {
         crate::validation::validating(crate::Validation::EachStep, || {
-            let result = tagged.shell_faces(&opened, -t).map_err(|e| {
+            let (result, walls) = tagged.shell_faces_with_walls(&opened, -t).map_err(|e| {
                 *seen.borrow_mut() = Some(e.clone());
                 refused("shell", Some(t), e)
             })?;
-            finish_run("shell", b, &sb, order.clone(), result)
+            finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, walls))
         })
         .0
     };
-    let (r, h) = match attempt(thickness) {
+    let ((r, h), walls) = match attempt(thickness) {
         Ok(done) => done,
         Err(first) => {
             let code = crate::failure::code_for(&first);
@@ -341,7 +348,15 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
         }
     };
     let h = h.and_then(|h| with_offsets(&r, b, h, thickness));
-    Ok(r.with_checked_history(h, &record::counts(&[b])))
+    let point = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    let walls = walls.into_iter().map(|w| solidcraft_kernel_api::ThickWall {
+        face: b.nearest_face(point(w.outside)).map(|(_, face)| face),
+        at: point(w.at),
+        thickness: w.thickness,
+        asked: thickness,
+    });
+    let walls = walls.collect();
+    Ok((r.with_checked_history(h, &record::counts(&[b])), walls))
 }
 
 /// The largest wall a fold refusal names for a wall of `thickness`: the smallest radius the
