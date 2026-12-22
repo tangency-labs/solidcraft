@@ -1383,12 +1383,6 @@ fn add_zone(
         if far_line - near_line > 1e-12 { n + (f - n) * (across - near_line) / (far_line - near_line) } else { n }
     };
     let relieved = |r: &Relief| matches!(r, Relief::Notch | Relief::Outline | Relief::Tear { .. });
-    // A panel that runs on past an end by less than the bend relief's width keeps none of it in
-    // its band: left, it would lie against the zone's end, face on face.
-    let narrow = |r: &Relief, run_on: f64| match *r {
-        Relief::Slot { width, .. } | Relief::Obround { width, .. } => width > 0.0 && run_on < width + EDGE_TOL,
-        _ => false,
-    };
     for (panel, place, (u0, u1), line, depth, tail) in bands {
         // The band's ends run on past the panel wherever nothing of the panel lies beyond them
         // in the band: always for a trimmed tail, which goes the same way, and for a kept one
@@ -1397,6 +1391,17 @@ fn add_zone(
         // trip on.
         let reach = panel_reach(sheet, panel)?;
         let extent = if tail == Tail::Keep { band_extent(sheet, panel, place, frame, line, depth)? } else { None };
+        // A panel that runs on past an end by less than the bend relief's width keeps none of it in
+        // its band: left, it would lie against the zone's end, face on face. So does one whose side
+        // leans in, by where the relief ends inside it: the tip beyond the relief, held by nothing
+        // past it there, would be cut loose.
+        let run_on = |(lo, hi): (f64, f64), way: f64| if way < 0.0 { u0 - lo } else { hi - u1 };
+        let narrow = |relief: &Relief, way: f64| -> Result<bool, Refusal> {
+            let (Some(edge), Relief::Slot { width, depth: d } | Relief::Obround { width, depth: d }) = (extent, *relief) else { return Ok(false) };
+            let inside = band_extent(sheet, panel, place, frame, line - depth.signum() * d.max(0.0), 0.0)?;
+            Ok(width > 0.0 && [Some(edge), inside].into_iter().flatten().any(|x| run_on(x, way) < width + EDGE_TOL))
+        };
+        let narrow = (narrow(&bend.relief.0, -1.0)?, narrow(&bend.relief.1, 1.0)?);
         // At an end that follows the panels' outlines, the panel's side there bounds what the
         // zone takes: the band runs just past that side, square across, and no further, so that
         // whatever of the panel lies on beyond a gap (a notch in the edge) keeps its band.
@@ -1413,14 +1418,14 @@ fn add_zone(
             (Tail::Keep, Some((lo, hi))) => (
                 if let Some((x, y)) = sides.0 {
                     x.min(y)
-                } else if lo >= u0 - EDGE_TOL || relieved(&bend.relief.0) || narrow(&bend.relief.0, u0 - lo) {
+                } else if lo >= u0 - EDGE_TOL || relieved(&bend.relief.0) || narrow.0 {
                     u0 - reach
                 } else {
                     u0
                 },
                 if let Some((x, y)) = sides.1 {
                     x.max(y)
-                } else if hi <= u1 + EDGE_TOL || relieved(&bend.relief.1) || narrow(&bend.relief.1, hi - u1) {
+                } else if hi <= u1 + EDGE_TOL || relieved(&bend.relief.1) || narrow.1 {
                     u1 + reach
                 } else {
                     u1
@@ -1468,14 +1473,14 @@ fn add_zone(
         let Some((lo, hi)) = inner else { continue };
         let (other, beyond) = if depth > 0.0 { (joint.b.panel, far_line) } else { (joint.a.panel, near_line) };
         let across = panel_across(sheet, other, if depth > 0.0 { &joint.b } else { &joint.a })?;
-        for (relief, u, out_dir) in [(bend.relief.0, u0, -1.0), (bend.relief.1, u1, 1.0)] {
+        for (relief, u, out_dir, narrow) in [(bend.relief.0, u0, -1.0, narrow.0), (bend.relief.1, u1, 1.0, narrow.1)] {
             let (w, d, round) = match relief {
                 Relief::Slot { width, depth } => (width, depth, false),
                 Relief::Obround { width, depth } => (width, depth, true),
                 _ => continue,
             };
             let runs_on = if out_dir < 0.0 { lo < u - w - EDGE_TOL } else { hi > u + w + EDGE_TOL };
-            if !runs_on {
+            if !runs_on || narrow {
                 continue;
             }
             if !(w > 0.0) {

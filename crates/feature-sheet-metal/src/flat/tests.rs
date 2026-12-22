@@ -727,6 +727,31 @@ fn a_bend_relief_is_cut_where_the_base_runs_on_past_the_end() {
     assert!((sb.min.x - 80.0).abs() < 1e-9 && (sb.max.x - 82.0).abs() < 1e-9 && (sb.max.y - 5.0).abs() < 1e-9 && sb.min.y < 0.0, "{sb:?}");
 }
 
+/// The base's side leans in at 60 degrees from the corner (0, 0), so the base runs on past the bend's
+/// end by less at the relief's bottom, y = 5, where the side is at x = 5 / tan 60 = 2.887, than at its
+/// edge, y = 0. Where the bend starts at x = 4.5 no more than 1.613 of it is left there, less than the
+/// slot's 2: the slot would cut the corner's tip loose, so the band takes the tip and no slot is cut.
+/// Where it starts at x = 5, 2.113 is left there and holds the tip beside the slot.
+#[test]
+fn a_bend_relief_takes_the_tip_it_would_cut_loose() {
+    for (start, held) in [(4.5, false), (5.0, true)] {
+        let mut b = bend(FRAC_PI_2, Datum::Sharp, (start, 100.0));
+        b.relief = (Relief::Slot { width: 2.0, depth: 1.0 }, Relief::None);
+        let mut sheet = bracket(b);
+        let lean = 60.0 / 60f64.to_radians().det_tan();
+        let base = [(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (lean, 60.0)].map(|(x, y)| Vec2::new(x, y));
+        if let Some(p) = sheet.panels.first_mut() {
+            p.region = Region2 { outer: Loop2::polygon(&base), holes: Vec::new() };
+        }
+        let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap_or_default();
+        let band = dev.trims.iter().find(|t| t.panel == 0).map(|t| bounds(&t.region));
+        assert!(band.is_some_and(|b| (b.min.x < 0.0) != held && (b.max.y - 4.0).abs() < 1e-9), "from {start}: {band:?}");
+        let slots: Vec<Box2> = reliefs(&dev).into_iter().map(bounds).collect();
+        assert_eq!(slots.len(), usize::from(held), "from {start}: {slots:?}");
+        assert!(slots.iter().all(|s| (s.min.x - 3.0).abs() < 1e-9 && (s.max.x - 5.0).abs() < 1e-9), "from {start}: {slots:?}");
+    }
+}
+
 /// A torn end follows its plane tight all the way round the bend. At the corner of the floor of
 /// [`corner`], its first bend is torn against the plane halfway between the two walls (x + y =
 /// 100), from the floor's corner, where its metal touches the plane, to the wall's end, a gap of

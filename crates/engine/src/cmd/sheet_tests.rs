@@ -15090,6 +15090,57 @@ fn cut_into_bend_along_coplanar_end_wall_remains_refused() {
     assert!(!err.is_empty());
 }
 
+/// A plate in 1 mm sheet (R 1, K 0.5; a bend relief 1 wide and 0.5 deep) with a `deg` corner at the
+/// origin and square ones at the other end of its 100 long bottom edge, and a flange 20 high on that
+/// edge, set back `by` from the sharp corner.
+fn flange_short_of_a_sharp_corner(deg: f64, by: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "G", "thickness": "1 mm", "k_factor": 0.5, "bend_radius": "1 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [100, 80], [80.0 / deg.to_radians().det_tan(), 80]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 1]], "height": 20, "start_setback": format!("{by} mm")}));
+    assert!(no_errors_or_warnings(&s), "{deg} deg, {by}: {:?}", s.model.results);
+    s
+}
+
+/// A bend that stops short of a sharp corner leaves no loose tip of it beside its relief. The plate's
+/// tangent line is at y = R + T = 2 and the relief's bottom at y = 2.5, where the plate's side has
+/// come in 2.5/tan of the corner's angle: 1.443 at 60 degrees, 2.5 at 45. Where the relief's 1 mm and
+/// that are more than the set-back, the relief met the side and cut the corner's tip off as a piece of
+/// its own, a second outline in the flat.
+///
+/// By hand, over the plate past y = 2 (80 long, its side leaning) and over the flange's length L:
+/// (100·78 − (80² − 2²)/(2·tan))·T + L·(π/4·((R + T)² − R²) + (20 − (R + T)))·T. At 60 degrees and
+/// 3 mm the tip is held, and stays: 2·2 − 2²/(2·tan) = 2.845 beside the relief's 0.5 into the plate.
+#[test]
+fn a_bend_short_of_a_sharp_corner_leaves_no_loose_tip() {
+    let cases = [(60.0, 0.9, 0.0), (60.0, 1.02, 0.0), (60.0, 1.5, 0.0), (60.0, 2.4, 0.0), (45.0, 1.5, 0.0), (45.0, 3.4, 0.0), (60.0, 3.0, 1.0)];
+    for (deg, by, held) in cases {
+        let mut s = flange_short_of_a_sharp_corner(deg, by);
+        let tan = deg.to_radians().det_tan();
+        let tip = held * (4.0 - 4.0 / (2.0 * tan) - 0.5);
+        let want = 7800.0 - (6400.0 - 4.0) / (2.0 * tan) + tip + (100.0 - by) * (0.75 * PI + 18.0);
+        let got = exact_volume(&s);
+        assert!(rel(got, want) < 1e-9, "{deg} deg, {by}: {got}, not {want}");
+        let shells = s.model.state().bodies.first().map_or(0, |b| b.body.shell_count());
+        let outlines = flat(&mut s)["outline"].as_array().map(Vec::len);
+        assert_eq!((shells, outlines), (1, Some(1)), "{deg} deg, {by}");
+    }
+}
+
+/// A plate 0.69.1 saved with that tip loose says it came out differently when it opens.
+#[test]
+fn a_plate_saved_with_a_loose_tip_beside_its_relief_says_it_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loose-tip.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-relief-loose-tip-0.69.1.sc")).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(opened.to_string().contains("came out differently"), "{opened}");
+}
+
 #[test]
 fn symmetric_double_return_flanges_close_both_corners_across_positions_and_pick_order() {
     for (first_pos, second_pos) in [("inside", "inside"), ("outside", "inside"), ("material_outside", "inside"), ("outside", "outside")] {
