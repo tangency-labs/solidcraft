@@ -1379,6 +1379,23 @@ fn fillet_fitted(
 ) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>), kernel::KernelError> {
     #[cfg(test)]
     cost_tests::count(|c| c.blends += 1);
+    // A radius asked exactly may open a cavity into its round. A reduced round stops short of the
+    // cavity, and a tapered one is built as it was before a round could open one, so the features
+    // after it in a saved design find the cavity they were made on.
+    match fit {
+        crate::FilletFit::Exact => fillet_as_fitted(body, edges, r, fit, turn),
+        _ => kernel::with_voids_kept(|| fillet_as_fitted(body, edges, r, fit, turn)),
+    }
+}
+
+/// [`fillet_fitted`]'s work.
+fn fillet_as_fitted(
+    body: &kernel::Body,
+    edges: &[Vec3],
+    r: f64,
+    fit: crate::FilletFit,
+    turn: kernel::FilletTurn,
+) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>), kernel::KernelError> {
     match kernel::fillet_removing(body, edges, r, turn) {
         Ok((b, gone)) => Ok((b, None, gone)),
         // SMLib's refusal already computes the largest fitting radius from the cause's own
@@ -19047,7 +19064,8 @@ fn blend_raw(
             law_by_law(input, edges, start.0, &law, *tangent_chain, warning)?
         }
         FeatureKind::Fillet { fit: crate::FilletFit::Taper, .. } => {
-            let (b, tapers) = kernel::fillet_tapered(&mb.body, edges, r)?;
+            // No cavity opens into it, as in [`fillet_fitted`].
+            let (b, tapers) = kernel::with_voids_kept(|| kernel::fillet_tapered(&mb.body, edges, r))?;
             if let Some(note) = tapered_note(&tapers) {
                 append_warning(warning, note);
             }

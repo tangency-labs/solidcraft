@@ -1025,8 +1025,10 @@ pub struct Dialog {
     pub refused: Option<Refused>,
     /// Create Sketch opened by a sketch tool's shortcut: that tool starts once the sketch is open.
     pub then_start: Option<&'static str>,
-    /// Edges picked by hand in a Fillet or Chamfer dialog, before tangent-chain expansion.
+    /// Edges and faces picked in Fillet or Chamfer, before expanding chains or sheet corners.
     pub(crate) picked_edges: Vec<Sel>,
+    /// This dialog's selection mode only. The feature saves ordinary edge picks.
+    sheet_corners: bool,
     /// The saved edges of an edited Fillet or Chamfer that no longer exist, at the points they were
     /// picked at (#26245). They are not in `inputs[0]` and are never sent: the Edges list shows them
     /// first, in red, each removable, and OK asks to drop them before it applies.
@@ -1540,6 +1542,7 @@ impl Dialog {
             refused: None,
             then_start: None,
             picked_edges: Vec::new(),
+            sheet_corners: false,
             missing_edges: Vec::new(),
             chain_applied,
             other_objects: Default::default(),
@@ -3707,15 +3710,24 @@ impl Dialog {
         // print faces: a click on one takes it out, not the other pieces of its surface in.
         let sel = if measure { crate::viewport::measurement_selection(s, &sel) } else { sel };
         let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
+        let is_fillet = matches!(self.kind, Kind::Fillet { .. }) && self.active == 0;
         let single = if self.picks_whole() { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
         // Tangent chain: an edge brings the edges that continue it smoothly.
-        let picked = if chain { fillet_edges(s, &sel, true) } else { single.clone() };
+        let picked = if is_fillet
+            && self.sheet_corners
+            && let Some(corners) = sheet_face_corners(s, &sel)
+        {
+            corners
+        } else if chain {
+            fillet_edges(s, &sel, true)
+        } else {
+            single.clone()
+        };
         // Extrude and revolve take profiles of one sketch; both lofts take sections
         // from several sketches and must keep their pick order.
         if let Some(inp) = self.inputs.get_mut(self.active) {
             retain_profile_sketch(&self.kind, inp, &sel);
         }
-        let is_fillet = matches!(self.kind, Kind::Fillet { .. }) && self.active == 0;
         // A body picked into Target Bodies is a choice by hand.
         targets::stop_choosing(self);
         clear_hole_saved_targets(self, self.active);
@@ -3724,7 +3736,7 @@ impl Dialog {
         if is_fillet {
             self.chain_applied = chain;
             if picked.iter().all(|p| inp.items.iter().any(|x| selection::same_item(x, p))) {
-                self.picked_edges.retain(|x| !picked.iter().any(|p| selection::same_item(x, p)));
+                remove_fillet_picks(s, &mut self.picked_edges, &picked, self.sheet_corners);
             } else {
                 for p in single {
                     if !self.picked_edges.iter().any(|x| selection::same_item(x, &p)) {
@@ -3950,7 +3962,7 @@ impl Dialog {
                 if !self.picked_edges.iter().any(|y| selection::same_item(y, &x)) {
                     self.picked_edges.push(x.clone());
                 }
-                for y in fillet_edges(s, &x, chain) {
+                for y in fillet_picks(s, &x, chain, self.sheet_corners) {
                     if !inp.items.iter().any(|z| selection::same_item(z, &y)) {
                         inp.items.push(y);
                     }
@@ -4002,10 +4014,22 @@ impl Dialog {
         self.chain_applied = *chain;
         // Ticked or unticked here, the box decides over an edited feature's saved choice.
         self.extra.remove("tangent_chain");
+        self.rebuild_fillet_picks(s);
+    }
+
+    fn set_sheet_corners(&mut self, s: &Session, enabled: bool) {
+        if self.sheet_corners != enabled {
+            self.sheet_corners = enabled;
+            self.rebuild_fillet_picks(s);
+        }
+    }
+
+    fn rebuild_fillet_picks(&mut self, s: &Session) {
+        let Kind::Fillet { chain, .. } = &self.kind else { return };
         let Some(inp) = self.inputs.first_mut() else { return };
         let mut items = Vec::new();
         for pick in &self.picked_edges {
-            for x in fillet_edges(s, pick, *chain) {
+            for x in fillet_picks(s, pick, *chain, self.sheet_corners) {
                 if !items.iter().any(|y| selection::same_item(y, &x)) {
                     items.push(x);
                 }
@@ -4168,7 +4192,7 @@ impl Dialog {
             _ => {
                 inp.items.retain(|x| !gone.iter().any(|g| selection::same_item(x, g)));
                 if i == 0 {
-                    self.picked_edges.retain(|x| !gone.iter().any(|g| selection::same_item(x, g)));
+                    remove_fillet_picks(s, &mut self.picked_edges, &gone, self.sheet_corners);
                 }
             }
         }
@@ -4190,6 +4214,56 @@ impl Dialog {
             crate::dialogs_frame::prompt(self);
         }
         self.sync_thread(s);
+    }
+}
+
+/// A sheet panel stands for its free through-thickness corners only on request.
+#[cfg(feature = "solidcore")]
+fn sheet_face_corners(s: &Session, sel: &Sel) -> Option<Vec<Sel>> {
+    let Sel::Face { body, index, .. } = sel else { return None };
+    let state = s.model.state();
+    if state.surface_sheets.is_empty() {
+        return None;
+    }
+    let world = crate::open_meshing::session_world(s);
+    let placed = world.body(body)?;
+    let source = placed.source_name.as_deref().unwrap_or(&placed.name);
+    let sheet = state.surface_sheets.iter().find(|sheet| sheet.body == source)?;
+    let corners = sheet.panel_corner_edges(&placed.body, *index)?;
+    Some(corners.into_iter().map(|(index, point)| Sel::Edge { body: body.clone(), index, point }).collect())
+}
+
+#[cfg(not(feature = "solidcore"))]
+fn sheet_face_corners(_: &Session, _: &Sel) -> Option<Vec<Sel>> {
+    None
+}
+
+fn fillet_picks(s: &Session, sel: &Sel, chain: bool, sheet_corners: bool) -> Vec<Sel> {
+    if sheet_corners && let Some(corners) = sheet_face_corners(s, sel) {
+        return corners;
+    }
+    fillet_edges(s, sel, chain)
+}
+
+/// Keep a whole face pick reversible until one of its corners is removed. Then
+/// keep the remaining corners as individual picks, even across option changes.
+fn remove_fillet_picks(s: &Session, picks: &mut Vec<Sel>, gone: &[Sel], sheet_corners: bool) {
+    let removed = |x: &Sel| gone.iter().any(|g| selection::same_item(x, g));
+    let mut remaining = Vec::new();
+    picks.retain(|pick| {
+        if sheet_corners
+            && let Some(edges) = sheet_face_corners(s, pick)
+            && edges.iter().any(removed)
+        {
+            remaining.extend(edges.into_iter().filter(|edge| !removed(edge)));
+            return false;
+        }
+        !removed(pick)
+    });
+    for edge in remaining {
+        if !picks.iter().any(|x| selection::same_item(x, &edge)) {
+            picks.push(edge);
+        }
     }
 }
 
@@ -18813,6 +18887,147 @@ mod fillet_chain_pick_tests {
     use super::*;
     use crate::scenario::Harness;
     use cad_geom::det::DetMath;
+
+    fn plate() -> Harness {
+        let mut h = Harness::new();
+        h.app.run("sheet.manage_rules", json!({"name": "AL2", "thickness": "2 mm", "bend_radius": "2 mm", "active": true})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,60]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sheet.flange", json!({"sketch":"Base","body_name":"Plate"})).unwrap();
+        h.app.session.selection.clear();
+        h
+    }
+
+    fn face_at(h: &Harness, point: Vec3) -> Sel {
+        let index = h.app.session.model.state().body("Plate").unwrap().body.face_at(point, 1e-6).unwrap();
+        Sel::Face { body: "Plate".into(), index, point }
+    }
+
+    #[test]
+    fn sheet_face_keeps_boundary_selection_until_corners_are_requested() {
+        let mut h = plate();
+        let face = face_at(&h, Vec3::new(50., 30., 2.));
+        h.app.session.selection = vec![face.clone()];
+        for command in ["solid.fillet", "solid.chamfer"] {
+            let mut d = Dialog::for_command(&h.app, command).unwrap();
+            assert!(!d.sheet_corners);
+            assert_eq!(d.inputs[0].items.as_slice(), std::slice::from_ref(&face), "preselection");
+            d.pick(&h.app.session, face.clone());
+            assert!(d.inputs[0].items.is_empty());
+            d.pick(&h.app.session, face.clone());
+            assert_eq!(d.inputs[0].items.as_slice(), std::slice::from_ref(&face), "click");
+            d.take_box(&h.app.session, vec![face.clone()], false);
+            assert_eq!(d.inputs[0].items.as_slice(), std::slice::from_ref(&face), "marquee");
+            d.set_sheet_corners(&h.app.session, true);
+            assert_eq!(d.inputs[0].items.len(), 4);
+            d.set_sheet_corners(&h.app.session, false);
+            assert_eq!(d.inputs[0].items.as_slice(), std::slice::from_ref(&face));
+            d.set_sheet_corners(&h.app.session, true);
+            let first = d.inputs[0].items[0].clone();
+            d.remove_listed(&h.app.session, 0, 0, &first);
+            d.set_sheet_corners(&h.app.session, false);
+            assert_eq!(d.inputs[0].items.len(), 3);
+            assert!(d.inputs[0].items.iter().all(|x| matches!(x, Sel::Edge { .. }) && !selection::same_item(x, &first)));
+        }
+    }
+
+    #[test]
+    fn sheet_face_excludes_the_convex_corner_inside_a_converted_l_shaped_hole() {
+        let mut h = Harness::new();
+        h.app.run("sheet.manage_rules", json!({"name": "AL2", "thickness": "2 mm", "bend_radius": "2 mm", "active": true})).unwrap();
+        h.app.run("solid.box", json!({"length":100,"width":60,"height":2,"body_name":"Plate"})).unwrap();
+        // The hole turns inward at (30,20), making the material there convex.
+        for (length, width) in [(20, 10), (10, 20)] {
+            h.app
+                .run("solid.box", json!({"corner":[20,10,-1],"length":length,"width":width,"height":4,"operation":"cut","targets":["Plate"]}))
+                .unwrap();
+        }
+        h.app.run("sheet.convert", json!({"body":"Plate","face":[50,30,2]})).unwrap();
+        h.app.session.selection.clear();
+        let state = h.app.session.model.state();
+        let plate = &state.body("Plate").unwrap().body;
+        assert!(plate.face_at(Vec3::new(30., 25., 1.), 1e-6).is_some(), "the converted plate still has the inner wall");
+        for z in [0., 2.] {
+            let face = face_at(&h, Vec3::new(50., 30., z));
+            let mut d = Dialog::for_command(&h.app, "solid.chamfer").unwrap();
+            d.set_sheet_corners(&h.app.session, true);
+            d.pick(&h.app.session, face);
+            assert_eq!(d.inputs[0].items.len(), 4);
+            for (x, y) in [(0., 0.), (100., 0.), (100., 60.), (0., 60.)] {
+                assert!(d.inputs[0].items.iter().any(|item| matches!(item, Sel::Edge { point, .. } if point.dist(Vec3::new(x,y,1.)) < 1e-6)));
+            }
+        }
+    }
+
+    #[test]
+    fn sheet_face_picks_the_four_base_corners() {
+        for command in ["solid.fillet", "solid.chamfer"] {
+            let mut h = plate();
+            let top = face_at(&h, Vec3::new(50., 30., 2.));
+            let bottom = face_at(&h, Vec3::new(50., 30., 0.));
+            h.app.session.selection = vec![top.clone(), bottom.clone()];
+            let mut d = Dialog::for_command(&h.app, command).unwrap();
+            d.set_sheet_corners(&h.app.session, true);
+            assert_eq!(d.inputs[0].items.len(), 4, "both caps give the same corners");
+            for (x, y) in [(0., 0.), (100., 0.), (100., 60.), (0., 60.)] {
+                assert!(d.inputs[0].items.iter().any(|item| matches!(item, Sel::Edge { point, .. } if point.dist(Vec3::new(x,y,1.)) < 1e-6)));
+            }
+            d.pick(&h.app.session, bottom);
+            assert!(d.inputs[0].items.is_empty());
+            d.pick(&h.app.session, top.clone());
+            let first = d.inputs[0].items[0].clone();
+            d.pick(&h.app.session, first);
+            assert_eq!(d.inputs[0].items.len(), 3);
+            d.pick(&h.app.session, top);
+            if let Kind::Fillet { chain, .. } = &mut d.kind {
+                *chain = false;
+            }
+            d.sync_fillet_chain(&h.app.session);
+            let cmds = preview_commands(&h.app, &d).unwrap();
+            let (id, params) = &cmds[0];
+            assert_eq!(id, command);
+            assert_eq!(params["edges"].as_array().unwrap().len(), 4);
+            assert!(params.get("faces").is_none());
+            h.app.session.execute(id, params).unwrap();
+            h.app.session.execute("sheet.flat_pattern", &json!({})).unwrap();
+        }
+    }
+
+    #[test]
+    fn sheet_face_picks_the_two_free_flange_corners() {
+        let mut h = plate();
+        h.app.run("sheet.flange", json!({"edges":[[50,0,2]],"height":20})).unwrap();
+        h.app.session.selection.clear();
+        let front = face_at(&h, Vec3::new(50., 0., 12.));
+        for command in ["solid.fillet", "solid.chamfer"] {
+            let mut d = Dialog::for_command(&h.app, command).unwrap();
+            d.set_sheet_corners(&h.app.session, true);
+            d.pick(&h.app.session, front.clone());
+            assert_eq!(d.inputs[0].items.len(), 2);
+            d.take_box(&h.app.session, vec![front.clone()], false);
+            d.take_box(&h.app.session, vec![front.clone()], true);
+            assert_eq!(d.inputs[0].items.len(), 2);
+            for x in [0., 100.] {
+                assert!(d.inputs[0].items.iter().any(|item| matches!(item, Sel::Edge { point, .. } if point.dist(Vec3::new(x,1.,20.)) < 1e-6)));
+            }
+            d.pick(&h.app.session, front.clone());
+            assert!(d.inputs[0].items.is_empty());
+        }
+    }
+
+    #[test]
+    fn sheet_face_keeps_plain_body_face_intent() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":100,"width":60,"height":2,"body_name":"Plate"})).unwrap();
+        let face = face_at(&h, Vec3::new(50., 30., 2.));
+        h.app.session.selection = vec![face.clone()];
+        for command in ["solid.fillet", "solid.chamfer"] {
+            let mut d = Dialog::for_command(&h.app, command).unwrap();
+            d.set_sheet_corners(&h.app.session, true);
+            assert_eq!(d.inputs[0].items.as_slice(), std::slice::from_ref(&face));
+        }
+    }
 
     #[test]
     fn fillet_and_chamfer_dialogs_accept_tangent_chain_through_a_small_chamfer_fillet_arc() {
