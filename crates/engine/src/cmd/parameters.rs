@@ -940,13 +940,16 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`include_model` must be true or false")),
     };
-    // Without `include_model` the feature inputs and sketch dimensions are left out; the reply
+    // Without `include_model` the feature inputs and sketch dimensions, driven ones included, are left out; the reply
     // counts them, and says why when nothing was written (#28815).
     let (users, not_exported) = if include_model {
         (None, 0)
     } else {
         let listed = s.doc.param_rows();
-        (Some(listed.iter().filter(|r| r.source == "user").count()), listed.iter().filter(|r| matches!(r.source, "feature" | "sketch")).count())
+        (
+            Some(listed.iter().filter(|r| r.source == "user").count()),
+            listed.iter().filter(|r| matches!(r.source, "feature" | "sketch" | "driven")).count(),
+        )
     };
     // In both formats `value` is in the parameter's own unit, rounded for reading (#10747).
     let text = match format.as_str() {
