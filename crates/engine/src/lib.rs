@@ -6220,6 +6220,7 @@ impl Session {
                     }
                     if pin && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
                         self.hide_split_pieces();
+                        cmd::kept_body::drop_mended_errors(&mut v, &self.doc, &self.model);
                     }
                     if pin {
                         if !display_only

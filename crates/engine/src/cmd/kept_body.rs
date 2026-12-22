@@ -131,8 +131,9 @@ impl Watch {
     }
 }
 
-/// The name the body `k` brings in is shown under: one kept again by a later pair has that one's.
-fn shown_name<'a>(kept: &'a [KeptBody], k: &'a KeptBody) -> &'a str {
+/// The name the body `k` brings in is shown under, which `timeline.use_rebuilt` takes: one kept
+/// again by a later pair has that one's.
+pub fn shown_name<'a>(kept: &'a [KeptBody], k: &'a KeptBody) -> &'a str {
     let at = kept.iter().position(|other| other.base == k.base).unwrap_or(kept.len());
     kept.iter()
         .skip(at + 1)
@@ -144,6 +145,19 @@ impl Session {
     /// The bodies this design keeps as they were saved ([`kept_as_saved`]).
     pub fn kept_as_saved(&self) -> Vec<KeptBody> {
         kept_as_saved(&self.doc)
+    }
+
+    /// The bodies shown as they were saved that have a rebuilt one to use, by the name shown.
+    pub fn rebuilt_to_use(&self) -> Vec<String> {
+        let kept = kept_as_saved(&self.doc);
+        let mut names: Vec<String> = Vec::new();
+        for k in kept.iter().filter(|k| k.remove.is_some()) {
+            let name = shown_name(&kept, k);
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+        names
     }
 
     /// The bodies kept as saved that an edit since the last call should have changed and did not,
@@ -325,6 +339,19 @@ pub(crate) fn warn(id: &str, reply: &mut Value, doc: &Document, bodies: &[String
             None => json!(text),
         });
     }
+}
+
+/// Take out of a reply's `errors` what the Remove feature of a kept body gave before its list was
+/// put right ([`Session::hide_split_pieces`]), after the command had read the errors.
+pub(crate) fn drop_mended_errors(reply: &mut Value, doc: &Document, model: &solidcraft_doc::Model) {
+    let Some(errors) = reply.get_mut("errors").and_then(Value::as_array_mut).filter(|errors| !errors.is_empty()) else { return };
+    let mended: BTreeSet<&str> = kept_as_saved(doc)
+        .iter()
+        .filter_map(|k| k.remove)
+        .filter(|id| model.result(*id).is_some_and(|r| r.error.is_none()))
+        .filter_map(|id| doc.feature(id).map(|f| f.name.as_str()))
+        .collect();
+    errors.retain(|e| !e.get("feature").and_then(Value::as_str).is_some_and(|name| mended.contains(name)));
 }
 
 /// The names of the rebuilt bodies hidden behind the kept ones: what the Remove features take away.
@@ -540,7 +567,18 @@ fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let renamed: BTreeMap<String, String> = map.iter().filter_map(|(old, new)| Some((old.clone(), new.clone()?))).collect();
         // A sketch on a face of the saved body is on that face of the rebuilt one, whatever a later
-        // feature cuts out of it.
+        // feature cuts out of it. Its place on the face is read on the rebuilt body from before any
+        // edit, whose faces lie where the saved ones do; from there it follows the edited face as a
+        // sketch drawn on the rebuilt body would.
+        let unedited = s.kept_watch.first.get(&k.base).map(|first| {
+            let mut then = (*before).clone();
+            if let Some(b) = then.bodies.iter_mut().find(|b| b.name == k.rebuilt) {
+                let (name, source_name) = (b.name.clone(), b.source_name.clone());
+                *b = first.clone();
+                (b.name, b.source_name) = (name, source_name);
+            }
+            then
+        });
         let mut called = vec![k.body.as_str()];
         if shown_name(&kept, k) != k.body {
             called.push(shown_name(&kept, k));
@@ -550,10 +588,15 @@ fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(b) = from.bodies.iter_mut().find(|b| b.name == k.body) {
                 b.name = body.to_string();
             }
-            let _ = doc.rebind_unfrozen_faces_with(&whole, body, k.base, &k.rebuilt, &renamed, &from, solidcraft_doc::After::Now(&before));
+            for after in unedited.iter().chain([&*before]) {
+                let _ = doc.rebind_unfrozen_faces_with(&whole, body, k.base, &k.rebuilt, &renamed, &from, solidcraft_doc::After::Now(after));
+            }
         }
         // One on a piece a later cut left of a face is found where the history ends. What it cannot
         // move is what `failing` reports.
+        if let Some(then) = &unedited {
+            let _ = doc.rebind_unfrozen_faces_with(&whole, &k.body, k.base, &k.rebuilt, &renamed, &state, solidcraft_doc::After::Now(then));
+        }
         let _ = doc.rebind_unfrozen_faces_with(
             &whole,
             &k.body,

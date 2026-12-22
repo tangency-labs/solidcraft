@@ -3335,6 +3335,7 @@ pub(crate) mod tests {
         assert!((long(&h) - 40.0).abs() < 1e-6, "the saved body stays");
         let said = h.app.status.as_ref().unwrap().0.clone();
         assert!(said.contains("Body1 did not change"), "{said}");
+        assert_eq!(h.app.status_rebuilt_bodies, ["Body1"], "the button switches the body the message names");
         let modules = h.call("ui.describe", json!({}))["result"]["modules"].as_array().unwrap().clone();
         let module = modules.into_iter().find(|m| m["role"] == "notices").unwrap();
         let entries = module["root"]["kind"]["feed"]["entries"].as_array().unwrap();

@@ -560,6 +560,83 @@ fn a_sketch_on_a_face_a_later_cut_splits_moves_to_the_rebuilt_body() {
     crate::wait_for_kept_designs();
 }
 
+/// Sketches on the kept plate's faces, then an edit that moves the face, then the switch: the boss or
+/// the pocket stands where the same work on the rebuilt plate puts it, box and volume. The saved and
+/// the rebuilt face count from different corners. After a save and an open too, when the edit comes
+/// after them; when it came before, the rebuilt face is no longer where the sketch was drawn, so the
+/// boss fails and is listed, never put elsewhere.
+#[test]
+fn a_sketch_on_a_face_an_edit_moved_stays_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = |s: &mut Session, face: [f64; 3], distance: f64| {
+        s.execute("sketch.create", &json!({"plane": {"face": face}})).unwrap();
+        let center = if face[2] == 0.0 { [-15, 15] } else { [5, -5] };
+        s.execute("sketch.circle.center", &json!({"center": center, "radius": 2})).unwrap();
+        let sketch = s.execute("sketch.finish", &json!({})).unwrap()["sketch"].clone();
+        let operation = if distance > 0.0 { "join" } else { "cut" };
+        s.execute("solid.extrude", &json!({"sketch": sketch, "distance": distance, "operation": operation})).unwrap();
+    };
+    let slot = |s: &mut Session| {
+        s.execute("solid.box", &json!({"corner": [-12, -25, -2], "length": 3, "width": 50, "height": 20, "operation": "cut"})).unwrap();
+    };
+    let edit = |s: &mut Session, (name, value): (&str, &str)| s.execute("parameters.change", &json!({"name": name, "expression": value})).unwrap();
+    let measured = |s: &Session| {
+        let state = s.model.state();
+        let m = state.body("Body1").unwrap().measure().unwrap();
+        [m.volume, m.bbox.min.x, m.bbox.min.y, m.bbox.min.z, m.bbox.max.x, m.bbox.max.y, m.bbox.max.z]
+    };
+    let same = |a: [f64; 7], b: [f64; 7]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+    let (top, side) = ([-15.0, 15.0, 0.0], [-20.0, 5.0, -5.0]);
+    for (face, distance, change, slotted) in [
+        (top, 5.0, ("d3", "14 mm"), false),
+        (top, 5.0, ("d3", "7 mm"), false),
+        (top, -3.0, ("d3", "14 mm"), false),
+        (top, -3.0, ("d3", "7 mm"), false),
+        (top, 5.0, ("d3", "14 mm"), true),
+        (side, 5.0, ("d1", "60 mm"), false),
+    ] {
+        let mut s = plate_067(dir.path());
+        s.execute("edit.undo", &json!({})).unwrap();
+        if slotted {
+            slot(&mut s);
+        }
+        work(&mut s, face, distance);
+        edit(&mut s, change);
+        let expected = measured(&s);
+        for reopened in [false, true] {
+            let mut s = plate_067(dir.path());
+            if slotted {
+                slot(&mut s);
+            }
+            work(&mut s, face, distance);
+            if reopened {
+                let path = dir.path().join("worked.sc");
+                s.execute("file.save_as", &json!({"path": path})).unwrap();
+                s = Session::default();
+                s.execute("doc.open", &json!({"path": path})).unwrap();
+            }
+            edit(&mut s, change);
+            let reply = s.execute("timeline.use_rebuilt", &json!({})).unwrap();
+            assert!(reply.get("failing").is_none(), "{reply}");
+            let now = measured(&s);
+            assert!(same(now, expected), "{face:?} {distance} {change:?} slot {slotted} reopened {reopened}: {now:?}, {expected:?} expected");
+        }
+    }
+    let mut s = plate_067(dir.path());
+    work(&mut s, top, 5.0);
+    edit(&mut s, ("d3", "14 mm"));
+    let path = dir.path().join("edited.sc");
+    s.execute("file.save_as", &json!({"path": path})).unwrap();
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    let reply = s.execute("timeline.use_rebuilt", &json!({})).unwrap();
+    assert!(!reply["failing"].as_array().unwrap().is_empty(), "{reply}");
+    // The plate alone: 40 x 40 x 14 and its bore, with no boss beside it.
+    let [_, x0, y0, _, x1, y1, _] = measured(&s);
+    assert!(x0 > -20.001 && y0 > -20.001 && x1 < 20.001 && y1 < 20.001, "{:?}", measured(&s));
+    crate::wait_for_kept_designs();
+}
+
 /// A design kept, worked on and kept again by the next version: what is on the second saved body
 /// moves through the first one to the rebuilt body, and naming the body switches both.
 #[test]
@@ -588,6 +665,7 @@ fn a_body_kept_twice_switches_with_what_is_on_it() {
         let mut s = Session::default();
         s.execute("doc.open", &json!({"path": path})).unwrap();
         assert_eq!(s.kept_as_saved().len(), 2, "{:?}", s.kept_as_saved());
+        assert_eq!(s.rebuilt_to_use(), ["Block"], "one body is shown");
         assert!((volume(&s, "Block") - (8000.0 - pi * 4.0 * 40.0)).abs() < 1e-3);
         let min = s.model.state().body("Block").unwrap().measure().unwrap().bbox.min;
         s.execute("solid.hole", &json!({"position": [min.x + 5.0, min.y + 15.0, min.z], "diameter": 2, "through": true})).unwrap();
@@ -719,7 +797,7 @@ fn a_piece_an_edit_splits_off_a_hidden_body_stays_hidden() {
     // Whole again.
     let reply = s.execute("parameters.change", &json!({"name": "d4", "expression": "6 mm"})).unwrap();
     assert!(removed(&s) == ["Body1"] && saved(&s), "{:?} {:?}", removed(&s), volumes(&s));
-    assert!(s.model.result(remove).unwrap().error.is_none() && !reply.to_string().contains("no body"), "{reply}");
+    assert!(s.model.result(remove).unwrap().error.is_none() && reply["errors"] == json!([]), "{reply}");
     crate::wait_for_kept_designs();
 }
 

@@ -1269,6 +1269,8 @@ pub struct SolveApp {
     pub status_save_sc: bool,
     /// The last toast is about a body kept as it was saved, and offers the rebuilt one.
     pub status_use_rebuilt: bool,
+    /// The bodies it names, to switch those alone; empty for every kept one.
+    pub(crate) status_rebuilt_bodies: Vec<String>,
     /// The design (by session and revision) last looked at for an edit a kept body ignores.
     pub(crate) kept_seen: Option<(u64, u64)>,
     /// The status message that came at this time stays until it is dismissed, instead of going
@@ -1763,6 +1765,7 @@ impl SolveApp {
             status_undo: false,
             status_save_sc: false,
             status_use_rebuilt: false,
+            status_rebuilt_bodies: Vec::new(),
             kept_seen: None,
             status_sticky_at: None,
             status_clock_ms: None,
@@ -5347,6 +5350,7 @@ impl SolveApp {
         self.status_undo = false;
         self.status_save_sc = false;
         self.status_use_rebuilt = false;
+        self.status_rebuilt_bodies.clear();
         self.notice_frame.status_history = self.undo_history();
     }
 

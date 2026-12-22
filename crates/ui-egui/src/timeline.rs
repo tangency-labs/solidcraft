@@ -1277,9 +1277,11 @@ pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// Whether a body of the design is kept as it was saved and there is a rebuilt one to use.
+/// Whether a body of the design is kept as it was saved and there is a rebuilt one to use, for each
+/// of those the message names.
 fn rebuilt_to_use(app: &SolveApp) -> bool {
-    app.session.kept_as_saved().iter().any(|k| k.remove.is_some())
+    let bodies = app.session.rebuilt_to_use();
+    !bodies.is_empty() && app.status_rebuilt_bodies.iter().all(|b| bodies.contains(b))
 }
 
 /// The status line of an open whose `reply` says a body is kept as it was saved offers the
@@ -1319,7 +1321,10 @@ pub(crate) fn tick_kept_bodies(app: &mut SolveApp) {
         Some((failed, _, true)) => app.set_localized_status(format!("{failed} {said}"), true),
         _ => app.set_localized_status(said, false),
     }
-    app.status_use_rebuilt = true;
+    // The button switches the bodies named, not others kept as well.
+    let to_use = app.session.rebuilt_to_use();
+    app.status_rebuilt_bodies = bodies.into_iter().filter(|b| to_use.contains(b)).collect();
+    app.status_use_rebuilt = !app.status_rebuilt_bodies.is_empty();
 }
 
 /// What a feature that keeps a body as it was saved is for, in its tooltip.
@@ -1336,10 +1341,11 @@ pub(crate) fn kept_tip(doc: &Document, id: u64) -> Option<String> {
 
 /// Use Rebuilt Body, in the menus of the two features that keep a body as it was saved.
 pub(crate) fn kept_items(doc: &Document, id: u64) -> Vec<Item> {
-    solidcraft_engine::cmd::kept_body::kept_as_saved(doc)
-        .iter()
+    use solidcraft_engine::cmd::kept_body::{kept_as_saved, shown_name};
+    let kept = kept_as_saved(doc);
+    kept.iter()
         .filter(|k| k.remove.is_some() && (k.base == id || k.remove == Some(id)))
-        .map(|k| Item::action("timeline.use_rebuilt", tr!("cmd.timeline.use_rebuilt"), "compute").with(json!({ "bodies": [k.body] })))
+        .map(|k| Item::action("timeline.use_rebuilt", tr!("cmd.timeline.use_rebuilt"), "compute").with(json!({ "bodies": [shown_name(&kept, k)] })))
         .collect()
 }
 

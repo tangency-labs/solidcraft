@@ -320,7 +320,9 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
             let offered = app.offers_rebuilt();
             app.status = None;
             app.status_use_rebuilt = false;
-            if offered && app.run_heavy("timeline.use_rebuilt", serde_json::json!({})).is_ok() {
+            let bodies = std::mem::take(&mut app.status_rebuilt_bodies);
+            let params = if bodies.is_empty() { serde_json::json!({}) } else { serde_json::json!({ "bodies": bodies }) };
+            if offered && app.run_heavy("timeline.use_rebuilt", params).is_ok() {
                 undo = UndoClass::Document;
             }
         }

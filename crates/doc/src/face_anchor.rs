@@ -354,7 +354,9 @@ impl Document {
     /// The other way round: the base feature `base` goes, and the body the features before it build
     /// takes its place again. That body is called `rebuilt` in `after`; the attachments keep the
     /// name `body`. `renamed` gives each of the base feature's face names the full name of the face
-    /// it is on that body, whichever feature made it.
+    /// it is on that body, whichever feature made it. An attachment moves only where its face lies
+    /// in the same plane in `after`, so that what is on it stays in place; any other is left as it
+    /// is and said.
     #[expect(clippy::too_many_arguments, reason = "the arguments of `rebind_frozen_faces_with`, and the body's name")]
     pub fn rebind_unfrozen_faces_with(
         &mut self,
@@ -619,9 +621,14 @@ impl Document {
                             .map(|m| crate::apply_point(&m, at))
                     })
                 });
-                if renew(&mut anchor.target, &label, point)
-                    && let Some(old) = old
-                {
+                // The place on a rebuilt body's face is carried over below or not at all: with the
+                // new face's name alone, the coordinates would put the sketch somewhere else.
+                let untouched = matches!(becomes, Become::Body(_)).then(|| anchor.clone());
+                if !renew(&mut anchor.target, &label, point) {
+                    continue;
+                }
+                let mut carried = false;
+                if let Some(old) = old {
                     let mut today = FaceAnchor { old_kernel_frame: false, ..anchor.clone() };
                     // A rebuilt body's faces were matched by place, within its tolerance.
                     let mut scale = 0.;
@@ -636,6 +643,9 @@ impl Document {
                             anchor.target.name,
                             anchor.target.body
                         ));
+                        if let Some(untouched) = untouched {
+                            *anchor = untouched;
+                        }
                         continue;
                     };
                     if crate::config::same_oriented_plane(&new, &old, scale) {
@@ -648,7 +658,12 @@ impl Document {
                         anchor.coordinates = [at.x, at.y];
                         anchor.x_axis = [along.x, along.y];
                         anchor.old_kernel_frame = false;
+                        carried = true;
                     }
+                }
+                if !carried && let Some(untouched) = untouched {
+                    flat_lost.push(format!("{label}: face `{}` on `{}` is not where it was", untouched.target.name, untouched.target.body));
+                    *anchor = untouched;
                 }
             }
         }
