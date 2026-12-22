@@ -883,14 +883,18 @@ fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f
             if both(p) {
                 continue;
             }
-            // Along the body the end is on, and no farther: one beyond a gap is another wall.
-            let met = st.bodies.iter().filter(|b| inside(b, p, 0.0)).find_map(|b| {
-                let mut within = (1..=60).map(|i| t * f64::from(i) / 60.0).take_while(|d| inside(b, p + dir * *d, 0.0));
-                within.find(|d| both(p + dir * *d))
+            // Along the body the end is on, up to where the line first leaves it: past a gap is
+            // another wall, though it may be of the same body.
+            let along = ss.plane.to_world(p + dir) - ss.plane.to_world(p);
+            let first = t * 1e-3;
+            let met = st.bodies.iter().filter(|b| inside(b, p, 0.0) && inside(b, p + dir * first, 0.0)).find_map(|b| {
+                let out = b.body.fire_ray(ss.plane.to_world(p + dir * first), along).ok()??.depth + first;
+                (1..=60).map(|i| t * f64::from(i) / 60.0).take_while(|d| *d <= out).find(|d| both(p + dir * *d)).map(|d| (d, out))
             });
-            let Some(d) = met else { continue };
-            // A little farther for a clear overlap, unless that comes out on the wall's far side.
-            let over = d + t * 0.05;
+            let Some((d, out)) = met else { continue };
+            // A little farther for a clear overlap, within the thickness and the same material,
+            // unless that comes out on the wall's far side.
+            let over = (d + t * 0.05).min(t).min(out);
             if both(p + dir * over) { over } else { d }
         } else {
             if !extend {
