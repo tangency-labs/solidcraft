@@ -165,7 +165,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_fillet")
         .contract(&SURFACE_FILLET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of any number of faces (the seam runs across them, one round face per stretch of it between one face of each; a surface's own edges are not rounded, and where the seam turns at a sharp edge of one surface the rounds meet in a mitre that carries that edge on), or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0; required unless hold is given); hold?: {sketch, curves: [ids]} (a hold line in place of radius: a chain of sketch curves on a's face, each point taken to the nearest point of the face, from one end of the seam to the other; the round meets a along it, its radius varying along the seam to the rolling ball's that touches a on the line and b too; the surfaces must meet along one seam between one face of each, and a line that touches b, turns back along the seam or stops short of an end is refused, saying which); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves or a seam's rounds across several faces, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece (a surface cut into several pieces is refused with first or none, and with a solid under any trim); a surface that ends inside the other without cutting it through is refused. Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit", feature_common_doc!())),
+        .params(concat!("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of any number of faces (the seam runs across them, one round face per stretch of it between one face of each; a surface's own edges are not rounded, and where the seam turns at a sharp edge of one surface the rounds meet in a mitre that carries that edge on), or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0; required unless hold is given); hold?: {sketch, curves: [ids]} (a hold line in place of radius: a chain of sketch curves on a's face, each point taken to the nearest point of the face, from one end of the seam to the other; the round meets a along it, its radius varying along the seam to the rolling ball's that touches a on the line and b too; the surfaces must meet along one seam between one face of each, and a line that touches b, turns back along the seam, stops short of an end or bends too often to follow is refused, saying which; one that runs past an end is cut there; the round keeps within 0.001 mm of the line, or a hundred-thousandth of its length where that is more); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves or a seam's rounds across several faces, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece (a surface cut into several pieces is refused with first or none, and with a solid under any trim); a surface that ends inside the other without cutting it through is refused. Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit", feature_common_doc!())),
     CommandSpec::new("surface.chamfer", "Surface Chamfer", crate::checked!("surface.chamfer", surface_chamfer)).begins_edit()
         .at("SURFACE", "MODIFY")
         .icon("surface_fillet")
@@ -1885,6 +1885,126 @@ mod tests {
         let mut bare = p.clone();
         bare.as_object_mut().unwrap().remove("hold");
         assert!(s2.execute("surface.fillet", &bare).unwrap_err().to_string().contains("radius"));
+    }
+
+    /// The plane faces' area of `body`, and how many it has.
+    fn flats(s: &mut Session, body: &str) -> (f64, usize) {
+        let faces = run(s, "model.select", json!({"kind": "face", "body": body}))["matches"].as_array().cloned().unwrap();
+        let flat: Vec<f64> = faces.iter().filter(|f| f["type"] == "plane").map(|f| f["area"].as_f64().unwrap()).collect();
+        (flat.iter().sum(), flat.len())
+    }
+
+    /// The sheets of `surface_fillet_holds_the_round_to_a_line_on_the_first_surface` and other
+    /// hold lines, each kept to between the seam's ends and on A whichever surface is nearer
+    /// (#30367). Held at y = f(x) on A the ball's radius is f, so each sheet keeps 20 x 10 less
+    /// the integral of f over x -10..10:
+    /// - the line y = 2 + (x + 10) / 10 drawn from x = -12 to 12, past both ends: 280, as drawn
+    ///   from end to end;
+    /// - the arc from (-10, 4) to (10, 4) through (0, 2), its radius (10^2 + 2^2) / (2 * 2) = 26 and
+    ///   centre (0, 28): the integral is 28 * 20 - (10 * 24 + 26^2 asin(10 / 26)) = 320 -
+    ///   676 * 0.3947911197, so 2 (200 - 53.1212) = 293.7576. The round keeps within 0.001 mm of
+    ///   the arc, so 0.02 for each sheet;
+    /// - the line y = 2 drawn on the plane z = 3, 2 from B and 3 from A: 2 * 8 * 20 = 320 (B's
+    ///   foot would give a radius of 3, and 280).
+    #[test]
+    fn surface_fillet_follows_a_hold_line_past_the_seam_curved_or_off_its_surface() {
+        for (name, plane, command, points, want, tol) in [
+            ("past the ends", "XY", "sketch.line", json!([[-12, 1.8], [12, 4.2]]), 280.0, 1e-4),
+            ("arc", "XY", "sketch.arc.three_point", json!([[-10, 4], [0, 2], [10, 4]]), 293.7576, 0.04),
+            ("nearer the other", "Up", "sketch.line", json!([[-10, 2], [10, 2]]), 320.0, 1e-4),
+        ] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "A", [-10.0, -10.0], [10.0, 10.0]);
+            sheet(&mut s, "XZ", "B", [-10.0, -10.0], [10.0, 10.0]);
+            run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 3, "name": "Up"}));
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": "Hold"}));
+            let p = if command == "sketch.arc.three_point" {
+                json!({"start": points[0], "through": points[1], "end": points[2]})
+            } else {
+                json!({"points": points})
+            };
+            let drawn = run(&mut s, command, p);
+            run(&mut s, "sketch.finish", json!({}));
+            let curve = drawn["created"]["curves"][0].as_str().unwrap().to_string();
+            run(
+                &mut s,
+                "surface.fillet",
+                json!({"a": {"body": "A", "point": [0, 8, 0]}, "b": {"body": "B", "point": [0, 0, 8]}, "hold": {"sketch": "Hold", "curves": [curve]}}),
+            );
+            let (got, n) = flats(&mut s, "A");
+            assert_eq!(n, 2, "{name}");
+            assert!((got - want).abs() < tol, "{name}: {got} vs {want}");
+        }
+    }
+
+    /// A hold line on the solid of the pair or on the sheet standing on it (#30367): the box and
+    /// sheet of `surface_fillet_rounds_a_sheet_standing_on_a_solid_face`, the line 2 from the top
+    /// and 3 from the sheet, along the seam (y 0..10) at x = 3, z = 2. Held to the box's top its
+    /// foot is x = 3: a round of radius 3, the sheet 10 x 7. Held to the sheet it is z = 2: radius
+    /// 2, the sheet 10 x 8.
+    #[test]
+    fn surface_fillet_holds_the_round_to_a_line_on_a_solid_or_the_sheet_on_it() {
+        let (sheet_at, top_at) = (json!({"body": "S", "point": [0, 5, 6]}), json!({"body": "Box", "point": [5, 5, 0]}));
+        for (a, b, want) in [(&top_at, &sheet_at, 70.0), (&sheet_at, &top_at, 80.0)] {
+            let mut s = box_and_standing_sheet(-5.0);
+            run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 2, "name": "Up"}));
+            run(&mut s, "sketch.create", json!({"plane": "Up", "name": "Hold"}));
+            let line = run(&mut s, "sketch.line", json!({"points": [[3, 0], [3, 10]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let curve = line["created"]["curves"][0].clone();
+            run(&mut s, "surface.fillet", json!({"a": a, "b": b, "hold": {"sketch": "Hold", "curves": [curve]}}));
+            box_unchanged(&s);
+            let (got, n) = flats(&mut s, "S");
+            assert_eq!(n, 1);
+            assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+        }
+    }
+
+    /// A hold line is read where it and the surfaces are shown (#30367). The sheets of
+    /// `surface_fillet_holds_the_round_to_a_line_on_the_first_surface` lie in a part moved 7 mm
+    /// along x and 3 along y, the line y = 2 + (x + 10) / 10 is drawn in the root over where they
+    /// are shown, (-3, 5) to (17, 7): 280, as in one part. The part moved 1 mm along -y afterwards
+    /// leaves the line 1 further from the seam, each radius 1 more: 240. Then both sheets in the
+    /// root, each with a body offset of 3 along -y, and the line from (-10, -1) to (10, 1): 280.
+    #[test]
+    fn surface_fillet_reads_a_hold_line_where_it_is_shown() {
+        let fillet = |s: &mut Session, points: Value, a: [i32; 3], b: [i32; 3]| {
+            run(s, "sketch.create", json!({"plane": "XY", "name": "Hold"}));
+            let line = run(s, "sketch.line", json!({"points": points}));
+            run(s, "sketch.finish", json!({}));
+            let curve = line["created"]["curves"][0].clone();
+            run(
+                s,
+                "surface.fillet",
+                json!({"a": {"body": "A", "point": a}, "b": {"body": "B", "point": b}, "hold": {"sketch": "Hold", "curves": [curve]}}),
+            );
+        };
+        let check = |s: &mut Session, want: f64, what: &str| {
+            let (got, n) = flats(s, "A");
+            assert_eq!(n, 2, "{what}");
+            assert!((got - want).abs() < 1e-4, "{what}: {got} vs {want}");
+        };
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        sheet(&mut s, "XY", "A", [-10.0, -10.0], [10.0, 10.0]);
+        sheet(&mut s, "XZ", "B", [-10.0, -10.0], [10.0, 10.0]);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [7, 3, 0]}));
+        fillet(&mut s, json!([[-3, 5], [17, 7]]), [7, 11, 0], [7, 3, 8]);
+        check(&mut s, 280.0, "in a moved part");
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [0, -1, 0]}));
+        check(&mut s, 240.0, "the part moved again");
+
+        let offset = solidcraft_doc::rigid(cad_values::Vec3::new(0.0, -3.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0);
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [-10.0, -10.0], [10.0, 10.0]);
+        sheet(&mut s, "XZ", "B", [-10.0, -10.0], [10.0, 10.0]);
+        for name in ["A", "B"] {
+            s.doc_mut().body_offsets.insert(name.into(), offset);
+        }
+        s.refresh();
+        fillet(&mut s, json!([[-10, -1], [10, 1]]), [0, 5, 0], [0, -3, 8]);
+        check(&mut s, 280.0, "with a body offset");
     }
 
     /// Surface Fillet and Chamfer of a surface of two faces (#32028): A is two coplanar patches

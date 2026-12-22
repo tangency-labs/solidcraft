@@ -606,18 +606,18 @@ impl Brep {
         r
     }
 
-    /// The (position, radius) points of the rolling-ball law along the edges nearest `edges`
-    /// (each within `tolerance`, one open chain between the same two faces), 0 at the chain's end
-    /// nearest `start`, whose round touches the face the hold line `hold` lies on along that
-    /// line: the law [`Brep::fillet_variable_chain`] takes. A hold line no law follows is
+    /// The points of the rolling-ball law along the edges nearest `edges` (each within
+    /// `tolerance`, one open chain between the same two faces), 0 at the chain's end nearest
+    /// `start`, whose round touches the one of the two faces nearer `on` along the hold line
+    /// `hold`, each `[position, radius, reach]` (the line's distance from the chain): the law [`Brep::fillet_variable_chain`] takes. A hold line no law follows is
     /// [`Error::Unported`], naming why.
-    pub fn hold_line_radii(&self, edges: &[[f64; 3]], tolerance: f64, start: [f64; 3], hold: &[[f64; 3]]) -> Result<Vec<(f64, f64)>> {
-        core::blend::hold_line_radii_near(self.core(), edges, tolerance, start, hold)
+    pub fn hold_line_radii(&self, edges: &[[f64; 3]], tolerance: f64, start: [f64; 3], hold: &[[f64; 3]], on: [f64; 3]) -> Result<Vec<[f64; 3]>> {
+        core::blend::hold_line_radii_near(self.core(), edges, tolerance, start, hold, on)
     }
 
     /// [`Brep::hold_line_radii`] taking edge indices directly in SMLib's edge order.
-    pub fn hold_line_radii_edges(&self, edges: &[usize], start: [f64; 3], hold: &[[f64; 3]]) -> Result<Vec<(f64, f64)>> {
-        core::blend::hold_line_radii_edges(self.core(), edges, start, hold)
+    pub fn hold_line_radii_edges(&self, edges: &[usize], start: [f64; 3], hold: &[[f64; 3]], on: [f64; 3]) -> Result<Vec<[f64; 3]>> {
+        core::blend::hold_line_radii_edges(self.core(), edges, start, hold, on)
     }
 
     /// [`Brep::fillet_variable_chain`] taking edge indices directly in SMLib's edge order instead

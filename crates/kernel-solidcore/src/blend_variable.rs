@@ -95,20 +95,53 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
     Ok(made)
 }
 
-/// Round the edges at `edges`, one tangent chain between the same two faces, with the rolling
-/// ball whose contact with one of them follows the hold line `hold` (points on or near that
-/// face, from one end of the chain to the other): the radius at each point of the line is the
-/// ball's that touches that face there and the other face too, and the round is
-/// [`fillet_variable_spline_chain`] with the smooth law through those radii. A hold line no law
-/// follows (it touches the other face, turns back along the chain or stops short of an end) is
+/// How close the round of a hold line keeps to it (mm), or [`HOLD_SHARE`] of the line's length
+/// where that is more ([`hold_line_law`]).
+const HOLD_TOLERANCE: f64 = 1e-3;
+const HOLD_SHARE: f64 = 1e-5;
+
+/// The radius along the edges at `edges` (one tangent chain between the same two faces of the
+/// sewn body `body`), 0 at the chain's end nearest the first point of `hold`, of the rolling ball
+/// whose contact with one of the faces follows the hold line `hold` (points on or near that face,
+/// from one end of the chain to the other): the law [`fillet_variable_spline_chain`] rounds with.
+/// The face is the one sewn from body `first` of the stitch that made `body` (0 or 1); where its
+/// history does not say, the one nearest `at`. The law keeps the round within 0.001 mm of the line
+/// (a hundred-thousandth of the line's length where that is more), smooth where it can and
+/// straight between points where the line has corners. A hold line no law follows (it touches
+/// the other face, turns back along the chain, stops short of an end, or bends too often) is
 /// refused with why.
-pub fn fillet_hold_line_chain(body: &Body, edges: &[Vec3], hold: &[Vec3]) -> Result<Body> {
-    let _span = solidcraft_profile::span("kernel", "fillet_hold_line_chain");
+pub fn hold_line_law(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: Vec3) -> Result<RadiusSpline> {
+    let _span = solidcraft_profile::span("kernel", "hold_line_law");
     body.require_brep("fillet")?;
     let start = *hold.first().ok_or_else(|| KernelError::Invalid("a hold line needs its points".into()))?;
-    let law = crate::blend_smlib::hold_line_radii(body, edges, start, hold)?;
-    let spline = RadiusSpline::of_points(&law, true)?;
-    fillet_variable_spline_chain(body, edges, start, &spline)
+    let on = seam_face_point(body, edges, first)?.unwrap_or(at);
+    let law = crate::blend_smlib::hold_line_radii(body, edges, start, hold, on)?;
+    let length: f64 = hold.iter().zip(hold.iter().skip(1)).map(|(a, b)| a.dist(*b)).sum();
+    RadiusSpline::following(&law, HOLD_TOLERANCE.max(HOLD_SHARE * length))?.ok_or_else(|| {
+        KernelError::Invalid("the hold line gives no round: it bends too often for the radius to follow it: use a line with fewer bends".into())
+    })
+}
+
+/// A point inside the face beside the seam edge at `edges`' first point that was sewn from body
+/// `first` of the stitch that made `body`; `None` where the stitch's history does not say.
+fn seam_face_point(body: &Body, edges: &[Vec3], first: usize) -> Result<Option<Vec3>> {
+    use crate::history::FaceOrigin;
+    let Some(history) = body.history() else { return Ok(None) };
+    let Some(&pick) = edges.first() else { return Ok(None) };
+    let Some(&edge) = crate::blend_smlib::picked_edges(body, &[pick])?.0.first() else { return Ok(None) };
+    let from_first = |f: usize| {
+        history.faces.get(f).is_some_and(|h| {
+            let mut operands = h.origins.iter().filter_map(|o| match o {
+                FaceOrigin::Face { operand, .. } => Some(*operand),
+                _ => None,
+            });
+            operands.next() == Some(first) && operands.all(|o| o == first)
+        })
+    };
+    let Some(face) = body.record().edges.get(edge).and_then(|e| e.uses.iter().map(|u| u.face as usize).find(|f| from_first(*f))) else {
+        return Ok(None);
+    };
+    Ok(crate::splitface::inner_points(body)?.get(face).copied().flatten())
 }
 
 /// A straight edge between two planar faces as the variable blend sees it: the body's record,

@@ -383,8 +383,8 @@ fn every_entry_point_answers() {
     says("fillet_variable_chain", a.fillet_variable_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_variable_chain_edges", a.fillet_variable_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     let hold = [p(0.0, 8.0, 10.0), p(10.0, 8.0, 10.0)];
-    says("hold_line_radii", a.hold_line_radii(&edge, 0.1, p(0.0, 10.0, 10.0), &hold));
-    says("hold_line_radii_edges", a.hold_line_radii_edges(&[0], p(0.0, 10.0, 10.0), &hold));
+    says("hold_line_radii", a.hold_line_radii(&edge, 0.1, p(0.0, 10.0, 10.0), &hold, hold[0]));
+    says("hold_line_radii_edges", a.hold_line_radii_edges(&[0], p(0.0, 10.0, 10.0), &hold, hold[0]));
     says("chamfer_sides", a.chamfer_sides(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
     says("chamfer_sides_edges", a.chamfer_sides_edges(&[0], 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
     says("chamfer_sides_firsts", a.chamfer_sides_firsts(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), &[p(0.0, 0.0, 1.0)]));
