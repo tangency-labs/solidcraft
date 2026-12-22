@@ -1171,53 +1171,13 @@ fn picked_corner(s: &Session, picks: [Vec3; 2]) -> solidcraft_doc::Result<[solid
     Ok([sheet.bend_source_edge(first, body)?, sheet.bend_source_edge(second, body)?])
 }
 
-/// Miter is a diagonal cut in the flat pattern, not a bevel through the blank's thickness.
-/// A command-built flange therefore keeps square end walls, while the rip's flat cut stays the
-/// existing distance for the same turn and gap.
+/// A rip is a square cut in the flat pattern, not a bevel through the blank's thickness: no wall
+/// of the joined corner faces along the diagonal, and each panel is cut back the same distance,
+/// t + gap / sqrt(2) at a right angle (gap / sqrt(2) on the other side of the turn), which leaves
+/// the two panels' nearest metal exactly the gap apart. A corner with no kind given, or an
+/// explicit null, is a rip.
 #[test]
-fn a_flanged_miter_keeps_square_end_walls_and_the_flat_cut() {
-    let t = TEST.thickness;
-    let gap = 0.1;
-    let mut s = thickened_plate(t);
-    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, t], [100, 30, t]], "height": 20}));
-    let [covering, covered] = picked_corner(&s, [Vec3::new(50.0, 0.0, 12.0), Vec3::new(100.0, 30.0, 12.0)]).unwrap();
-    run(&mut s, "sheet.corner_join", json!({"covering": covering, "covered": covered, "kind": "miter", "gap": gap}));
-
-    let state = s.model.state();
-    let (sheet, body) = (state.surface_sheets.first().unwrap(), state.body("Plate").unwrap());
-    let diagonal_faces = (0..body.body.face_count())
-        .filter_map(|face| body.body.planar_face(face))
-        .filter(|plane| {
-            let n = plane.normal();
-            (n.x.abs() - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6
-                && (n.y.abs() - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6
-                && n.z.abs() < 1e-6
-        })
-        .count();
-    assert_eq!(diagonal_faces, 0, "the blank's Miter end walls stay square to their flanges");
-
-    let rips = sheet
-        .sheet
-        .joints
-        .iter()
-        .filter_map(|joint| match &joint.kind {
-            solidcraft_feature_sheet_metal::JointKind::Rip(rip) if matches!(rip.lap, solidcraft_feature_sheet_metal::Lap::Miter { .. }) => Some(rip),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let [rip] = rips.as_slice() else { panic!("one miter rip: {rips:?}") };
-    let turn = *rip.turns.first().unwrap();
-    let cuts = rip.lap.cuts(turn, t);
-    let want = if turn > 0.0 { t + gap / SQRT_2 } else { gap / SQRT_2 };
-    assert!((cuts.0 - want).abs() < 1e-9 && (cuts.1 - want).abs() < 1e-9, "flat Miter cut {cuts:?}, not {want}");
-}
-
-/// A corner joined with no kind given, or with an explicit null kind, is cut exactly as before
-/// Butt and Miter were separate kinds: both panels on the diagonal, each cut by the miter's
-/// closed-form distance for a right-angle turn, t + gap / sqrt(2) (gap / sqrt(2) on the other
-/// side of the turn). It builds the same metal as an explicit Miter and different metal from Butt.
-#[test]
-fn a_corner_with_no_join_kind_given_is_cut_as_a_miter() {
+fn a_corner_is_a_rip_with_square_ends_unless_told_otherwise() {
     let t = TEST.thickness;
     let gap = 0.1;
     let joined = |kind: Option<serde_json::Value>| {
@@ -1231,14 +1191,15 @@ fn a_corner_with_no_join_kind_given_is_cut_as_a_miter() {
         run(&mut s, "sheet.corner_join", params);
         s
     };
-    let miter_volume = body_volume(&joined(Some(json!("miter"))), "Plate");
-    let butt_volume = body_volume(&joined(Some(json!("butt"))), "Plate");
-    assert!((miter_volume - butt_volume).abs() > 1e-6, "Butt and Miter cut different metal: {miter_volume} vs {butt_volume}");
-    for kind in [None, Some(serde_json::Value::Null)] {
+    let volume = body_volume(&joined(Some(json!("butt"))), "Plate");
+    for kind in [None, Some(serde_json::Value::Null), Some(json!("butt"))] {
         let s = joined(kind.clone());
         let state = s.model.state();
-        let sheet = state.surface_sheets.first().unwrap();
-        let laps = sheet
+        let (sheet, body) = (state.surface_sheets.first().unwrap(), state.body("Plate").unwrap());
+        let diagonal = |n: Vec3| (n.x.abs() - 1.0 / SQRT_2).abs() < 1e-6 && (n.y.abs() - 1.0 / SQRT_2).abs() < 1e-6 && n.z.abs() < 1e-6;
+        let beveled = (0..body.body.face_count()).filter_map(|face| body.body.planar_face(face)).filter(|plane| diagonal(plane.normal())).count();
+        assert_eq!(beveled, 0, "{kind:?}: the panels' ends stay square to their faces");
+        let rips = sheet
             .sheet
             .joints
             .iter()
@@ -1247,15 +1208,14 @@ fn a_corner_with_no_join_kind_given_is_cut_as_a_miter() {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let [rip] = laps.as_slice() else { panic!("{kind:?}: one rip: {laps:?}") };
+        let [rip] = rips.as_slice() else { panic!("{kind:?}: one rip: {rips:?}") };
         assert_eq!(rip.lap, solidcraft_feature_sheet_metal::Lap::Miter { gap }, "{kind:?}");
         let turn = *rip.turns.first().unwrap();
         assert!((turn.abs() - FRAC_PI_2).abs() < 1e-9, "{kind:?}: a right-angle corner, not {turn}");
         let cuts = rip.lap.cuts(turn, t);
         let want = if turn > 0.0 { t + gap / SQRT_2 } else { gap / SQRT_2 };
         assert!((cuts.0 - want).abs() < 1e-9 && (cuts.1 - want).abs() < 1e-9, "{kind:?}: flat cut {cuts:?}, not {want}");
-        let volume = body_volume(&s, "Plate");
-        assert!((volume - miter_volume).abs() < 1e-9, "{kind:?}: {volume} is the Miter's {miter_volume}");
+        assert!((body_volume(&s, "Plate") - volume).abs() < 1e-9, "{kind:?}: the same metal as an explicit butt");
     }
 }
 
@@ -1266,8 +1226,8 @@ fn a_corner_with_no_join_kind_given_is_cut_as_a_miter() {
 /// picked as the sheet's face or the other faces are skipped (the sheet then hangs from a wall, so
 /// that wall bends to the floor rather than from it). So picking the outsides of the front and
 /// right walls, as the dialog does, in either order (the first pick covers), and joining them
-/// each way gives the same sheet; a butt or overlap changes the metal. Joining the corner again
-/// miter puts back what the first join cut, as on the flanged plate.
+/// each way gives the same sheet; an overlap changes the metal. Joining the corner again butt
+/// puts back what the first join cut, as on the flanged plate.
 #[test]
 fn a_converted_corner_joins_as_the_same_flanged_corner_does() {
     let t = TEST.thickness;
@@ -1281,18 +1241,18 @@ fn a_converted_corner_joins_as_the_same_flanged_corner_does() {
         run(s, "sheet.corner_join", params);
     };
     let butt = json!({"kind": "butt"});
-    let miter = json!({"kind": "miter"});
     for picks in [[front, right], [right, front]] {
-        for kind in [butt.clone(), miter.clone(), json!({"kind": "partial_overlap", "overlap": t / 2.0}), json!({"kind": "full_overlap"})] {
+        for kind in [butt.clone(), json!({"kind": "partial_overlap", "overlap": t / 2.0}), json!({"kind": "full_overlap"})] {
             let mut flanged = thickened_plate(t);
             run(&mut flanged, "sheet.flange", json!({"edges": [[50, 0, t], [100, 30, t]], "height": 20}));
             let open = body_volume(&flanged, "Plate");
             join(&mut flanged, "flanged", picks, &kind);
-            assert_eq!((body_volume(&flanged, "Plate") - open).abs() > 1e-6, kind != miter, "{kind}");
+            let overlaps = kind != butt;
+            assert_eq!((body_volume(&flanged, "Plate") - open).abs() > 1e-6, overlaps, "{kind}");
             let mut flanged_again = thickened_plate(t);
             run(&mut flanged_again, "sheet.flange", json!({"edges": [[50, 0, t], [100, 30, t]], "height": 20}));
             join(&mut flanged_again, "flanged", picks, &kind);
-            join(&mut flanged_again, "flanged", picks, &miter);
+            join(&mut flanged_again, "flanged", picks, &butt);
             for (how, faces) in [
                 ("its floor picked", json!({"face": [50, 30, 0]})),
                 ("its other faces skipped", json!({"skip": [[50, 30, 20], [50, 60, 10], [0, 30, 10]]})),
@@ -1308,8 +1268,8 @@ fn a_converted_corner_joins_as_the_same_flanged_corner_does() {
                 run(&mut boxed, "sheet.convert", convert);
                 join(&mut boxed, &what, picks, &kind);
                 same_sheet(&what, &mut flanged, &mut boxed, 1);
-                join(&mut boxed, &what, picks, &miter);
-                same_sheet(&format!("{what}, joined again miter"), &mut flanged_again, &mut boxed, 1);
+                join(&mut boxed, &what, picks, &butt);
+                same_sheet(&format!("{what}, joined again butt"), &mut flanged_again, &mut boxed, 1);
             }
         }
     }

@@ -356,7 +356,6 @@ settings_profile	false
 shaft_spline	false
 sheet	false
 sheet_corner_butt	false
-sheet_corner_miter	false
 sheet_corner_overlap	false
 sheet_corner_overlap_flipped	false
 sheet_rules	false
