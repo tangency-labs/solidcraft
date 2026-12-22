@@ -16484,6 +16484,29 @@ mod graphics_preset_tests {
     }
 
     #[test]
+    fn quick_measurement_from_control_survives_preferences_cancel() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open":"Graphics","show_frame_rate":true}));
+        assert!(h.app.preferences.show_frame_rate);
+        let reply = h.call("engine.execute", json!({"command":"view.quick_measure","params":{}}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(h.app.preferences.quick_measure);
+
+        // A subsequent tile edit stays pending, even if a later command fails.
+        click_graphics(&mut h, "Quick measurement", "prefs:quick_measure");
+        assert!(!h.app.preferences.quick_measure);
+        let failed = h.call("engine.execute", json!({"command":"view.quick_measure","params":{"on":null}}));
+        assert_eq!(failed["ok"], false, "{failed}");
+        let saved: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
+        assert_eq!(saved["preferences"]["quick_measure"], true);
+        assert_eq!(saved["preferences"]["show_frame_rate"], false);
+
+        h.call("ui.prefs", json!({"button":"cancel"}));
+        assert!(h.app.preferences.quick_measure);
+        assert!(!h.app.preferences.show_frame_rate);
+    }
+
+    #[test]
     fn graphics_overlay_cards_apply_persist_and_reset_without_adding_unpaged_fields() {
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"language":"en"}));
@@ -17080,6 +17103,11 @@ mod settings_search_tests {
                 ("Ambient occlusion", "Ambient occlusion", "prefs:ambient_occlusion"),
                 ("Profile operations", "Profile operations", "prefs:profile_operations"),
                 ("Quick measurement in the view's corner", "Quick measurement", "prefs:quick_measure"),
+                ("quickmeasure", "Quick measurement", "prefs:quick_measure"),
+                ("measure on selection", "Quick measurement", "prefs:quick_measure"),
+                ("edge length", "Quick measurement", "prefs:quick_measure"),
+                ("selection measurements", "Quick measurement", "prefs:quick_measure"),
+                ("automatic measurement", "Quick measurement", "prefs:quick_measure"),
                 ("Show viewport analysis status", "Analysis", "prefs:viewport_analysis_status"),
                 ("Show viewport section status", "Section", "prefs:viewport_section_status"),
                 ("Live viewport details", "Live details", "prefs:viewport_status_details"),

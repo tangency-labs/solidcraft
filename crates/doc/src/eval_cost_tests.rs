@@ -13064,6 +13064,7 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 leave: [None, None],
                 continuity: [kernel::Continuity::G0; 2],
                 rails_leaning: false,
+                measured_spacing: true,
             },
             None,
         )
@@ -13159,6 +13160,7 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 sampled_ends: false,
                 sampled_sections: false,
                 rails_leaning: false,
+                measured_spacing: true,
             },
             None,
         )
@@ -14303,6 +14305,7 @@ fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2])
                 leave,
                 continuity: [kernel::Continuity::G0; 2],
                 rails_leaning: false,
+                measured_spacing: true,
             },
             None,
         )
@@ -15432,6 +15435,7 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
         import_report: None,
         repair: None,
         lost_projections: None,
+        refused_faces: None,
         ms: 1.0,
         state: Change::Import(ImportChange {
             bodies: Arc::from(Vec::new()),
@@ -15470,6 +15474,7 @@ fn kept_results_are_bounded_by_bytes() {
         import_report: None,
         repair: None,
         lost_projections: None,
+        refused_faces: None,
         ms: 1.0,
         state: Arc::new(ModelState::default()),
         unchecked: None,
@@ -15500,6 +15505,7 @@ fn rebuilt_kept_results_share_one_byte_budget() {
         import_report: None,
         repair: None,
         lost_projections: None,
+        refused_faces: None,
         ms: 1.0,
         state: Arc::new(ModelState::default()),
         unchecked: None,
@@ -15537,6 +15543,7 @@ fn a_rename_gives_the_bytes_it_forgets_back_to_the_shared_budget() {
         import_report: None,
         repair: None,
         lost_projections: None,
+        refused_faces: None,
         ms: 1.0,
         state: Arc::new(ModelState::default()),
         unchecked: None,
@@ -15999,6 +16006,23 @@ fn eval_cut_join_and_certified_retry_stay_identical_without_quadratic_body_scans
         assert_eq!(notes(&fast), notes(&certified));
         assert!(fast.results.last().unwrap().error.is_some());
     });
+}
+
+/// A fast run's refusal that listed faces is the result in place of the certified run's only where
+/// the certified run failed and says less (no list of its own). A certified success, a list of its
+/// own, a panic the kernel caught, a run it stopped before answering (cancelled or out of fuel, the
+/// `Stopped` its error no longer says) and a cancelled job each stand: the stop is the reason the
+/// certified run gave no refusal, not a refusal that says less.
+#[test]
+fn a_fast_refusal_stands_in_only_for_a_certified_failure_that_says_less() {
+    let failed: std::result::Result<(), kernel::KernelError> = Err(kernel::KernelError::Failed("pull side: solidcore failed".into()));
+    assert!(super::fast_refusal_stands(&failed, false, false, false), "a failure with no list says less");
+    assert!(!super::fast_refusal_stands(&Ok::<(), kernel::KernelError>(()), false, false, false), "a certified success stands");
+    assert!(!super::fast_refusal_stands(&failed, true, false, false), "a certified list of its own stands");
+    let panicked: std::result::Result<(), kernel::KernelError> = Err(kernel::KernelError::Internal("caught".into()));
+    assert!(!super::fast_refusal_stands(&panicked, false, false, false), "a caught panic stands");
+    assert!(!super::fast_refusal_stands(&failed, false, true, false), "a stopped run stands");
+    assert!(!super::fast_refusal_stands(&failed, false, false, true), "a cancelled job stands");
 }
 
 #[test]
