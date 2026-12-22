@@ -120,10 +120,16 @@ fn a_patch_whose_loop_was_deleted_asks_for_its_boundary() {
     h.app.run("sketch.edit", json!({"sketch": "S"})).unwrap();
     h.app.run("sketch.delete", json!({"entities": made["created"]["wires"]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
+    let before: Vec<FeatureKind> = h.app.session.doc.features.iter().map(|f| f.kind.clone()).collect();
+    edit(&mut h, "P");
+    h.step(&json!({"widget":"Cancel"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    let after: Vec<FeatureKind> = h.app.session.doc.features.iter().map(|f| f.kind.clone()).collect();
+    assert_eq!(after, before, "Cancel leaves the patch as it was, with the loop it asks for");
     edit(&mut h, "P");
     assert_eq!(*picks(&mut h), std::slice::from_ref(&profile));
     let refused = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
-    assert!(refused.contains("no longer in its sketch"), "{refused}");
+    assert!(refused.contains("no longer in sketch `S`: clear Boundary"), "{refused}");
     // Picked again, the profile alone is what is wanted.
     picks(&mut h).clear();
     h.frames(2);
