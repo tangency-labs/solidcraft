@@ -2656,6 +2656,19 @@ fn annotated_and_reserved_lists_become_selection_fields() {
     );
     let origin = crate::viewport::Hit::ConstructionPoint { name: solidcraft_engine::origins::key(&[1], "O"), feature: None };
     assert_eq!(input.accepts(&origin, None, |_, _| false), None, "a component's origin is no vertex");
+    // A list of vertex picks is a route: points go in the order clicked and a point picked again
+    // is added again (a loop closes on its first point); a single vertex pick stays a pick.
+    assert!(input.ordered_points, "a list of vertex picks keeps its points in order");
+    let mut route = input.clone();
+    let a = Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(0.0, 0.0, 0.0) };
+    let b = Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(5.0, 0.0, 0.0) };
+    route.toggle(vec![a.clone()]);
+    route.toggle(vec![b.clone()]);
+    route.toggle(vec![a.clone()]);
+    assert_eq!(route.items, vec![a.clone(), b, a], "the first point picked again closes the loop");
+    let one = json!({"type":"object","properties":{"at":{"type":"array","maxItems":1,
+        "x-solidcraft-selection":{"version":1,"accept":["vertex"]}}}});
+    assert!(!selection_input(&form(&one).unwrap()[0].0, &[]).ordered_points, "one vertex is no route");
     // The lists the manifest reserves are selection fields without the annotation.
     let reserved = |key: &str, items: Value| {
         let mut property = json!({"type":"array"});

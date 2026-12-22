@@ -2517,6 +2517,10 @@ fn selection_input(field: &Field, picks: &[Sel]) -> SelInput {
     let mut input = SelInput::new(static_label(&label), accept, max != Some(1));
     input.tip = field.tip.as_deref().map(static_label);
     input.vertices_only = accept & crate::selection::VERTICES != 0;
+    // A list of vertex picks is a route: points go in the order clicked and may repeat (the first
+    // one picked again closes a loop); Ctrl+click takes out the last occurrence, as in Frame
+    // Member's path.
+    input.ordered_points = input.vertices_only && input.multi;
     input.items = picks.to_vec();
     input
 }
@@ -2958,9 +2962,38 @@ pub(crate) fn preview_commands(app: &SolveApp) -> Option<(u64, String, Vec<(Stri
     if dialog.hook.as_ref().is_some_and(|hook| hook.pending.is_some() || hook.submitted != Some(hook.generation)) {
         return None;
     }
-    let params = dialog.ready_with_font_preview(app, dialog.font_preview.as_ref()).ok()?;
+    let mut params = dialog.ready_with_font_preview(app, dialog.font_preview.as_ref()).ok()?;
+    follow_pointer(app, dialog, &mut params);
     let run = json!({"path": dialog.plugin.path, "approval": dialog.plugin.approval, "entry": dialog.entry, "params": params});
     Some((dialog.id, dialog.plugin.id.clone(), vec![("plugin.run".to_owned(), run)]))
+}
+
+/// While a route of points is being picked (a list of vertex picks), the point under the pointer
+/// is previewed as its next one, so the result follows the pointer before the click. Only the
+/// preview's parameters: the field keeps what was clicked.
+fn follow_pointer(app: &SolveApp, dialog: &EntryDialog, params: &mut Value) {
+    let Some(picker) = app.dialog.as_ref().filter(|d| matches!(d.kind, crate::dialogs::Kind::PluginPick { dialog: id } if id == dialog.id)) else {
+        return;
+    };
+    let Some(input) = picker.inputs.get(picker.active).filter(|input| input.ordered_points) else { return };
+    let Some(key) = dialog.picker_fields.get(picker.active) else { return };
+    let Some(hit) = app.viewport.hover.as_ref() else { return };
+    let Some(next) = input.accepts(hit, None, |_, _| false).filter(|sel| matches!(sel, Sel::Vertex { .. })) else { return };
+    // Under the last point clicked: nothing new to show.
+    if input.items.last() == Some(&next) {
+        return;
+    }
+    let Some(field) = dialog.fields.as_ref().and_then(|fields| fields.iter().find(|(field, _)| &field.key == key)) else { return };
+    if let Kind::Selection { max: Some(max), .. } = field.0.kind
+        && input.items.len() >= max
+    {
+        return;
+    }
+    let Some(object) = params.as_object_mut() else { return };
+    let route = object.entry(key.clone()).or_insert_with(|| Value::Array(Vec::new()));
+    if let (Value::Array(points), Ok(point)) = (route, serde_json::to_value(&next)) {
+        points.push(point);
+    }
 }
 
 /// Why the preview of `dialog` failed: the error of the run for its current inputs, while the
