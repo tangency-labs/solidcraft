@@ -1286,8 +1286,12 @@ key is the argument the plugin receives. The design follows the
 ```
 
 - **What it takes.** `accept` lists one or more of `profile`, `edge`, `face`, `body`,
-  `sketch_point` and `sketch_curve`. Sketch points and curves are picked with their sketch, because
-  ids repeat from one sketch to the next. A profile field takes profiles from any number of
+  `sketch_point`, `sketch_curve` and `vertex`. Sketch points and curves are picked with their sketch, because
+  ids repeat from one sketch to the next. A `vertex` field takes a body's vertices, the snap
+  points that hovering an edge or a face wakes (a hole's centre, an edge's middle and ends, a
+  face's centre), the design's origin and the snap points of a sketch curve (its middle, ends and
+  centre), so a plugin can take a run of points clicked on the model, such as the corners
+  of a route. A component's origin is not taken there; with the dialog's Preview the result follows each click. A profile field takes profiles from any number of
   sketches; the plugin decides what it accepts. The annotation has exactly `version` (1) and `accept`.
   An unknown version or category, or any other keyword on the property (`uniqueItems`, a detailed
   `items` schema), leaves Run off with the note to run the entry from the agent or the CLI.
@@ -1300,7 +1304,10 @@ key is the argument the plugin receives. The design follows the
   `{"type": "face", ...}`, `{"type": "body", "name": "Body1"}`,
   `{"type": "profile", "sketch": 2, "index": 0}`,
   `{"type": "external_sketch_point", "sketch": 2, "id": "p3"}` and
-  `{"type": "external_sketch_curve", "sketch": 2, "id": "c1"}`, in pick order. `items`, if given,
+  `{"type": "external_sketch_curve", "sketch": 2, "id": "c1"}` and
+  `{"type": "vertex", "body": "Body1", "point": [x, y, z]}` (the world point; a snap point's
+  `body` is the one it was woken on; a point on no body, such as the origin or a sketch line's
+  middle, has `"body": ""`), in pick order. `items`, if given,
   is only `{"type": "object"}`.
 - **Reserved lists.** Without the annotation, `bodies` and `body_ids` take bodies and send their
   names (`items` may be `{"type": "string"}`), and `selection`, `target` and `targets` take edges,
@@ -1316,7 +1323,9 @@ key is the argument the plugin receives. The design follows the
   the view or changing the selection does not. Picking runs no plugin code; Run sends the picks
   through the same `plugin.run` request. Programs calling `plugin.run` pass the same references
   themselves; nothing fills them from the selection. Populated forms for editing stored operations
-  retain stale picks and validate them beside their fields, so they can be corrected.
+  retain stale picks and validate them beside their fields, so they can be corrected. A vertex
+  pick is the exception: it keeps the world point it was picked at, and the check only asks that
+  its body is still there (or that it names none), so a corner that has moved since is not seen.
 
 ### Seating a custom fastener
 
@@ -2317,6 +2326,13 @@ reads and writes its files' bytes through the `storage` interface (`plugin.wit`)
   than the data). The data is saved back byte for byte. Nothing is downloaded, installed or run.
   `storage.list` lists every plugin that keeps data in the open design, with its `status`
   (`ready`, `migrate`, `missing`, `disabled` or `older`) and size.
+- **Save As, insert and Package.** The data belongs to the design file it is saved in. Save As
+  copies it to the new file. Package with history keeps it, and Package without history
+  (`keep_history: false`) leaves it out and names the plugins in its reply's `left_out`. A design
+  inserted as a linked component keeps its data in its own file: the assembly doesn't receive it,
+  so `storage.get` in the assembly reads only the assembly's own. A plugin that needs to know
+  which item a component is can keep that under its reverse-DNS key in the design's properties
+  (`document.metadata`), which the component does receive (user guide, "Design properties").
 
 
 ## Precompile for repeated CLI imports
