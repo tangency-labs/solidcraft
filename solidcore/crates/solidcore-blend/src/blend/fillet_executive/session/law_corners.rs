@@ -298,13 +298,12 @@ impl FilletSession<'_> {
                 // transpose a scratch copy, at most once per target face.
                 let swapped = before.definition_map().2 != after.definition_map().2;
                 let candidate = if swapped {
-                    match &transposed {
-                        Some(copy) => copy,
-                        None => {
-                            let mut copy = surface.clone();
-                            copy.swap_uv(k)?;
-                            transposed.insert(copy)
-                        }
+                    if let Some(copy) = &transposed {
+                        copy
+                    } else {
+                        let mut copy = surface.clone();
+                        copy.swap_uv(k)?;
+                        transposed.insert(copy)
                     }
                 } else {
                     surface
