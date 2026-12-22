@@ -82,6 +82,12 @@ pub struct Keymap {
     /// A key that another command uses: (command, key, its slot, the other commands).
     conflict: Option<(String, String, usize, Vec<String>)>,
     message: Option<String>,
+    /// The Keep level row of Preferences › Navigation waits for a key (#29141).
+    recording_level: bool,
+    /// The Keep level key that is down, when it is not a modifier (`level_key::track`).
+    pub(crate) level_down: Option<egui::Key>,
+    /// Why that row refused the last key pressed.
+    pub(crate) level_error: Option<String>,
 }
 
 /// A chord is one ordinary key plus modifier state, as in the platform key-event model.
@@ -1435,15 +1441,29 @@ pub fn stop_capture(app: &mut SolveApp) {
     app.keymap.recorder = Recorder::default();
     app.keymap.conflict = None;
     app.keymap.message = None;
+    app.keymap.recording_level = false;
+    app.keymap.level_error = None;
+}
+
+/// The Keep level row of Preferences › Navigation waits for a key from now on (#29141).
+pub(crate) fn record_level(app: &mut SolveApp) {
+    stop_capture(app);
+    app.keymap.recording_level = true;
+}
+
+/// Is that row waiting for a key?
+pub(crate) fn recording_level(app: &SolveApp) -> bool {
+    app.prefs_window.shell.open && app.keymap.recording_level
 }
 
 /// Is the page waiting for a key (so the key must not also run a command)? On the Shortcuts page,
 /// or in a Preferences search, which shows the matching shortcuts on the page it started from
 /// (#10043).
 pub fn capturing(app: &SolveApp) -> bool {
-    app.prefs_window.shell.open
-        && app.keymap.capturing.is_some()
-        && (app.prefs_window.shell.section == crate::prefs::PAGE_SHORTCUTS || !app.prefs_window.shell.filter.trim().is_empty())
+    recording_level(app)
+        || app.prefs_window.shell.open
+            && app.keymap.capturing.is_some()
+            && (app.prefs_window.shell.section == crate::prefs::PAGE_SHORTCUTS || !app.prefs_window.shell.filter.trim().is_empty())
 }
 
 #[cfg(test)]

@@ -130,6 +130,22 @@ pub struct Material {
     pub turn: Option<[[f32; 3]; 2]>,
     /// The face is a sphere about `turn`'s point: its grooves are rings of latitude about the axis.
     pub sphere: bool,
+    /// A texture that follows a long face: its pattern in numbers. The view does not draw it yet, so
+    /// the face is plain.
+    pub strip: Option<[f32; 12]>,
+}
+
+/// Steps a millimetre along a face is cut into in [`strip_value`].
+const STRIP_STEPS: f32 = 64.0;
+
+/// A corner's place on a long face as the word its vertex carries ([`TRI_VALUE_AT`]): `along` it
+/// in millimetres (21 bits, to 32 m) and `across` it, -1 to 1 (11 bits). A shader reads it
+/// back where the corner's palette entry has a [`Material::strip`]; it does not yet.
+pub fn strip_value([along, across]: [f32; 2]) -> u32 {
+    let s = (along * STRIP_STEPS).round().clamp(0.0, 2_097_151.0) as u32;
+    // at most 2046, so the word is never all ones ([`NO_VALUE`])
+    let x = ((across.clamp(-1.0, 1.0) + 1.0) * 1023.0).round() as u32;
+    s << 11 | x
 }
 
 /// Texel rows a palette row of materials takes in the material texture ([`Material::texels`]).
@@ -148,11 +164,13 @@ impl Material {
             two_sided: false,
             turn: None,
             sphere: false,
+            strip: None,
         }
     }
 
     /// Its texels in the material texture: base and flag, the optical parameters, then the turn
-    /// axis's point (w 1 when there is one) and direction.
+    /// axis's point (w 1 when there is one) and direction. A strip's pattern is not drawn: its face
+    /// is plain.
     fn texels(&self) -> [[f32; 4]; MATERIAL_TEXEL_ROWS as usize] {
         let [at, along] = self.turn.unwrap_or_default();
         [
@@ -1351,6 +1369,12 @@ impl BlockBuilder {
         self.triangle_words(p, n, values.map(f32::to_bits), c, class);
     }
 
+    /// [`BlockBuilder::triangle`] of a long face. Its corners' places ([`strip_value`]) are not
+    /// drawn, so they are left out: the shader would read them as values.
+    pub fn triangle_strip(&mut self, p: [[f32; 3]; 3], n: [[f32; 3]; 3], _places: [u32; 3], c: PaletteIndex, class: TriClass) {
+        self.triangle_words(p, n, [NO_VALUE; 3], c, class);
+    }
+
     fn triangle_words(&mut self, p: [[f32; 3]; 3], n: [[f32; 3]; 3], values: [u32; 3], c: PaletteIndex, class: TriClass) {
         let at = u32::try_from(self.vertices.len() / TRI_SIZE).unwrap_or(u32::MAX);
         let mut record = [0u8; 3 * TRI_SIZE];
@@ -1458,6 +1482,11 @@ impl GpuScene {
     /// [`GpuScene::tri`] with a value ([`TRI_VALUE_AT`]), for a mesh coloured by its values.
     pub fn tri_value(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex, value: f32) {
         push_tri(&mut self.tris, p, n, c, value.to_bits());
+    }
+    /// [`GpuScene::tri`] on a long face: its place ([`strip_value`]) is left out, as in
+    /// [`BlockBuilder::triangle_strip`].
+    pub fn tri_strip(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex, _place: u32) {
+        push_tri(&mut self.tris, p, n, c, NO_VALUE);
     }
     /// [`GpuScene::open_tri`] with a value.
     pub fn open_tri_value(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex, value: f32) {
@@ -7177,10 +7206,8 @@ mod tests {
         use super::*;
         let mut palette = Palette::with_stable(vec![[10, 20, 30, 255]]);
         // The finish entry 0 already has: the face's own finish is another one.
-        let held =
-            Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, two_sided: false, turn: None, sphere: false };
-        let finish =
-            Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, two_sided: false, turn: None, sphere: false };
+        let held = Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, ..Material::default() };
+        let finish = Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, ..Material::default() };
         palette.set_material(PaletteIndex(0), held);
         let before = palette.materials()[0];
         assert_ne!(before, finish, "the test writes another finish");
@@ -8965,8 +8992,7 @@ mod glass_tests {
             let mut b = BlockBuilder::default();
             // In z = 0, its normal away from the eye at +Z.
             b.triangle([[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]], [[0.0, 0.0, -1.0]; 3], PaletteIndex(0), TriClass::Pbr);
-            let material =
-                Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided, turn: None, sphere: false };
+            let material = Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided, ..Material::default() };
             GpuScene {
                 palette: Arc::new(Palette::with_stable(vec![[150, 150, 150, 255]]).with_materials(vec![material])),
                 blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
@@ -9000,6 +9026,62 @@ mod glass_tests {
         assert_eq!([3, 4, 5].map(|k| word(k, TRI_VALUE_AT)), [NO_VALUE; 3]);
     }
 
+    /// A long face's place along and across it goes to the vertex and back, and never reads as no
+    /// value.
+    #[test]
+    fn a_strip_place_survives_its_packing() {
+        for [along, across] in [[0.0, -1.0], [12.5, 0.0], [31_999.0, 1.0], [1e9, 7.0]] {
+            let word = strip_value([along, across]);
+            assert_ne!(word, NO_VALUE);
+            let (s, x) = ((word >> 11) as f32 / STRIP_STEPS, (word & 2047) as f32 / 1023.0 - 1.0);
+            assert!((s - along.min(2_097_151.0 / STRIP_STEPS)).abs() <= 1.0 / STRIP_STEPS, "{along}: {s}");
+            assert!((x - across.min(1.0)).abs() < 1e-3, "{across}: {x}");
+        }
+    }
+
+    /// A face with a strip's pattern is drawn plain, with its places or without: they must not reach
+    /// the shader, which would paint them as values. Skipped without a GPU.
+    #[test]
+    fn a_strip_s_face_is_drawn_plain() {
+        let ripple = [1.0, 20.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.35, 10.0];
+        let p = [[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]];
+        let places = [78.4, 118.4, 98.4].map(|s| strip_value([s, 0.0]));
+        let built = |strip: Option<[f32; 12]>| {
+            let mut b = BlockBuilder::default();
+            if strip.is_some() {
+                b.triangle_strip(p, [[0.0, 0.0, 1.0]; 3], places, PaletteIndex(0), TriClass::Opaque);
+            } else {
+                b.triangle(p, [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Opaque);
+            }
+            GpuScene {
+                palette: Arc::new(Palette::with_stable(vec![[47, 111, 191, 255]]).with_materials(vec![Material { strip, ..Default::default() }])),
+                blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
+                ..GpuScene::default()
+            }
+        };
+        let Some(plain) = middle_pixel(built(None), false) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        assert_eq!(middle_pixel(built(Some(ripple)), false), Some(plain));
+        // see-through and highlighted faces (a ghost preview, a lit bead) too
+        let lit = |strip: Option<[f32; 12]>| {
+            let mut sc = GpuScene::default();
+            let palette = Arc::make_mut(&mut sc.palette);
+            let slot = palette.own_entry([255, 214, 10, 150]).unwrap();
+            palette.set_material(slot, Material { strip, ..Default::default() });
+            for (p, place) in p.into_iter().zip(places) {
+                if strip.is_some() {
+                    sc.tri_strip(p, [0.0, 0.0, 1.0], slot, place);
+                } else {
+                    sc.tri(p, [0.0, 0.0, 1.0], slot);
+                }
+            }
+            middle_pixel(sc, false)
+        };
+        assert_eq!(lit(Some(ripple)), lit(None));
+    }
+
     /// A product scene whose PBR material changes (the same blocks, another material table)
     /// uploads the changed material rows and no geometry.
     #[test]
@@ -9023,6 +9105,7 @@ mod glass_tests {
             two_sided: false,
             turn: None,
             sphere: false,
+            strip: None,
         };
         let scene = |m: Material| GpuScene {
             palette: Arc::new(Palette::with_stable(vec![[180, 120, 70, 255]]).with_materials(vec![m])),
@@ -9040,6 +9123,61 @@ mod glass_tests {
         let edited = take(&mut r, 2, scene(material(0.6)));
         assert_eq!(edited.geometry, 0, "a material edit uploads no geometry: {edited:?}");
         assert_eq!(edited.palette, u64::from(MATERIAL_TEXEL_ROWS * PALETTE_WIDTH * 16), "one row of materials (its texel rows): {edited:?}");
+    }
+
+    /// A PBR face takes its own material whatever row of the palette its entry is in: past the
+    /// first row (2048 entries) it is drawn as it is in the first, as built triangles and as a
+    /// placement of shared ones, and not as the entry in the same column of the first row.
+    #[test]
+    fn a_material_past_the_palettes_first_row_is_the_entry_s_own() {
+        let p = [[-20.0_f32, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]];
+        let mesh = cad_mesh::Mesh {
+            positions: p.map(|[x, y, z]| Vec3::new(f64::from(x), f64::from(y), f64::from(z))).to_vec(),
+            normals: vec![Vec3::new(0.0, 0.0, 1.0); 3],
+            triangles: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            ..Default::default()
+        };
+        let tris = Arc::new(SharedTris::new(&mesh));
+        let finish = |base: [f32; 3]| Material { base, metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, ..Default::default() };
+        let (blue, red) = (finish([0.05, 0.1, 0.8]), finish([0.8, 0.05, 0.05]));
+        // Entry `at` is blue and every other one red.
+        let scene = |at: u32, placed: bool| {
+            let entries = 2 * PALETTE_WIDTH as usize;
+            let mut materials = vec![red; entries];
+            materials[at as usize] = blue;
+            let mut sc = GpuScene {
+                palette: Arc::new(Palette::with_stable(vec![[128, 128, 128, 255]; entries]).with_materials(materials)),
+                ..GpuScene::default()
+            };
+            if placed {
+                let mut inst = InstancedMesh {
+                    key: 1,
+                    tris: tris.clone(),
+                    instances: Vec::new(),
+                    look: InstanceLook::Pbr,
+                    levels: Vec::new(),
+                    closed: true,
+                    edges: None,
+                };
+                inst.place([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], PaletteIndex(at));
+                sc.instanced = vec![inst];
+            } else {
+                let mut b = BlockBuilder::default();
+                b.triangle(p, [[0.0, 0.0, 1.0]; 3], PaletteIndex(at), TriClass::Pbr);
+                sc.blocks = vec![SceneBlock { key: 3, bytes: b.freeze() }];
+            }
+            sc
+        };
+        for placed in [false, true] {
+            let Some(first) = middle_pixel(scene(5, placed), false) else {
+                eprintln!("skipping: no GPU adapter");
+                return;
+            };
+            assert!(first[2] > first[0].saturating_add(60), "placed {placed}: blue in the first row: {first:?}");
+            let past = middle_pixel(scene(PALETTE_WIDTH + 5, placed), false);
+            assert_eq!(past, Some(first), "placed {placed}: and past it");
+        }
     }
 
     /// #20870: what a section's crossing count, fill and cap draw of a block
