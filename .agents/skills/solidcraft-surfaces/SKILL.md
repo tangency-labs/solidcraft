@@ -19,7 +19,7 @@ For `surface.*` commands and the code behind them, T-spline Surface included. Fo
 ## A new command or option as well
 8. **Name the nearest tool**, open PRs included, and say why this isn't an option on it.
 9. **Start from the shared jobs** in the doc, where one applies: extend, trim, offset, join, match.
-10. **State the accuracy.** Hold a documented tolerance, or give the error in the reply, and say whether it is proven or sampled.
+10. **State the accuracy.** Hold a documented tolerance, or give the error in the reply, and say whether it is proven or sampled. For a new spline face, also give its degree and spans, and the gap, angle and curvature difference measured where it meets a neighbour.
 11. **Say whether it makes a body, changes one, or edits a feature** (as `surface.tspline.move_points` does). A changed body keeps its name and its face names.
 12. **Use the parameter names** in the doc. Released names stay.
 13. **If it takes faces, edges or sheets, test each of these or refuse it by name:** a plane, a cylinder and a spline face; a trimmed edge; a hole; several faces; a closed sheet.

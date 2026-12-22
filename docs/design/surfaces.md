@@ -57,6 +57,20 @@ This is for new distances, thicknesses and angles. Fillet keeps its own form.
 
 Three open PRs use these forms: #35565 (a list), #36286 (both) and #36280 (the even change). None has merged, so the form can still change. See the first question.
 
+## Toward Class-A
+
+My long-term aim for these tools is Class-A work: surfaces judged by their reflections and by how clean their control points are, not only by whether they fit. Main already has a base for it: continuity up to G4 in some tools, zebra, curvature combs and maps, a continuity check (`inspect.continuity`), Rebuild Surface with a proven bound, and faces made from an exact control net.
+
+The rules above keep tools consistent, but Class-A needs more from them:
+
+- **Light surfaces.** A person can choose the degree and spans. A tool that needs more to hold its tolerance says so instead of adding them quietly.
+- **Measured continuity.** Asking for `g2` isn't proof of it. The reply gives the gap, angle and curvature difference that were reached.
+- **Several edges at once.** Matching one side shouldn't spoil the side matched before it. This needs one solve over all the picked sides.
+- **Edits that hold.** Moving a control point keeps the continuity set at the edges, and the faces built on it follow.
+- **Quick feedback.** Shaping by eye needs a preview that keeps up with the drag.
+
+Only the first two are asked of new commands today (rule 10). The other three each need a design of their own.
+
 ## Open questions
 
 1. **The form for a size that varies.** Fillet's `start` is a point, while here it is a size, which is easy to mix up. The form also holds only two values. The open variable Chamfer (#23595) follows Fillet: `start` is a point, with `end_distance` and `mid`. New surface tools could do the same, though that form describes one edge at a time. Or the form could be a list of places, such as `[{"at": [0,0,0], "size": 1}, {"at": [20,0,0], "size": 3}]`. Where only one of several picks varies, that list would sit inside the per-pick list. This should be settled before those PRs merge.
@@ -65,4 +79,5 @@ Three open PRs use these forms: #35565 (a list), #36286 (both) and #36280 (the e
 4. **Smooth chains.** Fillet follows them by default and Surface Offset doesn't. What should a new surface tool do?
 5. **A pick on an edge two faces share.** Rebuild Surface refuses it, and Offset takes one of the faces. Should new tools refuse?
 6. **T-splines that meet a model.** Attaching a side and filling a hole do work that Match and Patch also do. Which parts should be shared, such as reading the neighbour's tangent and curvature or measuring the gap, and when should someone pick one tool over the other?
-7. **Who decides.** Weld design decisions have one owner (#24180). Do surfaces need the same, and who?
+7. **Class-A.** Is the section above the right direction, and which part should come first?
+8. **Who decides.** Weld design decisions have one owner (#24180). Do surfaces need the same, and who?
