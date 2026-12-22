@@ -131,6 +131,10 @@ CommandSpec::new("view.body_styles", "Use Body Styles", crate::checked!("view.bo
     .icon("style").noundo().doc_only()
     .contract(&BODY_STYLES_CONTRACT).output(output_schema_for::<crate::schema::view_navigation::BodyStylesResult>)
     .params("enabled: bool → enabled. Use saved body styles when true. False applies the view style to every body without clearing saved styles"),
+CommandSpec::new("view.wireframe", "Toggle Wireframe", crate::checked!("view.wireframe", wireframe))
+    .icon("style_wireframe").noundo().doc_only()
+    .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
+    .params("on?: bool (omitted: toggle) → on?; switch between wireframe and this view's last shaded style"),
 CommandSpec::new("view.grid", "Grid", crate::checked!("view.grid", grid))
     .icon("style").noundo().doc_only()
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
@@ -470,6 +474,9 @@ fn zoom_mode(_s: &mut Session, p: &Value) -> Result<Value> {
 
 fn spin(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.spin", "on")
+}
+fn wireframe(_s: &mut Session, p: &Value) -> Result<Value> {
+    view_toggle(p, "view.wireframe", "on")
 }
 fn grid(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.grid", "on")
@@ -888,6 +895,7 @@ mod tests {
             ("view.orbit_mode", "on"),
             ("view.zoom_mode", "on"),
             ("view.spin", "on"),
+            ("view.wireframe", "on"),
             ("view.grid", "on"),
             ("view.ground_shadow", "on"),
             ("view.navigation_bar", "visible"),
@@ -913,6 +921,7 @@ mod tests {
             "view.zoom_mode",
             "view.spin",
             "view.visual_style",
+            "view.wireframe",
             "view.grid",
             "view.ground_shadow",
             "view.navigation_bar",

@@ -671,6 +671,10 @@ pub struct UiState {
     pub visual_style: u8,
     /// Use the visual styles saved on individual bodies. This switch lasts for the session.
     pub use_body_styles: bool,
+    /// The shading to restore when leaving Wireframe. A view opened in Wireframe
+    /// starts with Shaded with edges as its return style.
+    #[serde(skip)]
+    pub last_shaded_style: u8,
     /// What a left drag on a part moves (`assembly.drag_scope`, the Navigation Bar's Drag): kept
     /// for the session.
     pub drag_scope: solidcraft_engine::schema::drag_scope::DragScope,
@@ -688,6 +692,20 @@ pub struct UiState {
 }
 
 impl UiState {
+    fn shaded_style(&self) -> u8 {
+        match self.visual_style {
+            0 | 1 | 3 => self.visual_style,
+            _ => self.last_shaded_style,
+        }
+    }
+
+    fn set_visual_style(&mut self, style: u8) {
+        if style == solidcraft_engine::schema::view_navigation::VisualStyle::Wireframe.index() {
+            self.last_shaded_style = self.shaded_style();
+        }
+        self.visual_style = style;
+    }
+
     /// Keeps the session-only fields (`#[serde(skip)]`) of `now`: `ui.set` reads the rest from
     /// JSON, which never carries them, so without this a `ui.set {perspective}` turned the Sketch
     /// Palette's display choices and the open ribbon state back to their defaults.
@@ -713,6 +731,7 @@ impl UiState {
         self.dimension_hide_design_unit = *dimension_hide_design_unit;
         self.constraint_glyphs_selected_only = *constraint_glyphs_selected_only;
         self.sketch_open_view = *sketch_open_view;
+        self.last_shaded_style = now.shaded_style();
     }
 }
 
@@ -747,6 +766,7 @@ impl Default for UiState {
             pick_mode: Default::default(),
             visual_style: 0,
             use_body_styles: true,
+            last_shaded_style: 0,
             drag_scope: Default::default(),
             ground_shadow: true,
             up_axis: Default::default(),
@@ -2229,7 +2249,7 @@ impl SolveApp {
             self.autosave_minutes = m.clamp(0.0, 600.0);
         }
         if let Some(s) = v.get("visual_style").and_then(Value::as_u64) {
-            self.ui.visual_style = u8::try_from(s.min(3)).unwrap_or(0);
+            self.ui.set_visual_style(u8::try_from(s.min(3)).unwrap_or(0));
         }
         // Browser folders the user opened or closed.
         (self.tree.collapsed, self.tree.expanded) = browser::folds_from_prefs(&v);
@@ -2805,9 +2825,11 @@ impl SolveApp {
                         self.set_status(language.diagnostic(w).to_string(), false);
                     }
                 }
-                // A linked design that couldn't be read keeps its bodies without history: say which and why.
+                // A linked design that couldn't be read keeps its bodies without history, the joints
+                // a flexible occurrence had go, and the kept parts move on their own: say each, so
+                // every one is in Messages and the last is on the status line (#34020).
                 "component.break_link" => {
-                    if let Some(w) = v.get("warnings").and_then(Value::as_array).and_then(|w| w.first()).and_then(Value::as_str) {
+                    for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                         self.set_status(w.to_string(), false);
                     }
                 }
@@ -2862,7 +2884,14 @@ impl SolveApp {
                 crate::drag_scope::COMMAND => crate::drag_scope::applied(self, v),
                 "view.visual_style" => {
                     if let Some(index) = v.get("index").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()) {
-                        self.ui.visual_style = index;
+                        self.ui.set_visual_style(index);
+                    }
+                }
+                "view.wireframe" => {
+                    let wire = solidcraft_engine::schema::view_navigation::VisualStyle::Wireframe.index();
+                    let active = self.ui.visual_style == wire;
+                    if v.get("on").and_then(Value::as_bool).unwrap_or(!active) != active {
+                        self.ui.set_visual_style(if active { self.ui.last_shaded_style } else { wire });
                     }
                 }
                 "view.body_styles" => {
@@ -3202,6 +3231,9 @@ impl SolveApp {
                 if id == "sketch.move" {
                     released_status(self, language, v);
                 }
+                if id == "sketch.fillet" {
+                    used_up_status(self, language, v);
+                }
                 if id == "occurrence.ground" {
                     unground_joint_status(self, language, v);
                 }
@@ -3456,15 +3488,22 @@ impl SolveApp {
             return;
         }
         let mut broken: Vec<String> = Vec::new();
+        // A link broken with warnings leaves them on the status line, not the plain done (#34020).
+        let mut warned = false;
         for component in components {
             let name = self.session.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
-            if let Err(why) = self.run("component.break_link", json!({ "component": component })) {
-                self.set_status(why, true);
-                return;
+            match self.run("component.break_link", json!({ "component": component })) {
+                Ok(v) => warned |= v.get("warnings").and_then(Value::as_array).is_some_and(|w| !w.is_empty()),
+                Err(why) => {
+                    self.set_status(why, true);
+                    return;
+                }
             }
             broken.push(name);
         }
-        self.set_localized_status(tr!("ui.break_link_done", name = &broken.join(", ")), false);
+        if !warned {
+            self.set_localized_status(tr!("ui.break_link_done", name = &broken.join(", ")), false);
+        }
     }
 
     /// Ground (or, when every one is already grounded, unground) the selected placements, the
@@ -3879,6 +3918,7 @@ impl SolveApp {
                 | "view.orbit_mode"
                 | "view.zoom_mode"
                 | "view.spin"
+                | "view.wireframe"
                 | "view.grid"
                 | "view.ground_shadow"
                 | "view.navigation_bar"
@@ -4293,7 +4333,10 @@ impl SolveApp {
         if let (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge") = (previous_sketch, id) {
             for sel in &mut self.session.selection {
                 if let solidcraft_engine::Sel::SketchPoint { id } = sel {
-                    *sel = solidcraft_engine::Sel::ExternalSketchPoint { sketch, id: id.clone() };
+                    // A point kept from a sketch finished before names that sketch, not this one.
+                    let id = id.as_str();
+                    let (sketch, id) = solidcraft_engine::Sel::point_sketch(id).unwrap_or((sketch, id));
+                    *sel = solidcraft_engine::Sel::ExternalSketchPoint { sketch, id: id.to_string() };
                 }
             }
         }
@@ -4412,10 +4455,6 @@ impl SolveApp {
                 // A person started it, so an empty one goes when it finishes, as after Create Sketch.
                 self.session.mark_sketch_entered_by_person();
                 self.start("sketch.line3d");
-                if self.tool.as_ref().is_some_and(|tool| tool.cmd == "sketch.line3d") {
-                    let hint = tr!(self, "sketch.hint.create3d").to_owned();
-                    self.set_tool_hint(hint);
-                }
             } else {
                 self.restore_command_tab();
             }
@@ -5344,6 +5383,20 @@ impl SolveApp {
         self.status_is_tool_hint = false;
         self.status_undo = false;
         self.status_save_sc = false;
+        self.notice_frame.status_history = self.undo_history();
+    }
+
+    /// The history Undo goes through now: the design's session and, in it, the open drawing or
+    /// the model ([`solidcraft_engine::Session::history_part`]).
+    fn undo_history(&self) -> (u64, Option<u64>) {
+        (self.session.uid, self.session.history_part())
+    }
+
+    /// Whether the status message offers Undo now. Undo takes back the last step of what is open,
+    /// so a message offers it only while the design and the drawing (or the model) it is about are:
+    /// opening another one changes no revision, which is what [`Self::drop_stale_undo`] goes by.
+    pub(crate) fn offers_undo(&self) -> bool {
+        self.status_undo && self.notice_frame.status_history == self.undo_history()
     }
 
     /// [`Self::set_status`] for a warning that must not be missed: it stays until dismissed.
@@ -7555,7 +7608,17 @@ const SYNTHETIC_STEP: f64 = 1.0 / 60.0;
 /// After a sketch Move that let go of constraints tying the moved geometry to what stays (a
 /// corner on the origin; #2980): the status line names them, and its Undo button undoes the move.
 fn released_status(app: &mut SolveApp, language: solidcraft_ui_text::Locale, v: &Value) {
-    let Some(released) = v.get("released").and_then(Value::as_array).filter(|r| !r.is_empty()) else { return };
+    let Some((released, names)) = released_names(language, v) else { return };
+    let id = if released == 1 { "sketch.move_released_one" } else { "sketch.move_released" };
+    let msg = language.format(id, &[("count", &released.to_string()), ("names", &names)]);
+    app.set_status(msg, false);
+    app.status_undo = true;
+}
+
+/// How many constraints a sketch command's reply says it let go (`released`), and their kinds in
+/// the app's language, each once. `None` when it let none go.
+fn released_names(language: solidcraft_ui_text::Locale, v: &Value) -> Option<(usize, String)> {
+    let released = v.get("released").and_then(Value::as_array).filter(|r| !r.is_empty())?;
     let mut names: Vec<&str> = Vec::new();
     for kind in released.iter().filter_map(|c| c.get("kind").and_then(Value::as_str)).take(64) {
         let name = language.label(if kind.ends_with("Dimension") { "Dimension" } else { kind });
@@ -7563,10 +7626,26 @@ fn released_status(app: &mut SolveApp, language: solidcraft_ui_text::Locale, v: 
             names.push(name);
         }
     }
-    let count = released.len().to_string();
-    let id = if released.len() == 1 { "sketch.move_released_one" } else { "sketch.move_released" };
-    let msg = language.format(id, &[("count", &count), ("names", &names.join(", "))]);
-    app.set_status(msg, false);
+    Some((released.len(), names.join(", ")))
+}
+
+/// After a sketch Fillet whose radius needed the whole length of a line (#35963): the status line
+/// names the lines removed and the kinds of constraint that went with them, and its Undo button
+/// brings them back, which a smaller radius does not.
+fn used_up_status(app: &mut SolveApp, language: solidcraft_ui_text::Locale, v: &Value) {
+    let lines: Vec<&str> =
+        v.get("used_up_lines").and_then(Value::as_array).into_iter().flatten().filter_map(|l| l.get("line").and_then(Value::as_str)).collect();
+    if lines.is_empty() {
+        return;
+    }
+    let id = if lines.len() == 1 { "sketch.fillet_used_up_one" } else { "sketch.fillet_used_up" };
+    let mut msg = language.format(id, &[("lines", &lines.join(", "))]);
+    if let Some((_, names)) = released_names(language, v) {
+        msg.push(' ');
+        msg.push_str(&language.format("sketch.fillet_used_up_released", &[("names", &names)]));
+    }
+    // Shown as built: it carries line ids, which can be any text.
+    app.set_localized_status(msg, false);
     app.status_undo = true;
 }
 
