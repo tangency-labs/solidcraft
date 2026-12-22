@@ -235,6 +235,12 @@ fn invoke_listener(session: &mut Session, package: &Package, id: &str, entry: &s
         .and_then(|reply| publish_listener(session, &scratch, id, entry, reply.result).map_err(EngineError::from))
 }
 
+/// Milliseconds since `timer_now_ms` was read, or 0 with no clock reading. Delays count from now,
+/// not from the last frame, so a timer never comes before its delay is over.
+fn since_clock_read(session: &Session) -> u64 {
+    session.plugin_state.timer_clock.map_or(0, |read| u64::try_from(read.elapsed().as_millis()).unwrap_or(u64::MAX))
+}
+
 pub(super) fn register_timer(session: &mut Session, ms: u64, entry: &str, repeating: bool) -> craft_plugin::Result<()> {
     if ms < 250 {
         return Err(HostError::InvalidInput { field: "timer.ms".into(), reason: "timers need at least 250 ms".into() });
@@ -251,10 +257,12 @@ pub(super) fn register_timer(session: &mut Session, ms: u64, entry: &str, repeat
     if session.plugin_state.timers.iter().filter(|timer| timer.plugin == id).count() >= 8 {
         return Err(HostError::LimitExceeded { limit: "at most 8 timers per plugin".into() });
     }
+    let late = since_clock_read(session);
     let due_ms = session
         .plugin_state
         .timer_now_ms
-        .checked_add(ms)
+        .checked_add(late)
+        .and_then(|now| now.checked_add(ms))
         .ok_or_else(|| HostError::InvalidInput { field: "timer.ms".into(), reason: "timer delay is too large".into() })?;
     session.plugin_state.timers.push(PanelTimer {
         plugin: id,
@@ -325,11 +333,12 @@ pub fn timer_notifications(session: &mut Session, now_ms: u64) {
 /// Consume due slots once dispatch starts; missed intervals are skipped.
 pub fn advance_panel_timers(session: &mut Session, now_ms: u64) -> Vec<PanelTimer> {
     let due: Vec<_> = session.plugin_state.timers.iter().filter(|timer| timer.due_ms <= now_ms).cloned().collect();
+    let started = now_ms.saturating_add(since_clock_read(session));
     session.plugin_state.timers.retain_mut(|timer| {
         if timer.due_ms > now_ms {
             return true;
         }
-        if let Some(next) = timer.interval_ms.and_then(|ms| now_ms.checked_add(ms)) {
+        if let Some(next) = timer.interval_ms.and_then(|ms| started.checked_add(ms)) {
             timer.due_ms = next;
             true
         } else {

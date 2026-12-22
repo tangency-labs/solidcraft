@@ -109,6 +109,8 @@ pub struct AppState {
     pub timers: Vec<PanelTimer>,
     /// Monotonic panel-host time used when registering a timer.
     pub timer_now_ms: u64,
+    /// When `timer_now_ms` was read. A run can start well after the frame that set it.
+    pub timer_clock: Option<web_time::Instant>,
     /// Window-owned plugins with a requested-open panel, excluding workspace-only activity.
     pub timer_open_plugins: Option<BTreeSet<String>>,
     /// Listener failures are application state, displayed in Preferences, never design data.

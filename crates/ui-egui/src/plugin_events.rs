@@ -236,6 +236,12 @@ pub(crate) fn drain(app: &mut SolveApp) -> Result<(), String> {
     Ok(())
 }
 
+/// Give the session this frame's time, and when it was read, for the timers plugins ask for.
+pub(crate) fn read_clock(app: &mut SolveApp) {
+    app.session.plugin_state.timer_now_ms = (app.now * 1000.0).max(0.0) as u64;
+    app.session.plugin_state.timer_clock = Some(web_time::Instant::now());
+}
+
 pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     tick_on(app, ctx, !cfg!(target_arch = "wasm32"));
 }

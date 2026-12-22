@@ -2290,6 +2290,27 @@ mod native {
         assert!(session.plugin_state.timers.is_empty(), "stopping a plugin cancels timers");
     }
 
+    /// A run that starts two seconds after the last frame still gets its whole delay.
+    #[test]
+    fn panel_timer_counts_from_the_run_not_from_the_last_frame() {
+        let fixture = panel_fixture();
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        session.plugin_state.ui_caller = Some("sample".into());
+        session.plugin_state.timer_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        session.plugin_state.timer_now_ms = 1000;
+        session.plugin_state.timer_clock = web_time::Instant::now().checked_sub(std::time::Duration::from_secs(2));
+        assert!(session.plugin_state.timer_clock.is_some());
+        events::register_timer(&mut session, 250, "make", false).unwrap();
+        assert!(session.plugin_state.timers[0].due_ms >= 3250, "due at {}", session.plugin_state.timers[0].due_ms);
+        // A repeating timer called late also waits its whole interval again.
+        session.plugin_state.timers[0].due_ms = 1000;
+        session.plugin_state.timers[0].interval_ms = Some(250);
+        assert_eq!(advance_panel_timers(&mut session, 1000).len(), 1);
+        assert!(session.plugin_state.timers[0].due_ms >= 3250, "due again at {}", session.plugin_state.timers[0].due_ms);
+    }
+
     #[test]
     fn design_listener_updates_only_its_open_panel() {
         let fixture = panel_fixture();
