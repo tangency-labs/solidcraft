@@ -696,6 +696,25 @@ fn an_export_with_only_dimension_parameters_says_why_it_is_empty() {
     }
 }
 
+/// A named driven dimension is a dimension parameter too: a design whose only parameter is one
+/// exports an empty table and says why, counting it (#28815).
+#[test]
+fn an_export_with_only_a_driven_dimension_says_why_it_is_empty() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "diag"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let count = |s: &mut Session, filter: &str| run(s, "parameters.list", json!({"filter": filter}))["count"].as_u64().unwrap_or(0);
+    assert_eq!(count(&mut s, "user"), 0);
+    assert_eq!(count(&mut s, "driven"), 1);
+    let dimensions = count(&mut s, "feature") + count(&mut s, "sketch") + 1;
+    let csv = run(&mut s, "parameters.export", json!({"format": "csv"}));
+    assert_eq!(csv["text"], "name,unit,expression,value,comment,favorite\n", "{csv}");
+    assert_eq!(csv["not_exported"], dimensions, "{csv}");
+    assert!(csv["note"].as_str().is_some_and(|n| n.starts_with("No user parameters to export.")), "{csv}");
+}
+
 /// One dimension parameter is named in the singular.
 #[test]
 fn the_export_note_counts_one_dimension_parameter_in_the_singular() {
@@ -2721,4 +2740,27 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     assert_eq!(s.doc.user_parameter_groups.membership("servo.width"), Some(group));
     let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
+}
+
+/// A group id is kept only up to the format's largest id. An explicit id near it left no room,
+/// and a later group was accepted, then dropped when the design was reopened.
+#[test]
+fn a_group_that_reopening_would_drop_is_refused() {
+    let top = solidcraft_doc::MAX_FEATURE_ID;
+    let mut s = Session::default();
+    for id in [top, top - 1, top / 2 + 1] {
+        let error = err(&mut s, "parameters.group.create", json!({"name":"A","id":id}));
+        assert!(error.contains("out of range"), "{id}: {error}");
+    }
+    run(&mut s, "parameters.group.create", json!({"name":"A","id":top / 2}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+    run(&mut s, "parameters.group.create", json!({"name":"B"}));
+    let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(opened.user_parameter_groups.groups().len(), 2, "{:?}", opened.load_warnings);
+
+    // A design whose ids already reach the limit refuses the group instead of losing it.
+    s.doc_mut().next_id = top + 1;
+    let error = err(&mut s, "parameters.group.create", json!({"name":"C"}));
+    assert!(error.contains("too many items"), "{error}");
+    assert_eq!(s.doc.user_parameter_groups.groups().len(), 2);
 }

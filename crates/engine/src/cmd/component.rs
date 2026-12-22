@@ -1797,7 +1797,7 @@ fn place_occurrence(
         let doc_transform = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform).unwrap_or(solidcraft_doc::IDENTITY);
         let prior_uncaptured = s.uncaptured_moves().get(&id).copied();
         let base_opt = p.get("base_transform").map(base_transform).transpose().map_err(|message| bad(cmd, message))?;
-        s.pending_moves.insert(id, next);
+        s.set_pending_move(id, next);
         if let Some(step) = pending_step {
             s.record_pending_move(id, doc_transform, prior_uncaptured, base_opt, next, step);
         }
@@ -2218,8 +2218,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let n = uncaptured.len();
-    s.pending_moves.retain(|id, _| !uncaptured.contains_key(id));
-    s.pending_move_records.retain(|r| !uncaptured.contains_key(&r.occurrence));
+    s.clear_pending_moves_of(|id| uncaptured.contains_key(&id));
     for (&id, &m) in &uncaptured {
         if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == id) {
             o.base_transform.get_or_insert(o.transform);
