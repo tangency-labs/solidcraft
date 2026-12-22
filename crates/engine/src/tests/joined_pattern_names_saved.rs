@@ -149,3 +149,83 @@ fn a_skipped_copy_of_a_joined_pattern_has_its_name_again_when_it_is_back() {
         }
     }
 }
+
+/// Five plates again, with copy 2 or 3 skipped from the start and a step on the piece after it.
+/// The copy that comes back has no name stored, so it takes a number no other piece has, and the
+/// step stays on its piece with the skip off and on again.
+#[test]
+fn a_copy_skipped_from_the_start_takes_no_other_pieces_name_when_it_is_back() {
+    for (skip, named, x, with_skip, without) in [
+        (
+            2,
+            "Plate (2)",
+            200,
+            vec![("Plate", 0), ("Plate (2)", 200), ("Plate (3)", 300), ("Plate (4)", 400)],
+            vec![("Plate", 0), ("Plate (5)", 100), ("Plate (2)", 200), ("Plate (3)", 300), ("Plate (4)", 400)],
+        ),
+        (
+            3,
+            "Plate (3)",
+            300,
+            vec![("Plate", 0), ("Plate (2)", 100), ("Plate (3)", 300), ("Plate (4)", 400)],
+            vec![("Plate", 0), ("Plate (2)", 100), ("Plate (5)", 200), ("Plate (3)", 300), ("Plate (4)", 400)],
+        ),
+    ] {
+        for source in [json!({"features": ["PlateBox"]}), json!({"bodies": ["Plate"]})] {
+            let row = |skip: Value| {
+                let mut p = json!({"dir1": [1, 0, 0], "count1": 5, "spacing1": 100, "join": true, "skip": skip, "name": "Row"});
+                p.as_object_mut().unwrap().extend(source.as_object().unwrap().clone());
+                p
+            };
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "name": "PlateBox", "body_name": "Plate"}));
+            run(&mut s, "solid.pattern.rectangular", row(json!([skip])));
+            run(&mut s, "solid.offset_face", json!({"body": named, "faces": [[x + 5, 5, 5]], "distance": 1, "name": "Raise"}));
+            let want = |all: &[(&str, i64)]| -> Vec<(String, i64, i64)> {
+                all.iter().map(|(name, at)| (name.to_string(), *at, if *at == x { 9600 } else { 8000 })).collect()
+            };
+            assert_eq!(pieces(&mut s), want(&with_skip), "copy {skip} skipped, {source}");
+            for (skipped, all) in [(json!([]), &without), (json!([skip]), &with_skip), (json!([]), &without)] {
+                run(&mut s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": row(skipped.clone())}));
+                assert_eq!(pieces(&mut s), want(all), "copy {skip}, then {skipped} skipped, {source}");
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+            }
+        }
+    }
+}
+
+/// With copy 2 skipped and a step on the piece after it, the copies are moved together until they
+/// touch and apart again. Every name waits in its copy's place, so the step is on its piece again,
+/// with the skip off and on too.
+#[test]
+fn pieces_of_a_joined_pattern_have_their_names_again_after_the_copies_touched() {
+    let row = |skip: Value, spacing: u32| json!({"features": ["PlateBox"], "dir1": [1, 0, 0], "count1": 5, "spacing1": spacing, "join": true, "skip": skip, "name": "Row"});
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "name": "PlateBox", "body_name": "Plate"}));
+    run(&mut s, "solid.pattern.rectangular", row(json!([2]), 100));
+    run(&mut s, "solid.offset_face", json!({"body": "Plate (2)", "faces": [[205, 5, 5]], "distance": 1, "name": "Raise"}));
+    let apart = pieces(&mut s);
+    assert_eq!(apart[1], ("Plate (2)".to_string(), 200, 9600));
+    let again = |s: &mut Session, skip: Value, spacing: u32| {
+        run(s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": row(skip, spacing)}));
+        pieces(s)
+    };
+    // Copies 3 to 5 are one piece, 120 x 40 x 5, called Plate (2), so the step raises all of its top.
+    let touching: Vec<_> = again(&mut s, json!([2]), 40).into_iter().map(|p| (p.1, p.2)).collect();
+    assert_eq!(touching, [(0, 8000), (80, 28800)]);
+    assert_eq!(again(&mut s, json!([2]), 100), apart);
+    let mut back = apart.clone();
+    back.insert(1, ("Plate (5)".to_string(), 100, 8000));
+    assert_eq!(again(&mut s, json!([]), 100), back);
+    assert_eq!(again(&mut s, json!([2]), 100), apart);
+
+    // The same for copies that touch when the pattern is made.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "name": "PlateBox", "body_name": "Plate"}));
+    run(&mut s, "solid.pattern.rectangular", row(json!([2]), 40));
+    again(&mut s, json!([2]), 100);
+    run(&mut s, "solid.offset_face", json!({"body": "Plate (2)", "faces": [[205, 5, 5]], "distance": 1, "name": "Raise"}));
+    assert_eq!(pieces(&mut s), apart);
+    assert_eq!(again(&mut s, json!([]), 100), back);
+    assert_eq!(again(&mut s, json!([2]), 100), apart);
+}

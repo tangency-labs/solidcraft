@@ -7283,6 +7283,14 @@ impl Feature {
         }
     }
 
+    /// Whether the pieces this pattern's Join left are fewer than the places in `layout`, while
+    /// the names of its one source's copies are stored by place.
+    pub fn pieces_touch(&self, made: usize, layout: Option<&crate::PatternBodyLayout>) -> bool {
+        self.pattern_names_by_place
+            && matches!(&self.kind, FeatureKind::Pattern { join: true, bodies, .. } if bodies.len() < 2)
+            && layout.is_some_and(|layout| made < layout.made_slots.len())
+    }
+
     /// The names a Pattern stores when it made the copies `made` (in the
     /// order it made them) and could not copy the sources `left_out` (indices into its bodies),
     /// with the slot each of `made` takes among them. The names are stored source by source,
@@ -7292,7 +7300,7 @@ impl Feature {
     /// places, and its copies the next source's names once it is back. `None` when the pattern
     /// left none out (or `made` does not split evenly into the sources it copied).
     pub fn pattern_pins(&self, made: &[String], left_out: &[usize], layout: Option<&crate::PatternBodyLayout>) -> Option<(Vec<String>, Vec<usize>)> {
-        let FeatureKind::Pattern { bodies, .. } = &self.kind else { return None };
+        let FeatureKind::Pattern { bodies, join, .. } = &self.kind else { return None };
         let sources = bodies.len();
         if let Some(layout) = self.fits_layout(made.len(), layout) {
             // Feature patterns that make separate bodies have one ordered sequence of output slots.
@@ -7311,6 +7319,11 @@ impl Feature {
                     })
                 })
                 .collect();
+            // Fewer names than places were stored for a Join's pieces one after another, so none of
+            // them is a skipped copy's (#36370).
+            if *join && !self.pattern_names_by_place && self.body_names.len() < copies {
+                names.iter_mut().for_each(String::clear);
+            }
             for (name, &slot) in made.iter().zip(&layout.made_slots) {
                 names.get_mut(slot)?.clone_from(name);
             }

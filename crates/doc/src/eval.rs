@@ -14562,6 +14562,7 @@ fn join_pattern_copies(
         }
     }
     let places = joined_name_places(st, f, bodies.len(), pieces.len().saturating_sub(1));
+    let mut names = BodyNames::new(st);
     let mut output = 0;
     for (k, (piece, lineage)) in pieces.into_iter().zip(lineages).enumerate() {
         if k == 0 {
@@ -14571,7 +14572,12 @@ fn join_pattern_copies(
                 *slot = body;
             }
         } else {
-            let name = copy_body_name(st, f, places.get(output).copied().unwrap_or(output), &kept.name);
+            // A copy that is back with no name stored for it is numbered after the stored ones, so it
+            // never takes the name of another piece.
+            let name = match places.get(output) {
+                Some(place) => pattern_copy_name(&mut names, f, Some(*place), &kept.name),
+                None => copy_body_name(st, f, output, &kept.name),
+            };
             outputs.push(name.clone());
             let mut body = ModelBody::new(name, piece, f.id).with_lineage(lineage);
             body.sheet = all_surfaces;
@@ -14589,7 +14595,12 @@ fn join_pattern_copies(
 /// another: the join left another number of pieces, or an older build stored them so, which shows
 /// as a different name in every place up to the last.
 fn joined_name_places(st: &ModelState, f: &Feature, sources: usize, made: usize) -> Vec<usize> {
-    let Some(layout) = st.pattern_body_layouts.get(&f.id).filter(|layout| layout.made_slots.len() == made && !f.pattern_names_in_order) else {
+    let layout = st.pattern_body_layouts.get(&f.id);
+    // With no copy skipped the places are the pieces' own order.
+    if layout.is_none() && f.pattern_names_by_place {
+        return (0..made).collect();
+    }
+    let Some(layout) = layout.filter(|layout| layout.made_slots.len() == made && !f.pattern_names_in_order) else {
         return Vec::new();
     };
     let (sources, copies) = (sources.max(1), layout.copies_per_source);

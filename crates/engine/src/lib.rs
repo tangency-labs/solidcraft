@@ -4965,9 +4965,9 @@ impl Session {
                     .map(|n| n.to_string()),
             );
             // Whether the names stored below are those of the copies' places (#36370). A mark stays
-            // while the copies of its one source touch: the names past the pieces keep their places.
+            // while the copies of its one source touch.
             let placed = f.stores_by_place(made.len(), layout);
-            if placed != f.pattern_names_by_place && (placed || layout.is_some() || f.pins_every_body_name()) {
+            if placed != f.pattern_names_by_place && (placed || f.pins_every_body_name()) {
                 by_place.push((f.id, placed));
             }
             // The material a cut kept keeps its names in a list of its own (#29393).
@@ -4988,6 +4988,10 @@ impl Session {
             // mean the same copies read source by source. The copies of a source the pattern
             // left out keep the names stored for them, in their places.
             let left_out = r.state.pattern_left_out(f.id);
+            // While some of a Join's copies touch, each copy's name waits in its place.
+            if f.pieces_touch(made.len(), layout) {
+                continue;
+            }
             if layout.is_some() || f.pins_every_body_name() && (f.pattern_names_in_order || made.len() != f.body_names.len() || !left_out.is_empty())
             {
                 let made: Vec<String> = made.iter().map(|n| n.to_string()).collect();
