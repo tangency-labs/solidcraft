@@ -1,0 +1,1 @@
+blend: the fillet run-out fill moves faces with Offset Face, whose corners cover the gap a very blunt angle explains (#36673)

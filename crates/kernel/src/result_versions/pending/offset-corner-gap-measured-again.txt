@@ -1,1 +1,0 @@
-offset: a corner where two edges meet at about 1 degree is no longer refused over a rounding error in its gap, so the end of a prism whose large rounds meet each other can be offset at every height (#36673)
