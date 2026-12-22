@@ -716,8 +716,11 @@ fn inclined_rib_web_with_fixed_depth_can_leave_a_wall_apart() {
     let mut p = json!({"sketch":"R","curves":["l1","miss"],"thickness":2,"direction":"custom","growth":[0,3,-4]});
     assert!(s.execute("solid.web", &p).is_err_and(|e| e.to_string().contains("miss")));
     p["depth"] = json!(14);
-    run(&mut s, "solid.web", p);
-    assert_eq!(s.model.state().bodies.len(), 2);
+    let reply = run(&mut s, "solid.web", p);
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1);
+    assert_eq!(st.body("Base").unwrap().body.lumps().unwrap().len(), 2);
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("2 separate pieces")), "{reply}");
     // One wall reaches the plate after 12.5 mm. The other travels all 14 mm in air.
     assert!(rel(volume(&mut s), 8000. + 20. * 2. * (12.5 + 14.)) < 1e-6);
 }

@@ -23,7 +23,7 @@ Choose **Axis or edge** and select an axis, a straight edge or a sketch line. Th
 
 Each straight line grows in the same direction. With **Depth** empty, each wall must reach a support across its full width. If a wall misses, Web identifies the line. Adjust the direction or remove that line from the selection.
 
-With a fixed **Depth**, every wall travels the specified distance. A wall that misses the part can form a separate body. Check the preview for gaps and for walls that extend through the part.
+With a fixed **Depth**, every wall travels the specified distance. A wall that misses the part can remain a separate piece of the same body. Check the preview for gaps and for walls that extend through the part.
 
 #### Try it: divide a tray into four
 
