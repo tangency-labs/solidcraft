@@ -263,10 +263,9 @@ impl EvalCurve {
         // The span `ta` lies in: from its start up to, not including, its end. Not the span
         // of the piece's middle: that rounds onto the next knot for a piece ending at it whose
         // start is the float below.
-        let mut span = degree;
-        while span + 1 < count && *knots.get(span + 1)? <= ta {
-            span += 1;
-        }
+        // Searched by halves: a curve is taken apart span by span, so a walk from its first knot
+        // would cost the square of its spans.
+        let mut span = degree + knots.get(degree + 1..count)?.partition_point(|k| *k <= ta);
         // `ta` at the interval's end (`tb` is then too): the last span with any width.
         while span > degree && *knots.get(span)? >= *knots.get(span + 1)? {
             span -= 1;
