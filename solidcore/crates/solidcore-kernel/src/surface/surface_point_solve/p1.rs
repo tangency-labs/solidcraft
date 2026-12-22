@@ -876,11 +876,11 @@ impl<'s> SurfPtGlobalSolver<'s> {
         };
 
         let (num_u, num_v, cpts) = bspl
-            .control_points()
+            .control_points_once()
             .map_err(|e| chained(OP_TRI, SurfaceFailure::NoControlPoints, e))?;
         let rational = bspl.is_rational();
         let net = Net {
-            points: &cpts,
+            points: cpts,
             u: num_u,
             v: num_v,
             rational,
@@ -906,7 +906,7 @@ impl<'s> SurfPtGlobalSolver<'s> {
         let (best_local_u, best_local_v) = hit.local;
         // Have to check here for seams.
         let (iu, iv) =
-            self.check_guess_for_seams_cpts(best_idx_u, best_idx_v, num_u, num_v, &cpts, rational)?;
+            self.check_guess_for_seams_cpts(best_idx_u, best_idx_v, num_u, num_v, cpts, rational)?;
         best_idx_u = iu;
         best_idx_v = iv;
 
@@ -941,10 +941,10 @@ impl<'s> SurfPtGlobalSolver<'s> {
             return Ok(Vec::new());
         };
         let (num_u, num_v, cpts) = bspl
-            .control_points()
+            .control_points_once()
             .map_err(|e| chained(OP_TRI, SurfaceFailure::NoControlPoints, e))?;
         let net = Net {
-            points: &cpts,
+            points: cpts,
             u: num_u,
             v: num_v,
             rational: bspl.is_rational(),

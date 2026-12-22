@@ -334,7 +334,7 @@ impl SurfPtGlobalSolver<'_> {
         // Next try: Iter every ControlPoint and find the one closest to the target
         let rational = bspl.is_rational();
         let (num_u, num_v, cpts) = bspl
-            .control_points()
+            .control_points_once()
             .map_err(|e| chained(OP_POLY, SurfaceFailure::NoControlPoints, e))?;
 
         let mut tied: Option<(usize, usize)> = None;
@@ -346,7 +346,7 @@ impl SurfPtGlobalSolver<'_> {
 
         for ii in 0..num_u {
             for jj in 0..num_v {
-                let this_pt = control_point(&cpts, num_v, ii, jj, rational)?;
+                let this_pt = control_point(cpts, num_v, ii, jj, rational)?;
 
                 // the best dThisDist has the smallest signed value
                 let this_dist = if op == SolverOperation::Maximize {
@@ -379,7 +379,7 @@ impl SurfPtGlobalSolver<'_> {
 
         // Have to check here for seams (status ignored).
         let (iu, iv) =
-            self.check_guess_for_seams_cpts(best_idx_u, best_idx_v, num_u, num_v, &cpts, rational)?;
+            self.check_guess_for_seams_cpts(best_idx_u, best_idx_v, num_u, num_v, cpts, rational)?;
         best_idx_u = iu;
         best_idx_v = iv;
 

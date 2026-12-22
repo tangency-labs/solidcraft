@@ -22,6 +22,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::sync::OnceLock;
 
 use cad_geom::interval::norm3_upper;
 
@@ -634,6 +635,87 @@ pub struct BezierPatches {
     slack: f64,
     /// The patches' knot range: `[ulo, uhi, vlo, vhi]`.
     range: [f64; 4],
+    /// [`Self::rectangles`], made once on first use.
+    rects: OnceLock<Vec<[f64; 4]>>,
+    /// The patches' knot lines, made once on first use ([`Self::lines_with`]).
+    lines: OnceLock<[Vec<f64>; 2]>,
+    /// The surface's seams at a zone tolerance, made once on first use ([`Self::seams_with`]).
+    seams: OnceLock<(f64, [Option<[f64; 2]>; 2])>,
+    /// The rectangles as a grid, made once on first use ([`Self::patch_at`]).
+    grid: OnceLock<Option<PatchGrid>>,
+}
+
+/// The patches' rectangles as a grid: the decomposition's rows (`outer`) each over one range one
+/// way, its columns (`inner`) each over one range the other way, both in order without overlap,
+/// so the first rectangle holding a point is found by halving each list.
+#[derive(Debug, Clone)]
+struct PatchGrid {
+    /// Each row's range, in u when `rows_in_u`, else in v.
+    outer: Vec<[f64; 2]>,
+    /// Each column's range, the other way.
+    inner: Vec<[f64; 2]>,
+    rows_in_u: bool,
+}
+
+/// A rectangle's range one way: its u range, or its v range.
+type Way = fn([f64; 4]) -> [f64; 2];
+
+impl PatchGrid {
+    /// The grid of `rects` (row-major, `cols` a row), if they make one.
+    fn of(rects: &[[f64; 4]], cols: usize) -> Option<Self> {
+        if cols == 0 || rects.is_empty() || rects.len() % cols != 0 {
+            return None;
+        }
+        let rows = rects.len() / cols;
+        let at = |i: usize, j: usize| rects.get(i * cols + j).copied();
+        let u: Way = |r| [r[0], r[1]];
+        let v: Way = |r| [r[2], r[3]];
+        // ordered, each range not reversed, each starting where the one before ends or later
+        let ordered = |ranges: &[[f64; 2]]| {
+            ranges.iter().all(|[a, b]| a <= b)
+                && ranges.windows(2).all(|w| match w {
+                    [x, y] => x[1] <= y[0],
+                    _ => true,
+                })
+        };
+        for rows_in_u in [true, false] {
+            let (row_of, col_of) = if rows_in_u { (u, v) } else { (v, u) };
+            let outer: Option<Vec<[f64; 2]>> = (0..rows).map(|i| at(i, 0).map(row_of)).collect();
+            let inner: Option<Vec<[f64; 2]>> = (0..cols).map(|j| at(0, j).map(col_of)).collect();
+            let (Some(outer), Some(inner)) = (outer, inner) else {
+                return None;
+            };
+            let same = (0..rows).all(|i| {
+                (0..cols).all(|j| {
+                    at(i, j).is_some_and(|r| {
+                        Some(&row_of(r)) == outer.get(i) && Some(&col_of(r)) == inner.get(j)
+                    })
+                })
+            });
+            if same && ordered(&outer) && ordered(&inner) {
+                return Some(Self {
+                    outer,
+                    inner,
+                    rows_in_u,
+                });
+            }
+        }
+        None
+    }
+
+    /// The first of `ranges` (in order, without overlap) holding `x`.
+    fn first_holding(ranges: &[[f64; 2]], x: f64) -> Option<usize> {
+        let i = ranges.partition_point(|r| r[1] < x);
+        ranges.get(i).filter(|r| r[0] <= x && x <= r[1]).map(|_| i)
+    }
+
+    /// The index, row-major, of the first rectangle holding `(u, v)`.
+    fn first_at(&self, u: f64, v: f64) -> Option<usize> {
+        let (a, b) = if self.rows_in_u { (u, v) } else { (v, u) };
+        let i = Self::first_holding(&self.outer, a)?;
+        let j = Self::first_holding(&self.inner, b)?;
+        Some(i * self.inner.len() + j)
+    }
 }
 
 impl BezierPatches {
@@ -754,6 +836,10 @@ impl BezierPatches {
             form_err,
             slack,
             range: [ulo, uhi, vlo, vhi],
+            rects: OnceLock::new(),
+            lines: OnceLock::new(),
+            seams: OnceLock::new(),
+            grid: OnceLock::new(),
         })
     }
 
@@ -889,6 +975,91 @@ impl BezierPatches {
             .collect()
     }
 
+    /// [`Self::rectangles`], made once: a caller that bounds many spans on one surface reads
+    /// them for each, and they were made again for each (most of a many-wire rail loft's
+    /// certificate).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::rectangles`].
+    pub(crate) fn rectangles_once(&self) -> Result<&[[f64; 4]]> {
+        if let Some(rects) = self.rects.get() {
+            return Ok(rects);
+        }
+        let rects = self.rectangles()?;
+        Ok(self.rects.get_or_init(|| rects))
+    }
+
+    /// The index (in the order of [`Self::rectangles`]) of the first patch whose rectangle holds
+    /// `(u, v)`, its ends included; `None` where none does. The decomposition's patches make a
+    /// grid, and the grid is halved each way instead of every rectangle read (a many-wire skin
+    /// has tens of thousands); patches that do not make one are read in order.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::rectangles`].
+    pub(crate) fn patch_at(&self, u: f64, v: f64) -> Result<Option<usize>> {
+        let rects = self.rectangles_once()?;
+        let grid = self.grid.get_or_init(|| {
+            let cols = self.patches.first().map_or(0, Vec::len);
+            if self.patches.iter().all(|row| row.len() == cols) {
+                PatchGrid::of(rects, cols)
+            } else {
+                None
+            }
+        });
+        Ok(match grid {
+            Some(grid) => grid.first_at(u, v),
+            None => rects
+                .iter()
+                .position(|&[u0, u1, v0, v1]| u0 <= u && u <= u1 && v0 <= v && v <= v1),
+        })
+    }
+
+    /// The patches' knot lines as `make` gives them from [`Self::rectangles`], made once (a
+    /// function of the rectangles alone, so the same lines whoever asks first).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::rectangles`].
+    pub(crate) fn lines_with(
+        &self,
+        make: impl FnOnce(&[[f64; 4]]) -> [Vec<f64>; 2],
+    ) -> Result<&[Vec<f64>; 2]> {
+        if let Some(lines) = self.lines.get() {
+            return Ok(lines);
+        }
+        let lines = make(self.rectangles_once()?);
+        Ok(self.lines.get_or_init(|| lines))
+    }
+
+    /// The seams of the surface these patches are of, at the zone tolerance `zone`, as `make`
+    /// finds them from [`Self::rectangles`]: made once for the first zone asked, and again
+    /// (not kept) for another.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::rectangles`] and `make`.
+    pub(crate) fn seams_with(
+        &self,
+        zone: f64,
+        make: impl FnOnce(&[[f64; 4]]) -> Result<[Option<[f64; 2]>; 2]>,
+    ) -> Result<[Option<[f64; 2]>; 2]> {
+        if let Some((z, seams)) = self.seams.get() {
+            if z.to_bits() == zone.to_bits() {
+                return Ok(*seams);
+            }
+            return make(self.rectangles_once()?);
+        }
+        let seams = make(self.rectangles_once()?)?;
+        let (z, kept) = self.seams.get_or_init(|| (zone, seams));
+        Ok(if z.to_bits() == zone.to_bits() {
+            *kept
+        } else {
+            seams
+        })
+    }
+
     /// The piece of the whole patch `index` (in the order of [`Self::rectangles`]) about `p`,
     /// exactly as [`Self::pieces_about`] without a box gives it: for a caller that reads a few
     /// patches of a surface of many.
@@ -1018,6 +1189,58 @@ mod tests {
     use crate::surface::plane::Plane;
     use crate::topology::brep::p1 as brep_p1;
     use crate::topology::{Brep, FaceId};
+
+    /// The grid's first rectangle holding a point is the first in row-major order that holds it,
+    /// as reading every rectangle finds it: on a 3 x 4 grid of uneven rows and columns, both ways
+    /// round, at every corner, edge middle and inside point (the shared edges and corners are where
+    /// "first" decides), and outside it.
+    #[test]
+    fn a_patch_grid_finds_the_first_rectangle_holding_a_point() {
+        let us = [0.0, 0.5, 2.0, 3.0];
+        let vs = [-1.0, 0.0, 0.25, 1.0, 4.0];
+        for rows_in_u in [true, false] {
+            let mut rects = Vec::new();
+            let (outer, inner) = if rows_in_u {
+                (&us[..], &vs[..])
+            } else {
+                (&vs[..], &us[..])
+            };
+            for o in outer.windows(2) {
+                for i in inner.windows(2) {
+                    rects.push(if rows_in_u {
+                        [o[0], o[1], i[0], i[1]]
+                    } else {
+                        [i[0], i[1], o[0], o[1]]
+                    });
+                }
+            }
+            let grid = PatchGrid::of(&rects, inner.len() - 1).expect("a grid");
+            let mut probes = Vec::new();
+            for &u in &[-0.5, 0.0, 0.25, 0.5, 1.0, 2.0, 2.5, 3.0, 3.5] {
+                for &v in &[-2.0, -1.0, -0.5, 0.0, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 5.0] {
+                    probes.push((u, v));
+                }
+            }
+            for (u, v) in probes {
+                let linear = rects
+                    .iter()
+                    .position(|&[u0, u1, v0, v1]| u0 <= u && u <= u1 && v0 <= v && v <= v1);
+                assert_eq!(
+                    grid.first_at(u, v),
+                    linear,
+                    "({u}, {v}), rows in u {rows_in_u}"
+                );
+            }
+        }
+        // rectangles that are not a grid (a column out of line) make none
+        let bent = [
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0, 2.0],
+            [1.0, 2.0, 0.0, 1.5],
+            [1.0, 2.0, 1.5, 2.0],
+        ];
+        assert!(PatchGrid::of(&bent, 2).is_none());
+    }
 
     /// Point-to-rectangle distance with exact clamped differences, including corners.
     fn rectangle_distance2(p: Point3, lo: Point3, hi: Point3) -> Exact {

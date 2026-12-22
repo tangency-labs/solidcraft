@@ -469,6 +469,8 @@ pub(crate) struct NurbSlot(Arc<NurbData>);
 pub(crate) struct NurbData {
     value: OnceLock<Surface>,
     cells: OnceLock<Option<Box<CellIndex>>>,
+    /// The control net in use, row by row, made once ([`BSplineSurface::control_points_once`]).
+    flat: OnceLock<(usize, usize, Vec<CPoint>)>,
     /// Whether the NURB is stored compactly with knots [`fixup_knot_vector`] leaves as they
     /// are, so that [`BSplineSurface::copy`] would make it value for value (read once).
     copies_as_is: OnceLock<bool>,
@@ -489,6 +491,7 @@ impl Clone for NurbData {
         Self {
             value: self.value.clone(),
             cells: OnceLock::new(),
+            flat: OnceLock::new(),
             copies_as_is: OnceLock::new(),
             content_id: OnceLock::new(),
         }
@@ -534,6 +537,7 @@ impl NurbSlot {
     fn for_edit(&mut self) -> &mut NurbData {
         let data = Arc::make_mut(&mut self.0);
         data.cells.take();
+        data.flat.take();
         data.copies_as_is.take();
         data.content_id.take();
         data
@@ -550,6 +554,19 @@ impl NurbSlot {
         }
         let index = build()?.map(Box::new);
         Ok(self.0.cells.get_or_init(|| index).as_deref())
+    }
+
+    /// The control net in use as `make` copies it, made once: the same immutable net for every
+    /// reader.
+    pub(crate) fn flat_net(
+        &self,
+        make: impl FnOnce() -> Result<(usize, usize, Vec<CPoint>)>,
+    ) -> Result<&(usize, usize, Vec<CPoint>)> {
+        if let Some(flat) = self.0.flat.get() {
+            return Ok(flat);
+        }
+        let flat = make()?;
+        Ok(self.0.flat.get_or_init(|| flat))
     }
 
     fn content_id(&self) -> Option<crate::geom::content::ContentId> {
@@ -611,6 +628,7 @@ impl From<Option<Surface>> for NurbSlot {
         Self(Arc::new(NurbData {
             value: nurb.map_or_else(OnceLock::new, OnceLock::from),
             cells: OnceLock::new(),
+            flat: OnceLock::new(),
             copies_as_is: OnceLock::new(),
             content_id: OnceLock::new(),
         }))
@@ -1390,6 +1408,18 @@ impl BSplineSurface {
         let sur = self.nurb_or_err(OP_NET)?;
         let pts = sur.rows().flat_map(|row| row.iter().copied()).collect();
         Ok((sur.n() + 1, sur.m() + 1, pts))
+    }
+
+    /// [`Self::control_points`], copied once and kept with the NURB: a point solve reads the
+    /// whole net for its first guess, and copied it for each point (most of a projection onto
+    /// a net of many thousand points).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::control_points`].
+    pub(crate) fn control_points_once(&self) -> Result<(usize, usize, &[CPoint])> {
+        let (u, v, pts) = self.nurb.flat_net(|| self.control_points())?;
+        Ok((*u, *v, pts.as_slice()))
     }
 
     /// Whether the surface degenerates to a curve (`IsDegenerateCurve`): passed to

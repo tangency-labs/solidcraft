@@ -1336,7 +1336,8 @@ impl<'a> Loft<'a> {
                 for source in sources {
                     let hit = if let Some((origin, normal)) = source.plane {
                         let (t, hit) = rail_crossing(k, rail, origin, normal)?;
-                        let (_, _, distance) = closest_on_section(k, &source.curves, None, hit)?;
+                        let probe = SectionProbe::new(&source.curves, None)?;
+                        let (_, _, distance) = closest_on_section(k, &probe, hit)?;
                         if distance > reach {
                             return Err(invalid(
                             "a guide rail crosses a section's plane away from its curves: a rail has to pass through every section",
@@ -1496,6 +1497,13 @@ impl<'a> Loft<'a> {
     ) -> Result<Vec<Vec<Anchor>>> {
         let reach = k.tolerances.zone_tol_3d.max(self.tolerance);
         let any_space = self.sources.iter().any(|s| s.plane.is_none());
+        // each section's probe made once, for every rail
+        let probes = self
+            .sources
+            .iter()
+            .zip(&self.sections)
+            .map(|(s, curves)| SectionProbe::new(&s.curves, Some(curves)))
+            .collect::<Result<Vec<_>>>()?;
         let mut out = Vec::new();
         for (rail, hits) in self.rails.iter().zip(planar_hits) {
             let rail_plain_nurb = if any_space {
@@ -1506,9 +1514,9 @@ impl<'a> Loft<'a> {
                 None
             };
             let mut anchors = Vec::new();
-            for ((s, curves), hit) in self.sources.iter().zip(&self.sections).zip(hits) {
+            for ((probe, curves), hit) in probes.iter().zip(&self.sections).zip(hits) {
                 if let Some((t, hit)) = *hit {
-                    let (g, on, _) = closest_on_section(k, &s.curves, Some(curves), hit)?;
+                    let (g, on, _) = closest_on_section(k, probe, hit)?;
                     anchors.push(Anchor {
                         g,
                         nudge: on - hit,
@@ -1520,7 +1528,7 @@ impl<'a> Loft<'a> {
                         return Err(invalid("a guide rail"));
                     };
                     let hit_info = anchor_rail_to_curves(
-                        k, rail, rail_plain, rail_nurb, &s.curves, curves, reach,
+                        k, rail, rail_plain, rail_nurb, probe, curves, reach,
                     )?;
                     if hit_info.distance > reach {
                         return Err(invalid("a guide rail does not pass through every section"));
@@ -1648,40 +1656,85 @@ pub(crate) struct Wire {
     pub(crate) hits: Vec<(f64, Point3)>,
 }
 
+/// A section's curves made ready for many closest points: each given curve's plain form, and
+/// the loft's form of it (paired, refined for a warp or given its partner's weights) as a kernel
+/// curve where the two do not pair, each made once. A kernel curve keeps the cache its closest
+/// points are found on in its value, so a form made again for each point built that cache again
+/// for each (a rail's anchor on a 3D section takes about a hundred points per candidate span).
+struct SectionProbe<'s> {
+    given: &'s [&'s Curve],
+    /// Per curve: its parameter range in the loft's form, and that form as a kernel curve when
+    /// it does not pair with the given curve.
+    forms: Vec<((f64, f64), Option<Curve>)>,
+}
+
+impl<'s> SectionProbe<'s> {
+    /// The probe of the given curves `s_curves`, `curves` the loft's forms of them (none: the
+    /// given curves themselves).
+    fn new(s_curves: &'s [&'s Curve], curves: Option<&[(Plain, NurbCurve)]>) -> Result<Self> {
+        let mut forms = Vec::with_capacity(s_curves.len());
+        for (i, c) in s_curves.iter().enumerate() {
+            let original = Plain::of(c)?;
+            let plain = match curves {
+                Some(curves) => {
+                    &curves
+                        .get(i)
+                        .ok_or_else(|| invalid("a section's curves"))?
+                        .0
+                }
+                None => &original,
+            };
+            let (Some(&t0), Some(&t1)) = (
+                plain.knots.get(plain.degree),
+                plain.knots.get(plain.points.len()),
+            ) else {
+                return Err(invalid("a curve's knots"));
+            };
+            // Degree/knot compatibility can normalize the domain, and a straight piece
+            // taking its partner's weights changes its parametrization: such a form is
+            // projected onto for the wire parameter.
+            let form = if original.pairs(plain) {
+                None
+            } else {
+                Some(plain.curve()?)
+            };
+            forms.push(((t0, t1), form));
+        }
+        Ok(Self {
+            given: s_curves,
+            forms,
+        })
+    }
+}
+
+/// The distance from `pt` to a section's given curves: [`closest_on_section`]'s distance,
+/// without the wire parameter (which projects again, onto the loft's form of the curve: a
+/// form many sections' knots made long, so most of the work where only the distance is asked).
+fn distance_to_section(k: &Kernel, probe: &SectionProbe, pt: Point3) -> Result<f64> {
+    let mut best: Option<f64> = None;
+    for c in probe.given {
+        let d = crate::query::api_queries::curve_closest_point(k, c, pt)?
+            .closest
+            .distance;
+        if best.is_none_or(|b| d < b) {
+            best = Some(d);
+        }
+    }
+    best.ok_or_else(|| invalid("a section's curves"))
+}
+
 /// The closest point of a section's curves to `pt`: wire parameter, point, and distance.
-fn closest_on_section(
-    k: &Kernel,
-    s_curves: &[&Curve],
-    curves: Option<&[(Plain, NurbCurve)]>,
-    pt: Point3,
-) -> Result<(f64, Point3, f64)> {
+fn closest_on_section(k: &Kernel, probe: &SectionProbe, pt: Point3) -> Result<(f64, Point3, f64)> {
     let mut best: Option<(f64, Point3, f64)> = None;
-    for (i, c) in s_curves.iter().enumerate() {
+    for (i, (c, ((t0, t1), form))) in probe.given.iter().zip(&probe.forms).enumerate() {
         let near = crate::query::api_queries::curve_closest_point(k, c, pt)?;
-        let original = Plain::of(c)?;
-        let plain = match curves {
-            Some(curves) => {
-                &curves
-                    .get(i)
-                    .ok_or_else(|| invalid("a section's curves"))?
-                    .0
+        // the wire parameter on the loft's form; the distance stays the given curve's
+        let parameter = match form {
+            None => near.parameter,
+            Some(form) => {
+                crate::query::api_queries::curve_closest_point(k, form, near.closest.point)?
+                    .parameter
             }
-            None => &original,
-        };
-        // Degree/knot compatibility can normalize the domain, and a straight piece
-        // taking its partner's weights changes its parametrization. Project onto that
-        // exact representation for the wire parameter; retain source distance below.
-        let parameter = if original.pairs(plain) {
-            near.parameter
-        } else {
-            crate::query::api_queries::curve_closest_point(k, &plain.curve()?, near.closest.point)?
-                .parameter
-        };
-        let (Some(&t0), Some(&t1)) = (
-            plain.knots.get(plain.degree),
-            plain.knots.get(plain.points.len()),
-        ) else {
-            return Err(invalid("a curve's knots"));
         };
         let f = ((parameter - t0) / (t1 - t0)).clamp(0.0, 1.0);
         let d = near.closest.distance;
@@ -1718,13 +1771,12 @@ fn anchor_rail_to_curves(
     rail: &Curve,
     rail_plain: &Plain,
     rail_nurb: &NurbCurve,
-    s_curves: &[&Curve],
+    probe: &SectionProbe,
     curves: &[(Plain, NurbCurve)],
     tol: f64,
 ) -> Result<RailHit> {
     const SEC_SAMPLES: usize = 64;
     const RAIL_SUB: usize = 16;
-    const GOLDEN: f64 = 0.618_033_988_749_894_9;
 
     // Sample the section curves into chords and bound them.
     let mut sec_lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
@@ -1778,7 +1830,6 @@ fn anchor_rail_to_curves(
         }
     }
 
-    let mut best: Option<RailHit> = None;
     let mut closest_span: Option<SpanCand> = None;
     let mut candidates: Vec<(f64, f64, f64)> = Vec::new();
     for (a, b) in spans {
@@ -1842,35 +1893,122 @@ fn anchor_rail_to_curves(
         }
     }
 
-    for (a, b, t0) in candidates {
-        let mut lo = a;
-        let mut hi = b;
-        let eval_dist = |t: f64| -> Result<(f64, Point3, f64)> {
-            let pt = rail_nurb.eval(t, Side::Left)?;
-            closest_on_section(k, s_curves, Some(curves), pt)
-        };
-        for _ in 0..48 {
-            let x = hi - GOLDEN * (hi - lo);
-            let y = lo + GOLDEN * (hi - lo);
-            let dx = eval_dist(x)?.2;
-            let dy = eval_dist(y)?.2;
+    // Neighbouring candidate spans (a polyline rail's segments near the section, a curved
+    // rail's sub-spans) are searched as one run: a rail that crosses the section once there has
+    // its distance fall to the crossing and rise after it across the run. Each span searched
+    // alone took a hundred closest points; a run takes one search and each span's polyline
+    // estimate.
+    let mut runs: Vec<SpanRun> = Vec::new();
+    for &(a, b, t0) in &candidates {
+        match runs.last_mut() {
+            Some(run) if run.end == a => {
+                run.end = b;
+                run.starts.push(t0);
+            }
+            _ => runs.push(SpanRun::one(a, b, t0)),
+        }
+    }
+    let merged = runs.len() < candidates.len();
+    let found = match nearest_on_runs(k, rail, rail_nurb, probe, &runs) {
+        // a run's search that fails leaves the spans to be searched alone, as below
+        Err(e) if merged && !e.is_cancelled() => None,
+        found => found?,
+    };
+    if merged && found.as_ref().is_none_or(|hit| hit.distance > tol) {
+        // the rail nears the section more than once over a run (or misses it): each span is
+        // searched alone, so no crossing is lost to the wrong dip
+        let alone: Vec<SpanRun> = candidates
+            .iter()
+            .map(|&(a, b, t0)| SpanRun::one(a, b, t0))
+            .collect();
+        let again = nearest_on_runs(k, rail, rail_nurb, probe, &alone)?;
+        return nearer(found, again)
+            .ok_or_else(|| invalid("a guide rail does not pass through every section"));
+    }
+    found.ok_or_else(|| invalid("a guide rail does not pass through every section"))
+}
+
+/// The golden section: the share of a range each step of [`nearest_on_runs`] keeps.
+const GOLDEN: f64 = 0.618_033_988_749_894_9;
+
+/// Neighbouring spans of a rail searched together for its nearest point to a section: the
+/// parameters they run between, and each span's polyline estimate.
+struct SpanRun {
+    start: f64,
+    end: f64,
+    starts: Vec<f64>,
+}
+
+impl SpanRun {
+    fn one(start: f64, end: f64, t0: f64) -> Self {
+        Self {
+            start,
+            end,
+            starts: vec![t0],
+        }
+    }
+}
+
+/// The nearer of two hits, the first where they are as near.
+fn nearer(a: Option<RailHit>, b: Option<RailHit>) -> Option<RailHit> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if b.distance < a.distance { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The rail's nearest point to the section over `runs`: in each a golden-section search of the
+/// distance, one new point a step, with the run's ends and estimates tried beside it.
+fn nearest_on_runs(
+    k: &Kernel,
+    rail: &Curve,
+    rail_nurb: &NurbCurve,
+    probe: &SectionProbe,
+    runs: &[SpanRun],
+) -> Result<Option<RailHit>> {
+    // the search reads only the distance
+    let eval_dist = |t: f64| -> Result<f64> {
+        let pt = rail_nurb.eval(t, Side::Left)?;
+        distance_to_section(k, probe, pt)
+    };
+    let mut best: Option<RailHit> = None;
+    for run in runs {
+        // 48 steps narrow one span to rounding, and each doubling of the run's spans takes
+        // about one and a half more
+        let doublings = run.starts.len().next_power_of_two().ilog2();
+        let steps = 48 + (3 * doublings).div_ceil(2);
+        let (mut lo, mut hi) = (run.start, run.end);
+        let mut x = hi - GOLDEN * (hi - lo);
+        let mut y = lo + GOLDEN * (hi - lo);
+        let mut dx = eval_dist(x)?;
+        let mut dy = eval_dist(y)?;
+        for _ in 0..steps {
             if dx < dy {
                 hi = y;
+                (y, dy) = (x, dx);
+                x = hi - GOLDEN * (hi - lo);
+                dx = eval_dist(x)?;
             } else {
                 lo = x;
+                (x, dx) = (y, dy);
+                y = lo + GOLDEN * (hi - lo);
+                dy = eval_dist(y)?;
             }
         }
         let mut t_best = 0.5 * (lo + hi);
-        let mut res = eval_dist(t_best)?;
-        for cand in [a, b, t0] {
-            let info = eval_dist(cand)?;
-            if info.2 < res.2 {
+        let mut d_best = eval_dist(t_best)?;
+        for cand in [run.start, run.end]
+            .into_iter()
+            .chain(run.starts.iter().copied())
+        {
+            let d = eval_dist(cand)?;
+            if d < d_best {
                 t_best = cand;
-                res = info;
+                d_best = d;
             }
         }
         let hit = rail.evaluate_point(k, t_best)?;
-        let (g, on, distance) = closest_on_section(k, s_curves, Some(curves), hit)?;
+        let (g, on, distance) = closest_on_section(k, probe, hit)?;
         if best.as_ref().is_none_or(|b| distance < b.distance) {
             best = Some(RailHit {
                 t: t_best,
@@ -1881,7 +2019,7 @@ fn anchor_rail_to_curves(
             });
         }
     }
-    best.ok_or_else(|| invalid("a guide rail does not pass through every section"))
+    Ok(best)
 }
 
 /// The loft through `sections` guided by `rails` (module docs).
@@ -2341,6 +2479,11 @@ fn certify(
     // each surface's Bézier patches, decomposed on its first span and kept for every span and
     // rail after it (#25084: decomposing the whole skin for each span cost more than the bounds)
     let mut patches: Vec<Option<BezierPatches>> = vec![None; surfaces.len()];
+    // the domains the feet's local solves keep to
+    let domains: Vec<_> = surfaces
+        .iter()
+        .map(|s| s.natural_uv_domain_with_nurb(k).ok())
+        .collect();
     for (r, rail) in rails.iter().enumerate() {
         let nurb = Plain::of(rail)?.nurb()?;
         // each wire's rail point found on every skin surface: (surface, parameters, distance)
@@ -2351,12 +2494,22 @@ fn certify(
                 .hits
                 .get(r)
                 .ok_or_else(|| invalid("a wire's rail crossing"))?;
-            feet.push(
-                surfaces
-                    .iter()
-                    .map(|s| certificate::node_on(k, s, q).ok())
-                    .collect(),
-            );
+            // each foot started from the wire before's on the same surface (the wires run in
+            // order along the rail), found afresh where there is none or it does not land
+            let row = surfaces
+                .iter()
+                .zip(&domains)
+                .enumerate()
+                .map(|(si, (s, domain))| {
+                    match feet.last().and_then(|prev| prev.get(si).copied().flatten()) {
+                        Some((seed, _)) => {
+                            certificate::node_near(k, s, domain.as_ref(), q, seed, tol).ok()
+                        }
+                        None => certificate::node_on(k, s, q).ok(),
+                    }
+                })
+                .collect();
+            feet.push(row);
             hits.push((t, q));
         }
         let mut worst = 0.0_f64;
@@ -2443,6 +2596,58 @@ mod tests {
         assert_eq!(plain.knots.len(), pts.len() + 2);
         assert!(plain.weights.is_none());
         assert!(polyline(&pts[..1]).is_err());
+    }
+
+    /// A rail that nears a section twice within one run of spans, once 0.3 away and once through
+    /// it, is anchored where it passes through. The section is the parabola through control
+    /// points (0, -320), (40, 0), (0, 320) at z = 0, its 64 chords about 10 long, so every span
+    /// here is near enough to be searched. Its point at t = 1/2 + 1/128, midway between two chord
+    /// ends, is y = 320 (2t - 1) = 5 and x = 80 t (1 - t) = 20 - 80/16384, off its chord by
+    /// 160/8/64^2 = 0.005, so the chords only place the crossing to about that. In the plane
+    /// y = 5 the rail turns back 0.3 off that point and then runs straight through it. One search
+    /// over the run settles at the turn; the crossing is found by searching each span alone.
+    #[test]
+    fn a_rail_that_nears_a_section_twice_is_anchored_where_it_meets_it() {
+        let cross = Point3::new(20.0 - 80.0 / 16384.0, 5.0, 0.0);
+        let at = |x: f64, z: f64| Point3::new(cross.x + x, cross.y, z);
+        let k = Kernel::default();
+        let section = plain_of(&SectionCurve {
+            degree: 2,
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![
+                [0.0, -320.0, 0.0, 1.0],
+                [40.0, 0.0, 0.0, 1.0],
+                [0.0, 320.0, 0.0, 1.0],
+            ],
+        })
+        .unwrap()
+        .curve()
+        .unwrap();
+        let rail = polyline(&[
+            at(4.0, 5.0),
+            at(0.3, 0.0),
+            at(4.0, -5.0),
+            at(2.0, -5.0),
+            at(-2.0, 5.0),
+        ])
+        .unwrap();
+        let given = [&section];
+        let plain = Plain::of(&section).unwrap();
+        let nurb = plain.nurb().unwrap();
+        let curves = [(plain, nurb)];
+        let probe = SectionProbe::new(&given, Some(&curves)).unwrap();
+        let rail_plain = Plain::of(&rail).unwrap();
+        let rail_nurb = rail_plain.nurb().unwrap();
+        let hit = anchor_rail_to_curves(&k, &rail, &rail_plain, &rail_nurb, &probe, &curves, 1e-5)
+            .unwrap();
+        // golden section places the minimum of a distance to about the square root of rounding
+        assert!(
+            hit.distance < 1e-6 && hit.hit.distance(cross) < 1e-6,
+            "{} away at {:?}",
+            hit.distance,
+            hit.hit
+        );
+        assert!((hit.g - (0.5 + 1.0 / 128.0)).abs() < 1e-8, "{}", hit.g);
     }
 
     /// The square of half side 10 at z = 0 as four lines, each from corner `i` to corner `i + 1`.

@@ -130,6 +130,9 @@ fn failed(reason: &'static str) -> SolidError {
 /// error each coefficient may carry.
 pub struct RailSpans {
     spans: Vec<([f64; 2], [Bernstein2; 4])>,
+    /// The spans' ends, each once, in order ([`Self::knots_of`]): made with the spans, not for
+    /// each piece's cuts.
+    knots: Vec<f64>,
     err: f64,
     err_xyz: f64,
     err_w: f64,
@@ -265,16 +268,19 @@ impl RailSpans {
         if !err.is_finite() {
             return Err(failed("a rail's coefficients are not finite"));
         }
+        let knots = Self::knots_of(&spans);
         Ok(Self {
             spans,
+            knots,
             err,
             err_xyz,
             err_w,
         })
     }
 
-    fn knots(&self) -> Vec<f64> {
-        let mut out: Vec<f64> = self.spans.iter().flat_map(|(ab, _)| *ab).collect();
+    /// The ends of `spans`, each once, in order.
+    fn knots_of(spans: &[([f64; 2], [Bernstein2; 4])]) -> Vec<f64> {
+        let mut out: Vec<f64> = spans.iter().flat_map(|(ab, _)| *ab).collect();
         out.sort_by(f64::total_cmp);
         out.dedup();
         out
@@ -585,14 +591,25 @@ fn cut(
             cuts.push(((knot - x0) / (x1 - x0), which, knot));
         }
     };
+    // the knots strictly between `x0` and `x1` of knots in order (none for a NaN): the only
+    // ones `cross` takes, without reading a rail's or a skin's every knot for each piece
+    let between = |knots: &'_ [f64], x0: f64, x1: f64| -> std::ops::Range<usize> {
+        let (lo, hi) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+        let start = knots.partition_point(|k| *k <= lo);
+        let end = knots.partition_point(|k| *k < hi).max(start);
+        start..end
+    };
     let [us, vs] = lines;
-    for &knot in us {
+    for &knot in us.get(between(us, seg.uv0.x, seg.uv1.x)).unwrap_or(&[]) {
         cross(seg.uv0.x, seg.uv1.x, knot, 0);
     }
-    for &knot in vs {
+    for &knot in vs.get(between(vs, seg.uv0.y, seg.uv1.y)).unwrap_or(&[]) {
         cross(seg.uv0.y, seg.uv1.y, knot, 1);
     }
-    for &knot in rail_knots {
+    for &knot in rail_knots
+        .get(between(rail_knots, seg.t0, seg.t1))
+        .unwrap_or(&[])
+    {
         cross(seg.t0, seg.t1, knot, 2);
     }
     if cuts.is_empty() {
@@ -738,18 +755,22 @@ fn bound_reaching_pieces(
     pieces: &mut Vec<(Segment, f64)>,
     merge_close: bool,
 ) -> Result<(f64, usize)> {
-    let rects = patches.rectangles()?;
+    // the patches' rectangles, knot lines and seams are the surface's, made once for every span
+    // bounded on them
     let slack = patches.slack();
+    // the domain the new nodes' local solves keep to
+    let domain = surf.natural_uv_domain_with_nurb(k).ok();
     // the patches translated about `p`, each on the first piece that lies in it
     let mut reached: BTreeMap<usize, Piece> = BTreeMap::new();
+    let zone = k.tolerances.zone_tol_3d;
     let seams = if merge_close {
         [None, None]
     } else {
-        seams(k, surf, &rects, k.tolerances.zone_tol_3d)?
+        patches.seams_with(zone, |rects| seams(k, surf, rects, zone))?
     };
-    let lines = knot_lines(&rects);
+    let lines = patches.lines_with(knot_lines)?;
     let bi = Binomials::new();
-    let rail_knots = rail.knots();
+    let rail_knots = rail.knots.as_slice();
     let mut worst = 0.0_f64;
     let mut work = vec![Segment {
         uv0: a.uv,
@@ -771,14 +792,14 @@ fn bound_reaching_pieces(
             work.extend(parts);
             continue;
         }
-        if let Some(parts) = cut(seg, &lines, &rail_knots, merge_close) {
+        if let Some(parts) = cut(seg, lines, rail_knots, merge_close) {
             // For a pcurve (`merge_close`), a piece whose line is still far from the rail is
             // halved first, at the rail's middle found on the surface, so that its cuts' nodes
             // (on the line) lie near the rail: cut first, they slide off it, and no halving
             // brings an end back.
             if merge_close && seg.depth < MAX_HALVINGS {
                 if let Some(halves) =
-                    halved_onto_rail(k, surf, rail_at, seg, tol, &lines, &rail_knots)?
+                    halved_onto_rail(k, surf, rail_at, seg, tol, lines, rail_knots)?
                 {
                     work.extend(halves);
                     continue;
@@ -789,20 +810,19 @@ fn bound_reaching_pieces(
         }
         let uv_mid = Point2::new(0.5 * (seg.uv0.x + seg.uv1.x), 0.5 * (seg.uv0.y + seg.uv1.y));
         let t_mid = 0.5 * (seg.t0 + seg.t1);
-        let index = rects
-            .iter()
-            .position(|&[u0, u1, v0, v1]| {
-                u0 <= uv_mid.x && uv_mid.x <= u1 && v0 <= uv_mid.y && uv_mid.y <= v1
-            })
+        let index = patches
+            .patch_at(uv_mid.x, uv_mid.y)?
             .ok_or_else(|| failed("a node outside the surface's patches"))?;
         let piece = match reached.entry(index) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => e.insert(patches.piece_about(index, p)?),
         };
+        // the first span holding `t_mid` (the spans run in order, end to end): the first whose
+        // end is not before it, if it starts at or before it
         let (range, span) = rail
             .spans
-            .iter()
-            .find(|(ab, _)| ab[0] <= t_mid && t_mid <= ab[1])
+            .get(rail.spans.partition_point(|(ab, _)| ab[1] < t_mid))
+            .filter(|(ab, _)| ab[0] <= t_mid && t_mid <= ab[1])
             .ok_or_else(|| failed("a node outside the rail's spans"))?;
         let bound = interval_bound(
             piece, span, *range, rail.err, seg.uv0, seg.uv1, seg.t0, seg.t1, &bi,
@@ -830,12 +850,12 @@ fn bound_reaching_pieces(
             // a pcurve's new node is moved onto a rail knot within rounding of it (a piece
             // there would be of rounding's length); the halves still share it
             let t_mid = if merge_close {
-                snapped(t_mid, &rail_knots)
+                snapped(t_mid, rail_knots)
             } else {
                 t_mid
             };
             let q = rail_at(t_mid)?;
-            let found = node_on(k, surf, q).ok();
+            let found = node_near(k, surf, domain.as_ref(), q, uv_mid, tol).ok();
             if found.is_some_and(|(_, d)| d > tol) {
                 worst = worst.max(bound);
                 pieces.push((seg, bound));
@@ -843,7 +863,7 @@ fn bound_reaching_pieces(
             }
             let uv = found.map_or(uv_mid, |(uv, _)| uv);
             let uv = if merge_close {
-                onto_lines(uv, &lines)
+                onto_lines(uv, lines)
             } else {
                 uv
             };
@@ -914,7 +934,8 @@ fn halved_onto_rail(
     if near {
         return Ok(None);
     }
-    let Ok((uv, d)) = node_on(k, surf, q) else {
+    let domain = surf.natural_uv_domain_with_nurb(k).ok();
+    let Ok((uv, d)) = node_near(k, surf, domain.as_ref(), q, uv_mid, tol) else {
         return Ok(None);
     };
     if d > tol {
@@ -979,12 +1000,12 @@ pub fn proved_polyline(
     if !(a.t < b.t && tol > 0.0) {
         return Ok(None);
     }
-    let rects = patches.rectangles()?;
-    let lines = knot_lines(&rects);
-    let closed = seams(k, surf, &rects, k.tolerances.zone_tol_3d)?;
+    let lines = patches.lines_with(knot_lines)?;
+    let zone = k.tolerances.zone_tol_3d;
+    let closed = patches.seams_with(zone, |rects| seams(k, surf, rects, zone))?;
     let (a_sides, b_sides) = (
-        seam_sides(onto_lines(a.uv, &lines), &closed),
-        seam_sides(onto_lines(b.uv, &lines), &closed),
+        seam_sides(onto_lines(a.uv, lines), &closed),
+        seam_sides(onto_lines(b.uv, lines), &closed),
     );
     let mut pairs: Vec<(Point2, Point2)> = a_sides
         .iter()
@@ -1117,6 +1138,57 @@ pub fn node_on(k: &Kernel, surf: &Surface, q: Point3) -> Result<(Point2, f64)> {
         .copied()
         .ok_or_else(|| failed("a rail point with no foot on the loft"))?;
     Ok((uv, c.closest.distance))
+}
+
+/// How near its point a local solve has to land, as a share of the tolerance ([`node_near`]).
+const NEAR_NODE: f64 = 1e-3;
+
+/// [`node_on`] started from `seed` (a node of a neighbouring piece, or the foot of a neighbouring
+/// point): a local solve from it, taken when it lands on `q` (within `NEAR_NODE * tol`), else
+/// [`node_on`]'s global one. The local solve is a few steps where the global one reads the whole
+/// control net (most of a many-wire skin's certificate). The node only steers: each piece's bound
+/// is proved whatever node it has.
+///
+/// Landing within `tol` alone is not enough. Where the surface turns back near the seed, the
+/// solve can stop at a nearer turn, or on the domain's edge, within `tol` of `q` while the
+/// surface passes through `q` further on. The piece from such a node jumps the turn, and no
+/// halving brings its bound down.
+///
+/// # Errors
+///
+/// Those of [`node_on`] where the local solve does not land on `q`.
+pub fn node_near(
+    k: &Kernel,
+    surf: &Surface,
+    domain: Option<&Extent2d>,
+    q: Point3,
+    seed: Point2,
+    tol: f64,
+) -> Result<(Point2, f64)> {
+    let local = domain.and_then(|domain| {
+        let r = surf
+            .local_point_solve::<crate::surface::surface::p4::NoObject>(
+                k,
+                domain,
+                crate::geom::global_solver::SolverOperation::Minimize,
+                q,
+                seed,
+            )
+            .ok()?;
+        if !r.found {
+            return None;
+        }
+        let uv = Point2::new(
+            r.solution.start.param(0).ok()?,
+            r.solution.start.param(1).ok()?,
+        );
+        let d = surf.evaluate_point(k, uv).ok()?.distance(q);
+        (d <= NEAR_NODE * tol && domain.contains_point(uv, 0.0)).then_some((uv, d))
+    });
+    match local {
+        Some(found) => Ok(found),
+        None => node_on(k, surf, q),
+    }
 }
 
 /// Which way round the line through `origin` along `axis` the curve `nurb` turns over
@@ -2772,6 +2844,36 @@ mod halving_tests {
             .map(|&[x, y]| CPoint::new(x, y, 0.0, NOW))
             .collect();
         NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap()
+    }
+
+    /// A node is the point's own foot, not one near its seed. The surface runs from the line
+    /// x = 0, z = 0 out to x = z = 1, back to x = -0.04 at z = 0 and on to x = -1, z = 1. The
+    /// point (-0.04, 5, 0) is on its third line, u = 2/3. From the edge u = 0 the surface only
+    /// goes away from the point, so a local solve started there stays, 0.04 away and within the
+    /// tolerance of 0.05. A point close to the seed is found from it.
+    #[test]
+    fn a_node_near_a_seed_is_on_its_own_point_where_the_surface_turns_back() {
+        let k = Kernel::default();
+        let net = [(0.0, 0.0), (1.0, 1.0), (-0.04, 0.0), (-1.0, 1.0)]
+            .iter()
+            .map(|&(x, z)| vec![CPoint::new(x, 0.0, z, NOW), CPoint::new(x, 10.0, z, NOW)])
+            .collect();
+        let u = vec![0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0];
+        let nurb =
+            crate::nurbs::srf_basic::Surface::new(net, 1, 1, u, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let surf = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        let domain = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let seed = Point2::new(0.0, 0.5);
+        for (q, u) in [
+            (Point3::new(-0.04, 5.0, 0.0), 2.0 / 3.0),
+            (Point3::new(0.03, 5.0, 0.03), 0.01),
+        ] {
+            let (uv, d) = node_near(&k, &surf, Some(&domain), q, seed, 0.05).unwrap();
+            assert!(
+                d < 1e-6 && (uv.x - u).abs() < 1e-6 && (uv.y - 0.5).abs() < 1e-6,
+                "{q:?}: {uv:?}, {d} away"
+            );
+        }
     }
 
     /// The bound of the span between the rail's ends on the plane in `spans` spans.
