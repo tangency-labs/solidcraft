@@ -59,16 +59,142 @@ fn invalid(e: solidcore_record::brep::Invalid) -> Error {
 /// - those of [`split_faces`], [`Body::to_record`], [`Body::from_record_bare`], the body's
 ///   transform and [`crate::boolean::union_all`].
 pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
-    let motion = motion.checked().map_err(refused)?;
-    let cut = cut_at_characteristics(body, &motion)?;
-    let sorted = sort(&cut, &motion)?;
-    if !sorted.front.contains(&true) {
-        return Err(Error::Exception);
+    let checked = match (motion.checked(), motion.whole_turn()) {
+        (Ok(m), _) => m,
+        // a whole turn is taken as two half turns
+        (Err(why), Some(whole)) => return in_parts(body, &whole, refused(why)),
+        (Err(why), None) => return Err(refused(why)),
+    };
+    match swept_at_once(body, &checked) {
+        Err(Error::Unsupported(why)) if why == CARRIED_ACROSS => {
+            in_parts(body, &checked, Error::Unsupported(why))
+        }
+        swept => swept,
     }
-    if envelope_embeds(&cut, &sorted, &motion)? {
+}
+
+/// Why a face's prism is refused: the motion may carry the face across itself.
+const CARRIED_ACROSS: &str =
+    "swept volume: a face this motion may carry across itself is not swept yet";
+
+/// Whether `e` stops the work (a cancel, spent fuel) and must pass up whatever else was tried.
+fn stops(e: &Error) -> bool {
+    matches!(e, Error::Cancelled | Error::OutOfFuel { .. })
+}
+
+/// The swept volume under a motion of more than a half turn, one half turn or less at a time
+/// ([`Motion::half_turns`]), the parts united; `why`, the refusal of the whole, where a part or
+/// their union does not build.
+fn in_parts(body: &Body, motion: &Motion, why: Error) -> Result<Body> {
+    let Some((part, count)) = motion.half_turns() else {
+        return Err(why);
+    };
+    let build = || -> Result<Body> {
+        let at = body.copy()?;
+        let mut placed = Vec::with_capacity(count);
+        for _ in 0..count {
+            placed.push(at.copy()?);
+            carry(&at, &part)?;
+        }
+        let swept = crate::session::map_parallel(placed, |b| swept_at_once(&b, &part))?;
+        crate::boolean::union_all(swept)
+    };
+    build().map_err(|e| if stops(&e) { e } else { why })
+}
+
+/// `body` moved to the motion's end.
+fn carry(body: &Body, motion: &Motion) -> Result<()> {
+    let (Motion::Turn { point, axis, angle }
+    | Motion::Screw {
+        point, axis, angle, ..
+    }) = *motion
+    else {
+        body.transform(&crate::affine::translation(motion.shift([0.0; 3]))?)?;
+        return Ok(());
+    };
+    body.transform(&crate::affine::rotation(point, axis, angle)?)?;
+    // a point of the axis moves by the rise alone
+    body.transform(&crate::affine::translation(motion.shift(point))?)?;
+    Ok(())
+}
+
+/// [`swept_volume`] for a checked motion, taken whole.
+fn swept_at_once(body: &Body, motion: &Motion) -> Result<Body> {
+    match swept_by_faces(body, motion) {
+        Err(e) if !stops(&e) => {
+            // a ball turned about an axis through it: its faces are not sorted by the turn
+            match ball_about_axis(body, motion) {
+                Err(stop) if stops(&stop) => Err(stop),
+                Ok(Some(swept)) => Ok(swept),
+                Ok(None) | Err(_) => Err(e),
+            }
+        }
+        swept => swept,
+    }
+}
+
+/// The swept volume of a ball turned about an axis that passes through it, put together as
+/// [`kernel::ball_through_axis`] shows it to be; `None` for any other body or motion.
+fn ball_about_axis(body: &Body, motion: &Motion) -> Result<Option<Body>> {
+    use crate::sweep::{revolve, Curve};
+    let Motion::Turn { point, axis, angle } = *motion else {
+        return Ok(None);
+    };
+    let (record, _) = body.to_record()?;
+    let Some((centre, radius)) = ball_of(&record) else {
+        return Ok(None);
+    };
+    let (ahead, behind, out, [top, bottom], [from, to]) =
+        match kernel::ball_through_axis(centre, radius, record.tolerance, motion) {
+            None => return Ok(None),
+            Some(kernel::BallOnAxis::Centred) => return body.copy().map(Some),
+            Some(kernel::BallOnAxis::Beside {
+                ahead,
+                behind,
+                out,
+                poles,
+                arc,
+            }) => (ahead, behind, out, poles, arc),
+        };
+    let section = [
+        Curve::Line {
+            start: top,
+            end: bottom,
+        },
+        Curve::Arc {
+            center: centre,
+            axis: behind,
+            reference: out,
+            radius,
+            start: from,
+            end: to,
+        },
+    ];
+    let between = revolve(&section, point, axis, angle, true)?;
+    let first = half_ball(centre, radius, [axis, out, ahead], false)?;
+    let last = half_ball(centre, radius, [axis, out, ahead], true)?;
+    last.transform(&crate::affine::rotation(point, axis, angle)?)?;
+    crate::boolean::union_all(vec![between, first, last]).map(Some)
+}
+
+/// [`swept_volume`] from the body's faces, for a checked motion.
+fn swept_by_faces(body: &Body, motion: &Motion) -> Result<Body> {
+    let cut = cut_at_characteristics(body, motion)?;
+    let sorted = sort(&cut, motion)?;
+    if !sorted.front.contains(&true) {
+        // only of a solid: a sheet that runs along itself still sweeps the sheet beyond it
+        if !encloses(&sorted.record) {
+            return Err(Error::Exception);
+        }
+        // No face moves out of the solid. As much of it moves out through its boundary as moves
+        // in (the motion keeps volumes), so none moves in either: the boundary moves along
+        // itself, and the motion carries the solid onto itself throughout.
+        return body.copy();
+    }
+    if envelope_embeds(&cut, &sorted, motion)? {
         // the envelope shell bounds the swept volume
         let kept: Vec<bool> = sorted.front.iter().map(|f| !f).collect();
-        return assemble(&sorted, &motion, &kept, false, &sorted.front, false);
+        return assemble(&sorted, motion, &kept, false, &sorted.front, false);
     }
     // otherwise the solid united with the prism of each front face
     let mut bodies = vec![cut.copy()?];
@@ -79,16 +205,14 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
         let face = sorted.record.faces.get(fi).ok_or(Error::Exception)?;
         let surface = surface_of(&face.surface)?;
         let edges = face_curves(&sorted.record, face)?;
-        if !kernel::prism_embeds(&surface, &motion, &edges) {
-            return Err(Error::Unsupported(
-                "swept volume: a face this motion may carry across itself is not swept yet",
-            ));
+        if !kernel::prism_embeds(&surface, motion, &edges) {
+            return Err(Error::Unsupported(CARRIED_ACROSS));
         }
         let mut mark = vec![false; sorted.front.len()];
         if let Some(m) = mark.get_mut(fi) {
             *m = true;
         }
-        bodies.push(assemble(&sorted, &motion, &mark, true, &mark, true)?);
+        bodies.push(assemble(&sorted, motion, &mark, true, &mark, true)?);
     }
     crate::boolean::union_all(bodies)
 }
@@ -872,6 +996,25 @@ pub fn swept_volume_along(body: &Body, path: &[PathPiece]) -> Result<Body> {
     crate::boolean::union_all(swept)
 }
 
+/// Whether every face of `record` bounds material on one side and none on the other: a solid,
+/// with no sheet hanging from it or beside it.
+fn encloses(record: &Record) -> bool {
+    let mut sides = vec![0_usize; record.faces.len()];
+    for region in record.regions.iter().skip(1).filter(|r| !r.void) {
+        for &shell in &region.shells {
+            let Some(Shell::Faces { faces, .. }) = record.shells.get(shell as usize) else {
+                return false;
+            };
+            for of in faces {
+                if let Some(n) = sides.get_mut(of.face as usize) {
+                    *n = n.saturating_add(1);
+                }
+            }
+        }
+    }
+    !sides.is_empty() && sides.iter().all(|&n| n == 1)
+}
+
 /// The ball a body is, if it is one: a solid (one bounded region of material) whose every face
 /// is on one sphere (the same centre and radius in the record), as its `(centre, radius)`.
 fn ball_of(record: &Record) -> Option<([f64; 3], f64)> {
@@ -947,6 +1090,77 @@ fn matrix(affine: &crate::sweep::Affine) -> [[f64; 4]; 4] {
 ///   [`crate::sweep::curve_sweep`], [`crate::sweep::revolve`], [`crate::split::split_body`], the
 ///   bodies' transforms and [`crate::boolean::union_all`].
 pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body> {
+    match along_curve_at_once(body, path) {
+        Err(e @ Error::Unsupported(_)) => match along_pieces(body, path) {
+            Err(stop) if stops(&stop) => Err(stop),
+            Ok(Some(swept)) => Ok(swept),
+            Ok(None) | Err(_) => Err(e),
+        },
+        swept => swept,
+    }
+}
+
+/// [`swept_volume_along_curve`] one piece of `path` at a time ([`swept_volume_along`]), which
+/// takes corners between the pieces, any body [`swept_volume`] slides along a line, and arcs
+/// tighter than a ball; `None` where the path is not lines and arcs end to end.
+fn along_pieces(body: &Body, path: &[crate::sweep::Curve]) -> Result<Option<Body>> {
+    use crate::sweep::Curve;
+    let (record, _) = body.to_record()?;
+    let mut ends = Vec::with_capacity(path.len());
+    for piece in path {
+        let held = piece.to_record()?;
+        let on = crate::eval_curve::ExactCurve::new(held.nurbs.as_ref().unwrap_or(&held.curve))?;
+        let (Some((a, _)), Some((b, _))) = (on.at(held.interval, 0.0), on.at(held.interval, 1.0))
+        else {
+            return Ok(None);
+        };
+        ends.push([[a.x, a.y, a.z], [b.x, b.y, b.z]]);
+    }
+    if !kernel::end_to_end(&ends, record.tolerance) {
+        return Ok(None);
+    }
+    let Some(&[start, _]) = ends.first() else {
+        return Ok(None);
+    };
+    let mut pieces = Vec::with_capacity(path.len());
+    for (piece, &[from, to]) in path.iter().zip(&ends) {
+        pieces.push(match piece {
+            Curve::Line { .. } => PathPiece::Line {
+                by: kernel::slide_onto(from, to),
+            },
+            Curve::Arc {
+                center,
+                axis,
+                start: a,
+                end: b,
+                ..
+            } => {
+                let surfaces = record
+                    .faces
+                    .iter()
+                    .map(|f| surface_of(&f.surface))
+                    .collect::<Result<Vec<_>>>()?;
+                let Some(own) = kernel::slides_round_as_turned(&surfaces, *axis) else {
+                    return Ok(None);
+                };
+                // the path is drawn from its own start; the body's line starts where it is
+                PathPiece::Arc {
+                    center: crate::affine::translated_point(
+                        *center,
+                        kernel::slide_onto(start, own),
+                    ),
+                    axis: *axis,
+                    angle: kernel::arc_turn(*a, *b),
+                }
+            }
+            Curve::Nurbs { .. } => return Ok(None),
+        });
+    }
+    swept_volume_along(body, &pieces).map(Some)
+}
+
+/// [`swept_volume_along_curve`] along the whole path at once.
+fn along_curve_at_once(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body> {
     let (record, _) = body.to_record()?;
     let (start, tangent) = path_start(path)?;
     if let Some((centre, radius)) = ball_of(&record) {
@@ -1007,7 +1221,7 @@ fn ball_along(
     tangent: [f64; 3],
     path: &[crate::sweep::Curve],
 ) -> Result<Body> {
-    use crate::sweep::{curve_sweep, revolve, Curve, SweepFrame};
+    use crate::sweep::{curve_sweep, Curve, SweepFrame};
     let [x, y] = crate::affine::frame_axes(tangent, [0.0, 0.0, 1.0])
         .or_else(|_| crate::affine::frame_axes(tangent, [1.0, 0.0, 0.0]))?;
     // the profile: the ball's great circle square to the path where it starts
@@ -1026,8 +1240,25 @@ fn ball_along(
         true,
         crate::body::Contract::Closed,
     )?;
+    let behind = half_ball(start, radius, [x, y, tangent], false)?;
+    let ahead = half_ball(start, radius, [x, y, tangent], true)?;
+    // carried to the path's end by the sweep's own placement of the profile there
+    let [_, _, end] = placed;
+    ahead.transform(&matrix(&end))?;
+    let swept = crate::boolean::union_all(vec![pipe, behind, ahead])?;
+    // the path as given moves the body's points: the centre starts where the ball is
+    swept.transform(&crate::affine::translation(kernel::slide_onto(
+        start, centre,
+    ))?)?;
+    Ok(swept)
+}
+
+/// Half the ball about `centre` of `radius`, cut square to the third of the right-handed `axes`:
+/// the half `ahead` along it, or the one behind.
+fn half_ball(centre: [f64; 3], radius: f64, axes: [[f64; 3]; 3], ahead: bool) -> Result<Body> {
+    use crate::sweep::{revolve, Curve};
     // the half ball about the origin on the side of +z, revolved from a quarter disc in the xz
-    // plane; the one behind the start is it turned a half turn about x
+    // plane; the one behind is it turned a half turn about x
     let quarter = [
         Curve::Line {
             start: [0.0; 3],
@@ -1046,42 +1277,28 @@ fn ball_along(
             end: [0.0; 3],
         },
     ];
-    // each placed on the path's start frame: x, y across the path, z along it
-    let on_start = [
+    let b = revolve(
+        &quarter,
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        std::f64::consts::TAU,
+        true,
+    )?;
+    if !ahead {
+        b.transform(&crate::affine::rotation(
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            std::f64::consts::PI,
+        )?)?;
+    }
+    let [x, y, z] = axes;
+    b.transform(&[
         [x[0], x[1], x[2], 0.0],
         [y[0], y[1], y[2], 0.0],
-        [tangent[0], tangent[1], tangent[2], 0.0],
-        [start[0], start[1], start[2], 1.0],
-    ];
-    let half = |ahead: bool| -> Result<Body> {
-        let b = revolve(
-            &quarter,
-            [0.0; 3],
-            [0.0, 0.0, 1.0],
-            std::f64::consts::TAU,
-            true,
-        )?;
-        if !ahead {
-            b.transform(&crate::affine::rotation(
-                [0.0; 3],
-                [1.0, 0.0, 0.0],
-                std::f64::consts::PI,
-            )?)?;
-        }
-        b.transform(&on_start)?;
-        Ok(b)
-    };
-    let behind = half(false)?;
-    let ahead = half(true)?;
-    // carried to the path's end by the sweep's own placement of the profile there
-    let [_, _, end] = placed;
-    ahead.transform(&matrix(&end))?;
-    let swept = crate::boolean::union_all(vec![pipe, behind, ahead])?;
-    // the path as given moves the body's points: the centre starts where the ball is
-    swept.transform(&crate::affine::translation(kernel::slide_onto(
-        start, centre,
-    ))?)?;
-    Ok(swept)
+        [z[0], z[1], z[2], 0.0],
+        [centre[0], centre[1], centre[2], 1.0],
+    ])?;
+    Ok(b)
 }
 
 /// The edges of the section face `face` of `record` as sweep curves: lines between their

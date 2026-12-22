@@ -8,6 +8,18 @@ use solidcraft_kernel_api::sweep::SolidMotion;
 use crate::body::Body;
 use crate::{KernelError, Result};
 
+/// The error of a sweep whose tool and motion are taken but whose parts did not come together,
+/// in words that say what to try; the kernel's own words last.
+fn not_joined(e: &solidcore_ops::Error) -> KernelError {
+    // stopped, not failed
+    if matches!(e, solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. }) {
+        return KernelError::Failed(format!("swept volume: {e}"));
+    }
+    KernelError::Failed(format!(
+        "swept volume: what the tool's faces pass through could not be joined into one solid. A different angle or distance, or the tool moved a little, may build ({e})"
+    ))
+}
+
 /// The swept volume of `b` under `motion`.
 ///
 /// # Errors
@@ -25,7 +37,7 @@ pub fn swept_volume(b: &Body, motion: &SolidMotion) -> Result<Body> {
     };
     let swept = solidcore_ops::swept_volume::swept_volume(ops, &motion).map_err(|e| match e {
         solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(why.into()),
-        e => KernelError::Failed(format!("swept volume: {e}")),
+        e => not_joined(&e),
     })?;
     let (record, _) = swept.to_record().map_err(|e| KernelError::Failed(format!("swept volume: {e}")))?;
     Body::from_record(record)
@@ -49,7 +61,7 @@ pub fn swept_volume_along(b: &Body, path: &[crate::PathSeg]) -> Result<Body> {
         solidcore_ops::Error::Argument => {
             KernelError::Invalid("swept volume along a path: an empty path, or one whose start gives no direction".into())
         }
-        e => KernelError::Failed(format!("swept volume: {e}")),
+        e => not_joined(&e),
     })?;
     let (record, _) = swept.to_record().map_err(|e| KernelError::Failed(format!("swept volume: {e}")))?;
     Body::from_record(record)
@@ -70,12 +82,18 @@ mod tests {
         assert!((volume - 812.0).abs() < 1e-6, "{volume}");
     }
 
-    /// A whole turn is refused by name, the reason kept.
+    /// A box from 5 to 6 off the axis and 1 wide, turned more than a whole turn: the ring of radii
+    /// 5 and `√37`, 1 high. One with an edge on the axis is refused by name, the reason kept.
     #[test]
-    fn a_whole_turn_is_refused_by_name() {
+    fn a_whole_turn_and_a_corner_on_the_axis() {
         let v = solidcore_record::Vec3::new;
+        let turn = |angle: f64| SolidMotion::Turn { point: v(0.0, 0.0, 0.0), axis: v(0.0, 0.0, 1.0), angle };
         let b = crate::box_solid(v(5.0, 0.0, 0.0), v(6.0, 1.0, 1.0)).unwrap();
-        let r = crate::swept_volume(&b, &SolidMotion::Turn { point: v(0.0, 0.0, 0.0), axis: v(0.0, 0.0, 1.0), angle: 7.0 });
-        assert!(matches!(&r, Err(KernelError::Invalid(why)) if why.contains("whole")), "{r:?}");
+        let volume = crate::measure(&crate::swept_volume(&b, &turn(7.0)).unwrap()).unwrap().volume;
+        let ring = 12.0 * std::f64::consts::PI;
+        assert!((volume - ring).abs() < 1e-6 * ring, "{volume}, closed form {ring}");
+        let b = crate::box_solid(v(0.0, 0.0, 0.0), v(6.0, 1.0, 1.0)).unwrap();
+        let r = crate::swept_volume(&b, &turn(1.0));
+        assert!(matches!(&r, Err(KernelError::Invalid(why)) if why.contains("corner on the axis")), "{r:?}");
     }
 }

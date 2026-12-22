@@ -69,9 +69,11 @@ fn a_ball_carried_along_a_tool_path_mills_a_groove() {
 }
 
 /// A tool path that runs back across itself (into a three-quarter turn, then down through its
-/// own way in) would carry the ball through its own groove: refused by name, nothing built.
+/// own way in): what the ball carves is the union of what it carves along each piece. The path
+/// is `L = 20 + 7.5π + 13` long, its pieces tangent, and it crosses itself once, square: a tube
+/// `πr²L` with a ball's worth at its ends, less the `16r³/3` two crossing cylinders share.
 #[test]
-fn a_tool_path_that_comes_back_on_itself_is_refused() {
+fn a_tool_path_that_crosses_itself_is_the_union_of_its_pieces() {
     let mut s = plate();
     run(&mut s, "solid.sphere", json!({"center": [10, 10, 10], "radius": 1, "body_name": "Ball"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Loop"}));
@@ -81,20 +83,15 @@ fn a_tool_path_that_comes_back_on_itself_is_refused() {
     run(&mut s, "sketch.arc.three_point", json!({"start": [30, 10], "end": [25, 15], "through": [30.0 + h, 15.0 + h], "id": "turn"}));
     run(&mut s, "sketch.line", json!({"points": [[25, 15], [25, 2]], "ids": ["back"]}));
     run(&mut s, "sketch.finish", json!({}));
-    let features = s.doc.features.len();
-    let e = s
-        .execute(
-            "solid.solid_sweep",
-            &json!({"tool": "Ball", "path_sketch": "Loop", "path": ["in", "turn", "back"], "operation": "cut", "targets": ["Plate"]}),
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("swept volume along a curve"), "{e}");
-    assert_eq!(s.doc.features.len(), features, "a refused sweep leaves the design as it was");
+    run(&mut s, "solid.solid_sweep", json!({"tool": "Ball", "path_sketch": "Loop", "path": ["in", "turn", "back"], "body_name": "Carved"}));
+    let pi = std::f64::consts::PI;
+    let expected = pi * (33.0 + 7.5 * pi) + 4.0 * pi / 3.0 - 16.0 / 3.0;
+    let volume = volume_of(&s, "Carved");
+    assert!((volume - expected).abs() < 1e-6 * expected, "{volume}, closed form {expected}");
 }
 
 /// What the command cannot take is refused in words: no tool, an unknown motion, a slide with no
-/// distance, a whole turn.
+/// distance, more than a whole turn.
 #[test]
 fn a_solid_sweep_refuses_what_it_cannot_take() {
     let mut s = plate();
@@ -103,11 +100,24 @@ fn a_solid_sweep_refuses_what_it_cannot_take() {
         (json!({"tool": "Nothing", "motion": "slide", "direction": [1, 0, 0], "distance": 5}), "no body"),
         (json!({"tool": "Mill", "motion": "wobble"}), "motion"),
         (json!({"tool": "Mill", "motion": "slide", "direction": [1, 0, 0]}), "distance"),
-        (json!({"tool": "Mill", "motion": "turn", "angle": "360 deg"}), "whole turn"),
+        (json!({"tool": "Mill", "motion": "turn", "angle": "361 deg"}), "whole turn"),
     ] {
         let e = s.execute("solid.solid_sweep", &p).unwrap_err().to_string();
         assert!(e.contains(words), "{p}: {e}");
     }
+}
+
+/// A ball turned a whole turn about an axis clear of it is a torus: `2π²Rr²`. A hair of rounding
+/// in the angle's degrees does not refuse it.
+#[test]
+fn a_whole_turn_of_a_ball_is_a_torus() {
+    let mut s = plate();
+    run(&mut s, "solid.sphere", json!({"center": [20, 0, 0], "radius": 5, "body_name": "Ball"}));
+    run(&mut s, "solid.solid_sweep", json!({"tool": "Ball", "motion": "turn", "angle": "360 deg", "body_name": "Ring"}));
+    let pi = std::f64::consts::PI;
+    let expected = 2.0 * pi * pi * 20.0 * 25.0;
+    let volume = volume_of(&s, "Ring");
+    assert!((volume - expected).abs() < 1e-6 * expected, "{volume}, closed form {expected}");
 }
 
 /// The volume and centroid of the body named `name`.

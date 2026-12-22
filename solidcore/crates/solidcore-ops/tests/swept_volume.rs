@@ -405,7 +405,7 @@ fn an_end_mill_turned_about_a_line_through_its_end() {
     );
 }
 
-/// A whole turn and a cylinder turned about an axis skew to its own are refused by name, never
+/// A cylinder turned about an axis skew to its own is refused by name, never
 /// approximated. A whole ring slid aslant now has its exact silhouette, but the ring is not
 /// convex (its inner half bends the other way) and a line along the slide may cross a piece of
 /// it twice, so neither its envelope nor its pieces' prisms are certified embedded: it is
@@ -424,16 +424,6 @@ fn what_has_no_exact_characteristic_is_refused_by_name() {
         "{r:?}"
     );
     let drum = make_cylinder([10.0, 0.0, 0.0], 1.0, 1.0).unwrap();
-    let whole = Motion::Turn {
-        point: [0.0; 3],
-        axis: [0.0, 0.0, 1.0],
-        angle: TAU,
-    };
-    let r = swept_volume(&drum, &whole);
-    assert!(
-        matches!(r, Err(Error::Unsupported(why)) if why.contains("whole")),
-        "{r:?}"
-    );
     let skew = Motion::Turn {
         point: [0.0, 5.0, 0.0],
         axis: [1.0, 0.0, 0.0],
@@ -814,9 +804,9 @@ fn a_ball_along_a_spline_groove() {
     );
 }
 
-/// Along a curve, only a ball or an upright solid of revolution is swept yet: a box is refused
-/// by name, a mill along a ramp is refused by name, and a path tighter than the ball folds its
-/// tube and is refused, never built folded.
+/// Along a free-form curve, only a ball or an upright solid of revolution is swept yet: a box is
+/// refused by name, and so is a mill along a ramp (the same line given as a B-spline: a line is
+/// a slide, which any body takes).
 #[test]
 fn what_a_curve_cannot_carry_yet_is_refused_by_name() {
     let block = make_box([0.0; 3], [2.0, 1.0, 1.0]).unwrap();
@@ -826,28 +816,15 @@ fn what_a_curve_cannot_carry_yet_is_refused_by_name() {
         "{r:?}"
     );
     let drum = make_cylinder([0.0; 3], 1.0, 2.0).unwrap();
-    let ramp = Curve::Line {
-        start: [0.0; 3],
-        end: [10.0, 0.0, -1.0],
+    let ramp = Curve::Nurbs {
+        degree: 1,
+        points: vec![[0.0, 0.0, 0.0, 1.0], [10.0, 0.0, -1.0, 1.0]],
+        knots: vec![0.0, 0.0, 1.0, 1.0],
     };
     let r = swept_volume_along_curve(&drum, &[ramp]);
     assert!(
         matches!(r, Err(Error::Unsupported(why)) if why.contains("ramp")),
         "{r:?}"
-    );
-    let ball = make_sphere([1.5, 0.0, 0.0], 2.0).unwrap();
-    let tight = Curve::Arc {
-        center: [0.0; 3],
-        axis: [0.0, 0.0, 1.0],
-        reference: [1.0, 0.0, 0.0],
-        radius: 1.5,
-        start: 0.0,
-        end: PI,
-    };
-    let r = swept_volume_along_curve(&ball, &[tight]);
-    assert!(
-        matches!(&r, Err(Error::Unsupported(why)) if why.contains("bends tighter")),
-        "a ball along a bend tighter than it: {r:?}"
     );
 }
 
@@ -1437,9 +1414,11 @@ fn a_spherical_sheet_is_not_carried_as_a_ball() {
 
 /// Tools with a bore, whose slices square to the axis are rings: a tube (a bore right through)
 /// and a cup (a bore into its top). Their sections swept along a path would leave the bore's
-/// track uncut, so both are refused by name.
+/// track uncut, so each line and arc of the path is swept on its own. The wall behind the bore
+/// cuts what the bore leaves: every slice sweeps the whole stadium `2RL + πR²` of the path `L`
+/// long, bounded by `2L + 2πR`.
 #[test]
-fn a_hollow_tool_is_refused_by_name() {
+fn a_hollow_tool_cuts_its_bores_track_too() {
     let tube = revolve(
         &polygon(&[
             [1.0, 0.0, -1.5],
@@ -1468,12 +1447,14 @@ fn a_hollow_tool_is_refused_by_name() {
         true,
     )
     .unwrap();
-    let (path, _) = corner_path();
+    let (path, length) = corner_path();
+    let slice = 4.0 * length + 4.0 * PI;
     for (name, tool) in [("tube", tube), ("cup", cup)] {
-        let r = swept_volume_along_curve(&tool, &path);
-        assert!(
-            matches!(&r, Err(Error::Unsupported(why)) if why.contains("bore")),
-            "{name}: {r:?}"
+        matches(
+            name,
+            &swept_volume_along_curve(&tool, &path).unwrap(),
+            6.5 * slice,
+            2.0 * slice + 6.5 * (2.0 * length + 4.0 * PI),
         );
     }
 }
@@ -1728,6 +1709,256 @@ fn a_lofted_creased_bar_slid_is_its_envelope() {
                 .unwrap()
                 .is_valid(),
             "slid {by:?}"
+        );
+    }
+}
+
+/// A ball turned about an axis that passes through it beside its centre: a stretch of the torus
+/// about the axis closed by the ball where it starts and where it ends, which meet between the
+/// two points where the axis leaves them. A ball centred on the axis sweeps itself.
+///
+/// The volume and area of a ball of radius `r`, `d` off the axis, turned by `θ`: with
+/// `h² = r² - d²`, the part beyond the axis of a disc of radius `R` whose centre is `c` from it,
+/// `R² - c² = h²`, has area `S = πR²/2 + ch + R² asin(c/R)` and first moment about the axis
+/// `M = 2h³/3 + cS`. Between the start and the end each half-plane from the axis meets the swept
+/// volume in the disc `c = d`; beyond them, up to the half-plane midway round (`α = π - θ/2` each
+/// side), in the nearer end's disc `c = d cos ψ`. So `V = θ M(d) + 2W`, `W = ∫₀^α M(d cos ψ) dψ`
+/// (by Simpson's rule), and the area is the torus' `2θr(φd + r sin φ)`, `φ = π - acos(d/r)`,
+/// with twice `(3W - d sin α S(d cos α)) / r` (the divergence theorem about the ball's centre).
+/// That area is `dV/dr`, as it must be, and counts of 400 000 random points agree with the
+/// volumes within two standard deviations.
+#[test]
+fn a_ball_turned_about_an_axis_through_it() {
+    let mut wrong = Vec::new();
+    for (r, d, turn, volume, area) in [
+        (3.0, 1.0, 90.0, 156.651233015435, 141.796964326194),
+        (3.0, 1.0, 180.0, 194.074203360740, 164.727406976282),
+        (3.0, 1.0, 300.0, 219.248067444245, 178.034780946011),
+        (3.0, 0.05, 40.0, 114.074745195680, 113.748807088225),
+        (3.0, 2.9, 120.0, 284.823198141289, 227.456214853526),
+        (3.0, 2.0, 5.0, 118.032088875144, 116.387089260290),
+        (3.0, 2.0, 355.0, 363.210841446495, 257.752269234303),
+    ] {
+        let name = format!("radius {r}, {d} off the axis, {turn} degrees");
+        // the axis through (1, -2, 4) along (1, 2, 2)/3, the ball beside a point 1.5 along it
+        let axis = [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0];
+        let out = [2.0 / 3.0, 1.0 / 3.0, -2.0 / 3.0];
+        let point = [1.0, -2.0, 4.0];
+        let centre = [0, 1, 2].map(|i| point[i] + 1.5 * axis[i] + d * out[i]);
+        let ball = make_sphere(centre, r).unwrap();
+        let motion = Motion::Turn {
+            point,
+            axis,
+            angle: degrees(turn),
+        };
+        match swept_volume(&ball, &motion) {
+            Err(e) => wrong.push(format!("{name}: {e}")),
+            Ok(swept) => {
+                if !swept
+                    .check(solidcore_ops::CheckLevel::All)
+                    .unwrap()
+                    .is_valid()
+                {
+                    wrong.push(format!("{name}: not valid"));
+                }
+                let v = swept.volume(1e-10).unwrap();
+                let a = swept.area(1e-10).unwrap();
+                if (v - volume).abs() > 1e-6 * volume || (a - area).abs() > 1e-6 * area {
+                    wrong.push(format!(
+                        "{name}: volume {v} (closed form {volume}), area {a} (closed form {area})"
+                    ));
+                }
+            }
+        }
+    }
+    for off in [0.0, 1e-12] {
+        let ball = make_sphere([off, 0.0, 2.0], 3.0).unwrap();
+        matches(
+            "ball centred on the axis",
+            &turned(&ball, 0.0, 200.0),
+            36.0 * PI,
+            36.0 * PI,
+        );
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `body` is a valid solid of the volume `volume` and the area `area`, to 1e-6 of them.
+fn is_solid(name: &str, body: solidcore_ops::Result<Body>, volume: f64, area: f64) {
+    let body = body.unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert!(
+        body.check(solidcore_ops::CheckLevel::All)
+            .unwrap()
+            .is_valid(),
+        "{name}: not valid"
+    );
+    matches(name, &body, volume, area);
+}
+
+/// A turn or a screw about the z axis by `turn` degrees, rising `pitch` a whole turn.
+fn about_z(turn: f64, pitch: f64) -> Motion {
+    Motion::Screw {
+        point: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        angle: degrees(turn),
+        rise: pitch * turn / 360.0,
+    }
+}
+
+/// A solid the motion carries onto itself sweeps itself: a torus turned about its own axis.
+#[test]
+fn a_solid_carried_onto_itself_sweeps_itself() {
+    is_solid(
+        "torus about its own axis",
+        swept_volume(
+            &make_torus([0.0; 3], 10.0, 3.0).unwrap(),
+            &about_z(90.0, 0.0),
+        ),
+        180.0 * PI * PI,
+        120.0 * PI * PI,
+    );
+}
+
+/// A whole turn sweeps the solid of revolution of what the tool covers of each half-plane from
+/// the axis. A ball clear of the axis: a torus. One the axis passes through, its centre 2 off:
+/// the part of its section beyond the axis, turned once (first moment and arc as in
+/// [`a_ball_turned_about_an_axis_through_it`]; `2πM = 1141.0391510584`, and the area
+/// `4πr(φd + r sin φ)`, `φ = π - acos(2/5)`). A box from 10 to 28 and from -3 to 0 (4 high): a
+/// ring of radii 10 and `√(28² + 3²)`. A drum of radius 1 about x = 10 (1 high): 9 to 11.
+#[test]
+fn a_whole_turn_closes_on_itself() {
+    let ball = |x: f64| make_sphere([x, 0.0, 0.0], 5.0).unwrap();
+    let outer = 793.0_f64;
+    for turn in [360.0, 400.0] {
+        is_solid(
+            "ball",
+            swept_volume(&ball(20.0), &about_z(turn, 0.0)),
+            1000.0 * PI * PI,
+            400.0 * PI * PI,
+        );
+    }
+    is_solid(
+        "ball on the axis",
+        swept_volume(&ball(2.0), &about_z(360.0, 0.0)),
+        1_141.039_151_058_400_6,
+        537.036_542_794_997_8,
+    );
+    is_solid(
+        "box",
+        swept_volume(
+            &make_box([10.0, -3.0, 0.0], [18.0, 3.0, 4.0]).unwrap(),
+            &about_z(360.0, 0.0),
+        ),
+        4.0 * PI * (outer - 100.0),
+        2.0 * PI * (outer - 100.0) + 8.0 * PI * (10.0 + 28.160_255_680_657_446),
+    );
+    is_solid(
+        "drum",
+        swept_volume(
+            &make_cylinder([10.0, 0.0, 0.0], 1.0, 1.0).unwrap(),
+            &about_z(360.0, 0.0),
+        ),
+        40.0 * PI,
+        120.0 * PI,
+    );
+}
+
+/// Lines and arcs taken one at a time: a corner, a bend tighter than the ball, and bodies no
+/// curve carries yet but a slide does.
+///
+/// - A ball of radius 2 round a square corner between legs of 20: at height z its disc of
+///   radius ρ sweeps `80ρ + (5π/4 - 1)ρ²`, so `160π + (5π/4 - 1) 32/3`; the area is its rate of
+///   change with the ball's radius (every ball grown by ε moves the boundary out by ε):
+///   `80πr + (5π/4 - 1) 4r²`.
+/// - A ball of radius 2 round a half circle of radius 1.5: as
+///   [`a_ball_turned_about_an_axis_through_it`]'s, 1.5 off the axis and turned by 180°.
+/// - A box 4 by 3 by 2 along 20: a box 24 by 3 by 2.
+/// - A drum of radius 1 and height 2 down a ramp of 10 falling 1: its own `2π`, its base's
+///   `π` for the fall and its side's `2 · 2 · 10`.
+#[test]
+fn a_path_of_lines_and_arcs_is_taken_piece_by_piece() {
+    let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+    let ball = make_sphere([0.0; 3], 2.0).unwrap();
+    let corner = [
+        line([0.0; 3], [20.0, 0.0, 0.0]),
+        line([20.0, 0.0, 0.0], [20.0, 20.0, 0.0]),
+    ];
+    let k = 1.25 * PI - 1.0;
+    is_solid(
+        "corner",
+        swept_volume_along_curve(&ball, &corner),
+        160.0 * PI + k * 32.0 / 3.0,
+        160.0 * PI + k * 16.0,
+    );
+    let tight = Curve::Arc {
+        center: [0.0, 1.5, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [0.0, -1.0, 0.0],
+        radius: 1.5,
+        start: 0.0,
+        end: PI,
+    };
+    is_solid(
+        "bend tighter than the ball",
+        swept_volume_along_curve(&ball, &[tight.clone()]),
+        91.864_281_298_224_61,
+        106.200_449_700_355_16,
+    );
+    // the path is drawn from elsewhere: the ball's own points follow it from where they are
+    let away = make_sphere([7.0, -3.0, 5.0], 2.0).unwrap();
+    is_solid(
+        "the same, drawn elsewhere",
+        swept_volume_along_curve(&away, &[tight]),
+        91.864_281_298_224_61,
+        106.200_449_700_355_16,
+    );
+    is_solid(
+        "box",
+        swept_volume_along_curve(
+            &make_box([0.0; 3], [4.0, 3.0, 2.0]).unwrap(),
+            &[line([0.0; 3], [20.0, 0.0, 0.0])],
+        ),
+        144.0,
+        252.0,
+    );
+    let ramped = swept_volume_along_curve(
+        &make_cylinder([0.0; 3], 1.0, 2.0).unwrap(),
+        &[line([0.0; 3], [10.0, 0.0, -1.0])],
+    )
+    .unwrap();
+    let (volume, expected) = (ramped.volume(1e-10).unwrap(), 3.0 * PI + 40.0);
+    assert!(
+        (volume - expected).abs() <= 1e-6 * expected,
+        "drum down a ramp: volume {volume} (closed form {expected})"
+    );
+}
+
+/// A bar screwed so that its turns overlap, or through more than one turn, half a turn at a
+/// time: 4 to 6 from the axis, 1 wide and 1 high. The volumes are a midpoint integral over the
+/// radius and the angle (1000 by 6000) of the length covered along the axis: the union, over the
+/// times the bar's section holds the point, of the bar's height at that time. Its own steps
+/// agree to 1e-5.
+#[test]
+fn a_bar_screwed_through_its_own_track() {
+    let bar = make_box([4.0, -0.5, 0.0], [2.0, 1.0, 1.0]).unwrap();
+    for (turn, pitch, volume) in [
+        (360.0, 0.8, 66.787_55),
+        (1800.0, 0.8, 270.362_76),
+        (720.0, 3.0, 141.331_04),
+    ] {
+        let swept = swept_volume(&bar, &about_z(turn, pitch))
+            .unwrap_or_else(|e| panic!("{turn} at {pitch}: {e}"));
+        assert!(
+            swept
+                .check(solidcore_ops::CheckLevel::All)
+                .unwrap()
+                .is_valid(),
+            "{turn} at {pitch}: not valid"
+        );
+        let v = swept.volume(1e-10).unwrap();
+        assert!(
+            (v - volume).abs() <= 1e-5 * volume,
+            "{turn} at {pitch}: volume {v} (integral {volume})"
         );
     }
 }
