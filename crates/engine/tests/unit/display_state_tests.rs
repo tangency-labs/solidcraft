@@ -411,27 +411,42 @@ fn a_state_moves_between_every_configuration_and_one() {
     assert!(s.doc.config_display_states.is_empty(), "an empty list is no list");
 }
 
-/// A configuration's appearance column decides that body's look: the state it brings back does
-/// not paint over it, but still brings back what else it stored.
+/// Switching back to a configuration brings back what its last display state hides, and leaves the
+/// looks alone: a body painted after the state was saved keeps its colour, there and in the other
+/// configuration. Colours that differ per configuration are its appearance columns' to set.
 #[test]
-fn a_restored_state_leaves_the_looks_a_column_decides() {
+fn a_configuration_switch_brings_back_what_is_hidden_and_keeps_the_looks() {
+    let (mut s, n) = two_configurations();
+    s.execute("config.activate", &json!({"row": "A"})).unwrap();
+    hide(&mut s, &[&n[2]]);
+    s.execute("display.save", &json!({"name": "S"})).unwrap();
+    s.execute("browser.visibility", &json!({"folder": "bodies", "visible": true})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies": [&n[0]], "color": "#ff0000"})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies": [&n[1]], "color": "#00ff00"})).unwrap();
+    let colours = |s: &Session| [&n[0], &n[1]].map(|b| s.doc.appearances.bodies.get(b).map(|l| l.color));
+
+    s.execute("config.activate", &json!({"row": "B"})).unwrap();
+    s.execute("config.activate", &json!({"row": "A"})).unwrap();
+    assert_eq!(hidden(&s), vec![n[2].clone()], "what the state hides comes back");
+    assert_eq!(colours(&s), [Some([255, 0, 0]), Some([0, 255, 0])], "the paint stays");
+    s.execute("config.activate", &json!({"row": "B"})).unwrap();
+    assert_eq!(colours(&s), [Some([255, 0, 0]), Some([0, 255, 0])], "and stays in the other configuration");
+}
+
+/// A configuration's appearance column still decides that body's look after a switch.
+#[test]
+fn a_configuration_switch_keeps_the_look_a_column_decides() {
     let (mut s, n) = two_configurations();
     s.execute("config.configure", &json!({"appearances": [&n[0]]})).unwrap();
     s.execute("config.row", &json!({"name": "A", "values": {format!("appearance:{}", n[0]): "ABS - Red"}})).unwrap();
     s.execute("config.row", &json!({"name": "B", "values": {format!("appearance:{}", n[0]): "ABS - Blue"}})).unwrap();
     s.execute("config.activate", &json!({"row": "B"})).unwrap();
-    s.execute("appearance.assign", &json!({"bodies": [&n[1]], "color": "#00ff00"})).unwrap();
     s.execute("display.save", &json!({"name": "B view"})).unwrap();
     let blue = s.doc.appearances.bodies.get(&n[0]).cloned().unwrap();
-
-    // The column changes to red-for-B; the state still holds blue for the first body.
     s.execute("config.row", &json!({"name": "B", "values": {format!("appearance:{}", n[0]): "ABS - Red"}})).unwrap();
     s.execute("config.activate", &json!({"row": "A"})).unwrap();
-    s.execute("appearance.assign", &json!({"bodies": [&n[1]], "color": "#ff00ff"})).unwrap();
     s.execute("config.activate", &json!({"row": "B"})).unwrap();
-    let first = s.doc.appearances.bodies.get(&n[0]).cloned().unwrap();
-    assert_ne!(first, blue, "the column's look is kept, not the state's");
-    assert_eq!(s.doc.appearances.bodies.get(&n[1]).unwrap().color, [0, 255, 0], "the rest of the state's looks come back");
+    assert_ne!(s.doc.appearances.bodies.get(&n[0]).cloned().unwrap(), blue, "the column's look is kept, not the state's");
 }
 
 /// A view that already shows what a state shows is left alone, whatever order things were hidden
@@ -583,4 +598,75 @@ fn a_state_keeps_the_joint_origins_it_hid() {
     let reversed = s.visibility.hidden_joint_origins.clone();
     s.execute("display.apply", &json!({"state": "Origins hidden"})).unwrap();
     assert_eq!(s.visibility.hidden_joint_origins, reversed);
+}
+
+fn created(s: &mut Session, name: &str) -> (u64, u64) {
+    let c = s.execute("component.create", &json!({"name": name, "grounded": false})).unwrap();
+    (c["component"].as_u64().unwrap(), c["occurrence"].as_u64().unwrap())
+}
+
+/// Display states stay with the design they were saved in: a component extracted to its own file
+/// takes none along, neither the design's nor a configuration's own (it has no configurations to
+/// offer those under), so a state can be saved there under any name.
+#[test]
+fn extracting_a_component_leaves_the_display_states_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    let (k, k_occ) = created(&mut s, "K");
+    s.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4, "body_name": "Lid"})).unwrap();
+    s.execute("component.activate", &json!({"component": 0})).unwrap();
+    s.execute("file.save", &json!({"path": dir.path().join("asm.solidcraft")})).unwrap();
+    s.execute("config.row", &json!({"name": "A"})).unwrap();
+    s.execute("config.row", &json!({"name": "B"})).unwrap();
+    s.execute("config.activate", &json!({"row": "A"})).unwrap();
+    s.visibility.hidden_occurrences.push(vec![k_occ]);
+    s.execute("display.save", &json!({"name": "All"})).unwrap();
+    s.execute("display.save", &json!({"name": "Own", "scope": "configuration"})).unwrap();
+    s.execute("component.extract", &json!({"component": k, "path": dir.path().join("k.solidcraft")})).unwrap();
+    assert_eq!((s.doc.display_states.len(), s.doc.config_display_states.len()), (1, 1), "the design keeps its own");
+    let mut part = Session::default();
+    part.execute("doc.open", &json!({"path": dir.path().join("k.solidcraft")})).unwrap();
+    assert!(part.doc.display_states.is_empty(), "{:?}", part.doc.display_states);
+    assert!(part.doc.config_display_states.is_empty(), "{:?}", part.doc.config_display_states);
+    assert!(part.doc.config_display_state_choice.is_empty(), "{:?}", part.doc.config_display_state_choice);
+    part.execute("display.save", &json!({"name": "Own"})).unwrap();
+}
+
+/// A hidden, faded placement moved into another component stays hidden and faded in the display
+/// states that hold it: applying one after the move does not show it again. Undo and redo move the
+/// state with the placement, and the moved state is saved with the design.
+#[test]
+fn a_placement_moved_into_another_component_stays_hidden_in_a_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    let (holder, holder_occ) = created(&mut s, "M");
+    s.execute("component.activate", &json!({"component": 0})).unwrap();
+    let (_, k) = created(&mut s, "K");
+    s.execute("solid.box", &json!({"length": 2, "width": 2, "height": 2})).unwrap();
+    s.execute("component.activate", &json!({"component": 0})).unwrap();
+    s.visibility.hidden_occurrences.push(vec![k]);
+    s.execute("browser.opacity", &json!({"percent": 40, "paths": [[k]]})).unwrap();
+    s.execute("display.save", &json!({"name": "K hidden"})).unwrap();
+    s.visibility.hidden_occurrences.clear();
+
+    s.execute("occurrence.reparent", &json!({"occurrence": k, "parent": holder})).unwrap();
+    let saved = |s: &Session| s.doc.display_states[0].snapshot.visibility.clone();
+    let moved = vec![vec![holder_occ, k]];
+    assert_eq!(saved(&s).hidden_occurrences, moved);
+    assert_eq!(saved(&s).opacity.placement(&[holder_occ, k]), 40);
+    s.execute("display.apply", &json!({"state": "K hidden"})).unwrap();
+    assert_eq!(s.visibility.hidden_occurrences, moved, "applying the state keeps it hidden");
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.occurrences.iter().find(|o| o.id == k).unwrap().parent, 0);
+    assert_eq!(saved(&s).hidden_occurrences, vec![vec![k]], "undo moves the state back with the placement");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(saved(&s).hidden_occurrences, moved, "and redo moves it again");
+
+    let file = dir.path().join("moved.solidcraft");
+    s.execute("file.save", &json!({"path": &file})).unwrap();
+    let mut back = Session::default();
+    back.execute("doc.open", &json!({"path": &file})).unwrap();
+    assert_eq!(back.doc.display_states[0].snapshot.visibility.hidden_occurrences, moved, "saved with the design");
 }

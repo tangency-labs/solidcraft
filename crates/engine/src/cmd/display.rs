@@ -160,57 +160,16 @@ fn remember_choice(s: &mut Session, name: &str) {
     }
 }
 
-/// Switching to a configuration brings back the display state it showed last, when that state is
-/// still on offer there. A configuration that showed none leaves the view as it is.
+/// Switching to a configuration brings back what the display state it showed last hides, when
+/// that state is still on offer there. The looks stay as they are: a configuration's colours are
+/// its appearance columns' to decide. A configuration that showed none leaves the view as it is.
 pub(crate) fn show_remembered_state(s: &mut Session) {
     let Some(id) = s.doc.active_configuration_id() else { return };
     let Some(name) = s.doc.config_display_state_choice.get(&id).cloned() else { return };
     if let Some((_, state)) = s.doc.find_display_state(&name) {
-        let state = state.clone();
-        // The looks the configuration's own appearance columns set stay: the state brings back
-        // what is shown and the looks of everything else.
-        let before = s.doc.appearances.clone();
-        show_state(s, &state);
-        keep_column_looks(s, &before);
-    }
-}
-
-/// Put back, from `before`, the looks that the active configuration's appearance columns decide.
-fn keep_column_looks(s: &mut Session, before: &solidcraft_doc::appearance::Appearances) {
-    use solidcraft_doc::config::Column;
-    let columns = s.doc.configs.columns.clone();
-    if !columns.iter().any(|c| matches!(c, Column::Appearance(_) | Column::ComponentAppearance(_) | Column::FaceAppearance(_))) {
-        return;
-    }
-    let mut looks = s.doc.appearances.clone();
-    for column in &columns {
-        match column {
-            Column::Appearance(body) => match before.bodies.get(body) {
-                Some(look) => {
-                    looks.bodies.insert(body.clone(), look.clone());
-                }
-                None => {
-                    looks.bodies.remove(body);
-                }
-            },
-            Column::ComponentAppearance(id) => match before.components.get(id) {
-                Some(look) => {
-                    looks.components.insert(*id, look.clone());
-                }
-                None => {
-                    looks.components.remove(id);
-                }
-            },
-            Column::FaceAppearance(target) => {
-                // Only the faces this column sets: the state's looks of other faces stay.
-                looks.faces.retain(|face| !target.matches(face));
-                looks.faces.extend(before.faces.iter().filter(|face| target.matches(face)).cloned());
-            }
-            _ => {}
-        }
-    }
-    if looks != s.doc.appearances {
-        s.doc_mut().appearances = looks;
+        let snapshot = state.snapshot.clone();
+        s.apply_visibility(&snapshot);
+        s.last_display_state = Some(name);
     }
 }
 

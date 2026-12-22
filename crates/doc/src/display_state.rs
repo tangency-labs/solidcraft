@@ -49,6 +49,7 @@ impl VisibilitySnapshot {
             shown_dimensions,
             hidden_folders,
             disabled_occurrences,
+            hidden_weld_symbols,
         );
         *visibility = next;
     }
