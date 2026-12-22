@@ -1,0 +1,1 @@
+blend: rounds that run on into each other at a step corner are built in turns instead of refused as a corner of this kind (tangency-labs/solidcore#3314)

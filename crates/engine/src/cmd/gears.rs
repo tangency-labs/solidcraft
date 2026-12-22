@@ -5,9 +5,9 @@ use cad_geom::det::DetMath;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use solidcraft_doc::SpurGear;
+use solidcraft_doc::{FeatureKind, SpurGear};
 use solidcraft_kernel::api::Vec2;
-use solidcraft_sketch::CurveKind;
+use solidcraft_sketch::{CurveKind, LinkSource, PlaneOf};
 
 use super::CommandSpec;
 use super::gear_profile::{GearSpec, outline};
@@ -24,7 +24,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("gear")
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<InsertedGear>)
-        .params("component: id|name of an inserted gear; module?, teeth?, pressure_angle?, face_width?, profile_shift?, backlash?, flank_points?, clearance?, backlash_direction?, internal?, rim_thickness?, bore_diameter?, bore_offset?, helix_angle?, double_helical? (the values given replace the saved ones) → rebuilds the teeth in place; component, occurrence, name, diameters"),
+        .params("component: id|name of an inserted gear; module?, teeth?, pressure_angle?, face_width?, profile_shift?, backlash?, flank_points?, clearance?, backlash_direction?, internal?, rim_thickness?, bore_diameter?, bore_offset?, helix_angle?, double_helical? (the values given replace the saved ones) → rebuilds the teeth in place, keeping later holes drilled at a position on a straight external gear without a built-in bore; component, occurrence, name, diameters"),
     CommandSpec::new("gear.insert", "Insert Gear", crate::checked!("gear.insert", insert_atomic))
         .at("SOLID", "INSERT")
         .icon("gear")
@@ -329,14 +329,109 @@ fn saved_values(was: &SpurGear) -> Value {
     })
 }
 
-/// The kinds of feature building this gear makes, in timeline order: built in a throwaway copy of
-/// the session. A component whose features read differently holds something that is not the gear's.
-fn own_feature_kinds(s: &Session, g: &GearSpec, e: &Extent, cmd: &str) -> Result<Vec<&'static str>> {
+/// Build the recipe in a scratch component. For a single extrusion, point the probe's
+/// extrusion at the original sketch so the definitions can be compared and reused in place.
+fn gear_features(s: &Session, g: &GearSpec, e: &Extent, profile: Option<u64>, cmd: &str) -> Result<Vec<FeatureKind>> {
     let mut probe = s.scratch();
     let c = probe.execute("component.create", &json!({"name": "probe", "grounded": false}))?;
     let comp = c["component"].as_u64().unwrap_or(0);
     build(&mut probe, g, e, cmd)?;
-    Ok(probe.doc.features.iter().filter(|f| f.component == comp).map(|f| f.kind.type_name()).collect())
+    let mut kinds: Vec<_> = probe.doc.features.iter().filter(|f| f.component == comp).map(|f| f.kind.clone()).collect();
+    if let (Some(id), [FeatureKind::Sketch { .. }, FeatureKind::Extrude { sketch, .. }]) = (profile, kinds.as_mut_slice()) {
+        *sketch = solidcraft_doc::SketchId(id);
+    }
+    Ok(kinds)
+}
+
+/// A numbered side or sketch point could name a different tooth after a change of outline.
+/// Unlike a rebuild under new ids, keeping the extrusion's id would silently retarget that pick.
+fn check_tooth_picks(s: &Session, profile: u64, solid: u64, cmd: &str) -> Result<()> {
+    use solidcraft_doc::joints::{Coupling, JointOrigin, Size};
+    let side = format!("F{solid}:side");
+    let blocked = |name: &str| bad(cmd, format!("`{name}` refers to this gear's tooth outline, whose numbering may change"));
+    // A sketch's projection holds a curve or point of the outline by its id (alone, or inside an
+    // intersection or a face offset), or a tooth's edge or face by a name made of that id. So
+    // does the model plane a 3D constraint is held to.
+    let reads = |source: &LinkSource| solidcraft_doc::project::source_sketches(source).map_or(true, |read| read.contains(&profile));
+    let projected = |kind: &FeatureKind| {
+        let FeatureKind::Sketch { sketch, .. } = kind else { return false };
+        let named = |n: &String| n.contains(&side);
+        let mut held = sketch.wire_constraints.iter().filter_map(|c| match c.kind.plane() {
+            Some(PlaneOf::Model(plane)) => Some(plane),
+            _ => None,
+        });
+        sketch.links.iter().any(|l| {
+            reads(&l.source) || l.face_name.iter().chain(&l.edge_name).chain(&l.vertex_name).chain(&l.curve_edges).chain(&l.omit_edges).any(named)
+        }) || held.any(|plane| reads(&plane.source) || plane.face_name.iter().any(named))
+    };
+    for f in &s.doc.features {
+        let picks = f.kind.input_sketches().contains(&profile) || f.face_names.iter().chain(&f.edge_names).any(|n| n.contains(&side));
+        // A construction, a plane, an axis or a To object picked on the outline keeps the same
+        // ids and names inside its definition.
+        if f.id != solid && (picks || projected(&f.kind) || f.kind.picks_named(profile, &side)) {
+            return Err(blocked(&f.name));
+        }
+    }
+    let picked = |o: &JointOrigin| {
+        let mut snap = o.snap.clone();
+        snap.sketch_feature_mut().is_some_and(|id| *id == profile)
+            || snap.secondary_axis_feature_mut().is_some_and(|id| *id == profile)
+            || snap.face_names().iter().any(|name| name.contains(&side))
+    };
+    let assembly = &s.doc.assembly;
+    for j in &assembly.joints {
+        if picked(&j.a) || picked(&j.b) {
+            return Err(blocked(&j.name));
+        }
+    }
+    for o in &assembly.origins {
+        if picked(&o.origin) {
+            return Err(blocked(&o.name));
+        }
+    }
+    for c in assembly.links.iter().filter_map(|l| l.coupling.as_ref()) {
+        if c.sizes().iter().any(|size| matches!(size, Size::Circle(o) if picked(o)))
+            || matches!(c, Coupling::Cam(cam) if cam.tip.as_ref().is_some_and(picked))
+        {
+            return Err(blocked("motion link"));
+        }
+    }
+    Ok(())
+}
+
+/// Only the generated profile and extrusion may change. The holes, their picks, body
+/// names, configuration overrides and all feature ids stay in their original timeline slots.
+fn edit_drilled_gear(s: &mut Session, ids: &[u64], extra: &[u64], expected: &[FeatureKind], g: &GearSpec, e: &Extent, cmd: &str) -> Result<()> {
+    for id in extra {
+        let f = s.doc.feature(*id).ok_or_else(|| bad(cmd, format!("missing feature {id}")))?;
+        if !matches!(&f.kind, FeatureKind::Hole { points: None, .. }) {
+            return Err(bad(cmd, format!("cannot rebuild the gear under `{}`: only holes drilled at a position are supported", f.name)));
+        }
+    }
+    let unsupported = || {
+        let name = extra.first().and_then(|id| s.doc.feature(*id)).map(|f| f.name.as_str()).unwrap_or("hole");
+        bad(cmd, format!("keeping `{name}` needs a straight external gear without a built-in bore before and after the edit"))
+    };
+    let [profile, solid] = ids else { return Err(unsupported()) };
+    if g.internal || e.bore != 0.0 || e.helix != 0.0 {
+        return Err(unsupported());
+    }
+    for (id, kind) in ids.iter().zip(expected) {
+        let f = s.doc.feature(*id).ok_or_else(|| bad(cmd, format!("missing feature {id}")))?;
+        if f.kind != *kind {
+            return Err(bad(cmd, format!("`{}` no longer matches the saved gear; rebuilding it would overwrite an edit", f.name)));
+        }
+    }
+    check_tooth_picks(s, *profile, *solid, cmd)?;
+    let new = gear_features(s, g, e, Some(*profile), cmd)?;
+    if !matches!(new.as_slice(), [FeatureKind::Sketch { .. }, FeatureKind::Extrude { .. }]) {
+        return Err(unsupported());
+    }
+    for (id, kind) in ids.iter().zip(new) {
+        let f = s.doc_mut().feature_mut(*id).ok_or_else(|| bad(cmd, format!("missing feature {id}")))?;
+        f.kind = kind;
+    }
+    Ok(())
 }
 
 /// Change a gear's values and rebuild its teeth in place; the component, its placement and its
@@ -394,45 +489,51 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         let occ = s.doc.occurrences.iter().find(|o| o.component == comp).map(|o| o.id).unwrap_or(0);
         return reply(&g, comp, occ, name);
     }
-    let own: Vec<(u64, &'static str)> = s.doc.features.iter().filter(|f| f.component == comp).map(|f| (f.id, f.kind.type_name())).collect();
-    let ids: Vec<u64> = own.iter().map(|(id, _)| *id).collect();
-    // The gear's own features are all this deletes. Anything else made in the component (a sketch,
-    // a cut) would go with them and take its dependents along, so refuse instead: the features
-    // must be the kinds, in the order, that building the saved gear makes, and nothing outside the
-    // component may build on them.
+    let own: Vec<u64> = s.doc.features.iter().filter(|f| f.component == comp).map(|f| f.id).collect();
     let (was_g, was_ext) = spec(&saved_values(&was), cmd)?;
-    let expected = own_feature_kinds(s, &was_g, &was_ext, cmd)?;
-    if own.iter().map(|(_, k)| *k).ne(expected.iter().copied()) {
-        return Err(bad(cmd, "this gear's component holds features that are not the gear's own; edit it by hand, or insert a new gear"));
+    let expected = gear_features(s, &was_g, &was_ext, own.first().copied(), cmd)?;
+    let Some((ids, extra)) = own.split_at_checked(expected.len()) else {
+        return Err(bad(cmd, "one of this gear's original features is missing"));
+    };
+    for (id, kind) in ids.iter().zip(&expected) {
+        if let Some(f) = s.doc.feature(*id)
+            && f.kind.type_name() != kind.type_name()
+        {
+            return Err(bad(cmd, format!("expected the gear's {} in place of `{}`", kind.type_name(), f.name)));
+        }
     }
-    if s.doc.features.iter().any(|f| f.component != comp && f.kind.input_sketches().iter().any(|sk| ids.contains(sk))) {
-        return Err(bad(cmd, "another feature is built on this gear's sketches; edit it by hand, or insert a new gear"));
+    if let Some(f) = s.doc.features.iter().find(|f| f.component != comp && f.kind.input_sketches().iter().any(|sk| ids.contains(sk))) {
+        return Err(bad(cmd, format!("`{}` is built on this gear's sketches; edit it by hand, or insert a new gear", f.name)));
     }
     s.refresh();
     let before: Vec<(u64, String)> = s.model.results.iter().filter_map(|r| r.error.clone().map(|e| (r.id, e))).collect();
-    // What the configurations say of the old teeth goes to the new ones.
-    let held = s.doc.hold_feature_configuration(&ids);
-    let old_kinds = super::parts::feature_kinds(s, &ids);
-    let drawn = super::parts::outlines(s, &ids);
-    for id in ids.iter().rev() {
-        // A sketch goes with its extrude, so one already gone is no failure; any other is.
-        if s.doc.feature(*id).is_none() {
-            continue;
-        }
-        let gone = s.doc_mut().delete_feature(*id).map_err(|e| bad(cmd, format!("could not remove the old teeth: {e}")))?;
-        if let Some(extra) = gone.iter().find(|g| !ids.contains(g)) {
-            return Err(bad(cmd, format!("removing the old teeth would also remove feature {extra}, which is not the gear's own")));
-        }
-    }
     let active = s.active_component;
-    s.execute("component.activate", &json!({"component": comp}))?;
-    build(s, &g, &ext, cmd)?;
-    let made: Vec<u64> = s.doc.features.iter().filter(|f| f.component == comp).map(|f| f.id).collect();
-    let new_kinds = super::parts::feature_kinds(s, &made);
-    s.doc_mut().restore_feature_configuration(held, &super::parts::same_kinds_map(&old_kinds, &new_kinds));
-    // Joints on the old faces follow to the new ones, except across turning the gear inside out.
-    if was.internal == g.internal {
-        super::parts::follow_rebuilt_faces(s, &old_kinds, &new_kinds, &drawn);
+    if extra.is_empty() {
+        // What the configurations say of the old teeth goes to the new ones.
+        let held = s.doc.hold_feature_configuration(ids);
+        let old_kinds = super::parts::feature_kinds(s, ids);
+        let drawn = super::parts::outlines(s, ids);
+        for id in ids.iter().rev() {
+            // A sketch goes with its extrude, so one already gone is no failure; any other is.
+            if s.doc.feature(*id).is_none() {
+                continue;
+            }
+            let gone = s.doc_mut().delete_feature(*id).map_err(|e| bad(cmd, format!("could not remove the old teeth: {e}")))?;
+            if let Some(extra) = gone.iter().find(|g| !ids.contains(g)) {
+                return Err(bad(cmd, format!("removing the old teeth would also remove feature {extra}, which is not the gear's own")));
+            }
+        }
+        s.execute("component.activate", &json!({"component": comp}))?;
+        build(s, &g, &ext, cmd)?;
+        let made: Vec<u64> = s.doc.features.iter().filter(|f| f.component == comp).map(|f| f.id).collect();
+        let new_kinds = super::parts::feature_kinds(s, &made);
+        s.doc_mut().restore_feature_configuration(held, &super::parts::same_kinds_map(&old_kinds, &new_kinds));
+        // Joints on the old faces follow to the new ones, except across turning the gear inside out.
+        if was.internal == g.internal {
+            super::parts::follow_rebuilt_faces(s, &old_kinds, &new_kinds, &drawn);
+        }
+    } else {
+        edit_drilled_gear(s, ids, extra, &expected, &g, &ext, cmd)?;
     }
     s.doc_mut().gears.insert(comp, record(&g, &ext));
     // A name the user chose stays; the default one follows the values.
@@ -443,9 +544,27 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.execute("component.activate", &json!({"component": active}))?;
     s.refresh();
+    // A missed hole is a warning, not a feature error. Never commit an edit that leaves
+    // the user's hole uncut or unevaluated.
+    for id in extra {
+        let Some(r) = s.model.results.iter().find(|r| r.id == *id) else {
+            let name = s.doc.feature(*id).map(|f| f.name.as_str()).unwrap_or("hole");
+            return Err(bad(cmd, format!("`{name}` is past the timeline marker")));
+        };
+        if let Some(why) = r.error.as_ref().or(r.warning.as_ref()) {
+            return Err(bad(cmd, format!("cannot keep `{}`: {why}", r.name)));
+        }
+        if r.skipped || r.stale {
+            return Err(bad(cmd, format!("cannot check the cut from `{}`", r.name)));
+        }
+    }
     // An error the design already had elsewhere is not this edit's.
-    if let Some(e) = s.model.results.iter().find_map(|r| r.error.clone().filter(|e| !before.contains(&(r.id, e.clone())))) {
-        return Err(crate::EngineError::Other(e));
+    for r in &s.model.results {
+        if let Some(why) = &r.error
+            && !before.contains(&(r.id, why.clone()))
+        {
+            return Err(crate::EngineError::Other(format!("{}: {why}", r.name)));
+        }
     }
     let occ = s.doc.occurrences.iter().find(|o| o.component == comp).map(|o| o.id).unwrap_or(0);
     reply(&g, comp, occ, name)

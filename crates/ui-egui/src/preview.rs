@@ -40,8 +40,13 @@ use crate::SolveApp;
 use crate::gpu::{GpuScene, SceneSlot};
 use solidcraft_theme::Tokens;
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod browser_gear;
+#[cfg(target_arch = "wasm32")]
+pub use browser_gear::{BrowserGearOutcome, BrowserGearPreview};
+
 /// Colours a preview is drawn with (straight sRGBA).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Colors {
     pub body: [u8; 4],
     /// The tool a join, cut or intersect adds, a datum plane a preview creates, and, where the
@@ -364,6 +369,8 @@ const ALIGN_EASE_MS: f64 = 200.0;
 
 #[derive(Default)]
 pub struct PreviewState {
+    #[cfg(target_arch = "wasm32")]
+    browser_gear: browser_gear::State,
     /// Align's eased move in progress, and the move its bodies are shown at now.
     align_ease: Option<AlignEase>,
     align_pose: Option<solidcraft_engine::doc::Mat>,
@@ -692,6 +699,8 @@ impl PreviewState {
     }
 
     pub(crate) fn clear(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        self.browser_gear.clear();
         self.align_ease = None;
         self.align_pose = None;
         self.retain_joint_pose = false;
@@ -1222,6 +1231,10 @@ fn rounds_edges(command: &str) -> bool {
 /// Keep the preview in step with the open dialog: start a computation when its inputs changed,
 /// take finished results. Called once per frame.
 pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
+    // Form mode shows its cage as the preview scene (`forms_prototype::view_scene`).
+    if crate::forms_prototype::open(app) {
+        return;
+    }
     crate::control_joint_drive::expire(app);
     if app.dialog.as_ref().and_then(crate::dialogs::transform_face::pivot_input).is_some() {
         // Pick on the unchanged model, even while a previous drag's scratch job is in flight.
@@ -1232,6 +1245,10 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     step_align(app, ctx);
+    #[cfg(target_arch = "wasm32")]
+    if browser_gear::update(app, ctx) {
+        return;
+    }
     // Do not turn a half-typed joint offset into a preview refusal. In particular,
     // drawing the refusal scrolls the form away from the active editor.
     if crate::dialogs_assembly::pending_offset(app, ctx) {

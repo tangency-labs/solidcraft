@@ -151,8 +151,15 @@ fn bending_toward_ball(
     };
     let m = su.cross(sv);
     let dl = m.length();
-    // (a NaN length is a pole too)
-    if dl.is_nan() || dl <= EFF_ZERO * su.length() * sv.length() || dl <= 0.0 {
+    // (a NaN length is a pole too) (T-7758) so is a point where one partial vanishes against
+    // the other, as on a boundary that collapses to a point (the end of a chamfer that pinches
+    // out where its faces meet tangentially): there `|Su x Sv|` is about `|Su| |Sv|` however
+    // small `Sv` is, so the test against their product alone misses it, and the curvatures
+    // read from the rounding noise of `Sv` (about 1e14 here) name a face far narrower than the
+    // ball
+    let (lu, lv) = (su.length(), sv.length());
+    let scale = lu.max(lv);
+    if dl.is_nan() || dl <= EFF_ZERO * lu * lv || dl <= EFF_ZERO * scale * scale || dl <= 0.0 {
         return Ok(None);
     }
     let n = m * ((if off < 0.0 { -1.0 } else { 1.0 }) / dl);
@@ -3511,5 +3518,78 @@ mod tests {
             ..foot
         };
         assert!(fixed_centre(&touching, &ring, near, tol).is_none());
+    }
+
+    /// T-7758: a biquadratic patch whose boundary `u = 0` collapses to one point, as a chamfer
+    /// between two cylinders pinches out where they meet tangentially, its net there off that
+    /// point by rounding noise (1e-15). On that boundary `Sv` is that noise, `|Su x Sv|` is
+    /// about `|Su| |Sv|`, and the second derivatives against so small a first fundamental form
+    /// read curvatures of about 1e14: a face 1e-14 wide, which named a 1 mm round refused as
+    /// limited to 0 mm. The boundary is a pole: no bending is read there. Inside the patch
+    /// the bending reads as before, of the patch's own size (its net spans 10 with a bulge of
+    /// 2 to 4, so its curvatures are well under 1).
+    #[test]
+    fn a_collapsed_boundary_reads_no_bending() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let noise = 1e-15;
+        let row = |i: usize| -> Vec<CPoint> {
+            (0..3_i32)
+                .map(|j| {
+                    let jf = f64::from(j);
+                    match i {
+                        0 => CPoint::new(0.0, noise * jf, noise * jf * jf, NOW),
+                        1 => CPoint::new(5.0, -5.0 + 5.0 * jf, if j == 1 { 3.0 } else { 1.0 }, NOW),
+                        _ => CPoint::new(
+                            10.0,
+                            -10.0 + 10.0 * jf,
+                            if j == 1 { 4.0 } else { 0.0 },
+                            NOW,
+                        ),
+                    }
+                })
+                .collect()
+        };
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let s = Surface::from(BSplineSurface::from_nurb(
+            crate::nurbs::srf_basic::Surface::new(
+                vec![row(0), row(1), row(2)],
+                2,
+                2,
+                knots.clone(),
+                knots,
+            )
+            .unwrap(),
+            false,
+        ));
+        let at = Point2::new(0.0, 0.5);
+        // the old pole test alone (against |Su| |Sv|) does not see the pole here
+        let flags = EvaluateFlags {
+            u_side: Side::Left,
+            v_side: Side::Left,
+            only_upper_half: true,
+            non_zero_tangents: false,
+        };
+        let d = s.evaluate(&k, at, 1, 1, flags).unwrap();
+        let (su, sv) = (d[1][0], d[0][1]);
+        assert!(sv.length() < 1e-13 && su.length() > 1.0, "{su:?} {sv:?}");
+        assert!(su.cross(sv).length() > EFF_ZERO * su.length() * sv.length());
+        for off in [1.0, -1.0] {
+            assert!(
+                bending_toward_ball(&k, &s, at, off).unwrap().is_none(),
+                "{off}"
+            );
+            let inside = bending_toward_ball(&k, &s, Point2::new(0.5, 0.5), off)
+                .unwrap()
+                .expect("the bending reads inside the patch");
+            assert!(
+                inside.k_max.abs() < 1.0 && inside.k_min.abs() < 1.0,
+                "{} {}",
+                inside.k_max,
+                inside.k_min
+            );
+        }
     }
 }

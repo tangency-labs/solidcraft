@@ -66,7 +66,8 @@ const OP: &str = "surface::extend::ball::ball_extended_sides";
 const BRACKET_TRIES: usize = 60;
 /// Halvings of the bracket: the length met to `MEET` of it, or the bracket a few ulps wide.
 const BISECTIONS: usize = 200;
-/// The relative accuracy the closed-form length is met to.
+/// The relative accuracy the closed-form length is met to, before the rounding of the
+/// points' coordinates ([`solved_length_met`]).
 const MEET: f64 = 1e-12;
 
 /// The angle between `a` and `b`, in radians.
@@ -490,7 +491,7 @@ fn extend_side_world(
     };
     let across = across_of(&grown, bound)?;
     // a length solved for is met, or the extension is refused naming a length that works
-    if goal.is_some_and(|goal| !solved_length_met(&across, bound, goal, e <= least)) {
+    if goal.is_some_and(|goal| !solved_length_met(&across, bound, goal, size, e <= least)) {
         return Err(refused(
             ExtendRefusal::NotExact,
             super::workable(Some(&across), bound),
@@ -694,8 +695,11 @@ fn extend_side_local(
     let across = across_of(&g)?;
     let bound = g.bound;
     let grown = g.world;
+    // the points' size, as in the world frame: the centre's distance from the origin and
+    // the radius
+    let size = c.length() + r;
     // a length solved for is met, or the extension is refused naming a length that works
-    if goal.is_some_and(|goal| !solved_length_met(&across, bound, goal, e <= least)) {
+    if goal.is_some_and(|goal| !solved_length_met(&across, bound, goal, size, e <= least)) {
         return Err(refused(
             ExtendRefusal::NotExact,
             super::workable(Some(&across), bound),
@@ -711,13 +715,27 @@ fn extend_side_local(
 /// within the owner's `1e-6` of it) and its middle within the bisection's stop of it, at or
 /// past it at the least step (`least_step`), which can be no shorter. A bisection that ran
 /// out before meeting it does not.
-pub(super) fn solved_length_met(across: &Across, bound: f64, goal: f64, least_step: bool) -> bool {
+///
+/// The stop is `MEET` of the goal plus one rounding of the points' coordinates, `size` being
+/// their largest (the centre's distance from the origin and the radius). Far from the origin
+/// the solved length and the one measured differ by a few `1e-12` whatever the goal, a
+/// rounding of coordinates near `1e5`, which `MEET` of a short goal does not cover
+/// (solidcraft#32235). At the origin the added term is a rounding of the ball's own size, well
+/// under `MEET` of any goal the solve is asked.
+pub(super) fn solved_length_met(
+    across: &Across,
+    bound: f64,
+    goal: f64,
+    size: f64,
+    least_step: bool,
+) -> bool {
     let off = across.enclosure.mid() - goal;
+    let stop = MEET * goal + f64::EPSILON * size;
     super::exact(across, bound, goal)
         && if least_step {
-            off >= -MEET * goal
+            off >= -stop
         } else {
-            off.abs() <= MEET * goal
+            off.abs() <= stop
         }
 }
 
