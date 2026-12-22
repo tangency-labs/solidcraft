@@ -973,6 +973,10 @@ pub(crate) fn remember_choices(app: &mut SolveApp, k: &SaveMesh) {
 pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), String> {
     let (_, params) = commands(k, inputs)?.into_iter().next().ok_or("nothing to save")?;
     if k.open {
+        // Before the send is tried: what was picked here is kept for the next Send window also
+        // when this send is refused (a slicer still starting) or fails, as it always was. It was
+        // picked in this window, so Cancel in Preferences, which undoes the edits made there,
+        // keeps it too.
         remember_choices(app, k);
         if !k.app.on && k.slicer == EASYPRINT {
             crate::easyprint_ui::request(app, params);
@@ -1895,6 +1899,15 @@ mod tests {
         k
     }
 
+    /// Confirms the Send window `k` for a body the design does not have: [`run`] stores the
+    /// choices, as for every send, and the command then refuses, so no program is started.
+    fn confirm_send(app: &mut SolveApp, k: &SaveMesh) {
+        let mut input = SelInput::new("Bodies", BODIES, true);
+        input.items = vec![Sel::Body { name: "No such body".into() }];
+        run(app, k, std::slice::from_ref(&input)).unwrap();
+        assert!(app.status.as_ref().is_some_and(|s| s.2), "nothing was sent: {:?}", app.status);
+    }
+
     /// A Send that completes while Preferences is open stores what it remembers (the slicer, its
     /// format, the design's copy folder, overwrite and separate objects) in what Cancel puts back
     /// too: a save while the dialog is open writes the Send's choices, Cancel keeps them, and an
@@ -1916,7 +1929,7 @@ mod tests {
         k.copy_folder = "D/prints".into();
         k.copy_overwrite = true;
         k.separate = true;
-        remember_choices(&mut h.app, &k);
+        confirm_send(&mut h.app, &k);
         let edit = h.call("ui.prefs", json!({"send_slicer": "prusa"}));
         assert_eq!(h.app.preferences.send_slicer, "prusa", "an edit in Preferences, not applied: {edit}");
         let held = crate::prefs::held_overlay(&h.app).expect("Preferences is open");
@@ -1957,7 +1970,7 @@ mod tests {
         h.call("ui.prefs", json!({"open": "Layout"}));
         h.frames(2);
         add_app(&mut h.app, &mut k, &form("New")).unwrap();
-        remember_choices(&mut h.app, &k);
+        confirm_send(&mut h.app, &k);
         let added = apply(&mut h);
         let held = crate::prefs::held_overlay(&h.app).expect("Preferences is open");
         h.call("ui.prefs", json!({"button": "cancel"}));
@@ -1998,7 +2011,7 @@ mod tests {
         h.frames(2);
         k.app.on = false;
         k.slicer = "orca".into();
-        remember_choices(&mut h.app, &k);
+        confirm_send(&mut h.app, &k);
         assert_eq!(saved(&h.app), json!("orca"), "a save while Preferences is open keeps the Send's slicer");
         h.call("ui.prefs", json!({"button": "cancel"}));
         assert!(!h.app.prefs_window.shell.open && h.app.prefs_window.shell.snapshot().is_none(), "Cancel closed Preferences");
@@ -2034,7 +2047,7 @@ mod tests {
         assert_eq!(apply(&mut h), json!(false), "nothing to apply when Preferences opens");
         k.app.on = false;
         k.slicer = "orca".into();
-        remember_choices(&mut h.app, &k);
+        confirm_send(&mut h.app, &k);
         crate::policy::enforce(&mut h.app);
         h.frames(1);
         assert_eq!(h.app.preferences.send_slicer, "orca");
@@ -2048,7 +2061,7 @@ mod tests {
         assert_eq!(saved(&h.app), serde_json::Value::Null, "the untouched recommendation is not saved");
         k.app.on = false;
         k.slicer = "prusa".into();
-        remember_choices(&mut h.app, &k);
+        confirm_send(&mut h.app, &k);
         crate::policy::enforce(&mut h.app);
         assert_eq!(h.app.preferences.send_slicer, "prusa");
         assert_eq!(saved(&h.app), json!("prusa"), "a Send to the recommended slicer is saved as the person's choice");
