@@ -2231,6 +2231,7 @@ mod rim_cut;
 mod robustness;
 mod rounded_loft_face;
 mod sphere_lens;
+mod sphere_pieces_join_refused_saved;
 mod spiral_join;
 mod step_import_options;
 mod sweep_into_itself;
