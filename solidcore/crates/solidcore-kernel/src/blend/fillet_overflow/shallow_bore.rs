@@ -11,6 +11,8 @@
 //!
 //! The crease is exact in every direction but the depth, where `h = s^2 / 2R + h^2 / 2R`: with
 //! `s^2 / 2R` for the depth it is a rational quartic on the bore, off the round by `h^2 / 2R`.
+//! The frame and the control points are computed in world coordinates, so their rounding grows
+//! with the pair's distance from the origin; it counts against the same fit ([`rounding`]).
 //!
 //! Deviations: none (not a port). No recursion.
 
@@ -20,6 +22,7 @@ use crate::error::Result;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::math::gamma;
 use crate::surface::implicit::Implicit;
 
 /// The product of two quadratic Bezier polynomials, as a quartic's coefficients.
@@ -34,19 +37,34 @@ fn product(f: [f64; 3], g: [f64; 3]) -> [f64; 5] {
     ]
 }
 
+/// A bound, rounded outward, on how far rounding moves a control point of the crease. `size`
+/// is the 1-norms of the two axis points plus both radii, the scale of every term of the frame
+/// and of a control point. `gamma(128)` of it covers a component's chain (the round's axis
+/// point, the unit directions, the base and the point itself), and 2 covers the three
+/// components' `sqrt(3)`.
+fn rounding(size: f64) -> f64 {
+    2.0 * gamma(128) * size * (1.0 + gamma(8))
+}
+
+/// The 1-norm, at least the length.
+fn one_norm(v: Vec3) -> f64 {
+    v.x.abs() + v.y.abs() + v.z.abs()
+}
+
 /// The creases of a round with a bore square to it that reaches past the round's rail by so
 /// little that the whole crease lies within `tol` of the plane the round is tangent to there:
 /// from where the bore's rim leaves the rail to where it comes back, cut at the bore's seam
-/// (through `seam`) where that lies between. Each lies on the bore, and within `fit` of the
-/// round, to rounding.
+/// (through `seam`) where that lies between. Each lies on the bore and within `fit` of the
+/// round, the rounding of its construction included.
 ///
 /// `round` is the sheet face's surface and `edge_points` a point inside each of its edges,
 /// which tell the rail beside the bore from the rest of the cylinder.
 ///
 /// `None` for anything else, left to the general intersection: other surfaces, a wall with
 /// its material inside, axes not square to `fit`, a bore that reaches no further than `tol`
-/// past the rail or past the sheet's far side, one whose axis is not short of the rail, and a
-/// seam within `tol` of a crease's end.
+/// past the rail or past the sheet's far side, one whose axis is not short of the rail, a
+/// pair so far from the origin that rounding leaves no room within `fit`, and a seam within
+/// `tol` of a crease's end.
 ///
 /// # Errors
 ///
@@ -129,7 +147,9 @@ pub fn shallow_bore_creases(
     let depth = reach * reach / (big_r + (big_r * big_r - reach * reach).sqrt());
     // the quartic's depth, and the axes' departure from square over the crease's extent
     let off = depth * depth / (2.0 * big_r) + 2.0 * lean.abs() * (half + big_r);
-    let shallow = depth <= tol && off <= fit;
+    let size = one_norm(on_axis) + one_norm(bore) + big_r + r;
+    let bound = (off + rounding(size)) * (1.0 + gamma(2));
+    let shallow = depth <= tol && bound <= fit;
     if !shallow {
         return Ok(None);
     }
@@ -229,13 +249,18 @@ mod tests {
     /// #32233's round (rail at x = 52000 on z = 0, axis at z = 8000) and hole, whose rim
     /// reaches `g` past the rail, its seam towards `seam` from its axis.
     fn creases_of(g: f64, seam: Vec3, tol: f64) -> Option<Vec<Curve>> {
+        creases_moved(g, seam, tol, Vec3::new(0.0, 0.0, 0.0))
+    }
+
+    /// [`creases_of`] with the whole pair moved by `by`.
+    fn creases_moved(g: f64, seam: Vec3, tol: f64, by: Vec3) -> Option<Vec<Curve>> {
         let round = Implicit::Cone {
-            origin: Vec3::new(52000.0, 0.0, R),
+            origin: Vec3::new(52000.0, 0.0, R) + by,
             axis: Vec3::new(0.0, 1.0, 0.0),
             radius: R,
             tan_angle: 0.0,
         };
-        let bore = Point3::new(47000.0 + g, 12500.0, 0.0);
+        let bore = Point3::new(47000.0 + g, 12500.0, 0.0) + by;
         let wall = ContinuedWall::Cone {
             origin: bore,
             axis: Vec3::new(0.0, 0.0, 1.0),
@@ -249,7 +274,8 @@ mod tests {
             Point3::new(60000.0, 12500.0, R),
             Point3::new(57656.854249492, 0.0, 2343.145750508),
             Point3::new(57656.854249492, 25000.0, 2343.145750508),
-        ];
+        ]
+        .map(|p| p + by);
         shallow_bore_creases(&round, &edges, &wall, bore + seam * BORE, tol, 1e-8).unwrap()
     }
 
@@ -281,6 +307,20 @@ mod tests {
                 assert!(at.distance(Point3::new(52000.0, 12500.0 + half, 0.0)) < 1e-7);
             }
         }
+    }
+
+    /// The same pair with the hole's axis near the origin and `2^30` from it along each axis.
+    /// Near, the coordinates and radii sum to under `5e4`, whose rounding bound
+    /// (`256 u` of it, `u = 2^-53`) is under `2e-9`, within the fit of `1e-8`. Far, they sum
+    /// to over `6e9`, the bound is over `1e-4` and even one unit in the last place of a
+    /// coordinate, `2^-22`, exceeds the fit.
+    #[test]
+    fn a_pair_far_from_the_origin_is_left_to_the_general_intersection() {
+        let seam = Vec3::new(1.0, 0.0, 0.0);
+        let near = Vec3::new(-47000.0, -12500.0, 0.0);
+        assert_eq!(creases_moved(0.01, seam, 4e-5, near).unwrap().len(), 2);
+        let far = Vec3::new(1_073_741_824.0, 1_073_741_824.0, 1_073_741_824.0);
+        assert!(creases_moved(0.01, seam, 4e-5, far).is_none());
     }
 
     /// Deeper than the tolerance (`1^2 / 16000 = 6.25e-5`), within it of the rail, or short of
