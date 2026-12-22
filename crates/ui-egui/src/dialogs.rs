@@ -280,8 +280,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             // A new plane starts with it on (#6180), see `start`.
             through_axis: bool = false => *through_axis,
         } => json!({"angle": angle, "direction_only": direction_only});
-        // With a reference plane, the plane touches where the face turns towards it (#8822).
-        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), ("Reference plane", PLANES | PLANAR_FACES, false)],
+        // With a reference plane, the plane touches where the face turns towards it (#8822); with
+        // a point, where the point is, following it round a smooth side (#26900).
+        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), ("Reference plane", PLANES | PLANAR_FACES, false), ("At point", selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS, false)],
             FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { angle, .. } }) {
             angle: String = "0 deg".into() => angle.as_ref().map_or_else(|| "0 deg".to_string(), ToString::to_string),
         } => json!({"angle": angle});
@@ -1027,8 +1028,10 @@ pub struct Dialog {
     pub refused: Option<Refused>,
     /// Create Sketch opened by a sketch tool's shortcut: that tool starts once the sketch is open.
     pub then_start: Option<&'static str>,
-    /// Edges picked by hand in a Fillet or Chamfer dialog, before tangent-chain expansion.
+    /// Edges and faces picked in Fillet or Chamfer, before expanding chains or sheet corners.
     pub(crate) picked_edges: Vec<Sel>,
+    /// This dialog's selection mode only. The feature saves ordinary edge picks.
+    sheet_corners: bool,
     /// The saved edges of an edited Fillet or Chamfer that no longer exist, at the points they were
     /// picked at (#26245). They are not in `inputs[0]` and are never sent: the Edges list shows them
     /// first, in red, each removable, and OK asks to drop them before it applies.
@@ -1259,8 +1262,13 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         let offset = (id == crate::dialogs_offset_curve::COMMAND).then(|| crate::dialogs_offset_curve::status(&reply)).flatten();
         // The turns and pitch the helix made, which its end angle can round.
         let offset = offset.or_else(|| (id == crate::dialogs_helix::COMMAND).then(|| crate::dialogs_helix::status(&reply)).flatten());
+        // What an edit has to say of its feature: an older loft that follows its rails from now on.
+        // (One after the history marker is not built: the status of a finished command says that.)
+        let edited = (id == "timeline.redefine" && reply["rolled_back"] != json!(true))
+            .then(|| crate::tools::result_note(&reply).map(str::to_string))
+            .flatten();
         app.command_completed(&id, Ok(reply))?;
-        if let Some(why) = stop.or(offset) {
+        if let Some(why) = stop.or(offset).or(edited) {
             app.set_status(why, false);
         }
     }
@@ -1537,6 +1545,7 @@ impl Dialog {
             refused: None,
             then_start: None,
             picked_edges: Vec::new(),
+            sheet_corners: false,
             missing_edges: Vec::new(),
             chain_applied,
             other_objects: Default::default(),
@@ -2576,7 +2585,7 @@ impl Dialog {
     /// Cylinder's Reference 2 is hidden while Reference 1 is a circle, so another face click
     /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
     /// either, so the Face pick stays active. Align's Bodies is optional too (what the From pick
-    /// is on moves): it is not visited. A Joint side's snap between two faces is optional
+    /// is on moves): it is not visited, nor is a Tangent Plane's At point. A Joint side's snap between two faces is optional
     /// too, so a face pick goes on to the next face, not to the snap (#29708).
     fn advance(&mut self) {
         let count = self.visible_input_count();
@@ -2584,6 +2593,7 @@ impl Dialog {
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
                 || (index == 0 && matches!(self.kind, Kind::Align { .. }))
+                || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
                 || crate::hole_refs::hidden_input(self, index)
@@ -3704,15 +3714,24 @@ impl Dialog {
         // print faces: a click on one takes it out, not the other pieces of its surface in.
         let sel = if measure { crate::viewport::measurement_selection(s, &sel) } else { sel };
         let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
+        let is_fillet = matches!(self.kind, Kind::Fillet { .. }) && self.active == 0;
         let single = if self.picks_whole() { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
         // Tangent chain: an edge brings the edges that continue it smoothly.
-        let picked = if chain { fillet_edges(s, &sel, true) } else { single.clone() };
+        let picked = if is_fillet
+            && self.sheet_corners
+            && let Some(corners) = sheet_face_corners(s, &sel)
+        {
+            corners
+        } else if chain {
+            fillet_edges(s, &sel, true)
+        } else {
+            single.clone()
+        };
         // Extrude and revolve take profiles of one sketch; both lofts take sections
         // from several sketches and must keep their pick order.
         if let Some(inp) = self.inputs.get_mut(self.active) {
             retain_profile_sketch(&self.kind, inp, &sel);
         }
-        let is_fillet = matches!(self.kind, Kind::Fillet { .. }) && self.active == 0;
         // A body picked into Target Bodies is a choice by hand.
         targets::stop_choosing(self);
         clear_hole_saved_targets(self, self.active);
@@ -3721,7 +3740,7 @@ impl Dialog {
         if is_fillet {
             self.chain_applied = chain;
             if picked.iter().all(|p| inp.items.iter().any(|x| selection::same_item(x, p))) {
-                self.picked_edges.retain(|x| !picked.iter().any(|p| selection::same_item(x, p)));
+                remove_fillet_picks(s, &mut self.picked_edges, &picked, self.sheet_corners);
             } else {
                 for p in single {
                     if !self.picked_edges.iter().any(|x| selection::same_item(x, &p)) {
@@ -3947,7 +3966,7 @@ impl Dialog {
                 if !self.picked_edges.iter().any(|y| selection::same_item(y, &x)) {
                     self.picked_edges.push(x.clone());
                 }
-                for y in fillet_edges(s, &x, chain) {
+                for y in fillet_picks(s, &x, chain, self.sheet_corners) {
                     if !inp.items.iter().any(|z| selection::same_item(z, &y)) {
                         inp.items.push(y);
                     }
@@ -3999,10 +4018,22 @@ impl Dialog {
         self.chain_applied = *chain;
         // Ticked or unticked here, the box decides over an edited feature's saved choice.
         self.extra.remove("tangent_chain");
+        self.rebuild_fillet_picks(s);
+    }
+
+    fn set_sheet_corners(&mut self, s: &Session, enabled: bool) {
+        if self.sheet_corners != enabled {
+            self.sheet_corners = enabled;
+            self.rebuild_fillet_picks(s);
+        }
+    }
+
+    fn rebuild_fillet_picks(&mut self, s: &Session) {
+        let Kind::Fillet { chain, .. } = &self.kind else { return };
         let Some(inp) = self.inputs.first_mut() else { return };
         let mut items = Vec::new();
         for pick in &self.picked_edges {
-            for x in fillet_edges(s, pick, *chain) {
+            for x in fillet_picks(s, pick, *chain, self.sheet_corners) {
                 if !items.iter().any(|y| selection::same_item(y, &x)) {
                     items.push(x);
                 }
@@ -4165,7 +4196,7 @@ impl Dialog {
             _ => {
                 inp.items.retain(|x| !gone.iter().any(|g| selection::same_item(x, g)));
                 if i == 0 {
-                    self.picked_edges.retain(|x| !gone.iter().any(|g| selection::same_item(x, g)));
+                    remove_fillet_picks(s, &mut self.picked_edges, &gone, self.sheet_corners);
                 }
             }
         }
@@ -4187,6 +4218,56 @@ impl Dialog {
             crate::dialogs_frame::prompt(self);
         }
         self.sync_thread(s);
+    }
+}
+
+/// A sheet panel stands for its free through-thickness corners only on request.
+#[cfg(feature = "solidcore")]
+fn sheet_face_corners(s: &Session, sel: &Sel) -> Option<Vec<Sel>> {
+    let Sel::Face { body, index, .. } = sel else { return None };
+    let state = s.model.state();
+    if state.surface_sheets.is_empty() {
+        return None;
+    }
+    let world = crate::open_meshing::session_world(s);
+    let placed = world.body(body)?;
+    let source = placed.source_name.as_deref().unwrap_or(&placed.name);
+    let sheet = state.surface_sheets.iter().find(|sheet| sheet.body == source)?;
+    let corners = sheet.panel_corner_edges(&placed.body, *index)?;
+    Some(corners.into_iter().map(|(index, point)| Sel::Edge { body: body.clone(), index, point }).collect())
+}
+
+#[cfg(not(feature = "solidcore"))]
+fn sheet_face_corners(_: &Session, _: &Sel) -> Option<Vec<Sel>> {
+    None
+}
+
+fn fillet_picks(s: &Session, sel: &Sel, chain: bool, sheet_corners: bool) -> Vec<Sel> {
+    if sheet_corners && let Some(corners) = sheet_face_corners(s, sel) {
+        return corners;
+    }
+    fillet_edges(s, sel, chain)
+}
+
+/// Keep a whole face pick reversible until one of its corners is removed. Then
+/// keep the remaining corners as individual picks, even across option changes.
+fn remove_fillet_picks(s: &Session, picks: &mut Vec<Sel>, gone: &[Sel], sheet_corners: bool) {
+    let removed = |x: &Sel| gone.iter().any(|g| selection::same_item(x, g));
+    let mut remaining = Vec::new();
+    picks.retain(|pick| {
+        if sheet_corners
+            && let Some(edges) = sheet_face_corners(s, pick)
+            && edges.iter().any(removed)
+        {
+            remaining.extend(edges.into_iter().filter(|edge| !removed(edge)));
+            return false;
+        }
+        !removed(pick)
+    });
+    for edge in remaining {
+        if !picks.iter().any(|x| selection::same_item(x, &edge)) {
+            picks.push(edge);
+        }
     }
 }
 
@@ -5916,6 +5997,9 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
             1 => Some("through"),
             _ => None,
         };
+    }
+    if matches!(d.kind, Kind::TangentPlane { .. }) && index == 2 {
+        return Some("point");
     }
     // An edited Plane at Angle's saved fixed plane goes once another Plane is picked (#29494).
     if matches!(d.kind, Kind::AnglePlane { .. }) && index == 0 {
@@ -11886,11 +11970,18 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::TangentPlane { .. } => {
             need(0, "a curved face")?;
             let face = construct_ref(app, sels(d, 0).first().ok_or("pick a curved face")?)?;
-            match sels(d, 1).first() {
-                Some(reference) => ("construct.plane.tangent", json!({"face": face, "reference": plane_arg(app, Some(reference))?})),
+            let mut p = match sels(d, 1).first() {
+                Some(reference) => json!({"face": face, "reference": plane_arg(app, Some(reference))?}),
                 // A null `angle` keeps the descriptor's angle out: it turns the plane from a reference.
-                None => ("construct.plane.tangent", json!({"face": face, "angle": null})),
+                None => json!({"face": face, "angle": null}),
+            };
+            // A reopened plane keeps its saved point until another is picked.
+            match (d.extra.get("point"), sels(d, 2).first()) {
+                (Some(saved), _) => p["point"] = saved.clone(),
+                (None, Some(at)) => p["point"] = construct_ref(app, at)?,
+                (None, None) => {}
             }
+            ("construct.plane.tangent", p)
         }
         Kind::AnglePlane { direction_only, through_axis, .. } => {
             // With no plane picked, a body edge as the axis is enough: the command measures the
@@ -16043,6 +16134,21 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = reference.as_deref().and_then(|r| geo_sel(s, r)).into_iter().collect();
             }
+            // The saved point, placed in the world as the command reads it, is what is sent until
+            // another is picked; its pick shows it. What is selected fills none in.
+            if let Some(inp) = d.inputs.get_mut(2) {
+                inp.items.clear();
+            }
+            let mut world = f.kind.clone();
+            world.transform_geometry(&feature_frame(s, f.component));
+            if let FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { point: Some(point), .. } } = &world
+                && let Ok(saved) = serde_json::to_value(point)
+                && let Some(inp) = d.inputs.get_mut(2)
+            {
+                let _world = WorldRefill::start();
+                inp.items = vec![point_pick(s, point)];
+                d.extra.insert("point".into(), saved);
+            }
             d
         }
         FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a, b, .. } } => {
@@ -17033,7 +17139,7 @@ mod refused_ok_tests {
         assert!(shown(&mut harness).is_none(), "correcting Corner 2 restores the actual preview");
         assert_eq!(harness.app.preview.flange_faces.len(), 2);
         assert!(crate::scenario::rect_of(&format!("dialog:status:{error}")).is_none());
-        steps(&mut harness, &[json!({"click": {"handle": "dialog:ui.surface_corner_type:Butt"}})]);
+        steps(&mut harness, &[json!({"click": {"handle": "dialog:ui.surface_corner_type:Rip"}})]);
         assert!(shown(&mut harness).is_none());
         let butt = commands(&harness);
         assert_eq!(butt[0].1["corners"][0]["kind"], "butt");
@@ -18544,7 +18650,7 @@ mod construct_ask_tests {
         h.step(&json!({"start": "construct.plane.tangent"})).unwrap();
         h.frames(2);
         let d = h.app.dialog.as_mut().expect("the dialog opens");
-        assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Face", "Reference plane"]);
+        assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Face", "Reference plane", "At point"]);
         d.inputs[1].items = vec![Sel::Plane { name: "XZ".into(), feature: None }];
         if let Kind::TangentPlane { angle } = &mut d.kind {
             *angle = "30 deg".into();
@@ -18561,6 +18667,83 @@ mod construct_ask_tests {
         assert!(matches!(&reopened.kind, Kind::TangentPlane { angle } if angle == "30 deg"), "{:?}", reopened.kind);
         assert_eq!(reopened.inputs[1].items, vec![Sel::Plane { name: "XZ".into(), feature: None }]);
         assert_eq!(reopened.inputs[0].items.len(), 1, "the face is picked again");
+    }
+
+    /// #26900: a construction point in At point places the tangent plane where the point is, and
+    /// editing the plane brings the point back, still sent as it was saved.
+    #[test]
+    fn tangent_plane_touches_at_a_construction_point() {
+        let mut h = Harness::new();
+        cylinder(&mut h);
+        // The top rim, picked away from the seam's vertex at +X.
+        h.app.run("construct.point.along_path", json!({"path": {"edge": [0, 10, 20]}, "t": 0.25, "name": "P"})).unwrap();
+        let points = solidcraft_engine::view::construction_points(&h.app.session);
+        let (pid, p) = points.iter().find(|c| c.1 == "P").map(|c| (c.0, c.2)).expect("the point along the rim");
+        h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap(); // the outer cylindrical face
+        h.step(&json!({"start": "construct.plane.tangent"})).unwrap();
+        h.frames(2);
+        let d = h.app.dialog.as_mut().expect("the dialog opens");
+        d.inputs[2].items = vec![Sel::ConstructionPoint { name: "P".into(), feature: None }];
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "Create closes the dialog: {:?}", status_error(&h.app));
+        let planes = solidcraft_engine::view::construction_planes(&h.app.session);
+        let (id, _, pl) = planes.last().expect("the tangent plane is created");
+        // It touches the side where the point is, square to the radius there.
+        let n = Vec3::new(p.x, p.y, 0.0);
+        assert!(pl.normal().cross(n).len() < 1e-6 * n.len() && (p - pl.origin).dot(pl.normal()).abs() < 1e-6, "{p:?} {pl:?}");
+        assert!((p.z - 20.0).abs() < 1e-6 && Vec3::new(p.x - 10.0, p.y, 0.0).len() > 1.0, "on the rim, away from the face pick: {p:?}");
+        let reopened = for_feature(&h.app, *id, None).expect("the plane opens for editing");
+        assert_eq!(reopened.inputs[2].items, vec![Sel::ConstructionPoint { name: "P".into(), feature: Some(pid) }]);
+        assert!(reopened.extra.contains_key("point"), "the saved point is sent until another is picked");
+        // Another point picked there is sent in its place.
+        h.app.run("construct.point.along_path", json!({"path": {"edge": [0, 10, 20]}, "t": 0.5, "name": "Q"})).unwrap();
+        let mut reopened = for_feature(&h.app, *id, None).expect("the plane opens for editing");
+        reopened.active = 2;
+        reopened.pick(&h.app.session, Sel::ConstructionPoint { name: "Q".into(), feature: None });
+        let commands = preview_commands(&h.app, &reopened).expect("the edit forms a command");
+        assert!(commands[0].1.to_string().contains("\"Q\""), "{commands:?}");
+    }
+
+    /// #36438: At point offers snap points, as Offset Plane's Through point does, and sends one as
+    /// the snap it is, so the plane follows the edge it was taken from.
+    #[test]
+    fn tangent_plane_takes_a_snap_point_at_point() {
+        use solidcraft_engine::snap::{SnapKind, SnapPoint};
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "B"})).unwrap();
+        h.step(&json!({"start": "construct.plane.tangent"})).unwrap();
+        h.frames(1);
+        // The middle of the front bottom edge, on the front face.
+        let middle = Vec3::new(20.0, 0.0, 0.0);
+        let edge = Sel::Edge { body: "B".into(), index: 0, point: Vec3::new(10.0, 0.0, 0.0) };
+        h.app.viewport.snapped = vec![(edge, SnapPoint { at: middle, kind: SnapKind::Middle, body: "B".into() })];
+        let d = h.app.dialog.as_mut().expect("the dialog opens");
+        d.inputs[0].items = vec![Sel::Face { body: "B".into(), index: 0, point: Vec3::new(20.0, 0.0, 10.0) }];
+        // A snap point is on no body: the row takes it only if it accepts snap points.
+        let sel = d.inputs[2].accepts(&Hit::Vertex { body: String::new(), point: middle }, None, |_, _| false).expect("At point takes a snap point");
+        d.active = 2;
+        d.pick(&h.app.session, sel);
+        assert_eq!(d.inputs[2].items.len(), 1);
+        let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(commands[0].1["point"]["type"], "snap", "{commands:?}");
+    }
+
+    /// #26900: At point is optional, so it takes no pick by itself: a reference plane picked keeps its
+    /// row active, and an edit of a plane without a point takes none from what is selected.
+    #[test]
+    fn tangent_plane_takes_a_point_only_when_asked() {
+        let mut h = Harness::new();
+        cylinder(&mut h);
+        h.app.run("construct.point.along_path", json!({"path": {"edge": [0, 10, 20]}, "t": 0.25, "name": "P"})).unwrap();
+        h.app.run("construct.plane.tangent", json!({"face": {"face": [10, 0, 10]}})).unwrap();
+        let id = solidcraft_engine::view::construction_planes(&h.app.session).last().expect("the tangent plane is created").0;
+        h.app.session.selection = vec![Sel::ConstructionPoint { name: "P".into(), feature: None }];
+        let mut d = for_feature(&h.app, id, None).expect("the plane opens for editing");
+        assert_eq!(d.inputs[2].items, vec![], "the plane has no point");
+        d.active = 1;
+        d.pick(&h.app.session, Sel::Plane { name: "XZ".into(), feature: None });
+        assert_eq!((d.inputs[1].items.len(), d.active), (1, 1), "another plane can replace the reference");
     }
 }
 
@@ -18716,6 +18899,147 @@ mod fillet_chain_pick_tests {
     use super::*;
     use crate::scenario::Harness;
     use cad_geom::det::DetMath;
+
+    fn plate() -> Harness {
+        let mut h = Harness::new();
+        h.app.run("sheet.manage_rules", json!({"name": "AL2", "thickness": "2 mm", "bend_radius": "2 mm", "active": true})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,60]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sheet.flange", json!({"sketch":"Base","body_name":"Plate"})).unwrap();
+        h.app.session.selection.clear();
+        h
+    }
+
+    fn face_at(h: &Harness, point: Vec3) -> Sel {
+        let index = h.app.session.model.state().body("Plate").unwrap().body.face_at(point, 1e-6).unwrap();
+        Sel::Face { body: "Plate".into(), index, point }
+    }
+
+    #[test]
+    fn sheet_face_keeps_boundary_selection_until_corners_are_requested() {
+        let mut h = plate();
+        let face = face_at(&h, Vec3::new(50., 30., 2.));
+        h.app.session.selection = vec![face.clone()];
+        for command in ["solid.fillet", "solid.chamfer"] {
+            let mut d = Dialog::for_command(&h.app, command).unwrap();
+            assert!(!d.sheet_corners);
+            assert_eq!(d.inputs[0].items.as_slice(), std::slice::from_ref(&face), "preselection");
+            d.pick(&h.app.session, face.clone());
+            assert!(d.inputs[0].items.is_empty());
+            d.pick(&h.app.session, face.clone());
+            assert_eq!(d.inputs[0].items.as_slice(), std::slice::from_ref(&face), "click");
+            d.take_box(&h.app.session, vec![face.clone()], false);
+            assert_eq!(d.inputs[0].items.as_slice(), std::slice::from_ref(&face), "marquee");
+            d.set_sheet_corners(&h.app.session, true);
+            assert_eq!(d.inputs[0].items.len(), 4);
+            d.set_sheet_corners(&h.app.session, false);
+            assert_eq!(d.inputs[0].items.as_slice(), std::slice::from_ref(&face));
+            d.set_sheet_corners(&h.app.session, true);
+            let first = d.inputs[0].items[0].clone();
+            d.remove_listed(&h.app.session, 0, 0, &first);
+            d.set_sheet_corners(&h.app.session, false);
+            assert_eq!(d.inputs[0].items.len(), 3);
+            assert!(d.inputs[0].items.iter().all(|x| matches!(x, Sel::Edge { .. }) && !selection::same_item(x, &first)));
+        }
+    }
+
+    #[test]
+    fn sheet_face_excludes_the_convex_corner_inside_a_converted_l_shaped_hole() {
+        let mut h = Harness::new();
+        h.app.run("sheet.manage_rules", json!({"name": "AL2", "thickness": "2 mm", "bend_radius": "2 mm", "active": true})).unwrap();
+        h.app.run("solid.box", json!({"length":100,"width":60,"height":2,"body_name":"Plate"})).unwrap();
+        // The hole turns inward at (30,20), making the material there convex.
+        for (length, width) in [(20, 10), (10, 20)] {
+            h.app
+                .run("solid.box", json!({"corner":[20,10,-1],"length":length,"width":width,"height":4,"operation":"cut","targets":["Plate"]}))
+                .unwrap();
+        }
+        h.app.run("sheet.convert", json!({"body":"Plate","face":[50,30,2]})).unwrap();
+        h.app.session.selection.clear();
+        let state = h.app.session.model.state();
+        let plate = &state.body("Plate").unwrap().body;
+        assert!(plate.face_at(Vec3::new(30., 25., 1.), 1e-6).is_some(), "the converted plate still has the inner wall");
+        for z in [0., 2.] {
+            let face = face_at(&h, Vec3::new(50., 30., z));
+            let mut d = Dialog::for_command(&h.app, "solid.chamfer").unwrap();
+            d.set_sheet_corners(&h.app.session, true);
+            d.pick(&h.app.session, face);
+            assert_eq!(d.inputs[0].items.len(), 4);
+            for (x, y) in [(0., 0.), (100., 0.), (100., 60.), (0., 60.)] {
+                assert!(d.inputs[0].items.iter().any(|item| matches!(item, Sel::Edge { point, .. } if point.dist(Vec3::new(x,y,1.)) < 1e-6)));
+            }
+        }
+    }
+
+    #[test]
+    fn sheet_face_picks_the_four_base_corners() {
+        for command in ["solid.fillet", "solid.chamfer"] {
+            let mut h = plate();
+            let top = face_at(&h, Vec3::new(50., 30., 2.));
+            let bottom = face_at(&h, Vec3::new(50., 30., 0.));
+            h.app.session.selection = vec![top.clone(), bottom.clone()];
+            let mut d = Dialog::for_command(&h.app, command).unwrap();
+            d.set_sheet_corners(&h.app.session, true);
+            assert_eq!(d.inputs[0].items.len(), 4, "both caps give the same corners");
+            for (x, y) in [(0., 0.), (100., 0.), (100., 60.), (0., 60.)] {
+                assert!(d.inputs[0].items.iter().any(|item| matches!(item, Sel::Edge { point, .. } if point.dist(Vec3::new(x,y,1.)) < 1e-6)));
+            }
+            d.pick(&h.app.session, bottom);
+            assert!(d.inputs[0].items.is_empty());
+            d.pick(&h.app.session, top.clone());
+            let first = d.inputs[0].items[0].clone();
+            d.pick(&h.app.session, first);
+            assert_eq!(d.inputs[0].items.len(), 3);
+            d.pick(&h.app.session, top);
+            if let Kind::Fillet { chain, .. } = &mut d.kind {
+                *chain = false;
+            }
+            d.sync_fillet_chain(&h.app.session);
+            let cmds = preview_commands(&h.app, &d).unwrap();
+            let (id, params) = &cmds[0];
+            assert_eq!(id, command);
+            assert_eq!(params["edges"].as_array().unwrap().len(), 4);
+            assert!(params.get("faces").is_none());
+            h.app.session.execute(id, params).unwrap();
+            h.app.session.execute("sheet.flat_pattern", &json!({})).unwrap();
+        }
+    }
+
+    #[test]
+    fn sheet_face_picks_the_two_free_flange_corners() {
+        let mut h = plate();
+        h.app.run("sheet.flange", json!({"edges":[[50,0,2]],"height":20})).unwrap();
+        h.app.session.selection.clear();
+        let front = face_at(&h, Vec3::new(50., 0., 12.));
+        for command in ["solid.fillet", "solid.chamfer"] {
+            let mut d = Dialog::for_command(&h.app, command).unwrap();
+            d.set_sheet_corners(&h.app.session, true);
+            d.pick(&h.app.session, front.clone());
+            assert_eq!(d.inputs[0].items.len(), 2);
+            d.take_box(&h.app.session, vec![front.clone()], false);
+            d.take_box(&h.app.session, vec![front.clone()], true);
+            assert_eq!(d.inputs[0].items.len(), 2);
+            for x in [0., 100.] {
+                assert!(d.inputs[0].items.iter().any(|item| matches!(item, Sel::Edge { point, .. } if point.dist(Vec3::new(x,1.,20.)) < 1e-6)));
+            }
+            d.pick(&h.app.session, front.clone());
+            assert!(d.inputs[0].items.is_empty());
+        }
+    }
+
+    #[test]
+    fn sheet_face_keeps_plain_body_face_intent() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":100,"width":60,"height":2,"body_name":"Plate"})).unwrap();
+        let face = face_at(&h, Vec3::new(50., 30., 2.));
+        h.app.session.selection = vec![face.clone()];
+        for command in ["solid.fillet", "solid.chamfer"] {
+            let mut d = Dialog::for_command(&h.app, command).unwrap();
+            d.set_sheet_corners(&h.app.session, true);
+            assert_eq!(d.inputs[0].items.as_slice(), std::slice::from_ref(&face));
+        }
+    }
 
     #[test]
     fn fillet_and_chamfer_dialogs_accept_tangent_chain_through_a_small_chamfer_fillet_arc() {
