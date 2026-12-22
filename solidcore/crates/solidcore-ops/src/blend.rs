@@ -8342,10 +8342,10 @@ fn strips_then_the_rest(
         let native = b.edge_list().to_vec();
         let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
         let Some(picked) = picked else {
-            return Ok(Vec::new());
+            return Ok(Ok::<_, Error>(Vec::new()));
         };
-        swallowed_strips(k, b, &picked, run_out, each)
-    })?;
+        Ok(Ok(swallowed_strips(k, b, &picked, run_out, each)?))
+    })??;
     if pairs.is_empty() {
         return Ok(None);
     }
