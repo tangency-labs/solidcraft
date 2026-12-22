@@ -640,7 +640,7 @@ fn move_and_hole_recall_rebuild_the_inputs_of_the_remembered_mode() {
     remember(&mut h.app, &rotate);
     let recalled = Dialog::for_command(&h.app, "solid.move").unwrap();
     let labels: Vec<&str> = recalled.inputs.iter().map(|i| i.label).collect();
-    assert!(labels.contains(&"Axis") && !labels.contains(&"Pivot"), "{labels:?}");
+    assert_eq!(labels, ["Selection", "Axis", "Pivot"], "Rotate's own inputs: its Pivot is the optional one");
 
     let mut hole = Dialog::for_command(&h.app, "solid.hole").unwrap();
     if let Kind::Hole { opts, .. } = &mut hole.kind {
@@ -1360,6 +1360,54 @@ fn rectangular_pattern_takes_features_from_every_history_layout() {
         let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
         assert_eq!(commands[0].1["features"], json!(["Cylinder1"]), "{dock}: the command receives the chosen feature");
     }
+}
+
+/// #32080: Object Type Faces in Rectangular Pattern sends the picked faces and their body, Path
+/// offers no Faces, and Edit Feature shows the picks again.
+#[test]
+fn a_rectangular_pattern_takes_picked_faces_and_edits_them() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 120, "width": 120, "height": 10, "center": [0, 0, 5], "body_name": "Plate"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [40, 0, 6], "radius": 3, "height": 4, "operation": "cut"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.start("solid.pattern.rectangular");
+    h.frames(4);
+    mirror_object_type(&mut h, "Faces");
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.inputs[0].label, "Faces");
+    assert!(d.pattern_reference_input(0).is_none());
+    let wall = crate::dialogs::face_sel(&h.app.session, Vec3::new(43.0, 0.0, 8.0)).unwrap();
+    d.inputs[0].items = vec![wall];
+    d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["body"], json!("Plate"), "{commands:?}");
+    assert_eq!(commands[0].1["faces"].as_array().map(Vec::len), Some(1), "{commands:?}");
+    assert!(commands[0].1.get("bodies").is_none(), "{commands:?}");
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.dialog = None;
+    h.app.edit_feature(id);
+    h.frames(4);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.pattern_uses_faces());
+    assert_eq!(d.inputs[0].items.len(), 1, "{:?}", d.inputs[0].items);
+    let commands = apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands.last().and_then(|(_, p)| p["params"]["faces"].as_array()).map(Vec::len), Some(1), "{commands:?}");
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+
+    h.app.dialog = None;
+    h.app.start("solid.pattern.rectangular");
+    h.frames(4);
+    mirror_object_type(&mut h, "Faces");
+    h.step(&json!({"click": {"handle": "dialog:Type"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Type:Path"}})).unwrap();
+    h.frames(4);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].label, "Objects", "a path pattern copies no faces");
 }
 
 /// #13170: with the History in the Browser, a click on one of its feature rows goes to the open
@@ -2817,6 +2865,63 @@ fn trim_editor_keeps_a_fixed_plane_on_a_sheet_in_another_component() {
     }
 }
 
+/// Edit Feature, from the root, of a trim of three sheets (#34049) that sit in a moved part:
+/// the third sheet's point to keep is saved in the trimmed sheet's frame, as the first other
+/// sheet's is, and the window sends it back where it is shown. OK without a change keeps the
+/// same corner: X0 and Y0 keep their 20 x 20 quarter each, 400.
+#[test]
+fn trim_editor_keeps_the_further_sheets_points_in_a_moved_part() {
+    use solidcraft_engine::doc::apply_point;
+
+    for (turned, nudged) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        for (plane, name) in [("XY", "Z0"), ("YZ", "X0"), ("XZ", "Y0")] {
+            let sketch = format!("{name} sketch");
+            h.app.run("sketch.create", json!({"plane": plane, "name": sketch})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [-20, -20], "p1": [20, 20]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("surface.patch", json!({"sketch": sketch, "body_name": name})).unwrap();
+        }
+        h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 0], "capture": true})).unwrap();
+        if turned {
+            h.app.run("occurrence.move", json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "90 deg", "capture": true})).unwrap();
+        }
+        if nudged {
+            h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [4, 4, 0], "capture": false})).unwrap();
+        }
+        let frame = h.app.session.active_component_frame();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let shown = |x: f64, y: f64, z: f64| pt(apply_point(&frame, Vec3::new(x, y, z)));
+        let trim = json!({
+            "body": "Z0",
+            "keep": shown(5.0, 5.0, 0.0),
+            "with": ["X0", "Y0"],
+            "keep_with": [shown(0.0, 5.0, 5.0), shown(5.0, 0.0, 5.0)],
+        });
+        let id = h.app.run("surface.trim", trim).unwrap()["feature"].as_u64().unwrap();
+        let areas = |h: &mut Harness| {
+            let measured = h.app.run("inspect.measure", json!({})).unwrap();
+            ["Z0", "X0", "Y0"].map(|name| {
+                let body = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name);
+                body.and_then(|b| b["area_mm2"].as_f64()).unwrap_or(f64::NAN)
+            })
+        };
+        let quarters = |a: [f64; 3]| a.iter().all(|x| (x - 400.0).abs() < 1e-6);
+        let before = areas(&mut h);
+        assert!(quarters(before), "new trim: turned {turned}, nudged {nudged}: {before:?}");
+        h.app.edit_feature(id);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_or_else(|e| panic!("turned {turned}, nudged {nudged}: {e}"));
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (name, sent) in commands {
+            h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("turned {turned}, nudged {nudged}: {name} {sent}: {e:?}"));
+        }
+        assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()), "turned {turned}, nudged {nudged}: a feature failed");
+        let after = areas(&mut h);
+        assert!(quarters(after), "turned {turned}, nudged {nudged}: {after:?} after OK");
+    }
+}
+
 /// Trim's kept fixed plane is dropped when another tool is picked, by a click or a box, so
 /// deselecting the replacement does not bring the old plane back.
 #[test]
@@ -3452,6 +3557,23 @@ fn transform_face_accepts_a_curved_display_pick_and_disables_ok_for_invalid_fiel
     }
 }
 
+/// #33734: a face of a mesh body in the Transform Face dialog gets a message that names the body
+/// and Convert Mesh, not one that asks for another point.
+#[test]
+fn transform_face_on_a_mesh_body_names_convert_mesh() {
+    let mut h = crate::preselect_tests::mesh_conversion_harness();
+    h.app.start("solid.transform_face");
+    h.frames(3);
+    let point = Vec3::new(5.0, 10.0, 30.0);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.pick(&h.app.session, Sel::Face { body: "Mesh".into(), index: 0, point });
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items.len(), 1, "the dialog takes the mesh face that was clicked");
+    assert_eq!(apply_commands(&h.app, d).unwrap_err(), "Mesh is a mesh body. Use Convert Mesh to make it a solid first.");
+    assert_eq!(scenario::count_of("dialog:ok:enabled"), Some(0.0));
+}
+
 #[test]
 fn draft_rejects_faces_from_different_bodies() {
     let h = Harness::new();
@@ -3691,6 +3813,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                 expanded: Some(expanded),
                 chain: None,
                 listed: expanded.then_some(PickList { count, label: &label, detail: None, tone: None, missing: 0, lit: None, turn: None }),
+                colour: None,
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
         });
@@ -6836,6 +6959,38 @@ fn editing_a_surface_offset_keeps_its_tolerance() {
     let c = apply_commands(&app, &d).unwrap();
     crate::test_support::run_all(&mut app, c);
     assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
+}
+
+/// A refusal's head line is the short sentence of the agreed design, not the kernel's words:
+/// "Can't draft one face at 20°.", the count for more than one, the angle without trailing zeros.
+#[test]
+fn a_refused_draft_s_head_line_says_how_many_faces_at_what_angle() {
+    use solidcraft_engine::doc::RefusedHead;
+    crate::i18n::install();
+    assert_eq!(crate::dialogs::refused_head(&RefusedHead::Draft { degrees: 20.0 }, 1), "Can't draft one face at 20°.");
+    assert_eq!(crate::dialogs::refused_head(&RefusedHead::Draft { degrees: 2.5 }, 3), "Can't draft 3 faces at 2.5°.");
+}
+
+/// A refused face is ringed where the model has it now: found again by its name after a later
+/// feature renumbered the body's faces (a pocket cut into the post), and not at all once no
+/// face has the name.
+#[test]
+fn a_refused_face_is_found_again_by_its_name() {
+    use solidcraft_engine::doc::naming;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"})).unwrap();
+    let index_of = |h: &Harness, name: &str| {
+        let st = h.app.session.model.state();
+        naming::face_names(st.body("Post").unwrap()).iter().position(|n| n == name)
+    };
+    let before = index_of(&h, "F1:-x").unwrap();
+    assert_eq!(crate::dialogs::refused_face_now(&h.app, "Post", before, "F1:-x"), Some(before));
+    h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [3, 3, 40], "operation": "cut", "targets": ["Post"]})).unwrap();
+    let now = index_of(&h, "F1:-x");
+    assert!(now.is_some());
+    assert_eq!(crate::dialogs::refused_face_now(&h.app, "Post", before, "F1:-x"), now);
+    assert_eq!(crate::dialogs::refused_face_now(&h.app, "Post", before, "F9:none"), None);
+    assert_eq!(crate::dialogs::refused_face_now(&h.app, "Nothing", before, "F1:-x"), None);
 }
 
 #[test]
