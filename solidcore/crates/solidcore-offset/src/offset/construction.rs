@@ -20,8 +20,9 @@
 //! S5 ([`extract`]). Switching [`crate::offset::offset_executive::p1::OffsetExecutive`]
 //! over while deleting its legacy mitre/step-wall/vertex-cap code follows in this series.
 //! Until then, S1 runs inside today's executive. For every offset but the local operation, B-spline
-//! faces whose offset is not proved regular are refused unless a merged inward offset can
-//! be split and its retained cells certified by [`folds`]. A refusal names the largest wall that works
+//! faces whose offset is not proved regular are refused; a merged inward shell so refused is
+//! tried once more with the fold split and its retained cells certified by [`folds`]. A
+//! refusal names the largest wall that works
 //! where a radius bounds it ([`crate::error::offset::OffsetFailure::Folds`],
 //! [`crate::error::offset::OffsetFailure::NotCertified`]). Where the shell and the thicken
 //! replace an implicit offset surface before their boolean or stitch, the replacement is its

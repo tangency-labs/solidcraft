@@ -382,6 +382,11 @@ fn certify_extrusion(
                 Err(_) => {}
             }
         }
+        // O is continuous only where the profile has no corner inside the box.
+        if !separated && nonsmooth.iter().all(|&knot| !(ua < knot && knot < ub)) {
+            separated =
+                separated_about_centre(net, [ua, ub], [ta, tb], v, distance, target_squared)?;
+        }
         if separated {
             continue;
         }
@@ -405,6 +410,69 @@ fn certify_extrusion(
         }
     }
     Ok(true)
+}
+
+/// The mean value form of the plain separation test. The squared gap at the box centre,
+/// less each derivative's bound over the box times its half width, bounds every pair.
+/// Its excess falls as the square of the box and the plain one's only as the width, which
+/// near the seam, where the wall is met exactly, decides thousands of boxes against
+/// millions.
+fn separated_about_centre(
+    net: &Nurbs,
+    [ua, ub]: [f64; 2],
+    [ta, tb]: [f64; 2],
+    v: Ivl,
+    distance: f64,
+    target_squared: f64,
+) -> Result<bool> {
+    let um = ua + (ub - ua) * 0.5;
+    let tm = ta + (tb - ta) * 0.5;
+    let (Some(qc), Some(sc), Some(qf), Some(sf)) = (
+        partials_over(net, Ivl::from(um), v, 1)?,
+        partials_over(net, Ivl::from(tm), v, 0)?,
+        partials_over(net, Ivl::new(ua, ub), v, 2)?,
+        partials_over(net, Ivl::new(ta, tb), v, 1)?,
+    ) else {
+        return Ok(false);
+    };
+    let distance = Ivl::from(distance);
+    let (centre, over) = match (
+        offset_taylor(&qc, distance, 0),
+        offset_taylor(&qf, distance, 1),
+    ) {
+        (Ok(centre), Ok(over)) => (centre, over),
+        (Err(error), _) | (_, Err(error))
+            if error.is_unported_or_cancelled() || error.is_defect() =>
+        {
+            return Err(error)
+        }
+        _ => return Ok(false),
+    };
+    // Order (0, 0), (0, 1), (1, 0), (1, 1): the third is the derivative in u.
+    let (Some(qm), Some(q), Some(qu)) = (centre.first(), over.first(), over.get(2)) else {
+        return Ok(false);
+    };
+    let (pm, p, pt) = (sc.at(0, 0), sf.at(0, 0), sf.at(1, 0));
+    let gap = (qm.x - pm.x).square() + (qm.y - pm.y).square() + (qm.z - pm.z).square();
+    let e = V3 {
+        x: q.x - p.x,
+        y: q.y - p.y,
+        z: q.z - p.z,
+    };
+    // Each derivative's size: twice the offset from S(t) to O(u), dotted with O' or S'.
+    let slope = |d: V3<Ivl>| {
+        let dot = e.x * d.x + e.y * d.y + e.z * d.z;
+        Ivl::from(2.0) * Ivl::from(dot.lo.abs().max(dot.hi.abs()))
+    };
+    let half = |a: f64, m: f64, b: f64| {
+        Ivl::from(
+            (Ivl::from(b) - Ivl::from(m))
+                .hi
+                .max((Ivl::from(m) - Ivl::from(a)).hi),
+        )
+    };
+    let lower = Ivl::from(gap.lo) - slope(*qu) * half(ua, um, ub) - slope(pt) * half(ta, tm, tb);
+    Ok(lower.is_finite() && lower.lo >= target_squared)
 }
 
 fn nonsmooth_knots(kernel: &Kernel, knots: &[f64], degree: usize) -> Result<Vec<f64>> {
@@ -442,6 +510,35 @@ mod tests {
         );
         let knots = vec![0.; 20_000];
         assert_eq!(nonsmooth_knots(&k, &knots, 2).unwrap(), vec![0.]);
+    }
+
+    /// S(u,v) = (u, u²/2, v), offset by 1.1 to its inner side: X(u) = u(1 - 1.1/w),
+    /// w = sqrt(1+u²), so the two branches cross where w = 1.1, u = sqrt(0.21) =
+    /// 0.458257..., and past it the offset keeps the whole wall. The pairs at the crossing
+    /// are exactly the wall apart, so the proof works down to the tolerance there. The
+    /// fuel is its budget, one unit a box.
+    #[test]
+    fn a_cell_up_to_the_seam_is_certified_in_a_few_thousand_boxes() {
+        let mut pw = Vec::new();
+        for (x, y) in [(-1., 0.5), (0., -0.5), (1., 0.5)] {
+            for z in [0., 1.] {
+                pw.extend_from_slice(&[x, y, z, 1.]);
+            }
+        }
+        let net = Nurbs {
+            p: 2,
+            q: 1,
+            nu: 3,
+            nv: 2,
+            u: vec![-1., -1., -1., 1., 1., 1.],
+            v: vec![0., 0., 1., 1.],
+            pw,
+        };
+        let mut k = Kernel::default();
+        k.set_cancel_token(crate::kernel::CancelToken::with_fuel(20_000));
+        let source = Extent2d::from_bounds(-1., 0., 1., 1.);
+        let cell = Extent2d::from_bounds(0.45826, 0., 1., 1.);
+        assert!(certify_extrusion(&k, &net, &cell, &source, -1.1, 1.1 - 2.5e-6).unwrap());
     }
 
     #[test]

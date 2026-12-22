@@ -808,3 +808,56 @@ fn shell_trims_a_convex_spline_tip_tighter_than_its_wall() -> Result<(), Box<dyn
     assert!(samples >= 30, "only {samples} inner wall samples");
     Ok(())
 }
+
+/// The part of the test above `k` times its size (0.6 k mm wide, tip radius 0.1 k mm),
+/// shelled with the same end open.
+fn shell_spline_tip(k: f64, wall: f64) -> (Session, Result<(), String>) {
+    let mut s = crate::session();
+    s.param_check = solidcraft_engine::schema::ParamCheck::Strict;
+    let (x, low, high, foot) = (0.3 * k, -0.45 * k, 0.45 * k, -0.8 * k);
+    run(&mut s, "sketch.create", json!({"name":"T","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}}));
+    run(&mut s, "sketch.spline.control_point", json!({"degree":2,"periodic":false,"points":[[-x,low],[0,high],[x,low]]}));
+    run(&mut s, "sketch.line", json!({"points":[[x,low],[x,foot],[-x,foot],[-x,low]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"T","distance":0.4 * k,"operation":"new","body_name":"B"}));
+    let shelled =
+        s.execute("solid.shell", &json!({"body":"B","faces":[[0.0, -0.4 * k, -0.5 * k]],"thickness":wall})).map(|_| ()).map_err(|e| e.to_string());
+    (s, shelled)
+}
+
+/// The shell came out, one sound body of volume `want`. The boundary's area grows as `k²`,
+/// and the bound on the volume with it.
+fn assert_spline_tip_shell(s: &Session, k: f64, want: f64) {
+    sound(s);
+    let got = s.model.state().bodies.first().and_then(|b| b.body.volume_at(1e-7));
+    assert!(got.is_some_and(|v| (v - want).abs() <= 5e-5 * k * k), "shell volume {got:?}, want {want}");
+}
+
+/// Walls of 1.05 and 1.15 times the tip radius, and 1.15 at ten times the size. The volumes
+/// are the closed form of the test above at walls of 0.105 and 0.115, times `k³`.
+#[test]
+fn shell_trims_spline_tips_at_other_walls_and_sizes() {
+    for (k, wall, want) in [(1.0, 0.105, 0.104_612_735_474_926), (1.0, 0.115, 0.111_040_226_896_123), (10.0, 1.15, 111.040_226_896_123)] {
+        let (s, shelled) = shell_spline_tip(k, wall);
+        assert_eq!(shelled, Ok(()), "size {k}, wall {wall}");
+        assert_spline_tip_shell(&s, k, want);
+    }
+}
+
+/// A wall past the tip radius that may not be trimmed: the shell is either right, or refused
+/// for the fold with the wall that works, never with a later step's failure. Ten times the
+/// size under a 1.1 mm wall is 1000 times the volume of the first test; half that size under
+/// 0.51 mm is 125 times the closed form at a wall of 0.102.
+#[test]
+fn shell_of_a_spline_tip_builds_right_or_names_the_wall_that_works() {
+    for (k, wall, radius, want) in [(10.0, 1.1, "1", 107.893_702_063_397), (5.0, 0.51, "0.5", 12.822_326_895_173)] {
+        let (s, shelled) = shell_spline_tip(k, wall);
+        match shelled {
+            Ok(()) => assert_spline_tip_shell(&s, k, want),
+            Err(e) => {
+                let limit = format!("the face's offset would fold there; on that side the wall must be thinner than {radius} mm");
+                assert!(e.contains(&limit), "size {k}, wall {wall}: {e}");
+            }
+        }
+    }
+}

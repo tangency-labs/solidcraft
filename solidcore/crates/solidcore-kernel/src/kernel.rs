@@ -2276,6 +2276,9 @@ pub struct Kernel {
     pub certify_geometry: bool,
     /// Opt-in fixes of upstream defects (all off: upstream behaviour).
     pub fixes: UpstreamFixes,
+    /// Not upstream: whether an offset trims a folded face instead of refusing it, set for
+    /// the one attempt that does ([`Kernel::set_fold_trimming`]; off by default).
+    fold_trimming: bool,
     /// Optional cooperative cancellation token polled at outer solver, trace, cache,
     /// stitch, heal, integration, fillet, and boolean loops (`None` by default).
     ///
@@ -2536,6 +2539,7 @@ impl Kernel {
             memoize_curve_caches: k.memoize_curve_caches,
             certify_geometry: k.certify_geometry,
             fixes: k.fixes,
+            fold_trimming: k.fold_trimming,
             cancel: k.cancel.clone(),
             notify_records: crate::topology::topology::NotifyRecords::new(),
             blend_net_tolerance: Cell::new(k.blend_net_tolerance.get()),
@@ -2671,6 +2675,7 @@ impl Kernel {
             memoize_curve_caches: true,
             certify_geometry: true,
             fixes: UpstreamFixes::default(),
+            fold_trimming: false,
             cancel: None,
             notify_records: crate::topology::topology::NotifyRecords::new(),
             blend_net_tolerance: Cell::new(0.0),
@@ -2776,6 +2781,17 @@ impl Kernel {
     #[must_use]
     pub fn take_profile(&self) -> crate::profile::Profile {
         self.profiler.take()
+    }
+
+    /// Whether an offset trims a folded face ([`Kernel::set_fold_trimming`]).
+    #[must_use]
+    pub const fn fold_trimming(&self) -> bool {
+        self.fold_trimming
+    }
+
+    /// Sets whether an offset trims a folded face, and returns what it was.
+    pub fn set_fold_trimming(&mut self, on: bool) -> bool {
+        core::mem::replace(&mut self.fold_trimming, on)
     }
 
     /// Installs `token` as this kernel's cooperative cancellation token.

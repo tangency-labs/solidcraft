@@ -97,7 +97,7 @@ use crate::heal::stitch::p1::{BorrowedStitchEdits, DefaultStitchCallback, Stitch
 use crate::heal::stitch::p2 as stitch;
 use crate::heal::stitch::p2::MinGapRequest;
 use crate::heal::tolerance_defects::collapse_short_edge_onto;
-use crate::kernel::Kernel;
+use crate::kernel::{CancelToken, Kernel};
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{brep_is_closed_manifold, brep_is_manifold_solid, BrepRef};
@@ -4095,17 +4095,19 @@ impl OffsetExecutive {
                 surface = Some(moved);
             }
         }
-        let mut fold_refusal = None;
+        let trimming = kernel.fold_trimming();
         // Validate the creator's output before adding the single-face fold
         // arrangement. The new SSI data is consumed by certified extraction below.
-        if surface.is_some()
+        if trimming
+            && surface.is_some()
             && self.skip_offset_face_geometry(id, extended, true, ssi.curves_3d.len())?
         {
             return Ok(());
         }
         // Not upstream (#2350): a face whose offset provably collapses (a round offset by
         // its radius) is refused, never built into an unsound body; one whose offset folds
-        // (WR-718, S1) first tries certified single-face trimming on a merged inset.
+        // (WR-718, S1) is trimmed instead on a merged inset where the caller asks
+        // ([`shell_brep_simple_reporting`]).
         if self.local_faces.is_empty() && self.operation() != OffsetOperation::LocalOperation {
             if let Some(crate::surface::surface::SurfaceKind::OffsetSurface(offset)) =
                 surface.as_ref().map(crate::surface::surface::Surface::kind)
@@ -4118,7 +4120,8 @@ impl OffsetExecutive {
                     // not trimmed.
                     let least =
                         |refusal| self.least_fold_of_faces(kernel, original, id, extended, refusal);
-                    if refusal.kind() != crate::error::ErrorKind::OffsetFolds
+                    if !trimming
+                        || refusal.kind() != crate::error::ErrorKind::OffsetFolds
                         || !self.inset()
                         || !self.merge_results()
                     {
@@ -4128,26 +4131,15 @@ impl OffsetExecutive {
                     let support = surface.as_ref().ok_or_else(|| {
                         defect(operation, "folding face lost its offset surface", SM_ERR)
                     })?;
-                    let seams = match crate::offset::construction::folds::trace_fold_seams(
+                    let seams = crate::offset::construction::folds::trace_fold_seams(
                         kernel,
                         support,
                         &domain,
                         original.tolerance() * 0.25,
-                    ) {
-                        Ok(seams) if !seams.is_empty() => seams,
-                        Err(error) if error.is_cancelled() || error.is_defect() => {
-                            return Err(error)
-                        }
-                        Err(error) => {
-                            return Err(match least(refusal)? {
-                                SolidError::Failed(failure) => {
-                                    (*failure).caused_by(error).into_error()
-                                }
-                                other => other,
-                            })
-                        }
-                        _ => return Err(least(refusal)?),
-                    };
+                    )?;
+                    if seams.is_empty() {
+                        return Err(refusal);
+                    }
                     for seam in seams {
                         let [first, second] = seam.preimages;
                         ssi.curves_3d.push(seam.curve);
@@ -4155,7 +4147,6 @@ impl OffsetExecutive {
                         ssi.uv_curves2.push(Some(second));
                         ssi.deviations.push(seam.deviation);
                     }
-                    fold_refusal = Some(refusal);
                 }
             }
         }
@@ -4182,8 +4173,13 @@ impl OffsetExecutive {
             self.collapsed_displacements.push((id, displacement));
             return Ok(());
         }
-        if surface.is_none()
-            && self.skip_offset_face_geometry(id, extended, false, ssi.curves_3d.len())?
+        if !(trimming && surface.is_some())
+            && self.skip_offset_face_geometry(
+                id,
+                extended,
+                surface.is_some(),
+                ssi.curves_3d.len(),
+            )?
         {
             return Ok(());
         }
@@ -4192,7 +4188,7 @@ impl OffsetExecutive {
             attributes: &mut *notifications.attributes,
             key_of: notifications.original_key_of,
         };
-        let result = self.build_offset_of_faceuse_with_kernel_context(
+        self.build_offset_of_faceuse_with_kernel_context(
             kernel,
             original,
             faceuse,
@@ -4201,21 +4197,7 @@ impl OffsetExecutive {
             &mut stores,
             notifications.result_key_of,
             notifications.result_curve_ref,
-        );
-        match result {
-            Err(error) if !error.is_cancelled() && !error.is_defect() => {
-                if let Some(refusal) = fold_refusal {
-                    return Err(
-                        match self.least_fold_of_faces(kernel, original, id, extended, refusal)? {
-                            SolidError::Failed(failure) => (*failure).caused_by(error).into_error(),
-                            other => other,
-                        },
-                    );
-                }
-                Err(error)
-            }
-            other => other,
-        }
+        )
     }
 
     /// Applies native null-surface and SSI policy using this executive's flags.
@@ -5267,6 +5249,11 @@ pub struct SimpleShell {
 /// it (`shell_seams`, solidcore#3353). A turn that fails leaves its face's seam where it
 /// was and is reported with its cause in [`SimpleShell::seams`]; it refuses nothing.
 ///
+/// (not upstream) An inward merged shell refused for a fold is tried once more with the
+/// folded offset trimmed (`construction::folds`), under `FOLD_TRIM_FUEL` polls. That attempt
+/// gives its shell only where the result passes the check; any other end of it gives the
+/// first refusal unchanged, so a wall that cannot be trimmed reads as it did without it.
+///
 /// Where that shell is refused, it is made again with the seams also turned clear of the
 /// features that break their faces' rims (a notch cut into a cylinder's rim), and with the
 /// faces a seam splits apart joined first (#18285): a seam whose end the notch's offset
@@ -5288,8 +5275,87 @@ pub fn shell_brep_simple_reporting(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
-    use crate::offset::shell_seams::Clearance;
     kernel.work_counters.add_shell();
+    match shell_with_seams(kernel, original, options, faces) {
+        Err(refused)
+            if refused.kind() == crate::error::ErrorKind::OffsetFolds
+                && options.offset.distance < 0.0
+                && options.offset.merge_results =>
+        {
+            shell_trimming_folds(kernel, original, options, faces, refused)
+        }
+        r => r,
+    }
+}
+
+/// The polls a shell's fold trimming may make before it is given up: a count of work, so
+/// the same on every machine.
+const FOLD_TRIM_FUEL: u64 = 1 << 17;
+
+/// The shell `refused` for a fold, with the fold trimmed, or `refused` again.
+///
+/// # Errors
+///
+/// `refused`; the session's own cancellation or spent fuel.
+fn shell_trimming_folds(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    refused: SolidError,
+) -> Result<SimpleShell> {
+    let session = kernel.cancel.clone();
+    let budget = CancelToken::with_fuel(FOLD_TRIM_FUEL);
+    kernel.cancel = Some(match &session {
+        Some(token) => token.either(&budget),
+        None => budget.clone(),
+    });
+    let trimming = kernel.set_fold_trimming(true);
+    let made = shell_with_seams(kernel, original, options, faces);
+    kernel.set_fold_trimming(trimming);
+    kernel.cancel = session;
+    kernel.check_cancelled(OP_SHELL)?;
+    let made = match made {
+        Ok(made) if budget.out_of_fuel().is_none() => made,
+        Err(e) if e.is_cancelled() && budget.out_of_fuel().is_none() => return Err(e),
+        _ => return Err(refused),
+    };
+    match trimmed_shell_passes(kernel, &made.shell) {
+        Ok(true) => Ok(made),
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Err(refused),
+    }
+}
+
+/// Whether a shell made by trimming passes the check. An edge past the check's tolerance
+/// limit (test 59) is read first: it settles a badly mated shell without the full check.
+fn trimmed_shell_passes(kernel: &mut Kernel, shell: &Brep) -> Result<bool> {
+    let limit = shell.tolerance() * 1000.0;
+    for e in bp1::edges(shell, None)? {
+        if shell.edge(e)?.tolerance >= limit {
+            return Ok(false);
+        }
+    }
+    let mut copy = shell.clone_standing_for_self()?;
+    Ok(standing(kernel, &mut copy)?
+        .check
+        .failures()
+        .next()
+        .is_none())
+}
+
+/// [`shell_brep_simple_reporting`]'s shell, with the seam retries.
+///
+/// # Errors
+///
+/// As there.
+fn shell_with_seams(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    use crate::offset::shell_seams::Clearance;
     let refused = {
         let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
         match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces) {

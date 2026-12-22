@@ -1,1 +1,1 @@
-blend: a blend whose put-back or run-out fill offsets a sheet through the offset executive may now trim a certified fold or a fold seam's new corner where it refused or left a gap (#34143)
+blend: a blend whose put-back or run-out fill offsets a sheet through the offset executive may now trim a fold seam's new corner where it left a gap (#34143)
