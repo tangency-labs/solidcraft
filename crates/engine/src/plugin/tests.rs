@@ -2040,6 +2040,29 @@ mod native {
         assert_eq!(s.execute("inspect.analysis", &json!({})).unwrap()["active"], "inspect.draft");
     }
 
+    /// The same for a run that also changes the design, which is accepted on another path.
+    #[test]
+    fn plugin_surface_analysis_stays_on_after_a_run_that_adds_a_body() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["solid.box", "inspect.draft"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        // Make the box, then forward the entry's JSON argument to inspect.draft.
+        let source = component_template().replace("\"file.export\"", "\"inspect.draft\"").replace(
+            "      call $box\n      call $box\n",
+            "      call $box\n      i32.const 2048 i32.const 13 local.get 2 local.get 3 i32.const 0 call $run\n",
+        );
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+
+        let mut s = Session::default();
+        let approval = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        s.execute("plugin.run", &json!({"path":f.path(),"approval":approval,"entry":"make","params":{"pull":[0,0,1],"angle":0.5}})).unwrap();
+        assert_eq!(s.doc.features.len(), 1, "the plugin's box is there");
+        assert_eq!(s.model.state().bodies.len(), 1);
+        assert!(matches!(s.analysis, Some(crate::SurfaceAnalysis::Draft { angle, .. }) if angle == 0.5), "{:?}", s.analysis);
+        assert_eq!(s.execute("inspect.analysis", &json!({})).unwrap()["active"], "inspect.draft");
+    }
+
     /// A 0.41 plugin runs as before, alone and with a background shader added.
     #[test]
     fn a_commands_plugin_from_041_installs_and_runs_unchanged_beside_shaders() {
