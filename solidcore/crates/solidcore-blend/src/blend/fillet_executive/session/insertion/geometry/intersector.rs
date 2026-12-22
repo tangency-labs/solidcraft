@@ -677,7 +677,11 @@ impl IntersectorBrepP2<FilletObject> for InsertionGeometry<'_> {
         same(r, a)?;
         self.with_edit(r, |b, env| {
             let mut edge = None;
-            brep::p5::combine_with_notifications(k, b, s, d, &mut edge, Some(env))?;
+            if r == InsertionBody::Intermediate {
+                brep::p5::combine_imprinted_vertices(k, b, s, d, &mut edge, env)?;
+            } else {
+                brep::p5::combine_with_notifications(k, b, s, d, &mut edge, Some(env))?;
+            }
             Ok(edge.map(|e| Self::handle(r, EntityRef::Edge(e))))
         })
     }
