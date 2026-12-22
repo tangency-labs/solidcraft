@@ -82,8 +82,9 @@ impl std::fmt::Display for TransportRefused {
 impl std::error::Error for TransportRefused {}
 
 /// Carries `u`, perpendicular to the unit tangent `a`, to the unit tangent `b`: it turns `u` by
-/// the rotation taking `a` to `b` (`u + k × u + k × (k × u) / (1 + a · b)` with `k = a × b`),
-/// then takes the part perpendicular to `b` and makes it unit.
+/// the rotation taking `a` to `b` (`u + k × u + k × (k × u) / (1 + a · b)` with `k = a × b`,
+/// and `1 + a · b` as `|k|² / (1 - a · b)` past a quarter turn), then takes the part perpendicular
+/// to `b` and makes it unit.
 ///
 /// # Errors
 ///
@@ -96,7 +97,14 @@ pub fn transport(u: [f64; 3], a: [f64; 3], b: [f64; 3]) -> Result<[f64; 3], Tran
     }
     let axis = cross(a, b);
     let turned = cross(axis, cross(axis, u));
-    let k = 1.0 + along;
+    // 1 + a · b, written as |a × b|² / (1 - a · b) when the turn is past a quarter (equal for unit
+    // tangents, as |a × b|² = 1 - (a · b)²), so a tangent just short of reversing does not lose k
+    // to cancellation and the turn stays a rotation to rounding, as in [`z_frame`].
+    let k = if along < 0.0 {
+        length_squared(axis) / (1.0 - along)
+    } else {
+        1.0 + along
+    };
     let rotated = add(
         add(u, cross(axis, u)),
         [turned[0] / k, turned[1] / k, turned[2] / k],
@@ -243,5 +251,27 @@ mod tests {
             transport([0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
             Err(TransportRefused::LostPerpendicular)
         );
+    }
+
+    #[test]
+    fn transport_just_short_of_reversing_is_the_exact_turn() {
+        // a = +Z turned by pi - eps about +Y onto b = (sin eps, 0, -cos eps). The turn takes
+        // +X to (cos(pi - eps), 0, -sin(pi - eps)) = (b_z, 0, -b_x) and leaves +Y, so u = (X + Y)
+        // / sqrt 2 goes to ((b_z, 0, -b_x) + Y) / sqrt 2, written from b's own components. With
+        // 1 + a · b ~ eps² / 2 down to 1e-10, that sum keeps only ~6 digits and the old form was
+        // off by up to ~1e-6; the |a × b|² / (1 - a · b) form keeps it to rounding.
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let u = [s, s, 0.0];
+        let mut worst = 0.0_f64;
+        for i in 0..200 {
+            let eps = 1.5e-5 + f64::from(i) * 1.3e-7;
+            let b = unit([crate::det::sin(eps), 0.0, -crate::det::cos(eps)]).unwrap();
+            assert!(dot([0.0, 0.0, 1.0], b) >= -1.0 + 1e-10, "{eps}");
+            let carried = transport(u, [0.0, 0.0, 1.0], b).unwrap();
+            let expected = unit([s * b[2], s, -s * b[0]]).unwrap();
+            worst = worst.max(length(sub(carried, expected)));
+            assert!(dot(carried, b).abs() < 1e-15, "{eps}: {carried:?}");
+        }
+        assert!(worst < 1e-12, "worst {worst:e}");
     }
 }
