@@ -257,6 +257,7 @@ impl BlendRefusal {
             Self::RoundTooSmall { .. } => ErrorKind::StripBelowResolution,
             Self::SetbackTooLong { .. } => ErrorKind::CornersTakeWholeEdge,
             Self::SetbackTooShort { .. } => ErrorKind::SetbackTooShort,
+            Self::SetbackUncertified { .. } => ErrorKind::Failed,
             Self::SetbackUncertifiedWithinRails { .. } => ErrorKind::CornersTakeWholeEdge,
             Self::SweptTurnPastSharpEdge { .. } => ErrorKind::FilletTooLarge,
         }
