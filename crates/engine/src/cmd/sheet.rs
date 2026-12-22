@@ -2265,7 +2265,7 @@ pub(crate) fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, 
 
 /// The flat-pattern caller's historical whole-circle compatibility bound.
 /// Keep this local: generic Loop2 recognition and DXF path admission stay strict.
-fn loop_circle(lp: &cad_values::Loop2) -> Option<(Vec2, f64)> {
+pub fn loop_circle(lp: &cad_values::Loop2) -> Option<(Vec2, f64)> {
     use cad_values::Seg2;
     let Some(Seg2::Arc { center, radius, sweep, .. }) = lp.segs.first() else { return None };
     let total: f64 = lp.segs.iter().filter_map(|s| if let Seg2::Arc { sweep, .. } = s { Some(*sweep) } else { None }).sum();
@@ -2277,7 +2277,7 @@ fn loop_circle(lp: &cad_values::Loop2) -> Option<(Vec2, f64)> {
 
 /// Admit every original piece, style and input budget before this caller's legacy merge.
 /// The selected CIRCLE still passes the shared converter's final representation checks.
-fn flat_loop_shapes(lp: &cad_values::Loop2, style: solidcraft_io::DxfPathStyle) -> solidcraft_io::Result<Vec<solidcraft_io::DxfShape>> {
+pub fn flat_loop_shapes(lp: &cad_values::Loop2, style: solidcraft_io::DxfPathStyle) -> solidcraft_io::Result<Vec<solidcraft_io::DxfShape>> {
     use solidcraft_io::{DxfPath, IoError, admit_path, path_shapes};
     admit_path(DxfPath::Closed(lp), style)?;
     if let Some((c, r)) = loop_circle(lp) {
@@ -2292,7 +2292,7 @@ fn flat_loop_shapes(lp: &cad_values::Loop2, style: solidcraft_io::DxfPathStyle) 
 
 /// A loop's exact shape for the flat pattern JSON: a circle, or its lines and arcs (other
 /// curves as point lists at the flat pattern's 0.001 mm tolerance).
-fn loop_shape(lp: &cad_values::Loop2) -> FlatShape {
+pub fn loop_shape(lp: &cad_values::Loop2) -> FlatShape {
     use cad_values::Seg2;
     let pt = |v: Vec2| [v.x, v.y];
     if let Some((center, radius)) = loop_circle(lp) {
@@ -2314,7 +2314,7 @@ fn loop_shape(lp: &cad_values::Loop2) -> FlatShape {
 
 /// Summary outlines use the same bounded line/arc fitter as DXF export, but
 /// retain the original traversal direction of the fitted segments.
-fn summary_outline_shape(lp: &cad_values::Loop2) -> Result<FlatShape> {
+pub fn summary_outline_shape(lp: &cad_values::Loop2) -> Result<FlatShape> {
     if lp.is_line_arc() {
         return Ok(loop_shape(lp));
     }
@@ -2513,7 +2513,12 @@ fn hardware_note(h: &solidcraft_doc::sheet::SheetHardware) -> String {
 /// outline, so a program that follows the file's order cuts inside-out. Free-form curves as
 /// `o.curves` says. A DXF profile writes it its own way: its layer, colour and linetype for each
 /// role, and the roles it turns off left out.
-fn surface_dxf(s: &Session, sk: &solidcraft_doc::SurfaceSheet, o: &DxfOptions, profile: Option<&solidcraft_io::DxfExportProfile>) -> Result<String> {
+pub fn surface_dxf(
+    s: &Session,
+    sk: &solidcraft_doc::SurfaceSheet,
+    o: &DxfOptions,
+    profile: Option<&solidcraft_io::DxfExportProfile>,
+) -> Result<String> {
     at_design_rigor(s, || surface_dxf_at(s, sk, o, profile))
 }
 
@@ -2898,7 +2903,7 @@ fn cut_at_boundary(text: &str, max: usize) -> &str {
 /// body's file already has (in any case, or in another Unicode form of the same letters, as a
 /// disk that ignores both sees it) gets `_2`, `_3`…. A body's name is cut only where the whole file
 /// name would pass [`FILE_NAME_BYTES`]; `None` when `path`'s own name leaves no room for one.
-fn body_paths(path: &str, bodies: &[String]) -> Option<Vec<String>> {
+pub fn body_paths(path: &str, bodies: &[String]) -> Option<Vec<String>> {
     let p = std::path::Path::new(path);
     let stem = p.file_stem().map_or_else(|| "flat".to_string(), |s| s.to_string_lossy().to_string());
     let ext = p.extension().map_or_else(|| "dxf".to_string(), |e| e.to_string_lossy().to_string());
@@ -3043,15 +3048,3 @@ fn export_bend_table(s: &mut Session, p: &Value) -> Result<Value> {
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "sheet_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "sheet_convert_tests.rs"]
-mod convert_tests;
-
-#[cfg(test)]
-#[path = "sheet_dxf_tests.rs"]
-mod dxf_tests;

@@ -23,6 +23,42 @@ fn dxf_count(text: &str, predicate: impl Fn(&DxfShape) -> bool) -> usize {
     solidcraft_io::read_dxf_file(text).unwrap().entities().iter().filter(|entity| predicate(entity.geometry())).count()
 }
 
+/// A design in the engine's folder of saved designs, which the tests of every crate share.
+pub(crate) fn fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures").join(name)
+}
+
+/// A copy of the saved design `path`, written into `dir`, with each feature's result numbers set to
+/// this build's. A file another build saved is evaluated again on open; this copy opens the way
+/// one this build saved does, so only a salt in a feature's fingerprint rebuilds it. A saved-design
+/// test for a salt opens the file as saved and this copy.
+pub(crate) fn retagged(path: &std::path::Path, dir: &std::path::Path) -> std::path::PathBuf {
+    use std::io::{Read as _, Write as _};
+    let to = dir.join("retagged.sc");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut out = zip::ZipWriter::new(std::fs::File::create(&to).unwrap());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut cache: Value = serde_json::from_slice(&data).unwrap();
+            for feature in cache["model"]["features"].as_array_mut().unwrap() {
+                for (family, number) in feature["results"].as_object_mut().unwrap() {
+                    let family = solidcraft_kernel::result_versions::Family::named(family).unwrap();
+                    *number = json!(solidcraft_kernel::result_versions::version(family));
+                }
+            }
+            data = serde_json::to_vec(&cache).unwrap();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&data).unwrap();
+    }
+    out.finish().unwrap();
+    to
+}
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
         Ok(v) => v,
@@ -752,7 +788,8 @@ fn a_sheet_part_pasted_into_a_design_in_other_units_keeps_its_thickness() {
     base(&mut source, 100.0, 60.0);
     assert!(rel(volume(&mut source), 100.0 * 60.0 * 1.27) < 1e-9, "{}", volume(&mut source));
     let copy = crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occurrence]]).unwrap();
-    let mut s = Session { foreign_copy: Some(std::sync::Arc::new(copy)), ..Default::default() };
+    let mut s = Session::default();
+    s.foreign_copy = Some(std::sync::Arc::new(copy));
     run(&mut s, "component.paste_from_design", json!({}));
     assert!(rel(volume(&mut s), 100.0 * 60.0 * 1.27) < 1e-9, "{}", volume(&mut s));
 }
@@ -798,7 +835,8 @@ fn what_is_typed_into_a_pasted_rule_reads_in_the_designs_unit() {
     run(&mut source, "component.activate", json!({"component": part}));
     base(&mut source, 100.0, 60.0);
     let copy = crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occurrence]]).unwrap();
-    let mut s = Session { foreign_copy: Some(std::sync::Arc::new(copy)), ..Default::default() };
+    let mut s = Session::default();
+    s.foreign_copy = Some(std::sync::Arc::new(copy));
     run(&mut s, "component.paste_from_design", json!({}));
     retype_bend_radius(&mut s, "Thickness + 1");
     let rule = s.doc.sheet_rule(Some("R"));
@@ -14982,9 +15020,10 @@ fn a_hem_beside_a_contour_flanges_bend_stops_where_the_bend_starts() {
 /// came out differently and keeps it as saved, and Undo shows the rebuilt one, each hem ending
 /// where the bend starts.
 fn opens_hems_saved_past_a_bend(fixture: &str) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let path = self::fixture(fixture);
     let fresh = volume(&mut contour_u_with_hems(&json!([[-398.5, -159.25, 400], [0, -348.5, 400]])));
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let mut s = Session::default();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut s, "doc.open", json!({"path": path}));
     let saved = volume(&mut s);
     // 90 mm of hem at 23.8 mm³ a mm is 2142 mm³, less what the two share where they cross.
@@ -15175,7 +15214,7 @@ fn a_rules_bare_lengths_are_in_the_designs_unit() {
 fn a_saved_outward_return_opens_as_saved_and_says_it_rebuilds_differently() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("outward-return.sc");
-    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-outward-return-0.62.0.sc")).unwrap();
+    std::fs::write(&path, std::fs::read(fixture("sheet-outward-return-0.62.0.sc")).unwrap()).unwrap();
     let mut s = Session::default();
     let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
     assert!(opened.to_string().contains("came out differently"), "{opened}");
@@ -15369,7 +15408,7 @@ fn scaling_a_perforated_sheet_scales_its_holes() {
 fn a_saved_scale_of_a_perforated_sheet_opens_with_its_holes_scaled() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("perforation-scaled.sc");
-    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-perforation-scaled-0.62.0.sc")).unwrap();
+    std::fs::write(&path, std::fs::read(fixture("sheet-perforation-scaled-0.62.0.sc")).unwrap()).unwrap();
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
     let want = (160.0 - 2.0 * PI * 0.8) * 8.0;

@@ -1342,7 +1342,7 @@ fn a_plate_turned_up_on_its_edge_has_the_same_reference_surface_however_it_was_t
 fn a_flanged_turned_plate_saved_by_0_62_0_says_it_came_out_differently() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("turned-plate.sc");
-    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-recognize-turned-plate-0.62.0.sc")).unwrap();
+    std::fs::write(&path, std::fs::read(crate::tests::fixture("sheet-recognize-turned-plate-0.62.0.sc")).unwrap()).unwrap();
     let mut s = Session::default();
     let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
     assert!(opened.to_string().contains("came out differently"), "{opened}");

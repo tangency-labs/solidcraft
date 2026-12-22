@@ -33,8 +33,8 @@ not (
     | (package(solidcraft-engine) & (
         test(=cmd::drawing_revision::tests::hostile_revision_calls_are_refused)
         | test(=cmd::sketch_modify::tests::pattern_tests::a_pattern_too_large_to_solve_says_why)
-        | test(=cmd::sheet::convert_tests::recognize::a_perforated_channel_read_back_from_step_finds_its_bends_and_holes)
     ))
+    | (package(solidcraft-engine-sheet) & test(=convert_tests::recognize::a_perforated_channel_read_back_from_step_finds_its_bends_and_holes))
     | (package(solidcraft-ui-egui) & (
         test(=file_load_ui_tests::insert_design_reads_the_saved_design_while_the_window_draws)
         | test(=prefs::tests::smed_is_a_driver_choice_where_it_runs)
@@ -165,7 +165,6 @@ filter = """
     | test(=cmd::clipboard::tests::a_pasted_coil_joins_the_pasted_body)
     | test(=tests::pleat_join::the_pleats_join_at_every_wall_from_2_4_to_2_6_mm)
     | test(=tests::flush_join_loft::a_flange_flush_with_the_end_of_a_bent_tapered_tube_joins)
-    | test(=cmd::sheet::tests::perforated_sheet_takes_a_thousand_round_holes)
     | test(=unit::boolean_regression_tests::joined_loft_frames_plan_their_display_at_every_quality)
     | test(=tests::join_onto_a_finely_faceted_import)
     | test(=tests::chord_and_variable_fillets)
@@ -173,6 +172,7 @@ filter = """
     | test(=thread_tests::a_multi_start_thread_takes_the_volume_of_one_start)
     | test(=thread_tests::a_thread_reaches_a_flat_shoulder_at_every_angle_and_leaves_it_whole)
 ))
+| (package(solidcraft-engine-sheet) & test(=tests::perforated_sheet_takes_a_thousand_round_holes))
 | (package(solidcraft-engine) & (binary(atomic_commands) | binary(step_export_regressions)))
 | (package(solidcraft-kernel-solidcore) & (
     test(=curveblend::tests::rolling_ball_turns_about_a_rounded_corner_of_its_radius)
@@ -235,9 +235,9 @@ filter = """
     | test(=cmd::clipboard::tests::a_pasted_coil_joins_the_pasted_body)
     | test(=tests::pleat_join::the_pleats_join_at_every_wall_from_2_4_to_2_6_mm)
     | test(=tests::flush_join_loft::a_flange_flush_with_the_end_of_a_bent_tapered_tube_joins)
-    | test(=cmd::sheet::tests::perforated_sheet_takes_a_thousand_round_holes)
     | test(=unit::boolean_regression_tests::joined_loft_frames_plan_their_display_at_every_quality)
 ))
+| (package(solidcraft-engine-sheet) & test(=tests::perforated_sheet_takes_a_thousand_round_holes))
 | (package(solidcraft-engine) & (binary(atomic_commands) | binary(step_export_regressions)))
 | (package(solidcraft-kernel-solidcore) & (
     test(=curveblend::tests::rolling_ball_turns_about_a_rounded_corner_of_its_radius)

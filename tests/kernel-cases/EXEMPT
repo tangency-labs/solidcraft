@@ -52,9 +52,9 @@ assembly.intended_contact.list    saved intended contacts: no geometry, tested i
 assembly.intended_contact.remove  saved intended contacts: no geometry, tested in crates/engine/src/cmd/interference_tests.rs
 assembly.propagate                updates linked designs on disk, no geometry of its own: crates/engine/src/cmd/where_used_tests.rs
 assembly.stability                 read-only statics over the mass properties; closed-form chassis, payload and study cases in crates/engine/tests/unit/cmd/assembly_stability_tests.rs
-bend_note.delete                  bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs
-bend_note.list                    bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs
-bend_note.place                   bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs
+bend_note.delete                  bend notes: no geometry, tested in crates/engine-sheet/src/sheet_tests.rs
+bend_note.list                    bend notes: no geometry, tested in crates/engine-sheet/src/sheet_tests.rs
+bend_note.place                   bend notes: no geometry, tested in crates/engine-sheet/src/sheet_tests.rs
 body.collision                    URDF collision shape: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
 body.edge_lines                   display only: which bodies draw their edge lines (crates/engine/src/cmd/component_properties_tests.rs)
 body.mass                         which bodies add mass: no geometry built, tested in crates/engine/src/cmd/component_properties_tests.rs (a_body_left_out_of_the_mass_weighs_nothing)
@@ -630,14 +630,14 @@ settings.profile.list             settings profiles: preferences saved, applied 
 settings.profile.rename           settings profiles: preferences saved, applied and shared
 settings.profile.save             settings profiles: preferences saved, applied and shared
 shaft_spline.insert               crates/engine/src/cmd/shaft_spline_tests.rs (volumes and faces against hand-derived values) and the tooth outline tests in crates/feature-shaft-spline/src/tests.rs
-sheet.bead                        formed beads pressed into a panel: crates/engine/src/cmd/sheet_surface_bead_tests.rs and crates/feature-sheet-metal/src/flat/bead_tests.rs
-sheet.bend_notes.add              bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs
-sheet.convert                     every face a panel: crates/engine/src/cmd/sheet_surface_convert_tests.rs and sheet_convert_tests.rs (thin solids are sheet.recognize, which the convert-named cases here run)
+sheet.bead                        formed beads pressed into a panel: crates/engine-sheet/src/sheet_surface_bead_tests.rs and crates/feature-sheet-metal/src/flat/bead_tests.rs
+sheet.bend_notes.add              bend notes: no geometry, tested in crates/engine-sheet/src/sheet_tests.rs
+sheet.convert                     every face a panel: crates/engine-sheet/src/sheet_surface_convert_tests.rs and sheet_convert_tests.rs (thin solids are sheet.recognize, which the convert-named cases here run)
 sheet.corner_join                 named flange sources, overlap modes and atomic refusal: crates/doc/src/sheet_surface_features.rs
-sheet.hardware                    a hole in a sheet's flat, no kernel operation of its own: crates/engine/src/cmd/sheet_surface_cut_tests.rs and crates/ui-egui/src/dialogs_sheet_tests.rs
+sheet.hardware                    a hole in a sheet's flat, no kernel operation of its own: crates/engine-sheet/src/sheet_surface_cut_tests.rs and crates/ui-egui/src/dialogs_sheet_tests.rs
 sheet.jog                         two folds made as one feature: crates/engine/tests/unit/cmd/sheet_surface_jog_tests.rs
-sheet.measure_body                measures a body's thickness and modelled bend radii, makes nothing: crates/engine/src/cmd/sheet_recognize_tests.rs
-sheet.rule_library                the standard library's listing, makes nothing: crates/engine/src/cmd/sheet_tests.rs and crates/doc/src/sheet_library_tests.rs
+sheet.measure_body                measures a body's thickness and modelled bend radii, makes nothing: crates/engine-sheet/src/sheet_recognize_tests.rs
+sheet.rule_library                the standard library's listing, makes nothing: crates/engine-sheet/src/sheet_tests.rs and crates/doc/src/sheet_library_tests.rs
 sheet.rules                       a listing of sheet metal rules
 sheet.tab                         a sketch region joined to a panel: crates/engine/tests/unit/cmd/sheet_surface_tab_tests.rs
 sketch.arc.tangent                2D sketch only (the sketch solver and engine tests); no kernel operation

@@ -162,8 +162,8 @@ or without nextest):
 - `solidcraft-ui-egui` scenarios: `acceptance_sensor_enclosure`
 - the tests that take over a minute on a CI runner (#25666):
   - `solidcraft-engine`: `cmd::drawing_revision::tests::hostile_revision_calls_are_refused`,
-    `cmd::sketch_modify::tests::pattern_tests::a_pattern_too_large_to_solve_says_why`,
-    `cmd::sheet::convert_tests::recognize::a_perforated_channel_read_back_from_step_finds_its_bends_and_holes`
+    `cmd::sketch_modify::tests::pattern_tests::a_pattern_too_large_to_solve_says_why`
+  - `solidcraft-engine-sheet`: `convert_tests::recognize::a_perforated_channel_read_back_from_step_finds_its_bends_and_holes`
   - `solidcraft-ui-egui`: `file_load_ui_tests::insert_design_reads_the_saved_design_while_the_window_draws`,
     `prefs::tests::smed_is_a_driver_choice_where_it_runs`
   - `solidcraft-kernel`: `tests::fillet_tabbed_plate_outer_loop_and_partial_selection_after_hole`

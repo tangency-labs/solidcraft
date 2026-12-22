@@ -211,7 +211,7 @@ name: a reference a design saved under such a number finds the same piece. A pie
 it tell apart (`F2:bottom#[F2:side:r3]`) is named as before. Tests:
 `every_flat_face_of_a_folded_round_sheet_takes_an_attached_sketch`,
 `a_reference_saved_under_a_numbered_piece_of_a_folded_round_cap_finds_that_piece`
-(`crates/engine/src/cmd/sheet_tests.rs`).
+(`crates/engine-sheet/src/sheet_tests.rs`).
 
 Numbered sheet faces with neighbours (#18807): releases up to 0.44.1 named a sheet feature's
 faces by number, and a face told apart by the faces around it (a hole on a face that earlier holes

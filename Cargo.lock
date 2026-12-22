@@ -6911,7 +6911,6 @@ dependencies = [
  "solidcraft-feature-plastic",
  "solidcraft-feature-route",
  "solidcraft-feature-shaft-spline",
- "solidcraft-feature-sheet-metal",
  "solidcraft-feature-weld",
  "solidcraft-geom",
  "solidcraft-icon-svg",
@@ -6954,6 +6953,32 @@ dependencies = [
  "solidcraft-feature-cam",
  "solidcraft-kernel",
  "solidcraft-sketch",
+]
+
+[[package]]
+name = "solidcraft-engine-sheet"
+version = "0.69.0"
+dependencies = [
+ "cad-geom",
+ "cad-values",
+ "craft-plugin",
+ "craft-plugin-wasm",
+ "serde_json",
+ "sha2 0.10.9",
+ "solidcraft-derive",
+ "solidcraft-doc",
+ "solidcraft-engine",
+ "solidcraft-engine-app",
+ "solidcraft-feature-sheet-metal",
+ "solidcraft-geom",
+ "solidcraft-io",
+ "solidcraft-kernel",
+ "solidcraft-profile",
+ "solidcraft-render",
+ "solidcraft-sketch",
+ "solidcraft-testkit",
+ "tempfile",
+ "zip",
 ]
 
 [[package]]

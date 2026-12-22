@@ -208,12 +208,13 @@ fn an_edge_flange_on_an_edge_a_flat_cut_across_a_bend_leaves_is_refused_where_it
 /// checked in `crates/doc` (`eval_cost_tests.rs`).
 #[test]
 fn an_edge_flange_picked_near_the_end_of_a_cut_edge_saved_by_0_67_1_says_it_came_out_differently() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-flange-cut-across-bend-near-end-0.67.1.sc");
+    let path = crate::tests::fixture("sheet-flange-cut-across-bend-near-end-0.67.1.sc");
     let mut fresh = cut_across_the_wall();
     let (v0, c0) = (exact_volume(&fresh), cylinders(&mut fresh));
     run(&mut fresh, "sheet.flange", json!({"edges": [[199, 80, T]], "height": 15, "position": "inside", "name": "Lip"}));
     let rebuilt = exact_volume(&fresh);
-    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let mut opened = Session::default();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut opened, "doc.open", json!({"path": path}));
     let saved = exact_volume(&opened);
     assert!((saved - rebuilt).abs() > 1.0, "shown as 0.67.1 saved it at first: {saved} mm³, rebuilt {rebuilt} mm³");
@@ -1692,7 +1693,7 @@ fn a_stud_length_beside_a_parameter_is_saved_as_the_command_read_it() {
 #[test]
 fn a_stud_saved_by_0_62_with_a_length_beside_a_parameter_says_it_came_out_differently() {
     use std::io::{Read as _, Write as _};
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stud-length-beside-parameter-0.62.0.sc");
+    let path = crate::tests::fixture("stud-length-beside-parameter-0.62.0.sc");
     let lengths =
         |s: &Session| -> Vec<Option<f64>> { s.model.state().surface_sheets.iter().flat_map(|sk| sk.hardware.iter().map(|h| h.length)).collect() };
     // The same file with each feature's result tag at this build's numbers.
@@ -1721,7 +1722,8 @@ fn a_stud_saved_by_0_62_with_a_length_beside_a_parameter_says_it_came_out_differ
     out.finish().unwrap();
     for file in [path, retagged] {
         // Checked as 0.62.0's run checked it (each feature), so its model is taken at once.
-        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let mut s = Session::default();
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
         run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
         assert!(matches!(lengths(&s).as_slice(), [Some(l)] if (l - 0.492).abs() < 1e-9), "{file:?} shown as saved: {:?}", lengths(&s));
         let said = s.settle_recheck(true).join(" ");
@@ -2545,7 +2547,7 @@ fn a_blind_hole_whose_floor_fills_its_rim_is_a_pocket_of_the_flat() {
 fn a_saved_flange_on_the_half_no_longer_kept_says_it_came_out_differently() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("slot-halves.sc");
-    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-slot-equal-halves-0.62.0.sc")).unwrap();
+    std::fs::write(&path, std::fs::read(crate::tests::fixture("sheet-slot-equal-halves-0.62.0.sc")).unwrap()).unwrap();
     let mut s = Session::default();
     let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
     assert!(opened.to_string().contains("came out differently"), "{opened}");

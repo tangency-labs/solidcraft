@@ -15,7 +15,8 @@ pub fn install() {
     solidcraft_engine::cmd::install(&[("cam", solidcraft_engine_cam::COMMANDS)]);
 }
 
-/// Test binaries: [`install`] runs when the binary loads, before the test harness starts, so no
+/// Test binaries: [`install`] runs when the binary loads, before the test harness starts, and
+/// reused imports go to a temporary folder. So no
 /// test has to remember the call and a test that makes a session or looks a command up directly
 /// still sees every family. Only the `test-support` feature brings it in, and only
 /// `[dev-dependencies]` turn that on, so the programs we ship still panic at their first lookup
@@ -30,6 +31,11 @@ pub fn install() {
 mod install_at_load {
     extern "C" fn install_at_load() {
         super::install();
+        // Outside its own unit tests the engine keeps reused imports in the user's data folder. A
+        // test's go to a temporary one, unless whoever started the binary named a folder.
+        if std::env::var_os("SOLIDCRAFT_IMPORT_CACHE_DIR").is_none() {
+            solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-test-imports-{}", std::process::id())));
+        }
     }
 
     #[used]

@@ -1,0 +1,44 @@
+[package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
+name = "solidcraft-engine-sheet"
+description = "SolidCraft engine commands: the sheet metal family's tests, in a crate of their own so that an edit to one doesn't rebuild the engine's"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["solidcore"]
+# The tests that need solidcore's own bodies, as in the engine.
+solidcore = []
+
+# The engine's own dev-dependencies that reach the engine and the crates below it, with the same
+# features: `cargo test` for this crate then uses the engine `cargo test -p solidcraft-engine`
+# built instead of building it a second way.
+[dev-dependencies]
+solidcraft-engine = { workspace = true, features = ["default"] }
+# Every command family, installed when the test binary loads (src/lib.rs names the crate).
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }
+solidcraft-testkit = { workspace = true }
+solidcraft-derive = { workspace = true }
+craft-plugin = { workspace = true, features = ["test-support"] }
+solidcraft-profile = { workspace = true, features = ["enabled"] }
+solidcraft-io = { workspace = true, features = ["dxf-legacy-baseline-tests", "test-support", "trust-unknown-source"] }
+solidcraft-sketch = { workspace = true, features = ["solver-profiling", "test-font-gate"] }
+solidcraft-feature-sheet-metal = { workspace = true }
+solidcraft-render = { workspace = true, features = ["test-support"] }
+solidcraft-doc = { workspace = true }
+solidcraft-geom = { workspace = true }
+solidcraft-kernel = { workspace = true }
+cad-values = { workspace = true }
+cad-geom = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+zip = { workspace = true }
+tempfile = "3.27"
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]
+craft-plugin-wasm = { workspace = true, features = ["test-support"] }
