@@ -190,10 +190,6 @@ separate copy at `vendor/egui-wgpu` before egui was vendored as a whole):
   eframe's painter hands the frame to (`crates/ui-kit/src/blur_native.rs`). Our own runner's
   painter (`crates/window-gpu`) has the same hook without a patch; this one goes when the app
   runs there by default.
-- `src/renderer.rs`: `Callback::downcast_ref` (and `CallbackTrait: Any`). A rounded card clips the
-  view's tile and product-highlight pictures by wrapping their callbacks in one that delegates to
-  them (`crates/viewport-egui/src/rounded.rs`), and tests count the kinds of paint callbacks a
-  frame emitted (`crates/ui-egui/src/gpu.rs`). egui-wgpu keeps a callback's contents private.
 
 ## winit 0.30.13 (Apache-2.0, © The winit contributors, https://github.com/rust-windowing/winit)
 
@@ -350,6 +346,16 @@ SolidCraft changes:
   `with_active(false)` takes no focus when it is first shown, as on Windows. winit focused it, and
   the main window's focus loss cancelled the drag that takes a panel out of it.
 
+- `src/platform_impl/windows/dpi.rs` (`hwnd_dpi`), `src/platform_impl/windows/event_loop.rs`
+  (`WM_DISPLAYCHANGE`, `WM_SIZE`, `sync_scale_factor`): `hwnd_dpi` checks `GetDpiForWindow` and
+  `GetDpiForMonitor` before acquiring a GDI DC, releases any DC with `ReleaseDC`, and falls back to
+  `BASE_DPI` instead of panicking when `GetDC` returns null. `event_loop.rs` reconciles the cached
+  `window_state.scale_factor` against live `hwnd_dpi` on `WM_DISPLAYCHANGE` and non-minimized
+  `WM_SIZE`, emitting `ScaleFactorChanged` when it changed without forcing a `SetWindowPos` resize
+  unless the callback explicitly requests a new non-zero size through `inner_size_writer`.
+  Tests: `reconciled_scale_factor_detects_valid_changes_only`,
+  `hwnd_dpi_null_window_falls_back_to_base_dpi_without_panicking`, and
+  `explicit_inner_size_request_applies_only_non_zero_changes`.
 - `src/platform_impl/windows/event_loop.rs` (`WM_NCCALCSIZE`, `maximized_nccalcsize_monitor`): when
   a maximized undecorated window's `MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONULL)`
   returns null (for example during transient monitor disconnects or off-screen restores), fall back
