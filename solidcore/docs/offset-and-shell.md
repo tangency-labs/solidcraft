@@ -606,7 +606,9 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   `a_tube_joined_to_a_flared_loft_shells_open_at_both_ends`, `solidcore-ops/src/offset/tests.rs`).
   It is straight where a proved bound puts the whole segment on the face's extended surface and,
   within the edges' tolerance, on the holding face too. Where it lies on the face and no section
-  through both ends is found it is taken as well, and the result is judged with it. Lying on the
+  through both ends is found it is taken as well, and the result is judged with it. A section in
+  a segment's place is made to a quarter of the edges' tolerance, not of the gap's, ten times
+  wider: its ends are corners of the face, which the merge matches with the other faces'. Lying on the
   face alone is not enough to skip the section: a segment always lies on a plane, and where a
   block's plane meets
   a loft's curved wall at an opened four-face corner it stood 0.003 off the section the wall
