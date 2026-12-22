@@ -22,7 +22,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
@@ -204,12 +204,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
                 .collect())
         })
         .collect::<Result<_>>()?;
-    let mut count: HashMap<usize, usize> = HashMap::new();
-    for list in &around {
-        for (i, _) in list {
-            *count.entry(*i).or_default() += 1;
-        }
-    }
+    let count = edges_beside(around.iter().flatten().map(|(i, _)| *i));
     let surfaces: Vec<Option<ExactSurface>> = rec.faces.iter().map(|f| ExactSurface::new(f.parameters()).ok()).collect();
     let normal = |face: usize, p: Vec3| normal_at(surfaces.get(face)?.as_ref()?, body.face_forward(face), p);
     // The face each edge takes its directions from: the picked face where it borders the edge,
@@ -221,7 +216,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
             .iter()
             .map(|list| {
                 (0..list.len()).max_by(|a, b| {
-                    let key = |k: &usize| list.get(*k).map(|(i, _)| (count.get(i).copied().unwrap_or(0), std::cmp::Reverse(*i)));
+                    let key = |k: &usize| list.get(*k).map(|(i, _)| preference(&count, *i));
                     key(a).cmp(&key(b))
                 })
             })
@@ -577,6 +572,41 @@ fn hpoints(c: &CurveN<4>) -> Vec<HPoint> {
 /// A point of an edge with the rulings read there: the point, the edge's unit tangent (chain
 /// direction), the face's normal and the unit ruling.
 type Reading = (Vec3, Vec3, Vec3, Vec3);
+
+/// How many edges of a chain each face lies beside, from the faces of all their uses.
+fn edges_beside(faces: impl Iterator<Item = usize>) -> HashMap<usize, usize> {
+    let mut count = HashMap::new();
+    for f in faces {
+        *count.entry(f).or_default() += 1;
+    }
+    count
+}
+
+/// How an edge with no picked face beside its chain ranks the faces beside it, the greatest taken:
+/// by how many of the chain's edges each lies beside (`count`), the lower-numbered on a tie.
+fn preference(count: &HashMap<usize, usize>, face: usize) -> (usize, std::cmp::Reverse<usize>) {
+    (count.get(&face).copied().unwrap_or(0), std::cmp::Reverse(face))
+}
+
+/// Where the picked `edges` of `rec` don't settle the face their strip takes its directions from
+/// with none given: an edge between two faces beside equally many of them, the face taken
+/// ([`preference`]: by its number alone) and the other. Each pair of faces once, with its first
+/// edge.
+pub(crate) fn unsettled_faces(rec: &Brep, edges: &BTreeSet<usize>) -> Vec<(usize, usize, usize)> {
+    let beside = |e: usize| rec.edges.get(e).into_iter().flat_map(|edge| edge.uses.iter().map(|u| u.face as usize));
+    let count = edges_beside(edges.iter().flat_map(|&e| beside(e)));
+    let mut out: Vec<(usize, usize, usize)> = Vec::new();
+    for &e in edges {
+        let Some(taken) = beside(e).max_by_key(|f| preference(&count, *f)) else { continue };
+        let tied = |f: &usize| *f != taken && count.get(f) == count.get(&taken);
+        if let Some(other) = beside(e).filter(tied).max_by_key(|f| preference(&count, *f))
+            && !out.iter().any(|(_, t, o)| (*t, *o) == (taken, other))
+        {
+            out.push((e, taken, other));
+        }
+    }
+    out
+}
 
 /// How the rulings are read along one chain edge: its NURBS, the face beside it (its surface,
 /// whether it is used along its natural normal, whether it lies left of the edge) and the field.

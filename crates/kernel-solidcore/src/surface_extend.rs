@@ -254,6 +254,9 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
                 reference_face(body, &record, &edges, opts.face)?;
                 let strip = law_between(body, at, &record, &edges, opts)?;
                 notes.push(ExtendNote::StandsAlone);
+                if opts.face.is_none() {
+                    notes.extend(face_taken(body, &record, &edges)?);
+                }
                 return Ok(alone(strip));
             }
             // The usual refusal: edges of holes.
@@ -2789,6 +2792,29 @@ fn reference_face(body: &Body, record: &brep::Brep, edges: &BTreeSet<usize>, fac
     Ok(())
 }
 
+/// How far from a face's edges, as a share of the body's size, a point naming it is kept
+/// ([`face_taken`]).
+const NAMING_CLEARANCE: f64 = 0.05;
+
+/// What is said of a law extension off `edges` between two faces with no reference face given,
+/// where the edges don't settle it ([`crate::surface_ruled::unsettled_faces`]): the face taken and
+/// the other, each by a point on it near the edge and clear of the face's own edges, so picking
+/// there finds that face.
+fn face_taken(body: &Body, record: &brep::Brep, edges: &BTreeSet<usize>) -> Result<Vec<ExtendNote>> {
+    let reach = NAMING_CLEARANCE * body.size();
+    crate::surface_ruled::unsettled_faces(record, edges)
+        .into_iter()
+        .map(|(edge, taken, other)| {
+            let near = edge_middle(record, edge)?;
+            let point = |face: usize| match body.face_point_clear_of_edges(face, near, reach)? {
+                Some(p) => Ok(p),
+                None => crate::surface_untrim::face_point(body, face),
+            };
+            Ok(ExtendNote::ReferenceFaceTaken { taken: point(taken)?, other: point(other)? })
+        })
+        .collect()
+}
+
 /// The law extension off `edges` (of `record`, picked by `at`) between two faces: the strip
 /// alone, its history over `[body]`, which is left as it is. By a distance, or up to a plane, a
 /// face or sketch curves as [`law_up_to`] cuts a boundary strip; never sewn, since every picked
@@ -4995,6 +5021,50 @@ mod tests {
         for x in [0.0, 20.0] {
             assert!(has_vertex(&out, Vec3::new(x, 20.0 + s, 20.0 + c), 1e-6), "back reference, x = {x}");
         }
+    }
+
+    /// One edge between two faces, no reference face given: the strip is the one that leaves the
+    /// face the note names first, and `face` at the note's other point gives the other one. The
+    /// box's top back edge at 30°, 10 mm: off the top its far edge is at y = 20 + 10 cos 30°,
+    /// z = 25; off the back at y = 25, z = 20 + 10 cos 30°. Either way 200 mm². Given a face,
+    /// nothing is said of it; nor where the two top edges at a corner settle on the top. A
+    /// cylinder's rim, between its top and its wall, says so too, its points on the two faces.
+    #[test]
+    fn a_law_strip_with_no_reference_face_says_which_it_took() {
+        let b = cube20();
+        let at = [Vec3::new(10.0, 20.0, 20.0)];
+        let c = 10.0 * 30f64.to_radians().det_cos();
+        let (top, back) = (Vec3::new(20.0, 20.0 + c, 25.0), Vec3::new(20.0, 25.0, 20.0 + c));
+        let taken_and_other = |notes: &[ExtendNote]| match notes {
+            [ExtendNote::StandsAlone, ExtendNote::ReferenceFaceTaken { taken, other }] => (*taken, *other),
+            n => panic!("{n:?}"),
+        };
+        let (out, notes) = extend_surface_noted(&b, &at, &law(30.0, ExtendLimit::Distance(10.0))).unwrap();
+        let (taken, other) = taken_and_other(&notes);
+        let on_top = |p: Vec3| (p.z - 20.0).abs() < 1e-9 && p.y < 19.0 && p.x > 1.0 && p.x < 19.0;
+        let on_back = |p: Vec3| (p.y - 20.0).abs() < 1e-9 && p.z < 19.0 && p.x > 1.0 && p.x < 19.0;
+        assert!((on_top(taken) && on_back(other)) || (on_back(taken) && on_top(other)), "{taken} {other}");
+        let corner = |p: Vec3| if on_top(p) { top } else { back };
+        assert!(rel(area(&out), 200.0) < 1e-9, "{}", area(&out));
+        assert!(has_vertex(&out, corner(taken), 1e-6), "the strip leaves the face named: {taken}");
+        for p in [taken, other] {
+            let (out, notes) = extend_surface_noted(&b, &at, &law_from(30.0, ExtendLimit::Distance(10.0), Some(p))).unwrap();
+            assert_eq!(notes, vec![ExtendNote::StandsAlone]);
+            assert!(has_vertex(&out, corner(p), 1e-6), "the face at {p}");
+        }
+        let two = [Vec3::new(10.0, 20.0, 20.0), Vec3::new(20.0, 10.0, 20.0)];
+        let (_, notes) = extend_surface_noted(&b, &two, &law(0.0, ExtendLimit::Distance(10.0))).unwrap();
+        assert_eq!(notes, vec![ExtendNote::StandsAlone]);
+        // Up to a plane it is said too.
+        let to = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 26.0), Vec3::new(0.0, 1.0, 1.0)).unwrap());
+        let (_, notes) = extend_surface_noted(&b, &at, &law(30.0, ExtendLimit::UpTo(&to))).unwrap();
+        taken_and_other(&notes);
+        let can = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+        let (_, notes) = extend_surface_noted(&can, &[Vec3::new(10.0, 0.0, 20.0)], &law(0.0, ExtendLimit::Distance(5.0))).unwrap();
+        let (taken, other) = taken_and_other(&notes);
+        let on_wall = |p: Vec3| (p.x.hypot(p.y) - 10.0).abs() < 1e-6 && p.z < 19.5;
+        let on_disc = |p: Vec3| (p.z - 20.0).abs() < 1e-9 && p.x.hypot(p.y) < 9.5;
+        assert!((on_wall(taken) && on_disc(other)) || (on_disc(taken) && on_wall(other)), "{taken} {other}");
     }
 
     /// The box's two top edges at its corner (20, 20, 20), tangent (0°), 10 mm, no reference

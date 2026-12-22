@@ -239,6 +239,16 @@ pub enum ExtendNote {
     /// is the strip alone, a new surface body whose faces are made from those edges, and the body
     /// extended is left as it is (#35407).
     StandsAlone,
+    /// Said beside [`ExtendNote::StandsAlone`]: no reference face was given ([`ExtendOptions::face`])
+    /// and the picked edges don't settle it, two faces lying beside equally many of them (one
+    /// picked edge's always do). The strip leaves the one, its angle measured from it; the other
+    /// would turn it another way.
+    ReferenceFaceTaken {
+        /// A point on the face taken, clear of its edges, in the body's frame.
+        taken: Vec3,
+        /// A point on the other face, clear of its edges: what `face` takes to use it instead.
+        other: Vec3,
+    },
 }
 
 // Copied as references are, whatever `B` is (a derive would ask `B: Copy`).

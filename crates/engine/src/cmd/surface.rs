@@ -75,7 +75,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_extend")
         .contract(&SURFACE_EXTEND_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("body: surface name (law, off edges between two faces: any body); edges: [[x,y,z]] (points on boundary edges to push out; law: or on edges between two faces); distance: expr (unless up_to; ignored with one: a strip's end edge at a base's corner whose next edge carries another strip grows by it alone, its side running on free past the corner, out of the faces round it); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued flat, tangent to its surface across the edge, G1: straight along the tangent there, never bending) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface; off edges between two faces, a solid's edges or a sheet's seams, the strip alone is a new surface body (`body_name`) and the body is left as it is: by a distance or up to a plane or a face, not up to a whole body; boundary edges and edges between two faces are not picked together); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; between -90 and 90 deg, both included: 90 deg is perpendicular to the surface, on the side the face's normal points to, -90 deg on the other); face?: [x,y,z] (law only: a point on the face beside the edges that the strip leaves, away from it, and whose surface the angle is measured from; it matters for edges between two faces; default the face beside the most picked edges, as surface.ruled takes it); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim) | \"each_other\" (extend two faces at each other: `edges` picks exactly two edges, the end edge of each of two faces at a corner they share, as two law strips off a base's two edges at its corner; each face is continued in its own surface past its edge (natural, tangent or curvature, not law) until it reaches the other's surface, both are cut where they meet and sewn there: the joint runs from the corner up to the shorter face's top, and the taller keeps its part above that; refused, with the reason, when the two don't meet past their end edges within 4 times the body's size, when the meeting would cut into either face, when a face's side at either end of its end edge would run across or along a face round it, or when a face beside a side would have to grow too; `distance` and `neighbours` are not used); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
+        .params(concat!("body: surface name (law, off edges between two faces: any body); edges: [[x,y,z]] (points on boundary edges to push out; law: or on edges between two faces); distance: expr (unless up_to; ignored with one: a strip's end edge at a base's corner whose next edge carries another strip grows by it alone, its side running on free past the corner, out of the faces round it); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued flat, tangent to its surface across the edge, G1: straight along the tangent there, never bending) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface; off edges between two faces, a solid's edges or a sheet's seams, the strip alone is a new surface body (`body_name`) and the body is left as it is: by a distance or up to a plane or a face, not up to a whole body; boundary edges and edges between two faces are not picked together); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; between -90 and 90 deg, both included: 90 deg is perpendicular to the surface, on the side the face's normal points to, -90 deg on the other); face?: [x,y,z] (law only: a point on the face beside the edges that the strip leaves, away from it, and whose surface the angle is measured from; it matters for edges between two faces; default the face beside the most picked edges, as surface.ruled takes it; where two faces tie, as a single edge's do, the feature's warning says which was taken and gives a point on the other); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim) | \"each_other\" (extend two faces at each other: `edges` picks exactly two edges, the end edge of each of two faces at a corner they share, as two law strips off a base's two edges at its corner; each face is continued in its own surface past its edge (natural, tangent or curvature, not law) until it reaches the other's surface, both are cut where they meet and sewn there: the joint runs from the corner up to the shorter face's top, and the taller keeps its part above that; refused, with the reason, when the two don't meet past their end edges within 4 times the body's size, when the meeting would cut into either face, when a face's side at either end of its end edge would run across or along a face round it, or when a face beside a side would have to grow too; `distance` and `neighbours` are not used); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.trim", "Trim", crate::checked!("surface.trim", trim)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_trim")
@@ -6074,6 +6074,48 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("beside the picked edges"), "{e}");
+    }
+
+    /// A law strip off one edge of the box with no `face`: the feature warns which face it left and
+    /// names a point on the other, which, given as `face`, builds the other strip, unwarned. At
+    /// 30°, 10 mm, off the top the box is y to 20 + 10 cos 30° and z to 25, off the back the two
+    /// swapped. Two top edges settle on the top: no warning.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn extend_law_off_one_edge_warns_which_face_it_took() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"}));
+        let warned = |s: &Session, made: &Value| s.model.result(made["feature"].as_u64().unwrap()).unwrap().warning.clone();
+        let far = |s: &Session, name: &str| {
+            let (a, b) = own_area_and_box(s, name);
+            assert!((a - 200.0).abs() < 1e-9, "{a}");
+            (b.max.y, b.max.z)
+        };
+        let made = run(
+            &mut s,
+            "surface.extend",
+            json!({"body": "Box", "edges": [[10, 20, 20]], "mode": "law", "angle": "30 deg", "distance": 10, "body_name": "One"}),
+        );
+        let said = warned(&s, &made).expect("a warning");
+        assert!(said.contains("between two faces of `Box`") && !said.contains("own coordinates"), "{said}");
+        let (_, other) = said.split_once("such as ").expect("the other face's point");
+        let other: Value = serde_json::from_str(other.trim_end_matches('.')).unwrap();
+        let made = run(
+            &mut s,
+            "surface.extend",
+            json!({"body": "Box", "edges": [[10, 20, 20]], "mode": "law", "angle": "30 deg", "distance": 10, "face": other, "body_name": "Other"}),
+        );
+        assert_eq!(warned(&s, &made), None);
+        let (one, two) = (far(&s, "One"), far(&s, "Other"));
+        let c = 20.0 + 10.0 * 30f64.to_radians().det_cos();
+        let is = |p: (f64, f64), y: f64, z: f64| (p.0 - y).abs() < 1e-9 && (p.1 - z).abs() < 1e-9;
+        assert!((is(one, c, 25.0) && is(two, 25.0, c)) || (is(one, 25.0, c) && is(two, c, 25.0)), "{one:?} {two:?}");
+        let made = run(
+            &mut s,
+            "surface.extend",
+            json!({"body": "Box", "edges": [[10, 20, 20], [20, 10, 20]], "mode": "law", "distance": 10, "body_name": "Corner"}),
+        );
+        assert_eq!(warned(&s, &made), None);
     }
 
     /// #35407, the issue's case 2: the polyline (0, 0) → (20, 0) → (20, 20) extruded 20 is one

@@ -633,6 +633,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         "not supported yet: a law strip off edges between two faces of a body placed apart from this feature's component".into(),
                     ));
                 }
+                // Never silent: which face the strip leaves, where the picks don't settle it.
+                for said in notes.iter().filter_map(|n| face_taken(n, body, f.component != 0)) {
+                    append_warning(warning, said);
+                }
                 let made = Traced::step(out, &[&mb.traced()]);
                 let name = new_name(st, f, 0);
                 st.bodies.push(ModelBody::traced_new(name, made, f.id));
@@ -2641,6 +2645,20 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
 fn tangent_bends(n: &kernel::ExtendNote) -> Option<String> {
     match n {
         kernel::ExtendNote::TangentFollowsSurface => Some(format!("Surface Extend: {}.", kernel::TANGENT_FOLLOWS_THE_SURFACE)),
+        _ => None,
+    }
+}
+
+/// What a Surface Extend says of a law strip off an edge between two faces of `body` with no
+/// reference face given ([`kernel::ExtendNote::ReferenceFaceTaken`]): the face it leaves and how
+/// to use the other, each by a point on it, in the body's own frame: the design's, but for a body
+/// `in_part` (a component other than the root), of which it says so. Nothing of another note.
+fn face_taken(n: &kernel::ExtendNote, body: &str, in_part: bool) -> Option<String> {
+    match n {
+        kernel::ExtendNote::ReferenceFaceTaken { taken, other } => Some(format!(
+            "Surface Extend: the picked edges lie between two faces of `{body}`, and the strip leaves the one at {taken}, its angle measured from that face. To use the other face, set `face` to a point on it, such as {other}{}.",
+            if in_part { " (points in the part's own coordinates)" } else { "" }
+        )),
         _ => None,
     }
 }
