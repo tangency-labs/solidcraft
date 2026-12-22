@@ -392,6 +392,10 @@ fn kept(k: &Kernel, nb: &Use, before: bool, at: Point3, t: f64, tol: f64) -> Res
 /// times the distance or more before it met the moved edge.
 const SMOOTH: f64 = 1.0 / super::REACH;
 
+/// The cosine of that angle within which an edge that leaves the line of the picked one by no
+/// more than the tolerance runs straight on along it ([`bends_along`]).
+const STRAIGHT_ON: f64 = 1e-6;
+
 /// How many pieces each span of a curve is looked at in ([`turns_back`]).
 const PIECES_PER_SPAN: usize = 4;
 
@@ -412,41 +416,33 @@ impl Met {
     }
 }
 
-/// Whether the neighbour `nb` (the edge `before` the picked one in the loop, or the one after)
-/// leaves the vertex `v` they share against the way the picked edge moves there, `step`: the moved
-/// edge then runs on past the corner on the side the neighbour is not on, and does not meet it.
-/// At a smooth corner a neighbour that bends the way the edge moves is met; any other never is.
-///
-/// # Errors
-///
-/// `Unsupported` for a smooth neighbour that is never met.
-fn leaves_against(
+/// Which way the neighbour `nb`, which the picked edge runs on smoothly into at the vertex `v`
+/// they share, bends between there and its parameter `to`: `Some(true)` the way the picked edge
+/// moves, `step`, `Some(false)` away from it. The first of a few points of it, nearest `v` first,
+/// off the line across `step` by more than the tolerance says; where none is (the start of a
+/// round, split off short), the way it runs at `to`. `None` for one that runs straight on.
+fn bends_along(
     k: &Kernel,
     nb: &Use,
     before: bool,
-    v: Point3,
-    step: Vec3,
+    to: f64,
+    (v, step): (Point3, Vec3),
     tol: f64,
-) -> Result<bool> {
-    let leaving = if before {
-        -nb.direction(k, true)?
-    } else {
-        nb.direction(k, false)?
-    };
-    let along = leaving.dot(step);
-    if along.abs() > SMOOTH {
-        return Ok(along < 0.0);
-    }
-    for s in [0.25, 0.5, 0.75, 1.0] {
-        let s = if nb.same == before { 1.0 - s } else { s };
-        let p = nb.curve.evaluate_point(k, nb.interval.evaluate(s))?;
-        if (p - v).dot(step) > tol {
-            return Ok(false);
+) -> Result<Option<bool>> {
+    let from = shared_end(nb, before);
+    for s in [0.0625, 0.125, 0.25, 0.5, 0.75, 1.0] {
+        let p = nb.curve.evaluate_point(k, from + (to - from) * s)?;
+        let off = (p - v).dot(step);
+        if off.abs() > tol {
+            return Ok(Some(off > 0.0));
         }
     }
-    Err(unsupported(
-        "it runs on smoothly into the edge next to it, which never meets the moved edge",
-    ))
+    let at_end = nb.curve.evaluate(k, to, 1, to > from, true)?;
+    let along = at_end
+        .get(1)
+        .and_then(|d| (*d * (to - from).signum()).unitize().ok())
+        .map_or(0.0, |d| d.dot(step));
+    Ok((along.abs() > STRAIGHT_ON).then_some(along > 0.0))
 }
 
 /// The unit direction from `w` to the nearest of the moved edge `moved` and the piece it is
@@ -517,8 +513,8 @@ fn turns_back(k: &Kernel, u: &Use, w: Point3, step: Vec3, tol: f64) -> Result<bo
 /// first), `before` it or after. `step` is the unit direction the edge leaves `v` along in the
 /// surface: far round a curved face the chord to its end points elsewhere. Each corner the walk
 /// reaches is judged as the picked edge's own is: an edge that leaves it away from the move is an
-/// inner corner's ([`leaves_against`]); one the moved edge meets is cut there; one passed (shorter
-/// than the distance: a chamfer, a round at the corner, a groove's side) goes. `None` where it
+/// inner corner's; one the moved edge meets is cut there; one passed (shorter than the distance:
+/// a chamfer, a round at the corner, a groove's side) goes. `None` where it
 /// meets none, or passes an edge that itself turns back (a groove's round bottom: a far side,
 /// which the edge can be pulled back up to). `carry` makes the piece the moved edge is carried on
 /// by. A corner past a short edge is read by the chord to the moved edge ([`way_to`]), so past
@@ -540,22 +536,33 @@ fn side_met(
         round.iter().enumerate().collect()
     };
     for (passed, (i, u)) in walk.into_iter().enumerate() {
-        let against = if passed == 0 {
-            leaves_against(k, u, before, v, step, tol)?
+        // the corner the walk reaches it at, the way it leaves it, and the way the edge moves
+        let (w, leaving) = if before {
+            (u.end(k)?, -u.direction(k, true)?)
         } else {
-            // the corner the walk reaches it at, the way it leaves it, and the way the edge moves
-            let (w, leaving) = if before {
-                (u.end(k)?, -u.direction(k, true)?)
-            } else {
-                (u.start(k)?, u.direction(k, false)?)
-            };
-            way_to(k, moved, carried.as_ref(), w, tol)?
-                .is_some_and(|step| leaving.dot(step) < -SMOOTH)
+            (u.start(k)?, u.direction(k, false)?)
         };
-        if against {
+        let way = if passed == 0 {
+            Some(step)
+        } else {
+            way_to(k, moved, carried.as_ref(), w, tol)?
+        };
+        let along = way.map_or(0.0, |step| leaving.dot(step));
+        if along < -SMOOTH {
             return Ok(Some(Met::Inner(i)));
         }
         let found = cut(k, u, before, moved, (end, end_t), &mut carried, &carry, tol)?;
+        // a neighbour the picked edge runs on smoothly into is met, or passed, only where it
+        // bends the way the edge moves: up to the cut, or all of it
+        if passed == 0 && along <= SMOOTH {
+            let far = shared_end(u, !before);
+            let to = found.as_ref().map_or(far, |c| c.on_neighbour);
+            if bends_along(k, u, before, to, (v, step), tol)? != Some(true) {
+                return Err(unsupported(
+                    "it runs on smoothly into the edge next to it, which never meets the moved edge",
+                ));
+            }
+        }
         if let Some(c) = found {
             return Ok(Some(Met::Cut(i, Box::new(c))));
         }

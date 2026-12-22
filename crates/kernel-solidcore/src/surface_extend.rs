@@ -1550,18 +1550,24 @@ fn pulled_back(body: &Body, record: &brep::Brep, at: &[Vec3], distance: f64, mod
         [p] => Some(*p),
         _ => None,
     };
-    let sheet = sheet.shrink_sheet(&points, reach, distance).map_err(|e| {
-        // Which of several edges is not supported: the first that is refused so alone.
-        let at = match &e {
-            solidcraft_smlib::Error::Unported(_) if one.is_none() => middles
-                .iter()
-                .zip(&points)
-                .find(|(_, p)| matches!(sheet.shrink_sheet(&[**p], reach, distance), Err(solidcraft_smlib::Error::Unported(_))))
-                .map(|(m, _)| *m),
-            _ => one,
-        };
-        pull_back_error(e, at, distance)
-    })?;
+    let sheet = match sheet.shrink_sheet(&points, reach, distance) {
+        Ok(out) => out,
+        Err(e) => {
+            // Which of several edges is not supported: the first that is refused so alone. Work
+            // stopped while asking is a stop, not that refusal.
+            let at = match &e {
+                solidcraft_smlib::Error::Unported(_) if one.is_none() => {
+                    first_refused(&middles, |p| match sheet.shrink_sheet(&[[p.x, p.y, p.z]], reach, distance) {
+                        Err(solidcraft_smlib::Error::Unported(_)) => Ok(true),
+                        Err(e) if crate::smlib_stopped(&e) => Err(failed("extend", e)),
+                        _ => Ok(false),
+                    })?
+                }
+                _ => one,
+            };
+            return Err(pull_back_error(e, at, distance));
+        }
+    };
     let (out, order) = body_from_smlib_ordered(&sheet)?;
     let history = match (ob, order) {
         (Some(ob), Some(or)) => sheet.history().map_err(|e| failed("history", e))?.history(&[ob], &or).ok().map(|mut h| {
@@ -3084,6 +3090,16 @@ fn keeps_far_edge(body: &Body, long: &Body, faces: &BTreeSet<usize>, cut: &Body,
     Ok(false)
 }
 
+/// The first of `points` that `refused` answers yes for; its error ends the search.
+fn first_refused(points: &[Vec3], refused: impl Fn(Vec3) -> Result<bool>) -> Result<Option<Vec3>> {
+    for p in points {
+        if refused(*p)? {
+            return Ok(Some(*p));
+        }
+    }
+    Ok(None)
+}
+
 fn failed(what: &str, e: impl crate::Cause) -> KernelError {
     crate::smlib_error(format!("SMLib extend: {what}"), e)
 }
@@ -3849,6 +3865,17 @@ mod tests {
         let bb = measure(&out).unwrap().bbox;
         assert!((bb.min.x + 5.0 / run).abs() < 1e-6 && (bb.min.z + 0.375 * 5.0 / run).abs() < 1e-6, "flat: {bb:?}");
         assert!(rel(area(&out), area(&cut) + 50.0) < 1e-4, "{} vs {} + 50", area(&out), area(&cut)); // (measured on meshes)
+    }
+
+    /// Asking which of several edges is refused: the first that is; none where none is alone; and
+    /// work stopped while asking ends the search as a stop, not as the refusal.
+    #[test]
+    fn the_search_for_the_refused_edge_stops_when_the_work_does() {
+        let points = [1.0, 2.0, 3.0].map(|x| Vec3::new(x, 0.0, 0.0));
+        assert_eq!(first_refused(&points, |p| Ok(p.x > 1.5)).unwrap(), Some(points[1]));
+        assert_eq!(first_refused(&points, |_| Ok(false)).unwrap(), None);
+        let e = first_refused(&points, |p| if p.x < 1.5 { Ok(false) } else { Err(KernelError::Stopped("extend".into())) }).unwrap_err();
+        assert!(matches!(e, KernelError::Stopped(_)), "{e:?}");
     }
 
     /// The floor of #30988, 0…20 × 0…20 in z = 0.

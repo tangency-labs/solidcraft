@@ -925,6 +925,64 @@ fn a_side_pulled_back_into_and_past_a_round_is_cut() {
     assert!((a - 300.0).abs() < 1e-8, "{a}");
 }
 
+/// That round split in two arcs, at half way and a twentieth of a degree from either end (a piece
+/// that leaves the side's line by less than the tolerance): cut and passed just as the whole one.
+#[test]
+fn a_side_pulled_back_into_and_past_a_split_round_is_cut() {
+    let mut k = Kernel::default();
+    for at in [0.05, 45.0, 89.95] {
+        let outline = [
+            flat([0.0, 0.0], [20.0, 0.0]),
+            flat([20.0, 0.0], [20.0, 18.0]),
+            arc(18.0, 18.0, 2.0, 0.0, at),
+            arc(18.0, 18.0, 2.0, at, 90.0),
+            flat([18.0, 20.0], [0.0, 20.0]),
+            flat([0.0, 20.0], [0.0, 0.0]),
+        ];
+        let s = sheet_of(&mut k, &outline);
+        assert_eq!(s.0.edge_list().len(), 6, "split at {at}");
+        let a = left_by(&mut k, &s, [20.0, 9.0], 1.0);
+        let want = 396.0 + PI - (18.0 + 2.0 * PI / 3.0 - 0.5 * 3.0_f64.sqrt());
+        assert!((a - want).abs() < 1e-7, "split at {at}: {a} not {want}");
+        let a = left_by(&mut k, &s, [20.0, 9.0], 5.0);
+        assert!((a - 300.0).abs() < 1e-7, "split at {at}: {a}");
+    }
+}
+
+/// The edge y = 10 (x 20 to 10) runs smoothly into (10 - 10t, 10 - 2t^2 + 10t^3), which dips to
+/// 0.012 below y = 10 and then rises to (0, 18): 100 + 100 + 10 (10/4 - 2/3). Pulled back 0.01 it
+/// meets the dip at t = 0.1, (9, 9.99), and takes 0.1 + 10 (0.001 + 0.001/4 - 0.002/3) away;
+/// by 0.1 it passes under the dip, 0.01185 deep (at t = 2/15): too far.
+#[test]
+fn a_smooth_neighbour_met_in_a_shallow_dip_is_cut_there() {
+    let mut k = Kernel::default();
+    let dip = [
+        [10.0, 10.0],
+        [20.0 / 3.0, 10.0],
+        [10.0 / 3.0, 28.0 / 3.0],
+        [0.0, 18.0],
+    ]
+    .map(|q| Point3::new(q[0], q[1], 0.0));
+    let outline = [
+        flat([0.0, 0.0], [20.0, 0.0]),
+        flat([20.0, 0.0], [20.0, 10.0]),
+        flat([20.0, 10.0], [10.0, 10.0]),
+        Curve::from(crate::primitive::api_curves::create_curve(&dip).unwrap()),
+        flat([0.0, 18.0], [0.0, 0.0]),
+    ];
+    let s = sheet_of(&mut k, &outline);
+    let a = left_by(&mut k, &s, [15.0, 10.0], 0.01);
+    let want = 200.0 + 55.0 / 3.0 - (0.1 + 10.0 * (0.001 + 0.001 / 4.0 - 0.002 / 3.0));
+    assert!((a - want).abs() < 1e-6, "{a} not {want}");
+    let e = edge_at(&k, &s.0, [15.0, 10.0, 0.0]);
+    match shrink_trim(&mut k, &s.0, s.1, &[e], 0.1) {
+        Err(SolidError::ExtendRefused {
+            distance: Some(l), ..
+        }) => assert!(l < 0.011_853 && l > 0.0118, "{l}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// An inner corner on a curved face: the half cylinder with its quarter past (0, 10) above z = 7
 /// missing toward (10, 0), an L round it. Its arc z = 7 ends at the inner corner (0, 10, 7), where
 /// the ruling up leaves away from the move: refused.
