@@ -37,7 +37,7 @@ mod pierce;
 pub use pierce::pierced_curve;
 
 /// Sketch definitions read by one link, including the two sides of an intersection.
-pub(crate) fn source_sketches(source: &LinkSource) -> Result<std::collections::BTreeSet<u64>> {
+pub fn source_sketches(source: &LinkSource) -> Result<std::collections::BTreeSet<u64>> {
     let mut sketches = std::collections::BTreeSet::new();
     let mut pending = vec![(source, 0)];
     let mut work = 0;
@@ -1620,7 +1620,11 @@ fn projected_wires(
 /// picked one) met at the source is the face the source lies on, and the line goes on through it;
 /// the picked face met there is the projection's first hit, so a source just outside a wall keeps
 /// only that wall's curve. A line that runs in the source's plane has no start there: it is
-/// followed from outside the body, as when the source is out of reach.
+/// followed from outside the body, as when the source is out of reach. A curve that runs on past
+/// the face's outline seen along `toward` is cut where it turns there
+/// ([`crate::kernel::projection_folds`]) and each piece judged on its own, so the half of a line
+/// across a whole cylinder that lies behind it is not kept with the half in front. A curve whose
+/// turns cannot all be found is judged whole.
 fn first_hits(
     target: &crate::ModelBody,
     face: u32,
@@ -1633,7 +1637,32 @@ fn first_hits(
     let reach = 2.0 * mesh.bounds().diagonal().max(1e-9);
     let slack = 4.0 * target.display_tol();
     let mut kept = Vec::with_capacity(curves.len());
+    // A curve that runs on round the face, past its outline seen along the projection (a line
+    // across a whole cylinder, which SMLib gives as one circle), is one piece on the near side
+    // and one behind: each piece between the turns is judged on its own.
+    let mut pieces = Vec::with_capacity(curves.len());
     for (curve, interval) in curves {
+        // Turns that could not all be found leave the curve whole, judged by its middle as a
+        // curve that runs on past no outline is.
+        let folds = crate::kernel::projection_folds(&curve, interval, dir).unwrap_or_else(|why| {
+            log::debug!("Project to Surface: a projected curve is judged whole: {why}");
+            Vec::new()
+        });
+        if folds.is_empty() {
+            pieces.push((curve, interval));
+            continue;
+        }
+        let forward = interval[0] <= interval[1];
+        let mut cuts = Vec::with_capacity(folds.len() + 2);
+        cuts.push(interval[0].min(interval[1]));
+        cuts.extend(folds);
+        cuts.push(interval[0].max(interval[1]));
+        for w in cuts.windows(2) {
+            let &[a, b] = w else { continue };
+            pieces.push((curve.clone(), if forward { [a, b] } else { [b, a] }));
+        }
+    }
+    for (curve, interval) in pieces {
         let eval = solidcraft_kernel::record_eval().curve(&curve).map_err(|e| DocError::Invalid(format!("projected curve: {e}")))?;
         let mid = eval.point(0.5 * (interval[0] + interval[1])).ok_or_else(|| DocError::Invalid("projected curve: no middle point".into()))?;
         // How far the curve lies past the source along the projection; from outside the body when

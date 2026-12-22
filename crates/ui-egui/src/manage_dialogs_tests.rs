@@ -1744,6 +1744,108 @@ fn configuration_joint_suppression_columns_add_toggle_activate_and_remove() {
 }
 
 #[test]
+fn configuration_occurrence_suppression_targets_the_picked_copy() {
+    use solidcraft_engine::doc::config::Column;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width":1600,"height":1200}));
+    let part = h.app.run("component.create", json!({"name":"Support"})).unwrap();
+    let first = part["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let copy = h.app.run("occurrence.copy", json!({"component":part["component"],"translate":[20,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    // Two placements may share a display name. The picker and headers distinguish
+    // them by the same ids that the configuration retains.
+    for o in &mut h.app.session.doc_mut().occurrences {
+        o.name = "Support".into();
+    }
+    h.app.start("config.table");
+    h.frames(4);
+    for id in [copy, first] {
+        h.step(&json!({"click":{"handle":"dialog:menu:Add Column"}})).unwrap();
+        h.frames(2);
+        let pick = h.widget(&format!("Suppress occurrence Support (#{id})")).unwrap();
+        h.step(&json!({"click":pick})).unwrap();
+        h.frames(4);
+        assert!(scenario::rect_of(&format!("dialog:column:configuration_table:Suppress Occurrence: Support (#{id})")).is_some());
+    }
+    assert_eq!(h.app.session.doc.configs.columns, [Column::SuppressOccurrence(copy), Column::SuppressOccurrence(first)]);
+    h.app.run("config.row", json!({"name":"Single"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click":{"handle":format!("config:cell:Single:suppress_occurrence:{copy}")}})).unwrap();
+    h.frames(3);
+    assert_eq!(config_cell(&h, "Single", 0), "true");
+    assert_eq!(config_cell(&h, "Single", 1), "false");
+    h.step(&json!({"click":{"handle":"config:activate:Single"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.active_occurrences().map(|o| o.id).collect::<Vec<_>>(), [first]);
+    h.step(&json!({"click":{"handle":"config:activate:Default"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.active_occurrences().count(), 2);
+
+    let label = format!("Suppress Occurrence: Support (#{copy})");
+    let header = scenario::rect_of(&format!("dialog:column:configuration_table:{label}")).unwrap();
+    h.step(&json!({"move":[header.center().x,header.center().y]})).unwrap();
+    h.frames(2);
+    let remove = scenario::rect_of(&format!("dialog:button:{label}:×")).unwrap();
+    h.step(&json!({"click":[remove.center().x,remove.center().y]})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.configs.columns, [Column::SuppressOccurrence(first)]);
+}
+
+/// Two placements named `Support` are listed with their ids. A third whose own name reads like
+/// the label of one of them (`Support (#<its id>)`, as an imported assembly can name it) takes
+/// its id too: each entry of the Add Column menu names one placement. Before, two entries read
+/// the same.
+#[test]
+fn configuration_occurrence_labels_each_name_one_placement() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width":1600,"height":1200}));
+    let part = h.app.run("component.create", json!({"name":"Support"})).unwrap();
+    let first = part["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let copy = |h: &mut Harness| h.app.run("occurrence.copy", json!({"component":part["component"]})).unwrap()["occurrence"].as_u64().unwrap();
+    let (second, third) = (copy(&mut h), copy(&mut h));
+    for o in &mut h.app.session.doc_mut().occurrences {
+        o.name = if o.id == third { format!("Support (#{first})") } else { "Support".into() };
+    }
+    h.app.start("config.table");
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:menu:Add Column"}})).unwrap();
+    h.frames(2);
+    for label in [format!("Support (#{first})"), format!("Support (#{second})"), format!("Support (#{first}) (#{third})")] {
+        assert_eq!(h.widgets(&format!("Suppress occurrence {label}")).len(), 1, "{label}");
+    }
+}
+
+/// A projection of a part's sketch names the placement that sketch is drawn at: the part's first,
+/// and the second while a row suppresses the first. Before, it went on naming the suppressed
+/// placement, which the command refuses as no placement of the part.
+#[test]
+fn configuration_suppressed_placement_is_not_the_one_a_sketch_projection_names() {
+    let mut h = Harness::new();
+    let part = h.app.run("component.create", json!({"name":"Support"})).unwrap();
+    let first = part["occurrence"].as_u64().unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[0,0]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let copy = h.app.run("occurrence.copy", json!({"component":part["component"],"translate":[20,0,0]})).unwrap();
+    let second = copy["occurrence"].as_u64().unwrap();
+    h.app.run("config.configure", json!({"occurrences":[first]})).unwrap();
+    h.app.run("config.row", json!({"name":"Without first","values":{format!("suppress_occurrence:{first}"):true}})).unwrap();
+    let named = |h: &Harness| {
+        let mut params = json!({"refs":[{"sketch":"S","point":"p1"}]});
+        crate::sketch_tools::projection_paths(&h.app, &mut params);
+        params["refs"][0]["path"].clone()
+    };
+    assert_eq!(named(&h), json!([first]));
+    h.app.run("config.activate", json!({"row":"Without first"})).unwrap();
+    assert_eq!(named(&h), json!([second]));
+}
+
+#[test]
 fn configuration_folder_suppression_columns_add_toggle_activate_and_remove() {
     let mut h = fixture();
     h.app.run("solid.box", json!({"corner":[20,0,0],"length":10,"width":10,"height":10,"name":"ExtraBox"})).unwrap();

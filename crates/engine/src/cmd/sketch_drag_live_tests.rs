@@ -542,7 +542,7 @@ fn a_live_gesture_projects_a_face_sketchs_links_once() {
     assert_eq!(refresh_count::take(), 1);
 }
 
-/// Dragging a fit point translates its derivative handles without changing their tangent vectors.
+/// Dragging a fit point carries its derivative handles without changing their tangent vectors.
 #[test]
 fn fit_point_drag_preserves_each_spline_handle_vector() {
     let mut s = Session::default();
@@ -576,19 +576,41 @@ fn fit_point_drag_preserves_each_spline_handle_vector() {
         let after_vector = sk.points[handle].pos - sk.points[fit].pos;
         assert!(after_vector.dist(before_vector) < 1e-6, "a fit-point drag preserves each tangent vector");
     }
-    // Turning a handle does not change how a later fit-point drag carries its tangent vector.
+    // Turning a handle does not change how later fit-point drags carry tangent guides.
     let turned = sk.points[handles[3]].id.clone();
     let from = sk.points[handles[3]].pos;
     run(&mut s, "sketch.drag", json!({"entity": turned, "from": [from.x, from.y], "to": [from.x + 2.0, from.y + 3.0]}));
-    let turned_sketch = sketch_of(&s);
-    let before_vectors: Vec<_> =
-        pts.iter().zip(&handles).map(|(&fit, &handle)| turned_sketch.points[handle].pos - turned_sketch.points[fit].pos).collect();
-    run(&mut s, "sketch.drag", json!({"entity": name, "from": [11, 10], "to": [12, 11], "live": true}));
-    let sk = sketch_of(&s);
-    for ((&fit, &handle), before_vector) in pts.iter().zip(&handles).zip(&before_vectors) {
-        let after_vector = sk.points[handle].pos - sk.points[fit].pos;
-        assert!(after_vector.dist(*before_vector) < 1e-6, "a turned spline keeps each tangent vector");
+    // Each tangent guide as shown: its fit point, and its handle and mirrored ends from there.
+    let guides = |s: &Session| {
+        let sk = sketch_of(s);
+        let ci = sk.curve_index(&id).expect("the spline");
+        crate::view::spline_tangent_guides(&sk, ci).iter().map(|g| (g.fit, g.handle - g.fit, g.mirror - g.fit)).collect::<Vec<_>>()
+    };
+    // An interior fit point (two arms) live, then the end point with the turned handle (one arm).
+    for (k, by, live) in [(1, cad_values::Vec2::new(1.0, 1.0), true), (3, cad_values::Vec2::new(1.0, -2.0), false)] {
+        let before = guides(&s);
+        let (at, point) = (before[k].0, sketch_of(&s).points[pts[k]].id.clone());
+        let to = at + by;
+        run(&mut s, "sketch.drag", json!({"entity": point, "from": [at.x, at.y], "to": [to.x, to.y], "live": live}));
+        let after = guides(&s);
+        assert!(after[k].0.dist(to) < 1e-6, "the fit point follows the cursor: {:?}", after[k].0);
+        for (j, (b, a)) in before.iter().zip(&after).enumerate() {
+            assert!(a.1.dist(b.1) < 1e-6 && a.2.dist(b.2) < 1e-6, "fit point {j}'s guide keeps both arms after dragging {k}: {b:?} -> {a:?}");
+            if j != k {
+                assert!(a.0.dist(b.0) < 1e-6, "fit point {j} stays where it is");
+            }
+        }
     }
+    // A fit point on a fixed line, dragged off it, slides along the line: its handle goes along.
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0]], "ids": ["rail"], "infer": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["rail.start", "rail.end"]}));
+    let first = sketch_of(&s).points[pts[0]].id.clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": first, "b": "rail"}));
+    let before = guides(&s);
+    run(&mut s, "sketch.drag", json!({"entity": first, "from": [0, 0], "to": [5, 3]}));
+    let after = guides(&s);
+    assert!(after[0].0.dist(cad_values::Vec2::new(5.0, 0.0)) < 1e-6, "the fit point slides along the line: {:?}", after[0].0);
+    assert!(after[0].1.dist(before[0].1) < 1e-6, "its handle keeps its arm: {:?} -> {:?}", before[0], after[0]);
 }
 
 /// Explicitly fixed spline tips keep their positions while natural handles follow a drag.

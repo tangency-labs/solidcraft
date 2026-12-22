@@ -305,7 +305,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PATTERN_RECTANGULAR_CONTRACT)
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
-            "features: [names] | bodies: [names] | components: [names]; ",
+            "features: [names] | bodies: [names] | components: [names] | faces: [[x,y,z] | face names] (body?: the faces of a pocket, hole or boss, ",
+            "which is copied and cut from or joined to their body); ",
             "body_name_start?: integer >= 0 (default 1); body_name_template?: string template (body or feature copies, join false; {i} starts at body_name_start (default 1); {j} required for multiple new bodies per feature copy; original unchanged); ",
             "dir1: [x,y,z]; ",
             "count1; ",
@@ -334,7 +335,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PATTERN_CIRCULAR_CONTRACT)
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
-            "features: [names] | bodies: [names] | components: [names]; ",
+            "features: [names] | bodies: [names] | components: [names] | faces: [[x,y,z] | face names] (body?: the faces of a pocket, hole or boss, ",
+            "which is copied and cut from or joined to their body); ",
             "body_name_start?: integer >= 0 (default 1); body_name_template?: string template (body or feature copies, join false; {i} starts at body_name_start (default 1); {j} required for multiple new bodies per feature copy; original unchanged); ",
             "axis: X|Y|Z | construction axis name (followed when edited) | {origin, dir} (origin coordinates may be length expressions; the pattern follows them) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes) | {sketch, curve} (a line of a sketch, followed as the sketch changes); ",
             "count; ",
@@ -5530,6 +5532,9 @@ fn finish_pattern(
     // A new pattern blends its copies of a fillet or chamfer together (#27889); an edited one keeps
     // what it saved, so an older design's copies stay blended one by one and keep their face names.
     let blend_copies_together = previous.is_none_or(|k| matches!(k, FeatureKind::Pattern { blend_copies_together: true, .. }));
+    if picks_faces(p) {
+        return face_pattern(s, p, pattern, blend_copies_together);
+    }
     if comps.is_empty() && paths.is_empty() {
         let is_comp_pattern = bodies.is_empty()
             && !features.is_empty()
@@ -5558,6 +5563,8 @@ fn finish_pattern(
         let copied = bodies.clone();
         let sources = features.clone();
         let mut kind = FeatureKind::Pattern {
+            faces: Vec::new(),
+            faces_body: None,
             body_name_template: body_name_template.clone(),
             body_name_start,
             features,
@@ -5642,6 +5649,8 @@ fn finish_pattern(
             s,
             p,
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features,
@@ -5757,6 +5766,20 @@ struct ResolvedBodies {
 /// that placement shows it, as a mirror copies it.
 fn pattern_sources(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<solidcraft_doc::FeatureId>, ResolvedBodies)> {
     let empty = || ResolvedBodies { bodies: Vec::new(), placements: Vec::new(), warning: None };
+    // Picked faces are read by `face_pattern`, with nothing else copied beside them.
+    if picks_faces(p) {
+        if cmd == PATH_PATTERN {
+            return Err(bad(cmd, "Pattern on Path copies features, bodies or components: for faces use Rectangular or Circular Pattern"));
+        }
+        if !string_list(cmd, p, "features")?.is_empty()
+            || !string_list(cmd, p, "bodies")?.is_empty()
+            || !string_list(cmd, p, "components")?.is_empty()
+            || !pattern_occurrences(p, cmd)?.is_empty()
+        {
+            return Err(bad(cmd, "give `faces`, or `features`, `bodies` or `components`, not both: make one pattern for each"));
+        }
+        return Ok((Vec::new(), empty()));
+    }
     if !string_list(cmd, p, "components")?.is_empty() || !pattern_occurrences(p, cmd)?.is_empty() {
         return Ok((Vec::new(), empty()));
     }
@@ -5770,6 +5793,89 @@ fn pattern_sources(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<solidcraft_
         return Err(bad(cmd, format!("no body `{b}`")));
     }
     Ok((Vec::new(), resolved))
+}
+
+fn picks_faces(p: &Value) -> bool {
+    p.get("faces").is_some_and(|v| !v.is_null())
+}
+
+/// The body the picked `faces` of a pattern are on, saved with them: `body` when given, else the
+/// one body every pick lies on (`None` for a pick on several touching bodies or on none:
+/// evaluation then takes the nearest). A pick by face name is on the body that name finds, as
+/// [`super::face::face_ref`] finds its point; picks seen at one point in the frames of different
+/// bodies are told apart by the order they were made in. Picks on two bodies are refused.
+fn pattern_faces_body(s: &Session, p: &Value, faces: &[Vec3], cmd: &str) -> Result<Option<String>> {
+    if let Some(body) = str_(p, "body") {
+        return Ok(Some(body.to_string()));
+    }
+    let st = s.model.state();
+    let refs = p.get("faces").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let mut found: Option<String> = None;
+    for (k, &point) in faces.iter().enumerate() {
+        let owner = match refs.get(k).and_then(Value::as_str) {
+            Some(name) => solidcraft_doc::naming::locate_one(&st, None, name).ok().and_then(|hit| st.bodies.get(hit.body)).map(|b| b.name.clone()),
+            None => {
+                let nth = faces.iter().take(k).filter(|q| **q == point).count();
+                let mut on = super::face::bodies_on_boundary_nth(&st, point, nth);
+                on.pop().filter(|_| on.is_empty())
+            }
+        };
+        let Some(name) = owner else { continue };
+        match &found {
+            Some(first) if *first != name => {
+                let why = format!("the picked faces are on {first} and {name}: pick faces of one body, or make one pattern per body");
+                return Err(bad(cmd, why));
+            }
+            _ => found = Some(name),
+        }
+    }
+    let only = || match st.bodies.as_slice() {
+        [body] => Some(body.name.clone()),
+        _ => None,
+    };
+    Ok(found.or_else(only))
+}
+
+/// A Rectangular or Circular Pattern of the picked `faces`: what they close in is copied and cut
+/// from, or joined to, their body.
+fn face_pattern(s: &mut Session, p: &Value, pattern: solidcraft_doc::PatternKind, blend_copies_together: bool) -> Result<Value> {
+    let cmd = match &pattern {
+        solidcraft_doc::PatternKind::Rectangular { .. } => RECTANGULAR_PATTERN,
+        _ => CIRCULAR_PATTERN,
+    };
+    for key in ["join", "body_name", "body_names", "body_name_template", "body_name_start"] {
+        if p.get(key).is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)) {
+            return Err(bad(cmd, format!("`{key}` is for copied bodies: a pattern of faces changes one body and makes none")));
+        }
+    }
+    let mut kind = FeatureKind::Pattern {
+        body_name_template: None,
+        body_name_start: None,
+        features: Vec::new(),
+        pattern,
+        faces: Vec::new(),
+        faces_body: None,
+        bodies: Vec::new(),
+        placements: Vec::new(),
+        components: Vec::new(),
+        seeds: Vec::new(),
+        occurrences: Vec::new(),
+        join: false,
+        blend_copies_together,
+    };
+    // Directions and axes are still in the world. The face picks are not: `frames` has taken
+    // them into their body's frame, so they join the feature after it is moved, and nothing
+    // moves them again.
+    super::component::to_active_frame(s, &mut kind);
+    let _local = crate::frames::local_geometry();
+    let points = face_points(s, p, cmd)?;
+    let body = pattern_faces_body(s, p, &points, cmd)?;
+    let picked = faces_body(s, p, &points);
+    if let FeatureKind::Pattern { faces, faces_body, .. } = &mut kind {
+        *faces = points.into_iter().map(solidcraft_doc::FacePick).collect();
+        *faces_body = body.map(BodyName);
+    }
+    add_face_feature(&picked, s, p, kind)
 }
 
 fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
@@ -6054,6 +6160,8 @@ impl Session {
             keep_path_pattern_placement(&feature.kind, &mut pattern);
         }
         let mut kind = FeatureKind::Pattern {
+            faces: Vec::new(),
+            faces_body: None,
             features,
             pattern,
             bodies: bodies.into_iter().map(BodyName).collect(),
@@ -7479,7 +7587,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         // dialog finds the tool again however the call gave it.
         let line = match line {
             Some(l) => l,
-            None if curves.is_empty() => return Err(bad(cmd, "`line` must name a curve of the sketch")),
+            None if curves.is_empty() => return Err(bad(cmd, "the sketch tool needs a curve: give `line` one, or `curves` a chain of them")),
             None => curves.remove(0),
         };
         if curves.len() + 1 > MAX_SPLIT_CURVES {

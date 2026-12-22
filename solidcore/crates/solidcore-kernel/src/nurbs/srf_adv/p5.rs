@@ -65,7 +65,7 @@ use crate::nurbs::srf_basic::{Direction, Surface, WEIGHT_TOL};
 use crate::nurbs::srf_fit::interp_params;
 use crate::nurbs::srf_tool::p4::remove_knots_constrained;
 
-use super::p4::{adjust_deriv_srf, adjust_weight_scale, merge_knot_vectors};
+use super::p4::{adjust_deriv_srf, adjust_weight_scale, merge_knot_vectors, skin_sample_grid};
 
 const OP: &str = "nurbs::srf_adv::p5::create_skin_srf_boundary_continuity";
 
@@ -1264,16 +1264,25 @@ fn skin_boundary_fit(
     // Get parameters.
     let mut tl = vec![0.0; k + 1];
     if !has_rail && ts.is_none() {
-        let mut rw: Net = net(k, nc);
-        for i in 0..=k {
-            let c = crv(cur, i)?;
-            nc = c.n();
-            let cw = c.cpts();
-            for j in 0..=nc {
-                put2(&mut rw, i, j, at(cw, j)?)?;
+        let sampled = if input == SkinInput::Sections {
+            skin_sample_grid(cur)?
+        } else {
+            None
+        };
+        if let Some(pts) = sampled {
+            tl = interp_params(&pts, ParamMethod::ChordLength, DataDir::U)?;
+        } else {
+            let mut rw: Net = net(k, nc);
+            for i in 0..=k {
+                let c = crv(cur, i)?;
+                nc = c.n();
+                let cw = c.cpts();
+                for j in 0..=nc {
+                    put2(&mut rw, i, j, at(cw, j)?)?;
+                }
             }
+            tl = interp_params(&rw, ParamMethod::ChordLength, DataDir::U)?;
         }
-        tl = interp_params(&rw, ParamMethod::ChordLength, DataDir::U)?;
     } else {
         for (i, t) in tl.iter_mut().enumerate() {
             *t = tsv(i)?;
@@ -1777,5 +1786,114 @@ mod tests {
         assert!(create_skin_srf_boundary_continuity(&mut [], &mut opt).is_err());
         assert_eq!(BoundaryContinuity::from_flag(7), BoundaryContinuity::G1);
         assert_eq!(BoundaryContinuity::C1.flag(), 1);
+    }
+
+    /// Two rational sections with the same Euclidean control polygon but different relative
+    /// weights have distinct curve shapes, so skinning must produce distinct, strictly increasing
+    /// section parameters and remain invariant under rigid translations (#33625).
+    #[test]
+    fn issue_33625_skin_distinguishes_relative_weights_and_is_translation_invariant() {
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let make_curve = |pts: [Vec3; 3], ws: [f64; 3], shift: Vec3| -> Curve {
+            let cpts = pts
+                .into_iter()
+                .zip(ws)
+                .map(|(p, w)| CPoint::weighted(p + shift, w))
+                .collect();
+            Curve::new(cpts, 2, knots.clone()).unwrap()
+        };
+        let poly0 = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+        ];
+        let poly2 = [
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(2.0, 0.0, 1.0),
+        ];
+
+        let mut base_cs = vec![
+            make_curve(poly0, [1.0, 1.0, 1.0], Vec3::ZERO),
+            make_curve(poly0, [1.0, 2.0, 1.0], Vec3::ZERO),
+            make_curve(poly2, [1.0, 1.0, 1.0], Vec3::ZERO),
+        ];
+        let mut base_opt = SkinBoundaryOptions {
+            deg: 2,
+            cmp: true,
+            ..SkinBoundaryOptions::default()
+        };
+        let base_grid = skin_sample_grid(&base_cs).unwrap().unwrap();
+        let base_ts = interp_params(&base_grid, ParamMethod::ChordLength, DataDir::U).unwrap();
+        assert_eq!(base_ts.len(), 3);
+        assert!(
+            base_ts[0] < base_ts[1] && base_ts[1] < base_ts[2],
+            "{base_ts:?}"
+        );
+
+        let base_srf = create_skin_srf_boundary_continuity(&mut base_cs, &mut base_opt).unwrap();
+        // Middle section curve at v = 0.5 evaluates to (1, 2/3, 0), distinct from (1, 1/2, 0).
+        let mid_pt = base_srf
+            .eval(base_ts[1], 0.5, Side::Left, Side::Left)
+            .unwrap();
+        assert!(
+            (mid_pt - Vec3::new(1.0, 2.0 / 3.0, 0.0)).length() < 1e-10,
+            "mid_pt={mid_pt:?}"
+        );
+
+        // Per-section uniform weight rescaling preserves the curve geometry, so section
+        // parameters remain identical even under translation.
+        let shift = Vec3::new(500.0, -300.0, 1000.0);
+        let rescaled_one_cs = vec![
+            make_curve(poly0, [1.0, 1.0, 1.0], shift),
+            make_curve(poly0, [3.5, 7.0, 3.5], shift),
+            make_curve(poly2, [1.0, 1.0, 1.0], shift),
+        ];
+        let rescaled_grid = skin_sample_grid(&rescaled_one_cs).unwrap().unwrap();
+        let rescaled_ts =
+            interp_params(&rescaled_grid, ParamMethod::ChordLength, DataDir::U).unwrap();
+        for (a, b) in base_ts.iter().zip(&rescaled_ts) {
+            assert!(
+                (a - b).abs() < 1e-12,
+                "base={base_ts:?} rescaled={rescaled_ts:?}"
+            );
+        }
+
+        // Translating all sections must produce the exact same section parameters and the
+        // translated surface.
+        let mut shifted_cs = vec![
+            make_curve(poly0, [1.0, 1.0, 1.0], shift),
+            make_curve(poly0, [1.0, 2.0, 1.0], shift),
+            make_curve(poly2, [1.0, 1.0, 1.0], shift),
+        ];
+        let shifted_grid = skin_sample_grid(&shifted_cs).unwrap().unwrap();
+        let shifted_ts =
+            interp_params(&shifted_grid, ParamMethod::ChordLength, DataDir::U).unwrap();
+        for (a, b) in base_ts.iter().zip(&shifted_ts) {
+            assert!(
+                (a - b).abs() < 1e-12,
+                "base={base_ts:?} shifted={shifted_ts:?}"
+            );
+        }
+        let mut shifted_opt = SkinBoundaryOptions {
+            deg: 2,
+            cmp: true,
+            ..SkinBoundaryOptions::default()
+        };
+        let shifted_srf =
+            create_skin_srf_boundary_continuity(&mut shifted_cs, &mut shifted_opt).unwrap();
+        for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let su = if u == 0.0 { Side::Right } else { Side::Left };
+            for v in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let sv = if v == 0.0 { Side::Right } else { Side::Left };
+                let p0 = base_srf.eval(u, v, su, sv).unwrap();
+                let p1 = shifted_srf.eval(u, v, su, sv).unwrap();
+                assert!(
+                    ((p1 - shift) - p0).length() < 1e-10,
+                    "({u},{v}): p0={p0:?} p1-shift={:?}",
+                    p1 - shift
+                );
+            }
+        }
     }
 }
