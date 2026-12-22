@@ -2080,25 +2080,17 @@ fn mirror_y(r: &Region2) -> Region2 {
     Region2 { outer: m(&r.outer), holes: r.holes.iter().map(|h| m(h).reversed()).collect() }
 }
 
+/// Warn on the feature that made joints from `first` on where a hem and an edge flange's bend now
+/// lie side by side and the hem runs on through the bend (#36248).
 fn warn_hem_bend_overruns(sk: &crate::SurfaceSheet, first: usize, warning: &mut Option<String>) -> Result<()> {
     for (at, distance) in sk.hem_bend_overruns_since(first)? {
-        let message = solidcraft_ui_text_macros::tr!(
-            "sheet.hem_past_bend",
-            x = &format!("{:.3}", at.x),
-            y = &format!("{:.3}", at.y),
-            z = &format!("{:.3}", at.z),
-            distance = &format!("{distance:.3}")
-        );
-        // Headless hosts need not install the application's message catalogues.
-        let message = if message == "sheet.hem_past_bend" {
+        append_warning(
+            warning,
             format!(
-                "the hem on the edge at ({:.3}, {:.3}, {:.3}) runs {distance:.3} mm past the tangent line of the bend beside it: notch the sheet there, or shorten the hem",
+                "the hem on the edge at ({:.3}, {:.3}, {:.3}) runs {distance:.3} mm past where the bend beside it starts: notch the sheet there, or shorten the hem",
                 at.x, at.y, at.z
-            )
-        } else {
-            message
-        };
-        append_warning(warning, message);
+            ),
+        );
     }
     Ok(())
 }

@@ -16,10 +16,6 @@ const FAMILIES: [Family; 2] =
 mod package_inputs;
 
 fn main() {
-    // Message macros read these catalogues while compiling the document evaluator.
-    println!("cargo:rerun-if-changed=../../assets/locales/en.json");
-    println!("cargo:rerun-if-changed=../../assets/locales/pending");
-    println!("cargo:rerun-if-changed=../ui-text/locales/en.json");
     if let Err(error) = package_inputs::prepare() {
         println!("cargo::warning=package inputs: {error}");
         std::process::exit(1);

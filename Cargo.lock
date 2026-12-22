@@ -6820,8 +6820,6 @@ dependencies = [
  "solidcraft-render",
  "solidcraft-sketch",
  "solidcraft-testkit",
- "solidcraft-ui-text",
- "solidcraft-ui-text-macros",
  "solidcraft-viewport",
  "thiserror 2.0.21",
  "web-time",

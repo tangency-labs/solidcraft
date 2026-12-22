@@ -257,7 +257,15 @@ mod tests {
     fn bend_overruns_follow_the_run_and_respect_the_finite_tangent_and_tolerance() {
         use cad_values::Vec2;
         let read = |a, b| {
-            bend_end_overruns([a, b], Vec2::ZERO, Vec2::new(1.0, 0.0), 40.0, 1.0, 4.0, 1e-6)
+            bend_end_overruns(
+                [a, b],
+                Vec2::ZERO,
+                Vec2::new(1.0, 0.0),
+                40.0,
+                1.0,
+                4.0,
+                1e-6,
+            )
         };
         assert_eq!(read(Vec2::ZERO, Vec2::new(0.0, 30.0)), [4.0, 0.0]);
         assert_eq!(read(Vec2::new(0.0, 30.0), Vec2::ZERO), [0.0, 4.0]);
@@ -265,6 +273,9 @@ mod tests {
         assert_eq!(read(Vec2::ZERO, Vec2::new(6.0, 8.0)), [5.0, 0.0]);
         assert_eq!(read(Vec2::new(-1.0, 0.0), Vec2::new(-1.0, 30.0)), [0.0; 2]);
         assert_eq!(read(Vec2::new(0.0, 30.0), Vec2::new(40.0, 30.0)), [0.0; 2]);
-        assert_eq!(read(Vec2::new(0.0, 4.0 - 1e-7), Vec2::new(0.0, 30.0)), [0.0; 2]);
+        assert_eq!(
+            read(Vec2::new(0.0, 4.0 - 1e-7), Vec2::new(0.0, 30.0)),
+            [0.0; 2]
+        );
     }
 }

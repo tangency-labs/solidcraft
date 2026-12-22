@@ -15003,7 +15003,7 @@ fn a_hem_beside_an_edge_flange_warns_without_changing_the_body() {
         assert_eq!(last.name, if hem_first { "Flange" } else { "Hem" });
         let warning = last.warning.as_deref().unwrap_or_default();
         assert!(warning.contains("the hem on the edge at ("), "{warning}");
-        assert!(warning.contains("4.000 mm past the tangent line"), "{warning}");
+        assert!(warning.contains("4.000 mm past where the bend beside it starts"), "{warning}");
         assert!(warning.contains("notch the sheet there, or shorten the hem"), "{warning}");
         assert!(!warning.contains(solidcraft_doc::HEM_STOPS_AT_BEND), "{warning}");
         // Base: 40 wide, flat 30-(3+1)=26, upright 10-(3+1)=6,

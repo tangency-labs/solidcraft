@@ -4097,15 +4097,7 @@ impl SurfaceSheet {
                         continue;
                     }
                     let ends = anchor_ends(hem.a.origin, hem.a.dir, hb.length);
-                    let over = bend_end_overruns(
-                        ends,
-                        anchor.origin,
-                        anchor.dir,
-                        bend.length,
-                        inward,
-                        bend.setback(self.sheet.thickness),
-                        1e-6,
-                    );
+                    let over = bend_end_overruns(ends, anchor.origin, anchor.dir, bend.length, inward, bend.setback(self.sheet.thickness), 1e-6);
                     for (point, distance) in ends.into_iter().zip(over) {
                         if distance > 1e-6 {
                             let places = self.folded_places()?;
