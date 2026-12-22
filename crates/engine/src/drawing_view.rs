@@ -27,6 +27,7 @@ use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame};
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::{Aabb2, EPS};
+use solidcraft_kernel::hlr::Source;
 use solidcraft_render::VisualStyle;
 
 use crate::mesh_lines::EdgeClip;
@@ -38,6 +39,8 @@ use crate::{Result, Session};
 mod exact;
 #[path = "drawing_view_hatch.rs"]
 mod hatch;
+#[cfg(test)]
+pub(crate) use hatch::part_names_made;
 pub(crate) use hatch::polygonal;
 #[path = "drawing_view_lines.rs"]
 mod lines;
@@ -193,6 +196,10 @@ pub struct ShownSet {
     pub cut: BTreeMap<usize, CutFaces>,
     /// Section-specific edge visibility, by body index in the state.
     section_edges: BTreeMap<usize, SectionEdges>,
+    /// In a section view, what each cut body's lines name on the part it was cut from, by body index
+    /// in the state ([`ShownSet::part_source`]). Shared, so a clone of the set copies no map, and one
+    /// pointer wide: a view's job holds a set inside the drawing scene's `Work`, whose variants clippy keeps alike in size.
+    part_names: Arc<BTreeMap<usize, Arc<hatch::PartNames>>>,
 }
 
 /// Edges of a section that draw differently from edges of a plain model view.
@@ -224,6 +231,17 @@ impl ShownSet {
     /// The shown body in place.
     pub fn body(&self, shown: &Shown) -> Option<&ModelBody> {
         self.state.bodies.get(shown.index)
+    }
+
+    /// What a line of shown body `shown` (its index among [`ShownSet::bodies`]) drawing `source` names
+    /// on the part: the part's own edge or face, as a pick names it and every command reads it
+    /// (#33758). A section draws a cut body numbered afresh ([`hatch::PartNames`]); any other body is
+    /// the part itself. `None` for a line of a cut with nothing of the part to name.
+    pub fn part_source(&self, shown: usize, source: Source) -> Option<Source> {
+        match self.bodies.get(shown).and_then(|b| self.part_names.get(&b.index)) {
+            Some(names) => names.of(source),
+            None => Some(source),
+        }
     }
 
     /// The bodies `filter` keeps, in the same order.
@@ -824,7 +842,15 @@ pub fn shown(s: &Session) -> std::result::Result<ShownSet, Unmeasured> {
     if bodies.is_empty() {
         Err(Unmeasured::NoBodies)
     } else {
-        Ok(ShownSet { state, bodies, uncut: None, closed: None, cut: BTreeMap::new(), section_edges: BTreeMap::new() })
+        Ok(ShownSet {
+            state,
+            bodies,
+            uncut: None,
+            closed: None,
+            cut: BTreeMap::new(),
+            section_edges: BTreeMap::new(),
+            part_names: Default::default(),
+        })
     }
 }
 
@@ -1047,11 +1073,20 @@ fn retained_section<'a>(set: &ShownSet, cut: &Cut, kept: &'a mut Option<Measured
 #[derive(Clone)]
 enum SectionCut {
     /// Kept (whole or cut) on the kept side, with how its cut faces are told.
-    Kept(Box<ModelBody>, Option<CutFaces>, SectionEdges),
+    Kept(Box<ModelBody>, Option<CutFaces>, SectionEdges, Arc<hatch::PartNames>),
     /// Nothing of the body lies on the kept side.
     Away,
     /// The cut failed or was cancelled: drawn uncut, with the reason.
     Failed(String),
+}
+
+/// A conservative subset of the kernel's half-space shortcut, before constructing its tool.
+/// Tangencies and near misses still need the original history and cut-face classification.
+fn clear_of_plane(body: &ModelBody, plane: &Plane) -> Option<SectionCut> {
+    // For retained bodies the regular section constructor resets placement-dependent mesh
+    // sharing and creates the two-operand history. Reusing the original body instead can
+    // change which tessellation supplies an occurrence, even when the plane misses it.
+    solidcraft_kernel::measure::box_clear_behind_plane(&body.body, plane).ok()?.then_some(SectionCut::Away)
 }
 
 /// Pre-warms the display meshes of unmeshed bodies in parallel so measuring extents across
@@ -1100,6 +1135,12 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
         if solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled()) {
             return SectionCut::Failed("cancelled".into());
         }
+        if cut.line.kind() == SectionKind::Full
+            && let [plane] = planes
+            && let Some(outcome) = clear_of_plane(body, plane)
+        {
+            return outcome;
+        }
         let section = if offset {
             body.offset_section(&cut.line, &cut.parent)
         } else {
@@ -1130,7 +1171,8 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
                 if telling.is_some() {
                     edges.wall_edges = hatch::shared_wall_edges(&section.body, planes);
                 }
-                SectionCut::Kept(Box::new(section), telling, edges)
+                let names = Arc::new(hatch::part_names(&section.body));
+                SectionCut::Kept(Box::new(section), telling, edges, names)
             }
             Ok(None) => SectionCut::Away,
             Err(e) => SectionCut::Failed(e.to_string()),
@@ -1162,6 +1204,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
         .collect();
     let mut results = outcomes.into_iter();
     let mut section_edges = BTreeMap::new();
+    let mut part_names = BTreeMap::new();
     let mut closed: Option<String> = None;
     for shown in &set.bodies {
         let Some(body) = set.body(shown) else { continue };
@@ -1179,7 +1222,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
             Err(why) => SectionCut::Failed(why.clone()),
         };
         match outcome {
-            SectionCut::Kept(section, telling, edges) => {
+            SectionCut::Kept(section, telling, edges, names) => {
                 if offset && closed.is_none() {
                     closed = body.section_note(&cut.line).ok().flatten();
                 }
@@ -1190,6 +1233,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
                     if let Some(telling) = telling {
                         cut_bodies.insert(shown.index, telling);
                     }
+                    part_names.insert(shown.index, names);
                     *slot = *section;
                 }
                 bodies.push(shown.clone());
@@ -1212,7 +1256,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
         (Some(meshes), Some(failed)) => Some(format!("{meshes}; {failed}")),
         (meshes, failed) => meshes.or(failed),
     };
-    Ok((ShownSet { state: Arc::new(state), bodies, uncut, closed, cut: cut_bodies, section_edges }, cuts))
+    Ok((ShownSet { state: Arc::new(state), bodies, uncut, closed, cut: cut_bodies, section_edges, part_names: Arc::new(part_names) }, cuts))
 }
 
 /// The extents of the bodies `shown` holds, seen on `basis`, or that they have nothing to measure:
@@ -1529,6 +1573,20 @@ mod tests {
                 && !hidden.iter().any(|h| h.path == body && h.body == name);
             let filter = Filter::new(source, &hides, &hidden);
             assert_eq!(filter.keeps(&body, &name), long_way, "seed {seed}: {body:?} {name} {sources:?} {hides:?} {hidden:?}");
+        }
+    }
+
+    #[test]
+    fn full_section_skips_only_boxes_clear_of_the_plane() {
+        let mut s = Session::default();
+        s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "A"})).unwrap();
+        let set = shown(&s).unwrap();
+        let body = set.body(&set.bodies[0]).unwrap();
+        let plane = |z| Plane { origin: cad_values::Vec3::new(0.0, 0.0, z), ..Plane::XY };
+        assert!(clear_of_plane(body, &plane(-1.0)).is_none(), "retained bodies need their section history");
+        assert!(matches!(clear_of_plane(body, &plane(11.0)), Some(SectionCut::Away)));
+        for z in [-1e-12, 0.0, 5.0, 10.0, 10.0 + 1e-12] {
+            assert!(clear_of_plane(body, &plane(z)).is_none(), "z = {z}");
         }
     }
 

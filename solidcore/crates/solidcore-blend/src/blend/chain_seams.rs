@@ -152,7 +152,11 @@ pub fn sphere_seam_turns_off_chain(
 /// the widest gap the face's vertices leave round the axis: there it crosses the face's edges
 /// between their vertices, as a seam that meets a round's edge in its middle (a tangent seam,
 /// which the session builds). The turn splits the edges it crosses ([`turn_seams`]); the caller
-/// adds the chain's pieces to the chain. A sphere takes no turn where that gap is under twice
+/// adds the chain's pieces to the chain. A sphere takes no turn where three or more of the chain's
+/// edges meet on its axis (a pole, tangency-labs/solidcraft#36573): a seam ends there at every
+/// angle, so one that stopped short of it at another corner would be turned onto it, into the
+/// corner patch those rounds share. Where fewer meet there is no patch, and the turn stands.
+/// Nor where that gap is under twice
 /// [`SEAM_CLEARANCE_DEG`], or another face lies on the turned sphere already. A seam through
 /// a vertex of two edges besides it (a round's edge split at the seam) is not a corner and
 /// takes no turn here ([`seams_back`] leaves spheres turned).
@@ -192,12 +196,17 @@ pub fn sphere_seam_turns_off_corners(
         let edges = face4::edges(b, f, None, false, None)?;
         let mut seam_at = None;
         let mut seam_at_corner = false;
+        let mut patch_on_axis = false;
         let mut windows: Vec<(f64, f64)> = Vec::new();
         for &e in &edges {
             let (start, end) = edge::start_end_vertices(b, e)?;
             for v in [start, end].into_iter().flatten() {
-                if let Some(a) = angle_about(&position, vertex::point(b, v)?) {
-                    windows.push((a, 0.0));
+                match angle_about(&position, vertex::point(b, v)?) {
+                    Some(a) => windows.push((a, 0.0)),
+                    // a vertex is listed once for each of the chain's edges that ends there
+                    None => {
+                        patch_on_axis |= chain_vertices.iter().filter(|&&c| c == v).count() >= 3;
+                    }
                 }
             }
             if chain.contains(&e)
@@ -217,7 +226,7 @@ pub fn sphere_seam_turns_off_corners(
                     chain_vertices.contains(&v) && vertex::edges(b, v, None)?.len() >= 4;
             }
         }
-        if !seam_at_corner {
+        if !seam_at_corner || patch_on_axis {
             continue;
         }
         let (Some(seam_at), Some((gap, width))) = (seam_at, widest_gap(&mut windows)) else {
@@ -546,19 +555,46 @@ fn widest_gap_middle(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Resul
         };
         spans.push(bounds);
     }
+    Ok(widest_free_span_middle(spans, u0, u1))
+}
+
+/// The middle of the widest gap that the u spans `spans` leave in the domain `[u0, u1]`
+/// ([`widest_gap_middle`]). The gaps at the domain's ends are one gap across the seam. Where
+/// the spans reach neither end, the seam already lies in that gap: an inside gap is taken only
+/// when it is wider than the gap across the seam, both its parts together. Where they reach
+/// one end only, the seam lies on a span, and the open gap at the other end is a gap like any
+/// other (#35658). Where they reach both ends, only the inside gaps count. `None` where no gap
+/// is left, or the seam stays where it is.
+fn widest_free_span_middle(mut spans: Vec<(f64, f64)>, u0: f64, u1: f64) -> Option<f64> {
     spans.sort_by(|a, z| a.0.total_cmp(&z.0));
+    let first = spans.first()?.0;
     let mut best: Option<(f64, f64)> = None;
-    let mut reached = u0;
-    for (lo, hi) in spans {
-        if lo > reached && best.is_none_or(|(a, z)| lo - reached > z - a) {
-            best = Some((reached, lo));
+    let mut wider = |a: f64, z: f64| {
+        if z > a && best.is_none_or(|(ba, bz)| z - a > bz - ba) {
+            best = Some((a, z));
+        }
+    };
+    let mut reached = f64::NEG_INFINITY;
+    for &(lo, hi) in &spans {
+        // only a gap between two spans is inside: the first span's start is the end gap's
+        if reached > u0 && lo < u1 {
+            wider(reached, lo);
         }
         reached = reached.max(hi);
     }
-    // the gaps at the domain's ends are one gap across the seam, where the seam already is
-    Ok(best
-        .filter(|&(a, z)| a > u0 && z < u1 && z > a)
-        .map(|(a, z)| a + (z - a) / 2.0))
+    let (at_start, at_end) = (first <= u0, reached >= u1);
+    match (at_start, at_end) {
+        (false, true) => wider(u0, first),
+        (true, false) => wider(reached, u1),
+        (false, false) => {
+            let across = (first - u0) + (u1 - reached);
+            if best.is_none_or(|(a, z)| z - a <= across) {
+                return None;
+            }
+        }
+        (true, true) => {}
+    }
+    best.map(|(a, z)| a + (z - a) / 2.0)
 }
 
 /// The u extent of a trim curve, from its certified box over its whole interval.
@@ -583,4 +619,60 @@ fn step_arc(k: &Kernel, b: &Brep, arc: EdgeId, tol: f64) -> Result<(Curve, Exten
     };
     let at = edge_interval(k, &curve, vertices, true, tol)?;
     Ok((curve, at.interval()))
+}
+
+#[cfg(test)]
+mod widest_free_span_middle_tests {
+    use super::widest_free_span_middle;
+
+    /// The gaps of #35658 on the domain [0, 10]: an inside gap is found past a wider end gap,
+    /// and a chain that touches the seam on one side only leaves the open gap on the other.
+    #[test]
+    fn an_end_gap_neither_hides_an_inside_gap_nor_is_lost_when_one_side_is_touched() {
+        // the chain reaches the seam at 10: the open end gap (0, 4) is the widest
+        assert_eq!(
+            widest_free_span_middle(vec![(8.0, 10.0), (4.0, 5.0)], 0.0, 10.0),
+            Some(2.0)
+        );
+        // the inside gap (5, 8) wider than the end gap (0, 1)
+        assert_eq!(
+            widest_free_span_middle(vec![(1.0, 5.0), (8.0, 10.0)], 0.0, 10.0),
+            Some(6.5)
+        );
+        assert_eq!(
+            widest_free_span_middle(vec![(4.0, 10.0)], 0.0, 10.0),
+            Some(2.0)
+        );
+        assert_eq!(
+            widest_free_span_middle(vec![(0.0, 6.0)], 0.0, 10.0),
+            Some(8.0)
+        );
+    }
+
+    /// Spans that reach both ends leave only their inside gaps; spans that reach neither keep
+    /// the seam in the gap across it unless an inside gap is wider than both its parts.
+    #[test]
+    fn the_gap_across_the_seam_counts_as_one() {
+        assert_eq!(
+            widest_free_span_middle(vec![(0.0, 2.0), (5.0, 10.0)], 0.0, 10.0),
+            Some(3.5)
+        );
+        assert_eq!(widest_free_span_middle(vec![(0.0, 10.0)], 0.0, 10.0), None);
+        // across: 1 + 3 = 4, inside (2, 7) is 5
+        assert_eq!(
+            widest_free_span_middle(vec![(1.0, 2.0), (7.0, 7.0)], 0.0, 10.0),
+            Some(4.5)
+        );
+        // across: 3 + 3 = 6, inside (4, 7) is 3: the seam stays
+        assert_eq!(
+            widest_free_span_middle(vec![(3.0, 4.0), (7.0, 7.0)], 0.0, 10.0),
+            None
+        );
+        // overlapping spans leave no gap between them
+        assert_eq!(
+            widest_free_span_middle(vec![(0.0, 6.0), (5.0, 10.0)], 0.0, 10.0),
+            None
+        );
+        assert_eq!(widest_free_span_middle(Vec::new(), 0.0, 10.0), None);
+    }
 }
