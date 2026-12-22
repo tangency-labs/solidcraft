@@ -3050,7 +3050,7 @@ impl<'a> Lookup<'a> {
     /// circle's axis (every point of it is as far), or where the edge doesn't reach that point.
     fn extreme(&mut self, point: &BodyPoint, side: Extreme, along: Option<Vec3>) -> std::result::Result<(Vec3, bool), Status> {
         let name = point.edges.first().ok_or_else(|| Status::lost("its outermost point names no edge"))?;
-        let mut along = along.ok_or_else(|| {
+        let along = along.ok_or_else(|| {
             Status::Unmeasurable(format!("edge `{name}`'s outermost point is found along a dimension's direction, and this one has none"))
         })?;
         let edge = ModelEdge { body: point.body.clone(), origin_feature: point.origin_feature, name: name.clone(), path: point.path.clone() };
@@ -3064,18 +3064,6 @@ impl<'a> Lookup<'a> {
         };
         let b = self.state.bodies.get(found.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
         let back = mat_inverse(&found.frame).ok_or_else(|| Status::lost("its occurrence flattens it"))?;
-        // The side is the one it was picked on, however its view is turned since (#36404).
-        if let Some(picked) = point.extreme_along {
-            let same_way = solidcraft_kernel::direction_cosine(along.into(), picked).unwrap_or(0.0);
-            if same_way.abs() <= 1e-6 {
-                return Err(Status::Unmeasurable(format!(
-                    "edge `{name}`'s outermost point was picked along a direction square to the one measured now: neither side of its circle is that point"
-                )));
-            }
-            if same_way < 0.0 {
-                along = -along;
-            }
-        }
         let way = apply_vector(&back, if side == Extreme::High { along } else { -along });
         // Nearly along the axis, the outermost point would be set by rounding: refused as along it.
         let along_axis = solidcraft_kernel::direction_cosine(Vec3::from(circle.axis).into(), way.into()).map(f64::abs);
@@ -3084,11 +3072,28 @@ impl<'a> Lookup<'a> {
                 "edge `{name}`'s circle is square to the direction measured: every point of it is as far along it"
             )));
         }
-        let outermost = cad_geom::cylinder::circle_extreme(circle.center.into(), Vec3::from(circle.axis).into(), circle.radius, way.into())
-            .ok_or_else(|| {
-                Status::Unmeasurable(format!("edge `{name}`'s circle is square to the direction measured: every point of it is as far along it"))
-            })?;
-        let outermost = Vec3::from(outermost);
+        let centre = Vec3::from(circle.center);
+        let farthest = |way: Vec3| {
+            cad_geom::cylinder::circle_extreme(circle.center.into(), Vec3::from(circle.axis).into(), circle.radius, way.into()).map(Vec3::from)
+        };
+        let square =
+            || Status::Unmeasurable(format!("edge `{name}`'s circle is square to the direction measured: every point of it is as far along it"));
+        let mut outermost = farthest(way).ok_or_else(square)?;
+        // The side is the one it was picked on, however its view is turned since (#36404): the
+        // points the two directions lead to are compared, not the directions, whose part along the
+        // axis says nothing about the side.
+        if let Some(picked) = point.extreme_along.map(Vec3::from) {
+            let picked = farthest(apply_vector(&back, if side == Extreme::High { picked } else { -picked }));
+            let same_way = picked.and_then(|p| solidcraft_kernel::direction_cosine((outermost - centre).into(), (p - centre).into())).unwrap_or(0.0);
+            if same_way.abs() <= 1e-6 {
+                return Err(Status::Unmeasurable(format!(
+                    "edge `{name}`'s outermost point was picked along a direction square to the one measured now: neither side of its circle is that point"
+                )));
+            }
+            if same_way < 0.0 {
+                outermost = farthest(-way).ok_or_else(square)?;
+            }
+        }
         let tol = surface_tolerance(b);
         let on = found.pieces.iter().any(|&(e, _)| solidcraft_kernel::edge_distance(&b.body, e, outermost).ok().flatten().is_some_and(|d| d <= tol));
         if !on {
