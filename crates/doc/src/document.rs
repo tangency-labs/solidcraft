@@ -7064,6 +7064,11 @@ pub struct Feature {
     /// the build that saved it resolved it. Names saved after name the piece itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain_face_names: bool,
+    /// Offset Faces saved before a pick of every piece of a split face saved that face's own name
+    /// (`format/pending/offset-faces-whole-split-face.rs`): a stored name that is a split face's
+    /// own name means the one piece it found before, not every piece the face has now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub piece_face_names: bool,
     /// Bodies a join/cut/intersect may change (any component); empty = the feature's own
     /// component's bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -10176,6 +10181,7 @@ impl Document {
             edge_names: Vec::new(),
             face_names: Vec::new(),
             plain_face_names: false,
+            piece_face_names: false,
             participants: Vec::new(),
             shell_piece_order: false,
             kernel_piece_order: false,

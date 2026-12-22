@@ -3042,6 +3042,61 @@ fn split_face_pieces(st: &ModelState, name: &str) -> Option<(usize, Vec<usize>)>
     Some((bi, pieces.into_iter().map(|(_, f)| f).collect()))
 }
 
+/// `names`, the stored names of a face list (one per pick), with the names of the pieces of a split
+/// face replaced by that face's own name when the list picks every one of its pieces: the list
+/// then follows the face to whatever pieces an edit leaves (`whole_split_face_points`), where a
+/// pattern whose count changes leaves some pieces gone and renames others (#29170). A face whose
+/// pieces lie on several bodies, or that the list picks only some pieces of, keeps its piece names.
+pub(crate) fn name_whole_split_faces(st: &ModelState, names: &mut [String]) {
+    let picked: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    let stems: std::collections::BTreeSet<String> =
+        picked.iter().map(|n| split_face_own_name(n)).filter(|stem| !stem.is_empty() && !picked.contains(stem.as_str())).collect();
+    let mut whole: Vec<(String, Vec<String>)> = Vec::new();
+    for stem in stems {
+        let Some((bi, pieces)) = split_face_pieces(st, &stem) else { continue };
+        let Some(b) = st.bodies.get(bi) else { continue };
+        let own = naming::face_names(b);
+        let pieces: Vec<String> = pieces.iter().filter_map(|&f| own.get(f).cloned()).collect();
+        if pieces.iter().all(|piece| picked.contains(piece.as_str())) {
+            whole.push((stem, pieces));
+        }
+    }
+    for name in names.iter_mut() {
+        if let Some((stem, _)) = whole.iter().find(|(_, pieces)| pieces.contains(name)) {
+            name.clone_from(stem);
+        }
+    }
+}
+
+/// The name of the face a piece name `n` is a piece of, with the pattern instances after it kept
+/// (`F1:side@F9.1` for `F1:side#[F2:side@F3.4]@F9.1`, a piece on a copied body): `n` itself for
+/// a face that is no piece.
+fn split_face_own_name(n: &str) -> String {
+    let (core, instances) = crate::history_names::instance_suffix(n);
+    format!("{}{instances}", naming::strip_piece(core))
+}
+
+/// For a face list's stored name that is the own name of a face now split into pieces
+/// ([`name_whole_split_faces`]): each piece, as `(body index, face index, point)`, with a point
+/// clear of the piece's edges nearest the saved pick `p`. `None` for a piece name, a face that is
+/// whole, or pieces on several bodies.
+pub(crate) fn whole_split_face_points(st: &ModelState, name: &str, p: Vec3) -> Option<Vec<(usize, usize, Vec3)>> {
+    if split_face_own_name(name) != name {
+        return None;
+    }
+    let (bi, pieces) = split_face_pieces(st, name)?;
+    let b = st.bodies.get(bi)?;
+    let names = naming::names(b);
+    pieces
+        .into_iter()
+        .map(|face| {
+            let point = b.body.closest_to_point(&[face], &[], p.into()).ok().flatten()?.to.into();
+            let hit = FaceHit { body: bi, face, point, verified: names.verified(face), on_point: false };
+            Some((bi, face, hit.pick_point(st, p)))
+        })
+        .collect()
+}
+
 /// The piece of a split face nearest `p`, `(body index, face index)`, for a point that lies on none
 /// of them: an extrude's To face stands for its surface, which every piece lies on, and a pattern's
 /// copy keeps the pick where the seed's cut has since taken the face away (#23612).
