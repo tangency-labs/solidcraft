@@ -600,3 +600,35 @@ fn a_joint_keeps_its_tabs_when_its_wall_is_moved_aside_afterwards() {
         assert!((now - was).abs() <= 1e-9 * was, "{name}: {now} after the move, {was} before");
     }
 }
+
+/// #33756, three plates: a base and two walls, each its own part, both joints made, then one wall
+/// moved aside. Where the assembly shows them only the other wall meets the base; in the parts'
+/// own frames both do, and both joints stay, as 0.69.0 keeps them.
+#[test]
+fn both_joints_stay_when_one_of_two_walls_is_moved_aside_afterwards() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 30, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [12, 10, 30], "length": 30, "width": 80, "height": 120, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [58, 10, 30], "length": 30, "width": 80, "height": 120, "operation": "new"}));
+    for body in ["Body1", "Body2"] {
+        run(&mut s, "component.from_bodies", json!({"bodies": [body]}));
+    }
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Body3"]}));
+    let wall = s.doc.occurrence_of(made["components"][0]["component"].as_u64().unwrap()).unwrap().id;
+    let params = json!({"tab_plates": ["Body2", "Body3"], "slot_plates": ["Body1"], "tab_width": "20 mm", "end_distance": "10 mm"});
+    run(&mut s, "solid.tab_slot", params);
+    let joined = [volume(&s, "Body1"), volume(&s, "Body2"), volume(&s, "Body3")];
+    // Both joints made: the base lost both walls' slots, each wall gained its tabs (from the
+    // plain 300 000 and 288 000 mm³); 0.69.0 makes the same volumes.
+    for (now, want) in joined.iter().zip([226_795.2, 324_000.0, 324_000.0]) {
+        assert!((now - want).abs() < 0.1, "{joined:?}");
+    }
+    run(&mut s, "occurrence.move", json!({"occurrence": wall, "space": "world", "translate": ["300 mm", "0 mm", "0 mm"]}));
+    run(&mut s, "component.capture_position", json!({}));
+    let errors: Vec<(&str, &str)> = s.model.results.iter().filter_map(|r| Some((r.name.as_str(), r.error.as_deref()?))).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    for (name, was) in ["Body1", "Body2", "Body3"].into_iter().zip(joined) {
+        let now = volume(&s, name);
+        assert!((now - was).abs() <= 1e-9 * was, "{name}: {now} after the move, {was} before");
+    }
+}

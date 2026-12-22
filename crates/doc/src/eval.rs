@@ -34915,17 +34915,29 @@ fn eval_feature_kind(
                 return Err(DocError::Invalid(tab_slot::offset_plate_text(p.body.as_ref())));
             }
             let frames = tab_slot::plate_frames(doc, st, tab_plates, slot_plates)?;
-            let report = match tab_slot::apply(vals, &f.kind, f.plate_face_history, &frames, st, warning) {
-                Ok(report) => report,
-                // The plates where the assembly shows them make no joint (a part moved aside
-                // after the joint was made, #33756): the joints are found in the parts' own
-                // frames, as before. A refused `apply` wrote nothing to `st` or `warning`; a stop
-                // is passed on, and if that fails too, the placed error is the one the user sees.
+            // The joints are judged where the assembly shows the plates (#33756), and again in
+            // the parts' own frames, as before, when the plates are placed differently and the
+            // placed try is refused or skips a pair (a part moved aside after the joint was
+            // made): the unplaced try is kept when it cuts strictly more pairs than the placed
+            // one, or when the placed one was refused; otherwise the placed try is kept. Whole
+            // feature, not per pair: with equal counts the placed try is kept and its skipped
+            // pairs are named. A stop in either try is passed on; when both are refused, the
+            // placed error is the one the user sees. Neither try writes; only the kept one is
+            // committed.
+            let unplaced = || tab_slot::apply(vals, &f.kind, f.plate_face_history, &BTreeMap::new(), st, warning);
+            let made = match tab_slot::apply(vals, &f.kind, f.plate_face_history, &frames, st, warning) {
+                Ok(placed) if !frames.is_empty() && placed.pairs().1 > 0 => match unplaced() {
+                    Ok(own) if own.pairs().0 > placed.pairs().0 => own,
+                    Err(e) if tab_slot_stopped(&e) => return Err(e),
+                    _ => placed,
+                },
+                Ok(placed) => placed,
                 Err(placed) if !frames.is_empty() && !tab_slot_stopped(&placed) => {
-                    tab_slot::apply(vals, &f.kind, f.plate_face_history, &BTreeMap::new(), st, warning).map_err(|_| placed)?
+                    unplaced().map_err(|e| if tab_slot_stopped(&e) { e } else { placed })?
                 }
                 Err(e) => return Err(e),
             };
+            let report = made.commit(st, warning);
             st.tab_slots.insert(f.id, report);
             Ok(())
         }
