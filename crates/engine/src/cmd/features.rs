@@ -1737,10 +1737,15 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
 /// feature's bodies count as made only when they are new, and as changed when their geometry is.
 pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::ModelState, existing: bool) -> Result<Value> {
     let r = s.model.result(id).cloned();
+    // A session that keeps failed features (#34504) keeps a new one that fails, and says why.
+    let mut failure = None;
     if let Some(r) = &r
         && let Some(e) = r.error.clone()
     {
-        return Err(EngineError::of_feature(r, e));
+        if existing || !s.keep_failed_features {
+            return Err(EngineError::of_feature(r, e));
+        }
+        failure = Some(e);
     }
     // A sheet metal body is rebuilt from its sheet features, so a change another feature made to
     // it (a pad, a fillet) is lost when a later sheet feature runs (not supported yet). A new
@@ -1826,6 +1831,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         ms: r.map(|r| r.ms),
         param_warnings: Vec::new(),
         picks,
+        error: failure,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
