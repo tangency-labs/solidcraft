@@ -3516,6 +3516,75 @@ pub fn geodesic_arc_on(
     })?
 }
 
+/// The geodesic that leaves `from` on the one-face `sheet` toward `toward` (the direction to it
+/// taken into the tangent plane at `from`), `length` long or up to the side of the surface it
+/// runs out at, as a cubic spline on its own arc length from 0 (the kernel's
+/// [`solidcore::curve::geodesic_offset::geodesic_from`]): the parameter of a point of it is how
+/// far that point lies from `from` along the sheet. Refused when the measured deviation is still
+/// past `tolerance` at the kernel's most stations.
+///
+/// # Errors
+/// As [`geodesic_arc_on`]'s, for a length and points.
+pub fn geodesic_toward(
+    sheet: &solidcore_record::brep::Brep,
+    from: [f64; 3],
+    toward: [f64; 3],
+    length: f64,
+    tolerance: f64,
+) -> Result<SurfaceOffset> {
+    use solidcore::curve::geodesic_offset::geodesic_from;
+    let positive = |x: f64| x.is_finite() && x > 0.0;
+    if !positive(length)
+        || !positive(tolerance)
+        || !coord_ok(&[length])
+        || !coord_ok(&from)
+        || !coord_ok(&toward)
+    {
+        return Err(Error::Argument);
+    }
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let (body, _) = crate::Body::from_record(sheet, true)?;
+    crate::session::read_body("curve::geodesic_toward", &body, |k, b| {
+        let [f] = b.face_list() else {
+            return Ok(Err(Error::Argument));
+        };
+        let face = b.face(*f)?;
+        let Some(surface) = face.surface.as_ref() else {
+            return Ok(Err(Error::Argument));
+        };
+        let line = match geodesic_from(
+            k,
+            surface,
+            &face.uv_domain,
+            v(from),
+            v(toward) - v(from),
+            length,
+            tolerance,
+        ) {
+            Ok(a) => a,
+            Err(e) => return Ok(Err(crate::error::status(e.into_solid_error()))),
+        };
+        if line.worst > tolerance {
+            return Ok(Err(Error::OffsetPastTolerance {
+                tolerance,
+                worst: line.worst,
+            }));
+        }
+        let held = solidcore::curve::from_parameters::record_of(
+            k,
+            &line.curve,
+            &line.curve.natural_interval(),
+        )?;
+        Ok(match solidcore_convert::record_curve(held.curve) {
+            Ok(c) => Ok(SurfaceOffset {
+                curve: c,
+                deviation: line.worst,
+            }),
+            Err(Invalid(why)) => Err(Error::Record(why.to_owned())),
+        })
+    })?
+}
+
 /// How a face's boundary turns where one edge meets the next, for rounding an inset of it about
 /// the corner: the normal it turns about, the directions square to each edge into the face (each
 /// edge's inset leaves its end along these), and the angle between them.
