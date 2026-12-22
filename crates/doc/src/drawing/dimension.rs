@@ -3053,6 +3053,17 @@ impl<'a> Lookup<'a> {
         let mut along = along.ok_or_else(|| {
             Status::Unmeasurable(format!("edge `{name}`'s outermost point is found along a dimension's direction, and this one has none"))
         })?;
+        let edge = ModelEdge { body: point.body.clone(), origin_feature: point.origin_feature, name: name.clone(), path: point.path.clone() };
+        let found = self.edges(&edge)?;
+        let Some(circle) = self.exact_circle(&found) else {
+            return Err(if found.whole {
+                Status::Unmeasurable(format!("edge `{name}` isn't a circle or an arc"))
+            } else {
+                Status::Ambiguous(edge_candidates(&edge.body, &found))
+            });
+        };
+        let b = self.state.bodies.get(found.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+        let back = mat_inverse(&found.frame).ok_or_else(|| Status::lost("its occurrence flattens it"))?;
         // The side is the one it was picked on, however its view is turned since (#36404).
         if let Some(picked) = point.extreme_along {
             let same_way = solidcraft_kernel::direction_cosine(along.into(), picked).unwrap_or(0.0);
@@ -3065,17 +3076,6 @@ impl<'a> Lookup<'a> {
                 along = -along;
             }
         }
-        let edge = ModelEdge { body: point.body.clone(), origin_feature: point.origin_feature, name: name.clone(), path: point.path.clone() };
-        let found = self.edges(&edge)?;
-        let Some(circle) = self.exact_circle(&found) else {
-            return Err(if found.whole {
-                Status::Unmeasurable(format!("edge `{name}` isn't a circle or an arc"))
-            } else {
-                Status::Ambiguous(edge_candidates(&edge.body, &found))
-            });
-        };
-        let b = self.state.bodies.get(found.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
-        let back = mat_inverse(&found.frame).ok_or_else(|| Status::lost("its occurrence flattens it"))?;
         let way = apply_vector(&back, if side == Extreme::High { along } else { -along });
         // Nearly along the axis, the outermost point would be set by rounding: refused as along it.
         let along_axis = solidcraft_kernel::direction_cosine(Vec3::from(circle.axis).into(), way.into()).map(f64::abs);

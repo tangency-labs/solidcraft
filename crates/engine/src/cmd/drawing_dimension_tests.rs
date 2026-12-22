@@ -2685,7 +2685,7 @@ fn a_dimension_to_an_outermost_point_keeps_its_number_when_its_view_is_reversed(
     for (from, reversed) in [(NamedView::Front, json!("back")), (NamedView::Top, half_round)] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "corner": [100, -30, 0], "body_name": "Plate"}));
-        run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 10, "operation": "new", "body_name": "Disc"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 10, "operation": "new", "body_name": "Disc", "name": "Disc1"}));
         let (mut s, view) = drawn_from(s, from);
         let gap = add(&mut s, view, json!({"linear": {"a": [50, 0, 10], "b": [100, -30, 10], "direction": "horizontal"}}));
         reads(&gap, 50.0, "50.00");
@@ -2695,6 +2695,12 @@ fn a_dimension_to_an_outermost_point_keeps_its_number_when_its_view_is_reversed(
         let read = run(&mut s, INSPECT, json!({"dimension": gap["dimension"]}));
         assert_eq!(read["status"].as_str(), Some("unmeasurable"), "{read}");
         assert!(read["why"].as_str().is_some_and(|why| why.contains("square to the one measured now")), "{read}");
+        // With the disc gone the reference is lost, whichever way the view stands, so it can be repaired.
+        let drawing = ids::encode(s.drawing("test").unwrap().id);
+        run(&mut s, "drawing.close", json!({}));
+        run(&mut s, "timeline.delete", json!({"feature": "Disc1"}));
+        run(&mut s, "drawing.open", json!({"drawing": drawing}));
+        assert_eq!(run(&mut s, INSPECT, json!({"dimension": gap["dimension"]}))["status"].as_str(), Some("lost"));
     }
 
     let mut s = Session::default();
