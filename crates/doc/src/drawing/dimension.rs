@@ -3072,7 +3072,7 @@ impl<'a> Lookup<'a> {
                 "edge `{name}`'s circle is square to the direction measured: every point of it is as far along it"
             )));
         }
-        let centre = Vec3::from(circle.center);
+        let centre = circle.center;
         let farthest = |way: Vec3| {
             cad_geom::cylinder::circle_extreme(circle.center.into(), Vec3::from(circle.axis).into(), circle.radius, way.into()).map(Vec3::from)
         };
