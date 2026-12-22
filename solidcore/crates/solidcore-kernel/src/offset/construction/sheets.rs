@@ -307,10 +307,10 @@ fn patches_by(s: &Nurb, weigh: fn(Homogeneous) -> Result<Homogeneous>) -> Result
     let (vb, _) = breakpoints(s.v_knots(), q)?;
     let rational = s.is_rational();
     let exact_bilinear_triangle = is_exact_bilinear_triangle(s)?;
-    if !rational {
-        if let Some(out) = polynomial_patches(s, &ub, &vb, exact_bilinear_triangle)? {
-            return Ok((ub, vb, out));
-        }
+    if let Some(rows) = PatchRows::of(s, &ub, &vb)? {
+        let out = (0..rows.strips.len()).map(|iu| rows.row(iu));
+        let out = out.collect::<Result<Vec<_>>>()?;
+        return Ok((ub, vb, out));
     }
     let bez = decompose_srf(s)?;
     if bez.len() + 1 != ub.len() {
@@ -436,45 +436,69 @@ fn bezier_pieces(net: &[Vec3], width: usize, kn: &[f64], deg: usize) -> Option<V
     Some(pieces)
 }
 
-/// [`patches_by`] for a polynomial net, whose patches are its points' own: the numbers
-/// [`decompose_srf`] gives, without a surface made for each patch (a fit asks for all the patches of
-/// every net it tries). `None` where [`bezier_pieces`] gives none, or not a patch for each pair of
-/// spans.
-fn polynomial_patches(
-    s: &Nurb,
-    ub: &[f64],
-    vb: &[f64],
+/// The patches of a polynomial net, which are its points' own: the numbers [`decompose_srf`] gives,
+/// without a surface made for each patch (a fit asks for all the patches of every net it tries), a
+/// row of them at a time, so that rows can be made beside each other and none kept.
+struct PatchRows<'a> {
+    s: &'a Nurb,
+    ub: &'a [f64],
+    vb: &'a [f64],
     exact_bilinear_triangle: bool,
-) -> Result<Option<Vec<Vec<Patch>>>> {
-    let (p, q) = s.degrees();
-    let mut net = Vec::with_capacity((s.n() + 1) * (s.m() + 1));
-    for i in 0..=s.n() {
-        for j in 0..=s.m() {
-            net.push(coordinates(s.cpt(i, j)?, false)?.0);
+    /// The net cut into Bezier pieces along u: each strip's `p + 1` rows of points.
+    strips: Vec<Vec<Vec3>>,
+}
+
+impl<'a> PatchRows<'a> {
+    /// The rows of `s`, whose breakpoints are `ub` and `vb`. `None` for a rational net, where
+    /// [`bezier_pieces`] gives none in either direction, or not a patch for each pair of spans.
+    fn of(s: &'a Nurb, ub: &'a [f64], vb: &'a [f64]) -> Result<Option<Self>> {
+        if s.is_rational() {
+            return Ok(None);
         }
-    }
-    let Some(strips) = bezier_pieces(&net, s.m() + 1, s.u_knots(), p) else {
-        return Ok(None);
-    };
-    if strips.len() + 1 != ub.len() {
-        return Ok(None);
-    }
-    let mut out = Vec::with_capacity(strips.len());
-    for (strip, us) in strips.iter().zip(ub.windows(2)) {
-        // the strip's points by v first, then by u
-        let across: Vec<Vec3> = (0..=s.m())
-            .flat_map(|j| strip.iter().skip(j).step_by(s.m() + 1).copied())
-            .collect();
-        let Some(pieces) = bezier_pieces(&across, p + 1, s.v_knots(), q) else {
+        let mut net = Vec::with_capacity((s.n() + 1) * (s.m() + 1));
+        for i in 0..=s.n() {
+            for j in 0..=s.m() {
+                net.push(coordinates(s.cpt(i, j)?, false)?.0);
+            }
+        }
+        let Some(strips) = bezier_pieces(&net, s.m() + 1, s.u_knots(), s.degrees().0) else {
             return Ok(None);
         };
-        if pieces.len() + 1 != vb.len() {
-            return Ok(None);
-        }
+        let made = Self {
+            s,
+            ub,
+            vb,
+            exact_bilinear_triangle: is_exact_bilinear_triangle(s)?,
+            strips,
+        };
+        // the knots along v are every strip's, so what the first one gives all do
+        let whole = made.strips.len() + 1 == ub.len() && made.pieces(0).is_some();
+        Ok(whole.then_some(made))
+    }
+
+    /// Strip `iu` cut along v, each piece's points by v first, then by u.
+    fn pieces(&self, iu: usize) -> Option<Vec<Vec<Vec3>>> {
+        let (strip, width) = (self.strips.get(iu)?, self.s.m() + 1);
+        let (p, q) = self.s.degrees();
+        let across: Vec<Vec3> = (0..width)
+            .flat_map(|j| strip.iter().skip(j).step_by(width).copied())
+            .collect();
+        bezier_pieces(&across, p + 1, self.s.v_knots(), q)
+            .filter(|pieces| pieces.len() + 1 == self.vb.len())
+    }
+
+    /// The patches of the u span `iu`.
+    fn row(&self, iu: usize) -> Result<Vec<Patch>> {
+        let (p, q) = self.s.degrees();
+        let (Some(pieces), Some(&u0), Some(&u1)) =
+            (self.pieces(iu), self.ub.get(iu), self.ub.get(iu + 1))
+        else {
+            return Err(invalid("Bezier patches do not match the breakpoints"));
+        };
         let mut row = Vec::with_capacity(pieces.len());
-        for (piece, vs) in pieces.iter().zip(vb.windows(2)) {
-            let (&[u0, u1], &[v0, v1]) = (us, vs) else {
-                return Err(invalid("a breakpoint"));
+        for (piece, vs) in pieces.iter().zip(self.vb.windows(2)) {
+            let &[v0, v1] = vs else {
+                return Err(invalid("v breakpoint"));
             };
             let form = |of: fn(&Vec3) -> f64| {
                 let mut c = Vec::with_capacity(piece.len());
@@ -485,14 +509,13 @@ fn polynomial_patches(
             };
             row.push(Patch {
                 range: [u0, u1, v0, v1],
-                exact_bilinear_triangle,
+                exact_bilinear_triangle: self.exact_bilinear_triangle,
                 p: [form(|c| c.x)?, form(|c| c.y)?, form(|c| c.z)?],
                 w: None,
             });
         }
-        out.push(row);
+        Ok(row)
     }
-    Ok(Some(out))
 }
 
 /// A surface's u and v breakpoints and its Bezier patches `[iu][iv]`.
@@ -4102,14 +4125,28 @@ fn offset_net(
         let g = interpolate(&grid, &gu, &gv, &ku, &kv, &pole_clamps, seams)?;
         let (gub, _) = breakpoints(&ku, DEGREE)?;
         let (gvb, _) = breakpoints(&kv, DEGREE)?;
-        let gp = offset_patches(&g)?;
+        // a sampled fit needs each patch only while it judges it (the records of a proved one are
+        // made from them all), so its patches are made a row at a time, by the row's own item
+        let rows = match judge {
+            Judge::Sampled => PatchRows::of(&g, &gub, &gvb)?,
+            Judge::Proved => None,
+        };
+        let gp = match rows {
+            Some(_) => Vec::new(),
+            None => offset_patches(&g)?,
+        };
         // each patch judged, a row of them per item: its bound, the splits it asks for and
         // (proved) its certificates. The cancel token is polled before each patch (#28777
         // review, docs/offset-and-shell.md §8.7), so a cancel stops the judging at the next
         // patch, not after the row.
-        let judged = each_beside(k, gp.len(), |wk, iu| -> Result<Vec<Judged>> {
-            let (Some(row), Some(&a), Some(&bb)) = (gp.get(iu), gub.get(iu), gub.get(iu + 1))
-            else {
+        let spans = gub.len().saturating_sub(1);
+        let judged = each_beside(k, spans, |wk, iu| -> Result<Vec<Judged>> {
+            let made = rows.as_ref().map(|rows| rows.row(iu)).transpose()?;
+            let (Some(row), Some(&a), Some(&bb)) = (
+                made.as_ref().or_else(|| gp.get(iu)),
+                gub.get(iu),
+                gub.get(iu + 1),
+            ) else {
                 return Err(invalid("offset u breakpoint"));
             };
             let mut out = Vec::new();
@@ -6216,7 +6253,7 @@ mod tests {
             let s = Nurb::new(net, p, q, ku, kv).unwrap();
             let (ub, vb, got) = patches(&s).unwrap();
             let want = decompose_srf(&s).unwrap();
-            assert!(polynomial_patches(&s, &ub, &vb, false).unwrap().is_some());
+            assert!(PatchRows::of(&s, &ub, &vb).unwrap().is_some());
             assert_eq!((got.len(), want.len()), (us.len() + 1, us.len() + 1));
             for (row, wrow) in got.iter().zip(&want) {
                 assert_eq!((row.len(), wrow.len()), (vs.len() + 1, vs.len() + 1));
