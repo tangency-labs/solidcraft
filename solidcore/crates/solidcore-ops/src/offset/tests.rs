@@ -19813,6 +19813,7 @@ fn a_block_lofted_to_a_cylinder_its_walls_touch_shells_closed_and_open() {
 /// over y = 0, and a cylinder r 25 along y through the other two eaves, its axis 15 below them.
 /// Four faces meet at each of the four eave corners, one of them the cylinder's, their edges
 /// all convex.
+#[allow(clippy::disallowed_methods)] // the arc's ends place the test body, not ops geometry
 fn barrel_hipped_block(eave: f64) -> Body {
     use crate::sweep::{extrude, Curve, DraftCorner};
     let lines = |p: &[[f64; 3]]| -> Vec<Curve> {
