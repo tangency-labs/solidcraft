@@ -31458,13 +31458,28 @@ fn cone_round_area(angle: f64, length: f64, r0: f64, r1: f64) -> f64 {
     0.5 * sine * sum * step / 3.0
 }
 
+/// Whether record face `i` is a linear variable round built on its cone: a rolling ball's blend
+/// whose net is one arc across and one straight cubic along, 3 by 4 control points. The round a
+/// fillet session traces runs the other way and past the edge's ends, in more pieces, so a build
+/// that fell back to it is told apart.
+fn is_round_on_its_cone(record: &solidcore_record::brep::Brep, i: usize) -> bool {
+    use solidcore_record::brep::Surface as S;
+    let face = &record.faces[i];
+    let net = match &face.nurbs {
+        Some(S::RationalSpline { homogeneous, .. }) => homogeneous,
+        _ => return false,
+    };
+    matches!(face.surface, S::Blend { .. })
+        && net.len() == 3
+        && net.iter().all(|row| row.len() == 4)
+}
+
 /// The cone of a linear variable round has the closed form's area ([`cone_round_area`]) and the
 /// part the rolling ball's volume ([`rolling_ball_cut`]), whatever the angle of its edge: where
 /// the round turns past 91 degrees (an edge sharper than some 89) a boundary drawn wrong once left
 /// the area off by up to 0.023 mm2 with the volume right.
 #[test]
 fn a_linear_variable_round_has_its_cone_s_area_at_any_edge_angle() {
-    use solidcore_record::brep::Surface as S;
     all_fixes();
     let side = 60.0;
     for (degrees, length, r0, r1) in [
@@ -31499,7 +31514,7 @@ fn a_linear_variable_round_has_its_cone_s_area_at_any_edge_angle() {
         assert!(rel(got, want) < 1e-9, "{case}: volume {got} vs {want}");
         let (record, order) = b.to_record().unwrap();
         let cones: Vec<usize> = (0..record.faces.len())
-            .filter(|&i| matches!(record.faces[i].surface, S::Blend { .. }))
+            .filter(|&i| is_round_on_its_cone(&record, i))
             .collect();
         assert_eq!(cones.len(), 1, "{case}");
         let got = b.face_area(&order, cones[0], 1e-10).unwrap();
@@ -31547,7 +31562,11 @@ fn a_block_shelled_open_through_a_variable_round_ends_its_walls_square() {
         fillet_variable_from(b, e, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1]).unwrap();
         let c =
             rolling_ball_cut([0.0; 3], up, 20.0, normals, true, [r0, r1]) / squares(0.0, 20.0, 0.0);
-        let (_, order) = b.to_record().unwrap();
+        let (record, order) = b.to_record().unwrap();
+        assert!(
+            (0..record.faces.len()).any(|i| is_round_on_its_cone(&record, i)),
+            "{case}"
+        );
         let middle = 0.5 * (r0 + r1) * (1.0 - 0.5_f64.sqrt());
         let round = b
             .face_at(&order, [middle, middle, 10.0], 0.1)
@@ -31698,7 +31717,11 @@ fn a_prism_with_a_steep_round_on_its_sharp_edge_shells() {
                 "far side" => (on(across, 0.5 * length), wall, length - wall, 0.0),
                 _ => ([0.6 * side, 0.0, 0.5 * length], wall, length - wall, wall),
             };
-            let (_, order) = b.to_record().unwrap();
+            let (record, order) = b.to_record().unwrap();
+            assert!(
+                (0..record.faces.len()).any(|i| is_round_on_its_cone(&record, i)),
+                "{case}"
+            );
             let face = b.face_at(&order, at, 0.1).unwrap().unwrap();
             solidcore_ops::shell(b, &order, &[face], -wall)
                 .unwrap_or_else(|e| panic!("{case}: {e}"));
@@ -31728,7 +31751,6 @@ fn a_prism_with_a_steep_round_on_its_sharp_edge_shells() {
 #[test]
 fn a_linear_variable_round_between_planes_is_its_cone() {
     use solidcore_ops::face_surface::FaceSurface;
-    use solidcore_record::brep::Surface as S;
     all_fixes();
     let s3 = 3.0_f64.sqrt();
     let hexagon: Vec<Curve> = (0..6)
@@ -31875,7 +31897,7 @@ fn a_linear_variable_round_between_planes_is_its_cone() {
         );
         let (record, _) = b.to_record().unwrap();
         let cones: Vec<usize> = (0..record.faces.len())
-            .filter(|&i| matches!(record.faces[i].surface, S::Blend { .. }))
+            .filter(|&i| is_round_on_its_cone(&record, i))
             .collect();
         assert_eq!(
             cones.len(),

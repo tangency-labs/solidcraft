@@ -1630,7 +1630,11 @@ pub fn keep_definitions(
             .surface
             .as_mut()
             .ok_or_else(missing)?;
-        *surface = linear_blend(k, surface, &round.rolling, tolerance)?;
+        // (the net's own parameters: the face keeps its domain and trims, and its surface's owner)
+        let mut blend = linear_blend(k, surface, &round.rolling, tolerance)?;
+        blend.set_owner(surface.owner());
+        *surface = blend;
+        b.sync_face_surface_tolerance(round.face)?;
     }
     Ok(())
 }
