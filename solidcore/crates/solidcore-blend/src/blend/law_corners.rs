@@ -493,7 +493,11 @@ pub fn curve_between(
         let natural = copy.natural_interval();
         copy.reverse_parameterization(k, &natural)?;
     }
-    Ok(Some(copy))
+    // trimming can move a parameter onto a knot beside it
+    let natural = copy.natural_interval();
+    let start = copy.evaluate_point(k, natural.min())?;
+    let end = copy.evaluate_point(k, natural.max())?;
+    Ok((start.closer_than(tol, from) && end.closer_than(tol, to)).then_some(copy))
 }
 
 #[cfg(test)]
