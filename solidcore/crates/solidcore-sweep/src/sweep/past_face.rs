@@ -23,7 +23,8 @@
 //!
 //! A closed curve that leaves the face and comes back (a circle over its edge) is closed on the
 //! extended surface too. It goes on right round, uncut, where nothing turns it; where it does
-//! turn, the part between the turns may run over the point the closed curve starts at.
+//! turn, the part between the turns may run over the point the closed curve starts at. The
+//! projection of a closed source is cut where the source starts; it is joined there first.
 //!
 //! A continuation that ends neither at the end of the source (its point on the projecting
 //! line through one of the source's ends), nor at a fold, nor where another of the curves
@@ -142,7 +143,12 @@ pub fn project_past_face(
     // of the true projection, so 2 tolerance apart at most; ten for the sampling's search.
     let near = 10.0 * tolerance;
     let ending = |p: Point3| ends.iter().any(|&s| off_line(p, s, dir) <= near);
-    let continued = continued_projections(k, b, face, curve, dir, tolerance)?;
+    let mut continued = continued_projections(k, b, face, curve, dir, tolerance)?;
+    if let Some(all) = continued.as_mut() {
+        if curve.is_closed(k, &curve.natural_interval(), tolerance)? {
+            join_over_source_start(k, all, ends[0], dir, near)?;
+        }
+    }
 
     let mut out: Vec<PastFace> = Vec::new();
     // each of `out`'s two ends
@@ -295,6 +301,64 @@ fn past_the_start(
     }
     let fold = follow(k, c, from, after.0, to, dir)?.unwrap_or(to);
     Ok((fold != from).then(|| Extent1d::from_min_max(fold.min(from), fold.max(from))))
+}
+
+/// Joins those of `all` that run on into each other where the closed source starts (`start`):
+/// the projection is cut there though nothing about the curve is, and the part from there to a
+/// fold may lie past the face's edge whole, where no piece on the face leads to it. Curves that
+/// do not join stay as they are. Only a cancellation is an error.
+fn join_over_source_start(
+    k: &Kernel,
+    all: &mut Vec<Curve>,
+    start: Point3,
+    dir: Vec3,
+    near: f64,
+) -> Result<()> {
+    let mut i = 0;
+    while let Some(c) = all.get(i) {
+        let mine = ends_of(k, c, c.natural_interval(), [false, false])?;
+        let mut joined = None;
+        'find: for (j, d) in all.iter().enumerate().skip(i + 1) {
+            let theirs = ends_of(k, d, d.natural_interval(), [false, false])?;
+            for (a, p) in mine.iter().enumerate() {
+                for (b, q) in theirs.iter().enumerate() {
+                    if off_line(p.at, start, dir) > near
+                        || p.at.distance(q.at) > near
+                        || q.out.dot(p.out) >= RUNS_ON
+                    {
+                        continue;
+                    }
+                    let (CurveKind::BSpline(c), CurveKind::BSpline(d)) = (c.kind(), d.kind())
+                    else {
+                        continue;
+                    };
+                    // `c` up to its shared end, then `d` on from its own
+                    match BSplineCurve::create_by_joining(
+                        &mut [c.clone(), d.clone()],
+                        Some(&[a == 1, b == 0]),
+                    ) {
+                        Ok(one) => {
+                            joined = Some((j, Curve::from(one)));
+                            break 'find;
+                        }
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        // a joined curve is looked at again: its other end may run on into one more
+        match joined {
+            Some((j, one)) => {
+                all.remove(j);
+                if let Some(c) = all.get_mut(i) {
+                    *c = one;
+                }
+            }
+            None => i += 1,
+        }
+    }
+    Ok(())
 }
 
 /// The closed curve `c` over `first`, which runs up to its end, and on over `then`, from its

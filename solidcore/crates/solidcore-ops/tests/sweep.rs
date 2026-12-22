@@ -2329,8 +2329,8 @@ fn a_projection_round_a_whole_cylinder_keeps_each_side_apart() {
 /// of it, starting at each quarter of the circle in turn. Radius 8 about (0, 50): on the face the
 /// lower half; continued, the whole circle, closed, its points on the cylinder, z 42 to 58.
 /// Radius 10 about (-15, 45): the wall's outline x = -20 cuts it at z = 45 ± √75, and the near
-/// part between runs from the one to the other over x = -5, z 35 to 55, wherever on it the circle
-/// starts: one curve, or two that meet at that start. Nothing is cut.
+/// part between is one curve from the one to the other over x = -5, z 35 to 55, wherever on it the
+/// circle starts, past the face's edge as well as on it. Nothing is cut.
 #[test]
 fn a_circle_over_a_round_wall_s_edge_goes_on_right_round() {
     let (b, order) = round_wall(TAU);
@@ -2349,10 +2349,7 @@ fn a_circle_over_a_round_wall_s_edge_goes_on_right_round() {
                 .map(|p| &p.whole.as_ref().expect("continued").0)
                 .filter(|c| cartesian(c).iter().map(|q| q[1]).sum::<f64>() > 0.0)
                 .collect();
-            assert!(
-                near.len() == 1 || (!closed && near.len() == 2),
-                "{what}: {pieces:?}"
-            );
+            assert_eq!(near.len(), 1, "{what}: {pieces:?}");
             let mut z = [f64::INFINITY, f64::NEG_INFINITY];
             let mut far_x = f64::NEG_INFINITY;
             for c in &near {
