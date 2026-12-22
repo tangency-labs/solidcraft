@@ -5708,6 +5708,35 @@ fn a_drawing_file_opens_on_the_design_it_draws_and_saves_back_to_its_file() {
     assert_eq!((opened.doc.drawings.len(), &again["drawing"]), (1, &made["id"]));
 }
 
+/// The design's own file is written after its drawing files. When it can't be written, they are
+/// put back: they would otherwise name a design that was never saved.
+#[test]
+fn a_failed_save_leaves_the_drawing_file_as_it_was() {
+    let folder = Folder::new("drawing-file-failed-save");
+    let (part, file, taken) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("taken.scprt"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    run(&mut s, "file.save", json!({}));
+    let before = std::fs::read(&file).unwrap();
+    run(&mut s, "drawing.set", json!({"name": "Renamed"}));
+    // A folder has the name, and a folder that isn't there.
+    std::fs::create_dir(&taken).unwrap();
+    let missing = folder.path("missing/bracket.scprt");
+    for target in [&taken, &missing] {
+        refused(&mut s, "file.save_as", json!({"path": target}));
+        assert_eq!(std::fs::read(&file).unwrap(), before, "{target}: the drawing file is as it was");
+    }
+    assert!(s.is_dirty() && s.path.as_deref() == Some(part.as_str()), "still to save, to the same file");
+    std::fs::remove_file(&file).unwrap();
+    refused(&mut s, "file.save_as", json!({"path": taken}));
+    assert!(!std::path::Path::new(&file).exists(), "a drawing file that was gone is not left behind");
+    run(&mut s, "file.save", json!({}));
+    let saved = solidcraft_io::read_drawing_file(&file).unwrap();
+    assert_eq!((saved.name.as_str(), saved.sources[0].path.as_deref()), ("Renamed", Some("bracket.scprt")));
+}
+
 /// The web app renames a stored drawing file: the design that keeps its drawing there saves to
 /// the new file from then on, not to the old name again.
 #[test]

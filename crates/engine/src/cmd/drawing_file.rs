@@ -194,17 +194,61 @@ pub(crate) fn file_bytes(s: &Session, id: u64, design: &str, file: &str) -> std:
     Ok(bytes)
 }
 
+/// What each drawing file held before a save wrote it (`None`: there was no file), to put back
+/// when the save goes no further: a drawing file already written names the design where it was
+/// being saved, which may not be there.
+pub(crate) struct Written<'a>(Vec<(&'a str, Option<Vec<u8>>)>);
+
+impl Written<'_> {
+    /// Put the files back as they were. Returns what to add to the save's error: the files that
+    /// could not be.
+    pub(crate) fn put_back(self) -> String {
+        let mut left = String::new();
+        // Also after a cancelled save, whose watch would stop these writes too.
+        solidcraft_kernel::watch::scoped(None, || {
+            for (file, before) in self.0 {
+                let back = match before {
+                    Some(bytes) => solidcraft_io::write_atomic(Path::new(file), &bytes, false),
+                    None => solidcraft_io::vfs::remove(file),
+                };
+                if let Err(e) = back {
+                    left.push_str(&format!("; {file} was written and could not be put back: {e}"));
+                }
+            }
+        });
+        left
+    }
+}
+
 /// Write each of the design's drawings kept in a file of its own ([`Session::drawing_files`]) to
 /// that file, for the design saved at `design`: before the design's own file, which leaves them
-/// out ([`Session::design_saved`]). A drawing deleted since is not written.
-pub(crate) fn write_all(s: &Session, design: &str) -> Result<()> {
+/// out ([`Session::design_saved`]). A drawing deleted since is not written. When one can't be
+/// written, those written before it are put back.
+pub(crate) fn write_all<'a>(s: &'a Session, design: &str) -> Result<Written<'a>> {
+    let mut written = Written(Vec::new());
     for (&id, file) in &s.drawing_files {
         if s.doc.drawing(id).is_none() {
             continue;
         }
-        solidcraft_io::vfs::check(file).map_err(|e| EngineError::Other(e.to_string()))?;
-        let bytes = file_bytes(s, id, design, file).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
-        solidcraft_io::write_atomic(Path::new(file), &bytes, false).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
+        if let Err(e) = write_one(s, id, design, file, &mut written) {
+            return Err(EngineError::Other(format!("{e}{}", written.put_back())));
+        }
+    }
+    Ok(written)
+}
+
+fn write_one<'a>(s: &Session, id: u64, design: &str, file: &'a str, written: &mut Written<'a>) -> std::result::Result<(), String> {
+    solidcraft_io::vfs::check(file).map_err(|e| e.to_string())?;
+    let bytes = file_bytes(s, id, design, file).map_err(|e| format!("{file}: {e}"))?;
+    let before = match solidcraft_io::vfs::read(file, solidcraft_io::MAX_DESIGN_BYTES) {
+        Ok(before) => Some(Some(before)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        // Not a file that can be read, so not one that can be put back.
+        Err(_) => None,
+    };
+    solidcraft_io::write_atomic(Path::new(file), &bytes, false).map_err(|e| format!("{file}: {e}"))?;
+    if let Some(before) = before {
+        written.0.push((file, before));
     }
     Ok(())
 }
