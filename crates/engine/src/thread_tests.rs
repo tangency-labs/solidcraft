@@ -2422,6 +2422,22 @@ fn a_thread_of_some_length_starts_at_the_only_free_end() {
     assert!((z0 - 29.0).abs() < 1e-6 && (z1 - 35.0).abs() < 1e-6, "{th}");
 }
 
+/// A 6 mm shaft's z=2 and z=4 picks lie exactly one third from their nearest end, so a 4 mm
+/// thread runs from that end: 0..4 for the z=2 pick and 2..6, from the top, for the z=4 pick.
+/// The reply gives the span along the axis, lower end first.
+#[test]
+fn a_thread_pick_at_one_third_starts_at_the_nearest_end() {
+    for (pick, low, high) in [(2.0, 0.0, 4.0), (4.0, 2.0, 6.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 6}));
+        let th = run(&mut s, "solid.thread", json!({"face": [3, 0, pick], "designation": "M6", "length": 4}));
+        let (a, b) = (th["thread"]["start"].as_f64().unwrap(), th["thread"]["end"].as_f64().unwrap());
+        let k = th["thread"]["axis"][2].as_f64().unwrap();
+        let z = |t: f64| th["thread"]["axis_point"][2].as_f64().unwrap() + k * t;
+        assert_eq!((z(a), z(b)), (low, high), "pick z = {pick}: {th}");
+    }
+}
+
 /// Ladder 06/003: a pick in the middle of a face whose two ends are both free was a coin toss
 /// (it fell to whichever end rounding favoured). It is refused, naming `from`; with `from` it runs
 /// from that end, and a square stop inside the face takes exactly length / P turns.
@@ -2462,10 +2478,12 @@ fn a_thread_runs_up_to_a_plane_or_a_point() {
     };
     let th = run(&mut s, "solid.thread", json!({"face": [4, 0, 10], "up_to": {"origin": [0, 0, 12], "normal": [0, 0, 1]}, "from": [0, 0, 0]}));
     let (z0, z1) = z(&th);
-    assert!(z0.abs() < 1e-6 && (z1 - 12.0).abs() < 1e-6, "{th}");
+    // Axis z intersects the plane z=12 at 12; the cylinder starts at z=0.
+    assert_eq!((z0, z1), (0.0, 12.0), "{th}");
     let th = run(&mut s, "solid.thread", json!({"face": [4, 0, 10], "extent": "up_to", "up_to": [4, 0, 5], "from": [0, 0, 20]}));
     let (z0, z1) = z(&th);
-    assert!((z0 - 5.0).abs() < 1e-6 && (z1 - 20.0).abs() < 1e-6, "{th}");
+    // Projecting (4,0,5) onto the z axis gives 5; the top rim is z=20.
+    assert_eq!((z0, z1), (5.0, 20.0), "{th}");
     // An extent that contradicts the values given is refused.
     let e = s.execute("solid.thread", &json!({"face": [4, 0, 10], "extent": "full", "length": 5})).err().map(|e| e.to_string());
     assert!(e.unwrap_or_default().contains("extent: full"));
@@ -5437,12 +5455,13 @@ fn placed_thread_up_to_xyz_object_maps_like_an_array() {
     let mut array_session = placed_shaft();
     let array = run(&mut array_session, "solid.thread", json!({"face": [4, 0, 102], "up_to": [4, 0, 108]}));
     let array_end = array["thread"]["end"].as_f64().unwrap();
-    assert!((array_end - 8.0).abs() < 1e-6, "array up_to end {array_end}, reply {array}");
+    // Translation puts local z=0 at world z=100: 108 - 100 = 8 exactly.
+    assert_eq!(array_end, 8.0, "{array}");
 
     let mut s = placed_shaft();
     let reply = run(&mut s, "solid.thread", json!({"face": [4, 0, 102], "up_to": {"x": 4, "y": 0, "z": 108}}));
     let end = reply["thread"]["end"].as_f64().unwrap();
-    assert!((end - 8.0).abs() < 1e-6, "xyz up_to end {end}, same as array {array_end}, reply {reply}");
+    assert_eq!(end, 8.0, "same as array {array_end}, reply {reply}");
 }
 
 /// `face: {point: [x, y, z]}` on a placed component finds the cylinder, as `face: [x, y, z]` does.
@@ -5514,7 +5533,8 @@ fn thread_end_with(place: Place, limit: impl Fn(&Session) -> Value, what: &str) 
     let reply = s.execute("solid.thread", &json!({"face": face, "up_to": up_to}));
     let reply = reply.unwrap_or_else(|e| panic!("{place:?} {what}: {e} (up_to {up_to})"));
     let end = reply["thread"]["end"].as_f64().expect("a thread end");
-    assert!((end - 8.0).abs() < 1e-6, "{place:?} {what}: thread end {end}, want 8 (up_to {up_to})");
+    // Rigid placement preserves projection: every supplied local point has axial coordinate 8.
+    assert_eq!(end, 8.0, "{place:?} {what} (up_to {up_to})");
 }
 
 /// an `up_to` point on the axis or off the surface of a placed shaft, in every form.
@@ -7392,4 +7412,62 @@ fn automatic_modelled_thread_on_seven_mm_shaft_selects_m7() {
     let minor_radius = (7.0 - 17.0 * 3f64.sqrt() / 24.0) / 2.0;
     let got = exact_volume(&s, "Shaft");
     assert!(got > PI * minor_radius * minor_radius * 10.0 && got < PI * 3.5 * 3.5 * 10.0, "{got}");
+}
+
+/// A spline rim may exhaust the extent budget without losing its cylindrical support.
+#[cfg(feature = "solidcore")]
+#[test]
+fn thread_on_cylinder_face_with_capped_rim_still_builds() {
+    use solidcraft_kernel::api::record::brep::Curve;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":10,"height":10,"body_name":"Rod"}));
+    let mut record = s.model.state().body("Rod").unwrap().body.record().clone();
+    let top = record.edges.iter_mut().find(|e| matches!(&e.curve, Curve::Circle { frame, .. } if frame.origin[2] == 10.0)).unwrap();
+    // As in the kernel extent cap test, 4000 asymmetric arches require more
+    // halvings than MAX_PIECES. Rational circle arcs keep the rim on r=10.
+    let spans = 4000usize;
+    // Preserve the edge parameter shared by every face use. The original
+    // circle is stored on its NURBS interval, not necessarily [0, 2*pi].
+    let [start, finish] = top.interval;
+    let mut knots = vec![start; 3];
+    let mut homogeneous = vec![[10.0, 0.0, 10.0, 1.0]];
+    let step = 2.0 * PI / spans as f64;
+    let w = (step / 2.0).det_cos();
+    for i in 0..spans {
+        let mid = (i as f64 + 0.5) * step;
+        let end = (i + 1) as f64 * step;
+        let (sm, cm) = mid.det_sin_cos();
+        let (se, ce) = end.det_sin_cos();
+        homogeneous.push([10.0 * cm, 10.0 * sm, 12.0 * w, w]);
+        homogeneous.push([10.0 * ce, 10.0 * se, if i % 2 == 0 { 10.5 } else { 10.0 }, 1.0]);
+        let parameter = start + (finish - start) * (i + 1) as f64 / spans as f64;
+        knots.extend([parameter, parameter]);
+    }
+    knots.push(finish);
+    // The stored NURBS takes precedence over `curve` in exact queries. Clear
+    // the original flat circle so the query reads the corrugated rim below.
+    top.nurbs = None;
+    top.curve = Curve::RationalSpline { knots, homogeneous };
+    let cylinder = record.faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+    let extent = solidcraft_kernel::query::Query::new(&record).cylinder_axial_extent(cylinder, record.tolerance).unwrap();
+    assert!(!extent.within_tolerance, "the rim must exhaust the subdivision budget: {extent:?}");
+    let body = solidcraft_kernel::Body::from_record(record).unwrap();
+    let face = solidcraft_kernel::cylinder_face_at(&body, Vec3::new(10.0, 0.0, 5.0)).expect("capped rim remains a thread target");
+    let a = face.axis_point.z + face.axis.z * face.start;
+    let b = face.axis_point.z + face.axis.z * face.end;
+    // Each polynomial arch [10,12,10.5] peaks at 78/7 mm. The
+    // rational weight cos(pi/4000) differs from 1 by less than 3.1e-7;
+    // its height differs by less than 4e-6 mm. Allow the capped sampling
+    // range 0.01 mm, while excluding either endpoint or the control hull.
+    assert!(a.min(b).abs() < 1e-8, "{face:?}");
+    assert!((a.max(b) - 78.0 / 7.0).abs() < 0.01, "{face:?}");
+    // Keep the cylinder's coarse display mesh for the named pick. The exact
+    // extent must still come from the replacement B-rep, above that mesh's rim.
+    let _display = s.model.state().body("Rod").unwrap().mesh();
+    let state = std::sync::Arc::make_mut(&mut s.model.results.last_mut().unwrap().state);
+    state.bodies[0].body = body;
+    let reply = run(&mut s, "solid.thread", json!({"face":[10,0,5],"from":[10,0,0],"designation":"M20","length":5}));
+    assert_eq!(reply["thread"]["designation"], "M20");
+    assert_eq!(s.model.state().threads.len(), 1);
 }

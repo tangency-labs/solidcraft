@@ -8140,6 +8140,68 @@ fn a_cut_loft_thickens_with_the_uncut_ones_edge_tolerances() {
     assert!(split <= uncut, "cut {split:e} mm, uncut {uncut:e} mm");
 }
 
+/// #33282: [`dome`] cut along its sides by the plane z = 10, a cut that follows no line of its
+/// net and ends on the sheet's two free edges, both pieces kept, thickens as exactly as the
+/// uncut dome, and its trims cost no more to prove than those of the cut along its joints
+/// ([`cut_dome`]). Each cut edge's offset is lifted from its UV curve extended ten of its
+/// lengths each way, and the fit of that lift tests no span shorter than a share of the whole
+/// extended curve: spans across the edge's own ends, where the extension starts and where the
+/// curve runs off the surface onto its extension, were accepted untested there, up to 1.2e-4
+/// mm off. The cut edges' offsets then missed their vertices' offsets by 1.2e-5 mm, their
+/// trims were proved by bisection to no bound, and the edges and vertices at the cut took up
+/// to 5.9e-5 mm (the uncut dome's: 3.9e-5 mm). The lift is now broken at the edge's ends.
+#[test]
+fn a_loft_cut_along_its_sides_thickens_with_the_uncut_ones_edge_tolerances() {
+    all_fixes();
+    let whole = dome();
+    let area = whole.area(1e-8).unwrap();
+    let thickened = |body: &Body| {
+        let body = body.copy().unwrap();
+        let (done, pieces) = session::counted(
+            solidcore::kernel::WorkCounters::trim_bisection_pieces,
+            || thicken(&body, -3.2, false),
+        );
+        done.unwrap();
+        (body, pieces)
+    };
+    let (uncut, _) = thickened(&whole);
+    let uncut_tolerance = largest_edge_tolerance(&uncut);
+    let (_, along_pieces) = thickened(&cut_dome(&whole));
+    let plane = crate::split::Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [0.0, 0.0, 10.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        },
+        domain: [[-300.0, 300.0], [-300.0, 300.0]],
+    };
+    let (sides, _) = crate::split::split_faces(&whole, &order(&whole), &[0], &[plane])
+        .unwrap()
+        .unwrap();
+    assert!(sides.counts().unwrap()[0] > 1);
+    let (cut, pieces) = thickened(&sides);
+    assert!(cut.is_manifold_solid().unwrap());
+    let report = cut.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    // (the cut's own edges keep the uncut dome's; a piece of a free edge at the cut ends
+    // 5e-7 mm above it, 3.92e-5 mm)
+    let split = largest_edge_tolerance(&cut);
+    assert!(
+        split <= 1.05 * uncut_tolerance,
+        "cut {split:e} mm, uncut {uncut_tolerance:e} mm"
+    );
+    let (parts, uncut_volume) = (volume(&cut), volume(&uncut));
+    let bound = split.max(uncut_tolerance) * area;
+    assert!(
+        (parts - uncut_volume).abs() <= bound,
+        "{parts} vs {uncut_volume}, bound {bound}"
+    );
+    assert!(
+        pieces <= 2 * along_pieces.max(1),
+        "{pieces} pieces to prove the trims, {along_pieces} along the joints"
+    );
+}
+
 /// #27907: [`dome`] cut by the plane x = 0 and then by the plane z = 10, thickened 1, 2, 3.2
 /// and 5 inwards (the report's four-section sheet failed at 2, 3.2 and 5; this dome at 1).
 /// The two planes do not meet on the dome (x = 0 crosses it at its top and bottom, z = 10 at
@@ -10413,6 +10475,50 @@ mod drafts {
             assert_eq!(report.failures, 0, "cone {cone} {angle}: {}", report.text);
             assert_eq!(b.counts().unwrap()[0], 4, "cone {cone} {angle}");
         }
+    }
+
+    /// solidcraft#33729 (found by SCX's truth catalogue, brett19): the block 20 x 20 x 10 with a
+    /// boss r 4 standing on its side x = 20, along x out to x = 23 about (y, z) = (10, 5), the
+    /// side drafted by a about z = 0. Drafted, the side is the plane x = 20 - z tan a (positive a
+    /// leans it in), so the block is 4000 - 1000 tan a, and the boss runs from its end to the
+    /// side's new plane: over its disc, 23 - (20 - z tan a), 16 pi (3 + 5 tan a) (the disc's
+    /// centroid at z = 5). Every angle keeps the side's plane inside the block across the disc
+    /// (z from 1 to 9). The boss lay wholly beyond the side's new plane, so it was taken for a
+    /// feature the draft passes (a notch it cuts away) and dropped: the block alone came out.
+    /// Leaning out by 10 degrees the side stays short of the boss's end everywhere on the disc:
+    /// 4000 + 1000 tan a + 16 pi (3 - 5 tan a).
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+    fn a_boss_on_a_drafted_side_stays_and_runs_on_to_the_side() {
+        all_fixes();
+        for degrees in [10.0f64, 20.0, 30.0, -10.0] {
+            let block = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+            let boss = make_cylinder([0.0; 3], 4.0, 3.0).unwrap();
+            boss.transform(&crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], PI / 2.0).unwrap())
+                .unwrap();
+            boss.transform(&crate::affine::translation([20.0, 10.0, 5.0]).unwrap())
+                .unwrap();
+            let b = crate::boolean::boolean(block, boss, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let o = order(&b);
+            let side = face(&b, &o, |bx| {
+                (bx.min().x - 20.0).abs() < 1e-9 && (bx.max().x - 20.0).abs() < 1e-9
+            });
+            let angle = degrees.to_radians();
+            draft(&b, &o, &[side], [0.0; 3], Z, Z, angle)
+                .unwrap_or_else(|e| panic!("{degrees}: {e:?}"));
+            let t = angle.tan();
+            let want = 4000.0 - 1000.0 * t + 16.0 * PI * (3.0 + 5.0 * t);
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "{degrees}: {got} vs {want}");
+            assert_eq!(b.counts().unwrap()[0], 8, "{degrees}: the boss is kept");
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "{degrees}: {}", report.text);
+        }
+        // the issue's figure at 10 degrees
+        let t = 10f64.to_radians().tan();
+        assert!((4000.0 - 1000.0 * t + 16.0 * PI * (3.0 + 5.0 * t) - 4_018.785_27).abs() < 1e-6);
     }
 
     /// The block 60 x 40 x 25 (x -30 to 30, y -20 to 20), its four sides drafted 3 degrees
