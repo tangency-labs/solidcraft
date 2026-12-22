@@ -725,16 +725,21 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   rounds of two radii, meet in a crease along it, what their prisms take off together. What each
   prism takes is what it holds of the part between the end faces: its section's area times the
   part's length at the section's centroid, or less only where an opening goes down into it
-  (`Takes`). The part must keep its number of solids and shells; otherwise the refusal stands.
+  (`Takes`). The part must keep its number of solids and gain no shell (a closed void the blend
+  opens is one less); otherwise the refusal stands.
   With other edges asked besides, each strip's pair is blended first and the others on what that
   left (ops `strips_then_the_rest`); an edge the strips' blends took away (a strip's end) leaves
   the refusal, as does one they cut back for a round, and for a chamfer that does not run on past
-  the crease until it leaves the part (`volume_less_bars`).
+  the crease until it leaves the part (`volume_less_bars`). Chamfers refused so are cut together
+  from the part as it was where each one's prism between the flat faces its edge ends on is known
+  in the same way (`blend::run_out::plan_past_swallowed_strips`, `bar_between_ends`).
   Tests: `blend_room.rs` `both_edges_of_a_strip_blended_wider_than_it_swallow_it`,
   `an_uneven_strip_is_rounded_as_the_corner_beyond_at_every_radius_past_it`,
   `a_strip_s_edges_rounded_at_two_radii_each_get_their_own_round`,
   `a_strip_with_an_opening_in_it_is_blended_round_the_opening`,
   `a_strip_s_edges_and_the_other_uprights_are_all_chamfered`,
+  `a_strip_s_end_edges_are_chamfered_with_its_sides`,
+  `a_closed_void_a_strip_s_blends_reach_is_opened`,
   `a_strip_with_something_beside_it_is_not_cut_through_that`,
   `a_strip_with_something_on_it_is_still_refused`,
   `a_strip_s_edges_that_do_not_face_each_other_are_blended_each_to_its_own_ends`.

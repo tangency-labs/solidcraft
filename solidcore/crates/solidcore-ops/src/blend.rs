@@ -4078,6 +4078,30 @@ fn blend_routes(
             edge_turns,
             split,
         };
+        // (not upstream) a tangent chain of lines and arcs round a plane cap first, its rounds
+        // put together in closed form ([`exact_round::chain`]); any other round goes on as
+        // before, the body untouched
+        let one_radius = each
+            .first()
+            .filter(|first| each.iter().all(|s| s.to_bits() == first.to_bits()));
+        if let (true, Some(&radius)) = (edge_turns.is_empty(), one_radius) {
+            if let Some(made) = crate::attempts::run_opt("ops.blend.exact_chain", || {
+                exact_round::chain::try_chain(
+                    body,
+                    order,
+                    edges,
+                    radius,
+                    options.contract,
+                    options.judge,
+                )
+            })? {
+                return Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                });
+            }
+        }
         if let Some(made) = crate::attempts::run_opt("ops.blend.touching_faces_first", || {
             touching_faces_first(body, asked, options)
         })? {
@@ -8231,7 +8255,7 @@ fn blend_running_out(
 ) -> Result<Option<Vec<usize>>> {
     use solidcore::blend::run_out::{
         plan, plan_past_narrow_ends, plan_past_narrow_side, plan_past_swallowed_edges,
-        plan_past_swallowed_strip, RunOutKind,
+        plan_past_swallowed_strip, plan_past_swallowed_strips, RunOutKind,
     };
     let kind = match kind {
         Blend::Chamfer => RunOutKind::Chamfer,
@@ -8263,6 +8287,9 @@ fn blend_running_out(
             RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
             RunOutPlan::PastSwallowedEdges => plan_past_swallowed_edges(k, b, &picked, kind, each)?,
             RunOutPlan::PastSwallowedStrip => plan_past_swallowed_strip(k, b, &picked, kind, each)?,
+            RunOutPlan::PastSwallowedStrips => {
+                plan_past_swallowed_strips(k, b, &picked, kind, each)?
+            }
             RunOutPlan::Refused => plan(k, b, &picked, kind, each)?,
             RunOutPlan::PastNarrowSide { keep_edges } => {
                 plan_past_narrow_side(k, b, &picked, kind, each, keep_edges)?
@@ -8303,10 +8330,16 @@ fn blend_running_out(
         };
         out = blended;
     }
-    // a strip's cuts leave the part in as many pieces as it was, nothing on its own
-    if which == RunOutPlan::PastSwallowedStrip {
+    // a strip's cuts leave the part in as many pieces as it was, nothing on its own; a closed void
+    // they open is one shell less, and they close none off
+    if matches!(
+        which,
+        RunOutPlan::PastSwallowedStrip | RunOutPlan::PastSwallowedStrips
+    ) {
         let was = before.map_or_else(|| body.copy(), Ok)?;
-        if solids_and_shells(&was)? != solids_and_shells(&out)? {
+        let ((solids, shells), (left, bounding)) =
+            (solids_and_shells(&was)?, solids_and_shells(&out)?);
+        if left != solids || bounding > shells {
             return Ok(None);
         }
     }
@@ -8360,7 +8393,8 @@ fn blend_running_out(
 /// strip's pair first and then the others on what that left ([`in_turns`]). An edge the strips'
 /// blends take away (a strip's end) is not found again, so nothing asked is left out unsaid. A
 /// round whose edge they cut back is not built so, its corner with them being the executives'; a
-/// chamfer is where it runs on to leave the part ([`volume_less_bars`]). `None`, `body` and the kernel error noted so far as they were, where there is no
+/// chamfer is where it runs on to leave the part ([`volume_less_bars`]). Chamfers that cannot be
+/// built so are cut together from the part as it was ([`RunOutPlan::PastSwallowedStrips`]). `None`, `body` and the kernel error noted so far as they were, where there is no
 /// such strip, it is not known what the blends take, or a step is refused.
 ///
 /// # Errors
@@ -8405,7 +8439,8 @@ fn blend_swallowed_strips(
 }
 
 /// [`blend_swallowed_strips`] for more edges than one strip's two: the faces made, or `None`
-/// where no strip is swallowed, an edge is not found again or a turn is refused.
+/// where no strip is swallowed, or an edge is not found again or a turn refused and they are not
+/// chamfers known to be cut together.
 ///
 /// # Errors
 /// The kernel's errors from the plan and the turns; [`Error::ChangedMeanwhile`].
@@ -8482,13 +8517,32 @@ fn strips_then_the_rest(
         strips: pairs.len(),
     };
     let sequence: Vec<usize> = (0..turns).collect();
-    let Some((out, made, seen)) = in_turns(body, turned, &sequence)? else {
-        return Ok(None);
-    };
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
+    let note = crate::session::note();
+    let code = crate::session::code_now();
+    match in_turns(body, turned, &sequence) {
+        Ok(Some((out, made, seen))) => {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
+            Ok(Some(made))
+        }
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        // an edge the strips' chamfers took away or cut back: all from the part as it was
+        Ok(None) | Err(_) => {
+            crate::session::note_back(note);
+            crate::session::code_back(code);
+            blend_running_out(
+                body,
+                order,
+                kind,
+                edges,
+                each,
+                options.contract,
+                options.judge,
+                RunOutPlan::PastSwallowedStrips,
+            )
+        }
     }
-    Ok(Some(made))
 }
 
 /// Which plan [`blend_running_out`] asks the kernel for.
@@ -8503,6 +8557,10 @@ enum RunOutPlan {
     /// The two long edges of a narrow flat strip their blends swallow, rounds before the
     /// executives and chamfers after they refused ([`solidcore::blend::run_out::plan_past_swallowed_strip`]).
     PastSwallowedStrip,
+    /// Chamfers of such strips and of other edges, cut together from the part as it was, where the
+    /// others cannot be chamfered on what the strips' left
+    /// ([`solidcore::blend::run_out::plan_past_swallowed_strips`]).
+    PastSwallowedStrips,
     /// After the executives refused: edges ending on a narrow curved face
     /// ([`solidcore::blend::run_out::plan`]).
     Refused,
@@ -8685,7 +8743,110 @@ fn cut_running_out(
     prism: &Prism,
     p: &solidcore::blend::run_out::RunOut,
 ) -> Result<Option<Body>> {
-    cut_pieces_of(out, out, prism, p)
+    let Some(cut) = cut_pieces_of(out, out, prism, p)? else {
+        return Ok(None);
+    };
+    // the part as cut is kept unless it came apart and what came loose can be left standing;
+    // a failure here leaves it so too, except a stop
+    match leaving_what_stands(out, &cut, prism, p) {
+        Ok(Some(standing)) => Ok(Some(standing)),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Ok(None) | Err(_) => Ok(Some(cut)),
+    }
+}
+
+/// `out` less run-out `p`'s pieces with what stands on the edge's faces within the band left
+/// standing (tangency-labs/solidcraft#36291), for a cut `cut` that has more solids than `out`:
+/// a pin on the face within the band lost all the material under it and hung in the air. The
+/// part's material past each face that holds the band, over the band, is what stands there; its
+/// faces in the face's plane are its footprints
+/// ([`solidcore::blend::run_out::regions_in_plane`]). Under each the part's material is kept, so
+/// a pin's sides run on down to the blend's face, as where the executives' blend meets a pin on
+/// its face, and nothing past the face's own plane is cut. A piece nothing can hold (a peg on a
+/// side wall the blend takes whole) comes loose all the same. `None` where `cut` did not come
+/// apart, nothing stands in the band, or no fewer pieces come loose than in `cut`.
+///
+/// # Errors
+/// The kernel's errors from the counts, the prisms, the booleans and the classification.
+fn leaving_what_stands(
+    out: &Body,
+    cut: &Body,
+    prism: &Prism,
+    p: &solidcore::blend::run_out::RunOut,
+) -> Result<Option<Body>> {
+    use solidcore::prism::profile::{Loop2, Region2, Seg2};
+    use solidcore::Point2 as P;
+    let loose = cut.solid_count()?;
+    if loose <= out.solid_count()? {
+        return Ok(None);
+    }
+    let mut kept = Vec::new();
+    for f in p.band_faces() {
+        // the layer from the face's plane out, `near` to `far` in from the edge
+        let past = |[near, far]: [f64; 2]| {
+            let ring = [
+                P::new(p.from, near),
+                P::new(p.to, near),
+                P::new(p.to, far),
+                P::new(p.from, far),
+            ];
+            let over = Region2 {
+                outer: Loop2 {
+                    segs: ring
+                        .iter()
+                        .zip(ring.iter().cycle().skip(1))
+                        .map(|(&a, &b)| Seg2::Line { a, b })
+                        .collect(),
+                },
+                holes: Vec::new(),
+            };
+            crate::prism::extrude_in_frame(&f.frame, &over, f.outside)
+        };
+        let standing = crate::boolean::boolean(
+            out.copy()?,
+            past([0.0, f.width])?,
+            crate::BooleanOp::Intersect,
+        )?;
+        let Some(standing) = standing else {
+            continue;
+        };
+        let footprints = with_body("leaving_what_stands", &standing, |k, b| {
+            solidcore::blend::run_out::regions_in_plane(k, b, &f.frame, p.tolerance)
+                .map(Ok::<_, Error>)
+        })??;
+        // the layer first, so no side of what stands is left for its column's sides to meet
+        if !footprints.is_empty() {
+            kept.push(past(f.across)?);
+        }
+        for footprint in &footprints {
+            kept.push(crate::prism::extrude_in_frame(
+                &f.frame, footprint, f.across,
+            )?);
+        }
+    }
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    // the pieces the cut took, found whole: what is kept can cover the inside point, or part one
+    let within = crate::boolean::boolean(out.copy()?, prism.body()?, crate::BooleanOp::Intersect)?;
+    let Some(within) = within else {
+        return Ok(None);
+    };
+    let mut result = out.copy()?;
+    for piece in blend_pieces(&within, p)? {
+        let mut taken = Some(piece);
+        for k in &kept {
+            let Some(t) = taken else { break };
+            taken = crate::boolean::boolean(t, k.copy()?, crate::BooleanOp::Subtract)?;
+        }
+        let Some(taken) = taken else { continue };
+        let Some(less) = crate::boolean::boolean(result, taken, crate::BooleanOp::Subtract)? else {
+            return Ok(None);
+        };
+        result = less;
+    }
+    // a piece nothing can hold still comes loose; what can stand stands beside it
+    Ok((result.solid_count()? < loose).then_some(result))
 }
 
 /// How many solids `body` is of, and how many shells bound them.

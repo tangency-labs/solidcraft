@@ -3160,12 +3160,24 @@ impl Dialog {
     /// sweep's path may never be a curve of the profile's own sketch, so such a curve is
     /// never a valid pick for the path (#2216). `None` when the dialog is not a sweep's
     /// path input, or when the profile is not picked yet.
-    fn sweep_path_profile_sketch(&self, s: &Session) -> Option<u64> {
+    pub(crate) fn sweep_path_profile_sketch(&self, s: &Session) -> Option<u64> {
         let sweep = matches!(self.kind, Kind::Sweep { .. }) || matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::Sweep(_)));
         if !sweep || self.active != 1 {
             return None;
         }
         crate::dialogs_sweep::profile_sketch(&self.inputs.first()?.items, s.active_sketch)
+    }
+
+    /// Inputs that take a whole run of sketch curves: paths, guide rails (including a loft's
+    /// centerline) and Surface Loft sections. A sweep's profile and direction are separate picks.
+    pub(crate) fn accepts_sketch_path(&self) -> bool {
+        use crate::dialogs_surface::Surf;
+        self.active_input().is_some_and(|input| input.accept & CURVES != 0)
+            && match self.kind {
+                Kind::Sweep { .. } | Kind::Surface(Surf::Sweep(_)) => self.active != 0,
+                Kind::Pipe { .. } | Kind::Loft { .. } | Kind::Surface(Surf::Loft { .. }) => true,
+                _ => false,
+            }
     }
 
     /// The selection a hit would add to the active input, given the face under the cursor
@@ -3432,8 +3444,8 @@ impl Dialog {
         self.restore_value_focus = true;
     }
 
-    /// A sketch clicked in the Browser or History while a profile-based feature form is open
-    /// (#6106): Profiles takes every profile of what was drawn (`drawn_profiles`), as when the
+    /// A sketch clicked in the Browser or History fills a path or rail with its curves.
+    /// Profiles takes every profile of what was drawn (`drawn_profiles`, #6106), as when the
     /// sketch is selected before the command starts. The island inside another profile's hole is
     /// left out, or it would fill the hole. Sweep and the surface Extrude, Revolve and Sweep take
     /// the sketch the same way (#7381); both lofts add its profiles as sections after the ones
@@ -3461,19 +3473,33 @@ impl Dialog {
                 | Kind::Sweep { .. }
                 | Kind::Surface(Surf::Extrude { .. } | Surf::Revolve { .. } | Surf::Sweep(_))
         );
-        if self.active != 0 || !(sections || one_sketch) || !self.inputs.first().is_some_and(|i| i.accept & PROFILES != 0) {
+        let takes_profiles = self.active == 0 && (sections || one_sketch) && self.active_input().is_some_and(|i| i.accept & PROFILES != 0);
+        if !takes_profiles && !self.accepts_sketch_path() {
             return false;
         }
         // A sweep's path is never in its profile's sketch (#2216): the sketch the path is already
         // drawn in is no profile for it, and the command would refuse the pair.
         let sweep = matches!(self.kind, Kind::Sweep { .. } | Kind::Surface(Surf::Sweep(_)));
         if sweep
+            && takes_profiles
             && self.inputs.get(1).is_some_and(|path| path.items.iter().any(|x| matches!(x, Sel::SketchCurve { sketch: Some(k), .. } if *k == id)))
         {
             return false;
         }
-        let profiles = sketch_profiles(s, id);
+        let profiles = if takes_profiles { sketch_profiles(s, id) } else { Vec::new() };
         if profiles.is_empty() {
+            // Surface Loft keeps taking closed profiles first. An open sketch adds its chains
+            // as further sections. A path or one rail replaces that row's previous picks.
+            if self.accepts_sketch_path() && self.sweep_path_profile_sketch(s) != Some(id) {
+                let curves = sketch_path_curves(s, id);
+                if curves.is_empty() {
+                    return false;
+                }
+                self.take_box(s, curves, sections && self.active == 0);
+                self.focus = true;
+                self.error = None;
+                return true;
+            }
             if matches!(self.kind, Kind::Revolve { .. })
                 && let Some(input) = self.inputs.first_mut()
             {
@@ -4521,6 +4547,18 @@ fn outermost_profiles(profiles: &[solidcraft_engine::sketch::Profile]) -> impl I
     (0..profiles.len()).filter(move |&i| profiles.get(i).is_some_and(|p| !holes.contains(&key(&p.outer_curves))))
 }
 
+/// Curves a whole sketch contributes to a path. The sketch row is available even if the sketch
+/// itself is hidden. Leave out construction geometry and individual hidden references.
+pub(crate) fn sketch_path_curves(s: &Session, id: u64) -> Vec<Sel> {
+    let st = crate::open_meshing::session_world(s);
+    let Some(ss) = st.sketch(id) else { return Vec::new() };
+    let sk = &ss.sketch;
+    let shown = solidcraft_engine::view::sketch_curves_visible(sk);
+    let planar = sk.curves.iter().zip(shown).filter(|(c, visible)| *visible && !c.construction && !c.centerline && !c.infinite).map(|(c, _)| &c.id);
+    let wires = sk.wires.iter().filter(|w| selection::path_wire(sk, w)).map(|w| &w.id);
+    planar.chain(wires).map(|curve| selection::curve_pick(curve, id, s.active_sketch)).collect()
+}
+
 /// The Profiles picks a whole sketch `id` stands for (`drawn_profiles`); none when it is no sketch.
 fn sketch_profiles(s: &Session, id: u64) -> Vec<Sel> {
     if !s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })) {
@@ -5290,6 +5328,8 @@ fn repeatable(d: &Dialog) -> bool {
     match &d.kind {
         Kind::SketchModify(k) => crate::sketch_modify_ui::repeatable(k),
         Kind::Extrude { .. } => !press_pull_extrude(d),
+        // Paste opens Move/Copy just to place the component it made.
+        Kind::Move { .. } => !crate::dialogs_move::pasted(d),
         Kind::Revolve { .. } | Kind::Fillet { .. } | Kind::Hole { .. } | Kind::Weld(_) => true,
         // A new section: Apply keeps it and leaves the dialog open, its plane cleared, for the next one.
         Kind::Section { add, .. } => *add,
@@ -8107,9 +8147,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // lower half, so its first measure is of its contents and not of the room it was given.
     let along_bottom = crate::small_window::card_at_bottom(ctx.content_rect().width(), placement.width(), card_width(&d));
     let full_height = crate::ui_kit::Panel::last_full_height(ctx, window_id);
+    let gap = crate::ui_kit::Container::for_layout(app.ui.layout, crate::ui_kit::Surface::Feature).gap();
     let top = if along_bottom {
-        let gap = crate::ui_kit::Container::for_layout(app.ui.layout, crate::ui_kit::Surface::Feature).gap();
-        (placement.bottom() - gap - full_height.unwrap_or(f32::INFINITY)).max(placement.center().y)
+        crate::small_window::card_top(placement, gap, full_height)
     } else if takes_full_height(&d.kind) {
         crate::shell::content_rect(app, placement).top()
     } else {
@@ -8122,18 +8162,31 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let drag_key = side.dialog_offset_key();
     let moved = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
-    let edge = egui::pos2(side.anchor_x(placement), top);
     let drag_bounds = crate::shell::tool_drag_rect(app, vp);
     // Endplate Connector's dialog ends above History (the shared bounds let a tool sheet cover it).
     let drag_bounds = if matches!(d.kind, Kind::EndPlate(_)) { crate::shell::bottom_readout_rect(app, drag_bounds) } else { drag_bounds };
+    // In a window too low for the card to show a field between its header and OK, it starts higher.
+    let low = ctx.content_rect().height() < crate::small_window::FULL_LAYOUT.y;
+    let roof = ctx.content_rect().top() + crate::app_bar::HEIGHT;
+    let raised = low.then(|| {
+        // The card ends above a history docked under it, as `height_bottom` below holds it.
+        let right = side.anchor_x(placement);
+        let left = if along_bottom { placement.left() } else { right - card_width(&d) };
+        let view = crate::shell::bottom_readout_under(app, drag_bounds, egui::Rangef::new(left, right));
+        crate::small_window::raised_top(top, view, roof, gap, full_height)
+    });
+    let raised = raised.filter(|raised| *raised < top.max(drag_bounds.top()));
+    let edge = egui::pos2(side.anchor_x(placement), raised.unwrap_or(top));
+    let drag_bounds = raised.map_or(drag_bounds, |top| drag_bounds.with_min_y(drag_bounds.top().min(top)));
     let dock_key = bar_dock_key(&d);
-    // A card along the bottom docks beside the navigation bar again only once the window is large
-    // enough, and it does not follow a drag.
-    let by_bar = if along_bottom { None } else { bar_docked(app, ctx, dock_key, window_id, drag_bounds, egui::vec2(card_width(&d), 300.0)) };
+    // A card along the bottom, or a raised one, docks beside the navigation bar again only once
+    // the window is large enough, and it does not follow a drag.
+    let placed_low = along_bottom || raised.is_some();
+    let by_bar = if placed_low { None } else { bar_docked(app, ctx, dock_key, window_id, drag_bounds, egui::vec2(card_width(&d), 300.0)) };
     let docked = by_bar.map_or(edge, |b| b.at);
     // Held level with the bar while it sits there; dragged, it moves as any dialog does.
     let card_room = by_bar.filter(|_| moved == egui::Vec2::ZERO).map_or(drag_bounds, |b| b.room);
-    let anchor = if along_bottom { edge } else { crate::frame::offset_anchor(docked, moved, drag_bounds, side) };
+    let anchor = if placed_low { edge } else { crate::frame::offset_anchor(docked, moved, drag_bounds, side) };
     let mut keep = true;
     let mut ok = false;
     let mut applied = false;
@@ -8370,8 +8423,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
         settle_bar_docked(ctx, by_bar, moved, app.viewport.dialog_rect);
-        // A card along the bottom stayed where it was, so where a drag let go of it docks nothing.
-        if !along_bottom && let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, drag_key), app.viewport.dialog_rect) {
+        // A card along the bottom, or a raised one, stayed where it was, so where a drag let go of
+        // it docks nothing.
+        if !placed_low && let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, drag_key), app.viewport.dialog_rect) {
             let offset = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
             bar_drop(app, ctx, (dock_key, drag_key), drag_bounds, rect.translate(by), offset, docked - edge);
         }
@@ -8388,9 +8442,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         app.viewport.corner_ok = ok_enabled;
     }
-    // A card on the bottom edge stood on last frame's height: when this frame's differs by more
-    // than a point, the next frame stands it on the edge again.
-    if along_bottom
+    // A card on the bottom edge, or a raised one, stood on last frame's height: when this frame's
+    // differs by more than a point, the next frame places it again.
+    if placed_low
         && let Some(now) = crate::ui_kit::Panel::last_full_height(ctx, window_id)
         && full_height.is_none_or(|before| (before - now).abs() > 1.0)
     {
@@ -8677,6 +8731,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         d.error = None;
         d.refused = None;
         d.repeat_after_apply = false;
+        // Keep the visible Move/Copy settings, but never replay the transform accumulated
+        // by switching move types on the next selection (#32956).
+        if matches!(d.kind, Kind::Move { .. }) {
+            d.extra.retain(|key, _| matches!(key.as_str(), "object" | "copy" | "capture" | "keep_axes" | "order"));
+        }
         // The next section starts square to its plane, turning about the view's centre.
         if let Kind::Section { rx, ry, .. } = &mut d.kind {
             (*rx, *ry) = ("0 deg".into(), "0 deg".into());

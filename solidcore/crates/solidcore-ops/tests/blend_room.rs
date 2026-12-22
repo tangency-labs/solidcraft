@@ -2058,6 +2058,191 @@ fn a_round_wider_than_a_low_step_keeps_its_foot_or_rolls_past_it_onto_the_floor(
     }
 }
 
+/// #36291: a 0.4 x 0.4 pin on a step 0.2 high, 0.5 to 0.9 from the step's top edge, inside the
+/// strip a round of 1 rolled past the step's foot takes off, and a 0.5 x 2 block on a step 0.5
+/// high, 0.75 to 1.25 from the edge, inside the strip a chamfer of 2 keeping the foot takes off.
+/// Both were left hanging in the air, a second solid. What stands there keeps the material
+/// under it: the part stays one solid, less what the blend takes off a bare step but for the
+/// column under the footprint, the pin's in the middle of the step or flush with its end. At
+/// `u` past where it leaves the top (1 from the edge) the round has dropped
+/// `1 - sqrt(1 - u^2)`, less than the step's height under all of the pin (`u` from 0.1 to 0.5);
+/// at `x` from the edge the chamfer has dropped `h (1 - x / d)`. A pocket 0.1 deep beside the
+/// pin, as far from the edge, is cut through as before: of its 0.4 x 0.4 only what the round
+/// takes under the pocket's floor goes, the drop less 0.1 where that is over 0 (from
+/// `u = sqrt(0.19)`). A peg on the step's side wall alone loses all that holds it to the round
+/// and comes loose, two pieces: the pin beside it stays joined all the same. (The round's tool,
+/// which closes through the air past the side wall, takes a nick of the peg's foot too.) A pin
+/// 0.2 to 0.6 from the edge at its middle stands over the point the blend's piece is found by:
+/// `u` from 0.4 to 0.8, the drop the step's whole height from 0.6. A block 0.4 to 0.9 from the
+/// edge there, under the chamfer, keeps `2 int 0.5 (1 - x / 2) = 0.3375`.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+#[test]
+fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
+    all_fixes();
+    // the area under a circle of radius 1 from its top's height: the integral of the drop
+    let dropped = |u: f64| u - 0.5 * (u * (1.0 - u * u).sqrt() + u.asin());
+    let step = |h: f64| {
+        prism(
+            &[
+                (0.0, 0.0),
+                (20.0, 0.0),
+                (20.0, 10.0),
+                (10.0, 10.0),
+                (10.0, 10.0 + h),
+                (0.0, 10.0 + h),
+            ],
+            20.0,
+        )
+    };
+    let block = |x: (f64, f64), y: (f64, f64), z: (f64, f64)| {
+        let line = |a: (f64, f64), b: (f64, f64)| sweep::Curve::Line {
+            start: [a.0, a.1, z.0],
+            end: [b.0, b.1, z.0],
+        };
+        let ring = [(x.0, y.0), (x.1, y.0), (x.1, y.1), (x.0, y.1)];
+        let sides: Vec<_> = (0..4).map(|i| line(ring[i], ring[(i + 1) % 4])).collect();
+        sweep::extrude(
+            &sides,
+            [0.0, 0.0, 1.0],
+            z.1 - z.0,
+            0.0,
+            sweep::DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let joined = |a: Body, b: Body, op| boolean::boolean(a, b, op).unwrap().unwrap();
+    let union = BooleanOp::Union;
+    let round = step_round_taken(1.0, 0.2, false) * 20.0;
+    let pin_column = 0.4 * (dropped(0.5) - dropped(0.1));
+    let u = 0.19_f64.sqrt();
+    let under_pocket = 0.4 * ((dropped(0.5) - dropped(u)) - 0.1 * (0.5 - u));
+    let pocket_strip = 0.4 * (dropped(0.5) - dropped(0.1));
+    let middle_column = 0.4 * (dropped(0.6) - dropped(0.4) + 0.2 * 0.2);
+    // out from the foot by 0.1 at 45 degrees, `out` across and up, then on to 0.2 at 45 degrees
+    // from the edge: how far past the side wall the round's tool runs, over the peg's height
+    let out = 0.1 * std::f64::consts::FRAC_1_SQRT_2;
+    let (low, high) = (0.05, 0.15);
+    let slope = out / (0.2 + out);
+    let peg_nick = 0.5 * (out * out - low * low)
+        + out * (high - out)
+        + 0.5 * slope * (high - out) * (high - out);
+    for (label, kind, h, size, overflow, stands, pocket, solids, want_taken) in [
+        (
+            "pin, round",
+            Blend::Round,
+            0.2,
+            1.0,
+            EdgeOverflow::RollPast,
+            ((9.1, 9.5), (5.0, 5.4)),
+            false,
+            1,
+            round - pin_column,
+        ),
+        (
+            "pin flush with the end, round",
+            Blend::Round,
+            0.2,
+            1.0,
+            EdgeOverflow::RollPast,
+            ((9.1, 9.5), (0.0, 0.4)),
+            false,
+            1,
+            round - pin_column,
+        ),
+        (
+            "pin and pocket, round",
+            Blend::Round,
+            0.2,
+            1.0,
+            EdgeOverflow::RollPast,
+            ((9.1, 9.5), (5.0, 5.4)),
+            true,
+            1,
+            round - pin_column - pocket_strip + under_pocket,
+        ),
+        (
+            "pin, and a peg nothing holds, round",
+            Blend::Round,
+            0.2,
+            1.0,
+            EdgeOverflow::RollPast,
+            ((9.1, 9.5), (5.0, 5.4)),
+            false,
+            2,
+            round - pin_column + peg_nick,
+        ),
+        (
+            "pin at the middle of the edge, round",
+            Blend::Round,
+            0.2,
+            1.0,
+            EdgeOverflow::RollPast,
+            ((9.4, 9.8), (9.8, 10.2)),
+            false,
+            1,
+            round - middle_column,
+        ),
+        (
+            "block at the middle of the edge, chamfer",
+            Blend::Chamfer,
+            0.5,
+            2.0,
+            EdgeOverflow::KeepEdges,
+            ((9.1, 9.6), (9.0, 11.0)),
+            false,
+            1,
+            20.0 * 0.5 * 2.0 * 0.5 - 0.3375,
+        ),
+        (
+            "block, chamfer",
+            Blend::Chamfer,
+            0.5,
+            2.0,
+            EdgeOverflow::KeepEdges,
+            ((8.75, 9.25), (5.0, 7.0)),
+            false,
+            1,
+            20.0 * 0.5 * 2.0 * 0.5 - 0.25,
+        ),
+    ] {
+        let top = 10.0 + h;
+        // (the section is in xy, extruded along z: what stands is along y from the step's top)
+        let mut b = joined(
+            step(h),
+            block(stands.0, (top - 0.05, top + 3.0), stands.1),
+            union,
+        );
+        if pocket {
+            b = joined(
+                b,
+                block((9.1, 9.5), (top - 0.1, top + 1.0), (12.0, 12.4)),
+                BooleanOp::Subtract,
+            );
+        }
+        if solids == 2 {
+            // on the step's side wall alone, clear of the floor and the top
+            b = joined(b, block((9.9, 10.5), (10.05, 10.15), (14.0, 15.0)), union);
+        }
+        let before = b.volume(1e-12).unwrap();
+        let e = edge_at(&b, [10.0, top, 10.0]);
+        let options = BlendOptions {
+            edge_overflow: overflow,
+            ..BlendOptions::default()
+        };
+        blend_with(&b, kind, &[e], &[size], &[], Corners::Filled, options)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        assert_eq!(b.solid_count().unwrap(), solids, "{label}");
+        let taken = before - b.volume(1e-12).unwrap();
+        assert!(
+            (taken - want_taken).abs() < 1e-8 * before,
+            "{label}: took {taken}, not {want_taken}"
+        );
+    }
+}
+
 /// The section a round (or with `chamfer`, a chamfer) of size `r` on both edges of a 45 degree
 /// strip takes off, the strip cut `c` back along both sides of the corner of a top (y = 20) and
 /// a front (x = 0), the bands into the strip together wider than it.
@@ -2653,6 +2838,141 @@ fn a_strip_s_edges_and_the_other_uprights_are_all_chamfered() {
     let want = left.volume(1e-12).unwrap() - 3.0 * 20.0 * 4.5;
     let got = b.volume(1e-12).unwrap();
     assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+}
+
+/// The part of the polygon `ring` where `side` is not negative, `side` being linear.
+fn kept(ring: &[[f64; 2]], side: impl Fn([f64; 2]) -> f64) -> Vec<[f64; 2]> {
+    let mut out = Vec::new();
+    for (i, &p) in ring.iter().enumerate() {
+        let q = ring[(i + 1) % ring.len()];
+        let (a, b) = (side(p), side(q));
+        if a >= 0.0 {
+            out.push(p);
+        }
+        if a * b < 0.0 {
+            let t = a / (a - b);
+            out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]);
+        }
+    }
+    out
+}
+
+/// The strip's end edges chamfered with its two long edges, the chamfers wider than the strip
+/// (#36478, found in review): the two long ones take the end edges away, so all are cut from the
+/// part as it was. The volume is the section's area summed over the height: the square less the
+/// corner cut (`y <= x + 17`), less each long chamfer's corner, and `h` below an end less what lies
+/// within `d - h` of the strip. The volumes named are the review's, summed so by hand.
+#[test]
+fn a_strip_s_end_edges_are_chamfered_with_its_sides() {
+    all_fixes();
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let square = [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]];
+    for (d, one_end) in [
+        (4.2469, 7662.5641),
+        (4.4548, 7641.3454),
+        (5.5154, 7521.3707),
+    ] {
+        let section = |from_strip: f64| {
+            let ring = kept(&square, |[x, y]| (x + 17.0 - y) * s - from_strip);
+            // each long chamfer's line through its two contact points, the part's side kept
+            let beside = |a: [f64; 2], b: [f64; 2]| {
+                move |[x, y]: [f64; 2]| {
+                    let at =
+                        |p: [f64; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+                    at([x, y]) * at([10.0, 5.0]).signum()
+                }
+            };
+            let ring = kept(&ring, beside([3.0 + d, 20.0], [3.0 - d * s, 20.0 - d * s]));
+            let ring = kept(&ring, beside([0.0, 17.0 - d], [d * s, 17.0 + d * s]));
+            let twice: f64 = ring
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let q = ring[(i + 1) % ring.len()];
+                    p[0] * q[1] - q[0] * p[1]
+                })
+                .sum();
+            0.5 * twice
+        };
+        let steps = 20_000;
+        let end: f64 = (0..steps)
+            .map(|i| section(d - d * (f64::from(i) + 0.5) / f64::from(steps)) * d)
+            .sum::<f64>()
+            / f64::from(steps);
+        for ends in [1.0, 2.0] {
+            let mut picks = vec![[3.0, 20.0, 10.0], [0.0, 17.0, 10.0], [1.5, 18.5, 20.0]];
+            if ends > 1.0 {
+                picks.insert(0, [1.5, 18.5, 0.0]);
+            }
+            let b = strip_part();
+            let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+            let sizes = vec![d; edges.len()];
+            let made = blend(&b, Blend::Chamfer, &edges, &sizes, &[], Corners::Filled).unwrap();
+            assert_eq!(made.dropped, vec![false; edges.len()]);
+            assert_eq!(made.made.len(), edges.len(), "{d}: a face for each edge");
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            let want = section(0.0) * (20.0 - ends * d) + ends * end;
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-5,
+                "{d}, {ends} ends: {got} vs {want}"
+            );
+            if ends < 2.0 {
+                assert!((got - one_end).abs() < 1e-4, "{d}: {got} vs {one_end}");
+            }
+        }
+    }
+}
+
+/// A closed void (a cylinder of 0.5, 6 long) that a strip's blends open (#36478, found in review):
+/// the part is one shell less, not refused. The shape is the solid part's blended first and hollowed
+/// after, whichever comes first. The volumes named are the review's, of the part less exact bars.
+#[test]
+fn a_closed_void_a_strip_s_blends_reach_is_opened() {
+    all_fixes();
+    for (x, y, kind, size, named) in [
+        (3.0, 3.0, Blend::Chamfer, 3.0, 7784.7445),
+        (3.0, 3.0, Blend::Chamfer, 4.0, 7710.6546),
+        (3.0, 2.0, Blend::Round, 7.2111, 7772.4753),
+    ] {
+        let part = || {
+            prism(
+                &[
+                    (0.0, 0.0),
+                    (20.0, 0.0),
+                    (20.0, 20.0),
+                    (x, 20.0),
+                    (0.0, 20.0 - y),
+                ],
+                20.0,
+            )
+        };
+        let void = || {
+            placed(
+                make_cylinder([0.0; 3], 0.5, 6.0).unwrap(),
+                [3.6, 18.6, 7.0],
+                [0.0, 0.0, 1.0],
+            )
+        };
+        let blended = |b: Body| {
+            let edges = [
+                edge_at(&b, [x, 20.0, 10.0]),
+                edge_at(&b, [0.0, 20.0 - y, 10.0]),
+            ];
+            blend(&b, kind, &edges, &[size; 2], &[], Corners::Filled).unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            b
+        };
+        let hollow = with_tool(part(), void(), BooleanOp::Subtract);
+        let got = blended(hollow).volume(1e-12).unwrap();
+        let after = with_tool(blended(part()), void(), BooleanOp::Subtract);
+        let want = after.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-8 * want,
+            "{x} x {y}, {kind:?} {size}: {got} vs {want}"
+        );
+        assert!((got - named).abs() < 1e-3, "{got} vs {named}");
+    }
 }
 
 /// A boss on the strip itself, or a notch splitting one of its edges with one part of it picked,
