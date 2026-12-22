@@ -1417,7 +1417,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             // option does. Kept in `extra` as solid.fillet's `overflow`.
             let kept_edges = d.extra.get("overflow").and_then(Value::as_str) != Some("roll_past");
             let mut keep_edges = kept_edges;
+            let mut sheet_corners = d.sheet_corners;
             let mut options = vec![Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip"))];
+            if cfg!(feature = "solidcore") && !app.session.model.state().surface_sheets.is_empty() {
+                options
+                    .push(Field::toggle("sheet_corners", "ui.sheet_panel_corners", &mut sheet_corners).with_help(tr!("ui.sheet_panel_corners_tip")));
+            }
             if !*chamfer {
                 // Greyed where it has no effect yet: a fillet other than a constant round of the
                 // radius asked, or several edges picked at once, rolls past (#30612, #30568). It
@@ -1441,6 +1446,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if !*chamfer && matches!(rtype, 2 | 4) {
                 enter |= variable_fillet_rows(host, &app.session, &mut d.extra, rtype, radius, &mut d.mode_drafts.fillet_stations);
             }
+            d.set_sheet_corners(&app.session, sheet_corners);
         }
         Kind::PatternRect { .. } => {
             enter |= pattern_direction_group(app, d, host, 0);
@@ -2619,6 +2625,16 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
         Kind::Measure { result, show, dual_units, spacing, labels, .. } => {
+            let mut quick = app.preferences.quick_measure;
+            render(
+                host,
+                [Field::toggle("quick_measure", tr!("measure.quick_on_selection"), &mut quick)
+                    .with_help(tr!("help.view.quick_measure"))
+                    .target("measure:quick_measure")],
+            );
+            if quick != app.preferences.quick_measure {
+                let _ = app.run("view.quick_measure", json!({"on":quick}));
+            }
             let drawn = labels.hovered_axis;
             measure_rows(app, host, result.as_ref(), show, dual_units, spacing, &mut labels.hovered_axis);
             // The view was painted before these rows: paint it again for the new hover.
@@ -2963,6 +2979,7 @@ fn measure_rows(
             copy_text: copy_text.clone(),
             selected: choice.map(|candidate| Some(candidate) == current),
             copy: *copy,
+            flagged: false,
         })
         .collect();
     let (mut chosen, mut hovered) = (None, None);
@@ -2973,6 +2990,7 @@ fn measure_rows(
             crate::tool_form::Accessory::Readouts {
                 namespace: "measure",
                 secondary_label,
+                wrapped: false,
                 rows: readouts,
                 chosen: &mut chosen,
                 hovered: &mut hovered,
