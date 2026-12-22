@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::dimension::{
     AngleArm, Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionRole, DimensionSpacing, DimensionTolerance, EdgePick,
-    LinePick, ModelEdge, ModelFace, ModelPoint, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace,
+    LinePick, ModelEdge, ModelFace, ModelPoint, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, along_view,
     check_chain_length, check_set_targets,
 };
 use solidcraft_doc::drawing::flat_ref::{FlatFeatures, FlatKind, FlatRef};
@@ -108,7 +108,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              true (default) or false for its radius}}, a place being {edge: [x, y]}, {bend: [x, y] or its number in the bend table}, {corner: [x, y]} or {hole: [x, y]} in the flat's own mm \
              (sheet.flat_pattern's, before the view's turn; drawing.scene.line's flat names one), the nearest of its kind: saved by where it lies and which way it faces, found again \
              as the nearest of its kind facing that way within 5 sheet thicknesses of where it was (an edge or a corner that is the only one facing its way however far it moved), lost when there is none, ambiguous when two are as near or none of several is in reach; an edge is a point on it [x, y, z] in the design's frame, {point} or {body, index}, and a \
-             corner a point, {point}, {edges: [2 to 16 edges, or one: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc}, {midpoint: a straight edge, its middle} or {intersection: {a, b}} (the virtual sharp where two lines meet, each {edge} or {axis: a cylinder or cone face}, with its own path?), and a face a point on \
+             corner a point, {point} (measured horizontally, vertically or along a direction, a point where no corner is can be \
+             a circle's or an arc's outermost point that way or the other, saved as that edge), {edges: [2 to 16 edges, or one: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc}, {midpoint: a straight edge, its middle} or {intersection: {a, b}} (the virtual sharp where two lines meet, each {edge} or {axis: a cylinder or cone face}, with its own path?), and a face a point on \
              it, {point} or {body, index}, each with path?: the \
              occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper, signed, on the view's own axes: a linear, length, chain or set one's line is above or left of what it measures when positive, below or right when negative, and a turned view turns those sides with it (default the drawing's dimension spacing, 10 unless drawing.dimension_spacing.set changes it; new face dimensions (including overall dimensions measured between faces) clear the farther face end on that side; past its circle's rim for a diameter shown as a linear dimension; a linear, length, chain or set one's on the side away from what it measures; a single linear, radial or overall dimension, chain or baseline uses the other side if only that side fits in the drawing space; a chain or baseline can also move closer if both sides cross the border; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper); text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); text_height?: the height its text is set at, in millimetres, 1 to 50 (default: the drawing's); length_format?: decimal (with its own decimals) or fractional_inch, where the drawing's unit is the inch (default: the drawing's), with fraction_denominator?: 2, 4, 8, 16, 32 or 64; override_text?: its text, in which {value} is its measured number as it reads alone (Ø12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a chain's or a set's); first_end?, second_end?: how its lines end at the first thing it measures from and at the other end, each over its sheet's, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none (a chain's or a set's at every member; a radius has a first end only, a diameter's first is the rim nearest its text, and an ordinate set has neither); tolerance?: {plus, minus}, {upper, lower} (in the drawing's units, degrees for an angle) or {fit: \"H7\"} shown in ISO 129-1 layout (not a chain's or a set's); role?: normal (default), auxiliary (a reference dimension, in parentheses) or exact (a basic dimension, boxed), never with a tolerance (not a chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
              view can't measure, or on a part it doesn't draw, is refused. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. This is the way to dimension a view, never a free line or text note; drawing.dimension.from_model brings the model's own dimensions in. One undo step; no model is evaluated.",
@@ -235,7 +236,19 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     // Which bodies this view draws, before the picks borrow `s`. A corner two bodies share is the
     // one the view draws (#25952). A view that can't be resolved keeps today's errors.
     let drawn = crate::drawing_view::drawn_view(s, &record, view).ok();
-    let names = Names { s, drawn: drawn.as_ref(), cmd: ADD };
+    // A point picked where no corner is can end at a circle's or an arc's outermost point along the
+    // dimension's own direction (#28247): the way the view shows that direction, in the model.
+    let along = match &request.kind {
+        KindParam::Linear { direction, .. }
+        | KindParam::Chain { direction, .. }
+        | KindParam::Baseline { direction, .. }
+        | KindParam::Ordinate { direction, .. } => {
+            let direction = (*direction).unwrap_or(LinearDirection::Aligned);
+            record.resolve_view(view).ok().and_then(|resolved| along_view(&resolved.basis, direction))
+        }
+        _ => None,
+    };
+    let names = Names { s, drawn: drawn.as_ref(), cmd: ADD, along };
     let (doc, model) = (&s.doc, &s.model);
     let edge = |e: &EdgeParam| names.edge(e);
     let corner = |c: &CornerParam| names.corner(c);
@@ -369,6 +382,10 @@ struct Names<'a> {
     s: &'a Session,
     drawn: Option<&'a crate::drawing_view::DrawnView>,
     cmd: &'static str,
+    /// The unit direction the dimension measures along, in the design's frame, for a point picked
+    /// where no corner is to be a circle's or an arc's outermost point that way (#28247); `None`
+    /// for an aligned dimension and for what is not a dimension's point.
+    along: Option<Vec3>,
 }
 
 impl Names<'_> {
@@ -379,7 +396,7 @@ impl Names<'_> {
     fn corner(&self, c: &CornerParam) -> Result<ModelPoint> {
         let drawn = |name: &str| body_is_drawn(self.drawn, &c.path, name);
         let view = self.drawn.map(|d| &d.view);
-        self.s.doc.corner_reference_on(&self.s.model, &c.pick, &c.path, view, drawn).map_err(|why| bad(self.cmd, why.to_string()))
+        self.s.doc.corner_reference_along(&self.s.model, &c.pick, &c.path, view, drawn, self.along).map_err(|why| bad(self.cmd, why.to_string()))
     }
 
     fn face(&self, f: &FaceParam) -> Result<ModelFace> {
@@ -611,10 +628,10 @@ fn placement_offset(
     if !fit_sheet {
         return Some(default);
     }
-    let room = d.view(dimension.view).and_then(|view| crate::drawing_view::sheet(d, view.sheet, cmd).ok()).and_then(|sheet| {
+    let room = d.view(dimension.view).and_then(|view| crate::drawing_view::paper(d, view.sheet, cmd).ok()).and_then(|sheet| {
         // Single linear dimensions also need to clear the title block.
         if matches!(dimension.kind, DimensionKind::Linear { .. }) {
-            Room::on(sheet, cmd).ok()
+            Room::on(&sheet, cmd).ok()
         } else {
             Some(Room { space: sheet.drawing_space().ok()?, block: None })
         }
@@ -914,7 +931,7 @@ fn attached(s: &mut Session, request: &AttachParams) -> Result<Value> {
     let dimension = copy.dimension(id).ok_or_else(unknown)?.clone();
     let kind = {
         let drawn = crate::drawing_view::drawn_view(s, &copy, dimension.view).ok();
-        let names = Names { s, drawn: drawn.as_ref(), cmd: ATTACH };
+        let names = Names { s, drawn: drawn.as_ref(), cmd: ATTACH, along: None };
         attached_kind(s, &copy, &dimension, request.slot, &request.pick, &names)?
     };
     check_drawn(s, &copy, dimension.view, kind.references(), ATTACH)?;
@@ -1019,10 +1036,11 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             // A set's targets change what it measures. Their numbers and their count are checked
             // first, so a refused edit looks nothing up; then the added ones are named as add names
             // them.
-            let (view, kept) = {
+            let (view, kept, direction) = {
                 let record = s.drawing(EDIT)?;
                 let dimension = record.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?;
                 let kind = &dimension.kind;
+                let direction = set.direction.or_else(|| kind.direction()).unwrap_or(LinearDirection::Aligned);
                 let Some(kind_of_set) = kind.set() else { return Err(bad(EDIT, "`targets` is a set's")) };
                 let kept =
                     kept_by_number(targets_of(kind), &targets.remove, targets.add.len(), |n| check_set_targets(kind_of_set, n)).map_err(|why| {
@@ -1034,20 +1052,28 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
                             ByNumber::Count(why) => bad(EDIT, why.to_string()),
                         }
                     })?;
-                (dimension.view, kept)
+                (dimension.view, kept, direction)
             };
             // Named as add names them, among the bodies this view draws (#25952). The drawing
             // borrow ended above, so the view can be resolved before the picks borrow `s`.
-            let drawn = {
+            let resolved = {
                 let record = s.drawing(EDIT)?;
                 record.resolve_view(view).ok()
-            }
-            .map(|resolved| crate::drawing_view::DrawnView::new(s, resolved));
+            };
+            // A target where no corner is can be a circle's or an arc's outermost point along the
+            // set's direction (#28247), as add names it.
+            let along = resolved.as_ref().and_then(|resolved| along_view(&resolved.basis, direction));
+            let drawn = resolved.map(|resolved| crate::drawing_view::DrawnView::new(s, resolved));
             let name = |c: &CornerParam| {
                 s.doc
-                    .corner_reference_on(&s.model, &c.pick, &c.path, drawn.as_ref().map(|d| &d.view), |body| {
-                        body_is_drawn(drawn.as_ref(), &c.path, body)
-                    })
+                    .corner_reference_along(
+                        &s.model,
+                        &c.pick,
+                        &c.path,
+                        drawn.as_ref().map(|d| &d.view),
+                        |body| body_is_drawn(drawn.as_ref(), &c.path, body),
+                        along,
+                    )
                     .map_err(|why| bad(EDIT, why.to_string()))
             };
             let added = targets.add.iter().map(name).collect::<Result<Vec<_>>>()?;
@@ -1387,6 +1413,16 @@ fn change(
     }
     if set.linear.is_some() && !matches!(dimension.kind, DimensionKind::Radial { .. }) {
         return Err(bad(EDIT, "`linear` is a radial diameter's"));
+    }
+    // An outermost point is found along the direction the dimension measures (#28247): another
+    // direction would measure to another point, so it is a new dimension.
+    let to_outermost = dimension.kind.ends_at_an_outermost_point()
+        || targets.iter().flatten().flat_map(ModelPoint::references).any(|r| matches!(r, Reference::Point(p) if p.extreme.is_some()));
+    if to_outermost && set.direction.is_some_and(|new| Some(new) != dimension.kind.direction()) {
+        return Err(bad(
+            EDIT,
+            "a dimension to the outermost point of a circle or an arc measures along the direction it was added with: add a new dimension for another",
+        ));
     }
     match &mut dimension.kind {
         DimensionKind::Linear { direction, reading, .. } | DimensionKind::Length { direction, reading, .. } => {

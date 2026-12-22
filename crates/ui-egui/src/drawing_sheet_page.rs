@@ -2414,7 +2414,7 @@ fn tessellated(shapes: Vec<egui::Shape>, clip: Rect, ppp: f32, options: egui::ep
         .into_iter()
         .filter_map(|primitive| match primitive.primitive {
             egui::epaint::Primitive::Mesh(mesh) => Some(egui::Shape::mesh(mesh)),
-            egui::epaint::Primitive::Callback(_) => None,
+            egui::epaint::Primitive::Callback(_) | egui::epaint::Primitive::Clear(_) => None,
         })
         .collect()
 }

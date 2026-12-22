@@ -38,7 +38,7 @@ pub(crate) struct Prepared {
 struct Placing {
     /// The new table's size, from the engine's own layout of it.
     size: Vec2,
-    /// The drawing border's inside, which anchors a table flush in one of its corners.
+    /// The drawing border's inside as drawn, which anchors a table flush in one of its corners.
     space: Option<Aabb2>,
     lines: EdgeSnap,
 }
@@ -55,7 +55,7 @@ impl Placing {
         #[cfg(test)]
         MADE.with(|made| made.set(made.get() + 1));
         let Some(size) = solidcraft_engine::cmd::drawing_table_new_size(&app.session, sheet)? else { return Ok(None) };
-        let space = drawing.sheets.iter().find(|record| record.id == sheet).and_then(|record| record.drawing_space().ok());
+        let space = drawing.sheets.iter().find(|record| record.id == sheet).and_then(|record| drawing.sheet_drawing_space(record).ok());
         let lines = crate::drawing_sheet_page::table_snap_lines(drawing, sheet, objects, None);
         Ok(Some(Placing { size, space, lines }))
     }

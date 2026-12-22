@@ -2287,8 +2287,10 @@ mod nudge_slivers;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
 mod path_scope;
+mod patterned_cut_saved;
 mod pleat_join;
 mod primitive_points;
+mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
 mod rounded_loft_face;
@@ -2297,6 +2299,7 @@ mod spiral_join;
 mod step_import_options;
 mod sweep_into_itself;
 mod thin_lens_saved;
+mod torus_round_used_saved;
 mod xz_plane;
 
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and
@@ -5460,6 +5463,66 @@ fn face_kernel_info_names_a_face_s_kind_data_and_the_feature_that_made_it() {
     assert!(s.execute("inspect.face_kernel_info", &json!({"body": "Rod", "face": faces.len()})).is_err());
     assert!(s.execute("inspect.face_kernel_info", &json!({"body": "Nothing", "face": 0})).is_err());
     assert!(s.execute("inspect.face_kernel_info", &json!({"body": "Rod", "face": -1})).is_err());
+}
+
+/// The kernel's kinds of `body`'s faces made by a fillet, with their areas, in face order.
+fn fillet_face_kinds(s: &mut Session, body: &str) -> Vec<(String, f64)> {
+    let n = run(s, "model.faces", json!({"body": body}))["faces"].as_array().map_or(0, Vec::len);
+    (0..n)
+        .map(|face| run(s, "inspect.face_kernel_info", json!({"body": body, "face": face})))
+        .filter(|f| f["made_by"]["name"].as_str().is_some_and(|n| n.starts_with("Fillet")))
+        .map(|f| (f["kind"].as_str().unwrap_or_default().to_owned(), f["area"].as_f64().unwrap_or(f64::NAN)))
+        .collect()
+}
+
+/// Tickets #8049: a 40 × 20 × 4 plate with a boss of radius 4, 6 tall, and a hole of radius 3
+/// through it, the boss's foot and the hole's top rim rounded 1. Each round rolls on a plane
+/// square to a cylinder about the cylinder's circle, so it is a torus of tube 1 about that
+/// axis: the foot's centre circle has radius 5, its tube from the boss (in) down to the plate,
+/// area 2π · 1 · (5 · π/2 − 1); the rim's has radius 4, its tube from the top in to the hole,
+/// 2π · 1 · (4 · π/2 − 1). The volume is the plate, the boss and the hole, plus the foot's
+/// spandrel turned about the axis at its centroid less the rim's (Pappus): the spandrel is
+/// (1 − π/4) r², its centroid (5/6 − π/4) / (1 − π/4) out from the corner.
+///
+/// SolidCraft 0.69.0 stored those rounds as blends by their definition (a revolved arc), and
+/// saved `torus-rounds-0.69.0.sc` so. This build stores them as the tori they are (the blend
+/// family's pending result version, `blend-circle-round-is-a-torus.txt`): the shape is the same,
+/// so opened, the rebuild is taken with nothing said, and the rounds are tori.
+#[test]
+fn a_round_about_a_hole_or_a_boss_on_a_flat_face_is_a_torus_also_when_saved_by_0_69_0() {
+    let pi = std::f64::consts::PI;
+    let spandrel = 1.0 - pi / 4.0;
+    let out = (5.0 / 6.0 - pi / 4.0) / spandrel;
+    let volume_now = 3200.0 + 16.0 * pi * 6.0 - 9.0 * pi * 4.0 + 2.0 * pi * (4.0 + out) * spandrel - 2.0 * pi * (3.0 + out) * spandrel;
+    let mut want = [2.0 * pi * (5.0 * pi / 2.0 - 1.0), 2.0 * pi * (4.0 * pi / 2.0 - 1.0)];
+    want.sort_by(f64::total_cmp);
+    let check = |s: &mut Session, kind: &str, what: &str| {
+        let mut rounds = fillet_face_kinds(s, "Plate");
+        rounds.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert_eq!(rounds.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), [kind; 2], "{what}: {rounds:?}");
+        for ((_, area), want) in rounds.iter().zip(want) {
+            assert!((area - want).abs() < 1e-6, "{what}: {area} != {want}");
+        }
+        let v = volume(s);
+        assert!((v - volume_now).abs() < 1e-6, "{what}: {v} != {volume_now}");
+    };
+
+    let mut fresh = Session::default();
+    run(&mut fresh, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 20, "height": 4, "body_name": "Plate"}));
+    run(&mut fresh, "solid.cylinder", json!({"base": [12, 10, 0], "radius": 4, "height": 10, "operation": "join", "targets": ["Plate"]}));
+    run(&mut fresh, "solid.cylinder", json!({"base": [30, 10, -1], "radius": 3, "height": 6, "operation": "cut", "targets": ["Plate"]}));
+    run(&mut fresh, "solid.fillet", json!({"edges": [[16, 10, 4]], "radius": 1, "body": "Plate"}));
+    run(&mut fresh, "solid.fillet", json!({"edges": [[33, 10, 4]], "radius": 1, "body": "Plate"}));
+    check(&mut fresh, "torus", "built here");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/torus-rounds-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    check(&mut opened, "blend", "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty(), "the same shape: nothing to say: {said:?}");
+    check(&mut opened, "torus", "rebuilt here");
+    assert!(opened.undo.is_empty(), "nothing kept as saved, nothing to undo");
 }
 
 /// Switching linked views restores every section plane, its hidden-folder state and hatch,

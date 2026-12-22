@@ -118,11 +118,12 @@ const BALLOON_TIP_HIT_PX: f32 = 8.0;
 /// The lines a table snaps to on `sheet` of `drawing`, placed or dragged (#32740): the drawing border's
 /// inside, the title block and every other table on it (all but `except`, the one moving), from the boxes
 /// the sheet drew. Placing and dragging both snap by these, so a table lands where a drag would put it.
+/// The border and the block are the sheet's as drawn: its zones can move them in (#26830).
 pub(crate) fn table_snap_lines(drawing: &Drawing, sheet: u64, objects: &[SheetObject], except: Option<u64>) -> cad_geom::EdgeSnap {
-    let record = drawing.sheets.iter().find(|record| record.id == sheet);
-    let space = record.and_then(|record| record.drawing_space().ok());
+    let drawn = drawing.sheets.iter().find(|record| record.id == sheet).and_then(|record| drawing.resolved_sheet(record).ok());
+    let space = drawn.as_ref().and_then(|sheet| sheet.drawing_space().ok());
     // The title block is drawn with the border, not as an object of its own, so its box comes from the sheet.
-    let block = record.and_then(|record| record.title_block_outline().ok().flatten());
+    let block = drawn.as_ref().and_then(|sheet| sheet.title_block_outline().ok().flatten());
     let tables = objects.iter().filter(|o| Some(o.object) != except && o.kind.is_table()).map(|o| o.bounds_mm);
     cad_geom::EdgeSnap::new(space.into_iter().chain(block).chain(tables))
 }
