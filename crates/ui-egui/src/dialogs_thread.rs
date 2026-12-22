@@ -1172,6 +1172,9 @@ pub(crate) fn rows(
         *suggested = None;
         if automatic {
             designation.clear();
+            // A class is a class of a size, so the automatic size starts with none; choosing one
+            // keeps the size, as below.
+            o.class = None;
         }
     }
 
