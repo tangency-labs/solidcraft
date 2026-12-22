@@ -202,13 +202,13 @@ mod weld_tests {
         let expected = [("size.a", "plate * 0.3"), ("spans.length_mm", "plate"), ("spans.pitch_mm", "plate * 3")];
         assert_eq!(kept, expected.map(|(f, e)| (f.to_owned(), e.to_owned())));
         assert_eq!(throat(&s), Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(3.0)));
-        s.execute("parameters.change", &json!({"name": "plate", "expression": "20 mm"})).unwrap();
+        s.execute("parameters.change", &json!({"name": "plate", "expression": "15 mm"})).unwrap();
         let now = settings(&s);
-        assert!((now.size["a"] - 6.0).abs() < 1e-9, "{:?}", now.size);
+        assert!((now.size["a"] - 4.5).abs() < 1e-9, "{:?}", now.size);
         let spans = now.spans.clone().unwrap();
-        assert_eq!((spans.count, spans.length_mm, spans.pitch_mm), (3, 20.0, 60.0));
-        assert_eq!(s.doc.welds[1].settings.overlap, Some(4.0));
-        assert!(matches!(throat(&s), Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(a)) if (a - 6.0).abs() < 1e-9));
+        assert_eq!((spans.count, spans.length_mm, spans.pitch_mm), (3, 15.0, 45.0));
+        assert_eq!(s.doc.welds[1].settings.overlap, Some(3.0));
+        assert!(matches!(throat(&s), Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(a)) if (a - 4.5).abs() < 1e-9));
         s.execute("parameters.change", &json!({"name": "plate", "expression": "0 mm"})).unwrap();
         assert_eq!(settings(&s), now, "a size of 0 is not taken");
         // and the weld says so, in weld.status and on its row in the Browser
@@ -227,8 +227,8 @@ mod weld_tests {
         // the parameter renamed: the weld's expressions name it by its new name and still follow
         s.execute("parameters.rename", &json!({"name": "plate", "new_name": "thickness"})).unwrap();
         assert_eq!(settings(&s).expressions["size.a"], "thickness * 0.3");
-        s.execute("parameters.change", &json!({"name": "thickness", "expression": "20 mm"})).unwrap();
-        assert!((settings(&s).size["a"] - 6.0).abs() < 1e-9, "{:?}", settings(&s).size);
+        s.execute("parameters.change", &json!({"name": "thickness", "expression": "15 mm"})).unwrap();
+        assert!((settings(&s).size["a"] - 4.5).abs() < 1e-9, "{:?}", settings(&s).size);
         // and not deleted while a weld is sized by it
         let deleted = s.execute("parameters.delete", &json!({"name": "thickness"}));
         assert!(deleted.as_ref().is_err_and(|e| e.to_string().contains("weld W1 (size.a)")), "{deleted:?}");
