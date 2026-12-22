@@ -107,6 +107,7 @@ pub mod sweep;
 pub mod tessellate;
 pub mod threads;
 pub mod topology;
+pub mod tspline;
 pub mod validation;
 pub mod watch;
 
@@ -137,8 +138,8 @@ pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
 pub use mesh_fit::{MeshFit, MeshFitError};
 pub use modelling::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletOverflow, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides,
-    SpaceSeg, SplitTool, SweptCurve, Taper, TrimKeep, UntrimHoles,
+    Axis2, BoolOp, ChamferCorner, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletOverflow, FilletTurn, Modelling, OffsetCorners,
+    OffsetKeptApart, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve, Taper, TrimKeep, UntrimHoles,
 };
 pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
 pub use picks::{CylinderFace, EdgeCircle, FacePicks};
@@ -151,7 +152,9 @@ pub use query::{
     FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace, WallLimits,
     WallRelation, WallSide,
 };
-pub use refusals::{CallError, CheckFailure, Checked, DomeRefusal, DomeShape, FailedTest, HealFailure, LipRefusal, NotChecked, RepairRefusal};
+pub use refusals::{
+    CallError, CheckFailure, Checked, DomeRefusal, DomeShape, FailedTest, HealFailure, LipRefusal, NotChecked, OffsetCause, RepairRefusal,
+};
 pub use regions::{ParallelFace, ParallelFaces, PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
@@ -159,6 +162,7 @@ pub use sweep::{Helix, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, Sw
 pub use tessellate::{PlanarFill, TessRefused, Tessellate};
 pub use threads::Threads;
 pub use topology::{FaceLoop, Topologies, TopologyCounts};
+pub use tspline::{TSplineError, TSplines};
 
 /// A kernel's stable name: what build features, the support matrix and reports call it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -261,6 +265,9 @@ pub enum OpKind {
     Measure,
     /// A source triangle mesh fitted as a solid, and a damaged one repaired ([`MeshFit`]).
     MeshFit,
+    /// T-splines: cages built, read, split and merged, and their sheets ([`TSplines`]).
+    #[serde(rename = "tsplines")]
+    TSplines,
 }
 
 impl OpKind {
@@ -304,6 +311,7 @@ impl OpKind {
         OpKind::Datum,
         OpKind::Measure,
         OpKind::MeshFit,
+        OpKind::TSplines,
     ];
 
     /// The operation's stable name, as the support matrix and route files spell it.
@@ -347,6 +355,7 @@ impl OpKind {
             OpKind::Datum => "datum",
             OpKind::Measure => "measure",
             OpKind::MeshFit => "mesh_fit",
+            OpKind::TSplines => "tsplines",
         }
     }
 
