@@ -61,6 +61,17 @@ fn what_a_file_says_wins_over_its_name() {
     assert_eq!(roles(&set(&[("board-PTH.drl", &kicad)])), [("board-PTH.drl", SetRole::Drill)]);
 }
 
+/// Another command may follow the file function on its line, as the format allows: the layer is
+/// still the one the function names, not "other" because of what came after the `*`.
+#[test]
+fn a_file_function_followed_by_more_commands_on_its_line_still_gives_the_layer() {
+    let top = format!("%TF.FileFunction,Copper,L1,Top*%%TF.FilePolarity,Positive*%\n{GERBER}");
+    let bottom_mask = format!("%TF.FileFunction,Soldermask,Bot*%%TF.FilePolarity,Negative*%{GERBER}");
+    let silk = "G04 #@! TF.FileFunction,Legend,Top*%FSLAX46Y46*%%MOMM*%\nD10*\nM02*\n".to_string();
+    let s = set(&[("a.gbr", &top), ("b.gbr", &bottom_mask), ("c.gbr", &silk)]);
+    assert_eq!(roles(&s), [("a.gbr", SetRole::TopCopper), ("b.gbr", SetRole::BottomMask), ("c.gbr", SetRole::TopSilk)]);
+}
+
 /// A board's files picked among many others (a Downloads folder) are still found: pictures and
 /// documents are left unread, and a folder with more files than a set has is not refused.
 #[cfg(not(target_arch = "wasm32"))]
@@ -132,6 +143,39 @@ fn a_zip_is_read_by_its_entries() {
     let entries = zip_entries(&bytes).unwrap_or_default();
     let s = classify_set("b.zip".into(), entries);
     assert_eq!(roles(&s), [("gerber/board.GKO", SetRole::Outline), ("gerber/board.DRL", SetRole::Drill)]);
+}
+
+/// A board file larger than a file may be is left out of the set with a warning naming it, instead
+/// of its layer going missing without a word; files that are not a board's are not mentioned.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_board_file_left_out_for_its_size_is_named_in_the_warnings() {
+    let big = format!("{GERBER}{}", " ".repeat(MAX_DRAWING_BYTES));
+    let expected = [format!("1 board file(s) larger than {} MB were left out: board.GTL", MAX_DRAWING_BYTES >> 20)];
+
+    let dir = std::env::temp_dir().join(format!("solidcraft-gerber-set-large-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("board.GKO"), GERBER).unwrap();
+    std::fs::write(dir.join("board.GTL"), &big).unwrap();
+    std::fs::write(dir.join("board.jpg"), &big).unwrap();
+    let s = read_gerber_set(&dir.to_string_lossy()).unwrap();
+    assert_eq!(roles(&s), [("board.GKO", SetRole::Outline)]);
+    assert_eq!(s.warnings, expected);
+
+    let zip_path = dir.join("board.zip");
+    {
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, text) in [("board.GKO", GERBER), ("board.GTL", big.as_str()), ("notes.pdf", big.as_str())] {
+            assert!(z.start_file(name, opts).is_ok());
+            assert!(std::io::Write::write_all(&mut z, text.as_bytes()).is_ok());
+        }
+        assert!(z.finish().is_ok());
+    }
+    let s = read_gerber_set(&zip_path.to_string_lossy()).unwrap();
+    assert_eq!(roles(&s), [("board.GKO", SetRole::Outline)]);
+    assert_eq!(s.warnings, expected);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Bytes that are not a zip, a bad job file or binary files are refused or left out, never a panic.

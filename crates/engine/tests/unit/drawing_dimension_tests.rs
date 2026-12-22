@@ -145,6 +145,7 @@ impl Fixture {
             edges,
             centre: false,
             end_of_first: None,
+            extreme: None,
             path: Vec::new(),
         }
     }
@@ -166,12 +167,14 @@ impl Fixture {
             decimals: 2,
             override_text,
             tolerance: None,
+            role: Default::default(),
             last_good: None,
             from_model: None,
             text_height: None,
             length_format: None,
             first_end: None,
             second_end: None,
+            extension_from_point: false,
         })]);
         self.d.validate().unwrap();
         id
@@ -470,6 +473,7 @@ fn one_piece_of_a_name_is_that_edge() {
         edges: vec![rim.name],
         centre: true,
         end_of_first: None,
+        extreme: None,
         path: Vec::new(),
     });
     let up = DimensionKind::Linear { a: f.corner([0.0, 0.0, 0.0]), b: centre, direction: LinearDirection::Vertical, reading: Reading::Projected };
@@ -608,6 +612,7 @@ fn a_holes_centre_is_found_through_its_rim() {
         edges: vec![rim.name],
         centre: true,
         end_of_first: None,
+        extreme: None,
         path: Vec::new(),
     });
     let to_centre = |f: &mut Fixture, direction| {
@@ -644,6 +649,7 @@ fn a_suppressed_or_failed_feature_is_not_lost() {
         edges: vec![rim.name.clone()],
         centre: true,
         end_of_first: None,
+        extreme: None,
         path: Vec::new(),
     });
     let to_centre =

@@ -453,6 +453,20 @@ fn body_and_component_renames_keep_hidden_copies_through_history() {
 }
 
 #[test]
+fn a_component_rename_keeps_a_locked_copy_locked() {
+    let mut s = Session::default();
+    let (component, first) = created(&mut s, "Knob");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Knob"}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [20, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let name = |s: &Session, path: &[u64]| s.occurrence_placement(path).unwrap().bodies[0].world.clone();
+    let copy = name(&s, &[second]);
+    s.visibility.locked_bodies.push(copy);
+    run(&mut s, "component.rename", json!({"component": component, "name": "Dial"}));
+    assert_eq!(s.visibility.locked_bodies, [name(&s, &[second])], "the copy is still locked, under its new name");
+    assert!(!s.visibility.locked_bodies.contains(&name(&s, &[first])), "the first copy was never locked");
+}
+
+#[test]
 fn renaming_a_parent_preserves_hidden_nested_copies_with_ambiguous_labels() {
     let mut s = Session::default();
     let (parent, first_parent) = created(&mut s, "Assembly");
@@ -2657,6 +2671,127 @@ fn a_mirrored_occurrence_moved_into_a_second_placement_reports_where_its_mirror_
     near(&bbox["max"][0], -30.0);
     near(&bbox["min"][1], 10.0);
     near(&bbox["max"][1], 30.0);
+}
+
+/// An associative mirror image inherits its source's degrees of freedom in `joint.list`, and
+/// pattern copies of that mirror image inherit them too (#34530).
+#[test]
+fn a_mirrored_occurrence_and_its_pattern_copies_inherit_their_sources_dof() {
+    let dof_map = |s: &mut Session| -> std::collections::BTreeMap<u64, u64> {
+        run(s, "joint.list", json!({}))["dof"]
+            .as_array()
+            .expect("dof array")
+            .iter()
+            .map(|e| (e["occurrence"].as_u64().expect("occ"), e["dof"].as_u64().expect("dof")))
+            .collect()
+    };
+
+    // Exact repro from #34530: grounded Base, Pin rigidly joined to Base, mirror of Pin across YZ,
+    // circular pattern of Pin, and circular pattern of the mirror image.
+    let mut s = Session::default();
+    let base = run(&mut s, "component.create", json!({"name": "Base", "grounded": true}))["occurrence"].as_u64().expect("base");
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 6, "corner": [-50, -50, -6]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let pin = run(&mut s, "component.create", json!({"name": "Pin", "grounded": false}))["occurrence"].as_u64().expect("pin");
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Pin:1", "translate": [30, -40, 0]}));
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Pin:1", "b": "Base:1"}));
+    let mirror =
+        run(&mut s, "component.mirror", json!({"components": ["Pin:1"], "plane": "YZ"}))["mirrored"][0]["occurrence"].as_u64().expect("mirror");
+    let source_copies: Vec<u64> =
+        run(&mut s, "solid.pattern.circular", json!({"occurrences": [[pin]], "axis": "Z", "count": 3, "name": "Source copies"}))["occurrences"]
+            .as_array()
+            .expect("source copies")
+            .iter()
+            .map(|v| v.as_u64().expect("copy id"))
+            .collect();
+    let mirror_copies: Vec<u64> =
+        run(&mut s, "solid.pattern.circular", json!({"occurrences": [[mirror]], "axis": "Z", "count": 3, "name": "Mirror copies"}))["occurrences"]
+            .as_array()
+            .expect("mirror copies")
+            .iter()
+            .map(|v| v.as_u64().expect("copy id"))
+            .collect();
+    assert_eq!(source_copies.len(), 2);
+    assert_eq!(mirror_copies.len(), 2);
+
+    let dofs = dof_map(&mut s);
+    assert_eq!(dofs.get(&base), Some(&0), "base");
+    assert_eq!(dofs.get(&pin), Some(&0), "source pin");
+    for &c in &source_copies {
+        assert_eq!(dofs.get(&c), Some(&0), "source copy {c}");
+    }
+    assert_eq!(dofs.get(&mirror), Some(&0), "mirror image should inherit source dof 0: {dofs:?}");
+    for &c in &mirror_copies {
+        assert_eq!(dofs.get(&c), Some(&0), "mirror copy {c} should inherit dof 0: {dofs:?}");
+    }
+    let free = run(&mut s, "joint.list", json!({"dof_free_only": true}));
+    assert_eq!(free["dof"].as_array().expect("free dof").len(), 0, "dof_free_only: {free}");
+    let inspected = run(&mut s, "inspect.free_occurrences", json!({}));
+    assert_eq!(inspected["summary"]["free"], json!(0), "{inspected}");
+    assert!(inspected.get("driven").is_none(), "nothing is left free by joints: {inspected}");
+
+    // Mirror of a mirror (chained), mirror of a pattern copy, opposite-hand following mirror, and
+    // non-following mirror (follow: false stays independent with dof 6).
+    let mirror_of_mirror = run(&mut s, "component.mirror", json!({"components": [mirror.to_string()], "plane": "XZ"}))["mirrored"][0]["occurrence"]
+        .as_u64()
+        .expect("mirror of mirror");
+    let mirror_of_copy =
+        run(&mut s, "component.mirror", json!({"components": [source_copies[0].to_string()], "plane": "XZ"}))["mirrored"][0]["occurrence"]
+            .as_u64()
+            .expect("mirror of copy");
+    let opp_hand =
+        run(&mut s, "component.mirror", json!({"components": [pin.to_string()], "plane": "XZ", "as": "opposite_hand"}))["mirrored"][0]["occurrence"]
+            .as_u64()
+            .expect("opposite hand");
+    let detached =
+        run(&mut s, "component.mirror", json!({"components": [pin.to_string()], "plane": "XZ", "follow": false}))["mirrored"][0]["occurrence"]
+            .as_u64()
+            .expect("detached");
+    let dofs = dof_map(&mut s);
+    assert_eq!(dofs.get(&mirror_of_mirror), Some(&0), "mirror of mirror");
+    assert_eq!(dofs.get(&mirror_of_copy), Some(&0), "mirror of pattern copy");
+    assert_eq!(dofs.get(&opp_hand), Some(&0), "opposite-hand following mirror");
+    assert_eq!(dofs.get(&detached), Some(&6), "non-following mirror stays independent");
+
+    // Moving source (revolute, dof 1), free source (dof 6), and closed-loop DOF reduction (1 -> 0).
+    let mut s = Session::default();
+    let base = run(&mut s, "component.create", json!({"name": "Base", "grounded": true}))["occurrence"].as_u64().expect("base");
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 6, "corner": [-50, -50, -6]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let arm = run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}))["occurrence"].as_u64().expect("arm");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 4, "height": 4, "corner": [20, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": base, "b": arm, "at": {"occurrence": base, "point": [20, 0, 0], "z": [0, 0, 1]}}));
+    let arm_mirror =
+        run(&mut s, "component.mirror", json!({"components": ["Arm"], "plane": "YZ"}))["mirrored"][0]["occurrence"].as_u64().expect("arm mirror");
+    let arm_mirror_copy = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"occurrences": [[arm_mirror]], "dir1": [0, 1, 0], "count1": 2, "spacing1": 15}),
+    )["occurrences"][0]
+        .as_u64()
+        .expect("arm mirror copy");
+    let loose = run(&mut s, "component.create", json!({"name": "Loose", "grounded": false}))["occurrence"].as_u64().expect("loose");
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [40, 40, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let loose_mirror =
+        run(&mut s, "component.mirror", json!({"components": ["Loose"], "plane": "YZ"}))["mirrored"][0]["occurrence"].as_u64().expect("loose mirror");
+
+    let dofs = dof_map(&mut s);
+    assert_eq!(dofs.get(&arm), Some(&1), "revolute source");
+    assert_eq!(dofs.get(&arm_mirror), Some(&1), "revolute mirror");
+    assert_eq!(dofs.get(&arm_mirror_copy), Some(&1), "pattern copy of revolute mirror");
+    assert_eq!(dofs.get(&loose), Some(&6), "free source");
+    assert_eq!(dofs.get(&loose_mirror), Some(&6), "mirror of free source");
+
+    // Closing rigid joint locks the revolute loop to dof 0: mirror and its pattern copy reconcile.
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": base, "b": arm, "at": {"occurrence": base, "point": [20, 0, 0], "z": [0, 0, 1]}}));
+    let dofs = dof_map(&mut s);
+    assert_eq!(dofs.get(&arm), Some(&0), "loop-locked source");
+    assert_eq!(dofs.get(&arm_mirror), Some(&0), "loop-locked mirror");
+    assert_eq!(dofs.get(&arm_mirror_copy), Some(&0), "loop-locked pattern copy of mirror");
 }
 
 /// A pattern of bodies made in a component copies them about its own component's axis, so
