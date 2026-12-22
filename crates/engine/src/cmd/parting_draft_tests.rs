@@ -145,7 +145,8 @@ fn the_opposite_angle_tracks_its_parameter_and_the_saved_plane_normal() {
     assert_eq!(saved["angle2"], "back");
     let back: solidcraft_doc::FeatureKind = serde_json::from_value(saved.clone()).unwrap();
     assert_eq!(serde_json::to_value(back).unwrap(), saved);
-    run(&mut s, "parameters.change", json!({"name": "back", "expression": "12 deg"}));
+    run(&mut s, "parameters.rename", json!({"name": "back", "new_name": "tilt"}));
+    run(&mut s, "parameters.change", json!({"name": "tilt", "expression": "12 deg"}));
     assert_eq!(measure(&mut s).3, 2);
     for (body, h, angle) in [("Part (pos)", -10.0_f64, 3.0), ("Part (neg)", 20.0, 12.0)] {
         let fs = faces(&mut s, body);
