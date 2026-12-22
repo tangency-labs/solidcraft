@@ -574,7 +574,7 @@ impl Curve {
     ///
     /// # Errors
     /// The kernel's cancellation.
-    pub(crate) fn proved_apart(
+    pub fn proved_apart(
         &self,
         k: &Kernel,
         interval: Extent1d,
