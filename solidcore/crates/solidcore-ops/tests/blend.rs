@@ -29859,6 +29859,43 @@ fn variable_sphere_rim_with_extruded_cut_tool() {
     sphere.check_solid().unwrap();
     let v = sphere.volume(1e-9).unwrap();
     assert!(v > rounded_sphere_rim_volume(2.0) && v < rounded_sphere_rim_volume(1.0));
+
+    // The 1/2/1 gaps at the joints are an eighth of these or less: here the radius dips at the
+    // rim's seam vertex and peaks half way by 2.8 mm over half the rim. Both edge orders, so
+    // a failure says whether the order or the tool matters. The expected volume is Simpson's
+    // rule on the linear law, as for the box-primitive cut of the dips test.
+    let sharp = PI * 56000.0 / 3.0;
+    let removed = |r: f64| sharp - rounded_sphere_rim_volume(r);
+    let mean = (removed(2.8) + 4.0 * removed(4.2) + removed(5.6)) / 6.0;
+    let mut failures = Vec::new();
+    for edges in [[0, 1], [1, 0]] {
+        let sphere = recorded(
+            &boolean(
+                recorded(&make_sphere([0.0; 3], 25.0).unwrap()),
+                recorded(&tool),
+                BooleanOp::Subtract,
+            )
+            .unwrap()
+            .unwrap(),
+        );
+        if let Err(e) = fillet_variable_chain_from(
+            &sphere,
+            &edges,
+            [20.0, 0.0, 15.0],
+            1,
+            &[0.0, 0.0, 0.5, 1.0, 1.0],
+            &[2.8, 5.6, 2.8],
+        ) {
+            failures.push(format!("{edges:?}: {e}"));
+            continue;
+        }
+        sphere.check_solid().unwrap();
+        let made = sharp - sphere.volume(1e-9).unwrap();
+        if (made - mean).abs() >= 0.01 * mean {
+            failures.push(format!("{edges:?}: {made} vs {mean}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
