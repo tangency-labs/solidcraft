@@ -5005,6 +5005,17 @@ pub fn canvas_items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
     ]
 }
 
+/// An active viewport drag of Point A (`0`) or Point B (`1`) while calibrating or straightening (#23210).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CanvasPointDrag {
+    /// Model view id where the drag started, so another split view does not commit or overwrite it.
+    pub view: u64,
+    /// Which point is being dragged: `0` for Point A, `1` for Point B.
+    pub point: u8,
+    /// Offset from the point to the press position on the canvas plane so grabbing never jumps.
+    pub offset: [f64; 2],
+}
+
 /// Editing a canvas (position, size, angle, opacity, flip), calibrating it (two points on
 /// the image and their true distance) or straightening it (two points along an edge of the
 /// image and the direction that edge should have, #11989). Live edits of one opening are one
@@ -5058,13 +5069,13 @@ pub struct CanvasPanel {
     pub angle: f64,
     /// Next viewport click sets Point A (`0`) or Point B (`1`) (#9108).
     pub next: u8,
-    /// Calibration marker currently dragged with the primary pointer.
-    pub(crate) dragging: Option<u8>,
     /// Direct manipulation active while Edit Canvas is open.
     pub(crate) edit_drag: Option<CanvasEditDrag>,
     /// A click on the image has set Point B: Straighten's hint then asks for the direction and
     /// the Straighten button rather than for Point A again (#11989).
     pub picked_both: bool,
+    /// Active drag of Point A or Point B in the viewport (#23210).
+    pub(crate) drag: Option<CanvasPointDrag>,
 }
 
 impl CanvasPanel {
@@ -5093,9 +5104,9 @@ impl CanvasPanel {
             direction: 0,
             angle: 0.0,
             next: 0,
-            dragging: None,
             edit_drag: None,
             picked_both: false,
+            drag: None,
         }
     }
 
@@ -5112,6 +5123,11 @@ impl CanvasPanel {
     /// Does a click on the image set Point A or B (Calibrate and Straighten)?
     pub fn picks_points(&self) -> bool {
         self.calibrate || self.straighten
+    }
+
+    /// Current planar distance between Point A and Point B, in mm.
+    pub fn measured_distance(&self) -> f64 {
+        cad_values::Vec2::new(self.a[0], self.a[1]).dist(cad_values::Vec2::new(self.b[0], self.b[1]))
     }
 
     /// The direction, in degrees, Straighten turns the line A–B to.

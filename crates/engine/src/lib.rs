@@ -1730,6 +1730,11 @@ pub struct Session {
     /// make construction geometry rather than normal geometry (off by default; #13142). A
     /// preference, kept like `auto_project` when another design is opened or started.
     pub project_construction: bool,
+    /// Automatically hide a sketch when a feature consumes it (on by default, matching existing
+    /// behaviour; #23256). Off: creating a feature that consumes a sketch keeps the sketch visible
+    /// (unless it was already hidden) by adding it to `visibility.shown_sketches`. A preference,
+    /// kept like `auto_project` when another design is opened or started.
+    pub auto_hide_sketches: bool,
     /// Host preferences; never saved in a design.
     pub disabled_plugins: std::collections::BTreeSet<String>,
     /// User resource ceilings; never loaded from or saved in a design.
@@ -2878,6 +2883,7 @@ impl Session {
             followed: None,
             auto_project: true,
             project_construction: false,
+            auto_hide_sketches: true,
             disabled_plugins: Default::default(),
             plugin_limits: plugin::default_host_limits(),
             plugin_state: plugin::AppState::for_process(),
@@ -3017,6 +3023,7 @@ impl Session {
         }
         let auto_project = self.auto_project;
         let project_construction = self.project_construction;
+        let auto_hide_sketches = self.auto_hide_sketches;
         let validation = self.validation();
         let single_surface_analysis = self.single_surface_analysis;
         let disabled_plugins = self.disabled_plugins.clone();
@@ -3067,6 +3074,7 @@ impl Session {
         self.command_check = command_check;
         self.auto_project = auto_project;
         self.project_construction = project_construction;
+        self.auto_hide_sketches = auto_hide_sketches;
         // The user's, like `auto_project`: the commands that open a design evaluate it under it
         // already (`Session::opened_validating`).
         self.set_validation(validation);
@@ -6181,6 +6189,21 @@ impl Session {
             None
         };
         let changed = !Arc::ptr_eq(&self.doc, &before.doc);
+        // With auto-hide off (#23256), creating a feature that consumes an existing visible sketch
+        // keeps that sketch visible in `shown_sketches` instead of letting `sketch_consumed` hide it.
+        if r.is_ok()
+            && !self.auto_hide_sketches
+            && changed
+            && outermost
+            && self.replacements == replacements
+            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
+        {
+            for id in view::newly_consumed_sketches(&before.doc, &self.doc) {
+                if !self.visibility.hidden_sketches.contains(&id) && !self.visibility.shown_sketches.contains(&id) {
+                    self.visibility.shown_sketches.push(id);
+                }
+            }
+        }
         // Hiding or showing (`browser.visibility`) leaves the document alone, so it needs its own
         // test: it is saved with the design and has an undo step of its own.
         let hidden = self.visibility != before.visibility;
@@ -6751,6 +6774,7 @@ impl Session {
             followed: self.followed.clone(),
             auto_project: self.auto_project,
             project_construction: self.project_construction,
+            auto_hide_sketches: self.auto_hide_sketches,
             disabled_plugins: self.disabled_plugins.clone(),
             plugin_limits: self.plugin_limits,
             plugin_state: {
@@ -7037,6 +7061,7 @@ impl Session {
             design_state: self.design_state.clone(),
             followed: None,
             auto_project: self.auto_project,
+            auto_hide_sketches: self.auto_hide_sketches,
             project_construction: self.project_construction,
             disabled_plugins: self.disabled_plugins.clone(),
             plugin_limits: self.plugin_limits,
@@ -7830,10 +7855,20 @@ impl Session {
             rebase_hidden(&mut before.visibility.disabled_occurrences, &live.disabled_occurrences, &start.disabled_occurrences);
             rebase_hidden(&mut before.visibility.hidden_folders, &live.hidden_folders, &start.hidden_folders);
             rebase_hidden(&mut before.visibility.hidden_joint_origins, &live.hidden_joint_origins, &start.hidden_joint_origins);
+            rebase_hidden(&mut before.visibility.hidden_sketches, &live.hidden_sketches, &start.hidden_sketches);
+            rebase_hidden(&mut before.visibility.shown_sketches, &live.shown_sketches, &start.shown_sketches);
+            before.visibility.shown_sketches.retain(|id| !before.visibility.hidden_sketches.contains(id));
         }
         // The rest of what is shown, in the copy's names, before the remap below takes this
         // session's hidden bodies into it.
-        let own = computed.visibility.clone();
+        let mut own = computed.visibility.clone();
+        // With auto-hide off (#23256) a sketch a computed feature uses joins `shown_sketches` by
+        // itself: nobody showed it, so a hide made in this session meanwhile wins over it.
+        if !computed.auto_hide_sketches {
+            let kept = view::newly_consumed_sketches(&self.doc, &computed.doc);
+            own.shown_sketches
+                .retain(|id| !(kept.contains(id) && self.visibility.hidden_sketches.contains(id) && !start.hidden_sketches.contains(id)));
+        }
         // This session's hidden bodies, and the computation's start, follow its renames; then
         // what the computation hid or showed is compared in its own names.
         // What the copy itself changed of the display opacity, in its names for the bodies, for

@@ -1043,3 +1043,43 @@ fn hidden_joints_follow_the_session_through_prepared_commands_and_an_editor_canc
     session.restore_editor(&source, original).unwrap();
     assert_eq!(session.visibility.hidden_joints, [7]);
 }
+
+#[test]
+fn computed_undo_and_accept_preserve_hidden_sketches_and_shows() {
+    // Part 1: hiding a sketch on the live session while a 2-step batch computes keeps it hidden
+    // after undoing the second step when auto_hide_sketches is off.
+    let mut session = Session::default();
+    session.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    session.auto_hide_sketches = false;
+    session.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
+    session.execute("sketch.finish", &json!({})).unwrap();
+    let sketch = session.doc.features[0].id;
+    let commands = vec![
+        ("solid.extrude".into(), json!({"sketch": "S", "profiles": "all", "distance": 10, "body_name": "B"})),
+        ("solid.fillet".into(), json!({"body": "B", "edges": [[10, 0, 10]], "radius": 2})),
+    ];
+    let prepared = session.scratch().compute_commands(&commands, None).unwrap();
+    session.execute("browser.visibility", &json!({"items": ["S"], "visible": false})).unwrap();
+    assert!(!crate::view::sketch_shown(&session, sketch));
+    session.accept_commands(prepared).unwrap();
+    assert!(!crate::view::sketch_shown(&session, sketch), "accepted batch must keep live-hidden sketch hidden");
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert!(!crate::view::sketch_shown(&session, sketch), "undoing step 2 must keep live-hidden sketch hidden");
+
+    // Part 2: showing a previously hidden sketch inside the worker computation survives accept_commands.
+    let mut session = Session::default();
+    session.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    session.auto_hide_sketches = false;
+    session.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
+    session.execute("sketch.finish", &json!({})).unwrap();
+    let sketch = session.doc.features[0].id;
+    session.execute("browser.visibility", &json!({"items": ["S"], "visible": false})).unwrap();
+    assert!(!crate::view::sketch_shown(&session, sketch));
+    let show_and_extrude = vec![
+        ("browser.visibility".into(), json!({"items": ["S"], "visible": true})),
+        ("solid.extrude".into(), json!({"sketch": "S", "profiles": "all", "distance": 10})),
+    ];
+    let prepared = session.scratch().compute_commands(&show_and_extrude, None).unwrap();
+    session.accept_commands(prepared).unwrap();
+    assert!(crate::view::sketch_shown(&session, sketch), "show recorded by worker must stay visible after accept");
+}
