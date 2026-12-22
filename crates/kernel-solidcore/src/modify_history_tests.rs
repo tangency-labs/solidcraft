@@ -533,7 +533,7 @@ fn a_floor_between_walls_that_lean_the_same_way_slides_as_it_goes() {
     let want = 60000.0 - 14.0 * 10.0 * 19.5 - std::f64::consts::PI * 0.25 * 50.0;
     let neutral = Plane { origin: Vec3::Z * 5.0, ..Plane::XY };
     let floor = Vec3::new(24.0, 25.0, 5.0);
-    let lean = 0.5_f64.atan();
+    let lean = 0.5_f64.det_atan2(1.0);
     for lean in [lean, -lean] {
         let one = crate::draft(&pocketed(), &[Vec3::new(17.0, 25.0, 12.0)], &neutral, Vec3::Z, lean).unwrap();
         let pocket = crate::draft(&one, &[Vec3::new(31.0, 25.0, 12.0)], &neutral, Vec3::Z, -lean).unwrap();
