@@ -1025,11 +1025,15 @@ pub(crate) fn vertex_inside_whole_edge(b: &ModelBody, name: &str, at: Vec3) -> O
     let (split_face, second_face) = (whole(split)?, whole(second)?);
     let tolerance = saved_point_tolerance(b);
     let topology = b.body.topology();
-    let mut on = (0..topology.edge_count()).filter(|&edge| {
-        topology.edge_face_pair(edge).is_some_and(|pair| pair == [split_face, second_face] || pair == [second_face, split_face])
-            && solidcraft_kernel::edge_distance(&b.body, edge, at).ok().flatten().is_some_and(|distance| distance <= tolerance)
-    });
-    let edge = on.next().filter(|_| on.next().is_none())?;
+    let mut found = None;
+    for edge in 0..topology.edge_count() {
+        let between = topology.edge_face_pair(edge).is_some_and(|pair| pair == [split_face, second_face] || pair == [second_face, split_face]);
+        // An edge that cannot be measured may hold the point too: then no edge is the only one.
+        if between && solidcraft_kernel::edge_distance(&b.body, edge, at).ok().flatten()? <= tolerance && found.replace(edge).is_some() {
+            return None;
+        }
+    }
+    let edge = found?;
     let inside = topology.edge_vertices(edge)?.iter().all(|v| b.body.vertex_point(*v as usize).is_some_and(|end| end.dist(at) > tolerance));
     inside.then(|| format!("{split}|{second}"))
 }
