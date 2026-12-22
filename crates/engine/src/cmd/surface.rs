@@ -6551,8 +6551,52 @@ mod tests {
                     let far = old.iter().map(|l| apart(l, *p)).fold(f64::INFINITY, f64::min);
                     assert!(far > least - fit && far < d + fit, "{what}: {p:?} lies {far} from the old outline");
                 }
+                // Its outline closes: half a millimetre thick (half to each side) it is a solid of
+                // its area times that, to the third order in the thickness.
+                run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 0.5, "symmetric": true, "body_name": "Slab"}));
+                let sheet = area(&s, "Sheet");
+                let slab = solidcraft_kernel::measure(&s.world_state().unwrap().body("Slab").unwrap().body).unwrap().volume;
+                assert!((slab - 0.5 * sheet).abs() < 5e-3 * sheet, "{what}: {slab} thick, {sheet} flat");
+                run(&mut s, "edit.undo", json!({}));
                 run(&mut s, "edit.undo", json!({}));
             }
+        }
+    }
+
+    /// Inset Surface by 2 on a cylinder, a cone and a sphere (#34969), against what each unrolls
+    /// or turns to: a quarter wall of radius 10, 20 high, (5 pi - 4) x 16; a cone from radius 4 to
+    /// 10 over 8 (10 along its side), the band 2 to 8 along it, pi (5.2 + 8.8) 6; a hemisphere of
+    /// radius 10, the cap from 0.2 rad above its rim, 200 pi (1 - sin 0.2). The offsets fit within
+    /// 0.01 mm, so an area is off by that times the outline's length at most.
+    #[test]
+    fn inset_on_a_cylinder_a_cone_and_a_sphere_keeps_their_closed_forms() {
+        let pi = std::f64::consts::PI;
+        let turned = |command: &str, params: Value| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Half"}));
+            let made = run(&mut s, command, params);
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "surface.revolve",
+                json!({"sketch": "Half", "curves": made["created"]["curves"], "axis": "X", "angle": "360 deg", "body_name": "Sheet"}),
+            );
+            s
+        };
+        let mut quarter = Session::default();
+        quarter_cylinder(&mut quarter, "Sheet");
+        let r = 10.0 / 2f64.sqrt();
+        let cone = turned("sketch.line", json!({"points": [[0, 4], [8, 10]]}));
+        let dome = turned("sketch.arc.three_point", json!({"start": [0, 10], "end": [10, 0], "through": [r, r]}));
+        let cap = 0.2f64;
+        for (name, mut s, keep, want, outline) in [
+            ("cylinder", quarter, [r, r, 10.0], (5.0 * pi - 4.0) * 16.0, 10.0 * pi + 24.0),
+            ("cone", cone, [4.0, 0.0, 7.0], 84.0 * pi, 28.0 * pi),
+            ("sphere", dome, [r, 0.0, r], 200.0 * pi * (1.0 - cap.det_sin()), 20.0 * pi),
+        ] {
+            run(&mut s, "surface.inset", json!({"body": "Sheet", "distance": 2, "keep": keep}));
+            let got = area(&s, "Sheet");
+            assert!((got - want).abs() < 0.01 * outline, "{name}: {got} vs {want}");
         }
     }
 
