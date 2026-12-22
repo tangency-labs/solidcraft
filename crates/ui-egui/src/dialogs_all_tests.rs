@@ -6239,6 +6239,30 @@ fn a_new_pattern_of_a_components_first_placement_is_a_timeline_feature() {
     assert!(p.get("components").is_none(), "{p}");
 }
 
+/// #34451: the Pattern window says two placements of one part are placed once only when the
+/// engine places them once: not at the root, where they are one pattern, but with a component
+/// placed moved active, where the engine keeps no pattern of picked placements. A part's first
+/// placement alone is sent by its name, so it is a pattern either way.
+#[test]
+fn the_placed_once_note_follows_the_active_components_frame() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let comp = h.app.run("component.create", json!({"name": "Peg"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "PegBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let first = h.app.session.doc.occurrence_of(comp).unwrap().id;
+    let second = h.app.run("occurrence.copy", json!({"component": comp, "translate": [0, 50, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let both = [Sel::Occurrence { path: vec![first] }, Sel::Occurrence { path: vec![second] }];
+    assert!(!crate::dialogs::placements_are_placed_once(&h.app.session, &both), "at the root they are one pattern");
+    h.app.run("component.create", json!({"name": "Holder", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "HolderBody"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Holder:1", "translate": [50, 0, 0], "capture": true})).unwrap();
+    assert!(!solidcraft_engine::doc::is_identity(&h.app.session.active_component_frame()), "Holder is active, placed moved");
+    assert!(crate::dialogs::placements_are_placed_once(&h.app.session, &both), "with a moved component active they are placed once");
+    let first_only = [Sel::Occurrence { path: vec![first] }];
+    assert!(!crate::dialogs::placements_are_placed_once(&h.app.session, &first_only), "a part's first placement is sent by name");
+}
+
 /// Editing a body pattern can switch it to a component: OK redefines the same feature, without
 /// the body copies' options (#22942).
 #[test]
@@ -6959,6 +6983,38 @@ fn editing_a_surface_offset_keeps_its_tolerance() {
     let c = apply_commands(&app, &d).unwrap();
     crate::test_support::run_all(&mut app, c);
     assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
+}
+
+/// A refusal's head line is the short sentence of the agreed design, not the kernel's words:
+/// "Can't draft one face at 20°.", the count for more than one, the angle without trailing zeros.
+#[test]
+fn a_refused_draft_s_head_line_says_how_many_faces_at_what_angle() {
+    use solidcraft_engine::doc::RefusedHead;
+    crate::i18n::install();
+    assert_eq!(crate::dialogs::refused_head(&RefusedHead::Draft { degrees: 20.0 }, 1), "Can't draft one face at 20°.");
+    assert_eq!(crate::dialogs::refused_head(&RefusedHead::Draft { degrees: 2.5 }, 3), "Can't draft 3 faces at 2.5°.");
+}
+
+/// A refused face is ringed where the model has it now: found again by its name after a later
+/// feature renumbered the body's faces (a pocket cut into the post), and not at all once no
+/// face has the name.
+#[test]
+fn a_refused_face_is_found_again_by_its_name() {
+    use solidcraft_engine::doc::naming;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"})).unwrap();
+    let index_of = |h: &Harness, name: &str| {
+        let st = h.app.session.model.state();
+        naming::face_names(st.body("Post").unwrap()).iter().position(|n| n == name)
+    };
+    let before = index_of(&h, "F1:-x").unwrap();
+    assert_eq!(crate::dialogs::refused_face_now(&h.app, "Post", before, "F1:-x"), Some(before));
+    h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [3, 3, 40], "operation": "cut", "targets": ["Post"]})).unwrap();
+    let now = index_of(&h, "F1:-x");
+    assert!(now.is_some());
+    assert_eq!(crate::dialogs::refused_face_now(&h.app, "Post", before, "F1:-x"), now);
+    assert_eq!(crate::dialogs::refused_face_now(&h.app, "Post", before, "F9:none"), None);
+    assert_eq!(crate::dialogs::refused_face_now(&h.app, "Nothing", before, "F1:-x"), None);
 }
 
 #[test]
