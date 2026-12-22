@@ -883,6 +883,9 @@ pub struct TimelineEditResult {
     /// Features that worked before the edit and now fail. Absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing: Vec<FailingFeature>,
+    /// That a loft saved leaning off its guide rails follows them after this edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1609,8 +1612,10 @@ pub struct TimelineGroupRenamed {
 }
 
 /// Move features, joints and folders into a timeline folder, or to the top level. They leave the
-/// folders they were in, and each folder must still hold one unbroken run of features. Give at
-/// least one of `features`, `joints` and `groups`. One undo step.
+/// folders they were in, and each folder must still hold one unbroken run of features. Features
+/// moved to the top level from the middle of a folder go right after that folder; refused when a
+/// feature that worked would fail there, or when an active one would end up behind the history
+/// marker. Give at least one of `features`, `joints` and `groups`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = move_needs_an_item)]
 pub struct TimelineMoveToGroupParams {
@@ -1893,7 +1898,8 @@ pub struct TimelineRedefined {
     /// What the feature's command noticed building it. Absent when there is nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
-    /// With `rolled_back`: that the feature is not built, and what to do about it.
+    /// With `rolled_back`: that the feature is not built, and what to do about it. Also that a
+    /// loft saved leaning off its guide rails follows them after this edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// An Endplate Connector's picked ends that don't fit it (by their place in `faces`), and why.

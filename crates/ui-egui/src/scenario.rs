@@ -455,8 +455,9 @@ impl Harness {
             || crate::timeline::naming_at_work()
             || !crate::drawing_jobs::idle(&self.app)
             || crate::drawing_workspace::drawing_settings::looking(&self.app)
-            // The Form's source curves: their "Updating preview…" line moves the panel's rows.
-            || crate::forms_prototype::source_curves_busy(&self.app)
+            // The Form's workers: an answer (the source curves' "Updating preview…" line, a tool's
+            // preview) moves the card's rows under a click.
+            || crate::forms_prototype::workers_busy(&self.app)
             // A step solving, unless the study plays on (a looping study never ends).
             || (crate::motion_study_job::solving(&self.app).is_some() && !crate::dialogs_motion::playing(&self.app))
     }

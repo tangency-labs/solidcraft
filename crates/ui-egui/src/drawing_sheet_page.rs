@@ -899,7 +899,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         // Twice the hover band: a corner is easier to reach than an edge.
         let band = 2.0 * HOVER_BAND / at.scale;
-        crate::drawing_workspace::parts_list::on_sheet(app, &placement_painter, at, record, point, band, response.clicked());
+        // Its corners are those of the sheet as drawn, zone strip included (#26830).
+        let resolved = drawing.resolved_sheet(record).map(std::borrow::Cow::into_owned).unwrap_or_else(|_| record.as_ref().clone());
+        crate::drawing_workspace::parts_list::on_sheet(app, &placement_painter, at, &resolved, point, band, response.clicked());
     }
     // A GD&T tool picks what it controls, then places it; an open editor draws its changes.
     let gdt_open = owns_tools && crate::drawing_workspace::gdt_open(app);
@@ -2408,7 +2410,7 @@ fn tessellated(shapes: Vec<egui::Shape>, clip: Rect, ppp: f32, options: egui::ep
         .into_iter()
         .filter_map(|primitive| match primitive.primitive {
             egui::epaint::Primitive::Mesh(mesh) => Some(egui::Shape::mesh(mesh)),
-            egui::epaint::Primitive::Callback(_) => None,
+            egui::epaint::Primitive::Callback(_) | egui::epaint::Primitive::Clear(_) => None,
         })
         .collect()
 }
