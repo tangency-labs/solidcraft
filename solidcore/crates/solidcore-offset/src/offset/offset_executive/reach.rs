@@ -280,6 +280,44 @@ pub(crate) fn extended_by_margin(k: &Kernel, base: &Surface, margin: f64) -> Res
     Ok(made.surface)
 }
 
+/// `base` extended as [`extended_by_margin`] does, for a local operation (Offset Face,
+/// Transform Face), where a face that stays carries on to meet the one that moves: a torus
+/// carries on round its own tube, as a cylinder or a sphere carries on as itself, not straight
+/// along its end tangent (#36429). Where its net cannot go `margin` round the tube, it goes as
+/// far as it can. Not for a shell's walls, whose rounds end straight (#32441).
+///
+/// # Errors
+///
+/// Those of [`extended_by_margin`].
+pub(super) fn carried_on_by_margin(k: &Kernel, base: &Surface, margin: f64) -> Result<Surface> {
+    let mut carrier = base;
+    while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+        carrier = o.base_surface();
+    }
+    if margin == 0.0 || !matches!(carrier.kind(), SurfaceKind::Torus(_)) {
+        return extended_by_margin(k, base, margin);
+    }
+    let round = |asked: f64| {
+        base.extended_sides_keeping_parameters(
+            k,
+            &BoxSide::ALL,
+            crate::surface::extend::Continuity::Natural,
+            asked,
+        )
+    };
+    match round(margin) {
+        Err(SolidError::ExtendRefused {
+            distance: Some(reached),
+            ..
+        }) if reached > 0.0 && reached < margin => match round(reached) {
+            Err(SolidError::ExtendRefused { .. }) => extended_by_margin(k, base, margin),
+            made => Ok(made?.surface),
+        },
+        Err(SolidError::ExtendRefused { .. }) => extended_by_margin(k, base, margin),
+        made => Ok(made?.surface),
+    }
+}
+
 /// A lower bound of the distance from each extended side of `base`'s B-spline to the same
 /// side of `extended`, over the side's stations on `base`'s box: `None` where `base` is no
 /// B-spline or the offset of one, a side's two rows differ in weights, or the bound is not positive. Each row is a
@@ -4970,7 +5008,7 @@ fn extension_within(
         .find(|(f, _)| *f == face)
         .map_or(surface, |(_, s)| *s);
     // the executive's margin for the face (`record_extension_reach`) and its extension
-    let extension = extended_by_margin(k, new, (found.reach + found.shift).max(tolerance))?;
+    let extension = carried_on_by_margin(k, new, (found.reach + found.shift).max(tolerance))?;
     let extended_domain = extension.natural_uv_domain_with_nurb(k)?;
     let net_box = |s: &Surface, d: &Extent2d| -> Result<Option<[f64; 6]>> {
         Ok(s.calculate_bounding_box(k, d, [true, false, false], false)?

@@ -1434,6 +1434,7 @@ impl OffsetExecutive {
                 "the margin is negative or not finite",
             ));
         }
+        let local = self.operation == OffsetOperation::LocalOperation;
         match self.extended_surfaces.entry(base_key) {
             std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -1456,7 +1457,7 @@ impl OffsetExecutive {
                     )?
                 } else {
                     // (a margin of zero: the base itself)
-                    extension_of(kernel, base, margin)?
+                    extension_of(kernel, base, margin, local)?
                 };
                 Ok(entry.insert(extension))
             }
@@ -5822,13 +5823,19 @@ fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
 /// The extension [`OffsetExecutive::get_create_extended_surface`] makes of `base` on a
 /// miss other than a thread's support: `base` itself for a margin of zero, else `base`
 /// (a blend as its net) extended `margin` past every side
-/// ([`super::reach::extended_by_margin`]). It reads nothing but its arguments, so a worker
+/// ([`super::reach::extended_by_margin`], [`super::reach::carried_on_by_margin`] in a `local`
+/// operation). It reads nothing but its arguments, so a worker
 /// making a mate's intersection ahead makes the same one.
 ///
 /// # Errors
 ///
 /// Those of the extension.
-pub(super) fn extension_of(kernel: &Kernel, base: &Surface, margin: f64) -> Result<Surface> {
+pub(super) fn extension_of(
+    kernel: &Kernel,
+    base: &Surface,
+    margin: f64,
+    local: bool,
+) -> Result<Surface> {
     if margin == 0.0 {
         return Ok(base.clone());
     }
@@ -5841,7 +5848,11 @@ pub(super) fn extension_of(kernel: &Kernel, base: &Surface, margin: f64) -> Resu
         }
         _ => base,
     };
-    super::reach::extended_by_margin(kernel, base, margin)
+    if local {
+        super::reach::carried_on_by_margin(kernel, base, margin)
+    } else {
+        super::reach::extended_by_margin(kernel, base, margin)
+    }
 }
 
 #[cfg(test)]
