@@ -271,7 +271,7 @@ fn a_mill_with_a_filleted_rim_is_swept() {
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [9, 0]], "ids": ["a"]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
-    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 12], "start": [0, 0], "end": [12, 12], "ids": ["b"]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 12], "start": [0, 0], "end": [12, 12], "id": "b"}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.solid_sweep", json!({"tool": "Mill", "motion": "path", "path_sketch": "Line", "path": ["a"], "body_name": "Along"}));
     run(&mut s, "solid.solid_sweep", json!({"tool": "Mill", "motion": "path", "path_sketch": "Arc", "path": ["b"], "body_name": "Round"}));
