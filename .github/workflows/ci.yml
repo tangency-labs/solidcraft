@@ -285,18 +285,26 @@ jobs:
           # viewport's wgpu glue, the vendored egui, winit (its Windows event loop builds only there),
           # the title bar's hit test (the window chrome and the app bar's title-bar module, which
           # the app's Windows-only window procedure answers from), their scripts, the control
-          # server (its refusals, #10967), or a lockfile change that moves the graphics stack
-          # (wgpu, naga, egui, winit, windows). Pull requests and merge groups share it.
+          # server (its refusals, #10967), the code that sizes, moves and pops out windows, a changed
+          # line of app or crate code that names Windows (`cfg(windows)`, its APIs; not in tests), or
+          # a lockfile change that moves the graphics stack (wgpu, naga, egui, winit, windows). Pull
+          # requests and merge groups share it.
           windows_paths() {
             while IFS= read -r -d '' path; do
               case "$path" in
                 crates/gpu/*|crates/window-gpu/*|crates/viewport-gpu/*|crates/viewport-egui/*|crates/*.wgsl|crates/ui-kit/src/window_chrome*|crates/ui-egui/src/titlebar.rs|vendor/winit/*|apps/solidcraft/*|crates/ui-egui/src/gpu.rs|vendor/egui/*|crates/control/src/server.rs) windows=true ;;
+                crates/ui-kit/src/window_*|crates/control-egui/src/window.rs|crates/ui-egui/src/view_window*|crates/ui-egui/src/new_window.rs|crates/ui-egui/src/small_window.rs) windows=true ;;
                 tools/windows-*.ps1|.github/workflows/ci.yml|rust-toolchain*|.cargo/*) windows=true ;;
               esac
             done < "$1"
             if [ "$windows" = false ] && grep -qxz 'Cargo.lock' "$1" \
               && git diff "$2" -- Cargo.lock \
                 | grep -Eq '^[ +-]name = "(wgpu[a-z_-]*|naga|egui[a-z_-]*|eframe|winit|windows[a-z_-]*|d3d12)"'; then
+              windows=true
+            fi
+            # Read to the end (no -q): under pipefail, a grep that stops early fails a large diff.
+            if [ "$windows" = false ] && git diff "$2" -- 'apps/*.rs' 'crates/*.rs' ':!*tests*' \
+              | grep -E '^[+-].*(cfg.*windows|windows_sys|windows::)' > /dev/null; then
               windows=true
             fi
           }
