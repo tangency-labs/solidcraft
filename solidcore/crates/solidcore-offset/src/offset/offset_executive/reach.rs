@@ -2952,6 +2952,8 @@ fn tangent_offsets(
         return Ok(None);
     };
     for piece in &pieces {
+        // the endpoint checks below take no kernel, so the scan polls for a cancel itself
+        k.check_cancelled(LOCAL_OP)?;
         let Some(points) = euclidean(piece) else {
             return Ok(None);
         };
