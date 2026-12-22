@@ -216,7 +216,9 @@ impl crate::walk::Walk for SheetEdgeName {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CornerJoinKind {
-    /// The panel edges meet with a gap between them.
+    /// A rip, shown as Rip: the two panels end the same distance back from the corner's diagonal,
+    /// each cut square to its own face, with the gap between them. Neither covers the other, and
+    /// no edge is beveled.
     #[default]
     Butt,
     /// One panel covers part of the other panel's thickness.
@@ -233,7 +235,7 @@ pub struct CornerJoinParams {
     pub covering: SheetEdgeName,
     /// The source edge of the other bend.
     pub covered: SheetEdgeName,
-    /// How the corner meets; omitted or null values keep Butt.
+    /// How the corner meets; omitted or null values are Butt, the rip.
     #[serde(default, deserialize_with = "corner_kind_or_default")]
     pub kind: CornerJoinKind,
     /// The partial overlap length. Full overlap follows the sheet's thickness.
@@ -489,6 +491,63 @@ fn notches_across(outline: &Loop2, origins: RegionOrigins, n: Vec2, s0: f64, ba:
 }
 
 impl SurfaceSheet {
+    /// The free corners of a picked flat panel, for Fillet and Chamfer. A corner runs
+    /// between the panel's two caps and belongs to two of its rim walls. This leaves
+    /// the outline, holes, reliefs and the ends of bends alone, whichever way the
+    /// panel faces. Return the exact interior pick for each edge of the placed body.
+    #[cfg(feature = "solidcore")]
+    pub fn panel_corner_edges(&self, body: &solidcraft_kernel::Body, face: usize) -> Option<Vec<(usize, Vec3)>> {
+        if self.unfolded || self.altered_by.is_some() || self.parts.len() != body.face_count() {
+            return None;
+        }
+        let SheetPart::Cap { panel, surface } = &self.parts.get(face)?.as_ref()?.part else { return None };
+        body.planar_face(face)?;
+        let topology = body.topology();
+        // Converted hole walls can be named Rim too, and a turn in a hole can be
+        // convex on the material side. Only the first loop of each cap is outer.
+        let outer_vertices = |index| {
+            topology
+                .face_edge_loops(index)
+                .and_then(|loops| loops.into_iter().next())
+                .into_iter()
+                .flatten()
+                .filter_map(move |(e, _)| topology.edge_vertices(e as usize))
+                .flatten()
+        };
+        let here: std::collections::HashSet<_> = outer_vertices(face).collect();
+        let there: std::collections::HashSet<_> = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, part)| {
+                let SheetPart::Cap { panel: other, surface: side } = &part.as_ref()?.part else { return None };
+                (other == panel && side != surface).then_some(i)
+            })
+            .flat_map(outer_vertices)
+            .collect();
+        let rim = |f: u32| {
+            let part = self.parts.get(f as usize).and_then(Option::as_ref);
+            matches!(part.map(|p| &p.part), Some(SheetPart::Rim { panel: owner, .. }) if owner == panel)
+        };
+        // Exclude concave notches and smooth joins. A curved pair of faces can
+        // report several convex spans on the same edge.
+        let query = solidcraft_kernel::query::Query::of(body);
+        let mut corners = Vec::new();
+        for (edge, _) in query.sharp_convex_edges(1e-3, body.tolerance()) {
+            let Some([a, b]) = topology.edge_vertices(edge) else { continue };
+            if (here.contains(&a) && there.contains(&b) || here.contains(&b) && there.contains(&a))
+                && topology.edge_face_pair(edge).is_some_and(|faces| faces.into_iter().all(rim))
+                && query.edge_is_line(edge)
+                && let Ok(Some(point)) = solidcraft_kernel::edge_middle(body, edge)
+            {
+                corners.push((edge, point));
+            }
+        }
+        corners.sort_unstable_by_key(|pick| pick.0);
+        corners.dedup_by_key(|pick| pick.0);
+        Some(corners)
+    }
+
     /// Resolves a central edge name against this body's build provenance.
     pub fn bend_joint_for_edge_name(&self, source: &SheetEdgeName, body: &crate::ModelBody) -> Result<usize> {
         if self.unfolded || self.altered_by.is_some() || self.parts.len() != body.body.face_count() {
@@ -3226,6 +3285,9 @@ impl SurfaceSheet {
         }
         for (_, end) in &mut self.kept_ends {
             *end = !*end;
+        }
+        for (pair, _) in &mut self.junction_tears {
+            pair.swap(0, 1);
         }
         for c in &mut self.sheet.cuts {
             c.region = r(&c.region);

@@ -1122,6 +1122,22 @@ fn a_refused_hole_names_the_value_at_fault() {
     }
     let e = refused(json!({}));
     assert!(e.contains("needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)"), "{e}");
+    // A size given as something unusable is named, not said to be missing. Null and blank text are
+    // left out, and still say what is needed.
+    for d in [json!(true), json!([6]), json!({"a": 1})] {
+        let e = refused(json!({"diameter": d}));
+        assert!(e.contains("`diameter` must be a number or an expression") && !e.contains("needs"), "{d}: {e}");
+    }
+    for key in ["thread", "clearance"] {
+        for v in [json!(6), json!(true), json!(["M6"])] {
+            let e = refused(json!({ key: v }));
+            assert!(e.contains(&format!("`{key}` must be text, such as \"M6\"")) && !e.contains("needs"), "{key} {v}: {e}");
+        }
+    }
+    for p in [json!({"diameter": null}), json!({"diameter": " ", "thread": null})] {
+        let e = refused(p.clone());
+        assert!(e.contains("needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)"), "{p}: {e}");
+    }
 }
 
 // ---- the run-on above the entry face (#10695) ----------------------------------------------
