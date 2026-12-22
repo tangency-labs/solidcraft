@@ -101,8 +101,8 @@ pub use stub::import::{
     HealedBody, ImportChecks, ImportHeals, NativeRecordBody, NoTrims, StepReading, finish_kept_imports, forget_recent_step_imports,
     iges_native_system, iges_native_system_bytes, import_trims, records_digest, records_from_bodies, records_import, records_import_shared,
     records_import_shared_with_workers, records_noted, records_text, set_iges_max_bytes, set_import_store, set_step_max_bytes, step_check_memory,
-    step_import, step_import_selection_shared, step_import_shared, step_import_shared_with_workers, step_import_unchecked, step_read_pmi,
-    step_with_memory_to_spare, wait_for_kept_imports, with_import_store,
+    step_import, step_import_selection_shared, step_import_selection_shared_mode, step_import_shared, step_import_shared_with_workers,
+    step_import_shared_with_workers_mode, step_import_unchecked, step_read_pmi, step_with_memory_to_spare, wait_for_kept_imports, with_import_store,
 };
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
@@ -134,8 +134,8 @@ pub use unrouted::{
     loft_along_centerline, loft_blend, loft_regions_shaped, loft_sheet_planar_g1, loft_sheet_shaped, loft_sheet_space_with_rails_joined,
     loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face,
     offset_tool, patch_region, planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with,
-    sew_touching_traced, split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_helix_mesh, thicken_opposite_sides,
-    trim_sheet_keep, untrim,
+    sew_touching_traced, split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, thicken_opposite_sides, trim_sheet_keep,
+    untrim,
 };
 
 pub mod affine;
