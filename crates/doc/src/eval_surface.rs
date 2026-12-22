@@ -1075,6 +1075,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let body = sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)?;
                 let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
                 push_sheet(st, f, traced);
+                stays_a_surface(st, *stays_surface);
                 return Ok(());
             }
             let ps = super::require_sketch(doc, st, path_sketch.0, "sketch")?;
