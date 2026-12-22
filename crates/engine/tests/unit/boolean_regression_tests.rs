@@ -119,6 +119,62 @@ fn a_thin_hole_revolved_far_from_the_origin_measures() {
     }
 }
 
+/// #32254: half a disc of radius r = 15, its straight side `gap` from an axis, turned a full turn
+/// about it. The half disc's area is pi r^2 / 2 and its centroid lies gap + 4 r / (3 pi) from the
+/// axis, so by Pappus its volume is 4 pi r^3 / 3 + pi^2 r^2 gap, wherever it is made. At
+/// (100000, -200000, 50000) the 0.00002 row was refused by the check (SmFace tests 29, 31 and
+/// 36 on the wall round the axis); the others built.
+#[test]
+fn a_half_disc_revolved_close_to_a_far_axis_is_a_checked_solid() {
+    let r = 15.0;
+    for at in [[0.0; 3], [1000.0; 3], [100000.0, -200000.0, 50000.0]] {
+        for gap in [0.00002, 0.00003, 0.0001] {
+            let script = json!({"commands": [
+                {"command": "sketch.create", "params": {"plane": {"origin": at, "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, -0.0, -1.0]}, "name": "sk0"}},
+                {"command": "sketch.arc.center_point", "params": {"center": [gap, -r], "start": [gap, -2.0 * r], "end": [gap, 0.0]}},
+                {"command": "sketch.line", "params": {"points": [[gap, 0.0], [gap, -2.0 * r]]}},
+                {"command": "sketch.finish", "params": {}},
+                {"command": "solid.revolve", "params": {"sketch": "sk0", "axis": {"origin": at, "dir": [0.0, 0.0, 1.0]}, "angle": "360.0 deg", "operation": "new", "name": "A", "body_name": "A"}}
+            ]});
+            let s = replay(&script.to_string());
+            let state = s.model.state();
+            let body = &state.body("A").unwrap().body;
+            assert!(body.validity().is_empty(), "gap {gap} at {at:?}: {:?}", body.validity());
+            let pi = std::f64::consts::PI;
+            let want = 4.0 * pi * r * r * r / 3.0 + pi * pi * r * r * gap;
+            let got = solidcraft_kernel::measure(body).unwrap().volume;
+            assert!((got - want).abs() <= 1e-10 * want, "gap {gap} at {at:?}: volume {got}, want {want}");
+        }
+    }
+}
+
+/// #32254: a rectangle w = 15 wide and h = 20 high, `gap` from an axis, turned just short of a
+/// full turn, `degrees`. By Pappus its volume is the angle in radians times
+/// h ((gap + w)^2 - gap^2) / 2. At (100000, -200000, 50000) the check refused each row (SmFace
+/// tests 29, 31 and 36 on its round walls); at the origin they built.
+#[test]
+fn a_rectangle_revolved_just_short_of_a_far_full_turn_is_a_checked_solid() {
+    let (w, h) = (15.0, 20.0);
+    for at in [[0.0; 3], [100000.0, -200000.0, 50000.0]] {
+        for (gap, degrees) in [(0.0, 359.999), (5.0, 359.999), (5.0, 359.9995)] {
+            let far = gap + w;
+            let script = json!({"commands": [
+                {"command": "sketch.create", "params": {"plane": {"origin": at, "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, -0.0, -1.0]}, "name": "sk0"}},
+                {"command": "sketch.line", "params": {"points": [[gap, 0.0], [far, 0.0], [far, -h], [gap, -h]], "closed": true}},
+                {"command": "sketch.finish", "params": {}},
+                {"command": "solid.revolve", "params": {"sketch": "sk0", "axis": {"origin": at, "dir": [0.0, 0.0, 1.0]}, "angle": format!("{degrees} deg"), "operation": "new", "name": "A", "body_name": "A"}}
+            ]});
+            let s = replay(&script.to_string());
+            let state = s.model.state();
+            let body = &state.body("A").unwrap().body;
+            assert!(body.validity().is_empty(), "gap {gap}, {degrees} degrees at {at:?}: {:?}", body.validity());
+            let want = f64::to_radians(degrees) * h * (far * far - gap * gap) / 2.0;
+            let got = solidcraft_kernel::measure(body).unwrap().volume;
+            assert!((got - want).abs() <= 1e-10 * want, "gap {gap}, {degrees} degrees at {at:?}: volume {got}, want {want}");
+        }
+    }
+}
+
 /// #29709: a post lofted from a 4 mm square at z 60 to a circle of radius 2 at z 76 stands on
 /// a body's top beside a 4.8 mm square pad; the closed shell of wall 2.4 was refused ("the wall
 /// is thicker than the face curves"), though the post, narrower than two walls, stays solid on

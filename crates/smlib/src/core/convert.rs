@@ -2259,6 +2259,9 @@ fn cylinder_parameters(f: &In<'_>, j: usize) -> Result<(Axis2Placement, f64)> {
 /// Keep a written cylinder's axis and radius when the kernel proves them on its NURBS form.
 /// Fitting the circle again moves its centre and radius by rounding, which separates the
 /// cylinders of one thread into different axes and radius groups.
+/// It is also the reading of a cylinder [`analytic_of_nurbs`] does not find: that test's zero
+/// grows with the form's distance from the origin, and this proof's bound is only the rounding
+/// of the form's own points (#32254).
 fn cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurface) -> Result<Option<Surface>> {
     let Ok((placement, radius)) = cylinder_parameters(f, j) else { return Ok(None) };
     let label = match Cone::create_canonical_cylinder_from_written_frame(k, &placement, radius) {
@@ -2577,8 +2580,11 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                 Some(cylinder) => Some(cylinder),
                 None => analytic_of_nurbs(k, &nurbs, ty, xsect)?,
             };
-            // a sphere, torus or cone the form does not prove, or a sphere or torus that was not
-            // found: the arrays' own, where the kernel proves the form on it
+            // a sphere, torus or cone the form does not prove, or a sphere, torus or cylinder that
+            // was not found: the arrays' own, where the kernel proves the form on it. The test's
+            // zero for a cylinder is 1e-10 (1 + the largest coordinates of two corners), 4e-5 at
+            // (100000, -200000, 50000), where a wall of radius 2e-5 (4e-5 across) reads as a point.
+            // As its NURBS form that wall failed the body's check at its seam (#32254).
             let found = if ty == SURFACE_SPHERE_I || ty == SURFACE_TORUS_I {
                 let j = if ty == SURFACE_SPHERE_I { j_sphere } else { j_torus };
                 surface_of_arrays(k, f, ty, j, &nurbs, found.as_ref())?.or(found)
@@ -2587,6 +2593,8 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                     Some((cone, false)) => Some(surface_of_arrays(k, f, ty, j_cone, &nurbs, None)?.unwrap_or(cone)),
                     found => found.map(|(cone, _)| cone),
                 }
+            } else if ty == SURFACE_CYLINDER_I && found.is_none() {
+                cylinder_on_written_form(k, f, j_cyl, &nurbs)?
             } else {
                 found
             };
@@ -2596,11 +2604,9 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                 // a few ten-thousandths of a millimetre deep) is its NURBS form, exactly: the face
                 // keeps that, on the range and trims it already carries. So is a torus no reading
                 // gives: its tube shows too short an arc for SMLib's test to find it, and the
-                // arrays' own numbers are not proved on the form. So, unlike upstream, is a cylinder,
-                // or such a sphere, SMLib's test does not find in its form: the test scales its zero with
-                // the form's distance from the origin, so a wall a thousandth of a millimetre about
-                // its axis is found at the origin and not 100 m from it; the form is the face
-                // exactly, on the range and trims it carries.
+                // arrays' own numbers are not proved on the form. So, unlike upstream, is a sphere or
+                // cylinder neither SMLib's test nor the arrays' own numbers give on the form: the form
+                // is the face exactly, on the range and trims it carries.
                 None => Surface::from(nurbs),
             }
         } else if ty == SURFACE_SPHERE_I {
