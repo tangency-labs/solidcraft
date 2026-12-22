@@ -586,6 +586,70 @@ fn rib_to_the_next_face_fills_the_corner() {
     assert!(rel(volume(&mut s), 7500.0 + 400.0) < 1e-6);
 }
 
+/// #36491: a 20 mm line is 18 mm above the floor, with a removable insert 8 mm below
+/// the line. The selected stopping bodies and the bodies the wall joins are independent.
+#[test]
+fn rib_limits_choose_the_floor_past_an_insert_and_follow_its_changes() {
+    for (command, direction) in [("solid.rib", "in_plane"), ("solid.web", "normal")] {
+        let mut s = Session::default();
+        for (z, name) in [(0, "Floor"), (10, "Insert")] {
+            run(&mut s, "solid.box", json!({"length":30,"width":30,"height":2,"corner":[0,0,z],"body_name":name,"name":name}));
+        }
+        let (plane, y) = if direction == "normal" {
+            (json!({"origin":[0,10,20],"x_dir":[1,0,0],"y_dir":[0,1,0]}), 0)
+        } else {
+            (json!({"origin":[0,10,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}), 20)
+        };
+        run(&mut s, "sketch.create", json!({"plane":plane,"name":"R"}));
+        run(&mut s, "sketch.line", json!({"points":[[5,y],[25,y]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch":"R","curves":["l1"],"direction":direction,"thickness":2,"name":"Divider"});
+        let mut both = s.scratch();
+        run(&mut both, command, p.clone());
+        assert!(rel(body_volume(&both, "Insert"), 1800.0 + 20.0 * 8.0 * 2.0) < 1e-6);
+        p["limit_bodies"] = json!(["Floor", "Gone"]);
+        let err = s.execute(command, &p).unwrap_err().to_string();
+        assert!(err.contains("Gone"), "{err}");
+        p["limit_bodies"] = json!(["Floor"]);
+        // With no participant restriction, the insert still joins and overlaps 2 mm of wall.
+        let mut joined = s.scratch();
+        run(&mut joined, command, p.clone());
+        assert_eq!(joined.model.state().bodies.len(), 1);
+        assert!(rel(volume(&mut joined), 2.0 * 1800.0 + 20.0 * (18.0 - 2.0) * 2.0) < 1e-6);
+        run(&mut joined, "timeline.suppress", json!({"feature":"Floor","suppressed":true}));
+        let err = joined.model.results.last().and_then(|r| r.error.as_deref()).unwrap_or_default();
+        assert!(err.contains("Floor"), "{err}");
+        assert!(rel(body_volume(&joined, "Insert"), 1800.0) < 1e-6);
+        p["participants"] = json!(["Floor"]);
+        run(&mut s, command, p);
+        assert!(rel(body_volume(&s, "Floor"), 1800.0 + 20.0 * 18.0 * 2.0) < 1e-6);
+        assert!(rel(body_volume(&s, "Insert"), 1800.0) < 1e-6);
+        run(&mut s, "body.rename", json!({"body":"Floor","name":"Base"}));
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        run(&mut s, "timeline.edit", json!({"feature":"Floor","set":{"height":"4"}}));
+        assert!(rel(body_volume(&s, "Base"), 3600.0 + 20.0 * 16.0 * 2.0) < 1e-6);
+        run(&mut s, "solid.pattern.rectangular", json!({"features":["Divider"],"dir1":[0,1,0],"count1":2,"spacing1":10}));
+        assert!(rel(body_volume(&s, "Base"), 3600.0 + 2.0 * 20.0 * 16.0 * 2.0) < 1e-6);
+        assert!(rel(body_volume(&s, "Insert"), 1800.0) < 1e-6);
+    }
+}
+
+/// A 20 mm rib ending at y = 25 runs on to the tray at y = 28, past a separate stop at y = 26.
+#[test]
+fn rib_limits_also_choose_where_extended_ends_stop() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":12,"corner":[0,0,0],"body_name":"Tray"}));
+    run(&mut s, "solid.box", json!({"length":36,"width":26,"height":12,"corner":[2,2,2],"operation":"cut"}));
+    run(&mut s, "solid.box", json!({"length":10,"width":1,"height":8,"corner":[15,26,3],"body_name":"Stop"}));
+    run(&mut s, "sketch.create", json!({"plane":"YZ","offset":20,"name":"R"}));
+    run(&mut s, "sketch.line", json!({"points":[[5,8],[25,8]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = body_volume(&s, "Tray");
+    run(&mut s, "solid.rib", json!({"sketch":"R","curves":["l1"],"thickness":2,"extend":true,"limit_bodies":" Tray ","participants":["Tray"]}));
+    assert!(rel(body_volume(&s, "Tray") - before, 26.0 * 6.0 * 2.0) < 1e-6);
+    assert!(rel(body_volume(&s, "Stop"), 80.0) < 1e-6);
+}
+
 /// A rib's or a web's depth, or an Align's turn, given as no number or expression (a number past
 /// 1e9, `true`, a list) is refused naming it, never read as left out: before, a rib with
 /// `depth: 1e10` was built to the next face and an Align with `angle: true` moved without a turn,

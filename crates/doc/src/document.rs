@@ -2825,6 +2825,10 @@ pub enum FeatureKind {
     Rib {
         sketch: SketchId,
         curves: Vec<String>,
+        /// Bodies that stop the wall and its extended ends. Empty uses all bodies.
+        /// The join still uses the feature's participants.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        limit_bodies: Vec<BodyName>,
         #[walk(length = "Thickness")]
         thickness: Expr,
         /// Depth from the curves; `None` = to the next face of the body.

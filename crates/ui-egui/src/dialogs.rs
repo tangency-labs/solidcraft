@@ -1734,7 +1734,7 @@ impl Dialog {
                     extend: false,
                     symmetric: false,
                 },
-                vec![SelInput::new("Curves", CURVES, true)],
+                vec![SelInput::new("Curves", CURVES, true), SelInput::new("ui.rib_limit_bodies", BODIES, true).tip("ui.rib_limit_bodies_tip")],
             ),
             "solid.replace_face" => Dialog::new(
                 Kind::ReplaceFace,
@@ -11957,6 +11957,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if *symmetric {
                 p["symmetric"] = json!(true);
             }
+            let limits = sels(d, 1).body_names();
+            if !limits.is_empty() {
+                p["limit_bodies"] = json!(limits);
+            }
             put(&mut p, &[("depth", depth)]);
             (if *web { "solid.web" } else { "solid.rib" }, p)
         }
@@ -16341,7 +16345,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, symmetric, .. } => {
+        FeatureKind::Rib { sketch, curves, limit_bodies, thickness, depth, flip, web, normal, extend, symmetric, .. } => {
             let mut d = start(if *web { "solid.web" } else { "solid.rib" })?;
             d.kind = Kind::Rib {
                 web: *web,
@@ -16354,6 +16358,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             };
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
+            }
+            if let Some(inp) = d.inputs.get_mut(1) {
+                inp.items = body_and_feature_sels(limit_bodies, &[]);
             }
             d
         }

@@ -294,7 +294,7 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
 /// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
 /// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
 pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, at: Option<&crate::Mat>) -> Result<Vec<Traced>> {
-    let FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, whole_curves, symmetric } = &f.kind else {
+    let FeatureKind::Rib { sketch, curves, limit_bodies, thickness, depth, flip, web, normal, extend, whole_curves, symmetric } = &f.kind else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
     let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
@@ -317,6 +317,27 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     if curves.is_empty() || curves.len() > 1000 {
         return Err(DocError::Invalid("a rib needs 1…1000 sketch curves".into()));
     }
+    // Only the wall builders see this selection, including when rebuilding a pattern or mirror.
+    // Keep the model's body order, and leave the join's participants alone.
+    let mut limited;
+    let st = if limit_bodies.is_empty() {
+        st
+    } else {
+        let mut wanted: std::collections::BTreeSet<_> = limit_bodies.iter().map(|name| name.0.as_str()).collect();
+        limited = ModelState::default();
+        for body in &st.bodies {
+            if wanted.remove(body.name.as_str()) {
+                if !body.is_closed() {
+                    return Err(DocError::Invalid(format!("limiting body `{}` must be a solid", body.name)));
+                }
+                limited.bodies.push(body.clone());
+            }
+        }
+        if let Some(name) = wanted.first() {
+            return Err(DocError::Unknown(format!("limiting body `{name}`")));
+        }
+        &limited
+    };
     // A rib's curves are one chain in whatever order they were picked: listed end to end they
     // are read as listed, else along the chain they make (as a sweep's path is).
     let groups: Vec<Vec<String>> = if *web {

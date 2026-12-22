@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.rib_limit_bodies": "Limiting bodies",
+    "ui.rib_limit_bodies_tip": "Choose which bodies stop the wall and its extended ends. Leave empty to use all bodies. The join is independent."
+  },
+  "ar": {
+    "ui.rib_limit_bodies": "الأجسام المحدِّدة",
+    "ui.rib_limit_bodies_tip": "اختر الأجسام التي يتوقف عندها الجدار وأطرافه الممتدة. اترك الحقل فارغًا لاستخدام جميع الأجسام. الدمج مستقل عن هذا الاختيار."
+  },
+  "de": {
+    "ui.rib_limit_bodies": "Begrenzende Körper",
+    "ui.rib_limit_bodies_tip": "Wählen Sie die Körper, an denen die Wand und ihre verlängerten Enden aufhören. Ohne Auswahl gelten alle Körper. Die Vereinigung bleibt davon unabhängig."
+  },
+  "he": {
+    "ui.rib_limit_bodies": "גופים מגבילים",
+    "ui.rib_limit_bodies_tip": "בחרו את הגופים שבהם ייעצרו הדופן והקצוות המוארכים שלה. השאירו ריק כדי להשתמש בכל הגופים. הבחירה אינה משפיעה על האיחוד."
+  },
+  "ja": {
+    "ui.rib_limit_bodies": "境界となるボディ",
+    "ui.rib_limit_bodies_tip": "壁と延長した端部をどのボディで止めるかを選びます。空欄の場合はすべてのボディを使用します。結合するボディは変わりません。"
+  },
+  "ko": {
+    "ui.rib_limit_bodies": "제한 바디",
+    "ui.rib_limit_bodies_tip": "벽과 연장된 끝이 멈출 바디를 선택합니다. 비워 두면 모든 바디를 사용합니다. 결합할 바디는 바뀌지 않습니다."
+  },
+  "vi": {
+    "ui.rib_limit_bodies": "Khối giới hạn",
+    "ui.rib_limit_bodies_tip": "Chọn các khối mà thành và các đầu kéo dài sẽ dừng lại khi chạm tới. Để trống để dùng mọi khối. Lựa chọn này không ảnh hưởng đến phép hợp."
+  },
+  "zh": {
+    "ui.rib_limit_bodies": "限制实体",
+    "ui.rib_limit_bodies_tip": "选择壁及其延伸端遇到哪些实体时停止。留空时使用所有实体。此选择不影响合并。"
+  }
+}
