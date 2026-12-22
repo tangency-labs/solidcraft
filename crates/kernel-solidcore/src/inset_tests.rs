@@ -210,13 +210,10 @@ fn cut_refused(e: solidcraft_smlib::Error) -> KernelError {
     KernelError::Invalid(e.to_string())
 }
 
-/// The quarter cylinder above with its corner above z = 10 past 45 degrees cut away: unrolled, an
-/// L of width W = 5π and height 20 less the corner [s, W] × [10, 20], s = 10 · π/4. Inset 2 along
-/// the surface (a cylinder unrolls, so the plane's sums hold): the sharp inner L
-/// (W − 4) · 6 + (s − 4) · 10, and at the re-entrant corner the geodesic circle's quarter about
-/// it, 4 − π more, crossing the bisector 2 along the surface from the corner.
-#[test]
-fn an_l_on_a_cylinder_insets_round_its_re_entrant_corner_along_the_surface() {
+/// The quarter cylinder above with its corner above z = 10 past 45 degrees cut away, and a point
+/// on what is left, well inside it: unrolled, an L of width W = 5π and height 20 less the corner
+/// [s, W] × [10, 20], s = 10 · π/4.
+fn cylinder_l() -> (Body, Vec3) {
     use solidcraft_smlib::sweeps::Curve;
     let arc = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: PI / 2.0 };
     let quarter = extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 20.0).unwrap();
@@ -228,6 +225,16 @@ fn an_l_on_a_cylinder_insets_round_its_re_entrant_corner_along_the_surface() {
     ];
     let low = Vec3::new(10.0 * 0.3f64.det_cos(), 10.0 * 0.3f64.det_sin(), 5.0);
     let l = crate::surface_trim::trim_dropped_curves("test", &quarter, &[notch], &[low], cut_refused).unwrap();
+    (l, low)
+}
+
+/// [`cylinder_l`] inset 2 along the surface (a cylinder unrolls, so the plane's sums hold): the
+/// sharp inner L (W − 4) · 6 + (s − 4) · 10, and at the re-entrant corner the geodesic circle's
+/// quarter about it, 4 − π more, crossing the bisector 2 along the surface from the corner.
+#[test]
+fn an_l_on_a_cylinder_insets_round_its_re_entrant_corner_along_the_surface() {
+    let (l, low) = cylinder_l();
+    let t = PI / 4.0;
     let (w, s1) = (5.0 * PI, 10.0 * t);
     assert!((area(&l) - (w * 20.0 - (w - s1) * 10.0)).abs() < 1e-4, "{}", area(&l));
     let cut = inset_face(&l, 0, 2.0, &[low], TOL).unwrap();
@@ -266,4 +273,65 @@ fn an_inset_that_would_reach_the_edges_and_bad_inputs_are_refused() {
     .unwrap();
     let e = inset_face(&walls, 0, 1.0, &[Vec3::new(5.0, 0.0, 5.0)], TOL).unwrap_err();
     assert!(e.to_string().contains("not supported yet"), "{e}");
+}
+
+/// The two checks that accept an inset, on the record of a 40 × 20 rectangle and its inset by 5.
+fn checked(r: &solidcore_record::brep::Brep, cut: &solidcore_record::brep::Brep) -> [Result<()>; 2] {
+    [crate::inset::keeps_inside(r, 50.0, &[Vec3::new(20.0, 10.0, 0.0)], 5.0, true, &[]), crate::inset::reaches_no_edge(r, 50.0, cut, 5.0, &[])]
+}
+
+/// An edge the kernel can't measure (here one whose interval is empty) fails both checks: it
+/// does not count as one far enough away. So does an edge of the cut with no middle to measure
+/// from.
+#[test]
+fn an_edge_that_cannot_be_measured_fails_the_checks() {
+    let body = sheet(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)], vec![]);
+    let cut = inset_face(&body, 0, 5.0, &[Vec3::new(20.0, 10.0, 0.0)], TOL).unwrap();
+    assert_eq!(checked(body.record(), cut.record()), [Ok(()), Ok(())]);
+
+    let mut unmeasured = body.record().clone();
+    let start = unmeasured.edges[2].interval[0];
+    unmeasured.edges[2].interval = [start, start];
+    for made in checked(&unmeasured, cut.record()) {
+        assert!(matches!(&made, Err(KernelError::Failed(m) | KernelError::Invalid(m)) if m.contains("could not measure")), "{made:?}");
+    }
+
+    let mut no_middle = cut.record().clone();
+    no_middle.edges[0].interval = [f64::NAN, f64::NAN];
+    let made = crate::inset::reaches_no_edge(body.record(), 50.0, &no_middle, 5.0, &[]);
+    assert!(matches!(&made, Err(KernelError::Failed(m) | KernelError::Invalid(m)) if m.contains("could not measure")), "{made:?}");
+}
+
+/// A cancel during either check comes back as the cancel, not as a check that passed.
+#[test]
+fn a_cancel_during_the_checks_is_passed_on() {
+    let body = sheet(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)], vec![]);
+    let cut = inset_face(&body, 0, 5.0, &[Vec3::new(20.0, 10.0, 0.0)], TOL).unwrap();
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    for made in stop.within(|| checked(body.record(), cut.record())) {
+        assert!(matches!(made, Err(KernelError::Stopped(_))), "{made:?}");
+    }
+}
+
+/// An inset cancelled at any of the kernel's checks for a stop, from the first to the last, is
+/// a cancel: never a body, never a refusal of the distance or the point. On a curved face with a
+/// re-entrant corner, so the offsets, the corner's arc, the cut and the checks are all under way
+/// at some of them.
+#[test]
+fn an_inset_cancelled_part_way_is_a_cancel() {
+    let (body, on) = cylinder_l();
+    let mut polls = 1u64;
+    let mut cancelled = 0;
+    loop {
+        let (made, stopped) = solidcraft_smlib::stop::within_polls(polls, || inset_face(&body, 0, 2.0, &[on], TOL));
+        if !stopped {
+            assert!(made.is_ok(), "{:?}", made.err());
+            break;
+        }
+        assert!(matches!(made, Err(KernelError::Stopped(_))), "at check {polls}: {:?}", made.map(|b| b.face_count()));
+        cancelled += 1;
+        polls += (polls / 4).max(1);
+    }
+    assert!(cancelled > 5, "{cancelled}");
 }

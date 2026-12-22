@@ -8,6 +8,9 @@
   "en": {
     "cmd.surface_inset": "Inset Surface"
   },
+  "fr": {
+    "cmd.surface_inset": "Décaler la surface vers l’intérieur"
+  },
   "he": {
     "cmd.surface_inset": "הסטת משטח פנימה"
   },
