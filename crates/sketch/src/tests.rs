@@ -1652,7 +1652,8 @@ fn regions_sharing_an_arc_whose_tangent_end_is_split_merge_without_a_slit() {
 /// outlines.
 fn text_sketch(text: &str, at: Vec2, height: f64) -> Sketch {
     let mut sk = Sketch::new();
-    let source = LinkSource::Text { text: text.into(), at, height, angle: 0.0, font: None, style: Default::default(), exprs: Default::default() };
+    let source =
+        LinkSource::Text { text: text.into(), at, height, angle: 0.0, font: None, color: None, style: Default::default(), exprs: Default::default() };
     sk.add_link(LinkKind::Text, source, &text_geometry(text, at, height, 0.0).unwrap()).unwrap();
     sk
 }
@@ -5613,7 +5614,8 @@ fn text_on_a_path_joins_a_group_only_with_its_path_and_edit_contents_tracks_text
     let path_idx = sk.add_line(v(0.0, 0.0), v(40.0, 0.0), None, None, None).unwrap();
     let path_id = sk.curves[path_idx].id.clone();
     let style = TextStyle { path: Some(path_id.clone()), ..Default::default() };
-    let source = LinkSource::Text { text: "HI".into(), at: v(0.0, 0.0), height: 8.0, angle: 0.0, font: None, style, exprs: Default::default() };
+    let source =
+        LinkSource::Text { text: "HI".into(), at: v(0.0, 0.0), height: 8.0, angle: 0.0, font: None, color: None, style, exprs: Default::default() };
     let link = sk.add_link(LinkKind::Text, source, &text_geometry("HI", v(0.0, 0.0), 8.0, 0.0).unwrap()).unwrap();
     let text_curve = sk.curves[sk.link_curves(&link)[0]].id.clone();
 
@@ -5634,7 +5636,8 @@ fn text_on_a_path_joins_a_group_only_with_its_path_and_edit_contents_tracks_text
     let made = sk.make_group(std::slice::from_ref(&base_id), GroupScale::Fixed, None, None).unwrap();
     sk.open_group(&made.group).unwrap();
     let style = TextStyle { path: Some(outside_id), ..Default::default() };
-    let source = LinkSource::Text { text: "OK".into(), at: v(0.0, 30.0), height: 6.0, angle: 0.0, font: None, style, exprs: Default::default() };
+    let source =
+        LinkSource::Text { text: "OK".into(), at: v(0.0, 30.0), height: 6.0, angle: 0.0, font: None, color: None, style, exprs: Default::default() };
     let link = sk.add_link(LinkKind::Text, source, &text_geometry("OK", v(0.0, 30.0), 6.0, 0.0).unwrap()).unwrap();
     let outside_text_curve = sk.curves[sk.link_curves(&link)[0]].id.clone();
     let closed = sk.close_group(&made.group).unwrap();

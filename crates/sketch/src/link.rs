@@ -164,7 +164,9 @@ pub enum LinkSource {
     ConstructionPlane { feature: u64 },
     /// A curve of a sketch projected onto a body face (through `at`): a 3D curve. It is projected
     /// along the normal of the sketch that holds the link, or along the normal of the curve's
-    /// own sketch (`direction`, #6994).
+    /// own sketch (`direction`, #6994). `whole`: a curve that runs on round the face is kept or
+    /// left out whole, not cut to the side the projection meets first (a design saved by 0.69.0
+    /// or before, whose line across a whole cylinder is a closed ring and stays one).
     OnSurface {
         sketch: u64,
         curve: String,
@@ -172,6 +174,8 @@ pub enum LinkSource {
         at: Vec3,
         #[serde(default, skip_serializing_if = "SurfaceDirection::is_sketch")]
         direction: SurfaceDirection,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole: bool,
     },
     /// Where two bodies or faces (`Body` / `Face` sources) meet: 3D curves.
     Intersection { a: Box<LinkSource>, b: Box<LinkSource> },
@@ -208,6 +212,9 @@ pub enum LinkSource {
         angle: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         font: Option<String>,
+        /// Custom text colour in RGB (none: use the current theme colour).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<[u8; 3]>,
         /// Bold or italic, alignment, spacing and the curve the text follows.
         #[serde(default, skip_serializing_if = "crate::text::TextStyle::is_plain")]
         style: crate::text::TextStyle,
