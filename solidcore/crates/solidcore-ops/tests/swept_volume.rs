@@ -2370,6 +2370,8 @@ fn rim_at(body: &Body, z: f64) -> usize {
 /// - Lowered by `L`: `V + πR²L`, `A + 2πRL`.
 #[test]
 fn a_mill_with_filleted_rims_is_carried() {
+    // without the kernel's fixes a round is kept as its NURBS form alone
+    all_fixes();
     let (big, high, length) = (3.0, 6.0, 9.0);
     for (r, rims) in [(1.0, &[0.0][..]), (0.4, &[0.0, 6.0])] {
         let mill = make_cylinder([0.0; 3], big, high).unwrap();
@@ -2436,6 +2438,7 @@ fn a_mill_with_filleted_rims_is_carried() {
 /// refused by name, not built without the bore's track.
 #[test]
 fn a_tube_with_a_filleted_rim_keeps_its_bore() {
+    all_fixes();
     let tube = cut(
         make_cylinder([0.0; 3], 3.0, 6.0).unwrap(),
         make_cylinder([0.0, 0.0, -1.0], 1.0, 8.0).unwrap(),
