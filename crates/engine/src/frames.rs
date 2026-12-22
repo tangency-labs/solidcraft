@@ -887,7 +887,8 @@ impl Mapper<'_> {
         let mut out = v.as_object()?.clone();
         let mut changed = false;
         for key in ["from", "to"] {
-            if let Some(mapped) = out.get(key).and_then(vec3).and_then(|p| self.local_point(&frame, p)) {
+            // `[x, y, z]` or `{x, y, z}`, as the command reads a point.
+            if let Some(mapped) = out.get(key).and_then(crate::params::vec3).and_then(|p| self.local_point(&frame, p)) {
                 out.insert(key.into(), mapped);
                 changed = true;
             }
@@ -1907,9 +1908,9 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     if !picks || (!placed(s) && !axis_edit && grouped_thread.is_none() && !copying && !copy_edit) {
         return Ok(None);
     }
-    // Commands whose entries only map into the active component's frame (Make,
-    // ThickenThickness, Dir, PrimitiveAxis, ActivePicks) never read world geometry: an identity active frame needs no mapping at all,
-    // and a moved active frame needs no `world_state()` build.
+    // Commands whose entries only map into the active component's frame (Make, ThickenThickness, Dir,
+    // PrimitiveAxis, ActivePicks) never read world geometry: an identity active frame needs no
+    // mapping at all, and a moved active frame needs no `world_state()` build.
     let active_only = !table(id).is_empty()
         && !matches!(id, "library.apply" | "timeline.redefine" | "sketch.redefine" | "solid.move")
         && !PICKED_PLANES.contains(&id)

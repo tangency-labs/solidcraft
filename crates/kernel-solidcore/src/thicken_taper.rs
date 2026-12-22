@@ -10,6 +10,7 @@
 //! it replaces, so the faces carry the names a constant Thicken gives them.
 
 use cad_geom::thickness_ramp::ThicknessRamp;
+use cad_geom::vec_geom::Vec3Geom as _;
 use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::PlaneGeom as _;
 

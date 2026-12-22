@@ -64,8 +64,9 @@ impl ThicknessRamp {
     /// it; `None` when it is the same everywhere (equal thicknesses).
     #[must_use]
     pub fn slope(&self) -> Option<(Vec3, f64)> {
-        let dir = self.gradient.normalized()?;
-        Some((dir, self.gradient.dot(dir)))
+        // Not `normalized`, whose floor is for lengths in mm: a rate of 5e-10 per mm is 1e-6 over 2 m.
+        let rate = self.gradient.dot(self.gradient).sqrt();
+        (rate > 0.0).then(|| (self.gradient * (1.0 / rate), rate))
     }
 
     /// The thickness's least and greatest values over a set that reaches `[low, high]` along
@@ -147,6 +148,24 @@ mod tests {
         let flat = ThicknessRamp::new(v(0.0, 0.0, 0.0), 2.0, v(5.0, 0.0, 0.0), 2.0).unwrap();
         assert_eq!(flat.slope(), None);
         assert_eq!(flat.range([-4.0, 9.0]), [2.0, 2.0]);
+    }
+
+    /// A slight ramp over a long sheet still varies: 1 at x = 0 to 1.000001 at x = 2000 grows by
+    /// 1e-6/2000 = 5e-10 per unit, below the floor a length is normalized with, and runs 1 to
+    /// 1.000001 over the sheet.
+    #[test]
+    fn a_slight_ramp_over_a_long_sheet_keeps_its_slope() {
+        let r = ThicknessRamp::new(v(0.0, 0.0, 0.0), 1.0, v(2000.0, 0.0, 0.0), 1.000001).unwrap();
+        let (dir, rate) = r.slope().unwrap();
+        assert!(
+            (dir - v(1.0, 0.0, 0.0)).len() < 1e-15 && (rate - 5e-10).abs() < 1e-18,
+            "{dir} {rate}"
+        );
+        let [low, high] = r.range([0.0, 2000.0]);
+        assert!(
+            (low - 1.0).abs() < 1e-15 && (high - 1.000001).abs() < 1e-15,
+            "{low} {high}"
+        );
     }
 
     /// The issue's ramp over the sheet on XY (normal +Z): the skin `p + t(p)·Z` is the plane

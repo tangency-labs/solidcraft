@@ -10130,6 +10130,8 @@ mod tests {
             (json!(1), 800.0, "its start given back"),
             (along_x(0.0, 1.0, 20.0, 3.0), 800.0, "given back as saved"),
             (along_x(7.0, 1.0, 27.0, 5.0), 1200.0, "given where the sheet is shown"),
+            (json!({"from": {"x": 7, "y": 0, "z": 0}, "start": 1, "to": {"x": 27, "y": 0, "z": 0}, "end": 3}), 800.0, "points as objects"),
+            (json!({"from": {"x": 7, "y": 0, "z": 0}, "start": 1, "to": [27, 0, 0], "end": 5}), 1200.0, "one of each"),
         ] {
             let params = json!({"bodies": ["Sheet"], "thickness": thickness, "body_name": "Wedge"});
             run(&mut s, "timeline.redefine", json!({"feature": "Thicken", "command": "surface.thicken", "params": params}));
