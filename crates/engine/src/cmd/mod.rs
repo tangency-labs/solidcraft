@@ -170,9 +170,11 @@ pub use control_net::NetOverlay;
 pub use design_link::LinkProblem;
 pub use design_link::LinkState;
 pub use design_link::component_link_open_warning;
+pub use drawing_dimension::DimensionDrag;
 pub use drawing_dimension::Outline as DrawingOutline;
 pub use drawing_dimension::picked_outline as drawing_picked_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
+pub use drawing_dimension::preview_snaps as drawing_dimension_preview_snaps;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
 pub use drawing_ui::{icon as drawing_icon, pending_icon as drawing_pending_icon};
@@ -256,6 +258,7 @@ pub use gears::gear_diameters;
 pub use inspect::color_param;
 pub use join_pieces::Addition;
 pub use join_pieces::addition;
+pub use joints::FRAME_BUDGET;
 pub use joints::MAX_REACH_JOINTS;
 pub use joints::drive_preview;
 pub use joints::posed_joints;
@@ -544,6 +547,29 @@ pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec
         .collect()
 }
 
+/// The joints (mates and constraints too) the solve cannot apply now, by id: a joint whose face,
+/// edge or origin no longer exists. Empty without joints, so a design without them pays nothing.
+pub(crate) fn failing_joint_ids(s: &Session) -> BTreeSet<u64> {
+    if s.doc.assembly.joints.is_empty() {
+        return BTreeSet::new();
+    }
+    solidcraft_doc::joints::solve(&s.doc, &s.model.state()).errors.into_iter().map(|(id, ..)| id).collect()
+}
+
+/// The joints the solve cannot apply now that it could before (`before`: [`failing_joint_ids`] from
+/// before the change), with why, as `joint.solve` reports them in `errors`.
+pub(crate) fn newly_failing_joints(s: &Session, before: &BTreeSet<u64>) -> Vec<crate::schema::joints::JointProblem> {
+    if s.doc.assembly.joints.is_empty() {
+        return Vec::new();
+    }
+    let sol = solidcraft_doc::joints::solve(&s.doc, &s.model.state());
+    sol.errors
+        .into_iter()
+        .filter(|(id, ..)| !before.contains(id))
+        .map(|(joint, name, why)| crate::schema::joints::JointProblem::plain(joint, name, why))
+        .collect()
+}
+
 /// [`newly_failing_features`] with the history rolled back: the features after the marker are
 /// not built, so the whole history is checked, as it was (`before_doc`, its model `before`) and as
 /// it is now (#3471).
@@ -814,6 +840,7 @@ impl CommandSpec {
             label: self.label,
             tab: self.tab,
             panel: self.panel,
+            ribbon: crate::ribbon::placements(self.id),
             icon: self.icon,
             shortcut: self.shortcut,
             params: self.params,
@@ -828,9 +855,13 @@ impl CommandSpec {
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct CommandInfo {
     pub id: &'static str,
+    /// The command’s own label, not its ribbon caption.
     pub label: &'static str,
     pub tab: &'static str,
+    /// The command’s category, not its ribbon placement.
     pub panel: &'static str,
+    /// Default built-in ribbon placements; empty when absent from the ribbon.
+    pub ribbon: Vec<crate::ribbon::Placement>,
     pub icon: &'static str,
     pub shortcut: Option<&'static str>,
     pub params: &'static str,
