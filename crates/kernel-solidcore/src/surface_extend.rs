@@ -5055,15 +5055,17 @@ mod tests {
         let two = [Vec3::new(10.0, 20.0, 20.0), Vec3::new(20.0, 10.0, 20.0)];
         let (_, notes) = extend_surface_noted(&b, &two, &law(0.0, ExtendLimit::Distance(10.0))).unwrap();
         assert_eq!(notes, vec![ExtendNote::StandsAlone]);
-        // Up to a plane it is said too.
-        let to = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 26.0), Vec3::new(0.0, 1.0, 1.0)).unwrap());
-        let (_, notes) = extend_surface_noted(&b, &at, &law(30.0, ExtendLimit::UpTo(&to))).unwrap();
+        // Up to a plane it is said too: y + z = 46, 6 past the edge's 40, which either strip meets
+        // after 6 / (cos 30° + sin 30°).
+        let to = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 46.0), Vec3::new(0.0, 1.0, 1.0)).unwrap());
+        let (out, notes) = extend_surface_noted(&b, &at, &law(30.0, ExtendLimit::UpTo(&to))).unwrap();
         taken_and_other(&notes);
+        assert!(rel(area(&out), 20.0 * 60.0 / (c + 5.0)) < 1e-9, "{}", area(&out));
         let can = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
         let (_, notes) = extend_surface_noted(&can, &[Vec3::new(10.0, 0.0, 20.0)], &law(0.0, ExtendLimit::Distance(5.0))).unwrap();
         let (taken, other) = taken_and_other(&notes);
-        let on_wall = |p: Vec3| (p.x.hypot(p.y) - 10.0).abs() < 1e-6 && p.z < 19.5;
-        let on_disc = |p: Vec3| (p.z - 20.0).abs() < 1e-9 && p.x.hypot(p.y) < 9.5;
+        let on_wall = |p: Vec3| (p.x.det_hypot(p.y) - 10.0).abs() < 1e-6 && p.z < 19.5;
+        let on_disc = |p: Vec3| (p.z - 20.0).abs() < 1e-9 && p.x.det_hypot(p.y) < 9.5;
         assert!((on_wall(taken) && on_disc(other)) || (on_disc(taken) && on_wall(other)), "{taken} {other}");
     }
 

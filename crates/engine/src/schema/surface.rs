@@ -613,7 +613,7 @@ impl JsonSchema for ExtendFace {
         let mut schema = generator.subschema_for::<Point3>();
         schema.insert(
             "description".into(),
-            "Law mode only: a point in mm on the face beside the edges that the strip leaves, away from it, and whose surface the angle is measured from. It matters for edges between two faces (a solid's edges, a sheet's seams), whose strip is a new body. Default: the face beside the most picked edges.".into(),
+            "Law mode only: a point in mm on the face beside the edges that the strip leaves, away from it, and whose surface the angle is measured from. It matters for edges between two faces (a solid's edges, a sheet's seams), whose strip is a new body. Default: the face beside the most picked edges; where two tie, as a single edge's two faces do, one of them is taken and the feature's warning says which, with a point on the other.".into(),
         );
         schema
     }

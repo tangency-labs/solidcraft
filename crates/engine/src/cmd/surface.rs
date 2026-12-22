@@ -6160,6 +6160,11 @@ mod tests {
             "face": shown_at(&frame, [10.0, 10.0, 20.0]), "body_name": "Flange"});
         run(&mut s, "surface.extend", params);
         assert!((own_area_and_box(&s, "Flange").0 - 200.0).abs() < 1e-9);
+        // With no face given, the warning's points are in the part's own frame, and it says so.
+        let params = json!({"body": "Box", "edges": [shown_at(&frame, [10.0, 20.0, 20.0])], "mode": "law", "distance": 10});
+        let made = run(&mut s, "surface.extend", params);
+        let said = s.model.result(made["feature"].as_u64().unwrap()).unwrap().warning.clone().unwrap();
+        assert!(said.contains("between two faces of `Box`") && said.contains("(points in the part's own coordinates)"), "{said}");
     }
 
     #[cfg(feature = "solidcore")]
