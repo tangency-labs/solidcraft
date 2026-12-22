@@ -143,6 +143,7 @@ fn the_checks_take_what_the_schemas_allow() {
         ("motion.interference", json!({"study": "Push"}), true),
         ("motion.interference", json!({"study": "Push", "occurrences": ["A", "B"], "samples": 2, "budget_s": 86400}), true),
         ("motion.interference", json!({"study": "Push", "occurrences": ["A"], "against": ["B"]}), true),
+        ("motion.interference", json!({"study": "Push", "occurrences": ["A"], "against": "*"}), true),
         ("motion.interference", json!({"study": "Push", "contact_sets": true, "budget_s": null}), true),
         ("motion.interference", json!({"study": "Push", "samples": 1}), false),
         ("motion.interference", json!({"study": "Push", "budget_s": 0}), false),
