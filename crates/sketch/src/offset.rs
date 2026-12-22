@@ -180,8 +180,13 @@ impl Sketch {
         let mut count = 0;
         sources.into_iter().all(|id| {
             count += 1;
-            self.curve_index(id).and_then(|i| self.curves.get(i)).is_some_and(|c| c.infinite && matches!(c.kind, CurveKind::Line { .. }))
+            self.curve_index(id).is_some_and(|i| self.is_infinite_line(i))
         }) && count > 1
+    }
+
+    /// Whether the curve at `index` is an infinite line.
+    fn is_infinite_line(&self, index: usize) -> bool {
+        self.curves.get(index).is_some_and(|c| c.infinite && matches!(c.kind, CurveKind::Line { .. }))
     }
 
     /// Each analytic offset the solve reads, with its index in `offsets`: one whose dimension
@@ -258,7 +263,8 @@ impl Sketch {
         // Each curve's first index, as `curve_index` finds it, from one pass for every piece.
         let curve_at = crate::pattern::first_index(self.curves.iter().map(|c| c.id.as_str()));
         let mut pieces = Vec::with_capacity(n);
-        let infinite = self.joined_infinite(offset.sources.iter().map(|(id, _)| id.as_str()));
+        // As `joined_infinite` tells it, from the same pass.
+        let infinite = n > 1 && offset.sources.iter().all(|(id, _)| curve_at.get(id.as_str()).is_some_and(|&i| self.is_infinite_line(i)));
         for ((id, forward), output) in offset.sources.iter().zip(&offset.outputs) {
             let source = *curve_at.get(id.as_str())?;
             let output = *curve_at.get(output.as_str())?;
