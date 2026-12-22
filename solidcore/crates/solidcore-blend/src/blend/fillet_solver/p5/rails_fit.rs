@@ -1076,7 +1076,7 @@ impl FilletSolver {
         let mut wraps_past_both_ends = false;
         let mut concave_overflow_trim = false;
         let rides_edges = context.rides_edges();
-        let mut rides_edge = false;
+        let mut ridden_edges = [Vec::new(), Vec::new()];
         let mut could_ride_edge = false;
         let trims_concave_overflow = context.trims_concave_overflow();
         // the filleted edge (a rail that leaves its face across it is not leaving past a cliff)
@@ -1607,7 +1607,9 @@ impl FilletSolver {
                                     could_ride_edge |=
                                         ride_beyond(&*solver, k, target, face, out)?.is_some();
                                 } else if edge_ride(&*solver, k, target, face, out, ii)?.is_some() {
-                                    rides_edge = true;
+                                    if let Some(ridden) = ridden_edges.get_mut(ii) {
+                                        ridden.push(out);
+                                    }
                                     continue;
                                 }
                             }
@@ -1705,6 +1707,10 @@ impl FilletSolver {
                     }
                 }
             }
+        }
+        let rides_edge = ridden_edges.iter().any(|e| !e.is_empty());
+        if rides_edges {
+            solver.solver_mut().ridden_edges = ridden_edges;
         }
         Ok((
             RailsFit {

@@ -1335,10 +1335,12 @@ impl Recovery<'_> {
                 )?;
                 // Not upstream (#16948): a concave round's rail that leaves its face across a
                 // sharp convex edge, which no wall carried on trims, rides it: it rolls over
-                // that edge as over a tangent one, onto the edge's pipe ([`edge_ride`])
+                // that edge as over a tangent one, onto the edge's pipe ([`edge_ride`]), where
+                // the rails' judgement took it (`FilletSolver::ridden_edges`)
                 let ride = match hit.edge {
                     Some(side)
-                        if !hit.tangent
+                        if get(&self.solver.solver().ridden_edges, which)?.contains(&side)
+                            && !hit.tangent
                             && !hit.trim
                             && rides_run(&cc, rail.index, rail.count, side)? =>
                     {
