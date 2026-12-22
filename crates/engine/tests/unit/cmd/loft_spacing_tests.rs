@@ -107,37 +107,60 @@ fn a_loft_saved_by_0_69_0_keeps_its_shape_inserted_and_copied() {
     }
 }
 
-/// An edit of the loft itself that leaves its sections as they were keeps the spacing, whatever
-/// else it changes; other sections make it anew, as a new loft is, and the edit says so.
+/// An old loft keeps its spacing whatever a redefine changes: its ends, its sections or its rails.
+/// The volumes (and the sheet's area) are what 0.69.0 makes of the same edits of this design; with
+/// the new spacing they differ by up to 6.6%. A section added and taken out again leaves the loft
+/// as it was.
 #[test]
-fn a_loft_saved_by_0_69_0_is_spaced_anew_only_with_other_sections() {
+fn a_loft_saved_by_0_69_0_keeps_its_spacing_through_every_edit() {
     let (mut s, _) = opened();
-    let sections = |order: [usize; 3]| json!(order.map(|i| json!({"sketch": format!("Round{i}")})));
-    let redefine = |s: &mut Session, sections: Value, extra: Value| {
-        let mut params = json!({"sections": sections, "body_name": "Circles", "name": "Circles loft"});
+    let (circles, tangent) = (SAVED[0].1, SAVED[1].1);
+    let edits: [(&str, &str, &[&str], Value, f64); 9] = [
+        ("Circles", "solid.loft", &["Round0", "Round1", "Round2"], json!({}), circles),
+        ("Circles", "solid.loft", &["Round0", "Round1", "Round2"], json!({"continuity": ["g1", "g2"]}), tangent),
+        ("Circles", "solid.loft", &["Round0", "Round1", "Round2", "High0"], json!({"continuity": ["g0", "g0"]}), 503504935.3945171),
+        ("Circles", "solid.loft", &["Round0", "Round2"], json!({}), f64::NAN),
+        ("Circles", "solid.loft", &["Round0", "Round1", "Round2"], json!({}), circles),
+        ("Conics", "solid.loft", &["Conic0", "Conic1", "Arc2"], json!({}), 66326.65657961267),
+        ("Circles sheet", "surface.loft", &["Round0", "Round1", "Round2", "High0"], json!({}), 3520154.4999438142),
+        ("One rail", "solid.loft", &["Plain0", "Plain1", "Plain2"], json!({}), 206413.06375828607),
+        ("Two rails", "solid.loft", &["Plain0", "Plain1", "Plain2"], json!({"rails": [{"sketch": "Left", "curves": ["s1"]}]}), 196757.06547354313),
+    ];
+    for (body, command, sections, extra, want) in edits {
+        let loft = format!("{body} loft");
+        let sections: Vec<Value> = sections.iter().map(|name| json!({"sketch": name})).collect();
+        let mut params = json!({"sections": sections, "body_name": body, "name": loft});
         params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        run(s, "timeline.redefine", json!({"feature": "Circles loft", "command": "solid.loft", "params": params}))
-    };
-    let (_, plain, _) = SAVED[0];
-    let (_, tangent, _) = SAVED[1];
-    let same = redefine(&mut s, sections([0, 1, 2]), json!({}));
-    assert!(!measured(&s, "Circles loft") && same.get("note").is_none(), "{same}");
-    close(size(&mut s, "Circles"), plain, "the same loft again");
-    // Its ends changed to those of `Circles tangent`: the loft 0.69.0 makes with them.
-    let ends = redefine(&mut s, sections([0, 1, 2]), json!({"continuity": ["g1", "g2"]}));
-    assert!(!measured(&s, "Circles loft") && ends.get("note").is_none(), "{ends}");
-    close(size(&mut s, "Circles"), tangent, "with other ends");
+        let reply = run(&mut s, "timeline.redefine", json!({"feature": loft, "command": command, "params": params}));
+        assert!(!measured(&s, &loft) && reply.get("note").is_none(), "{reply}");
+        // Two sections alone have no spacing: that step is only passed through.
+        if want.is_finite() {
+            close(size(&mut s, body), want, &format!("{body} through {} sections", sections.len()));
+        }
+    }
 
-    let free = json!({"continuity": ["g0", "g0"]});
-    let moved = redefine(&mut s, json!([{"sketch": "Round0"}, {"sketch": "Round1"}, {"sketch": "Round2"}, {"sketch": "High0"}]), free.clone());
-    assert!(measured(&s, "Circles loft"), "other sections make it anew");
-    assert!(moved["note"].as_str().is_some_and(|n| n.contains("older version")), "{moved}");
-    let back = redefine(&mut s, sections([0, 1, 2]), free);
-    assert!(measured(&s, "Circles loft") && back.get("note").is_none(), "and it stays so: {back}");
-    run(&mut s, "solid.loft", json!({"sections": sections([0, 1, 2]), "body_name": "Fresh", "name": "Fresh loft"}));
-    let (anew, fresh) = (size(&mut s, "Circles"), size(&mut s, "Fresh"));
-    assert!((anew - fresh).abs() < 1e-9 * fresh, "as a new loft: {anew}, {fresh}");
-    assert!((fresh - plain).abs() > 1e-4 * plain, "which is not 0.69.0's: {fresh}, {plain}");
+    // timeline.edit keeps it too, and a loft made again from the same sections is a new one.
+    run(&mut s, "timeline.edit", json!({"feature": "Circles loft", "set": {"continuity": ["g1", "g2"]}}));
+    assert!(!measured(&s, "Circles loft"));
+    close(size(&mut s, "Circles"), tangent, "edited");
+    let sections: Vec<Value> = (0..3).map(|i| json!({"sketch": format!("Round{i}")})).collect();
+    run(&mut s, "solid.loft", json!({"sections": sections, "body_name": "Fresh", "name": "Fresh loft"}));
+    assert!(measured(&s, "Fresh loft"));
+    let fresh = size(&mut s, "Fresh");
+    assert!((fresh - circles).abs() > 1e-4 * circles, "not 0.69.0's: {fresh}, {circles}");
+}
+
+/// The edit dialog's arrows at an old loft's ends, asked for with the parameters of its redefine,
+/// are those of the loft as it stays spaced, not of a new one.
+#[test]
+fn the_handles_of_an_old_loft_being_edited_are_its_own() {
+    let (s, _) = opened();
+    let params = json!({"sections": [{"sketch": "Conic0"}, {"sketch": "Conic1"}, {"sketch": "Conic2"}]});
+    let ends = |h: solidcraft_doc::LoftHandles| serde_json::to_value(h).unwrap()["ends"].clone();
+    let stored = ends(s.loft_handles_of("Conics loft").unwrap());
+    let edited = ends(s.loft_handles_editing(Some("Conics loft"), "solid.loft", &params, None).unwrap());
+    assert_eq!(edited, stored);
+    assert_ne!(ends(s.loft_handles("solid.loft", &params).unwrap()), stored, "a new loft's leave elsewhere");
 }
 
 /// A new loft is marked, saved so, and has one shape wherever it lies: circles of radius 20, 30 and

@@ -1270,7 +1270,7 @@ fn skin_boundary_fit(
     // Get parameters.
     let mut tl = vec![0.0; k + 1];
     if !has_rail && ts.is_none() {
-        let sampled = if input == SkinInput::Sections {
+        let sampled = if input == SkinInput::Sections && !opt.homogeneous_spacing {
             skin_sample_grid(cur)?
         } else {
             None

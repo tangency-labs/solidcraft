@@ -2934,7 +2934,6 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     keep_scale_thread_records(&f, &mut nf);
     let on_its_rails = !sets_path(set, "rails_leaning") && keep_rails_leaning_for_the_same_loft(&f, &mut nf);
-    let respaced = !sets_path(set, "measured_spacing") && keep_spacing_for_the_same_loft(&f, &mut nf);
     if !sets_path(set, "extent.pick_clamped") {
         keep_pick_clamped_for_the_same_picks(&f, &mut nf);
     }
@@ -3070,7 +3069,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if defer && copy_sources.is_none() {
         // Evaluated with the rest of the run; its error, if any, is the batch's then.
         s.defer_edit(id);
-        let note = loft_made_anew(s, id, on_its_rails, respaced);
+        let note = moved_onto_its_rails(s, id, on_its_rails);
         return reply(cmd, TimelineEditResult { feature: id, recomputed: 0, restored: 0, failing: Vec::new(), note, param_warnings: Vec::new() });
     }
     s.refresh();
@@ -3091,7 +3090,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             recomputed: s.model.last_recomputed,
             restored: s.model.last_restored,
             failing: super::newly_failing_features(s, &worked),
-            note: loft_made_anew(s, id, on_its_rails, respaced),
+            note: moved_onto_its_rails(s, id, on_its_rails),
             param_warnings: Vec::new(),
         },
     )
@@ -4983,43 +4982,14 @@ fn keep_rails_leaning_for_the_same_loft(before: &Feature, after: &mut Feature) -
 }
 
 /// A loft saved before its sections were spaced by points on them (`measured_spacing`, #33625)
-/// keeps the spacing it had through an edit or a redefine of the same sections and rails, so only
-/// what was changed moves it. One that takes other sections or rails is spaced as a new loft.
-/// True where that spacing was dropped.
-fn keep_spacing_for_the_same_loft(before: &Feature, after: &mut Feature) -> bool {
-    let (was, same, now) = match (&before.kind, &mut after.kind) {
-        (
-            FeatureKind::Loft { sections: s0, rails: r0, centerline: l0, measured_spacing: was, .. },
-            FeatureKind::Loft { sections, rails, centerline, measured_spacing, .. },
-        ) => (*was, sections == s0 && rails == r0 && centerline == l0, measured_spacing),
-        (
-            FeatureKind::SurfaceLoft { sections: s0, rails: r0, measured_spacing: was, .. },
-            FeatureKind::SurfaceLoft { sections, rails, measured_spacing, .. },
-        ) => (*was, sections == s0 && rails == r0, measured_spacing),
-        _ => return false,
-    };
-    *now = was || !same;
-    !was && *now
-}
-
-/// What an edit says of the loft `id` it makes anew: that it now follows its rails
-/// (`on_its_rails`), or that its sections are spaced as a new loft's (`respaced`), where two
-/// sections alone, which have no spacing, are not between them.
-fn loft_made_anew(s: &Session, id: u64, on_its_rails: bool, respaced: bool) -> Option<String> {
-    moved_onto_its_rails(s, id, on_its_rails).or_else(|| {
-        let loft = s.doc.feature(id).filter(|_| respaced)?;
-        let spaced = match &loft.kind {
-            FeatureKind::Loft { sections, .. } => sections.len() > 2,
-            FeatureKind::SurfaceLoft { sections, .. } => sections.len() > 2,
-            _ => false,
-        };
-        spaced.then(|| {
-            format!(
-                "{} was made by an older version: it is now built as a new loft is, so its shape may move slightly between its sections",
-                loft.name
-            )
-        })
-    })
+/// keeps the spacing it was made with, whatever a redefine changes, its sections and rails too, so
+/// an edit moves only what it changes. Making the loft again gives it the new spacing.
+pub(super) fn keep_loft_spacing(before: &FeatureKind, after: &mut FeatureKind) {
+    match (before, after) {
+        (FeatureKind::Loft { measured_spacing: was, .. }, FeatureKind::Loft { measured_spacing, .. })
+        | (FeatureKind::SurfaceLoft { measured_spacing: was, .. }, FeatureKind::SurfaceLoft { measured_spacing, .. }) => *measured_spacing = *was,
+        _ => {}
+    }
 }
 
 /// What an edit that `dropped` that mark says of the loft `id`: its walls follow the rails now.
@@ -5998,7 +5968,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     keep_scale_thread_records(&old, &mut new);
     let on_its_rails = keep_rails_leaning_for_the_same_loft(&old, &mut new);
-    let respaced = keep_spacing_for_the_same_loft(&old, &mut new);
+    keep_loft_spacing(&old.kind, &mut new.kind);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);
@@ -6357,7 +6327,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // result its budget dropped); `s.model`'s own counters would only report the reuse (#5694).
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let unbuilt = rolled_back.then(|| format!("{name} is after the history marker, so it is not built: move the marker past it to build it"));
-    let moved = loft_made_anew(s, id, on_its_rails, respaced);
+    let moved = moved_onto_its_rails(s, id, on_its_rails);
     let note = [unbuilt, moved].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"));
     let out = TimelineRedefined {
         feature: id,

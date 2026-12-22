@@ -2189,8 +2189,8 @@ pub enum FeatureKind {
         /// The sections are spaced by points on them (#33625), as every loft made since is, so where
         /// the loft lies does not change its shape. Off in a loft saved before: through arcs,
         /// ellipses or conics it is spaced as it was then, so its shape stays as it was
-        /// (`format/pending/loft-measured-spacing.rs`). An edit that changes its sections or rails
-        /// sets it; a change to one of its sketches, its ends or its name does not.
+        /// (`format/pending/loft-measured-spacing.rs`), whatever an edit changes: only a loft made
+        /// anew has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         measured_spacing: bool,
     },
@@ -4183,8 +4183,8 @@ pub enum FeatureKind {
         /// The sections are spaced by points on them (#33625), as every loft made since is, so where
         /// the loft lies does not change its shape. Off in a loft saved before: through arcs,
         /// ellipses or conics it is spaced as it was then, so its shape stays as it was
-        /// (`format/pending/loft-measured-spacing.rs`). An edit that changes its sections or rails
-        /// sets it; a change to one of its sketches, its ends or its name does not.
+        /// (`format/pending/loft-measured-spacing.rs`), whatever an edit changes: only a loft made
+        /// anew has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         measured_spacing: bool,
     },
