@@ -2264,6 +2264,7 @@ mod blend_fit;
 mod blend_surface_seam_saved;
 mod chamfer_open_rim_saved;
 mod chamfer_two_distance_saved;
+mod chord_g2_band_features;
 mod component_frames;
 mod countersink_seat_saved;
 mod curvature_mitre_saved;
@@ -2272,6 +2273,7 @@ mod curved_seam_round;
 mod delete_face_cone_saved;
 mod drafted_off_xy_saved;
 mod fillet_cone_run_out_saved;
+mod fillet_inside_out_saved;
 mod flush_join_loft;
 mod g2_setback_corner_saved;
 mod gltf_import;
@@ -2289,6 +2291,7 @@ mod mirror_planes;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
 mod nudge_slivers;
+mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
 mod path_scope;

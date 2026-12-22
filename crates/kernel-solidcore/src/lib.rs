@@ -229,6 +229,9 @@ pub mod record;
 mod record_eval_tests;
 pub mod record_geometry;
 mod repair;
+mod seam_ends;
+#[cfg(test)]
+mod seam_ends_tests;
 #[cfg(test)]
 mod seam_faces_tests;
 pub mod services;
@@ -674,6 +677,7 @@ pub use solidcraft_smlib::write_kernel_profiles;
 
 pub use kernel_case::traced_case;
 pub use rigor::with_rigor;
+pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
 pub use solidcraft_kernel_api::OffsetCorners;
 pub use solidcraft_kernel_api::OffsetKeptApart;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
