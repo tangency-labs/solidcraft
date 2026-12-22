@@ -718,10 +718,12 @@ round. Each region gives its volume, the deviating surface area, the largest dev
 it is, its centre and box, and the faces of each body it lies on (`faces_a`, `faces_b`, numbered
 as `model.faces` lists them), largest volume first. The volume, centre and box are exact
 (`measured_by: "boolean"`): the pieces of the cut a − b (or b − a) that lie in the region,
-measured as `inspect.measure` measures a body. When the cut cannot be made, the region's volume
-and centre are not measured (`measured_by: "not measured"`, null values, `not_measured` gives the
-cut's error), and never estimated; its deviation, area, faces and box are still given, and the
-side's total is null. `identical` is true when no region is found, and `verdict` says it in one
+measured as `inspect.measure` measures a body. When the cut cannot be made, runs out of time or
+of its work budget, the region's volume and centre are estimated along lines through it, from
+where they cross the two bodies' faces (`measured_by: "sampled"`, with `resolution` naming the
+lines); where no estimate can be made either (a cancelled cut, a body that encloses no volume),
+they are not measured (`measured_by: "not measured"`, null values, `not_measured` says why), and
+the side's total is null. `identical` is true when no region is found, and `verdict` says it in one
 line. `warnings` lists what makes the result less certain: a body with faces that could not be
 read (the comparison reads its surface without them), and a cut that could not be made. With
 `color`, the faces that hold a region turn

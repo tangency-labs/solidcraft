@@ -270,7 +270,8 @@ pub struct Region {
     pub faces_a: Vec<u32>,
     /// The faces of `b` it lies on.
     pub faces_b: Vec<u32>,
-    /// The lines through it the surfaces were sampled along.
+    /// The lines through it its volume was sampled along (none, `lines: 0`, where the exact cut
+    /// measured it on two B-reps).
     pub resolution: Resolution,
 }
 
@@ -296,7 +297,7 @@ pub struct Bounds {
     pub max: [f64; 3],
 }
 
-/// The lines through a region the surfaces were sampled along.
+/// The lines through a region its volume was sampled along.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Resolution {
     /// The axis they run along: `X`, `Y` or `Z`.
@@ -304,7 +305,8 @@ pub struct Resolution {
     /// Their spacing across the other two axes (mm).
     pub line_spacing_mm: [f64; 2],
     pub lines: usize,
-    /// Lines that crossed a gap in a surface and were left out.
+    /// Lines that crossed a gap in a surface, or that a body's faces could not be crossed along,
+    /// and were left out.
     pub skipped_lines: usize,
 }
 

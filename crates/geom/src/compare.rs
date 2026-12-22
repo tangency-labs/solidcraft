@@ -1180,9 +1180,14 @@ pub fn compare_samples(a: &[Sample], b: &[Sample], spacing: f64, o: &CompareOpti
     let (a_to_b, b_to_a) = (deviation(&pa), deviation(&pb));
     let face_area = [std::mem::take(&mut pa.face_area), std::mem::take(&mut pb.face_area)];
     let mut pts = Vec::new();
-    for (off, from_a) in [(pa.off, true), (pb.off, false)] {
+    for (mut off, from_a) in [(pa.off, true), (pb.off, false)] {
         if stop() {
             return None;
+        }
+        // As many as a mesh's comparison keeps ([`MAX_OFF`]): beyond it, every k-th, standing for k.
+        if off.len() > MAX_OFF {
+            let k = off.len().div_ceil(MAX_OFF);
+            off = off.into_iter().step_by(k).map(|o| Off { w: o.w * k as f64, ..o }).collect();
         }
         let at: Vec<Vec3> = off.iter().map(|o| o.p).collect();
         let within = if at.is_empty() { Vec::new() } else { inside(from_a, &at)? };
