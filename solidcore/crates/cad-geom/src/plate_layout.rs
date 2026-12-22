@@ -666,7 +666,9 @@ fn arc_circle(rays: &[Ray], corners: &[Vec2], tolerance: f64) -> Option<(Vec2, f
 /// rectangle covering both strips' full widths, with square ends at the reaches; arc edges are
 /// refused. Otherwise a ray beside a covered gap whose centreline deflection is under
 /// `limits.shallow_angle`, or whose straight edge would meet the strip's outline at under it, gets
-/// a square end, when the corner stays strictly convex; arc edges are then refused too.
+/// a square end, when the corner stays strictly convex. With arc edges the circle comes first:
+/// corners on one circle get the arc and no square ends, and square ends stand only where no circle
+/// fits (arc edges refused).
 ///
 /// A set-back clips the outline by each open gap's two outside edges, moved inward by it. A
 /// positive cut-back (or sharp angle and sharp cut-back) then cuts the corners ([`cut_corners`]),
@@ -791,31 +793,29 @@ pub fn plate_outline(
                 *slot |= sq_b;
             }
         }
-        let any_square = square.iter().any(|&s| s);
-        let circle = if !shape.arc {
-            None
-        } else if any_square {
-            arc_refused = true;
-            None
+        // With arc edges the circle comes first, as before square ends: corners on one circle get
+        // their arc and no square ends; square ends stand only where no circle fits.
+        let snapped = if shape.arc {
+            arc_circle(&rays, &corners, limits.arc_tolerance).and_then(|(c, radius)| {
+                rays.iter()
+                    .zip(&corners)
+                    .zip(&sides)
+                    .map(|((ray, &p), &(b, a))| {
+                        onto_circle(c, radius, p, (b || a).then_some(ray.dir))
+                    })
+                    .collect::<Option<Vec<Vec2>>>()
+                    .map(|moved| ((c, radius), moved))
+            })
         } else {
-            let snapped =
-                arc_circle(&rays, &corners, limits.arc_tolerance).and_then(|(c, radius)| {
-                    rays.iter()
-                        .zip(&corners)
-                        .zip(&sides)
-                        .map(|((ray, &p), &(b, a))| {
-                            onto_circle(c, radius, p, (b || a).then_some(ray.dir))
-                        })
-                        .collect::<Option<Vec<Vec2>>>()
-                        .map(|moved| ((c, radius), moved))
-                });
-            if let Some((circle, moved)) = snapped {
-                corners = moved;
-                Some(circle)
-            } else {
-                arc_refused = true;
-                None
-            }
+            None
+        };
+        let circle = if let Some((circle, moved)) = snapped {
+            corners = moved;
+            square.fill(false);
+            Some(circle)
+        } else {
+            arc_refused |= shape.arc;
+            None
         };
         for i in 0..n {
             let j = (i + 1) % n;

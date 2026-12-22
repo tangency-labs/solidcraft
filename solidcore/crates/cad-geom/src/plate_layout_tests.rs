@@ -383,6 +383,31 @@ fn plate_outline_of_a_t_joint() {
     assert!((o.boundary.signed_area() - 80600.0).abs() < 1e-6, "{o:?}");
 }
 
+/// Arc edges with a gap over 120° (#32043's review): a chord through the joint and a brace at
+/// 138.45°, reach 180, keep the one arc through the three corners that the corners sit on, as before
+/// square ends, rather than straight edges with square ends.
+#[test]
+fn plate_outline_arc_over_a_wide_gap_keeps_its_circle() {
+    let brace = det::atan2(344.9022, -389.1561).to_degrees();
+    let arms = [arm(0.0, true), arm(brace, false)].map(|a| Arm { reach: 180.0, ..a });
+    let o = plate_outline(&arms, &OutlineShape { arc: true, ..SHAPE }, &LIMITS).unwrap();
+    assert!(!o.arc_refused, "{o:?}");
+    let radii: Vec<f64> = o
+        .boundary
+        .segs
+        .iter()
+        .filter_map(|s| match s {
+            Seg2::Arc { radius, .. } => Some(*radius),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !radii.is_empty() && radii.iter().all(|r| (r - 184.977).abs() < 1e-3),
+        "{o:?}"
+    );
+    assert!((o.boundary.signed_area() - 69374.17).abs() < 0.01, "{o:?}");
+}
+
 #[test]
 fn plate_outline_refuses_members_too_close_and_no_plate() {
     assert_eq!(
