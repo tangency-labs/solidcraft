@@ -1109,7 +1109,7 @@ fn faceted_flange_thread_preserves_thin_crest_boundaries() {
     let (start, end) = (cylinder.start - pitch, cylinder.end + pitch);
     let base = cylinder.axis_point + cylinder.axis * start;
     let plane = Plane { origin: base, x: cylinder.axis.cross(Vec3::new(1.0, 0.0, 0.0)).normalized().unwrap(), y: *cylinder.axis };
-    let groove = kernel::sweep_helix_mesh(&plane, &section, base, *cylinder.axis, pitch, (end - start) / pitch, 48).unwrap();
+    let groove = cad_geom::helix_mesh::sweep_helix_mesh(&plane, &section, base, *cylinder.axis, pitch, (end - start) / pitch, 48).unwrap();
     let cut = kernel::faceted_boolean(body, &groove, kernel::BoolOp::Cut, pitch * 0.005).unwrap().unwrap();
     assert!(cut.validity().is_empty(), "{:?}", cut.validity());
     let before = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.001)).unwrap().measure().volume;
@@ -3274,6 +3274,48 @@ fn a_chamfered_tip_tapers_the_last_teeth() {
         for a in ends {
             assert!((a - PI * rf * rf).abs() < 1e-3 * a, "{depth:?}: each end is a whole disk of d_f: {a} vs {}", PI * rf * rf);
         }
+    }
+}
+
+/// The M10 groove stays outside radius 4 mm (basic root radius 4.188 mm). A 1.5 mm
+/// chamfer at 45° leaves radius 3.75 mm a quarter millimetre in from the far end.
+/// Only the far probe should therefore be outside, in either direction.
+#[test]
+fn thread_end_chamfer_follows_the_start_side_and_survives_reopen() {
+    use solidcraft_kernel::PointClass;
+    for (from, start, far, modeled, offset) in [(0, 0.25, 9.75, false, 0), (10, 9.75, 0.25, false, 2), (10, 9.75, 0.25, true, 0)] {
+        let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "body_name": "Stud"}));
+        run(
+            &mut s,
+            "solid.thread",
+            json!({
+                "face": [5, 0, 5], "designation": "M10", "from": [5, 0, from], "offset": offset,
+                "tip": "end", "chamfer_depth": 1.5, "chamfer_angle": "45 deg", "modeled": modeled
+            }),
+        );
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for session in [&s, &reopened] {
+            let state = session.model.state();
+            let body = &state.body("Stud").unwrap().body;
+            assert!(body.validity().is_empty());
+            assert_eq!(body.classify_point(Vec3::new(4.0, 0.0, start)).unwrap(), PointClass::Inside);
+            assert_eq!(body.classify_point(Vec3::new(4.0, 0.0, far)).unwrap(), PointClass::Outside);
+        }
+    }
+}
+
+/// A thread starting at the free top stops inside the shaft or at the collar.
+/// Neither case may silently fall back to chamfering the start.
+#[test]
+fn thread_end_chamfer_requires_a_free_far_end() {
+    for (length, modeled) in [(10, false), (25, true)] {
+        let mut s = shaft_on_collar();
+        let before = s.doc.to_json();
+        let p = json!({"face": [5, 0, 25], "designation": "M10", "from": [5, 0, 35], "length": length, "modeled": modeled, "tip": "end"});
+        let err = s.execute("solid.thread", &p).unwrap_err().to_string();
+        assert!(err.contains("far end of the thread is not a free end"), "{err}");
+        assert_eq!(s.doc.to_json(), before);
     }
 }
 

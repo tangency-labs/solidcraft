@@ -1112,6 +1112,50 @@ fn automatic_folder_names_skip_names_in_use() {
     assert_eq!(name.as_deref(), Some("Folder4"));
 }
 
+/// #33072. The window can evaluate a timeline move on a copy before running it
+/// on the session. A large history can evict the rebuilt states between runs.
+#[test]
+fn timeline_moves_reuse_the_results_evaluated_ahead() {
+    for cmd in ["timeline.move_many", "timeline.reorder_many", "timeline.reorder"] {
+        let mut s = Session::default();
+        for (i, name) in ["First", "Second", "Third", "Fourth"].into_iter().enumerate() {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length":10,"width":10,"height":10,"corner":[i * 20,0,0],"operation":"new_body","name":name,"body_name":format!("{name}Body")}),
+            );
+        }
+        let args = match cmd {
+            "timeline.move_many" => {
+                let folder = run(&mut s, "timeline.group", json!({"name":"Parts","features":["First","Second","Third","Fourth"]}));
+                json!({"features":["First","Second"],"group":folder["group"],"position":4,"active":true})
+            }
+            "timeline.reorder_many" => json!({"features":["First","Second"],"position":4}),
+            _ => json!({"feature":"Third","position":0}),
+        };
+        let before = (*s.doc).clone();
+        *s.model.cache.lock().unwrap() = solidcraft_doc::EvalCache::with_budget(1);
+        let ahead = s.ahead();
+        let kept = ahead.kept();
+        let predicted = ahead.replies(&[(cmd.to_string(), args.clone())]);
+        assert!(predicted.iter().all(Result::is_ok), "{cmd}: {predicted:?}");
+        assert!(!kept.is_empty(), "{cmd} kept nothing from the move");
+        // Evict the shared cache so this replay can only use the retained results.
+        *s.model.cache.lock().unwrap() = solidcraft_doc::EvalCache::with_budget(1);
+        let builds = s.model.recomputed;
+        s.model.keep(Some(kept.clone()));
+        let actual = run(&mut s, cmd, args);
+        assert_eq!(&actual, predicted[0].as_ref().unwrap(), "{cmd}");
+        assert_eq!(s.model.recomputed, builds, "{cmd} built the move again");
+        assert!(s.model.kept().is_some_and(|k| std::sync::Arc::ptr_eq(&k, &kept)), "{cmd} lost the remaining batch's results");
+        s.model.keep(None);
+        assert_eq!(s.doc.features[0].name, "Third", "{cmd}");
+        assert_eq!(s.model.state().bodies.len(), 4);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(*s.doc, before, "{cmd}");
+    }
+}
+
 #[test]
 fn timeline_move_many_is_atomic_and_one_undo_step() {
     let mut s = Session::default();
@@ -3781,6 +3825,93 @@ fn sketch_entities_name_their_sketch() {
     assert_eq!(it["entity"], "midpoint", "{it}");
     assert!(close3(&it["position"], [7.0, 7.0, 0.0]), "{it}");
     assert_eq!(it["sketch"], json!(s.active_sketch.unwrap()), "{it}");
+}
+
+/// A sketch point selected with its `sketch` is that sketch's point, not one of the same id in
+/// another sketch. In the sketch being edited, a point it has named with it is its own point, as
+/// before; a point it hasn't keeps the sketch named and is never taken from another sketch.
+#[test]
+fn a_sketch_point_selected_with_its_sketch_is_that_sketchs_point() {
+    let mut s = Session::default();
+    let (first, second) = crate::measure_centre_tests::two_sketches_sharing_a_point_id(&mut s);
+    let point = |sketch: u64, id: &str| json!({"items": [{"type": "sketch_point", "sketch": sketch, "id": id}]});
+
+    run(&mut s, "select.set", point(first, "corner5"));
+    let it = run(&mut s, "selection.get", json!({}))["items"][0].clone();
+    let named = format!("{first}:corner5");
+    assert_eq!((&it["id"], &it["sketch"]), (&json!(named), &json!(first)), "{it}");
+    assert!(close3(&it["position"], [30.0, 40.0, 0.0]), "the first sketch's corner5, not the second's: {it}");
+    // What it returns goes back in as it is.
+    run(&mut s, "select.set", json!({"items": [it.clone()]}));
+    assert_eq!(run(&mut s, "selection.get", json!({}))["items"][0], it);
+
+    run(&mut s, "sketch.edit", json!({"sketch": first}));
+    run(&mut s, "select.set", point(first, "corner5"));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: "corner5".into() }]);
+    run(&mut s, "select.set", point(first, "corner9"));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: format!("{first}:corner9") }], "not the second sketch's corner9");
+    // The second sketch has no corner1: Delete refuses it and the first's stays.
+    let has = |s: &Session, id: &str| s.doc.sketch(first).is_ok_and(|sk| sk.point_index(id).is_some());
+    let err = s.execute("selection.delete", &point(second, "corner1")).unwrap_err().to_string();
+    assert!(err.contains("unknown sketch entity") && has(&s, "corner1"), "{err}");
+    run(&mut s, "selection.delete", point(first, "corner1"));
+    assert!(!has(&s, "corner1"));
+}
+
+/// A point selected with its `sketch` while editing that sketch in place keeps its sketch id
+/// after `sketch.finish` instead of staying bare and resolving to a later sketch's point of the
+/// same id (#32101).
+#[test]
+fn a_sketch_point_selected_during_in_place_edit_stays_that_sketchs_point_after_finish() {
+    let mut s = Session::default();
+    let (first, second) = crate::measure_centre_tests::two_sketches_sharing_a_point_id(&mut s);
+    let named = format!("{first}:corner5");
+
+    run(&mut s, "sketch.edit", json!({"sketch": first, "restore_marker": false}));
+    run(&mut s, "select.set", json!({"items": [{"type": "sketch_point", "sketch": first, "id": "corner5"}]}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: "corner5".into() }]);
+    run(&mut s, "sketch.finish", json!({}));
+
+    let it = run(&mut s, "selection.get", json!({}))["items"][0].clone();
+    assert_eq!((&it["id"], &it["sketch"]), (&json!(named), &json!(first)), "{it}");
+    assert!(close3(&it["position"], [30.0, 40.0, 0.0]), "the first sketch's corner5, not the second's: {it}");
+    assert_eq!(s.selection, [Sel::SketchPoint { id: named.clone() }]);
+
+    let measured = s.measure_items(&s.selection);
+    assert!(close3(&measured["items"][0]["position"], [30.0, 40.0, 0.0]), "measured selection must be the first sketch's corner5: {measured}");
+    let measured_cmd = run(&mut s, "inspect.measure", json!({"items": [it]}));
+    assert!(close3(&measured_cmd["items"][0]["position"], [30.0, 40.0, 0.0]), "inspect.measure must be the first sketch's corner5: {measured_cmd}");
+
+    // Re-entering the sketch in place turns its qualified points back into bare ids so selection-driven
+    // sketch commands keep resolving them, while another sketch's point stays qualified.
+    run(&mut s, "sketch.edit", json!({"sketch": first, "restore_marker": false}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: "corner5".into() }]);
+
+    // A point already naming another sketch stays qualified for that sketch across re-entry and finish.
+    run(&mut s, "select.set", json!({"items": [{"type": "sketch_point", "sketch": second, "id": "corner5"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: format!("{second}:corner5") }]);
+
+    // `sketch.finish_auto_constrain` qualifies bare points of the finished sketch as `sketch.finish` does.
+    run(&mut s, "sketch.edit", json!({"sketch": first, "restore_marker": false}));
+    run(&mut s, "select.set", json!({"items": [{"type": "sketch_point", "sketch": first, "id": "corner5"}]}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: "corner5".into() }]);
+    run(&mut s, "sketch.finish_auto_constrain", json!({}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: named.clone() }]);
+    let measured = s.measure_items(&s.selection);
+    assert!(close3(&measured["items"][0]["position"], [30.0, 40.0, 0.0]), "{measured}");
+
+    // Implicitly closing an open sketch via another view/edit transition (`finish_open_edits`)
+    // when another view is focused also keeps its bare points qualified instead of restoring raw ids.
+    run(&mut s, "sketch.edit", json!({"sketch": first, "restore_marker": false}));
+    run(&mut s, "select.set", json!({"items": [{"type": "sketch_point", "sketch": first, "id": "corner5"}]}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: "corner5".into() }]);
+    let view = s.sketching_view.unwrap_or(1) + 99;
+    s.sketching_view = Some(view);
+    s.prepare_view_close(view).unwrap();
+    assert_eq!(s.selection, [Sel::SketchPoint { id: named }]);
+    let measured = s.measure_items(&s.selection);
+    assert!(close3(&measured["items"][0]["position"], [30.0, 40.0, 0.0]), "{measured}");
 }
 
 /// #18233: Select All takes every shown body; in an open sketch, every curve of the sketch
