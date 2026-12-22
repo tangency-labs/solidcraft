@@ -843,7 +843,7 @@ fn fractional_inches_apply_to_inch_lengths_only() {
     );
 }
 
-/// A sphere's size reads SØ or SR, the diameter sign as a diameter's (ISO 129-1).
+/// A sphere's size reads S⌀ or SR, the diameter sign as a diameter's (ISO 129-1).
 #[test]
 fn a_spheres_label_is_sr_or_s_diameter() {
     assert_eq!(reading_label(LabelKind::SphericalDiameter, 20.0, "mm", 2), "S⌀20.00");

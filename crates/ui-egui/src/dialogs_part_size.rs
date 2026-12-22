@@ -129,10 +129,11 @@ impl Resize {
                 *label = diameter.to_string();
             }
         }
-        let size = family.sizes.iter().position(|(s, row)| match family.id.as_str() {
-            "dowel_pin" => part_diameter_mm(&part.size).is_some_and(|d| row.get("d").and_then(Value::as_f64) == Some(d)),
+        let size = family.sizes.iter().position(|(s, _)| match family.id.as_str() {
+            "dowel_pin" | "dowel_pin_gost" | "shoulder_screw" | "wood_screw" => {
+                part_diameter_mm(&part.size).is_some_and(|v| part_diameter_mm(s) == Some(v))
+            }
             "bearing" => s == part.size.trim(),
-            "wood_screw" => part_diameter_mm(&part.size).is_some_and(|v| part_diameter_mm(s) == Some(v)),
             _ => s.eq_ignore_ascii_case(&part.size),
         })?;
         let modeled = part.thread.as_deref() == Some("modeled");
@@ -644,6 +645,8 @@ mod tests {
             ("dowel_pin", "Ø6", "6", Some(20.0)),
             ("dowel_pin", "⌀6", "6", Some(20.0)),
             ("dowel_pin", "6.0", "6", Some(20.0)),
+            ("dowel_pin_gost", "Ø6", "6", Some(40.0)),
+            ("shoulder_screw", "D6", "6", Some(40.0)),
             ("bearing", " 608 ", "608", None),
             ("wood_screw", "4.0", "4", Some(30.0)),
         ] {
@@ -657,8 +660,8 @@ mod tests {
             apply(&mut app);
             assert_eq!(app.session.doc, before);
             assert_eq!(app.session.undo.len(), undo);
-            // A wood screw saves the table's spelling; the others keep the one asked for.
-            let saved = if family == "wood_screw" { canonical } else { size.trim() };
+            // Copied diameters and wood screws save the catalogue spelling.
+            let saved = if family == "wood_screw" || size.starts_with('⌀') { canonical } else { size.trim() };
             assert_eq!(app.session.doc.parts[&id].size, saved);
         }
     }
