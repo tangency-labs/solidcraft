@@ -592,6 +592,95 @@ pub(crate) fn find_brep_region_of_other_face_with_void(
     )
 }
 
+/// Not upstream: the region of `target` that the inside of face `f` of `source` lies in, for a
+/// face no edge point of which placed it (every point tried lies on `target`'s boundary). Two
+/// balls that overlap by a little more than a face tolerance (1.2e-5 against 1e-5) meet in a
+/// lens whose caps lie within the tolerance of each other near their rim, the cap's one edge,
+/// but past it toward the middle: the middle lies in the other ball, which decides the side,
+/// as a point of an edge in a region does. The face is read at a 5 × 5 grid of its surface
+/// parameters across its UV domain, the samples inside its trims; every one that lies in a
+/// region of `target` must lie in the same one, and samples on its boundary say nothing.
+/// `None` where no sample lies in a region, two lie in different ones, the face has no
+/// surface, or its surface is not a plane, cone or cylinder, sphere or torus.
+///
+/// # Errors
+///
+/// A cancellation or an unported step of the classifications and evaluations.
+pub(crate) fn face_inside_region(
+    k: &Kernel,
+    query: &BrepQuery<'_>,
+    target: &mut Brep,
+    source: &Brep,
+    f: FaceId,
+) -> Result<Option<RegionId>> {
+    use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
+    let Some(surface) = source.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    // Only an analytic face is read so: its distance from what it lies beside is smooth and
+    // of low order, so a region its samples agree on is not one a fold between them leaves.
+    if !matches!(
+        surface.kind(),
+        crate::surface::surface::p2::SurfaceKind::Plane(_)
+            | crate::surface::surface::p2::SurfaceKind::Cone(_)
+            | crate::surface::surface::p2::SurfaceKind::Sphere(_)
+            | crate::surface::surface::p2::SurfaceKind::Torus(_)
+    ) {
+        return Ok(None);
+    }
+    let uv_domain = source.face(f)?.uv_domain;
+    let tau = source.face(f)?.tolerance;
+    let mut scratch = source.clone_sharing_surface_caches();
+    let mut found: Option<RegionId> = None;
+    for iu in 0..5u32 {
+        for iv in 0..5u32 {
+            let (fu, fv) = ((f64::from(iu) + 0.5) / 5.0, (f64::from(iv) + 0.5) / 5.0);
+            let Some(point) =
+                ignore_failure(surface.evaluate_point(k, uv_domain.evaluate(fu, fv)))?
+            else {
+                continue;
+            };
+            let mut pc = PointClassification::new(tau);
+            let on_face = ignore_failure(point_3d_classify_at(
+                k,
+                &mut scratch,
+                f,
+                point,
+                tau,
+                true,
+                &mut pc,
+                Point3dClassifyOptions::default(),
+            ))?
+            .flatten()
+            .is_some()
+                && pc.point_class() == PointClassType::Face;
+            if !on_face {
+                continue;
+            }
+            let Some(located) = ignore_failure(classify_point_editing_disabled(
+                k,
+                query,
+                target,
+                point,
+                crate::math::EFF_ZERO,
+                true,
+            ))?
+            else {
+                continue;
+            };
+            if let (PointClassType::Region, Some(EntityRef::Region(r))) =
+                (located.point_class(), located.object())
+            {
+                if found.is_some_and(|known| known != r) {
+                    return Ok(None);
+                }
+                found = Some(r);
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn find_brep_region_of_other_face_inner(
     k: &Kernel,
     brep: &mut Brep,
@@ -803,7 +892,17 @@ fn find_brep_region_of_other_face_inner(
             }
         }
     }
-    Ok(fallback)
+    if fallback.is_some() {
+        return Ok(fallback);
+    }
+    // Not upstream: a face whose mated edges read no region and which has no unmated edge
+    // in one is placed by its inside (`face_inside_region`).
+    let Some(other_face) = eu::faceuse_face(other, other_faceuse)? else {
+        return Ok(None);
+    };
+    let query = query.get_or_insert_with(|| BrepQuery::of_brep(brep));
+    let inside = face_inside_region(k, query, brep, other, other_face)?;
+    Ok(inside.filter(|&r| is_eligible(brep, r).unwrap_or(false)))
 }
 
 /// Classify an unmated other-operand face use into a primary region using a caller-owned
@@ -1023,6 +1122,25 @@ fn brep_shells(k: &mut Kernel, brep: &Brep) -> Result<Vec<ShellId>> {
     crate::topology::brep::p1::shells(k, brep, None)
 }
 
+/// Whether `e` has exactly one distinct loop-edgeuse face (`edge::faces(b, e, None)?.len() == 1`)
+/// without allocating edgeuse or face vectors.
+fn edge_has_single_face(b: &Brep, e: EdgeId) -> Result<bool> {
+    let mut first: Option<FaceId> = None;
+    for &use_id in &b.edge(e)?.edgeuses {
+        if eu::is_loop_edgeuse(b, use_id)? {
+            let Some(face) = eu::face(b, use_id)? else {
+                continue;
+            };
+            match first {
+                None => first = Some(face),
+                Some(prev) if prev == face => {}
+                Some(_) => return Ok(false),
+            }
+        }
+    }
+    Ok(first.is_some())
+}
+
 /// Remove topological intersection edges and redundant vertices. `check_all_edges`
 /// defaults to true upstream; false checks only the intersection lists with live
 /// mates. In both modes the vertex list is the intersection list plus the deleted
@@ -1081,7 +1199,7 @@ pub fn boolean_post_process_with_notifications(
         // WR-602 (the fork's tangency-labs/smlib@cac11ea): an edge of the fillet's input,
         // or one between two of its faces, stays, unless one face lies on both its sides:
         // removing that slit merges no faces.
-        if relations.kept_edges.contains(&e) && edge::faces(brep, e, None)?.len() != 1 {
+        if relations.kept_edges.contains(&e) && !edge_has_single_face(brep, e)? {
             continue;
         }
         if !kept_faces.is_empty() {
@@ -1185,27 +1303,38 @@ pub fn boolean_post_process_with_notifications(
         // period may have taken in a face straddling the seam (`CoverCoincidentSurface`):
         // the merged face is the periodic face whose seam runs on through that part. Add
         // the missing piece of the seam, splitting the edges that cross it, as a face on a
-        // periodic surface has it.
-        let before_seam: BTreeSet<EdgeId> = face_edges(brep, keep)?.into_iter().collect();
-        crate::topology::face::p1::complete_merged_face_seam(
-            k,
-            brep,
-            notifications.as_deref_mut(),
-            keep,
-        )?;
-        // #26436: the seam the completion has just put in has the merged face on both its
-        // sides too, but it is the face's own seam, not an operand edge left inside it.
-        // Queued, it was removed again (the loop split, its orientation walked), the
-        // completion put a new one back, and that one was queued in its turn, without end.
-        for face_edge in face_edges(brep, keep)? {
-            if !before_seam.contains(&face_edge) && edge::faces(brep, face_edge, None)?.len() == 1 {
-                queued.insert(face_edge);
+        // periodic surface has it. A plane is never periodic, so `complete_merged_face_seam`
+        // is a no-op on planar faces.
+        let is_plane =
+            brep.face(keep)?.surface.as_ref().is_some_and(|s| {
+                matches!(s.kind(), crate::surface::surface::SurfaceKind::Plane(_))
+            });
+        if !is_plane {
+            let before_seam: BTreeSet<EdgeId> = face_edges(brep, keep)?.into_iter().collect();
+            crate::topology::face::p1::complete_merged_face_seam(
+                k,
+                brep,
+                notifications.as_deref_mut(),
+                keep,
+            )?;
+            // #26436: the seam the completion has just put in has the merged face on both its
+            // sides too, but it is the face's own seam, not an operand edge left inside it.
+            // Queued, it was removed again (the loop split, its orientation walked), the
+            // completion put a new one back, and that one was queued in its turn, without end.
+            for face_edge in face_edges(brep, keep)? {
+                if !before_seam.contains(&face_edge)
+                    && !queued.contains(&face_edge)
+                    && edge_has_single_face(brep, face_edge)?
+                {
+                    queued.insert(face_edge);
+                }
             }
         }
         // WR-304: an operand edge between two faces that are now one bounds the
         // merged face on both sides (a slit); check it by the same test.
         for face_edge in face_edges(brep, keep)? {
-            if edge::faces(brep, face_edge, None)?.len() == 1 && queued.insert(face_edge) {
+            if !queued.contains(&face_edge) && edge_has_single_face(brep, face_edge)? {
+                queued.insert(face_edge);
                 edges.push(face_edge);
                 left_inside_face.insert(face_edge);
             }
@@ -1787,6 +1916,13 @@ pub struct TemporaryBrepTransform {
 }
 
 impl TemporaryBrepTransform {
+    /// The inverse placement that maps points from the temporarily shifted frame back to the
+    /// caller's model frame, if a shift was applied.
+    #[must_use]
+    pub(crate) fn inverse_placement(&self) -> Option<Axis2Placement> {
+        self.inverse
+    }
+
     /// Explicit destructor for a completed scope with borrowed operands. `false`
     /// identifies the primary operand and `true` the other; the callback applies
     /// the placement with its live context and notification/attribute state.
@@ -1873,11 +2009,23 @@ pub fn temporary_brep_transform(
     let bbox1 = qbrep::calculate_bounding_box(primary_kernel, brep, BoundingBoxOptions::default())?;
     let bbox2 = qbrep::calculate_bounding_box(other_kernel, other, BoundingBoxOptions::default())?;
     let bbox = bbox1.union(&bbox2);
+    Ok(TemporaryBrepShift {
+        shift: temporary_shift_of_box(&bbox),
+    })
+}
 
-    // when bbox is very large - translate its center to the origin
+/// The translation [`temporary_brep_transform`] picks for operands whose boxes' union is
+/// `bbox`: `-center` when the box's center is farther from the origin than the
+/// `MIN_SHIFT_CENTER_LENGTH_SQ` threshold (upstream: "when bbox is very large - translate its
+/// center to the origin"), else `None`.
+///
+/// Not upstream as a function of its own (#33598): a caller that merges many operands into
+/// one body (the offset construction's arrangement) moves them all once by the same rule, so
+/// that no merge in between has to move the whole accumulated body to the origin and back.
+#[must_use]
+pub fn temporary_shift_of_box(bbox: &crate::geom::extent3d::Extent3d) -> Option<Vec3> {
     let center = bbox.evaluate(0.5, 0.5, 0.5);
-    let shift = (center.length_squared() > MIN_SHIFT_CENTER_LENGTH_SQ).then(|| -center);
-    Ok(TemporaryBrepShift { shift })
+    (center.length_squared() > MIN_SHIFT_CENTER_LENGTH_SQ).then(|| -center)
 }
 
 /// The translation [`temporary_brep_transform`] decided on (`m_bNeedsTranslation`,
