@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use serde::Deserialize as _;
 use serde_json::Value;
 use solidcraft_doc::drawing::{Drawing, Excluded, OnSheet, Sheet, SheetComponent};
 use solidcraft_doc::ids;
@@ -165,11 +166,18 @@ fn apply(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<Vec<String>> {
         Some(Value::Null) => sheet.title_block_overrides.clear(),
         Some(Value::Object(cells)) => {
             for (cell, text) in cells {
-                match text {
-                    Value::Null => sheet.title_block_overrides.remove(cell),
-                    Value::String(text) => sheet.title_block_overrides.insert(cell.clone(), PaperText::typed(text.clone())),
-                    _ => return Err(bad(cmd, format!("`title_block_overrides.{cell}` is text or null"))),
+                let given = match text {
+                    Value::Null => {
+                        sheet.title_block_overrides.remove(cell);
+                        continue;
+                    }
+                    text => PaperText::deserialize(text).map_err(|_| bad(cmd, format!("`title_block_overrides.{cell}` is text or null")))?,
                 };
+                // A built-in message as `drawing.inspect` gives one, so what it read can be sent back.
+                if let Some(id) = given.message().filter(|id| crate::paper_words::english(id).is_none()) {
+                    return Err(bad(cmd, format!("`title_block_overrides.{cell}`: SolidCraft has no built-in message `{id}`")));
+                }
+                sheet.title_block_overrides.insert(cell.clone(), given);
             }
         }
         Some(_) => return Err(bad(cmd, "`title_block_overrides` is {cell: text or null} or null")),

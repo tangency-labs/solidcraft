@@ -577,6 +577,8 @@ fn a_title_blocks_cells_read_the_model() {
     for (overrides, why) in [
         (json!({"projection": "x"}), "no text cell `projection` to override"),
         (json!({"material": 3}), "`title_block_overrides.material` is text or null"),
+        (json!({"material": {"message": "drawing.paper.no_such_word"}}), "SolidCraft has no built-in message `drawing.paper.no_such_word`"),
+        (json!({"material": {"text": "Steel"}}), "`title_block_overrides.material` is text or null"),
         (json!("See note 3"), "`title_block_overrides` is {cell: text or null} or null"),
     ] {
         let refusal = refused(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": overrides}));
@@ -610,4 +612,18 @@ fn a_title_blocks_cells_read_the_model() {
     assert!(overrides(&s).is_empty());
     let reply = run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block()}));
     assert!(reply.get("lost").is_none(), "nothing typed, nothing lost: {reply}");
+}
+
+/// What `drawing.inspect` gives as a sheet's overrides `drawing.sheet.set` takes back (#22084): a built-in
+/// template's note stays the message that follows the drawing's language, and a typed text stays typed.
+#[test]
+fn overrides_can_be_set_as_they_are_inspected() {
+    let mut s = drawing_session();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"material": "See note 3"}}));
+    let read = run(&mut s, "drawing.inspect", json!({}))["sheets"][0]["title_block_overrides"].clone();
+    assert_eq!(read["general_tolerances"], json!({"message": "drawing.paper.template.part_note"}), "{read}");
+    let before = s.drawing("test").unwrap().sheets[0].title_block_overrides.clone();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": null}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": read}));
+    assert_eq!(s.drawing("test").unwrap().sheets[0].title_block_overrides, before);
 }
