@@ -572,3 +572,31 @@ fn a_wall_turned_and_moved_into_place_by_its_part_gets_the_tabs_it_gets_in_place
         assert!((a - b).abs() < 1e-3, "{name}: {a} moved, {b} in place");
     }
 }
+
+/// #33756 review: a wall standing on a floor, each made a part where it stands, joined by Tab and
+/// Slot (2 tabs), and then the wall's part moved 300 mm aside (say, to lay the parts out for
+/// cutting) and its position captured. The plates are no longer where the joint was found, so
+/// the joint is found again in the parts' own frames, as 0.69.0 did: the feature keeps building
+/// and both plates keep their tabs and slots (0.69.0: 263397.6 and 324000 mm³).
+#[test]
+fn a_joint_keeps_its_tabs_when_its_wall_is_moved_aside_afterwards() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 30, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [12, 10, 30], "length": 30, "width": 80, "height": 120, "operation": "new"}));
+    run(&mut s, "component.from_bodies", json!({"bodies": ["Body1"]}));
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Body2"]}));
+    let wall = s.doc.occurrence_of(made["components"][0]["component"].as_u64().unwrap()).unwrap().id;
+    let params = json!({"tab_plates": ["Body2"], "slot_plates": ["Body1"], "tab_width": "20 mm", "end_distance": "10 mm"});
+    let reply = run(&mut s, "solid.tab_slot", params);
+    assert_eq!((reply["tabs"].as_u64(), reply["slots"].as_u64()), (Some(2), Some(2)), "{reply}");
+    let joined = [volume(&s, "Body1"), volume(&s, "Body2")];
+    assert!((joined[0] - 263_397.6).abs() < 0.1 && (joined[1] - 324_000.0).abs() < 0.1, "{joined:?}");
+    run(&mut s, "occurrence.move", json!({"occurrence": wall, "space": "world", "translate": ["300 mm", "0 mm", "0 mm"]}));
+    run(&mut s, "component.capture_position", json!({}));
+    let errors: Vec<(&str, &str)> = s.model.results.iter().filter_map(|r| Some((r.name.as_str(), r.error.as_deref()?))).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    for (name, was) in ["Body1", "Body2"].into_iter().zip(joined) {
+        let now = volume(&s, name);
+        assert!((now - was).abs() <= 1e-9 * was, "{name}: {now} after the move, {was} before");
+    }
+}
