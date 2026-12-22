@@ -8910,7 +8910,7 @@ fn a_connector_on_a_planar_curve_that_crosses_itself_is_at_its_fraction() {
                 run(&mut s, "sketch.spline3d", json!({"points": points.map(|[x, z]| [x, y, z])}))
             } else {
                 run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
-                run(&mut s, "sketch.spline", json!({"points": points}))
+                run(&mut s, "sketch.spline.fit_point", json!({"points": points}))
             };
             run(&mut s, "sketch.finish", json!({}));
             pair.push(json!({"sketch": name, "curves": made["curves"]}));
