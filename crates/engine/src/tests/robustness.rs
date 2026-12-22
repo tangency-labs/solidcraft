@@ -221,9 +221,9 @@ fn says_the_wall_under_the_dome(warning: Option<&str>, r: f64, h: f64) {
     let at: Vec<f64> = at.split(", ").map(|v| v.parse().unwrap()).collect();
     let (x, y, z) = (at[0], at[1], at[2]);
     assert!((z + 3.0).abs() < 1e-9 && y > 0.0, "{said}");
-    let from_axis = x.hypot(y);
-    let slope = (3.0 + h * (1.0 - from_axis / r)) / (h / r).hypot(1.0);
-    let real = slope.min(y.hypot(3.0)).min((r - from_axis).hypot(3.0));
+    let from_axis = x.det_hypot(y);
+    let slope = (3.0 + h * (1.0 - from_axis / r)) / (h / r).det_hypot(1.0);
+    let real = slope.min(y.det_hypot(3.0)).min((r - from_axis).det_hypot(3.0));
     assert!((thick - real).abs() < 0.02 && thick > 3.01, "{said}: it is {real} thick there");
 }
 
