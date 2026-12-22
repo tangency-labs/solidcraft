@@ -3161,6 +3161,80 @@ fn curvature_rounds_of_an_arc_and_a_line_mitre_section_by_section() {
     }
 }
 
+/// #36224: a block 40 wide whose front turns by `turn` degrees at x = 0, its walls drafted 5
+/// degrees either way, the two edges of its foot along the front rounded 2 in one call. Both
+/// walls lean on the foot's face by one angle, so the two rounds have one section profile and
+/// their mitre is built section by section. Its trace left the G2 result open at every turn
+/// here but one, and that by the order the edges came in; circular rounds always built.
+///
+/// The part is its own mirror image in x = 0, so the two rounds have one area. Each G2
+/// section takes off the circular one's area (the equal-area thumbweight), so the volume
+/// taken off is the circular rounds' within their sections' centroids' shift.
+#[test]
+fn curvature_rounds_of_drafted_walls_that_turn_mitre_section_by_section() {
+    all_fixes();
+    for turn in [1.0_f64, 10.0, 45.0, 90.0] {
+        for draft in [-5.0_f64, 5.0] {
+            let h = 20.0 * (0.5 * turn).to_radians().tan();
+            let corners = [
+                [0.0, 0.0, 0.0],
+                [20.0, h, 0.0],
+                [20.0, 40.0, 0.0],
+                [-20.0, 40.0, 0.0],
+                [-20.0, h, 0.0],
+            ];
+            let profile: Vec<Curve> = (0..5)
+                .map(|i| Curve::Line {
+                    start: corners[i],
+                    end: corners[(i + 1) % 5],
+                })
+                .collect();
+            let taken = |kind: Blend, swap: bool| {
+                let what = format!("turn {turn} draft {draft} {kind:?} swap {swap}");
+                let b = extrude(
+                    &profile,
+                    [0.0, 0.0, 1.0],
+                    20.0,
+                    draft.to_radians(),
+                    DraftCorner::default(),
+                    true,
+                )
+                .unwrap();
+                let before = volume(&b);
+                let mut edges = [
+                    edge_at(&b, [10.0, 0.5 * h, 0.0]),
+                    edge_at(&b, [-10.0, 0.5 * h, 0.0]),
+                ];
+                if swap {
+                    edges.reverse();
+                }
+                blend(&b, kind, &edges, &[2.0], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+                assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+                let (record, order) = b.to_record().unwrap();
+                // the prism's 7 faces and the two rounds
+                assert_eq!(record.faces.len(), 9, "{what}");
+                let mut areas: Vec<f64> = (0..9)
+                    .map(|f| b.face_area(&order, f, 1e-9).unwrap())
+                    .collect();
+                areas.sort_by(f64::total_cmp);
+                // the rounds are the two smallest faces
+                assert!((areas[0] - areas[1]).abs() < 1e-5, "{what}: {areas:?}");
+                before - volume(&b)
+            };
+            let round = taken(Blend::Round, false);
+            for swap in [false, true] {
+                let g2 = taken(Blend::Curvature, swap);
+                assert!(
+                    (g2 - round).abs() <= 5e-3 * round,
+                    "turn {turn} draft {draft}: {g2} against {round}"
+                );
+            }
+        }
+    }
+}
+
 /// Two flat walls 10 tall and 20 long, mirror images about x = 0, meeting on Z at a turn of
 /// `turn` degrees and sewn to the flat floor on their +Y side: an open sheet. Both floor
 /// edges are rounded curvature-continuously in one call, the walls drawn from either end and
