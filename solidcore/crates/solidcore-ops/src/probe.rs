@@ -10,8 +10,9 @@ use std::collections::HashMap;
 
 use solidcore::eval::{EvalSurface, SurfaceEval};
 use solidcore::geom::tol::{brep_zone_tol_3d, size_estimate_to_zone_tol_3d, SmallTopoType};
-use solidcore::geom::vector3d::{Point3, Vec3};
+use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
+use solidcore::line_layers;
 use solidcore::mass::integrator::properties::region_material;
 use solidcore::query::brep::{face_hits_kept, BrepClassifier, KeptRays, Ray};
 use solidcore::query::face::p1 as face_p1;
@@ -111,36 +112,18 @@ impl Probe<'_> {
         direction: [f64; 3],
         reach: f64,
     ) -> Option<[i32; 2]> {
-        let d = Vec3::new(direction[0], direction[1], direction[2]);
-        let length = d.length();
-        if !(length.is_finite() && length > 0.0 && reach.is_finite() && reach > 0.0) {
-            return None;
-        }
-        let d = d * (1.0 / length);
-        let start = p3(through) + d * -reach;
-        let tol = self.zone_tolerance();
-        let mut hits = self.ray_hits([start.x, start.y, start.z], [d.x, d.y, d.z])?;
-        hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
-        if hits
-            .windows(2)
-            .any(|w| matches!(w, [a, b] if b.distance - a.distance <= 10.0 * tol))
-        {
-            return None;
-        }
-        let (mut layers, mut least, mut most) = (0, 0, 0);
-        for hit in hits {
-            let [x, y, z] = self.outward_normal(hit.face?, hit.point)?;
-            let n = Vec3::new(x, y, z);
-            let across = n.dot(d) / n.length();
-            // (also where the normal has no length)
-            if across.abs().partial_cmp(&1e-3) != Some(std::cmp::Ordering::Greater) {
-                return None;
-            }
-            layers += if across < 0.0 { 1 } else { -1 };
-            least = least.min(layers);
-            most = most.max(layers);
-        }
-        (layers == 0).then_some([least, most])
+        let v = |p: [f64; 3]| solidcore::Vec3::new(p[0], p[1], p[2]);
+        let line = line_layers::line(v(through), v(direction), reach)?;
+        let a = |v: solidcore::Vec3| [v.x, v.y, v.z];
+        let hits = self.ray_hits(a(line.start), a(line.direction))?;
+        let met = hits
+            .into_iter()
+            .map(|hit| {
+                let normal = self.outward_normal(hit.face?, hit.point)?;
+                Some((hit.distance, v(normal)))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        line_layers::layers(line.direction, &met, self.zone_tolerance())
     }
 
     /// The normal of record face `face` at `p`, out of the material, as the face is used by
@@ -324,7 +307,7 @@ impl SurfaceEvaluator {
     /// The point and its first derivatives along u and v at `(u, v)`.
     #[must_use]
     pub fn derivs(&self, u: f64, v: f64) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
-        let a = |v: Vec3| [v.x, v.y, v.z];
+        let a = |v: solidcore::Vec3| [v.x, v.y, v.z];
         self.0.derivs(u, v).map(|(p, du, dv)| (a(p), a(du), a(dv)))
     }
 
