@@ -527,6 +527,7 @@ use solidcraft_ui_kit::theme_options;
 mod test_pictures;
 #[cfg(test)]
 mod thin_extrude_tests;
+pub mod thread_sizes;
 pub mod tickets;
 pub mod timeline;
 pub mod timeline_2d;
