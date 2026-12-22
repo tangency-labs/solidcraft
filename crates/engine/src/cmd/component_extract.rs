@@ -772,8 +772,15 @@ fn placed_only_inside(s: &Session, comp: u64, subtree: &mut BTreeSet<u64>) {
 fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     let source = &s.doc;
     let name = source.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).ok_or_else(|| bad(cmd, "pick a component, not the design"))?;
-    if source.links.contains_key(&comp) {
-        return Err(bad(cmd, format!("{name} is linked to a design file already")));
+    if let Some(link) = source.links.get(&comp) {
+        // Replace with Link would swap a link for a link: Relink Source changes its file, for a
+        // design's link only (it refuses an imported file's).
+        let relink = if cmd == "component.replace_with_link" && link.is_design() {
+            ": to point it at another file, use Relink Source (component.relink)"
+        } else {
+            ""
+        };
+        return Err(bad(cmd, format!("{name} is linked to a design file already{relink}")));
     }
     if let Some(why) = super::kept_component_refusal(s, comp) {
         return Err(bad(cmd, why));

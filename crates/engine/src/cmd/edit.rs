@@ -832,6 +832,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // (e.g. `VIS (3)`) do not slide down into freed suffixes.
     s.pin_body_names();
     let made = s.made_bodies();
+    let (placed_doc, placed_state) = (s.doc.clone(), s.model.state());
     let feature_bodies: Vec<(u64, Vec<String>)> =
         s.doc.features.iter().filter(|f| !f.body_names.is_empty()).map(|f| (f.id, f.body_names.clone())).collect();
     let inputs: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.param_names.clone())).collect();
@@ -855,8 +856,12 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let gone_ids: std::collections::BTreeSet<u64> = gone.iter().copied().collect();
     let gone_inputs: Vec<String> = inputs.into_iter().filter(|(id, _)| gone_ids.contains(id)).flat_map(|(_, names)| names).collect();
     s.doc_mut().forget_input_marks(&gone_inputs);
-    let deleted_bodies: std::collections::BTreeSet<String> =
-        feature_bodies.into_iter().filter(|(id, _)| gone_ids.contains(id)).flat_map(|(_, names)| names).filter(|name| !name.is_empty()).collect();
+    let gone_bodies: Vec<(u64, String)> = feature_bodies
+        .into_iter()
+        .filter(|(id, _)| gone_ids.contains(id))
+        .flat_map(|(id, names)| names.into_iter().filter(|name| !name.is_empty()).map(move |name| (id, name)))
+        .collect();
+    let deleted_bodies: std::collections::BTreeSet<String> = gone_bodies.iter().map(|(_, name)| name.clone()).collect();
     if !deleted_bodies.is_empty() {
         let surviving: std::collections::BTreeSet<String> =
             s.doc.features.iter().flat_map(|f| f.body_names.iter().cloned()).chain(s.doc.body_components.keys().cloned()).collect();
@@ -880,7 +885,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.clear_selection();
     s.refresh();
-    s.forget_deleted_bodies(deleted_bodies.into_iter().chain(made.into_iter().filter(|(f, _)| gone_ids.contains(f)).map(|(_, name)| name)).collect());
+    let placed = s.placed_names_of_deleted((&placed_doc, &placed_state), &gone_bodies);
+    let made = made.into_iter().filter(|(f, _)| gone_ids.contains(f)).map(|(_, name)| name);
+    s.forget_deleted_bodies(deleted_bodies.into_iter().chain(placed).chain(made).collect());
     let failing = match &rolled_back {
         Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
         None => super::newly_failing_features(s, &worked),
@@ -1963,19 +1970,58 @@ fn numbers_as_expressions(mut set: Value, before: &Value) -> Value {
     set
 }
 
+/// The stored form of a curve pick given without its `type`, as it is copied from
+/// timeline.inspect or the design file (`{"loops": [["c1", "c2"]], "sides": [...]}`): the type its
+/// loops spell, `curves` for loops of curve ids and `sided_curves` for loops of `{curve, side}`.
+/// `None` for anything else, which is read as the feature commands read it.
+fn untyped_stored_profiles(pv: &Value) -> Option<&'static str> {
+    let o = pv.as_object()?;
+    if o.contains_key("type") || o.keys().any(|k| k != "loops" && k != "sides") {
+        return None;
+    }
+    let loops = o.get("loops")?.as_array().filter(|loops| !loops.is_empty() && loops.iter().all(Value::is_array))?;
+    let mut entries = loops.iter().filter_map(Value::as_array).flatten();
+    if entries.clone().all(Value::is_string) {
+        Some("curves")
+    } else if !o.contains_key("sides") && entries.all(Value::is_object) {
+        Some("sided_curves")
+    } else {
+        None
+    }
+}
+
 /// `profiles` (also a loft section's) given as the feature commands take it (`"all"`,
-/// `[index]`, `[{curves}]`, `[{point}]`...) becomes the stored form; the stored form passes. A
+/// `[index]`, `[{curves}]`, `[{point}]`...) becomes the stored form; the stored form passes, also
+/// a curve pick copied without its `type` ([`untyped_stored_profiles`]). A
 /// list that mixes forms is read with its sketch (the one `set` gives, else the feature's), as the
 /// feature commands read it, and becomes a mixed selection of its entries ([`solidcraft_doc::ProfileSel::Mixed`]).
 fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> Result<Value> {
     fn conv(s: &mut Session, v: &mut Value, before: Option<&Value>, cmd: &str) -> Result<()> {
+        if let Some(kind) = v.get("profiles").and_then(untyped_stored_profiles)
+            && let Some(pv) = v.get_mut("profiles").and_then(Value::as_object_mut)
+        {
+            let mut typed = pv.clone();
+            typed.insert("type".into(), json!(kind));
+            if serde_json::from_value::<solidcraft_doc::ProfileSel>(Value::Object(typed.clone())).is_ok() {
+                *pv = typed;
+            }
+        }
         let Some(pv) = v.get("profiles").filter(|x| x.get("type").is_none()) else { return Ok(()) };
         let given = json!({"profiles": pv});
         let sel = match super::features::profiles(&given, cmd) {
             Ok(sel) => sel,
             Err(e) => {
                 if super::features::mixed_picks(pv, cmd)?.is_none() {
-                    return Err(e);
+                    // An object here is none the feature commands take; the stored form passes too.
+                    return Err(match e {
+                        EngineError::BadParams { msg, .. } if pv.is_object() && pv.get("offset_boundaries").is_none() => bad(
+                            cmd,
+                            format!(
+                                r#"{msg}, or a stored selection as timeline.inspect shows it, such as `{{"type": "curves", "loops": [["c1"]]}}`"#
+                            ),
+                        ),
+                        e => e,
+                    });
                 }
                 let sketch = match v.get("sketch").or_else(|| before.and_then(|b| b.get("sketch"))) {
                     Some(sk) => super::features::sketch_id(s, Some(sk), cmd, "sketch")?,
@@ -4121,6 +4167,8 @@ pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     require_contiguous_groups(&next, cmd)?;
     // Everything in the history that evaluated before must still evaluate.
     let mut after = s.model.clone();
+    // The check becomes the session model. Carry the batch's results across the clone (#33072).
+    after.keep(s.model.kept());
     after.evaluate(&next);
     let broken = newly_broken_in_history_with_left_out(&s.doc, &s.model, &next, &after, true);
     // `allow_errors`: made anyway, with what it broke said (#5962).
@@ -4322,8 +4370,9 @@ fn check_reorder(
         return Ok((next, Vec::new(), None));
     }
     // From the session's own results: the features before the first one moved are kept, not
-    // evaluated again from an empty model (#6186).
+    // evaluated again from an empty model (#6186). Carry the batch across the clone as in reorder.
     let mut after = s.model.clone();
+    after.keep(s.model.kept());
     after.evaluate(&next);
     let broken = if unchanged { Vec::new() } else { newly_broken_in_history_with_left_out(&s.doc, &s.model, &next, &after, true) };
     // A feature put ahead of one it uses, which the build alone may not show (#9622).
