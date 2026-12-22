@@ -216,6 +216,8 @@ mod look_at_tests;
 mod manage_dialogs_tests;
 mod material_card_review;
 mod material_editor;
+#[cfg(test)]
+mod patch_dialog_tests;
 
 #[cfg(test)]
 mod measurement_ui_tests;
@@ -1021,6 +1023,9 @@ pub struct SolveApp {
     pub(crate) panel_layout_preferences: panel_runtime::PanelLayoutPreferences,
     pub blur: blur::State,
     pub(crate) blur_session: blur::Session,
+    /// Draws the still drawing sheet once into a texture on the window's GPU (#32723): None without a
+    /// device, or where the window's target is sRGB.
+    pub(crate) mesh_pictures: Option<gpu::mesh_picture::MeshPictures>,
     pub(crate) viewport_status: ui_kit::StatusPresentation,
     pub(crate) viewport_status_fixture: viewport_status_fixture::Fixture,
     pub(crate) forms_prototype: Box<forms_prototype::State>,
@@ -1652,6 +1657,7 @@ impl SolveApp {
             panel_layout_preferences: panel_runtime::PanelLayoutPreferences::default(),
             viewport_status: Default::default(),
             blur: Default::default(),
+            mesh_pictures: None,
             blur_session: Default::default(),
             viewport_status_fixture: Default::default(),
             forms_prototype: Default::default(),
@@ -2041,6 +2047,8 @@ impl SolveApp {
     /// views uploaded went with the old device, so their scenes are built again now and wait in
     /// their upload slots until the new pipelines take them ([`Self::adopt_wgpu`]).
     pub fn device_replaced(&mut self) {
+        // Its pictures were drawn on the old device: the sheet paints its meshes until the new one.
+        self.mesh_pictures = None;
         documents::forget_view_uploads(self);
         self.view_windows.forget_uploads();
         self.viewport.gpu_preparing = true;
@@ -2061,6 +2069,9 @@ impl SolveApp {
         if built.msaa_fallback {
             self.msaa_compatibility = true;
         }
+        // Both runners make the window's renderer with egui-wgpu's default options but for its
+        // samples (own_runner.rs, eframe), which a picture doesn't take.
+        self.mesh_pictures = gpu::mesh_picture::MeshPictures::new(rs, egui_wgpu::RendererOptions::default());
         let (installed, stats, tess_ready) = solidcraft_viewport_egui::adopt(rs, built.built);
         self.viewport.gpu = Some(installed);
         self.viewport.gpu_preparing = false;

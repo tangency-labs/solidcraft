@@ -1525,6 +1525,107 @@ fn bands_and_caps_without_seams_get_one() {
     faces_away(&s.brep, 0, |p| [0.0, 0.0, p[2].clamp(1.0, 2.0)]);
 }
 
+/// The net of a wall 2 mm high about z, from the exact rational circle of radius 3 (u its angle):
+/// a column for each of `rows`, the circle scaled by `(sx, sy)` at height `z`.
+fn wall_net(rows: &[(f64, f64, f64)]) -> BSurface {
+    let cylinder = BSurface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 3.0 };
+    let (form, _) = crate::kernel::form::surface_within(&cylinder, [[0.0, TAU], [0.0, 2.0]], 0.0).unwrap();
+    let BSurface::RationalSpline { u_knots, homogeneous, .. } = form else { panic!("{form:?}") };
+    let homogeneous =
+        homogeneous.iter().map(|c| rows.iter().map(|&(sx, sy, z)| [c[0][0] * sx, c[0][1] * sy, z * c[0][3], c[0][3]]).collect()).collect();
+    // One Bézier piece up the wall.
+    let v_knots = [vec![0.0; rows.len()], vec![1.0; rows.len()]].concat();
+    BSurface::RationalSpline { u_knots, v_knots, homogeneous }
+}
+
+/// A solid between two horizontal planes at `z`, its wall one face on `wall` bounded by the two
+/// rims with the semi-axes `radii` (x, y), each running about +z where `runs` says so. The wall's
+/// own normal points out where `out`.
+fn walled(wall: &BSurface, out: bool, radii: [f64; 2], z: [f64; 2], runs: [bool; 2]) -> p21::Exchange {
+    let (surface, _) = crate::write::topology::surface(wall, 0.0).unwrap();
+    let mut writer = Writer::new();
+    let wall = GeomWriter::new(&mut writer).surface(&surface);
+    let mut w = W { s: writer.data(), n: writer.len() as u64 };
+    let (up, x) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let rims = z.map(|z| {
+        let v = w.vertex([radii[0], 0.0, z]);
+        let a = w.axis([0.0, 0.0, z], up, x);
+        let curve = if radii[0] == radii[1] {
+            w.add(format!("CIRCLE('',#{a},{})", real(radii[0])))
+        } else {
+            w.add(format!("ELLIPSE('',#{a},{},{})", real(radii[0]), real(radii[1])))
+        };
+        w.add(format!("EDGE_CURVE('',#{v},#{v},#{curve},.T.)"))
+    });
+    let mut faces = Vec::new();
+    for (rim, z, normal) in [(rims[0], z[0], neg(up)), (rims[1], z[1], up)] {
+        let e = w.oe(rim, normal == up);
+        let bound = w.bound(&[e], true, true);
+        let plane = w.plane([0.0, 0.0, z], normal, x);
+        faces.push(w.face(&[bound], plane, true));
+    }
+    let bounds = [0, 1].map(|i| {
+        let e = w.oe(rims[i], runs[i]);
+        w.bound(&[e], false, true)
+    });
+    faces.push(w.face(&bounds, wall, out));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('tube',#{shell})"));
+    w.file(&[solid])
+}
+
+/// A wall between two rims that nowhere meet is the band between them, whichever way the file
+/// winds each rim (#36157, as #26380 for a cone): written winding alike, one rim is turned round.
+/// - The issue's cylinder, r 3 and 2 high, as a rational spline (read as the cylinder it is) and
+///   as a cylinder: volume π·3²·2 = 18π.
+/// - An elliptic cylinder of semi-axes 3 and 2, a spline no analytic surface is, closed around u,
+///   and with its parameters exchanged (its own normal then points in) around v: π·3·2·2 = 12π.
+/// - A barrel, a spline read as a surface of revolution: its profile the parabola with the control
+///   points (3, 0), (4, 1), (3, 2), so r = 3 + 2s with s = t(1 - t) and z = 2t. Over [0, 1] s
+///   integrates to 1/6 and s² to 1/30: 2π(9 + 12/6 + 4/30) = 334π/15.
+/// - A zone of a ball of radius 5 between z = -3 and 3: π(25·6 - 2·27/3) = 132π.
+#[test]
+fn a_wall_between_two_rims_is_the_band_however_they_wind() {
+    let frame = Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let round = wall_net(&[(1.0, 1.0, 0.0), (1.0, 1.0, 2.0)]);
+    let oval = wall_net(&[(1.0, 2.0 / 3.0, 0.0), (1.0, 2.0 / 3.0, 2.0)]);
+    let BSurface::RationalSpline { u_knots, v_knots, homogeneous } = &oval else { panic!("{oval:?}") };
+    let exchanged = BSurface::RationalSpline {
+        u_knots: v_knots.clone(),
+        v_knots: u_knots.clone(),
+        homogeneous: (0..2).map(|j| homogeneous.iter().map(|c| c[j]).collect()).collect(),
+    };
+    let bulge = 4.0 / 3.0;
+    let barrel = wall_net(&[(1.0, 1.0, 0.0), (bulge, bulge, 1.0), (1.0, 1.0, 2.0)]);
+    let cylinder = BSurface::Cylinder { frame: frame.clone(), radius: 3.0 };
+    let ball = BSurface::Sphere { frame, radius: 5.0 };
+    let (low, middle) = ([0.0, 2.0], [-3.0, 3.0]);
+    for (what, wall, out, radii, z, volume) in [
+        ("the issue's spline", &round, true, [3.0, 3.0], low, 18.0 * PI),
+        ("a cylinder", &cylinder, true, [3.0, 3.0], low, 18.0 * PI),
+        ("an elliptic spline", &oval, true, [3.0, 2.0], low, 12.0 * PI),
+        ("an elliptic spline closed around v", &exchanged, false, [3.0, 2.0], low, 12.0 * PI),
+        ("a barrel", &barrel, true, [3.0, 3.0], low, 334.0 * PI / 15.0),
+        ("a ball's zone", &ball, true, [4.0, 4.0], middle, 132.0 * PI),
+    ] {
+        // The right way round first, then both rims about +z, then both about -z.
+        for runs in [[true, false], [true, true], [false, false]] {
+            let read = read_solids(&walled(wall, out, radii, z, runs));
+            assert!(read.failures.is_empty(), "{what} {runs:?}: {:?}", read.failures);
+            let [s] = read.solids.as_slice() else { panic!("{what} {runs:?}: {} solids", read.solids.len()) };
+            assert!(!s.sheet, "{what} {runs:?}: {:?}", s.notes);
+            solidcore_ops::record_check::validate(&s.brep).unwrap();
+            solidcore_ops::record_check::agreement(&s.brep).unwrap();
+            // The two rims and one seam between their vertices.
+            assert_eq!(counts(&s.brep), [2, 1, 3, 3, 2], "{what} {runs:?}");
+            let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+            assert!(body.is_manifold_solid().unwrap(), "{what} {runs:?}");
+            let got = body.mass_properties(1e-6).unwrap().volume;
+            assert!((got - volume).abs() < 1e-5 * volume, "{what} {runs:?}: volume {got}, {volume} expected");
+        }
+    }
+}
+
 /// A cylinder (r 5, h 10) with a hemispherical dome on top (#17151), its sphere's axis along -y
 /// or along +z. Along -y the dome's rim, the top circle, is a meridian of the sphere through both
 /// its poles: one edge passing through both, split at each so that the loop runs along each pole
@@ -11081,4 +11182,64 @@ fn issue_33643_rectangular_trimmed_surface_honours_senses() {
         let Shell::Faces { faces, .. } = &s.brep.shells[0] else { panic!("expected face shell") };
         assert!(faces[0].forward, "expected outward face normal");
     }
+}
+
+/// A small cylinder written to STEP and read back passes the kernel's check wherever it stands
+/// (#35560): at the origin upright and tilted, and moved 1,000, 5,000 and 10,000 from it along
+/// axes given by small integers. Read back far out, its cylinder's polar circle is rebuilt from
+/// points about 1e4 out, whose rounding over the radius 0.1 turns each quarter's span up to
+/// 1.2e-9 degrees; the converter did not flag such a span exact, so the reader kept the circle's
+/// drifted knots instead of the form's quarters, past `SmSurfOfRevolution` Test #7's tolerance.
+#[test]
+fn a_small_cylinder_far_from_the_origin_reads_back_from_step_valid() {
+    use solidcore_ops::check::CheckLevel;
+    let (r, h) = (0.1, 0.1);
+    let unit = |v: [f64; 3]| {
+        let n = det::hypot(det::hypot(v[0], v[1]), v[2]);
+        [v[0] / n, v[1] / n, v[2] / n]
+    };
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let dirs = [
+        [1.0, 2.0, 2.0],
+        [2.0, -3.0, 6.0],
+        [-4.0, 1.0, 8.0],
+        [3.0, 4.0, -12.0],
+        [6.0, -2.0, -3.0],
+        [-2.0, -6.0, 9.0],
+        [7.0, 4.0, -4.0],
+        [1.0, -8.0, 4.0],
+        [-9.0, 2.0, 6.0],
+        [8.0, 1.0, 4.0],
+    ];
+    let mut placements = vec![([0.0; 3], [0.0, 0.0, 1.0]), ([0.0; 3], unit(dirs[0]))];
+    for d in [1000.0, 5000.0, 10000.0] {
+        for (i, &axis) in dirs.iter().enumerate() {
+            let o = unit(dirs[(i + 3) % dirs.len()]);
+            placements.push(([o[0] * d, o[1] * d, o[2] * d], unit(axis)));
+        }
+    }
+    let mut failed = Vec::new();
+    for (origin, z) in placements {
+        let x = unit(cross(z, if z[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }));
+        let y = cross(z, x);
+        let c = solidcore_ops::make_cylinder([0.0; 3], r, h).unwrap();
+        c.transform(&[[x[0], x[1], x[2], 0.0], [y[0], y[1], y[2], 0.0], [z[0], z[1], z[2], 0.0], [origin[0], origin[1], origin[2], 1.0]]).unwrap();
+        let (record, _) = c.to_record().unwrap();
+        let body = crate::write::product::ExportBody {
+            name: "pin".into(),
+            record: &record,
+            color: None,
+            faces: Vec::new(),
+            layer: String::new(),
+            material: None,
+        };
+        let text = crate::write::product::bodies(vec![body], &crate::write::product::Header::default()).unwrap();
+        let s = one_solid(&p21::parse(&text).unwrap());
+        let (back, _) = solidcore_ops::Body::from_record(&s.brep, false).unwrap();
+        let check = back.check(CheckLevel::All).unwrap();
+        if check.failures != 0 {
+            failed.push(format!("{origin:?} {z:?}: {}", check.text));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
