@@ -2328,9 +2328,12 @@ fn a_projection_round_a_whole_cylinder_keeps_each_side_apart() {
 /// Circles projected along -y onto the whole wall of radius 20 (its top at z = 50), from in front
 /// of it, starting at each quarter of the circle in turn. Radius 8 about (0, 50): on the face the
 /// lower half; continued, the whole circle, closed, its points on the cylinder, z 42 to 58.
-/// Radius 10 about (-15, 45): the wall's outline x = -20 cuts it at z = 45 ± √75, and the near
-/// part between is one curve from the one to the other over x = -5, z 35 to 55, wherever on it the
-/// circle starts, past the face's edge as well as on it. Nothing is cut.
+/// A circle of radius r about (x, z) with x - r < -20 < x: the wall's outline x = -20 cuts it at
+/// z ± √(r² - (x + 20)²), and the near part between is one curve from the one to the other over
+/// x + r, its height z - r to z + r, wherever on it the circle starts, past the face's edge as well
+/// as on it. Radius 10 about (-15, 45) passes the top too; radius 12.444 about (-8.975, 30) and
+/// 4.049 about (-16.484, 24.065) stay on the face, and their fitted projections pass the outline
+/// without ever running exactly along y. Nothing is cut.
 #[test]
 fn a_circle_over_a_round_wall_s_edge_goes_on_right_round() {
     let (b, order) = round_wall(TAU);
@@ -2338,6 +2341,10 @@ fn a_circle_over_a_round_wall_s_edge_goes_on_right_round() {
         for (at, radius, closed) in [
             ([0.0, 40.0, 50.0], 8.0, true),
             ([-15.0, 40.0, 45.0], 10.0, false),
+            ([-8.975, 40.0, 30.0], 12.444, false),
+            ([-8.975, 40.0, 20.0], 12.444, false),
+            ([-8.975, 40.0, 37.0], 12.444, false),
+            ([-16.484, 40.0, 24.065], 4.049, false),
         ] {
             let seg = [circle(at, [0.0, -1.0, 0.0], reference, radius)];
             let what = format!("radius {radius} from {reference:?}");
@@ -2399,9 +2406,11 @@ fn a_circle_over_a_round_wall_s_edge_goes_on_right_round() {
                 .map(|(_, p)| *p)
                 .collect();
             assert_eq!(loose.len(), if closed { 0 } else { 2 }, "{what}: {ends:?}");
+            let across: f64 = radius * radius - (at[0] + 20.0) * (at[0] + 20.0);
             for q in loose {
                 assert!(
-                    (q[0] + 20.0).abs() < 1e-5 && ((q[2] - 45.0).abs() - 75f64.sqrt()).abs() < 1e-2,
+                    (q[0] + 20.0).abs() < 1e-5
+                        && ((q[2] - at[2]).abs() - across.sqrt()).abs() < 1e-2,
                     "{what}: {q:?}"
                 );
             }

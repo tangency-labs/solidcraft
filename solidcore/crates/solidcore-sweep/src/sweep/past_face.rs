@@ -410,10 +410,8 @@ fn ends_of(k: &Kernel, c: &Curve, ivl: Extent1d, folds: [bool; 2]) -> Result<[En
 }
 
 /// Each of `on` cut where it turns back at the surface's outline seen along unit `dir`
-/// ([`folds_along`], the turns a caller that judges which side a piece is on cuts it at), in
-/// order, with whether each end is such a turn: a line across a whole cylinder, one circle on
-/// it, is its near half and its far half, each continued on its own side. A curve whose turns
-/// cannot be found stays whole.
+/// ([`folds`]), in order, with whether each end is such a turn: a line across a whole cylinder, one circle on
+/// it, is its near half and its far half, each continued on its own side.
 fn parts_between_folds(k: &Kernel, on: Vec<Curve>, dir: Vec3) -> Result<Vec<(Curve, [bool; 2])>> {
     let mut parts = Vec::new();
     for piece in on {
@@ -447,9 +445,54 @@ fn parts_between_folds(k: &Kernel, on: Vec<Curve>, dir: Vec3) -> Result<Vec<(Cur
     Ok(parts)
 }
 
-/// The parameters strictly inside `c`'s interval where it turns back seen along unit `dir`;
-/// none where they are not known.
+/// The parameters strictly inside `c`'s interval where it turns back seen along unit `dir`, in
+/// order: the curve's own turns ([`turns_of`]), and those a walk along it finds
+/// ([`turns_along`]). A turn of the true projection need not be one of the curve fitted to it: a
+/// circle's crosses the outline running up or down as well, and the fit's two parts square to
+/// `dir` pass through zero a little apart, so nowhere is neither left. The walk takes such a turn
+/// too, to within [`FOLD`]; it can step over two turns between neighbouring samples, which the
+/// curve's own are found through.
 fn folds(k: &Kernel, c: &Curve, dir: Vec3) -> Result<Vec<f64>> {
+    let mut out = turns_of(k, c, dir)?;
+    let ivl = c.natural_interval();
+    let step = param(ivl, 1, SAMPLES) - ivl.min();
+    for t in turns_along(k, c, dir)? {
+        if out.iter().all(|&o| (o - t).abs() > step) {
+            out.push(t);
+        }
+    }
+    out.sort_by(f64::total_cmp);
+    Ok(out)
+}
+
+/// The folds of `c` seen along unit `dir` met walking from its start to its end ([`turn_back`]):
+/// the first between each two neighbours of [`SAMPLES`] samples.
+fn turns_along(k: &Kernel, c: &Curve, dir: Vec3) -> Result<Vec<f64>> {
+    let ivl = c.natural_interval();
+    let mut out = Vec::new();
+    let (first, share) = across_of(k, c, ivl.min(), dir)?;
+    // a curve that starts at the outline has no side of it yet
+    let mut prev = (share > FOLD).then_some((ivl.min(), first));
+    for i in 1..=SAMPLES {
+        let s = param(ivl, i, SAMPLES);
+        let (w, share) = across_of(k, c, s, dir)?;
+        if let Some((t, before)) = prev {
+            if share > FOLD && w.dot(before) <= 0.0 {
+                if let (a, Turn::Fold) = turn_back(k, c, dir, t, before, s)? {
+                    out.push(a);
+                }
+            }
+        }
+        if share > FOLD {
+            prev = Some((s, w));
+        }
+    }
+    Ok(out)
+}
+
+/// The turns of `c` itself inside its interval seen along unit `dir` ([`folds_along`]); none
+/// where they are not known.
+fn turns_of(k: &Kernel, c: &Curve, dir: Vec3) -> Result<Vec<f64>> {
     let ivl = c.natural_interval();
     let record = match record_of(k, c, &ivl) {
         Ok(r) => r,
