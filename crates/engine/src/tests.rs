@@ -1520,6 +1520,7 @@ mod import_component;
 mod kernel_pool;
 mod kicad_import;
 mod large_step_import;
+mod letter_raised_off_the_body_saved;
 mod loft_ring;
 mod loft_spacing;
 mod mirror_placed;
