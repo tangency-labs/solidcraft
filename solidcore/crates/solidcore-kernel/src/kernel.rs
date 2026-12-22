@@ -256,7 +256,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 87;
+const COUNTERS: usize = 91;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -340,6 +340,10 @@ pub struct WorkCounters {
     band_face_solves: Cell<u64>,
     band_edge_solves: Cell<u64>,
     band_pairs_sampled: Cell<u64>,
+    tangent_rollover_tests: Cell<u64>,
+    fillet_record_visits: Cell<u64>,
+    rollover_edge_visits: Cell<u64>,
+    meeting_target_reads: Cell<u64>,
     shells: Cell<u64>,
     booleans: Cell<u64>,
     cylinder_rings: Cell<u64>,
@@ -891,6 +895,36 @@ impl WorkCounters {
         self.band_pairs_sampled.get()
     }
 
+    /// Edges asked whether the faces beside them meet tangentially, for a blend's rail to
+    /// roll over them (`blend::fillet_solver::test_manifold_tangent_rollover`). Not the
+    /// fork's (#6478).
+    #[must_use]
+    pub fn tangent_rollover_tests(&self) -> u64 {
+        self.tangent_rollover_tests.get()
+    }
+
+    /// Records a blend's face shrinks and solver faces visited to give every object of the
+    /// fillet body a notification record before their edits (`seed_records`). Not the fork's
+    /// (#6478).
+    #[must_use]
+    pub fn fillet_record_visits(&self) -> u64 {
+        self.fillet_record_visits.get()
+    }
+
+    /// Edges of the faces beside a blend's rounds that its roll-over pass listed to find the
+    /// smooth edges a rail may roll over. Not the fork's (#6478).
+    #[must_use]
+    pub fn rollover_edge_visits(&self) -> u64 {
+        self.rollover_edge_visits.get()
+    }
+
+    /// Asked vertices a shell's meeting walk read to know whether every one is joined to its
+    /// start (`topology_traverser::shell_meeting_walk`). Not the fork's (#6478).
+    #[must_use]
+    pub fn meeting_target_reads(&self) -> u64 {
+        self.meeting_target_reads.get()
+    }
+
     /// Shells made of a whole body (`offset::offset_executive::p2::shell_brep_simple`), built
     /// or refused: an inward shell refused for a thin feature makes one more for each step
     /// that takes features off (`offset::thin_features`), each as costly as the first. Not
@@ -1154,6 +1188,10 @@ impl WorkCounters {
         self.band_face_solves.set(0);
         self.band_edge_solves.set(0);
         self.band_pairs_sampled.set(0);
+        self.tangent_rollover_tests.set(0);
+        self.fillet_record_visits.set(0);
+        self.rollover_edge_visits.set(0);
+        self.meeting_target_reads.set(0);
         self.shells.set(0);
         self.booleans.set(0);
         self.cylinder_rings.set(0);
@@ -1238,6 +1276,33 @@ impl WorkCounters {
     pub fn add_band_pair_sampled(&self) {
         self.band_pairs_sampled
             .set(self.band_pairs_sampled.get().saturating_add(1));
+    }
+
+    /// Counts one edge asked whether a rail may roll over it.
+    pub fn add_tangent_rollover_test(&self) {
+        self.tangent_rollover_tests
+            .set(self.tangent_rollover_tests.get().saturating_add(1));
+    }
+
+    /// Counts `visits` records a blend's seeding before an edit visited.
+    pub fn add_fillet_record_visits(&self, visits: u64) {
+        self.fillet_record_visits
+            .set(self.fillet_record_visits.get().saturating_add(visits));
+    }
+
+    /// Counts `edges` listed by a blend's roll-over pass.
+    pub fn add_rollover_edge_visits(&self, edges: u64) {
+        self.rollover_edge_visits
+            .set(self.rollover_edge_visits.get().saturating_add(edges));
+    }
+
+    /// Counts `reads` of asked vertices by a meeting walk.
+    pub(crate) fn add_meeting_target_reads(&self, reads: usize) {
+        self.meeting_target_reads.set(
+            self.meeting_target_reads
+                .get()
+                .saturating_add(u64::try_from(reads).unwrap_or(u64::MAX)),
+        );
     }
 
     /// Counts one shell of a whole body.
@@ -1601,6 +1666,10 @@ impl WorkCounters {
             band_face_solves,
             band_edge_solves,
             band_pairs_sampled,
+            tangent_rollover_tests,
+            fillet_record_visits,
+            rollover_edge_visits,
+            meeting_target_reads,
             shells,
             booleans,
             cylinder_rings,
@@ -1690,6 +1759,10 @@ impl WorkCounters {
             band_face_solves,
             band_edge_solves,
             band_pairs_sampled,
+            tangent_rollover_tests,
+            fillet_record_visits,
+            rollover_edge_visits,
+            meeting_target_reads,
             shells,
             booleans,
             cylinder_rings,
@@ -2082,8 +2155,14 @@ pub struct CancelToken {
     /// Not upstream: the polls counted, and the one it turns cancelled at
     /// ([`Self::after_polls`]); `None` for a token that counts nothing.
     polls: Option<Arc<PollCount>>,
-    /// Private query view; ordinary public tokens retain their old polling behavior.
-    proof_observer: Option<crate::geom::context::ProofWork>,
+    /// Optional work observes the caller's stop without advancing its poll count.
+    observer: Option<CancelObserver>,
+}
+
+#[derive(Clone, Debug)]
+enum CancelObserver {
+    Diagnostic,
+    Proof(crate::geom::context::ProofWork),
 }
 
 /// The polls a [`CancelToken::after_polls`] or [`CancelToken::with_fuel`] token counts.
@@ -2176,7 +2255,7 @@ impl CancelToken {
     /// another order, so such work runs on one thread.
     pub(crate) fn counts_polls(&self) -> bool {
         self.polls.is_some()
-            || self.proof_observer.is_some()
+            || self.observer.is_some()
             || self.also.as_deref().is_some_and(CancelToken::counts_polls)
     }
 
@@ -2196,9 +2275,7 @@ impl CancelToken {
     /// change a counted work budget, including either component of a token.
     pub(crate) fn requires_work_polls(&self) -> bool {
         std::iter::successors(Some(self), |token| token.also.as_deref()).any(|token| {
-            token.flag.load(Ordering::Relaxed)
-                || token.polls.is_some()
-                || token.proof_observer.is_some()
+            token.flag.load(Ordering::Relaxed) || token.polls.is_some() || token.observer.is_some()
         })
     }
 
@@ -2215,7 +2292,7 @@ impl CancelToken {
             })),
             // a poll of the joined token is a poll of self: counted, and cancelling, as self's
             polls: self.polls.clone(),
-            proof_observer: self.proof_observer.clone(),
+            observer: self.observer.clone(),
         }
     }
 
@@ -2229,14 +2306,17 @@ impl CancelToken {
             flag: Arc::clone(&self.flag),
             also: self.also.clone(),
             polls: self.polls.clone(),
-            proof_observer: Some(work.clone()),
+            observer: Some(CancelObserver::Proof(work.clone())),
         })
     }
 
     // Visit the original flat chain without incrementing any PollCount. Real
     // cancellation dominates already-spent fuel, as stopped_error does normally.
     fn observed_stop(&self, operation: &'static str) -> Option<SolidError> {
-        let work = self.proof_observer.as_ref()?;
+        let work = match self.observer.as_ref()? {
+            CancelObserver::Diagnostic => None,
+            CancelObserver::Proof(work) => Some(work),
+        };
         let mut token = Some(self);
         let mut fuel = None;
         let mut counted_stop = false;
@@ -2244,7 +2324,7 @@ impl CancelToken {
             if current.flag.load(Ordering::Relaxed) {
                 return Some(SolidError::Cancelled { operation });
             }
-            if !work.charge(Some(1)) {
+            if let Some(work) = work.filter(|work| !work.charge(Some(1))) {
                 // Real stop signals remain observable after optional analysis stops.
                 return Some(if current.is_explicitly_cancelled() {
                     SolidError::Cancelled { operation }
@@ -2295,7 +2375,7 @@ impl CancelToken {
     #[must_use]
     #[inline]
     pub fn is_cancelled(&self) -> bool {
-        if self.proof_observer.is_some() {
+        if self.observer.is_some() {
             return self.observed_stop("kernel::optional_proof_poll").is_some();
         }
         let counted = self.polls.as_deref().is_some_and(PollCount::poll);
@@ -2313,7 +2393,7 @@ impl CancelToken {
     /// [`SolidError::OutOfFuel`] when the token's fuel ran out.
     #[inline]
     pub fn check(&self, operation: &'static str) -> crate::Result<()> {
-        if self.proof_observer.is_some() {
+        if self.observer.is_some() {
             return self.observed_stop(operation).map_or(Ok(()), Err);
         }
         if self.is_cancelled() {
@@ -2692,6 +2772,23 @@ impl Kernel {
         view.cancel = cancel;
         view.context.set_proof_work(Some(work.clone()));
         Some(view)
+    }
+
+    /// Runs a bounded diagnostic query with the caller's cancellation signals and spent
+    /// budget visible. Polls inside the diagnostic do not spend the operation's fuel.
+    pub fn with_diagnostic_query<T>(&self, query: impl FnOnce(&Self) -> T) -> T {
+        let Some(token) = self
+            .cancel
+            .as_ref()
+            .filter(|token| token.observer.is_none() && token.counts_polls())
+        else {
+            return query(self);
+        };
+        let mut view = self.metadata_view(&self.context);
+        let mut observer = token.clone();
+        observer.observer = Some(CancelObserver::Diagnostic);
+        view.cancel = Some(observer);
+        query(&view)
     }
 }
 
@@ -3338,6 +3435,32 @@ mod tests {
             .check_cancelled("query")
             .is_err_and(|e| matches!(e, SolidError::Cancelled { .. })));
         assert_eq!(token.polls(), Some(0));
+    }
+
+    #[test]
+    fn diagnostic_query_observes_external_cancel_without_spending_fuel() {
+        let fuel = CancelToken::with_fuel(1);
+        let stop = CancelToken::new();
+        let mut kernel = Kernel::default();
+        kernel.set_cancel_token(fuel.either(&stop));
+        kernel.with_diagnostic_query(|query| {
+            for _ in 0..3 {
+                assert!(query.check_cancelled("diagnostic").is_ok());
+            }
+            assert!(kernel.check_cancelled("geometry").is_ok());
+            assert!(kernel
+                .check_cancelled("geometry")
+                .is_err_and(|e| e.is_out_of_fuel()));
+            assert!(query
+                .check_cancelled("diagnostic")
+                .is_err_and(|e| e.is_out_of_fuel()));
+            stop.cancel();
+            assert!(matches!(
+                query.check_cancelled("diagnostic"),
+                Err(SolidError::Cancelled { .. })
+            ));
+        });
+        assert_eq!(fuel.polls(), Some(2));
     }
 
     #[test]

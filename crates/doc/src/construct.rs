@@ -55,8 +55,8 @@ pub enum GeoRef {
         name: String,
     },
     /// A body face: the one named `name`, else the one at `at`. `body` is the body the face was
-    /// picked on, saved only where the name alone finds no one face: a face two bodies share the
-    /// name of, as the cut faces of a split body do (#31340).
+    /// picked on, saved only where several bodies have a face of the name, as the halves of a
+    /// split body do (#31340, #33219).
     Face {
         at: Vec3,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -458,6 +458,13 @@ fn face_of<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>, body: &Optio
         return Err(bad(why));
     }
     Err(bad(format!("no face at {at}")))
+}
+
+/// For a plane read from a face whose name is on several bodies, with no body saved to tell them
+/// apart: the plane they all lie on ([`crate::name_lookup::same_plane_face`]), as [`face_of`].
+fn same_plane_of<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Option<(&'a ModelBody, usize, Vec3)> {
+    let hit = crate::name_lookup::same_plane_face(st, name.as_deref()?, at)?;
+    st.bodies.get(hit.body).map(|b| (b, hit.face, hit.point))
 }
 
 /// Why a face pick at `at` finds nothing, where it lies on a mesh body: the body named, and the
@@ -1268,7 +1275,7 @@ pub(crate) fn plane(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
     match g {
         GeoRef::Plane { plane } => ctx.doc.resolve_plane_in(ctx.vals, plane, ctx.depth + 1, ctx.component, Some(ctx.st)),
         GeoRef::Face { at, name, body } => {
-            let (b, fi, q) = face_of(ctx.st, *at, name, body)?;
+            let (b, fi, q) = face_of(ctx.st, *at, name, body).or_else(|refused| same_plane_of(ctx.st, *at, name).ok_or(refused))?;
             match kernel::face_surface(&b.body, fi) {
                 Some(FaceSurface::Plane { normal, point }) => {
                     let o = q - normal * (q - point).dot(normal);
@@ -1769,9 +1776,7 @@ fn touched<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     match g {
         GeoRef::Face { at, name, body } => {
             let (b, fi, _) = face_of(ctx.st, *at, name, body)?;
-            // A lemon (a turned barrel's side, #34092) is a face with no analytic surface, as
-            // before it was read as a torus.
-            Ok(kernel::face_surface(&b.body, fi).filter(|s| !s.is_lemon()).map_or(Touched::Face(b, fi), Touched::Surface))
+            Ok(touched_face(b, fi))
         }
         // A construction or origin plane, or a component's origin plane (#23006).
         GeoRef::Plane { .. } | GeoRef::Datum { .. } => {
@@ -1780,6 +1785,12 @@ fn touched<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
         }
         _ => Err(bad("pick a face")),
     }
+}
+
+/// Face `f` of `b` as a tangent plane touches it. A lemon (a turned barrel's side, #34092) is a
+/// face with no analytic surface, as before it was read as a torus.
+fn touched_face(b: &ModelBody, f: usize) -> Touched<'_> {
+    kernel::face_surface(&b.body, f).filter(|s| !s.is_lemon()).map_or(Touched::Face(b, f), Touched::Surface)
 }
 
 /// The face a tangent plane touches, its body and its index there: a face saved as a piece
@@ -1794,6 +1805,7 @@ fn tangent_face<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>, body: &
             let hit = crate::name_lookup::merged_surface_face(st, n, at)
                 .or_else(|| crate::name_lookup::whole_again_surface_face(st, n, at))
                 .or_else(|| crate::name_lookup::coplanar_level_face(st, n, at))
+                .or_else(|| crate::name_lookup::same_plane_face(st, n, at))
                 .ok_or_else(|| DocError::reselect(n.as_str()))?;
             let b = st.bodies.get(hit.body).filter(|b| hit.face < b.body.face_count()).ok_or_else(|| DocError::reselect(n.as_str()))?;
             Ok((b, hit.face))
@@ -1806,7 +1818,7 @@ fn tangent_face<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>, body: &
 fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     let GeoRef::Face { at, name, body } = g else { return touched(ctx, g) };
     let (b, f) = tangent_face(ctx.st, *at, name, body)?;
-    Ok(kernel::face_surface(&b.body, f).filter(|s| !s.is_lemon()).map_or(Touched::Face(b, f), Touched::Surface))
+    Ok(touched_face(b, f))
 }
 
 /// What a tangent plane says when its face was found as the one face its stem names now
@@ -1852,9 +1864,9 @@ const TANGENT_POINT_FACES: usize = 10_000;
 
 /// A plane tangent to the picked `face` where the point `point_ref` is (#26900). The point must
 /// lie on that face, or on a face joined to it across smooth edges, to about the body's own
-/// tolerance. The plane touches it at its exact point nearest the point, with the face's exact
-/// normal there. A point on the picked face keeps that face, so the pick says which is meant where
-/// several meet; off it, the nearest face of the chain wins rather than the first the walk reaches,
+/// tolerance. The plane touches it at its exact point nearest the point, facing as a plane
+/// touching there without a point does. A point on the picked face keeps that face, so the pick
+/// says which is meant where several meet; off it, the nearest face of the chain wins rather than the first the walk reaches,
 /// because the chain is transitive and its faces need only meet within `TANGENT_CHAIN`, so the
 /// order the walk returns says nothing about which plane is right. A point on none of them is
 /// refused rather than touched on a face it is not on.
@@ -1869,10 +1881,23 @@ fn tangent_at_point(ctx: &Ctx, face: &GeoRef, point_ref: &GeoRef) -> Result<Plan
     // about the fit the record keeps between a face and its edges, not by the display chord. Slack
     // wider than a thin slot or rib reaches clean across it and takes a face on the far side.
     let reach = (b.body.size() * 1e-6).max(crate::name_lookup::on_tolerance(b));
+    let out_of = |f: usize, at: Vec3| b.body.face_normal_at(f, at)?.ok_or_else(|| bad("the face has no normal where the point is"));
+    // On the picked face the plane faces as one touching there without a point does: a round
+    // surface away from its axis or centre, in a hole too (#36438), any other face out of the
+    // material. That side is kept on the faces joined to it, so the plane does not turn over
+    // where a hole's wall meets the round on its rim.
+    let inward = {
+        let on =
+            kernel::point_closest(p, &b.body, kernel::Members::Faces(&[picked]))?.ok_or_else(|| bad("the face has no exact surface to touch"))?.to;
+        match touched_face(b, picked) {
+            Touched::Surface(s) => kernel::datum::surface_foot_and_normal(s, on).is_ok_and(|(_, n)| n.dist(out_of(picked, on).unwrap_or(n)) > 1.0),
+            Touched::Face(..) => false,
+        }
+    };
     let touch = |f: usize| -> Result<Option<(f64, Plane)>> {
         let Some(c) = kernel::point_closest(p, &b.body, kernel::Members::Faces(&[f]))?.filter(|c| c.distance <= reach) else { return Ok(None) };
-        let n = b.body.face_normal_at(f, c.to)?.ok_or_else(|| bad("the face has no normal where the point is"))?;
-        Ok(Plane::from_normal(c.to, n).map(|plane| (c.distance, plane)))
+        let out = out_of(f, c.to)?;
+        Ok(Plane::from_normal(c.to, if inward { out * -1.0 } else { out }).map(|plane| (c.distance, plane)))
     };
     // The picked face is the one the user meant, so a point on it keeps it.
     if let Some((_, plane)) = touch(picked)? {
@@ -2315,29 +2340,35 @@ impl GeoRef {
     }
 
     /// [`Self::name_picks`] of a pick made on the body called `picked`: a face is named on that
-    /// body, and keeps the body where the name alone finds no one face (#31340).
+    /// body, and keeps the body where several bodies have a face of the name (#31340, #33219). A
+    /// body with no face at the point names none, so the face there is named as with no body given.
     pub fn name_picks_on(&mut self, st: &ModelState, picked: Option<&str>) {
         match self {
             GeoRef::Face { at, name: name @ None, body } => {
                 let on = picked.and_then(|p| st.bodies.iter().find(|b| b.name == p && !b.body.is_mesh()));
-                *name = match on {
-                    Some(b) => face_name_on(b, *at),
+                let on_picked = on.and_then(|b| face_name_on(b, *at).map(|n| (b, n)));
+                let on = on_picked.as_ref().map(|(b, _)| *b);
+                *name = match on_picked {
+                    Some((_, n)) => Some(n),
                     None => crate::naming::face_names_at(st, &[*at]).into_iter().next().filter(|n| !n.is_empty()),
                 };
-                // Where the name alone finds no one face, the body picked on keeps it, or the one
-                // body that has the named face at the point. Several such bodies are not guessed
-                // between ([`Self::face_bodies`]).
-                if let Some(n) = name.as_deref()
-                    && crate::name_lookup::locate_face(st, n, *at).is_none()
-                {
-                    let holding = match on {
-                        Some(b) => crate::name_lookup::locate_face_on_body(st, Some(&b.name), n, *at).map(|_| b.name.clone()),
-                        None => match face_bodies(st, n, *at).as_slice() {
-                            [one] => Some(one.clone()),
-                            _ => None,
-                        },
-                    };
-                    *body = holding.map(crate::BodyName);
+                // Where several bodies have a face of the name, the body picked on is kept, or the
+                // one body whose face of the name is at the point: the point tells them apart only
+                // until an edit moves the face off it (#33219). Several bodies with that face at
+                // the point are not guessed between ([`Self::face_bodies`]).
+                if let Some(n) = name.as_deref() {
+                    let alone = crate::name_lookup::locate_face(st, n, *at);
+                    if alone.is_none() || crate::name_lookup::several_bodies_have_face(st, n) {
+                        let holding = match (on, alone) {
+                            (Some(b), _) => crate::name_lookup::locate_face_on_body(st, Some(&b.name), n, *at).map(|_| b.name.clone()),
+                            (None, Some(hit)) => st.bodies.get(hit.body).map(|b| b.name.clone()),
+                            (None, None) => match face_bodies(st, n, *at).as_slice() {
+                                [one] => Some(one.clone()),
+                                _ => None,
+                            },
+                        };
+                        *body = holding.map(crate::BodyName);
+                    }
                 }
             }
             GeoRef::Edge { at, name: name @ None } => {
