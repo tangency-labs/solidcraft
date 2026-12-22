@@ -705,7 +705,7 @@ pub(super) fn plane_cylinder_apart_near_edge(
 /// an ellipse that touches the face from beyond at the point where the rims touch (`at`), so
 /// under the face the two stay apart and solid remains on both sides of that point.
 ///
-/// Decided for a plane face, one wall a plane ([`proved_plane`]) and the other a cylinder on
+/// Decided for a plane face, one wall a plane ([`plane_of_class`]) and the other a cylinder on
 /// its own equation ([`exact_class`], with `tolerance`), in rounded interval arithmetic, from
 /// the least height of the walls' meeting over the face, along `beyond`
 /// ([`quadric::plane_cylinder_rise`]):
@@ -737,14 +737,14 @@ pub(crate) fn walls_meet_beyond_face(
     at: Vec3,
     tolerance: f64,
 ) -> Result<bool> {
-    let Some(top) = proved_plane(k, face, exact_class(k, face, tolerance)?.as_ref())? else {
+    let Some(top) = plane_of_class(k, face, exact_class(k, face, tolerance)?.as_ref())? else {
         return Ok(false);
     };
     let (mut side, mut bore) = (None, None);
     for wall in walls {
         match exact_class(k, wall, tolerance)? {
             Some(Exact::Quadric(q @ Implicit::Cone { tan_angle: 0.0, .. })) => bore = Some(q),
-            class => match proved_plane(k, wall, class.as_ref())? {
+            class => match plane_of_class(k, wall, class.as_ref())? {
                 Some(plane) => side = Some(plane),
                 None => return Ok(false),
             },
@@ -784,7 +784,7 @@ pub(crate) fn walls_meet_beyond_face(
 /// # Errors
 ///
 /// Those of the surface's form.
-fn proved_plane(k: &Kernel, surface: &Surface, class: Option<&Exact>) -> Result<Option<Tangent>> {
+fn plane_of_class(k: &Kernel, surface: &Surface, class: Option<&Exact>) -> Result<Option<Tangent>> {
     match class {
         Some(Exact::Plane(plane)) => Ok(Some(*plane)),
         Some(Exact::Net(_)) => {
