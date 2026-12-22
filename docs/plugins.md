@@ -170,14 +170,42 @@ The example face name must be replaced with one from the inspected body.
 The reply is `{body, results}`, with one result per point in input order:
 `{"class":"inside"}`, `{"class":"outside"}`, or
 `{"class":"on","face":"…","normal":[nx,ny,nz]}`. Classification uses exact trimmed
-geometry at the body's modelling tolerance. Holes and cavities are outside material;
-a hole wall's unit normal points into the hole and a boss wall's points away from
+geometry. The query assigns the body's modelling tolerance to each point. In the
+interior of a face, the gap can be as large as that tolerance plus the face's own
+tolerance. For example, when both are 0.00001 mm, a point 0.00002 mm from a flat
+face on either side still counts as `on`.
+
+At a vertex the test adds the body and vertex tolerances and checks each axis
+separately. A point 0.000012 mm beyond a box corner on each axis can therefore
+count as `on` even though its distance from the corner is about 0.0000208 mm.
+The reported face supplies the normal for that vertex hit.
+
+Holes and cavities are outside material.
+A hole wall's unit normal points into the hole and a boss wall's points away from
 its axis. Face names use the persistent naming system shared with `model.faces`.
 At an edge or vertex, `face` selects which incident face supplies the normal;
 otherwise the first containing face in `model.faces` order is used. Every `on`
 point must lie on the selected face when one is supplied. Mesh bodies, invalid
 references and points where a normal is undefined return an error. This command
 leaves the design and undo history unchanged.
+
+## Measuring distance to a body
+
+The read-only command `inspect.distance_to_body` accepts the same `body` and
+`points` parameters as `inspect.classify_points`. For example, for a 10 mm cube
+named Block with its minimum corner at the origin, call it with
+
+```json
+{"body":"Block","points":[[2,5,5],[13,5,5]]}
+```
+
+The reply contains `body` and a `results` array in input order. Each result gives
+`distance_mm`, the `closest` world-space point on the trimmed surface and the
+persistent `face` name from `model.faces`. Here the first distance is −2 mm at
+`[0,5,5]` and the second is 3 mm at `[10,5,5]`. Distances are negative in
+material, positive outside it (including holes) and zero on the boundary at the
+body's modelling tolerance. At a shared edge or vertex the result identifies
+one incident face. Mesh bodies and open surfaces return an error.
 
 ## Installing
 
@@ -191,6 +219,13 @@ exactly one plugin `.zip` among the release's files, in a stable, versioned rele
 repository's own release downloads. Missing or ambiguous packages are refused; source archives are not installed.
 GitHub lists a SHA256 digest for each file and the download must match it, as for plugin updates.
 One confirmation screen shows its name, version, summary, requested permissions and entry placements.
+Object entries in `runtime.entries` may include optional `title` (1..80 characters) and
+`description` (at most 240 characters). Both are trimmed plain text; control characters are
+refused. Plugins supply their own translated text, as with other labels. The install review
+shows the title and description, falling back to the entry id when no title is supplied.
+**Details** reveals the ids. Legacy string entries and object entries without these fields
+keep their existing behaviour. These metadata fields add no runtime capability or permissions.
+
 Each command group explains its access in plain words: files, designs, application settings or other plugins.
 Use **Browse…** to choose each requested folder, or type or paste its absolute local path.
 Each folder shows its requested read/write access. When updating an installed plugin, a stored folder
@@ -1614,6 +1649,28 @@ An MCP caller uses `execute` with the same `<plugin>.<entry>` command and an env
 and `event`, remain entry data and do not invoke `ui-provider.on-event`. Programmatic calls open
 no forms.
 
+Buttons, including items in a `toolbar`, accept an optional `enabled` property:
+
+```json
+{"widget": {"toolbar": [
+  {"label": "Edit", "icon": null, "entry": "edit", "enabled": {"bind": "/picked"}}
+]}}
+```
+
+Omitting `enabled` keeps the button enabled. A literal `true` or `false` sets its state directly.
+A binding reads a boolean from the panel's data, just like a `controls` flag property:
+set `/picked` to `flag(true)` when a row is picked and `flag(false)` when the selection clears.
+A missing or non-boolean bound value disables the button, as does an invalid binding path.
+The host draws disabled buttons with the UI kit's disabled style; clicking one runs no entry.
+For typed declarations with `enabled`, target `panel-plugin-v2` (or `panel-dialog-plugin-v2`
+for dialog hooks). These worlds use the additive `ui-v2` interface and `ui-provider-v2` export
+within `craft:plugin@0.2`; they do not change the package version. The WIT field is
+`option<bindable-bool>`, whose cases are `literal(bool)` and `bind(string)`.
+Return matching declarations from `ui-provider-v2.describe`. The original `ui`, `ui-provider`
+and panel worlds remain unchanged, so existing compiled plugins keep working.
+Set `min_host_version` to a release that supports these interfaces and `enabled`:
+older hosts refuse unknown button fields or interfaces.
+
 A button's event carries in `row` the selection of the table or item list the user picked in last;
 tables with `select: "none"` leave it alone, and with nothing picked there is no `row`. A
 multi-select table sends its picked row ids joined with commas.
@@ -1663,6 +1720,11 @@ Lists and tables scroll virtually. A list or table leaves room for the controls 
 in its group or vertical split and scrolls in the height that is left, so a button below a long
 table stays in the panel. It keeps at least four rows, so a panel too short for four rows and the
 controls after it can still hide them.
+
+Events run one at a time, in the order they happen. While a `change` waits and nothing else is
+queued after it, a newer `change` of the same field replaces it, so quick changes can skip the
+values in between and the plugin runs for the latest one. A run that has started is not stopped,
+and `press`, `select` and `edit` events are never replaced.
 
 When a run of the plugin fails, or the host stops it (a fuel, memory or time limit, a refused
 permission, a trap), each of the plugin's panels shows the reason in a banner at the top, with
@@ -1801,11 +1863,15 @@ past the open design are grouped (`file`, `doc`, `app`, `plugin`) and refused un
 manifest asks for the group in `permissions.command_groups` and the user grants it.
 File access requires approved folder grants. The reserved `net` permission is
 refused with a typed error. Traps, missing permissions, failed commands, limits
-and invalid manifest fields return structured errors (see Errors below). Phase 2 adds importers
+and invalid manifest fields return structured errors (see Errors below). A command's own error
+(`command-failed`: a body that is not there, a shell too thick for its part) comes back from
+`commands.run` and the run goes on, so a plugin can try something and do something else when it
+is refused. A missing permission, a limit, a cancel, or a command that fails because a path
+outside the granted folders was refused ends the run, even when the plugin handles the error. Phase 2 adds importers
 and exporters (below) and the author tools (`plugin check` and `plugin test`, below); browser
 execution follows.
 
-A `file` or `doc` command names a file in a granted folder by the grant's name, the `name` the manifest gives that folder in `runtime.permissions.files`: `grant:<name>/<path>` (for example `{"path": "grant:exports/part.step"}`), so a plugin never needs the folder's absolute path. After the name come plain names only (no `..`, `.`, root or drive). A name the command may not use is refused before it runs; any command but an input reader such as `file.insert_step` needs a folder granted for reading and writing. An input reader never writes in a folder granted for reading only: `file.insert_step` with `split_to_files` writes its `.sc` files only to a folder granted for writing, and is refused, naming the folder that needs write access, when its `split_folder` (by default the STEP file's folder) is read-only. Replies name the file by its full path.
+A `file` or `doc` command names a file in a granted folder by the grant's name, the `name` the manifest gives that folder in `runtime.permissions.files`: `grant:<name>/<path>` (for example `{"path": "grant:exports/part.step"}`), so a plugin never needs the folder's absolute path. After the name come plain names only (no `..`, `.`, root or drive). A name the command may not use is refused before it runs; any command but an input reader such as `file.insert_step`, `drawing.image.add`, `drawing.title_block.logo`, `drawing.template.import`, `drawing.open_file`, or `drawing.create` / `drawing.template.apply` with a template file needs a folder granted for reading and writing. An input reader never writes in a folder granted for reading only: `file.insert_step` with `split_to_files` writes its `.sc` files only to a folder granted for writing, and `drawing.template.import` reads its SVG from a read-only grant while writing its template only to a writable grant; writing to a read-only folder is refused, naming the folder that needs write access. `drawing.create` and `drawing.template.apply` need the `file` group only when given an external template or source file (not for blank or built-in templates). Replies name the file by its full path. Note that a failed host command rolls back the active transaction and ends the run.
 
 With `doc` granted, `doc.info` tells a plugin which design it runs on: `path` (null until first
 saved), `read_only`, `unsaved`, `disk` (`{len, modified_ns}`, `modified_ns` a decimal string) and
@@ -2235,6 +2301,12 @@ reads and writes its files' bytes through the `storage` interface (`plugin.wit`)
   writes a large file in parts) and `storage.delete_blob {name}` change only the running plugin's
   own data, and only from its run: the whole run is one undo step, and a failed run changes
   nothing. Called from anywhere else they are refused. A `read` entry can't call them.
+- **Key order.** `storage.set` and `storage.patch` save the main document as JSON with each
+  object's keys sorted by name, so `storage.get` returns `{"a": 2, "b": 1}` after you set
+  `{"b": 1, "a": 2}`. A document that no write has touched keeps its saved bytes, and
+  `storage.get-document` returns them unchanged. Array order is kept.
+  Data whose meaning depends on the order of an object's keys should be stored as an array of
+  entries instead.
 - **Formats.** Every write saves the data in the plugin's `data_format`. When `storage.get` says
   `format` is lower than `plugin_format`, the data is from an older version of the plugin: the
   plugin reads it, converts it and writes it back, which saves it in the new format as one undo
@@ -2259,6 +2331,8 @@ does not change. Scripts and control clients can use `plugin.precompile` with
 `{"plugin":"id"}`, returning `plugin`, `version`, `cached` (`already` or
 `written`) and elapsed `seconds`.
 
+Entry dialogs with supported fields offer **Restore defaults**: it resets schema values and user edits without running the entry. If the entry declares a dialog hook, it refreshes the hook once to apply suggestions. Live preview updates after the hook completes, or directly if there is no hook.
+
 ### Reading usage during a command
 
 A command guest can call `control.usage()` to stop a search before exhausting its
@@ -2278,3 +2352,9 @@ Rust guest bindings with `wit_bindgen::generate!` against the current WIT (or
 TypeScript bindings with `jco types`) to call it. Host bindings are generated by
 Wasmtime from that same WIT during the build; sample guests need rebuilding only
 when they choose to use the new function.
+
+Command discovery exposes each built-in command's default `ribbon` placements through
+`engine.commands` (see [the control protocol](control-protocol.md)). Use these
+placements to describe where a command lives; its legacy `panel` category and
+command label can differ from the ribbon's group and button caption. This is
+catalogue metadata and requires no new plugin capability or manifest field.
