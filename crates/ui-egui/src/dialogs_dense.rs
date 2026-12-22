@@ -249,6 +249,9 @@ const FILLET_TURNS: [(&str, &str); 3] = [("ui.fillet_turn_auto", "auto"), ("ui.f
 pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key: &str) -> bool {
     let constant = extra.get("type").and_then(Value::as_str).is_none_or(|t| t == "constant");
     let exact = extra.get("fit").and_then(Value::as_str).is_none_or(|fit| fit == "exact");
+    if extra.contains_key("between_faces") && matches!(key, "corner" | "setbacks" | "tangent_chain") {
+        return false;
+    }
     match key {
         "radius2" | "mid" | "smooth" => extra.get("type").and_then(Value::as_str) == Some("variable"),
         "radii" | "knots" => extra.get("type").and_then(Value::as_str) == Some("spline"),
@@ -1346,6 +1349,15 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if *chamfer {
                 render(host, [Field::choice("ch_type", "Chamfer Type", ctype, &CHAMFER_TYPES)]);
             }
+            let mut between = d.extra.contains_key("between_faces");
+            if !*chamfer && (between || matches!(selection::items(&d.inputs, 0), [Sel::Face { .. }, Sel::Face { .. }])) {
+                render(host, [Field::toggle("between_faces", "ui.fillet_between_faces", &mut between).with_help(tr!("ui.fillet_between_faces_tip"))]);
+                if between {
+                    d.extra.insert("between_faces".into(), json!(true));
+                } else {
+                    d.extra.remove("between_faces");
+                }
+            }
             let mut rtype = fillet_type(&d.extra);
             if !*chamfer {
                 let previous = rtype;
@@ -1389,7 +1401,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let mut editing = host.value_has_focus().then_some(0usize);
             if !*chamfer && rtype == 0 {
                 fillet_fit_rows(app, host, &mut d.extra);
-                enter |= fillet_corner_rows(host, &app.session, &mut d.extra, &d.inputs, radius, setback);
+                if !between {
+                    enter |= fillet_corner_rows(host, &app.session, &mut d.extra, &d.inputs, radius, setback);
+                }
                 fillet_turn_row(host, &mut d.extra);
             }
             if *chamfer && *ctype == 1 {
@@ -1417,7 +1431,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             // option does. Kept in `extra` as solid.fillet's `overflow`.
             let kept_edges = d.extra.get("overflow").and_then(Value::as_str) != Some("roll_past");
             let mut keep_edges = kept_edges;
-            let mut options = vec![Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip"))];
+            let mut options = Vec::new();
+            if !between {
+                options.push(Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip")));
+            }
             if !*chamfer {
                 // Greyed where it has no effect yet: a fillet other than a constant round of the
                 // radius asked, or several edges picked at once, rolls past (#30612, #30568). It
@@ -3608,6 +3625,33 @@ mod tests {
         h.step(&json!({"start":"solid.fillet"})).unwrap();
         h.frames(4);
         h
+    }
+
+    #[test]
+    fn between_faces_uses_the_two_face_picks_without_changing_the_default() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        sample(&mut h);
+        let top = face_sel(&h.app.session, Vec3::new(5., 5., 5.)).unwrap();
+        let front = face_sel(&h.app.session, Vec3::new(5., 0., 2.)).unwrap();
+        h.app.session.selection = vec![top, front];
+        h.step(&json!({"start":"solid.fillet"})).unwrap();
+        h.frames(4);
+        let both = parameters(&h);
+        assert!(both.get("between_faces").is_none());
+        assert_eq!(both["faces"].as_array().unwrap().len(), 2);
+        let toggle = json!({"click":{"handle":"dialog:ui.fillet_between_faces"}});
+        h.step(&toggle).unwrap();
+        let shared = parameters(&h);
+        assert_eq!(shared["between_faces"], true);
+        assert_eq!(shared["faces"], both["faces"]);
+        assert_eq!(shared["tangent_chain"], false);
+        assert!(shared.get("edges").is_none());
+        h.step(&toggle).unwrap();
+        assert_eq!(parameters(&h), both);
+        h.app.run("solid.fillet", shared).unwrap();
+        let f = h.app.session.doc.features.last().unwrap();
+        assert!(matches!(&f.kind, FeatureKind::Fillet { edges, faces, .. } if edges.len() == 1 && faces.is_empty()));
     }
 
     /// #10863: a round's joins are smooth and Fillet refuses them, so picking the top face of a

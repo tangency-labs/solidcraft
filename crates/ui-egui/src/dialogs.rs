@@ -11332,8 +11332,17 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             // (#15939). An edited feature's saved choice rides in `extra` until the box is changed.
             let lone_edges = !*chain && !d.extra.contains_key("tangent_chain");
             let st = crate::open_meshing::session_world(s);
-            // Faces stand for all their edges. Picks on several bodies are split per body below (#12453).
-            let edges: Vec<Value> = edges_by_body(s, sels(d, 0)).into_iter().flat_map(|(_, pts)| pts).map(pt).collect();
+            // Between faces sends the two face names directly. Never expand them to two
+            // boundaries or split them into separate commands on different bodies.
+            let between = !*chamfer && d.extra.contains_key("between_faces");
+            let edges: Vec<Value> = if between {
+                if !matches!(sels(d, 0), [Sel::Face { body: a, .. }, Sel::Face { body: b, .. }] if a == b) {
+                    return Err(tr!("ui.fillet_between_faces_pair").to_string());
+                }
+                Vec::new()
+            } else {
+                edges_by_body(s, sels(d, 0)).into_iter().flat_map(|(_, pts)| pts).map(pt).collect()
+            };
             if *chamfer {
                 let mut p = with_single_body(json!({"edges": edges, "distance": radius}), sels(d, 0));
                 match *ctype {
@@ -11366,10 +11375,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 {
                     p["edge_radii"] = radii;
                 }
-                if lone_edges {
+                if lone_edges || between {
                     p["tangent_chain"] = json!(false);
                 }
                 if matches!(style, Some("variable" | "spline")) {
+                    if between {
+                        return Err(tr!("ui.fillet_between_faces_variable").to_string());
+                    }
                     // The start radius goes at one end of the first edge (Swap Ends: the other).
                     let ends = sels(d, 0).iter().find_map(|x| match x {
                         Sel::Edge { body, index, .. } => {
@@ -12805,7 +12817,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         }
     }
     // Picks on two or more bodies: one command per body, with that body's edges and its name (#12453).
-    if matches!(d.kind, Kind::Fillet { .. }) {
+    if matches!(d.kind, Kind::Fillet { .. }) && !d.extra.contains_key("between_faces") {
         let groups = edges_by_body(s, sels(d, 0));
         if groups.len() > 1 {
             if d.editing.is_some() {
@@ -17047,7 +17059,7 @@ mod refused_ok_tests {
         assert!(shown(&mut harness).is_none(), "correcting Corner 2 restores the actual preview");
         assert_eq!(harness.app.preview.flange_faces.len(), 2);
         assert!(crate::scenario::rect_of(&format!("dialog:status:{error}")).is_none());
-        steps(&mut harness, &[json!({"click": {"handle": "dialog:ui.surface_corner_type:Butt"}})]);
+        steps(&mut harness, &[json!({"click": {"handle": "dialog:ui.surface_corner_type:Rip"}})]);
         assert!(shown(&mut harness).is_none());
         let butt = commands(&harness);
         assert_eq!(butt[0].1["corners"][0]["kind"], "butt");
