@@ -6528,6 +6528,42 @@ fn revolve_half_disc_near_axis_is_translation_invariant() {
     }
 }
 
+/// A rectangle w wide and h high, g from the axis, turned t radians short of a full turn has
+/// area w*h and centroid radius g + w/2, so by Pappus its volume is t*h*((g+w)^2 - g^2)/2.
+/// Its two ends are r*(2*pi - t) apart at radius r: 4.4e-5 at the least here, farther than
+/// the 2e-5 within which two points are one, so no wall closes on itself wherever it is made.
+#[test]
+fn revolve_just_short_of_a_full_turn_is_open_far_from_the_origin() {
+    rig_fixes();
+    let (w, h) = (15.0, 20.0);
+    for [x, y, z] in [[0.0; 3], [100000.0, -200000.0, 50000.0]] {
+        for (gap, degrees) in [(0.0, 359.999_f64), (5.0, 359.999), (5.0, 359.9995)] {
+            let far = gap + w;
+            let corners = [
+                [x + gap, y, z],
+                [x + far, y, z],
+                [x + far, y, z + h],
+                [x + gap, y, z + h],
+            ];
+            let [a, b, c, d] = corners;
+            let profile = vec![line(a, b), line(b, c), line(c, d), line(d, a)];
+            let angle = degrees.to_radians();
+            let at = format!("origin={x},{y},{z}, gap={gap}, degrees={degrees}");
+            let body = revolve(&profile, [x, y, z], Z, angle, true)
+                .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{at}: {}", report.text);
+            assert!(body.is_manifold_solid().unwrap());
+            let expected = angle * h * (far * far - gap * gap) / 2.0;
+            let volume = body.volume(1e-7).unwrap();
+            assert!(
+                rel(volume, expected) < 1e-9,
+                "{at}: volume={volume}, expected={expected}"
+            );
+        }
+    }
+}
+
 /// Moving all sections of a loft together by any rigid translation must produce the exact same
 /// solid (same volume and surface area), including mixed non-rational (square) and rational
 /// (circle) sections (#33625).
