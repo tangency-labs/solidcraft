@@ -342,7 +342,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, tools, *operation, &resolved_targets))
         }
-        FeatureKind::SurfaceFillet { a, b, radius, trim, extend, section } => {
+        FeatureKind::SurfaceFillet { continuity, a, b, radius, trim, extend, section } => {
             let r = val(vals, radius, Kind::Length)?;
             if !(r.is_finite() && r > 0.0) {
                 return Err(DocError::Invalid("Surface Fillet: the radius must be positive".into()));
@@ -354,6 +354,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let section = *section;
             let round = |body: &kernel::Body, seams: &[Vec<Vec3>]| -> Result<kernel::Body> {
                 let edges = seams.concat();
+                if let Some(g) = continuity {
+                    let chord = matches!(section, crate::SurfaceFilletType::Chord);
+                    return Ok(kernel::fillet_smooth(body, &edges, &vec![r; edges.len()], chord, *g)?);
+                }
                 Ok(match section {
                     crate::SurfaceFilletType::Constant => kernel::fillet_removing(body, &edges, r, kernel::FilletTurn::Mitre)?.0,
                     crate::SurfaceFilletType::Chord => kernel::fillet_chord(body, &edges, r)?,

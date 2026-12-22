@@ -3522,6 +3522,7 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         (k.clone(), crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0))
     };
     let fillet = FeatureKind::SurfaceFillet {
+        continuity: None,
         a: a.clone(),
         b: b.clone(),
         radius: "3 mm".into(),
@@ -3536,6 +3537,22 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         p,
         json!({"a":{"body":"A", "point":[5.0,5.0,10.0]}, "b":{"body":"B", "point":[20.0,5.0,5.0]}, "radius":"3 mm", "trim":"first", "extend":true})
     );
+    for order in [solidcraft_engine::kernel::Continuity::G3, solidcraft_engine::kernel::Continuity::G4] {
+        let chord = FeatureKind::SurfaceFillet {
+            a: a.clone(),
+            b: b.clone(),
+            radius: "4 mm".into(),
+            trim: FilletTrim::First,
+            extend: true,
+            section: solidcraft_engine::doc::SurfaceFilletType::Chord,
+            continuity: Some(order),
+        };
+        let (k, (_, p)) = edit(&chord);
+        assert!(matches!(k,Surf::Fillet {ftype:1,order:g,..} if g==order));
+        assert_eq!(p["type"], "chord");
+        assert_eq!(p["radius"], "4 mm");
+        assert_eq!(p["continuity"], order.as_str());
+    }
     let chamfer = FeatureKind::SurfaceChamfer {
         a,
         b,

@@ -443,10 +443,28 @@ default, runs the chamfers on until they meet in a point. **Chamfer** cuts the c
 with a flat face through the ends of the chamfers. A chamfered corner is made for equal-distance
 chamfers only, so the row is greyed out for a chamfer with two distances or an angle.
 
-**Continuity** in the Fillet dialog controls how the round meets the adjacent faces.
-**Tangent (G1)**, the default, uses a circular section. **Curvature (G2)** matches both
-the tangent plane and the curvature of each face along the join. Where the round meets
-a plane, its curvature goes to zero.
+In **Fillet** and **Surface Fillet**, choose **Type** to set the size and **Continuity**
+to control how the round meets each face. Switching the continuity keeps the dimensions
+you entered. A surface fillet can use a radius or a chord length. For a solid fillet you
+can also set two distances or vary the radius along the edge.
+
+- **Tangent (G1)** is the default. The round shares a tangent plane with each face.
+- **Curvature (G2)** also matches the curvature of each face along the join. Where
+  the round meets a plane, its curvature goes to zero.
+- **Curvature change (G3)** also matches the rate at which curvature changes across the join.
+- **Smooth curvature change (G4)** also matches how that rate changes.
+
+For example, set **Chord length** to 4 mm and choose **Curvature change (G3)** to
+keep the same width while smoothing the transition of a reflection across the join.
+The order applies at the two faces, independently of how the radius varies along an
+edge. A sharp turn, a corner patch or a change of slope in the radius law can still
+interrupt a reflection. Smooth sections require exact sizing. If the construction
+fails, try a smaller size or choose a lower order.
+
+In scripts, both `solid.fillet` and `surface.fillet` accept `continuity` values
+`g1`, `g2`, `g3` and `g4`. For example, the chord option above uses
+`"type": "chord", "radius": 4, "continuity": "g3"`. Older commands using
+`"type": "curvature"` still give a constant-radius G2 fillet.
 
 You can use **Curvature (G2)** on straight edges and on curved edges. For example,
 round the edge between two spline faces of a loft, or the closed rim of an extruded
@@ -803,7 +821,7 @@ still be added through `set`. The fields of the common features:
 |---|---|
 | Extrude | `extent`: {`distance`, `direction`: positive\|negative\|symmetric, `distance2`, `start_offset`, `through_all`, `taper`, `taper2`, `to`, `to_offset`, `from`}; `operation`: new_body\|join\|cut\|intersect; `targets`; `profiles`; `sketch`; `thin`: {`curves`, `thickness`, `side`: center\|inside\|outside\|two_sides, `thickness2`} |
 | Revolve | `angle`, `angle2`, `symmetric`, `axis`, `to`, `operation`, `targets`, `profiles`, `sketch` |
-| Fillet | `radius`, `edges` (a point on each edge), `body`, `style`, `edge_radii` (one radius per edge) |
+| Fillet | `radius`, `edges` (a point on each edge), `body`, `style`, `continuity`, `edge_radii` (one radius per edge) |
 | Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `body`, `corner` (mitre\|chamfer) |
 | Box | `length`, `width`, `height`, `corner`, `operation` |
 | Cylinder | `radius`, `height`, `base`, `axis`, `operation`, `references` (an `edge` point and a `distance` each, as a hole's) |

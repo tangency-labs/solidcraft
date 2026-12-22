@@ -2911,6 +2911,7 @@ mod tests {
         .unwrap();
         doc.add_feature(
             FeatureKind::Fillet {
+                continuity: None,
                 faces: Vec::new(),
                 edges: vec![crate::Position(Vec3::new(10.0, 0.0, 20.0))],
                 radius: "2".into(),
@@ -2978,6 +2979,7 @@ mod tests {
         .unwrap();
         doc.add_feature(
             FeatureKind::Fillet {
+                continuity: None,
                 faces: Vec::new(),
                 edges: vec![crate::Position(Vec3::new(10.0, 0.0, 20.0))],
                 radius: "2".into(),
@@ -3034,6 +3036,7 @@ mod tests {
         .unwrap();
         doc.add_feature(
             FeatureKind::Fillet {
+                continuity: None,
                 faces: Vec::new(),
                 edges: vec![crate::Position(Vec3::new(10.0, 0.0, 20.0))],
                 radius: "2".into(),
@@ -3097,6 +3100,7 @@ mod tests {
         .unwrap();
         doc.add_feature(
             FeatureKind::Fillet {
+                continuity: None,
                 faces: Vec::new(),
                 edges: vec![crate::Position(Vec3::new(10.0, 0.0, 20.0))],
                 radius: "2".into(),
@@ -3644,6 +3648,7 @@ mod tests {
             .unwrap();
             doc.add_feature(
                 FeatureKind::Fillet {
+                    continuity: None,
                     faces: Vec::new(),
                     edges: vec![crate::Position(Vec3::new(30.0, 20.0, 20.0))],
                     radius: "2".into(),
@@ -3703,6 +3708,7 @@ mod tests {
         let add_fillet = |doc: &mut Document, at: Vec3, radius: &str| {
             doc.add_feature(
                 FeatureKind::Fillet {
+                    continuity: None,
                     faces: Vec::new(),
                     edges: vec![crate::Position(at)],
                     radius: radius.into(),

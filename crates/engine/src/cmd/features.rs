@@ -4094,6 +4094,21 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+/// Retain the old representation for the default and for constant-radius G2 sections.
+pub(super) fn fillet_continuity(p: &Value, cmd: &str, curvature: bool) -> Result<Option<solidcraft_kernel::Continuity>> {
+    use solidcraft_kernel::{Construction, Continuity};
+    let Some(value) = p.get("continuity") else {
+        return Ok(None);
+    };
+    let g = crate::params::continuity(cmd, Some(value), "`continuity`", Construction::Fillet)?;
+    match g {
+        Continuity::G1 if curvature => Err(bad(cmd, "type curvature needs at least G2 continuity")),
+        Continuity::G1 => Ok(None),
+        Continuity::G2 if curvature => Ok(None),
+        _ => Ok(Some(g)),
+    }
+}
+
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.fillet";
     let faces = if p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
@@ -4245,7 +4260,20 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, solidcraft_doc::EDGE_RADII_TAKE));
     }
+    let mut continuity = fillet_continuity(p, cmd, matches!(style, solidcraft_doc::FilletStyle::Curvature))?;
+    let style = if style.is_constant() && continuity == Some(solidcraft_kernel::Continuity::G2) && edge_radii.is_empty() {
+        continuity = None;
+        solidcraft_doc::FilletStyle::Curvature
+    } else {
+        style
+    };
+    if (continuity.is_some() || matches!(style, solidcraft_doc::FilletStyle::Curvature))
+        && (!fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || matches!(turn, solidcraft_doc::FilletTurn::Swept))
+    {
+        return Err(bad(cmd, "a smooth section needs exact fit without a swept turn or a separate corner patch"));
+    }
     let kind = FeatureKind::Fillet {
+        continuity,
         faces: faces.into_iter().map(FacePick).collect(),
         edges: picks.points.into_iter().map(Position).collect(),
         radius,
@@ -10787,6 +10815,35 @@ mod corner_tests {
         let (types, v) = three(None);
         assert_eq!((types.get("sphere"), types.get("cylinder"), types.get("torus")), (Some(&1), Some(&3), None), "{types:?}");
         assert_eq!(v.to_bits(), three(Some("mitre")).1.to_bits());
+    }
+
+    #[test]
+    fn fillet_continuity_is_saved_with_its_sizing_method() {
+        for (order, mut params) in [
+            ("g3", json!({"type":"chord","radius":2})),
+            ("g4", json!({"type":"two_distance","distance":2,"distance2":3})),
+            ("g3", json!({"type":"variable","radius":1,"radius2":2,"start":[0,0,10]})),
+            ("g4", json!({"type":"spline","radius":1,"radii":[2,1.5],"knots":[0,0,0,1,1,1],"start":[0,0,10]})),
+            ("g4", json!({"radius":2})),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", &json!({"length":30,"width":20,"height":10,"body_name":"B"}));
+            params["edges"] = json!([[15, 0, 10]]);
+            params["continuity"] = json!(order);
+            let reply = run(&mut s, "solid.fillet", &params);
+            let saved = s.doc.to_json();
+            let doc = solidcraft_doc::Document::from_json(&saved).unwrap();
+            let id = reply["feature"].as_u64().unwrap();
+            let feature = doc.features.iter().find(|f| f.id == id).unwrap();
+            assert!(matches!(&feature.kind,solidcraft_doc::FeatureKind::Fillet {continuity:Some(g),..} if g.as_str()==order), "{params}");
+            let reopened = Session::new(doc);
+            let body = reopened.world_state().unwrap().body("B").unwrap().body.clone();
+            assert!(body.validity().is_empty(), "{params}");
+            assert_eq!(body.face_count(), 7, "{params}");
+        }
+        for g in ["g0", "g5", "unknown"] {
+            assert!(super::fillet_continuity(&json!({"continuity":g}), "solid.fillet", false).is_err());
+        }
     }
 
     /// `solid.fillet edge_radii: [r, ...]`: each picked edge at its own radius in one blend. On a

@@ -3058,13 +3058,16 @@ type ConvertedBlend = (BlendTarget, BlendTarget, FeatureKind, Vec<String>);
 fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::result::Result<ConvertedBlend, String> {
     use solidcraft_doc::{FilletCorner, FilletFit, FilletOverflow, FilletStyle, FilletTurn};
     match kind {
-        FeatureKind::Fillet { faces, edges, radius, body, style, fit, corner, setbacks, turn, tangent_chain, edge_radii, overflow } => {
+        FeatureKind::Fillet { continuity, faces, edges, radius, body, style, fit, corner, setbacks, turn, tangent_chain, edge_radii, overflow } => {
             let to = target.unwrap_or(BlendTarget::Chamfer);
             if to == BlendTarget::Fillet {
                 return Err("feature is already a fillet".into());
             }
             if !faces.is_empty() {
                 return Err("cannot convert a fillet picked by faces to a chamfer".into());
+            }
+            if continuity.is_some() {
+                return Err("cannot convert a smooth fillet to a chamfer".into());
             }
             if !edge_radii.is_empty() {
                 return Err("cannot convert a fillet with per-edge radii to a chamfer".into());
@@ -3133,6 +3136,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                 BlendTarget::Chamfer,
                 BlendTarget::Fillet,
                 FeatureKind::Fillet {
+                    continuity: None,
                     faces: Vec::new(),
                     edges: edges.clone(),
                     radius: distance.clone(),

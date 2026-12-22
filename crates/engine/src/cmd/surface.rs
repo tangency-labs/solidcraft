@@ -1228,7 +1228,12 @@ fn surface_fillet(s: &mut Session, p: &Value) -> Result<Value> {
         },
         Some(_) => return Err(bad(cmd, "`type` must be constant, chord or curvature")),
     };
-    add_feature(s, p, FeatureKind::SurfaceFillet { a, b, radius, trim, extend: optional_flag(p, "extend", false, cmd)?, section })
+    let continuity = super::features::fillet_continuity(p, cmd, section == SurfaceFilletType::Curvature)?;
+    let (section, continuity) = match (section, continuity) {
+        (SurfaceFilletType::Constant, Some(Continuity::G2)) => (SurfaceFilletType::Curvature, None),
+        pair => pair,
+    };
+    add_feature(s, p, FeatureKind::SurfaceFillet { continuity, a, b, radius, trim, extend: optional_flag(p, "extend", false, cmd)?, section })
 }
 
 fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2483,6 +2488,24 @@ mod tests {
         let b = &st.body("Box").unwrap().body;
         assert!(!b.is_surface() && b.face_count() == 6, "{}", b.face_count());
         assert!((volume(s, "Box") - 2000.0).abs() < 1e-9 && (area(s, "Box") - 1000.0).abs() < 1e-9, "{} {}", volume(s, "Box"), area(s, "Box"));
+    }
+
+    #[test]
+    fn surface_fillet_saves_the_order_independently_of_the_width() {
+        for (kind, size, order) in [("constant", 2.0, "g3"), ("chord", 2.0 * 2f64.sqrt(), "g4")] {
+            let mut s = box_and_standing_sheet(-5.0);
+            let p = json!({"a":{"body":"S","point":[0,5,6]},"b":{"body":"Box","point":[5,5,0]},"radius":size,"type":kind,"continuity":order});
+            run(&mut s, "surface.fillet", p);
+            let saved = s.doc.to_json();
+            let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+            assert!(saved.contains(order));
+            for session in [&s, &reopened] {
+                // Both sections cut the same 2 mm setback on a right angle.
+                let bb = bbox(session, "S");
+                assert!((bb.max.x - 2.0).abs() < 1e-6, "{kind} {order} {bb:?}");
+                box_unchanged(session);
+            }
+        }
     }
 
     /// Surface Fillet's cross-sections (#32435) on the sheet standing square on the box's top

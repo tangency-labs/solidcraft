@@ -621,15 +621,15 @@ impl FilletTrim {
     }
 }
 
-/// The cross-section of a Surface Fillet's round (#32435), as Fillet's `type` names it.
+/// Surface Fillet's sizing method and legacy section. An explicit continuity selects the
+/// section independently of these sizes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceFilletType {
-    /// A circular arc of the radius.
+    /// The contacts of a circular arc of the given radius.
     #[default]
     Constant,
-    /// A circular arc whose chord (the width across the round, between where it meets the two
-    /// surfaces) is the radius value.
+    /// The radius value specifies the chord between contacts with the two surfaces.
     Chord,
     /// Curvature-continuous (G2) with both surfaces, meeting them where a circular round of the
     /// radius would.
@@ -1539,6 +1539,9 @@ pub enum FeatureKind {
         /// radius varying along each edge.
         #[serde(default, skip_serializing_if = "FilletStyle::is_constant")]
         style: FilletStyle,
+        /// The section's contact order. Without a choice the legacy curvature type is G2 and the other types are G1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuity: Option<Continuity>,
         /// What to do when the radius is too large for the geometry around the edges.
         #[serde(default, skip_serializing_if = "FilletFit::is_exact")]
         fit: FilletFit,
@@ -4569,6 +4572,9 @@ pub enum FeatureKind {
         /// The round's cross-section: circular (the default), by chord, or curvature-continuous.
         #[serde(default, skip_serializing_if = "SurfaceFilletType::is_default")]
         section: SurfaceFilletType,
+        /// The section's contact order. Without a choice the legacy curvature type is G2 and the other types are G1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuity: Option<Continuity>,
     },
     /// A chamfer between two surface bodies (#769): as [`FeatureKind::SurfaceFillet`], the two
     /// surfaces cut each other where they meet and the seam between them is bevelled `distance`

@@ -14723,7 +14723,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
             }
             // Non-constant fillets restore their section and sizing controls.
-            if let FeatureKind::Fillet { style, .. } = &f.kind {
+            if let FeatureKind::Fillet { style, continuity, .. } = &f.kind {
+                if let Some(g) = continuity {
+                    d.extra.insert("continuity".into(), json!(g));
+                }
                 match style {
                     FilletStyle::Constant => {}
                     FilletStyle::Curvature => {

@@ -174,9 +174,7 @@ const FILLET_CURVATURE: usize = 3;
 /// curvature continuous round, which is Constant radius at Curvature (G2).
 const FILLET_SHOWN_TYPES: [usize; 5] = [0, 1, 2, 4, 5];
 
-/// The continuity levels of a constant round, as the active kernel builds them
-/// (`Construction::Fillet`): Tangent (G1), the circular round (the default, not sent), and
-/// Curvature (G2), `type: curvature`, in solidcore. `saved` stays shown.
+/// Section orders offered by the active kernel, keeping the design's saved value.
 fn fillet_levels(saved: usize) -> solidcraft_ui_intent::continuity::Levels {
     crate::dialogs_surface::offered_keeping(solidcraft_engine::kernel::Construction::Fillet, Some(saved))
 }
@@ -247,7 +245,7 @@ const FILLET_TURNS: [(&str, &str); 3] = [("ui.fillet_turn_auto", "auto"), ("ui.f
 /// and fit control whether turns apply. Inactive choices remain in the editor draft and are
 /// omitted at the command boundary.
 pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key: &str) -> bool {
-    let constant = extra.get("type").and_then(Value::as_str).is_none_or(|t| t == "constant");
+    let constant = !extra.contains_key("continuity") && extra.get("type").and_then(Value::as_str).is_none_or(|t| t == "constant");
     let exact = extra.get("fit").and_then(Value::as_str).is_none_or(|fit| fit == "exact");
     match key {
         "radius2" | "mid" | "smooth" => extra.get("type").and_then(Value::as_str) == Some("variable"),
@@ -1349,8 +1347,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let mut rtype = fillet_type(&d.extra);
             if !*chamfer {
                 let previous = rtype;
-                // The Type row lists the section types; how a constant round meets its faces,
-                // tangent (the circular round) or curvature continuous, is the Continuity row's.
+                // Keep the contact order when switching sizing methods.
+                let saved = d
+                    .extra
+                    .get("continuity")
+                    .and_then(Value::as_str)
+                    .and_then(Continuity::parse)
+                    .unwrap_or(if previous == FILLET_CURVATURE { Continuity::G2 } else { Continuity::G1 });
                 let labels = FILLET_SHOWN_TYPES.map(|k| FILLET_TYPES[k].0);
                 let mut shown = shown_fillet_type(rtype);
                 render(host, [Field::choice("fi_type", "Type", &mut shown, &labels).with_help(tr!("ui.fillet_types_tip"))]);
@@ -1358,13 +1361,18 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 if picked != shown_type_index(rtype) {
                     rtype = picked;
                 }
+                let mut level = saved.order();
+                let levels = fillet_levels(level);
+                let note = matches!(rtype, FILLET_CONSTANT | FILLET_CURVATURE).then(|| tr!("ui.fillet_continuity_curvature_note"));
+                let help = crate::dialogs_surface::continuity_help(levels, note);
+                solidcraft_ui_intent::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| render(host, [field]));
                 if matches!(rtype, FILLET_CONSTANT | FILLET_CURVATURE) {
-                    let mut level = if rtype == FILLET_CURVATURE { 2 } else { 1 };
-                    let note = tr!("ui.fillet_continuity_curvature_note");
-                    let levels = fillet_levels(level);
-                    let help = crate::dialogs_surface::continuity_help(levels, Some(note));
-                    solidcraft_ui_intent::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| render(host, [field]));
-                    rtype = if level >= 2 { FILLET_CURVATURE } else { FILLET_CONSTANT };
+                    rtype = if level == 2 { FILLET_CURVATURE } else { FILLET_CONSTANT };
+                }
+                if level > 1 && rtype != FILLET_CURVATURE {
+                    d.extra.insert("continuity".into(), json!(Continuity::from_order(level).unwrap_or(saved)));
+                } else {
+                    d.extra.remove("continuity");
                 }
                 if previous != rtype {
                     choose_fillet_type(&mut d.extra, rtype, radius);
@@ -1387,7 +1395,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             // A chamfer of two distances: the row the keyboard is in is the distance its arrow and
             // the canvas box follow.
             let mut editing = host.value_has_focus().then_some(0usize);
-            if !*chamfer && rtype == 0 {
+            if !*chamfer && rtype == 0 && !d.extra.contains_key("continuity") {
                 fillet_fit_rows(app, host, &mut d.extra);
                 enter |= fillet_corner_rows(host, &app.session, &mut d.extra, &d.inputs, radius, setback);
                 fillet_turn_row(host, &mut d.extra);
@@ -3851,12 +3859,24 @@ mod tests {
                 assert_eq!(p["knots"].as_array().unwrap().len(), 9);
                 assert!(p["start"].is_array());
             }
-            // The round's Continuity row goes with the constant round only (owner's decision of
-            // 2026-12-06): Constant radius at Tangent (G1) is the circular round, at Curvature (G2)
-            // `type: curvature`. Every other type chooses its section in Type alone.
-            let round = matches!(key, "constant" | "curvature");
-            assert_eq!(scenario::handle_at("dialog:Continuity").is_some(), round, "{label}");
+            assert!(scenario::handle_at("dialog:Continuity").is_some(), "{label}");
         }
+    }
+
+    #[test]
+    fn fillet_continuity_follows_the_size_across_types() {
+        let mut h = fillet_harness();
+        choose(&mut h, "Continuity", "Curvature change (G3)");
+        for i in [1, 2, 4, 5, 0] {
+            choose(&mut h, "Type", FILLET_TYPES[i].0);
+            let p = parameters(&h);
+            assert_eq!(p["continuity"], "g3", "{p}");
+            assert!(p.get("fit").is_none());
+        }
+        choose(&mut h, "Continuity", "Smooth curvature change (G4)");
+        assert_eq!(parameters(&h)["continuity"], "g4");
+        choose(&mut h, "Continuity", "Tangent (G1)");
+        assert!(parameters(&h).get("continuity").is_none());
     }
 
     #[test]
@@ -4326,8 +4346,7 @@ mod tests {
         crate::i18n::install();
         let shown_types: Vec<&str> = FILLET_SHOWN_TYPES.iter().map(|k| FILLET_TYPES[*k].0).collect();
         assert!(!shown_types.contains(&FILLET_TYPES[FILLET_CURVATURE].0), "{shown_types:?}");
-        // solidcore's levels (the default kernel): the round's and the corners' alike.
-        assert_eq!(fillet_levels(1).labels(), &["Tangent (G1)", "Curvature (G2)"]);
+        assert_eq!(fillet_levels(1).labels(), &["Tangent (G1)", "Curvature (G2)", "Curvature change (G3)", "Smooth curvature change (G4)"]);
         assert_eq!(fillet_corner_levels(1).labels(), &["Tangent (G1)", "Curvature (G2)"]);
         for (g, tip) in FILLET_CORNERS {
             assert!(solidcraft_ui_text::tr_by_id(tip).contains(g.code()), "the hover text keeps the code: {tip}");

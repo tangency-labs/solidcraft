@@ -48,6 +48,7 @@ pub use ops::chamfer_corner;
 pub use ops::chamfer_corner_scope;
 pub use ops::overflow;
 pub use ops::overflow_scope;
+pub use solidcore_ops::blend::SmoothOrder;
 
 /// Why an SMLib call failed.
 #[derive(Clone, Debug, PartialEq)]

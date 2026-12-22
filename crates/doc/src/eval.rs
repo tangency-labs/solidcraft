@@ -1609,6 +1609,7 @@ fn law_by_law(
     start: Vec3,
     law: &kernel::RadiusSpline,
     tangent_chain: bool,
+    continuity: Option<kernel::Continuity>,
     warning: &mut Option<String>,
 ) -> Result<(kernel::Body, Traced)> {
     let mut picks = Vec::with_capacity(edges.len());
@@ -1629,14 +1630,21 @@ fn law_by_law(
         if picked.iter().any(|e| taken.contains(e)) {
             continue;
         }
-        let chained =
-            if along { Some(kernel::fillet_variable_spline_chain(&b.body, &kernel::tangent_chain(&b.body, &[p])?, start, law)) } else { None };
+        let chained = if let Some(g) = continuity {
+            let path = if along { kernel::tangent_chain(&b.body, &[p])? } else { vec![p] };
+            Some(kernel::fillet_smooth_law(&b.body, &path, start, law, g))
+        } else if along {
+            Some(kernel::fillet_variable_spline_chain(&b.body, &kernel::tangent_chain(&b.body, &[p])?, start, law))
+        } else {
+            None
+        };
         let made = match chained {
             Some(Ok(made)) => {
                 taken.extend(chain);
                 made
             }
-            Some(Err(e @ kernel::KernelError::Internal(_))) => return Err(e.into()),
+            // The single-edge fallback builds a circular section, so it cannot honour a higher order.
+            Some(Err(e)) if continuity.is_some() || matches!(e, kernel::KernelError::Internal(_)) => return Err(e.into()),
             Some(Err(e)) => {
                 let made = kernel::fillet_variable_spline(&b.body, p, start, law)?;
                 append_warning(
@@ -18908,8 +18916,11 @@ fn blend_body(
 ) -> Result<(Traced, Option<Vec<f64>>, Tapered)> {
     // Each edge at its own radius, in one blend (checked by the caller: constant, exact, rolling,
     // mitred, the picked edges alone).
-    if let (FeatureKind::Fillet { turn, .. }, Some(each)) = (&f.kind, each) {
-        let nb = kernel::fillet_each(&mb.body, edges, each, turn.kernel())?;
+    if let (FeatureKind::Fillet { turn, continuity, .. }, Some(each)) = (&f.kind, each) {
+        let nb = match continuity {
+            Some(g) => kernel::fillet_smooth(&mb.body, edges, each, false, *g)?,
+            None => kernel::fillet_each(&mb.body, edges, each, turn.kernel())?,
+        };
         return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), None, Vec::new()));
     }
     let (nb, from, used, tapered) = blend_raw(vals, f, mb, edges, r, warning)?;
@@ -18939,6 +18950,10 @@ fn blend_raw(
     };
     let input = mb.traced();
     let (mut used, mut tapered) = (None, Vec::new());
+    let continuity = match &f.kind {
+        FeatureKind::Fillet { continuity, .. } => *continuity,
+        _ => None,
+    };
     // The blended body, and the lineage of what the last blend started from.
     let (nb, from) = match &f.kind {
         FeatureKind::Fillet { style: crate::FilletStyle::TwoDistance { distance2, flip }, fit, corner, setbacks, .. } => {
@@ -18946,7 +18961,19 @@ fn blend_raw(
                 return Err(DocError::Invalid("a two-distance fillet takes exact fit and no corner setbacks".into()));
             }
             let d2 = val(vals, distance2, Kind::Length)?;
-            (kernel::fillet_two_distances(&mb.body, edges, [r, d2], *flip)?, input)
+            let made = match continuity {
+                Some(g) => kernel::fillet_smooth_distances(&mb.body, edges, [r, d2], *flip, g)?,
+                None => kernel::fillet_two_distances(&mb.body, edges, [r, d2], *flip)?,
+            };
+            (made, input)
+        }
+        FeatureKind::Fillet {
+            style: style @ (crate::FilletStyle::Constant | crate::FilletStyle::Chord | crate::FilletStyle::Curvature),
+            continuity: Some(g),
+            ..
+        } => {
+            let chord = matches!(style, crate::FilletStyle::Chord);
+            (kernel::fillet_smooth(&mb.body, edges, &vec![r; edges.len()], chord, *g)?, input)
         }
         // A curvature-continuous fillet's corners are G2 patches, whatever `corner` says: SMLib's
         // own corner patch is only tangent to its rounds.
@@ -18976,7 +19003,7 @@ fn blend_raw(
                 pts.push((*t, val(vals, e, Kind::Length)?));
             }
             let law = kernel::RadiusSpline::of_points(&pts, *smooth)?;
-            law_by_law(input, edges, start.0, &law, *tangent_chain, warning)?
+            law_by_law(input, edges, start.0, &law, *tangent_chain, continuity, warning)?
         }
         FeatureKind::Fillet { style: crate::FilletStyle::Spline { start, knots, radii }, tangent_chain, .. } => {
             let mut values = vec![r];
@@ -18984,7 +19011,7 @@ fn blend_raw(
                 values.push(val(vals, e, Kind::Length)?);
             }
             let law = crate::FilletStyle::spline(knots, values);
-            law_by_law(input, edges, start.0, &law, *tangent_chain, warning)?
+            law_by_law(input, edges, start.0, &law, *tangent_chain, continuity, warning)?
         }
         FeatureKind::Fillet { fit: crate::FilletFit::Taper, .. } => {
             let (b, tapers) = kernel::fillet_tapered(&mb.body, edges, r)?;
@@ -36345,6 +36372,11 @@ fn eval_feature_kind(
         }
         FeatureKind::Fillet { edges, radius, body, .. } | FeatureKind::Chamfer { edges, distance: radius, body, .. } => {
             let r = val(vals, radius, Kind::Length)?;
+            if let FeatureKind::Fillet { continuity: Some(_), fit, corner, setbacks, turn, .. } = &f.kind
+                && (!fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || matches!(turn, crate::FilletTurn::Swept))
+            {
+                return Err(DocError::Invalid("a smooth section needs exact fit without a swept turn or a separate corner patch".into()));
+            }
             // A G2 corner is built by the corner construction alone, for a constant radius: any
             // other style (or a fitted radius) has no corner patch to repeat.
             if let FeatureKind::Fillet { corner: crate::FilletCorner::G2, style, fit, .. } = &f.kind
@@ -39790,6 +39822,7 @@ mod chain_tests {
         .unwrap();
         doc.add_feature(
             FeatureKind::Fillet {
+                continuity: None,
                 faces: Vec::new(),
                 edges: vec![crate::Position(Vec3::new(20.0, 0.0, 20.0))],
                 radius: "4".into(),
@@ -39868,6 +39901,7 @@ mod chain_tests {
 
     fn fillet(at: Vec3, radius: &str, tangent_chain: bool) -> FeatureKind {
         FeatureKind::Fillet {
+            continuity: None,
             faces: Vec::new(),
             edges: vec![crate::Position(at)],
             radius: radius.into(),
@@ -40750,6 +40784,7 @@ mod named_face_lookup_tests {
             ModelState { bodies: vec![ModelBody::new("Block".into(), rounded, 1), ModelBody::new("Other".into(), other, 2)], ..Default::default() };
         let mut doc = Document::new("t");
         let kind = FeatureKind::Fillet {
+            continuity: None,
             faces: Vec::new(),
             edges: vec![crate::Position(edge)],
             radius: "1".into(),

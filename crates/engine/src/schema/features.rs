@@ -1427,6 +1427,9 @@ fn fillet_selection(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = fillet_selection)]
 pub struct FilletParams {
+    /// How the section meets both faces, independent of how its size is specified.
+    #[serde(default)]
+    pub continuity: Option<super::types::FilletContinuityParam>,
     /// Faces whose boundary edges are found again on replay.
     #[serde(default)]
     pub faces: Option<FaceRefs>,

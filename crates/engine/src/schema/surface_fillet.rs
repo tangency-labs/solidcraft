@@ -58,6 +58,9 @@ fn body<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceFilletParams {
+    /// How the section meets both faces, independent of how its size is specified.
+    #[serde(default)]
+    pub continuity: Option<super::types::FilletContinuityParam>,
     /// One of the two faces. Its body keeps the result with `trim` both or first (when it is a
     /// surface; with a solid here, the surface `b` keeps it).
     pub a: FilletFace,
