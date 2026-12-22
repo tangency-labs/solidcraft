@@ -2555,9 +2555,9 @@ fn walls_standing_apart_at_a_corner_of_the_plates_outline_convert_as_walls_furth
 /// the opening, the walls would both take the square at each corner: each corner is cut on its
 /// diagonal. The plate is slit along it, the rule's gap wide and 2 δ cos 45° wider, δ =
 /// ((R + T)^⅔ − R^⅔)^1.5 = 0.420389 how far the outside of a bend gets past the side it ends on
-/// (laid flat, BA − 2 R = 0.338318); each bend ends where the slit's side crosses it, a = 0.5 / √2
-/// + δ = 0.773942 from the corner, so the bends are 101.6 − 2 a = 100.052116 and 81.6 − 2 a =
-/// 80.052116 long; and each wall's end is cut at 45° from there, carried on across its bend, giving
+/// (laid flat, BA − 2 R = 0.338318); each bend ends where the slit's side crosses it, a =
+/// 0.5 / √2 + δ = 0.773942 from the corner, so the bends are 101.6 − 2 a = 100.052116 and
+/// 81.6 − 2 a = 80.052116 long; and each wall's end is cut at 45° from there, carried on across its bend, giving
 /// up 8 T (20 a + 20² / 2) = 1379.065 mm³, as the note says. One shell. Laid flat, each bend's zone
 /// is BA long where folded it is (π/2)(R + T/2) at mid-thickness: the flat is (π/2) T² (½ − K) of
 /// the bends' length less, 21.727263 mm³; it folds back as it was. Before, Convert refused the ring
