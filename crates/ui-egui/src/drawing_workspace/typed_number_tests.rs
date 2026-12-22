@@ -1,13 +1,14 @@
 //! Every number field of the drawing panels takes a decimal comma as well as a point, as a numeric
 //! keypad types either: they all read what is typed with [`crate::ui_kit::parse_number`] (#22084).
 
-use super::{detail, gdt, note, panels, parts_list, placement};
+use super::{detail, gdt, margins, note, panels, parts_list, placement};
 
 /// Each panel's file with what its fields read `typed` as.
 fn fields(typed: &str) -> Vec<(&'static str, Vec<(&'static str, Option<f64>)>)> {
     vec![
         ("detail.rs", detail::typed_numbers(typed)),
         ("gdt.rs", gdt::typed_numbers(typed)),
+        ("margins.rs", margins::typed_numbers(typed)),
         ("note.rs", note::typed_numbers(typed)),
         ("panels.rs", panels::typed_numbers(typed)),
         ("parts_list.rs", parts_list::typed_numbers(typed)),
@@ -44,8 +45,9 @@ fn every_drawing_number_field_is_in_the_list() {
         if !name.ends_with(".rs") || name.ends_with("_tests.rs") {
             continue;
         }
-        let source = std::fs::read_to_string(&path).unwrap();
-        let shipped = source.split("\n#[cfg(test)]\nmod ").next().unwrap().replace("\r\n", "\n");
+        // A checkout on Windows ends its lines in CRLF.
+        let source = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+        let shipped = source.split("\n#[cfg(test)]\nmod ").next().unwrap();
         for (at, line) in shipped.lines().enumerate() {
             let other = ["parse::<f64>", "parse::<f32>", ".parse()"].iter().any(|way| line.contains(way));
             assert!(!other, "{name}:{}: read a typed number with ui_kit::parse_number, which takes a decimal comma: {}", at + 1, line.trim());

@@ -760,10 +760,10 @@ fn tolerance_fields(tolerance: Option<&DimensionTolerance>, angle: bool, units: 
     ToleranceFields { choice, first, second }
 }
 
-/// A number typed in a tolerance field, with or without `suffix`, a minus or a hyphen for below 0.
+/// A number typed in a tolerance field, with a decimal point or comma and with or without `suffix`, a
+/// minus or a hyphen for below 0.
 fn tolerance_number(typed: &str, suffix: &str) -> Option<f64> {
-    let typed = typed.trim().trim_end_matches(suffix).trim().replace('\u{2212}', "-");
-    typed.parse::<f64>().ok().filter(|value| value.is_finite())
+    parse_number(typed.trim().trim_end_matches(suffix))
 }
 
 /// The `tolerance` `drawing.dimension.edit` takes for `fields`, in the drawing's units or degrees
@@ -1854,5 +1854,11 @@ pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
         Some(SheetSize::Custom { sides_mm: [short, long] }) => [Some(short), Some(long)],
         _ => [None, None],
     };
-    vec![("offset", offset_mm(typed)), ("sheet's short side", short), ("sheet's long side", long), ("picture resolution", picture_dpi(typed))]
+    vec![
+        ("offset", offset_mm(typed)),
+        ("sheet's short side", short),
+        ("sheet's long side", long),
+        ("picture resolution", picture_dpi(typed)),
+        ("tolerance", tolerance_number(typed, "mm")),
+    ]
 }
