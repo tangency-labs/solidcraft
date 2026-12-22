@@ -3906,11 +3906,13 @@ pub(super) fn follow_rebuilt_faces(s: &mut Session, old: &[(u64, &'static str)],
     }
 }
 
-/// Whether `rest`, what a component's name has behind its part's library name, is only what copies
-/// are numbered with (` (2)`, ` (2)(3)`) or nothing: the name is then as automatic as the library's.
-fn is_copy_number(rest: &str) -> bool {
-    let number = |n: &str| n.strip_suffix(')').is_some_and(|n| !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()));
-    rest.is_empty() || rest.trim_start().strip_prefix('(').is_some_and(|numbers| numbers.split('(').all(number))
+/// Whether `rest`, what a component's name has behind its part's library name `default`, is only what
+/// [`solidcraft_doc::copy_name`] numbers copies with (` (2)`, ` (2)(3)`) or nothing: the name is then
+/// as automatic as the library's.
+fn is_copy_number(default: &str, rest: &str) -> bool {
+    let number = |n: &str| n.strip_suffix(')').is_some_and(|n| n.parse::<u64>().is_ok_and(|i| i >= 2 && i.to_string() == n));
+    let open = if default.ends_with(')') { "(" } else { " (" };
+    rest.is_empty() || rest.strip_prefix(open).is_some_and(|numbers| numbers.split('(').all(number))
 }
 
 /// The name a resized part takes: the library's for the new size, with the number its copy had
@@ -3952,7 +3954,7 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let old_default = shape(&part.family, &part.size, part.length).ok().map(|old| named(&part.size, &old));
     let copy_number = match (&old_name, &old_default) {
-        (Some(name), Some(default)) => name.strip_prefix(default.as_str()).filter(|rest| is_copy_number(rest)),
+        (Some(name), Some(default)) => name.strip_prefix(default.as_str()).filter(|rest| is_copy_number(default, rest)),
         _ => None,
     };
     let follows = copy_number.is_some();
@@ -6267,6 +6269,7 @@ mod tests {
             ("Hex Bolt M6x35 (2) left", "Hex Bolt M6x35 (2) left"),
             ("Hex Bolt M6x350", "Hex Bolt M6x350"),
             ("Hex Bolt M6x35 (02)", "Hex Bolt M6x35 (02)"),
+            ("Hex Bolt M6x35(2)", "Hex Bolt M6x35(2)"),
             ("Hinge bolt (2)", "Hinge bolt (2)"),
         ] {
             run(&mut s, "component.rename", json!({"component": copy, "name": name}));
