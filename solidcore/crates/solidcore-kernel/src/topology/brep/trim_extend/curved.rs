@@ -891,8 +891,6 @@ fn on_neighbour(
     let far = c.far(k)?;
     let lean = c.carried.dot(c.out).abs();
     let reach = REACH * (distance / lean).min(distance + (far - c.at).length());
-    // the continuation, if the surface goes on past the moved edge's end
-    let on = native_failure(geodesic(k, s, dom, tip.end, tip.away, reach, tol))?;
     // each meeting: the point, its parameter on the neighbour, on the moved edge (none on the
     // continuation) and on the continuation
     let mut met: Vec<(Point3, f64, Option<f64>, f64)> = Vec::new();
@@ -905,9 +903,17 @@ fn on_neighbour(
         None,
         SolverOperation::Minimize,
     )?;
-    if dropped.success && dropped.distance <= tol {
+    let at_end = dropped.success && dropped.distance <= tol;
+    if at_end {
         met.push((tip.end, dropped.parameter, Some(tip.t), 0.0));
     }
+    // the continuation, if the surface goes on past the moved edge's end; one the integration
+    // does not settle is a failure to say, not a surface that ends, unless the neighbour runs
+    // through the end itself
+    let on = match geodesic(k, s, dom, tip.end, tip.away, reach, tol) {
+        Err(e @ SolidError::NotConverged { .. }) if !at_end => return Err(e),
+        found => native_failure(found)?,
+    };
     for (p, t, on_neighbour) in crossings(k, &u.curve, tip.moved, c.at, tol)? {
         met.push((p, on_neighbour, Some(t), 0.0));
     }
@@ -918,25 +924,42 @@ fn on_neighbour(
             }
         }
     }
-    let corner = c.parameter();
-    let first = met
-        .into_iter()
-        .min_by(|a, b| (a.1 - corner).abs().total_cmp(&(b.1 - corner).abs()));
-    let Some((p, on_neighbour, t, past)) = first else {
+    if met.is_empty() {
         return Err(too_long(ExtendRefusal::CrossesOutline));
-    };
-    // the intersector meets curves up to a thousandth apart: held to the tolerance on both
-    let there = match (t, &on) {
-        (Some(t), _) => tip.moved.evaluate_point(k, t)?,
-        (None, Some(on)) => on.evaluate_point(k, past)?,
-        (None, None) => return Err(never()),
-    };
-    if (there - p).length() > tol || (u.curve.evaluate_point(k, on_neighbour)? - p).length() > tol {
+    }
+    // the intersector meets curves up to a thousandth apart (a neighbour passing just beyond the
+    // moved edge's end): a meeting is one within the tolerance of both
+    let mut on_both = Vec::new();
+    for (p, on_neighbour, t, past) in met {
+        let there = match (t, &on) {
+            (Some(t), _) => tip.moved.evaluate_point(k, t)?,
+            (None, Some(on)) => on.evaluate_point(k, past)?,
+            (None, None) => continue,
+        };
+        let here = u.curve.evaluate_point(k, on_neighbour)?;
+        if (there - p).length() <= tol && (here - p).length() <= tol {
+            on_both.push((p, on_neighbour, t, past));
+        }
+    }
+    let corner = c.parameter();
+    let first = on_both
+        .iter()
+        .min_by(|a, b| (a.1 - corner).abs().total_cmp(&(b.1 - corner).abs()))
+        .map(|m| m.0);
+    // a continuation that winds round the surface meets the neighbour there on every turn: the
+    // first of them
+    let first = first.and_then(|p| {
+        on_both
+            .into_iter()
+            .filter(|m| (m.0 - p).length() <= tol)
+            .min_by(|a, b| a.3.total_cmp(&b.3))
+    });
+    let Some((p, on_neighbour, t, past)) = first else {
         return Err(SolidError::NotConverged {
             operation: OP,
             iterations: 0,
         });
-    }
+    };
     let (point, side) = if (p - far).length() <= tol {
         (far, ends::Side::Gone)
     } else {

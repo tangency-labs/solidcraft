@@ -374,24 +374,25 @@ fn a_curved_side_between_rounded_corners_ends_square() {
     }
 }
 
-/// A step's edge, `h` = 0 from `s` = 0 to 10, beside a wall that runs down from (0, 0) to
-/// (`foot`, -6) and on to the left along `h` = -6, the sheet over both.
-fn stepped(on: &On, foot: f64) -> Vec<Curve> {
-    let z = (on.at)(0.0, 0.0).z;
+/// A step's edge, `h` = 0 from `s` = `corner` to 10, beside a wall that runs down from its start to
+/// (`foot`, -`depth`) and on to the left along `h` = -`depth`, the sheet over both.
+fn stepped(on: &On, corner: f64, foot: f64, depth: f64) -> Vec<Curve> {
+    let p = (on.at)(0.0, 0.0);
     vec![
-        circle(20.0, z - 6.0, -10.0, foot),
-        on.line([foot, -6.0], [0.0, 0.0]),
-        circle(20.0, z, 0.0, 10.0),
+        on.line([-10.0, -depth], [foot, -depth]),
+        on.line([foot, -depth], [corner, 0.0]),
+        circle(p.y, p.z, corner, 10.0),
         on.line([10.0, 0.0], [10.0, 8.0]),
         on.line([10.0, 8.0], [-10.0, 8.0]),
-        on.line([-10.0, 8.0], [-10.0, -6.0]),
+        on.line([-10.0, 8.0], [-10.0, -depth]),
     ]
 }
 
 /// At an inside corner the step's edge moved down 2 ends on the wall, cut back to there: straight
 /// below the corner, 1 past the moved edge's own end where the wall leans away (it runs on to it by
 /// one more edge) or 1 inside it where the wall leans under: 20, 21 and 19 more, the wall leaning
-/// 1 in 2. 6 down the straight wall is gone, 60 more; 7 down is past it.
+/// 1 in 2. A wall only 0.0005 past the end there, nearer than the intersector tells apart, is met
+/// the same way: 20.0005 more. 6 down the straight wall is gone, 60 more; 7 down is past it.
 #[test]
 fn a_side_at_an_inside_corner_ends_on_its_neighbour() {
     let mut k = Kernel::default();
@@ -401,8 +402,9 @@ fn a_side_at_an_inside_corner_ends_on_its_neighbour() {
             (0.0, 20.0, [6, 0]),
             (-3.0, 21.0, [7, 1]),
             (3.0, 19.0, [6, 0]),
+            (-0.0015, 20.0005, [7, 1]),
         ] {
-            let (mut b, f) = on.face(&mut k, stepped(&on, foot));
+            let (mut b, f) = on.face(&mut k, stepped(&on, 0.0, foot, 6.0));
             let e = on.edge(&k, &b, 5.0, 0.0);
             let what = format!("{} {foot}", on.name);
             let mut out = extend_trim_on_surface(&mut k, &b, f, e, 2.0, Continuity::Natural)
@@ -410,7 +412,7 @@ fn a_side_at_an_inside_corner_ends_on_its_neighbour() {
             assert_grown(&k, &what, (&mut b, f), &mut out, gain, counts);
             on.assert_corners(&out.brep, &[[foot / 3.0, -2.0], [foot, -6.0], [10.0, -2.0]]);
         }
-        let (mut b, f) = on.face(&mut k, stepped(&on, 0.0));
+        let (mut b, f) = on.face(&mut k, stepped(&on, 0.0, 0.0, 6.0));
         let e = on.edge(&k, &b, 5.0, 0.0);
         let mut out = extend_trim_on_surface(&mut k, &b, f, e, 6.0, Continuity::Natural)
             .unwrap_or_else(|e| panic!("{}: {e:?}", on.name));
@@ -423,6 +425,33 @@ fn a_side_at_an_inside_corner_ends_on_its_neighbour() {
             })
         ));
     }
+}
+
+/// The same step, 3 deep, on the other surfaces, its wall a ruling or a meridian: moved 2 the strip
+/// is 10 long. On the cone, whose strip widens downwards, from a corner at `s` = 1 with the wall
+/// leaning away 0.1 a length: 9 long and, with R = 18 sqrt 5 the circle's distance from the apex,
+/// int_0^2 0.1 t (R + t) / R dt = 0.2 + 0.8 / (3 R) more beside it (the moved edge runs on 0.2
+/// straight on the unrolled cone, 0.2^3 / (6 R) from that).
+#[test]
+fn a_side_at_an_inside_corner_ends_on_its_neighbour_on_every_surface() {
+    let mut k = Kernel::default();
+    for on in [cone(&k, 1.0), sphere(&k), torus(&k, false), torus(&k, true)] {
+        let (mut b, f) = on.face(&mut k, stepped(&on, 0.0, 0.0, 3.0));
+        let e = on.edge(&k, &b, 5.0, 0.0);
+        let mut out = extend_trim_on_surface(&mut k, &b, f, e, 2.0, Continuity::Natural)
+            .unwrap_or_else(|e| panic!("{}: {e:?}", on.name));
+        let counts = if on.name == "cone" { [6, 0] } else { [7, 1] };
+        let gain = 10.0 * (on.strip)(2.0);
+        assert_grown(&k, on.name, (&mut b, f), &mut out, gain, counts);
+        on.assert_corners(&out.brep, &[[0.0, -2.0], [0.0, -3.0], [10.0, -2.0]]);
+    }
+    let on = cone(&k, 1.0);
+    let (mut b, f) = on.face(&mut k, stepped(&on, 1.0, 0.7, 3.0));
+    let e = on.edge(&k, &b, 5.0, 0.0);
+    let mut out = extend_trim_on_surface(&mut k, &b, f, e, 2.0, Continuity::Natural)
+        .unwrap_or_else(|e| panic!("a leaning wall: {e:?}"));
+    let gain = 9.0 * (on.strip)(2.0) + 0.2 + 0.8 / (54.0 * 5f64.sqrt());
+    assert_grown(&k, "a leaning wall", (&mut b, f), &mut out, gain, [7, 1]);
 }
 
 /// The step's inside corner filled at radius 4 about (4, -4): the edge from (4, 0) runs into the

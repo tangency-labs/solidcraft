@@ -791,7 +791,22 @@ pub(super) fn crosses(k: &Kernel, curves: &[(NewCurve, bool)], tol: f64) -> Resu
                 Err(e) => return searched(Err(e)),
             };
             if apart > 1 && apart + 1 != n {
-                return Ok(true);
+                let met = found.params1.iter().zip(&found.params2);
+                // either side of an added piece shorter than the intersector's thousandth, two
+                // curves that only come that near are not a crossing
+                if found.params1.is_empty() || !around_added(curves, i, j) {
+                    return Ok(true);
+                }
+                for (&on_a, &on_b) in met {
+                    let (p, q) = (
+                        a.curve.evaluate_point(k, on_a)?,
+                        b.curve.evaluate_point(k, on_b)?,
+                    );
+                    if (p - q).length() <= tol {
+                        return Ok(true);
+                    }
+                }
+                continue;
             }
             for (&on_a, &on_b) in found.params1.iter().zip(&found.params2) {
                 if meet_again(k, &a.curve, &b.curve, on_a, on_b, tol)? {
@@ -801,6 +816,18 @@ pub(super) fn crosses(k: &Kernel, curves: &[(NewCurve, bool)], tol: f64) -> Resu
         }
     }
     Ok(false)
+}
+
+/// Whether one added piece (not an old edge's curve) alone lies between the loop's curves `i`
+/// and `j`, either way round.
+fn around_added(curves: &[(NewCurve, bool)], i: usize, j: usize) -> bool {
+    let (low, high) = (i.min(j), i.max(j));
+    let inner = (high - low == 2).then_some(low + 1);
+    let outer = (high - low + 2 == curves.len()).then_some(if low == 0 { high + 1 } else { 0 });
+    [inner, outer]
+        .into_iter()
+        .flatten()
+        .any(|m| curves.get(m).is_some_and(|(c, _)| c.from.is_none()))
 }
 
 /// Whether `a` and `b`, which share a corner, meet away from it at their parameters `on_a` and

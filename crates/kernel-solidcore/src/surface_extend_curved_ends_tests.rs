@@ -36,6 +36,18 @@ fn rounded() -> Vec<Seg2> {
     ]
 }
 
+/// `x` −10…10 by `z` 10…30 with a step up to 16 over `x` 0…10, its inside corner at (0, 16).
+fn stepped() -> Vec<Seg2> {
+    vec![
+        line([-10.0, 10.0], [0.0, 10.0]),
+        line([0.0, 10.0], [0.0, 16.0]),
+        line([0.0, 16.0], [10.0, 16.0]),
+        line([10.0, 16.0], [10.0, 30.0]),
+        line([10.0, 30.0], [-10.0, 30.0]),
+        line([-10.0, 30.0], [-10.0, 10.0]),
+    ]
+}
+
 /// The point of the cylinder of radius 20 about z over (x, z).
 fn on_cylinder(x: f64, z: f64) -> Vec3 {
     Vec3::new(x, (400.0 - x * x).sqrt(), z)
@@ -113,41 +125,57 @@ fn two_sides_and_the_round_between_them_extend_together() {
 /// cut back to there: 2 · 20 asin(1 / 2) more, no side more.
 #[test]
 fn a_side_at_an_inside_corner_of_a_cylinder_extends() {
-    let sheet = cylinder(vec![
-        line([-10.0, 10.0], [0.0, 10.0]),
-        line([0.0, 10.0], [0.0, 16.0]),
-        line([0.0, 16.0], [10.0, 16.0]),
-        line([10.0, 16.0], [10.0, 30.0]),
-        line([10.0, 30.0], [-10.0, 30.0]),
-        line([-10.0, 30.0], [-10.0, 10.0]),
-    ]);
+    let sheet = cylinder(stepped());
     let out = extended(&sheet, &[on_cylinder(5.0, 16.0)], ExtendMode::Natural, ExtendLimit::Distance(2.0));
     assert_gained(&out, &sheet, 40.0 * 0.5_f64.det_asin());
     assert_eq!(out.edge_count(), 6);
 }
 
-/// A loft through the parabolas y = 20 − x² (0.01 + 0.0005 z) at z = 0, 20 and 40, which bend by
-/// no more than 0.05 over the sheet. Its side between two rounds moved 2 is 2 along the sheet from
-/// where it was, so no more than 2 from it in space and, along a curve bending that little, no
-/// less than 2 by 2³ · 0.05² / 24.
-#[test]
-fn a_side_between_rounded_corners_of_a_loft_extends() {
+/// The loft through the parabolas y = 20 − x² (0.01 + 0.0005 z) at z = 0, 20 and 40, which bend by
+/// no more than 0.05 over the sheet, and the point of it over (x, z).
+fn loft() -> (Body, impl Fn(f64, f64) -> Vec3) {
     let bend = |z: f64| 0.01 + 0.0005 * z;
-    let on = |x: f64, z: f64| Vec3::new(x, 20.0 - x * x * bend(z), z);
     let sections = [0.0, 20.0, 40.0].map(|z| {
         let (low, apex) = (20.0 - 400.0 * bend(z), 20.0 + 400.0 * bend(z));
         let parabola = Seg2::Conic { a: Vec2::new(-20.0, low), apex: Vec2::new(0.0, apex), b: Vec2::new(20.0, low), w: 1.0 };
         (Plane::new(Vec3::new(0.0, 0.0, z), Vec3::X, Vec3::Y).unwrap(), vec![parabola])
     });
-    let sheet = cut(&crate::loft_sheet(&sections).unwrap(), rounded(), on(-3.0, 25.0));
+    (crate::loft_sheet(&sections).unwrap(), move |x, z| Vec3::new(x, 20.0 - x * x * bend(z), z))
+}
+
+/// Whether the edge of `out` nearest `at` is 2 from each of `old`, points of the edge it was moved
+/// from: 2 along the loft, so no more than 2 in space and, along a curve bending by no more than
+/// 0.05, no less than 2 by 2³ · 0.05² / 24.
+fn assert_moved_2(out: &Body, at: Vec3, old: &[Vec3]) {
+    let (moved, _) = out.nearest_edge(at, 1e-3).unwrap().unwrap();
+    for p in old {
+        let d = point_closest(*p, out, Members::Edges(&[moved])).unwrap().unwrap().distance;
+        assert!((2.0 - 9e-4..2.0 + 1e-5).contains(&d), "at {p:?}: {d}");
+    }
+}
+
+/// A loft's side between two rounds moves 2 along the sheet, and ends square.
+#[test]
+fn a_side_between_rounded_corners_of_a_loft_extends() {
+    let (whole, on) = loft();
+    let sheet = cut(&whole, rounded(), on(-3.0, 25.0));
     for mode in [ExtendMode::Natural, ExtendMode::Curvature] {
         let out = extended(&sheet, &[on(0.0, 10.0)], mode, ExtendLimit::Distance(2.0));
         assert_eq!(out.edge_count(), 8, "{mode:?}");
-        let (moved, _) = out.nearest_edge(on(0.0, 8.0), 1e-3).unwrap().unwrap();
-        for i in -3..=3 {
-            let old = on(2.0 * f64::from(i), 10.0);
-            let d = point_closest(old, &out, Members::Edges(&[moved])).unwrap().unwrap().distance;
-            assert!((2.0 - 9e-4..2.0 + 1e-5).contains(&d), "{mode:?} at {old:?}: {d}");
-        }
+        assert_moved_2(&out, on(0.0, 8.0), &[-6.0, -3.0, 0.0, 3.0, 6.0].map(|x| on(x, 10.0)));
+    }
+}
+
+/// A loft's step, its side moved 2 down along the wall over x = 0 (the loft is even about it, so
+/// the side's end moves along the wall itself). The check that the sheet doesn't run back through
+/// itself, which a spline sheet needs, splits off what was added along that wall too: it is made,
+/// so nothing is noted.
+#[test]
+fn a_side_at_an_inside_corner_of_a_loft_extends() {
+    let (whole, on) = loft();
+    let sheet = cut(&whole, stepped(), on(-3.0, 25.0));
+    for mode in [ExtendMode::Natural, ExtendMode::Curvature] {
+        let out = extended(&sheet, &[on(5.0, 16.0)], mode, ExtendLimit::Distance(2.0));
+        assert_moved_2(&out, on(5.0, 14.0), &[1.0, 3.0, 5.0, 7.0, 8.0].map(|x| on(x, 16.0)));
     }
 }
