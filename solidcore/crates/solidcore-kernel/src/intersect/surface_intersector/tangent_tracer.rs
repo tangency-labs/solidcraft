@@ -1711,6 +1711,79 @@ mod tests {
         (n, dirs)
     }
 
+    /// A spline strip over `[-1, 1]^2` of the given degree in x, straight in y, its control
+    /// heights over the Greville abscissae of `knots`: `z` is a function of x alone.
+    fn strip(p: usize, knots: &[f64], heights: &[f64]) -> Surface {
+        let net = heights
+            .iter()
+            .enumerate()
+            .map(|(i, &z)| {
+                let x =
+                    knots[i + 1..=i + p].iter().sum::<f64>() / f64::from(u32::try_from(p).unwrap());
+                vec![CPoint::new(x, -1.0, z, 1.0), CPoint::new(x, 1.0, z, 1.0)]
+            })
+            .collect();
+        let nurb = NurbSurface::new(net, p, 1, knots.to_vec(), vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// The tangential mode's probe where `strip` meets the plane `z = 0` at the origin, in
+    /// both orders of the pair.
+    fn probes_at_origin(strip: &Surface) -> [(i32, bool); 2] {
+        let k = Kernel::default();
+        let plane = plane_at(0.0, 0.0);
+        [
+            ([strip, &plane], [0.0, 0.5, 0.0, 0.0]),
+            ([&plane, strip], [0.0, 0.0, 0.0, 0.5]),
+        ]
+        .map(|(pair, mut x)| {
+            let doms = pair.map(|s| s.natural_uv_domain_with_nurb(&k).unwrap());
+            let tr = TangentTracer::new(pair, doms, 1e-6, 2.0);
+            let p = tr
+                .solve(
+                    &k,
+                    &mut x,
+                    SolveMode::Free,
+                    Vec3::ZERO,
+                    Vec3::ZERO,
+                    None,
+                    0.0,
+                )
+                .unwrap()
+                .expect("they meet at the origin");
+            (
+                tr.probe(&k, &p, &mut Vec::new()).unwrap(),
+                tr.higher_order.get(),
+            )
+        })
+    }
+
+    /// #36480: a cubic strip that lies in the plane for `|x| <= w / 2` (the four control
+    /// heights of that span are 0) and leaves it on both sides with equal curvature
+    /// coincides with it at the origin, also where that span is narrower than the probe's
+    /// largest radius (0.256): it was read as touching along a line. `z = x^4` and
+    /// `z = x^6` do touch along the line `x = 0` (#33606): two directions.
+    #[test]
+    fn a_strip_flat_over_one_span_is_coincident_and_a_quartic_touches_along_a_line() {
+        for w in [0.3, 0.1, 0.02, 0.008] {
+            let h = w / 2.0;
+            let knots = [-1.0, -1.0, -1.0, -1.0, -0.6, -h, h, 0.6, 1.0, 1.0, 1.0, 1.0];
+            for side in [1.0, -1.0] {
+                let flat = strip(3, &knots, &[1.0, 1.0, 0.0, 0.0, 0.0, 0.0, side, side]);
+                assert_eq!(probes_at_origin(&flat), [(-1, false); 2], "w {w}, {side}");
+            }
+        }
+        for p in [4, 6] {
+            let knots = [vec![-1.0; p + 1], vec![1.0; p + 1]].concat();
+            // the Bezier heights of x^p over [-1, 1], p even
+            let heights: Vec<f64> = (0..=p)
+                .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+                .collect();
+            let line = strip(p, &knots, &heights);
+            assert_eq!(probes_at_origin(&line), [(2, true); 2], "x^{p}");
+        }
+    }
+
     /// #35153: two coincident patches read as coincident at the probe's first radius, as on
     /// main. The second has a bare face owner, so its drops fail (`Unported`: the face's
     /// tolerance cannot be reached); the higher-order test's drops failing must keep main's
