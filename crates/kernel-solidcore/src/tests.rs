@@ -2343,19 +2343,25 @@ fn coplanar_curved_booleans() {
 /// cone was worked out of that band again, tilted 3e-9 rad, and the body's check refused a gap of
 /// 4.2e-5 at its edge. The cavity is the cylinder shrunk by t less the ring the chamfer grown by t
 /// leaves (Pappus); the solid is 127223843759914799987/18000000 π = 22204749606533.555 mm³.
+///
+/// #34135: the same part 100 m from the origin, at (100000, -200000, 50000), has the same volume.
+/// There the record's own cone was not proved on the band's form either, and the cone worked out
+/// of the band, tilted 8.4e-9 rad, left a gap of 1.18e-4 at its edges, which the check refused.
 #[test]
 fn shell_just_short_of_closing_a_rim_chamfer_builds() {
-    let c = cylinder(Vec3::ZERO, Vec3::Z, 20000.0, 30000.0).unwrap();
-    let rim = Vec3::new(12000.0, 16000.0, 30000.0);
-    let b = chamfer_sides(&c, &[rim], 3000.0, ChamferSide::Distance(4000.0), false).unwrap();
     let t = 5999.99;
-    let s = shell(&b, &[Vec3::ZERO], t).unwrap_or_else(|e| panic!("wall {t}: {e}"));
     let (a, h) = (3000.0 - t / 2.0, 4000.0 - 2.0 * t / 3.0);
     let ring = 2.0 * PI * (17000.0 - t / 2.0 + 2.0 * (20000.0 - t)) / 3.0 * (a * h / 2.0);
     let cavity = PI * (20000.0 - t) * (20000.0 - t) * (30000.0 - t) - ring;
     let want = 11772e9 * PI - cavity;
-    let v = measure(&s).unwrap().volume;
-    assert!(rel(v, want) < 1e-12, "{v} vs {want}");
+    for base in [Vec3::ZERO, Vec3::new(100000.0, -200000.0, 50000.0)] {
+        let c = cylinder(base, Vec3::Z, 20000.0, 30000.0).unwrap();
+        let rim = base + Vec3::new(12000.0, 16000.0, 30000.0);
+        let b = chamfer_sides(&c, &[rim], 3000.0, ChamferSide::Distance(4000.0), false).unwrap();
+        let s = shell(&b, &[base], t).unwrap_or_else(|e| panic!("wall {t} at {base:?}: {e}"));
+        let v = measure(&s).unwrap().volume;
+        assert!(rel(v, want) < 1e-12, "at {base:?}: {v} vs {want}");
+    }
 }
 
 /// #31382: a closed hollow whose sphere or torus faces show a short arc. A box's eight corners

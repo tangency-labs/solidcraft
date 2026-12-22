@@ -2300,8 +2300,11 @@ impl Line {
     }
 
     /// Scales (about the origin, per axis) and then rotates and moves the line
-    /// (`Transform`); point, unit vector and scale are rebuilt from the images of the
-    /// STEP points at 0 and 1, and an existing NURB is transformed.
+    /// (`Transform`): the point moves as a point, the unit vector and scale come from the
+    /// line's step moved as a vector, and an existing NURB is transformed. Not upstream
+    /// (tangency-labs/solidcraft#34135): upstream takes the difference of the moved STEP
+    /// points at 0 and 1, which far from the origin leaves the rounding of their coordinates
+    /// in the direction (1e-11 at 2e5), and a point at step `t` off by `t` times that.
     ///
     /// # Errors
     ///
@@ -2315,23 +2318,19 @@ impl Line {
             return Ok(());
         }
 
-        // Get Anal StartPoint and Line(1.0) point.
+        // the STEP point at 0 and the step from it to the point at 1
         let mut start = self.point;
-        let mut end = self.evaluate_step_point(1.0);
+        let mut step = self.scale * self.vector;
 
-        // scale the points
+        // scale them
         if let Some(s) = scale {
             start = start.multiply(s);
-            end = end.multiply(s);
+            step = step.multiply(s);
         }
 
-        // rotate and move the points
-        start = rotate_n_move.transform_point(start);
-        end = rotate_n_move.transform_point(end);
-
-        // reset the analytic parameters
-        self.point = start;
-        self.vector = end - start;
+        // rotate and move the point, rotate the step; reset the analytic parameters
+        self.point = rotate_n_move.transform_point(start);
+        self.vector = rotate_n_move.transform_vector(step);
         self.scale = self.vector.length();
         self.vector = self.vector.unitize_or_z();
 
@@ -3124,6 +3123,46 @@ mod tests {
         let n = l.reverse_parameterization(&Extent1d::from_min_max(3.0, 5.0));
         assert_eq!(n, Extent1d::from_min_max(3.0, 5.0));
         assert_eq!(l.line_vector(), Vec3::new(-1.0, 0.0, 0.0));
+    }
+
+    /// tangency-labs/solidcraft#34135: a move turns a line's direction and leaves its length,
+    /// however far the line is from the origin: a translation keeps both, and a quarter turn
+    /// about z takes `(-0.6 c, -0.6 s, 0.8)` to `(0.6 s, -0.6 c, 0.8)`. Read off the moved
+    /// points at 0 and 1, the direction was 1e-11 off here.
+    #[test]
+    fn a_move_far_from_the_origin_keeps_the_direction() {
+        let (c, s) = (det::cos(0.6131), det::sin(0.6131));
+        let far = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+        let dir = Vec3::new(-0.6 * c, -0.6 * s, 0.8);
+        let line = Line::infinite(far, 1.25 * dir, 3, false);
+
+        let mut along = Axis2Placement::IDENTITY;
+        along.translate(Vec3::new(1.7, -2.9, 3.3));
+        let mut turn = Axis2Placement::IDENTITY;
+        turn.rotate_about_axis_at_point(
+            std::f64::consts::FRAC_PI_2,
+            far + dir,
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        for (what, by, want) in [
+            ("translated", along, dir),
+            ("turned", turn, Vec3::new(0.6 * s, -0.6 * c, 0.8)),
+        ] {
+            let mut moved = line.copy();
+            moved.transform(&by, None).unwrap();
+            let off = (moved.line_vector() - want).length();
+            assert!(off < 1e-15, "{what}: direction {off:e} off");
+            let scale = (moved.line_scale() - 1.25).abs();
+            assert!(scale < 1e-15, "{what}: scale {scale:e} off");
+        }
+
+        // scaled as well: twice the length along the same direction
+        let mut moved = line.copy();
+        moved
+            .transform(&along, Some(Vec3::new(2.0, 2.0, 2.0)))
+            .unwrap();
+        assert!((moved.line_vector() - dir).length() < 1e-15);
+        assert!((moved.line_scale() - 2.5).abs() < 1e-15);
     }
 
     #[test]
