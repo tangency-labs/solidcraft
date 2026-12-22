@@ -83,6 +83,27 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 
+/// Why curve or point `id` of sketch `sketch`, picked in the model, cannot be deleted from there:
+/// a projected or linked one is its source's to change, and only a design's own sketch (not an
+/// annotation plane's) is edited from the model.
+fn own_geometry(s: &Session, sketch: u64, id: &str) -> std::result::Result<(), String> {
+    let Some(f) = s.doc.feature(sketch).filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })) else {
+        return Err("edit the source sketch to delete its geometry".into());
+    };
+    let Ok(sk) = sketch_store::read(&s.doc, sketch) else {
+        return Err("edit the source sketch to delete its geometry".into());
+    };
+    let linked = match (sk.curve_index(id), sk.point_index(id)) {
+        (Some(c), _) => sk.curves.get(c).is_some_and(|c| c.link.is_some()),
+        (None, Some(q)) => sk.points.get(q).is_some_and(|q| q.link.is_some()),
+        (None, None) => return Err(format!("`{id}` is no longer in sketch `{}`", f.name)),
+    };
+    if linked {
+        return Err(format!("`{id}` is projected into sketch `{}`: change it at its source", f.name));
+    }
+    Ok(())
+}
+
 /// Leaves out of the sketch `entities` a Delete sends each point that ends one of its curves and
 /// that a curve left out of them also uses: an end the two share. A box round two of three joined
 /// lines takes it with them, and deleting it would take the third line, which nobody picked
@@ -479,6 +500,9 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut entities = Vec::new();
     let mut ink = BTreeMap::<u64, Vec<String>>::new();
+    // Curves and points of a sketch that is not open, picked in the model (#24824): each goes from
+    // its own sketch, as Delete does inside it.
+    let mut elsewhere = BTreeMap::<u64, Vec<String>>::new();
     let mut features: Vec<u64> = Vec::new();
     let mut bodies: Vec<String> = Vec::new();
     let mut faces: Vec<(String, Vec<Vec3>)> = Vec::new();
@@ -590,7 +614,10 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             {
                 ink.entry(*sketch).or_default().push(id.clone());
             }
-            Sel::ExternalSketchCurve { .. } | Sel::ExternalSketchPoint { .. } => skip("edit the source sketch to delete its geometry".into()),
+            Sel::ExternalSketchCurve { sketch, id } | Sel::ExternalSketchPoint { sketch, id } => match own_geometry(s, *sketch, id) {
+                Ok(()) => elsewhere.entry(*sketch).or_default().push(id.clone()),
+                Err(why) => skip(why),
+            },
             Sel::Drawing { .. } => skip("a drawing's objects are deleted with the drawing open".into()),
         }
     }
@@ -638,6 +665,17 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             )?;
             done = true;
         }
+    }
+    for (sketch, mut ids) in elsewhere.into_iter().filter(|(sketch, _)| !features.contains(sketch)) {
+        if let Ok(sk) = sketch_store::read(&s.doc, sketch) {
+            keep_shared_ends(sk, &mut ids);
+        }
+        sub(
+            s,
+            "sketch.delete",
+            json!({ "sketch": sketch, "entities": ids, "preserve_projection_link": p.get("preserve_projection_link").cloned().unwrap_or(json!(false)) }),
+        )?;
+        done = true;
     }
     let mut emptied_ink_sketches = Vec::new();
     for (sketch, entities) in ink.into_iter().filter(|(sketch, _)| !features.contains(sketch)) {
@@ -2412,5 +2450,48 @@ mod tests {
 
     fn curves(s: &Session, sk: u64) -> Vec<String> {
         s.model.state().sketch(sk).unwrap().sketch.curves.iter().map(|c| c.id.clone()).collect()
+    }
+    /// #24824: a line of a sketch that is not open, picked in the model, goes from its sketch on
+    /// Delete, with no sketch opened, as one undo step; so does a point. With another sketch open
+    /// the line goes from its own sketch and the open one stays open. A projected curve is still
+    /// refused, saying why.
+    #[test]
+    fn a_sketch_line_picked_outside_its_sketch_is_deleted_from_it() {
+        let mut s = Session::default();
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}))["sketch"].as_u64().unwrap();
+        let lines = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10]]}));
+        let first = lines["curves"][0].as_str().unwrap().to_string();
+        let second = lines["curves"][1].as_str().unwrap().to_string();
+        let lone = run(&mut s, "sketch.point", json!({"point": [30, 30], "id": "lone"}));
+        assert!(lone.is_object());
+        run(&mut s, "sketch.finish", json!({}));
+        let curves = |s: &Session| s.doc.sketch(sk).unwrap().curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        let undo = s.undo.len();
+        let r = run(&mut s, "selection.delete", json!({"items": [{"type": "external_sketch_curve", "sketch": sk, "id": first}]}));
+        assert!(r["skipped"].as_array().is_none_or(Vec::is_empty), "{r}");
+        assert_eq!(curves(&s), vec![second.clone()], "the line went, its neighbour stayed");
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        assert!(s.active_sketch.is_none(), "no sketch was opened");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(curves(&s).len(), 2);
+        run(&mut s, "selection.delete", json!({"items": [{"type": "external_sketch_point", "sketch": sk, "id": "lone"}]}));
+        assert!(s.doc.sketch(sk).unwrap().points.iter().all(|q| q.id != "lone"));
+        // Another sketch open: the line goes from its own sketch, the open one stays open.
+        let other = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "T"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "selection.delete", json!({"items": [{"type": "external_sketch_curve", "sketch": sk, "id": second}]}));
+        assert_eq!(curves(&s), vec![first.clone()]);
+        assert_eq!(s.active_sketch, Some(other));
+        run(&mut s, "sketch.finish", json!({}));
+        // A curve projected into a sketch stays, and the refusal says why (the command's error,
+        // as nothing else was asked for).
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "B"}));
+        let p = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs": [{"edge": [52.5, 0, 0]}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let linked = |s: &Session| s.doc.sketch(p).unwrap().curves.iter().find(|c| c.link.is_some()).map(|c| c.id.clone());
+        let projected = linked(&s).expect("a projected edge");
+        let e = s.execute("selection.delete", &json!({"items": [{"type": "external_sketch_curve", "sketch": p, "id": projected}]}));
+        assert!(e.as_ref().is_err_and(|e| e.to_string().contains("projected")), "{e:?}");
+        assert_eq!(linked(&s), Some(projected), "the projected edge stays");
     }
 }
