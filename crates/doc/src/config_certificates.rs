@@ -1286,7 +1286,7 @@ mod tests {
         doc.appearances.faces.push(crate::appearance::FaceLook {
             body: "Block".into(),
             point: Vec3::new(5.0, 5.0, 10.0),
-            look: crate::appearance::Look { name: "Red".into(), color: [255, 0, 0], opacity: 1.0, pbr: None },
+            look: crate::appearance::Look { name: "Red".into(), color: [255, 0, 0], opacity: 1.0, pbr: None, origin: None },
             name: Some("F1:+z".into()),
             strict_name: false,
             certificate: Some(FaceCertificate::Box { axis: 2, high: true }),
