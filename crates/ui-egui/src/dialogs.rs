@@ -278,8 +278,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             // A new plane starts with it on (#6180), see `start`.
             through_axis: bool = false => *through_axis,
         } => json!({"angle": angle, "direction_only": direction_only});
-        // With a reference plane, the plane touches where the face turns towards it (#8822).
-        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), ("Reference plane", PLANES | PLANAR_FACES, false)],
+        // With a reference plane, the plane touches where the face turns towards it (#8822); with
+        // a point, where the point is, following it round a smooth side (#26900).
+        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), ("Reference plane", PLANES | PLANAR_FACES, false), ("At point", selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS, false)],
             FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { angle, .. } }) {
             angle: String = "0 deg".into() => angle.as_ref().map_or_else(|| "0 deg".to_string(), ToString::to_string),
         } => json!({"angle": angle});
@@ -2571,7 +2572,7 @@ impl Dialog {
     /// Cylinder's Reference 2 is hidden while Reference 1 is a circle, so another face click
     /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
     /// either, so the Face pick stays active. Align's Bodies is optional too (what the From pick
-    /// is on moves): it is not visited. A Joint side's snap between two faces is optional
+    /// is on moves): it is not visited, nor is a Tangent Plane's At point. A Joint side's snap between two faces is optional
     /// too, so a face pick goes on to the next face, not to the snap (#29708).
     fn advance(&mut self) {
         let count = self.visible_input_count();
@@ -2579,6 +2580,7 @@ impl Dialog {
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
                 || (index == 0 && matches!(self.kind, Kind::Align { .. }))
+                || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
                 || crate::hole_refs::hidden_input(self, index)
@@ -5911,6 +5913,9 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
             1 => Some("through"),
             _ => None,
         };
+    }
+    if matches!(d.kind, Kind::TangentPlane { .. }) && index == 2 {
+        return Some("point");
     }
     // An edited Plane at Angle's saved fixed plane goes once another Plane is picked (#29494).
     if matches!(d.kind, Kind::AnglePlane { .. }) && index == 0 {
@@ -11881,11 +11886,18 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::TangentPlane { .. } => {
             need(0, "a curved face")?;
             let face = construct_ref(app, sels(d, 0).first().ok_or("pick a curved face")?)?;
-            match sels(d, 1).first() {
-                Some(reference) => ("construct.plane.tangent", json!({"face": face, "reference": plane_arg(app, Some(reference))?})),
+            let mut p = match sels(d, 1).first() {
+                Some(reference) => json!({"face": face, "reference": plane_arg(app, Some(reference))?}),
                 // A null `angle` keeps the descriptor's angle out: it turns the plane from a reference.
-                None => ("construct.plane.tangent", json!({"face": face, "angle": null})),
+                None => json!({"face": face, "angle": null}),
+            };
+            // A reopened plane keeps its saved point until another is picked.
+            match (d.extra.get("point"), sels(d, 2).first()) {
+                (Some(saved), _) => p["point"] = saved.clone(),
+                (None, Some(at)) => p["point"] = construct_ref(app, at)?,
+                (None, None) => {}
             }
+            ("construct.plane.tangent", p)
         }
         Kind::AnglePlane { direction_only, through_axis, .. } => {
             // With no plane picked, a body edge as the axis is enough: the command measures the
@@ -16035,6 +16047,21 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = reference.as_deref().and_then(|r| geo_sel(s, r)).into_iter().collect();
             }
+            // The saved point, placed in the world as the command reads it, is what is sent until
+            // another is picked; its pick shows it. What is selected fills none in.
+            if let Some(inp) = d.inputs.get_mut(2) {
+                inp.items.clear();
+            }
+            let mut world = f.kind.clone();
+            world.transform_geometry(&feature_frame(s, f.component));
+            if let FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { point: Some(point), .. } } = &world
+                && let Ok(saved) = serde_json::to_value(point)
+                && let Some(inp) = d.inputs.get_mut(2)
+            {
+                let _world = WorldRefill::start();
+                inp.items = vec![point_pick(s, point)];
+                d.extra.insert("point".into(), saved);
+            }
             d
         }
         FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a, b, .. } } => {
@@ -17020,7 +17047,7 @@ mod refused_ok_tests {
         assert!(shown(&mut harness).is_none(), "correcting Corner 2 restores the actual preview");
         assert_eq!(harness.app.preview.flange_faces.len(), 2);
         assert!(crate::scenario::rect_of(&format!("dialog:status:{error}")).is_none());
-        steps(&mut harness, &[json!({"click": {"handle": "dialog:ui.surface_corner_type:Butt"}})]);
+        steps(&mut harness, &[json!({"click": {"handle": "dialog:ui.surface_corner_type:Rip"}})]);
         assert!(shown(&mut harness).is_none());
         let butt = commands(&harness);
         assert_eq!(butt[0].1["corners"][0]["kind"], "butt");
@@ -18531,7 +18558,7 @@ mod construct_ask_tests {
         h.step(&json!({"start": "construct.plane.tangent"})).unwrap();
         h.frames(2);
         let d = h.app.dialog.as_mut().expect("the dialog opens");
-        assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Face", "Reference plane"]);
+        assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Face", "Reference plane", "At point"]);
         d.inputs[1].items = vec![Sel::Plane { name: "XZ".into(), feature: None }];
         if let Kind::TangentPlane { angle } = &mut d.kind {
             *angle = "30 deg".into();
@@ -18548,6 +18575,59 @@ mod construct_ask_tests {
         assert!(matches!(&reopened.kind, Kind::TangentPlane { angle } if angle == "30 deg"), "{:?}", reopened.kind);
         assert_eq!(reopened.inputs[1].items, vec![Sel::Plane { name: "XZ".into(), feature: None }]);
         assert_eq!(reopened.inputs[0].items.len(), 1, "the face is picked again");
+    }
+
+    /// #26900: a construction point in At point places the tangent plane where the point is, and
+    /// editing the plane brings the point back, still sent as it was saved.
+    #[test]
+    fn tangent_plane_touches_at_a_construction_point() {
+        let mut h = Harness::new();
+        cylinder(&mut h);
+        // The top rim, picked away from the seam's vertex at +X.
+        h.app.run("construct.point.along_path", json!({"path": {"edge": [0, 10, 20]}, "t": 0.25, "name": "P"})).unwrap();
+        let points = solidcraft_engine::view::construction_points(&h.app.session);
+        let (pid, p) = points.iter().find(|c| c.1 == "P").map(|c| (c.0, c.2)).expect("the point along the rim");
+        h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap(); // the outer cylindrical face
+        h.step(&json!({"start": "construct.plane.tangent"})).unwrap();
+        h.frames(2);
+        let d = h.app.dialog.as_mut().expect("the dialog opens");
+        d.inputs[2].items = vec![Sel::ConstructionPoint { name: "P".into(), feature: None }];
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "Create closes the dialog: {:?}", status_error(&h.app));
+        let planes = solidcraft_engine::view::construction_planes(&h.app.session);
+        let (id, _, pl) = planes.last().expect("the tangent plane is created");
+        // It touches the side where the point is, square to the radius there.
+        let n = Vec3::new(p.x, p.y, 0.0);
+        assert!(pl.normal().cross(n).len() < 1e-6 * n.len() && (p - pl.origin).dot(pl.normal()).abs() < 1e-6, "{p:?} {pl:?}");
+        assert!((p.z - 20.0).abs() < 1e-6 && Vec3::new(p.x - 10.0, p.y, 0.0).len() > 1.0, "on the rim, away from the face pick: {p:?}");
+        let reopened = for_feature(&h.app, *id, None).expect("the plane opens for editing");
+        assert_eq!(reopened.inputs[2].items, vec![Sel::ConstructionPoint { name: "P".into(), feature: Some(pid) }]);
+        assert!(reopened.extra.contains_key("point"), "the saved point is sent until another is picked");
+        // Another point picked there is sent in its place.
+        h.app.run("construct.point.along_path", json!({"path": {"edge": [0, 10, 20]}, "t": 0.5, "name": "Q"})).unwrap();
+        let mut reopened = for_feature(&h.app, *id, None).expect("the plane opens for editing");
+        reopened.active = 2;
+        reopened.pick(&h.app.session, Sel::ConstructionPoint { name: "Q".into(), feature: None });
+        let commands = preview_commands(&h.app, &reopened).expect("the edit forms a command");
+        assert!(commands[0].1.to_string().contains("\"Q\""), "{commands:?}");
+    }
+
+    /// #26900: At point is optional, so it takes no pick by itself: a reference plane picked keeps its
+    /// row active, and an edit of a plane without a point takes none from what is selected.
+    #[test]
+    fn tangent_plane_takes_a_point_only_when_asked() {
+        let mut h = Harness::new();
+        cylinder(&mut h);
+        h.app.run("construct.point.along_path", json!({"path": {"edge": [0, 10, 20]}, "t": 0.25, "name": "P"})).unwrap();
+        h.app.run("construct.plane.tangent", json!({"face": {"face": [10, 0, 10]}})).unwrap();
+        let id = solidcraft_engine::view::construction_planes(&h.app.session).last().expect("the tangent plane is created").0;
+        h.app.session.selection = vec![Sel::ConstructionPoint { name: "P".into(), feature: None }];
+        let mut d = for_feature(&h.app, id, None).expect("the plane opens for editing");
+        assert_eq!(d.inputs[2].items, vec![], "the plane has no point");
+        d.active = 1;
+        d.pick(&h.app.session, Sel::Plane { name: "XZ".into(), feature: None });
+        assert_eq!((d.inputs[1].items.len(), d.active), (1, 1), "another plane can replace the reference");
     }
 }
 

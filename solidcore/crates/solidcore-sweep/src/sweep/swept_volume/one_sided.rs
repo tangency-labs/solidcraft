@@ -587,7 +587,14 @@ pub fn one_sided<E>(
         return Err(unproved(Unproved::Trim(t.piece)));
     }
     for f in &fields {
-        // only where some piece reaches: every piece lies in the box of its trims
+        // the trims first: one past the patch's side by rounding belongs to a piece that need not
+        // reach the patch
+        for t in &trims {
+            if f.near(t.held) {
+                proof.along(f, t, [0.0, 1.0], 0, &mut locate)?;
+            }
+        }
+        // the patch itself only where some piece reaches: every piece lies in the box of its trims
         let [du, dv] = f.domain;
         let reaches = (0..pieces.len()).any(|i| {
             let held = trims
@@ -599,11 +606,6 @@ pub fn one_sided<E>(
         });
         if !reaches {
             continue;
-        }
-        for t in &trims {
-            if f.near(t.held) {
-                proof.along(f, t, [0.0, 1.0], 0, &mut locate)?;
-            }
         }
         proof.boxed(f, [[0.0, 1.0]; 2], 0, &mut locate)?;
         // the sides that are inside the surface's domain, or poles; and their ends
@@ -749,6 +751,9 @@ mod tests {
         assert!(prove([0.6, 1.0]).is_ok());
         // a side of the surface missed by rounding is still that side
         assert!(prove([0.6, 1.0 + 1e-12]).is_ok());
+        // a piece wholly past the side, by rounding: its trims are looked at all the same
+        let sliver = prove([1.0 + 1e-12, 1.0 + 5e-10]);
+        assert!(!matches!(sliver, Ok(0)), "{sliver:?}");
         for u in [[0.6, 3.0], [2.0, 3.0]] {
             let r = prove(u);
             assert!(
