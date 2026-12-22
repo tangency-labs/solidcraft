@@ -4313,7 +4313,7 @@ mod tests {
                 tangent_chain: true,
                 edge_radii: Vec::new(),
                 overflow: solidcraft_doc::FilletOverflow::RollPast,
-                saved_radii: None,
+                saved_radii: Vec::new(),
             },
             None,
         )
@@ -4627,7 +4627,7 @@ mod tests {
                 tangent_chain: true,
                 edge_radii: Vec::new(),
                 overflow: solidcraft_doc::FilletOverflow::RollPast,
-                saved_radii: None,
+                saved_radii: Vec::new(),
             },
             None,
         )

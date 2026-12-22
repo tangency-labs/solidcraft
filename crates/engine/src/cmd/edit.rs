@@ -3095,7 +3095,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     tangent_chain: *tangent_chain,
                     edge_radii: Vec::new(),
                     overflow: FilletOverflow::NEW,
-                    saved_radii: None,
+                    saved_radii: Vec::new(),
                 },
                 warnings,
             ))
@@ -4825,26 +4825,28 @@ fn keep_pick_clamped_for_the_same_picks(before: &Feature, after: &mut Feature) {
     }
 }
 
-/// A reduced fillet that keeps the radii an older version saved it with (`saved_radii`) keeps them
-/// through an edit or a redefine that leaves its edges, radius and fit as they were. One that
-/// changes any of those gets the largest radius that fits now. True where they were dropped.
+/// A reduced fillet that keeps the radii another version saved it with (`saved_radii`) keeps them
+/// through an edit or a redefine that leaves its radius, its fit and how many edges are picked as
+/// they were. Which edges the picks take is not compared here, since a window sends another point
+/// of the same edge: the rebuild uses the radii only where it rounds edges of the shape they were
+/// saved for ([`solidcraft_doc::SavedRadii`]). True where they were dropped.
 fn keep_saved_radii_for_the_same_round(s: &Session, before: &Feature, after: &mut Feature) -> bool {
-    let FeatureKind::Fillet { faces: f0, edges: e0, radius: r0, style: s0, fit: t0, turn: u0, tangent_chain: c0, saved_radii: Some(saved), .. } =
+    let FeatureKind::Fillet { faces: f0, edges: e0, radius: r0, style: s0, fit: t0, turn: u0, tangent_chain: c0, saved_radii: saved, .. } =
         &before.kind
     else {
         return false;
     };
+    if saved.is_empty() {
+        return false;
+    }
     let FeatureKind::Fillet { faces, edges, radius, style, fit, turn, tangent_chain, saved_radii, .. } = &mut after.kind else { return true };
-    let near = |a: cad_values::Vec3, b: cad_values::Vec3| a.dist(b) < 1e-6;
     // The radius by its value: `5` and `5 mm` ask for the same round.
     let length = |e: &str| super::features::built_length(s, e).ok();
     let same = faces.len() == f0.len()
-        && faces.iter().zip(f0).all(|(a, b)| near(a.0, b.0))
         && edges.len() == e0.len()
-        && edges.iter().zip(e0).all(|(a, b)| near(a.0, b.0))
         && (radius == r0 || length(radius).is_some_and(|r| length(r0) == Some(r)))
         && (&*style, &*fit, &*turn, &*tangent_chain) == (s0, t0, u0, c0);
-    *saved_radii = same.then(|| saved.clone());
+    *saved_radii = if same { saved.clone() } else { Vec::new() };
     !same
 }
 

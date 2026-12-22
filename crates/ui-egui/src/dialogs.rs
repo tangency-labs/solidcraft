@@ -18834,3 +18834,58 @@ mod fillet_chain_pick_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod saved_radii_window_tests {
+    use super::*;
+    use crate::scenario::Harness;
+
+    /// A pentagonal prism saved by SolidCraft 0.69.0, its uprights asked for 6.3 and reduced to
+    /// 6.229: OK in the Fillet window with nothing changed changes nothing, also after the prism
+    /// got lower, when the window sends other points of the same edges. Another radius drops the
+    /// saved size, and the window says so.
+    #[test]
+    fn ok_in_the_fillet_window_keeps_a_saved_reduced_round() {
+        for height in [None, Some(12), Some(40)] {
+            let mut h = Harness::new();
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../engine/src/tests/fixtures/reduced-prism-5-sides-asked-6.3-offset-top-0.69.0.sc");
+            h.app.run("doc.open", json!({"path": path})).unwrap();
+            if let Some(z) = height {
+                h.app.run("timeline.edit", json!({"feature": "Extrude1", "set": {"extent.distance": z}})).unwrap();
+            }
+            h.frames(3);
+            let volume = |h: &mut Harness| h.app.session.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+            let kept = |h: &Harness| match &h.app.session.doc.find_feature("R").unwrap().kind {
+                FeatureKind::Fillet { saved_radii, .. } => saved_radii.len(),
+                other => panic!("{other:?}"),
+            };
+            let before = volume(&mut h);
+            if height.is_none() {
+                assert!((before - 3901.2698).abs() < 1e-3, "{before}");
+            }
+            assert_eq!(kept(&h), 1);
+            let feature = h.app.session.doc.find_feature("R").unwrap().id;
+            h.app.edit_feature(feature);
+            h.frames(2);
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.frames(3);
+            assert!(h.app.dialog.is_none(), "{height:?}: closed");
+            assert!((volume(&mut h) - before).abs() < 1e-6, "{height:?}: {} vs {before}", volume(&mut h));
+            assert_eq!(kept(&h), 1, "{height:?}");
+        }
+    }
+
+    /// The note of an edit that drops the saved size is shown as the window's status.
+    #[test]
+    fn a_radius_changed_in_the_app_says_the_saved_size_is_gone() {
+        let mut h = Harness::new();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/strip-round-reduce-0.69.0.sc");
+        h.app.run("doc.open", json!({"path": path})).unwrap();
+        let f = serde_json::to_value(h.app.session.doc.find_feature("Strip round").unwrap()).unwrap();
+        let params = json!({"edges": f["edges"], "radius": "0.2", "fit": "reduce", "turn": f["turn"]});
+        h.app.run("timeline.redefine", json!({"feature": "Strip round", "command": "solid.fillet", "params": params})).unwrap();
+        let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(status.contains("the smaller radius it was saved with"), "{status}");
+    }
+}

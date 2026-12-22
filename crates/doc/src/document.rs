@@ -1554,11 +1554,12 @@ pub enum FeatureKind {
         /// ([`FilletOverflow::MISSING`], `format/v89/fillet-overflow.rs`).
         #[serde(default = "FilletOverflow::missing")]
         overflow: FilletOverflow,
-        /// The radii a fillet with `fit: reduce` was saved with by another version, which it keeps
-        /// ([`crate::SavedRadii`], `format/pending/fillet-saved-radii.rs`). `None` for a new
-        /// fillet and one an edit changed: those get the largest radius that fits now.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        saved_radii: Option<crate::SavedRadii>,
+        /// The radii a fillet with `fit: reduce` was saved with by another version, each with what
+        /// it rounded; it keeps them where it rounds the same ([`crate::SavedRadii`],
+        /// `format/pending/fillet-saved-radii.rs`). Empty for a new fillet and one whose radius,
+        /// fit or number of picks an edit changed: those get the largest radius that fits now.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        saved_radii: Vec<crate::SavedRadii>,
     },
     Chamfer {
         edges: Vec<Position>,

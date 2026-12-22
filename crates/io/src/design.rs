@@ -1172,16 +1172,16 @@ fn read_preview<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<DesignP
 /// This type does not turn untrusted cached data into editable geometry.
 pub struct DesignContainerReader<R: Read + Seek> {
     reader: PackageReader<R>,
-    /// The radii the reduced fillets of a model cache another build wrote used, by feature id,
-    /// once a cache was read: [`Self::read_document`] keeps them.
-    other_radii: Option<BTreeMap<u64, Vec<f64>>>,
+    /// The fitted rounds of a model cache another build wrote, once a cache's manifest was read:
+    /// [`Self::read_document`] keeps their radii.
+    other_rounds: Option<native_cache::OtherRounds>,
 }
 
 impl<'a> DesignContainerReader<Cursor<&'a [u8]>> {
     /// Inspect only bytes this process just wrote. Report the expanded opening limit separately so
     /// an oversized save can still inspect its cache and keep its provenance chain.
     pub fn from_written_bytes(bytes: &'a [u8]) -> Result<Self> {
-        Ok(Self { reader: PackageReader(Reader::with_open_limits(Cursor::new(bytes), WRITTEN_LIMITS, Some(LIMITS))?), other_radii: None })
+        Ok(Self { reader: PackageReader(Reader::with_open_limits(Cursor::new(bytes), WRITTEN_LIMITS, Some(LIMITS))?), other_rounds: None })
     }
 
     /// Whether the directory of the just-written container exceeds a part or total opening limit.
@@ -1193,7 +1193,7 @@ impl<'a> DesignContainerReader<Cursor<&'a [u8]>> {
 impl<R: Read + Seek> DesignContainerReader<R> {
     /// Open a container (not plain JSON), enforcing the same budgets as byte IO.
     pub fn new(source: R) -> Result<Self> {
-        Ok(Self { reader: PackageReader::new(source)?, other_radii: None })
+        Ok(Self { reader: PackageReader::new(source)?, other_rounds: None })
     }
 
     /// Optional display-only data. Corruption or incompatibility is a cache miss.
@@ -1270,12 +1270,13 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         }
         let signed = self.has_provenance();
         if !signed {
-            if self.other_radii.is_none() {
-                // The caller read no cache: only its manifest is read here, no body.
+            if self.other_rounds.is_none() {
+                // The caller read no cache: its manifest is read here.
                 let _ = self.manifest_before_document();
             }
-            if let Some(radii) = &self.other_radii {
-                doc.keep_saved_radii(radii);
+            if let Some(rounds) = self.other_rounds.take() {
+                // Only the bodies a reduced round was made on are read.
+                rounds.keep(&mut self.reader, doc);
                 return;
             }
         }
@@ -1293,8 +1294,8 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         }
     }
 
-    /// The model cache's manifest and how it stands, noting the radii of its reduced fillets when
-    /// another build wrote it ([`Self::read_document`]).
+    /// The model cache's manifest and how it stands, noting its fitted rounds when another
+    /// build wrote it ([`Self::read_document`]).
     fn manifest_before_document(&mut self) -> Option<(Value, CacheStanding)> {
         if !self.has_model_cache() {
             return None;
@@ -1303,8 +1304,7 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         // properties can exceed the metadata budget of a standalone preview.
         let document = self.reader.document(max_design()).ok()?;
         let (manifest, standing) = native_cache::read_manifest(&mut self.reader, &document).ok()?;
-        let records = manifest.get("model").filter(|_| native_cache::by_another_build(&manifest));
-        self.other_radii = Some(records.map(solidcraft_doc::saved_radii::radii_in_records).unwrap_or_default());
+        self.other_rounds = Some(native_cache::OtherRounds::of(&manifest));
         Some((manifest, standing))
     }
 
