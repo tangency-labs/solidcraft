@@ -1023,6 +1023,25 @@ fn brep_shells(k: &mut Kernel, brep: &Brep) -> Result<Vec<ShellId>> {
     crate::topology::brep::p1::shells(k, brep, None)
 }
 
+/// Whether `e` has exactly one distinct loop-edgeuse face (`edge::faces(b, e, None)?.len() == 1`)
+/// without allocating edgeuse or face vectors.
+fn edge_has_single_face(b: &Brep, e: EdgeId) -> Result<bool> {
+    let mut first: Option<FaceId> = None;
+    for &use_id in &b.edge(e)?.edgeuses {
+        if eu::is_loop_edgeuse(b, use_id)? {
+            let Some(face) = eu::face(b, use_id)? else {
+                continue;
+            };
+            match first {
+                None => first = Some(face),
+                Some(prev) if prev == face => {}
+                Some(_) => return Ok(false),
+            }
+        }
+    }
+    Ok(first.is_some())
+}
+
 /// Remove topological intersection edges and redundant vertices. `check_all_edges`
 /// defaults to true upstream; false checks only the intersection lists with live
 /// mates. In both modes the vertex list is the intersection list plus the deleted
@@ -1081,7 +1100,7 @@ pub fn boolean_post_process_with_notifications(
         // WR-602 (the fork's tangency-labs/smlib@cac11ea): an edge of the fillet's input,
         // or one between two of its faces, stays, unless one face lies on both its sides:
         // removing that slit merges no faces.
-        if relations.kept_edges.contains(&e) && edge::faces(brep, e, None)?.len() != 1 {
+        if relations.kept_edges.contains(&e) && !edge_has_single_face(brep, e)? {
             continue;
         }
         if !kept_faces.is_empty() {
@@ -1185,27 +1204,38 @@ pub fn boolean_post_process_with_notifications(
         // period may have taken in a face straddling the seam (`CoverCoincidentSurface`):
         // the merged face is the periodic face whose seam runs on through that part. Add
         // the missing piece of the seam, splitting the edges that cross it, as a face on a
-        // periodic surface has it.
-        let before_seam: BTreeSet<EdgeId> = face_edges(brep, keep)?.into_iter().collect();
-        crate::topology::face::p1::complete_merged_face_seam(
-            k,
-            brep,
-            notifications.as_deref_mut(),
-            keep,
-        )?;
-        // #26436: the seam the completion has just put in has the merged face on both its
-        // sides too, but it is the face's own seam, not an operand edge left inside it.
-        // Queued, it was removed again (the loop split, its orientation walked), the
-        // completion put a new one back, and that one was queued in its turn, without end.
-        for face_edge in face_edges(brep, keep)? {
-            if !before_seam.contains(&face_edge) && edge::faces(brep, face_edge, None)?.len() == 1 {
-                queued.insert(face_edge);
+        // periodic surface has it. A plane is never periodic, so `complete_merged_face_seam`
+        // is a no-op on planar faces.
+        let is_plane =
+            brep.face(keep)?.surface.as_ref().is_some_and(|s| {
+                matches!(s.kind(), crate::surface::surface::SurfaceKind::Plane(_))
+            });
+        if !is_plane {
+            let before_seam: BTreeSet<EdgeId> = face_edges(brep, keep)?.into_iter().collect();
+            crate::topology::face::p1::complete_merged_face_seam(
+                k,
+                brep,
+                notifications.as_deref_mut(),
+                keep,
+            )?;
+            // #26436: the seam the completion has just put in has the merged face on both its
+            // sides too, but it is the face's own seam, not an operand edge left inside it.
+            // Queued, it was removed again (the loop split, its orientation walked), the
+            // completion put a new one back, and that one was queued in its turn, without end.
+            for face_edge in face_edges(brep, keep)? {
+                if !before_seam.contains(&face_edge)
+                    && !queued.contains(&face_edge)
+                    && edge_has_single_face(brep, face_edge)?
+                {
+                    queued.insert(face_edge);
+                }
             }
         }
         // WR-304: an operand edge between two faces that are now one bounds the
         // merged face on both sides (a slit); check it by the same test.
         for face_edge in face_edges(brep, keep)? {
-            if edge::faces(brep, face_edge, None)?.len() == 1 && queued.insert(face_edge) {
+            if !queued.contains(&face_edge) && edge_has_single_face(brep, face_edge)? {
+                queued.insert(face_edge);
                 edges.push(face_edge);
                 left_inside_face.insert(face_edge);
             }

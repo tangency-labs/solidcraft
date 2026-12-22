@@ -3530,6 +3530,9 @@ fn a_docked_plugin_dialog_widens_for_its_longest_choice_beside_a_long_label() {
         h.app.plugin_menu.listed = vec![listed("cam", vec![form])];
         h.app.plugin_menu.loaded = true;
         open_entry(&mut h.app, 0, 0);
+        // The live preview asks for frames until its worker answers, in real time: how many are
+        // drawn at rest would depend on how fast the machine is.
+        h.app.plugin_menu.dialogs[0].preview = false;
         h.frames(6);
         let window = dialog_window_id(&h.app.plugin_menu.dialogs[0], false);
         let card = |h: &crate::scenario::Harness| h.ctx.memory(|m| m.area_rect(window)).expect("the dialog is drawn");
@@ -3549,6 +3552,7 @@ fn a_docked_plugin_dialog_widens_for_its_longest_choice_beside_a_long_label() {
     };
     for size in [[1600.0, 1000.0], [1280.0, 720.0], [640.0, 480.0], [420.0, 700.0]] {
         let (card, full, rest) = drawn(size, None, place);
+        assert!(rest <= 2, "{size:?}: no endless redraw without a label either: {rest} frames at rest");
         let (short_card, short_field, _) = drawn(size, Some("Safe height"), place);
         assert!((short_card - card).abs() < 0.5 && (short_field - full).abs() < 0.5, "{size:?}: a short label changes nothing: {short_card}, {card}");
         for label in ["Safe height above stock", "Safe height above the raw stock"] {
@@ -3600,6 +3604,9 @@ fn plugin_dialog_reopen_remembers_dragged_window_position() {
     h.app.plugin_menu.listed = vec![listed("gears", vec![entry("spur", "edit", json!([])), entry("hex", "edit", json!([]))])];
     h.app.plugin_menu.loaded = true;
     open_entry(&mut h.app, 0, 0);
+    // No preview: its answer (a refusal, the test's package has no folder) puts a status row over
+    // the fields on whichever frame it lands, on a loaded machine under the click on Cancel.
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
     h.frames(4);
     let dialog = h.app.plugin_menu.dialog().unwrap();
     let (first_serial, first_id) = (dialog.id, dialog_window_id(dialog, true));
@@ -4708,6 +4715,80 @@ mod native {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// What a docked panel's event sends to [`run_panel`].
+    fn panel_call(event: &str, path: &str, value: Value) -> Value {
+        let event = json!({"panel": "setup", "event": event, "path": path, "row": null, "value": value});
+        json!({"approval": "reviewed", "params": event, "ui_event": event})
+    }
+
+    /// The waiting panel runs in the order they run: the event's path and its value.
+    fn waiting_panel_calls(h: &crate::scenario::Harness) -> Vec<(String, Value)> {
+        let event = |r: &solidcraft_control::ControlRequest| r.params["params"]["params"].clone();
+        h.app.control_held.iter().map(|r| (event(r)["path"].as_str().unwrap().to_owned(), event(r)["value"].clone())).collect()
+    }
+
+    /// #33497: while a change of a panel's field waits its turn, a newer change of that field
+    /// replaces it, so quick changes run the plugin once, for the latest value, and never fill
+    /// the queue.
+    #[test]
+    fn quick_changes_of_a_panel_field_wait_as_one_run_for_the_latest_value() {
+        let mut h = crate::scenario::Harness::new();
+        for step in 0..40 {
+            run_panel(&mut h.app, "sample.set".into(), panel_call("change", "/depth", json!(step))).expect("the queue never fills");
+        }
+        assert_eq!(waiting_panel_calls(&h), [("/depth".to_owned(), json!(39))]);
+        assert_eq!((h.app.plugin_menu.panel_runs.len(), h.app.plugin_menu.pending.len()), (1, 1));
+        let request = h.app.control_held.front().unwrap();
+        assert_eq!(request.params["params"]["ui_event"], request.params["params"]["params"], "the run and its event agree");
+        // Once the run has left the queue, the next change waits as a run of its own.
+        let started = h.app.control_held.pop_front().unwrap();
+        run_panel(&mut h.app, "sample.set".into(), panel_call("change", "/depth", json!(40))).unwrap();
+        assert_eq!(started.params["params"]["params"]["value"], json!(39));
+        assert_eq!(waiting_panel_calls(&h), [("/depth".to_owned(), json!(40))]);
+        assert_eq!(h.app.plugin_menu.panel_runs.len(), 2);
+    }
+
+    /// #33497: only a change waiting last in the queue is replaced, by a change of the same
+    /// field: presses, other fields, other panels, other entries, other approvals and anything
+    /// queued in between keep their runs and their order.
+    #[test]
+    fn a_panel_change_replaces_no_other_waiting_run() {
+        let mut h = crate::scenario::Harness::new();
+        let send = |h: &mut crate::scenario::Harness, command: &str, params: Value| run_panel(&mut h.app, command.into(), params).unwrap();
+        let depth = |value: i32| panel_call("change", "/depth", json!(value));
+        send(&mut h, "sample.set", depth(1));
+        send(&mut h, "sample.go", panel_call("press", "go", Value::Null));
+        send(&mut h, "sample.go", panel_call("press", "go", Value::Null));
+        send(&mut h, "sample.set", depth(2));
+        send(&mut h, "sample.set", panel_call("change", "/width", json!(3)));
+        send(&mut h, "sample.set", depth(4));
+        let expected =
+            [("/depth", json!(1)), ("go", Value::Null), ("go", Value::Null), ("/depth", json!(2)), ("/width", json!(3)), ("/depth", json!(4))];
+        assert_eq!(waiting_panel_calls(&h), expected.map(|(path, value)| (path.to_owned(), value)));
+        let mut other_panel = depth(5);
+        other_panel["params"]["panel"] = json!("tools");
+        other_panel["ui_event"]["panel"] = json!("tools");
+        send(&mut h, "sample.set", other_panel);
+        send(&mut h, "sample.other", depth(6));
+        let mut other_approval = depth(7);
+        other_approval["approval"] = json!("updated");
+        send(&mut h, "sample.other", other_approval.clone());
+        assert_eq!(h.app.control_held.len(), 9);
+        // A request of someone else's came in between.
+        let (request, _reply) = solidcraft_control::ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {}}));
+        h.app.control_held.push_back(request);
+        send(&mut h, "sample.other", other_approval.clone());
+        assert_eq!(h.app.control_held.len(), 11);
+        // A cancelled run is answered as cancelled: it takes no new value.
+        h.app.control_held.back().unwrap().ticket.cancel();
+        send(&mut h, "sample.other", other_approval.clone());
+        assert_eq!(h.app.control_held.len(), 12);
+        // Another design's change is a run of its own.
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+        send(&mut h, "sample.other", other_approval);
+        assert_eq!(h.app.control_held.len(), 13);
+    }
+
     /// #29069: a plugin panel action whose entry returns `invalid-input` (such as clicking an
     /// action with no row picked) shows the refusal's reason as a plain status toast without the
     /// error styling or Report… action, whereas a real plugin failure (such as a trap) keeps the
@@ -5233,8 +5314,9 @@ mod native {
 
     /// A package with `home` (a box, then view.home), `edit` (a box and no view command),
     /// `fail`, `place` (a new component moved 100 mm along X), `move` (only the move), and
-    /// `both` (move the existing component, then make another box), and `fit` (a box from the
-    /// fields, then view.home followed by view.fit).
+    /// `both` (move the existing component, then make another box), `fit` (a box from the
+    /// fields, then view.home followed by view.fit), and `glass` (a box named Stock from
+    /// (-3, -3, -3) to (33, 23, 13), then an amber look at 35% opacity on it).
     fn view_package(tag: &str) -> std::path::PathBuf {
         let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-plugin-view-{}-{tag}", std::process::id()));
         let dir = root.join("frames");
@@ -5255,10 +5337,53 @@ mod native {
         zero["name"] = json!("zero");
         let manifest = json!({"id":"frames","name":"Frames","version":"0.1.0","capabilities":["commands@0.1"],"runtime":{
             "module":"plugin.wasm",
-            "entries":[entry("home", "Home"), entry("edit", "Edit"), entry("fail", "Fail"), entry("place", "Place"), entry("move", "Move"), entry("both", "Both"), fit, sketch, zero, entry("consumed", "Consumed")],
-            "commands":["solid.box", "view.fit", "view.home", "component.create", "occurrence.move", "sketch.create", "sketch.rectangle.two_point", "sketch.finish", "sketch.line", "solid.extrude"]}});
+            "entries":[entry("home", "Home"), entry("edit", "Edit"), entry("fail", "Fail"), entry("place", "Place"), entry("move", "Move"), entry("both", "Both"), fit, sketch, zero, entry("consumed", "Consumed"), entry("glass", "Glass")],
+            "commands":["solid.box", "view.fit", "view.home", "component.create", "occurrence.move", "sketch.create", "sketch.rectangle.two_point", "sketch.finish", "sketch.line", "solid.extrude", "appearance.assign"]}});
         std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
         root
+    }
+
+    /// A body a run makes see-through is previewed see-through, in the colour and at the
+    /// opacity Run leaves it with (#33150): a CAM plugin's stock box around the part was drawn
+    /// opaque, hiding the part inside it until Run.
+    #[test]
+    fn a_see_through_body_a_run_makes_is_previewed_see_through() {
+        let root = view_package("glass");
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Part"})).unwrap();
+        h.app.plugin_menu.listed = list(&h.app, Some(&root));
+        h.app.plugin_menu.loaded = true;
+        let entry = h.app.plugin_menu.listed[0].entries.iter().position(|entry| entry.name == "glass").unwrap();
+        open_entry(&mut h.app, 0, entry);
+        previewed(&mut h);
+        assert!(h.app.preview.active, "the stock is drawn: {:?}", h.app.preview.error);
+
+        let (_, id, cmds) = preview_commands(&h.app).expect("the dialog is previewed");
+        let mut scratch = h.app.session.scratch();
+        dry_run(&mut scratch, &id);
+        let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::get());
+        let built = crate::preview::compute(&scratch, &cmds, colors).unwrap();
+        assert!(built.error.is_none(), "{:?}", built.error);
+        // #f59e0b at 35%: 0.35 × 255 = 89.25.
+        let stock = [245, 158, 11, 89];
+        let (glass, rest) = built.scene.glass.as_chunks::<{ crate::gpu::TRI_SIZE }>();
+        assert!(rest.is_empty() && !glass.is_empty(), "the stock is drawn see-through");
+        for v in glass {
+            let index = u32::from_le_bytes([v[24], v[25], v[26], v[27]]);
+            assert_eq!(built.scene.palette.get(crate::gpu::PaletteIndex(index)), Some(stock), "in its colour, at its opacity");
+        }
+        // The part inside is the design's own, untouched: nothing opaque is drawn over it.
+        assert!(built.scene.tris.is_empty() && built.replaced.is_empty(), "the part stays as the model draws it");
+
+        // Run leaves the stock as it was previewed.
+        run(&mut h.app).unwrap();
+        settle(&mut h);
+        let model = h.app.session.model.state();
+        let body = model.body("Stock").expect("the run made the stock");
+        let look = h.app.session.doc.model_display_look(body).expect("the stock has its look");
+        assert_eq!(look.color, [245, 158, 11]);
+        assert!((look.opacity - 0.35).abs() < 1e-9, "{}", look.opacity);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// A run that makes a component and moves it is previewed where the run leaves it, also in
@@ -6398,4 +6523,34 @@ fn every_plugin_dialog_message_has_text() {
     missing.sort_unstable();
     missing.dedup();
     assert!(missing.is_empty(), "no text for {missing:?}");
+}
+
+/// A plugin preview waits for its inputs to stand still on the clock the frames are drawn on, not
+/// the wall clock (#34316): a scripted run settles in the same frames however loaded the machine
+/// is, and an open plugin dialog at rest stops redrawing. On the wall clock the wait outlived the
+/// harness's simulated second, so the dialog redrew every frame of it (21 frames at rest) and the
+/// count varied with load.
+#[test]
+fn a_plugin_dialog_at_rest_stops_redrawing_on_the_frame_clock() {
+    let mut form = entry("pocket", "edit", json!([]));
+    form.input_schema = json!({"type":"object","properties":{"safe_z":{"type":"number","title":"Safe height","default":10,"unit":"mm"}}});
+    let mut h = crate::scenario::Harness::new();
+    h.app.plugin_menu.listed = vec![listed("cam", vec![form])];
+    h.app.plugin_menu.loaded = true;
+    open_entry(&mut h.app, 0, 0);
+    // The form previews, so the dialog first waits for its inputs to stand still: without that
+    // wait the settle check below would pass with nothing to settle.
+    let waiting = (0..6).filter(|_| {
+        h.frame();
+        h.app.preview.busy
+    });
+    assert!(waiting.count() > 0, "the plugin preview waits for its inputs to stand still");
+    // Each frame waits for the preview worker's answer, so only the quiet wait counts.
+    let busy = (0..30).take_while(|_| {
+        h.frames_after_preview(1);
+        h.app.preview.busy
+    });
+    assert!(busy.count() < 30, "the preview settles within 30 frames (0.5 s of frame time)");
+    let rest = h.frames_at_rest(1.0, 0.016);
+    assert!(rest <= 2, "{rest} frames drawn in a second at rest");
 }
