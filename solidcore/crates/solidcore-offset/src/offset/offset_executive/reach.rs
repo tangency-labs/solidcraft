@@ -55,7 +55,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::nurbs_crv::create_bez_segments;
-use crate::surface::extend::{ExtendedSides, SideExtension};
+use crate::surface::extend::{round_the_axis, ExtendedSides, SideExtension};
 use crate::surface::implicit::{self, AnalyticSupport, Implicit};
 use crate::surface::recognise::analytic_of;
 use crate::surface::side::BoxSide;
@@ -285,13 +285,17 @@ pub(crate) fn extended_by_margin(k: &Kernel, base: &Surface, margin: f64) -> Res
 /// How many reaches round a torus's tube are tried, each shorter than the last.
 const ROUND_TRIES: usize = 8;
 
+/// The part of the turn a torus's tube leaves open that each of its two ends may carry on
+/// into: just under half, so the ends never meet, and never lap each other.
+const TUBE_SHARE: f64 = 0.49;
+
 /// `base` extended as [`extended_by_margin`] does, for a local operation (Offset Face,
 /// Transform Face), where a face that stays carries on to meet the one that moves: a torus
 /// carries on round its own tube, as a cylinder or a sphere carries on as itself, not straight
 /// along its end tangent (#36429). So does a torus held as a revolution or a B-spline
-/// ([`as_torus`]), which is what an earlier move leaves it as. Where it cannot go `margin` round the tube, it goes as
-/// far as it can, and where it goes nowhere it stays as it is: straight on is never the torus.
-/// Not for a shell's walls, whose rounds end straight (#32441).
+/// ([`as_torus`]), which is what an earlier move leaves it as. Its two ends share the turn its
+/// tube leaves open ([`TUBE_SHARE`]): an end that ran past the other would lap it, and the face
+/// moved to it would be cut twice. Not for a shell's walls, whose rounds end straight (#32441).
 ///
 /// # Errors
 ///
@@ -303,11 +307,56 @@ pub(super) fn carried_on_by_margin(k: &Kernel, base: &Surface, margin: f64) -> R
     let Some(torus) = as_torus(k, base)? else {
         return extended_by_margin(k, base, margin);
     };
+    let share = match torus_of(&torus) {
+        Some((carrier, minor)) => {
+            let tube = carrier.step_uv_domain().v_interval().length().to_radians();
+            TUBE_SHARE * minor * (core::f64::consts::TAU - tube).max(0.0)
+        }
+        None => margin,
+    };
+    if margin <= share {
+        return carried_round(k, &torus, &BoxSide::ALL, margin);
+    }
+    // the tube's ends as far as they may go, then the sides round the axis, if it is not a
+    // full turn, by the whole margin
+    let (axis, tube): (Vec<BoxSide>, Vec<BoxSide>) = BoxSide::ALL.iter().partition(|&&side| {
+        torus_of(&torus).is_some_and(|(carrier, _)| round_the_axis(carrier, side) == Some(true))
+    });
+    let grown = carried_round(k, &torus, &tube, share)?;
+    match as_torus(k, &grown)? {
+        Some(grown) => carried_round(k, &grown, &axis, margin),
+        None => Ok(grown),
+    }
+}
+
+/// The torus `surface` is, or is the offset of, and its minor radius; `None` where it is held as
+/// anything else.
+fn torus_of(surface: &Surface) -> Option<(&Surface, f64)> {
+    let mut carrier = surface;
+    while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+        carrier = o.base_surface();
+    }
+    if !matches!(carrier.kind(), SurfaceKind::Torus(_)) {
+        return None;
+    }
+    match AnalyticSupport::of(carrier)?.implicit() {
+        Implicit::Torus { minor, .. } => Some((carrier, minor)),
+        _ => None,
+    }
+}
+
+/// `torus` with `sides` carried on round it by `margin`, or as far as they go where that is less.
+/// `torus` itself where they go nowhere: straight on is never the torus.
+///
+/// # Errors
+///
+/// Only a cancellation.
+fn carried_round(k: &Kernel, torus: &Surface, sides: &[BoxSide], margin: f64) -> Result<Surface> {
     let mut asked = margin;
     for _ in 0..ROUND_TRIES {
         match torus.extended_sides_keeping_parameters(
             k,
-            &BoxSide::ALL,
+            sides,
             crate::surface::extend::Continuity::Natural,
             asked,
         ) {
@@ -322,14 +371,14 @@ pub(super) fn carried_on_by_margin(k: &Kernel, base: &Surface, margin: f64) -> R
             Ok(made) => return Ok(made.surface),
         }
     }
-    Ok(base.clone())
+    Ok(torus.clone())
 }
 
 /// `base`, or the surface it is the offset of, as a torus: `base` itself where that is one, or a
 /// surface of revolution or a B-spline proved to be one to its rounding ([`analytic_of`], exact),
-/// a torus carried on round its tube once being kept as one of those. Such a `base` comes back as the torus on its own
-/// parameters where its form proves that too, so that it is carried on from the torus and not
-/// from its last span. `None` for any other surface, and where the recognition fails: the
+/// a torus carried on round its tube once being kept as one of those. Such a `base` comes back as
+/// the torus on its own parameters where its form proves that too, so that it is carried on from
+/// the torus and not from its last span. `None` for any other surface, and where the recognition fails: the
 /// surface is then taken as it is held.
 ///
 /// # Errors

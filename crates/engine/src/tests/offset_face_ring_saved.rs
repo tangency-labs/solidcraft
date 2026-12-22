@@ -37,8 +37,8 @@ fn a_revolved_rings_flat_moved_out_stays_on_the_ring() {
 }
 
 /// The same flat moved again and again: after a move the ring's wall is held as a surface of
-/// revolution, not a torus, and it goes on round its tube all the same. By 0.1 then 2.9 it came to 2659.559 (a cone from the first
-/// move's end), by 0.5 six times to 2584.549, against 2540.827.
+/// revolution, not a torus, and it goes on round its tube all the same. By 0.1 then 2.9 it came to
+/// 2659.559 (a cone from the first move's end), by 0.5 six times to 2584.549, against 2540.827.
 #[test]
 fn a_ring_moved_in_several_steps_stays_on_the_ring() {
     for steps in [vec![0.1, 2.9], vec![1.0, 2.0], vec![0.5; 6], vec![2.0, -1.5, 2.5]] {
