@@ -4766,7 +4766,7 @@ impl OffsetFacesExecutive {
         }
         if picked_round
             && picked_screw
-            && self.try_prepared_screw_offset(k, b, faces, distance, tol)?
+            && self.try_prepared_screw_offset(k, b, faces, distance, tol, &mut None)?
         {
             return Ok(());
         }
