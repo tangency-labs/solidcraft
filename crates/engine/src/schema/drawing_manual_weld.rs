@@ -120,6 +120,9 @@ pub struct ChangeResult {
     /// The weld annotation changed or removed.
     pub id: String,
     pub changed: Vec<String>,
+    /// Why it needs attention (for example `system_b` saved under an `asme_y14_5` profile).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attention: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
 }

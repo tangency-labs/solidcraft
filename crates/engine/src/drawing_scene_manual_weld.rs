@@ -153,7 +153,7 @@ fn draw(s: &Session, drawing: &Drawing, annotation: &WeldAnnotation, &(frame, at
         }
     }
     let (status, _) = s.doc.resolve_weld(&s.model, drawing, annotation);
-    if matches!(status, Status::Ok)
+    if matches!(status, Status::Ok | Status::Overridden)
         && let Some(end) = super::gdt::leader_end(s, drawing, &frame, &annotation.controls, elbow, None)
     {
         let terminator = Terminator::Arrow { shape: ArrowShape::Filled, length_mm: ARROW_MM, angle: ARROW_ANGLE };

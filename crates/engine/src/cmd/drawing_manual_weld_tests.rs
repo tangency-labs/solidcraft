@@ -309,6 +309,8 @@ fn drawn_convention_follows_the_drafting_profile_not_units_or_gdt_standard() {
     assert_eq!(b["record"]["system_b"], true);
     assert_eq!(b["drawn_to"], "aws_a2_4_2020");
     assert!(b["attention"].to_string().contains("ISO 2553 system B"), "{}", b["attention"]);
+    let edited = run(&mut s, MANUAL_WELD_EDIT, json!({"weld": iso_id, "set": {"system_b": true}, "dry_run": true}));
+    assert!(edited["attention"].to_string().contains("ISO 2553 system B"), "{}", edited["attention"]);
     run(&mut s, "drawing.set", json!({"profile": "iso_decimal_point"}));
     assert_eq!(run(&mut s, MANUAL_WELD_INSPECT, json!({"weld": b_id}))["drawn_to"], "iso2553_2019_b");
     assert_eq!(run(&mut s, MANUAL_WELD_INSPECT, json!({"weld": iso_id}))["drawn_to"], "iso2553_2019_a");

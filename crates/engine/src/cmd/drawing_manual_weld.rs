@@ -131,6 +131,11 @@ fn weld_add(s: &mut Session, p: &Value) -> Result<Value> {
     json(weld_reply(s, s.drawing(MANUAL_WELD_ADD)?, id)?)
 }
 
+fn system_b_note(system_b: bool, convention: Convention) -> Option<String> {
+    (system_b && convention == Convention::AwsA2_4_2020)
+        .then(|| "saved as ISO 2553 system B, but this drawing's profile draws it to AWS A2.4".to_owned())
+}
+
 fn weld_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let request: ManualWeldEditParams = crate::schema::read(MANUAL_WELD_EDIT, p)?;
     let id = request.weld.0;
@@ -172,7 +177,9 @@ fn weld_edit(s: &mut Session, p: &Value) -> Result<Value> {
         *slot = Arc::new(new.clone());
     }
     probe.validate().map_err(|e| bad(MANUAL_WELD_EDIT, e.to_string()))?;
-    let reply = ChangeResult { id: ids::encode(id), changed: changed.clone(), dry_run: request.dry_run };
+    let convention = drawn_convention(record.drafting_profile(), new.system_b);
+    let attention: Vec<String> = system_b_note(new.system_b, convention).into_iter().collect();
+    let reply = ChangeResult { id: ids::encode(id), changed: changed.clone(), attention, dry_run: request.dry_run };
     if request.dry_run || changed.is_empty() {
         return json(reply);
     }
@@ -193,7 +200,7 @@ fn weld_remove(s: &mut Session, p: &Value) -> Result<Value> {
         d.weld_annotations.remove(index);
         Ok(())
     })?;
-    json(ChangeResult { id: ids::encode(id), changed: vec!["removed".into()], dry_run: false })
+    json(ChangeResult { id: ids::encode(id), changed: vec!["removed".into()], attention: Vec::new(), dry_run: false })
 }
 
 fn weld_inspect(s: &mut Session, p: &Value) -> Result<Value> {
@@ -211,8 +218,8 @@ fn weld_reply(s: &Session, d: &Drawing, id: u64) -> Result<ManualWeldResult> {
     if !is_ok {
         attention.push(why.unwrap_or_else(|| format!("its reference is {status}")));
     }
-    if w.system_b && convention == Convention::AwsA2_4_2020 {
-        attention.push("saved as ISO 2553 system B, but this drawing's profile draws it to AWS A2.4".to_owned());
+    if let Some(note) = system_b_note(w.system_b, convention) {
+        attention.push(note);
     }
     if let Err((why, false)) = draw_symbol(s, d, &w.weld, convention, true) {
         attention.push(why);
