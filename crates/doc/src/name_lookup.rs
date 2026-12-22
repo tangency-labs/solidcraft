@@ -1180,7 +1180,7 @@ fn parse_vertex_wanted(name: &str) -> (Vec<String>, bool) {
     (split_top_level_bars(base).into_iter().map(str::to_string).collect(), base.len() != name.len())
 }
 
-fn split_top_level_bars(s: &str) -> Vec<&str> {
+pub(crate) fn split_top_level_bars(s: &str) -> Vec<&str> {
     let (mut parts, mut start, mut depth) = (Vec::new(), 0usize, 0usize);
     for (i, b) in s.bytes().enumerate() {
         match b {

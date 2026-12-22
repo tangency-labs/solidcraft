@@ -8278,7 +8278,7 @@ fn names_alone(b: &ModelBody, f: &Feature) -> bool {
         l.history.faces.iter().all(|face| !face.origins.is_empty())
             && l.operands.iter().all(|operand| match operand.as_ref() {
                 Operand::Made(roles) | Operand::CopiedTool { roles, .. } | Operand::Rebuilt { roles, .. } => roles.iter().all(|r| !r.is_empty()),
-                Operand::Grown { faces, .. } => faces.iter().all(Option::is_some),
+                Operand::Grown { faces, unnamed_before, .. } => unnamed_before.is_empty() && faces.iter().all(Option::is_some),
                 Operand::Stage(stage) => exact(&stage.lineage),
                 Operand::Body(_) | Operand::Historical(_) | Operand::Copy { .. } | Operand::Inner(_) => true,
             })

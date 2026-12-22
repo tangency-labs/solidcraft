@@ -562,7 +562,7 @@ impl Writer {
             return *i;
         }
         let names = crate::naming::names(b);
-        // A Split Face piece's former name follows (only then, so other records read as before).
+        // A face's former name follows (only then, so other records read as before).
         let info: Vec<Json> = names
             .info
             .iter()

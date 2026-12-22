@@ -1976,9 +1976,11 @@ fn name_cuts(sk: &SurfaceSheet, out: &mut SurfaceSheet, named: &CutSketch) -> st
             let w = inv.point(named.plane.to_world(q));
             Vec2::new(w.x, w.y)
         };
+        let kept = out.holes.len();
         for l in std::iter::once(&cut.region.outer).chain(&cut.region.holes) {
             out.name_hole(&key, l, named.feature, &named.sketch, &named.regions, &chart);
         }
+        out.holes.iter_mut().skip(kept).for_each(|h| h.unnamed_before = true);
     }
     Ok(())
 }

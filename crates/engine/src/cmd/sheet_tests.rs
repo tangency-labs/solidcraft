@@ -11820,6 +11820,28 @@ fn a_refolded_notch_keeps_its_projected_edge_when_its_width_changes() {
     }
 }
 
+/// `sheet-notch-later-sketch-0.69.0.sc` was saved by the released SolidCraft 0.69.0 from the
+/// script in #33498, with the flange height a parameter `Z` = 30 mm and without the last step, the
+/// change of `N`. Its later sketch holds an edge of a wall that release named by its number in the
+/// body (`F7:face:15`), which stays that wall's former name, so the projection finds it (#33498).
+///
+/// 5 mm more flange, 2 mm thick, over its 500 mm length less the 40 mm the notch takes of it, adds
+/// 5 × 2 × 460 = 4600 mm³ to the 102250.265 mm³ at `Z` = 30.
+#[test]
+fn a_notch_projection_saved_by_0_69_0_survives_a_change_of_the_flange_height() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-notch-later-sketch-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let built = |s: &Session| s.model.results.iter().all(|r| r.error.is_none()) && !format!("{:?}", s.model.results).contains("is lost");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    assert!(built(&s), "{:?}", s.model.results);
+    assert!((exact_volume(&s) - 102250.265).abs() < 1e-2, "{}", exact_volume(&s));
+    run(&mut s, "parameters.change", json!({"changes": {"Z": "35 mm"}}));
+    assert!(built(&s), "{:?}", s.model.results);
+    assert!((exact_volume(&s) - 106850.265).abs() < 1e-2, "{}", exact_volume(&s));
+}
+
 /// A primitive cut passes over a sheet its exact box is clear of: that sheet comes back the very
 /// same body, and the sheet the cut meets gets the hole.
 #[test]

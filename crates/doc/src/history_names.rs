@@ -136,19 +136,21 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new(op, o)).collect::<Option<_>>()?;
     let fid = o.feature.id;
     let mut named: Vec<Option<Named>> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect();
+    let unnamed_before = unnamed_before(lineage);
+    let geometric =
+        if unnamed_before.is_empty() && named.iter().all(Option::is_some) { Vec::new() } else { crate::naming::geometric_names(b, o, named.len()) };
     if named.iter().any(Option::is_none) {
-        let geometric = crate::naming::geometric_names(b, o, named.len());
         // A face only a tool without roles made (a thread's groove) is named from geometry, after
         // the face of the body before it that it lies on or beside. Where exact history already
         // gives that name to a face of this body, the guess would share it with the face that owns
         // it and leave both without a name of their own (the untouched end face of a threaded
         // part, #18460): the tool's face is named by its place instead, still unverified.
         let exact: BTreeSet<String> = named.iter().flatten().map(|n| crate::naming::strip_piece(&n.name).to_string()).collect();
-        for (fi, (slot, name)) in named.iter_mut().zip(geometric).enumerate() {
+        for (fi, (slot, name)) in named.iter_mut().zip(&geometric).enumerate() {
             if slot.is_some() {
                 continue;
             }
-            let name = crate::naming::strip_piece(&name);
+            let name = crate::naming::strip_piece(name);
             let taken = exact.contains(name) && h.faces.get(fi).is_some_and(|face| built_by_unnamed_tool(face, &operands));
             let name = if taken { format!("F{fid}:face:{fi}") } else { name.to_string() };
             *slot = Some(Named { name, verified: false, ..Named::default() });
@@ -160,12 +162,97 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
     let adjacent = adjacency(h);
     let legacy = lineage.pieces.as_ref().and_then(|_| former_pieces(&named, &adjacent, by_place(&o.feature, &centres)));
+    // Every face's name as builds before gave it, where they named some of these from geometry.
+    let then = (!unnamed_before.is_empty()).then(|| {
+        let mut then: Vec<Named> = named.iter().map(|n| Named { name: n.former.clone().unwrap_or_else(|| n.name.clone()), ..n.clone() }).collect();
+        for &fi in unnamed_before {
+            let (Some(slot), Some(name)) = (then.get_mut(fi), geometric.get(fi)) else { continue };
+            let name = crate::naming::strip_piece(name);
+            // A face of the body before lent its name: the one it had then.
+            let lent = operands
+                .iter()
+                .flat_map(|op| op.names.faces.iter().zip(&op.names.info))
+                .find(|(now, _)| crate::naming::strip_piece(now) == name)
+                .and_then(|(_, info)| info.former.as_deref());
+            *slot = Named { name: crate::naming::strip_piece(lent.unwrap_or(name)).to_string(), ..Named::default() };
+        }
+        let parents: Vec<(String, bool)> = then.iter().map(|n| (n.name.clone(), n.verified)).collect();
+        fold_cap_pieces(qualify_at(then, &adjacent, by_place(&o.feature, &centres)), &parents, &lineage.cap_pieces).faces
+    });
     let names = qualify_at(named, &adjacent, by_place(&o.feature, &centres));
     let names = fold_cap_pieces(names, &parents, &lineage.cap_pieces);
-    Some(match lineage.pieces.as_deref() {
+    let names = match lineage.pieces.as_deref() {
         Some(pieces) => split_pieces(names, &parents, legacy.as_deref(), pieces, fid, &centres),
         None => names,
-    })
+    };
+    let names = match then {
+        Some(then) => keep_earlier_names(names, &then, unnamed_before),
+        None => names,
+    };
+    Some(part_shared_former_names(names, &adjacent, by_place(&o.feature, &centres)))
+}
+
+/// The faces of `lineage`'s body that builds before named from geometry (see
+/// `lineage::Operand::Grown`).
+fn unnamed_before(lineage: &Lineage) -> &[usize] {
+    match lineage.operands.last().map(|op| op.as_ref()) {
+        Some(Operand::Grown { faces, unnamed_before, .. }) if faces.len() == lineage.history.faces.len() => unnamed_before,
+        _ => &[],
+    }
+}
+
+/// `names` with the names builds before gave the faces (`then`, by face) kept as their
+/// [`FaceInfo::former`] names, so a saved reference finds the very face. Never a name a face has
+/// now, which stays that face's own. The faces `unnamed` take no other former name.
+fn keep_earlier_names(mut names: Names, then: &[String], unnamed: &[usize]) -> Names {
+    let taken: BTreeSet<&str> =
+        names.faces.iter().chain(names.info.iter().flat_map(|i| i.synonyms.iter().chain(&i.aliases))).map(String::as_str).collect();
+    let formers: Vec<Option<Option<String>>> = names
+        .faces
+        .iter()
+        .zip(then)
+        .enumerate()
+        .map(
+            |(i, (now, then))| {
+                if now != then { Some((!taken.contains(then.as_str())).then(|| then.clone())) } else { unnamed.contains(&i).then_some(None) }
+            },
+        )
+        .collect();
+    for (info, former) in names.info.iter_mut().zip(formers) {
+        if let Some(former) = former {
+            info.former = former;
+        }
+    }
+    names
+}
+
+/// Pieces of a face with a former name by index (`F7:face:15`, see [`keep_earlier_names`]) each
+/// get the piece of it that build named, so no two faces share one.
+fn part_shared_former_names(mut names: Names, adjacent: &[(usize, usize)], centres: Option<&dyn Fn() -> Vec<Vec3>>) -> Names {
+    let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+    for former in names.info.iter().filter_map(|i| i.former.as_deref()).filter(|f| named_by_index(f)) {
+        *count.entry(former).or_default() += 1;
+    }
+    let shared: Vec<usize> = (0..names.info.len())
+        .filter(|&i| names.info.get(i).and_then(|x| x.former.as_deref()).is_some_and(|f| count.get(f).is_some_and(|n| *n > 1)))
+        .collect();
+    if shared.is_empty() {
+        return names;
+    }
+    let named: Vec<Named> = names
+        .faces
+        .iter()
+        .zip(&names.info)
+        .map(|(name, x)| Named { name: name.clone(), verified: x.verified, former: x.former.clone(), ..Named::default() })
+        .collect();
+    if let Some(apart) = former_pieces(&named, adjacent, centres) {
+        for i in shared {
+            if let (Some(info), Some(former)) = (names.info.get_mut(i), apart.get(i)) {
+                info.former = Some(former.clone());
+            }
+        }
+    }
+    names
 }
 
 /// Exact history face names for `b` without meshing, sampling geometry, or forcing uncomputed
@@ -176,7 +263,8 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
         return None;
     }
     let h = &lineage.history;
-    if h.faces.len() != b.body.face_count() || h.edges.len() != b.body.edge_count() {
+    // Former names taken from geometry need the mesh.
+    if h.faces.len() != b.body.face_count() || h.edges.len() != b.body.edge_count() || !unnamed_before(lineage).is_empty() {
         return None;
     }
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new_no_mesh(op, o)).collect::<Option<_>>()?;
@@ -200,6 +288,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
         Some(pieces) => split_pieces(names, &parents, legacy.as_deref(), pieces, fid, &centres),
         None => names,
     };
+    let names = part_shared_former_names(names, &adjacent, by_place(&o.feature, &centres));
     (!needed_centres.get()).then_some(names)
 }
 
@@ -588,6 +677,29 @@ impl<'a> OperandNames<'a> {
         }
     }
 
+    /// Edge name `edge` of this operand as builds before wrote it, where a face it separates has
+    /// a former name by index (see [`keep_earlier_names`]).
+    fn former_edge(&self, edge: &str) -> Option<String> {
+        let bare = crate::name_lookup::strip_edge_number(edge);
+        let number = edge.get(bare.len()..)?;
+        let mut changed = false;
+        let mut sides: Vec<&str> = crate::name_lookup::split_top_level_bars(bare)
+            .into_iter()
+            .map(|side| {
+                let former = self.names.faces.iter().position(|n| n == side).and_then(|i| self.names.info.get(i)?.former.as_deref());
+                match former.filter(|f| named_by_index(crate::naming::strip_piece(f))) {
+                    Some(former) => {
+                        changed = true;
+                        former
+                    }
+                    None => side,
+                }
+            })
+            .collect();
+        sides.sort_unstable();
+        changed.then(|| format!("{}{number}", sides.join("|")))
+    }
+
     /// The name of edge `edge`, and whether it is exact.
     fn edge(&self, edge: usize) -> Option<(String, bool)> {
         match self.operand {
@@ -774,12 +886,15 @@ fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<
                 }
             }
             FaceOrigin::Edge { operand, edge } => {
-                let (edge, verified) = operands.get(operand)?.edge(edge)?;
-                Named { name: format!("F{fid}:blend({edge})"), verified, ..Named::default() }
+                let op = operands.get(operand)?;
+                let (edge, verified) = op.edge(edge)?;
+                let former = op.former_edge(&edge).map(|then| format!("F{fid}:blend({then})"));
+                Named { name: format!("F{fid}:blend({edge})"), verified, former, ..Named::default() }
             }
             FaceOrigin::Offset { operand, face } => {
                 let source = operands.get(operand)?.face(face, fid)?;
-                Named { name: format!("F{fid}:inner({})", source.name), verified: source.verified, ..Named::default() }
+                let former = source.former.as_ref().map(|then| format!("F{fid}:inner({then})"));
+                Named { name: format!("F{fid}:inner({})", source.name), verified: source.verified, former, ..Named::default() }
             }
             // A profile or cap of a body made from nothing: only a built body's own roles name
             // these, and those come in as `Made` operands.
