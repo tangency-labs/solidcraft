@@ -1253,7 +1253,7 @@ pub fn closest_on_faces(
     id: BrepId,
     pairs: &[(FaceId, Point3)],
 ) -> Result<Vec<Result<MembersClosest>>> {
-    let mut shapes = Vec::with_capacity(pairs.len());
+    let mut shapes = Vec::new();
     for &(face, point) in pairs {
         k.check_cancelled(OP)?;
         let shape = Shape::new(k, &(id, &*brep), &[], &[(id, face)], &[], &[])?;

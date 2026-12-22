@@ -585,7 +585,7 @@ impl Answer for Measured {}
 
 /// What each point of a many-point solve found: `None` for one that could not be measured.
 fn each_measured(found: Vec<solidcore::Result<q::MembersClosest>>) -> solidcore::Result<Measured> {
-    let mut measured = Vec::with_capacity(found.len());
+    let mut measured = Vec::new();
     for c in found {
         measured.push(match c {
             Ok(c) => Some(MembersClosest {
