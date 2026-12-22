@@ -1,1 +1,0 @@
-sketch: Project Intersection Curve reads the wire points from each imprinted edge's trimmed curve (#33005)

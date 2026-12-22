@@ -76,7 +76,7 @@ pub(crate) fn paint_background_picture(app: &mut crate::SolveApp, painter: &egui
         None => {}
     }
     if let Some(texture) = &picture.texture {
-        painter.image(texture.id(), rect, background_uv(texture.size_vec2(), rect, ctx.content_rect()), egui::Color32::WHITE);
+        painter.image(texture.id(), rect, background_uv(texture.resolution_vec2(), rect, ctx.content_rect()), egui::Color32::WHITE);
     }
     ctx.data_mut(|d| d.insert_temp(id, picture));
 }
@@ -312,7 +312,8 @@ mod cpu_picture_tests {
         s.execute("solid.box", &serde_json::json!({"length": 20, "width": 20, "height": 20})).unwrap();
         let cam = solidcraft_engine::view::home_camera(&s).unwrap();
         // As a library card draws it (`home::cutout`): no grid or axes.
-        let guides = solidcraft_engine::view::Guides { grid: false, axes: false };
+        let guides =
+            solidcraft_engine::view::Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
         let mut scene = solidcraft_engine::view::scene_with_guides(&s, &cam, &s.section, guides).unwrap();
         let backdrop = super::cpu_picture(&scene, &cam, 64, 64);
         assert_eq!(backdrop.rgba[3], 255, "with a backdrop, every pixel is opaque");
@@ -402,11 +403,11 @@ mod test_support {
             for clipped in &out.shapes {
                 crate::test_support::each_shape(&clipped.shape, &mut |shape| {
                     if let egui::Shape::Callback(callback) = shape
-                        && let Some(callback) = callback.callback.downcast_ref::<egui_wgpu::Callback>()
+                        && let Some(picture) = solidcraft_viewport_egui::picture(&callback.callback)
                     {
-                        self.product_highlight_callbacks +=
-                            usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ProductHighlightCallback>().is_some());
-                        self.viewport_callbacks += usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>().is_some());
+                        use solidcraft_viewport_egui::PictureKind;
+                        self.product_highlight_callbacks += usize::from(picture.kind == PictureKind::ProductHighlight);
+                        self.viewport_callbacks += usize::from(picture.kind == PictureKind::Viewport);
                     }
                 });
             }
@@ -2206,7 +2207,7 @@ mod background_picture_tests {
         assert!(super::decode_background(b"not a picture", 8192).is_err());
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbaImage::new(40, 20).write_to(&mut png, image::ImageFormat::Png).unwrap();
-        assert_eq!(super::decode_background(png.get_ref(), 10).unwrap().size, [10, 5]);
+        assert_eq!(super::decode_background(png.get_ref(), 10).unwrap().resolution(), [10, 5]);
     }
 
     /// #19138: a photo stored turned (EXIF orientation 6) is the background picture upright: a
@@ -2215,6 +2216,6 @@ mod background_picture_tests {
     fn a_background_photo_with_an_exif_orientation_stands_upright() {
         let plain = super::decode_background(&crate::test_pictures::jpeg(40, 60, None), 8192).unwrap();
         let turned = super::decode_background(&crate::test_pictures::jpeg(60, 40, Some(6)), 8192).unwrap();
-        assert_eq!((plain.size, turned.size), ([40, 60], [40, 60]));
+        assert_eq!((plain.resolution(), turned.resolution()), ([40, 60], [40, 60]));
     }
 }

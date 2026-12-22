@@ -13,7 +13,27 @@ use solidcraft_sketch::{CurveKind, Sketch};
 use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh};
 
 /// The grid's spacing and reach for a view, shared with the other apps that draw a grid.
-pub use solidcraft_viewport::grid::{grid_ext, grid_step};
+pub use solidcraft_viewport::grid::{GridLadder, grid_ext, grid_step};
+
+/// Parameters for drawing and snapping the viewport grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridDrawContext {
+    pub ladder: GridLadder,
+    /// Viewport height in pixels; `0` skips minor screen-space fade.
+    pub viewport_height_px: f64,
+}
+
+impl Default for GridDrawContext {
+    fn default() -> Self {
+        Self { ladder: GridLadder::DEFAULT, viewport_height_px: 0.0 }
+    }
+}
+
+impl GridDrawContext {
+    pub fn grid_step(&self, half_height: f64) -> (f64, f64) {
+        self.ladder.grid_step(half_height)
+    }
+}
 
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
@@ -496,40 +516,29 @@ fn smoothstep(x: f64) -> f64 {
 }
 
 /// The cross-fade the view of the given half height is in, if any (#9570).
-fn grid_blend(half_height: f64) -> Option<GridBlend> {
-    let (minor, _) = grid_step(half_height);
+fn grid_blend(half_height: f64, ctx: GridDrawContext) -> Option<GridBlend> {
+    let (minor, _) = ctx.grid_step(half_height);
     let raw = half_height / 10.0;
     // grid_step's floor: no finer level is ever drawn, so there is nothing to fade to.
-    if !raw.is_finite() || !minor.is_finite() || raw <= 1e-3 || minor <= 0.0 {
+    if !raw.is_finite() || !minor.is_finite() || raw <= ctx.ladder.base_unit * 1e-6 || minor <= 0.0 {
         return None;
     }
-    let p = 10f64.det_powf((minor.det_log10() + 1e-9).floor());
-    let mantissa = (minor / p).round();
-    // The neighbouring steps of the 1, 2, 5 sequence.
-    let (finer, coarser) = if mantissa < 1.5 {
-        (minor * 0.5, minor * 2.0)
-    } else if mantissa < 3.5 {
-        (minor * 0.5, minor * 2.5)
-    } else {
-        (minor * 0.4, minor * 2.0)
-    };
+    let n = f64::from(ctx.ladder.uniform_factor());
+    let finer = minor / n;
+    let coarser = minor * n;
     let half = GRID_LEVEL_BLEND * 0.5;
     let l = raw.det_log10();
     // Zooming out, the switch into the coarser level comes at `log10(coarser)`; zooming in,
     // the switch into this level was at `log10(minor)`, below which the finer level returns.
     let (lo, hi) = if coarser.det_log10() - l < half {
         (minor, coarser)
-    } else if l - minor.det_log10() < half && finer >= 1e-3 * (1.0 - 1e-9) {
+    } else if l - minor.det_log10() < half && finer >= ctx.ladder.base_unit * 1e-9 {
         (finer, minor)
     } else {
         return None;
     };
     let s = ((l - hi.det_log10()) / GRID_LEVEL_BLEND + 0.5).clamp(0.0, 1.0);
-    // The switch from 2 to 5 is the only one whose coarser step is not a whole multiple of the
-    // finer one. It takes the same zoom range as the others, so the grid is cross-fading at the
-    // same zooms as before; its two halves are each as long as half a nested cross-fade.
-    let nested = ((hi / lo) - (hi / lo).round()).abs() < 1e-6;
-    Some(GridBlend { lo, hi, s, nested })
+    Some(GridBlend { lo, hi, s, nested: true })
 }
 
 /// The grid levels drawn for a view of the given half height (#9570).
@@ -539,16 +548,21 @@ fn grid_blend(half_height: f64) -> Option<GridBlend> {
 /// scrolling. Near a switch the drawn grid now cross-fades: the outgoing and incoming levels are
 /// both drawn, weighted by how far the zoom is through the switch (from 2 to 5 one after the
 /// other, see [`grid_lines`]). Away from a switch only the level [`grid_step`] gives is drawn, at
-/// full strength, so the grid looks as it did. The level with the larger weight is always
-/// [`grid_step`]'s, which sketch snapping, dash lengths and the tools keep using unchanged: only
-/// the drawing fades.
+/// full strength, so the grid looks as it did. The level with the larger weight is [`grid_step`]'s.
+/// Sketch snapping uses the lines on screen ([`grid_drawn_step`]): that finer level through the
+/// whole of a nested cross-fade, and [`grid_step`]'s minor away from one.
 pub fn grid_levels(half_height: f64) -> Vec<GridLevel> {
-    let Some(b) = grid_blend(half_height) else {
-        let (minor, major) = grid_step(half_height);
+    grid_levels_with(half_height, GridDrawContext::default())
+}
+
+pub fn grid_levels_with(half_height: f64, ctx: GridDrawContext) -> Vec<GridLevel> {
+    let n = f64::from(ctx.ladder.uniform_factor());
+    let Some(b) = grid_blend(half_height, ctx) else {
+        let (minor, major) = ctx.grid_step(half_height);
         return vec![GridLevel { minor, major, weight: 1.0 }];
     };
     let w_hi = b.share_hi();
-    [GridLevel { minor: b.lo, major: b.lo * 5.0, weight: 1.0 - w_hi }, GridLevel { minor: b.hi, major: b.hi * 5.0, weight: w_hi }]
+    [GridLevel { minor: b.lo, major: b.lo * n, weight: 1.0 - w_hi }, GridLevel { minor: b.hi, major: b.hi * n, weight: w_hi }]
         .into_iter()
         .filter(|g| g.weight > 0.0)
         .collect()
@@ -574,16 +588,21 @@ pub struct GridLineAt {
 /// with their weights added; a line only one level has is drawn as strongly as that level's own
 /// lines, which from 2 to 5 fade one after the other, never both at once.
 pub fn grid_lines(half_height: f64, at: f64, reach: f64, cap: i64) -> Vec<GridLineAt> {
+    grid_lines_with(half_height, at, reach, cap, GridDrawContext::default())
+}
+
+pub fn grid_lines_with(half_height: f64, at: f64, reach: f64, cap: i64, ctx: GridDrawContext) -> Vec<GridLineAt> {
     if !at.is_finite() {
         return Vec::new();
     }
+    let radix = ctx.ladder.uniform_factor() as i64;
     // (minor step, share of the cross-fade, strength of its own lines) per level.
-    let levels: Vec<(f64, f32, f32)> = match grid_blend(half_height) {
+    let levels: Vec<(f64, f32, f32)> = match grid_blend(half_height, ctx) {
         Some(b) => {
             let (share_hi, (own_lo, own_hi)) = (b.share_hi(), b.own());
             vec![(b.lo, 1.0 - share_hi, own_lo), (b.hi, share_hi, own_hi)]
         }
-        None => vec![(grid_step(half_height).0, 1.0, 1.0)],
+        None => vec![(ctx.grid_step(half_height).0, 1.0, 1.0)],
     };
     // (line, own strength, shared by two levels)
     let mut out: Vec<(GridLineAt, f32, bool)> = Vec::new();
@@ -595,8 +614,9 @@ pub fn grid_lines(half_height: f64, at: f64, reach: f64, cap: i64) -> Vec<GridLi
         let n = ((reach / step) as i64).clamp(1, cap.max(1));
         for i in -n..=n {
             let k = (k0 as i64).saturating_add(i);
-            let major = if k.rem_euclid(5) == 0 { 1.0 } else { 0.0 };
-            out.push((GridLineAt { offset: k as f64 * step - at, weight: share, major }, own, false));
+            let major = if radix > 0 && k.rem_euclid(radix) == 0 { 1.0 } else { 0.0 };
+            let fade = if major > 0.0 { 1.0 } else { ctx.ladder.minor_screen_fade(step, half_height, ctx.viewport_height_px) };
+            out.push((GridLineAt { offset: k as f64 * step - at, weight: share, major }, own * fade, false));
         }
     }
     out.sort_by(|a, b| a.0.offset.total_cmp(&b.0.offset));
@@ -624,9 +644,9 @@ pub fn grid_lines(half_height: f64, at: f64, reach: f64, cap: i64) -> Vec<GridLi
 /// half of the cross-fade, and at the middle of it only the lines the two share (every 10 mm)
 /// are drawn. The crossings the user can see are then those, and there is no crossing at 5 mm
 /// to snap to.
-fn grid_drawn_step(half_height: f64) -> f64 {
-    let (minor, _) = grid_step(half_height);
-    let Some(b) = grid_blend(half_height) else {
+fn grid_drawn_step(half_height: f64, ctx: GridDrawContext) -> f64 {
+    let (minor, _) = ctx.grid_step(half_height);
+    let Some(b) = grid_blend(half_height, ctx) else {
         return minor;
     };
     let (own_lo, own_hi) = b.own();
@@ -646,18 +666,30 @@ fn grid_drawn_step(half_height: f64) -> f64 {
 /// do not nest (2 and 5) share only the lines every 10 mm, which is the finer level's major
 /// step.
 fn grid_shared_step(b: &GridBlend) -> f64 {
-    if b.nested { b.hi } else { b.lo * 5.0 }
+    if b.nested { b.hi } else { b.lo * (b.hi / b.lo) }
 }
 
-/// The grid a sketch's points snap to: the crossings of the lines the viewport draws, and the
-/// finer lattice between them.
+/// The grid a sketch's points snap to: the lines on screen, and the same step again.
 ///
-/// The crossings are the lines the viewport draws, so their step is the step of the lines that
-/// are drawn ([`grid_drawn_step`]). The finer lattice is a tenth of the level the grid is drawn
-/// at, so a value that is not on a crossing (an exact inch, say) can still be placed.
+/// Both values are the step of the lines the viewport draws ([`grid_drawn_step`]). Away from a
+/// cross-fade that is [`GridDrawContext::grid_step`]'s minor. Inside a nested cross-fade it is the
+/// finer level, for the whole fade, including the half where `grid_step` still names that finer
+/// level. The snap sits on those lines. There is no second lattice between them.
 pub fn sketch_grid_step(half_height: f64) -> (f64, f64) {
-    let (minor, _) = grid_step(half_height);
-    (grid_drawn_step(half_height), minor / 10.0)
+    sketch_grid_step_with(half_height, GridDrawContext::default())
+}
+
+pub fn sketch_grid_step_with(half_height: f64, ctx: GridDrawContext) -> (f64, f64) {
+    let drawn = grid_drawn_step(half_height, ctx);
+    (drawn, drawn)
+}
+
+/// Length snap step for 3D manipulator drags at this zoom, in model millimetres.
+///
+/// The step of the lines on screen (`sketch_grid_step_with`'s second value, the same as its
+/// first): moves and offsets land on the grid the user can see.
+pub fn manipulator_snap_step(half_height: f64, ctx: GridDrawContext) -> f64 {
+    sketch_grid_step_with(half_height, ctx).1
 }
 
 /// The crossing of the drawn grid's lines nearest `p`, when the pointer means that crossing:
@@ -688,7 +720,13 @@ const SKETCH_GRID_EXACT: f64 = 1e-3;
 const SKETCH_GRID_CROSSING_STEPS: f64 = 2.0;
 
 /// Whether the crossing of the drawn grid's lines takes the pointer that is `d` away from it,
-/// when the finer lattice's point is `l` away from it.
+/// when the lattice's point is `l` away from it.
+///
+/// `sketch_grid_step_with` passes the drawn step as both steps. The lattice points are then the
+/// crossings, so rule 1 never keeps a point between them: the two distances are the same, and
+/// the rule asks for a lattice hit that is not also a crossing. The nearest crossing is at most
+/// half a step away, which is inside one step, so rule 2 takes every pointer onto that crossing.
+/// A caller that still passes a finer step keeps the window below.
 ///
 /// The rules, in order:
 ///
@@ -734,13 +772,12 @@ pub fn sketch_grid_point(p: Vec2, minor: f64, fine: f64) -> Vec2 {
     }
 }
 
-/// The free coordinate of a sketch's point that lines up with another point: the crossing of the
-/// drawn grid's lines when the point can be on one, and on the finer lattice between the
-/// crossings otherwise.
+/// The free coordinate of a sketch's point that lines up with another point: a crossing of the
+/// drawn grid when the lined-up coordinate is on one, and the drawn step otherwise.
 ///
 /// `free` is the coordinate the pointer gives and `fixed` the one the point lines up with, on the
-/// other axis. The crossing has to run through `fixed`: a point that lines up with something off
-/// the drawn grid is on no crossing of it, so there the finer lattice holds the point.
+/// other axis. The crossing has to run through `fixed`. The lattice is the drawn step, so a
+/// coordinate that is off a crossing still snaps to a drawn line.
 pub fn sketch_grid_free(free: f64, fixed: f64, minor: f64, fine: f64) -> f64 {
     let on_line = (fixed / minor).round() * minor;
     if (on_line - fixed).abs() > minor * 1e-6 {
@@ -1195,19 +1232,92 @@ pub fn sketch_grid_frame(plane: &Plane, target: Vec3, major: f64) -> (Vec3, Vec3
 
 /// What a headless render draws besides the model: the ground grid and the origin's axes.
 /// Both are on by default; the grid lies on Z 0, so it cuts through a model that straddles it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Guides {
     /// The ground grid.
     pub grid: bool,
     /// The origin's axes. An axis hidden with `browser.visibility` (`X`, `Y`, `Z`, or the whole
     /// `origin` folder) stays hidden whatever this says, as in the viewport.
     pub axes: bool,
+    /// Picture height in pixels. Minor grid lines fade by their spacing on a picture of this
+    /// height, as they do in the window. `0` leaves them at full strength: the caller has no
+    /// picture size.
+    pub viewport_height_px: u32,
+    /// Spacing ladder the grid is drawn with. [`GridLadder::DEFAULT`] is one millimetre
+    /// subdivided by ten. A window picture and a motion export set the design's ladder.
+    pub ladder: GridLadder,
 }
 
 impl Default for Guides {
     fn default() -> Self {
-        Guides { grid: true, axes: true }
+        Guides { grid: true, axes: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT }
     }
+}
+
+/// What a model render (`ui.render`, the MCP `screenshot`) takes to show bodies differently in
+/// that one picture: `isolate` and `hide` (body names, as `browser.visibility`'s `items`, or
+/// occurrence paths, as its `paths`) and `opacity` (a list of `browser.opacity` parameters).
+pub const PICTURE_SHOWN_KEYS: [&str; 3] = ["isolate", "hide", "opacity"];
+
+/// Whether `p` asks a model render to show bodies differently ([`PICTURE_SHOWN_KEYS`]).
+pub fn picture_shown_asked(p: &serde_json::Value) -> bool {
+    PICTURE_SHOWN_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+}
+
+/// A copy of `s` to draw one picture from ([`Session::drawn_copy`]), showing what `p` asks
+/// ([`PICTURE_SHOWN_KEYS`]): `isolate` first (as `browser.visibility` with `isolate: true`), then
+/// `hide` (as `browser.visibility` with `visible: false`), then each `opacity` (as
+/// `browser.opacity`). Only the copy changes: the design, what it shows and its undo history stay
+/// as they are. `None` when `p` asks for none of them; a target that names nothing is the error.
+pub fn picture_shown(s: &Session, p: &serde_json::Value) -> Result<Option<Session>> {
+    use serde_json::{Value, json};
+    const CMD: &str = "ui.render";
+    if !picture_shown_asked(p) {
+        return Ok(None);
+    }
+    let asked = |k: &str| p.get(k).filter(|v| !v.is_null());
+    // Body names (or other Browser items) and occurrence paths, apart.
+    let targets = |k: &str| -> Result<Option<(Vec<Value>, Vec<Value>)>> {
+        let Some(v) = asked(k) else { return Ok(None) };
+        let list = v
+            .as_array()
+            .filter(|a| !a.is_empty() && a.len() <= 10_000)
+            .ok_or_else(|| crate::params::bad(CMD, format!("`{k}` must list 1..10000 body names or occurrence paths ([ids])")))?;
+        let (paths, items): (Vec<Value>, Vec<Value>) = list.iter().cloned().partition(Value::is_array);
+        Ok(Some((items, paths)))
+    };
+    let mut copy = s.drawn_copy();
+    let mut run =
+        |k: &str, id: &str, q: Value| -> Result<()> { copy.execute(id, &q).map(|_| ()).map_err(|e| crate::params::bad(CMD, format!("`{k}`: {e}"))) };
+    if let Some((items, paths)) = targets("isolate")? {
+        let q = match (items.is_empty(), paths.is_empty()) {
+            (false, true) => json!({"visible": true, "isolate": true, "items": items}),
+            (true, false) => json!({"visible": true, "isolate": true, "paths": paths}),
+            _ => return Err(crate::params::bad(CMD, "`isolate` takes body names or occurrence paths, not both")),
+        };
+        run("isolate", "browser.visibility", q)?;
+    }
+    if let Some((items, paths)) = targets("hide")? {
+        if !items.is_empty() {
+            run("hide", "browser.visibility", json!({"visible": false, "items": items}))?;
+        }
+        if !paths.is_empty() {
+            run("hide", "browser.visibility", json!({"visible": false, "paths": paths}))?;
+        }
+    }
+    if let Some(v) = asked("opacity") {
+        let list = v
+            .as_array()
+            .filter(|a| !a.is_empty() && a.len() <= 1_000)
+            .ok_or_else(|| crate::params::bad(CMD, "`opacity` must list 1..1000 browser.opacity parameter sets ({percent, bodies?, paths?})"))?;
+        for q in list {
+            if !q.is_object() {
+                return Err(crate::params::bad(CMD, "each `opacity` entry is browser.opacity's parameters: {percent, bodies?, paths?}"));
+            }
+            run("opacity", "browser.opacity", q.clone())?;
+        }
+    }
+    Ok(Some(copy))
 }
 
 /// [`scene_with_section`] with the grid and the axes shown or left out.
@@ -1360,8 +1470,11 @@ fn build_scene(
         let origin = open_sketch_plane(s)?.map_or(Vec3::ZERO, |pl| pl.origin);
         let (at_u, at_v) = ((c - origin).dot(u), (c - origin).dot(v));
         // Two lines through the point `c + u * t`: one along v, one along u.
+        // Minor lines fade by their spacing on the picture, as they do in the window. With no
+        // picture height they stay at full strength.
+        let grid_ctx = GridDrawContext { ladder: guides.ladder, viewport_height_px: f64::from(guides.viewport_height_px) };
         for (along, across, at) in [(v, u, at_u), (u, v, at_v)] {
-            for line in grid_lines(cam.half_height(), at, fade.end, 400) {
+            for line in grid_lines_with(cam.half_height(), at, fade.end, 400, grid_ctx) {
                 let t = line.offset;
                 // The viewport's widths (pixels). The headless picture keeps the palette's two
                 // grid colours: a line two levels share with different kinds is drawn as both,
@@ -1907,13 +2020,24 @@ pub fn sketch_shown_at(s: &Session, id: u64, path: &[u64]) -> bool {
     sketch_shown_in(s, id, Some(path))
 }
 
+/// Is this sketch open for editing?
+fn sketch_open(s: &Session, id: u64) -> bool {
+    s.active_sketch == Some(id) || s.feature_edit_sketch == Some(id)
+}
+
+/// Is this sketch open and drawn at the placement `path` whatever is hidden? The open sketch is
+/// drawn where it is edited; its copies at other placements follow their own folders.
+pub fn open_sketch_drawn_at(s: &Session, id: u64, path: &[u64]) -> bool {
+    sketch_open(s, id) && s.feature_path(s.doc.feature(id).map_or(0, |f| f.component)) == path
+}
+
 fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
     let v = &s.visibility;
     let placement_hidden = match path {
         None => !s.feature_placement_visible(id) || s.feature_folder_hidden(id, "sketches"),
         Some(path) => !s.occurrence_visible(path) || s.feature_folder_hidden_at(id, path, "sketches"),
     };
-    if s.active_sketch == Some(id) || s.feature_edit_sketch == Some(id) {
+    if sketch_open(s, id) {
         // The open sketch is drawn where it is edited, its copies where their parts are shown.
         return path.is_none() || !placement_hidden;
     }
@@ -2110,12 +2234,14 @@ pub fn construction_points(s: &Session) -> Vec<(u64, String, Vec3)> {
 fn constructs(s: &Session) -> Vec<(u64, String, solidcraft_doc::construct::ConstructGeom)> {
     use solidcraft_doc::construct::ConstructGeom;
     let st = s.model.state();
+    // Each component's frame once: finding it reads the whole design.
+    let mut frames = std::collections::HashMap::new();
     st.construct
         .iter()
         .filter_map(|c| {
             let f = s.doc.feature(c.feature).filter(|f| !f.suppressed)?;
             // With a joint drag's shown frame, so it follows its part while that is dragged.
-            let m = s.shown_component_transform(f.component);
+            let m = *frames.entry(f.component).or_insert_with(|| s.shown_component_transform(f.component));
             if solidcraft_doc::is_identity(&m) {
                 return Some((c.feature, c.name.clone(), c.geom.clone()));
             }
@@ -2231,12 +2357,66 @@ mod tests {
         assert_eq!(count(&all, &axes), 3);
         assert_eq!(all.lines.len(), scene_with_guides(&s, &cam, &s.section, Guides::default()).unwrap().lines.len());
         let render = |g: Guides| scene_with_guides(&s, &cam, &s.section, g).unwrap();
-        let no_grid = render(Guides { grid: false, axes: true });
+        let no_grid = render(Guides { grid: false, axes: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT });
         assert_eq!((count(&no_grid, &grid), count(&no_grid, &axes), count(&no_grid, &[colors::EDGE])), (0, 3, edges));
-        let no_axes = render(Guides { grid: true, axes: false });
+        let no_axes = render(Guides { grid: true, axes: false, viewport_height_px: 0, ladder: GridLadder::DEFAULT });
         assert_eq!((count(&no_axes, &grid), count(&no_axes, &axes), count(&no_axes, &[colors::EDGE])), (grid_lines, 0, edges));
-        let bare = render(Guides { grid: false, axes: false });
+        let bare = render(Guides { grid: false, axes: false, viewport_height_px: 0, ladder: GridLadder::DEFAULT });
         assert_eq!((bare.lines.len(), bare.grid.len()), (edges, 0));
+    }
+
+    /// A model render's own `isolate`, `hide` and `opacity` change what that one picture shows
+    /// (hardware inside a printed part, without making its material see-through), and leave the
+    /// design, what it shows and its undo history as they were.
+    #[test]
+    fn a_render_hides_isolates_and_fades_bodies_for_that_picture_only() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 20, "body_name": "Housing"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new", "body_name": "Screw"}))
+            .unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [80, 0, 0], "operation": "new", "body_name": "Nut"})).unwrap();
+        let cam = home_camera(&s).unwrap();
+        // The bodies a scene draws, and how opaque.
+        let drawn = |s: &Session| -> Vec<f64> {
+            let sc = scene(s, &cam).unwrap();
+            sc.meshes.iter().map(|m| (m.alpha() * 100.0).round()).collect()
+        };
+        let shown = |p: serde_json::Value| picture_shown(&s, &p).unwrap().unwrap();
+        let vis = |s: &Session| format!("{:?}", crate::schema::browser::VisibilityState::from(&s.visibility));
+        let (undo, dirty, visibility) = (s.undo.len(), s.is_dirty(), vis(&s));
+        assert_eq!(drawn(&s), [100.0, 100.0, 100.0]);
+        assert!(picture_shown(&s, &json!({"grid": false, "hide": null})).unwrap().is_none(), "nothing asked: the design itself");
+
+        let hidden = shown(json!({"hide": ["Housing"]}));
+        assert_eq!(drawn(&hidden), [100.0, 100.0]);
+        assert!(!hidden.body_visible("Housing") && hidden.body_visible("Screw"));
+        let isolated = shown(json!({"isolate": ["Screw"]}));
+        assert!(!isolated.body_visible("Housing") && isolated.body_visible("Screw") && !isolated.body_visible("Nut"));
+        assert_eq!(drawn(&isolated), [100.0]);
+        let both = shown(json!({"isolate": ["Screw", "Nut"], "hide": ["Nut"]}));
+        assert!(both.body_visible("Screw") && !both.body_visible("Nut"), "hide applies after isolate");
+        let faded = shown(json!({"opacity": [{"percent": 25, "bodies": ["Housing"]}]}));
+        assert_eq!(drawn(&faded), [25.0, 100.0, 100.0]);
+
+        // The design is as it was: everything shown, opaque, no undo step, nothing to save.
+        assert_eq!(drawn(&s), [100.0, 100.0, 100.0]);
+        assert_eq!((s.undo.len(), s.is_dirty(), vis(&s)), (undo, dirty, visibility));
+
+        for (bad, says) in [
+            (json!({"hide": ["Nothing"]}), "`hide`"),
+            (json!({"hide": []}), "`hide` must list"),
+            (json!({"hide": "Housing"}), "`hide` must list"),
+            (json!({"isolate": ["Screw", [1]]}), "not both"),
+            (json!({"opacity": [{"percent": 25, "bodies": ["Nothing"]}]}), "`opacity`"),
+            (json!({"opacity": [25]}), "browser.opacity's parameters"),
+        ] {
+            let e = picture_shown(&s, &bad).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+        // A section's plain cut faces stay plain in the copy.
+        s.section_hatch = false;
+        let copy = picture_shown(&s, &json!({"hide": ["Nut"]})).unwrap().unwrap();
+        assert!(!copy.section_hatch);
     }
 
     /// An origin axis hidden with `browser.visibility` stays out of headless renders, as it does
@@ -2256,7 +2436,7 @@ mod tests {
         assert_eq!(shown(&s), [colors::AXIS_X, colors::AXIS_Z]);
         s.execute("browser.visibility", &json!({"folder": "origin", "visible": false})).unwrap();
         assert!(shown(&s).is_empty());
-        let sc = scene_with_guides(&s, &cam, &[], Guides { grid: true, axes: true }).unwrap();
+        let sc = scene_with_guides(&s, &cam, &[], Guides { grid: true, axes: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT }).unwrap();
         assert!(sc.grid.iter().any(|l| l.color == colors::GRID), "the grid is not part of the origin");
         s.execute("browser.visibility", &json!({"folder": "origin", "visible": true})).unwrap();
         assert_eq!(shown(&s), axes);
@@ -2544,20 +2724,15 @@ mod tests {
         assert_eq!(shown(&s), [true; 4], "an edit through doc_mut is read again");
     }
 
-    /// The crossing of the drawn grid's lines takes the pointer when the pointer means it, and
-    /// the finer lattice holds the pointer otherwise (#7114).
+    /// The crossing helper, when a caller passes a finer step than the drawn step (#7114).
     ///
-    /// The numbers are the ones the harness's camera gives: a half height of 80 makes the
-    /// drawn grid's step 5 and the finer lattice's step 0.5.
+    /// Production passes the drawn step for both (`sketch_grid_step_with`). These calls pass a
+    /// step ten times finer, which is the window the helper still has for that caller: a pointer
+    /// on a finer point keeps it, and a pointer within one fine step of a crossing lands on it.
     ///
-    /// A pointer that is exactly on a point of the finer lattice holds that exact value: the
-    /// drawn grid does not carry it off to the crossing beside it. That is what keeps the
-    /// radius of the circle of the scenario `s12_pattern_bodies` at 4: the click at `x=14`
-    /// lands on the lattice's own point 14 and not on the crossing 15 beside it.
-    ///
-    /// A pointer that is not on a lattice point but is within a fine step of a crossing is
-    /// aimed at that crossing: that is the case the issue is about, and the test of the issue
-    /// is the pointer at `20.3125`, a sixteenth of a cell off the crossing 20.
+    /// The numbers below are that window, not the camera. A pointer at `20.3125` with a drawn
+    /// step of 5 and a fine step of 0.5 is a sixteenth of a cell off the crossing 20. A pointer
+    /// exactly on a finer point (`10.5`, `14`) stays there.
     #[test]
     fn the_crossing_of_the_drawn_grid_takes_the_pointer_that_means_it() {
         let point = |p: Vec2, minor: f64| sketch_grid_point(p, minor, minor / 10.0);
@@ -2592,39 +2767,37 @@ mod tests {
 
     /// A point snaps only to a crossing the grid draws (#7114).
     ///
-    /// At the middle of the cross-fade between the levels 2 and 5 the grid draws only the lines
-    /// the two levels share, every 10 mm: the level of 5 mm is not drawn there, so there is no
-    /// crossing at 5 mm for the point to land on. The step the sketch snaps to is the step of
-    /// the lines that are drawn, not the step of the level that is fading out.
+    /// The lattice is the drawn step, so a pointer between the lines lands on a line the grid draws.
     #[test]
     fn a_point_snaps_only_to_a_crossing_the_grid_draws() {
-        // The lines the viewport draws at that zoom: the ones the two levels share.
-        let drawn: Vec<f64> = grid_lines(50.0, 0.0, 40.0, 8).iter().map(|l| l.offset).collect();
-        assert!(drawn.iter().all(|o| (o / 10.0).round() * 10.0 == *o), "the lines drawn: {drawn:?}");
-        assert!(!drawn.iter().any(|o| (*o - 5.0).abs() < 1e-9), "there is no line at 5 mm");
-        // The step the sketch snaps to: the one of the lines that are drawn.
-        let (minor, fine) = sketch_grid_step(50.0);
-        assert_eq!(minor, 10.0, "the step of the lines that are drawn");
-        assert_eq!(fine, 0.5, "the finer lattice's step");
-        // A pointer at 5.3125 is not near a crossing of the drawn grid: it does not land on the
-        // crossing 5 that is not drawn.
-        let p = sketch_grid_point(Vec2::new(5.3125, 10.0), minor, fine);
-        assert!(p.dist(Vec2::new(5.0, 10.0)) > 1e-9, "the point landed on the crossing 5 that is not drawn: {p:?}");
+        let ctx = GridDrawContext::default();
+        let hh = fade_half(ctx, false);
+        let (drawn, fine) = sketch_grid_step_with(hh, ctx);
+        let offsets: Vec<f64> = grid_lines_with(hh, 0.0, drawn * 40.0, 80, ctx).iter().map(|l| l.offset).collect();
+        assert!(offsets.iter().any(|o| (*o - drawn * 6.0).abs() < 1e-6 * drawn), "the grid draws the crossing at {drawn}: {offsets:?}");
+        assert!((fine - drawn).abs() < 1e-9 * drawn.max(1e-12), "half height {hh}: lattice {fine}, drawn {drawn}");
+        // 0.3 of a drawn step short of the crossing is between the lines, and the line takes it.
+        let crossing = drawn * 6.0;
+        let pointer = crossing - drawn * 0.3;
+        let p = sketch_grid_point(Vec2::new(pointer, drawn * 10.0), drawn, fine);
+        assert!(p.dist(Vec2::new(crossing, drawn * 10.0)) < 1e-6 * drawn.max(1.0), "half height {hh}: {pointer} landed at {p:?}, drawn {drawn}");
     }
 
-    /// The finer lattice holds the point when the grid refuses the crossing (#7114).
-    ///
-    /// The grid's helpers never give the pointer back: when there is no crossing to take it, the
-    /// point lands on the finer lattice, which holds the value the user placed.
+    /// Away from a cross-fade the lattice is the drawn step, so a pointer between crossings
+    /// lands on a crossing. Rule 1 does not keep the pointer: the lattice points are the crossings.
     #[test]
-    fn the_fine_lattice_holds_the_point_when_the_grid_refuses_the_crossing() {
-        let (minor, fine) = sketch_grid_step(50.0);
-        // At that zoom the grid draws the lines every 10 mm only: there is no crossing at 5 mm,
-        // so the point lands on the lattice's own point 5.5.
-        let p = sketch_grid_point(Vec2::new(5.3125, 10.0), minor, fine);
-        assert!(p.dist(Vec2::new(5.5, 10.0)) < 1e-9, "the point lands at {p:?}");
-        // The pointer itself is never the answer.
-        assert!(p.dist(Vec2::new(5.3125, 10.0)) > 1e-9, "the point landed on the pointer");
+    fn a_point_between_drawn_lines_lands_on_a_drawn_line() {
+        let ctx = GridDrawContext::default();
+        let hh = outside_fade(ctx);
+        let (minor, fine) = sketch_grid_step_with(hh, ctx);
+        let (step, _) = ctx.grid_step(hh);
+        assert!((fine - minor).abs() < 1e-9 * step.max(1e-12), "half height {hh}: lattice {fine}, drawn {minor}");
+        assert!((minor - step).abs() < 1e-9 * step.max(1e-12), "half height {hh}: drawn {minor}, grid_step minor {step}");
+        let pointer = step * 5.0 + step * 0.3125;
+        let p = sketch_grid_point(Vec2::new(pointer, step * 10.0), minor, fine);
+        let crossing = (pointer / step).round() * step;
+        assert!(p.dist(Vec2::new(crossing, step * 10.0)) < 1e-6 * step.max(1.0), "half height {hh}: {pointer} landed at {p:?}");
+        assert!((pointer - crossing).abs() > 1e-6, "the pointer was already on the line");
     }
 
     /// The crossing of the drawn grid does not take a pointer that is more than two fine steps
@@ -2640,13 +2813,147 @@ mod tests {
         assert!(p.dist(Vec2::new(21.0, 20.0)) < 1e-9, "the point lands at {p:?}");
     }
 
-    /// The nested cross-fade: while the finer level still draws its own lines, the crossings the
-    /// user sees are the finer ones, so a point snaps to them (#9843).
+    /// Manipulator snaps use the lines on screen. A closer view takes a finer step, and a view
+    /// clear of a cross-fade snaps to `grid_step`'s minor, not one radix below it.
+    #[test]
+    fn manipulator_snap_step_uses_the_sketch_fine_lattice() {
+        let ctx = GridDrawContext::default();
+        for hh in [outside_fade(ctx), 40.0, 400.0] {
+            let (drawn, fine) = sketch_grid_step_with(hh, ctx);
+            let snap = manipulator_snap_step(hh, ctx);
+            let (step, _) = ctx.grid_step(hh);
+            assert!((snap - drawn).abs() < 1e-12 && (fine - drawn).abs() < 1e-12, "half height {hh}: snap {snap}, drawn {drawn}, lattice {fine}");
+            if grid_blend(hh, ctx).is_none() {
+                assert!((snap - step).abs() < 1e-9 * step.max(1e-12), "half height {hh}: snap {snap}, grid_step minor {step}");
+                let n = f64::from(ctx.ladder.uniform_factor());
+                assert!((snap - step / n).abs() > 1e-6 * step, "half height {hh}: snap {snap} is one radix below the lines");
+            }
+        }
+        assert!(manipulator_snap_step(400.0, ctx) > manipulator_snap_step(40.0, ctx));
+    }
+
+    /// A coarser radix draws a coarser step, and the snap is that drawn step.
+    #[test]
+    fn manipulator_snap_step_follows_grid_subdivision_factor() {
+        let at = |n: u32, hh: f64| {
+            let ctx = GridDrawContext { ladder: GridLadder::sanitized(1.0, n), viewport_height_px: 0.0 };
+            let (drawn, fine) = sketch_grid_step_with(hh, ctx);
+            let snap = manipulator_snap_step(hh, ctx);
+            assert!((snap - drawn).abs() < 1e-12 && (fine - drawn).abs() < 1e-12, "radix {n}, half height {hh}: snap {snap}, drawn {drawn}");
+            (ctx, snap)
+        };
+        let (ctx5, _) = at(5, outside_fade(GridDrawContext { ladder: GridLadder::sanitized(1.0, 5), viewport_height_px: 0.0 }));
+        let hh = outside_fade(ctx5);
+        let (step, _) = ctx5.grid_step(hh);
+        let snap = manipulator_snap_step(hh, ctx5);
+        assert!((snap - step).abs() < 1e-9 * step.max(1e-12), "half height {hh}: snap {snap}, grid_step minor {step}");
+        assert!((snap - step / 5.0).abs() > 1e-6 * step, "half height {hh}: snap {snap} is minor/5");
+        let late = fade_half(ctx5, false);
+        let (late_step, _) = ctx5.grid_step(late);
+        let late_snap = manipulator_snap_step(late, ctx5);
+        assert!(
+            (late_snap * 5.0 - late_step).abs() < 1e-6 * late_step,
+            "half height {late}: snap {late_snap} is the finer level under grid_step minor {late_step}"
+        );
+    }
+
+    /// Through both halves of a nested cross-fade the lattice is the finer level still drawn,
+    /// and a pointer between those lines snaps to one of them (#9843).
     #[test]
     fn a_nested_cross_fade_snaps_to_the_visible_crossing() {
-        let (minor, fine) = sketch_grid_step(110.0);
-        assert_eq!(minor, 5.0, "the finer level's lines are still drawn");
-        assert_eq!(sketch_grid_point(Vec2::new(5.7, 10.0), minor, fine), Vec2::new(5.0, 10.0));
+        let ctx = GridDrawContext::default();
+        for (early, hh) in [(true, fade_half(ctx, true)), (false, fade_half(ctx, false))] {
+            let (drawn, fine) = sketch_grid_step_with(hh, ctx);
+            let (step, _) = ctx.grid_step(hh);
+            let b = grid_blend(hh, ctx).expect("in a cross-fade");
+            assert!((fine - drawn).abs() < 1e-12, "{early} half height {hh}: lattice {fine}, drawn {drawn}");
+            assert!((drawn - b.lo).abs() < 1e-9 * drawn.max(1e-12), "{early} half height {hh}: drawn {drawn}, finer level {}", b.lo);
+            if early {
+                assert!((step - b.lo).abs() < 1e-9 * step.max(1e-12), "early half height {hh}: grid_step minor {step}, finer level {}", b.lo);
+            } else {
+                assert!((step - b.hi).abs() < 1e-9 * step.max(1e-12), "late half height {hh}: grid_step minor {step}, coarser level {}", b.hi);
+            }
+            let crossing = drawn * 6.0;
+            let pointer = crossing - drawn * 0.3;
+            let p = sketch_grid_point(Vec2::new(pointer, 0.0), drawn, fine);
+            assert!(p.dist(Vec2::new(crossing, 0.0)) < 1e-6 * drawn.max(1.0), "{early} half height {hh}: {pointer} landed at {p:?}, drawn {drawn}");
+        }
+    }
+
+    /// Sketch snap steps follow each ladder's base unit and uniform factor. The lattice is the
+    /// drawn step outside a fade and on both halves of one, and it scales with the base unit.
+    #[test]
+    fn sketch_grid_step_scales_with_base_unit_and_radix() {
+        let bases = [("mm", 1.0), ("cm", 10.0), ("in", 25.4), ("ft", 304.8)];
+        let factors = [2u32, 4, 5, 8, 10, 12];
+        for (_, base_mm) in bases {
+            for factor in factors {
+                let ladder = GridLadder::sanitized(base_mm, factor);
+                let ctx = GridDrawContext { ladder, viewport_height_px: 1000.0 };
+                let n = f64::from(factor);
+                let outside = outside_fade(ctx);
+                let (drawn, fine) = sketch_grid_step_with(outside, ctx);
+                let (step, _) = ctx.grid_step(outside);
+                assert!((fine - drawn).abs() < 1e-9 * drawn.max(1e-12), "base {base_mm} radix {factor}: lattice {fine}, drawn {drawn}");
+                assert!((drawn - step).abs() < 1e-9 * step.max(1e-12), "base {base_mm} radix {factor}: drawn {drawn}, grid_step minor {step}");
+                assert!((drawn - step / n).abs() > 1e-6 * step, "base {base_mm} radix {factor}: drawn {drawn} is one radix below the lines");
+                let unit = GridDrawContext { ladder: GridLadder::sanitized(1.0, factor), viewport_height_px: 1000.0 };
+                let (unit_drawn, _) = sketch_grid_step_with(outside_fade(unit), unit);
+                assert!(
+                    (drawn / base_mm - unit_drawn).abs() < 1e-6 * unit_drawn.max(1e-12),
+                    "base {base_mm} radix {factor}: drawn {drawn} does not scale with the base unit"
+                );
+                for early in [true, false] {
+                    let hh = fade_half(ctx, early);
+                    let (drawn, fine) = sketch_grid_step_with(hh, ctx);
+                    let b = grid_blend(hh, ctx).expect("in a cross-fade");
+                    assert!(
+                        (fine - drawn).abs() < 1e-9 * drawn.max(1e-12) && (drawn - b.lo).abs() < 1e-6 * drawn.max(1e-12),
+                        "base {base_mm} radix {factor} early {early} half height {hh}: drawn {drawn}, lattice {fine}, finer {}",
+                        b.lo
+                    );
+                    let crossing = drawn * 6.0;
+                    let pointer = crossing - drawn * 0.4;
+                    let snapped = sketch_grid_point(Vec2::new(pointer, 0.0), drawn, fine);
+                    assert!(
+                        snapped.dist(Vec2::new(crossing, 0.0)) < 1e-6 * drawn.max(1.0),
+                        "base {base_mm} radix {factor}: {pointer} landed at {snapped:?}"
+                    );
+                    assert!((manipulator_snap_step(hh, ctx) - fine).abs() < 1e-12);
+                }
+            }
+        }
+    }
+
+    /// A half height clear of a cross-fade, in this ladder's own scale.
+    fn outside_fade(ctx: GridDrawContext) -> f64 {
+        let mut hh = ctx.ladder.base_unit * 10.0;
+        for _ in 0..80 {
+            if grid_blend(hh, ctx).is_none() {
+                return hh;
+            }
+            hh *= 1.05;
+        }
+        panic!("no view clear of a cross-fade from {}", ctx.ladder.base_unit);
+    }
+
+    /// A half height in a nested cross-fade. `early` is the half where `grid_step` still names
+    /// the finer level; the other half is where it has switched to the coarser level.
+    fn fade_half(ctx: GridDrawContext, early: bool) -> f64 {
+        let mut hh = ctx.ladder.base_unit * 1e-2;
+        let end = ctx.ladder.base_unit * 1e6;
+        while hh < end {
+            if let Some(b) = grid_blend(hh, ctx) {
+                let (minor, _) = ctx.grid_step(hh);
+                let (own_lo, _) = b.own();
+                let on_side = if early { (minor - b.lo).abs() < 1e-6 * minor.max(1.0) } else { (minor - b.hi).abs() < 1e-6 * minor.max(1.0) };
+                if b.nested && f64::from(own_lo) > 0.05 && (0.08..0.92).contains(&b.s) && on_side {
+                    return hh;
+                }
+            }
+            hh *= 1.02;
+        }
+        panic!("no {} cross-fade for base {}", if early { "early" } else { "late" }, ctx.ladder.base_unit);
     }
 
     /// Parallel display-mesh pre-warming in `bounds` and `scene` preserves exact bounds, mesh
