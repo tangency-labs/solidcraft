@@ -1678,7 +1678,7 @@ pub fn projected_profile(st: &ModelState, receiver: u64, picks: &[&str]) -> Opti
         }
         let first = wire.exact.first()?;
         let last = wire.exact.last()?;
-        let point = |piece: &WireCurve, t| solidcraft_kernel::curves::curve_point(&piece.curve, t).map(Vec3::from);
+        let point = |piece: &WireCurve, t| solidcraft_kernel::curves::curve_point(&piece.curve, t);
         ends.push(point(first, first.interval[0])?);
         ends.push(point(last, last.interval[1])?);
         if start.is_none() {
