@@ -1105,6 +1105,20 @@ fn assign_finds_a_kept_library_look_by_name_and_refuses_a_shared_name() {
 }
 
 #[test]
+fn a_material_name_the_library_cannot_carry_is_refused_when_the_material_is_made() {
+    let file = File::new();
+    let mut s = session();
+    // A control character, or more than 128 bytes (100 two-byte letters), would be kept by the
+    // design and then stop `library.export` for the whole design.
+    for name in ["Oak\u{7}wood", "Oak\nwood", &"é".repeat(100)] {
+        assert!(s.execute("material.create", &json!({"name":name,"density_g_cm3":0.7})).is_err(), "{name:?}");
+    }
+    s.execute("material.create", &json!({"name":"Shopwood","density_g_cm3":0.7})).unwrap();
+    assert!(s.execute("material.edit", &json!({"material":"Shopwood","name":"Shop\u{7}wood"})).is_err());
+    s.execute("library.export", &json!({"path":file.0})).unwrap();
+}
+
+#[test]
 fn appearance_assign_refuses_non_string_appearance_without_clearing_existing_look() {
     let mut s = Session::default();
     s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 10, "height": 10})).unwrap();
