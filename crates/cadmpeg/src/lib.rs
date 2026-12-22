@@ -335,8 +335,14 @@ pub(crate) fn read_nested(
     }
     // A Creo assembly's parts are files of their own, read as it places them.
     let externals = (format == Format::Creo).then(|| creo::Externals::new(&name, options, chain));
-    let (records, warnings, refused, y_up) = if options.bodies {
-        read_bodies(bytes, format, options, &name, externals.as_ref())?
+    let (records, mut warnings, refused, y_up) = if options.bodies {
+        read_bodies(bytes, format, options, &name, externals.as_ref()).map_err(|e| match (e, &externals) {
+            (ExchangeError::NothingToImport(why), Some(externals)) => {
+                let more = externals.unsaid(&[&why]);
+                ExchangeError::NothingToImport(std::iter::once(why).chain(more).collect::<Vec<_>>().join("; "))
+            }
+            (e, _) => e,
+        })?
     } else {
         (solidcraft_kernel::ImportRecords::new(Vec::new(), Vec::new(), Vec::new(), String::new()), Vec::new(), Vec::new(), false)
     };
@@ -344,6 +350,11 @@ pub(crate) fn read_nested(
     // the bodies do.
     let history = (options.history && format == Format::FreeCad).then(|| freecad_history::read(&name, bytes, options.max_bytes));
     let meshes = (options.meshes && format == Format::Usd).then(|| usd_meshes::read_usd_meshes(bytes, &options.name, options.max_bytes));
+    if let Some(externals) = &externals {
+        let said: Vec<&String> = records.warnings.iter().chain(&warnings).collect();
+        let more = externals.unsaid(&said);
+        warnings.extend(more);
+    }
     let sources = externals.map(|e| e.take_sources(records.bodies.len())).unwrap_or_default();
     Ok((Imported { format, records, warnings, refused, y_up, history, meshes }, sources))
 }

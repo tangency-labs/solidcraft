@@ -9,7 +9,7 @@
 //! through its subassemblies, and nesting deeper than an import follows, are left out with why.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use cadmpeg_ir::document::CadIr;
@@ -67,6 +67,8 @@ struct Files {
     last_cut: HashMap<String, Read>,
     /// How many times a file was read again.
     rereads: usize,
+    /// Why parts were left out for the assemblies above them.
+    left_out: BTreeSet<String>,
 }
 
 /// A part or assembly read from a file of its own.
@@ -160,8 +162,7 @@ impl Externals {
             return Err(format!("it is in its own file ({shown}), and no files beside the assembly can be read here"));
         };
         if self.chain.above.len() > IMPORT_MAX_DEPTH {
-            self.chain.reach.borrow_mut().cut_at(0);
-            return Err("assembly nested too deeply".into());
+            return Err(self.leave_out(0, format!("{} is nested too deeply to read the files it places", self.key())));
         }
         let missing = || format!("its file ({shown}) was not found beside the assembly");
         let asked = (object.to_ascii_lowercase(), ext);
@@ -176,8 +177,7 @@ impl Externals {
             }
         };
         if let Some(at) = self.chain.above.iter().position(|a| *a == k) {
-            self.chain.reach.borrow_mut().cut_at(at);
-            return Err(format!("{k} places itself"));
+            return Err(self.leave_out(at, format!("{k} places itself")));
         }
         if let Some(done) = self.done(&k) {
             return done;
@@ -209,6 +209,24 @@ impl Externals {
             files.read.entry(k).or_insert_with(|| (read.clone(), reach.within));
         }
         read
+    }
+
+    /// Note that a part is left out for the assembly `at` in those above, and `why`.
+    fn leave_out(&self, at: usize, why: String) -> String {
+        self.chain.reach.borrow_mut().cut_at(at);
+        self.chain.files.borrow_mut().left_out.insert(why.clone());
+        why
+    }
+
+    /// For the file the import is of, once it is read: why parts were left out for the assemblies
+    /// above them, where `said` does not have it. A subassembly left with nothing gives only its
+    /// first reason.
+    pub(crate) fn unsaid(&self, said: &[&String]) -> Vec<String> {
+        if self.chain.above.len() > 1 {
+            return Vec::new();
+        }
+        let files = self.chain.files.borrow();
+        files.left_out.iter().filter(|why| !said.iter().any(|s| s.contains(why.as_str()))).map(|why| format!("parts were left out: {why}")).collect()
     }
 
     /// What the file `k` holds here, when it was read before and need not be read again: read

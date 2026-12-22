@@ -374,9 +374,13 @@ fn a_creo_subassembly_first_read_too_deep_is_whole_higher_up() {
     files.push(("BRACKET.prt".into(), TETRA_PRT.to_vec()));
     let (siblings, asked) = beside(files);
     let options = ImportOptions { siblings: Some(siblings), ..ImportOptions::new("top.asm") };
-    let r = import(&members("SUBASM", [("SHAREDX", "asm"); 2]), Format::Creo, &options).unwrap().records;
+    let imported = import(&members("SUBASM", [("SHAREDX", "asm"); 2]), Format::Creo, &options).unwrap();
+    let r = &imported.records;
     // Two placements of SHAREDX at the top, with two of the part in each.
     assert_eq!(r.bodies.iter().map(|b| b.copy_of).collect::<Vec<_>>(), [None, Some(0), Some(0), Some(0)], "{:?}", r.warnings);
+    // The one 32 levels down has no parts, and the import says so and why.
+    let why = "sharedx.asm is nested too deeply";
+    assert_eq!(r.warnings.iter().chain(&imported.warnings).filter(|w| w.contains(why)).count(), 1, "{:?} {:?}", r.warnings, imported.warnings);
     let asked = asked.lock().unwrap();
     let count = |name: &str| asked.iter().filter(|n| *n == name).count();
     assert_eq!((count("SHAREDX.asm"), count("BRACKET.prt"), count("LEVEL20.asm")), (2, 1, 1), "{asked:?}");
@@ -410,8 +414,9 @@ fn creo_assemblies_that_all_place_each_other_end() {
     files.push(("BRACKET.prt".into(), TETRA_PRT.to_vec()));
     let (siblings, asked) = beside(files);
     let options = ImportOptions { siblings: Some(siblings), ..ImportOptions::new("top.asm") };
-    let r = import(&members("ABSENT", [(&*ring(0), "asm"), ("BRACKET", "prt")]), Format::Creo, &options).unwrap().records;
-    assert_eq!(r.bodies.len(), 1, "{:?}", r.warnings);
+    let imported = import(&members("ABSENT", [(&*ring(0), "asm"), ("BRACKET", "prt")]), Format::Creo, &options).unwrap();
+    assert_eq!(imported.records.bodies.len(), 1, "{:?}", imported.records.warnings);
+    assert!(imported.warnings.iter().chain(&imported.records.warnings).any(|w| w.contains("places itself")), "{:?}", imported.warnings);
     // The ring, the part and the missing file, and the reads again.
     let asked = asked.lock().unwrap().len();
     assert!(asked > 26 && asked <= 26 + 256, "{asked}");
