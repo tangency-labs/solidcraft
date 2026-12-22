@@ -166,6 +166,7 @@ use crate::blend::fillet_solver::p1::{
 use crate::blend::fillet_standard_solver::p1::{
     constant_radius_is_kind_of, ConstantRadiusFs, VariableRadiusFs, CONSTANT_RADIUS_FS_TYPE,
 };
+use crate::blend::round_chain::TANGENT_DEG;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::{p2 as curve2, Curve, CurveKind};
 use crate::curve::line::Line;
@@ -201,6 +202,7 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p7::{make_face_with_curves, FaceCurvesInput};
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
+use crate::topology::topology_traverser::face_edges;
 use crate::topology::{
     edge, vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, ObjectHandle, VertexId, VertexuseId,
 };
@@ -1291,9 +1293,10 @@ const END_PATCH_SAMPLES: usize = 8;
 /// surface `analytic`, over its own domain, holds every point of the boundary (sampled) within
 /// `tol`, the corner's 3D tolerance, the patch lies on the face itself and is built on that
 /// analytic, which takes the patch's edges' 3D curves as the copy does. A patch past the face
-/// (on its continuation) keeps the copy unless it is a certified continuation of the face's
-/// own cylinder. That cylinder is opened to a full turn, its seam opposite the face, before
-/// the boundary checks and the trim construction.
+/// (on its continuation) keeps the copy unless the face is a cylinder wall (`is_wall`,
+/// [`meets_neighbours_at_an_angle`]) and the copy is its certified continuation. That
+/// cylinder is opened to a full turn, its seam opposite the face, before the boundary checks
+/// and the trim construction. An earlier round, tangent to its supports, keeps the copy.
 /// Anything else is `copy` as it came.
 ///
 /// # Errors
@@ -1306,11 +1309,12 @@ fn end_patch_surface(
     copy: Surface,
     boundary: &[Curve],
     tol: f64,
+    is_wall: impl FnOnce() -> Result<bool>,
 ) -> Result<Surface> {
     let (Some(analytic), SurfaceKind::BSpline(_)) = (analytic, copy.kind()) else {
         return Ok(copy);
     };
-    let held = analytic_holding_patch(k, &analytic, &copy, boundary, tol);
+    let held = analytic_holding_patch(k, &analytic, &copy, boundary, tol, is_wall);
     // a cancel the search met stops the blend, whatever the search made of it
     k.check_cancelled(OP_END_PATCH)?;
     settle_end_patch(held, copy)
@@ -1318,8 +1322,8 @@ fn end_patch_surface(
 
 /// The face's analytic `analytic`, a copy of it free of the face, where its own domain holds
 /// every sampled point of `boundary` within `tol`, each also within `tol` of `copy`; a
-/// certified cylinder continuation may use a full angular turn. `None` where a point is
-/// not held ([`end_patch_surface`]).
+/// cylinder wall's certified continuation may use a full angular turn. `None` where a point
+/// is not held ([`end_patch_surface`]).
 ///
 /// # Errors
 ///
@@ -1330,6 +1334,7 @@ fn analytic_holding_patch(
     copy: &Surface,
     boundary: &[Curve],
     tol: f64,
+    is_wall: impl FnOnce() -> Result<bool>,
 ) -> Result<Option<Surface>> {
     let mut analytic = analytic.copy_and_add_analytics(k)?;
     // The continued net may have different parameters, but must still be a certified piece of
@@ -1347,7 +1352,14 @@ fn analytic_holding_patch(
         }
         _ => false,
     };
-    if certified {
+    // Only a wall is widened. A face that can't be read is held to its own domain.
+    let widen = certified
+        && match is_wall() {
+            Ok(wall) => wall,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => false,
+        };
+    if widen {
         let own = analytic.step_uv_domain();
         let u = own.u_interval();
         let v = own.v_interval();
@@ -1374,6 +1386,58 @@ fn analytic_holding_patch(
         }
     }
     Ok(Some(analytic))
+}
+
+/// Whether `face` of `target` meets every face across its edges at an angle, read at the
+/// middle of each edge: a wall, where a round made earlier is tangent to its supports. `false`
+/// too where an edge or a normal can't be read. An edge with `face` on both sides (a seam) is
+/// passed over.
+///
+/// # Errors
+///
+/// Those of the edges, the evaluations, the domains and the drops.
+fn meets_neighbours_at_an_angle(k: &Kernel, target: &Brep, face: FaceId) -> Result<bool> {
+    for e in face_edges(target, face)? {
+        let Some(curve) = edge::curve(target, e)? else {
+            return Ok(false);
+        };
+        let middle = curve.evaluate_point(k, edge::interval(target, e)?.evaluate(0.5))?;
+        for other in edge::faces(target, e, None)? {
+            if other == face {
+                continue;
+            }
+            let (Some(own), Some(theirs)) = (
+                face_normal_at(k, target, face, middle)?,
+                face_normal_at(k, target, other, middle)?,
+            ) else {
+                return Ok(false);
+            };
+            if own.is_parallel_to(theirs, TANGENT_DEG) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The unit normal of `face`'s surface where `point` drops on it; `None` for a face without a
+/// surface or a drop that finds nothing.
+///
+/// # Errors
+///
+/// Those of the domain, the drop and the normal.
+fn face_normal_at(k: &Kernel, target: &Brep, face: FaceId, point: Point3) -> Result<Option<Vec3>> {
+    let Some(surface) = target.face(face)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let opts = DropPointOptions::default();
+    let hit = surface.drop_point::<NoObject>(k, point, &domain, &opts)?;
+    if !hit.success {
+        return Ok(None);
+    }
+    let normal = surface.evaluate_normal(k, hit.result_uv, Side::Left, Side::Left)?;
+    Ok(Some(normal))
 }
 
 /// The End patch's surface from what [`analytic_holding_patch`] found, `held`: the analytic it
@@ -2703,8 +2767,14 @@ impl FilletCorner {
             let analytic = analytic_surface_of_face(env.target, face)?;
             let boundary = edge_curves(env.pseudo.brep(), &self.edges)?;
             let copy = surface.copy_and_add_analytics(env.k)?;
-            let on_face =
-                end_patch_surface(env.k, analytic, copy.clone(), &boundary, self.approx_tol_3d)?;
+            let on_face = end_patch_surface(
+                env.k,
+                analytic,
+                copy.clone(),
+                &boundary,
+                self.approx_tol_3d,
+                || meets_neighbours_at_an_angle(env.k, env.target, face),
+            )?;
             let mut new_surface = end_patch_choice(copy, on_face, |s| {
                 env.with_patch_env(|env| self.end_patch_builds_on(env, s))
             })?;
@@ -2883,8 +2953,14 @@ impl FilletCorner {
             let analytic = analytic_surface_of_face(env.target, face)?;
             let boundary = edge_curves(env.pseudo.brep(), &self.edges)?;
             let copy = surface.copy_and_add_analytics(env.k)?;
-            let on_face =
-                end_patch_surface(env.k, analytic, copy.clone(), &boundary, self.approx_tol_3d)?;
+            let on_face = end_patch_surface(
+                env.k,
+                analytic,
+                copy.clone(),
+                &boundary,
+                self.approx_tol_3d,
+                || meets_neighbours_at_an_angle(env.k, env.target, face),
+            )?;
             let mut new_surface =
                 end_patch_choice(copy, on_face, |s| self.end_patch_builds_on(env, s))?;
             keep_end_definition(
