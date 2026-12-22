@@ -2199,7 +2199,7 @@ fn overhang_bound(trim: &Curve2, surface: &Surface, first: bool, at: f64) -> Opt
             };
             (bound(d.at(1, 0)), bound(d.at(0, 1)))
         }
-        _ => return None,
+        SurfaceEval::Eval(..) => return None,
     };
     // Integrate the two partial bounds along the straight segment in the UV box.
     Some((du * bu + dv * bv).hi)
