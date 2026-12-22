@@ -8726,7 +8726,17 @@ pub(crate) fn follow_thin_copies(
     before: &[solidcraft_sketch::SketchPattern],
     after: &solidcraft_sketch::Sketch,
 ) {
-    for f in features {
+    // Only the thin extrudes on this sketch are taken mutably: every other feature stays shared
+    // with the copies of the list an undo step holds (#34422 review). Pinned by
+    // `following_pattern_copies_leaves_unrelated_features_shared`.
+    let on_sketch: Vec<usize> = features
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(&f.kind, solidcraft_doc::FeatureKind::Extrude { sketch: on, thin: Some(_), .. } if on.0 == sketch))
+        .map(|(i, _)| i)
+        .collect();
+    for i in on_sketch {
+        let Some(f) = features.get_mut(i) else { continue };
         let solidcraft_doc::FeatureKind::Extrude { sketch: on, thin: Some(thin), .. } = &mut f.kind else { continue };
         if on.0 != sketch {
             continue;

@@ -2492,9 +2492,15 @@ impl Model {
             // resumed, its next checkpoint charges from the last of them, not from the state
             // charged before the reused rows, which would charge their bodies again (#34422
             // review). Rows stored nowhere stay after it, so that checkpoint charges them.
-            let last_stored = stored_rows.last().and_then(|&i| model.results.get(i)).map(|r| r.state.clone());
-            if let (Some(state), Some(tail)) = (last_stored, model.tail.as_mut().map(Arc::make_mut)) {
-                tail.charged = state;
+            // A later row the evaluation above already charged (a pose-only feature the rows stored
+            // here leave out) stays the baseline: the latest charged state in chain order (#34422
+            // review).
+            let last_stored = stored_rows.last().and_then(|&i| model.results.get(i).map(|r| (i, r.state.clone())));
+            if let (Some((i, state)), Some(tail)) = (last_stored, model.tail.as_mut().map(Arc::make_mut)) {
+                let charged_at = model.results.iter().rposition(|r| Arc::ptr_eq(&r.state, &tail.charged));
+                if charged_at.is_none_or(|c| c < i) {
+                    tail.charged = state;
+                }
             }
             for i in stored_rows {
                 if let Some(r) = model.results.get_mut(i) {

@@ -21780,6 +21780,76 @@ fn a_refused_state_owes_its_bytes_only_to_a_state_charged_from_it() {
     assert!(owed.is_empty(), "the debt of a state nothing holds is dropped");
 }
 
+/// #34422 review: a whole state restored from a primed copy that shares this model's cache is
+/// charged when that cache holds the state itself, as a shared hit is. One box evaluated; a clone
+/// (the same cache) evaluates 32 boxes, its checkpoint at the 32nd charged for 31 boxes; the model,
+/// primed with the clone, restores those rows, then boxes 33 to 64 are added one by one: the
+/// checkpoint at the 64th is charged for the 32 boxes after the 32nd. On the old pass the restore
+/// left the baseline at the first box, so that checkpoint charged 63 boxes, twice the clone's.
+#[test]
+fn a_checkpoint_after_a_primed_restore_is_charged_only_for_what_was_added() {
+    let add = |doc: &mut Document, k: usize| {
+        let x = 20.0 * k as f64;
+        let b = serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+    };
+    let states = |m: &Model| m.cache.lock().unwrap().states.bytes;
+    let mut doc = boxes("primed charges", 1, 5.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let mut ahead = model.clone();
+    for k in 1..32 {
+        add(&mut doc, k);
+    }
+    let before = states(&ahead);
+    ahead.evaluate(&doc);
+    let ahead_charged = states(&ahead).saturating_sub(before);
+    assert!(ahead_charged > 0, "the clone's checkpoint at the 32nd box is charged");
+    model.prime(&ahead);
+    model.evaluate(&doc);
+    model.unprime();
+    let mut charged = 0;
+    for k in 32..64 {
+        add(&mut doc, k);
+        let before = states(&model);
+        model.evaluate(&doc);
+        charged = states(&model).saturating_sub(before);
+    }
+    assert!(
+        charged > ahead_charged / 2 && charged < ahead_charged * 3 / 2,
+        "the checkpoint at the 64th box is charged {charged} bytes, the clone's for 31 boxes {ahead_charged}"
+    );
+}
+
+/// (#34422 review) A whole state the store drops at once (past the budget, worth less than every
+/// entry it holds) paid nothing for the bodies it adds, so its charge stays owed to the next state
+/// charged from it, as a refused state's does; a state the store keeps owes nothing. Before the
+/// review the checkpoint moved the charged baseline while the store dropped it, and the next
+/// checkpoint was charged too little.
+#[test]
+fn a_whole_state_the_store_drops_at_once_leaves_its_bytes_owed() {
+    use std::sync::Arc;
+    let whole = |s: &Arc<super::ModelState>| super::CachedEval {
+        error: None,
+        error_code: None,
+        warning: None,
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        ms: 0.0,
+        state: s.clone(),
+        unchecked: None,
+        results: None,
+    };
+    let mut cache = super::EvalCache::with_budget(1000);
+    let held = Arc::new(super::ModelState::default());
+    assert!(cache.store_whole(1, whole(&held), 600, 600, &held, 500.0), "within the budget: kept");
+    let dropped = Arc::new(super::ModelState::default());
+    assert!(!cache.store_whole(2, whole(&dropped), 600, 450, &dropped, 0.0), "worth less, past the budget: dropped at once");
+    assert_eq!(super::take_owed(&mut cache.owed, &Arc::downgrade(&dropped)), 450, "the dropped state's charge is owed to the state charged from it");
+    assert_eq!(super::take_owed(&mut cache.owed, &Arc::downgrade(&held)), 0, "a kept state owes nothing");
+}
+
 /// (#34422 review) The store says whether it still holds what it was given, and adopting a saved
 /// model marks a row charged only then. Past the budget, a value worth less than every other one
 /// is dropped at once and reported not kept; one worth more is kept and the other dropped. Before

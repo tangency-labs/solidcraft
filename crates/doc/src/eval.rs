@@ -3888,18 +3888,33 @@ impl CacheEntry {
             };
             let pinned_bytes = m.ancestry.pinned(&whole.state);
             let owed = take_owed(&mut m.owed, &self.charged_from);
+            let charge = self.bytes.saturating_add(owed);
             let (stored, owed) = whole_charge(self.bytes, owed, pinned_bytes, m.states.budget);
             if owed > 0 {
                 m.owed.push((Arc::downgrade(&self.whole.state), owed));
             }
             if let Some(total_bytes) = stored {
-                m.states.put(self.key, whole, total_bytes, ms);
+                m.store_whole(self.key, whole, total_bytes, charge, &self.whole.state, ms);
             }
         }
     }
 }
 
 impl EvalCache {
+    /// Stores the whole state `whole` under `key`, charged `total` (with what it pins), and
+    /// returns whether the store kept it. A state the store drops at once, worth less than every
+    /// entry it holds past the budget, paid nothing for the bodies it adds: `charge` (its own bytes
+    /// and those owed to it) stays owed to the next state charged from `from`, as a refused
+    /// state's does ([`take_owed`], #34422 review). Pinned by
+    /// `a_whole_state_the_store_drops_at_once_leaves_its_bytes_owed`.
+    fn store_whole(&mut self, key: u64, whole: CachedEval<Arc<ModelState>>, total: usize, charge: usize, from: &Arc<ModelState>, ms: f64) -> bool {
+        let kept = self.states.put(key, whole, total, ms);
+        if !kept && charge > 0 {
+            self.owed.push((Arc::downgrade(from), charge));
+        }
+        kept
+    }
+
     fn state(&mut self, key: u64) -> Option<CachedEval<Arc<ModelState>>> {
         let r = self.states.get(key);
         self.hits += usize::from(r.is_some());
@@ -3915,6 +3930,22 @@ impl EvalCache {
     /// done ahead of the timeline, which must skip what the timeline will reuse.
     fn peek_change(&self, key: u64) -> Option<&CachedEval<Change>> {
         self.changes.map.get(&key).map(|s| &s.value).or_else(|| self.imports.values().find(|p| p.key == key).map(|p| &p.change))
+    }
+    /// Whether the whole state cached under `key` is `state`, or the copy of it the cache keeps
+    /// ([`detach_state_for_cache`]: the same bodies, sketches and sheets, without cuts, sections
+    /// and naming ancestry), so its bytes were charged when it was stored. Compared by shape and
+    /// address in order, as [`ModelState::added_bytes`] measures them; no hit is counted and the
+    /// entry is not marked used (#34422 review).
+    fn holds_state(&self, key: u64, state: &Arc<ModelState>) -> bool {
+        self.states.map.get(&key).is_some_and(|s| {
+            let held = &s.value.state;
+            Arc::ptr_eq(held, state)
+                || (held.bodies.len() == state.bodies.len()
+                    && held.bodies.iter().zip(&state.bodies).all(|(a, b)| a.body.same_shape(&b.body))
+                    && held.sketches.len() == state.sketches.len()
+                    && held.sketches.iter().zip(&state.sketches).all(|(a, b)| Arc::ptr_eq(a, b))
+                    && held.surface_sheets.shared().map(Arc::as_ptr).eq(state.surface_sheets.shared().map(Arc::as_ptr)))
+        })
     }
 }
 
@@ -12565,8 +12596,18 @@ impl Model {
                     }
                     reuse &= r.error.is_some() == unkept_error;
                     let ok = r.error.is_none();
+                    // A restored whole state is charged when the shared cache holds it (or the copy
+                    // of it the cache keeps; it was charged when it was stored), as a shared hit is: the next
+                    // checkpoint charges only what is added after it. The row's own flag is the
+                    // charge of the model it came from, whose cache may differ or may have dropped
+                    // the state (#34422 review). Pinned by
+                    // `a_checkpoint_after_a_primed_restore_is_charged_only_for_what_was_added`.
+                    let charged_here = ok && !self.no_cache && self.cache.lock().is_ok_and(|m| m.holds_state(key.whole, &r.state));
+                    if charged_here {
+                        charged_base = state.clone();
+                    }
                     let warning = if ok { with_retained_notes(doc, r.warning.clone(), f, &state) } else { r.warning.clone() };
-                    out.push(FeatureResult { state: state.clone(), unkept: false, unkept_error: false, warning, ..r.clone() });
+                    out.push(FeatureResult { state: state.clone(), unkept: false, unkept_error: false, warning, charged: charged_here, ..r.clone() });
                     if ok && let (Some(s), Some(before_rolled)) = (stepper.as_mut(), before_rolled.as_ref()) {
                         s.advance(&mut resolved_joints, vals, f, before_rolled, &state);
                     }
