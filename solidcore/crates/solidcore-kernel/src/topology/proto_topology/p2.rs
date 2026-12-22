@@ -2679,11 +2679,56 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let topo1 = as_topology(pc1.object()).ok_or_else(off)?;
         let topo2 = as_topology(pc2.object()).ok_or_else(off)?;
 
-        // no work - VertexDefintion with input Tgt SrcTopos already exists
-        if let Some(vd) = self.find_matching_vertex_definition(pv, Some(topo1), Some(topo2))? {
-            // Not upstream: the point may be the existing definition's across a seam
-            self.note_if_across_seam(k, brep, pv, vd, pc1, pc2)?;
-            return Ok((vd, false));
+        // Reuse an existing VertexDefinition on the same source topology only when keeping
+        // the proto vertex at that definition's position can still cover the incoming point
+        // within `Test #82`'s ratio limit (`LARGE_SMALL_SIZE_RATIO * max(tol1, tol2)`), or
+        // when they lie within the vertex-definition combine tolerance, or either side is a
+        // fixed Vertex, or both points belong to one proved edge-face band crossing (#17595).
+        // Otherwise a distinct grazing crossing captured into this proto vertex via
+        // overlapping uncertainty regions gets its own definition so `resolve_proto_vertex`
+        // can recenter/merge them cleanly (#27975) or leave both vertices separate (#33617).
+        let matching = self.matching_vertex_definitions(pv, Some(topo1), Some(topo2))?;
+        if !matching.is_empty() {
+            let is_vertex = |t: O| t.class_kind() == ClassObjectKind::Vertex;
+            let reuse = if is_vertex(topo1) || is_vertex(topo2) {
+                matching.first().copied()
+            } else {
+                let mut pc1_probe = *pc1;
+                let mut pc2_probe = *pc2;
+                let found = find_position_from_pcs(k, brep, &mut pc1_probe, &mut pc2_probe)?;
+                let new_pos = found.position;
+                let new_tol = max3(pc1.tolerance(), pc2.tolerance(), self.raw_tolerance());
+                let factor =
+                    if exactly_placed(brep, Some(topo1)) && exactly_placed(brep, Some(topo2)) {
+                        EXACT_TOL_FACTOR
+                    } else {
+                        VD_TOL_FACTOR
+                    };
+                let limit = self.result_wide_vertex_limit();
+                let mut closest: Option<(f64, VertexDefId)> = None;
+                for &vd in &matching {
+                    let v = self.vd_ref(vd)?;
+                    let dist = new_pos.distance(v.position());
+                    let within_combine = dist <= factor * (v.tolerance(k) + new_tol);
+                    let within_limit =
+                        crate::geom::tol::vertex_tol_covering_gap(dist, v.position()) < limit;
+                    if (within_combine || within_limit)
+                        && closest.is_none_or(|(best, _)| dist < best)
+                    {
+                        closest = Some((dist, vd));
+                    }
+                }
+                if closest.is_none() && self.is_same_edge_face_crossing(k, brep, pv, pc1, pc2)? {
+                    matching.first().copied()
+                } else {
+                    closest.map(|(_, vd)| vd)
+                }
+            };
+            if let Some(vd) = reuse {
+                // Not upstream: the point may be the existing definition's across a seam
+                self.note_if_across_seam(k, brep, pv, vd, pc1, pc2)?;
+                return Ok((vd, false));
+            }
         }
 
         // create Vertex definition for input PointClassifications
@@ -2874,16 +2919,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let c3 = brep
             .insert_curve(copy)
             .ok_or(dangling("curve store is full"))?;
-        let new_ed = self.insert_edge_definition(EdgeDefinition::new(
-            Some(c3),
-            ivl,
-            topo1,
-            topo2,
-            tol,
-            None,
-            None,
-            Some(pe),
-        ))?;
+        let new_ed = self.insert_edge_definition(
+            EdgeDefinition::new(Some(c3), ivl, topo1, topo2, tol, None, None, Some(pe))
+                .cut_from(cc1.curve(), ci1.interval),
+        )?;
         // status ignored upstream; passed on as the fork does (bcc6f01)
         self.add_edge_definition(k, brep, pe, new_ed)?;
         Ok(())
@@ -3934,16 +3973,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // Create it.
         let new_pe = self.new_proto_edge(k, start, end, domain)?;
         let tol = self.raw_tolerance();
-        let new_ed = self.insert_edge_definition(EdgeDefinition::new(
-            Some(c3),
-            domain,
-            topo1,
-            topo2,
-            tol,
-            u1,
-            u2,
-            Some(new_pe),
-        ))?;
+        let new_ed = self.insert_edge_definition(
+            EdgeDefinition::new(Some(c3), domain, topo1, topo2, tol, u1, u2, Some(new_pe))
+                .cut_from(p3d_curve, ci1.interval),
+        )?;
 
         // Hook up pointers (status ignored upstream, passed on as the fork does).
         self.add_edge_definition(k, brep, new_pe, new_ed)?;
@@ -4752,6 +4785,8 @@ mod tests {
         edge_faces: Vec<(usize, usize)>,
         /// `(edge, start_vertex, end_vertex)` index triples for edges
         edge_verts: Vec<(usize, usize, usize)>,
+        /// optional real B-rep entity map for `topology_entity`
+        brep_edge: Option<(Brep, crate::topology::EdgeId)>,
     }
 
     impl ClassGeometry<H> for Geo {
@@ -4778,9 +4813,23 @@ mod tests {
                 .flatten()
                 .copied()
         }
+        fn topology_entity(&self, object: H) -> Option<(&Brep, EntityRef)> {
+            if object.1 == ClassObjectKind::Edge {
+                self.brep_edge
+                    .as_ref()
+                    .map(|(b, e)| (b, EntityRef::Edge(*e)))
+            } else {
+                None
+            }
+        }
         fn topology_zone_tol_3d(&self, object: H) -> Option<f64> {
-            self.vertex_tol
-                .filter(|_| object.1 == ClassObjectKind::Vertex)
+            if object.1 == ClassObjectKind::Vertex {
+                self.vertex_tol
+            } else if object.1 == ClassObjectKind::Edge {
+                self.edge_ivl.iter().find(|e| e.0 == object.0).map(|e| e.2)
+            } else {
+                None
+            }
         }
     }
 
@@ -8036,5 +8085,140 @@ mod tests {
             );
             assert_eq!(finals(&m, late), [Some(v1), Some(v2)]);
         }
+    }
+
+    /// solidcraft#33617: when a second grazing crossing on the same `(Edge, Edge)` /
+    /// `(Edge, Face)` topology lands in an existing proto vertex at a distance whose covering
+    /// tolerance reaches `Test #82`'s ceiling (`GROWTH_PAST_RATIO * wide_vertex_limit`),
+    /// `add_vertex_definition_from_pcs` creates a distinct vertex definition instead of
+    /// silently pinning the proto vertex to the first crossing's position, and `add_crossing`
+    /// updates only the closest matching definition.
+    #[test]
+    fn add_vertex_definition_keeps_distinct_grazing_crossing_beyond_ceiling() {
+        let mut k = Kernel::default();
+        let box_brep = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(-1.0, 0.0, 0.0),
+            2.0,
+            2.0,
+            2.0,
+        )
+        .unwrap();
+        let box_edge = box_brep
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                let Ok((Some(s), Some(t))) =
+                    crate::topology::edge::start_end_vertices(&box_brep, e)
+                else {
+                    return false;
+                };
+                let (ps, pt) = (
+                    box_brep.vertex(s).unwrap().point,
+                    box_brep.vertex(t).unwrap().point,
+                );
+                ps.y.abs() < 1e-9
+                    && pt.y.abs() < 1e-9
+                    && ps.z.abs() < 1e-9
+                    && pt.z.abs() < 1e-9
+                    && (ps.x - pt.x).abs() > 1.5
+            })
+            .unwrap();
+        let (ivl, x0, x1) = {
+            let box_edge_curve = box_brep.edge(box_edge).unwrap().curve.as_ref().unwrap();
+            let ivl = box_edge_curve.natural_interval();
+            let p0 = box_edge_curve.evaluate_point(&k, ivl.min()).unwrap();
+            let p1 = box_edge_curve.evaluate_point(&k, ivl.max()).unwrap();
+            (ivl, p0.x, p1.x)
+        };
+        let param_for_x = |x: f64| -> f64 {
+            let frac = (x - x0) / (x1 - x0);
+            ivl.min() + frac * (ivl.max() - ivl.min())
+        };
+        let e0 = H(30, ClassObjectKind::Edge);
+        let e1 = H(31, ClassObjectKind::Edge);
+        let geo = Geo {
+            curves: vec![line([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0])],
+            edge_ivl: vec![(e0.0, ivl, 1e-5, 0), (e1.0, ivl, 1e-5, 0)],
+            brep_edge: Some((box_brep, box_edge)),
+            ..Geo::default()
+        };
+        let mut m = manager();
+        let edge_pc = |e: H, x: f64| {
+            let mut pc = PointClassification::new(1e-5);
+            pc.set_class_object(PointClassType::Edge, Some(e));
+            pc.set_t_param(param_for_x(x), false);
+            pc
+        };
+
+        // First crossing at x = 0.0.
+        let mut pc1_a = edge_pc(e0, 0.0);
+        let mut pc2_a = edge_pc(e1, 0.0);
+        let pv = m
+            .create_proto_vertex(&k, &geo, &mut pc1_a, &mut pc2_a)
+            .unwrap()
+            .unwrap();
+        let d1 = m.proto_vertex(pv).unwrap().vertex_definitions()[0];
+
+        // Within wide-vertex ratio limit (dist = 0.004 -> covering tol ~ 0.008 < 0.01): reuses d1.
+        let mut pc1_near = edge_pc(e0, 0.004);
+        let mut pc2_near = edge_pc(e1, 0.004);
+        let (reused, created) = m
+            .add_vertex_definition_from_pcs(&k, &geo, pv, &mut pc1_near, &mut pc2_near)
+            .unwrap();
+        assert!(!created);
+        assert_eq!(reused, d1);
+
+        // Past wide-vertex ratio limit (dist = 0.015 -> covering tol ~ 0.03 >= 0.01): creates d2.
+        let mut pc1_far = edge_pc(e0, 0.015);
+        let mut pc2_far = edge_pc(e1, 0.015 + 1e-7);
+        let (d2, created) = m
+            .add_vertex_definition_from_pcs(&k, &geo, pv, &mut pc1_far, &mut pc2_far)
+            .unwrap();
+        assert!(created);
+        assert_ne!(d2, d1);
+        assert_eq!(m.proto_vertex(pv).unwrap().vertex_definitions(), &[d1, d2]);
+        assert!((m.proto_vertex(pv).unwrap().position().x - 0.0075).abs() < 1e-6);
+
+        // A third point near d2 reuses d2, not d1.
+        let mut pc1_d2 = edge_pc(e0, 0.0151);
+        let mut pc2_d2 = edge_pc(e1, 0.0151);
+        let (reused_d2, created_d2) = m
+            .add_vertex_definition_from_pcs(&k, &geo, pv, &mut pc1_d2, &mut pc2_d2)
+            .unwrap();
+        assert!(!created_d2);
+        assert_eq!(reused_d2, d2);
+
+        // add_crossing arriving near d2 updates only d2 (first records the grazing sine,
+        // then a steeper crossing moves d2 while leaving d1's position untouched).
+        let d1_before = m.vertex_def(d1).unwrap().position();
+        let pc1_graze = edge_pc(e0, 0.015);
+        let pc2_graze = edge_pc(e1, 0.015 + 1e-7);
+        let crv0 = H(0, ClassObjectKind::Curve);
+        m.add_crossing(
+            &k,
+            &geo,
+            pv,
+            &pc1_graze,
+            &pc2_graze,
+            0.02,
+            Some((crv0, (0.015 + 1.0) * 0.5)),
+        )
+        .unwrap();
+        let pc1_cross = edge_pc(e0, 0.0152);
+        let pc2_cross = edge_pc(e1, 0.0152);
+        m.add_crossing(
+            &k,
+            &geo,
+            pv,
+            &pc1_cross,
+            &pc2_cross,
+            1.0,
+            Some((crv0, (0.0152 + 1.0) * 0.5)),
+        )
+        .unwrap();
+        assert_eq!(m.vertex_def(d1).unwrap().position(), d1_before);
+        assert!((m.vertex_def(d2).unwrap().position().x - 0.0152).abs() < 1e-12);
     }
 }

@@ -170,6 +170,9 @@ pub struct Built {
     pub outlines: Vec<(String, Arc<Mesh>)>,
     /// Why the feature failed, when the scene only shows its tool body.
     pub error: Option<String>,
+    /// The faces the feature refused, grouped by why, when `error` is such a refusal: the
+    /// dialog lists them and lights the one under the pointer.
+    pub refused: Option<Arc<solidcraft_engine::doc::RefusedFaces>>,
     /// What the feature says about itself when it builds without failing (a warning of its
     /// reply): the sheet metal hardware dialog shows it.
     pub warning: Option<String>,
@@ -438,6 +441,8 @@ pub struct PreviewState {
     pub sketches: Vec<SketchPreview>,
     /// Why the current inputs don't make a feature (nothing is previewed then).
     pub error: Option<String>,
+    /// The faces behind `error`, when it is a refusal of faces ([`Built::refused`]).
+    pub refused: Option<Arc<solidcraft_engine::doc::RefusedFaces>>,
     /// What the previewed feature warns of while it builds (see [`Built::warning`]).
     pub warning: Option<String>,
     /// A preview is being computed.
@@ -718,6 +723,7 @@ impl PreviewState {
         self.polled = None;
         self.dropped_refusal = None;
         self.error = None;
+        self.refused = None;
         self.plugin_view = None;
         self.warning = None;
         self.applied = None;
@@ -847,6 +853,7 @@ impl PreviewState {
                 self.plugin_view = b.plugin_view;
                 self.active = true;
                 self.error = b.error;
+                self.refused = b.refused;
                 self.warning = b.warning;
                 self.applied = b.applied;
                 self.stopped = b.stopped;
@@ -901,6 +908,7 @@ impl PreviewState {
                 self.plugin_view = None;
                 self.sketches.clear();
                 self.error = Some(e);
+                self.refused = None;
                 self.warning = None;
                 self.applied = None;
                 self.stopped = None;
@@ -967,6 +975,7 @@ impl PreviewState {
             if self.error.take().is_some() {
                 self.dropped_refusal = self.shown_key;
             }
+            self.refused = None;
             self.warning = None;
             self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
@@ -1769,6 +1778,7 @@ pub(crate) fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Color
 
 fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, lit: &[String]) -> WorkerResult {
     // The model evaluated for exactly `cmds` (OK's commands) is kept for OK (#27101).
+    let guard = |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
     let (p, mut evaluated) = match match crate::dialogs::pattern_edit_all_copies(cmds) {
         Some(all) => s.preview_world(&all).or_else(|_| s.preview_world(cmds)).map(|p| (p, None)),
         None => s
@@ -1776,9 +1786,21 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
             .map(|(p, model)| (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model, trim_pieces: Vec::new() }))),
     } {
         Ok(pair) => pair,
+        // A refusal that names its faces keeps them, for the dialog to list: the model is shown
+        // as it is (nothing changed), with the error. A fast preview's refusal still waits for
+        // its certified retry (#29568), as any other does.
+        Err(e) if e.refused_faces().is_some() => {
+            let st = s.model.state();
+            let mut b = match guard(&|| build(&st, &st, colors)) {
+                Ok(b) => b,
+                Err(failed) => return WorkerResult::settled(Err(failed)),
+            };
+            b.refused = e.refused_faces().cloned();
+            b.error = Some(e.to_string());
+            return WorkerResult { job: Ok(b), unretried: e.is_unretried() };
+        }
         Err(e) => return WorkerResult::err(e),
     };
-    let guard = |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
     let mut combine = combine_of(s, &p.before, cmds);
     // A placed tool's ghost is drawn where the placement puts its copy, not where the
     // tool body is (#23542).
@@ -2091,6 +2113,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         replaced: Vec::new(),
         outlines: Vec::new(),
         error: None,
+        refused: None,
         warning: None,
         bounds: Aabb3::EMPTY,
         applied: None,
@@ -2193,6 +2216,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         replaced: Vec::new(),
         outlines: Vec::new(),
         error: None,
+        refused: None,
         warning: None,
         bounds: Aabb3::EMPTY,
         applied: None,
@@ -2712,6 +2736,7 @@ fn build_scene(
         replaced,
         outlines,
         error: None,
+        refused: None,
         warning: None,
         bounds: Aabb3::EMPTY,
         applied: None,
@@ -3424,6 +3449,7 @@ mod tests {
             replaced: vec!["Lid".into()],
             outlines: Vec::new(),
             error: None,
+            refused: None,
             warning: None,
             bounds: Aabb3::EMPTY,
             applied: None,
@@ -4855,6 +4881,32 @@ mod tests {
         assert_ne!(pv.key, key, "a new key: the viewport takes the slot again");
         assert!(slot.lock().unwrap().as_ref().is_some_and(|s| s.xray.is_empty() && s.blocks.is_empty()));
         assert!(!pv.active && pv.replaced.is_empty());
+    }
+
+    /// #29568 with a refusal that names its faces: with "Certify geometry" off, a Draft the fast
+    /// preview refuses (a post's four walls at 20°, the -X wall's edge closing) is shown with its
+    /// list and marked unretried, so the preview waits and retries certified; the certified pass
+    /// refuses it again, settled, with the same list.
+    #[test]
+    fn a_fast_preview_refusal_with_faces_is_retried_certified_and_keeps_its_list() {
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            assert!(!s.doc.certify_geometry);
+            s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"})).unwrap();
+            let draft = json!({"faces": [[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]], "angle": "20 deg", "neutral": "XY", "body": "Post"});
+            let cmds = vec![("solid.draft".to_string(), draft)];
+            let fast = compute_outcome(&s, &cmds, colors());
+            assert!(fast.unretried, "the fast refusal waits for its certified retry");
+            let Ok(shown) = &fast.job else { panic!("the model is shown with the refusal: {:?}", fast.job.as_ref().err()) };
+            let listed = shown.refused.clone().unwrap_or_else(|| panic!("no faces listed: {:?}", shown.error));
+            assert!(shown.error.is_some());
+            let mut certified = s.scratch();
+            certified.model.set_preview_certified(true);
+            let retried = compute_outcome(&certified, &cmds, colors());
+            assert!(!retried.unretried, "the certified refusal is settled");
+            let Ok(again) = &retried.job else { panic!("{:?}", retried.job.as_ref().err()) };
+            assert_eq!(again.refused.as_deref(), Some(&*listed), "the same faces, listed again");
+        });
     }
 }
 
