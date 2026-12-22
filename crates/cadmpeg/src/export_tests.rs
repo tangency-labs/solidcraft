@@ -744,3 +744,17 @@ fn a_placement_hidden_on_one_path_only_is_hidden_there_alone() {
     assert_eq!(needle_one.iter().filter(|v| **v == Some(false)).count(), 1, "{needle_one:?}");
     assert!(!built.warnings.iter().any(|w| w.contains("written shown")), "{:?}", built.warnings);
 }
+
+/// A mesh body (an imported STL) in a STEP file is AP242 tessellated geometry under its own name,
+/// beside the exact shape of the body next to it.
+#[test]
+fn a_step_export_keeps_a_mesh_body() {
+    let (one, two) = (block(Vec3::ZERO), block(Vec3::new(50.0, 0.0, 0.0)));
+    let mut scan = body("Scan", &two);
+    (scan.is_mesh, scan.record) = (true, Err("a mesh body".into()));
+    let written = crate::staged::export_step(&flat("Mixed", vec![shown(body("Box", &one)), shown(scan)]), &options("mixed.step")).unwrap();
+    let step = String::from_utf8(written.bytes).unwrap();
+    assert!(!written.warnings.iter().any(|w| w.contains("body-link-unwritable")), "{:?}", written.warnings);
+    assert_eq!(step.matches("MANIFOLD_SOLID_BREP(").count(), 1);
+    assert!(step.contains("TESSELLATED_SHAPE_REPRESENTATION(") && step.contains("'Scan'"), "{:?}", written.warnings);
+}

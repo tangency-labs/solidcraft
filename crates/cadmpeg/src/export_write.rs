@@ -99,7 +99,7 @@ const STEP: Writes = Writes {
     planar_pcurves: true,
     named_bodies: false,
     stated_pcurves: false,
-    own_meshes: false,
+    own_meshes: true,
     solid_names: false,
     admit: None,
 };
