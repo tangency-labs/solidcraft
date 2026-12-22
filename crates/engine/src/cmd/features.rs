@@ -666,10 +666,16 @@ pub fn auto_operation(s: &Session, p: &Value) -> Result<Option<&'static str>> {
 impl Session {
     /// Whether a cut or intersect that names no bodies takes part in every body of `st`: the
     /// active component has no body of its own while the model has some (a sketch in the
-    /// assembly's root cutting through its parts, #1234). The command and its preview both ask
-    /// this, so the preview never refuses a cut the command makes (#3085).
+    /// assembly's root cutting through its parts, #1234), or only mesh bodies, which no cut can
+    /// change, while another component has a solid (an imported mesh is a component of its own,
+    /// #33717). The command and its preview both ask this, so the preview never refuses a cut the
+    /// command makes (#3085).
     pub fn cut_takes_every_body(&self, st: &solidcraft_doc::ModelState) -> bool {
-        !st.bodies.is_empty() && !st.bodies.iter().any(|b| !b.envelope && self.doc.model_body_component(b) == self.active_component)
+        let mut own = st.bodies.iter().filter(|b| !b.envelope && self.doc.model_body_component(b) == self.active_component).peekable();
+        if own.peek().is_none() {
+            return !st.bodies.is_empty();
+        }
+        own.all(|b| b.body.is_mesh()) && st.bodies.iter().any(|b| !b.envelope && !b.body.is_mesh() && b.is_closed())
     }
 }
 
@@ -728,8 +734,8 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     if st.bodies.is_empty() || !d.is_finite() {
         return Some("new");
     }
-    // Match the evaluator's implicit participants: a grouped cut from an empty
-    // assembly component considers every body; otherwise keep the active scope.
+    // Match the evaluator's implicit participants: a grouped cut from a component with
+    // no body to cut considers every body; otherwise keep the active scope.
     // Explicit participants override either default.
     // A component with no body of its own works on those of the components inside it (#3223).
     // The participants only pick the scope here; the feature itself refuses a list of the
@@ -741,7 +747,7 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     if parts == ["*"] {
         parts.clear();
     }
-    let implicit_all = grouped.is_some() && !st.bodies.iter().any(|body| !body.envelope && s.doc.model_body_component(body) == s.active_component);
+    let implicit_all = grouped.is_some() && s.cut_takes_every_body(st);
     // A part scope (`*component:<id>`, T-6296), which an edited cut gives back, is every body of
     // that part, as the evaluator reads it.
     let part_scope = match parts.as_slice() {
@@ -1594,10 +1600,11 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         return Err(EngineError::Other(format!("`{key}` must list existing bodies")));
     }
     // A cut or intersect made where the active component has no body of its own (a sketch in
-    // the assembly's root, cutting through the parts, #1234) would have nothing to work on: it
-    // takes part in every body instead, which it changes only where it meets them. An extrude's
-    // own operation counts too: an automatic one that came out as a cut (#3223); and so does a
-    // hole, which is always a cut (one at the points of a sketch on a nested part's face).
+    // the assembly's root, cutting through the parts, #1234), or only mesh bodies (#33717), would
+    // have nothing to work on: it takes part in every body instead, which it changes only where
+    // it meets them. An extrude's own operation counts too: an automatic one that came out as a
+    // cut (#3223); and so does a hole, which is always a cut (one at the points of a sketch on a
+    // nested part's face).
     let participants = if participants.is_empty()
         && !primitive
         && kind.target_features().is_empty()
@@ -8323,9 +8330,10 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             // placed) cuts that body: the pick is already in that body's frame, and the
             // component's own bodies alone would leave nothing to cut.
             p["participants"] = json!([body]);
-        } else if let Some(mut shown) = shown_scope(s) {
+        } else if let Some(mut shown) = shown_scope_for(s, Operation::Cut) {
             // Like a cut (#3961), a hole leaves hidden bodies alone (#7520): while some are
-            // hidden, it drills the shown ones, stored so showing the others later changes
+            // hidden, it drills the shown ones (not a mesh body beside a solid, which a cut that
+            // names it is refused for, #33717), stored so showing the others later changes
             // nothing. The body whose face was picked is drilled though hidden (picked through
             // Select Other, or hidden with the dialog open): it is the one the hole is for.
             if !shown.is_empty()
