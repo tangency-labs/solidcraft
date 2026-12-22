@@ -308,7 +308,7 @@ fn capture_draft(s: &Session) -> Option<Draft> {
 }
 
 fn base_is_dirty(s: &Session) -> bool {
-    s.document_differs() || s.visibility != s.saved_visibility || s.moved_uncaptured()
+    s.document_differs() || s.visibility_differs() || s.moved_uncaptured()
 }
 
 /// `previous`: the copy this one replaces, whose unchanged import parts are copied as they are

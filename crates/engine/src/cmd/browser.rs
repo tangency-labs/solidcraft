@@ -9601,6 +9601,40 @@ mod tests {
     }
 
     #[test]
+    fn swap_visibility_clearing_only_the_cue_does_not_dirty_the_file() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        run(&mut s, "browser.visibility", json!({"folder":"all","visible":false}));
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert!(s.visibility.swapped);
+        s.mark_saved();
+        run(&mut s, "browser.show_all", json!({}));
+        assert!(!s.visibility.swapped && !s.is_dirty());
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.visibility.swapped && !s.is_dirty());
+        run(&mut s, "edit.redo", json!({}));
+        assert!(!s.visibility.swapped && !s.is_dirty());
+        run(&mut s, "browser.visibility", json!({"items":["A"],"visible":false}));
+        assert!(s.is_dirty());
+    }
+
+    #[test]
+    fn swap_visibility_cue_follows_the_body_view_on_computed_undo() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        let mut worker = s.scratch();
+        run(&mut worker, "body.rename", json!({"body":"A","name":"Peg"}));
+        run(&mut worker, "solid.move", json!({"bodies":["Peg"],"translate":[0,0,5]}));
+        run(&mut s, "browser.swap_visibility", json!({}));
+        s.accept_computed(worker).unwrap();
+        assert!(s.visibility.swapped && !s.body_visible("Peg"));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility.swapped, !s.body_visible("Peg"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.visibility.swapped && !s.body_visible("A"));
+    }
+
+    #[test]
     fn swap_visibility_marks_the_view_until_swap_back_or_show_all() {
         let mut s = Session::default();
         two_boxes(&mut s);
