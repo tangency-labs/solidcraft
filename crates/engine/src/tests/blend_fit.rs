@@ -1353,6 +1353,35 @@ fn a_reduced_top_round_saved_by_0_67_1_keeps_its_size() {
     stays_as_saved_until_its_size_changes("cut-corner-top-round-reduce-0.67.1.sc", "Top round", 0.853, saved_volume, now);
 }
 
+/// `mitred-end-round-0.69.0.sc` was saved by SolidCraft 0.69.0: a bar lofted under a top that
+/// bends inside one smooth face, its end mitred 20 degrees, and a 1 mm round along the end's top
+/// edge. The ball's contact on the top turns where the top starts to bend, and 0.69.0 refused the
+/// round for that kink ("SMLib's result is not a closed solid"). Opened now, the round is split
+/// there and builds: the rebuild says the body came out differently, keeps it as saved, and Undo
+/// shows the rounded one with the round's two faces, 5.637 mm3 smaller (as
+/// `a_round_is_split_where_a_mitred_end_turns_its_rail` in solidcore measures it).
+#[test]
+fn a_round_kinked_by_a_mitred_end_saved_by_0_69_0_now_builds() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mitred-end-round-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    let saved = volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("6 faces saved, 8 rebuilt"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let round = opened.model.results.iter().find(|r| r.name == "End round").expect("the round");
+    // (a warning is left: the parameter that mitred the end moved the edge picked, so it was found
+    // by its geometry)
+    assert!(round.error.is_none(), "{:?}", round.error);
+    let state = opened.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
+    drop(state);
+    let taken = saved - volume(&mut opened);
+    assert!((taken - 5.636797).abs() < 1e-3, "{taken}");
+}
+
 /// The design of `cut-corner-consume-reduce-0.67.1.sc`: a 20 cube whose front-right upright
 /// edge is chamfered 0.2, its top front, chamfer and right edges and the chamfer's two uprights
 /// then rounded 1 with fit reduce.
@@ -1948,6 +1977,27 @@ fn a_tapered_round_beside_a_cavity_saved_by_0_69_0_stays_clear_of_it() {
         let kept = volume(&mut opened);
         assert!((kept - want).abs() < 1e-3, "{file}, as saved: {kept} vs {want}");
     }
+}
+
+/// A design saved by the 0.69.0 release (#36573): a sphere of 50 joined with a 20 x 20 x 75 box from
+/// its centre, one upright edge leaving the sphere at its pole, the three edges there rounded 4. The
+/// same corner on the sphere's equator has the same volume (solidcore-ops
+/// `a_corner_on_the_spheres_pole_rounds_as_one_on_its_equator`). It opens and rebuilds as saved.
+#[test]
+fn a_round_at_a_spheres_pole_saved_by_0_69_0_rebuilds_as_saved() {
+    let saved = 534750.2515719859;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pole-corner-round-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-3, "shown as saved: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()));
+    let mut fresh = Session::default();
+    run(&mut fresh, "solid.sphere", json!({"radius": 50}));
+    run(&mut fresh, "solid.box", json!({"length": 20, "width": 20, "height": 75, "operation": "join"}));
+    run(&mut fresh, "solid.fillet", json!({"edges": [[8, 0, 49.35585071701227], [0, 8, 49.35585071701227], [0, 0, 60]], "radius": 4}));
+    assert!((volume(&mut fresh) - saved).abs() < 1e-3, "built fresh: {}", volume(&mut fresh));
 }
 
 fn drafted_tray_fixture(name: &str) -> String {
