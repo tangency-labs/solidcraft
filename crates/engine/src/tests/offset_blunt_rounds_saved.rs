@@ -34,8 +34,9 @@ fn extent(height: u32) -> Value {
 }
 
 /// The end moved out 1 makes the same outline 1 taller, whatever the height. Neighbouring rounds
-/// meet at about 1 degree, so the ends of their arcs lie up to 6.5e-5 apart in each corner. Before,
-/// the move was refused wherever a corner's tolerance did not cover that.
+/// meet at about 1 degree, and the moved arcs end on the upright edge between them. Before, each arc
+/// ended where it crossed the next round to within the tolerance, up to 6.5e-5 apart in a corner, and
+/// the check refused the body at about half of these heights.
 #[test]
 fn a_prism_whose_large_rounds_meet_is_offset_at_every_height() {
     for height in [5, 10, 12, 20, 25, 30, 31, 35, 40, 50, 80] {
