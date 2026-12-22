@@ -242,7 +242,7 @@ mod tests {
         let (mid, centroid) = (Vec3::new(360.0, 150.0, 2.0), Vec3::new(193.0, 150.0, 2.0));
         for along in [Vec3::Y, -Vec3::Y] {
             assert_eq!(
-                super::planar_edge_x(along, Vec3::Z, mid, centroid).unwrap(),
+                planar_edge_x(along, Vec3::Z, mid, centroid).unwrap(),
                 Vec3::Y
             );
         }
