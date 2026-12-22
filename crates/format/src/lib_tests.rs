@@ -35,8 +35,9 @@ const V4: [Part<AppError>; 2] = [
             log(v, "a");
             Ok(())
         }),
+        each_feature: None,
     },
-    Part { name: "b", step: None },
+    Part { name: "b", step: None, each_feature: None },
 ];
 const V5: [Part<AppError>; 1] = [Part {
     name: "c",
@@ -44,6 +45,7 @@ const V5: [Part<AppError>; 1] = [Part {
         log(v, "c");
         Ok(())
     }),
+    each_feature: None,
 }];
 const FOLDED: [(u32, &[Part<AppError>]); 2] = [(4, &V4), (5, &V5)];
 const PENDING: [Part<AppError>; 2] = [
@@ -53,6 +55,7 @@ const PENDING: [Part<AppError>; 2] = [
             log(v, "d");
             Ok(())
         }),
+        each_feature: None,
     },
     Part {
         name: "e",
@@ -60,6 +63,7 @@ const PENDING: [Part<AppError>; 2] = [
             log(v, "e");
             Ok(())
         }),
+        each_feature: None,
     },
 ];
 const ALIASES: [Alias; 1] = [Alias { format: 5, name: "old-c", known_as: "c" }];
@@ -122,6 +126,24 @@ fn every_step_runs_once_in_order() {
     assert_eq!(steps_run(2, Some(&["d".to_string()])), ["2to3", "a", "c", "d", "e"]);
     let mut v = json!({});
     assert_eq!(FAMILY.upgrade(&mut v, 0, None), Err(AppError("not a App design (format 0)".into())));
+}
+
+#[test]
+fn a_file_is_upgraded_a_feature_at_a_time_only_when_every_step_allows_it() {
+    fn step(_: &mut Value) -> Result<(), AppError> {
+        Ok(())
+    }
+    let each = |name, each_feature| Part::<AppError> { name, step: Some(step), each_feature };
+    let pending = [each("d", Some(&["rails"])), Part { name: "e", step: None, each_feature: None }, each("f", Some(&["links"]))];
+    let family = Family { formats: Formats { hand: &HAND, folded: &FOLDED, pending: &pending }, ..FAMILY };
+    let words = |version, applied: Option<&[String]>| {
+        family.each_feature_steps(version, applied).map(|steps| steps.into_iter().flat_map(|(_, words)| words).copied().collect::<Vec<_>>())
+    };
+    assert_eq!(words(5, None), Some(vec!["rails", "links"]), "in the order they run");
+    assert_eq!(words(6, Some(&["d".to_string()])), Some(vec!["links"]));
+    assert_eq!(words(6, None), Some(Vec::new()), "nothing to do");
+    assert_eq!(words(4, None), None, "`c` may look anywhere");
+    assert_eq!(words(2, None), None, "so may a hand-written step");
 }
 
 #[test]
