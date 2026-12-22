@@ -602,6 +602,24 @@ impl ExpressedMove {
 pub const MAX_PLACEMENT_DEPTH: usize = 64;
 pub const MAX_PLACEMENTS: usize = 100_000;
 
+impl PlaneRef {
+    /// Whether the plane is found again each time in its feature's component (#32918): a plane
+    /// the design names (an origin plane, a construction plane, a datum), one found on model
+    /// geometry, or one offset, turned about a fixed axis or flipped from such a plane. A plane
+    /// given by its place (explicit, with its origin's expressions, or a face's plane kept as it
+    /// was picked) is not: it stays where it was given ([`map_plane_ref`] moves it with a frame,
+    /// and leaves the names to their component).
+    pub fn found_in_component(&self) -> bool {
+        match self {
+            PlaneRef::Custom { .. } | PlaneRef::Placed { .. } | PlaneRef::Face { .. } => false,
+            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, line: None, pivot: None, .. } => {
+                base.found_in_component()
+            }
+            _ => true,
+        }
+    }
+}
+
 /// `p` moved by `m` (as [`FeatureKind::transform_geometry`] moves a feature's planes).
 pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
     match p {
@@ -634,10 +652,10 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
         // Named origin planes, construction planes and placement datums are the component's own.
         // A sketch's plane is found where the sketch is.
         PlaneRef::Origin { .. } | PlaneRef::Datum { .. } | PlaneRef::Construction { .. } | PlaneRef::Sketch { .. } => {}
-        PlaneRef::Tangent { face, at, reference, .. } => {
+        PlaneRef::Tangent { face, at, reference, point, .. } => {
             *at = apply_point(m, *at);
             map_geo_ref(m, face);
-            if let Some(r) = reference {
+            for r in [reference, point].into_iter().flatten() {
                 map_geo_ref(m, r);
             }
         }
@@ -741,6 +759,38 @@ pub fn map_dir_expr(m: &Mat, d: &mut crate::DirExpr) {
 }
 
 impl FeatureKind {
+    /// The feature moved into another component by `m`, as [`Self::transform_geometry`] moves it,
+    /// except where its points are kept on the bodies they lie on (a Surface Extend saved since
+    /// #32918): each of those moves only with its body, by `moved(body)` for a body that moves
+    /// to the new component (re-expressed there), and stays as it is kept for one that does not.
+    /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
+    /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`.
+    pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
+        let FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } = self else {
+            return self.transform_geometry(m);
+        };
+        let sheet = moved(body);
+        if let Some(d) = sheet {
+            for e in edges.iter_mut() {
+                e.0 = apply_point(&d, e.0);
+            }
+        }
+        match up_to {
+            Some(crate::ExtendTo::Face(t)) => {
+                if let Some(d) = moved(&t.body) {
+                    t.point.0 = apply_point(&d, t.point.0);
+                }
+            }
+            Some(crate::ExtendTo::Plane(p)) if p.found_in_component() => map_plane_ref(m, p),
+            Some(crate::ExtendTo::Plane(p)) => {
+                if let Some(d) = sheet {
+                    map_plane_ref(&d, p);
+                }
+            }
+            Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
+        }
+    }
+
     /// Map the feature's world geometry (points, directions, explicit planes) by `m`.
     pub fn transform_geometry(&mut self, m: &Mat) {
         if matches!(self, FeatureKind::CapturePosition { .. }) {
@@ -758,6 +808,24 @@ impl FeatureKind {
             // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
             Geo::Pinned(_) | Geo::Profiles(..) => {}
         });
+        // A given net's control points move with the frame, its weights stay: a B-spline surface
+        // is invariant under an affine map of its points, so the face is the net's surface moved.
+        if let FeatureKind::SurfaceFromNet { net } = self
+            && !is_identity(m)
+        {
+            let data = std::sync::Arc::make_mut(net);
+            for p in data.control_points.iter_mut().flatten() {
+                *p = apply_point(m, *p);
+            }
+        }
+        // An Edit Face's displacements are vectors in its body's frame: they turn with the
+        // frame, as its face pick moves with it, and never shift.
+        if let FeatureKind::EditFace { field, .. } = self {
+            for v in &mut field.vectors {
+                let turned = apply_vector(m, Vec3::new(v[0], v[1], v[2]));
+                *v = [turned.x, turned.y, turned.z];
+            }
+        }
         // A box has no axis to turn: its own rotation carries the turn of the frame it moves
         // to, about its moved corner.
         if let FeatureKind::Box { corner, length, centred, turn, .. } = self
@@ -957,14 +1025,17 @@ impl Document {
         self.validate_component_pattern(feature_id).unwrap_or(false)
     }
 
-    /// The occurrences of inactive component patterns. They remain in the design so their
-    /// identity and assembly references survive suppression and history rollback.
+    /// The occurrences that place nothing now: the copies of inactive component patterns, the
+    /// placements the active configuration suppresses ([`crate::config::Column::SuppressOccurrence`]),
+    /// and what only those placements reach. They remain in the design so their identity and
+    /// assembly references survive suppression and history rollback.
     pub fn inactive_pattern_occurrences(&self) -> std::collections::BTreeSet<u64> {
         if self.occurrences.is_empty() {
             return std::collections::BTreeSet::new();
         }
         let marker = self.marker.unwrap_or(self.features.len());
-        self.features
+        let mut inactive: std::collections::BTreeSet<_> = self
+            .features
             .iter()
             .enumerate()
             .filter(|(index, feature)| *index >= marker || feature.suppressed)
@@ -974,7 +1045,40 @@ impl Document {
             })
             .flatten()
             .copied()
-            .collect()
+            .collect();
+        if self.configs.suppressed_occurrences.is_empty() {
+            return inactive;
+        }
+        // Only a placement the table still has a column for: a value left in a saved table
+        // without its column must not hide a placement that nothing could bring back.
+        for column in &self.configs.columns {
+            if let crate::config::Column::SuppressOccurrence(id) = column
+                && self.configs.suppressed_occurrences.contains(id)
+            {
+                inactive.insert(*id);
+            }
+        }
+        // What a suppressed placement holds is placed only if another placement still reaches
+        // it. Each component is walked once, however often it is placed.
+        if self.occurrences.iter().any(|o| o.parent != 0) {
+            let mut children = std::collections::HashMap::<u64, Vec<u64>>::new();
+            for o in &self.occurrences {
+                if !inactive.contains(&o.id) {
+                    children.entry(o.parent).or_default().push(o.component);
+                }
+            }
+            let mut reached = std::collections::HashSet::new();
+            let mut pending = vec![0];
+            while let Some(parent) = pending.pop() {
+                if reached.insert(parent)
+                    && let Some(members) = children.remove(&parent)
+                {
+                    pending.extend(members);
+                }
+            }
+            inactive.extend(self.occurrences.iter().filter(|o| !reached.contains(&o.parent)).map(|o| o.id));
+        }
+        inactive
     }
 
     /// The placement a pattern of components copies `component` from: the one of its `seeds`
@@ -1061,10 +1165,53 @@ impl Document {
         out
     }
 
+    /// Active associative mirror images mapped to their source occurrence id.
+    /// Each image is kept at the mirror placement of its source (`assembly.mirrors`) when both
+    /// occurrences are active at the current history position.
+    pub fn mirror_occurrence_sources(&self) -> std::collections::BTreeMap<u64, u64> {
+        if self.assembly.mirrors.is_empty() || self.occurrences.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
+        let present: std::collections::HashSet<u64> = self.active_occurrences().map(|o| o.id).collect();
+        let mut out = std::collections::BTreeMap::new();
+        for m in self.assembly.mirrors.iter().take(crate::occurrence_mirror::MAX_MIRRORS) {
+            if m.occurrence != m.source && present.contains(&m.occurrence) && present.contains(&m.source) {
+                out.entry(m.occurrence).or_insert(m.source);
+            }
+        }
+        out
+    }
+
     /// Occurrences available at the current history position, in document order.
     pub fn active_occurrences(&self) -> impl Iterator<Item = &Occurrence> {
         let inactive = self.inactive_pattern_occurrences();
         self.occurrences.iter().filter(move |o| !inactive.contains(&o.id))
+    }
+
+    /// The active occurrences another one places, each with the one it follows and how: a mirror
+    /// image kept following its source (`component.mirror`), and a component-pattern copy, placed
+    /// from its seed. Neither moves on its own, whatever its own joints leave it.
+    pub fn followed_occurrences(&self) -> std::collections::HashMap<u64, (u64, &'static str)> {
+        let mut follows = std::collections::HashMap::new();
+        for (image, source) in self.mirror_occurrence_sources() {
+            follows.entry(image).or_insert((source, "mirror"));
+        }
+        for (copy, seed) in self.pattern_occurrence_seeds() {
+            follows.entry(copy).or_insert((seed, "pattern"));
+        }
+        follows
+    }
+
+    /// The active top-level occurrences that are not grounded and that the joints leave free, in
+    /// document order, with how many degrees of freedom `dof` (a joint solve's) gives each. One
+    /// no joint reaches is missing from `dof` and has all 6. Mirror images and pattern copies are
+    /// in it too: [`Self::followed_occurrences`] tells them apart.
+    pub fn loose_occurrences(&self, dof: &std::collections::BTreeMap<u64, usize>) -> Vec<(u64, usize)> {
+        self.active_occurrences()
+            .filter(|o| o.parent == 0 && !o.grounded)
+            .map(|o| (o.id, dof.get(&o.id).copied().unwrap_or(6)))
+            .filter(|(_, left)| *left > 0)
+            .collect()
     }
 
     /// The first occurrence of a component (its placement for authoring).
@@ -1343,6 +1490,30 @@ impl Document {
             c = o.parent;
         }
         path
+    }
+
+    /// The occurrence path of the first placement of a component that is placed now: the one
+    /// the world shows its sketches and construction geometry at ([`crate::world_state`]). The
+    /// active configuration can suppress a component's first placement and leave a later one
+    /// ([`Self::inactive_pattern_occurrences`]); that one then stands for the component.
+    /// [`Self::first_path`] while every placement is placed, and when none is.
+    pub fn first_placed_path(&self, component: u64) -> Vec<u64> {
+        let inactive = self.inactive_pattern_occurrences();
+        if inactive.is_empty() {
+            return self.first_path(component);
+        }
+        let mut path = Vec::new();
+        let mut c = component;
+        for _ in 0..1000 {
+            if c == 0 {
+                path.reverse();
+                return path;
+            }
+            let Some(o) = self.occurrences.iter().find(|o| o.component == c && !inactive.contains(&o.id)) else { break };
+            path.push(o.id);
+            c = o.parent;
+        }
+        self.first_path(component)
     }
 
     /// Is `a` inside `b` (or `b` itself)?
