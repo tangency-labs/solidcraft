@@ -789,6 +789,12 @@ fn apply_text_edit(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opti
     let exprs = text_exprs(&src);
     sk.update_link(&l, &geom)?;
     sk.set_link_source(&l, src);
+    // Saving an open group closes it on load. Reject an edit that would lose the group then.
+    if let Some(group) = sk.open_group_now()
+        && group.texts.iter().any(|t| t.link == l)
+    {
+        sk.clone().close_group(&group.id)?;
+    }
     let curves = ids_of(sk, &sk.link_curves(&l));
     Ok((TextChange { link: l, curves, guide, exprs }, warnings))
 }

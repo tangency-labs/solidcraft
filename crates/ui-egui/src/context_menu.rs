@@ -2876,11 +2876,23 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.delete", "Delete", "delete").key("Del"));
             v.push(Item::sep());
         }
+        // A crossing curve splits a letter without changing its group. Only the text
+        // editor requires every boundary to be a curve of the same text.
+        if let Some(Sel::Profile { sketch, index }) = app.session.selection.first()
+            && *sketch == sid
+            && let Some(letters) = crate::sketch_text::text_profiles(&app.session, sid, *index)
+            && app.session.selection.iter().all(|s| matches!(s, Sel::Profile { sketch, index } if *sketch == sid && letters.contains(index)))
+            && let Some(profile) = ss.profiles.get(*index)
+            && let Some(group) = profile
+                .curve_ids()
+                .iter()
+                .filter(|id| ss.sketch.curve_index(id).is_some_and(|ci| ss.sketch.is_text_curve(ci)))
+                .find_map(|id| ss.sketch.group_of(id))
+        {
+            v.extend(group_items(app, sid, &group.id, true));
+        }
         if let Some(entity) = crate::sketch_text::selected_entity(app) {
             let in_group = ss.sketch.group_of(&entity);
-            if let Some(group) = in_group {
-                v.extend(group_items(app, sid, &group.id, true));
-            }
             if !in_group.is_some_and(|g| !g.is_open()) {
                 v.push(cmd(app, "sketch.edit_text", "Edit Text"));
                 v.extend(explode_text(app));

@@ -431,6 +431,16 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
             None => c.kind.clone(),
         };
         if !kind.remap(&|q| pmap.get(&q).copied(), &|k| cmap.get(&k).copied()) {
+            // Text is regenerated on paste, so its outline IDs have no clipboard mapping.
+            // In particular, Cut must fail before deleting a group that would lose a dimension.
+            if !texts.is_empty() && holds.values().any(|held| held.contains(&c.id)) {
+                let (points, curves) = c.kind.indices();
+                if points.iter().any(|&i| sk.points.get(i).and_then(|p| p.link.as_ref()).is_some_and(|id| texts.contains(id)))
+                    || curves.iter().any(|&i| sk.is_text_curve(i))
+                {
+                    return Err(bad(cmd, format!("cannot copy a group holding constraint `{}` on a text outline", c.id)));
+                }
+            }
             if !whole
                 && let ConstraintKind::Equal { a, b } = c.kind
                 && let Some(eq) = external_equal(&cmap, sk, a, b)

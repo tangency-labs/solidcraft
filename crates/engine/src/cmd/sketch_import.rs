@@ -723,8 +723,6 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                 if let Ok(text_geom) = sk.text_source_geometry(&source)
                     && !text_geom.is_empty()
                     && let Ok(link) = sk.add_link(LinkKind::Text, source, &text_geom)
-                    && sk.points.len().saturating_add(2) <= solidcraft_sketch::limits::max_points()
-                    && sk.curves.len().saturating_add(1) <= solidcraft_sketch::limits::max_points()
                 {
                     group_ids.extend(ids_of(sk, &sk.link_curves(&link)));
                     n += 1;

@@ -1733,6 +1733,43 @@ impl Sketch {
                 }
             }
         }
+        // Only a complete set of member outlines can grant a closed group control of a
+        // text source and unlock its linked points. Open groups are recaptured on close.
+        if !self.groups.is_empty() {
+            let texts: HashSet<&str> = self.links.iter().filter(|l| l.kind == LinkKind::Text).map(|l| l.id.as_str()).collect();
+            let mut outlines: HashMap<&str, Vec<&str>> = HashMap::new();
+            let mut sources = HashMap::new();
+            for curve in &self.curves {
+                if let Some(link) = curve.link.as_deref().filter(|id| texts.contains(id)) {
+                    outlines.entry(link).or_default().push(&curve.id);
+                    sources.insert(curve.id.as_str(), link);
+                }
+            }
+            let mut linked_points: HashMap<&str, Vec<&str>> = HashMap::new();
+            for p in &self.points {
+                if let Some(link) = p.link.as_deref().filter(|id| texts.contains(id)) {
+                    linked_points.entry(link).or_default().push(&p.id);
+                }
+            }
+            for b in self.groups.iter().filter(|b| !b.is_open()) {
+                let links: HashSet<&str> = b.texts.iter().map(|t| t.link.as_str()).collect();
+                if b.curves.iter().filter_map(|id| sources.get(id.as_str())).any(|id| !links.contains(id)) {
+                    return Err(SketchError::Invalid(format!("group `{}` has an outline without its text", b.id)));
+                }
+                if links.is_empty() {
+                    continue;
+                }
+                let curves: HashSet<&str> = b.curves.iter().map(String::as_str).collect();
+                let points: HashSet<&str> = b.points.iter().map(|(id, _)| id.as_str()).collect();
+                for link in links {
+                    if !outlines.get(link).is_some_and(|ids| ids.iter().all(|id| curves.contains(id)))
+                        || !linked_points.get(link).is_some_and(|ids| ids.iter().all(|id| points.contains(id)))
+                    {
+                        return Err(SketchError::Invalid(format!("group `{}` does not contain all outlines of text `{link}`", b.id)));
+                    }
+                }
+            }
+        }
         // A closed group holds only constraints wholly inside it.
         let kinds: HashMap<&str, &ConstraintKind> = self.constraints.iter().map(|c| (c.id.as_str(), &c.kind)).collect();
         for b in self.groups.iter().filter(|b| !b.is_open() && !b.held.is_empty()) {
