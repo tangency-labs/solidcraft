@@ -2884,6 +2884,11 @@ impl SolveApp {
                 }
                 "view.quick_measure" => {
                     self.preferences.quick_measure = v.get("on").and_then(Value::as_bool).unwrap_or(!self.preferences.quick_measure);
+                    // A command commits this setting independently of Preferences. The Graphics
+                    // tile edits the live draft only. Cancel and automatic saves use this snapshot.
+                    if let Some(snapshot) = self.prefs_window.shell.snapshot_mut() {
+                        snapshot.prefs.quick_measure = self.preferences.quick_measure;
+                    }
                 }
                 "view.ground_shadow" if v.get("mode").is_none() => {
                     self.ui.ground_shadow = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.ground_shadow);

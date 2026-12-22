@@ -289,9 +289,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 let _ = app.run("view.angle_readout", json!({"enabled":!selected}));
                             }
                             "vertex_markers" => app.preferences.vertex_markers = !selected,
-                            "quick_measure" => {
-                                let _ = app.run("view.quick_measure", json!({"on":!selected}));
-                            }
+                            "quick_measure" => app.preferences.quick_measure = !selected,
                             _ => app.preferences.show_frame_rate = !selected,
                         }
                     }
