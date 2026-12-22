@@ -53,6 +53,55 @@ fn face(b: &Body, order: &Order, pick: impl Fn(&Extent3d) -> bool) -> usize {
         .unwrap()
 }
 
+/// #36844: a ring (radius 10 to 20, 5 high, its walls one full turn each) with a bore of radius 1 through
+/// one side of it at mid height, shelled 1 with its bottom or its outer wall open. The bore's
+/// wall grows to radius 2 and runs out through the cavity's roof (and floor) by half: the outline
+/// of the inside walls crosses there, away from their seams. The volume is the ring's less the
+/// cavity's, more the tube round the bore inside the cavity, less the bore; the ring made of two
+/// halves has built this before.
+#[test]
+fn a_bored_ring_shells_where_its_bore_runs_out_through_the_cavitys_roof() {
+    all_fixes();
+    let sides = |both: bool| {
+        let ring = make_cylinder([0.0; 3], 20.0, 5.0).unwrap();
+        let middle = make_cylinder([0.0, 0.0, -1.0], 10.0, 7.0).unwrap();
+        let mut ring = crate::boolean::boolean(ring, middle, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let from = if both { -30.0 } else { 0.0 };
+        let bore = make_cylinder([0.0, 0.0, 2.5 + from], 1.0, 30.0 - from).unwrap();
+        let along_y = crate::affine::rotation([0.0, 0.0, 2.5], [1.0, 0.0, 0.0], -PI / 2.0).unwrap();
+        bore.transform(&along_y).unwrap();
+        ring = crate::boolean::boolean(ring, bore, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        ring
+    };
+    for (both, bottom, want) in [
+        (false, true, 1_758.538_541_355),
+        (true, true, 1_820.617_049_771),
+        (false, false, 2_148.464_015_563),
+        (true, false, 2_214.052_101_795),
+    ] {
+        let b = sides(both);
+        let o = order(&b);
+        let open = face(&b, &o, |bx| {
+            let (lo, hi) = (bx.min(), bx.max());
+            let flat = hi.z.abs() < 1e-6;
+            hi.x > 19.9 && lo.z.abs() < 1e-6 && (flat == bottom) && (bottom || hi.z > 4.9)
+        });
+        shell(&b, &o, &[open], -1.0).unwrap_or_else(|e| panic!("{both} {bottom}: {e}"));
+        assert!(b.is_manifold_solid().unwrap(), "{both} {bottom}");
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{both} {bottom}: {} not {want}",
+            volume(&b)
+        );
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{both} {bottom}: {}", report.text);
+    }
+}
+
 /// #22792's 10 s part: a ball r 20 cut flat at z = 12 (the flat r 16), a notch r 2 from z = 0
 /// up through the flat's rim, its axis 3 along the rim from the sphere's seam on either side
 /// (10.742 degrees), shelled 1.6 inward with the flat open. The notch wall's offset loses its
