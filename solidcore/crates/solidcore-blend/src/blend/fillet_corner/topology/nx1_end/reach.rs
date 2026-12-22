@@ -129,7 +129,8 @@ fn ends_on_the_closed_face(
 /// on, past the end face's other side.
 ///
 /// # Errors
-/// Those of [`ends_on_the_closed_face`] and of the continuation.
+/// Those of [`ends_on_the_closed_face`] and of the continuation. `extended_surfaces` is then as
+/// it was.
 pub(crate) fn reach_rail_ends(
     k: &Kernel,
     target: &Brep,
@@ -154,6 +155,9 @@ pub(crate) fn reach_rail_ends(
             runs.push(run);
         }
     }
+    // every face's continuation is made before any is kept, so an error leaves the end faces as
+    // the topology continued them
+    let mut continued = Vec::new();
     for (face, (made, runs)) in faces {
         let Some(surface) = target.face(face)?.surface.as_ref() else {
             continue;
@@ -166,8 +170,9 @@ pub(crate) fn reach_rail_ends(
                 }) => return Ok(false),
                 reached => reached?,
             };
-        extended_surfaces.insert(face, reached.surface.copy_and_add_analytics(k)?);
+        continued.push((face, reached.surface.copy_and_add_analytics(k)?));
     }
+    extended_surfaces.extend(continued);
     Ok(true)
 }
 

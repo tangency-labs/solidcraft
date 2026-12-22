@@ -4301,14 +4301,21 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
             extended_surfaces,
             ..
         } = self;
-        crate::blend::fillet_corner::topology::nx1_end::reach::reach_rail_ends(
+        // A search that fails keeps the end faces as the topology continued them, as before this
+        // step, so it cannot refuse a blend that built without it: only a cancel or an unported
+        // path passes through. A blend too large for its end face (`false`) is still refused.
+        match crate::blend::fillet_corner::topology::nx1_end::reach::reach_rail_ends(
             k,
             target,
             pseudo,
             corners,
             |id| approximation_tolerance(solvers, id),
             extended_surfaces,
-        )
+        ) {
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(true),
+            reached => reached,
+        }
     }
     fn edges_adjust_tangent(
         &mut self,
