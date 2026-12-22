@@ -7434,6 +7434,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // A woken centre's extra reach (past the usual 8) yields to a curve under the pointer, so a
     // click on a small circle's edge still takes the circle.
     let mut woken_far: Option<(f32, Hit)> = None;
+    // Every sketch point near the cursor while a dialog takes points: the nearest may turn out to
+    // lie behind the part, with another in view beside it (#36538).
+    let mut near_points: Vec<((f32, bool), Hit, Vec3)> = Vec::new();
+    let sees_first = wants_points && !all && !through;
     // The centreline ends of the members Frame Member ghosts (#15705): points, drawn over
     // everything, offered first so they win a tie with a sketch or construction point an end lies
     // on (its pick copies what that end is built on), and before any line or centreline there.
@@ -7503,6 +7507,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 // On a distance tie, grab a movable point before the origin or a linked point.
                 let rank = (dd, prefer_free && locked);
                 let woken = app.viewport.woken_centre.as_ref().is_some_and(|(k, id)| *k == sid && *id == p.id);
+                if sees_first && dd < 8.0 {
+                    let hit = Hit::SketchPoint { sketch: sid, id: p.id.clone(), at: p.pos };
+                    near_points.push((rank, hit, ss.plane.to_world(p.pos)));
+                }
                 if dd < 8.0 && best.wants(rank) {
                     best.offer(rank, Hit::SketchPoint { sketch: sid, id: p.id.clone(), at: p.pos });
                 } else if woken && dd < WOKEN_CENTRE_PX && woken_far.as_ref().is_none_or(|(d0, _)| dd < *d0) {
@@ -7973,16 +7981,32 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // through bodies and wireframe, which has no faces to hide them.
     let active_sketch = crate::sketch_view::active_sketch(app);
     let selecting = app.tool.is_none() && app.dialog.is_none();
-    if selecting && !(through || wireframe || app.preferences.reference_geometry_through_bodies) {
-        // What counts as lying on the face in front is that body's own mesh error, as its edges
-        // use; the scene's when the face is a section's cap.
-        let face_slack = bestf
+    // What counts as lying on the face in front is that body's own mesh error, as its edges
+    // use; the scene's when the face is a section's cap.
+    let face_slack = || {
+        bestf
             .as_ref()
             .and_then(|(_, hit)| match hit {
                 Hit::Face { body, .. } => st.bodies.iter().enumerate().find(|(_, b)| b.name == *body).and_then(|(i, b)| body_box(i, b)),
                 _ => None,
             })
-            .map_or(slack, |bb| pick_slack(bb.diagonal()));
+            .map_or(slack, |bb| pick_slack(bb.diagonal()))
+    };
+    // A dialog taking points still takes one a face hides, but not while another in view is as
+    // much under the cursor: a hole meant for this side of the part went in from the other (#36538).
+    if near_points.len() > 1 && !wireframe {
+        let face_slack = face_slack();
+        let picked = hits.iter().position(|h| near_points.iter().any(|(_, near, at)| same_target(near, h) && !visible(*at, face_slack)));
+        let seen = near_points
+            .into_iter()
+            .filter(|(_, hit, at)| visible(*at, face_slack) && scope.is_none_or(|inside| inside(hit)))
+            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        if let (Some(slot), Some((_, hit, _))) = (picked.and_then(|i| hits.get_mut(i)), seen) {
+            *slot = hit;
+        }
+    }
+    if selecting && !(through || wireframe || app.preferences.reference_geometry_through_bodies) {
+        let face_slack = face_slack();
         hits.retain(|hit| match hit {
             Hit::SketchPoint { sketch, at, .. } | Hit::SketchMidpoint { sketch, at, .. } if Some(*sketch) != active_sketch => {
                 st.sketch(*sketch).is_some_and(|ss| visible(ss.plane.to_world(*at), face_slack))

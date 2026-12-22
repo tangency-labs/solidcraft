@@ -140,3 +140,60 @@ fn flip_drills_holes_at_sketch_points_the_other_way() {
     assert_eq!(h.app.session.feature_edit_sketch, None);
     assert!(!solidcraft_engine::view::sketch_shown(&h.app.session, sketch));
 }
+
+/// #36538: seen from the top, a click beside a point of the sketch on the top face takes that
+/// point, though one of the sketch under the block lies nearer the cursor. A hidden point with no
+/// visible one beside it can still be picked, and in wireframe, which hides nothing, the nearest
+/// point is taken as before.
+#[test]
+fn a_click_takes_the_sketch_point_in_view_before_one_behind_the_part() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+    h.settle();
+    let at = |h: &mut Harness, x: f64, y: f64, z: f64| h.at(&json!({"world": [x, y, z]})).unwrap();
+    // The top point stands 5 points to the right of the bottom one on screen.
+    let under = at(&mut h, 10.0, 10.0, 0.0);
+    let (o, x, y) = (at(&mut h, 10.0, 10.0, 20.0), at(&mut h, 11.0, 10.0, 20.0), at(&mut h, 10.0, 11.0, 20.0));
+    let top = [10.0 + (under[0] + 5.0 - o[0]) / (x[0] - o[0]), 10.0 + (under[1] - o[1]) / (y[1] - o[1])];
+    let mut sketches = Vec::new();
+    for (name, z, points) in [("Top", 20.0, vec![("t", top)]), ("Bottom", 0.0, vec![("b", [10.0, 10.0]), ("alone", [30.0, 20.0])])] {
+        h.app.run("sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name})).unwrap();
+        for (id, point) in points {
+            h.app.run("sketch.point", json!({"point": point, "id": id})).unwrap();
+        }
+        h.app.run("sketch.finish", json!({})).unwrap();
+        sketches.push(h.app.session.doc.find_feature(name).unwrap().id);
+    }
+    h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+    h.settle();
+    let near = at(&mut h, 10.0, 10.0, 0.0);
+    let shown = at(&mut h, top[0], top[1], 20.0);
+    let apart = (shown[0] - near[0]).hypot(shown[1] - near[1]);
+    assert!((3.0..7.5).contains(&apart), "both points are under the cursor: {apart}");
+    let alone = at(&mut h, 30.0, 20.0, 0.0);
+    let picked = |h: &mut Harness, clicks: &[[f64; 2]]| {
+        h.step(&json!({"start": "solid.hole"})).unwrap();
+        if let Some(d) = h.app.dialog.as_mut() {
+            if let crate::dialogs::Kind::Hole { opts, .. } = &mut d.kind {
+                opts.multiple = true;
+                opts.all = false;
+                opts.angled = false;
+            }
+            d.inputs = vec![crate::selection::SelInput::new("Points", crate::selection::POINTS, true)];
+        }
+        h.frames(2);
+        for click in clicks {
+            h.step(&json!({"click": click})).unwrap();
+        }
+        let items = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+        h.step(&json!({"key": "Escape"})).unwrap();
+        items
+    };
+    let point = |sketch: u64, id: &str| solidcraft_engine::Sel::SketchPoint { id: format!("{sketch}:{id}") };
+    assert_eq!(picked(&mut h, &[near, alone]), [point(sketches[0], "t"), point(sketches[1], "alone")]);
+    h.app.ui.visual_style = 2;
+    h.frames(2);
+    assert_eq!(picked(&mut h, &[near]), [point(sketches[1], "b")]);
+}
