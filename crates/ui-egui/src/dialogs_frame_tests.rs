@@ -4272,6 +4272,38 @@ fn frame_section_picker_handles_design_sketch_and_dxf_file_with_overall_dimensio
     // Saving while offline preserves the original source file_path metadata.
     let offline_cmds = apply_commands(app, &edit).unwrap();
     assert_eq!(offline_cmds[0].1["params"]["profile_custom"]["origin"]["file_path"], json!(path_str));
+
+    // A section of two areas, a rectangle inside a rectangle both picked (a solid bar), is stored
+    // merged into one region. Edit Feature on the untouched file reads it as the same section: both
+    // areas selected, nothing said to have changed, the file kept (bherbruck's review of #33300).
+    let nested = [
+        ("0", Geom2::Line(Vec2::new(-20.0, -15.0), Vec2::new(20.0, -15.0))),
+        ("0", Geom2::Line(Vec2::new(20.0, -15.0), Vec2::new(20.0, 15.0))),
+        ("0", Geom2::Line(Vec2::new(20.0, 15.0), Vec2::new(-20.0, 15.0))),
+        ("0", Geom2::Line(Vec2::new(-20.0, 15.0), Vec2::new(-20.0, -15.0))),
+        ("0", Geom2::Line(Vec2::new(-10.0, -5.0), Vec2::new(10.0, -5.0))),
+        ("0", Geom2::Line(Vec2::new(10.0, -5.0), Vec2::new(10.0, 5.0))),
+        ("0", Geom2::Line(Vec2::new(10.0, 5.0), Vec2::new(-10.0, 5.0))),
+        ("0", Geom2::Line(Vec2::new(-10.0, 5.0), Vec2::new(-10.0, -5.0))),
+    ];
+    let nested_path = h.dir.join("nested.dxf");
+    std::fs::write(&nested_path, solidcraft_engine::io::write_dxf_entities(&nested, 4).as_bytes()).unwrap();
+    let nested_str = nested_path.to_string_lossy().into_owned();
+    if let Kind::Frame(m) = &mut d.kind {
+        m.picker.load_file_path(&nested_str);
+        assert!(m.picker.error.is_none(), "{:?}", m.picker.error);
+        let count = m.picker.loaded.as_ref().unwrap().sketches[0].profiles.len();
+        assert_eq!(count, 2, "the ring and the bore");
+        m.picker.file_selected = (0..count).collect();
+    }
+    let cmds = apply_commands(app, &d).unwrap();
+    let bar = app.run(&cmds[0].0, cmds[0].1.clone()).unwrap()["feature"].as_u64().unwrap();
+    let edit_bar = edit_dialog(app, bar, None).unwrap();
+    let Kind::Frame(m) = &edit_bar.kind else { panic!("expected Frame dialog") };
+    assert!(!m.picker.source_changed, "the untouched file is the same section");
+    assert_eq!(m.picker.file_selected.len(), 2, "both areas selected");
+    assert_eq!(m.picker.loaded.as_ref().unwrap().sketches[0].profiles.len(), 2, "both areas shown");
+    assert_eq!(m.picker.file_path.as_deref(), Some(nested_str.as_str()), "the file kept");
 }
 
 #[test]

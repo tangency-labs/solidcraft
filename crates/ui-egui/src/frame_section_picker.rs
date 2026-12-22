@@ -242,7 +242,9 @@ impl SectionPicker {
             let reread: Option<Vec<Region2>> =
                 inspected.sketches.get(sketch_idx).and_then(|sk| saved.iter().map(|&i| sk.profiles.get(i).map(|p| p.region.clone())).collect());
             let restored: BTreeSet<usize> = saved.iter().copied().collect();
-            let same = reread.is_some_and(|r| restored.len() == saved.len() && same_section(&r, regions));
+            // The member stores its picked areas merged into one region (`frame.member`'s
+            // `profile_custom`): merge the areas read again the same way before comparing.
+            let same = reread.is_some_and(|r| restored.len() == saved.len() && same_section(&solidcraft_engine::sketch::merge_regions(&r), regions));
             self.source_changed = !restored.is_empty() && !same;
             if !restored.is_empty() && same {
                 self.file_path = Some(path.to_string());
