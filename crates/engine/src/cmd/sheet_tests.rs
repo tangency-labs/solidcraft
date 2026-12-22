@@ -3909,6 +3909,86 @@ fn flanges_on_a_holes_edges_picked_together_end_on_its_corners_diagonals() {
     }
 }
 
+/// A tray on an L of `t` sheet (K 0.5), its outline turning in at (50, 50) by `corner` degrees,
+/// with a flange 30 high at `angle` on each edge there, picked together from the L's top face or
+/// its `bottom`; and the least distance between the two flanges' metal, measured face to face on
+/// the folded body.
+fn flanges_at_an_inside_corner([t, r, gap]: [f64; 3], angle: f64, corner: f64, bottom: bool) -> (Session, f64) {
+    let (sin, cos) = corner.to_radians().det_sin_cos();
+    let mut s = Session::default();
+    let mm = |v: f64| format!("{v} mm");
+    let rule = json!({"name": "G", "thickness": mm(t), "k_factor": 0.5, "bend_radius": mm(r), "gap": mm(gap), "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    let (far, up) = (50.0 + 80.0 * cos, 50.0 + 80.0 * sin);
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [140, 0], [140, 50], [50, 50], [far, up], [0, up]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Tray"}));
+    let z = if bottom { 0.0 } else { t };
+    let edges = json!([[95, 50, z], [50.0 + 40.0 * cos, 50.0 + 40.0 * sin, z]]);
+    run(&mut s, "sheet.flange", json!({"body": "Tray", "edges": edges, "height": 30, "angle": format!("{angle} deg")}));
+    let made = format!("F{}", s.doc.features.last().map_or(0, |f| f.id));
+    let faces = run(&mut s, "model.faces", json!({"body": "Tray"}))["faces"].as_array().cloned().unwrap_or_default();
+    // The faces of the flange on the outline's side `side`: its bend's ends and outside, its panel's.
+    let of = |side: &str| -> Vec<Value> {
+        let own = |n: &str| maker(n).split('.').next() == Some(&made) && n.ends_with(side) && !n.contains("inner") && !n.contains("top");
+        faces.iter().filter(|f| own(f["name"].as_str().unwrap_or_default())).map(|f| f["index"].clone()).collect()
+    };
+    let (a, b) = (of("side:l3"), of("side:l4"));
+    assert!(a.len() > 3 && b.len() > 3, "each flange's faces are named after its edge: {faces:?}");
+    let mut least = f64::INFINITY;
+    for i in &a {
+        for j in &b {
+            let face = |k: &Value| json!({"type": "face", "body": "Tray", "index": k});
+            let got = run(&mut s, "inspect.measure", json!({"items": [face(i), face(j)]}));
+            least = least.min(got["distance_mm"].as_f64().unwrap_or(f64::NAN));
+        }
+    }
+    (s, least)
+}
+
+/// The gap is the gap at an inside corner too: two flanges there are the rule's gap apart, metal to
+/// metal, where they come closest, at any bend angle and corner, and a gap of a tenth of the
+/// thickness keeps them apart as a whole one does. The slit between them took up only what they
+/// move laid flat, and folded the outside of each bend reaches further out than its flat does early
+/// in its turn: with T 2, R 2 and a gap of 2 they were 1.332 apart at 45 degrees, 1.734 at 90 and
+/// 0.727 at 120, and with a gap of 0.2 they ran through each other.
+#[test]
+fn flanges_at_an_inside_corner_are_the_gap_apart_where_they_come_closest() {
+    for (rule @ [t, _, gap], angle, corner, bottom) in [
+        ([2.0, 2.0, 2.0], 45.0, 90.0, false),
+        ([2.0, 2.0, 2.0], 90.0, 90.0, false),
+        ([2.0, 2.0, 2.0], 120.0, 90.0, false),
+        ([2.0, 2.0, 0.2], 30.0, 90.0, false),
+        ([2.0, 2.0, 0.2], 70.0, 90.0, false),
+        ([2.0, 2.0, 0.2], 90.0, 90.0, true),
+        ([2.0, 4.0, 2.0], 90.0, 90.0, false),
+        ([3.0, 1.5, 0.3], 45.0, 90.0, false),
+        ([2.0, 2.0, 1.0], 45.0, 60.0, false),
+        ([2.0, 2.0, 1.0], 90.0, 120.0, false),
+        ([2.0, 2.0, 1.0], 120.0, 120.0, true),
+    ] {
+        let (mut s, least) = flanges_at_an_inside_corner(rule, angle, corner, bottom);
+        let case = format!("T, R, gap {rule:?}, {angle} deg, a corner of {corner}, bottom {bottom}");
+        assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{case}: {:?}", s.model.results);
+        assert!((least - gap).abs() < 1e-6, "{case}: {least} apart");
+        let (solid, blank) = (exact_volume(&s), flat_area(&flat(&mut s)) * t);
+        assert!(rel(blank, solid) < 1e-9, "{case}: {solid} from a flat of {blank}");
+    }
+}
+
+/// A tray 0.69.1 saved with two flanges nearer each other than its gap at such a corner says it
+/// came out differently when it opens.
+#[test]
+fn a_tray_saved_with_less_than_the_gap_at_an_inside_corner_says_it_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inside-corner-gap.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-inside-corner-gap-0.69.1.sc")).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(opened.to_string().contains("came out differently"), "{opened}");
+}
+
 /// Edge flanges picked together on the two edges at the corner an L's outline turns in at: laid
 /// flat beside their edges, both would take the square at that corner. As at a hole's corner,
 /// the feature slits the corner along its bisector and each flange ends on its diagonal: one
