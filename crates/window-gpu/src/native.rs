@@ -22,8 +22,12 @@ pub fn window(ctx: &Context, viewport: ViewportId) -> Option<u64> {
 /// Say which native window `viewport` is shown in (the runner, before each of its passes).
 pub fn set_window(ctx: &Context, viewport: ViewportId, window: Option<u64>) {
     ctx.data_mut(|data| match window {
-        Some(window) => data.insert_temp(handle_key(viewport), window),
-        None => data.remove::<u64>(handle_key(viewport)),
+        Some(window) => {
+            data.insert_temp(handle_key(viewport), window);
+        }
+        None => {
+            data.remove::<u64>(handle_key(viewport));
+        }
     });
 }
 
