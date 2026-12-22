@@ -1230,6 +1230,7 @@ mod tests {
             closed: None,
             cut: Default::default(),
             section_edges: Default::default(),
+            part_names: Default::default(),
         };
         let mut prepared = PreparedBodies::default();
         let drawn = |set: &ShownSet, prepared: &mut PreparedBodies| lines(&s, set, &frame, &request, prepared, "test").unwrap();

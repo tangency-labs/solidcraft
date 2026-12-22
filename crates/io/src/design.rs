@@ -1631,10 +1631,31 @@ pub fn read_design_file(path: &str, notify: Option<impl FnOnce(DesignPreview)>) 
 /// evaluated from its timeline, never from a cache its signature does not cover. The entry and
 /// the model come from the same bytes, so the decision is about the file the model came from.
 pub fn read_design_with_model(bytes: &[u8]) -> Result<(Document, Option<solidcraft_doc::SavedModel>)> {
+    let (doc, model, _) = read_design_for_rebuild(bytes, false)?;
+    Ok((doc, model))
+}
+
+/// As [`read_design_with_model`], optionally identifying a rebuild for reuse. The key
+/// comes from the same reader as the document. Signed containers never supply either
+/// a model or a key, even when their provenance cannot be decoded.
+pub fn read_design_for_rebuild(bytes: &[u8], identify: bool) -> Result<(Document, Option<solidcraft_doc::SavedModel>, Option<String>)> {
     let _span = solidcraft_profile::span("io", "read_design_file");
     let mut reader = DesignContainerReader::new(Cursor::new(bytes))?;
-    let model = if reader.has_provenance() { None } else { reader.geometry_before_document() };
-    Ok((reader.read_document()?, model))
+    if reader.has_provenance() {
+        return Ok((reader.read_document()?, None, None));
+    }
+    let model = reader.geometry_before_document();
+    let read = if identify && model.is_none() { reader.content_digest().ok() } else { None };
+    // A rebuild that ignores a file's older geometry must never satisfy an Open
+    // that compares the two and keeps differing saved bodies. Separate their keys
+    // without decoding obsolete geometry (#32539). With no model, both can share.
+    let separate = reader.has_model_cache();
+    let doc = reader.read_document()?;
+    let key = read.map(|read| {
+        let content = content_digest(&read, &doc);
+        if separate { format!("rebuild:{content}") } else { content }
+    });
+    Ok((doc, model, key))
 }
 
 /// A design container already in memory, with the model cache another build wrote for exactly
