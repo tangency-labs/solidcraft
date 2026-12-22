@@ -29381,7 +29381,11 @@ fn issue_31668_chamfer_tangent_crossed_pipes_refuses_fast() {
     };
 
     // All four touching pipe pairs from #31668, plus a two-half-cylinder touching pair (distinct
-    // face IDs on the Z pipe).
+    // face IDs on the Z pipe), both one-sided and through-crossed: each teardrop loop hits a
+    // tangent pinch vertex where the two cylinders meet smoothly (`phi = 0`), so no constant-
+    // setback chamfer of distance d exists there and `prepare_chamfers` refuses it immediately
+    // with `BlendFailure::ChamferSizeInvalid` instead of hanging in `ConstDist` or building a
+    // wrong-sized `ConstRadius` chamfer whose setback shrinks to 0 at the pinch.
     let cases = [
         ("touching 19 & 18.5", 19.0, 18.5, 0.5, false),
         ("touching 18.5 & 13", 18.5, 13.0, 5.5, false),
@@ -29397,117 +29401,49 @@ fn issue_31668_chamfer_tangent_crossed_pipes_refuses_fast() {
             let (mut k, mut brep) = kernel_copy(&body);
             let chain: Vec<EdgeId> = edges.iter().map(|&i| brep.edge_list()[i]).collect();
             let mut session = FilletSession::new(&mut k, &mut brep).unwrap();
-            session
+            let err = session
                 .prepare_chamfers(&k, &chain, &[ChamferSize::Distances([2.0, 2.0])])
-                .unwrap();
-            for idx in 0..chain.len() {
-                let solver = session.solver(FilletSolverId(idx as u32)).unwrap();
-                let kind = solver.solver_type().unwrap();
-                assert_eq!(
-                    kind,
-                    FilletSolverType::ConstRadius,
-                    "{label} (through={through}): edge {idx} switched to {kind:?} instead of staying ConstRadius"
-                );
-            }
+                .expect_err(&format!(
+                    "{label} (through={through}): tangent-pinch teardrop loop must refuse"
+                ));
+            assert_eq!(
+                err.blend_failure(),
+                Some(&solidcore::error::blend::BlendFailure::ChamferSizeInvalid),
+                "{label} (through={through}): expected ChamferSizeInvalid, got {err:?}"
+            );
         }
     }
 
-    // Closed-form rolling-ball chamfer volume integral along one touching-pipe teardrop loop
-    // (x >= 0, y = dy - r2 cos(t), z = r2 sin(t)): at normal dihedral angle phi, each setback is
-    // s = d * tan(phi / 2) and the local chamfer cross-section has area 0.5 * s^2 * sin(phi).
-    let expected_touching_tee_chamfer_vol = |r1: f64, r2: f64, dy: f64, d: f64| -> f64 {
-        let n = 4096_u32;
-        let dt = PI / f64::from(n);
-        let mut total = 0.0;
-        for i in 0..n {
-            let t = (f64::from(i) + 0.5) * dt;
-            let y = dy - r2 * t.cos();
-            let x = (r1 * r1 - y * y).max(0.0).sqrt();
-            if x < 1e-12 {
-                continue;
-            }
-            let dydt = r2 * t.sin();
-            let dzdt = r2 * t.cos();
-            let dxdt = -(y / x) * dydt;
-            let dsdt = (dxdt * dxdt + dydt * dydt + dzdt * dzdt).sqrt();
-            let cos_phi = ((y / r1) * ((y - dy) / r2)).clamp(-1.0, 1.0);
-            let phi = cos_phi.acos();
-            let s = d * (0.5 * phi).tan();
-            let area = 0.5 * s * s * phi.sin();
-            total += 2.0 * area * dsdt * dt;
+    // Both the one-sided touching pipe tee (3-edge pinch vertex at y = +19) and the full
+    // through-crossed touching pipes (4-edge tangency point, exact #31668 geometry) refuse
+    // quickly across d = 2.0, 0.2, and 0.005 instead of hanging or building a wrong-sized
+    // chamfer whose setback shrinks to 0 at the pinch.
+    for through in [false, true] {
+        let base = build_crossed_pipes(19.0, 18.5, 0.5, false, through);
+        for d in [2.0, 0.2, 0.005] {
+            let body = base.copy().unwrap();
+            let (order, mut edges) = intersection_edges(&body, 19.0, 18.5, 0.5);
+            let shift = 2.min(edges.len().saturating_sub(1));
+            edges.rotate_left(shift);
+            let res = blend_ordered(
+                &body,
+                &order,
+                Blend::Chamfer,
+                &edges,
+                &[d],
+                &[],
+                Corners::Filled,
+                BlendOptions {
+                    turn: Turn::Mitre,
+                    edge_overflow: EdgeOverflow::RollPast,
+                    ..BlendOptions::default()
+                },
+            );
+            assert!(
+                res.is_err(),
+                "#31668 touching pipes (through={through}) at d={d} unexpectedly succeeded"
+            );
         }
-        total
-    };
-
-    // Since #31422, the one-sided touching pipe tee (3-edge pinch vertex at y = +19) builds a
-    // valid single solid under ConstRadius; verify validity, topology, and volume matching the
-    // closed-form integral across d = 2.0, 0.2, 0.005.
-    let one_sided_base = build_crossed_pipes(19.0, 18.5, 0.5, false, false);
-    let one_sided_base_vol = one_sided_base.volume(1e-7).unwrap();
-    for d in [2.0, 0.2, 0.005] {
-        let body = one_sided_base.copy().unwrap();
-        let (order, mut edges) = intersection_edges(&body, 19.0, 18.5, 0.5);
-        let shift = 2.min(edges.len().saturating_sub(1));
-        edges.rotate_left(shift);
-        blend_ordered(
-            &body,
-            &order,
-            Blend::Chamfer,
-            &edges,
-            &[d],
-            &[],
-            Corners::Filled,
-            BlendOptions {
-                turn: Turn::Mitre,
-                edge_overflow: EdgeOverflow::RollPast,
-                ..BlendOptions::default()
-            },
-        )
-        .unwrap();
-        let chk = body.check(CheckLevel::All).unwrap();
-        assert!(
-            chk.is_valid(),
-            "one-sided touching tee d={d} must be valid: {}",
-            chk.text
-        );
-        assert_eq!(body.solid_count().unwrap(), 1);
-        assert_eq!(body.counts().unwrap(), [9, 17, 10]);
-        let added = body.volume(1e-7).unwrap() - one_sided_base_vol;
-        let expected = expected_touching_tee_chamfer_vol(19.0, 18.5, 0.5, d);
-        let rel_err = (added - expected).abs() / expected;
-        assert!(
-            rel_err < 0.01,
-            "one-sided touching tee d={d}: added={added:.6}, expected={expected:.6} (rel_err={rel_err:.4})"
-        );
-    }
-
-    // Full through-crossed touching pipes (the exact #31668 geometry: both +/-X loops meet at
-    // the 4-edge tangency point) still refuse cleanly under ConstRadius across large and small
-    // fit-search distances.
-    let crossed_base = build_crossed_pipes(19.0, 18.5, 0.5, false, true);
-    for d in [2.0, 0.2, 0.005] {
-        let body = crossed_base.copy().unwrap();
-        let (order, mut edges) = intersection_edges(&body, 19.0, 18.5, 0.5);
-        let shift = 2.min(edges.len().saturating_sub(1));
-        edges.rotate_left(shift);
-        let res = blend_ordered(
-            &body,
-            &order,
-            Blend::Chamfer,
-            &edges,
-            &[d],
-            &[],
-            Corners::Filled,
-            BlendOptions {
-                turn: Turn::Mitre,
-                edge_overflow: EdgeOverflow::RollPast,
-                ..BlendOptions::default()
-            },
-        );
-        assert!(
-            res.is_err(),
-            "#31668 through-crossed touching pipes at d={d} unexpectedly succeeded"
-        );
     }
 
     // Plain pipe tee (cylinders R = 10 along Z and R = 6 along X, axes meeting): its smooth

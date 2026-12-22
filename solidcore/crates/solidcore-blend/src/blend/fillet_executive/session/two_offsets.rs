@@ -588,6 +588,74 @@ fn chain_is_tangent_closed(
     true
 }
 
+/// Whether any non-tangent vertex of the closed chain `on_chain` is a tangent pinch where
+/// the edge's two support faces meet smoothly (`wedge -> 0` or `pi`, so no positive
+/// equal-setback chamfer exists there, #31668).
+fn chain_has_tangent_pinch_vertex(
+    k: &Kernel,
+    target: &mut crate::Brep,
+    edges: &[EdgeId],
+    edge_ends: &[[Option<VertexId>; 2]],
+    tangent_links: &[Vec<(VertexId, usize)>],
+    on_chain: &[usize],
+) -> Result<bool> {
+    const PINCH_SIN: f64 = 1.0e-3;
+    for &i in on_chain {
+        let Some([Some(start), Some(end)]) = edge_ends.get(i).copied() else {
+            continue;
+        };
+        let Some(links) = tangent_links.get(i) else {
+            continue;
+        };
+        let Some(&id) = edges.get(i) else {
+            continue;
+        };
+        for v in [start, end] {
+            let linked = links
+                .iter()
+                .any(|&(lv, j)| lv == v && j != i && on_chain.contains(&j));
+            if linked {
+                continue;
+            }
+            let Some(u0) = edge::blend_edgeuse(k, target, id)? else {
+                continue;
+            };
+            let Some(u1) = eu1::radial(target, u0)? else {
+                continue;
+            };
+            let interval = target.edge(id)?.interval;
+            let (t0, t1) = (interval.evaluate(0.0), interval.evaluate(1.0));
+            let t = if let (Ok(vp), Some(curve)) = (
+                target.vertex(v).map(|rec| rec.point),
+                edge::curve(target, id)?,
+            ) {
+                let d0 = curve
+                    .evaluate_point(k, t0)
+                    .map_or(f64::INFINITY, |p| p.distance(vp));
+                let d1 = curve
+                    .evaluate_point(k, t1)
+                    .map_or(f64::INFINITY, |p| p.distance(vp));
+                if d1 < d0 {
+                    t1
+                } else {
+                    t0
+                }
+            } else if v == end {
+                t1
+            } else {
+                t0
+            };
+            match wedge_at(k, target, u0, u1, t) {
+                Ok(w) if det::sin(w) <= PINCH_SIN => return Ok(true),
+                Ok(_) => {}
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => return Ok(true),
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the measured wedges of an unanchored chamfer chain require equal-setback offsets
 /// that differ by more than `tol`. When they agree within `tol` (including tiny fitting noise
 /// on constant-wedge curved rims), the chain keeps a single constant offset; when they differ
@@ -1683,19 +1751,34 @@ impl FilletSession<'_> {
                 && equal_chamfer
                 && !varying_chain
                 && closed_unanchored.get(index).copied().unwrap_or(false)
-                && chain_is_tangent_closed(&edge_ends, &tangent_links, &on_chain)
-                && unanchored_chain_offsets_vary(
-                    &wedges,
-                    &on_chain,
-                    size,
-                    0.5 * target.tolerance(),
-                )?
             {
-                varying_chain = true;
-                wedge = wedges
-                    .get(index)
-                    .copied()
-                    .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                if chain_is_tangent_closed(&edge_ends, &tangent_links, &on_chain) {
+                    if unanchored_chain_offsets_vary(
+                        &wedges,
+                        &on_chain,
+                        size,
+                        0.5 * target.tolerance(),
+                    )? {
+                        varying_chain = true;
+                        wedge = wedges
+                            .get(index)
+                            .copied()
+                            .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                    }
+                } else if chain_has_tangent_pinch_vertex(
+                    k,
+                    target,
+                    edges,
+                    &edge_ends,
+                    &tangent_links,
+                    &on_chain,
+                )? {
+                    let id = edges
+                        .get(index)
+                        .copied()
+                        .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                    return Err(size_invalid(id));
+                }
             }
             // An open chain or a single edge (or a chain anchored by a planar edge) keeps one
             // offset for all of it, measured at one wedge: where the wedge varies along its
