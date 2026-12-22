@@ -1378,6 +1378,51 @@ mod tests {
         assert!(!h.app.preferences.offer_stand_up);
     }
 
+    /// A note the pointer is on gives up its place where a new message would have no room above it: in a corner just
+    /// high enough for both, both are drawn. With more room the note stays.
+    #[test]
+    fn a_note_the_pointer_is_on_leaves_room_for_a_new_message() {
+        use crate::ui_kit::{present::notices, toast::Place};
+        let mut h = crate::scenario::Harness::new();
+        h.frames(3);
+        h.app.stand_up = Some(vec!["Part".into()]);
+        h.app.stand_up_note = true;
+        h.frames(3);
+        let described = |h: &crate::scenario::Harness| h.app.ui_runtime.placement(&h.app, "notices", None).expect("the notices");
+        let note = described(&h);
+        h.app.status = Some(("The file could not be saved".into(), h.app.status_now_ms(), true));
+        h.frames(1);
+        let both = described(&h);
+        let sink = h.app.ui_runtime.post();
+        let ctx = h.ctx.clone();
+        let draw = |module: &_, free: egui::Rect, pointer: egui::Pos2| {
+            let mut rects = Vec::new();
+            let raw = egui::RawInput { events: vec![egui::Event::PointerMoved(pointer)], ..Default::default() };
+            let mut output = ctx.run_ui(raw, |ui| {
+                let (shown, _) = notices::stack(ui, free, None, Place::Corner, module, &sink, None, |_| None);
+                rects = shown.iter().map(|p| p.toast.rect).collect();
+            });
+            output.textures_delta.clear();
+            rects
+        };
+        let away = egui::pos2(5.0, 5.0);
+        let corner = |height: f32| egui::Rect::from_min_max(egui::pos2(100.0, 700.0 - height), egui::pos2(500.0, 700.0));
+        let packed = draw(&both, corner(600.0), away);
+        assert_eq!(packed.len(), 2);
+        for (height, stays) in [(700.0 - packed[1].top() + 1.0, false), (700.0 - packed[1].top() + 1.0 + ROW, true)] {
+            let free = corner(height);
+            draw(&note, free, away);
+            // Over a row, then the row is gone while a message comes.
+            let over = egui::Rect::from_min_max(free.min, free.max - egui::vec2(0.0, ROW));
+            let held = draw(&note, over, away)[0];
+            draw(&note, over, held.center());
+            let now = draw(&both, free, held.center());
+            assert_eq!(now.len(), 2, "both are drawn in {height}: {now:?}");
+            assert!(now[1].bottom() <= now[0].top() && now[1].top() >= free.top(), "{now:?} in {free:?}");
+            assert_eq!(now[0] == held, stays, "{height}: {held:?}, {now:?}");
+        }
+    }
+
     /// The note takes the rows' place once the pointer leaves it, and rows that come up under the pointer lift it: they
     /// never overlap.
     #[test]

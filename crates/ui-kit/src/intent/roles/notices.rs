@@ -100,7 +100,8 @@ fn kept_room(free: Rect, place: toast::Place, last: Rect, pointer: Option<egui::
 }
 
 /// The notices of `module` (only `only`, where given), each a toast, stacked up from the bottom of
-/// `free`; one the pointer is on keeps its place while that is free (`kept_room`). Where `fallback`
+/// `free`; one the pointer is on keeps its place while that is free (`kept_room`) and leaves room for
+/// the ones above it. Where `fallback`
 /// is given, the whole stack goes there instead unless every toast fits in `free` (a corner below a
 /// tool's window can be too short for all of them, #27918).
 #[allow(clippy::too_many_arguments)]
@@ -163,8 +164,8 @@ pub fn stack<'a>(
         });
     }
     let gap = Tokens::get().space_8;
-    // Whether every card fits in `free`, laid out as it would be drawn there, one above the other.
-    let fits = |mut room: Rect| {
+    // Whether every one of `cards` fits in `room`, laid out as it would be drawn there, one above the other.
+    let fits = |mut room: Rect, cards: &[Card]| {
         cards.iter().all(|card| {
             let (labels, tips) = card.extras();
             let extras =
@@ -176,22 +177,22 @@ pub fn stack<'a>(
         })
     };
     let mut free = match fallback {
-        Some(other) if !fits(free) => other,
+        Some(other) if !fits(free, &cards) => other,
         _ => free,
     };
     let mut shown = Vec::new();
     let mut activated = false;
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let frame = ui.ctx().cumulative_frame_nr();
-    for card in &cards {
+    for (i, card) in cards.iter().enumerate() {
         let (labels, tips) = card.extras();
         let extras =
             toast::Extras { close: card.close_handle.as_deref(), card_hint: card.card_hint.as_deref(), countdown: card.countdown, tips: &tips };
         let drawn = egui::Id::unique(("sc_notice_drawn", card.name));
         let last = ui.data(|d| d.get_temp::<(Rect, u64)>(drawn)).filter(|(_, at)| frame.saturating_sub(*at) <= 1);
         let kept = last.and_then(|(last, _)| kept_room(free, place, last, pointer));
-        // A notice that grew may not fit there.
-        let kept = kept.filter(|room| toast::height(ui, *room, place, card.text.clone(), &labels, extras).is_some());
+        // Not where it, or one above it, would have no room to be drawn.
+        let kept = kept.filter(|room| cards.get(i..).is_some_and(|rest| fits(*room, rest)));
         let painted = toast::show(ui, kept.unwrap_or(free), place, card.text.clone(), card.lead, &labels, extras);
         match card.name {
             "computing" => ui.ctx().request_repaint_after(Duration::from_millis(100)),
