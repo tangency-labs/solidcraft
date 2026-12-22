@@ -210,7 +210,7 @@ fn corner_of(place: Place, heading: Heading, size: Vec2, space: Aabb2) -> Vec2 {
 /// it lists, each with how many balloons point at it, or why it can't be listed.
 fn rows_of(s: &Session, d: &Drawing, record: &SheetTable) -> std::result::Result<Vec<Row>, String> {
     let list = match &record.kind {
-        Kind::Revision => return Ok(d.revisions.table_rows(d.revisions.per_sheet.then_some(record.sheet), d.drafting_profile().date)),
+        Kind::Revision => return Ok(d.revisions.table_rows(d.revisions.per_sheet.then_some(record.sheet), d.dates)),
         Kind::PartsList(list) => list,
     };
     // The design it lists, asked as every reader of a source asks: a linked design is refused, never read as this one.

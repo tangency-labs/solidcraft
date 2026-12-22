@@ -9,6 +9,7 @@ use solidcraft_doc::display_units::AlternateUnit;
 use solidcraft_doc::drawing::dimension::SecondUnit;
 use solidcraft_doc::drawing::{Units, Updates};
 use solidcraft_geom::cell::Projection;
+use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::revision::Numbering;
 
 use super::check::whole;
@@ -185,6 +186,10 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<SecondUnitParam>")]
     pub alternate_unit: Option<Option<SecondUnitParam>>,
+    /// How its revision dates show (#22084).
+    #[serde(default, deserialize_with = "dates", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "dates_schema")]
+    pub dates: Option<DateFormat>,
 }
 
 /// The JSON schema of a second unit (#22084), as a drawing saves it.
@@ -242,6 +247,7 @@ impl JsonSchema for SecondUnitChoice {
         json_schema!({"oneOf":[{"type":"string","enum":["drawing","none"]}, second_unit_schema()]})
     }
 }
+
 /// A checked full profile, including when the caller supplied a library id.
 #[derive(Debug)]
 pub struct ProfileParam(pub solidcraft_doc::drafting_profile::DraftingProfile);
@@ -293,7 +299,6 @@ impl JsonSchema for ProfileParam {
                 "trailing_zeros":{"type":"boolean"},"ties":{"enum":["half_even","half_away_from_zero"]}}},
             "length_decimals":decimals,"angle_decimals":decimals,"tolerance_decimals":decimals,
             "repeat":{"enum":["times","x"]},"general_tolerance":general,"trailing_zeros_outside_mm":{"type":"boolean"},
-            "date":{"enum":["iso","day_month_year_slash","month_day_year_slash","day_month_year_dot"]},
             "border_zones":border_zones
         }}]})
     }
@@ -319,6 +324,21 @@ fn projection<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Projection>, D::
 
 fn projection_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"description": "First or third angle projection.", "type": "string", "enum": ["first", "third"]})
+}
+
+/// `dates` as given: a format of a day, or the computer's own.
+fn dates<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DateFormat>, D::Error> {
+    serde_json::from_value(Value::deserialize(d)?)
+        .map(Some)
+        .map_err(|_| D::Error::custom(whole("`dates` is iso, day_month_year_slash, month_day_year_slash, day_month_year_dot or computer")))
+}
+
+fn dates_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "How its revision dates show: iso (2026-12-21), day_month_year_slash (21/12/2026), month_day_year_slash (12/21/2026), day_month_year_dot (21.12.2026), or computer: as typed, those the app fills in as the computer's region writes dates.",
+        "type": "string",
+        "enum": ["iso", "day_month_year_slash", "month_day_year_slash", "day_month_year_dot", "computer"]
+    })
 }
 
 /// `updates` as given: when the views follow a changed model.

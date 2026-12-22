@@ -3930,7 +3930,7 @@ mod tests {
         let texts: Vec<_> =
             ["revision", "description", "designer", "date"].iter().map(|k| first[0].field(k).unwrap_or_default().to_string()).collect();
         assert_eq!(first.len(), 1);
-        assert_eq!(texts, ["1", crate::tr!(h.app, "revision.first_issue"), "R. Brown", &crate::revision_dialog::today_text()]);
+        assert_eq!(texts, ["1", crate::tr!(h.app, "revision.first_issue"), "R. Brown", &crate::revision_dialog::today_text(&h.app)]);
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!((tables(&h), rows(&h).len()), (0, 0), "in one undo step");
         // A drawing that has its revisions keeps them as they are.

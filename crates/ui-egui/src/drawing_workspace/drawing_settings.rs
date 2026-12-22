@@ -5,7 +5,6 @@
 //! `engine.execute` of `drawing.set` never does.
 
 use serde_json::{Value, json};
-use solidcraft_engine::doc::drafting_profile::DraftingProfile;
 use solidcraft_engine::doc::drawing::{Drawing, Updates};
 use solidcraft_engine::geom::{cell::Projection, date::DateFormat, paper::line::LineGroup};
 
@@ -180,25 +179,21 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
     help(ui, label, "ui.drawing_settings.language_help");
 
     let label = tr!("ui.drawing_settings.dates");
-    let profile = drawing.drafting_profile();
-    let formats = DateFormat::ALL;
-    let selected = formats.iter().position(|format| *format == profile.date);
+    // What a drawing saved before formats has is listed while it has it: nothing else is dated so.
+    let older = drawing.dates == DateFormat::Computer;
+    let formats: Vec<DateFormat> = DateFormat::ALL.into_iter().chain(older.then_some(DateFormat::Computer)).collect();
+    let name = |format: DateFormat| format.pattern().unwrap_or(tr!("ui.drawing_settings.dates_computer"));
+    let selected = formats.iter().position(|format| *format == drawing.dates);
     let options = || {
-        formats
-            .iter()
-            .map(|format| {
-                (serde_json::to_value(format).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(), format.pattern().to_string())
-            })
-            .collect::<Vec<_>>()
+        let key = |format: &DateFormat| serde_json::to_value(format).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        formats.iter().map(|format| (key(format), name(*format).to_string())).collect::<Vec<_>>()
     };
-    if let Some(index) = pick(ui, label, "drawing_settings_dates", profile.date.pattern(), options, selected)
+    if let Some(index) = pick(ui, label, "drawing_settings_dates", name(drawing.dates), options, selected)
         && let Some(format) = formats.get(index)
-        && let Ok(record) = serde_json::to_value(DraftingProfile { date: *format, ..profile.clone() })
     {
-        // The drawing keeps a whole copy of its profile: the same copy with the new format.
-        change = Some(("profile", record));
+        change = Some(("dates", json!(format)));
     }
-    help(ui, label, "ui.drawing_settings.dates_help");
+    help(ui, label, if older { "ui.drawing_settings.dates_computer_help" } else { "ui.drawing_settings.dates_help" });
 
     let label = tr!("ui.drawing_settings.updates");
     let updates = [(Updates::Automatic, "ui.drawing_panel.auto", "automatic"), (Updates::Deferred, "ui.drawing_settings.deferred", "deferred")];

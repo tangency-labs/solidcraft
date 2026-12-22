@@ -2794,7 +2794,7 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
     let sizes: Vec<&str> = PaperSize::ALL.iter().map(|size| size.label()).collect();
     // Allowed: the pattern of the drawing's date format, beside the date's label: the same letters in every
     // language, as the format's list shows it.
-    let pattern = solidcraft_geom::date::DateFormat::default().pattern();
+    let pattern = solidcraft_geom::date::DateFormat::default().pattern().unwrap();
     // Still to translate: words SolidCraft gives a drawing that print in English whatever its language,
     // each a named follow-up of #19884 (review.md, "Slice 3 build (G2)"). None is left: a new one goes
     // here with its reason.

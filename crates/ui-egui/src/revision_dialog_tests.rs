@@ -1,9 +1,42 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::cell::RefCell;
+
 use serde_json::json;
 
 use super::*;
 use crate::scenario::Harness;
+
+thread_local! {
+    /// The region this thread's test says the computer has.
+    static REGION: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The region a test chose, in place of the computer's own ([`super::region`]).
+pub(super) fn region() -> Option<String> {
+    REGION.with(|region| region.borrow().clone())
+}
+
+/// The computer writes dates as `locale`'s region does, from here to the end of this thread's test.
+fn on_a_computer_in(locale: &str) {
+    REGION.with(|region| *region.borrow_mut() = Some(locale.into()));
+}
+
+/// The open drawing as a build before drawings had a date format saved it, opened by this one: its
+/// list of the changes it has lacks this one, so the change's step runs.
+fn saved_before_date_formats(h: &mut Harness) {
+    let drawing = h.app.session.drawing("test").unwrap();
+    let mut saved: serde_json::Value = serde_json::from_str(&drawing.to_json().unwrap()).unwrap();
+    saved["format_pending"].as_array_mut().unwrap().retain(|name| name != "drawing-dates");
+    let older = solidcraft_engine::doc::drawing::Drawing::from_json(&saved.to_string()).unwrap();
+    h.app.session.doc_mut().put_drawing(std::sync::Arc::new(older));
+    h.frames(3);
+}
+
+/// The date the open window shows.
+fn window_date(h: &Harness) -> Option<String> {
+    h.app.revision_dialog.as_ref().map(|window| window.date.clone())
+}
 
 /// A box's drawing open in the drawing workspace.
 fn drawing() -> Harness {
@@ -17,7 +50,7 @@ fn drawing() -> Harness {
     h
 }
 
-const DAY: Date = Date { year: 2026, month: 12, day: 2 };
+const DAY: Day = Day { year: 2026, month: 12, day: 2 };
 
 fn rows(h: &mut Harness) -> serde_json::Value {
     h.app.run("drawing.inspect", json!({})).unwrap()["revisions"]["rows"].clone()
@@ -37,9 +70,10 @@ fn add_revision_adds_the_row_and_remembers_drawn() {
     assert!(h.app.revision_dialog.is_some(), "the button opens the window");
     h.app.revision_dialog = None;
     open_on(&mut h.app, DAY);
-    let date = date_for(solidcraft_ui_text::system_locale().as_deref(), DAY);
+    // A new drawing's date format, whatever region the computer is in.
+    let date = "2026-12-02";
     let window = h.app.revision_dialog.clone().expect("the window is open");
-    assert_eq!((window.date.as_str(), window.designer.as_str()), (date.as_str(), ""), "nothing remembered yet");
+    assert_eq!((window.date.as_str(), window.designer.as_str()), (date, ""), "nothing remembered yet");
     if let Some(w) = h.app.revision_dialog.as_mut() {
         w.description = "First issue".into();
         w.designer = " Sam Rivera ".into();
@@ -80,21 +114,6 @@ fn revision_table_goes_on_the_sheet_and_esc_closes_the_window() {
     assert_eq!(rows(&mut h).as_array().map(Vec::len), Some(1), "the table's first row, and none from the window");
 }
 
-/// A date typed as the region writes dates is read back in that region's order, whatever separates
-/// its numbers; text that isn't a date, or a day the month hasn't, reads as none.
-#[test]
-fn a_typed_date_is_read_in_the_regions_order() {
-    for locale in ["en-AU", "en-US", "de-DE", "ja-JP", "hu-HU", "sv-SE", "nl-NL"] {
-        assert_eq!(date_from(Some(locale), &date_for(Some(locale), DAY)), Some(DAY), "{locale}");
-    }
-    assert_eq!(date_from(Some("en-AU"), "2-12-2026"), Some(DAY));
-    assert_eq!(date_from(Some("en-US"), "12/2/2026"), Some(DAY));
-    assert_eq!(date_from(None, "2026-12-02"), Some(DAY));
-    for text in ["", "today", "31/02/2026", "02/13/2026", "1/2"] {
-        assert_eq!(date_from(Some("en-AU"), text), None, "{text}");
-    }
-}
-
 /// With the Date's calendar open, Esc closes the calendar and leaves the window and what was typed in
 /// it; a second Esc closes the window. A date typed while the calendar is open moves it to that month.
 #[test]
@@ -106,9 +125,8 @@ fn esc_closes_the_calendar_first_and_a_typed_date_moves_its_month() {
     h.step(&json!({"click": [at.x, at.y]})).unwrap();
     h.frames(3);
     assert!(crate::scenario::handle_at("calendar:revision_date:day:31").is_some(), "open on December 2026");
-    let locale = solidcraft_ui_text::system_locale();
     if let Some(w) = h.app.revision_dialog.as_mut() {
-        w.date = date_for(locale.as_deref(), Date { year: 2027, month: 2, day: 14 });
+        w.date = "2027-02-14".into();
     }
     h.frames(3);
     assert!(crate::scenario::handle_at("calendar:revision_date:day:28").is_some(), "now on February 2027");
@@ -123,22 +141,99 @@ fn esc_closes_the_calendar_first_and_a_typed_date_moves_its_month() {
 }
 
 /// The window's Date opens a calendar on the month of the date it reads: a day picked there is
-/// written as the region writes dates, and the window stays open with it.
+/// written in the drawing's date format (#22084), never the computer's, and the window stays open with
+/// it. Only a drawing saved before date formats follows the computer.
 #[test]
-fn the_windows_date_is_picked_from_a_calendar() {
+fn the_windows_date_is_picked_from_a_calendar_in_the_drawings_format() {
+    on_a_computer_in("en-US");
+    for (format, want) in
+        [("iso", "2026-12-24"), ("day_month_year_dot", "24.12.2026"), ("day_month_year_slash", "24/12/2026"), ("computer", "12/24/2026")]
+    {
+        let mut h = drawing();
+        h.app.run("drawing.set", json!({"dates": format})).unwrap();
+        open_on(&mut h.app, DAY);
+        h.frames(3);
+        let field = crate::scenario::handles("").into_iter().find(|(name, _)| name.contains("Date")).map(|(_, at)| at);
+        let at = field.expect("the Date field's handle");
+        h.step(&json!({"click": [at.x, at.y]})).unwrap();
+        h.frames(3);
+        let day = crate::scenario::handle_at("calendar:revision_date:day:24").expect("the calendar is open on December 2026");
+        h.step(&json!({"click": [day.x, day.y]})).unwrap();
+        h.frames(3);
+        assert_eq!(window_date(&h).as_deref(), Some(want), "{format}");
+        assert!(crate::scenario::handle_at("calendar:revision_date:day:24").is_none(), "the pick closes the calendar");
+    }
+}
+
+/// A new drawing's window dates today in ISO's form on every computer, and OK saves it so (#22084).
+#[test]
+fn a_new_drawing_dates_in_iso_whatever_the_computers_region() {
+    for region in ["en-US", "en-GB", "de-DE", "ja-JP"] {
+        on_a_computer_in(region);
+        let mut h = drawing();
+        open_on(&mut h.app, DAY);
+        assert_eq!(window_date(&h).as_deref(), Some("2026-12-02"), "{region}");
+        h.frames(3);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(3);
+        assert_eq!(rows(&mut h)[0]["date"], "2026-12-02", "{region}");
+        assert_eq!(new_row(&h.app, None)["date"], json!(DateFormat::Iso.show(today())), "{region}: a row added in the table's window");
+    }
+}
+
+/// A drawing saved before date formats (#22084) still dates today as the computer's region writes
+/// dates, as text, and a date already in a row stays as it was typed. Drawing Settings shows what it
+/// has and changes it: today is then written in the format picked, the older rows as they were, and
+/// both are there when the design is saved and opened again.
+#[test]
+fn an_older_drawing_dates_as_the_computer_until_a_format_is_picked() {
+    for (region, today) in [("en-US", "12/02/2026"), ("de-DE", "02.12.2026")] {
+        on_a_computer_in(region);
+        let mut h = drawing();
+        h.app.run("drawing.revision.add", json!({"set": {"date": "1 May 2026"}})).unwrap();
+        saved_before_date_formats(&mut h);
+        assert_eq!(h.app.run("drawing.inspect", json!({})).unwrap()["dates"], "computer");
+        open_on(&mut h.app, DAY);
+        assert_eq!(window_date(&h).as_deref(), Some(today), "{region}");
+        h.frames(3);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(3);
+        let dates = |h: &mut Harness| rows(h).as_array().unwrap().iter().map(|row| row["date"].clone()).collect::<Vec<_>>();
+        assert_eq!(dates(&mut h), ["1 May 2026", today], "{region}: kept as text");
+
+        crate::toolbar::run_file_row(&mut h.app, "drawing.set");
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dialog:Dates as"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::handle_at("dialog:list:drawing_settings_dates:computer").is_some(), "what it has is listed");
+        h.step(&json!({"click": {"handle": "dialog:list:drawing_settings_dates:iso"}})).unwrap();
+        h.frames(3);
+        // The first Esc leaves the field, the second closes Drawing Settings.
+        for _ in 0..2 {
+            h.step(&json!({"key": "Escape"})).unwrap();
+            h.frames(3);
+        }
+        open_on(&mut h.app, DAY);
+        assert_eq!(window_date(&h).as_deref(), Some("2026-12-02"), "{region}: in the format picked");
+        assert_eq!(dates(&mut h), ["1 May 2026", today], "{region}: the rows it had stay as they were");
+
+        let saved = h.app.session.doc.to_json();
+        let opened = solidcraft_engine::doc::Document::from_json(&saved).unwrap();
+        assert_eq!(opened.drawings[0].dates, DateFormat::Iso, "{region}");
+        assert_eq!(opened.drawings[0].revisions.rows().iter().map(|row| row.date.as_str()).collect::<Vec<_>>(), ["1 May 2026", today]);
+    }
+}
+
+/// A new drawing isn't offered the computer's order: only a drawing that has it lists it.
+#[test]
+fn a_new_drawing_lists_only_the_formats() {
     let mut h = drawing();
-    open_on(&mut h.app, DAY);
+    crate::toolbar::run_file_row(&mut h.app, "drawing.set");
     h.frames(3);
-    let field = crate::scenario::handles("").into_iter().find(|(name, _)| name.contains("Date")).map(|(_, at)| at);
-    let at = field.expect("the Date field's handle");
-    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Dates as"}})).unwrap();
     h.frames(3);
-    let day = crate::scenario::handle_at("calendar:revision_date:day:24").expect("the calendar is open on December 2026");
-    h.step(&json!({"click": [day.x, day.y]})).unwrap();
-    h.frames(3);
-    let want = date_for(solidcraft_ui_text::system_locale().as_deref(), Date { year: 2026, month: 12, day: 24 });
-    assert_eq!(h.app.revision_dialog.as_ref().map(|w| w.date.clone()), Some(want));
-    assert!(crate::scenario::handle_at("calendar:revision_date:day:24").is_none(), "the pick closes the calendar");
+    assert!(crate::scenario::handle_at("dialog:list:drawing_settings_dates:day_month_year_dot").is_some(), "the list is open");
+    assert!(crate::scenario::handle_at("dialog:list:drawing_settings_dates:computer").is_none());
 }
 
 /// The window belongs to the drawing it was opened on: while another design or drawing is shown it
@@ -161,27 +256,6 @@ fn the_window_waits_for_its_own_drawing() {
     }
     h.frames(3);
     assert!(h.widget("OK").is_some(), "back on its drawing it shows");
-}
-
-/// A revision's date is written as the computer's region writes dates.
-#[test]
-fn a_revisions_date_follows_the_region() {
-    for (locale, want) in [
-        (Some("en-AU"), "02/12/2026"),
-        (Some("en_AU.UTF-8"), "02/12/2026"),
-        (Some("en-GB"), "02/12/2026"),
-        (Some("en-US"), "12/02/2026"),
-        (Some("de-DE"), "02.12.2026"),
-        (Some("ja-JP"), "2026/12/02"),
-        (Some("en-ZA"), "2026/12/02"),
-        (Some("hu-HU"), "2026. 12. 02."),
-        (Some("sv-SE"), "2026-12-02"),
-        (Some("zh-Hans-CN"), "2026/12/02"),
-        (Some("en"), "2026-12-02"),
-        (None, "2026-12-02"),
-    ] {
-        assert_eq!(date_for(locale, DAY), want, "{locale:?}");
-    }
 }
 
 #[test]
@@ -254,16 +328,16 @@ fn todays_date_is_the_systems_local_date() {
     let system = || {
         let out = std::process::Command::new("date").arg("+%Y %m %d").output().unwrap();
         let parts: Vec<i64> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(|p| p.parse().unwrap()).collect();
-        Date { year: parts[0], month: parts[1], day: parts[2] }
+        from_calendar(ui_kit::calendar::Day { year: parts[0], month: parts[1], day: parts[2] }).unwrap()
     };
     let before = system();
-    let today = Date::today();
+    let today = today();
     let after = system();
     assert!(today == before || today == after, "window {today:?}, system {before:?} / {after:?}");
 }
 
-/// Dates as, in Drawing Settings, picked by a click (#22084): the drawing's profile keeps the format,
-/// and Add Drawing Revision then writes today in it, so OK saves the day as ISO.
+/// Dates as, in Drawing Settings, picked by a click (#22084): the drawing keeps the format, its profile
+/// stays its standard's, and Add Drawing Revision then writes today in it, so OK saves the day as ISO.
 #[test]
 fn dates_as_sets_the_drawings_format_and_the_window_writes_today_in_it() {
     let mut h = drawing();
@@ -273,8 +347,9 @@ fn dates_as_sets_the_drawings_format_and_the_window_writes_today_in_it() {
     h.frames(3);
     h.step(&json!({"click": {"handle": "dialog:list:drawing_settings_dates:day_month_year_dot"}})).unwrap();
     h.frames(3);
-    let profile = h.app.run("drawing.inspect", json!({})).unwrap()["profile"].clone();
-    assert_eq!(profile["date"], "day_month_year_dot", "{profile}");
+    let shown = h.app.run("drawing.inspect", json!({})).unwrap();
+    assert_eq!(shown["dates"], "day_month_year_dot", "{shown}");
+    assert!(h.app.session.drawing("test").unwrap().drafting_profile.is_none(), "no copy of the profile is taken for it");
     // The first Esc leaves the field, the second closes Drawing Settings.
     for _ in 0..2 {
         h.step(&json!({"key": "Escape"})).unwrap();

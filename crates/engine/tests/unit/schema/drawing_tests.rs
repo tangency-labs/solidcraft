@@ -45,6 +45,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<DrawingOpenParams>(), &["drawing", "reply"]);
     let set = [
         "alternate_unit",
+        "dates",
         "font",
         "fraction_denominator",
         "language",
@@ -113,6 +114,7 @@ fn strict_keeps_todays_errors() {
         ("drawing.set", json!({"line_group": null})),
         ("drawing.set", json!({"name": null})),
         ("drawing.set", json!({"language": "e"})),
+        ("drawing.set", json!({"dates": "year_week"})),
         ("drawing.set", json!({"revision_numbering": {"start": 2}})),
         ("drawing.set", json!({"revision_numbering": {"begin": 1}})),
         ("drawing.sheet.add", json!({"line_group": "0.6"})),
@@ -145,7 +147,7 @@ fn create_refuses_the_set_only_updates_key() {
 #[test]
 fn the_drawing_settings_contracts_take_every_key() {
     let (mut s, _) = drawing_session(ParamCheck::Warn);
-    let set = json!({"name": "Plate 2", "language": "en-GB", "units": "in", "projection": "first", "updates": "deferred", "line_group": "0.7", "font": "", "revision_numbering": {"start": 0}});
+    let set = json!({"name": "Plate 2", "language": "en-GB", "units": "in", "projection": "first", "updates": "deferred", "line_group": "0.7", "font": "", "dates": "day_month_year_dot", "revision_numbering": {"start": 0}});
     assert!(s.execute("drawing.set", &set).unwrap().get("param_warnings").is_none());
     s.execute("drawing.close", &json!({})).unwrap();
     let create = json!({"name": "Plate 3", "template": "iso-a4-part", "language": "de", "units": "follow_model", "projection": "third", "line_group": "1", "font": ""});

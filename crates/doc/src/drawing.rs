@@ -60,6 +60,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::{PaperText, Projection};
+use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, Margins, SheetLayout};
 use solidcraft_geom::drawing_view::Scale;
 use solidcraft_geom::paper::annotate::EndStyle;
@@ -195,6 +196,12 @@ pub struct Drawing {
     /// dimension chooses its own; none by default. Saved only when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alternate_unit: Option<AlternateUnit>,
+    /// How it shows a day, a revision's date (#22084): ISO 8601 (`2026-12-21`) unless it chooses
+    /// another. The drawing's own, apart from its profile: a day is read the same whichever standard
+    /// the numbers follow. One saved before this field keeps the order its computer writes dates in
+    /// ([`DateFormat::Computer`], set as it opens). Saved only when it isn't ISO.
+    #[serde(default, skip_serializing_if = "DateFormat::is_iso")]
+    pub dates: DateFormat,
     /// First or third angle: what every projected view shows, and the title block's symbol.
     #[serde(default)]
     pub projection: Projection,
@@ -306,6 +313,7 @@ const RECORD_FIELDS: &[&str] = &[
     "drafting_profile",
     "length_format",
     "alternate_unit",
+    "dates",
     "projection",
     "updates",
     "language",
@@ -624,6 +632,7 @@ impl Drawing {
             drafting_profile: None,
             length_format: LengthFormat::default(),
             alternate_unit: None,
+            dates: DateFormat::default(),
             projection: Projection::default(),
             updates: Updates::default(),
             language: language.into(),
@@ -1548,6 +1557,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     alternate_unit: Option<AlternateUnit>,
     #[serde(default)]
+    dates: DateFormat,
+    #[serde(default)]
     projection: Projection,
     #[serde(default)]
     updates: Updates,
@@ -1624,6 +1635,7 @@ impl DrawingWire<'_> {
             drafting_profile: self.drafting_profile,
             length_format: self.length_format,
             alternate_unit: self.alternate_unit,
+            dates: self.dates,
             projection: self.projection,
             updates: self.updates,
             language: self.language,

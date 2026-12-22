@@ -1096,7 +1096,7 @@ fn a_revision_rows_date_is_picked_from_its_calendar_or_typed() {
     let dates = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().revisions.rows().iter().map(|r| r.date.clone()).collect::<Vec<_>>();
     h.step(&json!({"click": on_revision_grid("dialog:table:drawing_revision_rows:add")})).unwrap();
     h.frames(3);
-    assert_eq!(dates(&h), ["".to_string(), crate::revision_dialog::today_text()], "Add row dates the new row today");
+    assert_eq!(dates(&h), ["".to_string(), crate::revision_dialog::today_text(&h.app)], "Add row dates the new row today");
 
     let key = revision_rows(&h).1[0].clone();
     let undo = h.app.session.undo.len();
@@ -1104,9 +1104,8 @@ fn a_revision_rows_date_is_picked_from_its_calendar_or_typed() {
     h.frames(3);
     h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:day:15")}})).unwrap();
     h.frames(3);
-    let today = crate::revision_dialog::Date::today();
-    let locale = solidcraft_ui_text::system_locale();
-    let picked = crate::revision_dialog::date_for(locale.as_deref(), crate::revision_dialog::Date { day: 15, ..today });
+    let today = crate::revision_dialog::today();
+    let picked = format!("{:04}-{:02}-15", today.year, today.month);
     assert_eq!(dates(&h)[0], picked, "the day picked");
     assert_eq!(h.app.session.undo.len(), undo + 1);
 
@@ -1116,6 +1115,36 @@ fn a_revision_rows_date_is_picked_from_its_calendar_or_typed() {
     h.frames(3);
     assert_eq!(dates(&h)[0], "01/02/2027", "the date typed");
     assert_eq!(h.app.session.undo.len(), undo + 2);
+}
+
+/// The revision table's window shows and takes a row's date in the drawing's date format (#22084), as
+/// the sheet prints it: a day picked from the calendar, or typed above it, is saved as a day.
+#[test]
+fn a_revision_rows_date_is_shown_and_picked_in_the_drawings_format() {
+    let (mut h, table) = sheet_with_revision_table(1);
+    h.app.run("drawing.set", json!({"dates": "day_month_year_slash"})).unwrap();
+    crate::drawing_workspace::edit_object(&mut h.app, "revision_table", table);
+    h.frames(4);
+    let key = revision_rows(&h).1[0].clone();
+    h.app.run("drawing.revision.edit", json!({"row": key, "set": {"date": "2027-02-03"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget("03/02/2027").is_some(), "the saved day in the drawing's format");
+    let date = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().revisions.rows()[0].date.clone();
+
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at(&format!("calendar:revision_date:{key}:day:28")).is_some(), "open on February 2027");
+    assert!(crate::scenario::handle_at(&format!("calendar:revision_date:{key}:day:29")).is_none(), "open on February 2027");
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:day:15")}})).unwrap();
+    h.frames(3);
+    assert_eq!(date(&h), "2027-02-15", "the day picked");
+    assert!(h.widget("15/02/2027").is_some());
+
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
+    h.frames(3);
+    h.run(&json!([{"click": {"handle": format!("calendar:revision_date:{key}:text")}}, {"key": "A", "cmd": true}, {"text": "01/04/2027"}, {"key": "Enter"}])).unwrap();
+    h.frames(3);
+    assert_eq!(date(&h), "2027-04-01", "the date typed, day first");
 }
 
 /// A double-click on a parts list on the sheet opens its tool card, as on main: the table window is

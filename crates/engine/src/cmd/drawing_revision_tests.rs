@@ -447,9 +447,7 @@ fn the_ribbons_add_drawing_revision_adds_a_row() {
 
 /// Sets how the drawing's dates print.
 fn dates_as(s: &mut Session, format: &str) {
-    let mut record = s.execute("drawing.inspect", &json!({})).unwrap()["profile"].clone();
-    record["date"] = json!(format);
-    s.execute("drawing.set", &json!({"profile": record})).unwrap();
+    s.execute("drawing.set", &json!({"dates": format})).unwrap();
 }
 
 /// A row's date typed over in the drawing's format (#22084) is saved as a day, as a new row's is.
@@ -488,4 +486,65 @@ fn the_revision_table_prints_its_dates_in_the_drawings_format() {
             table.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run.text.as_str()) } else { None }).collect();
         assert!(texts.contains(&printed), "{format}: {texts:?}");
     }
+}
+
+/// The texts of the revision table on the open drawing's first sheet.
+fn printed(s: &Session) -> Vec<String> {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    let d = s.drawing("test").unwrap().clone();
+    let scene = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap().scene;
+    let table = scene.groups.iter().find(|g| g.kind == ObjectKind::RevisionTable).expect("the table is on the sheet");
+    table.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run.text.clone()) } else { None }).collect()
+}
+
+/// A drawing saved before it had a date format (#22084) opens in the computer's: its rows keep their
+/// dates and print them as they were typed, whichever order each is in, and a new date is kept as
+/// typed too. Choosing a format shows the days saved in ISO's form in it, leaves the other texts as
+/// they are, is one undo step, and is kept when the design is saved and opened again. A new drawing
+/// is in ISO's.
+#[test]
+fn an_older_drawing_keeps_its_dates_until_a_format_is_chosen() {
+    let folder = Folder::new("drawing-dates");
+    let mut s = drawing_session();
+    assert_eq!(s.execute("drawing.inspect", &json!({})).unwrap()["dates"], "iso", "a new drawing's");
+    s.execute("drawing.table.add", &json!({"sheet": "Sheet 1", "kind": "revision"})).unwrap();
+    let typed = ["21/12/2026", "12/21/2026", "2026-12-21", "TBC"];
+    for date in typed {
+        add(&mut s, json!({"date": date}));
+    }
+    // As a build before the format saved it: without the change in its list of them.
+    let mut saved: Value = serde_json::from_str(&s.drawing("test").unwrap().to_json().unwrap()).unwrap();
+    let changes = saved["format_pending"].as_array_mut().unwrap();
+    changes.retain(|name| name != "drawing-dates");
+    let older = Drawing::from_json(&saved.to_string()).unwrap();
+    assert_eq!(older.dates, DateFormat::Computer);
+    s.doc_mut().put_drawing(Arc::new(older));
+
+    let dates = |s: &mut Session| listed(s)["rows"].as_array().unwrap().iter().map(|row| row["date"].clone()).collect::<Vec<_>>();
+    assert_eq!(dates(&mut s), typed, "as they were typed");
+    let on_paper = printed(&s);
+    assert!(typed.iter().all(|date| on_paper.iter().any(|text| text == date)), "{on_paper:?}");
+    let row = add(&mut s, json!({"date": "01/02/2027"}));
+    assert_eq!(dates(&mut s)[4], "01/02/2027", "still text");
+    run(&mut s, DELETE, json!({"row": row}));
+
+    let steps = s.undo.len();
+    dates_as(&mut s, "day_month_year_dot");
+    assert_eq!(s.undo.len(), steps + 1);
+    assert_eq!(dates(&mut s), typed, "a row's date stays as saved");
+    let on_paper = printed(&s);
+    for text in ["21/12/2026", "12/21/2026", "21.12.2026", "TBC"] {
+        assert!(on_paper.iter().any(|shown| shown == text), "{text}: {on_paper:?}");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.drawing("test").unwrap().dates, DateFormat::Computer, "undone");
+    s.execute("edit.redo", &json!({})).unwrap();
+
+    let id = ids::encode(s.drawing("test").unwrap().id);
+    s.execute("file.save", &json!({"path": folder.path("dates.solidcraft")})).unwrap();
+    let mut opened = Session::default();
+    opened.execute("doc.open", &json!({"path": folder.path("dates.solidcraft")})).unwrap();
+    opened.execute("drawing.open", &json!({"drawing": id})).unwrap();
+    assert_eq!(opened.drawing("test").unwrap().dates, DateFormat::DayMonthYearDot, "saved and reopened");
+    assert_eq!(dates(&mut opened), typed);
 }

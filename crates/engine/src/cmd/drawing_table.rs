@@ -161,7 +161,7 @@ fn add_with(s: &mut Session, p: &Value, first: Option<(u64, crate::schema::drawi
     // The first row is part of the table's size: it is cleared of the others with the row in it.
     let add_first = |d: &mut Drawing| -> Result<()> {
         if let Some((row, set)) = &first {
-            let format = d.drafting_profile().date;
+            let format = d.dates;
             let record = Arc::make_mut(&mut d.revisions);
             record.add(None, *row).map_err(|e| bad(REVISION_TABLE, e.to_string()))?;
             super::drawing_revision::apply(record, *row, set, format, REVISION_TABLE)?;

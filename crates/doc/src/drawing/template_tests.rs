@@ -427,3 +427,18 @@ fn a_template_drops_gdt_and_symbols_with_their_views() {
     assert_eq!(kept.symbol, created.symbols.iter().next().unwrap().id, "it names the new drawing's symbol");
     assert_eq!((d.feature_frames.len(), d.datum_features.len(), d.placed_symbols.len()), (1, 1, 2), "the source drawing is unchanged");
 }
+
+/// A new drawing from a template saved before drawings had a date format (#22084) takes the format
+/// new drawings have; a format the template chose is the new drawing's.
+#[test]
+fn a_new_drawing_from_an_older_template_dates_as_a_new_one() {
+    use solidcraft_geom::date::DateFormat;
+    let mut template = made("iso-a3-part");
+    for (saved, taken) in
+        [(DateFormat::Computer, DateFormat::Iso), (DateFormat::Iso, DateFormat::Iso), (DateFormat::MonthDayYearSlash, DateFormat::MonthDayYearSlash)]
+    {
+        template.dates = saved;
+        let drawing = instantiate(&template, "Bracket drawing", &BTreeSet::new(), &mut IdSource::seeded(9)).unwrap();
+        assert_eq!(drawing.dates, taken, "{saved:?}");
+    }
+}

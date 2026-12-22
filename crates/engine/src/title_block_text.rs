@@ -342,6 +342,7 @@ struct DateHint {
 /// `words` is the label, at `cap_mm` on `side` from `at`, in a cell `width` wide inside its padding. A
 /// label too long to leave the hint room is set smaller, down to [`HINTED_LABEL_MM`]; past that, and in
 /// a cell without a label on one side, there is no hint, and the label is as it would be without one.
+/// Nor is there one for [`DateFormat::Computer`], whose dates are in no one format.
 /// The date itself never moves for it.
 fn date_hint(dates: DateFormat, words: &str, cap_mm: f64, side: HAlign, at: Vec2, width: f64, fonts: &PaperFonts) -> Option<DateHint> {
     let across = match side {
@@ -350,7 +351,7 @@ fn date_hint(dates: DateFormat, words: &str, cap_mm: f64, side: HAlign, at: Vec2
         HAlign::Centre => return None,
     };
     let set = |text: &str, cap: f64, side| fonts.lines(text, cap, None, &TextStyle { align: text_align(side), ..TextStyle::default() }).ok();
-    let lines = set(dates.pattern(), HINT_CAP_MM.min(cap_mm), across)?;
+    let lines = set(dates.pattern()?, HINT_CAP_MM.min(cap_mm), across)?;
     let room = width - HINT_GAP_MM - widest(&lines);
     let label = widest(&set(words, cap_mm, side)?);
     let label_cap_mm = if label <= room + EPS { cap_mm } else { cap_mm * room / label * (1.0 - 1e-9) };

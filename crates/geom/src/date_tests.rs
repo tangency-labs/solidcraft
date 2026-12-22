@@ -33,17 +33,17 @@ fn an_iso_day_reads_only_in_its_own_form() {
 #[test]
 fn each_format_writes_a_day_and_reads_it_back() {
     let d = day(2026, 3, 7);
-    let written: Vec<String> = DateFormat::ALL.iter().map(|f| f.show(d)).collect();
+    let written: Vec<String> = DateFormat::ALL.iter().map(|f| f.show(d).unwrap()).collect();
     assert_eq!(written, ["2026-03-07", "07/03/2026", "03/07/2026", "07.03.2026"]);
     for format in DateFormat::ALL {
-        assert_eq!(format.read(&format.show(d)), Some(d), "{format:?}");
-        assert_eq!(format.read(&format.show(day(1, 1, 1))), Some(day(1, 1, 1)), "{format:?}");
+        assert_eq!(format.read(&format.show(d).unwrap()), Some(d), "{format:?}");
+        assert_eq!(format.read(&format.show(day(1, 1, 1)).unwrap()), Some(day(1, 1, 1)), "{format:?}");
     }
     // The same digits read in a format they aren't written in are another day, or none.
     assert_eq!(DateFormat::MonthDayYearSlash.read("07/03/2026"), Some(day(2026, 7, 3)));
     assert_eq!(DateFormat::MonthDayYearSlash.read("21/12/2026"), None);
     assert_eq!(DateFormat::DayMonthYearDot.read("07/03/2026"), None);
-    assert_eq!(DateFormat::ALL.map(DateFormat::pattern), ["YYYY-MM-DD", "DD/MM/YYYY", "MM/DD/YYYY", "DD.MM.YYYY"]);
+    assert_eq!(DateFormat::ALL.map(DateFormat::pattern), ["YYYY-MM-DD", "DD/MM/YYYY", "MM/DD/YYYY", "DD.MM.YYYY"].map(Some));
 }
 
 /// A stored ISO day shows in the drawing's format; other text shows as typed.
@@ -72,7 +72,68 @@ fn a_typed_day_stores_as_iso() {
     assert_eq!(stored("TBC", DateFormat::DayMonthYearSlash), "TBC");
     // Stored then shown gives back what was typed in the drawing's format.
     for format in DateFormat::ALL {
-        let typed = format.show(day(2027, 1, 31));
+        let typed = format.show(day(2027, 1, 31)).unwrap();
         assert_eq!(shown(&stored(&typed, format), format), typed, "{format:?}");
     }
+}
+
+/// The region of a locale gives the order its dates are written in, and a date written so is read
+/// back in that order, whatever separates its numbers; text that isn't a date, or a day the month
+/// hasn't, reads as none.
+#[test]
+fn a_region_writes_its_dates_in_its_own_order_and_reads_them_back() {
+    let d = day(2026, 12, 2);
+    for (locale, want) in [
+        (Some("en-AU"), "02/12/2026"),
+        (Some("en_AU.UTF-8"), "02/12/2026"),
+        (Some("en-GB"), "02/12/2026"),
+        (Some("en-US"), "12/02/2026"),
+        (Some("de-DE"), "02.12.2026"),
+        (Some("ja-JP"), "2026/12/02"),
+        (Some("en-ZA"), "2026/12/02"),
+        (Some("hu-HU"), "2026. 12. 02."),
+        (Some("sv-SE"), "2026-12-02"),
+        (Some("nl-NL"), "02-12-2026"),
+        (Some("zh-Hans-CN"), "2026/12/02"),
+        (Some("en"), "2026-12-02"),
+        (None, "2026-12-02"),
+    ] {
+        assert_eq!(region_text(locale, d), want, "{locale:?}");
+        assert_eq!(region_day(locale, want), Some(d), "{locale:?}");
+    }
+    assert_eq!(region_day(Some("en-AU"), "2-12-2026"), Some(d));
+    assert_eq!(region_day(Some("en-US"), "12/2/2026"), Some(d));
+    for text in ["", "today", "31/02/2026", "02/13/2026", "1/2", "99999999/02/12/2026", "1/2/3/4"] {
+        assert_eq!(region_day(Some("en-AU"), text), None, "{text}");
+    }
+}
+
+/// A chosen format writes a day the same on every computer; a drawing saved before formats writes it
+/// in the computer's order. Each reads back what it writes, and a stored ISO day.
+#[test]
+fn only_the_computers_format_follows_the_computer() {
+    let d = day(2026, 12, 2);
+    for (locale, theirs) in [("en-US", "12/02/2026"), ("en-GB", "02/12/2026"), ("de-DE", "02.12.2026"), ("ja-JP", "2026/12/02")] {
+        assert_eq!(DateFormat::Iso.written(Some(locale), d), "2026-12-02", "{locale}");
+        assert_eq!(DateFormat::MonthDayYearSlash.written(Some(locale), d), "12/02/2026", "{locale}");
+        assert_eq!(DateFormat::Computer.written(Some(locale), d), theirs, "{locale}");
+        for format in DateFormat::ALL.into_iter().chain([DateFormat::Computer]) {
+            assert_eq!(format.typed(Some(locale), &format.written(Some(locale), d)), Some(d), "{format:?}, {locale}");
+            assert_eq!(format.typed(Some(locale), "2026-12-02"), Some(d), "{format:?}, {locale}: as stored");
+            assert_eq!(format.typed(Some(locale), "TBC"), None, "{format:?}, {locale}");
+        }
+    }
+    assert_eq!(DateFormat::Iso.typed(Some("en-US"), "12/02/2026"), None, "another order is not guessed at");
+}
+
+/// The computer's format keeps every date as text: stored as typed, shown as stored, with no pattern
+/// to print beside it.
+#[test]
+fn the_computers_format_keeps_dates_as_text() {
+    let format = DateFormat::Computer;
+    for text in ["02/12/2026", "12/02/2026", "02.12.2026", "2026-12-02", "TBC", ""] {
+        assert_eq!((stored(text, format), shown(text, format)), (text.into(), text.into()), "{text:?}");
+    }
+    assert_eq!((format.pattern(), format.show(day(2026, 12, 2)), format.read("2026-12-02")), (None, None, None));
+    assert_eq!(serde_json::to_value(format).unwrap(), "computer");
 }

@@ -1251,19 +1251,17 @@ fn a_revisions_date_shows_in_the_drawings_format_with_its_pattern_over_the_cell(
     assert!((hint.origin.y - label_line).abs() < 1e-6, "on the label's line: {} vs {label_line}", hint.origin.y);
     assert!(hint.origin.x > label.origin.x + width("Date of issue", 1.0), "across from the label");
     assert!(hint.origin.x < cell.value_box.max.x && hint.scale < label.scale + 1e-12, "inside the cell, no larger than the label");
-    let profile = |s: &mut Session, format: &str| {
-        let mut record = run(s, "drawing.inspect", json!({}))["profile"].clone();
-        record["date"] = json!(format);
-        run(s, "drawing.set", json!({"profile": record}));
+    let dates = |s: &mut Session, format: &str| {
+        run(s, "drawing.set", json!({"dates": format}));
     };
-    profile(&mut s, "day_month_year_slash");
+    dates(&mut s, "day_month_year_slash");
     let reply = run(&mut s, "drawing.revision.add", json!({"set": {"date": "21/12/2026"}}));
     assert_eq!(reply["rows"][0]["date"], "2026-12-21", "saved as ISO: {reply}");
     let drawn = runs(&s, sheet);
     find(&drawn, "21/12/2026");
     find(&drawn, "DD/MM/YYYY");
     assert!(drawn.iter().all(|r| r.text != "YYYY-MM-DD" && r.text != "2026-12-21"));
-    profile(&mut s, "day_month_year_dot");
+    dates(&mut s, "day_month_year_dot");
     let drawn = runs(&s, sheet);
     find(&drawn, "21.12.2026");
     find(&drawn, "DD.MM.YYYY");
@@ -1273,11 +1271,22 @@ fn a_revisions_date_shows_in_the_drawings_format_with_its_pattern_over_the_cell(
     // A day typed in another format than the drawing's is text, kept as typed.
     let edited = run(&mut s, "drawing.revision.edit", json!({"row": row, "set": {"date": "12/21/2026"}}));
     assert_eq!(edited["rows"][0]["date"], "12/21/2026");
-    profile(&mut s, "iso");
+    dates(&mut s, "iso");
     run(&mut s, "drawing.revision.edit", json!({"row": row, "set": {"date": "2026-12-21"}}));
     let drawn = runs(&s, sheet);
     find(&drawn, "2026-12-21");
     find(&drawn, "YYYY-MM-DD");
+    // As the computer writes dates, what a drawing saved before formats has: the date as it is saved,
+    // whatever it is, and no pattern beside the label, which keeps its own size.
+    dates(&mut s, "computer");
+    for date in ["2026-12-21", "21/12/2026"] {
+        run(&mut s, "drawing.revision.edit", json!({"row": row, "set": {"date": date}}));
+        let drawn = runs(&s, sheet);
+        find(&drawn, date);
+        let patterns = DateFormat::ALL.map(DateFormat::pattern);
+        assert!(drawn.iter().all(|r| !patterns.contains(&Some(r.text.as_str()))), "no format is printed");
+        assert_eq!(find(&drawn, "Date of issue").scale, find(&drawn, "Approved by").scale);
+    }
 }
 
 /// "Date of issue" as every language the app has prints it.
@@ -1356,12 +1365,13 @@ fn every_languages_date_label_leaves_its_format_room() {
             for side in [HAlign::Left, HAlign::Right] {
                 let hint = date_hint(format, label, 2.5, side, at, wide, &fonts).unwrap_or_else(|| panic!("{label:?} leaves {format:?} no room"));
                 assert!((HINTED_LABEL_MM..=2.5).contains(&hint.label_cap_mm), "{label:?}: {}", hint.label_cap_mm);
-                assert!((width(format.pattern(), 1.75) - widest(&hint.lines)).abs() < 1e-9, "the format is 1.75 mm high");
+                assert!((width(format.pattern().unwrap(), 1.75) - widest(&hint.lines)).abs() < 1e-9, "the format is 1.75 mm high");
                 let words = widest(&fonts.lines(label, hint.label_cap_mm, None, &TextStyle::default()).unwrap());
                 assert!(words + HINT_GAP_MM + widest(&hint.lines) <= wide + 1e-6, "{label:?} and {format:?} touch");
                 assert_eq!(hint.at, at + Vec2::new(if side == HAlign::Left { wide } else { 0.0 }, 0.0));
             }
         }
+        assert!(date_hint(DateFormat::Computer, label, 2.5, HAlign::Left, at, wide, &fonts).is_none(), "{label:?}: no one format to print");
     }
     assert!(set >= 20, "only {set} labels could be set");
     assert_eq!(date_hint(DateFormat::Iso, "Date of issue", 2.5, HAlign::Left, at, wide, &fonts).unwrap().label_cap_mm, 2.5, "English keeps its size");

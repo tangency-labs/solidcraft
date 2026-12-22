@@ -1616,7 +1616,7 @@ impl Lettering {
             text_direction: crate::drawing_dimension_paper::TextDirection::of(d),
             text_height: d.text_height,
             ends: d.sheets.iter().map(|sheet| sheet.terminator).collect(),
-            dates: d.drafting_profile().date,
+            dates: d.dates,
         }
     }
 }

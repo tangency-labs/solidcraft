@@ -244,24 +244,3 @@ fn a_profile_saved_before_general_tolerances_reads_with_none() {
         assert_eq!(read, p, "{}", p.id);
     }
 }
-
-/// A profile's date format (#22084): saved only when it isn't ISO, so a profile saved before reads
-/// as ISO and saves as it was; each other format saves and reads back; a date format is the
-/// drawing's own choice, so a built-in copy that chose one doesn't differ from the library.
-#[test]
-fn a_profiles_date_format_saves_only_when_it_isnt_iso() {
-    use solidcraft_geom::date::DateFormat;
-    let iso = profile("iso_129_1");
-    let saved = serde_json::to_value(&iso).unwrap();
-    assert!(saved.get("date").is_none(), "{saved}");
-    assert_eq!(DraftingProfile::from_record(saved).unwrap().date, DateFormat::Iso);
-    for format in [DateFormat::DayMonthYearSlash, DateFormat::MonthDayYearSlash, DateFormat::DayMonthYearDot] {
-        let chosen = DraftingProfile { date: format, ..iso.clone() };
-        let saved = serde_json::to_value(&chosen).unwrap();
-        assert_eq!(DraftingProfile::from_record(saved.clone()).unwrap(), chosen, "{saved}");
-        assert_eq!(chosen.differs_from_library(), None, "{format:?}");
-    }
-    let mut unknown = serde_json::to_value(&iso).unwrap();
-    unknown["date"] = json!("year_week");
-    assert!(DraftingProfile::from_record(unknown).is_err());
-}

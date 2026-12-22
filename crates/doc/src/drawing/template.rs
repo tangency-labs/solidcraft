@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use solidcraft_geom::cell::{PaperText, Part, Source};
+use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, Orientation, PaperSize};
 use solidcraft_geom::revision::RevisionRecord;
 use solidcraft_geom::title_block::{self, CellKind, TitleBlock};
@@ -126,6 +127,11 @@ pub fn instantiate(template: &Drawing, name: &str, taken: &BTreeSet<u64>, id_sou
     if drawing.newer_file.is_none() {
         drawing.format = DRAWING.format_string(DRAWING.current());
         drawing.format_pending = DRAWING.pending_names();
+    }
+    // A new drawing has no dates yet, so it takes the format new drawings have rather than what an
+    // older template keeps for its own.
+    if drawing.dates == DateFormat::Computer {
+        drawing.dates = DateFormat::default();
     }
     for sheet in &mut drawing.sheets {
         let sheet = Arc::make_mut(sheet);

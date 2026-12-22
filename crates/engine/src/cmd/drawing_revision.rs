@@ -102,7 +102,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: RevisionAddParams = crate::schema::read(ADD, p)?;
     let id = s.drawing(ADD)?.clone().allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
     s.edit_drawing(ADD, |d| {
-        let format = d.drafting_profile().date;
+        let format = d.dates;
         let record = Arc::make_mut(&mut d.revisions);
         record.add(None, id).map_err(|e| bad(ADD, e.to_string()))?;
         apply(record, id, &request.set, format, ADD)
@@ -127,7 +127,7 @@ fn revise_against(s: &mut Session, p: &Value, version: Option<ModelVersion>) -> 
     };
     let reported = version.as_ref().map(|v| VersionResult { path: v.path.clone(), change: v.change.clone() });
     let id = s.edit_drawing(REVISE, |d| {
-        let format = d.drafting_profile().date;
+        let format = d.dates;
         let record = Arc::make_mut(&mut d.revisions);
         let id = match (request.row, new) {
             (Some(row), _) => row.0,
@@ -149,7 +149,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let id = request.row.0;
     let before = row(s.drawing(EDIT)?.revisions.as_ref(), id, EDIT)?.clone();
     s.edit_drawing(EDIT, |d| {
-        let format = d.drafting_profile().date;
+        let format = d.dates;
         apply(Arc::make_mut(&mut d.revisions), id, &request.set, format, EDIT)
     })?;
     let record = s.drawing(EDIT)?.revisions.clone();

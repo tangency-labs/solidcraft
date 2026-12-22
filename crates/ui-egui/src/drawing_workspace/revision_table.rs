@@ -10,11 +10,14 @@ use std::borrow::Cow;
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{
     doc::{drawing::table::Kind, ids},
-    geom::revision::{Field, RevisionRecord, RevisionRow},
+    geom::{
+        date::{self, DateFormat},
+        revision::{Field, RevisionRecord, RevisionRow},
+    },
 };
 
 use crate::{
-    SolveApp,
+    SolveApp, revision_dialog,
     ui_kit::{self, CellKind, Edit, GridColumn, GridSource, RowRef},
 };
 
@@ -57,6 +60,8 @@ struct Rows<'a> {
     removed: Option<u64>,
     /// A row's date picked or typed in its calendar this frame.
     dated: Option<(u64, String)>,
+    /// How the drawing shows a day (#22084): the grid shows its dates as the sheet prints them.
+    dates: DateFormat,
 }
 
 impl GridSource for Rows<'_> {
@@ -88,6 +93,7 @@ impl GridSource for Rows<'_> {
     fn text(&self, row: usize, col: usize) -> Cow<'_, str> {
         let Some(r) = self.rows.get(row) else { return Cow::Borrowed("") };
         match field(col) {
+            Some(Field::Date) => date::shown(&r.date, self.dates),
             Some(field) => Cow::Borrowed(r.field(field.key()).unwrap_or_default()),
             None if col == SHOWN => Cow::Borrowed(if r.hidden { "false" } else { "true" }),
             None => Cow::Borrowed(""),
@@ -107,21 +113,17 @@ impl GridSource for Rows<'_> {
     fn draw(&mut self, ui: &mut egui::Ui, row: usize, col: usize) -> Option<egui::Response> {
         let r = *self.rows.get(row)?;
         if field(col) == Some(Field::Date) {
-            let locale = solidcraft_ui_text::system_locale();
-            let text = r.field(Field::Date.key()).unwrap_or_default();
-            let selected = crate::revision_dialog::date_from(locale.as_deref(), text).map(crate::revision_dialog::Date::day);
-            let today = crate::revision_dialog::Date::today().day();
+            let text = date::shown(&r.date, self.dates);
+            let selected = revision_dialog::selected(self.dates, &text);
+            let today = revision_dialog::to_calendar(revision_dialog::today());
             let key = format!("revision_date:{}", ids::encode(r.id));
-            let (response, picked) = ui_kit::calendar::cell(ui, text, &key, selected, today);
+            let (response, picked) = ui_kit::calendar::cell(ui, &text, &key, selected, today);
             // Only the row picked in: the other rows' cells, drawn after it, leave it be.
-            if let Some(picked) = picked {
-                let text = match picked {
-                    ui_kit::calendar::Picked::Day(day) => {
-                        let date = crate::revision_dialog::Date { year: day.year, month: day.month, day: day.day };
-                        crate::revision_dialog::date_for(locale.as_deref(), date)
-                    }
-                    ui_kit::calendar::Picked::Typed(text) => text,
-                };
+            let entered = picked.and_then(|picked| match picked {
+                ui_kit::calendar::Picked::Day(day) => revision_dialog::from_calendar(day).map(|day| revision_dialog::written(self.dates, day)),
+                ui_kit::calendar::Picked::Typed(text) => Some(text),
+            });
+            if let Some(text) = entered {
                 self.dated = Some((r.id, text));
             }
             return Some(response);
@@ -182,10 +184,10 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, table: u64) -> f32 {
             let column = placed.table.columns.iter().find(|c| c.name == field.key());
             column.map_or(Cow::Borrowed(field.key()), |c| solidcraft_engine::paper_words::resolve(&drawing.language, &c.heading)).into_owned()
         };
-        Some((drawing.revisions.clone(), placed.sheet, Field::ALL.map(heading)))
+        Some((drawing.revisions.clone(), placed.sheet, Field::ALL.map(heading), drawing.dates))
     });
     // The window shows a table an undo took away as gone ([`super::table_window::show`]).
-    let Some((record, sheet, headings)) = found else { return 0.0 };
+    let Some((record, sheet, headings, dates)) = found else { return 0.0 };
     // A record kept per sheet lists each sheet's own rows.
     let scope = record.per_sheet.then_some(sheet);
     let rows: Vec<&RevisionRow> = record.rows().iter().filter(|r| r.sheet == scope).collect();
@@ -196,13 +198,17 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, table: u64) -> f32 {
         let heading = headings.get(i).map_or(0.0, |heading| ui_kit::ContentWidth::label(ui, heading));
         let field = Field::ALL.get(i).copied();
         let key = field.map_or("", Field::key);
-        let text = rows.iter().filter_map(|r| r.field(key)).map(|text| ui_kit::ContentWidth::cell_text(ui, text)).fold(0.0, f32::max);
+        let shown = |text: &str| match field {
+            Some(Field::Date) => ui_kit::ContentWidth::cell_text(ui, &date::shown(text, dates)),
+            _ => ui_kit::ContentWidth::cell_text(ui, text),
+        };
+        let text = rows.iter().filter_map(|r| r.field(key)).map(shown).fold(0.0, f32::max);
         match field {
             Some(Field::Description) => heading.max(text.clamp(card * DESCRIPTION_CARDS.0, card * DESCRIPTION_CARDS.1)),
             _ => heading.max(text.min(TEXT_WIDEST)),
         }
     });
-    let mut rows = Rows { record: &record, rows, headings, floors, removed: None, dated: None };
+    let mut rows = Rows { record: &record, rows, headings, floors, removed: None, dated: None, dates };
     let out = ui_kit::Grid::new(GRID).empty(tr("ui.drawing_revision_table.empty")).show(ui, &mut rows);
     let overflow = out.overflow;
     let steps = steps(&rows.rows, &out.edits);
@@ -222,7 +228,7 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, table: u64) -> f32 {
     // A revision record kept per sheet isn't a drawing's yet (`Drawing::check`), so a new row needs no sheet.
     let ran = edited.and_then(|()| {
         if out.add_row {
-            app.run("drawing.revision.add", json!({"set": crate::revision_dialog::new_row(app, None)})).map(|_| ())
+            app.run("drawing.revision.add", json!({"set": revision_dialog::new_row(app, None)})).map(|_| ())
         } else if let Some((row, date)) = dated {
             // Like a typed edit, its answer may warn that an issued revision's copy keeps what it read.
             app.run("drawing.revision.edit", json!({"row": ids::encode(row), "set": {"date": date}})).map(|reply| show_warnings(app, &reply))

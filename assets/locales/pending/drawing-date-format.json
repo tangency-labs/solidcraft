@@ -1,38 +1,56 @@
 {
   "en": {
     "ui.drawing_settings.dates": "Dates as",
+    "ui.drawing_settings.dates_computer": "As this computer",
+    "ui.drawing_settings.dates_computer_help": "Made before drawings had a date format: a new date is written in the order this computer uses and saved as text, and no format is printed beside it. Pick a format to save new dates as days; the dates already there stay as they are.",
     "ui.drawing_settings.dates_help": "How a revision's date shows in the title block and the revision table. A date typed in this format is saved as YYYY-MM-DD, so changing the format shows every date again; other text, such as TBC, shows as typed. A new title block shows the format, small, beside the date's label, where there is room for it."
   },
   "ar": {
     "ui.drawing_settings.dates": "التواريخ بصيغة",
+    "ui.drawing_settings.dates_computer": "كما يكتبه هذا الحاسوب",
+    "ui.drawing_settings.dates_computer_help": "أُنشئ هذا الرسم قبل أن تكون للرسومات صيغة تاريخ: يُكتب التاريخ الجديد بالترتيب الذي يستخدمه هذا الحاسوب ويُحفظ نصًا، ولا تُطبع أي صيغة بجانبه. اختر صيغة لحفظ التواريخ الجديدة كأيام؛ وتبقى التواريخ الموجودة كما هي.",
     "ui.drawing_settings.dates_help": "كيف يظهر تاريخ المراجعة في إطار العنوان وجدول المراجعات. يُحفظ التاريخ المكتوب بهذه الصيغة بالشكل YYYY-MM-DD، فيظهر كل تاريخ من جديد عند تغيير الصيغة؛ ويظهر أي نص آخر، مثل TBC، كما كُتب. يعرض إطار العنوان الجديد الصيغة بخط صغير بجانب تسمية التاريخ حيث يتسع المكان."
   },
   "de": {
     "ui.drawing_settings.dates": "Datum als",
+    "ui.drawing_settings.dates_computer": "Wie dieser Computer",
+    "ui.drawing_settings.dates_computer_help": "Vor der Einführung der Datumsformate erstellt: Ein neues Datum wird in der Reihenfolge dieses Computers geschrieben und als Text gespeichert, ohne Formatangabe daneben. Wählen Sie ein Format, um neue Daten als Tage zu speichern; vorhandene Daten bleiben, wie sie sind.",
     "ui.drawing_settings.dates_help": "Wie das Datum einer Revision im Schriftfeld und in der Revisionstabelle erscheint. Ein in diesem Format eingegebenes Datum wird als JJJJ-MM-TT gespeichert, sodass ein anderes Format jedes Datum neu zeigt; anderer Text, etwa TBC, bleibt wie eingegeben. Ein neues Schriftfeld zeigt das Format klein neben der Beschriftung des Datums, wo Platz dafür ist."
   },
   "fr": {
     "ui.drawing_settings.dates": "Dates en",
+    "ui.drawing_settings.dates_computer": "Comme cet ordinateur",
+    "ui.drawing_settings.dates_computer_help": "Dessin créé avant les formats de date : une nouvelle date est écrite dans l'ordre de cet ordinateur et enregistrée en texte, sans format imprimé à côté. Choisissez un format pour enregistrer les nouvelles dates comme des jours ; les dates déjà présentes ne changent pas.",
     "ui.drawing_settings.dates_help": "Comment la date d'une révision s'affiche dans le cartouche et le tableau des révisions. Une date saisie dans ce format est enregistrée en AAAA-MM-JJ : changer de format réaffiche toutes les dates ; un autre texte, comme TBC, reste tel que saisi. Un nouveau cartouche montre le format, en petit, à côté du libellé de la date, là où la place le permet."
   },
   "he": {
     "ui.drawing_settings.dates": "תאריכים בתבנית",
+    "ui.drawing_settings.dates_computer": "כמו במחשב הזה",
+    "ui.drawing_settings.dates_computer_help": "השרטוט נוצר לפני שהיו תבניות תאריך: תאריך חדש נכתב בסדר של המחשב הזה ונשמר כטקסט, ואין תבנית מודפסת לידו. בחרו תבנית כדי לשמור תאריכים חדשים כימים; התאריכים הקיימים נשארים כפי שהם.",
     "ui.drawing_settings.dates_help": "איך תאריך של מהדורה מוצג בטבלת הכותרת ובטבלת המהדורות. תאריך שהוקלד בתבנית זו נשמר כ-YYYY-MM-DD, כך ששינוי התבנית מציג מחדש כל תאריך; טקסט אחר, כמו TBC, מוצג כפי שהוקלד. טבלת כותרת חדשה מציגה את התבנית באותיות קטנות ליד התווית של התאריך, במקום שיש לה מקום."
   },
   "ja": {
     "ui.drawing_settings.dates": "日付の形式",
+    "ui.drawing_settings.dates_computer": "このコンピューターの順",
+    "ui.drawing_settings.dates_computer_help": "日付の形式ができる前に作られた図面です。新しい日付はこのコンピューターの順で書かれ、文字として保存されます。形式は横に印刷されません。形式を選ぶと、新しい日付は日として保存されます。すでにある日付はそのままです。",
     "ui.drawing_settings.dates_help": "改訂の日付を表題欄と改訂表にどう表示するか。この形式で入力した日付は YYYY-MM-DD として保存されるため、形式を変えるとすべての日付が新しい形式で表示されます。TBC などのほかの文字は入力したとおりに表示されます。新しい表題欄では、余白があれば日付の見出しの横に形式が小さく表示されます。"
   },
   "ko": {
     "ui.drawing_settings.dates": "날짜 형식",
+    "ui.drawing_settings.dates_computer": "이 컴퓨터 순서",
+    "ui.drawing_settings.dates_computer_help": "날짜 형식이 생기기 전에 만든 도면입니다. 새 날짜는 이 컴퓨터의 순서로 쓰이고 텍스트로 저장되며, 옆에 형식이 인쇄되지 않습니다. 형식을 고르면 새 날짜가 날짜로 저장됩니다. 이미 있는 날짜는 그대로 유지됩니다.",
     "ui.drawing_settings.dates_help": "개정 날짜가 표제란과 개정 표에 표시되는 방식입니다. 이 형식으로 입력한 날짜는 YYYY-MM-DD로 저장되므로 형식을 바꾸면 모든 날짜가 새 형식으로 표시됩니다. TBC 같은 다른 텍스트는 입력한 그대로 표시됩니다. 새 표제란에는 자리가 있으면 날짜 레이블 옆에 형식이 작게 표시됩니다."
   },
   "vi": {
     "ui.drawing_settings.dates": "Ngày theo dạng",
+    "ui.drawing_settings.dates_computer": "Như máy tính này",
+    "ui.drawing_settings.dates_computer_help": "Bản vẽ được tạo trước khi có dạng ngày: ngày mới được viết theo thứ tự của máy tính này và lưu dưới dạng văn bản, không in dạng ngày bên cạnh. Chọn một dạng để lưu ngày mới thành ngày thật; các ngày đã có giữ nguyên.",
     "ui.drawing_settings.dates_help": "Cách ngày của một lần sửa đổi hiện trong khung tên và bảng sửa đổi. Ngày gõ theo dạng này được lưu là YYYY-MM-DD, nên đổi dạng sẽ hiện lại mọi ngày theo dạng mới; văn bản khác, như TBC, hiện đúng như đã gõ. Khung tên mới hiện dạng ngày, chữ nhỏ, cạnh nhãn ngày, nếu đủ chỗ."
   },
   "zh": {
     "ui.drawing_settings.dates": "日期格式",
+    "ui.drawing_settings.dates_computer": "按本机的顺序",
+    "ui.drawing_settings.dates_computer_help": "此图纸创建于日期格式推出之前：新日期按本机的顺序书写并保存为文本，旁边不打印格式。选择一种格式后，新日期将作为日期保存；已有的日期保持不变。",
     "ui.drawing_settings.dates_help": "修订日期在标题栏和修订表中的显示方式。按此格式输入的日期保存为 YYYY-MM-DD，因此更改格式后所有日期都会按新格式显示；其他文本（如 TBC）按输入原样显示。新的标题栏会在日期标签旁以小字显示该格式（空间足够时）。"
   }
 }

@@ -332,7 +332,7 @@ impl Values<'_> {
                 }
             }
             // A date in the drawing's format (#22084), other fields as typed.
-            Source::Revision if key == "date" => self.newest()?.field(key).map(|text| date::shown(text, d.drafting_profile().date).into_owned()),
+            Source::Revision if key == "date" => self.newest()?.field(key).map(|text| date::shown(text, d.dates).into_owned()),
             Source::Revision => self.newest()?.field(key).map(str::to_string),
             Source::Component => {
                 let c = self.component.component()?;
