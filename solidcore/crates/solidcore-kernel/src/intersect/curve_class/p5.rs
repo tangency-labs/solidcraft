@@ -1081,7 +1081,24 @@ impl<O: ClassObject> CurveClassification<O> {
                 )?;
             }
             // end GWC:CHANGED_SSS
+            // Not upstream (#24694): the largest gap between a loose vertex's point and its
+            // edges' curve ends, when it is a large part of the vertex's tolerance
+            let loose_gap = if ordinary_contact {
+                loose_vertex_end_gap(k, access.geometry(), vertex, point, vertex_zone)?
+            } else {
+                None
+            };
             for solution in solutions.as_slice() {
+                // Not upstream (#24694): the vertex stands for its edges' ends too, so a
+                // point is on it only within its reach (half its tolerance) of those ends
+                // as well. A loose vertex whose edges end a large part of its tolerance from
+                // its point, at a point as far again from it, is not at that point: the
+                // merge could not cover both (`certified_vertex_gaps`).
+                if loose_gap
+                    .is_some_and(|gap| solution.start.solution_value + gap > 0.5 * vertex_zone)
+                {
+                    continue;
+                }
                 // Match IsWithinXSectTol3dOfFaces' strict incidence bound, including
                 // when the legacy large-gap projection would admit this contact.
                 if contact_bound.is_some_and(|bound| solution.start.solution_value >= bound) {
@@ -2196,6 +2213,44 @@ fn counts_differ<O: ClassObject>(
             other: other.size(),
         },
     )
+}
+
+/// Not upstream (#24694): the largest gap between `vertex`'s point and the curve end of
+/// each of its open edges nearer that point, when it passes a quarter of `vertex_zone` (a
+/// loose vertex, as a part read at a coarse stated tolerance holds); `None` otherwise and
+/// for a handle that is no B-rep vertex. A valid vertex keeps these gaps within half its
+/// tolerance; one read at a fine tolerance keeps them near rounding.
+///
+/// # Errors
+///
+/// Those of the topology walks and the curve evaluations.
+fn loose_vertex_end_gap<O: ClassObject>(
+    k: &Kernel,
+    geometry: &impl ClassGeometry<O>,
+    vertex: O,
+    point: Point3,
+    vertex_zone: f64,
+) -> Result<Option<f64>> {
+    let Some((b, EntityRef::Vertex(v))) = geometry.topology_entity(vertex) else {
+        return Ok(None);
+    };
+    let mut gap: f64 = 0.0;
+    for e in crate::topology::vertex::edges(b, v, None)? {
+        let ed = b.edge(e)?;
+        let Some(curve) = ed.curve.as_ref() else {
+            continue;
+        };
+        let start = crate::topology::edge::start_vertex(b, e)?;
+        let end = crate::topology::edge::end_vertex(b, e)?;
+        if start == end {
+            continue;
+        }
+        let near = point
+            .distance(curve.evaluate_point(k, ed.interval.min())?)
+            .min(point.distance(curve.evaluate_point(k, ed.interval.max())?));
+        gap = gap.max(near);
+    }
+    Ok((gap > 0.25 * vertex_zone).then_some(gap))
 }
 
 #[cfg(test)]
