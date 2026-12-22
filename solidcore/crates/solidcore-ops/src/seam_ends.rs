@@ -23,6 +23,18 @@ pub struct RunsOn {
     pub square: Plane,
 }
 
+/// The unit direction of the seam of two surfaces at a point where their normals are `a` and
+/// `b`, either way along it; `None` where they touch (or a normal has no length).
+pub fn seam_direction(a: Vec3, b: Vec3) -> Option<Vec3> {
+    a.cross(b).normalized()
+}
+
+/// Whether `point` lies behind the plane through `foot` square to `normal`: on the inner side of
+/// a face whose outward normal at `foot` that is. A point of the plane does not.
+pub fn lies_behind(point: Vec3, foot: Vec3, normal: Vec3) -> bool {
+    (point - foot).dot(normal) < 0.0
+}
+
 /// The unit direction in which edge `e` leaves its vertex `v`; `None` where the edge has no
 /// curve to read or no length there.
 fn leaving(r: &Brep, e: usize, v: u32) -> Option<Vec3> {
@@ -87,6 +99,17 @@ pub fn faces_running_on(r: &Brep, seams: &BTreeSet<usize>) -> Vec<RunsOn> {
 mod tests {
     use super::*;
     use solidcore_record::brep::{Curve, Edge, EdgeUseRef, Vertex};
+
+    #[test]
+    fn a_seam_runs_square_to_both_normals_and_a_point_lies_behind_a_face() {
+        let along = seam_direction(Vec3::X * 2.0, Vec3::Y * 3.0).unwrap();
+        assert!((along - Vec3::Z).len() < 1e-12, "{along:?}");
+        assert!(seam_direction(Vec3::X, Vec3::X).is_none());
+        let foot = Vec3::new(5.0, 1.0, 0.0);
+        assert!(lies_behind(Vec3::new(0.0, 0.9, 7.0), foot, Vec3::Y));
+        assert!(!lies_behind(Vec3::new(0.0, 1.1, 7.0), foot, Vec3::Y));
+        assert!(!lies_behind(Vec3::new(0.0, 1.0, 7.0), foot, Vec3::Y));
+    }
 
     /// A wall's foot from x = 0 to 20 (the seam, between the wall, face 0, and the floor, face
     /// 1), where the floor's cut edge runs on to x = 30 past one end and its side leaves square

@@ -1202,7 +1202,7 @@ impl<'a> Seam<'a> {
     fn new(solid: &'a Body, sheet: &'a Body, start: usize, kept: Vec3, touch: f64) -> Result<Self> {
         use crate::distance::{Members, point_closest};
         let foot = point_closest(kept, solid, Members::Faces(&[start]))?.map_or(kept, |c| c.to);
-        let inside = Self::normal(solid, start, foot)?.is_some_and(|n| (kept - foot).dot(n) < 0.0);
+        let inside = Self::normal(solid, start, foot)?.is_some_and(|n| solidcore_ops::seam_ends::lies_behind(kept, foot, n));
         let step = solid.size().min(sheet.size()) * 1e-3;
         Ok(Seam { solid, sheet, side: if inside { -1.0 } else { 1.0 }, touch, step })
     }
@@ -1233,7 +1233,9 @@ impl<'a> Seam<'a> {
             if apart(meet.from, self.sheet, Members::Faces(&[f]))? > self.touch {
                 continue;
             }
-            let Some(along) = Self::normal(self.sheet, f, meet.to)?.and_then(|m| m.cross(normal).normalized()) else { continue };
+            let Some(along) = Self::normal(self.sheet, f, meet.to)?.and_then(|m| solidcore_ops::seam_ends::seam_direction(m, normal)) else {
+                continue;
+            };
             for way in [self.step, -self.step] {
                 let p = meet.from + along * way;
                 if apart(p, self.solid, Members::Faces(&[face]))? > near
