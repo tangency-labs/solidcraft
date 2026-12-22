@@ -3718,7 +3718,9 @@ fn cap_named_by_height(b: &ModelBody, name: &str, at: Vec3) -> bool {
 /// without history called it (see [`cap_named_by_height`]): an edge between one of its caps, by the
 /// side of the sketch plane, and a wall, named after the sketch curve nearest it. The curve was a
 /// guess, so the wall only has to be no cap and the curve one the sketch still has: the caller
-/// takes the edge only when it projects to exactly the geometry it did.
+/// takes the edge only when it projects to exactly the geometry it did. Projecting loses the depth
+/// along the sketch normal, so `at` must still be on the cap's plane, to rounding: a saved point off
+/// a curved edge (it was read on its display polyline) is off it within that plane only.
 pub(crate) fn edge_named_by_height(b: &ModelBody, name: &str, at: Vec3) -> Option<usize> {
     if b.body.is_mesh() || !at.is_finite() || legacy_name(name).is_some() {
         return None;
@@ -3734,8 +3736,15 @@ pub(crate) fn edge_named_by_height(b: &ModelBody, name: &str, at: Vec3) -> Optio
     }
     let edge = exact_edge_through(b, at)?;
     let [p, q] = b.body.topology().edge_face_pair(edge)?;
-    let (p, q) = (cap_role_at(b, &plane, p as usize, at), cap_role_at(b, &plane, q as usize, at));
-    matches!((p, q), (Some(found), None) | (None, Some(found)) if found == role).then_some(edge)
+    let (p, q) = (p as usize, q as usize);
+    let cap = match (cap_role_at(b, &plane, p, at), cap_role_at(b, &plane, q, at)) {
+        (Some(found), None) if found == role => p,
+        (None, Some(found)) if found == role => q,
+        _ => return None,
+    };
+    let flat = b.body.planar_face(cap)?;
+    let off = cad_geom::symmetry::MirrorPlane::through(flat.origin, flat.normal())?.height(at).abs();
+    (off <= (b.body.size() * 1e-6).max(1e-6)).then_some(edge)
 }
 
 /// For a face name an extrude in the history of `b` could have given without history: the plane of

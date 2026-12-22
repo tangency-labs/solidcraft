@@ -168,10 +168,13 @@ fn a_cap_name_the_picked_face_would_not_have_had_is_not_guessed() {
             assert!(model.result(id).unwrap().error.is_some(), "{name}: {:?}", model.result(id));
         }
     }
-    // The face is 1 mm below the point it was picked at.
-    let model = joined_body_named_after_its_last_extrude("F4:bottom", "F4:bottom|F4:side:l1", -10.0);
-    assert!(model.result(4).unwrap().error.is_none(), "{:?}", model.result(4));
-    for id in [5, 7] {
-        assert!(model.result(id).unwrap().error.is_some(), "{:?}", model.result(id));
+    // The face is below the point it was picked at: by 1 mm, and by 0.1 mm, within a pick's reach
+    // of the edge, which projects to the same line from there.
+    for block_from in [-10.0, -9.1] {
+        let model = joined_body_named_after_its_last_extrude("F4:bottom", "F4:bottom|F4:side:l1", block_from);
+        assert!(model.result(4).unwrap().error.is_none(), "{:?}", model.result(4));
+        for id in [5, 7] {
+            assert!(model.result(id).unwrap().error.is_some(), "{block_from}: {:?}", model.result(id));
+        }
     }
 }
