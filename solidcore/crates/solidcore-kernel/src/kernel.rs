@@ -215,6 +215,16 @@ pub struct Caches {
     /// second; every other trim keeps the bound it had. A [`Cell`] as
     /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) close_trim_proofs_at_largest_gap: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#24694): whether a curve meets a loose vertex
+    /// (one whose edges end more than a quarter of its tolerance from its point) only
+    /// within half its tolerance of those ends as well
+    /// (`intersect::curve_class::p5::loose_vertex_end_gap`). Set only for a boolean's second
+    /// try after the first was refused with
+    /// [`crate::error::boolean::BooleanFailure::MergedVertexReaches`]
+    /// ([`Kernel::with_loose_vertex_reach`]); every boolean that builds today keeps
+    /// upstream's contact. A [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a
+    /// kernel option.
+    pub(crate) loose_vertex_reach: Cell<bool>,
 }
 
 impl Default for Caches {
@@ -232,6 +242,7 @@ impl Default for Caches {
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
+            loose_vertex_reach: Cell::new(false),
         }
     }
 }
@@ -250,6 +261,7 @@ impl Caches {
             close_trim_proofs_at_largest_gap: Cell::new(
                 self.close_trim_proofs_at_largest_gap.get(),
             ),
+            loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
             ..Self::default()
         };
     }
@@ -2546,6 +2558,8 @@ impl Kernel {
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
                 ),
+                // (a boolean's workers classify as the boolean does)
+                loose_vertex_reach: Cell::new(k.caches.loose_vertex_reach.get()),
                 ..Caches::default()
             },
             context: context.metadata_copy(),
@@ -2746,6 +2760,16 @@ impl Kernel {
         let held = self.caches.refit_loose_trims.replace(true);
         let out = f(self);
         self.caches.refit_loose_trims.set(held);
+        out
+    }
+
+    /// Runs `f` with a curve meeting a loose vertex only within half its tolerance of its
+    /// edges' ends as well ([`Caches::loose_vertex_reach`]), then restores the previous mode,
+    /// whether `f` returns a value or an error (tangency-labs/solidcraft#24694).
+    pub(crate) fn with_loose_vertex_reach<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.loose_vertex_reach.replace(true);
+        let out = f(self);
+        self.caches.loose_vertex_reach.set(held);
         out
     }
 

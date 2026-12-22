@@ -1083,7 +1083,7 @@ impl<O: ClassObject> CurveClassification<O> {
             // end GWC:CHANGED_SSS
             // Not upstream (#24694): the largest gap between a loose vertex's point and its
             // edges' curve ends, when it is a large part of the vertex's tolerance
-            let loose_gap = if ordinary_contact {
+            let loose_gap = if ordinary_contact && k.caches.loose_vertex_reach.get() {
                 loose_vertex_end_gap(k, access.geometry(), vertex, point, vertex_zone)?
             } else {
                 None
@@ -2234,6 +2234,35 @@ fn loose_vertex_end_gap<O: ClassObject>(
     let Some((b, EntityRef::Vertex(v))) = geometry.topology_entity(vertex) else {
         return Ok(None);
     };
+    let gap = vertex_end_gap(k, b, v, point)?;
+    Ok((gap > 0.25 * vertex_zone).then_some(gap))
+}
+
+/// Not upstream (tangency-labs/solidcraft#24694): whether B-rep `b` has a loose vertex, one
+/// whose edges' curve ends lie more than a quarter of its tolerance from its point
+/// ([`loose_vertex_end_gap`]): only a boolean with such an operand may differ on its second
+/// try ([`crate::kernel::Kernel::with_loose_vertex_reach`]).
+///
+/// # Errors
+///
+/// Those of the topology walks and the curve evaluations.
+pub(crate) fn has_loose_vertex(k: &Kernel, b: &Brep) -> Result<bool> {
+    for (v, vertex) in b.vertices().iter() {
+        if vertex_end_gap(k, b, v, vertex.point)? > 0.25 * vertex.tolerance {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The largest gap between `point` and the curve end nearer it of each open edge of
+/// vertex `v` of `b`.
+fn vertex_end_gap(
+    k: &Kernel,
+    b: &Brep,
+    v: crate::topology::VertexId,
+    point: Point3,
+) -> Result<f64> {
     let mut gap: f64 = 0.0;
     for e in crate::topology::vertex::edges(b, v, None)? {
         let ed = b.edge(e)?;
@@ -2250,7 +2279,7 @@ fn loose_vertex_end_gap<O: ClassObject>(
             .min(point.distance(curve.evaluate_point(k, ed.interval.max())?));
         gap = gap.max(near);
     }
-    Ok((gap > 0.25 * vertex_zone).then_some(gap))
+    Ok(gap)
 }
 
 #[cfg(test)]

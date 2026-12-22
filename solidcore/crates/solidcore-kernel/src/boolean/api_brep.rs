@@ -1148,8 +1148,55 @@ fn merge_boolean_with_driver(
     // edges are fitted tightly where a loose fit would raise the edge again
     // (`Caches::refit_loose_trims`)
     scope.kernel.with_loose_trim_refit(|k| {
-        merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver)
+        // (not upstream, tangency-labs/solidcraft#24694) a boolean refused because a merged
+        // vertex would reach a vertex it does not bound, on an operand with a loose vertex,
+        // runs once more with a curve meeting such a vertex only within half its tolerance of
+        // its edges' ends too (`Caches::loose_vertex_reach`). Every boolean that builds today
+        // keeps its result; when the second try fails too, the first error stands.
+        let second = match driver.unstarted_copy() {
+            Some(again)
+                if crate::intersect::curve_class::p5::has_loose_vertex(k, &brep1)?
+                    || crate::intersect::curve_class::p5::has_loose_vertex(k, &brep2)? =>
+            {
+                Some((
+                    brep1.clone_standing_for_self_keeping_definitions()?,
+                    brep2.clone_standing_for_self_keeping_definitions()?,
+                    again,
+                ))
+            }
+            _ => None,
+        };
+        let first =
+            merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver);
+        let Err(error) = first else {
+            return first;
+        };
+        let Some((brep1, brep2, driver)) = second else {
+            return Err(error);
+        };
+        if !merged_vertex_reaches(&error) || k.check_cancelled(OP_BOOLEAN).is_err() {
+            return Err(error);
+        }
+        k.with_loose_vertex_reach(|k| {
+            merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver)
+        })
+        .or(Err(error))
     })
+}
+
+/// Whether `error`, or an error it comes from, is a merge refused because a merged vertex
+/// would reach a vertex it does not bound ([`BooleanFailure::MergedVertexReaches`]), and no
+/// cancellation.
+fn merged_vertex_reaches(error: &SolidError) -> bool {
+    use crate::error::boolean::BooleanFailure;
+    let chain = || std::iter::successors(Some(error), |e| e.cause());
+    !chain().any(SolidError::is_cancelled)
+        && chain().any(|e| {
+            matches!(
+                e.boolean_failure(),
+                Some(BooleanFailure::MergedVertexReaches { .. })
+            )
+        })
 }
 
 /// [`merge_boolean_with_driver`] in its trim refit mode.
