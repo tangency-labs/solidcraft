@@ -515,7 +515,7 @@ pub(crate) fn command_search(app: &mut SolveApp, ctx: &egui::Context) {
     let anchor = ctx
         .data(|data| data.get_temp::<Rect>(egui::Id::unique("sc_ribbon_search")))
         .filter(|rect| rect.top() >= 0.0 && rect.bottom() <= app_bar::HEIGHT);
-    let closed = !app.ui.palette_open
+    let closed = !crate::shortcut_box::open_here(app)
         && egui::containers::AreaState::load(ctx, egui::Id::unique("sc_sbox")).is_none_or(|area| area.rect().height() <= app_bar::HEIGHT);
     if let Some(rect) = anchor.filter(|_| closed) {
         let layers = [egui::Order::Background, egui::Order::Foreground].map(|order| egui::LayerId::new(order, egui::Id::unique("sc_sbox")));

@@ -876,6 +876,10 @@ pub(crate) fn show_clean(app: &mut SolveApp, ui: &mut Ui) {
     crate::view_tiles::focus_pressed(app);
     app.resolve_fit(ui.ctx());
     documents::sync_linked_active(app);
+    // Search commands opened by its key; without a ribbon there is no closed field to draw.
+    if crate::shortcut_box::open_here(app) {
+        crate::shortcut_box::show(app, ui.ctx());
+    }
 }
 
 pub(crate) fn child_options(app: &SolveApp) -> WindowOptions {
@@ -1857,6 +1861,7 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
     let open_windows = documents::view_window_ids(app);
     app.view_windows.tool_owner.retain(|tab, id| open_windows.contains(&(*tab, *id)));
     app.view_windows.clean.retain(|(tab, id)| if *id == 0 { app.docs.tab_open(*tab) } else { open_windows.contains(&(*tab, *id)) });
+    crate::shortcut_box::retain_window(app, &open_windows);
     let root = app.docs.active_tab();
     let root_home = app.home.open;
     let mut old = std::mem::take(&mut app.view_windows.hosts);
