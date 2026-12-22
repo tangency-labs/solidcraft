@@ -1417,7 +1417,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             // option does. Kept in `extra` as solid.fillet's `overflow`.
             let kept_edges = d.extra.get("overflow").and_then(Value::as_str) != Some("roll_past");
             let mut keep_edges = kept_edges;
+            let mut sheet_corners = d.sheet_corners;
             let mut options = vec![Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip"))];
+            if cfg!(feature = "solidcore") && !app.session.model.state().surface_sheets.is_empty() {
+                options
+                    .push(Field::toggle("sheet_corners", "ui.sheet_panel_corners", &mut sheet_corners).with_help(tr!("ui.sheet_panel_corners_tip")));
+            }
             if !*chamfer {
                 // Greyed where it has no effect yet: a fillet other than a constant round of the
                 // radius asked, or several edges picked at once, rolls past (#30612, #30568). It
@@ -1441,6 +1446,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if !*chamfer && matches!(rtype, 2 | 4) {
                 enter |= variable_fillet_rows(host, &app.session, &mut d.extra, rtype, radius, &mut d.mode_drafts.fillet_stations);
             }
+            d.set_sheet_corners(&app.session, sheet_corners);
         }
         Kind::PatternRect { .. } => {
             enter |= pattern_direction_group(app, d, host, 0);
