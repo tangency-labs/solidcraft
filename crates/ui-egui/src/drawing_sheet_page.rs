@@ -510,8 +510,8 @@ pub(crate) fn parts_list_under(app: &SolveApp) -> Option<u64> {
 }
 
 /// The model line under screen point `at` on the sheet the last frame drew, within the band the
-/// page's hover uses: the view it is in and the body that drew it. `None` over paper with no line,
-/// off the paper, or before the sheet has been drawn.
+/// page's hover uses: the view it is in and the body that drew it. Returns `None` over empty
+/// canvas or before the sheet has been drawn.
 pub(crate) fn line_under(app: &mut SolveApp, at: Pos2) -> Option<(u64, solidcraft_engine::drawing_view::Shown)> {
     let (sheet, on_screen) = app.drawing_workspace.page.drawn_at?;
     let point = on_screen.paper(at);
@@ -853,62 +853,54 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         crate::scenario::publish_rect(&format!("sheet:paper:{}", app.drawing_workspace.page_view), sheet_rect);
     }
     let hover_screen = response.hover_pos().filter(|p| !crate::shell::covered(app, *p));
-    let hover = hover_screen.map(|p| at.paper(p));
+    // Views and annotations use sheet coordinates throughout the unobstructed canvas.
+    // Preview them with the same clip as their ink. Images and the title block stay on paper.
+    let hover = hover_screen.map(|p| at.paper(p)).filter(|p| p.is_finite());
     let on_paper = hover.filter(|p| (0.0..=size.x).contains(&p.x) && (0.0..=size.y).contains(&p.y));
-    let placement_painter = painter.with_clip_rect(sheet_rect.intersect(painter.clip_rect()));
-    let placing =
-        owns_tools && crate::drawing_workspace::placement::on_sheet(app, &placement_painter, at, &drawing, sheet, on_paper, response.clicked());
+    let placing = owns_tools && crate::drawing_workspace::placement::on_sheet(app, &painter, at, &drawing, sheet, hover, response.clicked());
     // Each tool's hold on the click is read before it runs: Detail and Section put themselves away
     // on the click that makes their view, and that click is still theirs, never a pick.
     let placing_detail = owns_tools && crate::drawing_workspace::placing_detail(app);
     if placing_detail {
         crate::drawing_workspace::detail::follow_sheet(app, sheet);
-        if let Some(point) = on_paper {
-            crate::drawing_workspace::detail::on_sheet(app, &placement_painter, at, &view.objects, sheet, point, response.clicked());
+        if let Some(point) = hover {
+            crate::drawing_workspace::detail::on_sheet(app, &painter, at, &view.objects, sheet, point, response.clicked());
         }
     }
     let placing_section = owns_tools && crate::drawing_workspace::placing_section(app);
     if placing_section {
         crate::drawing_workspace::section::follow_sheet(app, sheet);
-        if let Some(point) = on_paper {
-            crate::drawing_workspace::section::on_sheet(app, &placement_painter, at, &view.objects, sheet, point, response.clicked());
+        if let Some(point) = hover {
+            crate::drawing_workspace::section::on_sheet(app, &painter, at, &view.objects, sheet, point, response.clicked());
         }
     }
     let placing_break = owns_tools && crate::drawing_workspace::placing_break(app);
     if placing_break {
-        crate::drawing_workspace::breaks::on_sheet(
-            app,
-            &placement_painter,
-            at,
-            &view,
-            sheet,
-            on_paper,
-            response.clicked() && !response.double_clicked(),
-        );
+        crate::drawing_workspace::breaks::on_sheet(app, &painter, at, &view, sheet, hover, response.clicked() && !response.double_clicked());
     }
     let placing_note = owns_tools && crate::drawing_workspace::placing_note(app);
-    if placing_note && let Some(point) = on_paper {
-        crate::drawing_workspace::note::on_sheet(app, &placement_painter, at, point, sheet, response.clicked());
+    if placing_note && let Some(point) = hover {
+        crate::drawing_workspace::note::on_sheet(app, &painter, at, point, sheet, response.clicked());
     }
     // Read before the tool runs, as the note's: the click that places a list opens its panel, and
     // isn't the sheet's own click too.
     let placing_parts_list = owns_tools && crate::drawing_workspace::placing_parts_list(app);
     if placing_parts_list
-        && let Some(point) = on_paper
+        && let Some(point) = hover
         && let Some(record) = drawing.sheets.iter().find(|record| record.id == sheet)
     {
         // Twice the hover band: a corner is easier to reach than an edge.
         let band = 2.0 * HOVER_BAND / at.scale;
         // Its corners are those of the sheet as drawn, zone strip included (#26830).
         let resolved = drawing.resolved_sheet(record).map(std::borrow::Cow::into_owned).unwrap_or_else(|_| record.as_ref().clone());
-        crate::drawing_workspace::parts_list::on_sheet(app, &placement_painter, at, &resolved, point, band, response.clicked());
+        crate::drawing_workspace::parts_list::on_sheet(app, &painter, at, &resolved, point, band, response.clicked());
     }
     // A GD&T tool picks what it controls, then places it; an open editor draws its changes.
     let gdt_open = owns_tools && crate::drawing_workspace::gdt_open(app);
     let gdt_clicks = gdt_open && crate::drawing_workspace::gdt_takes_clicks(app);
     if gdt_open {
         let clicked = gdt_clicks && response.clicked() && !response.double_clicked();
-        crate::drawing_workspace::gdt::on_sheet(app, &placement_painter, at, sheet, on_paper, HOVER_BAND / at.scale, &view.objects, clicked);
+        crate::drawing_workspace::gdt::on_sheet(app, &painter, at, sheet, hover, HOVER_BAND / at.scale, &view.objects, clicked);
     }
     let placing_dimension = owns_tools && crate::drawing_workspace::placing_dimension(app);
     // What is placed on the sheet under the pointer (a dimension's text, a note, a GD&T frame, a
@@ -925,40 +917,41 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if placing_dimension
         && annotation.is_none()
         && !view_tools::dragging_dimension()
-        && let Some(point) = on_paper
+        && let Some(point) = hover
     {
         // The second click of a double-click is not a click of the tool's: it would place the
         // dimension where the first click picked its edge, on top of the edge.
         let clicks = crate::drawing_workspace::dimension::Clicks::of_frame(response.clicked(), response.double_clicked());
-        crate::drawing_workspace::dimension::on_sheet(app, &placement_painter, at, sheet, point, HOVER_BAND / at.scale, clicks);
+        crate::drawing_workspace::dimension::on_sheet(app, &painter, at, sheet, point, HOVER_BAND / at.scale, clicks);
     }
     let placing_balloon = owns_tools && crate::drawing_workspace::placing_balloon(app);
-    if placing_balloon && let Some(point) = on_paper {
+    if placing_balloon && let Some(point) = hover {
         // As the Dimension tool's: the second click of a double-click is not one of the tool's.
         let clicked = response.clicked() && !response.double_clicked();
-        crate::drawing_workspace::balloon::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
+        crate::drawing_workspace::balloon::on_sheet(app, &painter, at, sheet, point, band, clicked);
     }
     let placing_image = owns_tools && crate::drawing_workspace::placing_image(app);
     if placing_image && let Some(point) = on_paper {
-        crate::drawing_workspace::insert_image::on_sheet(app, &placement_painter, at, sheet, point, response.clicked());
+        let image_painter = painter.with_clip_rect(sheet_rect.intersect(painter.clip_rect()));
+        crate::drawing_workspace::insert_image::on_sheet(app, &image_painter, at, sheet, point, response.clicked());
     }
     let placing_centre_mark = owns_tools && crate::drawing_workspace::placing_centre_mark(app);
-    if placing_centre_mark && let Some(point) = on_paper {
+    if placing_centre_mark && let Some(point) = hover {
         // One mark for a double-click, not one for each of its clicks.
         let clicked = response.clicked() && !response.double_clicked();
-        crate::drawing_workspace::centre_mark::on_sheet(app, &placement_painter, at, &view.objects, sheet, point, band, clicked);
+        crate::drawing_workspace::centre_mark::on_sheet(app, &painter, at, &view.objects, sheet, point, band, clicked);
     }
     let placing_centre_line = owns_tools && crate::drawing_workspace::placing_centre_line(app);
-    if placing_centre_line && let Some(point) = on_paper {
+    if placing_centre_line && let Some(point) = hover {
         // One pick for a double-click, not a pick and a drop.
         let clicked = response.clicked() && !response.double_clicked();
-        crate::drawing_workspace::centre_line::on_sheet(app, &placement_painter, at, &view.objects, sheet, point, band, clicked);
+        crate::drawing_workspace::centre_line::on_sheet(app, &painter, at, &view.objects, sheet, point, band, clicked);
     }
     let placing_tag = owns_tools && crate::drawing_workspace::placing_revision_tag(app);
-    if placing_tag && let Some(point) = on_paper {
+    if placing_tag && let Some(point) = hover {
         // One tag for a double-click, not one for each of its clicks.
         let clicked = response.clicked() && !response.double_clicked();
-        crate::drawing_workspace::revision_tag::on_sheet(app, &placement_painter, at, point, sheet, clicked);
+        crate::drawing_workspace::revision_tag::on_sheet(app, &painter, at, point, sheet, clicked);
     }
     // With the tool in hand a double-click on a placed dimension's text edits it where it is, as
     // the sketch's Dimension tool does, and the tool stays in hand; anywhere else it changes nothing.
@@ -1673,15 +1666,14 @@ pub(crate) enum Mark {
         outlines: Vec<Vec<Vec2>>,
         bounds: Aabb2,
     },
-    /// A picture: its pixels from [`PictureTextures`] over `rect` at `opacity`, else its frame. Only
-    /// what lies `within` (the sheet, inside its object's clip's box) is drawn, and inside `clip`'s
-    /// circle, as every writer cuts it.
+    /// Pixels from [`PictureTextures`] or their frame. View shading follows its lines across the
+    /// paper edge. Detail windows still cut it, and sheet images and logos stay within the paper.
     Picture {
         source: u64,
         rect: Aabb2,
         opacity: f64,
         clip: Option<Clip>,
-        within: Aabb2,
+        within: Option<Aabb2>,
     },
 }
 
@@ -2335,7 +2327,7 @@ impl Marks {
                             // shown over its own grid, where it was drawn, until the new one comes.
                             let (x0, y0, x1, y1) = u.grid.covers();
                             let over = if u.stale { Aabb2 { min: Vec2::new(x0, y0), max: Vec2::new(x1, y1) } } else { *rect };
-                            let shown = within.intersection(&over);
+                            let shown = within.map_or(over, |bounds| bounds.intersection(&over));
                             if shown.is_empty() || !shown.meets(&visible) {
                                 continue;
                             }
@@ -2909,7 +2901,11 @@ fn mark_group(
             Item::Picture(picture) => {
                 // Its own clip, a detail view's window, takes its object's place, as in the writers.
                 let clip = picture.clip.or(clip);
-                let within = clip.map_or(sheet, |clip| sheet.intersection(&clip.bounds()));
+                let within = if group.kind == ObjectKind::View {
+                    clip.map(|clip| clip.bounds())
+                } else {
+                    Some(clip.map_or(sheet, |clip| sheet.intersection(&clip.bounds())))
+                };
                 marks.push(Mark::Picture { source: picture.source, rect: picture.rect, opacity: picture.opacity, clip, within });
             }
         }
