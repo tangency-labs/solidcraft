@@ -1359,12 +1359,17 @@ pub(super) fn check_count(s: &Session, e: &str, cmd: &str, what: &str) -> Result
 
 /// Transform of `consumer` relative to the lowest common ancestor of `consumer` and the profile
 /// sketch's component at authoring time, when the two components differ and `consumer` is not an
-/// ancestor of the sketch's component. Stored on `Feature::profile_frame` so later moves or joints
+/// ancestor of the sketch's component. For a Boundary Fill, the first tool or plane of another
+/// component takes the sketch's part; `st` is the model the feature starts from. Stored on `Feature::profile_frame` so later moves or joints
 /// on `consumer` carry the built body rigidly with it while moves of the sketch's own component
 /// still propagate.
-pub(super) fn cross_component_profile_frame_for(s: &Session, consumer: u64, kind: &FeatureKind) -> Option<solidcraft_doc::Mat> {
-    let sketch = kind.constructor_profile_sketch()?;
-    let owner = s.doc.feature(sketch)?.component;
+pub(super) fn cross_component_profile_frame_for(
+    s: &Session,
+    consumer: u64,
+    kind: &FeatureKind,
+    st: &solidcraft_doc::ModelState,
+) -> Option<solidcraft_doc::Mat> {
+    let owner = solidcraft_doc::frame_source(&s.doc, st, consumer, kind)?.component;
     if owner == consumer {
         return None;
     }
@@ -1400,7 +1405,7 @@ pub(crate) fn active_ancestor_frame(s: &Session, placed: &solidcraft_doc::Docume
 }
 
 fn cross_component_profile_frame(s: &Session, kind: &FeatureKind) -> Option<solidcraft_doc::Mat> {
-    cross_component_profile_frame_for(s, s.active_component, kind)
+    cross_component_profile_frame_for(s, s.active_component, kind, &s.model.state())
 }
 
 pub(super) fn add_feature(s: &mut Session, p: &Value, kind: FeatureKind) -> Result<Value> {
