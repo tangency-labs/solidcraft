@@ -2514,7 +2514,9 @@ fn resolve_named_edge(st: &ModelState, plane: &Plane, kind: LinkKind, body: &str
 }
 
 /// A vertex found by its persistent name: vertex `index` of `body` at its evaluated point `at`.
-fn resolve_named_vertex(plane: &Plane, kind: LinkKind, body: &str, index: usize, at: Vec3, in_space: bool) -> Result<Resolved> {
+/// No `index` for a saved vertex that is now a point inside a whole edge
+/// ([`crate::name_lookup::vertex_inside_whole_edge`]).
+fn resolve_named_vertex(plane: &Plane, kind: LinkKind, body: &str, index: Option<usize>, at: Vec3, in_space: bool) -> Result<Resolved> {
     if !at.is_finite() {
         return Err(lost("named projection vertex"));
     }
@@ -2528,7 +2530,7 @@ fn resolve_named_vertex(plane: &Plane, kind: LinkKind, body: &str, index: usize,
         moved: false,
         face_index: None,
         edge_index: None,
-        vertex_index: Some(index),
+        vertex_index: index,
         edge_names: Vec::new(),
     })
 }
@@ -3459,12 +3461,20 @@ pub(crate) fn refresh_sketch_links_with(
         // vertex has the name any more no other vertex is taken for it: the sketch fails.
         let mut named_vertex = None;
         if let (Some(name), LinkSource::Vertex { body, at }) = (&l.vertex_name, &source) {
-            let Some((body, hit)) = locate_named_vertex(st, l.kind, body, name, *at) else {
+            if let Some((body, hit)) = locate_named_vertex(st, l.kind, body, name, *at) {
+                warn.extend(hit.note(name).map(|note| format!("projected {note}")));
+                named_vertex = Some((body, Some(hit.vertex), hit.point));
+            } else if l.kind == LinkKind::Project
+                && let Some(edge) = st.body(body).and_then(|b| crate::name_lookup::vertex_inside_whole_edge(b, name, *at))
+            {
+                // A vertex between two pieces of a face its feature now builds whole (#16806)
+                // is a point inside that face's edge: the projection keeps that exact point.
+                warn.push(format!("projected vertex `{name}` now lies inside edge `{edge}`; its saved point is kept"));
+                named_vertex = Some((body.clone(), None, *at));
+            } else {
                 lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
                 continue;
-            };
-            warn.extend(hit.note(name).map(|note| format!("projected {note}")));
-            named_vertex = Some((body, hit.vertex, hit.point));
+            }
         }
         // Members deleted from a face link are left out by the persistent names of their source
         // edges. A name no longer found makes the link lost: nothing else is left out instead.
