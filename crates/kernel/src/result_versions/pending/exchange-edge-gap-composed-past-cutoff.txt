@@ -1,0 +1,1 @@
+exchange: an imported edge that is off its trim by more than its tolerance holds, on a spline surface or an arc, has its gap bounded by the composed bound to within a hundredth of its tolerance instead of by bisection, so the tolerance it is given can differ by that much (#36256)
