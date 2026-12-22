@@ -1353,22 +1353,20 @@ struct ConcaveTrim {
 }
 
 impl ConcaveTrim {
-    /// The sessions' trim, turn and generated-edge mapping diagnostics.
-    fn noted(&self) -> [bool; 4] {
+    /// What the blend's sessions have noted so far: taken, auto turn asked, met a turn.
+    fn noted(&self) -> [bool; 3] {
         [
             self.taken.get(),
             self.auto_turn_asked.get(),
             self.met_a_turn.get(),
-            self.unmapped_edge.get(),
         ]
     }
 
     /// Puts back what [`Self::noted`] gave, after a pass whose result was discarded.
-    fn note_back(&self, [taken, auto_turn_asked, met_a_turn, unmapped_edge]: [bool; 4]) {
+    fn note_back(&self, [taken, auto_turn_asked, met_a_turn]: [bool; 3]) {
         self.taken.set(taken);
         self.auto_turn_asked.set(auto_turn_asked);
         self.met_a_turn.set(met_a_turn);
-        self.unmapped_edge.set(unmapped_edge);
     }
 
     /// The trim on (every blend but [`blend_session`]'s retry), not taken yet.
@@ -1659,6 +1657,7 @@ fn kept_or_put_back<T, R>(
 ) -> solidcore::Result<Option<T>> {
     let (given, note) = (stopped.clone(), crate::session::note());
     let (log, noted) = (k.blend_face_log.clone(), trim.noted());
+    let unmapped = trim.unmapped_edge.get();
     match attempt(k, stopped) {
         Ok(Ok(made)) => return Ok(Some(made)),
         Err(e) if e.is_cancelled() => return Err(e),
@@ -1668,6 +1667,7 @@ fn kept_or_put_back<T, R>(
     crate::session::note_back(note);
     k.blend_face_log = log;
     trim.note_back(noted);
+    trim.unmapped_edge.set(unmapped);
     Ok(None)
 }
 
