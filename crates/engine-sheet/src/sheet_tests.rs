@@ -15695,3 +15695,145 @@ fn a_return_flange_on_a_slightly_skewed_upstand_builds_and_unfolds() {
     // small corner-mitre difference on the slightly longer skewed upstand/return.
     assert!((skew_vol - rect_vol - 36.0).abs() < 1.0, "skew {skew_vol} vs rect {rect_vol}");
 }
+
+/// #34871: an outside edge flange on the far edge of a mitred 90° flange (closed against a 45°
+/// flange) must end where that far edge meets the mitre, leaving one solid instead of a loose
+/// triangular prism below the mitred corner.
+#[test]
+fn outside_edge_flange_on_mitred_flange_far_edge_leaves_one_solid() {
+    let build = |rule_extra: Value, extra: Value| {
+        let mut s = Session::default();
+        let mut rule = json!({
+            "name": "S25",
+            "thickness": "2.5 mm",
+            "bend_radius": "2.5 mm",
+            "k_factor": 0.44,
+            "gap": "0.2 mm",
+            "corner_relief_shape": "round",
+            "corner_relief": "8 mm",
+            "active": true
+        });
+        if let (Some(dst), Some(src)) = (rule.as_object_mut(), rule_extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        run(&mut s, "sheet.manage_rules", rule);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 100]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "flip": true}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[100, 0, 0]], "height": "42.43 mm", "angle": "45 deg", "position": "inside", "flip": true, "name": "Diagonal"}),
+        );
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[0, 50, 0]], "height": "30 mm", "angle": "90 deg", "position": "inside", "flip": true, "name": "End"}),
+        );
+        let mut drip = json!({"type": "edge", "edges": [[0, 50, -30]], "height": "14.5 mm", "angle": "90 deg", "name": "Drip"});
+        if let (Some(dst), Some(src)) = (drip.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        run(&mut s, "sheet.flange", drip);
+        assert!(no_errors_or_warnings(&s), "{extra}: {:?}", s.model.results);
+        s
+    };
+
+    for (label, rule_extra, extra, check_loose_centroid) in [
+        ("outside", json!({}), json!({"position": "outside"}), true),
+        ("inside_offset_5", json!({}), json!({"position": "inside", "offset": "5 mm"}), true),
+        ("inside", json!({}), json!({"position": "inside"}), false),
+        ("middle", json!({}), json!({"position": "middle"}), false),
+        ("material_outside", json!({}), json!({"position": "material_outside"}), false),
+        ("outside_zero_relief", json!({"relief_width": "0 mm"}), json!({"position": "outside"}), true),
+        ("outside_tear_relief", json!({"bend_relief_shape": "tear"}), json!({"position": "outside"}), true),
+    ] {
+        let mut s = build(rule_extra, extra);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{label}");
+        let body = &state.bodies[0].body;
+        assert!(body.validity().is_empty(), "{label}: {:?}", body.validity());
+        assert_eq!(body.shell_count(), 1, "{label}: expected a single solid, got {} shells", body.shell_count());
+        if check_loose_centroid {
+            // The old loose triangular prism sat at (1.25, -29.6, -34.17) below End's far edge.
+            let pts = json!([[1.25, -29.6, -34.17], [1.25, 50.0, -15.0], [-10.0, 50.0, -33.75]]);
+            let got = run(&mut s, "inspect.classify_points", json!({"body": "Body1", "points": pts}));
+            let classes: Vec<&str> = got["results"].as_array().into_iter().flatten().filter_map(|r| r["class"].as_str()).collect();
+            assert_eq!(classes, ["outside", "inside", "inside"], "{label}: {got}");
+        }
+        let f = flat(&mut s);
+        assert_eq!(f["outline"].as_array().map(Vec::len), Some(1), "{label}: flat outline: {f}");
+        run(&mut s, "sheet.unfold", json!({}));
+        assert_eq!(s.model.state().bodies[0].body.shell_count(), 1, "{label}: unfolded shell count");
+    }
+}
+
+/// #34871: `sheet-mitred-flange-overhang-0.69.0.sc` is the `outside` edge flange above, saved
+/// with its model by the 0.69.0 release, before unsupported slanted overhangs past a bend end were
+/// trimmed: 82498.777 mm³ across two shells (including the loose `2.5 × 2.5 × 2.5 / 2 = 7.8125` mm³
+/// triangular prism around `(1.25, -29.6, -34.17)`). Opening it as saved — and with its cached
+/// results retagged at this build's kernel result numbers, where only the `SheetFlange`
+/// `"sheet-mitred-flange-overhang-34871"` fingerprint salt triggers a rebuild — shows the saved
+/// two-shell body, reports that the part came out differently, and `edit.undo` switches to the
+/// rebuilt single-shell solid (`82490.965 mm³`, `7.8125 mm³` less) without the loose prism.
+#[test]
+fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() {
+    use std::io::{Read as _, Write as _};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mitred-flange-overhang.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-mitred-flange-overhang-0.69.0.sc")).unwrap();
+    let retagged = dir.path().join("retagged.sc");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let mut out = zip::ZipWriter::new(std::fs::File::create(&retagged).unwrap());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut cache: Value = serde_json::from_slice(&data).unwrap();
+            for feature in cache["model"]["features"].as_array_mut().unwrap() {
+                for (family, number) in feature["results"].as_object_mut().unwrap() {
+                    let family = solidcraft_kernel::result_versions::Family::named(family).unwrap();
+                    *number = json!(solidcraft_kernel::result_versions::version(family));
+                }
+            }
+            data = serde_json::to_vec(&cache).unwrap();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&data).unwrap();
+    }
+    out.finish().unwrap();
+
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or_default();
+    let saved = 82498.7771;
+    let loose_prism = 2.5 * (0.5 * 2.5 * 2.5);
+    let loose_pt = json!([[1.25, -29.6, -34.17]]);
+    let loose_class = |s: &mut Session| {
+        run(s, "inspect.classify_points", json!({"body": "Body1", "points": loose_pt}))["results"][0]["class"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    for file in [path, retagged] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        assert_eq!(s.model.recomputed, 0, "{file:?} shown as saved at once");
+        assert_eq!(s.model.state().bodies[0].body.shell_count(), 2, "{file:?} saved as 2 shells");
+        assert_eq!(loose_class(&mut s), "inside", "{file:?} saved loose prism present");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{file:?}: {said:?}");
+        assert!((volume(&mut s) - saved).abs() < 0.01, "{file:?} kept as saved: {}", volume(&mut s));
+        assert_eq!(s.model.state().bodies[0].body.shell_count(), 2, "{file:?} kept as 2 shells");
+        run(&mut s, "edit.undo", json!({}));
+        let rebuilt = volume(&mut s);
+        assert_eq!(s.model.state().bodies[0].body.shell_count(), 1, "{file:?} rebuilt as 1 shell");
+        assert_eq!(loose_class(&mut s), "outside", "{file:?} rebuilt loose prism removed");
+        assert!((rebuilt - (saved - loose_prism)).abs() < 0.01, "{file:?} rebuilt volume {rebuilt} vs expected {}", saved - loose_prism);
+    }
+}

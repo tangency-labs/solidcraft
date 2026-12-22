@@ -1581,7 +1581,10 @@ fn placement_drag(dragged: &Dragged) -> Option<&PlacementDrag> {
 
 /// A click on a selectable row, as the panel read its modifiers: the row alone, toggled, or the
 /// rows from the anchor (Shift), added with Ctrl.
-fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
+///
+/// Returns `true` when the click changed ordinary selection, or `false` when it was consumed by
+/// an open dialog's body picker or had nothing to select.
+fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) -> bool {
     if let Some(How::Range(ids) | How::RangeAdd(ids)) = how {
         let items: Vec<Sel> = ids.iter().filter_map(|id| app.tree.node_keys.get(id)).filter_map(|key| sel_of_key(key)).collect();
         // Move/Copy (and any open command whose active input takes bodies) gets every body
@@ -1594,12 +1597,12 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
             })
             .collect();
         if offer_bodies(app, &names, Take::Add) {
-            return;
+            return false;
         }
         let _ = app.run("select.set", json!({ "items": items, "add": matches!(how, Some(How::RangeAdd(_))) }));
-        return;
+        return true;
     }
-    let Some(sel) = sel else { return };
+    let Some(sel) = sel else { return false };
     if matches!(how, Some(How::Toggle)) {
         if app.session.selection.contains(&sel) {
             let rest: Vec<Sel> = app.session.selection.iter().filter(|x| **x != sel).cloned().collect();
@@ -1617,6 +1620,7 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
             crate::feature_dims::clicked(app, Some(&sel), None);
         }
     }
+    true
 }
 
 fn sel_of_key(k: &str) -> Option<Sel> {
@@ -3318,8 +3322,8 @@ fn occurrence_rows_inner(
         let offered = crate::dialogs_assembly::row_picks_bodies(app, path, &names, |app, bodies, add| {
             offer_bodies(app, bodies, if add { Take::Add } else { Take::Toggle })
         });
-        if !offered {
-            click_select(app, r.how.as_ref(), Some(Sel::Occurrence { path: path.to_vec() }));
+        if !offered && click_select(app, r.how.as_ref(), Some(Sel::Occurrence { path: path.to_vec() })) {
+            release_dialog_value_focus(app, rows.ui().ctx());
         }
     }
     if rename_here {
@@ -3694,7 +3698,7 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
                     pick_from_browser(app, x, r.how.as_ref());
                 }
             } else {
-                click_select(app, r.how.as_ref(), sel);
+                let _ = click_select(app, r.how.as_ref(), sel);
             }
         }
     }
@@ -3735,7 +3739,9 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
                 app.tree.picked_timeline_groups.clear();
                 app.tree.timeline_anchor = None;
             }
-            click_select(app, r.how.as_ref(), Some(sel));
+            if click_select(app, r.how.as_ref(), Some(sel)) {
+                release_dialog_value_focus(app, rows.ui().ctx());
+            }
         }
         if let Some(at) = r.secondary {
             crate::context_menu::open_for(app, at, Target::JointOrigin { name });
@@ -5151,6 +5157,19 @@ pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {
     taken
 }
 
+/// Selecting an item in the Browser while a dialog is open gives the keyboard back from any
+/// dialog value field so shortcuts such as Show/Hide (`V`) act on the selection instead of
+/// typing into that field (#35034).
+fn release_dialog_value_focus(app: &mut SolveApp, ctx: &egui::Context) {
+    if let Some(d) = app.dialog.as_mut() {
+        d.focus = false;
+        d.restore_value_focus = false;
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+    }
+}
+
 /// Browser picks go only into compatible active dialog inputs. Outside a dialog, planes and
 /// axes become the selection; body rows use the ordinary Ctrl/Shift-aware selection path.
 fn pick_from_browser(app: &mut SolveApp, x: Sel, how: Option<&How>) {
@@ -6037,8 +6056,8 @@ fn entry_row(
         {
             // The open form took the sketch.
             dialog_pick = true;
-        } else {
-            click_select(app, r.how.as_ref(), e.sel.clone());
+        } else if click_select(app, r.how.as_ref(), e.sel.clone()) {
+            release_dialog_value_focus(app, rows.ui().ctx());
         }
         // A double-click on a construction plane, axis or point opens its editor, as its row in
         // the Features folder does (#30163): an open sketch or tool ends first, and inside a

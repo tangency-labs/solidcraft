@@ -2728,3 +2728,25 @@ fn pcurves_are_not_taken_on_an_edge_whose_line_was_held_again() {
         asm.add_face_with_pcurves(0, plane, vec![Bound::Edges(uses)], Some(0), true, vec![pcurves]).expect_err("pcurves on the old parameters");
     assert!(refused.contains("held from its own start"), "{refused}");
 }
+
+#[test]
+fn whole_spline_requires_all_sides_to_be_accounted_for() {
+    // A piecewise linear square swept between two poles. Opening either end leaves
+    // a rim, and opening the square leaves an unpaired side even with both poles.
+    let mut asm = Assembly::new(1e-6, None);
+    let surface = |open: bool, south: bool, north: bool| {
+        let mut points = Vec::new();
+        for i in [0, 1, 3, 2, usize::from(open)] {
+            let [x, y, _] = corner(i);
+            let end = |pole, z| if pole { [5.0, 5.0, z] } else { [x, y, z] };
+            points.push(vec![end(south, -5.0), [x, y, 0.0], end(north, 5.0)]);
+        }
+        BSurface::Spline { u_knots: vec![0., 0., 1., 2., 3., 4., 4.], v_knots: vec![0., 0., 1., 2., 2.], points }
+    };
+    for (open, south, north) in [(true, true, true), (false, false, true), (false, true, false), (false, false, false)] {
+        assert!(asm.whole_spline(&surface(open, south, north), &[]).is_err());
+        assert!(asm.edges.is_empty() && asm.vertices.is_empty());
+    }
+    assert!(asm.whole_spline(&surface(false, true, true), &[]).is_ok());
+    assert_eq!((asm.edges.len(), asm.vertices.len()), (1, 2));
+}
