@@ -1709,7 +1709,7 @@ fn one_of_each_kind() -> (Session, Vec<(drawing::RecordKind, u64)>) {
     let (mut s, [front, _, top]) = crate::cmd::drawing_view::tests::three_views_of(s);
     let mut d = (**s.drawing("test").unwrap()).clone();
     let balloon = d.allocate_id(&mut ids::IdSource::seeded(32740)).unwrap();
-    let edge = ModelEdge { body: "Plate".into(), origin_feature: s.doc.features[0].id, name: "edge".into(), path: Vec::new() };
+    let edge = ModelEdge { body: "Plate".into(), origin_feature: s.doc.features[0].id, name: "edge".into(), path: vec![1] };
     d.balloons.add([Arc::new(Balloon { id: balloon, view: front, edge, at: [20.0, 20.0], parts_list: None, along: None, tip: None })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));

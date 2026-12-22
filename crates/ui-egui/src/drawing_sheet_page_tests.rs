@@ -11039,16 +11039,32 @@ fn a_refused_drags_reason_stays_in_the_free_area_at_any_window_size_and_scale() 
                 h.app.run("view.home", json!({})).unwrap();
                 settle(&mut h);
                 h.frames(4);
-                let from = crate::scenario::handle_at("cut_end_0").unwrap_or_else(|| panic!("{case}: the end's grip"));
-                // Past the line's first end, as far right on the sheet as no panel covers.
-                let to = (147..=415).rev().map(|x| Pos2::from(on_screen(f64::from(x), 180.0))).find(|p| !crate::shell::covered(&h.app, *p));
+                let canvas = h.app.viewport.rect.unwrap();
+                let free = free_area(&h.app, canvas);
+                let grip = || crate::scenario::handle_at("cut_end_0").unwrap_or_else(|| panic!("{case}: the end's grip"));
+                // In a small window a panel can lie over the line: the sheet is panned until the line shows.
+                if crate::shell::covered(&h.app, grip()) {
+                    let usable = crate::shell::host_usable_in(&h.app, Some(free)).unwrap();
+                    let pieces = usable.free.iter().map(|piece| crate::panel_runtime::egui_rect(*piece));
+                    let room = pieces.max_by(|a, b| a.area().total_cmp(&b.area())).unwrap();
+                    let page = &mut h.app.drawing_workspace.page;
+                    let there = OnScreen::of(&page.cam, canvas).paper(room.center());
+                    page.cam.target.x += 140.0 - there.x;
+                    page.cam.target.y += 180.0 - there.y;
+                    page.fitted_on = None;
+                    h.frames(4);
+                }
+                let from = grip();
+                assert!(!crate::shell::covered(&h.app, from), "{case}: the end's grip at {from:?} is under a panel");
+                // Past the line's first end, as far right on the sheet as shows and no panel covers.
+                let shows = |p: &Pos2| free.contains(*p) && !crate::shell::covered(&h.app, *p);
+                let to = (147..=415).rev().map(|x| Pos2::from(on_screen(f64::from(x), 180.0))).find(shows);
                 let to = to.unwrap_or_else(|| panic!("{case}: room on the sheet past the line's end"));
                 h.frame_with(vec![egui::Event::PointerMoved(from), button(from, true)]);
                 h.frame_with(vec![egui::Event::PointerMoved(from + egui::vec2(20.0, 0.0))]);
                 h.frame_with(vec![egui::Event::PointerMoved(to)]);
                 h.frames(2);
-                let plate = crate::scenario::rect_of("sheet:refused").unwrap_or_else(|| panic!("{case}: the reason shows"));
-                let free = free_area(&h.app, h.app.viewport.rect.unwrap());
+                let plate = crate::scenario::rect_of("sheet:refused").unwrap_or_else(|| panic!("{case}: the reason shows, {from:?} to {to:?}"));
                 assert!(free.expand(0.5).contains_rect(plate), "{case}: {plate:?} leaves the free area {free:?}");
                 for corner in [plate.left_top(), plate.right_top(), plate.left_bottom(), plate.right_bottom()] {
                     assert!(!crate::shell::covered(&h.app, corner), "{case}: {plate:?} is under a panel at {corner:?}");
