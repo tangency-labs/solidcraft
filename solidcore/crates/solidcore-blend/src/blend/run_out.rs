@@ -52,7 +52,7 @@ use crate::geom::tol::{brep_approx_tol_3d, brep_zone_tol_3d, SmallTopoType};
 use crate::math::det;
 use crate::math::Vec2;
 use crate::math::EFF_ZERO;
-use crate::prism::profile::{halves, point_of, Region2, Seg2, H2};
+use crate::prism::profile::{halves, point_of, Region2, H2};
 use crate::prism::sheet::planar_face_regions;
 use crate::query::api_queries::{edge_bounding_box, face_bounding_box};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
@@ -874,7 +874,7 @@ impl StripSection {
         let line = to[1] - to[0];
         let mut n = Vec2::new(line.y, -line.x);
         if n.x * to[0].x + n.y * to[0].y > 0.0 {
-            n = n * -1.0;
+            n *= -1.0;
         }
         let n = n * (1.0 / (n.x * n.x + n.y * n.y).sqrt());
         let at = p + to[0];
@@ -1034,13 +1034,13 @@ impl StripSection {
             let u = sum * (1.0 / len);
             let mut v = Vec2::new(-u.y, u.x);
             if v.x * i1.x + v.y * i1.y < 0.0 {
-                v = v * -1.0;
+                v *= -1.0;
             }
             // the other face's plane, its normal away from this edge
             let mut n = Vec2::new(-beyond.y, beyond.x);
             let mut room = n.x * (q.x - p.x) + n.y * (q.y - p.y);
             if room < 0.0 {
-                n = n * -1.0;
+                n *= -1.0;
                 room = -room;
             }
             // at the arc's angle `t` from the bisector: the ray's direction, how far the arc and
@@ -1087,7 +1087,7 @@ impl StripSection {
                         let far = arc.min(wall);
                         let part = weight * w * turn * far * far;
                         area += 0.5 * part;
-                        moment = moment + d * (part * far / 3.0);
+                        moment += d * (part * far / 3.0);
                     }
                 }
             }
