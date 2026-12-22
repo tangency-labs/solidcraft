@@ -15,7 +15,9 @@ use solidcore::math::{Point3, Vec3};
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::query::api_queries::surface_closest_point;
 use solidcore::surface::surface::SurfaceKind;
-use solidcore::sweep::loft_rails::{loft_rails, RailLoftOptions, RailSection, RailedLoft};
+use solidcore::sweep::loft_rails::{
+    loft_rails, loft_rails_space, RailLoftOptions, RailSection, RailedLoft, SpaceRailSection,
+};
 use solidcore::sweep::stations::RailFit;
 use solidcore::Kernel;
 
@@ -1442,5 +1444,113 @@ fn a_rail_with_no_nurbs_form_is_refused_as_a_rail_not_a_section_curve() {
         }
         Err(e) => panic!("{e:?}"),
         Ok(_) => panic!("a rail with no NURBS form built"),
+    }
+}
+
+/// The polyline through `per_span` points of each span of the natural cubic through `points`
+/// (after its first point): a rail as an application hands a drawn spline over, sampled.
+fn sampled_rail(points: &[Point3], per_span: usize) -> Curve {
+    let mut pts = vec![points[0]];
+    for p in natural_pieces(points) {
+        for s in 1..=per_span {
+            let t = s as f64 / per_span as f64;
+            let u = 1.0 - t;
+            pts.push(
+                p[0] * (u * u * u)
+                    + p[1] * (3.0 * u * u * t)
+                    + p[2] * (3.0 * u * t * t)
+                    + p[3] * (t * t * t),
+            );
+        }
+    }
+    let n = pts.len();
+    let mut knots = vec![0.0];
+    knots.extend((0..n).map(|i| i as f64));
+    knots.push((n - 1) as f64);
+    spline(1, &pts, &knots)
+}
+
+/// Many sections and many rails, as a loft through 3D sketch curves gives them: twenty open
+/// sections, each the natural cubic through sixteen points of a half circle about the z axis at
+/// height `z`, its radius `r(z) = 60 + 15 sin(2 pi z / 500)`, handed over as 3D curves (no
+/// plane), and eight rails, each the polyline through 24 points per span of the natural cubic
+/// through one fit point of every section. Each section's curve is a skin's own wire, so every
+/// fit point lies on the skin (to rounding); each rail is certified within the tolerance, and
+/// its points sampled lie within it of the skin. The sections' parameters are the mean
+/// distance between their starts, and the rails warp every station (three or more rails), so
+/// this holds the many-rail path to its certificate at a size where it was minutes.
+#[test]
+fn twenty_space_sections_and_eight_sampled_rails_stay_on_the_skin() {
+    sampled_rails_stay_on_the_skin(20, 8);
+}
+
+fn sampled_rails_stay_on_the_skin(sections_given: usize, rails_given: usize) {
+    const FIT: usize = 16;
+    let mut k = Kernel::default();
+    let fit = |i: usize, j: usize| {
+        let z = 500.0 * i as f64 / (sections_given - 1) as f64;
+        let a = std::f64::consts::PI * j as f64 / (FIT - 1) as f64;
+        let r = 60.0 + 15.0 * det::sin(std::f64::consts::TAU * z / 500.0);
+        Point3::new(r * det::cos(a), r * det::sin(a), z)
+    };
+    let sections: Vec<Curve> = (0..sections_given)
+        .map(|i| natural(&(0..FIT).map(|j| fit(i, j)).collect::<Vec<_>>()))
+        .collect();
+    let columns: Vec<usize> = (0..rails_given)
+        .map(|r| (r * (FIT - 1) + (rails_given - 1) / 2) / (rails_given - 1))
+        .collect();
+    let rails: Vec<Curve> = columns
+        .iter()
+        .map(|&j| {
+            sampled_rail(
+                &(0..sections_given).map(|i| fit(i, j)).collect::<Vec<_>>(),
+                24,
+            )
+        })
+        .collect();
+    let space: Vec<SpaceRailSection> = sections
+        .iter()
+        .map(|c| SpaceRailSection {
+            plane: None,
+            curves: vec![c],
+        })
+        .collect();
+    let rail_refs: Vec<&Curve> = rails.iter().collect();
+    let opts = RailLoftOptions::relative(1e-4);
+    let made = loft_rails_space(&mut k, &space, &rail_refs, &opts).unwrap();
+    // the tolerance at the loft's size: the diagonal of its sections' control points' box
+    let (mut lo, mut hi) = (
+        Point3::new(f64::MAX, f64::MAX, f64::MAX),
+        Point3::new(f64::MIN, f64::MIN, f64::MIN),
+    );
+    for c in &sections {
+        for p in c.b_spline_base().unwrap().control_polygon().unwrap().0 {
+            lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+    }
+    let tol = 1e-4 * lo.distance(hi);
+    assert_eq!(made.bounds.len(), rails_given, "{:?}", made.bounds);
+    for (rail, bound) in rails.iter().zip(&made.bounds) {
+        assert!(*bound <= tol, "{:?}", made.bounds);
+        let off = sampled_off(&k, &made, rail, 40);
+        assert!(off <= tol, "{off}");
+    }
+    for i in 0..sections_given {
+        for j in 0..FIT {
+            let q = fit(i, j);
+            let d = made
+                .skin
+                .side_faces
+                .iter()
+                .filter_map(|&f| {
+                    let s = made.skin.brep.face(f).unwrap().surface.as_ref()?;
+                    surface_closest_point(&k, s, q)
+                        .ok()
+                        .map(|c| c.closest.distance)
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(d <= 1e-6, "section {i} point {j}: {d}");
+        }
     }
 }

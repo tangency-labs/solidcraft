@@ -1170,6 +1170,39 @@ rules, canvases or placements, or a message that quotes the old name, is still e
 feature evaluated) to 1.2 ms (none); with the plate's width a sketch dimension's parameter, from
 18660 ms to 1.4 ms.
 
+## Loft along guide rails: each surface read once, each search started next door (2026-12-22)
+
+A surface loft through 50 sections along 4 guide rails, all splines of a 3D sketch, took over
+four minutes, and the time grew much faster than the loft. Nearly all of it went into proving
+that every rail lies on the surface, piece by piece.
+
+- Each piece made the surface's patches, knot lines and seams again, and read every patch to
+  find the one it is on. They are now made once a surface, and the patch is found by halving
+  (`BezierPatches` in `solidcore/crates/solidcore-kernel/src/surface/distance_bound.rs`).
+- Each nearest-point search copied the surface's control net and read all of it for a first
+  guess. The net is now copied once, and a search starts from the point found for the piece next
+  to it (`node_near` in `nurbs/certificate.rs`). Only a search that lands on its point is taken;
+  any other is made over the whole surface, as before.
+- Each closest point on a section made the section's curve again (`SectionProbe` in
+  `solidcore-sweep`'s `loft_rails.rs`).
+- Where a rail crosses a section was searched span by span of the rail. Neighbouring spans near
+  the section are now searched together, and one by one only where that finds no crossing within
+  the tolerance or fails.
+
+The bounds are proved as before; where a search starts only decides where a rail is cut. The
+finished lofts' areas agree with those from before to 13 digits.
+
+`solidcraft-cli run` of `examples/perf/loft-rails-*.json` (sections x rails), whole runs with the
+sketch, `profiling` builds, three runs each. Each build had a 16-core AMD EPYC cloud runner to
+itself, one after its own compile (load average 9 and falling when the first run started):
+
+| Sections x rails | Before | Now |
+|---|---|---|
+| 10 x 4 | 2.63 s (2.59–2.66) | 0.16 s (0.15–0.17) |
+| 10 x 16 | 11.02 s (10.98–11.20) | 0.50 s (0.49–0.53) |
+| 50 x 4 | 251.67 s (251.32–254.69) | 1.78 s (1.78–1.81) |
+| 50 x 16 | not timed | 5.32 s (5.23–5.40) |
+
 ## Boundary Surface through 3D sketch splines: each side proved once a span (2026-12-04, #26358)
 
 A boundary surface through a network of 3D sketch splines took tens of seconds, and the time
