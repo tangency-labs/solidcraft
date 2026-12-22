@@ -12,7 +12,8 @@ use solidcore::math::det;
 use solidcore_ops::sweep::{extrude, planar_faces, project_curves, Curve, DraftCorner};
 use solidcore_ops::trim::split_sheet;
 use solidcore_ops::trim::{
-    remove_faces, split_face_by_curves, trim_by_dropped_curves, trim_sheet, Region, MAX_PICKS,
+    remove_faces, split_face_by_curves, trim_by_dropped_curves, trim_sheet, trim_sheet_by_solid,
+    Region, SolidKeep, MAX_PICKS, SHEET_ON_THE_SOLID_BOUNDARY, SOLID_PICK_ON_THE_BOUNDARY,
 };
 use solidcore_ops::{Body, Error, Order};
 
@@ -809,5 +810,146 @@ fn a_cut_that_splits_a_shared_edge_leaves_its_faces_joined() {
         let kept = trim_by_dropped_curves(&b, &across, &[p], TOL).unwrap();
         assert_eq!(kept.counts().unwrap()[0], 3, "{p:?}");
         assert!(rel(area(&kept), 200.0) < 1e-9, "{p:?}: {}", area(&kept));
+    }
+}
+
+/// The flat sheet [-10, 30]^2 at z = 10 (40 * 40 = 1600) and the cube [0, 20]^3 (#34048). The
+/// cube's walls cut the sheet along the square [0, 20]^2: inside it 20 * 20 = 400, outside it
+/// 1600 - 400 = 1200, each one face (the outside one with the square as its hole). A point
+/// inside the cube keeps the inside wherever it is, on the sheet or not; one outside keeps the
+/// outside. Points pick regions as a cutting sheet's do: both regions keep all 1600, in two
+/// faces. The operands are unchanged.
+#[test]
+fn a_solid_trims_a_sheet_to_its_inside_or_outside() {
+    let target = planar_faces(&square(-10.0, 30.0, 10.0)).unwrap();
+    let cube = solidcore_ops::make_box([0.0; 3], [20.0; 3]).unwrap();
+    for (keep, expected, faces) in [
+        (SolidKeep::Side([10.0, 10.0, 10.0]), 400.0, 1),
+        (SolidKeep::Side([5.0, 15.0, 2.0]), 400.0, 1),
+        (SolidKeep::Side([-5.0, -5.0, 10.0]), 1200.0, 1),
+        (SolidKeep::Side([100.0, 0.0, -50.0]), 1200.0, 1),
+        (SolidKeep::Regions(&[[10.0, 10.0, 10.0]]), 400.0, 1),
+        (SolidKeep::Regions(&[[-5.0, -5.0, 10.0]]), 1200.0, 1),
+        (
+            SolidKeep::Regions(&[[-5.0, -5.0, 10.0], [10.0, 10.0, 10.0]]),
+            1600.0,
+            2,
+        ),
+    ] {
+        let kept = trim_sheet_by_solid(&target, &cube, keep).unwrap();
+        assert!(
+            rel(area(&kept), expected) < 1e-9,
+            "{keep:?}: {} vs {expected}",
+            area(&kept)
+        );
+        assert_eq!(kept.counts().unwrap()[0], faces, "{keep:?}");
+    }
+    assert_eq!(target.counts().unwrap()[0], 1);
+    assert_eq!(cube.counts().unwrap()[0], 6);
+}
+
+/// A U-shaped solid, the outline (0, 0), (30, 0), (30, 20), (20, 20), (20, 5), (10, 5),
+/// (10, 20), (0, 20) extruded 20 up z, crossed by the wall y = 15 (x in [-10, 40], z in
+/// [-10, 30], 50 * 40 = 2000). At y = 15 the U is its two arms, x in [0, 10] and [20, 30], so
+/// the wall is cut into two rectangles inside, each 10 * 20 = 200, and the rest outside,
+/// 2000 - 400 = 1600, one face with two holes. A point inside one arm keeps both arms (400, two
+/// faces): the side, not the region. A point picking a region keeps that arm alone (200).
+#[test]
+fn a_solid_keeps_every_region_on_the_side_its_point_is_on() {
+    let outline = polygon(&[
+        [0.0, 0.0, 0.0],
+        [30.0, 0.0, 0.0],
+        [30.0, 20.0, 0.0],
+        [20.0, 20.0, 0.0],
+        [20.0, 5.0, 0.0],
+        [10.0, 5.0, 0.0],
+        [10.0, 20.0, 0.0],
+        [0.0, 20.0, 0.0],
+    ]);
+    let u = extrude(
+        &outline,
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::Tangent,
+        true,
+    )
+    .unwrap();
+    let wall = planar_faces(&polygon(&[
+        [-10.0, 15.0, -10.0],
+        [40.0, 15.0, -10.0],
+        [40.0, 15.0, 30.0],
+        [-10.0, 15.0, 30.0],
+    ]))
+    .unwrap();
+    for (keep, expected, faces) in [
+        (SolidKeep::Side([5.0, 15.0, 10.0]), 400.0, 2),
+        (SolidKeep::Side([25.0, 2.0, 1.0]), 400.0, 2),
+        (SolidKeep::Side([15.0, 15.0, 10.0]), 1600.0, 1),
+        (SolidKeep::Regions(&[[5.0, 15.0, 10.0]]), 200.0, 1),
+    ] {
+        let kept = trim_sheet_by_solid(&wall, &u, keep).unwrap();
+        assert!(
+            rel(area(&kept), expected) < 1e-9,
+            "{keep:?}: {} vs {expected}",
+            area(&kept)
+        );
+        assert_eq!(kept.counts().unwrap()[0], faces, "{keep:?}");
+    }
+}
+
+/// What a trim by a solid refuses: a side picked on the solid's boundary; a sheet the solid
+/// does not part (wholly inside it, wholly outside it); a side asked of a sheet lying on the
+/// cube's top z = 20 (the square [0, 20]^2 of it is on the boundary and has no side, though
+/// points still pick the ring around it, 1600 - 400 = 1200); a cutter that is no closed solid
+/// (a sheet), a target that is no sheet (the solid itself), and bad picks.
+#[test]
+fn a_trim_by_a_solid_refuses_what_it_cannot_tell() {
+    let target = planar_faces(&square(-10.0, 30.0, 10.0)).unwrap();
+    let cube = solidcore_ops::make_box([0.0; 3], [20.0; 3]).unwrap();
+    assert_eq!(
+        trim_sheet_by_solid(&target, &cube, SolidKeep::Side([0.0, 10.0, 10.0])).err(),
+        Some(Error::Unsupported(SOLID_PICK_ON_THE_BOUNDARY))
+    );
+    let within = planar_faces(&square(5.0, 15.0, 10.0)).unwrap();
+    let beside = planar_faces(&square(40.0, 50.0, 10.0)).unwrap();
+    for sheet in [&within, &beside] {
+        for keep in [
+            SolidKeep::Side([10.0, 10.0, 10.0]),
+            SolidKeep::Side([-5.0, -5.0, 10.0]),
+            SolidKeep::Regions(&[[10.0, 10.0, 10.0]]),
+        ] {
+            assert_eq!(
+                trim_sheet_by_solid(sheet, &cube, keep).err(),
+                Some(Error::CurveDoesNotCut),
+                "{keep:?}"
+            );
+        }
+    }
+    // The sheet z = 20 over the cube's top: the part on the top is on the boundary.
+    let lid = planar_faces(&square(-10.0, 30.0, 20.0)).unwrap();
+    assert_eq!(
+        trim_sheet_by_solid(&lid, &cube, SolidKeep::Side([10.0, 10.0, 10.0])).err(),
+        Some(Error::Unsupported(SHEET_ON_THE_SOLID_BOUNDARY))
+    );
+    // Picked by points, the regions need no side: the ring around the top, 1600 - 400.
+    let ring = trim_sheet_by_solid(&lid, &cube, SolidKeep::Regions(&[[-5.0, -5.0, 20.0]])).unwrap();
+    assert!(rel(area(&ring), 1200.0) < 1e-9, "{}", area(&ring));
+    for (a, b) in [(&target, &target), (&target, &within), (&cube, &cube)] {
+        assert_eq!(
+            trim_sheet_by_solid(a, b, SolidKeep::Side([10.0, 10.0, 10.0])).err(),
+            Some(Error::Argument)
+        );
+    }
+    for keep in [
+        SolidKeep::Regions(&[]),
+        SolidKeep::Side([f64::NAN, 0.0, 0.0]),
+        SolidKeep::Regions(&[[f64::INFINITY, 0.0, 0.0]]),
+    ] {
+        assert_eq!(
+            trim_sheet_by_solid(&target, &cube, keep).err(),
+            Some(Error::Argument),
+            "{keep:?}"
+        );
     }
 }
