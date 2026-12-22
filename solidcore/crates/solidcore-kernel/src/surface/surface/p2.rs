@@ -798,11 +798,36 @@ impl Surface {
         // These stored variants own no nested geometry when no definition is retained.
         // Preserve the depth-limit error
         // through the general walker, but avoid its stack allocation for leaves.
-        if initial_depth <= MAX_GEOMETRY_NESTING
-            && self.definition.is_none()
-            && matches!(&self.kind, SurfaceKind::BSpline(_) | SurfaceKind::Plane(_))
-        {
-            return Ok(());
+        if initial_depth <= MAX_GEOMETRY_NESTING && self.definition.is_none() {
+            use crate::curve::curve::CurveKind;
+            let is_leaf_curve = |c: &Curve| {
+                matches!(
+                    c.kind(),
+                    CurveKind::BSpline(_)
+                        | CurveKind::Hermite(_)
+                        | CurveKind::Hyperbola(_)
+                        | CurveKind::Conic(_)
+                        | CurveKind::Line(_)
+                        | CurveKind::Ellipse(_)
+                        | CurveKind::Parabola(_)
+                )
+            };
+            let gen_leaf = |gen: Option<&Curve>| match gen {
+                None => true,
+                Some(c) => initial_depth < MAX_GEOMETRY_NESTING && is_leaf_curve(c),
+            };
+            let is_shallow_leaf = match &self.kind {
+                SurfaceKind::BSpline(_) | SurfaceKind::BallPatch(_) | SurfaceKind::Plane(_) => true,
+                SurfaceKind::Cone(s) => gen_leaf(s.rev().gen_curve()),
+                SurfaceKind::Sphere(s) => gen_leaf(s.base().gen_curve()),
+                SurfaceKind::Torus(s) => gen_leaf(s.base().gen_curve()),
+                SurfaceKind::SurfOfRevolution(s) => gen_leaf(s.gen_curve()),
+                SurfaceKind::SurfOfExtrusion(s) => gen_leaf(s.gen_curve()),
+                _ => false,
+            };
+            if is_shallow_leaf {
+                return Ok(());
+            }
         }
         check_geometry_nesting(
             NestedGeometry::Surface(self),
@@ -2790,6 +2815,70 @@ impl Surface {
             SurfaceKind::Plane(s) => Some(s.first_partials(uv)),
             _ => None,
         })
+    }
+
+    /// Zero-allocation upper-triangular evaluation (`D[i][j]` for `i + j <= order`,
+    /// `order <= 3`, `flags.only_upper_half == true`), returning `Ok(true)` when filled
+    /// directly on the stack and `Ok(false)` when the caller should fall back to
+    /// [`Surface::evaluate`].
+    pub(crate) fn evaluate_upper_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; 4]; 4],
+    ) -> Result<bool> {
+        if !flags.only_upper_half || order > 3 {
+            return Ok(false);
+        }
+        self.check_evaluation_copy_depth(0)?;
+        match self.kind_with_nurb(k)? {
+            SurfaceKind::Plane(s) => {
+                *out = [[Vec3::ZERO; 4]; 4];
+                let [p, du, dv] = s.first_partials(uv);
+                out[0][0] = p;
+                if order >= 1 {
+                    out[1][0] = du;
+                    out[0][1] = dv;
+                }
+                Ok(true)
+            }
+            SurfaceKind::Cone(s) => {
+                s.evaluate_upper_into(k, uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::BSpline(s) => {
+                s.evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::BallPatch(s) => {
+                s.net().evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::SurfOfRevolution(s) => {
+                s.base().evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::SurfOfExtrusion(_) => {
+                self.extrusion_base_with_nurb(k)?
+                    .evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::Sphere(s) => {
+                s.base().base().evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::Torus(s) => {
+                s.base().base().evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::ProceduralBlend(_)
+            | SurfaceKind::CurveBounded(_)
+            | SurfaceKind::Step(_)
+            | SurfaceKind::SrfInVolume(_)
+            | SurfaceKind::OffsetSurface(_) => Ok(false),
+        }
     }
 
     /// Stack-allocated fast path for [`Surface::evaluate`] at order `(1, 1)`
@@ -5648,6 +5737,20 @@ pub trait SurfaceEvaluate {
         Ok(None)
     }
 
+    /// Zero-allocation upper-triangular evaluation (`D[i][j]` for `i + j <= order`,
+    /// `order <= 3`, `flags.only_upper_half == true`), returning `Ok(true)` when filled
+    /// directly into `out`.
+    fn evaluate_upper_into(
+        &self,
+        _k: &Kernel,
+        _uv: Point2,
+        _order: usize,
+        _flags: EvaluateFlags,
+        _out: &mut [[Vec3; 4]; 4],
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Not upstream: the upper half of [`SurfaceEvaluate::evaluate`] to `(2, 2)`
     /// (`only_upper_half = true`) written into `out` without heap allocation when
     /// supported; returns `Ok(false)` to make the caller evaluate.
@@ -5829,6 +5932,17 @@ impl SurfaceEvaluate for Surface {
         self.second_partials_fast_into(k, uv, u_side, v_side, non_zero_tangents, out)
     }
 
+    fn evaluate_upper_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; 4]; 4],
+    ) -> Result<bool> {
+        Self::evaluate_upper_into(self, k, uv, order, flags, out)
+    }
+
     fn evaluate_point(&self, k: &Kernel, uv: Point2) -> Result<Point3> {
         Self::evaluate_point(self, k, uv)
     }
@@ -5955,6 +6069,21 @@ impl SurfaceEvaluate for BSplineSurface {
         flags: EvaluateFlags,
     ) -> Result<Vec<Vec<Vec3>>> {
         Self::evaluate(self, uv, highest_u_deriv, highest_v_deriv, flags)
+    }
+
+    fn evaluate_upper_into(
+        &self,
+        _k: &Kernel,
+        uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; 4]; 4],
+    ) -> Result<bool> {
+        if !flags.only_upper_half || order > 3 {
+            return Ok(false);
+        }
+        Self::evaluate_upper_into(self, uv, order, flags, out)?;
+        Ok(true)
     }
 
     fn first_partials(
