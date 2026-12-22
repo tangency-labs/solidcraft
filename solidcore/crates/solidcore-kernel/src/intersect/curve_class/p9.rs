@@ -48,7 +48,9 @@ use crate::error::{ignored, Result, SolidError};
 use crate::geom::context::ALL_MARKS;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::geom_utility::p1::segment_point_distance;
 use crate::geom::global_solver::SolverOperation;
+use crate::geom::line_query::closest_params;
 use crate::geom::object::ObjectRef;
 use crate::geom::solution_array::{
     ObjectKind, Solution, SolutionEnd, SolutionObject, SolutionType,
@@ -414,6 +416,78 @@ fn collapse_tangent_touch<S>(
     s.solution_type = SolutionType::SingleValue;
     *s.start.param_mut(0)? = t;
     *s.start.param_mut(1)? = u;
+    s.start.solution_value = gap;
+    s.end = SolutionEnd::new();
+    Ok(())
+}
+
+/// Not upstream (solidcraft#29806): the curve-curve solve reports a line that crosses another
+/// as a range when the whole of its piece lies within `tolerance` (the sum of the two
+/// `zones`) of the other, though a longer piece of the same line crosses it at a point. Taken
+/// for a run along the edge, both ends of the piece are on the edge, and two crossings of it
+/// are one. Such a range becomes the point of closest approach where
+/// - it is the whole of the source interval, and that is no longer than twice `tolerance`: a
+///   longer piece inside the band meets the edge at under 30 degrees and keeps its range;
+/// - by the coincidence rule ([`within_coincidence_tol`], the larger of the `zones`) one end
+///   of the piece is on the edge and the other is off it.
+///
+/// Of a line that runs beside the edge both ends are on it or both are off it, and the range
+/// stays: 1.5e-5 from the edge with zones of 1e-5 it is along it, as before.
+///
+/// # Errors
+///
+/// Those of the lines' evaluations.
+#[allow(clippy::too_many_arguments)] // the two pieces, how well each is known, the solution
+fn crossing_of_a_short_line<S>(
+    k: &Kernel,
+    source: &Curve,
+    source_interval: &Extent1d,
+    target: &Curve,
+    target_interval: &Extent1d,
+    zones: [f64; 2],
+    tolerance: f64,
+    s: &mut Solution<S>,
+) -> Result<()> {
+    let lines = matches!(
+        (source.kind(), target.kind()),
+        (CurveKind::Line(_), CurveKind::Line(_))
+    );
+    if !lines || s.solution_type != SolutionType::RangeOfValues {
+        return Ok(());
+    }
+    let (t0, t1) = (s.start.param(0)?, s.end.param(0)?);
+    if !Extent1d::from_min_max(min2(t0, t1), max2(t0, t1)).are_same(source_interval) {
+        return Ok(());
+    }
+    let (u0, u1) = (target_interval.min(), target_interval.max());
+    let (a, b) = (source.evaluate_point(k, t0)?, source.evaluate_point(k, t1)?);
+    let (c, d) = (target.evaluate_point(k, u0)?, target.evaluate_point(k, u1)?);
+    let short = a.distance(b) <= 2.0 * tolerance;
+    if !short {
+        return Ok(());
+    }
+    let size = [a, b, c, d]
+        .iter()
+        .fold(0.0_f64, |m, p| max2(m, p.max_dimension()));
+    let on = |p: Point3| {
+        let (gap, _) = segment_point_distance(c, d, p);
+        within_coincidence_tol(k, gap, zones[0], zones[1], size)
+    };
+    if on(a) == on(b) {
+        return Ok(());
+    }
+    let Some((v, _)) = closest_params(a, b - a, c, d - c) else {
+        return Ok(());
+    };
+    let v = v.clamp(0.0, 1.0);
+    let (gap, w) = segment_point_distance(c, d, a + (b - a) * v);
+    let crosses = gap <= tolerance;
+    if !crosses {
+        return Ok(());
+    }
+    s.solution_type = SolutionType::SingleValue;
+    *s.start.param_mut(0)? = t0 + (t1 - t0) * v;
+    *s.start.param_mut(1)? = u0 + (u1 - u0) * w;
     s.start.solution_value = gap;
     s.end = SolutionEnd::new();
     Ok(())
@@ -1096,6 +1170,16 @@ impl<O: ClassObject> CurveClassification<O> {
             let found = find(tolerance)?;
             for s in found.as_slice() {
                 let mut s = *s;
+                crossing_of_a_short_line(
+                    k,
+                    working,
+                    &self.interval(),
+                    target,
+                    &edge.interval,
+                    [source_zone, edge_zone],
+                    tolerance,
+                    &mut s,
+                )?;
                 collapse_tangent_touch(k, working, target, &edge.interval, tolerance, &mut s)?;
                 solutions.push(named(&s, source_handle, edge.curve));
             }
@@ -2236,6 +2320,57 @@ mod tests {
         );
         collapse_tangent_touch(&k, &circle, &shallow, &span, 4e-5, &mut s).unwrap();
         assert_eq!(s.solution_type, SolutionType::SingleValue);
+    }
+
+    /// solidcraft#29806: a line whose whole piece lies within the sum of two tolerances of an
+    /// edge (2e-5 for zones of 1e-5) crosses the edge when one end is on it and the other
+    /// past the larger of the two, and runs along it when both ends are on it or both off.
+    #[test]
+    fn a_short_line_that_leaves_an_edge_crosses_it() {
+        let k = Kernel::default();
+        let segment = |a: Vec3, b: Vec3| {
+            Curve::from(Line::create_line_segment(3, a, b, None).expect("a segment"))
+        };
+        let edge = segment(Vec3::new(-5., 0., 0.), Vec3::new(5., 0., 0.));
+        let edge_span = edge.natural_interval();
+        // the solution left of the range over a whole line from (0, y0, 0) to (x1, y1, 0),
+        // with where it is on the line, as a part of the line's interval
+        let solve = |y0: f64, x1: f64, y1: f64, part: f64| {
+            let source = segment(Vec3::new(0., y0, 0.), Vec3::new(x1, y1, 0.));
+            let span = source.natural_interval();
+            let mut s = Solution::<H>::new();
+            s.solution_type = SolutionType::RangeOfValues;
+            s.num_variables = 2;
+            s.start.parameters[0] = span.min();
+            s.end.parameters[0] = span.min() + (span.max() - span.min()) * part;
+            let before = s;
+            let zones = [1e-5; 2];
+            crossing_of_a_short_line(&k, &source, &span, &edge, &edge_span, zones, 2e-5, &mut s)
+                .unwrap();
+            if s == before {
+                return None;
+            }
+            assert_eq!(s.solution_type, SolutionType::SingleValue);
+            let at = source.evaluate_point(&k, s.start.parameters[0]).unwrap();
+            let on = edge.evaluate_point(&k, s.start.parameters[1]).unwrap();
+            assert!((at.distance(on) - s.start.solution_value).abs() < 1e-14);
+            Some(at)
+        };
+        let near = |p: Option<Vec3>, x: f64, y: f64| {
+            p.is_some_and(|p| p.distance(Vec3::new(x, y, 0.)) < 1e-14)
+        };
+        // from the edge to 1.7e-5 off it: a crossing at its end on the edge
+        assert!(near(solve(0., 1.2e-5, 1.7e-5, 1.), 0., 0.));
+        // through the edge, from 5e-6 on one side to 1.5e-5 on the other: where they meet
+        assert!(near(solve(-5e-6, 2e-5, 1.5e-5, 1.), 5e-6, 0.));
+        // beside the edge at 1.5e-5: both ends off it, along it as before
+        assert_eq!(solve(1.5e-5, 2e-5, 1.5e-5, 1.), None);
+        // both ends within 1e-5: on it
+        assert_eq!(solve(0., 1.2e-5, 9e-6, 1.), None);
+        // longer than twice the sum: under 30 degrees to the edge, along it as before
+        assert_eq!(solve(0., 5e-5, 1.7e-5, 1.), None);
+        // a range over a part of the line only: the solve found where it leaves the edge
+        assert_eq!(solve(0., 1.2e-5, 1.7e-5, 0.5), None);
     }
 
     /// #32800: when a curve's whole-curve reach is unbounded (e.g. a Viviani curve near-tangent
