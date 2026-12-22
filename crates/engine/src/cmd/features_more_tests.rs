@@ -8677,8 +8677,8 @@ fn a_connector_pairs_3d_sketch_sections_of_a_surface_loft() {
 }
 
 /// A connector between a planar sketch section and one drawn in a 3D sketch (#34055): the zig-zag
-/// A drawn on the XZ plane instead (its sketch's x and y are the world's x and z there, so its
-/// corners are the same points) and B in a 3D sketch, in either order. The corners are those of
+/// A drawn on the XZ plane instead (its sketch's x runs along the world's x and its y against z,
+/// so its corners are the same points) and B in a 3D sketch, in either order. The corners are those of
 /// the two 3D sketches, so the pairs are too: joining A's (10,0,2) to B's (20,20,0) gives that
 /// edge, (5,0,1)–(10,20,2) before it and (30,0,2)–(35,20,1) after it, and takes away the plain
 /// loft's (10,0,2)–(10,20,2).
@@ -8686,7 +8686,7 @@ fn a_connector_pairs_3d_sketch_sections_of_a_surface_loft() {
 fn a_connector_pairs_a_planar_section_with_a_3d_sketch_section() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "A"}));
-    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 2], [20, 0], [30, 2], [40, 0]], "ids": ["w1", "w2", "w3", "w4"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, -2], [20, 0], [30, -2], [40, 0]], "ids": ["w1", "w2", "w3", "w4"]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "sketch.create3d", json!({"name": "B"}));
     run(&mut s, "sketch.line3d", json!({"points": [[0, 20, 0], [10, 20, 2], [20, 20, 0], [30, 20, 2], [40, 20, 0]]}));
