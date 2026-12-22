@@ -1799,6 +1799,9 @@ pub struct EdgeDefinition<O> {
     final_edge1: Option<O>,
     /// `m_pFinalEdge2`.
     final_edge2: Option<O>,
+    /// Not upstream (#32156): the face the imprint made a new edge in, and the face it split
+    /// off there.
+    imprinted_face: Option<(O, Option<O>)>,
 }
 
 impl<O: ClassObject> EdgeDefinition<O> {
@@ -1829,6 +1832,7 @@ impl<O: ClassObject> EdgeDefinition<O> {
             tol,
             final_edge1: None,
             final_edge2: None,
+            imprinted_face: None,
         }
     }
 
@@ -1839,6 +1843,7 @@ impl<O: ClassObject> EdgeDefinition<O> {
         Self {
             final_edge1: None,
             final_edge2: None,
+            imprinted_face: None,
             ..self.clone()
         }
     }
@@ -1954,6 +1959,19 @@ impl<O: ClassObject> EdgeDefinition<O> {
         } else {
             self.final_edge2 = edge;
         }
+    }
+
+    /// Not upstream (#32156): the face an edge-in-face definition's imprint made its edge in,
+    /// with the face that edge split off; `None` where the imprint made no edge (it took one
+    /// the face already had, or has not run).
+    #[must_use]
+    pub const fn imprinted_face(&self) -> Option<(O, Option<O>)> {
+        self.imprinted_face
+    }
+
+    /// Records [`Self::imprinted_face`].
+    pub fn set_imprinted_face(&mut self, face: O, split_off: Option<O>) {
+        self.imprinted_face = Some((face, split_off));
     }
 
     /// Sets the 3d curve (`SetXSectCurve3d`).

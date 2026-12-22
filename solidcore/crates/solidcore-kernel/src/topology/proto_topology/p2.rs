@@ -105,6 +105,10 @@
 //!   proved one curve by enclosure, each within the two's tolerance plus the edge's own
 //!   ([`ProtoBrep::face_edge_proved_along`], [`crate::curve::proximity`]); WR-580's
 //!   control-point bound above is the fallback in Brep2.
+//! - **Not upstream: one decision for a pair of mirror definitions** (#32156). Two edges side
+//!   by side, one of each B-rep, each in a face the other bounds, are proved one edge or two
+//!   by the first of their two definitions imprinted; the second takes that answer
+//!   (`mirror_decision`) instead of proving it again to its own rounding.
 //! - **Not upstream (WR-619, #1794; own design).**
 //!   [`ProtoTopologyManager::imprint_edge_definition`] makes no edge for a definition whose ends
 //!   are one proto vertex and one vertex in each B-rep, along a speck within that vertex's
@@ -192,6 +196,27 @@ use super::p1::{
     EdgeDefId, EdgeDefinition, ProtoEdgeId, ProtoGeometry, ProtoTopology, ProtoTopologyManager,
     ProtoVertex, ProtoVertexId, SeamStraddle, VertexDefId, VertexDefinition,
 };
+
+/// Not upstream (#32156): what an imprinted definition of an edge of one B-rep against a face
+/// of the other decided about that edge and the edge of the face beside it
+/// ([`ProtoTopologyManager::mirror_decision`]). Both hold the first edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MirrorDecision<O> {
+    /// The two are one edge.
+    One(O),
+    /// The two are two edges: the imprint made one beside the face's own.
+    Two(O),
+}
+
+impl<O> MirrorDecision<O> {
+    /// The edge decided to be another than the face's own.
+    fn kept_apart(self) -> Option<O> {
+        match self {
+            Self::One(_) => None,
+            Self::Two(edge) => Some(edge),
+        }
+    }
+}
 
 const OP: &str = "topology::proto_topology::p2";
 const OP_IMPRINT_VD: &str =
@@ -1603,6 +1628,114 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(None)
     }
 
+    /// Not upstream (#32156; docs/booleans.md, "One edge or two"): what the mirror definition
+    /// of `ed` decided, when it is imprinted already. An edge `E` of B-rep `which` that runs
+    /// in a face of the other B-rep beside that face's edge `F`, between the same two proto
+    /// vertices, is asked twice whether it is `F`: by the definition of `E` against the face
+    /// `F` bounds, and by the definition (`ed`) of `F` against the face `E` bounds (`face`).
+    /// It is one question about one pair of curves, but each asks it with its own copy of the
+    /// curve and its own tolerances, so where the two curves are as far apart as the
+    /// tolerance the two proofs can round to different answers. `E` was then related to the
+    /// edge made for it beside `F` and asked for `F` too ("another entity is already related
+    /// to the other one"), or a face between the two curves was made in one operand only.
+    /// The first definition imprinted decides for both:
+    /// [`MirrorDecision::One`] when it took `F` as `E`, [`MirrorDecision::Two`] when it made
+    /// an edge of its own in the face `F` bounds. `None` without such a definition, or where
+    /// it took a third edge, which says nothing of `E` and `F`.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology walks; [`SolidError::InvalidInput`] for a deleted definition,
+    /// proto edge or proto vertex.
+    fn mirror_decision(
+        &self,
+        brep: &impl ProtoBrep<O>,
+        ed: EdgeDefId,
+        which: i32,
+        (start, end): (O, O),
+    ) -> Result<Option<MirrorDecision<O>>> {
+        if start == end {
+            return Ok(None);
+        }
+        let across = 3 - which;
+        let d = self.ed_ref(ed)?;
+        if d.src_topo_type(which) != PointClassType::Face
+            || d.src_topo_type(across) != PointClassType::Edge
+        {
+            return Ok(None);
+        }
+        let (Some(face), Some(own_edge)) = (
+            as_kind(d.src_topo(which), ClassObjectKind::Face),
+            as_kind(d.src_topo(across), ClassObjectKind::Edge),
+        ) else {
+            return Ok(None);
+        };
+        let ends = (
+            self.pv_live(self.edge_def_start_proto_vertex(ed)?)?,
+            self.pv_live(self.edge_def_end_proto_vertex(ed)?)?,
+        );
+        let vertices = |edge: O| -> Result<Option<(O, O)>> {
+            let s = brep.edge_start_vertex(edge)?;
+            Ok(s.zip(brep.edge_other_vertex(edge, s)?))
+        };
+        let same_ends = |a: (O, O), b: (O, O)| a == b || a == (b.1, b.0);
+        let proto_edges = self
+            .proto_vertex(ends.0)
+            .ok_or(dangling("proto vertex is deleted"))?
+            .proto_edges();
+        for &pe in proto_edges {
+            let siblings = self
+                .proto_edge(pe)
+                .ok_or(dangling("proto edge is deleted"))?
+                .edge_definitions();
+            for &other in siblings.iter().filter(|&&o| o != ed) {
+                let o = self.ed_ref(other)?;
+                if o.src_topo_type(which) != PointClassType::Edge
+                    || o.src_topo_type(across) != PointClassType::Face
+                {
+                    continue;
+                }
+                let (Some(edge), Some(taken)) = (
+                    as_kind(o.src_topo(which), ClassObjectKind::Edge),
+                    o.final_edge(across),
+                ) else {
+                    continue;
+                };
+                let other_ends = (
+                    self.pv_live(self.edge_def_start_proto_vertex(other)?)?,
+                    self.pv_live(self.edge_def_end_proto_vertex(other)?)?,
+                );
+                if (other_ends != ends && other_ends != (ends.1, ends.0))
+                    || !vertices(edge)?.is_some_and(|v| same_ends(v, (start, end)))
+                    || !brep.edge_is_connected_to_face(edge, face)?
+                {
+                    continue;
+                }
+                if taken == own_edge {
+                    return Ok(Some(MirrorDecision::One(edge)));
+                }
+                // An edge made in the face `own_edge` bounds, between its vertices. The
+                // imprint may have split that face, and `own_edge` lies on either part.
+                let Some((old_face, split_off)) = o.imprinted_face() else {
+                    continue;
+                };
+                let beside = match (vertices(own_edge)?, vertices(taken)?) {
+                    (Some(a), Some(b)) => same_ends(a, b),
+                    _ => false,
+                };
+                let bounds = brep.edge_is_connected_to_face(own_edge, old_face)?
+                    || match split_off {
+                        Some(f) => brep.edge_is_connected_to_face(own_edge, f)?,
+                        None => false,
+                    };
+                if beside && bounds {
+                    return Ok(Some(MirrorDecision::Two(edge)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// The body of [`ProtoTopologyManager::imprint_edge_definition`]; `edited` is set
     /// before the first B-rep edit.
     fn imprint_edge_definition_inner(
@@ -1688,10 +1821,19 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let mut old_f1 = None;
         let mut constructed_target = None;
 
+        // Not upstream (#32156): the mirror definition's decision, when it is imprinted,
+        // stands for this one too. After `Two`, `kept_apart` is the edge no search may take.
+        let mirror1 = self.mirror_decision(&*brep, ed, 1, (start_vtx1, end_vtx1))?;
+        let kept_apart1 = mirror1.and_then(MirrorDecision::kept_apart);
+
         // Not upstream (docs/booleans.md, "One edge or two"): an edge Brep1's face already
         // has between the two vertices that is proved to be the curve is this edge there.
-        let mut along_edge1 =
-            self.face_edge_proved_to_be(k, &*brep, ed, 1, start_vtx1, end_vtx1)?;
+        let mut along_edge1 = match mirror1 {
+            Some(MirrorDecision::One(edge)) => Some(edge),
+            _ => self
+                .face_edge_proved_to_be(k, &*brep, ed, 1, start_vtx1, end_vtx1)?
+                .filter(|&edge| kept_apart1 != Some(edge)),
+        };
 
         // Not upstream (#17098): a face that already has this curve as the edge another
         // definition between the same proto vertices is sourced on keeps that edge, when the
@@ -1703,15 +1845,17 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     .topology_tolerance(face)
                     .ok_or(dangling("face handle is unknown"))?;
                 let along_tol = max2(face_tol, d.raw_tolerance());
-                along_edge1 = self.sibling_edge_in_face(
-                    k,
-                    &*brep,
-                    ed,
-                    1,
-                    face,
-                    (start_vtx1, end_vtx1),
-                    along_tol,
-                )?;
+                along_edge1 = self
+                    .sibling_edge_in_face(
+                        k,
+                        &*brep,
+                        ed,
+                        1,
+                        face,
+                        (start_vtx1, end_vtx1),
+                        along_tol,
+                    )?
+                    .filter(|&edge| kept_apart1 != Some(edge));
             }
         }
         let d = self.ed_ref(ed)?;
@@ -1760,6 +1904,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 }
             }
             self.ed_mut(ed)?.set_final_edge(1, new_e1);
+            self.ed_mut(ed)?.set_imprinted_face(face, new_f1);
             if type2 == PointClassType::Edge {
                 if let Some(target) = new_e1 {
                     constructed_target = Some((1, target));
@@ -1784,12 +1929,21 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // control-point bound (`along_face_edge`), whose edge then carries the bound it
         // proved, as the edge it stands for would have (`this_tol` below): relating it to
         // Brep1's edge only raises both to the larger of their own tolerances.
-        let mut along_edge2 = self
-            .face_edge_proved_to_be(k, &*brep, ed, 2, start_vtx2, end_vtx2)?
-            .map(|edge| (edge, None));
+        //
+        // Not upstream (#32156): the mirror definition's decision first, as in Brep1.
+        let mirror2 = self.mirror_decision(&*brep, ed, 2, (start_vtx2, end_vtx2))?;
+        let kept_apart2 = mirror2.and_then(MirrorDecision::kept_apart);
+        let mut along_edge2 = match mirror2 {
+            Some(MirrorDecision::One(edge)) => Some(edge),
+            _ => self
+                .face_edge_proved_to_be(k, &*brep, ed, 2, start_vtx2, end_vtx2)?
+                .filter(|&edge| kept_apart2 != Some(edge)),
+        }
+        .map(|edge| (edge, None));
         if along_edge2.is_none() && type2 == PointClassType::Face && start_vtx2 != end_vtx2 {
             along_edge2 = self
                 .along_face_edge(k, brep, ed, start_vtx2, end_vtx2)?
+                .filter(|&(edge, _)| kept_apart2 != Some(edge))
                 .map(|(edge, bound)| (edge, Some(bound)));
         }
 
@@ -1812,6 +1966,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         (start_vtx2, end_vtx2),
                         along_tol,
                     )?
+                    .filter(|&edge| kept_apart2 != Some(edge))
                     .map(|edge| (edge, None));
             }
         }
@@ -1870,6 +2025,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 }
             };
             self.ed_mut(ed)?.set_final_edge(2, new_e2);
+            self.ed_mut(ed)?.set_imprinted_face(old_f2, new_f2);
             if type1 == PointClassType::Edge {
                 if let Some(target) = new_e2 {
                     constructed_target = Some((2, target));
