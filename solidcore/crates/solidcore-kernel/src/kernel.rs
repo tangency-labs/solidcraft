@@ -2278,7 +2278,7 @@ pub struct Kernel {
     pub fixes: UpstreamFixes,
     /// Not upstream: whether an offset trims a folded face instead of refusing it, set for
     /// the one attempt that does ([`Kernel::set_fold_trimming`]; off by default).
-    fold_trimming: bool,
+    pub fold_trimming: bool,
     /// Optional cooperative cancellation token polled at outer solver, trace, cache,
     /// stitch, heal, integration, fillet, and boolean loops (`None` by default).
     ///
