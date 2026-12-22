@@ -209,6 +209,7 @@ impl Tolerance {
 }
 
 /// How a railed loft is built.
+#[allow(clippy::struct_excessive_bools)] // independent settings, not exclusive states
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RailLoftOptions {
     /// How the rails size a station.
