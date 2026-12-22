@@ -1128,6 +1128,23 @@ fn a_curve_through_points_unevenly_apart_stays_on_them_and_runs_one_way() {
     assert_eq!(super::curve_through(&twice).len(), 17);
 }
 
+/// A curve through points h = 1 mm apart on a circle of r = 6 mm keeps to it as near as a cubic
+/// spline can, h⁴ / (384 r³) = 1.2e-5 mm, at its ends too, and whichever way its places run. Its ends
+/// read through three points were 1.2e-4 mm off.
+#[test]
+fn a_curve_through_points_keeps_to_them_as_well_at_its_ends() {
+    let points: Vec<(f64, Vec2)> = (0..10).map(f64::from).map(|at| (at, Vec2::new((at / 6.0).det_cos(), (at / 6.0).det_sin()) * 6.0)).collect();
+    let falling: Vec<(f64, Vec2)> = points.iter().map(|(at, p)| (-at, *p)).collect();
+    for points in [points, falling] {
+        for seg in super::curve_through(&points) {
+            for k in 0..=40 {
+                let off = seg.point_at(f64::from(k) / 40.0).length() - 6.0;
+                assert!(off.abs() < 1.5e-5, "{off}");
+            }
+        }
+    }
+}
+
 /// The sheet's rule is bounded as the rule's own check bounds it: a thickness of more than 0, and
 /// a K-factor from 0 to 1. Past that a bend's zone, as wide as angle x (R + K x T), is no number
 /// wide (a NaN thickness or K: the bracket's would be π/2 x (2 + NaN)), its neutral surface lies

@@ -1353,17 +1353,16 @@ pub fn curve_through(points: &[(f64, Vec2)]) -> Vec<Seg2> {
         }
     }
     kept.push((last, b));
+    // Its places as lengths on from its start, whichever way they were given.
+    for (at, _) in &mut kept {
+        *at = (*at - first).abs();
+    }
+    // Its way at each end through the five points there, as near as the spline between them is.
+    let start = first_way(kept.iter().take(5));
+    let end = first_way(kept.iter().rev().take(5));
     let (places, kept): (Vec<f64>, Vec<Vec2>) = kept.into_iter().unzip();
-    let spans: Vec<f64> = places.iter().zip(places.iter().skip(1)).map(|(p, q)| (q - p).abs()).collect();
-    // Its way at an end to second order: the parabola's through the three points there. Two points
-    // have no third.
-    let ways: Vec<(Vec2, f64)> = kept.iter().zip(kept.iter().skip(1)).zip(&spans).map(|((p, q), h)| ((*q - *p) * (1.0 / h), *h)).collect();
-    let end_way = |first: Option<&(Vec2, f64)>, next: Option<&(Vec2, f64)>| match (first, next) {
-        (Some((w, h)), Some((w1, h1))) => *w + (*w - *w1) * (h / (h + h1)),
-        (first, _) => first.map_or(d, |(w, _)| *w),
-    };
-    let (mut on, mut back) = (ways.iter(), ways.iter().rev());
-    let rates = clamped_rates(&kept, &spans, end_way(on.next(), on.next()), end_way(back.next(), back.next()));
+    let spans: Vec<f64> = places.iter().zip(places.iter().skip(1)).map(|(p, q)| q - p).collect();
+    let rates = clamped_rates(&kept, &spans, start, end);
     kept.windows(2)
         .zip(rates.windows(2))
         .zip(&spans)
@@ -1372,6 +1371,22 @@ pub fn curve_through(points: &[(f64, Vec2)]) -> Vec<Seg2> {
             _ => None,
         })
         .collect()
+}
+
+/// How fast, and which way, the polynomial through `points` (each with its place) goes at the first:
+/// Newton's divided differences, each by how far the first is from the points already in it.
+fn first_way<'a>(points: impl Iterator<Item = &'a (f64, Vec2)>) -> Vec2 {
+    let (places, mut apart): (Vec<f64>, Vec<Vec2>) = points.copied().unzip();
+    let (mut way, mut by) = (Vec2::ZERO, 1.0);
+    for k in 1..places.len() {
+        let ends = places.iter().zip(places.iter().skip(k));
+        apart = apart.iter().zip(apart.iter().skip(1)).zip(ends).map(|((p, q), (a, b))| (*q - *p) * (1.0 / (b - a))).collect();
+        if let (Some(d), Some(first), Some(last)) = (apart.first(), places.first(), places.get(k)) {
+            way += *d * by;
+            by *= first - last;
+        }
+    }
+    way
 }
 
 /// The bend's zone, and what each panel loses to it.
