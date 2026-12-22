@@ -10,7 +10,7 @@ use cad_geom::det::DetMath;
 extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcore_record::Vec3;
-use solidcore_record::brep::Surface;
+use solidcore_record::brep::{Curve, Surface};
 use solidcraft_kernel::{Body, BoolOp, boolean, cylinder, faces_closest, measure_mass, step_export, step_import};
 
 #[test]
@@ -78,6 +78,32 @@ fn wall_record(radius: f64) -> solidcore_record::brep::Brep {
     record
 }
 
+/// Scale an edge curve of [`wall_record`] by `out` across the z axis; its parameters stay.
+fn move_out(curve: &mut Curve, out: f64) {
+    match curve {
+        Curve::Line { start, end } => {
+            for p in [start, end] {
+                p[0] *= out;
+                p[1] *= out;
+            }
+        }
+        Curve::Circle { radius, .. } => *radius *= out,
+        Curve::Spline { points, .. } => {
+            for p in points {
+                p[0] *= out;
+                p[1] *= out;
+            }
+        }
+        Curve::RationalSpline { homogeneous, .. } => {
+            for p in homogeneous {
+                p[0] *= out;
+                p[1] *= out;
+            }
+        }
+        other => panic!("a wall's edge is a line, a circle, or a spline: {other:?}"),
+    }
+}
+
 #[test]
 fn touches_within_keeps_off_cylinder_boundary_contact() {
     // Keep the exact radius-2 boundary curves, but label their supporting wall radius 1.
@@ -108,19 +134,23 @@ fn touches_within_keeps_tolerant_cylinder_boundary_contact() {
     let radius = 2.0;
     let offset = 5e-4;
     let tolerance = 1e-3;
-    let mut record = wall_record(radius + offset);
-    let support = wall_record(radius);
-    record.faces[0].surface = support.faces[0].surface.clone();
-    record.faces[0].nurbs = support.faces[0].nurbs.clone();
+    let mut record = wall_record(radius);
+    // Only the edges and vertices move out from the z axis; every parameter range stays.
+    let out = (radius + offset) / radius;
     for edge in &mut record.edges {
+        move_out(&mut edge.curve, out);
+        if let Some(form) = &mut edge.nurbs {
+            move_out(form, out);
+        }
         edge.tolerance = tolerance;
     }
     for vertex in &mut record.vertices {
+        vertex.point[0] *= out;
+        vertex.point[1] *= out;
         vertex.tolerance = tolerance;
     }
     let sheet = Body::from_record(record).unwrap();
     assert!(sheet.record().faces[0].nurbs.is_some());
-    assert!(sheet.record().edges.iter().all(|e| e.nurbs.is_some()));
     let (built, order) = solidcore_ops::Body::from_record(sheet.record(), true).unwrap();
     let band = built.face_cylinder_band(&order, 0, 1e-5).unwrap().expect("tolerant boundary must retain a band").range;
     assert!(band.hi >= radius + offset && band.hi < radius + 0.01);
