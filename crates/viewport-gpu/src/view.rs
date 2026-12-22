@@ -3767,6 +3767,8 @@ struct Cut {
     /// lies on the cut face draws over it: depth only, as `fill` drew its colour (#6728), from
     /// the same closed bodies.
     cap: wgpu::RenderPipeline,
+    /// When different bodies can have different cuts, preserve nearer caps from earlier passes.
+    ranked_cap: wgpu::RenderPipeline,
     /// Elsewhere, the faces as they are drawn without a section, pushed back by
     /// `FACE_BIAS` so their edges draw over them (#1434); a back face there is an open body's
     /// inside, lit, not hatched.
@@ -4859,8 +4861,9 @@ impl Renderer {
                 stencil: inside,
                 ..count.clone()
             };
-            // A later plane must not move the depth of an earlier, nearer cap behind it.
-            let cap = fill.clone();
+            // A shared cut must replace the wall depth from `fill` even where the pushed
+            // cap is just behind it. Keeping the wall depth there hides the cut outline.
+            let cap = wgpu::DepthStencilState { depth_compare: Some(Always), ..fill.clone() };
             let outside = stencil(face(GreaterEqual, Keep), face(GreaterEqual, Keep), 0);
             let rest = pushed(wgpu::CompareFunction::Less, true, FACE_BIAS).map(|d| wgpu::DepthStencilState { stencil: outside, ..d });
             (count, fill, rest, cap)
@@ -4879,13 +4882,15 @@ impl Renderer {
         // one drawn paint the cut, other bodies behind it included (their colours and outlines
         // showed through it, #6328).
         let cap = |source: TriSource| {
-            cut_states.as_ref().map(|(_, _, _, cap)| {
-                solid_writes("sc_tris_cap", "fs_solid_cut", Some(wgpu::Face::Front), Some(cap.clone()), source, false, &cut_layout)
+            cut_states.as_ref().map(|(_, fill, _, cap)| {
+                let pipeline = |label, state| solid_writes(label, "fs_solid_cut", Some(wgpu::Face::Front), Some(state), source, false, &cut_layout);
+                (pipeline("sc_tris_cap", cap.clone()), pipeline("sc_tris_ranked_cap", fill.clone()))
             })
         };
         type Marks = (wgpu::RenderPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline);
-        let cut =
-            |marks: Option<Marks>, cap: Option<wgpu::RenderPipeline>| marks.zip(cap).map(|((count, fill, rest), cap)| Cut { count, fill, cap, rest });
+        let cut = |marks: Option<Marks>, caps: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>| {
+            marks.zip(caps).map(|((count, fill, rest), (cap, ranked_cap))| Cut { count, fill, cap, ranked_cap, rest })
+        };
         let access_bind = access_texture(device, None, &access_bgl, 1, &[]);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sc_image"),
@@ -6437,7 +6442,8 @@ impl Renderer {
                 let scoped =
                     [Some(m), Some(pv), moving].into_iter().flatten().any(|b| b.palette.as_ref().is_some_and(|p| !p.palette.clip_skip.is_empty()));
                 let planes = cb.clip.iter().filter(|c| c[..3].iter().any(|v| *v != 0.0)).count();
-                let ranks = if scoped && planes > 1 { 1..=planes } else { 0..=0 };
+                let ranked = scoped && planes > 1;
+                let ranks = if ranked { 1..=planes } else { 0..=0 };
                 pass.set_stencil_reference(STENCIL_BASE);
                 for rank in ranks.filter_map(|k| res.section_passes.get(k)) {
                     pass.set_pipeline(base);
@@ -6446,7 +6452,7 @@ impl Renderer {
                     pass.set_bind_group(1, rank, &[]);
                     all(pass, |c| &c.count, true);
                     all(pass, |c| &c.fill, true);
-                    all(pass, |c| &c.cap, true);
+                    all(pass, if ranked { |c| &c.ranked_cap } else { |c| &c.cap }, true);
                 }
                 // With a shared cut the cap is always foremost. With a scope, an uncut
                 // body can lie in front of it. Let depth settle that even on cap pixels.

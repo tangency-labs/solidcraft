@@ -1098,6 +1098,66 @@ mod tests {
         scene.palette.get(crate::view::PaletteIndex(index))
     }
 
+    /// Viewed obliquely, the far block is visible just beyond the nearer block's cut edge.
+    /// Keeping a nearer wall's depth instead of the pushed cap broke that edge into dashes.
+    #[test]
+    fn ordinary_section_keeps_the_cut_outline_continuous() {
+        let capturer = match Capturer::headless(crate::test_env::policy()) {
+            Ok(capturer) => capturer,
+            Err(error @ GpuError::NoAdapter(_)) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("{error}"),
+        };
+        let block = |left, right| {
+            let mut mesh = Mesh::default();
+            for x in [left, right] {
+                for (y, z) in [(-8., 0.), (8., 0.), (8., 40.), (-8., 40.)] {
+                    mesh.positions.push(Vec3::new(x, y, z));
+                }
+            }
+            for [a, b, c, d] in [[0, 3, 2, 1], [4, 5, 6, 7], [0, 4, 7, 3], [1, 2, 6, 5], [0, 1, 5, 4], [3, 7, 6, 2]] {
+                mesh.triangles.extend([[a, b, c], [a, c, d]]);
+            }
+            SceneMesh::solid(Arc::new(mesh), Rgb(110, 150, 200))
+        };
+        let near = block(-8., 8.);
+        // The engine nudges the outline to the kept side so it survives clipping.
+        let nudge = 1e-4 * (1.0 + Vec3::new(16., 16., 40.).len());
+        let edge = |z| Vec3::new(-8., -nudge, z);
+        let scene = Scene {
+            meshes: vec![near, block(-20., -10.)],
+            lines: vec![solidcraft_viewport::SceneLine {
+                points: vec![edge(0.), edge(40.)],
+                color: Rgb(255, 0, 0),
+                width: 1.6,
+                alpha: 1.0,
+                on_top: false,
+                motion_slot: 0,
+            }],
+            clip: vec![(Vec3::Y, 0.)],
+            radius: 46.,
+            supersample: Some(1),
+            ..Default::default()
+        };
+        let cam = Camera { target: Vec3::new(0., 0., 18.), yaw: -1.8, pitch: 0.5, distance: 110., ..Default::default() };
+        let pixels = capturer.rgba(&scene, &cam, 1200, 900).unwrap();
+        // Ignore the endpoints. Look for red ink in each row, allowing for antialiasing.
+        let at = |z| cam.to_screen(edge(z), 1200., 900., scene.radius).unwrap();
+        let (x, top, _) = at(39.);
+        let (_, bottom, _) = at(1.);
+        let rows = top.ceil() as usize..bottom.floor() as usize;
+        let x = x.floor() as usize;
+        let drawn = rows
+            .clone()
+            .filter(|&y| {
+                (x - 1..=x + 1).any(|col| {
+                    let i = (y * 1200 + col) * 4;
+                    pixels[i].saturating_sub(pixels[i + 2]) > 120
+                })
+            })
+            .count();
+        assert!(drawn * 100 > rows.len() * 95, "cut outline visible in {drawn} of {} rows", rows.len());
+    }
+
     #[test]
     fn scoped_sections_separate_identical_mesh_and_edge_colours() {
         let color = Rgb(100, 110, 120);

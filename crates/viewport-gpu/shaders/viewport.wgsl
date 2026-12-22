@@ -370,7 +370,7 @@ fn fs_solid_cut_flat(i: FOut, @builtin(front_facing) front: bool) -> CutOut {
     let t = flat_fragment(i, front);
     var o: CutOut;
     let span = kept_span(t.wp, t.h >> 25u);
-    o.depth = pushed(cap_depth(t.wp, t.pos.z, span));
+    o.depth = pushed(cap_depth(t.pos.z, span));
     if (!past_entry(t.wp, span)) { discard; }
     o.c = vec4<f32>(0.0);
     return o;
@@ -468,7 +468,7 @@ fn fs_solid_cut(i: TOut, @builtin(front_facing) front: bool) -> CutOut {
     var o: CutOut;
     // Derivatives (in `pushed`) first, before the discard.
     let span = kept_span(i.wp, i.h >> 25u);
-    o.depth = pushed(cap_depth(i.wp, i.pos.z, span));
+    o.depth = pushed(cap_depth(i.pos.z, span));
     if (!past_entry(i.wp, span)) { discard; }
     o.c = vec4<f32>(0.0);
     return o;
@@ -484,22 +484,30 @@ fn pushed(z: f32) -> f32 {
     return clamp(z - select(-push, push, reversed()), 0.0, 1.0);
 }
 
-/// Measure crossings from the same point on the ray at both walls of a body. In
-/// orthographic views use its point closest to the world origin, in perspective the eye.
+/// Only ranked cuts need a common origin for crossings on different walls. For an
+/// ordinary cut, measure from the wall itself so rounding the cap depth cannot hide
+/// its outline. In perspective the eye is then at t = -1.
 struct SectionRay {
     origin: vec3<f32>,
     dir: vec3<f32>,
+    ranked: bool,
 };
 
-fn view_ray(wp: vec3<f32>) -> SectionRay {
-    if (u.eye.w > 0.5) { return SectionRay(u.eye.xyz, normalize(wp - u.eye.xyz)); }
+fn view_ray(wp: vec3<f32>, ranked: bool) -> SectionRay {
+    if (!ranked) {
+        return SectionRay(wp, select(-u.back.xyz, wp - u.eye.xyz, u.eye.w > 0.5), false);
+    }
+    if (u.eye.w > 0.5) { return SectionRay(u.eye.xyz, normalize(wp - u.eye.xyz), true); }
     let dir = -u.back.xyz;
-    return SectionRay(wp - dot(wp, dir) * dir, dir);
+    return SectionRay(wp - dot(wp, dir) * dir, dir, true);
 }
 
-/// Take the rounding allowance at the crossing itself, so the two walls count it
-/// in the same pass even when two planes meet near the pixel.
+/// Ordinary cuts use the wall's clipping allowance. Ranked cuts need the allowance
+/// at the crossing so both walls count it in the same pass where two planes meet.
 fn crossing(ray: SectionRay, c: vec4<f32>, dn: f32) -> f32 {
+    if (!ray.ranked) {
+        return (c.w + clip_slack(ray.origin, c) - dot(c.xyz, ray.origin)) / dn;
+    }
     let t = (c.w - dot(c.xyz, ray.origin)) / dn;
     return t + clip_slack(ray.origin + ray.dir * t, c) / dn;
 }
@@ -507,21 +515,21 @@ fn crossing(ray: SectionRay, c: vec4<f32>, dn: f32) -> f32 {
 /// The stretch `lo < t < hi` of the view ray `origin + dir * t` the section keeps (inside
 /// every plane), and the plane `k` it comes in through (6: none).
 struct Span {
+    ray: SectionRay,
     lo: f32,
     hi: f32,
     k: u32,
 };
 
-fn kept_span(wp: vec3<f32>, skip: u32) -> Span {
-    let ray = view_ray(wp);
-    var s = Span(-1e30, 1e30, 6u);
+fn ray_span(ray: SectionRay, skip: u32) -> Span {
+    var s = Span(ray, -1e30, 1e30, 6u);
     for (var k = 0u; k < 6u; k++) {
         if ((skip & (1u << k)) != 0u) { continue; }
         let c = u.clip[k];
         if (length(c.xyz) < 0.5) { continue; }
         let dn = dot(c.xyz, ray.dir);
         if (abs(dn) < 1e-9) {
-            if (dot(c.xyz, ray.origin) > c.w + clip_slack(ray.origin, c)) { return Span(1e30, -1e30, 6u); }
+            if (dot(c.xyz, ray.origin) > c.w + clip_slack(ray.origin, c)) { return Span(ray, 1e30, -1e30, 6u); }
             continue;
         }
         let t = crossing(ray, c, dn);
@@ -539,10 +547,18 @@ fn kept_span(wp: vec3<f32>, skip: u32) -> Span {
 /// Which plane is nearest can vary across the screen, so rank it on the view ray itself.
 @group(1) @binding(4) var<uniform> section_rank: u32;
 
+fn kept_span(wp: vec3<f32>, skip: u32) -> Span {
+    return ray_span(view_ray(wp, section_rank != 0u), skip);
+}
+
+fn past_wall_entry(s: Span) -> bool {
+    return s.k < 6u && s.lo < 0.0 && s.lo < s.hi && (u.eye.w < 0.5 || s.lo > -1.0);
+}
+
 fn past_entry(wp: vec3<f32>, s: Span) -> bool {
-    let ray = view_ray(wp);
+    let ray = s.ray;
+    if (!ray.ranked) { return past_wall_entry(s); }
     if (!(s.k < 6u && s.lo < dot(wp - ray.origin, ray.dir) && s.lo < s.hi && (u.eye.w < 0.5 || s.lo > 0.0))) { return false; }
-    if (section_rank == 0u) { return true; }
     var rank = 1u;
     for (var k = 0u; k < 6u; k++) {
         if (k == s.k) { continue; }
@@ -557,11 +573,10 @@ fn past_entry(wp: vec3<f32>, s: Span) -> bool {
     return rank == section_rank;
 }
 
-/// Depth of the cut on the view ray through `wp` (a far wall seen through the cut), never
-/// behind the wall itself (`z`): where the ray comes into what the section keeps.
-fn cap_depth(wp: vec3<f32>, z: f32, s: Span) -> f32 {
-    if (s.k >= 6u) { return z; }
-    let ray = view_ray(wp);
+/// Depth where the view ray enters the cut, never behind the wall itself (`z`).
+fn cap_depth(z: f32, s: Span) -> f32 {
+    let ray = s.ray;
+    if (s.k >= 6u || (!ray.ranked && !past_wall_entry(s))) { return z; }
     let c = u.vp * vec4<f32>(ray.origin + ray.dir * s.lo, 1.0);
     if (c.w <= 0.0) { return z; }
     if (reversed()) { return clamp(c.z / c.w, z, 1.0); }
@@ -572,10 +587,10 @@ fn cap_depth(wp: vec3<f32>, z: f32, s: Span) -> f32 {
 /// so it reads as a cut, hatched at the angle of the plane it lies on; by part, toward the body's
 /// own hatch colour, a turned part's stripes a quarter turn round. With the hatch off (`u.cap.a`
 /// 0), plain in the body's own colour.
-fn cap_color(i: TOut) -> vec4<f32> {
+fn cap_color(i: TOut, plane: u32) -> vec4<f32> {
     if (u.cap.a < 0.5) { return out_color(vec4<f32>(i.c.rgb, 1.0)); }
     var tint = u.cap.rgb;
-    var s = u.plane_hatch[min(kept_span(i.wp, i.h >> 25u).k, 5u)].xy;
+    var s = u.plane_hatch[min(plane, 5u)].xy;
     if ((i.h & 255u) > 0u) {
         let k = (i.h & 255u) - 1u;
         tint = u.hatch[min(k >> 1u, 2u)].rgb;
@@ -607,15 +622,17 @@ fn fs_section_count_flat(i: FOut) -> @location(0) vec4<f32> {
 /// wall.
 @fragment
 fn fs_section_fill(i: TOut) -> @location(0) vec4<f32> {
-    if (!past_entry(i.wp, kept_span(i.wp, i.h >> 25u))) { discard; }
-    return cap_color(i);
+    let span = kept_span(i.wp, i.h >> 25u);
+    if (!past_entry(i.wp, span)) { discard; }
+    return cap_color(i, span.k);
 }
 
 @fragment
 fn fs_section_fill_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let t = flat_fragment(i, front);
-    if (!past_entry(t.wp, kept_span(t.wp, t.h >> 25u))) { discard; }
-    return cap_color(t);
+    let span = kept_span(t.wp, t.h >> 25u);
+    if (!past_entry(t.wp, span)) { discard; }
+    return cap_color(t, span.k);
 }
 
 fn solid(i: TOut, front: bool) -> vec4<f32> {
@@ -641,7 +658,10 @@ fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
 
 /// `solid` past its cut: `k`, `ndv` and `fw` its derivatives, taken before.
 fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
-    if (!front && body_sectioned(i.h >> 25u)) { return cap_color(i); }
+    if (!front && body_sectioned(i.h >> 25u)) {
+        // Open back faces are drawn outside the ranked passes.
+        return cap_color(i, ray_span(view_ray(i.wp, false), i.h >> 25u).k);
+    }
     // Under surface analysis a selected face shows the selection tint (the one-body highlight's
     // own pass draws it over the analysis); with every shown body selected, every face does.
     if (u.ana.x > 0.5 && length(i.n) > 0.5 && u.sel.w < 0.5) {
