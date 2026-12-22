@@ -590,7 +590,7 @@ fn closed_chain_line_keeps_last_edge_parameter_at_seam() {
     let (_, d_end) = single.nearest_with_distance(q_end);
     assert!(d_end.is_some_and(|d| (d - 0.25 * seam_gap).abs() < 1e-9), "expected ~0.25 * {seam_gap}, got {d_end:?}");
 }
-  
+
 #[test]
 fn support_station_does_not_permanently_shrink_walk_step() {
     let cyl = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
