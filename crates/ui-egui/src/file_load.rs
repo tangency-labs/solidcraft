@@ -3148,6 +3148,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                             }
                         } else if let Some(summary) = crate::timeline::import_warning_status(app, &made.result) {
                             app.set_status(summary, false);
+                            crate::timeline::offer_rebuilt(app, &made.result);
                             if let Some(text) = left_out {
                                 crate::print_face_ui::say_left_out(app, text, false);
                             }

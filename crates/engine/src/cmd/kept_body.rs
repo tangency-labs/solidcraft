@@ -1,0 +1,288 @@
+//! A body kept as it was saved ([`super::open_saved_model`]) hides what the features before it
+//! build: a Remove feature takes the rebuilt body away and a base feature brings the saved one in,
+//! so an edit of an earlier feature succeeds and the body shown stays as it was. This module finds
+//! such bodies in a design (just opened, or saved with them and opened again), tells when an edit
+//! changed a body that is hidden that way, and switches to the rebuilt body
+//! (`timeline.use_rebuilt`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Value, json};
+use solidcraft_doc::{Document, FeatureKind, ModelBody};
+
+use super::CommandSpec;
+use super::open_saved_model::{difference, same_faces};
+use crate::params::bad;
+use crate::schema::edit::{TimelineUseRebuiltParams, TimelineUseRebuiltResult};
+use crate::schema::{TypedContract, output_schema_for};
+use crate::{Result, Session};
+
+const CMD: &str = "timeline.use_rebuilt";
+const CONTRACT: TypedContract<TimelineUseRebuiltParams> = TypedContract::new();
+
+pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Use Rebuilt Body", crate::checked!("timeline.use_rebuilt", use_rebuilt))
+    .icon("compute")
+    .enabled(super::not_in_sketch)
+    .contract(&CONTRACT)
+    .output(output_schema_for::<TimelineUseRebuiltResult>)
+    .params(
+        "bodies?: [names of bodies kept as they were saved] (default: every one) → bodies: the bodies shown as rebuilt now; deleted: the features that kept them as saved, by id; failing?: [{feature, error}] (later features that worked and now fail). When a design opens and a body comes out differently from the saved one, the saved one is kept by two features (Remove <body>, <body> Saved Model), and edits of earlier features do not show in it. This deletes the two, in one undo step",
+    )];
+
+/// A body kept as it was saved, in a design's history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptBody {
+    /// The base feature that brings the saved body in.
+    pub base: u64,
+    /// The Remove feature that takes the rebuilt body away; `None` when the design no longer
+    /// built the body, so there is no rebuilt one to use.
+    pub remove: Option<u64>,
+    /// The body's name now.
+    pub body: String,
+    /// The rebuilt body's name in the features before.
+    pub rebuilt: String,
+}
+
+/// The bodies `doc` keeps as they were saved, in history order, suppressed features left out. Known
+/// by how [`super::open_saved_model`] adds them, since designs saved by earlier versions hold them
+/// with no other mark: a base feature called `<body> Saved Model`, or one that was renamed and still
+/// follows its `Remove <body>`.
+pub fn kept_as_saved(doc: &Document) -> Vec<KeptBody> {
+    let mut out = Vec::new();
+    for (i, f) in doc.features.iter().enumerate() {
+        let FeatureKind::Import { file, step, components, records, body_index: None, .. } = &f.kind else { continue };
+        let [body] = f.body_names.as_slice() else { continue };
+        if f.suppressed || !components.is_empty() || (records.is_none() && step.is_empty()) {
+            continue;
+        }
+        let called = f.name.strip_prefix(file.as_str()).is_some_and(|rest| rest.starts_with(" Saved Model"));
+        // What the feature at `at` removes of this body; its pieces are listed with it.
+        let removed = |at: usize| {
+            let g = doc.features.get(at).filter(|g| !g.suppressed)?;
+            let FeatureKind::Remove { bodies, .. } = &g.kind else { return None };
+            let name = bodies.iter().map(|b| b.0.as_str()).find(|b| b == body).or_else(|| bodies.iter().map(|b| b.0.as_str()).find(|b| b == file))?;
+            Some((g.id, name.to_string(), g.name.strip_prefix("Remove ").is_some_and(|rest| rest.starts_with(file.as_str()))))
+        };
+        let remove = i.checked_sub(1).and_then(removed).filter(|(_, _, named)| called || *named);
+        // `body.remove_history` adds the same two features and calls the base `<body> Base`.
+        if !called && (remove.is_none() || f.name.strip_prefix(file.as_str()).is_some_and(|rest| rest.starts_with(" Base"))) {
+            continue;
+        }
+        let (remove, rebuilt) = remove.map_or_else(|| (None, file.clone()), |(id, name, _)| (Some(id), name));
+        out.push(KeptBody { base: f.id, remove, body: body.clone(), rebuilt });
+    }
+    out
+}
+
+/// What the features before a kept body built when it was last looked at.
+#[derive(Clone, Debug)]
+struct Hidden {
+    /// The digest of every feature before it.
+    inputs: u64,
+    /// The rebuilt body; `None` when they build none.
+    body: Option<ModelBody>,
+    /// The body is what they build, not a stand-in for a result the file left out.
+    known: bool,
+}
+
+/// What a session last saw behind each kept body, and the bodies an edit changed there unseen.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Watch {
+    hidden: BTreeMap<u64, Hidden>,
+    traversals: u64,
+    ignored: Vec<String>,
+}
+
+impl Session {
+    /// The bodies this design keeps as they were saved ([`kept_as_saved`]).
+    pub fn kept_as_saved(&self) -> Vec<KeptBody> {
+        kept_as_saved(&self.doc)
+    }
+
+    /// The bodies kept as saved that an edit since the last call should have changed and did not,
+    /// for the window to say so.
+    pub fn take_ignored_edits(&mut self) -> Vec<String> {
+        self.watch_kept_bodies(false);
+        std::mem::take(&mut self.kept_watch.ignored)
+    }
+
+    /// Look behind the kept bodies, and return those whose rebuilt body changed since the last
+    /// look: an edit that the body shown ignores. Undo, redo and a restored checkpoint (`quiet`)
+    /// bring back what the user had, so they change nothing unseen. A design that is not evaluated,
+    /// or not up to the kept body (its history rolled back, a sketch being edited), is looked at
+    /// once it is.
+    pub(crate) fn watch_kept_bodies(&mut self, quiet: bool) -> Vec<String> {
+        if self.provisional || self.live_links.is_some() || self.model.is_stale() {
+            return Vec::new();
+        }
+        let kept = kept_as_saved(&self.doc);
+        if kept.is_empty() {
+            self.kept_watch.hidden.clear();
+            self.kept_watch.ignored.clear();
+            return Vec::new();
+        }
+        let quiet = quiet || self.kept_watch.traversals != self.history_traversals;
+        self.kept_watch.traversals = self.history_traversals;
+        self.kept_watch.hidden.retain(|base, _| kept.iter().any(|k| k.base == *base));
+        self.kept_watch.ignored.retain(|body| kept.iter().any(|k| k.body == *body));
+        let mut changed = Vec::new();
+        for k in kept {
+            // With no rebuilt body to use, there is nothing to switch to.
+            let Some(remove) = k.remove else { continue };
+            if self.model.result(k.base).is_none_or(|r| r.skipped || r.stale) {
+                continue;
+            }
+            let Some(at) = self.model.results.iter().position(|r| r.id == remove) else { continue };
+            let earlier = self.model.results.get(..at).unwrap_or_default();
+            let Some(inputs) = earlier.last().map(solidcraft_doc::FeatureResult::fingerprint) else { continue };
+            if self.kept_watch.hidden.get(&k.base).is_some_and(|seen| seen.inputs == inputs && seen.known) {
+                continue;
+            }
+            let state = self.model.state_before(remove);
+            let known = !earlier.iter().rev().find(|r| !r.skipped).is_some_and(|r| r.is_unkept());
+            let now = Hidden { inputs, body: state.body(&k.rebuilt).cloned(), known };
+            let Some(seen) = self.kept_watch.hidden.insert(k.base, now.clone()) else { continue };
+            if quiet || seen.inputs == inputs {
+                continue;
+            }
+            let same = seen.known
+                && now.known
+                && match (&seen.body, &now.body) {
+                    (Some(a), b) => difference(a, b.as_ref()).is_none(),
+                    (None, b) => b.is_none(),
+                };
+            if !same {
+                changed.push(k.body);
+            }
+        }
+        for body in &changed {
+            if !self.kept_watch.ignored.contains(body) {
+                self.kept_watch.ignored.push(body.clone());
+            }
+        }
+        changed
+    }
+}
+
+/// Say in the reply of command `id` that `bodies` did not take its change: with the warnings it has.
+pub(crate) fn warn(id: &str, reply: &mut Value, doc: &Document, bodies: &[String]) {
+    let Some(out) = reply.as_object_mut() else { return };
+    let kept = kept_as_saved(doc);
+    let warnings = out.entry("warnings").or_insert_with(|| json!([]));
+    let Some(warnings) = warnings.as_array_mut() else { return };
+    for body in bodies {
+        let text = format!(
+            "{body} is kept as it was saved, so this change to the features before it does not show in it; {CMD} {{\"bodies\": [{}]}} shows the rebuilt body instead",
+            json!(body)
+        );
+        // `parameters.change` lists its warnings by feature.
+        let base = kept.iter().find(|k| k.body == *body).and_then(|k| doc.feature(k.base));
+        warnings.push(match base.filter(|_| id == "parameters.change") {
+            Some(base) => json!({ "feature": base.name, "warning": text }),
+            None => json!(text),
+        });
+    }
+}
+
+/// `timeline.use_rebuilt`: delete the two features that keep a body as saved. What was built or put
+/// on the saved body's faces since (later features, joints, face appearances) moves to the same
+/// faces of the rebuilt body, where it has them.
+fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
+    let kept = s.kept_as_saved();
+    let chosen: Vec<KeptBody> = match p.get("bodies").filter(|v| !v.is_null()) {
+        None => kept.into_iter().filter(|k| k.remove.is_some()).collect(),
+        Some(names) => {
+            let names: Vec<&str> = names
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .and_then(|a| a.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+                .ok_or_else(|| bad(CMD, "`bodies` must be a list of body names"))?;
+            let mut chosen: Vec<KeptBody> = Vec::new();
+            for name in names {
+                let k = kept.iter().find(|k| k.body == name).ok_or_else(|| bad(CMD, format!("`{name}` is not a body kept as it was saved")))?;
+                if k.remove.is_none() {
+                    return Err(bad(CMD, format!("the features before it no longer build `{name}`, so there is no rebuilt body to use")));
+                }
+                if !chosen.contains(k) {
+                    chosen.push(k.clone());
+                }
+            }
+            chosen
+        }
+    };
+    if chosen.is_empty() {
+        return Err(bad(CMD, "no body of this design is kept as it was saved"));
+    }
+    let worked = super::working_features(s);
+    let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
+    s.pin_body_names();
+    let gone: BTreeSet<u64> = chosen.iter().flat_map(|k| [Some(k.base), k.remove]).flatten().collect();
+    let state = s.model.state();
+    let probe = std::cell::OnceCell::new();
+    let without = || {
+        let mut doc = (*s.doc).clone();
+        for f in doc.features.iter_mut().filter(|f| gone.contains(&f.id)) {
+            f.suppressed = true;
+        }
+        let mut model = s.model.clone();
+        model.evaluate(&doc);
+        model
+    };
+    let mut doc = (*s.doc).clone();
+    for k in &chosen {
+        let (Some(remove), Some(base)) = (k.remove, s.model.result(k.base)) else { continue };
+        let before = s.model.state_before(remove);
+        let (Some(saved), Some(rebuilt)) = (base.state.body(&k.body), before.body(&k.rebuilt)) else { continue };
+        let (old, new) = (solidcraft_doc::naming::face_names(saved), solidcraft_doc::naming::face_names(rebuilt));
+        let mut map: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for (i, j) in same_faces(&saved.body, &rebuilt.body).into_iter().enumerate() {
+            let (Some(old), Some(new)) = (old.get(i).filter(|n| !n.is_empty()), j.and_then(|j| new.get(j)).filter(|n| !n.is_empty())) else {
+                continue;
+            };
+            map.entry(old.clone()).and_modify(|previous| *previous = None).or_insert_with(|| Some(new.clone()));
+        }
+        map.retain(|_, new| new.is_some());
+        if map.is_empty() {
+            continue;
+        }
+        let renamed: BTreeMap<String, String> = map.iter().filter_map(|(old, new)| Some((old.clone(), new.clone()?))).collect();
+        // What it cannot move is what `failing` reports.
+        let _ = doc.rebind_frozen_faces_with(
+            &s.doc,
+            &k.body,
+            k.base,
+            &renamed,
+            &state,
+            solidcraft_doc::After::Later(&|| probe.get_or_init(without).state()),
+        );
+        super::remove_history::move_faces(&mut doc, k.base, &k.body, &map)?;
+    }
+    drop(probe);
+    let mut deleted = Vec::new();
+    for id in &gone {
+        if doc.feature(*id).is_some() {
+            deleted.extend(doc.delete_feature(*id)?);
+        }
+    }
+    s.set_doc(doc);
+    s.clear_selection();
+    s.refresh();
+    // A body renamed since keeps its name.
+    for k in chosen.iter().filter(|k| k.rebuilt != k.body) {
+        if s.model.state().body(&k.rebuilt).is_some() && s.model.state().body(&k.body).is_none() {
+            super::browser::rename_one(s, CMD, &k.rebuilt, &k.body, true)?;
+        }
+    }
+    s.refresh();
+    let failing = match &rolled_back {
+        Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
+        None => super::newly_failing_features(s, &worked),
+    };
+    let out = TimelineUseRebuiltResult {
+        bodies: chosen.into_iter().map(|k| k.body).collect(),
+        deleted,
+        failing: (!failing.is_empty()).then_some(failing),
+        param_warnings: Vec::new(),
+    };
+    serde_json::to_value(out).map_err(|e| bad(CMD, e.to_string()))
+}

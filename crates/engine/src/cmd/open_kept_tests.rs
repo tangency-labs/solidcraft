@@ -230,3 +230,143 @@ fn a_design_saved_with_a_hole_to_a_point_near_a_face_keeps_its_saved_hole_and_sa
     assert!((volumes(&window)[0].1 - kept).abs() < 1e-6, "kept as saved");
     crate::wait_for_kept_designs();
 }
+
+/// A 10 x 20 x 30 `Block` (`w` long) beside a 5 mm cube `Other`, saved by a build that made `Block`
+/// 40 tall: an open here keeps that one. Its path.
+fn block_saved_taller(dir: &std::path::Path) -> std::path::PathBuf {
+    let design = |height: u32| {
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "w", "expression": "10 mm"})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": "w", "width": 20, "height": height})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "Other", "length": 5, "width": 5, "height": 5, "center": [100, 0, 2.5], "operation": "new"}))
+            .unwrap();
+        s
+    };
+    let (this_build, older) = (design(30), design(40));
+    let mut saved = this_build.model.saved(&this_build.doc).unwrap();
+    saved.bodies = older.model.saved(&older.doc).unwrap().bodies;
+    // A build that makes other bodies of the same features numbers its results otherwise.
+    for feature in saved.records["features"].as_array_mut().unwrap() {
+        if let Some(tag) = feature.get_mut("results").and_then(Value::as_object_mut) {
+            for number in tag.values_mut() {
+                *number = json!(number.as_u64().unwrap() + 1);
+            }
+        }
+    }
+    with_stale_model(dir, "taller.sc", &this_build.doc, &saved)
+}
+
+fn volume(s: &Session, body: &str) -> f64 {
+    volumes(s).into_iter().find(|(name, _)| name == body).unwrap_or_else(|| panic!("no {body}")).1
+}
+
+fn warnings(reply: &Value) -> String {
+    reply["warnings"].as_array().map(|w| json!(w).to_string()).unwrap_or_default()
+}
+
+/// A body kept as it was saved ignores edits of the features before it, and an edit that it ignores
+/// says so: in the command's reply, and to the window. An edit that does not change what is behind
+/// it, an undo and a redo say nothing. `timeline.use_rebuilt` shows the rebuilt body with the edit,
+/// in one undo step.
+#[test]
+fn an_edit_a_kept_body_ignores_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    let reply = s.execute("doc.open", &json!({"path": block_saved_taller(dir.path())})).unwrap();
+    assert!(warnings(&reply).contains("edits of earlier features will not change it"), "{reply}");
+    assert!((volume(&s, "Block") - 8000.0).abs() < 1e-6, "kept as saved, 40 tall");
+    assert!(s.take_ignored_edits().is_empty(), "nothing edited yet");
+
+    // Another body's feature: nothing behind Block changes.
+    let other = s.doc.features.iter().find(|f| f.body_names == ["Other"]).unwrap().id;
+    let reply = s.execute("timeline.suppress", &json!({"feature": other, "suppressed": true})).unwrap();
+    assert!(!warnings(&reply).contains("Block") && s.take_ignored_edits().is_empty(), "{reply}");
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // `w` 10 → 12 mm: Block's features build 12 x 20 x 30, and the body shown stays.
+    let reply = s.execute("parameters.change", &json!({"name": "w", "expression": "12 mm"})).unwrap();
+    assert!((volume(&s, "Block") - 8000.0).abs() < 1e-6);
+    let warned = reply["warnings"].as_array().unwrap().iter().find(|w| w["feature"] == "Block Saved Model").unwrap_or_else(|| panic!("{reply}"));
+    assert!(warned["warning"].as_str().unwrap().contains("timeline.use_rebuilt"), "{reply}");
+    assert_eq!(s.take_ignored_edits(), ["Block"]);
+    assert!(s.take_ignored_edits().is_empty(), "said once");
+    for back in ["edit.undo", "edit.redo"] {
+        let reply = s.execute(back, &json!({})).unwrap();
+        assert!(reply.get("warnings").is_none() && s.take_ignored_edits().is_empty(), "{back}: {reply}");
+    }
+
+    let undo = s.undo.len();
+    let reply = s.execute("timeline.use_rebuilt", &json!({})).unwrap();
+    assert_eq!(reply["bodies"], json!(["Block"]));
+    assert!(reply.get("failing").is_none() && reply.get("warnings").is_none(), "{reply}");
+    assert!((volume(&s, "Block") - 12.0 * 20.0 * 30.0).abs() < 1e-6, "the rebuilt body, with the edit");
+    assert!((volume(&s, "Other") - 125.0).abs() < 1e-6);
+    assert_eq!(s.doc.features.len(), 2);
+    assert_eq!(s.undo.len(), undo + 1, "one undo step");
+    assert!(s.execute("timeline.use_rebuilt", &json!({})).is_err(), "nothing is kept any more");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!((volume(&s, "Block") - 8000.0).abs() < 1e-6, "the saved body is back");
+    crate::wait_for_kept_designs();
+}
+
+/// The same after a save and an open, with nothing to undo. What the user put on the kept body
+/// (a new name, a material, a hole drilled in it) stays with the rebuilt one.
+#[test]
+fn a_kept_body_saved_and_opened_again_says_edits_are_ignored_and_can_be_switched() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = Session::default();
+    first.execute("doc.open", &json!({"path": block_saved_taller(dir.path())})).unwrap();
+    first.execute("body.rename", &json!({"body": "Block", "name": "Plate"})).unwrap();
+    first.execute("material.assign", &json!({"bodies": ["Plate"], "material": "Steel"})).unwrap();
+    let base = first.kept_as_saved()[0].base;
+    let bottom = first.model.state().body("Plate").unwrap().body.bbox().min;
+    first.execute("solid.hole", &json!({"position": [bottom.x + 5.0, bottom.y + 10.0, bottom.z], "diameter": 4, "through": true})).unwrap();
+    let path = dir.path().join("again.sc");
+    first.execute("file.save_as", &json!({"path": path})).unwrap();
+
+    let mut s = Session::default();
+    let reply = s.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(warnings(&reply).is_empty(), "this build's own model: {reply}");
+    assert!(s.undo.is_empty());
+    let kept = s.kept_as_saved();
+    assert_eq!((kept.len(), kept[0].base, kept[0].body.as_str(), kept[0].rebuilt.as_str()), (1, base, "Plate", "Block"));
+    let shown = volume(&s, "Plate");
+    let reply = s.execute("parameters.change", &json!({"name": "w", "expression": "12 mm"})).unwrap();
+    assert!(warnings(&reply).contains("Plate is kept as it was saved"), "{reply}");
+    assert!((volume(&s, "Plate") - shown).abs() < 1e-6);
+
+    let reply = s.execute("timeline.use_rebuilt", &json!({"bodies": ["Plate"]})).unwrap();
+    assert!(reply.get("failing").is_none(), "{reply}");
+    let hole = std::f64::consts::PI * 4.0 * 30.0;
+    assert!((volume(&s, "Plate") - (12.0 * 20.0 * 30.0 - hole)).abs() < 1e-3, "{:?}", volumes(&s));
+    assert_eq!(s.doc.materials.get("Plate").map(String::as_str), Some("Steel"));
+    assert!(s.kept_as_saved().is_empty());
+    crate::wait_for_kept_designs();
+}
+
+/// An edit made in the window before the rebuild beside it ended takes the rebuilt shape, as it
+/// always did: when the rebuild ends, the window says that the body came out differently, once.
+#[test]
+fn an_edit_before_the_rebuild_ended_says_the_shape_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = block_saved_taller(dir.path());
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(s.rechecking() && (volume(&s, "Block") - 8000.0).abs() < 1e-6, "shown as saved");
+    s.execute("parameters.change", &json!({"name": "w", "expression": "12 mm"})).unwrap();
+    let said = s.settle_recheck(true).join(" ");
+    assert_eq!(said.matches("Block came out differently").count(), 1, "{said}");
+    assert!(said.contains("8000.000 mm³ saved, 6000.000 mm³ rebuilt") && said.contains("open the file again"), "{said}");
+    assert!((volume(&s, "Block") - 7200.0).abs() < 1e-6, "the rebuilt body, with the edit");
+    assert!(s.kept_as_saved().is_empty() && !s.rechecking());
+    crate::wait_for_kept_designs();
+}
+
+/// The base feature Remove History leaves is no body kept as saved, though it is built the same way.
+#[test]
+fn a_base_body_from_remove_history_is_not_a_kept_one() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+    s.execute("body.remove_history", &json!({"body": "Block"})).unwrap();
+    assert!(s.kept_as_saved().is_empty());
+}

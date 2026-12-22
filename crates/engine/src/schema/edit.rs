@@ -631,6 +631,34 @@ pub struct TimelineDeleteResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Show bodies kept as they were saved as this version of SolidCraft rebuilds them. When a design
+/// opens and a body comes out differently from the saved one, the saved one is kept by two features
+/// (`Remove <body>` and `<body> Saved Model`), and edits of earlier features do not show in it. This
+/// deletes the two, as one undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct TimelineUseRebuiltParams {
+    /// The bodies, by name. Every body kept as it was saved when absent.
+    #[serde(default)]
+    #[schemars(length(min = 1))]
+    pub bodies: Option<Vec<String>>,
+}
+
+/// What `timeline.use_rebuilt` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TimelineUseRebuiltResult {
+    /// The bodies shown as rebuilt now.
+    pub bodies: Vec<String>,
+    /// The features that kept them as they were saved, deleted, by id.
+    pub deleted: Vec<u64>,
+    /// Later features that worked before and fail now. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing: Option<Vec<FailingFeature>>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// A feature that worked before a change and now fails to build.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FailingFeature {
@@ -2040,6 +2068,7 @@ mod tests {
         assert_keys(input_schema_for::<TimelineComputeAllParams>(), &[]);
         assert_keys(input_schema_for::<TimelineDeleteParams>(), &["feature", "features", "groups"]);
         assert_keys(input_schema_for::<TimelineRenameParams>(), &["feature", "name"]);
+        assert_keys(input_schema_for::<super::TimelineUseRebuiltParams>(), &["bodies"]);
         assert_keys(input_schema_for::<TimelineRollbackParams>(), &["feature", "position"]);
         assert_keys(input_schema_for::<TimelineRollToParams>(), &["feature", "position"]);
         assert_keys(input_schema_for::<TimelineStepParams>(), &[]);

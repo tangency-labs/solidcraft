@@ -1638,6 +1638,8 @@ pub struct Session {
     /// window ([`Session::settle_recheck`]). Shared with its copies ([`Session::scratch`]), so a
     /// save on a copy waits for it.
     pub(crate) recheck: Option<Arc<cmd::open_saved_model::Recheck>>,
+    /// What the features before each body kept as saved build, to tell an edit it ignores.
+    kept_watch: cmd::kept_body::Watch,
     saved: Arc<Document>,
     /// Messages for the command line / log.
     pub log: Vec<String>,
@@ -2804,6 +2806,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: None,
+            kept_watch: Default::default(),
             provisional: false,
             log: Vec::new(),
             revision: 1,
@@ -5939,6 +5942,9 @@ impl Session {
             frames::reset_inner_undoable();
             self.numbered_views.clear();
         }
+        if outermost && live.is_none() {
+            self.watch_kept_bodies(false);
+        }
         let world_picks = frames::take_host_world_picks() || outermost;
         let mut mapped = if world_picks { frames::prepare_world_picks(self, spec.id, params)? } else { None };
         let _copy_context = world_picks.then(|| frames::copy_context(spec.id, mapped.as_mut()));
@@ -6242,6 +6248,12 @@ impl Session {
                     let failing = cmd::newly_failing_features(self, &worked);
                     if !failing.is_empty() {
                         v["failing"] = serde_json::json!(failing);
+                    }
+                }
+                if outermost && live.is_none() && self.replacements == replacements {
+                    let ignored = self.watch_kept_bodies(matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint"));
+                    if !ignored.is_empty() {
+                        cmd::kept_body::warn(spec.id, &mut v, &self.doc, &ignored);
                     }
                 }
                 Ok(v)
@@ -6676,6 +6688,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: self.recheck.clone(),
+            kept_watch: self.kept_watch.clone(),
             provisional: self.provisional,
             saved: self.saved.clone(),
             log: Vec::new(),
@@ -6963,6 +6976,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: None,
+            kept_watch: Default::default(),
             provisional: self.provisional,
             saved: Arc::clone(&self.doc),
             log: Vec::new(),

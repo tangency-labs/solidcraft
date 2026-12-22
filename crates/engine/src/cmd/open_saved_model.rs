@@ -482,6 +482,30 @@ fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
     None
 }
 
+/// For each face of `a`, the one face of `b` in the same place: one that holds points spread over
+/// it, on its surface and inside its loops. `None` where no face of `b` does, or several do.
+pub(super) fn same_faces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Vec<Option<usize>> {
+    if a.is_mesh() || b.is_mesh() {
+        return vec![None; a.face_count()];
+    }
+    let tol = body_tolerance(a).max(body_tolerance(b));
+    let (edges_a, edges_b) = (face_edges(a), face_edges(b));
+    let on_b = Target::faces(b, &edges_b);
+    let v = |p: [f64; 3]| solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]);
+    (0..a.face_count())
+        .map(|i| {
+            let points = face_points(a, i, &edges_a, tol);
+            let mut holding = on_b
+                .near(centre_of(&points)?)
+                .into_iter()
+                .chain(0..b.face_count())
+                .filter(|m| points.iter().all(|p| on_b.query.face_contains(*m, v(*p), tol + BASE_TOL)));
+            let found = holding.next()?;
+            holding.all(|m| m == found).then_some(found)
+        })
+        .collect()
+}
+
 /// The bodies a design's saved model has, each with how the rebuild in `rebuilt` differs from it:
 /// those that differ only, in the saved model's order.
 fn differing<'a>(saved: &'a ModelState, rebuilt: &ModelState) -> Vec<(&'a ModelBody, Option<String>, bool)> {
@@ -688,7 +712,7 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     s.trim_undo_history();
     for k in kept {
         warnings.push(format!(
-            "{} came out differently when this version of SolidCraft rebuilt the design ({}). The body as it was saved is kept, as the base feature {}; Undo shows the rebuilt one instead",
+            "{} came out differently when this version of SolidCraft rebuilt the design ({}). The body as it was saved is kept, as the base feature {}, so edits of earlier features will not change it; Undo shows the rebuilt one instead",
             k.body, k.why, k.base
         ));
     }
@@ -782,6 +806,9 @@ pub struct Recheck {
     display: Arc<RebuiltDisplay>,
     /// Called once, on the rebuild's thread, when it ends: the window asks for a frame.
     on_end: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    /// Bodies the rebuild of the design as it opened found different from the saved ones, and how,
+    /// when the design was edited before that rebuild ended: said once the edited design's ends.
+    told: Vec<(String, String)>,
     /// The rebuild until it starts ([`Session::begin_recheck`]): the window starts it once it
     /// is idle, so it never competes with what the user does first.
     waiting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -929,7 +956,18 @@ impl Recheck {
             }
         };
         let waiting: Box<dyn FnOnce() + Send> = Box::new(spawn);
-        Some(Arc::new(Recheck { doc, progress, done, display, on_end, waiting: Mutex::new(Some(waiting)) }))
+        Some(Arc::new(Recheck { doc, progress, done, display, on_end, told: Vec::new(), waiting: Mutex::new(Some(waiting)) }))
+    }
+
+    /// This rebuild, not started yet, with what one before it found (see [`Recheck::told`]).
+    fn telling(self: Arc<Self>, told: Vec<(String, String)>) -> Arc<Self> {
+        match Arc::try_unwrap(self) {
+            Ok(mut recheck) => {
+                recheck.told = told;
+                Arc::new(recheck)
+            }
+            Err(shared) => shared,
+        }
     }
 
     /// Start the rebuild, once.
@@ -1081,8 +1119,16 @@ impl Session {
         // Any change to the design meanwhile (a feature, a parameter, the timeline marker, a link)
         // can change what it builds, and the design the bodies were kept in is the one rebuilt.
         if !Arc::ptr_eq(&recheck.doc, &self.doc) && edited(&recheck.doc, &self.doc) {
-            // Edited meanwhile: rebuilt again as it is now, compared with what it shows then.
-            self.recheck = Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
+            // Edited meanwhile: rebuilt again as it is now, compared with what it shows then. That
+            // no longer shows the saved bodies the edit built again, so what came out differently
+            // from them is said with it.
+            let mut told = recheck.told.clone();
+            for (body, _, why) in differs {
+                if !told.iter().any(|(b, _)| *b == body) {
+                    told.push((body, why));
+                }
+            }
+            self.recheck = Recheck::start(self.doc.clone(), None, self.model.state(), self.validation()).map(|again| again.telling(told));
             return if wait { self.settle_recheck(true) } else { Vec::new() };
         }
         log::info!("the design rebuilt beside the window is taken ({} bodies)", rebuilt.state().bodies.len());
@@ -1125,12 +1171,28 @@ impl Session {
             self.saved = self.doc.clone();
             self.forget_dirty_answer();
         }
+        // Edited before the first rebuild ended: the saved shape is gone from the window, so the
+        // file is the one place that has it.
+        let state = self.model.state();
+        let told: Vec<String> = recheck
+            .told
+            .iter()
+            .filter(|(body, _)| state.body(body).is_some())
+            .map(|(body, why)| {
+                format!(
+                    "{body} came out differently when this version of SolidCraft rebuilt the design ({why}). The design was edited before that was known, so {body} is shown as rebuilt; to see it as it was saved, open the file again before saving over it"
+                )
+            })
+            .collect();
+        let told_of = |body: &str| recheck.told.iter().any(|(b, _)| b == body) && state.body(body).is_some();
         differs
             .into_iter()
+            .filter(|(body, _, _)| !told_of(body))
             .map(|(body, feature, why)| {
                 let feature = self.doc.feature(feature).map_or_else(|| format!("F{feature}"), |f| f.name.clone());
                 format!("{body} ({feature}) came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt")
             })
+            .chain(told)
             .chain(hardware)
             .collect()
     }

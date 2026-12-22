@@ -155,7 +155,9 @@ impl Notices {
                 if app.status_undo {
                     n.action("undo", message("Undo"), ActionRef::Command { id: "edit.undo".into(), params: Some(serde_json::json!({})) }, None, None);
                 } else {
-                    if app.status_save_sc {
+                    if app.status_use_rebuilt {
+                        n.respond("use_rebuilt", message("cmd.timeline.use_rebuilt"), primary, Some(message("kept_body.use_rebuilt_tip")));
+                    } else if app.status_save_sc {
                         n.respond("save", message("document.save_as_sc"), primary, None);
                     } else if *error && crate::issue_report::toast_offers_report(app) {
                         n.respond("report", message("report.report_action"), None, None);
@@ -314,6 +316,13 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
             let name = app.session.save_as_name();
             crate::toolbar::save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
         }
+        ("status", "use_rebuilt") => {
+            app.status = None;
+            app.status_use_rebuilt = false;
+            if app.run_heavy("timeline.use_rebuilt", serde_json::json!({})).is_ok() {
+                undo = UndoClass::Document;
+            }
+        }
         ("status", "report") => {
             crate::notice_host::report_status(app);
         }
@@ -321,6 +330,7 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
             app.status = None;
             app.status_undo = false;
             app.status_save_sc = false;
+            app.status_use_rebuilt = false;
             app.status_sticky_at = None;
         }
         ("placement", "dismiss") => app.notice_frame.dismissed_placement = Some(id.clone()),
