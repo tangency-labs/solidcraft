@@ -18,8 +18,8 @@
 # Windows jobs (D3D12 shaders and app startup) run nightly, and in the merge queue only for a group
 # that changes what they exercise. The wasm check and browser smoke (up to 45 minutes) run nightly and in
 # the merge queue for a group that touches app dependencies, the web app, assets or the browser
-# tests, not on pull requests, so pull request CI stays fast. Dependency advisories run nightly
-# and on any pull request or merge group that changes Cargo.lock or a Cargo.toml. Only main saves the build caches; pull requests restore them.
+# tests, not on pull requests, so pull request CI stays fast. Dependency checks (advisories, bans, sources) run nightly
+# and on any pull request or merge group that changes Cargo.lock, a Cargo.toml or deny.toml. Only main saves the build caches; pull requests restore them.
 # sccache is on a Blacksmith sticky disk that only main commits. So is each build job's target/
 # (WARM_TARGET below): every push to main builds them, a push the queue already tested without
 # running the tests (`warm`), and every other run starts from main's latest build and recompiles
@@ -142,10 +142,11 @@ env:
 
 jobs:
   dependency-advisories:
-    # Nightly and by hand: advisories, bans and sources for everything. A pull request or merge
-    # group that changes Cargo.lock or a Cargo.toml (Select checks' `deps`) checks the advisories
-    # only, so a dependency with a known vulnerability is caught before it lands, not the next
-    # morning; other pull requests skip it. `ci` requires it whenever `deps` is true.
+    # Advisories, bans (including deny.toml's build-script allow-list) and sources, nightly, by
+    # hand, and on a pull request or merge group that changes Cargo.lock, a Cargo.toml or deny.toml
+    # (Select checks' `deps`), so a dependency with a known vulnerability or a new build script is
+    # caught before it lands, not the next morning; other pull requests skip it. `ci` requires it
+    # whenever `deps` is true. docs/dependencies.md has the policy.
     name: Dependency advisories
     needs: changes
     if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.deps == 'true') }}
@@ -157,13 +158,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Install advisory scanner
         run: cargo install cargo-deny --version 0.20.2 --locked
+      # deny.toml denies unmaintained crates; they are reported, not fatal.
       - name: Check locked dependencies
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: cargo deny --locked check --warn unmaintained advisories bans sources
-      # deny.toml denies unmaintained crates; like the nightly, they are reported, not fatal.
-      - name: Check advisories for the changed dependencies
-        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
-        run: cargo deny --locked check --warn unmaintained advisories
 
   changes:
     name: Select checks
@@ -311,8 +308,8 @@ jobs:
               esac
             done < "$1"
           }
-          # Whether the NUL-separated paths in $1 change the dependencies (Cargo.lock or any
-          # Cargo.toml: deps), and whether they reach what `cargo xtask wasm` compiles (wasm): the
+          # Whether the NUL-separated paths in $1 change the dependencies (Cargo.lock, any
+          # Cargo.toml or deny.toml: deps), and whether they reach what `cargo xtask wasm` compiles (wasm): the
           # crates below the apps, the web app, the vendored crates, the manifests and lockfile, the
           # toolchain and cargo config, and this workflow. #8227 put a native-only call in
           # crates/ui-egui and the merge queue passed it, because nothing built for wasm there.
@@ -320,7 +317,7 @@ jobs:
           deps_wasm_paths() {
             while IFS= read -r -d '' path; do
               case "$path" in
-                Cargo.lock|Cargo.toml|*/Cargo.toml) deps=true ;;
+                Cargo.lock|Cargo.toml|*/Cargo.toml|deny.toml) deps=true ;;
               esac
               case "$path" in
                 crates/*|apps/solidcraft-web/*|assets/*|xtask/*|vendor/*|solidcore/*|Cargo.lock|Cargo.toml|rust-toolchain*|.cargo/*|.github/workflows/ci.yml|docs/book/plugin-examples/*|docs/book/src/dev/plugins.md) wasm=true ;;
@@ -562,7 +559,7 @@ jobs:
             git diff --no-renames --name-only -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/ci-paths"
             # Computed as for a merge group, then turned off below (the fast lane).
             windows_paths "$RUNNER_TEMP/ci-paths" "$BASE_SHA...$HEAD_SHA"
-            # The advisories run on the pull request itself (it builds nothing of ours: about two minutes, most of it installing cargo-deny);
+            # The dependency checks run on the pull request itself (they build nothing of ours: about two minutes, most of it installing cargo-deny);
             # the wasm build and browser smoke wait for the merge queue (and the nightly), so pull
             # request CI stays fast.
             deps_wasm_paths "$RUNNER_TEMP/ci-paths"
@@ -2125,7 +2122,7 @@ jobs:
             test "$WINDOWS_BUILD" = success
             test "$WINDOWS_STARTUP" = success
           fi
-          # Cargo.lock or a Cargo.toml changed on a pull request or in a merge group.
+          # Cargo.lock, a Cargo.toml or deny.toml changed on a pull request or in a merge group.
           if [ "$DEPS_RUN" = true ]; then
             test "$ADVISORIES" = success
           fi

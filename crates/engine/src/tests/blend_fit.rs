@@ -10,7 +10,7 @@ use solidcraft_derive::json;
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel::api::DisplayPlan as _;
 
-use super::{run, volume};
+use super::{rel, run, volume};
 use crate::Session;
 
 fn open_fixture() -> Session {
@@ -1223,6 +1223,41 @@ fn a_box_end_past_its_full_round_reduces_to_the_full_round() {
     assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
 }
 
+/// `ski-holder-slot-rounds-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
+/// --save --allow-errors`): the slotted plate of tangency-labs/solidcore#3750 as a STEP import
+/// from the same release, with a fillet of 0.1 mm along every edge of the top face. The release
+/// refused it where a convex and a concave round meet as their common face narrows to zero width.
+/// The file keeps the plate as it was before the rounds, at 279974.2430 mm³.
+///
+/// Opening shows the plate as saved with the refusal. The rebuild now builds the rounds and
+/// reports the difference while keeping the saved plate. Undo shows the rebuilt plate at
+/// 279971.766 mm³. That change is consistent with the rounds: (1 - π/4) r² ≈ 0.0021 mm³ per mm
+/// removed at a square convex edge and added at a concave one. Rolling back to the Import shows
+/// the same plate 0.69.0 saved.
+#[test]
+fn slot_mouth_rounds_0_69_0_refused_build_when_opened_and_keep_the_saved_plate() {
+    let saved = 279974.2429869067;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ski-holder-slot-rounds-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path, "reuse_import": false}));
+    assert_eq!(s.model.recomputed, 0, "shown as saved at once");
+    assert!(s.rechecking());
+    let refused = feature_error(&s, "Slot rounds");
+    assert!(refused.as_deref().is_some_and(|e| e.contains("narrows to zero width")), "0.69.0 refused it: {refused:?}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("ski_holder came out differently"), "{said}");
+    assert!(s.doc.find_feature("ski_holder Saved Model").is_some(), "{said}");
+    assert_eq!(feature_error(&s, "Slot rounds"), None, "the rounds build now");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(feature_error(&s, "Slot rounds"), None);
+    let rounded = volume(&mut s);
+    assert!((rounded - 279971.766).abs() < 5e-3, "the rebuild's rounds: {rounded} against 279971.766 ({saved} saved)");
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    assert!(rel(volume(&mut s), saved) < 1e-9, "the plate before the rounds is as saved: {}", volume(&mut s));
+}
+
 /// The design of `cut-corner-top-round-reduce-0.67.1.sc`: a 20 cube whose front-right upright
 /// edge is chamfered 0.5, its top front, chamfer and right edges then rounded 2 with fit reduce.
 fn cut_corner_top_round(s: &mut Session) {
@@ -1258,4 +1293,99 @@ fn a_reduced_top_round_saved_by_0_67_1_says_it_came_out_differently() {
     assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "kept as saved");
     run(&mut opened, "edit.undo", json!({}));
     assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt as built here: {} vs {now}", volume(&mut opened));
+}
+
+/// The design of `cut-corner-consume-reduce-0.67.1.sc`: a 20 cube whose front-right upright
+/// edge is chamfered 0.2, its top front, chamfer and right edges and the chamfer's two uprights
+/// then rounded 1 with fit reduce.
+fn cut_corner_consume(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(s, "solid.chamfer", json!({"edges": [[20, 0, 10]], "distance": 0.2}));
+    run(
+        s,
+        "solid.fillet",
+        json!({"edges": [[10, 0, 20], [19.9, 0.1, 20], [20, 10, 20], [19.8, 0, 10], [20, 0.2, 10]], "radius": 1, "fit": "reduce", "name": "Corner round"}),
+    );
+}
+
+/// SolidCraft 0.67.1 saved `cut-corner-consume-reduce-0.67.1.sc` from the design above. It
+/// refused the corner of rounds 1 over the chamfer's face and reduced all five to 0.341 (the
+/// block's volume then 7998.5084078332175). This build swallows the chamfer's face (the blend
+/// family's pending result version, `blend-consume-small-faces.txt`): the ball, 1 in from the
+/// front and the right, is clear of a cut of 0.2 (1 >= 0.2 / (2 - sqrt 2)), so 1 builds as
+/// asked, the cube's corner rounded as if the chamfer were not there (solidcore-ops
+/// `blend_room.rs::a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge`): 8000 less the
+/// chamfer's prism 0.2^2 / 2 x 20, less three rounds (1 - pi/4) r^2 over 20 - r and the
+/// corner's cube r^3 less its ball's eighth (pi/6) r^3, the chamfer's prism given back. Opened,
+/// the saved block is shown as saved, the rebuild says it came out differently and keeps it, and
+/// Undo shows it rebuilt at that closed form.
+#[test]
+fn a_reduced_corner_over_a_cut_saved_by_0_67_1_says_it_came_out_differently() {
+    let saved_volume = 7998.5084078332175;
+    let (l, c, r) = (20.0, 0.2, 1.0);
+    let taken = 3.0 * (1.0 - PI / 4.0) * r * r * (l - r) + r * r * r * (1.0 - PI / 6.0) - 0.5 * c * c * l;
+    let want = l * l * l - 0.5 * c * c * l - taken;
+    let mut fresh = Session::default();
+    cut_corner_consume(&mut fresh);
+    let now = volume(&mut fresh);
+    assert!((now - want).abs() < 1e-9 * want, "built at the radius asked, the cut swallowed: {now} vs {want}");
+    let round = fresh.model.results.iter().find(|r| r.name == "Corner round").expect("the round");
+    assert!(round.error.is_none() && round.warning.is_none(), "nothing reduced: {:?}", round.warning);
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cut-corner-consume-reduce-0.67.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "shown as 0.67.1 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let undone = volume(&mut opened);
+    assert!((undone - want).abs() < 1e-9 * want, "rebuilt at the closed form: {undone} vs {want}");
+}
+
+/// The design of `strip-round-reduce-0.69.0.sc`: a 20 cube whose back-left upright edge is
+/// chamfered 0.2, the chamfer's two upright edges (the 0.2828 wide strip's) then rounded 0.4 with
+/// fit reduce.
+fn strip_round(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(s, "solid.chamfer", json!({"edges": [[0, 20, 10]], "distance": 0.2}));
+    run(s, "solid.fillet", json!({"edges": [[0.2, 20, 10], [0, 19.8, 10]], "radius": 0.4, "fit": "reduce", "name": "Strip round"}));
+}
+
+/// SolidCraft 0.69.0 saved `strip-round-reduce-0.69.0.sc` from the design above. It refused the
+/// rounds of 0.4 (their bands on the 135 degree edges, 0.4 tan(pi/8) = 0.1657 each, together pass
+/// the strip's 0.2828) and reduced them to 0.3414, two separate rounds: the block then
+/// 8000 - 20 (0.2^2 / 2 + 2 x 0.3414^2 (tan(pi/8) - pi/8)) = 7999.4997. This build swallows the
+/// strip (the blend family's pending result version, `blend-strip-swallowed-by-both-edges.txt`):
+/// 0.4 is past 0.2 / (2 - sqrt 2) = 0.3414, so the ball clears the strip and 0.4 builds as asked,
+/// the round of the cube's corner as if the strip were not there, 8000 - 20 (1 - pi/4) 0.4^2,
+/// nothing reduced. Opened, the saved block is shown as saved, the rebuild says it came out
+/// differently and keeps it, and Undo shows it rebuilt, as the design built fresh here.
+#[test]
+fn a_reduced_strip_round_saved_by_0_69_0_says_it_came_out_differently() {
+    let saved_volume = 7999.499696083204;
+    let reduced = 0.3414_f64;
+    let saved_want = 8000.0 - 20.0 * (0.2 * 0.2 / 2.0 + 2.0 * reduced * reduced * ((PI / 8.0).det_tan() - PI / 8.0));
+    assert!((saved_volume - saved_want).abs() < 1e-9, "0.69.0's body is the two reduced rounds: {saved_want}");
+
+    let mut fresh = Session::default();
+    strip_round(&mut fresh);
+    let now = volume(&mut fresh);
+    let want = 8000.0 - 20.0 * (1.0 - PI / 4.0) * 0.4 * 0.4;
+    assert!((now - want).abs() < 1e-9, "the corner's round of 0.4: {now} vs {want}");
+    let round = fresh.model.results.iter().find(|r| r.name == "Strip round").expect("the round");
+    assert!(round.error.is_none() && round.warning.is_none(), "nothing reduced: {:?}", round.warning);
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/strip-round-reduce-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt as built here: {} vs {now}", volume(&mut opened));
+    let round = opened.model.results.iter().find(|r| r.name == "Strip round").expect("the round");
+    assert!(round.error.is_none() && round.warning.is_none(), "rebuilt with nothing reduced: {:?}", round.warning);
 }

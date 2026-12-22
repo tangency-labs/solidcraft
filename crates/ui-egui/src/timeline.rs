@@ -2575,6 +2575,8 @@ mod tests {
     fn a_path_pattern_keeps_its_path_icon_in_history() {
         use solidcraft_engine::doc::{FeatureKind, PatternKind};
         let feature = FeatureKind::Pattern {
+            faces: Vec::new(),
+            faces_body: None,
             body_name_template: None,
             body_name_start: None,
             features: Vec::new(),

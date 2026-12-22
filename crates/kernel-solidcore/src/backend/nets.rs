@@ -138,7 +138,6 @@ fn edit_refused(r: EditRefusal) -> NetEditRefused {
     let order = |o: usize| u8::try_from(o).unwrap_or(u8::MAX);
     match r {
         EditRefusal::Net { face, why } => NetEditRefused::Net { face, why: refused(why) },
-        EditRefusal::Rational { face } => NetEditRefused::Rational { face },
         EditRefusal::PastTolerance { face, bound } => NetEditRefused::PastTolerance { face, bound },
         EditRefusal::SpansDiffer { edge, faces } => NetEditRefused::SpansDiffer { edge, faces },
         EditRefusal::HeldEdge { edge, neighbour } => NetEditRefused::HeldEdge { edge, neighbour },

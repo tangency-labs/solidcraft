@@ -2925,6 +2925,287 @@ fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
     }
 }
 
+/// Square ends on open planar curved sections (tangency-labs/solidcore#3738):
+/// - two stacked quarter-circle arcs keep the exact quarter-cylinder area `(pi / 2) * r * h` and
+///   exact sheet topology (1 shell, 1 face, 4 edges, 4 vertices) at orders 1 to 3;
+/// - an open cubic spline on z = 0 lofted to an open arc on z = 50 builds at G1, G2 and G3 and
+///   leaves/arrives strictly along +z (square to its plane), with vanishing higher cross-section
+///   derivatives at G2 and G3;
+/// - a tilted 160-degree rational arc lying entirely in z > 0 whose middle control point dips
+///   below z = 0 still sends the z = 0 square end in +z (toward the curve's arc-length centroid,
+///   not its control polygon mean);
+/// - non-planar open curves, straight-line sections (spanning no unique plane), coplanar open
+///   arcs (no side to leave to), and drafted ends on open arcs are refused.
+#[test]
+fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
+    use solidcore_ops::eval_surface::ExactSurface;
+
+    rig_fixes();
+    let sq = |weight: f64, order: usize| LoftEnd::Square { weight, order };
+    let quarter = |z: f64| {
+        vec![Curve::Arc {
+            center: [0.0, 0.0, z],
+            axis: Z,
+            reference: [1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        }]
+    };
+    let stacked = [quarter(0.0), quarter(7.0)];
+    let want_area = FRAC_PI_2 * 5.0 * 7.0;
+    for ends in [
+        [sq(1.0, 1), LoftEnd::Free],
+        [LoftEnd::Free, sq(1.0, 1)],
+        [sq(1.0, 2), sq(1.0, 2)],
+        [sq(1.0, 3), LoftEnd::Free],
+    ] {
+        let (b, sources) = loft_sheet_with_ends(&stacked, ends).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{ends:?}");
+        assert!(rel(b.area(1e-8).unwrap(), want_area) < 1e-9, "{ends:?}");
+        let (rec, _) = b.to_record().unwrap();
+        assert_eq!(
+            (
+                rec.shells.len(),
+                rec.faces.len(),
+                rec.edges.len(),
+                rec.vertices.len()
+            ),
+            (1, 1, 4, 4),
+            "{ends:?}"
+        );
+        assert_eq!(sources, Some(vec![vec![0, 1]]), "{ends:?}");
+    }
+
+    // Open cubic spline on z = 0 lofted to a 1.7 rad (> pi/2) circular arc on z = 50.
+    // Because the arc exceeds a quarter turn, its NURBS form has two rational quadratic spans
+    // joined at a G1 double knot, so the sheet splits into 2 faces sharing 1 interior ruling edge
+    // (1 shell, 2 faces, 7 edges, 6 vertices), both traced to curves [0, 1].
+    let spline_z0 = vec![Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [15.0, 8.0, 0.0, 1.0],
+            [30.0, -4.0, 0.0, 1.0],
+            [40.0, 5.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    }];
+    let arc_z50 = vec![Curve::Arc {
+        center: [20.0, -10.0, 50.0],
+        axis: Z,
+        reference: [1.0, 0.0, 0.0],
+        radius: 25.0,
+        start: 0.7,
+        end: 2.4,
+    }];
+    let pair = [spline_z0.clone(), arc_z50.clone()];
+    for (ends, check_start_order, check_end_order) in [
+        ([sq(1.0, 1), LoftEnd::Free], Some(1usize), None),
+        ([LoftEnd::Free, sq(1.0, 1)], None, Some(1usize)),
+        ([sq(1.0, 1), sq(1.0, 1)], Some(1), Some(1)),
+        ([sq(1.0, 2), LoftEnd::Free], Some(2), None),
+        ([LoftEnd::Free, sq(1.0, 2)], None, Some(2)),
+        ([sq(1.0, 3), LoftEnd::Free], Some(3), None),
+        ([LoftEnd::Free, sq(1.0, 3)], None, Some(3)),
+    ] {
+        let (b, sources) = loft_sheet_with_ends(&pair, ends).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{ends:?}");
+        let (rec, _) = b.to_record().unwrap();
+        assert_eq!(
+            (
+                rec.shells.len(),
+                rec.faces.len(),
+                rec.edges.len(),
+                rec.vertices.len()
+            ),
+            (1, 2, 7, 6),
+            "{ends:?}"
+        );
+        assert_eq!(sources, Some(vec![vec![0, 1], vec![0, 1]]), "{ends:?}");
+        for wall in &rec.faces {
+            let surface = ExactSurface::new(&wall.surface).unwrap();
+            let [[u0, u1], [v0, v1]] = wall.domain;
+            for step in 0..=4 {
+                let v = v0 + (v1 - v0) * f64::from(step) / 4.0;
+                if let Some(order) = check_start_order {
+                    let [du, duu, duuu] = surface
+                        .spline_line_derivatives([u0, v], [1.0, 0.0])
+                        .unwrap();
+                    assert!(du.z > 0.0, "{ends:?} step {step}: {du:?}");
+                    assert!(
+                        du.x.hypot(du.y) <= 1e-9 * du.z,
+                        "{ends:?} step {step}: {du:?}"
+                    );
+                    if order >= 2 {
+                        assert!(
+                            duu.x.hypot(duu.y).hypot(duu.z) <= 1e-8 * du.z,
+                            "{ends:?} step {step}: {duu:?}"
+                        );
+                    }
+                    if order >= 3 {
+                        assert!(
+                            duuu.x.hypot(duuu.y).hypot(duuu.z) <= 1e-7 * du.z,
+                            "{ends:?} step {step}: {duuu:?}"
+                        );
+                    }
+                }
+                if let Some(order) = check_end_order {
+                    let [du, duu, duuu] = surface
+                        .spline_line_derivatives([u1, v], [1.0, 0.0])
+                        .unwrap();
+                    assert!(du.z > 0.0, "{ends:?} step {step}: {du:?}");
+                    assert!(
+                        du.x.hypot(du.y) <= 1e-9 * du.z,
+                        "{ends:?} step {step}: {du:?}"
+                    );
+                    if order >= 2 {
+                        assert!(
+                            duu.x.hypot(duu.y).hypot(duu.z) <= 1e-8 * du.z,
+                            "{ends:?} step {step}: {duu:?}"
+                        );
+                    }
+                    if order >= 3 {
+                        assert!(
+                            duuu.x.hypot(duuu.y).hypot(duuu.z) <= 1e-7 * du.z,
+                            "{ends:?} step {step}: {duuu:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Two open planar splines (spline + spline) on parallel planes also build with G1.
+    let spline_z50 = vec![Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, 3.0, 50.0, 1.0],
+            [14.0, 12.0, 50.0, 1.0],
+            [28.0, 1.0, 50.0, 1.0],
+            [40.0, 7.0, 50.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    }];
+    let (spline_pair, spline_sources) =
+        loft_sheet_with_ends(&[spline_z0, spline_z50], [sq(1.0, 1), LoftEnd::Free]).unwrap();
+    assert!(spline_pair.check(CheckLevel::All).unwrap().is_valid());
+    let (srec, _) = spline_pair.to_record().unwrap();
+    assert_eq!(
+        (
+            srec.shells.len(),
+            srec.faces.len(),
+            srec.edges.len(),
+            srec.vertices.len()
+        ),
+        (1, 1, 4, 4)
+    );
+    assert_eq!(spline_sources, Some(vec![vec![0, 1]]));
+
+    // Wide 160-degree rational arc on a 45-degree plane (z = x): every point of the arc lies in
+    // z >= 11 - 10 / sqrt(2) > 3.9, while its middle control point sits at z < -29 (so the
+    // control-polygon mean lies at z < 0). The square end at z = 0 must still leave in +z.
+    let half = 80.0_f64.to_radians();
+    let (cos_h, sin_h) = (det::cos(half), det::sin(half));
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    let r = 10.0;
+    let c = 11.0;
+    let p_end_x = c - r * cos_h * inv_sqrt2;
+    let p_apex_x = c - (r / cos_h) * inv_sqrt2;
+    assert!(p_apex_x < -20.0 && (2.0 * p_end_x + p_apex_x) / 3.0 < 0.0);
+    let tilted_wide_arc = vec![Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [p_end_x, r * sin_h, p_end_x, 1.0],
+            [p_apex_x, 0.0, p_apex_x, cos_h],
+            [p_end_x, -r * sin_h, p_end_x, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    }];
+    let (tilted, _) = loft_sheet_with_ends(
+        &[quarter(0.0), tilted_wide_arc],
+        [sq(1.0, 1), LoftEnd::Free],
+    )
+    .unwrap();
+    assert!(tilted.check(CheckLevel::All).unwrap().is_valid());
+    let (rec, _) = tilted.to_record().unwrap();
+    assert_eq!(
+        (
+            rec.shells.len(),
+            rec.faces.len(),
+            rec.edges.len(),
+            rec.vertices.len()
+        ),
+        (1, 1, 4, 4)
+    );
+    let surf = ExactSurface::new(&rec.faces[0].surface).unwrap();
+    let [[u0, _], [v0, v1]] = rec.faces[0].domain;
+    for step in 0..=4 {
+        let v = v0 + (v1 - v0) * f64::from(step) / 4.0;
+        let (_, du, _) = surf.derivs(u0, v).unwrap();
+        assert!(
+            du.z > 0.0 && du.x.hypot(du.y) <= 1e-9 * du.z,
+            "tilted wide arc must leave z = 0 in +z at step {step}: {du:?}"
+        );
+    }
+
+    // Refusals: straight line (no unique plane), non-planar 3D spline, coplanar open arcs (no
+    // side to leave to), and a drafted end on open arcs (needs a closed section).
+    let refusal_reason = |res: solidcore_ops::Result<_>| match res {
+        Err(Error::Refused { reason, .. }) => reason,
+        other => panic!("expected Error::Refused, got {other:?}"),
+    };
+    let straight = vec![line([0.0, 0.0, 0.0], [40.0, 0.0, 0.0])];
+    assert_eq!(
+        refusal_reason(loft_sheet_with_ends(
+            &[straight, arc_z50.clone()],
+            [sq(1.0, 1), LoftEnd::Free]
+        )),
+        "an end square to its section needs planar sections"
+    );
+    let non_planar = vec![Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [15.0, 8.0, 3.0, 1.0],
+            [30.0, -4.0, -2.0, 1.0],
+            [40.0, 5.0, 4.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    }];
+    assert_eq!(
+        refusal_reason(loft_sheet_with_ends(
+            &[non_planar, arc_z50],
+            [sq(1.0, 1), LoftEnd::Free]
+        )),
+        "an end square to its section needs planar sections"
+    );
+    let shifted_arc_z0 = vec![Curve::Arc {
+        center: [20.0, 0.0, 0.0],
+        axis: Z,
+        reference: [1.0, 0.0, 0.0],
+        radius: 5.0,
+        start: 0.0,
+        end: FRAC_PI_2,
+    }];
+    assert_eq!(
+        refusal_reason(loft_sheet_with_ends(
+            &[quarter(0.0), shifted_arc_z0],
+            [sq(1.0, 1), LoftEnd::Free]
+        )),
+        "the next section's centre lies in the end section's plane: no side to leave to"
+    );
+    let drafted = LoftEnd::Drafted {
+        angle: 0.1,
+        weight: 1.0,
+        order: 1,
+    };
+    assert_eq!(
+        refusal_reason(loft_sheet_with_ends(&stacked, [drafted, LoftEnd::Free])),
+        "a drafted end needs a closed section"
+    );
+}
+
 /// What `loft_with_ends` refuses: no square end, a weight that is not a number above 0, and an
 /// end with no side to leave to (the next section in the end section's own plane).
 #[test]
@@ -6204,6 +6485,108 @@ fn planar_faces_single_loop_off_origin_sliver_with_sub_tolerance_gap() {
         let body = planar_faces(&curves).unwrap_or_else(|e| panic!("{label}: {e:?}"));
         let chk = body.check(CheckLevel::All).unwrap();
         assert!(chk.is_valid(), "{label}: invalid:\n{}", chk.text);
+    }
+}
+
+/// Moving all sections of a loft together by any rigid translation must produce the exact same
+/// solid (same volume and surface area), including mixed non-rational (square) and rational
+/// (circle) sections (#33625).
+#[test]
+fn issue_33625_loft_volume_is_invariant_under_translation() {
+    let sections_at = |shift: [f64; 3]| -> Vec<Vec<Curve>> {
+        let [dx, dy, dz] = shift;
+        let sq = |hw: f64, z: f64| {
+            polygon(&[
+                [dx + hw, dy - hw, dz + z],
+                [dx + hw, dy + hw, dz + z],
+                [dx - hw, dy + hw, dz + z],
+                [dx - hw, dy - hw, dz + z],
+            ])
+        };
+        let circle_quarters = |r: f64, z: f64| -> Vec<Curve> {
+            (0..4)
+                .map(|i| Curve::Arc {
+                    center: [dx, dy, dz + z],
+                    axis: Z,
+                    reference: [1.0, 0.0, 0.0],
+                    radius: r,
+                    start: f64::from(i) * FRAC_PI_2,
+                    end: f64::from(i + 1) * FRAC_PI_2,
+                })
+                .collect()
+        };
+        vec![sq(2.0, 0.0), circle_quarters(2.0, 10.0), sq(6.0, 16.0)]
+    };
+
+    let shifts = [
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 60.0],
+        [0.0, 0.0, -8.0],
+        [0.0, 0.0, -16.0],
+        [0.0, 0.0, 1000.0],
+        [500.0, -300.0, 1000.0],
+    ];
+
+    // 1. Exact #33625 case: degree-2 capped loft.
+    let mut base: Option<(f64, f64)> = None;
+    for &shift in &shifts {
+        let body = loft(&sections_at(shift), 2, true)
+            .unwrap_or_else(|e| panic!("loft deg=2 shift={shift:?}: {e:?}"));
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "loft deg=2 shift={shift:?}:\n{}", chk.text);
+        let vol = body.volume(1e-7).unwrap();
+        let area = body.area(1e-7).unwrap();
+        match base {
+            None => base = Some((vol, area)),
+            Some((v0, a0)) => {
+                assert!(
+                    (vol - v0).abs() <= 1e-7 * v0,
+                    "loft deg=2 shift={shift:?}: vol={vol:.9} vs origin vol={v0:.9}"
+                );
+                assert!(
+                    (area - a0).abs() <= 1e-7 * a0,
+                    "loft deg=2 shift={shift:?}: area={area:.9} vs origin area={a0:.9}"
+                );
+            }
+        }
+    }
+
+    // 2. Conditioned loft (`loft_leaving`, which computes parameters via `sweep::skin_ends`).
+    let leaves = [
+        LoftLeave {
+            angle: 0.0,
+            strength: 1.2,
+        },
+        LoftLeave {
+            angle: 0.0,
+            strength: 1.0,
+        },
+    ];
+    let mut base_leave: Option<(f64, f64)> = None;
+    for &shift in &shifts {
+        let body = loft_leaving(&sections_at(shift), 3, true, leaves)
+            .unwrap_or_else(|e| panic!("loft_leaving shift={shift:?}: {e:?}"));
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(
+            chk.is_valid(),
+            "loft_leaving shift={shift:?}:\n{}",
+            chk.text
+        );
+        let vol = body.volume(1e-7).unwrap();
+        let area = body.area(1e-7).unwrap();
+        match base_leave {
+            None => base_leave = Some((vol, area)),
+            Some((v0, a0)) => {
+                assert!(
+                    (vol - v0).abs() <= 1e-7 * v0,
+                    "loft_leaving shift={shift:?}: vol={vol:.9} vs origin vol={v0:.9}"
+                );
+                assert!(
+                    (area - a0).abs() <= 1e-7 * a0,
+                    "loft_leaving shift={shift:?}: area={area:.9} vs origin area={a0:.9}"
+                );
+            }
+        }
     }
 }
 

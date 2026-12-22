@@ -749,6 +749,8 @@ sheet.flange .edges<FlangeEdges>[] Point3
 sheet.flange .edges<FlangeEdges>[].height LengthExpr
 sheet.flange .edges<FlangeEdges>[].point Point3
 sheet.flange .edges<FlangeEdges>[].segments[].height LengthExpr
+sheet.flange .edges<FlangeEdges>[].segments[].relief.depth LengthExpr
+sheet.flange .edges<FlangeEdges>[].segments[].relief.width LengthExpr
 sheet.flange .end_extension LengthExpr
 sheet.flange .end_setback LengthExpr
 sheet.flange .height LengthExpr
@@ -1452,12 +1454,16 @@ solid.pattern.circular .axis<PatternAxis><AxisLine>.origin<PointExpr3>.x LengthE
 solid.pattern.circular .axis<PatternAxis><AxisLine>.origin<PointExpr3>.y LengthExpr
 solid.pattern.circular .axis<PatternAxis><AxisLine>.origin<PointExpr3>.z LengthExpr
 solid.pattern.circular .axis<PatternAxis><AxisLine>.origin<PointExpr3>[] LengthExpr
+solid.pattern.circular .faces<FaceRefs>[]<FaceRef> Point3
+solid.pattern.circular .faces<FaceRefs>[]<FaceRef>.point Point3
 solid.pattern.path .distance LengthExpr
 solid.pattern.path .path_edges<PathEdgePoints>[] Point3
 solid.pattern.path .spacing LengthExpr
 solid.pattern.path .start LengthExpr
 solid.pattern.rectangular .extent1 LengthExpr
 solid.pattern.rectangular .extent2 LengthExpr
+solid.pattern.rectangular .faces<FaceRefs>[]<FaceRef> Point3
+solid.pattern.rectangular .faces<FaceRefs>[]<FaceRef>.point Point3
 solid.pattern.rectangular .offset1 LengthExpr
 solid.pattern.rectangular .offset2 LengthExpr
 solid.pattern.rectangular .reference1<GeoRef>.edge Point3
@@ -1706,6 +1712,7 @@ surface.trim .keep Point3
 surface.trim .keep[] Point3
 surface.trim .keep_with Point3
 surface.trim .keep_with[] Point3
+surface.trim .keep_with[][] Point3
 surface.trim .plane<Plane>.origin PointExpr3
 surface.trim .plane<Plane>.origin<PointExpr3>.x LengthExpr
 surface.trim .plane<Plane>.origin<PointExpr3>.y LengthExpr

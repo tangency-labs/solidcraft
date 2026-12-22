@@ -1,6 +1,7 @@
 //! A one-face sheet on a surface's whole natural box ([`sheet_on`]), the kernel's one
 //! arena-notify `CreateFaceFromSurface` wrapper, a face on a box of a surface's parameters
-//! ([`face_on`]), a sheet with its faces merged where they are one face ([`merged_faces`]),
+//! ([`face_on`]), an analytic surface made whole where it closes ([`closed_whole`]), a sheet
+//! with its faces merged where they are one face ([`merged_faces`]),
 //! a sheet turned over ([`turn_over_shell`], [`turn_over_sheet`]), a sheet of several faces
 //! taken as the pieces of one surface and made again from it ([`one_surface`], [`sheet_of`]),
 //! a planar face rebuilt as the Coons spline of its edges ([`face_spline_sheet`]), and any face
@@ -92,6 +93,118 @@ pub fn face_on(k: &mut Kernel, b: &mut Brep, surface: Surface, bx: &Extent2d) ->
         this_face: &this_face,
     };
     create_face_from_surface(k, b, Some(surface), bx, &mut fenv)
+}
+
+/// `surface`, of which a face spans the box `span` of its NURBS parameters, made whole in each
+/// direction in which it closes, for Untrim's full outer boundary (tangency-labs/solidcraft#34053).
+/// Only a cylinder, cone, sphere or torus (an analytic surface of revolution, whose analytic
+/// domain is a sweep angle by a generator parameter and whose largest analytic domain is its own
+/// natural bounds) is grown; any other kind is `None`.
+///
+/// Each direction of the span's analytic (STEP) box is tried, on a copy, at the surface's largest
+/// analytic domain there ([`Surface::max_analytic_domain`], `AdjustSTEPUVDomain` making the NURB
+/// over it). It is kept so where the copy closes on itself ([`Surface::is_closed`]: a full turn,
+/// which then starts where the span starts, so the seam lies on the face's own boundary) or where
+/// both its sides are proved points within `tol` ([`Surface::side_diameter`]'s upper bound: a
+/// sphere's poles); every other direction keeps the span (a cylinder's or cone's height: an apex
+/// is a point on one side only). A spindle torus (major radius not above its minor one) keeps
+/// its tube's span: its whole tube crosses the axis and the surface would run through itself.
+/// The result is the same analytic surface, its placement and radii unchanged, over that box: a
+/// face on its whole natural box ([`face_on`]) closes on its seam. `None` where no direction
+/// grows.
+///
+/// # Errors
+///
+/// Those of the conversions, the domain queries, `AdjustSTEPUVDomain` and the closure and
+/// diameter queries.
+pub fn closed_whole(
+    k: &Kernel,
+    surface: &Surface,
+    span: &Extent2d,
+    tol: f64,
+) -> Result<Option<Surface>> {
+    use crate::math::INFINITE_PARAMETER;
+    use crate::surface::extend::round_the_axis;
+    use crate::surface::implicit::AnalyticSupport;
+    let tube_too = match AnalyticSupport::of(surface) {
+        Some(
+            AnalyticSupport::Cylinder { .. }
+            | AnalyticSupport::Cone { .. }
+            | AnalyticSupport::Sphere { .. },
+        ) => true,
+        Some(AnalyticSupport::Torus {
+            major_radius,
+            minor_radius,
+            ..
+        }) => major_radius > minor_radius,
+        Some(AnalyticSupport::Plane { .. }) | None => return Ok(None),
+    };
+    // the sweep's NURBS direction: u unless the surface swaps them
+    let Some(sweep_is_u) = round_the_axis(surface, BoxSide::UMin) else {
+        return Ok(None);
+    };
+    // the span in the analytic parameters (angle, generator), each converted monotonically
+    let mut step = Extent2d::new();
+    for (i, j) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        step.add_point(surface.convert_uv_from_nurbs_to_step(k, span.evaluate(i, j))?);
+    }
+    let most = surface.max_analytic_domain(k)?;
+    let mut whole = step;
+    let mut grew = false;
+    // the analytic u is the sweep, v the generator; each one's NURBS direction and sides
+    for analytic_u in [true, false] {
+        if !analytic_u && !tube_too {
+            continue;
+        }
+        let (from, to) = interval(&most, analytic_u);
+        let (a, b) = interval(&step, analytic_u);
+        let bounded = from.abs() < INFINITE_PARAMETER && to.abs() < INFINITE_PARAMETER;
+        if !bounded || (from >= a && to <= b) {
+            continue;
+        }
+        let asked = with_interval(&step, analytic_u, from, to);
+        let mut grown = surface.copy(k)?;
+        grown.adjust_step_uv_domain(k, &asked)?;
+        let dom = grown.natural_uv_domain_with_nurb(k)?;
+        let nurbs_u = analytic_u == sweep_is_u;
+        let (param, lo, hi) = if nurbs_u {
+            (SurfParamType::U, BoxSide::UMin, BoxSide::UMax)
+        } else {
+            (SurfParamType::V, BoxSide::VMin, BoxSide::VMax)
+        };
+        if grown.is_closed(k, &dom, param, None, false)?.0 {
+            // the full turn from where the span starts
+            whole = with_interval(&whole, analytic_u, a, a + (to - from));
+            grew = true;
+        } else if grown.side_diameter(k, &dom, lo)?.upper <= tol
+            && grown.side_diameter(k, &dom, hi)?.upper <= tol
+        {
+            whole = with_interval(&whole, analytic_u, from, to);
+            grew = true;
+        }
+    }
+    if !grew {
+        return Ok(None);
+    }
+    let mut grown = surface.copy(k)?;
+    grown.adjust_step_uv_domain(k, &whole)?;
+    Ok(Some(grown))
+}
+
+/// `bx`'s interval in u (`u`) or v.
+fn interval(bx: &Extent2d, u: bool) -> (f64, f64) {
+    let i = if u { bx.u_interval() } else { bx.v_interval() };
+    (i.min(), i.max())
+}
+
+/// `bx` with its interval in u (`u`) or v made `from..to`.
+fn with_interval(bx: &Extent2d, u: bool, from: f64, to: f64) -> Extent2d {
+    let (lo, hi) = (bx.min(), bx.max());
+    if u {
+        Extent2d::from_bounds(from, lo.y, to, hi.y)
+    } else {
+        Extent2d::from_bounds(lo.x, from, hi.x, to)
+    }
 }
 
 const OP_SIDE: &str = "topology::brep::sheet::first_side";

@@ -577,6 +577,47 @@ fn back_and_rotated_footprint_edge_arcs_keep_exact_wall_positions() {
 }
 
 #[test]
+fn update_links_keeps_the_solder_mask_option_and_old_records_mean_none() {
+    let path = board_file("live-link-solder-mask", 2.0);
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "solder_mask": "mesh", "copper": "none", "silkscreen": false}));
+    let component = *s.doc.links.keys().next().unwrap();
+    assert_eq!(s.doc.links[&component].importer.as_ref().unwrap().options["solder_mask"], json!("mesh"));
+    let masks = |session: &Session| session.model.state().bodies.iter().filter(|b| b.name.starts_with("Solder mask ")).count();
+    assert_eq!(masks(&s), 2);
+    rewrite_board(&path, 30.5);
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+    assert_eq!(masks(&s), 2);
+    // A 30.5×10 mm board, 2 mm substrate, plus two unbroken 0.01 mm coats.
+    let expected = 305.0 * (2.0 + 2.0 * 0.01);
+    let got = volume(&mut s);
+    assert!((got - expected).abs() < 1e-6, "{got} vs {expected}");
+
+    // Links saved before the new option have no key and keep the previous, mask-free result.
+    let removed = s.doc_mut().links.get_mut(&component).unwrap().importer.as_mut().unwrap().options.as_object_mut().unwrap().remove("solder_mask");
+    assert_eq!(removed, Some(json!("mesh")));
+    rewrite_board(&path, 31.0);
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+    assert_eq!(masks(&s), 0);
+    assert!((volume(&mut s) - 620.0).abs() < 1e-6);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn invalid_solder_mask_options_leave_the_design_unchanged() {
+    let path = board_file("bad-solder-mask", 2.0);
+    for value in [json!("overlay"), json!(true), json!(42)] {
+        let mut s = Session::default();
+        let error = s.execute("doc.open", &json!({"path": path.to_string_lossy(), "solder_mask": value})).unwrap_err();
+        assert!(format!("{error}").contains("solder_mask"), "{error}");
+        assert!(s.doc.features.is_empty());
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
 fn exact_step_components_and_update_links_keep_two_occurrences_and_colours() {
     use solidcraft_kernel::api::record::Vec3;
     let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 2.0, 1.0)).unwrap().with_paint(Some(solidcraft_kernel::Paint {
