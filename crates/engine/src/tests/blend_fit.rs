@@ -1701,6 +1701,25 @@ fn a_reduced_fillet_over_two_bodies_saved_by_0_69_0_speaks_of_the_reduced_one() 
     assert_eq!((said.matches("worked out again").count(), said.matches("the radius is reduced").count()), (1, 0), "{said}");
     run(&mut s, "parameters.change", json!({"name": "c", "expression": "1"}));
     has_volume(&mut s, saved, "the first cut 1 again");
+
+    // `-both`: the same saved by 0.69.0 with `k` = 1.2, so both were reduced, to 1.707 and 2.048.
+    // Whichever body changes, its own round is told, not the other's.
+    let (mut s, said) = opened_as_saved("reduced-round-two-bodies-both-0.69.0.sc");
+    assert!(!said.contains("differently"), "{said}");
+    let saved = cut_cube(1.0, 1.707) + cut_cube(1.2, 2.048);
+    for (name, to, back, want, from) in [
+        ("k", "2", "1.2", cut_cube(1.0, 1.707) + cut_cube(2.0, 3.0), "from 3 mm to 2.048 mm"),
+        ("c", "2", "1", cut_cube(2.0, 3.0) + cut_cube(1.2, 2.048), "from 3 mm to 1.707 mm"),
+    ] {
+        has_volume(&mut s, saved, "as saved");
+        assert!(!warning(&s, "R").contains("worked out again"), "{}", warning(&s, "R"));
+        run(&mut s, "parameters.change", json!({"name": name, "expression": to}));
+        has_volume(&mut s, want, name);
+        let said = warning(&s, "R");
+        assert!(said.contains(from) && said.ends_with("worked out again, now 3 mm"), "{name}: {said}");
+        run(&mut s, "parameters.change", json!({"name": name, "expression": back}));
+    }
+    has_volume(&mut s, saved, "back");
 }
 
 /// The design in `src/tests/fixtures/<name>`, its parts put through `part`: `None` leaves one out.

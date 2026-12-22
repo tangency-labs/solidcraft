@@ -1594,20 +1594,26 @@ fn saved_radii_note(used: &[f64], asked: f64) -> String {
     format!("{note}, as it was saved; change its radius or its fit to get the largest that fits now")
 }
 
-/// The note of a fillet that is no longer a round it was saved as (`saved`), and so has another
-/// size: `used` per edge, where it asks for `asked`. None while its size is one it was saved with.
-fn other_radii_note(saved: &[crate::SavedRadii], used: &[f64], asked: f64) -> Option<String> {
-    let now = used.iter().copied().fold(asked, f64::min);
-    if saved.iter().any(|s| (now - s.least()).abs() <= 1e-9 * now.abs()) {
-        return None;
-    }
-    let last = saved.last()?;
+/// The note of a fillet with rounds (`now`) of another size than they were saved with (`saved`):
+/// each one's size then and now, the least first.
+fn other_radii_note(saved: &[crate::SavedRadii], now: &[crate::saved_radii::NowRound]) -> Option<String> {
+    let (asked, changes) = crate::SavedRadii::changed(saved, now)?;
+    let (&(then, is), more) = changes.split_first()?;
+    let was = if then < asked { format!("reduced from {} mm to {} mm", show_mm(asked), show_mm(then)) } else { format!("at {} mm", show_mm(then)) };
+    let more: String = more.iter().take(3).map(|(then, is)| format!(", and another was {} mm and is {} mm", show_mm(*then), show_mm(*is))).collect();
     Some(format!(
-        "the design was saved with this round reduced from {} mm to {} mm; its radius, its edges or the faces near them have changed since, so its size is worked out again, now {} mm",
-        show_mm(last.asked),
-        show_mm(last.least()),
-        show_mm(now)
+        "the design was saved with this round {was}; its radius, its edges or the faces near them have changed since, so its size is worked out again, now {} mm{more}",
+        show_mm(is)
     ))
+}
+
+/// The radii a reduced fillet was saved with, for one body it rounds.
+struct SavedForBody<'a> {
+    saved: &'a [crate::SavedRadii],
+    /// How many edges the fillet rounds on all its bodies.
+    count: usize,
+    /// The middle and shape of this body's edges, once [`blend_body`] read them.
+    shapes: Option<Vec<(Vec3, crate::saved_radii::RoundedShape)>>,
 }
 
 /// The warning of a fillet whose radius `asked` was reduced to `used` (per edge).
@@ -18990,7 +18996,7 @@ fn blend_body(
     edges: &[Vec3],
     r: f64,
     each: Option<&[f64]>,
-    saved: Option<(&[crate::SavedRadii], usize)>,
+    saved: Option<&mut SavedForBody>,
     warning: &mut Option<String>,
 ) -> Result<(Traced, Option<Vec<f64>>, Tapered)> {
     // Each edge at its own radius, in one blend (checked by the caller: constant, exact, rolling,
@@ -19000,9 +19006,9 @@ fn blend_body(
         return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), None, Vec::new()));
     }
     // A reduced round another version saved: at the radii it had then, while it is the same round.
-    if let (FeatureKind::Fillet { turn, .. }, Some((saved, count))) = (&f.kind, saved)
-        && let Some(now) = crate::saved_radii::rounded_shapes(&mb.body, edges, r)?
-        && let Some(radii) = crate::SavedRadii::held(saved, r, count, &now)
+    if let (FeatureKind::Fillet { turn, .. }, Some(own)) = (&f.kind, saved)
+        && let Some(now) = own.shapes.insert(crate::saved_radii::rounded_shapes(&mb.body, edges, r)?.unwrap_or_default()).get(..edges.len())
+        && let Some(radii) = crate::SavedRadii::held(own.saved, r, own.count, now)
         && let Some(nb) = fillet_as_saved(&mb.body, edges, &radii, turn.kernel())?
     {
         let reduced = radii.iter().any(|x| *x < r);
@@ -36683,6 +36689,8 @@ fn eval_feature_kind(
                 tapered: Tapered,
                 middles: Vec<Vec3>,
                 group_notes: Vec<String>,
+                /// The rounds of a fillet that keeps saved radii.
+                rounds: Vec<crate::saved_radii::NowRound>,
             }
             let run_group = |(ti, edges): &(usize, Vec<Vec3>)| -> Result<BlendGroupOut> {
                 let ti = *ti;
@@ -36706,7 +36714,8 @@ fn eval_feature_kind(
                 let each: Option<Vec<f64>> =
                     each_r.as_ref().map(|_| edges.iter().map(|e| radius_of.get(&key(ti, e)).map_or(r, |(_, x)| *x)).collect());
                 let started = now();
-                let (nb, used, tapered) = blend_body(vals, f, mb, &edges, r, each.as_deref(), saved, &mut note).map_err(|e| {
+                let mut own = saved.map(|(saved, count)| SavedForBody { saved, count, shapes: None });
+                let (nb, used, tapered) = blend_body(vals, f, mb, &edges, r, each.as_deref(), own.as_mut(), &mut note).map_err(|e| {
                     let e = with_failing_edge_hint(e, vals, f, &mb.body, picked_edges, chain, r, each.is_some(), started.elapsed());
                     let here: Vec<(Vec3, Vec3)> = resolved_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, p, q)| (p, q)).collect();
                     let e = with_moved_picks_hint(e, &here);
@@ -36722,7 +36731,13 @@ fn eval_feature_kind(
                 // A pattern repeats each edge at a moved copy of a point on it: the edge's middle,
                 // never the pick, which at a vertex two edges share finds either on a copy (#16934).
                 let middles = kernel::blend_edge_middles(&mb.body, &edges)?;
-                Ok(BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes })
+                let rounds = own.map_or_else(Vec::new, |own| {
+                    let mut shapes = own.shapes.unwrap_or_default().into_iter().map(|(_, shape)| shape);
+                    let radius = |i: usize| used.as_ref().and_then(|u| u.get(i)).copied().unwrap_or(r);
+                    let round = |(i, &at): (usize, &Vec3)| crate::saved_radii::NowRound { at, shape: shapes.next(), radius: radius(i) };
+                    middles.iter().enumerate().map(round).collect()
+                });
+                Ok(BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes, rounds })
             };
             let group_results: Vec<Result<BlendGroupOut>> = if active_groups.len() > 1 {
                 kernel::map_on_threads(&active_groups, 16, run_group)
@@ -36733,8 +36748,10 @@ fn eval_feature_kind(
                 active_groups.iter().map(run_group).collect()
             };
             let mut blended = Vec::with_capacity(group_results.len());
+            let mut rounds = Vec::new();
             for res in group_results {
-                let BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes } = res?;
+                let BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes, rounds: own } = res?;
+                rounds.extend(own);
                 notes.extend(group_notes);
                 reduced |= used.is_some();
                 fitted.extend(used.unwrap_or_else(|| vec![r; edges.len()]));
@@ -36748,7 +36765,7 @@ fn eval_feature_kind(
             }
             // Told once for the whole fillet, whichever of its bodies changed.
             if let Some((saved, _)) = saved {
-                notes.extend(other_radii_note(saved, &fitted, r));
+                notes.extend(other_radii_note(saved, &rounds));
             }
             if !notes.is_empty() {
                 *warning = Some(notes.join("; "));

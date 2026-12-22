@@ -50,6 +50,16 @@ pub struct SavedRound {
     pub shape: RoundedShape,
 }
 
+/// An edge a fillet rounds now.
+pub(crate) struct NowRound {
+    /// Its middle.
+    pub at: Vec3,
+    /// Its shape, where it could be read.
+    pub shape: Option<RoundedShape>,
+    /// The radius it got (mm).
+    pub radius: f64,
+}
+
 /// The shape of a rounded edge and the faces near it, wherever they lie: a round moved with its
 /// body is the same round.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -65,7 +75,8 @@ pub struct RoundedShape {
 /// A face near a rounded edge, measured from the edge.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NearFace {
-    /// How far it is from the edge (mm): 0 for one beside it.
+    /// How far it is from the edge (mm): 0 for one beside it, and where the edge is so sharp that
+    /// a round reaches every face, which are then not told apart by it.
     pub away: f64,
     /// Its area (mm²).
     pub area: f64,
@@ -168,6 +179,8 @@ fn read_shapes(body: &Body, picks: &[Vec3], asked: f64) -> kernel::Result<Option
     let (topology, query) = (body.topology(), kernel::query::Query::of(body));
     let Some(boxes) = body.face_boxes() else { return Ok(None) };
     let mut shapes = Vec::with_capacity(edges.len());
+    // Each face is measured once, however many of the edges it is near.
+    let mut measured: BTreeMap<usize, FaceFacts> = BTreeMap::new();
     for (&edge, &at) in edges.iter().zip(&middles) {
         let Some([t0, t1]) = query.edge_interval(edge) else { return Ok(None) };
         let (Some((a, _)), Some((b, _))) = (query.edge_at(edge, t0), query.edge_at(edge, t1)) else { return Ok(None) };
@@ -187,19 +200,26 @@ fn read_shapes(body: &Body, picks: &[Vec3], asked: f64) -> kernel::Result<Option
         let (Some(edge_box), reach) = (edge_box, reach(asked, turn)) else { return Ok(None) };
         let mut faces = Vec::new();
         for (face, face_box) in boxes.iter().enumerate() {
-            let away = if beside.contains(&face) {
-                0.0
-            } else if reach.is_some_and(|r| face_box.distance_to_box(&edge_box) > r) {
-                continue;
-            } else {
-                let Some(closest) = body.closest_to_edge_of(&[face], &[], body, edge)? else { return Ok(None) };
-                closest.distance
+            let away = match reach {
+                Some(_) if beside.contains(&face) => 0.0,
+                Some(r) if face_box.distance_to_box(&edge_box) > r => continue,
+                Some(r) => {
+                    let Some(closest) = body.closest_to_edge_of(&[face], &[], body, edge)? else { return Ok(None) };
+                    if closest.distance > r {
+                        continue;
+                    }
+                    closest.distance
+                }
+                // Every face counts, so its distance decides nothing: it is not measured, which
+                // on a body of many faces takes longer than the rest together.
+                None => 0.0,
             };
-            if reach.is_some_and(|r| away > r) {
-                continue;
+            if let std::collections::btree_map::Entry::Vacant(e) = measured.entry(face) {
+                let Some(found) = face_facts(body, face)? else { return Ok(None) };
+                e.insert(found);
             }
-            let Some(found) = near_face(body, face, away, [at, a, b], [first, second])? else { return Ok(None) };
-            faces.push(found);
+            let Some(facts) = measured.get(&face) else { return Ok(None) };
+            faces.push(near_face(facts, away, [at, a, b], [first, second]));
         }
         let shape = RoundedShape { ends: [at.dist(a), at.dist(b)], turn, faces };
         if !shape.sound() || !(at.x.is_finite() && at.y.is_finite() && at.z.is_finite()) {
@@ -210,32 +230,47 @@ fn read_shapes(body: &Body, picks: &[Vec3], asked: f64) -> kernel::Result<Option
     Ok(Some(shapes))
 }
 
-/// Face `face` of `body`, `away` from an edge with this middle and these ends (`from`), beside
-/// faces with these `normals`.
-fn near_face(body: &Body, face: usize, away: f64, from: [Vec3; 3], normals: [Vec3; 2]) -> kernel::Result<Option<NearFace>> {
-    let [at, ..] = from;
-    let along = |p: Vec3| normals.map(|n| cad_geom::vector::dot((p - at).into(), n.into()));
+/// What a face is measured by, whichever edge it is near.
+struct FaceFacts {
+    area: f64,
+    centre: Vec3,
+    /// The middles of the edges around it.
+    rim: Vec<Vec3>,
+}
+
+fn face_facts(body: &Body, face: usize) -> kernel::Result<Option<FaceFacts>> {
     let Some((area, centre)) = body.face_centroid(face)? else { return Ok(None) };
-    let (mut n, mut sum, mut squares, mut spread) = (0usize, 0.0, 0.0, [0.0; 2]);
+    let mut rim = Vec::new();
     for (e, _) in body.topology().face_edge_loops(face).into_iter().flatten().flatten() {
         let Ok(e) = usize::try_from(e) else { return Ok(None) };
         let Some(middle) = kernel::edge_middle(body, e)? else { return Ok(None) };
+        rim.push(middle);
+    }
+    Ok(Some(FaceFacts { area, centre, rim }))
+}
+
+/// The face with these `facts`, `away` from an edge with this middle and these ends (`from`),
+/// beside faces with these `normals`.
+fn near_face(facts: &FaceFacts, away: f64, from: [Vec3; 3], normals: [Vec3; 2]) -> NearFace {
+    let [at, ..] = from;
+    let along = |p: Vec3| normals.map(|n| cad_geom::vector::dot((p - at).into(), n.into()));
+    let (mut sum, mut squares, mut spread) = (0.0, 0.0, [0.0; 2]);
+    for &middle in &facts.rim {
         let (d, [u, v]) = (at.dist(middle), along(middle));
-        n += 1;
         sum += d;
         squares += d * d;
         spread = [spread[0] + u * u, spread[1] + v * v];
     }
     #[allow(clippy::cast_precision_loss)]
-    let count = n.max(1) as f64;
-    Ok(Some(NearFace {
+    let count = facts.rim.len().max(1) as f64;
+    NearFace {
         away,
-        area,
-        centre: from.map(|p| p.dist(centre)),
-        along: along(centre),
-        rim: (n, sum / count, (squares / count).sqrt()),
+        area: facts.area,
+        centre: from.map(|p| p.dist(facts.centre)),
+        along: along(facts.centre),
+        rim: (facts.rim.len(), sum / count, (squares / count).sqrt()),
         spread: spread.map(|s| s / count),
-    }))
+    }
 }
 
 impl SavedRadii {
@@ -277,9 +312,38 @@ impl SavedRadii {
         saved.iter().rev().filter(for_it).find_map(|s| s.radii_for(now))
     }
 
-    /// The least radius they hold.
-    pub(crate) fn least(&self) -> f64 {
-        self.edges.iter().map(|e| e.radius).fold(self.asked, f64::min)
+    /// The rounds of `now` that have another radius than these: each the radius it was saved with
+    /// and the one it has. A round is told by its shape, then by the nearest place; each saved one
+    /// is taken once, so a round that got the shape of another is not taken for it.
+    fn changes(&self, now: &[NowRound]) -> Vec<(f64, f64)> {
+        let mut free: Vec<&SavedRound> = self.edges.iter().collect();
+        let mut pairs = Vec::with_capacity(now.len());
+        let mut left = Vec::new();
+        for round in now {
+            let away = |e: &SavedRound| round.at.dist(Vec3::from(e.at));
+            let alike = free.iter().enumerate().filter(|(_, e)| round.shape.as_ref().is_some_and(|s| e.shape.same(s)));
+            match alike.min_by(|(_, a), (_, b)| away(a).total_cmp(&away(b))).map(|(i, _)| i) {
+                Some(i) => pairs.push((free.remove(i).radius, round.radius)),
+                None => left.push(round),
+            }
+        }
+        for round in left {
+            let away = |e: &SavedRound| round.at.dist(Vec3::from(e.at));
+            let nearest = free.iter().enumerate().min_by(|(_, a), (_, b)| away(a).total_cmp(&away(b))).map(|(i, _)| i);
+            pairs.extend(nearest.map(|i| (free.remove(i).radius, round.radius)));
+        }
+        pairs.retain(|(then, now)| (now - then).abs() > 1e-9 * now.abs());
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        pairs.dedup();
+        pairs
+    }
+
+    /// What `saved` says of a fillet that rounds `now`: the radius asked for when it was saved,
+    /// and the rounds with another radius since ([`Self::changes`], the least first). `None` where
+    /// every round has a radius it was saved with. Of several, the one nearest `now`.
+    pub(crate) fn changed(saved: &[Self], now: &[NowRound]) -> Option<(f64, Vec<(f64, f64)>)> {
+        let told = saved.iter().rev().map(|s| (s.asked, s.changes(now)));
+        told.min_by_key(|(_, changes)| changes.len()).filter(|(_, changes)| !changes.is_empty())
     }
 
     /// Whether `self` was saved for the same round as `other`.
@@ -482,6 +546,24 @@ mod tests {
         }
         let hostile = SavedRadii { asked: 1.0, edges: vec![round(5.0, 0.0, 3.0)] };
         assert_eq!(SavedRadii::held(&[hostile], 1.0, 1, &[at(0.0, 3.0)]), None);
+    }
+
+    /// What changed is told round by round: the one that got another radius, with its own.
+    #[test]
+    fn the_round_that_changed_is_told_with_its_own_radii() {
+        let saved = [SavedRadii::new(3.0, vec![round(1.0, 0.0, 3.0), round(2.0, 50.0, 4.0)]).unwrap()];
+        let now = |x: f64, width: f64, radius: f64| NowRound { at: Vec3::new(x, 0.0, 0.0), shape: Some(shape(width)), radius };
+        let changed = |now: &[NowRound]| SavedRadii::changed(&saved, now);
+        assert_eq!(changed(&[now(0.0, 3.0, 1.0), now(50.0, 4.0, 2.0)]), None);
+        assert_eq!(changed(&[now(0.0, 3.0, 1.0), now(50.0, 5.0, 3.0)]), Some((3.0, vec![(2.0, 3.0)])));
+        assert_eq!(changed(&[now(50.0, 4.0, 2.0), now(0.0, 5.0, 3.0)]), Some((3.0, vec![(1.0, 3.0)])));
+        assert_eq!(changed(&[now(0.0, 5.0, 3.0), now(50.0, 6.0, 2.5)]), Some((3.0, vec![(1.0, 3.0), (2.0, 2.5)])));
+        assert_eq!(changed(&[now(0.0, 5.0, 1.0), now(50.0, 6.0, 2.0)]), None, "another shape, the same size");
+        assert_eq!(changed(&[now(0.0, 4.0, 2.0), now(50.0, 4.0, 2.0)]), Some((3.0, vec![(1.0, 2.0)])), "the first has the second's shape and size");
+        let other = SavedRadii::new(3.0, vec![round(1.0, 0.0, 3.0), round(2.5, 50.0, 6.0)]).unwrap();
+        let two = [other, saved[0].clone()];
+        let rounds = [now(0.0, 5.0, 1.0), now(50.0, 7.0, 2.5)];
+        assert_eq!(SavedRadii::changed(&two, &rounds), None, "a size it was saved with in another shape");
     }
 
     /// Two edges of one shape saved with two radii have them in their saved places only: which is
