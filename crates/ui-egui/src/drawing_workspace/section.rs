@@ -214,21 +214,24 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     let mut draft = app.drawing_workspace.section.unwrap_or_default();
     match (draft.start, draft.end) {
         (None, _) => {
-            if painter.ctx().input(|input| input.modifiers.shift) {
+            // Shift takes a straight line under the pointer whole. Away from one the click starts
+            // the line there, as without Shift: it may be held already to keep the line level.
+            let picked = if painter.ctx().input(|input| input.modifiers.shift) {
                 let band = HOVER_BAND / super::edge_pick::at_scale(at);
-                if let Some((view, [mut a, mut b])) = existing_line(app, sheet, draft.parent, point, band) {
-                    // On a half section the end nearest the click is the turn.
-                    // Prefer the original second end on a tie.
-                    if draft.half && cad_geom::dimension::nearest_within([b.into(), a.into()], point.into(), f64::MAX) == Some(1) {
-                        std::mem::swap(&mut a, &mut b);
-                    }
-                    preview(painter, at, SectionKind::Full, &[a, b], None);
-                    if clicked {
-                        draft.start = Some((view, a));
-                        draft.end = Some(b);
-                    }
-                } else if clicked {
-                    app.set_status(tr!("ui.drawing_section.step_start"), true);
+                existing_line(app, sheet, draft.parent, point, band)
+            } else {
+                None
+            };
+            if let Some((view, [mut a, mut b])) = picked {
+                // On a half section the end nearest the click is the turn.
+                // Prefer the original second end on a tie.
+                if draft.half && cad_geom::dimension::nearest_within([b.into(), a.into()], point.into(), f64::MAX) == Some(1) {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                preview(painter, at, SectionKind::Full, &[a, b], None);
+                if clicked {
+                    draft.start = Some((view, a));
+                    draft.end = Some(b);
                 }
             } else if clicked {
                 match draft.parent.or_else(|| view_near(objects, point)) {
