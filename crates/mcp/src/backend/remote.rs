@@ -931,6 +931,27 @@ impl Backend for Auto {
             r.disconnect();
         }
     }
+    fn take_internal_checkpoint(&mut self) -> Option<u64> {
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => r.take_internal_checkpoint(),
+            (None, Some(h)) => h.take_internal_checkpoint(),
+            (None, None) => None,
+        }
+    }
+    fn save_camera(&mut self) -> Option<Value> {
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => r.save_camera(),
+            (None, Some(h)) => h.save_camera(),
+            (None, None) => None,
+        }
+    }
+    fn restore_camera(&mut self, saved: Option<Value>) {
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => r.restore_camera(saved),
+            (None, Some(h)) => h.restore_camera(saved),
+            (None, None) => {}
+        }
+    }
     fn notice(&self) -> Option<String> {
         self.headless.as_ref().map(|_| format!("{}.", self.headless_notice()))
     }
