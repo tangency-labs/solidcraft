@@ -154,7 +154,7 @@ pub use solidcraft_kernel_api::op_values::TANGENT_FOLLOWS_THE_SURFACE;
 pub use solidcraft_kernel_api::op_values::EdgeReach;
 
 /// What a distance that varies along an edge is built on, said where it is refused elsewhere.
-const TAPER_SUPPORTED: &str = "not supported yet: a distance that varies along an edge, but on a flat sheet of one face whose edges are straight, \
+const VARYING_SUPPORTED: &str = "not supported yet: a distance that varies along an edge, but on a flat sheet of one face whose edges are straight, \
      extended naturally with its neighbours lengthened (give the edge one distance)";
 
 /// [`extend_surface_noted`] by a distance of each picked edge's own (tangency-labs/solidcraft#34041),
@@ -173,8 +173,9 @@ const TAPER_SUPPORTED: &str = "not supported yet: a distance that varies along a
 ///   supported yet there.
 ///
 /// A constant reach must be positive and at most a kilometre, as one distance must; one that
-/// varies runs from `start` to `end`, neither negative, not both zero, `from` naming the end
-/// `start` is at.
+/// varies runs from `start` to `end`, neither negative, not both zero, between the edge's two
+/// ends ([`crate::surfaces::reach_at_ends`]). Places given for a reach that comes out constant
+/// are held to the same, so that a parameter's value never hides one that is off the ends.
 pub fn extend_surface_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach], opts: &ExtendOptions) -> Result<(Body, Vec<ExtendNote>)> {
     let ExtendLimit::Distance(_) = opts.limit else {
         return Err(KernelError::Invalid("a distance of each edge's own is for an extension by a distance".into()));
@@ -190,19 +191,26 @@ pub fn extend_surface_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach], opts
             }
         } else if !ends.iter().all(|d| d.is_finite() && *d >= 0.0) || ends.iter().all(|d| *d == 0.0) {
             return Err(KernelError::Invalid("a distance that varies along an edge must not be negative at either end, nor zero at both".into()));
-        } else if !r.from.is_some_and(|p| p.is_finite()) {
-            return Err(KernelError::Invalid("a distance that varies along an edge needs a point at the end it starts from".into()));
+        } else if r.between.is_none() {
+            return Err(KernelError::Invalid("a distance that varies along an edge needs a place at each end of the edge".into()));
+        }
+        if r.between.is_some_and(|places| places.iter().any(|p| !p.is_finite())) {
+            return Err(KernelError::Invalid("a place of a distance that varies is not finite".into()));
         }
         if ends.iter().any(|d| *d > MAX_DISTANCE) {
             return Err(KernelError::Invalid(format!("the extension distance must be at most {MAX_DISTANCE} mm")));
         }
     }
     // One constant for every edge: main's extension, the same call.
-    if let [first, rest @ ..] = reaches
-        && first.is_constant()
-        && rest.iter().all(|r| r.same_as(first))
+    let one = match reaches {
+        [first, rest @ ..] if first.is_constant() && rest.iter().all(|r| r.is_constant() && r.start == first.start) => Some(first.start),
+        _ => None,
+    };
+    let by_one = |d: f64| extend_surface_noted(body, at, &ExtendOptions { limit: ExtendLimit::Distance(d), ..*opts });
+    if let Some(d) = one
+        && reaches.iter().all(|r| r.between.is_none())
     {
-        return extend_surface_noted(body, at, &ExtendOptions { limit: ExtendLimit::Distance(first.start), ..*opts });
+        return by_one(d);
     }
     body.require_brep("extend")?;
     if at.is_empty() {
@@ -215,14 +223,23 @@ pub fn extend_surface_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach], opts
         return Err(KernelError::Invalid("an edge point is not finite".into()));
     }
     let record = crate::native::brep_record(body)?;
-    if opts.mode == ExtendMode::Natural && opts.neighbours && plain_planar(&record) {
+    let flat = opts.mode == ExtendMode::Natural && opts.neighbours && plain_planar(&record);
+    if !flat && reaches.iter().any(|r| !r.is_constant()) {
+        return Err(KernelError::Invalid(VARYING_SUPPORTED.into()));
+    }
+    let picked = picked_edges(&record, body.size(), at)?;
+    for ((p, r), (e, _)) in at.iter().zip(reaches).zip(&picked) {
+        if r.between.is_some() {
+            crate::surfaces::reach_at_ends(body, *p, r, edge_ends(&record, *e, *p)?)?;
+        }
+    }
+    if let Some(d) = one {
+        return by_one(d);
+    }
+    if flat {
         return crate::surfaces::extend_each(body, at, reaches).map(|out| (out, Vec::new()));
     }
-    if reaches.iter().any(|r| !r.is_constant()) {
-        return Err(KernelError::Invalid(TAPER_SUPPORTED.into()));
-    }
     // The picks by distance, each distance in the order it first appears.
-    let picked = picked_edges(&record, body.size(), at)?;
     let mut groups: Vec<(f64, Vec<Vec3>, Vec<usize>)> = Vec::new();
     for ((p, r), (e, _)) in at.iter().zip(reaches).zip(&picked) {
         match groups.iter_mut().find(|(d, _, _)| *d == r.start) {
@@ -465,6 +482,21 @@ fn plain_planar(record: &brep::Brep) -> bool {
     let [brep::Loop::Edges { edges }] = face.loops.as_slice() else { return false };
     matches!(face.surface, brep::Surface::Plane { .. } | brep::Surface::PlaneThrough { .. })
         && edges.iter().all(|u| record.edges.get(u.edge as usize).is_some_and(|e| matches!(e.curve, brep::Curve::Line { .. })))
+}
+
+/// The points of the two ends of record edge `edge`, picked at `pick`; one that closes on itself has
+/// none, and is refused.
+fn edge_ends(record: &brep::Brep, edge: usize, pick: Vec3) -> Result<[Vec3; 2]> {
+    let point = |v: u32| record.vertices.get(v as usize).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]));
+    match record.edges.get(edge).map(|e| e.vertices) {
+        Some([a, z]) if a == z => {
+            Err(KernelError::Invalid(format!("the edge picked at {pick} goes all the way round, so it has no ends for a distance to vary between")))
+        }
+        Some([a, z]) => {
+            point(a).zip(point(z)).map(<[Vec3; 2]>::from).ok_or_else(|| KernelError::Failed("extend: an edge without its vertices".into()))
+        }
+        None => Err(KernelError::Failed("extend: an edge reference".into())),
+    }
 }
 
 /// The boundary edges the points pick, each with its face: for each point, the record edge
@@ -5600,7 +5632,7 @@ mod tests {
     /// the 20 × 20 square's opposite edges x = 0 by 3 and x = 20 by 5): 400 + 3 · 20 + 5 · 20 =
     /// 560, the history of the two steps composed onto the square (its one face kept, each
     /// strip's face new), the same as one strip after the other. Every reach one constant is the
-    /// extension by that distance; a reach that varies along an edge needs its `from`, and is not
+    /// extension by that distance; a reach that varies along an edge needs its places, and is not
     /// supported off a flat sheet's straight edges extended naturally.
     #[test]
     fn extend_each_edge_by_its_own_distance() {
@@ -5623,38 +5655,72 @@ mod tests {
         let (each, _) = extend_surface_each(&s, &at, &same, &natural(1.0)).unwrap();
         let one = extend_surface(&s, &at, &natural(4.0)).unwrap();
         assert_eq!(format!("{:?}", each.record()), format!("{:?}", one.record()), "one constant is the extension by it");
-        for bad in [EdgeReach { start: -1.0, end: 2.0, from: Some(at[0]) }, EdgeReach { start: 0.0, end: 0.0, from: Some(at[0]) }] {
+        let ends = Some([Vec3::ZERO, Vec3::new(0.0, 20.0, 0.0)]);
+        for bad in [EdgeReach { start: -1.0, end: 2.0, between: ends }, EdgeReach { start: 0.0, end: 0.0, between: ends }] {
             let e = extend_surface_each(&s, &at, &[bad, EdgeReach::constant(1.0)], &natural(1.0)).unwrap_err();
             assert!(e.to_string().contains("must"), "{bad:?}: {e}");
         }
-        let varying = [EdgeReach { start: 1.0, end: 2.0, from: None }, EdgeReach::constant(1.0)];
+        let varying = [EdgeReach { start: 1.0, end: 2.0, between: None }, EdgeReach::constant(1.0)];
         let e = extend_surface_each(&s, &at, &varying, &natural(1.0)).unwrap_err();
-        assert!(e.to_string().contains("needs a point"), "{e}");
-        let varying = [EdgeReach { start: 1.0, end: 2.0, from: Some(at[0]) }, EdgeReach::constant(1.0)];
+        assert!(e.to_string().contains("needs a place at each end"), "{e}");
+        let varying = [EdgeReach { start: 1.0, end: 2.0, between: ends }, EdgeReach::constant(1.0)];
         let e = extend_surface_each(&s, &at, &varying, &law(0.0, ExtendLimit::Distance(1.0))).unwrap_err();
         assert!(e.to_string().contains("not supported yet: a distance that varies along an edge"), "{e}");
+    }
+
+    /// #34041, the places of a distance that varies are the edge's two ends, each as near as a
+    /// vertex is picked, a thousandth of the 20 × 20 square's diagonal, 0.0283: the edge y = 0 from
+    /// 1 at (0, 0) to 2 at (20, 0) is 400 + (1 + 2) / 2 · 20 = 430, given at the ends or 0.02 off
+    /// them. A place 0.05 off its end, the middle, a corner of another edge, and both at one end
+    /// are refused, and the message says where the ends are; so they are where the two distances
+    /// come out the same (3 and 3), which between the ends is 3 all along (20 × 23 = 460).
+    #[test]
+    fn extend_each_takes_a_varying_distance_at_the_edges_two_ends_alone() {
+        let s = square20();
+        let at = [Vec3::new(10.0, 0.0, 0.0)];
+        let by = |start: f64, end: f64, a: [f64; 3], z: [f64; 3]| {
+            let between = Some([Vec3::from(a), Vec3::from(z)]);
+            extend_surface_each(&s, &at, &[EdgeReach { start, end, between }], &natural(1.0)).map(|(out, _)| area(&out)).map_err(|e| e.to_string())
+        };
+        let (left, right) = ([0.0, 0.0, 0.0], [20.0, 0.0, 0.0]);
+        for (a, z) in [(left, right), ([0.02, 0.0, 0.0], [20.0, 0.0, 0.02])] {
+            let got = by(1.0, 2.0, a, z).unwrap();
+            assert!(rel(got, 430.0) < 1e-9, "{a:?} to {z:?}: {got}");
+        }
+        assert!(rel(by(3.0, 3.0, left, right).unwrap(), 460.0) < 1e-9);
+        for (start, end) in [(1.0, 2.0), (3.0, 3.0)] {
+            for (a, z, says) in [
+                (left, [19.95, 0.0, 0.0], "the size at [19.95, 0, 0] is at neither end of the edge picked at [10, 0, 0]"),
+                (left, [10.0, 0.0, 0.0], "the size at [10, 0, 0] is at neither end"),
+                ([0.0, 20.0, 0.0], right, "the size at [0, 20, 0] is at neither end"),
+                (left, [0.01, 0.0, 0.0], "both at one end"),
+            ] {
+                let e = by(start, end, a, z).unwrap_err();
+                assert!(e.contains(says) && e.contains("[0, 0, 0]") && e.contains("[20, 0, 0]"), "{a:?} to {z:?}: {e}");
+            }
+        }
     }
 
     /// #34041, one edge picked twice with a distance that varies along it: the 20 × 20 square's
     /// edge y = 0 moved from 1 at (0, 0) to 2 at (20, 0), between its neighbours x = 0 and
     /// x = 20: 400 + (1 + 2) / 2 · 20 = 430, down to y = −2. The two picks are one distance
-    /// wherever they set the same one at each end: `from` at (0, 0) or off it at (0, 1), both
-    /// nearest (0, 0), or the same line given from the other end (from 2 at (20, 0) to 1).
-    /// Refused: the line sloping the other way (from 1 at (20, 0) to 2).
+    /// where they set the same one at each end: with the same places, or the same line given
+    /// from the other end (2 at (20, 0), 1 at (0, 0)). Refused: the line sloping the other way
+    /// (1 at (20, 0), 2 at (0, 0)).
     #[test]
     fn extend_each_takes_one_varying_distance_given_twice() {
         let s = square20();
         let at = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)];
-        let (origin, off, other) = (Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0), Vec3::new(20.0, 0.0, 0.0));
-        let varying = |start: f64, end: f64, from: Vec3| EdgeReach { start, end, from: Some(from) };
-        let first = varying(1.0, 2.0, origin);
-        for again in [first, varying(1.0, 2.0, off), varying(2.0, 1.0, other)] {
+        let (origin, other) = (Vec3::ZERO, Vec3::new(20.0, 0.0, 0.0));
+        let varying = |start: f64, end: f64, from: Vec3, to: Vec3| EdgeReach { start, end, between: Some([from, to]) };
+        let first = varying(1.0, 2.0, origin, other);
+        for again in [first, varying(2.0, 1.0, other, origin)] {
             let (out, _) = extend_surface_each(&s, &at, &[first, again], &natural(1.0)).unwrap();
             assert!(rel(area(&out), 430.0) < 1e-9, "{again:?}: {}", area(&out));
             let bb = measure(&out).unwrap().bbox;
             assert!((bb.min.y + 2.0).abs() < 1e-9, "{again:?}: {bb:?}");
         }
-        let e = extend_surface_each(&s, &at, &[first, varying(1.0, 2.0, other)], &natural(1.0)).unwrap_err();
+        let e = extend_surface_each(&s, &at, &[first, varying(1.0, 2.0, other, origin)], &natural(1.0)).unwrap_err();
         assert!(e.to_string().contains("picked twice with two different distances"), "{e}");
     }
 }

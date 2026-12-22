@@ -23,6 +23,7 @@ use super::check::{truncate, whole};
 use super::config::NameList;
 use super::features::FeatureResult;
 use super::motion::require;
+use super::sizes::{sizes, sizes_schema};
 use super::surface_boundary::message;
 use super::types::{
     AngleExpr, FeatureCommon, IdOrName, LengthExpr, OperationParam, PlaneParam, Point3, ProfilesParam, RailFitParam, SketchRef, TouchingParam,
@@ -584,8 +585,8 @@ pub struct SurfaceExtendParams {
     #[serde(default, deserialize_with = "extend_edges", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "extend_edges_schema")]
     pub edges: Option<FacePoints>,
-    // Kept as given: the handler reads its forms (one length, one that varies along each edge,
-    // or a list of them, one per edge), with its messages.
+    // Kept as given: the handler reads its forms (one length, one that varies along its edge, or a
+    // list of them, one per edge), with its messages.
     #[serde(default, deserialize_with = "extend_distance", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "extend_distance_schema")]
     pub distance: Option<Value>,
@@ -618,72 +619,42 @@ pub struct SurfaceExtendParams {
     pub common: FeatureCommon,
 }
 
-/// Whether two lengths read as one expression, as the handler compares them (`5` and `"5"` do).
-fn same_length(a: Option<&Value>, b: Option<&Value>) -> bool {
-    let read = |v: Option<&Value>| v.and_then(|v| params::expr(&json!({ "d": v }), "d"));
-    matches!((read(a), read(b)), (Some(a), Some(b)) if a == b)
-}
-
-/// One entry of Surface Extend's `distance` (#34041): a length, or `{start, end, from}` (lengths,
-/// and a point); `Err` with what is wrong.
-fn extend_distance_entry(v: &Value) -> Result<(), String> {
+/// One entry of Surface Extend's `distance` (#34041), `at` its name in messages: a length, or one
+/// that varies along its edge ([`sizes`]).
+fn extend_distance_entry(v: &Value, at: &str) -> Result<(), String> {
     match v {
-        Value::Object(o) if ["start", "end", "from", "to"].iter().any(|k| o.contains_key(*k)) => {
-            // the varying form the surface tools share (#34041, #36280): an edge has two ends of
-            // its own, so there is no `to` to name the other
-            if o.contains_key("to") {
-                return Err("a varying `distance` along an edge takes no `to`: its other end is the edge's own".into());
-            }
-            if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "start" | "end" | "from")) {
-                return Err(format!("a varying `distance` takes `start`, `end` and `from`, not `{k}`"));
-            }
-            for k in ["start", "end"] {
-                let e = o.get(k).cloned().ok_or_else(|| format!("a varying `distance` needs `{k}`"))?;
-                LengthExpr::deserialize(e).map_err(|_| format!("a varying `distance`'s `{k}` must be a number or an expression"))?;
-            }
-            // `from` names the end `start` applies to: not read where the two are one distance
-            match o.get("from") {
-                Some(p) if params::vec3(p).is_some() => Ok(()),
-                None if same_length(o.get("start"), o.get("end")) => Ok(()),
-                _ => Err("a varying `distance` needs `from`: [x, y, z] at the end of the edge where `start` applies".into()),
-            }
-        }
-        v => LengthExpr::deserialize(v.clone()).map(|_| ()).map_err(|_| "`distance` must be a number or an expression".into()),
+        Value::Object(o) => sizes(o, solidcraft_doc::VaryingDistance::PLACES).map(|_| ()).map_err(|m| format!("`{at}`: {m}")),
+        v => LengthExpr::deserialize(v.clone()).map(|_| ()).map_err(|_| format!("`{at}` must be a number or an expression")),
     }
 }
 
-/// Surface Extend's `distance`, as the handler reads it: one entry ([`extend_distance_entry`]) for
-/// every edge, or a list of them, one per point of `edges` (the handler counts them). `null` reads
-/// as left out.
+/// Surface Extend's `distance`, as the handler reads it: one entry ([`extend_distance_entry`]), or
+/// a list of them, one per point of `edges` (the handler counts them). `null` reads as left out.
 fn extend_distance<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     let v = Value::deserialize(d)?;
     match &v {
-        Value::Null => Ok(None),
+        Value::Null => return Ok(None),
         Value::Array(list) if list.is_empty() || list.len() > MAX_PICKS => {
-            Err(D::Error::custom(whole("a list in `distance` gives one distance per point of `edges`, in its order")))
+            return Err(D::Error::custom(whole("a list in `distance` gives one distance per point of `edges`, in its order")));
         }
         Value::Array(list) => {
-            for (i, e) in list.iter().enumerate() {
-                extend_distance_entry(e).map_err(|m| D::Error::custom(whole(format!("`distance[{i}]`: {m}"))))?;
+            for (i, entry) in list.iter().enumerate() {
+                extend_distance_entry(entry, &format!("distance[{i}]")).map_err(|m| D::Error::custom(whole(m)))?;
             }
-            Ok(Some(v))
         }
-        e => extend_distance_entry(e).map(|()| Some(v.clone())).map_err(|m| D::Error::custom(whole(m))),
+        entry => extend_distance_entry(entry, "distance").map_err(|m| D::Error::custom(whole(m)))?,
     }
+    Ok(Some(v))
 }
 
 fn extend_distance_schema(generator: &mut SchemaGenerator) -> Schema {
     let one = generator.subschema_for::<LengthExpr>();
-    let point = point_schema(generator);
-    let varying = json!({
-        "type": "object",
-        "description": "A distance that varies along the edge: `start` at the end of the edge nearest `from`, `end` at its other end, linear between (flat sheets of one face with straight edges, natural mode, neighbours on). `from` is needed unless `start` and `end` are the same.",
-        "properties": {"start": one.clone(), "end": one.clone(), "from": point},
-        "required": ["start", "end"],
-        "additionalProperties": false
-    });
+    let varying = sizes_schema(
+        generator,
+        "A distance that varies along one edge: a size at each of the edge's two ends, changing evenly along the edge between them (flat sheets of one face with straight edges, natural mode, neighbours on).",
+    );
     json_schema!({
-        "description": "How far the edges move: one length for every edge, one that varies along each edge, or a list with one of those per point of `edges`, in its order.",
+        "description": "How far the edges move: one length for every edge, or a list with one entry per point of `edges`, in its order. An entry, or the whole where one edge is picked, can be a distance that varies along the edge.",
         "anyOf": [
             one.clone(),
             varying.clone(),

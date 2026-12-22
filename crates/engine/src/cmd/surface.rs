@@ -13,6 +13,7 @@ use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
 use super::features::{add_feature, axis_param, built_length, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id};
+use super::varying_size::varying_size;
 use crate::params::{bad, bool_, direction3, expr, expr_problem, num_any, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
@@ -75,7 +76,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_extend")
         .contract(&SURFACE_EXTEND_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr | {start: expr, end: expr, from: [x,y,z]} | [expr | {start, end, from}, …] (unless up_to; ignored with one: a strip's end edge at a base's corner whose next edge carries another strip grows by it alone, its side running on free past the corner, out of the faces round it; a list gives each point of `edges` its own distance, in its order: edges at one distance are extended together, as by one distance, and each distance's edges after the one before (a law extension refuses two edges meeting at a corner at different distances); {start, end, from}: a distance that runs from `start` at the end of the edge nearest `from` to `end` at its other end, linearly along the edge, on a flat sheet of one face with straight edges, natural, neighbours on (elsewhere: not supported yet); a lone one applies to every edge); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued flat, tangent to its surface across the edge, G1: straight along the tangent there, never bending) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; between -90 and 90 deg, both included: 90 deg is perpendicular to the surface, on the side the face's normal points to, -90 deg on the other); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim) | \"each_other\" (extend two faces at each other: `edges` picks exactly two edges, the end edge of each of two faces at a corner they share, as two law strips off a base's two edges at its corner; each face is continued in its own surface past its edge (natural, tangent or curvature, not law) until it reaches the other's surface, both are cut where they meet and sewn there: the joint runs from the corner up to the shorter face's top, and the taller keeps its part above that; refused, with the reason, when the two don't meet past their end edges within 4 times the body's size, when the meeting would cut into either face, when a face's side at either end of its end edge would run across or along a face round it, or when a face beside a side would have to grow too; `distance` and `neighbours` are not used); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
+        .params(concat!("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr | {sizes: [{at: [x,y,z], size: expr}, {at, size}]} | [expr | {sizes}, …] (unless up_to; ignored with one: a strip's end edge at a base's corner whose next edge carries another strip grows by it alone, its side running on free past the corner, out of the faces round it; a list gives each point of `edges` its own distance, in its order: edges at one distance are extended together, as by one distance, and each distance's edges after the one before (a law extension refuses two edges meeting at a corner at different distances); {sizes}: a distance that varies along its edge, a size at each of the edge's two ends, `at` within a thousandth of the sheet's size of the end, changing evenly between them, on a flat sheet of one face with straight edges, natural, neighbours on (elsewhere, and a size at more than two places: not supported yet); with one edge picked it can be given without the list); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued flat, tangent to its surface across the edge, G1: straight along the tangent there, never bending) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; between -90 and 90 deg, both included: 90 deg is perpendicular to the surface, on the side the face's normal points to, -90 deg on the other); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim) | \"each_other\" (extend two faces at each other: `edges` picks exactly two edges, the end edge of each of two faces at a corner they share, as two law strips off a base's two edges at its corner; each face is continued in its own surface past its edge (natural, tangent or curvature, not law) until it reaches the other's surface, both are cut where they meet and sewn there: the joint runs from the corner up to the shorter face's top, and the taller keeps its part above that; refused, with the reason, when the two don't meet past their end edges within 4 times the body's size, when the meeting would cut into either face, when a face's side at either end of its end edge would run across or along a face round it, or when a face beside a side would have to grow too; `distance` and `neighbours` are not used); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.trim", "Trim", crate::checked!("surface.trim", trim)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_trim")
@@ -1502,8 +1503,8 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "`up_to: \"each_other\"` takes two `edges`: the end edge of each of two faces at the corner they share"));
         }
     }
-    // One distance for every edge, or (#34041) one that varies along each edge, or a list with one
-    // of those per point of `edges`, in its order.
+    // One distance for every edge, or (#34041) one that varies along the one edge picked, or a list
+    // with one of those per point of `edges`, in its order.
     let given: Option<Vec<ExtendDistance>> = match p.get("distance").filter(|v| !v.is_null()) {
         Some(Value::Array(list)) => {
             if list.len() != edges.len() {
@@ -1518,24 +1519,33 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Some(list.iter().enumerate().map(|(i, v)| extend_distance(s, v, &format!("distance[{i}]"))).collect::<Result<_>>()?)
         }
-        Some(v @ Value::Object(_)) => Some(vec![extend_distance(s, v, "distance")?; edges.len()]),
+        Some(v @ Value::Object(_)) => {
+            let one = extend_distance(s, v, "distance")?;
+            if edges.len() > 1 {
+                return Err(bad(
+                    cmd,
+                    "a distance that varies is between the two ends of one edge: give `distance` a list with one entry per point of `edges`",
+                ));
+            }
+            Some(vec![one])
+        }
         _ => None,
     };
     if given.is_some() && up_to.is_some() {
         return Err(bad(cmd, "a distance that varies along an edge, or a list of them, is for an extension by a distance: leave out `up_to`"));
     }
-    let (distance, edge_distances, mut tapers) = match given {
+    let (distance, edge_distances, mut varying) = match given {
         Some(each) => {
-            let first = each.first().map(|d| d.start.clone()).ok_or_else(|| bad(cmd, "`edges` must list points on the edges to extend"))?;
+            let first = each.first().map(|(own, _)| own.clone()).ok_or_else(|| bad(cmd, "`edges` must list points on the edges to extend"))?;
             // the same distance on every edge is that distance, saved as one, as before
             let edge_distances: Vec<solidcraft_doc::Expr> =
-                if each.iter().all(|d| d.start == first) { Vec::new() } else { each.iter().skip(1).map(|d| d.start.clone()).collect() };
-            let tapers: Vec<solidcraft_doc::ExtendTaper> = each
-                .iter()
+                if each.iter().all(|(own, _)| *own == first) { Vec::new() } else { each.iter().skip(1).map(|(own, _)| own.clone()).collect() };
+            let varying: Vec<solidcraft_doc::VaryingDistance> = each
+                .into_iter()
                 .enumerate()
-                .filter_map(|(edge, d)| d.end.clone().map(|(end, from)| solidcraft_doc::ExtendTaper { edge, end, from: Position(from) }))
+                .filter_map(|(edge, (_, places))| places.map(|places| solidcraft_doc::VaryingDistance { edge, places }))
                 .collect();
-            (first, edge_distances, tapers)
+            (first, edge_distances, varying)
         }
         None => {
             let distance = match (optional_expr(p, "distance", cmd)?, &up_to) {
@@ -1560,9 +1570,9 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
         for e in &mut edges {
             *e = solidcraft_doc::apply_point(&m, *e);
         }
-        // where a varying distance starts lies on the sheet's edge, as the picks do
-        for t in &mut tapers {
-            t.from.0 = solidcraft_doc::apply_point(&m, t.from.0);
+        // a varying distance's places lie on the sheet's edge, as the picks do
+        for v in &mut varying {
+            v.places.move_by(&m);
         }
     }
     add_feature(
@@ -1573,7 +1583,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
             edges: edges.into_iter().map(Position).collect(),
             distance,
             edge_distances,
-            tapers,
+            varying,
             distances_saved_with: None,
             mode,
             angle,
@@ -1587,37 +1597,20 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
-/// One edge's distance as `surface.extend` takes it (#34041): `start` all along the edge, or with
-/// `end` (and the point `from` at the end `start` applies to) one that runs from `start` to `end`.
-#[derive(Clone)]
-struct ExtendDistance {
-    start: solidcraft_doc::Expr,
-    end: Option<(solidcraft_doc::Expr, cad_values::Vec3)>,
-}
+/// One edge's distance as `surface.extend` takes it (#34041): all along the edge, or with places the
+/// one at the first of them.
+type ExtendDistance = (solidcraft_doc::Expr, Option<solidcraft_doc::SizePlaces>);
 
-/// An entry of `surface.extend`'s `distance` (`at` names it in messages): a length, or
-/// `{start, end, from}`. An entry whose `end` is its `start` is one distance all along the edge.
+/// An entry of `surface.extend`'s `distance` (`at` names it in messages): a length, or one that
+/// varies along its edge. One given the same at each place is that distance all along the edge.
 fn extend_distance(s: &Session, v: &Value, at: &str) -> Result<ExtendDistance> {
     let cmd = "surface.extend";
-    let length = |v: Option<&Value>, at: &str| -> Result<solidcraft_doc::Expr> {
-        let e = v.and_then(|v| expr(&serde_json::json!({ "d": v }), "d")).ok_or_else(|| bad(cmd, format!("`{at}` {}", expr_problem(v))))?;
-        check_expr(s, &e, Kind::Length, cmd, at)?;
-        Ok(e)
-    };
-    let Value::Object(o) = v else { return Ok(ExtendDistance { start: length(Some(v), at)?, end: None }) };
-    if o.contains_key("to") {
-        return Err(bad(cmd, format!("`{at}` takes no `to`: a distance along an edge runs to the edge's own other end")));
+    if let Value::Object(varying) = v {
+        return varying_size(s, varying, at, solidcraft_doc::VaryingDistance::PLACES, cmd);
     }
-    let start = length(o.get("start"), &format!("{at}.start"))?;
-    let end = length(o.get("end"), &format!("{at}.end"))?;
-    if end == start {
-        return Ok(ExtendDistance { start, end: None });
-    }
-    let from = o
-        .get("from")
-        .and_then(vec3)
-        .ok_or_else(|| bad(cmd, format!("`{at}.from` must be [x, y, z]: a point at the end of the edge where `start` applies")))?;
-    Ok(ExtendDistance { start, end: Some((end, from)) })
+    let e = expr(&serde_json::json!({ "d": v }), "d").ok_or_else(|| bad(cmd, format!("`{at}` {}", expr_problem(Some(v)))))?;
+    check_expr(s, &e, Kind::Length, cmd, at)?;
+    Ok((e, None))
 }
 
 /// The most surfaces one mutual trim takes in `with`.
@@ -6988,6 +6981,11 @@ mod tests {
         saved["features"].as_array().unwrap().iter().find(|f| f["name"] == name).cloned().unwrap()
     }
 
+    /// A distance along [`sheet_20`]'s edge x = 20: `start` at (20, 0) and `end` at (20, 20).
+    fn x20_from_to(start: i64, end: i64) -> Value {
+        json!({"sizes": [{"at": [20, 0, 0], "size": start}, {"at": [20, 20, 0], "size": end}]})
+    }
+
     /// #34041 (a), the issue's script: the 20 × 20 sheet, edge x = 20 by 5 and edge y = 20 by 10 in
     /// one feature. Each edge's line moves out by its own distance and the corners are where the
     /// lines meet: (0, 0), (25, 0), (25, 30), (0, 30), so 25 × 30 = 750 mm², the corner filled, one
@@ -6995,8 +6993,8 @@ mod tests {
     /// entry follows a change (w = 10 → 12: 25 × 32 = 800); undo, redo and reopening keep it. Every
     /// entry the same is that one distance (7: 27 × 27 = 729, the same area and box as one
     /// distance of 7) and saves no list. Refused: a list of the wrong length, an entry that isn't
-    /// a length, a list with `up_to`, a varying distance with no `from` or with a `to` (an edge's
-    /// other end is its own), one edge picked twice at two distances; nothing is added.
+    /// a length, a list with `up_to`, one varying distance for two edges, one edge picked twice at
+    /// two distances; nothing is added.
     #[test]
     fn extend_a_flat_sheet_by_a_distance_per_edge() {
         let edges = json!([[20, 10, 0], [10, 20, 0]]);
@@ -7009,7 +7007,7 @@ mod tests {
         assert!((b.max.x - 25.0).abs() < 1e-9 && (b.max.y - 30.0).abs() < 1e-9 && b.min.x.abs() < 1e-9 && b.min.y.abs() < 1e-9, "{b:?}");
         assert_eq!(s.world_state().unwrap().body("Sheet").unwrap().body.face_count(), 1);
         let f = saved_feature(&s, "Each");
-        assert_eq!((f["distance"].clone(), f["edge_distances"].clone(), f.get("tapers")), (json!("5"), json!(["w"]), None), "{f}");
+        assert_eq!((f["distance"].clone(), f["edge_distances"].clone(), f.get("varying")), (json!("5"), json!(["w"]), None), "{f}");
         run(&mut s, "parameters.change", json!({"name": "w", "expression": "12 mm"}));
         assert!((area(&s, "Sheet") - 800.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
         run(&mut s, "edit.undo", json!({}));
@@ -7025,7 +7023,7 @@ mod tests {
         sheet_20(&mut e);
         run(&mut e, "surface.extend", json!({"body": "Sheet", "edges": edges, "distance": [7, "7"], "name": "Same"}));
         let f = saved_feature(&e, "Same");
-        assert!(f.get("edge_distances").is_none() && f.get("tapers").is_none(), "one distance saves no list: {f}");
+        assert!(f.get("edge_distances").is_none() && f.get("varying").is_none(), "one distance saves no list: {f}");
         let mut one = Session::default();
         sheet_20(&mut one);
         run(&mut one, "surface.extend", json!({"body": "Sheet", "edges": edges, "distance": 7}));
@@ -7040,8 +7038,8 @@ mod tests {
             (json!({"distance": [5, 6, 7]}), "`distance` lists 3 distances for 2 picked edges"),
             (json!({"distance": [5, "nope"]}), "distance[1]"),
             (json!({"distance": [5, 6], "up_to": "XY"}), "leave out `up_to`"),
-            (json!({"distance": {"start": 1, "end": 2}}), "from"),
-            (json!({"distance": {"start": 1, "end": 2, "from": [20, 0, 0], "to": [20, 20, 0]}}), "takes no `to`"),
+            (json!({"distance": [5, x20_from_to(1, 2)], "up_to": "XY"}), "leave out `up_to`"),
+            (json!({"distance": x20_from_to(1, 2)}), "between the two ends of one edge: give `distance` a list"),
         ] {
             let mut p = p;
             p["body"] = json!("Sheet");
@@ -7058,54 +7056,61 @@ mod tests {
     /// #34041 (b): the 20 × 20 sheet's edge x = 20 extended by a distance that runs from 0 at
     /// (20, 0) to 10 at (20, 20). The moved edge is the line through (20, 0) and (30, 20); its
     /// neighbours y = 0 and y = 20 meet it there, so the sheet is (0, 0), (20, 0), (30, 20),
-    /// (0, 20): 400 + (0 + 10) / 2 · 20 = 500 mm². With edge y = 20 moved 5 as well, the top line
-    /// y = 25 meets the slanted one (x = 20 + y / 2) at x = 32.5: the trapezoid with sides 20 and
-    /// 32.5, 25 high, (20 + 32.5) / 2 · 25 = 656.25, reaching x = 32.5. Started from the other end,
-    /// (20, 20), the slanted line runs from (30, 0) to (20, 20), x = 30 − y / 2, meeting y = 25 at
-    /// 17.5: (30 + 17.5) / 2 · 25 = 593.75, reaching x = 30. Saved as one `tapers` entry; reopened
-    /// the same. `{start: 5, end: "5"}` is 5 all along, with no `from` (20 × 25 = 500). Refused:
-    /// a distance that varies along an edge of a curved sheet (not supported yet), a moved edge
-    /// left parallel to its neighbour (the triangle below), and distances that turn the outline
-    /// over: the trapezoid (0, 0), (20, 0), (12, 10),
-    /// (8, 10), whose sides meet at (10, 12.5), its top moved 20 (past that point) while its
-    /// bottom moves 1.
+    /// (0, 20): 400 + (0 + 10) / 2 · 20 = 500 mm², whichever place is given first. With edge y = 20
+    /// moved 5 as well, the top line y = 25 meets the slanted one (x = 20 + y / 2) at x = 32.5: the
+    /// trapezoid with sides 20 and 32.5, 25 high, (20 + 32.5) / 2 · 25 = 656.25, reaching x = 32.5.
+    /// From 10 at (20, 0) to 0 at (20, 20), the slanted line is x = 30 − y / 2, meeting y = 25 at
+    /// 17.5: (30 + 17.5) / 2 · 25 = 593.75, reaching x = 30. Saved as one `varying` entry, its
+    /// first place's size the edge's own distance; reopened the same. 5 and "5" at the two ends
+    /// is 5 all along, saved as that alone (20 × 25 = 500). Refused: a distance that varies along
+    /// an edge of a curved sheet (not supported yet), a moved edge left parallel to its neighbour
+    /// (the triangle below), and distances that turn the outline over: the trapezoid (0, 0),
+    /// (20, 0), (12, 10), (8, 10), whose sides meet at (10, 12.5), its top moved 20 (past that
+    /// point) while its bottom moves 1.
     #[test]
     fn extend_a_flat_sheet_edge_by_a_distance_that_varies_along_it() {
-        let mut s = Session::default();
-        sheet_20(&mut s);
-        let taper = json!({"start": 0, "end": 10, "from": [20, 0, 0]});
-        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0]], "distance": taper, "name": "Taper"}));
-        assert!((area(&s, "Sheet") - 500.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
-        let b = bbox(&s, "Sheet");
-        assert!((b.max.x - 30.0).abs() < 1e-9 && (b.max.y - 20.0).abs() < 1e-9, "{b:?}");
-        let f = saved_feature(&s, "Taper");
-        assert_eq!((f["distance"].clone(), f["tapers"].clone()), (json!("0"), json!([{"edge": 0, "end": "10", "from": [20.0, 0.0, 0.0]}])), "{f}");
-        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-        assert!((area(&cold, "Sheet") - 500.0).abs() < 1e-9);
+        let other_way = json!({"sizes": [{"at": [20, 20, 0], "size": 10}, {"at": [20, 0, 0], "size": 0}]});
+        let mut saved = Vec::new();
+        for varying in [other_way, x20_from_to(0, 10)] {
+            let mut s = Session::default();
+            sheet_20(&mut s);
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0]], "distance": varying, "name": "Varying"}));
+            assert!((area(&s, "Sheet") - 500.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
+            let b = bbox(&s, "Sheet");
+            assert!((b.max.x - 30.0).abs() < 1e-9 && (b.max.y - 20.0).abs() < 1e-9, "{b:?}");
+            let f = saved_feature(&s, "Varying");
+            saved.push((f["distance"].clone(), f["varying"].clone()));
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((area(&cold, "Sheet") - 500.0).abs() < 1e-9);
+        }
+        let entry = |at: [f64; 3], next: [f64; 3], size: &str| json!([{"edge": 0, "places": {"at": at, "then": [{"at": next, "size": size}]}}]);
+        let (low, high) = ([20.0, 0.0, 0.0], [20.0, 20.0, 0.0]);
+        assert_eq!(saved, [(json!("10"), entry(high, low, "0")), (json!("0"), entry(low, high, "10"))]);
 
-        for (from, want, reach) in [([20, 0, 0], 656.25, 32.5), ([20, 20, 0], 593.75, 30.0)] {
+        for (start, end, want, reach) in [(0, 10, 656.25, 32.5), (10, 0, 593.75, 30.0)] {
             let mut t = Session::default();
             sheet_20(&mut t);
-            let distance = json!([{"start": 0, "end": 10, "from": from}, 5]);
+            let distance = json!([x20_from_to(start, end), 5]);
             run(&mut t, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0], [10, 20, 0]], "distance": distance}));
-            assert!((area(&t, "Sheet") - want).abs() < 1e-9, "{from:?}: {} for {want}", area(&t, "Sheet"));
+            assert!((area(&t, "Sheet") - want).abs() < 1e-9, "{start} to {end}: {} for {want}", area(&t, "Sheet"));
             let b = bbox(&t, "Sheet");
-            assert!((b.max.x - reach).abs() < 1e-9 && (b.max.y - 25.0).abs() < 1e-9, "{from:?}: {b:?}");
+            assert!((b.max.x - reach).abs() < 1e-9 && (b.max.y - 25.0).abs() < 1e-9, "{start} to {end}: {b:?}");
         }
 
         // not on a curved sheet yet
         let mut c = Session::default();
         quarter_cylinder(&mut c, "Strip");
-        let varying = json!({"start": 1, "end": 3, "from": [10, 0, 0]});
+        let varying = json!({"sizes": [{"at": [10, 0, 0], "size": 1}, {"at": [10, 0, 20], "size": 3}]});
         let err = c.execute("surface.extend", &json!({"body": "Strip", "edges": [[10, 0, 10]], "distance": varying})).unwrap_err().to_string();
         assert!(err.contains("not supported yet: a distance that varies along an edge"), "{err}");
 
-        // one length at both ends, written two ways, is one distance all along: no `from` needed
+        // one length at both ends, written two ways, is one distance all along
         let mut one = Session::default();
         sheet_20(&mut one);
-        run(&mut one, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0]], "distance": {"start": 5, "end": "5"}, "name": "One"}));
+        let same = json!({"sizes": [{"at": [20, 0, 0], "size": 5}, {"at": [20, 20, 0], "size": "5"}]});
+        run(&mut one, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0]], "distance": same, "name": "One"}));
         assert!((area(&one, "Sheet") - 500.0).abs() < 1e-9, "{}", area(&one, "Sheet"));
-        assert!(saved_feature(&one, "One").get("tapers").is_none());
+        assert!(saved_feature(&one, "One").get("varying").is_none());
 
         // a moved edge parallel to its neighbour never meets it: the triangle (0, 0), (10, 0),
         // (0, 10), its bottom from 1 at (0, 0) to 11 at (10, 0), runs through (0, −1) and
@@ -7118,14 +7123,12 @@ mod tests {
             run(s, "sketch.finish", json!({}));
             run(s, "surface.patch", json!({"sketch": "T", "body_name": "Tri"}));
         };
+        let bottom = |end: i64| json!({"sizes": [{"at": [0, 0, 0], "size": 1}, {"at": [10, 0, 0], "size": end}]});
         let mut t = Session::default();
         triangle(&mut t);
-        let err = t
-            .execute("surface.extend", &json!({"body": "Tri", "edges": [[5, 0, 0]], "distance": {"start": 1, "end": 11, "from": [0, 0, 0]}}))
-            .unwrap_err()
-            .to_string();
+        let err = t.execute("surface.extend", &json!({"body": "Tri", "edges": [[5, 0, 0]], "distance": bottom(11)})).unwrap_err().to_string();
         assert!(err.contains("parallel to the edge beside it"), "{err}");
-        run(&mut t, "surface.extend", json!({"body": "Tri", "edges": [[5, 0, 0]], "distance": {"start": 1, "end": 6, "from": [0, 0, 0]}}));
+        run(&mut t, "surface.extend", json!({"body": "Tri", "edges": [[5, 0, 0]], "distance": bottom(6)}));
         assert!((area(&t, "Tri") - 121.0).abs() < 1e-9, "{}", area(&t, "Tri"));
 
         // distances that turn the outline over are refused
@@ -7137,6 +7140,68 @@ mod tests {
         let err =
             f.execute("surface.extend", &json!({"body": "Trap", "edges": [[10, 10, 0], [10, 0, 0]], "distance": [20, 1]})).unwrap_err().to_string();
         assert!(err.contains("turn the sheet's outline over itself"), "{err}");
+    }
+
+    /// #34041: what isn't a size at each end of the edge is refused, never guessed at, and nothing
+    /// is added: the 20 × 20 sheet's edge x = 20 runs from (20, 0) to (20, 20). A place part way
+    /// along it (which could only be a third place), off it or past its end; both at one end; one
+    /// point given twice; one place, or three; a missing or unknown key, the form this PR had
+    /// first (`start`, `end`, `from`) included. The refusals that need no sheet read the same with
+    /// the parameters checked first or not. An entry of a list is named with its number. A place
+    /// that a parameter makes the same size as the other is still held to the ends.
+    #[test]
+    fn extend_refuses_a_varying_distance_that_is_not_at_the_edges_two_ends() {
+        let sizes = |places: &[([f64; 3], Value)]| {
+            let each: Vec<Value> = places.iter().map(|(at, size)| json!({"at": at, "size": size})).collect();
+            json!({"sizes": each})
+        };
+        let (low, high) = (([20.0, 0.0, 0.0], json!(1)), ([20.0, 20.0, 0.0], json!(3)));
+        let at = |x: f64, y: f64| ([x, y, 0.0], json!(3));
+        for (distance, says) in [
+            (sizes(&[low.clone(), at(20.0, 10.0)]), "the size at [20, 10, 0] is at neither end of the edge picked at [20, 10, 0]"),
+            (sizes(&[at(20.0, 1.0), high.clone()]), "the size at [20, 1, 0] is at neither end"),
+            (sizes(&[low.clone(), at(20.0, 25.0)]), "the size at [20, 25, 0] is at neither end"),
+            (sizes(&[low.clone(), at(0.0, 20.0)]), "the size at [0, 20, 0] is at neither end"),
+            (sizes(&[low.clone(), at(20.0, 0.01)]), "both at one end"),
+            (sizes(&[low.clone(), at(20.0, 0.0)]), "`distance`: both sizes are at [20, 0, 0]"),
+            (sizes(&[low.clone()]), "`distance`: a size that varies needs two places, one at each end of the edge"),
+            (sizes(&[low.clone(), at(20.0, 10.0), high.clone()]), "`distance`: not supported yet: a size that varies between 3 places"),
+            (json!({"sizes": [{"at": [20, 0, 0], "size": 1}, {"at": [20, 20, 0]}]}), "`distance`: `sizes[1]` needs `size`"),
+            (json!({"start": 0, "end": 10, "from": [20, 0, 0]}), "`distance`: a size that varies is"),
+            (json!([{"sizes": [{"size": 1}, {"at": [20, 20, 0], "size": 3}]}]), "`distance[0]`: `sizes[0]` needs `at`"),
+            (sizes(&[low.clone(), ([20.0, 20.0, 0.0], json!("nope"))]), "distance.sizes[1].size"),
+        ] {
+            for param_check in [crate::schema::ParamCheck::Off, crate::schema::ParamCheck::Strict] {
+                let mut s = Session { param_check, ..Session::default() };
+                sheet_20(&mut s);
+                let before = s.doc.to_json();
+                let e = s.execute("surface.extend", &json!({"body": "Sheet", "edges": [[20, 10, 0]], "distance": distance})).unwrap_err().to_string();
+                assert!(e.contains(says), "{distance}: {e}");
+                assert_eq!(s.doc.to_json(), before, "{distance}");
+            }
+        }
+        let mut s = Session::default();
+        sheet_20(&mut s);
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "1 mm"}));
+        let same_now = sizes(&[low, ([20.0, 10.0, 0.0], json!("w"))]);
+        let e = s.execute("surface.extend", &json!({"body": "Sheet", "edges": [[20, 10, 0]], "distance": same_now})).unwrap_err().to_string();
+        assert!(e.contains("the size at [20, 10, 0] is at neither end"), "{e}");
+    }
+
+    /// A Surface Extend saved by a later build with a third place on its edge (#34041) says so and
+    /// builds nothing: this build doesn't leave the place out.
+    #[test]
+    fn extend_refuses_a_saved_distance_with_a_third_place() {
+        let mut s = Session::default();
+        sheet_20(&mut s);
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0]], "distance": x20_from_to(0, 10), "name": "Varying"}));
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let f = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Varying").unwrap();
+        f["varying"][0]["places"]["then"].as_array_mut().unwrap().insert(0, json!({"at": [20, 10, 0], "size": "2"}));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        let id = cold.doc.find_feature("Varying").unwrap().id;
+        let error = cold.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone()).unwrap().to_string();
+        assert!(error.contains("not supported yet: a size that varies between 3 places"), "{error}");
     }
 
     /// #34041: a varying distance never closes a sheet's opening. The C 30 wide and 30 high, open
@@ -7158,7 +7223,7 @@ mod tests {
                 .map(|_| area(&s, "C"))
                 .map_err(|e| e.to_string())
         };
-        let to = |end: f64| extended(json!({"start": 0, "end": end, "from": [10, 20, 0]}));
+        let to = |end: f64| extended(json!({"sizes": [{"at": [10, 20, 0], "size": 0}, {"at": [30, 20, 0], "size": end}]}));
         assert!((to(5.0).unwrap() - 750.0).abs() < 1e-6);
         for end in [10.0, 15.0] {
             let err = to(end).unwrap_err();
@@ -7218,10 +7283,10 @@ mod tests {
     /// on the 20 × 20 sheet, edges x = 20 by 5 and y = 20 by 10 (750): with the box at 5 and the
     /// same picks it keeps each edge's own (750); with 7 every edge moves 7 (27 × 27 = 729; picks
     /// added, taken away or reordered: [`extend_distances_stay_with_their_picks_through_an_edit`]).
-    /// A taper is kept too, in a
-    /// design in centimetres as the stored bare millimetres: x = 20 from 0 at (20, 0) to 10 at
-    /// (20, 20), the slanted line x = 20 + y / 2, and y = 20 by 10, the top line y = 30, meeting it
-    /// at x = 35: the trapezoid 20 and 35 wide, 30 high, (20 + 35) / 2 · 30 = 825.
+    /// A distance that varies is kept too, in a design in centimetres as the stored bare
+    /// millimetres: x = 20 from 0 at (20, 0) to 10 at (20, 20), the slanted line x = 20 + y / 2,
+    /// and y = 20 by 10, the top line y = 30, meeting it at x = 35: the trapezoid 20 and 35 wide,
+    /// 30 high, (20 + 35) / 2 · 30 = 825.
     #[test]
     fn extend_by_a_distance_per_edge_redefined_from_one_distance() {
         let edges = json!([[20, 10, 0], [10, 20, 0]]);
@@ -7240,8 +7305,8 @@ mod tests {
 
         let mut t = Session::default();
         sheet_20(&mut t);
-        let tapered = json!([{"start": 0, "end": 10, "from": [20, 0, 0]}, 10]);
-        run(&mut t, "surface.extend", json!({"body": "Sheet", "edges": edges, "distance": tapered, "name": "Each"}));
+        let varying = json!([x20_from_to(0, 10), 10]);
+        run(&mut t, "surface.extend", json!({"body": "Sheet", "edges": edges, "distance": varying, "name": "Each"}));
         assert!((area(&t, "Sheet") - 825.0).abs() < 1e-9, "{}", area(&t, "Sheet"));
         run(&mut t, "document.units", json!({"units": "cm"}));
         run(&mut t, "timeline.redefine", json!({"feature": "Each", "command": "surface.extend", "params": params(json!("0"), &edges)}));
@@ -7310,17 +7375,15 @@ mod tests {
     }
 
     /// An edit of a Surface Extend whose distance varies along an edge (#34041) in a part that is
-    /// moved: its `from` is saved on the sheet, and read where it is shown, as the picks are. The
-    /// 20 × 20 sheet's edge x = 20 by 2 at (20, 0) to 12 at (20, 20), the line x = 22 + y / 2, and
-    /// y = 20 by 5: 22 wide at y = 0 and 34.5 at y = 25, (22 + 34.5) / 2 · 25 = 706.25. Started
-    /// from the other end it would be x = 32 − y / 2: (32 + 19.5) / 2 · 25 = 643.75. So it is with
-    /// the part moved by (0, −100, 0), where the sheet's own (20, 0) read as a world point is the
-    /// sheet's (20, 100), nearest (20, 20); and moved and turned ([`quarter_turned_part`]: the
-    /// sheet's (x, y) shown at (37 − y, x − 12)), where it is the sheet's (12, 17), nearest
-    /// (20, 20) too. The box left as it is, through edits that change nothing, reorder the picks,
-    /// and add x = 0 at the box's 5 (5 · 25 = 125 more: 831.25), twice; reopened the same.
+    /// moved: its places are saved on the sheet, and read where they are shown, as the picks are.
+    /// The 20 × 20 sheet's edge x = 20 by 2 at (20, 0) to 12 at (20, 20), the line x = 22 + y / 2,
+    /// and y = 20 by 5: 22 wide at y = 0 and 34.5 at y = 25, (22 + 34.5) / 2 · 25 = 706.25. So it
+    /// is with the part moved by (0, −100, 0), and moved and turned ([`quarter_turned_part`]), where
+    /// a place left in the sheet's own frame would be at neither end of the edge. The box left as
+    /// it is, through edits that change nothing, reorder the picks, and add x = 0 at the box's 5
+    /// (5 · 25 = 125 more: 831.25), twice; reopened the same.
     #[test]
-    fn extend_edit_keeps_the_end_a_varying_distance_starts_from_in_a_moved_part() {
+    fn extend_edit_keeps_the_places_of_a_varying_distance_in_a_moved_part() {
         let moved = |active: &str| {
             let mut s = Session::default();
             run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
@@ -7336,16 +7399,19 @@ mod tests {
         for (turned, active) in [(false, "Part"), (false, "root"), (true, "Part"), (true, "root")] {
             let (mut s, frame) = if turned { quarter_turned_part(sheet_20, active) } else { moved(active) };
             let edges = |order: &[usize]| Value::Array(order.iter().map(|&k| shown_at(&frame, PICKS[k])).collect());
-            let distance = json!([{"start": 2, "end": 12, "from": shown_at(&frame, [20.0, 0.0, 0.0])}, 5]);
+            let place = |y: f64, size: i64| json!({"at": shown_at(&frame, [20.0, y, 0.0]), "size": size});
+            let distance = json!([{"sizes": [place(0.0, 2), place(20.0, 12)]}, 5]);
             run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": edges(&[0, 1]), "distance": distance, "name": "Each"}));
             let check = |s: &Session, what: &str, want: f64, edge: usize| {
                 let what = format!("turned {turned}, {active} active, {what}");
                 let (got, _) = own_area_and_box(s, "Sheet");
                 assert!((got - want).abs() < 1e-6, "{what}: area {got} for {want}");
                 let f = s.doc.features.iter().find(|f| f.name == "Each").unwrap();
-                let FeatureKind::SurfaceExtend { tapers, .. } = &f.kind else { panic!("an extension") };
-                let [t] = tapers.as_slice() else { panic!("{what}: one varying distance: {tapers:?}") };
-                assert!(t.edge == edge && t.from.0.dist(cad_values::Vec3::new(20.0, 0.0, 0.0)) < 1e-9, "{what}: {t:?}");
+                let FeatureKind::SurfaceExtend { varying, .. } = &f.kind else { panic!("an extension") };
+                let [v] = varying.as_slice() else { panic!("{what}: one varying distance: {varying:?}") };
+                let ends = [cad_values::Vec3::new(20.0, 0.0, 0.0), cad_values::Vec3::new(20.0, 20.0, 0.0)];
+                let points = v.places.points();
+                assert!(v.edge == edge && points.len() == 2 && points.iter().zip(ends).all(|(p, end)| p.dist(end) < 1e-9), "{what}: {v:?}");
             };
             check(&s, "made", 706.25, 0);
             for (what, order, distance, want, edge) in [
@@ -7377,9 +7443,9 @@ mod tests {
     fn extend_distances_keep_their_names_beside_a_varying_one() {
         let parts = |s: &Session| {
             let f = s.doc.features.iter().find(|f| f.name == "Each").unwrap();
-            let FeatureKind::SurfaceExtend { distance, edge_distances, tapers, .. } = &f.kind else { panic!("an extension") };
+            let FeatureKind::SurfaceExtend { distance, edge_distances, varying, .. } = &f.kind else { panic!("an extension") };
             let starts: Vec<String> = std::iter::once(distance).chain(edge_distances).map(|e| e.to_string()).collect();
-            let ends: Vec<(usize, String)> = tapers.iter().map(|t| (t.edge, t.end.to_string())).collect();
+            let ends: Vec<(usize, String)> = varying.iter().flat_map(|v| v.places.then.iter().map(|next| (v.edge, next.size.to_string()))).collect();
             (starts, ends, f.param_names.clone())
         };
         let edit = |s: &mut Session, edges: Value, want: f64| {
@@ -7392,7 +7458,7 @@ mod tests {
 
         let mut s = Session::default();
         sheet_20(&mut s);
-        let distance = json!([5, 10, {"start": 5, "end": 8, "from": [0, 0, 0]}]);
+        let distance = json!([5, 10, {"sizes": [{"at": [0, 0, 0], "size": 5}, {"at": [0, 20, 0], "size": 8}]}]);
         run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [x20, y20, x0], "distance": distance, "name": "Each"}));
         assert!((area(&s, "Sheet") - 967.5).abs() < 1e-9, "{}", area(&s, "Sheet"));
         let (starts, ends, names) = parts(&s);
@@ -7406,7 +7472,7 @@ mod tests {
 
         let mut s = Session::default();
         sheet_20(&mut s);
-        let distance = json!([5, {"start": 5, "end": 8, "from": [20, 0, 0]}]);
+        let distance = json!([5, x20_from_to(5, 8)]);
         run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [y20, x20], "distance": distance, "name": "Each"}));
         assert!((area(&s, "Sheet") - 671.875).abs() < 1e-9, "{}", area(&s, "Sheet"));
         let (_, _, names) = parts(&s);
@@ -7444,7 +7510,7 @@ mod tests {
     /// `surface-extend-two-features-0.69.0.sc`, saved by the 0.69.0 release CLI: #34041's 20 × 20
     /// sheet, its edge x = 20 extended by the parameter `reach` (5 mm), then its edge y = 20 by
     /// 10 in a second feature: 25 × 30 = 750. Opened here it rebuilds the same with nothing said,
-    /// and saves no `edge_distances` or `tapers`; `reach` → 8 mm gives 28 × 30 = 840.
+    /// and saves no `edge_distances` or `varying`; `reach` → 8 mm gives 28 × 30 = 840.
     #[test]
     fn two_surface_extends_saved_by_0_69_0_open_unchanged() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-extend-two-features-0.69.0.sc");
@@ -7456,7 +7522,7 @@ mod tests {
         assert!((area(&s, "Sheet") - 750.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
         for name in ["Right", "Top"] {
             let f = saved_feature(&s, name);
-            assert!(f.get("edge_distances").is_none() && f.get("tapers").is_none(), "{f}");
+            assert!(f.get("edge_distances").is_none() && f.get("varying").is_none(), "{f}");
         }
         run(&mut s, "parameters.change", json!({"name": "reach", "expression": "8 mm"}));
         assert!((area(&s, "Sheet") - 840.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
@@ -7513,9 +7579,9 @@ mod tests {
         }
         for name in ["Tangent", "Law"] {
             let f = saved_feature(&cold, name);
-            assert!(["edge_distances", "tapers", "distances_saved_with"].iter().all(|k| f.get(*k).is_none()), "{f}");
+            assert!(["edge_distances", "varying", "distances_saved_with"].iter().all(|k| f.get(*k).is_none()), "{f}");
         }
-        assert_eq!(saved_feature(&cold, "Kept")["tapers"][0]["end"], "10");
+        assert_eq!(saved_feature(&cold, "Kept")["varying"][0]["places"]["then"][0]["size"], "10");
     }
 
     /// The half cylinder trimmed by a slanted plane goes back to its span (150π) when its top
@@ -9698,8 +9764,8 @@ mod tests {
     /// distance from 0 at its own (100, 0) to 10 at (100, 60), and its edge y = 60 by 5. The
     /// slanted edge is x = 100 + y / 6 in the sheet's frame and meets the top y = 65 at
     /// 100 + 65 / 6: the trapezoid (100 + 100 + 65 / 6) / 2 · 65 = 6852.083…, reaching that x.
-    /// Its `from`, given where it is shown, is read on the sheet as its picks are: left in world
-    /// coordinates it would start the distance at the other end (x = 110 − y / 6, 6797.916…).
+    /// Its places, given where they are shown, are read on the sheet as its picks are: left in world
+    /// coordinates they would be at neither end of the edge.
     #[test]
     fn extend_by_a_varying_distance_in_a_moved_and_turned_part() {
         let plate = |s: &mut Session| {
@@ -9712,7 +9778,8 @@ mod tests {
         let want = (100.0 + reach) / 2.0 * 65.0;
         for active in ["root", "Part"] {
             let (mut s, f) = quarter_turned_part(plate, active);
-            let distance = json!([{"start": 0, "end": 10, "from": shown_at(&f, [100.0, 0.0, 0.0])}, 5]);
+            let place = |y: f64, size: i64| json!({"at": shown_at(&f, [100.0, y, 0.0]), "size": size});
+            let distance = json!([{"sizes": [place(0.0, 0), place(60.0, 10)]}, 5]);
             let edges = json!([shown_at(&f, [100.0, 30.0, 0.0]), shown_at(&f, [50.0, 60.0, 0.0])]);
             run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": edges, "distance": distance}));
             let (got, b) = own_area_and_box(&s, "Sheet");

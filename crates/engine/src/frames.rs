@@ -79,9 +79,9 @@ enum K {
     /// own name, neither of them a further placement of its part (refused: it would be read at
     /// the first). `"bounds"` and `"each_other"` stay: they are no plane names.
     UpTo,
-    /// Surface Extend's `distance` (#34041): a length, `{start, end, from}` or a list of them.
-    /// Each `from`, a point at an end of a picked edge, goes where the picks go (into the sheet's
-    /// frame); the lengths stay.
+    /// Surface Extend's `distance` (#34041): a length, one that varies (`schema::sizes`) or a list
+    /// of them. Each place of a varying one, at an end of a picked edge, goes where the picks go
+    /// (into the sheet's frame); the lengths stay.
     ExtendDistance,
     /// A body name, or a list of them.
     Body,
@@ -1342,24 +1342,6 @@ impl Mapper<'_> {
             }
         }
         Some(Value::Object(m))
-    }
-
-    /// [`K::ExtendDistance`]: Surface Extend's `distance` (#34041), each varying entry's `from` a
-    /// pick on the sheet, as its `edges` are; a length stays as given.
-    fn extend_distance(&mut self, v: &Value, body: Option<&str>) -> Option<Value> {
-        let entry = |m: &mut Self, x: &Value| -> Value {
-            let Some(o) = x.as_object() else { return x.clone() };
-            let mut o = o.clone();
-            if let Some(to) = o.get("from").and_then(|from| m.pick(from, body)) {
-                o.insert("from".into(), to);
-            }
-            Value::Object(o)
-        };
-        match v {
-            Value::Array(list) => Some(Value::Array(list.iter().map(|x| entry(self, x)).collect())),
-            Value::Object(_) => Some(entry(self, v)),
-            _ => None,
-        }
     }
 
     /// [`K::UpTo`]: what a surface extension runs up to.
@@ -2778,7 +2760,7 @@ fn map_local_with_input(
                 }
                 Plane => m.limit(v, body.as_deref()),
                 UpTo => m.up_to(v, body.as_deref()),
-                ExtendDistance => m.extend_distance(v, body.as_deref()),
+                ExtendDistance => crate::schema::sizes::map_places(v, &mut |at| m.pick(at, body.as_deref())),
                 ToolFace => m.tool_face(v, body.as_deref()),
                 Body => m.body(v),
                 TargetPoints => {

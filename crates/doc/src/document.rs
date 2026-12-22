@@ -4268,10 +4268,9 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[walk(length = |_i: usize, _n: usize| "Edge distance")]
         edge_distances: Vec<Expr>,
-        /// Picked edges whose distance varies along them (#34041): each from its own distance at
-        /// the end nearest `from` to `end` at the other.
+        /// Picked edges whose distance varies along them (#34041), each between places on it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        tapers: Vec<ExtendTaper>,
+        varying: Vec<VaryingDistance>,
         /// What those distances go with, in the file only ([`crate::SavedWith`]): `None` in an open
         /// design.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5145,14 +5144,17 @@ pub struct FaceAt {
 }
 
 /// A Surface Extend edge whose distance varies along it (#34041): pick `edge` (an index into the
-/// feature's `edges`) moves by its own distance at the end nearest `from` and by `end` at its
-/// other end, linearly between along the edge.
+/// feature's `edges`) moves by its own distance at `places.at` and by the others at theirs,
+/// changing evenly along the edge between them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
-pub struct ExtendTaper {
+pub struct VaryingDistance {
     pub edge: usize,
-    #[walk(length = "End distance")]
-    pub end: Expr,
-    pub from: Position,
+    pub places: crate::SizePlaces,
+}
+
+impl VaryingDistance {
+    /// Where the two places a distance is built between go, for a message.
+    pub const PLACES: &str = "one at each end of the edge";
 }
 
 /// One end of a blend: a body and the points that pick the edges of its boundary chain. With two

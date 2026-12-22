@@ -501,7 +501,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             edges,
             distance,
             edge_distances,
-            tapers,
+            varying,
             distances_saved_with: _,
             mode,
             angle,
@@ -525,7 +525,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => 0.0,
             };
             let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle };
-            if up_to.is_some() && !(edge_distances.is_empty() && tapers.is_empty()) {
+            if up_to.is_some() && !(edge_distances.is_empty() && varying.is_empty()) {
                 return Err(DocError::Invalid("a distance of each edge's own is for an extension by a distance, not up to a target".into()));
             }
             if *extend_target && !matches!(up_to, Some(crate::ExtendTo::Body(_))) {
@@ -572,7 +572,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let (out, notes) = match up_to {
                 None => {
                     let d = val(vals, distance, Kind::Length)?;
-                    let reaches = edge_reaches(vals, d, edge_distances, tapers, edges.len(), &in_sheet)?;
+                    let reaches = edge_reaches(vals, d, edge_distances, varying, edges.len(), &in_sheet)?;
                     let (out, notes) = match &reaches {
                         None => kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::Distance(d)))?,
                         Some(reaches) => kernel::extend_surface_each(sheet, &edges, reaches, &at(kernel::ExtendLimit::Distance(d)))?,
@@ -2830,18 +2830,18 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
 }
 
 /// A Surface Extend's distance of each picked edge's own (#34041): the first edge's `d`, the
-/// others' `edge_distances` (one per pick after the first), and the `tapers` that run an edge's
-/// distance to another at its far end (their `from` read into the sheet's frame by `in_sheet`).
+/// others' `edge_distances` (one per pick after the first), and the `varying` ones, each between
+/// two places on its edge (read into the sheet's frame by `in_sheet`); more are refused by name.
 /// `None` where every edge takes `d` all along it, as features saved before them do.
 fn edge_reaches(
     vals: &BTreeMap<String, Value>,
     d: f64,
     edge_distances: &[crate::Expr],
-    tapers: &[crate::ExtendTaper],
+    varying: &[crate::VaryingDistance],
     picks: usize,
     in_sheet: &dyn Fn(Vec3) -> Vec3,
 ) -> Result<Option<Vec<kernel::EdgeReach>>> {
-    if edge_distances.is_empty() && tapers.is_empty() {
+    if edge_distances.is_empty() && varying.is_empty() {
         return Ok(None);
     }
     let mut reaches = vec![kernel::EdgeReach::constant(d)];
@@ -2858,13 +2858,13 @@ fn edge_reaches(
         }
     }
     let mut seen = std::collections::BTreeSet::new();
-    for t in tapers {
-        let r = reaches
-            .get_mut(t.edge)
-            .filter(|_| seen.insert(t.edge))
-            .ok_or_else(|| DocError::Invalid(format!("Extend: a varying distance names edge {} of {picks}, or names it twice", t.edge + 1)))?;
-        r.end = val(vals, &t.end, Kind::Length)?;
-        r.from = Some(in_sheet(t.from.0));
+    for v in varying {
+        let r = reaches.get_mut(v.edge).filter(|_| seen.insert(v.edge)).ok_or_else(|| {
+            DocError::Invalid(format!("Extend: a varying distance names edge {} of {picks}, or names it twice", v.edge.saturating_add(1)))
+        })?;
+        let ([at, next], size) = v.places.two(crate::VaryingDistance::PLACES).map_err(|e| DocError::Invalid(format!("Extend: {e}")))?;
+        r.end = val(vals, size, Kind::Length)?;
+        r.between = Some([in_sheet(at), in_sheet(next)]);
     }
     Ok(Some(reaches))
 }

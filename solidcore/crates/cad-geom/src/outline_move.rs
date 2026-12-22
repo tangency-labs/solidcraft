@@ -20,30 +20,46 @@ pub const MAX_CORNERS: usize = 100_000;
 /// meet nowhere this precision can place.
 const PARALLEL_SINE_SQUARED: f64 = 1e-24;
 
-/// How far a side moves: `start` at the end of it nearest `from`, `end` at its other end, linear
-/// between along the side.
+/// How far a side moves: a distance at each of two places, its two ends, linear between them along
+/// the side.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SideDistance {
-    /// The distance at the end nearest `from`.
-    pub start: f64,
-    /// The distance at the other end.
-    pub end: f64,
-    /// The point that says which end `start` is at.
-    pub from: Vec3,
+    /// Each place and the distance there, in either order along the side.
+    pub places: [(Vec3, f64); 2],
+}
+
+/// Why two places are not a side's two ends ([`SideDistance::at_ends`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaceMissed {
+    /// The place with this index is at neither end of the side.
+    NotAnEnd(usize),
+    /// Both places are at one end.
+    OneEnd,
 }
 
 impl SideDistance {
-    /// The distance at each end of the side from `a` to `b`: `start` at the one nearest `from`
-    /// (`a` where neither is nearer).
-    #[must_use]
-    pub fn at_ends(&self, a: Vec3, b: Vec3) -> [f64; 2] {
-        // Which side of the middle `from` is on, along the side. The two distances themselves round
-        // to one number when `from` is far off.
-        let past_middle = (self.from - a) + (self.from - b);
-        if past_middle.dot(b - a) > 0.0 {
-            [self.end, self.start]
-        } else {
-            [self.start, self.end]
+    /// The distance at each end of the side from `a` to `b`. A place is at the end nearest it when
+    /// it lies within `reach` of it, and at neither where it is as near to both.
+    ///
+    /// # Errors
+    /// [`PlaceMissed`]: a place at neither end, or both at one.
+    pub fn at_ends(&self, a: Vec3, b: Vec3, reach: f64) -> Result<[f64; 2], PlaceMissed> {
+        // whether a place is at `b` rather than at `a`
+        let at_b = |i: usize, place: Vec3| {
+            let (to_a, to_b) = (place.dist(a), place.dist(b));
+            if to_a < to_b && to_a <= reach {
+                Ok(false)
+            } else if to_b < to_a && to_b <= reach {
+                Ok(true)
+            } else {
+                Err(PlaceMissed::NotAnEnd(i))
+            }
+        };
+        let [(first, at_first), (second, at_second)] = self.places;
+        match (at_b(0, first)?, at_b(1, second)?) {
+            (false, true) => Ok([at_first, at_second]),
+            (true, false) => Ok([at_second, at_first]),
+            _ => Err(PlaceMissed::OneEnd),
         }
     }
 }
@@ -368,42 +384,53 @@ mod tests {
         );
     }
 
-    /// `start` is at the end nearest `from`, wherever `from` lies, and at the first end where
-    /// neither is nearer: the side (20, 0) to (20, 20) from 2 to 7.
+    /// The side (20, 0) to (20, 20), 2 at one place and 7 at the other: the places are its two
+    /// ends in either order, each within the reach of 0.1 (measured in space, so off the side's
+    /// plane too), and nothing else is. Just past the reach, at the middle, along the side past
+    /// its end or too far off to measure, a place is at neither end; two within reach of one end
+    /// are both at it.
     #[test]
-    fn a_distance_starts_at_the_end_nearest_its_point() {
+    fn a_distance_is_given_at_the_sides_two_ends() {
         let (a, b) = (Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 0.0));
-        for (from, want) in [
-            ([20.0, 0.0], [2.0, 7.0]),
-            ([50.0, 9.0], [2.0, 7.0]),
-            ([20.0, 20.0], [7.0, 2.0]),
-            ([-9.0, 11.0], [7.0, 2.0]),
-            ([0.0, 10.0], [2.0, 7.0]),
+        let ends = |p: Vec3, q: Vec3| {
+            SideDistance {
+                places: [(p, 2.0), (q, 7.0)],
+            }
+            .at_ends(a, b, 0.1)
+        };
+        assert_eq!(ends(a, b), Ok([2.0, 7.0]));
+        assert_eq!(ends(b, a), Ok([7.0, 2.0]));
+        let off = |p: Vec3, y: f64, z: f64| p + Vec3::new(0.0, y, z);
+        assert_eq!(ends(off(a, 0.09, 0.0), off(b, 0.0, 0.09)), Ok([2.0, 7.0]));
+        assert_eq!(ends(off(a, 0.11, 0.0), b), Err(PlaceMissed::NotAnEnd(0)));
+        for missed in [
+            off(a, 10.0, 0.0),
+            off(a, 9.0, 0.0),
+            off(b, 5.0, 0.0),
+            Vec3::new(1e200, 0.0, 0.0),
         ] {
-            let d = SideDistance {
-                start: 2.0,
-                end: 7.0,
-                from: Vec3::new(from[0], from[1], 0.0),
-            };
-            assert_eq!(d.at_ends(a, b), want, "{from:?}");
+            assert_eq!(ends(a, missed), Err(PlaceMissed::NotAnEnd(1)), "{missed}");
         }
+        assert_eq!(ends(a, off(a, 0.05, 0.0)), Err(PlaceMissed::OneEnd));
     }
 
-    /// A point so far off that its distances to the two ends round to one number still has a
-    /// nearer end: from (2^27 + 1, 1) both squared distances to (1, 0) and (1, 1) are 2^54.
+    /// A side no longer than the reach still has two ends, each place at the one it is nearer:
+    /// the side (0, 0) to (0.1, 0) with a reach of 1.
     #[test]
-    fn a_far_point_still_has_a_nearer_end() {
-        let (a, b) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0));
-        let from = |x: f64, y: f64| SideDistance {
-            start: 2.0,
-            end: 7.0,
-            from: Vec3::new(x, y, 0.0),
+    fn a_short_side_has_two_ends_too() {
+        let (a, b) = (Vec3::ZERO, Vec3::new(0.1, 0.0, 0.0));
+        let ends = |p: Vec3, q: Vec3| {
+            SideDistance {
+                places: [(p, 2.0), (q, 7.0)],
+            }
+            .at_ends(a, b, 1.0)
         };
-        let far = 134_217_729.0;
-        assert_eq!(from(far, 1.0).at_ends(a, b), [7.0, 2.0]);
-        assert_eq!(from(far, 0.0).at_ends(a, b), [2.0, 7.0]);
-        assert_eq!(from(far, 0.5).at_ends(a, b), [2.0, 7.0]);
-        assert_eq!(from(-far, 1.0).at_ends(a, b), [7.0, 2.0]);
+        assert_eq!(ends(b, a), Ok([7.0, 2.0]));
+        assert_eq!(
+            ends(a, Vec3::new(0.05, 0.0, 0.0)),
+            Err(PlaceMissed::NotAnEnd(1))
+        );
+        assert_eq!(ends(a, Vec3::new(0.04, 0.0, 0.0)), Err(PlaceMissed::OneEnd));
     }
 
     /// Moves that leave no outline say why:

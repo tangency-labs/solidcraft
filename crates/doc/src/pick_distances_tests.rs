@@ -10,7 +10,7 @@ fn each() -> Document {
     let mut d = Document::new("Sheets");
     let kind: FeatureKind = serde_json::from_value(json!({
         "type": "surface_extend", "body": "Sheet", "edges": [[20, 10, 0], [10, 20, 0]], "distance": "5",
-        "edge_distances": ["10"], "tapers": [{"edge": 1, "end": "12", "from": [0, 20, 0]}], "picks_on_bodies": true
+        "edge_distances": ["10"], "varying": [{"edge": 1, "places": {"at": [0, 20, 0], "then": [{"at": [20, 20, 0], "size": "12"}]}}], "picks_on_bodies": true
     }))
     .unwrap();
     d.add_feature(kind, Some("Each")).unwrap();
@@ -44,16 +44,17 @@ fn distances_of_picks_are_saved_with_what_they_go_with() {
     assert_eq!(saved(&opened), file);
 
     let mut one = each();
-    if let FeatureKind::SurfaceExtend { edge_distances, tapers, .. } = &mut one.features[0].kind {
+    if let FeatureKind::SurfaceExtend { edge_distances, varying, .. } = &mut one.features[0].kind {
         edge_distances.clear();
-        tapers.clear();
+        varying.clear();
     }
     assert!(saved(&one)["features"][0].get("distances_saved_with").is_none());
 }
 
 /// What an older build changes of the one distance, the picks or a setting they are built by makes
-/// the distances it wrote back a gone feature's: they are dropped, with a warning that names them, and every edge moves by the
-/// one distance, as that build showed. The design then saves as one that never had them.
+/// the distances it wrote back a gone feature's: they are dropped, with a warning that names them,
+/// and every edge moves by the one distance, as that build showed. The design then saves as one
+/// that never had them.
 #[test]
 fn distances_an_older_build_edited_around_are_dropped_with_a_warning() {
     let edits: [(&str, fn(&mut Value)); 8] = [
@@ -71,8 +72,8 @@ fn distances_an_older_build_edited_around_are_dropped_with_a_warning() {
     ];
     for (what, edit) in edits {
         let opened = through_an_older_build(edit);
-        let FeatureKind::SurfaceExtend { edge_distances, tapers, distances_saved_with, .. } = &opened.features[0].kind else { panic!("{what}") };
-        assert!(edge_distances.is_empty() && tapers.is_empty() && distances_saved_with.is_none(), "{what}");
+        let FeatureKind::SurfaceExtend { edge_distances, varying, distances_saved_with, .. } = &opened.features[0].kind else { panic!("{what}") };
+        assert!(edge_distances.is_empty() && varying.is_empty() && distances_saved_with.is_none(), "{what}");
         let [said] = opened.load_warnings.as_slice() else { panic!("{what}: {:?}", opened.load_warnings) };
         assert!(said.starts_with("Each: changed in an older SolidCraft") && said.contains("(5 mm, 10 mm to 12 mm)"), "{what}: {said}");
         let again = Document::from_json(&opened.to_json()).unwrap();
@@ -97,8 +98,8 @@ fn distances_an_older_build_left_alone_are_kept() {
     ];
     for (what, edit) in edits {
         let opened = through_an_older_build(edit);
-        let FeatureKind::SurfaceExtend { edge_distances, tapers, .. } = &opened.features[0].kind else { panic!("{what}") };
-        assert_eq!((edge_distances.len(), tapers.len()), (1, 1), "{what}");
+        let FeatureKind::SurfaceExtend { edge_distances, varying, .. } = &opened.features[0].kind else { panic!("{what}") };
+        assert_eq!((edge_distances.len(), varying.len()), (1, 1), "{what}");
         assert!(opened.load_warnings.is_empty(), "{what}: {:?}", opened.load_warnings);
     }
 }
@@ -109,11 +110,11 @@ fn distances_an_older_build_left_alone_are_kept() {
 #[test]
 fn distances_go_with_the_settings_they_were_saved_in() {
     let mut d = each();
-    if let FeatureKind::SurfaceExtend { mode, angle, neighbours, tapers, .. } = &mut d.features[0].kind {
+    if let FeatureKind::SurfaceExtend { mode, angle, neighbours, varying, .. } = &mut d.features[0].kind {
         *mode = crate::ExtendMode::Law;
         *angle = Some("30".into());
         *neighbours = false;
-        tapers.clear();
+        varying.clear();
     }
     let file = saved(&d);
     let settings = &file["features"][0]["distances_saved_with"]["settings"];
@@ -140,9 +141,12 @@ fn distances_go_with_the_settings_they_were_saved_in() {
 fn a_long_list_of_dropped_distances_is_named_by_its_first_few() {
     const EDGES: usize = 20_000;
     let mut d = each();
-    if let FeatureKind::SurfaceExtend { edges, edge_distances, tapers, .. } = &mut d.features[0].kind {
-        let taper = |edge: usize, end: usize| crate::ExtendTaper { edge, end: end.to_string().into(), from: edges[0] };
-        *tapers = (0..EDGES).rev().map(|i| taper(i, i + 1)).chain([taper(0, 99)]).collect();
+    if let FeatureKind::SurfaceExtend { edges, edge_distances, varying, .. } = &mut d.features[0].kind {
+        let vary = |edge: usize, end: usize| crate::VaryingDistance {
+            edge,
+            places: crate::SizePlaces { at: edges[0], then: vec![crate::SizePlace { at: edges[0], size: end.to_string().into() }] },
+        };
+        *varying = (0..EDGES).rev().map(|i| vary(i, i + 1)).chain([vary(0, 99)]).collect();
         *edges = vec![edges[0]; EDGES];
         edge_distances.clear();
     }
@@ -169,5 +173,5 @@ fn dropped_distances_do_not_come_back_with_a_newer_builds_file() {
     let back = saved(&opened);
     let back = back["features"][0].as_object().unwrap();
     assert_eq!(back["glow"], json!(3));
-    assert!(["edge_distances", "tapers", "distances_saved_with"].iter().all(|k| !back.contains_key(*k)), "{back:?}");
+    assert!(["edge_distances", "varying", "distances_saved_with"].iter().all(|k| !back.contains_key(*k)), "{back:?}");
 }

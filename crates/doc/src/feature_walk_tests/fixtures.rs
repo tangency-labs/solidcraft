@@ -435,7 +435,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         (
             "surface_extend_each",
             json!({"type": "surface_extend", "body": "B", "edges": [o, o], "distance": "extend.distance", "edge_distances": ["extend.d2"],
-                   "tapers": [{"edge": 1, "end": "extend.end", "from": o}]}),
+                   "varying": [{"edge": 1, "places": {"at": o, "then": [{"at": o, "size": "extend.next"}]}}]}),
         ),
         (
             "surface_extend_to_plane",

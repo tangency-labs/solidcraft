@@ -16,7 +16,7 @@
 //! offset face carries the tag of the face it was made from through SMLib.
 
 use cad_geom::det::DetMath;
-use cad_geom::outline_move::{self, MoveRefused, OutlineMove};
+use cad_geom::outline_move::{self, MoveRefused, OutlineMove, PlaceMissed, SideDistance};
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
@@ -1731,21 +1731,43 @@ fn with_outline(body: &Body, [origin, du, dv]: [Vec3; 3], rim: &[b::OrientedEdge
     with_history(result, same, h, &record::counts(&[body]))
 }
 
+/// The distance of `reach` at the ends `a` and `z` of the edge picked at `pick`. Each place of one
+/// that varies is at the end it picks, as near it as a vertex is picked
+/// ([`crate::vertex_chamfer::pick_reach`]); a place at neither end, and two at one, are refused.
+pub(crate) fn reach_at_ends(body: &Body, pick: Vec3, reach: &EdgeReach, [a, z]: [Vec3; 2]) -> Result<[f64; 2]> {
+    let Some([at, next]) = reach.between else {
+        // one distance all along the edge needs no places
+        return if reach.is_constant() {
+            Ok([reach.start, reach.end])
+        } else {
+            Err(invalid(format!("the distance along the edge at {pick} varies, so it needs a place at each end of the edge")))
+        };
+    };
+    let given = SideDistance { places: [(at, reach.start), (next, reach.end)] };
+    given.at_ends(a, z, crate::vertex_chamfer::pick_reach(body.size())).map_err(|missed| {
+        let wrong = match missed {
+            PlaceMissed::NotAnEnd(0) => format!("the size at {at} is at neither end"),
+            PlaceMissed::NotAnEnd(_) => format!("the size at {next} is at neither end"),
+            PlaceMissed::OneEnd => format!("the sizes at {at} and {next} are both at one end"),
+        };
+        invalid(format!("{wrong} of the edge picked at {pick}, which runs from {a} to {z}: give one place at each of those ends"))
+    })
+}
+
 /// [`extend`] with each picked edge moved by its own reach (tangency-labs/solidcraft#34041), one
 /// per point of `at`: a reach the same all along its edge moves the edge's line outward by it;
-/// one that runs from `start` at the end nearest its `from` to `end` at the other moves the line
-/// through the edge's two ends, each moved square to the edge by its own. The corners are where
-/// neighbouring lines meet. Every reach the same constant is [`extend`] by it. Two picks of one
-/// edge that move it differently are refused, and so are reaches that leave no outline
-/// ([`outline_move::OutlineMove`], which computes the move).
+/// one that varies moves the line through the edge's two ends, each moved square to the edge by
+/// its own ([`reach_at_ends`]). The corners are where neighbouring lines meet. Every reach the same
+/// constant is [`extend`] by it. Two picks of one edge that move it differently are refused, and
+/// so are reaches that leave no outline ([`outline_move::OutlineMove`], which computes the move).
 pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Body> {
     body.require_brep("extend")?;
     if reaches.len() != at.len() {
         return Err(invalid("one reach per picked edge"));
     }
     if let [first, rest @ ..] = reaches
-        && first.is_constant()
-        && rest.iter().all(|r| r.same_as(first))
+        && reaches.iter().all(|r| r.between.is_none() && r.is_constant())
+        && rest.iter().all(|r| r.start == first.start)
     {
         return extend(body, at, first.start);
     }
@@ -1768,13 +1790,7 @@ pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Bo
         let edge = edge_near(body, *p).ok_or_else(|| invalid(format!("no edge at {p}")))?;
         let side = rim.iter().position(|u| u.edge as usize == edge).ok_or_else(|| invalid(format!("no edge at {p}")))?;
         let (Some(a), Some(z)) = (corners.get(side), corners.get(side + 1).or(corners.first())) else { return Err(invalid("an edge reference")) };
-        let from = match reach.from {
-            Some(from) => from,
-            // one distance all along the edge: either end is the start
-            None if reach.is_constant() => *p,
-            None => return Err(invalid(format!("the edge at {p} needs the point its distance starts from"))),
-        };
-        let ends = outline_move::SideDistance { start: reach.start, end: reach.end, from }.at_ends(*a, *z);
+        let ends = reach_at_ends(body, *p, reach, [*a, *z])?;
         // one edge picked twice takes one reach
         match moves.get_mut(side) {
             Some(slot @ None) => *slot = Some(ends),

@@ -183,31 +183,25 @@ pub struct LoftArrowsGiven<'a> {
 }
 
 /// How far one picked edge is extended by a distance of its own (tangency-labs/solidcraft#34041):
-/// `start` at the end of the edge nearest `from`, `end` at its other end, linear between along
-/// the edge; one distance all along it where the two are equal (`from` is then not read).
+/// `start` at the first point of `between` and `end` at the second, which are the edge's two ends,
+/// changing evenly along the edge; one distance all along it where `between` is `None`, or where
+/// the two are equal.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EdgeReach {
     pub start: f64,
     pub end: f64,
-    pub from: Option<Vec3>,
+    pub between: Option<[Vec3; 2]>,
 }
 
 impl EdgeReach {
     /// One distance all along the edge.
     pub fn constant(d: f64) -> EdgeReach {
-        EdgeReach { start: d, end: d, from: None }
+        EdgeReach { start: d, end: d, between: None }
     }
 
     /// Whether the distance is the same all along the edge.
     pub fn is_constant(&self) -> bool {
         self.start == self.end
-    }
-
-    /// Whether the two are given alike: the same distances, and, where they vary along the edge,
-    /// the same `from` (it is not read where the distance is the same all along the edge). Two
-    /// that differ here may still move one edge alike (one line, given from either end).
-    pub fn same_as(&self, other: &EdgeReach) -> bool {
-        self.start == other.start && self.end == other.end && (self.is_constant() || self.from == other.from)
     }
 }
 
