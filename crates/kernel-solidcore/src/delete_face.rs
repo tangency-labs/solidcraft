@@ -2847,7 +2847,7 @@ mod tests {
         let supports: BTreeSet<_> = (0..input.face_count()).filter(|i| !rounds.contains(i)).collect();
         let healed = delete_faces(&input, &[rounds[1], rounds[0], rounds[1]]).unwrap();
         let history = healed.history().unwrap();
-        let kept: BTreeSet<_> = history
+        let kept: std::collections::BTreeSet<_> = history
             .faces
             .iter()
             .map(|f| {
@@ -3989,9 +3989,11 @@ mod tests {
                 }
                 // the cone is still the chamfer's face, and every other face its own
                 let history = healed.history().unwrap();
-                let from: BTreeSet<_> = history.faces.iter().flat_map(|f| f.origins.iter().copied()).collect();
-                let kept: BTreeSet<_> =
-                    (0..blind.face_count()).filter(|f| *f != wall[0] && *f != floor[0]).map(|face| FaceOrigin::Face { operand: 0, face }).collect();
+                let from: std::collections::BTreeSet<_> = history.faces.iter().flat_map(|f| f.origins.iter().copied()).collect();
+                let kept: std::collections::BTreeSet<_> = (0..blind.face_count())
+                    .filter(|f| *f != wall[0] && *f != floor[0])
+                    .map(|face| crate::history::FaceOrigin::Face { operand: 0, face })
+                    .collect();
                 assert_eq!(from, kept, "{thick} {picks:?}");
             }
         }
