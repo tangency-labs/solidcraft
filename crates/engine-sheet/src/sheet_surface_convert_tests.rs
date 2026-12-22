@@ -1388,7 +1388,7 @@ fn a_drilled_square_bar_saved_before_outer_area_ranking_says_it_came_out_differe
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("drilled-bar.sc");
-    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-recognize-drilled-bar-before-35292.sc")).unwrap();
+    std::fs::copy(crate::tests::fixture("sheet-recognize-drilled-bar-before-35292.sc"), &path).unwrap();
     // The same file with each feature's result tag at this build's numbers, so only the
     // `"recognize-start-face-outer-area-35292"` salt triggers the rebuild.
     let retagged = dir.path().join("retagged.sc");
@@ -1418,7 +1418,8 @@ fn a_drilled_square_bar_saved_before_outer_area_ranking_says_it_came_out_differe
     let rebuilt_vol = saved_vol - 2.0 * PI * 3.3 * 3.3 * 20.0;
     let cutouts_of = |s: &mut Session| run(s, "sheet.flat_pattern", json!({"body": "Body1"}))["cutouts"].as_array().map_or(0, Vec::len);
     for file in [path, retagged] {
-        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let mut s = Session::default();
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
         run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
         assert_eq!(s.model.recomputed, 0, "{file:?} shown as saved at once");
         assert!((body_volume(&s, "Body1") - saved_vol).abs() < 0.1, "{file:?} shown as saved: {}", body_volume(&s, "Body1"));

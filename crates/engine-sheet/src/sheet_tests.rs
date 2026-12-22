@@ -10149,8 +10149,9 @@ fn a_flange_on_a_base_too_shallow_for_its_bend_saved_by_0_69_0_is_kept_when_open
         let (v, f) = (m["bodies"][0]["volume_mm3"].as_f64().unwrap(), m["bodies"][0]["faces"].as_u64().unwrap());
         assert!(rel(v, want) < 1e-8 && f == faces, "{when}: {v}, {f} faces");
     };
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/flange-on-shallow-base-0.69.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let path = fixture("flange-on-shallow-base-0.69.0.sc");
+    let mut s = Session::default();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut s, "doc.open", json!({"path": path}));
     // The bend 100·π/4·(5² − 3²) and the leg 100·2·15, without the base.
     let saved = 400.0 * PI + 3000.0;
