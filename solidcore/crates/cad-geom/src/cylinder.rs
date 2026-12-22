@@ -1,7 +1,7 @@
 //! Points on a cylinder's wall, and the frame it was built on, on `[x, y, z]` points.
 
 use crate::det::DetMath;
-use crate::vector::{add, cross, dot, length_squared, scaled, sub};
+use crate::vector::{add, cross, dot, length_and_unit, length_squared, scaled, sub, unit};
 
 /// A point of the generator in the unit radial direction `way`, and the normal of the plane
 /// through that generator and the cylinder axis. `axis` and `way` are in the same frame.
@@ -42,6 +42,44 @@ pub fn wall_point(
         add(axis_point, scaled(axis, along_on)),
         scaled(radial, radius / r_len),
     ))
+}
+
+/// The point of the circle of `radius` round `axis` (any length) about `centre` that lies
+/// farthest along `along` (any length): the centre moved by `radius` along `along`'s part square
+/// to the axis. A drawing's dimension to the outermost point of a round edge ends there. `None`
+/// when `along` runs along the axis, so every point of the circle is as far along it, or when a
+/// direction has no length, the radius isn't over 0 or a number isn't finite.
+#[must_use]
+pub fn circle_extreme(
+    centre: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    along: [f64; 3],
+) -> Option<[f64; 3]> {
+    let finite = centre.iter().all(|c| c.is_finite()) && radius.is_finite();
+    let (_, axis) = length_and_unit(axis)?;
+    let (_, along) = length_and_unit(along)?;
+    if !(finite && radius > 0.0) {
+        return None;
+    }
+    let square = sub(along, scaled(axis, dot(along, axis)));
+    let way = unit(square)?;
+    Some(add(centre, scaled(way, radius)))
+}
+
+/// The vector from `point` square towards the line through `origin` along unit `axis`.
+#[must_use]
+pub fn towards_axis(point: [f64; 3], origin: [f64; 3], axis: [f64; 3]) -> [f64; 3] {
+    let v = sub(origin, point);
+    sub(v, scaled(axis, dot(v, axis)))
+}
+
+/// Whether an outward normal at a cylinder wall point faces into its unit axis.
+#[must_use]
+pub fn inward_normal(point: [f64; 3], origin: [f64; 3], axis: [f64; 3], normal: [f64; 3]) -> bool {
+    let v = sub(point, origin);
+    let radial = sub(v, scaled(axis, dot(v, axis)));
+    dot(radial, normal) < 0.0
 }
 
 /// The y axis of the frame that, turned by the angle `u` about its normal, gives the unit frame
@@ -174,8 +212,43 @@ pub fn hull_round_axis(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vector::length;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    #[test]
+    fn a_circles_extreme_is_its_radius_out_along_the_direction_square_to_its_axis() {
+        // A circle of radius 50 round z about (10, 0, 5) reaches x = 60 and x = -40.
+        let centre = [10.0, 0.0, 5.0];
+        assert_eq!(
+            circle_extreme(centre, Z, 50.0, [1.0, 0.0, 0.0]),
+            Some([60.0, 0.0, 5.0])
+        );
+        assert_eq!(
+            circle_extreme(centre, Z, 50.0, [-3.0, 0.0, 0.0]),
+            Some([-40.0, 0.0, 5.0])
+        );
+        // A direction tilted out of the circle's plane keeps only its part in that plane.
+        let tilted = circle_extreme(centre, [0.0, 0.0, 2.0], 50.0, [0.0, 1.0, 1.0]);
+        let off = tilted.map(|p| length(sub(p, [10.0, 50.0, 5.0])));
+        assert!(off.is_some_and(|d| d < 1e-12), "{tilted:?}");
+        // Along the axis every point is as far; no length, no radius or not finite: none.
+        assert_eq!(circle_extreme(centre, Z, 50.0, Z), None);
+        assert_eq!(circle_extreme(centre, Z, 50.0, [0.0; 3]), None);
+        assert_eq!(
+            circle_extreme(centre, [0.0; 3], 50.0, [1.0, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(circle_extreme(centre, Z, 0.0, [1.0, 0.0, 0.0]), None);
+        assert_eq!(
+            circle_extreme([f64::NAN, 0.0, 0.0], Z, 50.0, [1.0, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            circle_extreme(centre, Z, f64::INFINITY, [1.0, 0.0, 0.0]),
+            None
+        );
+    }
 
     #[test]
     fn a_point_beside_the_wall_lands_on_it_and_a_rim_pick_moves_in() {

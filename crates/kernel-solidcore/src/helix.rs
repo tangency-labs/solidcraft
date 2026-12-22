@@ -258,6 +258,67 @@ pub(crate) fn loft_to_point_plan(plane: &Plane, lp: &Loop2, apex: Vec3) -> Resul
     Ok(crate::smlib_sweeps::pieces([&base]))
 }
 
+/// (#15860) A loft through the closed planar `sections`, in order, closing at `apex` past the
+/// last (a point section after them): the sections are matched as a plain loft matches them,
+/// `joins` (as a joined loft's, empty for none) saying which segments go on with the drawn curve
+/// of the one before, so each drawn curve is one wall, as in a plain loft (#17014); each wall
+/// runs through its piece of every section to the apex. The first section is the base, kept as
+/// it is wound: the solid is oriented whichever side of it the apex lies on, and its walls are
+/// named after the base's segments. With guide `rails` (polylines through every section on to
+/// the apex), the walls follow them, `fit` as [`loft_to_point_with_rails`] takes it.
+pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex: Vec3, rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "loft_sections_to_point");
+    let Some((plane, _)) = sections.first() else {
+        return Err(KernelError::Invalid("loft to a point: no section".into()));
+    };
+    if !apex.is_finite() || sections.iter().any(|(_, lp)| lp.segs.is_empty() || lp.segs.len() > 10_000) {
+        return Err(KernelError::Invalid("loft to a point: bad section or apex".into()));
+    }
+    // an apex in the base's plane is refused here, with its reason; the side it lies on is
+    // no matter, as solidcore orients the stitched solid
+    apex_above(plane, apex)?;
+    apex_past_last(sections, apex)?;
+    let joins = joins.contains(&true).then_some(joins);
+    let runs = joins.is_some();
+    let (mut pieces, first) = crate::build::loft_plan_joined(sections, joins)?;
+    if first != 0 {
+        // the plan runs from the section given last: back to the order given
+        pieces.reverse();
+    }
+    if rails.is_empty() {
+        crate::smlib_sweeps::loft_sections_to_point(&pieces, apex)
+    } else {
+        crate::smlib_sweeps::loft_sections_to_point_with_rails(&pieces, apex, rails, fit, runs)
+    }
+}
+
+/// (#34991 review) Refuses a loft's `apex` that is not past its last section: it must lie on
+/// the far side of the last section's plane from the section before it, or the walls run from
+/// the last section back through the others to reach it and fold through themselves. The side
+/// of the apex is solidcore's proof ([`apex_above`]); the section before stands on the side its
+/// points lie on, on average (sampled along each segment), so a tilted section that crosses
+/// the last plane counts by where most of it is. One section (the plain loft to a point) has
+/// nothing before its last.
+fn apex_past_last(sections: &[(Plane, Loop2)], apex: Vec3) -> Result<()> {
+    let [.., (before_plane, before), (last_plane, _)] = sections else {
+        return Ok(());
+    };
+    let refused =
+        || KernelError::Invalid("loft to a point: the point must lie past the last section, on the side away from the section before it".into());
+    let above = apex_above(last_plane, apex).map_err(|_| refused())?;
+    let heights: Vec<f64> = before
+        .segs
+        .iter()
+        .flat_map(|s| (0..8).map(move |i| s.point_at(i as f64 / 8.0)))
+        .map(|q| last_plane.height(before_plane.to_world(q)))
+        .collect();
+    let mean = heights.iter().sum::<f64>() / heights.len().max(1) as f64;
+    if !mean.is_finite() || mean == 0.0 || (mean > 0.0) == above {
+        return Err(refused());
+    }
+    Ok(())
+}
+
 /// [`loft_to_point`] following 1…[`crate::MAX_LOFT_RAILS`] guide `rails` (polylines from the loop
 /// to the apex), `fit` saying how one or two reshape the section on the way (#20985); three or more
 /// warp it onto them. Without rails, the plain loft to a point.
@@ -272,6 +333,37 @@ pub fn loft_to_point_with_rails(plane: &Plane, lp: &Loop2, apex: Vec3, rails: &[
     let above = apex_above(plane, apex)?;
     let base = crate::numbered::number_loops([lp]).pop().ok_or_else(|| KernelError::Invalid("loft to a point: bad section".into()))?.oriented(above);
     crate::smlib_sweeps::loft_to_point_with_rails(plane, &crate::smlib_sweeps::pieces([&base]), apex, rails, fit)
+}
+
+/// The most turns [`helix_curve`] makes: the kernel's helix constructor's bound.
+pub const HELIX_CURVE_MAX_TURNS: f64 = solidcore_ops::curve::HELIX_MAX_TURNS;
+
+/// The helix `placement` describes ([`cad_geom::helix::place_helix`] places one on a cylinder or
+/// cone face), as its exact record curve (a cubic B-spline within a millionth of its size of the
+/// true helix: [`solidcore_ops::curve::helix`]) on its knot interval.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for turns past the kernel's bound ([`solidcore_ops::curve::HELIX_MAX_TURNS`])
+/// or a height, radius or frame the kernel refuses; [`KernelError::Failed`] otherwise.
+pub fn helix_curve(placement: &cad_geom::helix::HelixPlacement) -> Result<(solidcore_record::brep::Curve, [f64; 2])> {
+    let p = placement;
+    let curve = solidcore_ops::curve::helix(&p.matrix, p.height, p.radius_start, p.radius_end, p.turns, p.right_handed).map_err(|e| match e {
+        solidcore_ops::Error::Argument if p.turns > solidcore_ops::curve::HELIX_MAX_TURNS => {
+            KernelError::Invalid(format!("a helix takes at most {} turns", solidcore_ops::curve::HELIX_MAX_TURNS))
+        }
+        solidcore_ops::Error::Argument => KernelError::Invalid("the helix: a height, radius or turn count the kernel refuses".into()),
+        other => KernelError::Failed(format!("the helix: {other}")),
+    })?;
+    let interval = match &curve {
+        solidcore_record::brep::Curve::Spline { knots, .. } | solidcore_record::brep::Curve::RationalSpline { knots, .. } => {
+            match (knots.first(), knots.last()) {
+                (Some(a), Some(b)) => [*a, *b],
+                _ => return Err(KernelError::Failed("the helix has no knots".into())),
+            }
+        }
+        _ => return Err(KernelError::Failed("the helix is not a spline".into())),
+    };
+    Ok((curve, interval))
 }
 
 #[cfg(test)]
