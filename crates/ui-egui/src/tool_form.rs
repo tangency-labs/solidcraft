@@ -13,6 +13,7 @@ pub(crate) use accessory::register_model_preview;
 #[cfg(test)]
 pub(crate) use catalog::fitted;
 pub(crate) use catalog::register_image;
+pub(crate) use geometry_pick::pick_colour;
 pub(crate) mod motion_controls;
 mod numeric;
 mod palette;

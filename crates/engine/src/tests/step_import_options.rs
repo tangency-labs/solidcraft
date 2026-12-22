@@ -20,12 +20,16 @@ fn frame_file(tag: &str) -> String {
     let post = box_solid(Vec3::ZERO, Vec3::new(4.0, 30.0, 4.0)).unwrap();
     let at = |x: f64, y: f64, z: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, z, 1.0]];
     let part = |name: &str, label: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: label.into(), body, color: None }],
         children: Vec::new(),
     };
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Frame".into(),
             bodies: Vec::new(),
             children: vec![
@@ -73,6 +77,8 @@ fn a_step_body_the_file_marks_invisible_comes_in_hidden() {
     std::fs::create_dir_all(&dir).unwrap();
     let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: "Part".into(),
         bodies: vec![ExportBody { name: "Hidden".into(), body: &body, color: Some([0.9, 0.3, 0.3]) }],
         children: Vec::new(),
@@ -561,12 +567,16 @@ fn an_indexed_step_body_keeps_its_named_root_component() {
     let left = box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
     let right = box_solid(Vec3::new(12.0, 7.0, 5.0), Vec3::new(17.0, 13.0, 12.0)).unwrap();
     let product = |name: &str, label: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: label.into(), body, color: None }],
         children: Vec::new(),
     };
     let products = [
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Container".into(),
             bodies: Vec::new(),
             children: vec![(1, solidcraft_doc::IDENTITY, "Left occurrence".into()), (2, solidcraft_doc::IDENTITY, "Right occurrence".into())],
@@ -679,4 +689,28 @@ fn step_box_with_zero_support_control_row_is_closed() {
     assert_eq!(r["created_bodies"].as_array().unwrap().len(), 1, "{r}");
     assert!((total_volume(&mut s) - 1.).abs() < 1e-10);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `ring-torus-step-0.67.1.sc` was saved by SolidCraft 0.67.1 from a STEP import of a complete ring
+/// torus (major radius 7 mm, minor radius 2 mm: the face is a surface of revolution of a closed
+/// rational spline profile whose knots start at 10, not 0). That release already brought the ring
+/// in closed, and this build's exchange result number is higher than the one the file was saved
+/// with, so the import is evaluated again on open. It must come out closed with volume
+/// 2 pi^2 R r^2 = 2 pi^2 * 7 * 4 (Pappus: the profile circle's area pi r^2 times the path 2 pi R),
+/// the same body the file kept, so the open has nothing to say about it.
+#[test]
+fn a_ring_torus_step_import_saved_by_0_67_1_opens_closed_with_nothing_to_say() {
+    use std::f64::consts::PI;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ring-torus-step-0.67.1.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.is_empty(), "the rebuilt ring matches the saved one: {said}");
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 1, "{measured}");
+    assert_eq!(bodies[0]["closed"], json!(true), "{measured}");
+    let want = 2.0 * PI * PI * 7.0 * 4.0;
+    let got = measured["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((got - want).abs() < 1e-6, "{got} against {want}");
 }
