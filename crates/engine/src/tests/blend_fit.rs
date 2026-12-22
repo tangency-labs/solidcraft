@@ -1680,7 +1680,7 @@ fn closed_counts(s: &mut Session) -> ([u64; 3], f64) {
 #[test]
 fn a_round_past_a_dipping_wall_that_0_69_0_builds_keeps_its_result() {
     for reversed in [false, true] {
-        for (radius, saved) in [(9.0, 1504.901_549_350_891_4), (8.5, 1467.424_974_169_936_4)] {
+        for (radius, saved) in [(9.0, 1_504.901_549_350_891_4), (8.5, 1_467.424_974_169_936_4)] {
             let mut s = Session::default();
             dipping_wall(&mut s, reversed);
             run(&mut s, "solid.fillet", json!({"edges": [[2, 10, 2]], "radius": radius, "name": "Foot round"}));
@@ -1741,7 +1741,7 @@ fn a_round_refused_past_a_dipping_wall_with_skewed_ends_rolls_on_its_top_edge() 
 /// comes out as saved, with no "came out differently" note.
 #[test]
 fn a_round_past_a_dipping_wall_saved_by_0_69_0_opens_unchanged() {
-    let saved = 1504.901_549_350_891_4;
+    let saved = 1_504.901_549_350_891_4;
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": drafted_tray_fixture("dipping-wall-round-0.69.0.sc")}));
     assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it");
