@@ -16,7 +16,8 @@
 //! its tangent square to `d` is `C'(u) u'(t)` made square to `d`, and it reverses exactly where
 //! `u'` changes sign, passing through zero there. It is sampled for a reversal between
 //! neighbours and bisected; a source that itself turns sharply between two samples reverses it
-//! too, but its tangent does not pass through zero, which tells the two apart.
+//! too, but the projection still runs the way the source does past it, where past a fold it runs
+//! back along it: that tells the two apart ([`Seen::turns_back`]).
 //!
 //! A piece on the face that itself runs round the outline is cut there first, so each part is
 //! continued from its own middle, on its own side ([`parts_between_folds`]).
@@ -66,10 +67,9 @@ pub const OP: &str = "sweep::past_face";
 /// fold.
 const SAMPLES: usize = 256;
 
-/// The share of a projected curve's tangent left square to the projection at a bracketed
-/// reversal, under which it is a fold: at a fold none is, bracketed to rounding; at a sharp turn
-/// of the source it is the slope the surface has there, over this down to 0.06 degrees off the
-/// projection.
+/// The share of a curve's tangent left square to the projection, under which it has no direction
+/// seen along it: a projected curve's at a fold, bracketed to rounding; at a sharp turn of the
+/// source it is the slope the surface has there, over this down to 0.06 degrees off the projection.
 const FOLD: f64 = 1e-3;
 
 /// The cosine between the directions two curves leave their shared end in, below which one goes
@@ -157,7 +157,8 @@ pub fn project_past_face(
     let mut reached: Vec<[End; 2]> = Vec::new();
     // (continuation index, a stretch of it, the index in `out`) for the stretches already made
     let mut made: Vec<(usize, Extent1d, usize)> = Vec::new();
-    for (piece, folds) in parts_between_folds(k, on, dir)? {
+    let seen = Seen { source: curve, dir };
+    for (piece, folds) in parts_between_folds(k, on, seen)? {
         let ivl = piece.natural_interval();
         let mid = piece.evaluate_point(k, ivl.mid())?;
         let mut alone = |piece: Curve| -> Result<()> {
@@ -197,7 +198,7 @@ pub fn project_past_face(
             alone(piece)?;
             continue;
         }
-        let Some((mut stretch, mut folded)) = stretch(k, whole, t, dir)? else {
+        let Some((mut stretch, mut folded)) = stretch(k, whole, t, seen)? else {
             alone(piece)?;
             continue;
         };
@@ -206,11 +207,11 @@ pub fn project_past_face(
         match folded {
             [false, false] if closed => folded = [true, true],
             [true, false] if closed => {
-                over = past_the_start(k, whole, wi.min(), wi.max(), stretch.min(), dir)?;
+                over = past_the_start(k, whole, wi.min(), wi.max(), stretch.min(), seen)?;
                 folded = [true, true];
             }
             [false, true] if closed => {
-                over = past_the_start(k, whole, wi.max(), wi.min(), stretch.max(), dir)?;
+                over = past_the_start(k, whole, wi.max(), wi.min(), stretch.max(), seen)?;
                 folded = [true, true];
             }
             _ => {}
@@ -295,13 +296,18 @@ fn past_the_start(
     from: f64,
     other: f64,
     to: f64,
-    dir: Vec3,
+    seen: Seen<'_>,
 ) -> Result<Option<Extent1d>> {
-    let (before, after) = (across_of(k, c, other, dir)?, across_of(k, c, from, dir)?);
-    if after.0.dot(before.0) <= 0.0 && !(before.1 > FOLD && after.1 > FOLD) {
+    let (before, after) = (
+        across(k, c, other, seen.dir)?,
+        across(k, c, from, seen.dir)?,
+    );
+    if after.dot(before) <= 0.0
+        && seen.turns_back(k, c, (other, before), (from, after), [other, from])?
+    {
         return Ok(None);
     }
-    let fold = follow(k, c, from, after.0, to, dir)?.unwrap_or(to);
+    let fold = follow(k, c, from, after, to, seen)?.unwrap_or(to);
     Ok((fold != from).then(|| Extent1d::from_min_max(fold.min(from), fold.max(from))))
 }
 
@@ -402,15 +408,19 @@ fn ends_of(k: &Kernel, c: &Curve, ivl: Extent1d, folds: [bool; 2]) -> Result<[En
     ])
 }
 
-/// Each of `on` cut where it turns back at the surface's outline seen along unit `dir`
+/// Each of `on` cut where it turns back at the surface's outline seen along the projection
 /// ([`folds`]), in order, with whether each end is such a turn: a line across a whole cylinder, one circle on
 /// it, is its near half and its far half, each continued on its own side.
-fn parts_between_folds(k: &Kernel, on: Vec<Curve>, dir: Vec3) -> Result<Vec<(Curve, [bool; 2])>> {
+fn parts_between_folds(
+    k: &Kernel,
+    on: Vec<Curve>,
+    seen: Seen<'_>,
+) -> Result<Vec<(Curve, [bool; 2])>> {
     let mut parts = Vec::new();
     for piece in on {
         let ivl = piece.natural_interval();
         let mut cuts = vec![(ivl.min(), false)];
-        cuts.extend(folds(k, &piece, dir)?.into_iter().map(|t| (t, true)));
+        cuts.extend(folds(k, &piece, seen)?.into_iter().map(|t| (t, true)));
         cuts.push((ivl.max(), false));
         let mut made = Vec::new();
         for w in cuts.windows(2) {
@@ -438,18 +448,18 @@ fn parts_between_folds(k: &Kernel, on: Vec<Curve>, dir: Vec3) -> Result<Vec<(Cur
     Ok(parts)
 }
 
-/// The parameters strictly inside `c`'s interval where it turns back seen along unit `dir`, in
+/// The parameters strictly inside `c`'s interval where it turns back seen along the projection, in
 /// order: the curve's own turns ([`turns_of`]), and those a walk along it finds
 /// ([`turns_along`]). A turn of the true projection need not be one of the curve fitted to it: a
 /// circle's crosses the outline running up or down as well, and the fit's two parts square to
-/// `dir` pass through zero a little apart, so nowhere is neither left. The walk takes such a turn
-/// too, to within [`FOLD`]; it can step over two turns between neighbouring samples, which the
+/// the projection pass through zero a little apart, so nowhere is neither left. The walk takes such a turn
+/// too ([`Seen::turns_back`]); it can step over two turns between neighbouring samples, which the
 /// curve's own are found through.
-fn folds(k: &Kernel, c: &Curve, dir: Vec3) -> Result<Vec<f64>> {
-    let mut out = turns_of(k, c, dir)?;
+fn folds(k: &Kernel, c: &Curve, seen: Seen<'_>) -> Result<Vec<f64>> {
+    let mut out = turns_of(k, c, seen.dir)?;
     let ivl = c.natural_interval();
     let step = param(ivl, 1, SAMPLES) - ivl.min();
-    for t in turns_along(k, c, dir)? {
+    for t in turns_along(k, c, seen)? {
         if out.iter().all(|&o| (o - t).abs() > step) {
             out.push(t);
         }
@@ -458,20 +468,20 @@ fn folds(k: &Kernel, c: &Curve, dir: Vec3) -> Result<Vec<f64>> {
     Ok(out)
 }
 
-/// The folds of `c` seen along unit `dir` met walking from its start to its end ([`turn_back`]):
+/// The folds of `c` seen along the projection met walking from its start to its end ([`turn_back`]):
 /// the first between each two neighbours of [`SAMPLES`] samples.
-fn turns_along(k: &Kernel, c: &Curve, dir: Vec3) -> Result<Vec<f64>> {
+fn turns_along(k: &Kernel, c: &Curve, seen: Seen<'_>) -> Result<Vec<f64>> {
     let ivl = c.natural_interval();
     let mut out = Vec::new();
-    let (first, share) = across_of(k, c, ivl.min(), dir)?;
+    let (first, share) = across_of(k, c, ivl.min(), seen.dir)?;
     // a curve that starts at the outline has no side of it yet
     let mut prev = (share > FOLD).then_some((ivl.min(), first));
     for i in 1..=SAMPLES {
         let s = param(ivl, i, SAMPLES);
-        let (w, share) = across_of(k, c, s, dir)?;
+        let (w, share) = across_of(k, c, s, seen.dir)?;
         if let Some((t, before)) = prev {
             if share > FOLD && w.dot(before) <= 0.0 {
-                if let (a, Turn::Fold) = turn_back(k, c, dir, t, before, s)? {
+                if let (a, Turn::Fold) = turn_back(k, c, seen, (t, before), s)? {
                     out.push(a);
                 }
             }
@@ -634,11 +644,16 @@ fn nearest_on_any(k: &Kernel, all: &[Curve], p: Point3, near: f64) -> Result<Opt
     Ok(best.map(|(i, t, _)| (i, t)))
 }
 
-/// The parameter of `c` nearest `p`, and the distance: the nearest of [`SAMPLES`] samples,
-/// narrowed by golden section between its neighbours.
+/// The parameter of `c` nearest `p`, and the distance ([`nearest_by`]).
 fn nearest_on(k: &Kernel, c: &Curve, p: Point3) -> Result<(f64, f64)> {
-    let ivl = c.natural_interval();
-    let dist = |t: f64| -> Result<f64> { Ok(c.evaluate_point(k, t)?.distance(p)) };
+    nearest_by(c.natural_interval(), |t| {
+        Ok(c.evaluate_point(k, t)?.distance(p))
+    })
+}
+
+/// Where in `ivl` the distance `dist` is least, and that distance: the nearest of [`SAMPLES`]
+/// samples, narrowed by golden section between its neighbours.
+fn nearest_by(ivl: Extent1d, dist: impl Fn(f64) -> Result<f64>) -> Result<(f64, f64)> {
     let mut best = (0usize, f64::INFINITY);
     for i in 0..=SAMPLES {
         let d = dist(param(ivl, i, SAMPLES))?;
@@ -691,13 +706,65 @@ fn across_of(k: &Kernel, c: &Curve, t: f64, dir: Vec3) -> Result<(Vec3, f64)> {
     Ok((w, if share.is_finite() { share } else { 0.0 }))
 }
 
-/// Where the tangent of `c` square to `dir` turns back between `a` (`wa` there) and `b`: the last
-/// parameter before it, bisected, and what the turn is.
-fn turn_back(k: &Kernel, c: &Curve, dir: Vec3, a: f64, wa: Vec3, b: f64) -> Result<(f64, Turn)> {
-    let (mut a, mut wa, mut b) = (a, wa, b);
+/// The curve projected and the unit direction it is projected along.
+#[derive(Clone, Copy)]
+struct Seen<'a> {
+    source: &'a Curve,
+    dir: Vec3,
+}
+
+impl Seen<'_> {
+    /// Whether `c` at `t`, its tangent there square to the projection `w`, runs the way the source
+    /// does at the point it is the projection of; `None` where either has no such direction.
+    fn runs_with_source(&self, k: &Kernel, c: &Curve, t: f64, w: Vec3) -> Result<Option<bool>> {
+        let p = c.evaluate_point(k, t)?;
+        let (u, _) = nearest_by(self.source.natural_interval(), |u| {
+            Ok(off_line(self.source.evaluate_point(k, u)?, p, self.dir))
+        })?;
+        let (along, share) = across_of(k, self.source, u, self.dir)?;
+        let cos = along.dot(w);
+        Ok((share > FOLD && cos.is_finite() && cos != 0.0).then_some(cos > 0.0))
+    }
+
+    /// Whether the reversal of `c` between `a` and `b` (each a parameter and the tangent there
+    /// square to the projection) is a fold: past one the projection runs back along the source,
+    /// past a sharp turn of the source it still runs with it. This holds however roughly the
+    /// projection is fitted, where the slope left at the reversal ([`FOLD`]) does not; that, read at
+    /// the two parameters `at` next to it, decides only where the source's own direction is not
+    /// known.
+    fn turns_back(
+        &self,
+        k: &Kernel,
+        c: &Curve,
+        a: (f64, Vec3),
+        b: (f64, Vec3),
+        at: [f64; 2],
+    ) -> Result<bool> {
+        let (before, after) = (
+            self.runs_with_source(k, c, a.0, a.1)?,
+            self.runs_with_source(k, c, b.0, b.1)?,
+        );
+        if let (Some(x), Some(y)) = (before, after) {
+            return Ok(x != y);
+        }
+        let share = |t: f64| Ok(across_of(k, c, t, self.dir)?.1);
+        Ok(!(share(at[0])? > FOLD && share(at[1])? > FOLD))
+    }
+}
+
+/// Where the tangent of `c` square to the projection turns back between `from` (a parameter and
+/// that tangent there) and `to`: the last parameter before it, bisected, and what the turn is.
+fn turn_back(
+    k: &Kernel,
+    c: &Curve,
+    seen: Seen<'_>,
+    from: (f64, Vec3),
+    to: f64,
+) -> Result<(f64, Turn)> {
+    let ((mut a, mut wa), mut b) = (from, to);
     for _ in 0..NARROWING {
         let m = 0.5 * (a + b);
-        let wm = across(k, c, m, dir)?;
+        let wm = across(k, c, m, seen.dir)?;
         if wm.dot(wa) > 0.0 {
             a = m;
             wa = wm;
@@ -705,14 +772,14 @@ fn turn_back(k: &Kernel, c: &Curve, dir: Vec3, a: f64, wa: Vec3, b: f64) -> Resu
             b = m;
         }
     }
-    let ((_, before), (past, after)) = (across_of(k, c, a, dir)?, across_of(k, c, b, dir)?);
-    let turn = if before > FOLD && after > FOLD {
+    let past = across(k, c, to, seen.dir)?;
+    let turn = if seen.turns_back(k, c, from, (to, past), [a, b])? {
+        Turn::Fold
+    } else {
         Turn::Source {
             at: b,
-            across: past,
+            across: across(k, c, b, seen.dir)?,
         }
-    } else {
-        Turn::Fold
     };
     Ok((a, turn))
 }
@@ -729,16 +796,16 @@ enum Turn {
 /// The stretch of `c` round `t` that keeps to one side of its surface seen along `dir`: out to
 /// each end of its interval, or to the first fold on the way (module docs), and whether each
 /// end is a fold. `None` where the tangent at `t` itself runs along `dir`.
-fn stretch(k: &Kernel, c: &Curve, t: f64, dir: Vec3) -> Result<Option<(Extent1d, [bool; 2])>> {
+fn stretch(k: &Kernel, c: &Curve, t: f64, seen: Seen<'_>) -> Result<Option<(Extent1d, [bool; 2])>> {
     let ivl = c.natural_interval();
-    let w0 = across(k, c, t, dir)?;
+    let w0 = across(k, c, t, seen.dir)?;
     if w0.length().partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
         return Ok(None);
     }
     let mut ends = [ivl.min(), ivl.max()];
     let mut folded = [false, false];
     for (side, end) in [ivl.min(), ivl.max()].into_iter().enumerate() {
-        if let Some(a) = follow(k, c, t, w0, end, dir)? {
+        if let Some(a) = follow(k, c, t, w0, end, seen)? {
             if let (Some(e), Some(f)) = (ends.get_mut(side), folded.get_mut(side)) {
                 *e = a;
                 *f = true;
@@ -751,17 +818,24 @@ fn stretch(k: &Kernel, c: &Curve, t: f64, dir: Vec3) -> Result<Option<(Extent1d,
 
 /// The first fold of `c` on the way from `t` (its tangent there square to `dir` `w0`) to `end`,
 /// past each sharp turn of the source on the way; `None` where there is none.
-fn follow(k: &Kernel, c: &Curve, t: f64, w0: Vec3, end: f64, dir: Vec3) -> Result<Option<f64>> {
+fn follow(
+    k: &Kernel,
+    c: &Curve,
+    t: f64,
+    w0: Vec3,
+    end: f64,
+    seen: Seen<'_>,
+) -> Result<Option<f64>> {
     let mut prev = (t, w0);
     for i in 1..=SAMPLES {
         let s = param(Extent1d::from_raw(t, end), i, SAMPLES);
-        let w = across(k, c, s, dir)?;
+        let w = across(k, c, s, seen.dir)?;
         // past each sharp turn of the source between the last sample and this one
         for _ in 0..TURNS {
             if w.dot(prev.1) > 0.0 {
                 break;
             }
-            match turn_back(k, c, dir, prev.0, prev.1, s)? {
+            match turn_back(k, c, seen, prev, s)? {
                 (a, Turn::Fold) => return Ok(Some(a)),
                 (_, Turn::Source { at, across }) => prev = (at, across),
             }

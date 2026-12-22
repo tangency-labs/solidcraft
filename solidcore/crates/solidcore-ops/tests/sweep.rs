@@ -2429,6 +2429,9 @@ fn a_circle_over_a_round_wall_s_edge_goes_on_right_round() {
 ///   part runs from the one to the other over x = 8.886 − 21.33, not cut.
 /// - The circle of radius 7 about (16, 25), all of it on the wall: from 25 ± √33 on the outline
 ///   over x = 9. That about (-16, 25), away from the seam, is its mirror image.
+/// - The circle of radius 2.839 about (-17.261, 49.072) reaches 0.1 past the outline and crosses
+///   it just under the top, at 49.072 ± √(2.839² − 2.739²) = 49.072 ± 0.747: the outline cuts off
+///   the short piece of its far side that lies on the wall.
 #[test]
 fn a_projection_past_a_round_wall_s_edge_goes_on_over_its_seam() {
     let (b, order) = round_wall(TAU);
@@ -2460,6 +2463,11 @@ fn a_projection_past_a_round_wall_s_edge_goes_on_over_its_seam() {
                 ring(-16.0, 25.0, 7.0),
                 [[-20.0, 25.0 - rise], [-20.0, 25.0 + rise]],
             ),
+            (
+                "circle at the top",
+                ring(-17.261, 49.072, 2.839),
+                [[-20.0, 48.325], [-20.0, 49.819]],
+            ),
         ] {
             let what = format!("{what} at {tolerance}");
             let pieces = project_curves_past_face(&b, &order, 0, &[seg], dir, tolerance).unwrap();
@@ -2472,6 +2480,10 @@ fn a_projection_past_a_round_wall_s_edge_goes_on_over_its_seam() {
                 .collect();
             assert_eq!(near.len(), 1, "{what}: {pieces:?}");
             assert!(!near[0].cut, "{what}: {pieces:?}");
+            for (c, _) in &near[0].on_face {
+                let y: f64 = cartesian(c).iter().map(|q| back(*q)[1]).sum();
+                assert!(y > 0.0, "{what}: a far piece with the near one: {pieces:?}");
+            }
             let whole = &near[0].whole.as_ref().expect("continued").0;
             // The outline is found to sqrt(2 R tolerance) along the wall.
             let graze = 1.1 * (40.0 * tolerance).sqrt();
