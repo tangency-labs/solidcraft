@@ -114,6 +114,9 @@ pub(crate) struct Counts {
     /// Bodies whose edges a blend's pick was measured against ([`super::edge_within_reach`],
     /// [`super::edge_through`]).
     pub edge_searches: usize,
+    /// Edges whose sampled points a blend's edge picks were measured against to find their
+    /// edges on the body (`resolve_edges`).
+    pub pick_edge_measures: usize,
 }
 
 thread_local! {
@@ -171,6 +174,7 @@ thread_local! {
             literal_reads: 0,
             refingerprint_values: 0,
             edge_searches: 0,
+            pick_edge_measures: 0,
         })
     };
 }
@@ -395,6 +399,7 @@ pub(crate) fn add(delta: Counts) {
         literal_reads,
         refingerprint_values,
         edge_searches,
+        pick_edge_measures,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -449,6 +454,7 @@ pub(crate) fn add(delta: Counts) {
         c.literal_reads += literal_reads;
         c.refingerprint_values += refingerprint_values;
         c.edge_searches += edge_searches;
+        c.pick_edge_measures += pick_edge_measures;
     });
 }
 
@@ -2572,6 +2578,38 @@ fn plate_with_holes(doc: &mut Document, comp: u64, tools: u64, holes: usize) -> 
     body
 }
 
+/// #6478: a plate of `holes` square holes ([`plate_with_holes`]) with one top edge of each hole
+/// chamfered 0.5, picked at its middle with no body named: the plate's volume and the work.
+fn plate_chamfered_by_picks(holes: usize) -> (f64, Counts) {
+    let mut doc = Document::new("picked chamfer");
+    let body = plate_with_holes(&mut doc, 0, 0, holes);
+    let edges: Vec<[f64; 3]> = (0..holes).map(|k| [10.0 * k as f64 + 5.0, 4.0, 4.0]).collect();
+    let chamfer = serde_json::json!({"type": "chamfer", "edges": edges, "distance": "0.5"});
+    doc.add_feature(serde_json::from_value(chamfer).unwrap(), None).unwrap();
+    let mut model = Model::new();
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+    (volume(&model, &body), work)
+}
+
+/// #6478: a blend's edge picks that lie on their edges measure only the edges whose sampled
+/// points' box reaches them, not every edge of the body listed before theirs. On a plate of 4 and
+/// of 16 square holes, each pick measures at most two edges; without the box test the 4 picks of
+/// 4 holes measured 48 edges, a number that grows with the square of the holes. The chamfers are all
+/// made: each hole loses a prism of 0.5 x 0.5 / 2 over its 2 mm edge, so the plate holds
+/// `10 n x 10 x 4 - n (2 x 2 x 4 + 0.25)` mm³.
+#[test]
+fn blend_picks_on_their_edges_measure_only_the_edges_near_them() {
+    for holes in [4, 16] {
+        let (v, work) = plate_chamfered_by_picks(holes);
+        let n = holes as f64;
+        let want = 400.0 * n - n * (16.0 + 0.25);
+        assert!((v - want).abs() <= 1e-6 * want, "{holes} holes: volume {v} vs {want}");
+        assert!(work.pick_edge_measures > 0, "{holes} holes: no pick was measured: {work:?}");
+        assert!(work.pick_edge_measures <= 2 * holes, "{holes} holes: {} edge measures for {holes} picks", work.pick_edge_measures);
+    }
+}
+
 fn place(doc: &mut Document, comp: u64, m: Mat) {
     doc.occurrences.iter_mut().find(|o| o.component == comp).unwrap().transform = m;
 }
@@ -3661,6 +3699,7 @@ fn a_mirror_of_a_round_with_nothing_placed_measures_no_box() {
         tangent_chain: false,
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     let round = doc.add_feature(kind, None).unwrap();
     let mut model = Model::new();
@@ -3695,6 +3734,7 @@ fn the_first_edit_after_opening_keeps_the_features_of_other_bodies() {
         tangent_chain: false,
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     doc.add_feature(kind, None).unwrap();
     let mut model = Model::new();
@@ -7657,6 +7697,7 @@ fn round_of_every_edge(doc: &mut Document, body: &kernel::Body, radius: &str) ->
         tangent_chain: true,
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     doc.add_feature(kind, None).unwrap()
 }
@@ -7693,6 +7734,7 @@ fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
             tangent_chain: true,
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
+            saved_radii: Vec::new(),
         };
         let fillet = doc.add_feature(kind, None).unwrap();
         // Evaluated apart from the preview (no shared cache): the fast run alone.
@@ -7758,6 +7800,7 @@ fn a_refused_round_that_names_no_radius_to_try_does_not_search_for_one() {
         tangent_chain: true,
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     let fillet = doc.add_feature(kind, None).unwrap();
     let work = counted(|| model.evaluate(&doc));
@@ -7869,6 +7912,7 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
         tangent_chain: true,
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     let fillet = doc.add_feature(kind, None).unwrap();
     let work = counted(|| model.evaluate(&doc));
@@ -7934,6 +7978,7 @@ fn a_refused_fillet_keeping_its_edges_is_built_again_only_where_it_kept_edges() 
             tangent_chain: true,
             edge_radii: Vec::new(),
             overflow,
+            saved_radii: Vec::new(),
         };
         let fillet = doc.add_feature(kind, None).unwrap();
         let work = counted(|| model.evaluate(&doc));
@@ -8944,6 +8989,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             Some("FilletC"),
         )
@@ -10339,6 +10385,7 @@ fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
             tangent_chain: false,
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
+            saved_radii: Vec::new(),
         },
         None,
     )
@@ -11952,6 +11999,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             Some("BaseFillet"),
         )
@@ -12080,6 +12128,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             Some("ArmFillet"),
         )
@@ -12394,6 +12443,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     tangent_chain: false,
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
+                    saved_radii: Vec::new(),
                 },
                 None,
             )
@@ -12704,6 +12754,7 @@ fn bench_placement_reuse_parametric() {
                     tangent_chain: false,
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
+                    saved_radii: Vec::new(),
                 },
                 Some(&format!("Fillet{i}")),
             )
@@ -14474,6 +14525,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     tangent_chain: false,
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
+                    saved_radii: Vec::new(),
                 },
                 Some("ArmFillet"),
             )
@@ -15909,6 +15961,7 @@ fn eval_cut_join_and_certified_retry_stay_identical_without_quadratic_body_scans
                     tangent_chain: true,
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
+                    saved_radii: Vec::new(),
                 },
                 Some("TooLargeFillet"),
             )
@@ -16432,6 +16485,7 @@ fn filleted_plate_with_lugs(lug_centers: &[[f64; 2]]) -> Document {
         tangent_chain: false,
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     doc.add_feature(fillet, Some("CornerFillets")).unwrap();
     for (idx, &[x, y]) in lug_centers.iter().enumerate() {
@@ -17406,6 +17460,7 @@ fn plate_of_rounded_holes(count: usize) -> Document {
         tangent_chain: false,
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     let round = doc.add_feature(round, Some("HoleFloor")).unwrap();
     let pattern: FeatureKind = serde_json::from_value(serde_json::json!({
@@ -18263,6 +18318,7 @@ mod placement_component_table {
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             }),
             1 => json(serde_json::json!({"type": "chamfer", "edges": [[x + 10.0, y + 5.0, 4.0]], "distance": "0.5"})),
             2 => json(serde_json::json!({"type": "shell", "faces": [[x + 5.0, y + 5.0, 4.0]], "thickness": "1"})),

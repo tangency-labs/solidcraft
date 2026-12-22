@@ -2340,6 +2340,135 @@ fn analytic_surface(s: &crate::surface::surface::Surface) -> bool {
     )
 }
 
+/// Not upstream: whether face `f` of `source` leaves every one of its edges tangent to a face of
+/// `opposite`: a point stepped into it from the middle of each edge (a twentieth of the face's
+/// extent) lies on a face of `opposite` whose normal is within
+/// [`crate::query::edge::SECTOR_CLEAR_ANGLE`] of the face's. That is how the caps of two balls
+/// overlapping by a little more than a face tolerance meet the other ball along their rim, and
+/// only such a face is placed by its inside ([`p1::face_inside_region`]) in
+/// [`classify_remaining`]: a face whose edges lie on the other body's boundary for another reason
+/// (an edge of it shared with a coincident face, a face crossing the other's at an angle) is
+/// left to the rest of the classification, as before. `false` where any step, classification,
+/// drop or evaluation does not answer.
+///
+/// # Errors
+///
+/// A cancellation or an unported step of the classifications and evaluations.
+fn touches_tangentially(
+    source_k: &Kernel,
+    opposite_k: &Kernel,
+    query: &BrepQuery<'_>,
+    source: &Brep,
+    f: FaceId,
+    opposite: &mut Brep,
+) -> Result<bool> {
+    use crate::geom::global_solver::SolverOperation;
+    use crate::nurbs::knots::Side;
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    use crate::topology::edgeuse::p2::{evaluate_binormal_step_off, StepOffOptions};
+    let Some(surface) = source.face(f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    let edges = traverser::face_edges(source, f)?;
+    let mut extent = Extent3d::new();
+    for &e in &edges {
+        let record = source.edge(e)?;
+        let Some(curve) = record.curve.as_ref() else {
+            return Ok(false);
+        };
+        for ii in 0..=8u32 {
+            extent.add_point(
+                curve.evaluate_point(source_k, record.interval.evaluate(f64::from(ii) / 8.0))?,
+            );
+        }
+    }
+    let size = if extent.is_defined() {
+        (extent.max() - extent.min()).length()
+    } else {
+        0.0
+    };
+    if edges.is_empty() || !(size.is_finite() && size > 0.0) {
+        return Ok(false);
+    }
+    let cos_clear = det::cos(crate::query::edge::SECTOR_CLEAR_ANGLE);
+    let options = StepOffOptions {
+        ok_to_make_uv_trim_curve: false,
+        ..StepOffOptions::default()
+    };
+    let mut scratch = source.clone_sharing_surface_caches();
+    for &e in &edges {
+        let Some(edgeuse) = edge::edgeuse_of_face(source, e, Some(f))? else {
+            return Ok(false);
+        };
+        let interval = source.edge(e)?.interval;
+        let Some(q) = ignored(evaluate_binormal_step_off(
+            source_k,
+            &mut scratch,
+            edgeuse,
+            interval.evaluate(0.5),
+            0.05 * size,
+            &options,
+        ))?
+        else {
+            return Ok(false);
+        };
+        let Some(located) = ignored(p1::classify_point_editing_disabled(
+            opposite_k,
+            query,
+            opposite,
+            q.point,
+            crate::math::EFF_ZERO,
+            true,
+        ))?
+        else {
+            return Ok(false);
+        };
+        let (PointClassType::Face, Some(EntityRef::Face(g))) =
+            (located.point_class(), located.object())
+        else {
+            return Ok(false);
+        };
+        let Some(other_surface) = opposite.face(g)?.surface.as_ref() else {
+            return Ok(false);
+        };
+        let domain = other_surface.natural_uv_domain_with_nurb(opposite_k)?;
+        let Some(drop) = ignored(other_surface.drop_point::<NoObject>(
+            opposite_k,
+            q.point,
+            &domain,
+            &DropPointOptions {
+                operation: SolverOperation::Normalize,
+                ..DropPointOptions::default()
+            },
+        ))?
+        else {
+            return Ok(false);
+        };
+        if !drop.success {
+            return Ok(false);
+        }
+        let Some(normal) = ignored(other_surface.evaluate_normal(
+            opposite_k,
+            drop.result_uv,
+            Side::Left,
+            Side::Left,
+        ))?
+        else {
+            return Ok(false);
+        };
+        let Some(own) = ignored(surface.evaluate_normal(source_k, q.uv, Side::Left, Side::Left))?
+        else {
+            return Ok(false);
+        };
+        let along = normal.unitize_or_z().dot(own.unitize_or_z());
+        if along.is_nan() || along.abs() < cos_clear {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Not upstream: whether face `f` of `source`, which [`classify_remaining`] could not place
 /// in a region of `opposite` (every edge point it tried lies on `opposite`'s boundary), lies
 /// on a face of `opposite` over its whole extent, the two a coincident pair that `operation`
@@ -2707,6 +2836,14 @@ fn classify_remaining(
                     region = Some(r);
                     break;
                 }
+            }
+            // Not upstream: a face whose every edge point lies on `opposite`'s boundary, and
+            // which leaves its edges tangent to a face of `opposite` (`touches_tangentially`),
+            // takes the region its inside lies in (`p1::face_inside_region`).
+            if region.is_none()
+                && touches_tangentially(source_k, opposite_k, &query, source, f, opposite)?
+            {
+                region = p1::face_inside_region(opposite_k, &query, opposite, source, f)?;
             }
             let Some(region) = region else {
                 // Not upstream: a face whose every edge point lies on `opposite`'s boundary

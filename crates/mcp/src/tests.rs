@@ -8505,6 +8505,104 @@ fn bridged_pending_wait_emits_progress_notifications_when_progress_token_supplie
     assert!(messages[reply2_idx]["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("\"filleted\": true"));
 }
 
+/// Long bridged `batch` calls (`Request::once`) emit MCP `notifications/progress` while waiting
+/// for the app's reply when `_meta.progressToken` is supplied, preserve the reply unchanged, and
+/// emit none when `_meta.progressToken` is omitted (#32750).
+#[test]
+fn bridged_batch_emits_progress_notifications_before_reply_when_progress_token_supplied() {
+    solidcraft_engine_app::install();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    struct ChannelWriter {
+        buf: Vec<u8>,
+        full: Arc<Mutex<Vec<u8>>>,
+        line_tx: mpsc::Sender<String>,
+    }
+    impl std::io::Write for ChannelWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.full.lock().unwrap().extend_from_slice(data);
+            self.buf.extend_from_slice(data);
+            while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=pos).collect();
+                if let Ok(text) = std::str::from_utf8(&line) {
+                    let trimmed = text.trim_end_matches(['\r', '\n']);
+                    if !trimmed.is_empty() {
+                        let _ = self.line_tx.send(trimmed.to_string());
+                    }
+                }
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    let line_rx = Arc::new(Mutex::new(line_rx));
+    let batch_calls = AtomicUsize::new(0);
+    let (addr, _) = scripted_app(move |req| match req["method"].as_str() {
+        Some("engine.batch") => {
+            if batch_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let rx = line_rx.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut observed = 0usize;
+                while observed < 3 {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    assert!(!left.is_zero(), "timed out waiting for 3 progress notifications");
+                    let line = rx.recv_timeout(left).expect("timed out waiting for progress notification");
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    if msg.get("method").and_then(Value::as_str) == Some("notifications/progress") {
+                        observed += 1;
+                    }
+                }
+            }
+            json!({"ok": true, "result": {"ok": true, "results": [{"ok": true, "batch_done": true}]}})
+        }
+        _ => json!({"ok": true, "result": {}}),
+    });
+
+    let mut remote = crate::Remote::connect(&addr).unwrap();
+    remote.set_progress_interval(Duration::from_millis(25));
+    let mut s = Server::new(Box::new(remote));
+
+    let steps = json!({"commands": [{"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}]});
+    let lines = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "batch", "arguments": steps, "_meta": {"progressToken": "batch-1"}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "batch", "arguments": steps}}),
+    ];
+    let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let writer = ChannelWriter { buf: Vec::new(), full: Arc::clone(&output), line_tx };
+    s.serve(std::io::Cursor::new(input), writer).unwrap();
+    let raw_output = std::mem::take(&mut *output.lock().unwrap());
+    let messages: Vec<Value> = String::from_utf8(raw_output).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+
+    let reply1_idx = messages.iter().position(|m| m.get("id") == Some(&json!(1))).expect("reply 1");
+    let reply2_idx = messages.iter().position(|m| m.get("id") == Some(&json!(2))).expect("reply 2");
+    let first_progress = &messages[..reply1_idx];
+    assert!(first_progress.len() >= 3, "expected >= 3 progress notifications during batch wait: {messages:?}");
+    let mut last = 0u64;
+    for note in first_progress {
+        assert_eq!(note["jsonrpc"], "2.0");
+        assert_eq!(note["method"], "notifications/progress");
+        assert_eq!(note["params"]["progressToken"], "batch-1");
+        let p = note["params"]["progress"].as_u64().expect("monotonic integer progress");
+        assert!(p > last, "progress must increase: {first_progress:?}");
+        last = p;
+        assert!(note["params"]["message"].as_str().is_some_and(|m| !m.is_empty()), "{note}");
+    }
+    assert_ne!(messages[reply1_idx]["result"]["isError"], true, "{}", messages[reply1_idx]);
+    assert!(messages[reply1_idx]["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("\"batch_done\": true"));
+
+    // Between reply 1 and reply 2 (no progressToken): zero progress notifications.
+    assert_eq!(reply2_idx, reply1_idx + 1, "no progress notifications without progressToken: {messages:?}");
+    assert_ne!(messages[reply2_idx]["result"]["isError"], true, "{}", messages[reply2_idx]);
+    assert!(messages[reply2_idx]["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("\"batch_done\": true"));
+}
+
 /// Out-of-band MCP `notifications/cancelled` cancels a matching in-flight bridged call via
 /// `Remote::side_channel()` → `control.cancel` and ignores mismatched `requestId`s.
 #[test]

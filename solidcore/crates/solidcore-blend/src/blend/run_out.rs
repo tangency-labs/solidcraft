@@ -45,7 +45,7 @@ use crate::geom::tol::{brep_approx_tol_3d, brep_zone_tol_3d, SmallTopoType};
 use crate::math::det;
 use crate::math::Vec2;
 use crate::math::EFF_ZERO;
-use crate::prism::profile::{halves, point_of, Region2, H2};
+use crate::prism::profile::{halves, height, point_of, Region2, H2};
 use crate::prism::sheet::planar_face_regions;
 use crate::query::api_queries::face_bounding_box;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
@@ -151,6 +151,9 @@ pub struct RunOut {
     /// How far the section reaches from the edge along each face: how far a concave edge's
     /// faces are moved out to back its fill.
     pub reach: f64,
+    /// How far in from the edge the blend's band runs on each of the edge's faces; `None` for a
+    /// face narrower than the band ([`plan_past_narrow_side`]).
+    pub bands: [Option<f64>; 2],
     /// The tolerance the points are found within: a billionth of the part's size.
     pub tolerance: f64,
     /// Whether the edge is one of a convex chain whose mitred bands swallow an edge of it
@@ -158,6 +161,87 @@ pub struct RunOut {
     /// as it was before any of them is cut, and all are cut, so a piece a neighbour's cut took
     /// part of is still the blend's.
     pub cut_together: bool,
+}
+
+/// One of a convex edge's flat faces that holds the whole blend's band
+/// (tangency-labs/solidcraft#36291): what the part has standing on it within the band.
+#[derive(Debug, Clone)]
+pub struct BandFace {
+    /// The face's plane: x along the edge from its start, y into the face.
+    pub frame: Frame,
+    /// The levels along the frame's normal (`x × y`) from the face's plane out, past the whole
+    /// section.
+    pub outside: [f64; 2],
+    /// The levels, or the distances in from the edge, from past the whole section on one side
+    /// of the face's plane, or of the edge, to past it on the other.
+    pub across: [f64; 2],
+    /// How far in from the edge the band runs.
+    pub width: f64,
+}
+
+impl RunOut {
+    /// The faces of the edge that hold the band ([`RunOut::bands`]), as planes.
+    #[must_use]
+    pub fn band_faces(&self) -> Vec<BandFace> {
+        let Some((_, along)) = self.x.cross(self.y).length_and_unit() else {
+            return Vec::new();
+        };
+        let into = self.backs.map(|q| {
+            let d = q - self.origin;
+            (d - along * d.dot(along)).length_and_unit().map(|(_, u)| u)
+        });
+        let [Some(i0), Some(i1)] = into else {
+            return Vec::new();
+        };
+        let deep = 4.0 * self.reach;
+        [(self.bands[0], i0, i1), (self.bands[1], i1, i0)]
+            .into_iter()
+            .filter_map(|(band, i, other)| {
+                Some(BandFace {
+                    frame: Frame {
+                        origin: [self.origin.x, self.origin.y, self.origin.z],
+                        x_axis: [along.x, along.y, along.z],
+                        y_axis: [i.x, i.y, i.z],
+                    },
+                    // the material of a convex edge lies on the other face's side of this one
+                    outside: if along.cross(i).dot(other) < 0.0 {
+                        [0.0, deep]
+                    } else {
+                        [-deep, 0.0]
+                    },
+                    across: [-deep, deep],
+                    width: band?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The regions, in `frame`'s coordinates, of `b`'s faces that lie in the frame's plane within
+/// `tolerance`, read exactly ([`planar_face_regions`]).
+///
+/// # Errors
+/// The kernel's errors from the topology walk and the read.
+pub fn regions_in_plane(
+    k: &Kernel,
+    b: &mut Brep,
+    frame: &Frame,
+    tolerance: f64,
+) -> Result<Vec<Region2>> {
+    let mut there = Vec::new();
+    for f in b.face_list().to_vec() {
+        let mut level = true;
+        for e in face_edges(b, f)? {
+            let ends = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
+            for v in ends.into_iter().flatten() {
+                level = level && height(frame, vertex::point(b, v)?).abs() <= tolerance;
+            }
+        }
+        if level && plane_normal(k, b, f, tolerance)?.is_some() {
+            there.push(f);
+        }
+    }
+    Ok(planar_face_regions(k, b, frame, tolerance, |f, _| Ok(there.contains(&f)))?.regions)
 }
 
 /// A slab of the part behind one of a concave edge's faces, square to that face's outward
@@ -1070,6 +1154,11 @@ fn past_narrow_side(
         inside: to3(inside2) + along * half,
         face_point: to3(mid) + along * half,
         reach: t.max(width),
+        bands: if n == 0 {
+            [None, Some(contact)]
+        } else {
+            [Some(contact), None]
+        },
         ..*round
     }))
 }
@@ -1150,6 +1239,11 @@ fn chamfer_keeping_far_edge(
         inside: to3(centroid) + along,
         face_point: to3(face_mid) + along,
         reach: d.max(width),
+        bands: if n == 0 {
+            [None, Some(d)]
+        } else {
+            [Some(d), None]
+        },
         ..*plain
     }))
 }
@@ -1362,6 +1456,7 @@ fn one(w: &StraightWedge, kind: RunOutKind, d: f64, size: f64, tolerance: f64) -
         concave: w.concave,
         backs: [mid + i0 * (reach * 0.01), mid + i1 * (reach * 0.01)],
         reach,
+        bands: [Some(reach); 2],
         tolerance,
         cut_together: false,
     })
