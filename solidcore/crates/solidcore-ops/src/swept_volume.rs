@@ -129,13 +129,15 @@ fn envelope_embeds(cut: &Body, s: &Sorted, motion: &Motion) -> Result<bool> {
                 return Ok(true);
             }
             // otherwise slice by slice, off the edges between front and back faces
-            let curves = s
+            let Ok(curves) = s
                 .record
                 .edges
                 .iter()
                 .map(|e| solidcore_convert::curve(e.nurbs.as_ref().unwrap_or(&e.curve)))
                 .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(invalid)?;
+            else {
+                return Ok(false);
+            };
             let front = |f: u32| s.front.get(f as usize).copied().ok_or(Error::Exception);
             let mut edges = Vec::new();
             for (e, curve) in s.record.edges.iter().zip(&curves) {
