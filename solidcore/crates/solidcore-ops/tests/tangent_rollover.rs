@@ -6843,6 +6843,11 @@ fn window_blends_of_several_edges_in_one_feature_take_what_each_takes_alone() {
     ] {
         // (31 from the first window's middle, the walls between two are 1 thick)
         for centres in [&[0.0][..], &[-17.0, 17.0], &[0.0, 31.0]] {
+            // the chamfer a hair past the corner cuts on a second window is refused, as a
+            // feature an edge is (the test below)
+            if kind == Blend::Chamfer && centres.len() > 1 {
+                continue;
+            }
             let mut mids: Vec<[f64; 3]> = Vec::new();
             for &y in centres {
                 mids.push([0.0, y, CEILING]);
@@ -6866,10 +6871,39 @@ fn window_blends_of_several_edges_in_one_feature_take_what_each_takes_alone() {
     }
 }
 
+/// Two windows' top and bottom edges chamfered in one feature. At 2.8 the chamfers build as if
+/// the ceilings went on, and take [`window_chamfer_removed`] each. At 2.6001, a hair past the
+/// corner cuts, the second window's chamfer is refused once the first's are built, in one
+/// feature as in a feature an edge: in one feature the part is then untouched, never a wrong
+/// solid.
+#[test]
+fn two_close_windows_chamfered_in_one_feature_are_right_or_untouched() {
+    fixes();
+    for centres in [[-17.0, 17.0], [0.0, 31.0]] {
+        let mids: Vec<[f64; 3]> = centres
+            .iter()
+            .flat_map(|&y| [[0.0, y, CEILING], [0.0, y, 15.0]])
+            .collect();
+        let b = wall_with_close_windows(0.0, CORNER_CUT_AT, &centres);
+        let removed = window_blends_removed(&b, &mids, Blend::Chamfer, 2.8, true, "2.8").unwrap();
+        let expected = 4.0 * window_chamfer_removed(0.0, 2.8);
+        assert!(
+            (removed - expected).abs() < 1e-6,
+            "{centres:?}: {removed}, expected {expected}"
+        );
+        let b = wall_with_close_windows(0.0, CORNER_CUT_AT, &centres);
+        let before = b.volume(1e-10).unwrap();
+        let got = window_blends_removed(&b, &mids, Blend::Chamfer, 2.6001, true, "2.6001");
+        assert!(got.is_err(), "{centres:?}: {got:?}");
+        assert!((b.volume(1e-10).unwrap() - before).abs() < 1e-9);
+    }
+}
+
 /// The window's whole rim, top, bottom and both sides, 2.8 on each edge. Chamfered in one
 /// feature it takes the ring's closed form: `120 d^2 / 2` over the four edges' 120 and
 /// `4 d^3 / 3` at the four corners, where the chamfers meet in a mitre. Rounded in one feature
-/// it is refused, the part untouched, as a feature an edge is once a side is reached.
+/// it is refused, the part untouched: a feature an edge does build, but the corners then depend
+/// on the order of the features, and none of them is the mitre that one feature means.
 #[test]
 fn a_window_s_whole_rim_is_chamfered_exactly_and_never_rounded_wrong() {
     fixes();
@@ -6892,11 +6926,6 @@ fn a_window_s_whole_rim_is_chamfered_exactly_and_never_rounded_wrong() {
     let got = window_blends_removed(&b, &rim, Blend::Round, d, true, "rim");
     assert!(got.is_err(), "{got:?}");
     assert!((b.volume(1e-10).unwrap() - before).abs() < 1e-9);
-    for n in 1..=4 {
-        let b = wall_with_window(0.0, CORNER_CUT_AT);
-        let got = window_blends_removed(&b, &rim[..n], Blend::Round, d, false, "rim");
-        println!("rim, a feature an edge, the first {n}: {got:?}");
-    }
 }
 
 /// #27668: a chamfer of the wall's thickness or more is still refused: its rail leaves the
