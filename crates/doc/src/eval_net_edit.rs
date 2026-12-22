@@ -1,10 +1,12 @@
-//! Evaluation of the control-net edits: Rebuild Surface (`FeatureKind::SurfaceRebuild`,
-//! `kernel::nets::edit_nets`). The body keeps its name, its faces, edges and their names: only
-//! the surfaces of the picked faces, and the trims of the faces beside them, are made again.
+//! Evaluation of the control-net features: Rebuild Surface (`FeatureKind::SurfaceRebuild`,
+//! `kernel::nets::edit_nets`), whose body keeps its name, its faces, edges and their names (only
+//! the surfaces of the picked faces, and the trims of the faces beside them, are made again); and
+//! Surface from Net (`FeatureKind::SurfaceFromNet`, `kernel::nets::sheet_from_net`), a new sheet
+//! of one face on a given net.
 
 use super::*;
-use crate::{NetContinuity, NetCounts};
-use kernel::nets::{Continuity, EditLimits, FaceEdit, NetEdit, NetEditRefused};
+use crate::{NetContinuity, NetCounts, NetData};
+use kernel::nets::{Continuity, EditLimits, FaceEdit, NetEdit, NetEditRefused, NetInput, NetSheetRefused};
 
 /// The largest tolerance a rebuild takes, in mm: a refit that may move a face farther is not a
 /// rebuild of it.
@@ -114,11 +116,60 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
     Ok(())
 }
 
+/// A saved net as the kernel takes it: the points' coordinates and everything else as saved.
+pub(crate) fn net_input(net: &NetData) -> NetInput {
+    NetInput {
+        degree: [net.degree.u as usize, net.degree.v as usize],
+        knots: net.knots.as_ref().map(|k| [k.u.clone(), k.v.clone()]),
+        points: net.control_points.iter().map(|row| row.iter().map(|p| [p.x, p.y, p.z]).collect()).collect(),
+        weights: net.weights.clone(),
+    }
+}
+
+/// A refused sheet as the feature's error: the design's invalid input, with the kernel's stable
+/// code, or the kernel's stopped work passed on as a stop (as [`refused`] passes on a rebuild's),
+/// so a cancelled job is not read as a net the kernel refused.
+pub(crate) fn sheet_refused(why: NetSheetRefused) -> DocError {
+    match why {
+        NetSheetRefused::Stopped(words) => DocError::Kernel(kernel::KernelError::Stopped(format!("Surface from Net: {words}"))),
+        why => DocError::Invalid(format!("Surface from Net: {why} ({})", why.code())),
+    }
+}
+
+/// `SurfaceFromNet`: a new sheet body of one face on the saved net's surface, its face named by
+/// its place (`face:0`) so its name holds when the net is edited. A refusal is the feature's
+/// error, with the kernel's stable code.
+pub(super) fn eval_from_net(f: &Feature, st: &mut ModelState) -> Result<()> {
+    let FeatureKind::SurfaceFromNet { net } = &f.kind else {
+        return Err(DocError::Invalid("Surface from Net: not a net".into()));
+    };
+    // A saved net past the kernel's sizes is refused before it is copied for the kernel (a
+    // design file is input like any other); the kernel checks the same sizes again.
+    let total = net.control_points.iter().fold(0usize, |n, row| n.saturating_add(row.len()));
+    let longest = net.control_points.iter().map(Vec::len).max().unwrap_or(0);
+    if total > kernel::nets::MAX_NET_POINTS
+        || net.control_points.len() > kernel::nets::MAX_NET_LINE_POINTS
+        || longest > kernel::nets::MAX_NET_LINE_POINTS
+    {
+        return Err(DocError::Invalid(format!(
+            "Surface from Net: a net of {total} control points, more than {} in all or {} along u or v (too_many_points)",
+            kernel::nets::MAX_NET_POINTS,
+            kernel::nets::MAX_NET_LINE_POINTS
+        )));
+    }
+    let (body, sheet) = kernel::nets::sheet_from_net(&net_input(net)).map_err(sheet_refused)?;
+    let traced = crate::lineage::Traced::made(body, Some(vec![vec!["face:0".to_owned()]]));
+    let name = new_name(st, f, 0);
+    st.bodies.push(ModelBody::traced_new(name, traced, f.id));
+    st.net_sheets.insert(f.id, sheet);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{DocError, FeatureKind};
     use solidcraft_kernel::KernelError;
-    use solidcraft_kernel::nets::NetEditRefused;
+    use solidcraft_kernel::nets::{NetEditRefused, NetSheetRefused};
 
     /// solidcraft#32569's review: a stopped rebuild is passed on as the kernel's stopped work, as
     /// midsurface passes it on; a refusal stays the design's invalid input, with its code.
@@ -130,6 +181,20 @@ mod tests {
         );
         let refusal = super::refused(NetEditRefused::Argument("no face"));
         assert!(matches!(&refusal, DocError::Invalid(w) if w.contains("(argument)")), "{refusal:?}");
+    }
+
+    /// solidcraft#32946's review: a stopped sheet is passed on as the kernel's stopped work, as a
+    /// stopped rebuild is; a refusal or a failure stays the design's invalid input, with its code.
+    #[test]
+    fn a_stopped_sheet_is_the_kernel_s_stop() {
+        assert_eq!(
+            super::sheet_refused(NetSheetRefused::Stopped("cancelled".into())),
+            DocError::Kernel(KernelError::Stopped("Surface from Net: cancelled".into()))
+        );
+        let refusal = super::sheet_refused(NetSheetRefused::Degenerate("flat".into()));
+        assert!(matches!(&refusal, DocError::Invalid(w) if w.contains("(degenerate)")), "{refusal:?}");
+        let failure = super::sheet_refused(NetSheetRefused::Failed("why".into()));
+        assert!(matches!(&failure, DocError::Invalid(w) if w.contains("(failed)")), "{failure:?}");
     }
 
     /// solidcraft#32569's review: a rebuild's picks are named, and moved back on replay, on its
