@@ -340,6 +340,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             }),
         ),
         ("sheet_unfold", json!({"type": "sheet_unfold"})),
+        ("sheet_secondary", json!({"type": "sheet_secondary", "body": "B"})),
         ("sheet_convert", json!({"type": "sheet_convert", "body": "B", "face": o, "engrave": [o]})),
         ("sheet_surface_convert", json!({"type": "sheet_surface_convert", "body": "B", "skip": [o], "engrave": [o]})),
         ("sheet_recognize", json!({"type": "sheet_recognize", "body": "B", "face": o, "skip": [o]})),

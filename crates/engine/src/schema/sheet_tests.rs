@@ -8,7 +8,7 @@ use super::{
     DxfUnitsParam, ExportDxfParams, ExportDxfResult, FixedPoint, FlangeEdges, FlangeParams, FlangePosition, FlangeTypeParam, FlatPatternParams,
     FlatPatternResult, FoldParams, FoldPoints, FoldPosition, FoldStays, HardwareParams, HardwareResult, HeightFromParam, HemParams, JogMeasure,
     JogParams, JogPosition, MaterialSide, MeasureBodyParams, PathFlangeParams, PerforateParams, PerforationPattern, RecognizeParams,
-    ReliefShapeParam, SheetEdgePoint, SheetPoints, TabParams, ThenSteps, UnfoldParams,
+    ReliefShapeParam, SecondaryOperationsParams, SheetEdgePoint, SheetPoints, TabParams, ThenSteps, UnfoldParams,
 };
 use crate::Session;
 use crate::schema::features::FeatureResult;
@@ -99,6 +99,7 @@ fn schemas_and_the_key_check_agree() {
         &keys(&["angle", "body", "curve", "fixed", "flip", "measure", "offset", "points", "position", "radius", "sketch", "stays"]),
     );
     assert_keys(input_schema_for::<UnfoldParams>(), &keys(&["body", "fixed"]));
+    assert_keys(input_schema_for::<SecondaryOperationsParams>(), &keys(&["body"]));
     assert_keys(input_schema_for::<ConvertParams>(), &keys(&["bends", "body", "direction", "engrave", "face", "faces", "keep_body", "rule", "skip"]));
     assert_keys(input_schema_for::<RecognizeParams>(), &keys(&["bends", "body", "face", "new_rule", "rule", "skip"]));
     assert_keys(input_schema_for::<MeasureBodyParams>(), &["body", "face"]);

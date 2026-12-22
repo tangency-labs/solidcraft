@@ -156,6 +156,7 @@ pub(crate) mod inspect {
     mod pbr_tests;
 }
 mod kernel_heal_tests;
+mod sheet_secondary_tests;
 #[path = "."]
 pub(crate) mod machinability {
     #[path = "machinability_tests.rs"]

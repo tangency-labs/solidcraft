@@ -5243,6 +5243,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 | "sheet.bead"
                 | "sheet.unfold"
                 | "sheet.refold"
+                | "sheet.secondary_operations"
                 | "sheet.convert"
                 | "sheet.recognize"
                 | "sheet.corner_join"
@@ -5584,6 +5585,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         }
     {
         parameters.entry("fixed").or_insert_with(|| json!(fixed));
+    }
+    // An edit that names no body keeps the one it ends the sheet metal of, not the last one.
+    if let FeatureKind::SheetSecondary { body } = &old.kind
+        && cid == "sheet.secondary_operations"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("body").or_insert_with(|| json!(body));
     }
     // An edit keeps the stored `grow`.
     if let FeatureKind::DeleteFace { grow, .. } = &old.kind

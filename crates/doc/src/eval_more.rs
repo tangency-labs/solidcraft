@@ -3064,6 +3064,7 @@ pub(super) fn sheet_eval(
             }
             rebuild_surface_sheet(st, i)
         }
+        FeatureKind::SheetSecondary { body } => crate::sheet_secondary::begin(f, st, doc, body),
         // Convert (#6748): the body becomes the folded sheet, and the model keeps the sheet.
         // Convert takes every face of the body but the skipped ones, or the faces picked and
         // every face a picked bend joins to them, however thin the body: each is a panel, and

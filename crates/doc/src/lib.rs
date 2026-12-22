@@ -155,6 +155,7 @@ pub mod sheet;
 mod sheet_hardware;
 pub mod sheet_library;
 mod sheet_plain_threads;
+mod sheet_secondary;
 mod sheet_surface;
 mod sheet_surface_bead;
 mod sheet_surface_convert;

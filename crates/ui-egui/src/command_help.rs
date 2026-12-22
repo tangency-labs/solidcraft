@@ -223,6 +223,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sheet.perforate",
     "sheet.recognize",
     "sheet.refold",
+    "sheet.secondary_operations",
     "sheet.tab",
     "sheet.unfold",
     "sketch.arc.center_point",

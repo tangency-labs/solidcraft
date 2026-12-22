@@ -236,6 +236,8 @@ sheet_bead
   remap_bodies: body
 sheet_unfold
   remap_bodies: body
+sheet_secondary
+  remap_bodies: body
 sheet_convert
   remap_bodies: body
 sheet_surface_convert

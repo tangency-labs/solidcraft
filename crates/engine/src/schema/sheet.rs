@@ -1060,6 +1060,19 @@ pub struct UnfoldParams {
     pub common: FeatureCommon,
 }
 
+/// End the sheet metal of a body (`sheet.secondary_operations`, #35112): the features after it are
+/// done to the formed part, as to any solid, and the flat pattern stays the sheet's before it.
+/// `participants` changes nothing.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SecondaryOperationsParams {
+    /// The sheet metal body. Default: the last one.
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
 /// Convert to Sheet Metal (#6748): surfaces become the rule's sheet. The surfaces are the faces
 /// of a solid or a surface body: every face but the `skip`ped ones, or with `face` (and `faces`)
 /// those and every face a bend joins to them, each a panel however thin the body (Recognize reads

@@ -450,6 +450,9 @@ crate::dialog_descriptor::dialog_descriptors! {
         Tab("sheet.tab", "ui.sheet_tab_title", [("Profile", PROFILES, true)],
             FeatureKind::SheetTab { .. }) {
         } => json!({});
+        Secondary("sheet.secondary_operations", "cmd.sheet_secondary_operations", [("Body (last if none)", BODIES, false)],
+            FeatureKind::SheetSecondary { .. }) {
+        } => json!({});
         ; custom {
             CornerJoin {
                 flipped: bool,
@@ -1647,7 +1650,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
             // No thickness to set: the tab takes the sheet's own.
             render(host, [Field::value("sm_tab_thickness", "Thickness", solidcraft_ui_text::tr_label("from the rule"))]);
         }
-        Sm::Unfold { .. } => {}
+        Sm::Unfold { .. } | Sm::Secondary {} => {}
         Sm::Convert { rule, side, thin, keep_body } => {
             rule_combo(app, host, "sm_conv_rule", rule);
             let labels = MATERIAL_SIDES.map(|(_, label)| label);
@@ -2678,12 +2681,17 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             }
             ("sheet.perforate", p)
         }
-        Sm::Unfold { refold } => {
+        Sm::Unfold { .. } | Sm::Secondary {} => {
             let mut p = json!({});
             if let Some(Sel::Body { name }) = items(inputs, 0).first() {
                 p["body"] = json!(name);
             }
-            (if *refold { "sheet.refold" } else { "sheet.unfold" }, p)
+            let id = match k {
+                Sm::Unfold { refold: true } => "sheet.refold",
+                Sm::Unfold { .. } => "sheet.unfold",
+                _ => "sheet.secondary_operations",
+            };
+            (id, p)
         }
         Sm::Recognize { rule, new_rule, .. } => {
             let Some(body) = picked_body(inputs) else {
@@ -3111,6 +3119,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         FeatureKind::SheetUnfold { body, refold, .. } => {
             (Sm::Unfold { refold: *refold }, body.iter().map(|n| Sel::Body { name: n.to_string() }).collect())
         }
+        FeatureKind::SheetSecondary { body } => (Sm::simple_restore(kind)?, vec![Sel::Body { name: body.to_string() }]),
         FeatureKind::SheetConvert { body, face, faces, rule, bends, engrave, direction, keep_body } => {
             let mut ins = convert_inputs();
             if let Some(i) = ins.first_mut() {
@@ -3172,6 +3181,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         Sm::Perforate { .. } => "sheet.perforate",
         Sm::Unfold { refold: false } => "sheet.unfold",
         Sm::Unfold { .. } => "sheet.refold",
+        Sm::Secondary {} => "sheet.secondary_operations",
         _ => "sheet.convert",
     };
     let (_, mut inputs) = start(app, id)?;

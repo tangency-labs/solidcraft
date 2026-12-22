@@ -17,6 +17,8 @@ and selected when the active body is a sheet), and builds parts from a sheet of 
 - **Jog** (`sheet.jog`) steps a flat panel across a line: it bends, runs straight for a short wall
   and bends back, in one feature.
 - **Unfold / Refold** (`sheet.unfold`, `sheet.refold`) for working on the flat part.
+- **Secondary Operations** (`sheet.secondary_operations`) ends the sheet metal of a body: the
+  features after it are done to the formed part ([Secondary Operations](#secondary-operations)).
 - **Convert** (`sheet.convert`) turns surfaces into sheet metal: the faces of a solid or of a
   surface body. Every face becomes a panel, however thin the body (a thin plate's six faces are
   six panels, parted by rips), with no face fixed; sharp edges are cut open but the ones picked
@@ -818,7 +820,8 @@ A fillet or chamfer on a corner through the thickness (an edge from one face of 
 other) is read back onto the sheet like a cut: an arc or a straight cut of the flat's outline,
 kept through Unfold / Refold and in the DXF. A fillet or chamfer on an edge of the sheet's outline
 across the thickness (where a face meets the edge of the sheet) can't be kept in sheet metal yet
-and is refused, and the sheet stays as it was: round the corner through the thickness instead.
+and is refused, and the sheet stays as it was: round the corner through the thickness instead, or
+round the edge after **Secondary Operations**, as the shop does.
 
 Other features that change a sheet body's material without the sheet knowing it (an extrude
 joined onto it, a Mirror or Combine joined into it) are not in the flat pattern yet. Such a
@@ -827,6 +830,22 @@ pattern, the DXF and the bend table are refused with an error that names it, rat
 a part that does not match the body. A later sheet metal feature rebuilds the body from its sheet
 features and says that the change is not kept. Moving the body, splitting its faces and cosmetic
 threads leave the flat pattern as it is.
+
+### Secondary Operations
+
+What a shop does once a part is bent is no part of its blank: edges broken or rounded, a hole
+drilled where the bend would pull it, a weld ground flush. **Secondary Operations**
+(`sheet.secondary_operations {"body": "Bracket"}`, the last sheet metal body without `body`) marks
+where that begins. The features after it work on the body as on any solid, so a fillet can round the
+sheet's outline edge and a hole can go through a bend, and the flat pattern, the DXF and the bend
+table stay those of the sheet before it. The body's sheet metal features go before it: a flange or
+an Unfold after it is refused, naming it. Moving the body and copying it take its sheet along.
+
+Two warnings help keep the blank right:
+
+- a cut after it that goes through the sheet says it isn't in the flat pattern. Drag it before
+  Secondary Operations in the timeline to cut it in the blank;
+- a Secondary Operations with nothing after it that changes a body says so.
 
 A sketch can be drawn on a flat face of the sheet: a face of any panel, on either side. Pick the
 face (or give `sketch.create` the point `plane: {face: [x, y, z]}`) and the sketch attaches to it

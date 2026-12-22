@@ -1109,6 +1109,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                     None => modified_or_created_bodies_owned_by(doc, components, before, after, f.component, true),
                 }
         }
+        FeatureKind::SheetSecondary { body } => no_attachments(f) && body_owned_by(doc, components, before, &body.0, f.component),
         FeatureKind::FrameMember {
             path_sketch,
             lines: _,

@@ -1834,6 +1834,12 @@ fn outline_edge(body: &str, f: &Feature) -> Option<String> {
     ))
 }
 
+/// Whether what was cut from the body of `sk`, `was` before and `now` after, goes through the
+/// sheet: read onto it as a cut in it is, it changes the outline of its material.
+pub(crate) fn goes_through(sk: &SurfaceSheet, was: &Body, now: &Body) -> bool {
+    cut(sk, was, now, false, None).is_ok_and(|(cut, _)| cut.sheet != sk.sheet || cut.loose != sk.loose)
+}
+
 /// What [`absorb`] made of a sheet: the sheet read with its body built again, or why the sheet
 /// can't hold the change.
 pub(crate) enum Absorbed {
@@ -1871,8 +1877,9 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
             continue;
         }
         // A sheet's body that keeps a change the sheet can't hold has drifted from the sheet:
-        // what later features change of it stays on it.
-        if sk.altered_by.is_some() {
+        // what later features change of it stays on it, and so does what comes after Secondary
+        // Operations.
+        if sk.altered_by.is_some() || sk.secondary.is_some() {
             continue;
         }
         match cut(sk, &was.body, &now.body, weigh, drawn) {

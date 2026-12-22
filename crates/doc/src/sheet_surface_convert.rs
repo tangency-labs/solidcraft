@@ -4288,6 +4288,10 @@ pub struct SurfaceSheet {
     /// feature builds the body from the sheet again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub altered_by: Option<String>,
+    /// The Secondary Operations feature its sheet metal ends at (see `sheet_secondary`): the body
+    /// goes on as a solid, and the flat pattern stays the sheet's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary: Option<u64>,
     /// What Scale did to the body while the sheet could not follow it (see `altered_by`): a map
     /// in the body's frame, column-major. The perforation holes, which are not in the body, are
     /// scaled by it (see [`crate::sheet_surface_perforation`]).
@@ -4819,6 +4823,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            secondary: None,
             scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),
@@ -5057,6 +5062,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            secondary: None,
             scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),

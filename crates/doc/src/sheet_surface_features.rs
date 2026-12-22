@@ -3636,7 +3636,7 @@ impl SurfaceSheet {
     /// The uniquely closed planar flange corners in this sheet, in bend-joint order, identified by
     /// their two named source rims. Unsupported or ambiguous corners are not offered.
     pub fn corner_join_sources(&self, body: &crate::ModelBody) -> Vec<[SheetEdgeName; 2]> {
-        if self.unfolded || self.altered_by.is_some() {
+        if self.unfolded || self.altered_by.is_some() || self.secondary.is_some() {
             return Vec::new();
         }
         // A flange meets a corner at each of its ends, so the same panels and bends come up again

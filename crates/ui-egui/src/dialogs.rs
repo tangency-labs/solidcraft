@@ -9086,6 +9086,7 @@ fn rememberable(kind: &Kind) -> bool {
                     | crate::dialogs_sheet::Sm::Path { .. }
                     | crate::dialogs_sheet::Sm::Flange { .. }
                     | crate::dialogs_sheet::Sm::Hardware { .. }
+                    | crate::dialogs_sheet::Sm::Secondary { .. }
                     | crate::dialogs_sheet::Sm::Unfold { .. },
             )
             | Kind::Surface(_)

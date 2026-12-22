@@ -342,6 +342,7 @@ rotate_member	false
 save	false
 scale	false
 screw	false
+secondary_operations	false
 section	false
 select	false
 select_bodies	false

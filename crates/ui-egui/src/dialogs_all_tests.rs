@@ -2257,6 +2257,7 @@ form_case!(fold, "sheet.fold", ["Bend Line Position", "Angle", "Bend Radius"]);
 form_case!(jog, "sheet.jog", ["Offset", "ui.sheet_jog.measure", "Bend Line Position", "Angle", "Bend Radius"]);
 form_case!(unfold, "sheet.unfold", []);
 form_case!(refold, "sheet.refold", []);
+form_case!(secondary_operations, "sheet.secondary_operations", []);
 form_case!(sheet_convert, "sheet.convert", ["Rule"]);
 form_case!(sheet_recognize, "sheet.recognize", ["Rule", "New Rule"]);
 form_case!(boss, "plastic.boss", ["Diameter", "Height", "Hole Diameter", "Hole Depth"]);

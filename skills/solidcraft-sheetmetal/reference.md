@@ -63,8 +63,13 @@ name. When you omit `name`, the command returns the last bend's feature ID and n
 - `sheet.fold`: `line` (sketch + curve) or `points` (`[[x,y,z],[x,y,z]]`), `angle?`, `radius?`,
   `position?` (`centerline`|`start`|`end`|`mould`), `fixed?`, `flip?`, `body?`.
 
-### `sheet.unfold`, `sheet.refold`, `sheet.convert`, `sheet.perforate`
+### `sheet.unfold`, `sheet.refold`, `sheet.secondary_operations`, `sheet.convert`, `sheet.perforate`
 - `sheet.unfold {"body":"..."}` unfolds every bend; `sheet.refold` folds it back.
+- `sheet.secondary_operations {"body":"..."}` ends the body's sheet metal: put it after the last sheet metal
+  feature and before what the shop does once the part is bent (a rounded or chamfered outline edge, a hole
+  drilled after forming, material joined on). Those features work on the body as on any solid and stay out of the
+  flat pattern, DXF and bend table. A later cut that goes through the sheet warns: cut it in the blank instead by
+  moving it before.
 - `sheet.convert`: `body`, `face` (a point on the large flat face or its name), `rule?`, `bends?`.
   Walls round an opening that meet at its corners (a collar modelled as a solid) convert, and so
   does `sheet.recognize`, with each corner cut on its diagonal: the walls' ends give up a triangle
@@ -370,6 +375,7 @@ Before handing a part to a shop, check:
 | "make it from 1.5 mm aluminium with K 0.44" | `sheet.manage_rules` with `thickness` and `k_factor`, then the flange |
 | "hem the top edge 8 mm" | `sheet.hem {"edges":[[...]],"length":"8 mm"}` |
 | "unfold it and give me the flat" | `sheet.unfold`, then `sheet.flat_pattern` |
+| "break the outside edges after bending" | `sheet.secondary_operations`, then `solid.fillet` or `solid.chamfer` |
 
 Read the numbers back to the user when the phrase is ambiguous (a height with no datum, a direction,
 which edge is "the long edge" on a near-square part) before building.

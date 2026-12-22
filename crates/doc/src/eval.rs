@@ -3825,9 +3825,10 @@ struct CacheEntry {
 
 /// The model a feature computed again starts from: `state`, with the names the design must not
 /// use again (#4957, #4302), the model's frame bodies and fingerprint texts, and every body as
-/// made before it.
+/// made before it; the sheets past Secondary Operations are out of it (see `sheet_secondary`).
 fn start_from(
     state: &ModelState,
+    f: &Feature,
     reserved: &std::collections::BTreeSet<String>,
     frame_bodies: &Arc<std::sync::Mutex<FrameBodies>>,
     steps: &ImportDigests,
@@ -3839,6 +3840,7 @@ fn start_from(
     for b in &mut next.bodies {
         b.made = crate::lineage::Made::Before;
     }
+    crate::sheet_secondary::set_aside(&mut next, f);
     next
 }
 
@@ -5037,6 +5039,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // is added after: from that Move on, the model is evaluated again with the record. A Move
         // no copier follows keeps its saved state.
         "move-records-its-motion-32379".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SheetSecondary { .. }) {
+        // It says when nothing after it needs it.
+        doc.features.iter().position(|g| g.id == f.id).is_some_and(|at| crate::sheet_secondary::needed(doc, at)).hash(&mut h);
     }
     if matches!(&f.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty()) {
         // Saved Mirrors and Patterns of features predating copies carried by the Moves made
@@ -12642,7 +12648,7 @@ impl Model {
                     }
                     (None, None) => {
                         recomputed += 1;
-                        (start_from(&state, &reserved, &self.frame_bodies, &self.import_digests), None, None)
+                        (start_from(&state, f, &reserved, &self.frame_bodies, &self.import_digests), None, None)
                     }
                 };
                 // The face points this feature's references by name moved, put on the state it
@@ -12810,7 +12816,7 @@ impl Model {
                                 && !crate::progress::cancelled();
                             match retry.as_ref().filter(|_| again) {
                                 Some(notes) => {
-                                    next = start_from(&state, &reserved, &self.frame_bodies, &self.import_digests);
+                                    next = start_from(&state, f, &reserved, &self.frame_bodies, &self.import_digests);
                                     if let Some(points) = &start_faces {
                                         next.named_faces.insert(f.id, points.clone());
                                     }
@@ -12901,7 +12907,8 @@ impl Model {
                 // `absorb_sheet_cuts`); a cached result already holds them.
                 if cached.is_none() {
                     r = r.and_then(|()| {
-                        absorb_sheet_cuts(eval_doc, &state, &mut next, f, validation, &mut warning)
+                        note_finished_sheets(eval_doc, &state, &mut next, f, &mut warning)
+                            .and_then(|()| absorb_sheet_cuts(eval_doc, &state, &mut next, f, validation, &mut warning))
                             .map_err(|e| kernel::KernelError::Failed(e.to_string()))
                     });
                     // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
@@ -14932,6 +14939,30 @@ fn absorb_sheet_cuts(
         after.surface_sheets.set(i, sk);
     }
     note_press_in_hardware(doc, before, after, f, warning);
+    Ok(())
+}
+
+/// Puts the sheets past Secondary Operations back into the model `f` made (see
+/// `sheet_secondary`), and says what `f` cut through them, or that a Secondary Operations has
+/// nothing after it.
+fn note_finished_sheets(doc: &Document, before: &ModelState, after: &mut ModelState, f: &Feature, warning: &mut Option<String>) -> Result<()> {
+    for body in crate::sheet_secondary::put_back(doc, before, after, f, takes_material(doc, f, 0))? {
+        append_warning(
+            warning,
+            format!(
+                "`{body}`: {} is cut after forming, so it isn't in the flat pattern: put it before Secondary Operations to cut it in the blank",
+                f.name
+            ),
+        );
+    }
+    if matches!(f.kind, FeatureKind::SheetSecondary { .. })
+        && doc.features.iter().position(|g| g.id == f.id).is_some_and(|at| !crate::sheet_secondary::needed(doc, at))
+    {
+        append_warning(
+            warning,
+            "nothing after it needs it yet: it lets the features after it work on the formed part and stay out of the flat pattern".into(),
+        );
+    }
     Ok(())
 }
 
@@ -35316,6 +35347,7 @@ fn eval_feature_kind(
         | FeatureKind::SheetTab { .. }
         | FeatureKind::SheetBead { .. }
         | FeatureKind::SheetUnfold { .. }
+        | FeatureKind::SheetSecondary { .. }
         | FeatureKind::SheetConvert { .. }
         | FeatureKind::SheetSurfaceConvert { .. }
         | FeatureKind::SheetRecognize { .. } => more::sheet_eval(doc, vals, f, st, warning),
