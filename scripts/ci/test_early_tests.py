@@ -28,13 +28,13 @@ elif a[:2] == ["nextest", "list"] and "--list-type" in a:
     print(json.dumps(plan["real"]))
 elif a[:2] == ["nextest", "list"]:
     ids = json.load(open(a[a.index("--binaries-metadata") + 1]))["rust-binaries"]
-    print(json.dumps({"rust-suites": {i: {"testcases": {"t": {"filter-match": {"status": "matches"}}, "skipped": {"filter-match": {"status": "mismatch"}}}} for i in ids}}))
+    print(json.dumps({"rust-suites": {i: {"testcases": {"t": {"filter-match": {"status": "matches"}}, "u": {"filter-match": {"status": "matches"}}, "skipped": {"filter-match": {"status": "mismatch"}}}} for i in ids}}))
 else:
     data = json.load(open(a[a.index("--binaries-metadata") + 1])); config = a[a.index("--config-file") + 1]
     name = os.path.basename(config)[:-5]; log("run " + name + " " + " ".join(sorted(data["rust-binaries"])))
     if name == "early" and plan.get("hang"): time.sleep(60)
     out = os.path.join(config[:-5], a[a.index("--profile") + 1]); os.makedirs(out)
-    open(os.path.join(out, "junit.xml"), "w").write('<testsuites tests="2" failures="1">' + "".join('<testsuite name="%%s"><testcase name="t"/></testsuite>' %% i for i in data["rust-binaries"] if i != plan.get("lost")) + "</testsuites>"); sys.exit(plan.get(name, 0))
+    open(os.path.join(out, "junit.xml"), "w").write('<testsuites tests="2" failures="1">' + "".join('<testsuite name="%%s">%%s</testsuite>' %% (i, "".join('<testcase name="%%s"/>' %% t for t in "tu" if [i, t] not in plan.get("lost", []))) for i in data["rust-binaries"]) + "</testsuites>"); sys.exit(plan.get(name, 0))
 ''' % sys.executable
 
 
@@ -108,10 +108,13 @@ class EarlyTests(unittest.TestCase):
         self.assertEqual((code, log[2], reports), (0, "run late solidcraft-doc solidcraft-engine solidcraft-ui-egui", sorted(ALL)))
 
     def test_a_test_that_did_not_run_fails_the_job_by_name(self):
-        for lost in ("solidcraft-doc", "solidcraft-engine"):
-            for ends in ({}, {"early": 100}):
-                code, _, _ = self.go(listing(*ALL), wait=True, lost=lost, **ends)
-                self.assertEqual((code, f"::error title=Tests did not run::1 selected tests are not in the report\n  {lost} t" in self.out), (1, True))
+        # A whole program, and one of a program's two tests; in the early part and in the late one.
+        for program in ("solidcraft-doc", "solidcraft-engine"):
+            for tests in ("tu", "u"):
+                for ends in ({}, {"early": 100}):
+                    code, _, _ = self.go(listing(*ALL), wait=True, lost=[[program, t] for t in tests], **ends)
+                    want = f"::error title=Tests did not run::{len(tests)} selected tests are not in the report" + "".join(f"\n  {program} {t}" for t in tests) + "\n"
+                    self.assertEqual((code, want in self.out), (1, True), (program, tests, ends))
 
     def test_a_build_made_another_way_throws_the_early_results_away(self):
         moved = listing(*ALL)
