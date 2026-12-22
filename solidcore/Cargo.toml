@@ -10,6 +10,8 @@ version = "0.1.0"
 rust-version = "1.85"
 
 [workspace.dependencies]
+# The app pins the same (root Cargo.toml); test-only here.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 
 # Lints shared by every crate that opts in with `[lints] workspace = true`.
