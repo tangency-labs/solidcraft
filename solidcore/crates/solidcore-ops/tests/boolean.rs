@@ -16387,3 +16387,131 @@ fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
         );
     }
 }
+
+/// The hexagonal prism of #36333 less the cone ring that chamfers its six corners: the hexagon
+/// in the plane x = 0, its top and bottom flats at z = +-8 and its four slanted flats at
+/// `8 - delta` from the X axis, extruded 12 along X; the tool the triangle (0, 8), (0, R),
+/// (h, R) of the XY plane (R = 9.237604307, h = 0.71453118, as the issue's sketch writes them)
+/// turned a whole turn about the X axis through `(origin, 0, 0)`. `corners` replaces the
+/// computed hexagon (the issue's sketch, its corners written to nine decimals).
+fn hex_prism_less_cone_ring(delta: f64, origin: f64, corners: Option<[[f64; 2]; 6]>) -> (Body, Body) {
+    let (rim, h) = (9.237_604_307, 0.714_531_18);
+    let c = 3f64.sqrt() / 2.0;
+    let d = 8.0 - delta;
+    let (side, top) = (d / c, (d - 4.0) / c);
+    let p = corners.unwrap_or([
+        [-side, 0.0],
+        [-top, 8.0],
+        [top, 8.0],
+        [side, 0.0],
+        [top, -8.0],
+        [-top, -8.0],
+    ]);
+    let hexagon: Vec<Curve> = (0..6)
+        .map(|i| Curve::Line {
+            start: [0.0, p[i][0], p[i][1]],
+            end: [0.0, p[(i + 1) % 6][0], p[(i + 1) % 6][1]],
+        })
+        .collect();
+    let prism = extrude(&hexagon, [1.0, 0.0, 0.0], 12.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let triangle = [[0.0, 8.0], [0.0, rim], [h, rim]];
+    let section: Vec<Curve> = (0..3)
+        .map(|i| Curve::Line {
+            start: [triangle[i][0], triangle[i][1], 0.0],
+            end: [triangle[(i + 1) % 3][0], triangle[(i + 1) % 3][1], 0.0],
+        })
+        .collect();
+    let ring = revolve(&section, [origin, 0.0, 0.0], [1.0, 0.0, 0.0], TAU, true).unwrap();
+    (prism, ring)
+}
+
+/// The volume of [`hex_prism_less_cone_ring`]'s cut, in closed form. At `x` in `[0, h]` the
+/// ring takes the hexagon outside the circle of radius `r = 8 + (R - 8) x / h`; the hexagon
+/// lies within `R` of the axis, so it keeps the disc of radius `r` less, for each flat at
+/// distance `d < r`, the circular segment beyond it, `r^2 acos(d / r) - d sqrt(r^2 - d^2)`
+/// (two flats' segments overlap only past a corner, at most `R - r` of `delta / cos 30°` deep:
+/// 1e-16 mm² at `delta` = 1e-8). With `dx = h / (R - 8) dr`, the integral of a segment over `r`
+/// is `F(r) = r^3 / 3 acos(d / r) - 2 d r sqrt(r^2 - d^2) / 3 + d^3 / 3 ln(r + sqrt(r^2 - d^2))`,
+/// so the volume is `(12 - h) A + h / (R - 8) (pi (R^3 - 8^3) / 3 - sum (F(R) - F(max(8, d))))`,
+/// `A` the hexagon's area. For the issue's sketch it is 2655.983705552185 (SolidCraft 0.69.0
+/// built 2655.983705552186 with the axis through the origin).
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn hex_prism_less_cone_ring_volume(delta: f64, corners: Option<[[f64; 2]; 6]>) -> f64 {
+    let (rim, h) = (9.237_604_307_f64, 0.714_531_18_f64);
+    let c = 3f64.sqrt() / 2.0;
+    let d = 8.0 - delta;
+    let (side, top) = (d / c, (d - 4.0) / c);
+    let p = corners.unwrap_or([
+        [-side, 0.0],
+        [-top, 8.0],
+        [top, 8.0],
+        [side, 0.0],
+        [top, -8.0],
+        [-top, -8.0],
+    ]);
+    let f = |r: f64, d: f64| {
+        let s = (r * r - d * d).max(0.0).sqrt();
+        r.powi(3) / 3.0 * (d / r).clamp(-1.0, 1.0).acos() - 2.0 * d * r * s / 3.0
+            + d.powi(3) / 3.0 * (r + s).ln()
+    };
+    let (mut area, mut kept) = (0.0, PI * (rim.powi(3) - 512.0) / 3.0);
+    for i in 0..6 {
+        let (a, b) = (p[i], p[(i + 1) % 6]);
+        area += (a[0] * b[1] - b[0] * a[1]) / 2.0;
+        let (nx, ny) = (b[1] - a[1], a[0] - b[0]);
+        let flat = (a[0] * nx + a[1] * ny).abs() / nx.hypot(ny);
+        let from = flat.max(8.0);
+        if from < rim {
+            kept -= f(rim, flat) - f(from, flat);
+        }
+    }
+    (12.0 - h) * area.abs() + h / (rim - 8.0) * kept
+}
+
+/// #36333: a hexagonal prism, 16 across its flats, whose six corners at one end are cut by a
+/// cone ring revolved about the prism's axis, as on a nut. The ring's inner rim, the circle of
+/// radius 8 on the end face, touches the six flats; the issue's sketch, its corners written to
+/// nine decimals, puts the four slanted flats 2.386e-10 inside that circle. A line `delta`
+/// inside a circle of radius `r` crosses it `2 sqrt(2 r delta)` apart (1.24e-4 here) and stays
+/// within `delta` of it between the crossings: one touch at the chord's midpoint
+/// (docs/booleans.md §6, "A line a hair inside a circle"). The cut failed in the merge
+/// (`make_faceuse`) or kept the lens as faces that bound no material depending on where the
+/// revolve's axis origin lay on the X axis and on `delta`. Every inset from 1e-10 outside to
+/// 1e-8 inside, with the axis through the origin and through (50, 0, 0), is one valid solid of
+/// the closed-form volume [`hex_prism_less_cone_ring_volume`].
+#[test]
+fn a_hex_prism_whose_flats_lie_a_hair_inside_a_cone_rings_rim_is_cut() {
+    all_fixes();
+    let sketch = [
+        [-9.237_604_307, 0.0],
+        [-4.618_802_153, 8.0],
+        [4.618_802_153, 8.0],
+        [9.237_604_307, 0.0],
+        [4.618_802_153, -8.0],
+        [-4.618_802_153, -8.0],
+    ];
+    let mut cases: Vec<(f64, Option<[[f64; 2]; 6]>)> = [0.0, 1e-10, -1e-10, 2.4e-10, 5e-10, 1e-9, 1e-8]
+        .into_iter()
+        .map(|delta| (delta, None))
+        .collect();
+    cases.push((2.386e-10, Some(sketch)));
+    let mut failed = Vec::new();
+    for (delta, corners) in cases {
+        for origin in [0.0, 50.0, -50.0] {
+            let what = format!("delta {delta:e} origin {origin}{}", if corners.is_some() { " (sketch)" } else { "" });
+            let want = hex_prism_less_cone_ring_volume(delta, corners);
+            let (prism, ring) = hex_prism_less_cone_ring(delta, origin, corners);
+            match boolean(prism, ring, BooleanOp::Subtract) {
+                Ok(Some(cut)) => {
+                    let report = cut.check(CheckLevel::All).unwrap();
+                    let v = cut.volume(1e-12).unwrap();
+                    if !report.is_valid() || cut.solid_count().unwrap() != 1 || !((v - want).abs() <= 1e-6) {
+                        failed.push(format!("{what}: {v} vs {want}, {}", report.text));
+                    }
+                }
+                other => failed.push(format!("{what}: {other:?}")),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
