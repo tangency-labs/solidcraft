@@ -75,6 +75,10 @@ model or is signed.
 part.sc: warning: L came out differently when this version of SolidCraft rebuilt the design (…; volume 337166.154 mm³ saved, 337190.318 mm³ rebuilt): the rebuilt body is used
 ```
 
+Press-in hardware in a sheet metal body that came out the same has a line of its own when its length
+changed, such as a stud's or a standoff's. That line gives both lengths instead of volumes, and ends with
+"it is shown as rebuilt".
+
 The JSON report of `run` and `eval` has the same lines in `rebuilt_differently`, a list that is there
 only when something differs. When `run --results` prints a plain list of results (without `--timings` or
 `--profile`, and with no failed step), the list has no room for it: read stderr there. The exit status
