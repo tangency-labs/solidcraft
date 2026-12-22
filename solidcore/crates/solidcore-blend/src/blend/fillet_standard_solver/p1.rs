@@ -3292,11 +3292,14 @@ impl ArcCounts {
 /// close on tangent faces at the other. So does its donor: the nearest of the
 /// sections that are circles on entry, never a point section already given
 /// its circle's arcs (and perhaps unit weights).
+///
+/// Returns whether a point was replaced.
 fn collapse_point_sections(
     sections: &mut [BSplineCurve],
     params: &[f64],
     fixed_minor_arc: impl Fn(&BSplineCurve, f64) -> Result<bool>,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut collapsed = false;
     let circles = sections
         .iter()
         .map(|c| ArcCounts::arcs_of(c).map(|n| n.is_some()))
@@ -3331,6 +3334,43 @@ fn collapse_point_sections(
         }
         if let Some(slot) = sections.get_mut(i) {
             *slot = circle;
+            collapsed = true;
+        }
+    }
+    Ok(collapsed)
+}
+
+/// Two equal quadratic arcs meet with a common tangent, but interpolating
+/// their homogeneous control points along the rails can kink that join as
+/// the section shrinks to a point. Make the join C1 in homogeneous space.
+///
+/// For sections with equal arc weights and a unit join weight, scale the
+/// first arc's homogeneous points by (1, w, w²), the second's
+/// by (w², w, 1). Each geometric progression just reparameterises its arc
+/// (scales t/(1-t)), leaving both rails fixed. The three inner weights
+/// are now all w². The join bisects its neighbours in all four coordinates,
+/// a linear relation preserved by the skin between stations (#3750).
+fn smooth_two_arc_sections(k: &Kernel, sections: &mut [BSplineCurve]) -> Result<()> {
+    const OP: &str = "blend::fillet_standard_solver::p1::smooth_two_arc_sections";
+    let form = ControlPointForm::EuclideanRational;
+    for section in sections.iter() {
+        k.check_cancelled(OP)?;
+        if ArcCounts::arcs_of(section)? != Some(2) || section.number_control_points()? != 5 {
+            return Ok(());
+        }
+        let (_, first_weight) = section.control_point(form, 1)?;
+        let (_, join_weight) = section.control_point(form, 2)?;
+        let (_, second_weight) = section.control_point(form, 3)?;
+        if first_weight != second_weight || join_weight != 1.0 {
+            return Ok(());
+        }
+    }
+    for section in sections {
+        k.check_cancelled(OP)?;
+        let (_, w) = section.control_point(form, 1)?;
+        for i in 1..4 {
+            let (point, _) = section.control_point(form, i)?;
+            section.set_control_point(form, i, point, w * w)?;
         }
     }
     Ok(())
@@ -4478,7 +4518,7 @@ impl CircularCrossSectionFsg {
         if arcs.on {
             let fixed_ball = !ball_radius_varies && !self.complement;
             let centre: &Curve = center_line;
-            collapse_point_sections(&mut sections, &params, |section, t| {
+            let collapsed = collapse_point_sections(&mut sections, &params, |section, t| {
                 Ok(fixed_ball
                     && !point_section_on_centre(
                         k,
@@ -4488,6 +4528,11 @@ impl CircularCrossSectionFsg {
                         approx_tol_3d,
                     )?)
             })?;
+            // Each tip has its own weight limit by now. Keep the join of two
+            // equal arcs C1 between the stations too (#3750).
+            if collapsed && arcs.most == 2 && fixed_ball && !self.mirror {
+                smooth_two_arc_sections(k, &mut sections)?;
+            }
         }
 
         // when surface can be constructed as a ruled surface (linear center and rail curves)
@@ -7470,6 +7515,56 @@ mod tests {
             insert_end_span_knots(&mut r1, &mut r2, "test").unwrap_err(),
             expected
         );
+    }
+
+    #[test]
+    fn a_cancelled_runout_stops_before_reading_any_sections() {
+        use crate::kernel::CancelToken;
+
+        let token = CancelToken::new();
+        token.cancel();
+        let mut k = Kernel::default();
+        k.set_cancel_token(token);
+        let section = BSplineCurve::create_line_segment(3, Vec3::ZERO, Vec3::X).unwrap();
+        assert!(matches!(
+            smooth_two_arc_sections(&k, &mut [section]),
+            Err(SolidError::Cancelled { .. })
+        ));
+    }
+
+    #[test]
+    fn two_arc_runout_smoothing_keeps_nonmatching_weights_unchanged() {
+        use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+
+        let k = Kernel::default();
+        let section = |weights: &[f64; 5]| {
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 2,
+                control_points: &[
+                    Vec3::X,
+                    Vec3::X + Vec3::Y,
+                    Vec3::Y,
+                    Vec3::Y - Vec3::X,
+                    -Vec3::X,
+                ],
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[3, 2, 3],
+                knots: &[0.0, 0.5, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(weights),
+                trim: None,
+            })
+            .unwrap()
+        };
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let equal_arcs = [1.0, w, 1.0, w, 1.0];
+        for other in [[1.0, w, 1.0, 0.5, 1.0], [1.0, w, 0.9, w, 1.0]] {
+            let mut sections = [section(&equal_arcs), section(&other)];
+            smooth_two_arc_sections(&k, &mut sections).unwrap();
+            assert_eq!(sections[0].canonical().unwrap().weights, equal_arcs);
+            assert_eq!(sections[1].canonical().unwrap().weights, other);
+        }
     }
 
     /// A closed skin over a ring whose rails close C1 (the section's end legs are equal), its

@@ -481,21 +481,25 @@ impl FilletSurfaceGenerator {
                 )?;
                 return Ok((Surface::from(s), kept));
             }
-            // A collapsed contact between fitted B-spline supports needs a
-            // certified skin for the extensions used to trim those supports.
-            // Elsewhere a rail need not be the foot of the ball (WR-698).
-            // Its section is fitted to the rails, without a radius promise.
-            if solver_type == FilletSolverType::ConstRadius
-                && surfaces.iter().all(|s| {
+            // The extension that trims a fitted B-spline support at a collapsed
+            // contact needs a radius bound. Between two such supports it is
+            // required. Opposite an analytic wall a rail need not be the foot of
+            // the ball (WR-698), so there the bound is only preferred (#3750).
+            if solver_type == FilletSolverType::ConstRadius && !ball.square_to_edge() {
+                let fitted = surfaces.map(|s| {
                     matches!(s.kind(), SurfaceKind::OffsetSurface(offset)
                         if matches!(offset.base_surface().kind(), SurfaceKind::BSpline(_)))
-                })
-            {
-                if let Some([r, _]) = ball.radii.filter(|[a, b]| a == b && *a > approx_tol_3d) {
+                });
+                let radius = ball.radii.filter(|[a, b]| a == b && *a > approx_tol_3d);
+                if let Some([r, _]) = radius.filter(|_| fitted.contains(&true)) {
                     if CircularCrossSectionFsg::has_point_end([rail1, rail2], approx_tol_3d)? {
-                        return g
-                            .create_radius_checked_skin(k, approx_tol_3d, r, center, [rail1, rail2])
-                            .map(|skin| (Surface::from(skin), None));
+                        let rails = [rail1, rail2];
+                        let skin = if fitted == [true; 2] {
+                            g.create_radius_checked_skin(k, approx_tol_3d, r, center, rails)?
+                        } else {
+                            g.create_radius_preferred_skin(k, approx_tol_3d, r, center, rails)?
+                        };
+                        return Ok((Surface::from(skin), None));
                     }
                 }
             }

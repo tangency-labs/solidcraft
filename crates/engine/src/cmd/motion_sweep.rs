@@ -26,9 +26,9 @@ pub const SWEEP_DOC: &str = "joint: id|name; from, to: its value the sweep runs 
      or expressions); index? (which value, default 0); step? (between samples, in the joint's unit; default: fine enough that \
      no part passes through another between two); refine?: mm (the first contact is bisected until no part moves more than \
      this between the last clear value and the touching one; default 0.01); occurrences?: [ids or names] (checked against \
-     each other; default every occurrence), with against?: [ids or names] (the parts that stay: each of `occurrences` only \
-     against these), or contact_sets?: true (the pairs of the design's contact sets); exclude_pairs?: [[a, b]] (occurrences by id or name: \
-     pairs of bodies under a and b are not checked, such as a pin in its hole); budget_s?: seconds (at most 86400; past them \
+     each other; default every occurrence), with against?: [ids or names] (check only against these) or \"*\" (against the rest \
+     of the design), or contact_sets?: true (the pairs of the design's contact sets); exclude_pairs?: [[a, b]] (skip pairs \
+     by occurrence id or name, including descendants, or placed body name; occurrences take precedence); budget_s?: seconds (at most 86400; past them \
      the sweep stops with what it found; its work is then not capped. Without it the work caps, 4096 samples, 64 bisection \
      steps and 500 million triangle tests, stop it the same way); report_gaps?: bool (the nearest gap at \
      every sample, default false); apply?: bool (leave the design where the sweep stopped; default false: the design is not \

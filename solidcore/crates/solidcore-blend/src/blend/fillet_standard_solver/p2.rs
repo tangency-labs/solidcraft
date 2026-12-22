@@ -3288,12 +3288,13 @@ impl CircularCrossSectionFsg {
             FilletSolverType::ConstRadius,
             centre,
             rails,
-            Some(radius),
+            Some((radius, crate::blend::fillet_intersector::SKIN_ROUNDS)),
         )
     }
 
     /// The initial fit and every refit can move knots. Publish the
     /// curves together only when the entire construction succeeds.
+    /// `bound` is a radius the skin must meet and the refits allowed for it.
     fn fit_circular_skin(
         &self,
         k: &Kernel,
@@ -3301,7 +3302,7 @@ impl CircularCrossSectionFsg {
         solver_type: FilletSolverType,
         center_line: &mut BSplineCurve,
         [rail1, rail2]: [&mut BSplineCurve; 2],
-        radius: Option<f64>,
+        bound: Option<(f64, usize)>,
     ) -> Result<BSplineSurface> {
         let (mut center, mut left, mut right) = (
             center_line.clone_exact(),
@@ -3314,7 +3315,7 @@ impl CircularCrossSectionFsg {
             solver_type,
             &mut center,
             [&mut left, &mut right],
-            radius,
+            bound,
         )?;
         (*center_line, *rail1, *rail2) = (center, left, right);
         Ok(skin)
@@ -3327,7 +3328,7 @@ impl CircularCrossSectionFsg {
         solver_type: FilletSolverType,
         center_line: &mut BSplineCurve,
         [rail1, rail2]: [&mut BSplineCurve; 2],
-        radius: Option<f64>,
+        bound: Option<(f64, usize)>,
     ) -> Result<BSplineSurface> {
         use crate::blend::fillet_intersector::mirrored_round_within_radius;
         use crate::blend::fillet_intersector::round_within_radius;
@@ -3335,6 +3336,8 @@ impl CircularCrossSectionFsg {
         use crate::geom::tol::ANG_TOL_RAD;
         const OP: &str =
             "blend::fillet_standard_solver::p2::CircularCrossSectionFsg::create_surface";
+        let radius = bound.map(|(r, _)| r);
+        let limit = bound.map_or(SKIN_ROUNDS, |(_, rounds)| rounds);
         let fit = |centre: &mut BSplineCurve, left: &mut BSplineCurve, right: &mut BSplineCurve| {
             self.create_surface_of_sections(
                 k,
@@ -3428,7 +3431,7 @@ impl CircularCrossSectionFsg {
             }
             // Only a failed fit needs to test proposed knots.
             let mut splits = Vec::new();
-            if rounds < SKIN_ROUNDS {
+            if rounds < limit {
                 k.check_cancelled(OP)?;
                 let mut left = station_check(rail1)?;
                 let mut right = station_check(rail2)?;
@@ -3522,6 +3525,39 @@ impl CircularCrossSectionFsg {
         };
         *center_line = b;
         r
+    }
+
+    /// Seek the bound of [`Self::create_radius_checked_skin`] at a collapsed
+    /// end without requiring it (#3750). If two further halvings of the spans
+    /// cannot prove it, or the sections are not refined at all, the ordinary
+    /// skin of [`Self::create_surface`] stands with its own curves. The
+    /// caller's curves change only on success.
+    pub(crate) fn create_radius_preferred_skin(
+        &self,
+        k: &Kernel,
+        tolerance: f64,
+        radius: f64,
+        centre: &mut BSplineCurve,
+        [left, right]: [&mut BSplineCurve; 2],
+    ) -> Result<BSplineSurface> {
+        const OP: &str = "blend::fillet_standard_solver::p2::create_radius_preferred_skin";
+        const ROUNDS: usize = 2;
+        let solver = FilletSolverType::ConstRadius;
+        let [mut axis, mut a, mut b] = [&*centre, &*left, &*right].map(BSplineCurve::clone_exact);
+        let mut skin = self.create_surface(k, tolerance, solver, &mut axis, &mut a, &mut b)?;
+        if !(self.approximate_arcs || self.mirror || self.complement) {
+            // A refused trial leaves the ordinary curves as they are.
+            let bound = Some((radius, ROUNDS));
+            match self.fit_circular_skin(k, tolerance, solver, &mut axis, [&mut a, &mut b], bound) {
+                Ok(certified) => skin = certified,
+                Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                    return Err(e)
+                }
+                Err(_) => k.check_cancelled(OP)?,
+            }
+        }
+        (*centre, *left, *right) = (axis, a, b);
+        Ok(skin)
     }
 }
 
@@ -6386,6 +6422,154 @@ mod tests {
             );
             assert!(unmirrored > tolerance, "{unmirrored:e}: not a wide section");
         }
+    }
+
+    #[test]
+    fn a_mixed_support_round_keeps_the_ordinary_skin_when_refinement_cannot_certify_it() {
+        use crate::blend::fillet_solver::p1::FilletSurfaceGenerator;
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        use crate::surface::offset_surface::OffsetSurface as SurfaceOffset;
+        use crate::surface::surface::SurfaceKind;
+
+        let k = Kernel::default();
+        let radius = 1.0;
+        let tolerance = 1e-8;
+        let ball = CircleBall {
+            radii: Some([radius; 2]),
+            chord: None,
+            chamfer: None,
+            ang_tol_rad: 1e-3,
+            law: None,
+        };
+        let support = Surface::from(Plane::new(
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        ));
+        let support = Surface::from(SurfaceOffset::new(&k, -radius, support, true, 0).unwrap());
+        // The rail's xy projection is a unit quarter circle. Adding (-y, x)
+        // to that rail gives the second boundary of a ruled tangent support.
+        // The centre and both rails use the same rational z parameter.
+        let curve = |xy: [(f64, f64); 3]| {
+            let points = xy
+                .into_iter()
+                .zip([0.0, 0.5, 1.0])
+                .zip([1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0])
+                .map(|(((x, y), z), w)| CPoint::weighted(p(x, y, z), w))
+                .collect();
+            BSplineCurve::from_nurb(
+                NurbCurve::new(points, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+                3,
+                false,
+            )
+        };
+        for approximate_arcs in [true, false] {
+            let fsg = CircularCrossSectionFsg {
+                approximate_arcs,
+                ..Default::default()
+            };
+            let xy = if approximate_arcs {
+                [(0.0, 1.0); 3]
+            } else {
+                [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            };
+            let mut centre = curve([(0.0, 0.0); 3]);
+            let mut left = curve([(1.0, 0.0); 3]);
+            let mut right = curve(xy);
+            let outer = curve(xy.map(|(x, y)| (x - y, y + x)));
+            let spline =
+                BSplineSurface::create_ruled_surface(&right, &outer, SurfParamType::V).unwrap();
+            let spline =
+                Surface::from(SurfaceOffset::new(&k, radius, spline.into(), true, 0).unwrap());
+            let mut uv_left = line(Vec3::ZERO, Vec3::Y);
+            let mut uv_right = line(Vec3::ZERO, Vec3::X);
+            let mut ordinary_centre = centre.copy();
+            let mut ordinary_left = left.copy();
+            let mut ordinary_right = right.copy();
+            let ordinary = fsg
+                .create_surface(
+                    &k,
+                    tolerance,
+                    FilletSolverType::ConstRadius,
+                    &mut ordinary_centre,
+                    &mut ordinary_left,
+                    &mut ordinary_right,
+                )
+                .unwrap();
+            let (surface, pieces) = FilletSurfaceGenerator::Circular(fsg)
+                .create_surface_replacing_uv(
+                    &k,
+                    tolerance,
+                    FilletSolverType::ConstRadius,
+                    Some(&mut centre),
+                    &mut left,
+                    &mut right,
+                    &[],
+                    [&support, &spline],
+                    [&mut uv_left, &mut uv_right],
+                    Some(&ball),
+                )
+                .unwrap();
+            assert!(pieces.is_none());
+            let SurfaceKind::BSpline(skin) = surface.kind() else {
+                panic!("expected the ordinary circular skin");
+            };
+            assert_eq!(skin.gw_nurb().unwrap(), ordinary.gw_nurb().unwrap());
+            assert_eq!(
+                centre.gw_nurb().unwrap(),
+                ordinary_centre.gw_nurb().unwrap()
+            );
+            assert_eq!(left.gw_nurb().unwrap(), ordinary_left.gw_nurb().unwrap());
+            assert_eq!(right.gw_nurb().unwrap(), ordinary_right.gw_nurb().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_collapsed_round_keeps_the_original_fit_when_no_radius_bound_passes() {
+        let k = Kernel::default();
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        let tolerance = 4e-5;
+        let radius = 2.0;
+        let mut centre = line(p(0.0, 0.0, 0.0), p(0.0, 0.0, 1.0));
+        // Wider rails reach the ordinary fit's own normal limit first:
+        // `a_cubic_at_a_collapsed_end_cannot_hide_a_bad_normal`.
+        let mut left = line(p(1.0, 0.0, 0.0), p(1.0, -0.1, 1.0));
+        let mut right = line(p(1.0, 0.0, 0.0), p(1.0, 0.1, 1.0));
+        let mut original_centre = centre.copy();
+        let original = fsg
+            .create_surface(
+                &k,
+                tolerance,
+                FilletSolverType::ConstRadius,
+                &mut original_centre,
+                &mut left.copy(),
+                &mut right.copy(),
+            )
+            .unwrap();
+        assert!(!crate::blend::fillet_intersector::round_within_radius(
+            &k,
+            &original,
+            &original_centre,
+            radius,
+            tolerance
+        )
+        .unwrap());
+
+        let result = fsg
+            .create_radius_preferred_skin(
+                &k,
+                tolerance,
+                radius,
+                &mut centre,
+                [&mut left, &mut right],
+            )
+            .unwrap();
+        assert_eq!(result.gw_nurb().unwrap(), original.gw_nurb().unwrap());
     }
 
     #[test]
