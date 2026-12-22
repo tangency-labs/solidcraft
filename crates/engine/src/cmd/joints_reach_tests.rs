@@ -1434,7 +1434,11 @@ fn joint_value_in_a_motion_link_offset_moves_the_linked_joint_in_each_frame() {
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "component.create", json!({"name": "TrailReader"}));
     run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": "trail + 5 mm", "corner": [100, 50, 0], "body_name": "TrailReader"}));
-    let value = |doc: &solidcraft_doc::Document, name: &str| doc.assembly.joints.iter().find(|j| j.name == name).map_or(f64::NAN, |j| j.values[0]);
+    // What the joint is at, after its link: the design stores a linked joint's value as it was.
+    let value = |doc: &solidcraft_doc::Document, name: &str| {
+        let id = doc.assembly.joints.iter().find(|j| j.name == name).map_or(0, |j| j.id);
+        solidcraft_doc::joints::joint_values(&doc.assembly).get(&id).and_then(|q| q.first().copied()).unwrap_or(f64::NAN)
+    };
     let st = s.model.state();
     let rail = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").map_or(0, |j| j.id);
     let mut frame = (*s.doc).clone();
