@@ -143,7 +143,7 @@ impl GripSet for Cut {
             })
             .collect();
         for (i, pair) in self.points.windows(2).enumerate() {
-            if at.screen(pair[0]).distance(at.screen(pair[1])) >= 3.0 * GRAB_PX {
+            if pair[0].dist(pair[1]) * at.scale >= 3.0 * f64::from(GRAB_PX) {
                 handles.push(Handle { grip: Grip::Leg(i), at: pair[0].lerp(pair[1], 0.5), look: Look::Diamond, name: format!("cut_leg_{i}") });
             }
         }

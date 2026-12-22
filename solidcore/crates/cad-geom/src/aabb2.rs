@@ -134,6 +134,33 @@ impl Aabb2 {
             max: centre + half,
         })
     }
+    /// The box of `size` hung from `p` by its corner toward `inside`'s nearest corner, so it grows
+    /// toward `inside`'s middle. With no `inside` it hangs by its top left.
+    pub fn hung(p: Vec2, size: Vec2, inside: Option<Aabb2>) -> Aabb2 {
+        let middle = inside.map(|b| (b.min + b.max) * 0.5);
+        let left = match middle {
+            Some(m) if p.x > m.x => p.x - size.x,
+            _ => p.x,
+        };
+        let top = match middle {
+            Some(m) if p.y < m.y => p.y + size.y,
+            _ => p.y,
+        };
+        Aabb2 {
+            min: Vec2::new(left, top - size.y),
+            max: Vec2::new(left + size.x, top),
+        }
+    }
+    /// The box reaching `half` each way from its middle, set past `tip` along the unit direction
+    /// `way`: its middle is `gap` and then, on each axis, `half`'s share of `way` further on, so a
+    /// way along an axis leaves exactly `gap` between `tip` and the box.
+    pub fn past_tip(tip: Vec2, way: Vec2, gap: f64, half: Vec2) -> Aabb2 {
+        let middle = tip + way * gap + Vec2::new(way.x * half.x, way.y * half.y);
+        Aabb2 {
+            min: middle - half,
+            max: middle + half,
+        }
+    }
     /// Where `p` sits in the box: (0, 0) at `min`, (1, 1) at `max`, each side taken as at least
     /// 1e-9 long so a flat box still divides.
     pub fn relative(&self, p: Vec2) -> Vec2 {
@@ -249,6 +276,60 @@ mod tests {
         Aabb2 {
             min: Vec2::new(min[0], min[1]),
             max: Vec2::new(max[0], max[1]),
+        }
+    }
+
+    /// A box hangs from the point by its corner toward the nearest corner of the space, and by its
+    /// top left with no space or from the space's very middle.
+    #[test]
+    fn a_box_hangs_into_the_space_from_any_quarter_of_it() {
+        let space = Some(boxed([10.0, 10.0], [410.0, 290.0]));
+        let size = Vec2::new(60.0, 20.0);
+        for (p, inside, min) in [
+            ([20.0, 280.0], space, [20.0, 260.0]),
+            ([400.0, 280.0], space, [340.0, 260.0]),
+            ([20.0, 20.0], space, [20.0, 20.0]),
+            ([400.0, 20.0], space, [340.0, 20.0]),
+            ([210.0, 150.0], space, [210.0, 130.0]),
+            ([400.0, 20.0], None, [400.0, 0.0]),
+        ] {
+            let got = Aabb2::hung(Vec2::new(p[0], p[1]), size, inside);
+            let want = boxed(min, [min[0] + size.x, min[1] + size.y]);
+            assert_eq!(got, want, "from {p:?}");
+        }
+    }
+
+    /// Fuzz (#32741): a box past a tip keeps its size and, along an axis, exactly the gap from the
+    /// tip; along a slanted way each axis has its own share of the half size.
+    #[test]
+    fn a_box_past_a_tip_keeps_the_gap() {
+        let slanted = Aabb2::past_tip(
+            Vec2::new(100.0, 50.0),
+            Vec2::new(0.6, 0.8),
+            1.0,
+            Vec2::new(10.0, 5.0),
+        );
+        let want = boxed([96.6, 49.8], [116.6, 59.8]);
+        assert!((slanted.min - want.min).len() <= 1e-9, "{slanted:?}");
+        assert!((slanted.max - want.max).len() <= 1e-9, "{slanted:?}");
+        let mut rng = crate::test_rng::Rng::new(0x3274_1004);
+        for case in 0..4000 {
+            let (tip, gap) = (rng.point(1e3), rng.range(0.0, 20.0));
+            let half = Vec2::new(rng.range(0.1, 50.0), rng.range(0.1, 50.0));
+            let ways = [
+                Vec2::new(1.0, 0.0),
+                Vec2::new(-1.0, 0.0),
+                Vec2::new(0.0, 1.0),
+                Vec2::new(0.0, -1.0),
+            ];
+            for way in ways {
+                let got = Aabb2::past_tip(tip, way, gap, half);
+                assert!(
+                    (got.distance_to(tip) - gap).abs() <= 1e-9,
+                    "case {case} {way:?}: {got:?}"
+                );
+                assert!((got.size() - half * 2.0).len() <= 1e-9, "case {case}: size");
+            }
         }
     }
 

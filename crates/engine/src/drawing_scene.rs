@@ -622,8 +622,7 @@ impl CutState {
     /// through the map. None when the map folds it onto a point.
     pub fn arrows_way(&self) -> Option<Vec2> {
         let (_, arrows) = self.line.first_way();
-        let first = *self.line.points().first()?;
-        (self.map.apply(first + arrows) - self.map.apply(first)).normalized()
+        self.map.unit_way(arrows)
     }
 
     /// Each arrow on the sheet, from its base on an end of the line to its tip: at each end that
@@ -642,8 +641,7 @@ impl CutState {
     /// middle half its size further on, so its nearest corner meets the gap. None while the letter is hidden.
     pub fn letters_mm(&self) -> Vec<Aabb2> {
         let (Some(half), Some(way)) = (self.letter_half, self.arrows_way()) else { return Vec::new() };
-        let off = Vec2::new(way.x * half.x, way.y * half.y);
-        self.arrows_mm().into_iter().map(|(_, tip)| tip + way * CUT_GAP_MM + off).map(|mid| Aabb2 { min: mid - half, max: mid + half }).collect()
+        self.arrows_mm().into_iter().map(|(_, tip)| Aabb2::past_tip(tip, way, CUT_GAP_MM, half)).collect()
     }
 
     /// What a click finds the section by ([`HitBy::Stroke`]): the line, then each arrow, on the sheet.

@@ -65,10 +65,7 @@ impl Placing {
     /// toward the nearest corner of the border's inside, so it grows into the sheet from there.
     fn snapped(&self, point: Vec2, band: f64) -> (Aabb2, Place, bool) {
         // With no border it hangs by its top left.
-        let middle = self.space.map_or(Vec2::new(f64::INFINITY, f64::NEG_INFINITY), |space| (space.min + space.max) * 0.5);
-        let left = if point.x > middle.x { point.x - self.size.x } else { point.x };
-        let top = if point.y < middle.y { point.y + self.size.y } else { point.y };
-        let ghost = Aabb2 { min: Vec2::new(left, top - self.size.y), max: Vec2::new(left + self.size.x, top) };
+        let ghost = Aabb2::hung(point, self.size, self.space);
         let snap = self.lines.snap(ghost, Vec2::ZERO, band);
         let placed = Aabb2 { min: ghost.min + snap.by, max: ghost.max + snap.by };
         let corner = self.space.and_then(|space| {

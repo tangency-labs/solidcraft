@@ -49,7 +49,7 @@ use solidcraft_geom::drawing_sheet::view_letter;
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide, Scale, is_paper_coordinate, projected_basis};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::paper::line::LineGroup;
-use solidcraft_geom::{PlaneGeom, Vec3Geom};
+use solidcraft_geom::PlaneGeom;
 use solidcraft_render::VisualStyle;
 
 use super::cutting_line::{CuttingLine, PARALLEL};
@@ -724,13 +724,6 @@ impl DetailBoundary {
     }
 }
 
-/// Whether a view seen on `now` shows the plane it showed on `was` turned round: from behind, or
-/// upside down. A view that looks another way shows other things, and one that only moved is as it was.
-fn turned_round(was: &Plane, now: &Plane) -> bool {
-    let along = 1.0 - PARALLEL;
-    was.normal().dot(now.normal()).abs() >= along && (was.x.dot(now.x) < along || was.y.dot(now.y) < along)
-}
-
 fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
@@ -920,7 +913,7 @@ impl Drawing {
 
     /// Makes `change`, an edit of view `id`, and keeps each detail made from it, directly or through
     /// other views, round the same model point when the edit turns the view it details round
-    /// ([`turned_round`]): a section flipped to look the other way (#32740), a front view made the back
+    /// ([`PlaneGeom::shown_turned_round`]): a section flipped to look the other way (#32740), a front view made the back
     /// view. Its region is saved on that view's plane, so left as it was it would show another part.
     ///
     /// # Errors
@@ -935,7 +928,7 @@ impl Drawing {
         let before: Vec<(u64, Plane)> = below.into_iter().filter_map(|view| Some((view, plane(self, view)?))).collect();
         let made = change(self)?;
         for (detail, was) in before {
-            let Some(now) = plane(self, detail).filter(|now| turned_round(&was, now)) else { continue };
+            let Some(now) = plane(self, detail).filter(|now| was.shown_turned_round(now, PARALLEL)) else { continue };
             let view = self.view_index(detail).and_then(|at| self.views.get_mut(at)).map(Arc::make_mut);
             if let Some(ViewKind::Detail { boundary, .. }) = view.map(|view| &mut view.kind) {
                 *boundary = boundary.carried(&was, &now);
