@@ -114,7 +114,7 @@ pub(crate) struct TextLookup<'a> {
 
 /// How many names [`TextLookup`] finds by a scan before it indexes the list: enough to read one
 /// text built from a few names, and a fixed number of scans for a listing of any length.
-const SCANNED_NAMES: usize = 8;
+pub(crate) const SCANNED_NAMES: usize = 8;
 
 impl<'a> TextLookup<'a> {
     pub(crate) fn new(params: &'a [TextParam]) -> Self {
@@ -124,6 +124,8 @@ impl<'a> TextLookup<'a> {
     fn get(&self, name: &str) -> Option<&'a TextParam> {
         if self.by_name.get().is_none() && self.scans.get() < SCANNED_NAMES {
             self.scans.set(self.scans.get() + 1);
+            #[cfg(test)]
+            crate::params::param_rows_tests::count_text_scan();
             return self.params.iter().find(|p| p.name == name);
         }
         let by_name = self.by_name.get_or_init(|| {

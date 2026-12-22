@@ -3352,6 +3352,7 @@ pub(crate) mod param_rows_tests {
         static WORDS_READ: Cell<usize> = const { Cell::new(0) };
         static TEXT_SEARCHES: Cell<usize> = const { Cell::new(0) };
         static TEXTS_INDEXED: Cell<usize> = const { Cell::new(0) };
+        static TEXT_SCANS: Cell<usize> = const { Cell::new(0) };
     }
 
     /// A search of the parameter list by name on this thread ([`Document::param`]).
@@ -3368,6 +3369,12 @@ pub(crate) mod param_rows_tests {
     /// ([`crate::text_params::TextLookup`]).
     pub(crate) fn count_texts_indexed(n: usize) {
         TEXTS_INDEXED.set(TEXTS_INDEXED.get() + n);
+    }
+
+    /// A scan of the text list for one name by a lookup on this thread
+    /// ([`crate::text_params::TextLookup`]).
+    pub(crate) fn count_text_scan() {
+        TEXT_SCANS.set(TEXT_SCANS.get() + 1);
     }
 
     /// A rule's expression read for the names it uses on this thread
@@ -3786,10 +3793,14 @@ pub(crate) mod param_rows_tests {
         doc.text_params =
             (0..texts).map(|i| TextParam { name: format!("t{i}"), text: "'S' + number(h, 0)".into(), comment: String::new(), built: true }).collect();
         TEXT_SEARCHES.set(0);
+        TEXT_SCANS.set(0);
         let rows = doc.param_rows();
         // Reading the words of the 2000 built texts used to search the list once per name per
         // text, 2000 × 2000 at least; the index makes it none.
         assert_eq!(TEXT_SEARCHES.get(), 0, "{}", TEXT_SEARCHES.get());
+        // One lookup serves the whole listing, so it scans the list for its first names only, a
+        // fixed number however many texts there are; a lookup per text would scan it for each.
+        assert!(TEXT_SCANS.get() <= crate::text_params::SCANNED_NAMES, "{}", TEXT_SCANS.get());
         // Every text reads the same words and comes to the same text.
         let built: Vec<&ParamRow> = rows.iter().filter(|r| r.text.is_some()).collect();
         assert_eq!(built.len(), texts);
