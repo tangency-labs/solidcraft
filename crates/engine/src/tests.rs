@@ -2266,6 +2266,7 @@ mod component_frames;
 mod curvature_radius;
 mod curved_seam_round;
 mod drafted_off_xy_saved;
+mod fillet_cone_run_out_saved;
 mod flush_join_loft;
 mod gltf_import;
 mod import_component;
@@ -2293,6 +2294,7 @@ mod sphere_lens;
 mod spiral_join;
 mod step_import_options;
 mod sweep_into_itself;
+mod thin_lens_saved;
 mod xz_plane;
 
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and
@@ -4542,6 +4544,44 @@ fn hole_direction_accepts_numeric_vectors_and_the_default() {
         assert_eq!(hole["definition"]["direction"], json!([0.0, 0.0, -1.0]));
         assert!((volume(&mut s) - (12_000.0 - PI * 2.5 * 2.5 * 5.0)).abs() < 1e-6);
     }
+}
+
+/// #34092: a barrel turned from an arc of radius 50 through (20, 0) and (17.69696, ±15), its
+/// centre 30 past the axis: its side is the lemon of a torus of ring radius 30 and tube radius 50.
+/// Read as that torus or not, a hole placed on the side drills as it did before (by the facet
+/// there, within its chord of the outward normal (48, 0, 14) / 50 = (0.96, 0, 0.28) off the
+/// middle) and its entry is found on the side's exact surface as before: the same directions and
+/// the same volume as on main.
+#[test]
+fn a_hole_off_a_barrels_middle_drills_as_it_did_before_the_side_was_a_torus() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -15], [17.69696, -15]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [17.69696, -15], "through": [20, 0], "end": [17.69696, 15]}));
+    run(&mut s, "sketch.line", json!({"points": [[17.69696, 15], [0, 15], [0, -15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Barrel"}));
+    // What main (1fd6504826) drills and removes, where the side had no analytic surface.
+    let on_main_dirs = [
+        [-0.959999997699, 0.000000000000, -0.280000007888],
+        [-0.959999997699, -0.000000000000, 0.280000007888],
+        [-1.000000000000, -0.000000000000, 0.000000000000],
+    ];
+    let on_main_volume = 59.344694442;
+    let st = s.model.state();
+    let points = [([18.0, 0.0, 14.0], [-0.96, 0.0, -0.28]), ([18.0, 0.0, -14.0], [-0.96, 0.0, 0.28]), ([20.0, 0.0, 0.0], [-1.0, 0.0, 0.0])];
+    for ((at, want), main) in points.into_iter().zip(on_main_dirs) {
+        let got = solidcraft_doc::hole_direction_at(&st, cad_values::Vec3::new(at[0], at[1], at[2]), &[]).unwrap();
+        eprintln!("barrel hole at {at:?} drills ({:.12}, {:.12}, {:.12})", got.x, got.y, got.z);
+        let off = |w: [f64; 3]| (got.x - w[0]).abs().max((got.y - w[1]).abs()).max((got.z - w[2]).abs());
+        assert!(off(want) < 1e-2, "at {at:?}: drills {got:?}, want {want:?}");
+        assert!(off(main) < 1e-9, "at {at:?}: drills {got:?}, main {main:?}");
+    }
+    let before = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [18, 0, 14], "diameter": 4, "depth": 5, "name": "Side"}));
+    let removed = before - volume(&mut s);
+    eprintln!("barrel hole removes {removed:.9} mm³");
+    assert!(removed > 0.0 && (removed - on_main_volume).abs() <= 1e-6 * on_main_volume, "removed {removed}, main {on_main_volume}");
 }
 
 /// Sketch-point holes ignore `direction` unless they use the Single hole mode.
@@ -13615,6 +13655,46 @@ fn multi_profile_extrude_names_every_body_after_body_name() {
     let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
     assert!(names.iter().all(|n| n.starts_with("Ribs")), "{names:?}");
     assert!(rel(volume(&mut s), 4500.0) < 1e-6);
+}
+
+/// A `body_name` another body already has numbers every new body after it, the first one too:
+/// not a generic BodyN for the first while the rest are `Black (3)`, `Black (4)` (#33207).
+#[test]
+fn multi_profile_extrude_numbers_every_body_when_the_body_name_is_taken() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 50, 0], "operation": "new_body", "body_name": "Black"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    for x in [0, 10, 20] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 5, 30]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10", "operation": "new_body", "body_name": "Black"}));
+    let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["Black", "Black (2)", "Black (3)", "Black (4)"], "no generic BodyN among them");
+}
+
+/// With the names stored as ["Black", "Black (2)"] and "Black" already another body's, the first
+/// output is numbered past the name the second output keeps: the second stays "Black (2)" and
+/// the first takes "Black (3)", not "Black (2)" twice.
+#[test]
+fn a_taken_first_name_is_numbered_past_the_names_stored_for_later_outputs() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 50, 0], "operation": "new_body", "body_name": "Black"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    for x in [0, 10] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 5, 30]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "solid.extrude", json!({"distance": "10", "operation": "new_body", "body_names": ["Black", "Black (2)"]}));
+    let feature = made["feature"].as_u64().unwrap();
+    let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["Black", "Black (2)", "Black (3)"], "three bodies, three names");
+    // The second profile (x from 10 to 15) is the second output: it keeps its stored name.
+    let state = s.model.state();
+    let second = state.bodies.iter().filter(|b| b.feature == feature).find(|b| b.mesh().bounds().min.x > 9.0).expect("the second profile's body");
+    assert_eq!(second.name, "Black (2)", "the second output keeps the name stored for it");
 }
 
 /// Renaming one pattern copy leaves the other copies' names alone (#265).

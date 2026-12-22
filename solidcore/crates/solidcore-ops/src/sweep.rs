@@ -3182,7 +3182,8 @@ pub const LOFT_END_MOST_ORDER: usize = solidcore::sweep::skin_ends::SQUARE_MOST_
 /// # Errors
 /// [`Error::Argument`] for a section or number refused, both ends free, a weight that is not a
 /// number above 0 and an order outside 1 to [`LOFT_END_MOST_ORDER`]; the kernel's status
-/// (sections that are not closed planar loops, an end whose next section's centre lies in its
+/// (an end section or its neighbour that does not span a unique plane, open sections when
+/// `cap` is true or a drafted end is asked, an end whose next section's centre lies in its
 /// plane); [`Error::Empty`], [`Error::NotSolid`].
 pub fn loft_with_ends(sections: &[Vec<Curve>], cap: bool, ends: [LoftEnd; 2]) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES {
@@ -4335,6 +4336,51 @@ mod tests {
 
     use super::*;
     use solidcore_record::profile::Seg2;
+
+    #[test]
+    fn a_spline_path_is_not_certified_in_the_controlled_sweep() {
+        let path = [controlled::Piece::Spline {
+            degree: 2,
+            points: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 0.0, 1.0],
+                [2.0, 0.0, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        }];
+        let result = controlled::sweep_controlled(
+            &[],
+            [0.0, 0.0, 1.0],
+            &path,
+            &controlled::ControlledSweep::default(),
+        );
+        assert!(matches!(result, Err(Error::Unsupported(why))
+            if why == "a spline path: not certified in the controlled sweep"));
+    }
+
+    #[test]
+    fn a_polynomial_centerline_keeps_its_polynomial_derivative() {
+        use solidcore::sweep::stations::Piece as KernelPiece;
+
+        let piece = controlled::Piece::Spline {
+            degree: 3,
+            points: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 0.0, 1.0],
+                [2.0, 1.0, 0.0, 1.0],
+                [3.0, 0.0, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let KernelPiece::Spline(curve) = controlled::kernel_piece(&piece).unwrap() else {
+            panic!("a spline must remain a spline");
+        };
+        assert!(!curve.is_rational());
+        let derivative = curve.rat_first_deriv().unwrap();
+        // Differentiating a polynomial cubic gives a polynomial quadratic.
+        assert!(!derivative.is_rational());
+        assert_eq!(derivative.degree(), 2);
+    }
 
     /// The end clearance test refuses only a crossing it finds. A disc of radius 1 leaning 60
     /// degrees, swept open along a path that comes back past its start 1.1 below it (up 10, a

@@ -378,6 +378,14 @@ pub fn sweep(_plane: &Plane, _region: &Region2, _path: &[PathSeg]) -> Result<Bod
     refused("sweep")
 }
 
+/// Everything a body passes through as it is carried along a path without turning.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn swept_volume_along(_b: &Body, _path: &[PathSeg]) -> Result<Body> {
+    refused("swept volume")
+}
+
 /// How a smooth sweep's ends finish, cad-geom's, as the solidcore build names it.
 pub use cad_geom::carried::PathEnd;
 
@@ -1093,6 +1101,16 @@ pub fn project_onto_face(
     refused("project onto face")
 }
 
+/// The parameters inside `interval` where the record curve `curve` (a curve
+/// [`project_onto_face`] made), seen along `direction`, turns back on itself: where it crosses
+/// the outline of the face it lies on, seen that way.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn projection_folds(_curve: &solidcraft_kernel_api::record::brep::Curve, _interval: [f64; 2], _direction: Vec3) -> Result<Vec<f64>> {
+    refused("projection folds")
+}
+
 /// A tool grown for a cut's clearance: the faces of the closed solid `b` (every face, or the
 /// faces at the points `faces`) moved `distance` along their outward normals (negative: in), the
 /// faces around them extended or trimmed to meet them. With `round`, each edge between two moved
@@ -1431,7 +1449,7 @@ pub fn loft_sheet_planar_g1(_sections: &[(Plane, Vec<Seg2>); 2], _tangent_at: us
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_sheet_relimited(_body: &Body, _from: &SpaceLoftSection, _to: &SpaceLoftSection) -> Result<Body> {
+pub fn loft_sheet_relimited(_body: &Body, _sections: &[SpaceLoftSection], _keep: [usize; 2]) -> Result<Body> {
     refused("loft sheet relimited")
 }
 
@@ -2175,6 +2193,14 @@ pub type Grown = solidcraft_kernel_api::op_values::Grown<Body>;
 /// Always, in the stub build.
 pub fn delete_faces_grown(_body: &Body, _faces: &[usize]) -> Result<Grown> {
     refused("delete faces grown")
+}
+
+/// The solid that the faces `faces` of `body` stand for.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn face_set_tool(_body: &Body, _faces: &[usize]) -> std::result::Result<crate::FaceSetTool, crate::FaceSetRefusal> {
+    Ok(refused("face set tool")?)
 }
 
 /// The uniform prism `body` is along `plane`'s normal, when its record proves it one.

@@ -175,3 +175,99 @@ fn a_surface_loft_kept_between_a_whole_line_and_one_drawn_in_pieces_builds() {
         assert_eq!(s.world_state().unwrap().body(body).unwrap().body.face_count(), 16, "{body}");
     }
 }
+
+/// `loft-shifted-sections-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
+/// three-section loft of #33625 (4 mm square at z = 1000, R 2 circle at z = 1010, 12 mm square at
+/// z = 1016). Because 0.69.0 measured rational section chord-length parameters in homogeneous space,
+/// shifting the sections to z = 1000 shrank the loft to 378.038785 mm³. Opened now, the rebuild
+/// says `Loft came out differently` and keeps the saved body; Undo shows the rebuilt loft, whose
+/// volume matches the same loft built at z = 0.
+#[test]
+fn a_shifted_loft_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-shifted-sections-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let vol = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Loft"]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let saved = vol(&mut opened);
+    assert!((saved - 378.03878487781975).abs() < 1e-5, "shown as 0.69.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Loft came out differently") && said.contains("Undo"), "{said}");
+    let kept = vol(&mut opened);
+    assert!((kept - saved).abs() < 1e-6, "kept as saved: {kept} vs {saved}");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = vol(&mut opened);
+
+    // Build the exact same loft at z = 0 and verify the rebuilt volume matches it.
+    let mut origin = crate::session();
+    square(&mut origin, "S1", 2.0, 0.0);
+    run(&mut origin, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S2"}));
+    run(&mut origin, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
+    run(&mut origin, "sketch.finish", json!({}));
+    square(&mut origin, "S3", 6.0, 16.0);
+    run(&mut origin, "solid.loft", json!({"sections": [{"sketch": "S1"}, {"sketch": "S2"}, {"sketch": "S3"}], "body_name": "Loft"}));
+    let at_origin = vol(&mut origin);
+    assert!((rebuilt - at_origin).abs() < 1e-5 * at_origin, "rebuilt {rebuilt} should match origin loft {at_origin}");
+    assert!((rebuilt - saved).abs() > 10.0, "rebuilt {rebuilt} should differ substantially from 0.69.0 saved {saved}");
+}
+
+/// A surface loft through 20 long lines along x at the given (y, z), whole and kept between each
+/// pair of sections in `keeps`: the bodies' areas, the whole's first.
+fn kept_areas(at: &[[f64; 2]], keeps: &[[usize; 2]]) -> (Session, Vec<f64>) {
+    let mut s = crate::session();
+    let mut sections = Vec::new();
+    for (i, [y, z]) in at.iter().enumerate() {
+        let name = format!("S{i}");
+        line_section(&mut s, &name, *y, *z);
+        sections.push(json!({"sketch": name, "curves": ["l"]}));
+    }
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Whole"}));
+    let mut areas = vec![measure(&s, "Whole").area];
+    for [a, b] in keeps {
+        let body = format!("K{a}{b}");
+        run(&mut s, "surface.loft", json!({"sections": sections, "keep_between": [a, b], "body_name": body}));
+        areas.push(measure(&s, &body).area);
+    }
+    (s, areas)
+}
+
+/// A loft whose last section is its first again, a ring. That line is both ends of the loft, and
+/// each part is still the one between the two sections named, by their order: the sections are
+/// their own mirror image in y with their order turned round, so the last part is as large as the
+/// first and the third as the second, the four parts make up the whole, and the last lies on the
+/// side the fourth section is on.
+#[test]
+fn a_surface_loft_that_comes_back_to_its_first_section_is_kept_by_the_sections_order() {
+    let ring = [[0.0, 0.0], [10.0, 10.0], [0.0, 25.0], [-10.0, 10.0], [0.0, 0.0]];
+    let (s, areas) = kept_areas(&ring, &[[0, 1], [1, 2], [2, 3], [3, 4], [1, 4], [2, 4]]);
+    let [whole, first, second, third, last, past_first, half] = areas[..] else { panic!("{areas:?}") };
+    let same = |a: f64, b: f64, what: &str| assert!((a - b).abs() < 1e-6 * whole, "{what}: {a} vs {b}");
+    same(last, first, "the last part is the first's mirror image");
+    same(third, second, "the third part is the second's mirror image");
+    same(first + second + third + last, whole, "the four parts are the whole");
+    same(past_first, whole - first, "all but the first part");
+    same(half, whole / 2.0, "the second half");
+    let (near, far) = (measure(&s, "K34").bbox, measure(&s, "K24").bbox);
+    assert!(near.min.y < -10.0 + 1e-6 && near.max.z < 12.0, "the last part, down from the fourth section: {near:?}");
+    assert!(far.min.y < -10.0 + 1e-6 && (far.max.z - 25.0).abs() < 1.0, "the half past the third section: {far:?}");
+}
+
+/// A loft that runs out to its third section and back through its second again (the fourth is on
+/// the same line), and one whose fourth section is 2e-4 off the second. A part that starts or ends
+/// at one of the two is cut there and not at the other, by the sections' order, and each part with
+/// the rest makes up the whole.
+#[test]
+fn a_surface_loft_that_runs_out_and_back_is_kept_by_the_sections_order() {
+    for off in [0.0, 2e-4] {
+        let there_and_back = [[0.0, 0.0], [0.0, 10.0], [12.0, 20.0], [off, 10.0], [-15.0, 5.0]];
+        let (s, areas) = kept_areas(&there_and_back, &[[0, 1], [1, 4], [0, 3], [3, 4], [1, 3]]);
+        let [whole, first, rest, to_fourth, last, middle] = areas[..] else { panic!("{areas:?}") };
+        let same = |a: f64, b: f64, what: &str| assert!((a - b).abs() < 1e-6 * whole, "{off}, {what}: {a} vs {b}");
+        same(first + rest, whole, "cut at the second section");
+        same(to_fourth + last, whole, "cut at the fourth section");
+        same(first + middle + last, whole, "cut at both");
+        assert!(first < to_fourth / 2.0 && last < rest / 2.0, "{off}: {areas:?}");
+        let (first, middle) = (measure(&s, "K01").bbox, measure(&s, "K13").bbox);
+        assert!(first.max.z < 10.0 + 1e-6 && middle.max.z > 19.0, "{off}: the first part stops at z = 10: {first:?}, {middle:?}");
+    }
+}
