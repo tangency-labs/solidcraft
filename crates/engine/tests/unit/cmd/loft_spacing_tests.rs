@@ -155,10 +155,10 @@ fn a_loft_saved_by_0_69_0_keeps_its_spacing_through_every_edit() {
 #[test]
 fn the_handles_of_an_old_loft_being_edited_are_its_own() {
     let (s, _) = opened();
-    let params = json!({"sections": [{"sketch": "Conic0"}, {"sketch": "Conic1"}, {"sketch": "Conic2"}]});
+    let params = json!({"sections": [{"sketch": "Round0"}, {"sketch": "Round1"}, {"sketch": "Round2"}]});
     let ends = |h: solidcraft_doc::LoftHandles| serde_json::to_value(h).unwrap()["ends"].clone();
-    let stored = ends(s.loft_handles_of("Conics loft").unwrap());
-    let edited = ends(s.loft_handles_editing(Some("Conics loft"), "solid.loft", &params, None).unwrap());
+    let stored = ends(s.loft_handles_of("Circles loft").unwrap());
+    let edited = ends(s.loft_handles_editing(Some("Circles loft"), "solid.loft", &params, None).unwrap());
     assert_eq!(edited, stored);
     assert_ne!(ends(s.loft_handles("solid.loft", &params).unwrap()), stored, "a new loft's leave elsewhere");
 }
