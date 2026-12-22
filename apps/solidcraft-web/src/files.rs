@@ -763,7 +763,20 @@ fn reloaded() -> bool {
 
 /// A stored path for `name` that no stored file has ([`disk::free_stored_name`]).
 pub fn free_name(name: &str) -> String {
-    let free = disk::free_stored_name(name, |n| vfs::exists(&format!("{OPFS}{n}")));
+    stored_path(name, disk::free_stored_name(name, is_stored))
+}
+
+/// The stored path Save As gives a design named `name` ([`disk::browser_save_name`]).
+pub fn save_path(name: &str) -> String {
+    stored_path(name, disk::browser_save_name(name, is_stored))
+}
+
+fn is_stored(name: &str) -> bool {
+    vfs::exists(&format!("{OPFS}{name}"))
+}
+
+/// The path of the stored name `free`; with none left, of `name` with the time.
+fn stored_path(name: &str, free: Option<String>) -> String {
     let name = free.unwrap_or_else(|| {
         let (stem, ext) = name.rsplit_once('.').map_or((name, String::new()), |(stem, ext)| (stem, format!(".{ext}")));
         format!("{stem} ({}){ext}", js_sys::Date::now() as u64)

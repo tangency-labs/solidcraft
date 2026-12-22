@@ -1847,7 +1847,7 @@ mod web {
                                     SaveTarget::Disk => Box::pin(disk::pick_save(&saver, name)),
                                     SaveTarget::Browser => {
                                         saver.say("This browser saves designs in browser storage. File > Download design makes a copy on your computer.", false);
-                                        Box::pin(std::future::ready(Some(format!("{}{name}", files::OPFS))))
+                                        Box::pin(std::future::ready(Some(files::save_path(name))))
                                     }
                                     SaveTarget::Download => Box::pin(std::future::ready(Some(format!("{}{name}", files::DOWNLOADS)))),
                                 }

@@ -64,7 +64,7 @@ pub fn design_save_route(path: &str) -> Result<WriteTo, String> {
     if !valid {
         return Err("this browser cannot keep a design at that path; use Save As to choose a file".into());
     }
-    own_file_refusal(path).map_or(Ok(target), Err)
+    own_file_refusal(path).map_or(Ok(target), |why| Err(format!("{why}; use Save As to store the design under another name")))
 }
 
 /// The engine path of the design `name` kept under handle `id`.
@@ -300,6 +300,16 @@ pub fn free_stored_name(name: &str, taken: impl Fn(&str) -> bool) -> Option<Stri
     (1..1000)
         .map(|i| if i == 1 { name.to_string() } else { format!("{stem} ({i}){ext}") })
         .find(|n| reserved_name_refusal(n, &reserved).is_none() && !taken(n))
+}
+
+/// The name Save As stores a design under in the browser, where no dialog asks for one: the
+/// `offered` name, so that saving over the design's own file works, unless SolidCraft keeps it for
+/// its own files; then a free one ([`free_stored_name`]).
+pub fn browser_save_name(offered: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
+    match reserved_name_refusal(offered, &recovery_names()) {
+        Some(_) => free_stored_name(offered, taken),
+        None => Some(offered.to_string()),
+    }
 }
 
 /// Does a stored-design rename still being stored (`pending`, as old and new names) involve `name`?
@@ -897,6 +907,18 @@ mod tests {
         assert_eq!(free("recovery.solidcraft", &[]).as_deref(), Some("recovery (2).solidcraft"));
         assert_eq!(free(&crate::keep::design_file("p1-a1"), &[]).as_deref(), Some("keep-p1-a1 (2).sc"));
         assert_eq!(free_stored_name("plate.sc", |_| true), None);
+    }
+
+    /// Where no dialog asks for a name, Save As still stores a design named "recovery", and still
+    /// writes over the design's own file.
+    #[test]
+    fn save_as_in_the_browser_changes_only_a_name_the_app_keeps() {
+        let stored = ["plate.sc", "recovery.sc", "recovery (2).sc"];
+        let save = |name: &str| browser_save_name(name, |n| stored.contains(&n));
+        assert_eq!(save("plate.sc").as_deref(), Some("plate.sc"));
+        assert_eq!(save("new.sc").as_deref(), Some("new.sc"));
+        assert_eq!(save("recovery.sc").as_deref(), Some("recovery (3).sc"));
+        assert_eq!(browser_save_name("recovery.sc", |_| false).as_deref(), Some("recovery (2).sc"));
     }
 
     #[test]
