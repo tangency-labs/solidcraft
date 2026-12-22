@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use solidcore_record::Vec3;
+use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 
@@ -20,6 +20,8 @@ use crate::{BoolOp, KernelError, PointClass, Result};
 /// How closely two volumes agree, as a share of the swept space's and of the body's.
 const SWEPT_SHARE: f64 = 1e-7;
 const BODY_SHARE: f64 = 1e-11;
+/// The least cosine between the normals of two planes that lie on each other.
+const SAME_WAY: f64 = 1.0 - 1e-12;
 
 /// Whether the caller's stop flag is set: an error of a step then is the stop, not an answer.
 fn stopped() -> bool {
@@ -44,18 +46,17 @@ fn unless_stopped<T>(r: Result<T>) -> Result<Option<T>> {
 /// stop.
 pub(crate) fn settled(op: &str, body: &Body, face: usize, along: Option<f64>, moved: &Body) -> Result<Option<Body>> {
     let Some(plane) = body.planar_face(face) else { return Ok(None) };
-    let normal = plane.normal();
     if !meets_another(body, face, moved) {
         return Ok(None);
     }
     if let Some(along) = along {
-        match trimmed(op, body, face, plane.origin, normal, along, moved)? {
+        match trimmed(op, body, face, &plane, along, moved)? {
             Swept::Right => return Ok(None),
             Swept::Trimmed(body) => return Ok(Some(*body)),
             Swept::Untold => {}
         }
     }
-    if ran_through(body, face, plane.origin, normal, moved)? {
+    if ran_through(body, face, &plane, moved)? {
         return Err(KernelError::Invalid(format!("{op}: the face would pass through another face of the body; try a smaller distance or angle")));
     }
     Ok(None)
@@ -77,7 +78,7 @@ enum Swept {
 ///
 /// # Errors
 /// The move cuts the body into more pieces than it had, or a stop.
-fn trimmed(op: &str, body: &Body, face: usize, origin: Vec3, normal: Vec3, along: f64, moved: &Body) -> Result<Swept> {
+fn trimmed(op: &str, body: &Body, face: usize, plane: &Plane, along: f64, moved: &Body) -> Result<Swept> {
     let Some(sheet) = unless_stopped(crate::surfaces::face_sheet(body, face))? else { return Ok(Swept::Untold) };
     let Some(swept) = unless_stopped(crate::offset_backend::thicken(&sheet, along, false))? else { return Ok(Swept::Untold) };
     let (Some(before), Some(space), Some(after)) =
@@ -92,7 +93,7 @@ fn trimmed(op: &str, body: &Body, face: usize, origin: Vec3, normal: Vec3, along
     let how = if along < 0.0 { BoolOp::Cut } else { BoolOp::Union };
     let Some(Some(made)) = unless_stopped(crate::boolean(body, &swept, how))? else { return Ok(Swept::Untold) };
     let Some(volume) = unless_stopped(made.measured_volume())? else { return Ok(Swept::Untold) };
-    if same(volume, after) && !lands_on_another(body, face, origin + normal * along, normal) {
+    if same(volume, after) && !lands_on_another(body, face, &plane.offset(along)) {
         return Ok(Swept::Right);
     }
     if made.material_region_count() > body.material_region_count() {
@@ -135,7 +136,7 @@ fn meets_another(body: &Body, face: usize, moved: &Body) -> bool {
 /// material away, so all of it lies in the body it was cut from; where it moved out it adds
 /// material, so none of it lies inside. Asked at each corner, each edge's middle and a point
 /// inside the face; a point within reach of the body's own faces counts as on them.
-fn ran_through(body: &Body, face: usize, origin: Vec3, normal: Vec3, moved: &Body) -> Result<bool> {
+fn ran_through(body: &Body, face: usize, plane: &Plane, moved: &Body) -> Result<bool> {
     let reach = 10.0 * body.tolerance().max(moved.tolerance());
     let record = moved.record();
     let mut points = Vec::new();
@@ -147,7 +148,7 @@ fn ran_through(body: &Body, face: usize, origin: Vec3, normal: Vec3, moved: &Bod
         }
     }
     for p in points {
-        let out = (p - origin).dot(normal);
+        let out = plane.height(p);
         let wrong = if out > reach {
             PointClass::Inside
         } else if out < -reach {
@@ -164,12 +165,13 @@ fn ran_through(body: &Body, face: usize, origin: Vec3, normal: Vec3, moved: &Bod
 
 /// Whether a flat face of `body` that faces the other way lies on the plane `face` moved to: a
 /// pocket's floor that comes to lie on the underside leaves no material between the two.
-fn lands_on_another(body: &Body, face: usize, at: Vec3, normal: Vec3) -> bool {
+fn lands_on_another(body: &Body, face: usize, moved_to: &Plane) -> bool {
+    let facing = moved_to.flipped(false);
     let tol = body.tolerance();
-    (0..body.face_count()).filter(|&f| f != face).filter_map(|f| body.planar_face(f)).any(|p| {
-        let n = p.normal();
-        n.dot(normal) < 0.0 && n.cross(normal).length() <= 1e-9 && (p.origin - at).dot(normal).abs() <= tol
-    })
+    (0..body.face_count())
+        .filter(|&f| f != face)
+        .filter_map(|f| body.planar_face(f))
+        .any(|p| facing.matches_oriented_face(p.origin, p.normal(), SAME_WAY, tol))
 }
 
 /// The face of `body` that face `g` of the swept space is a piece of: the moved face itself, or
