@@ -2647,15 +2647,17 @@ mod tests {
     /// Surface Chamfer on the seam of `surface_fillet_extends_a_sheet_to_a_seam_across_two_faces`,
     /// the sheet running through the split top (y 0..10, z -5..10), picked on one half: one bevel
     /// across both, 10 long. Equal 2 mm: the sheet keeps 10 x 8 and the bevel is 2 sqrt 2 wide.
-    /// 1 on the sheet and 2 on the top: 10 x 9 and sqrt 5 wide; picked the other way round, the
-    /// same with the distances swapped. The box is not changed.
+    /// `distance` 1 and `distance2` 2: the reference is the face that looks most upward, the top,
+    /// so 1 along it and 2 along the sheet (10 x 8, the bevel sqrt 5 wide), whichever is picked
+    /// first; with `flip` it is the sheet: 1 along it (10 x 9). The box is not changed.
     #[test]
     fn surface_chamfer_to_a_solid_bevels_a_seam_across_two_faces() {
         let (sheet_at, top_at) = (json!({"body": "S", "point": [0, 5, 6]}), json!({"body": "Box", "point": [5, 2, 0]}));
         for (what, params, want) in [
             ("equal", json!({"a": sheet_at, "b": top_at, "distance": 2}), 80.0 + 20.0 * 2f64.sqrt()),
-            ("1 and 2", json!({"a": sheet_at, "b": top_at, "distance": 1, "distance2": 2}), 90.0 + 10.0 * 5f64.sqrt()),
-            ("the top first", json!({"a": top_at, "b": sheet_at, "distance": 2, "distance2": 1}), 90.0 + 10.0 * 5f64.sqrt()),
+            ("1 and 2", json!({"a": sheet_at, "b": top_at, "distance": 1, "distance2": 2}), 80.0 + 10.0 * 5f64.sqrt()),
+            ("the top first", json!({"a": top_at, "b": sheet_at, "distance": 1, "distance2": 2}), 80.0 + 10.0 * 5f64.sqrt()),
+            ("flipped", json!({"a": sheet_at, "b": top_at, "distance": 1, "distance2": 2, "flip": true}), 90.0 + 10.0 * 5f64.sqrt()),
         ] {
             let mut s = box_and_standing_sheet(-5.0);
             run(&mut s, "solid.split_face", json!({"body": "Box", "faces": [[5, 2, 0]], "plane": {"origin": [0, 5, 0], "normal": [0, 1, 0]}}));
