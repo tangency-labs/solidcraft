@@ -1288,6 +1288,7 @@ pub(crate) fn offer_rebuilt(app: &mut SolveApp, reply: &Value) {
     let says = |w: &Value| w.as_str().is_some_and(|w| w.contains("The body as it was saved is kept"));
     if reply.get("warnings").and_then(Value::as_array).and_then(|w| w.first()).is_some_and(says) {
         app.status_use_rebuilt = rebuilt_to_use(app);
+        app.notice_frame.status_history = app.undo_history();
     }
 }
 
@@ -1300,7 +1301,7 @@ pub(crate) fn tick_kept_bodies(app: &mut SolveApp) {
         return;
     }
     app.kept_seen = Some((app.session.uid, app.session.revision));
-    if app.status_use_rebuilt && !rebuilt_to_use(app) {
+    if app.offers_rebuilt() && !rebuilt_to_use(app) {
         // Switched or undone: there is no rebuilt body to offer any more.
         app.status = None;
         app.status_use_rebuilt = false;

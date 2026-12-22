@@ -3200,6 +3200,9 @@ impl SolveApp {
                 if id == "sketch.move" {
                     released_status(self, language, v);
                 }
+                if id == "sketch.fillet" {
+                    used_up_status(self, language, v);
+                }
                 if id == "occurrence.ground" {
                     unground_joint_status(self, language, v);
                 }
@@ -4406,10 +4409,6 @@ impl SolveApp {
                 // A person started it, so an empty one goes when it finishes, as after Create Sketch.
                 self.session.mark_sketch_entered_by_person();
                 self.start("sketch.line3d");
-                if self.tool.as_ref().is_some_and(|tool| tool.cmd == "sketch.line3d") {
-                    let hint = tr!(self, "sketch.hint.create3d").to_owned();
-                    self.set_tool_hint(hint);
-                }
             } else {
                 self.restore_command_tab();
             }
@@ -5339,6 +5338,26 @@ impl SolveApp {
         self.status_undo = false;
         self.status_save_sc = false;
         self.status_use_rebuilt = false;
+        self.notice_frame.status_history = self.undo_history();
+    }
+
+    /// The history Undo goes through now: the design's session and, in it, the open drawing or
+    /// the model ([`solidcraft_engine::Session::history_part`]).
+    fn undo_history(&self) -> (u64, Option<u64>) {
+        (self.session.uid, self.session.history_part())
+    }
+
+    /// Whether the status message offers Undo now. Undo takes back the last step of what is open,
+    /// so a message offers it only while the design and the drawing (or the model) it is about are:
+    /// opening another one changes no revision, which is what [`Self::drop_stale_undo`] goes by.
+    pub(crate) fn offers_undo(&self) -> bool {
+        self.status_undo && self.notice_frame.status_history == self.undo_history()
+    }
+
+    /// Whether the status message offers Use Rebuilt Body now: only while the design it is about is
+    /// the one open, since the button changes the open one.
+    pub(crate) fn offers_rebuilt(&self) -> bool {
+        self.status_use_rebuilt && self.notice_frame.status_history.0 == self.session.uid
     }
 
     /// [`Self::set_status`] for a warning that must not be missed: it stays until dismissed.
@@ -7552,7 +7571,17 @@ const SYNTHETIC_STEP: f64 = 1.0 / 60.0;
 /// After a sketch Move that let go of constraints tying the moved geometry to what stays (a
 /// corner on the origin; #2980): the status line names them, and its Undo button undoes the move.
 fn released_status(app: &mut SolveApp, language: solidcraft_ui_text::Locale, v: &Value) {
-    let Some(released) = v.get("released").and_then(Value::as_array).filter(|r| !r.is_empty()) else { return };
+    let Some((released, names)) = released_names(language, v) else { return };
+    let id = if released == 1 { "sketch.move_released_one" } else { "sketch.move_released" };
+    let msg = language.format(id, &[("count", &released.to_string()), ("names", &names)]);
+    app.set_status(msg, false);
+    app.status_undo = true;
+}
+
+/// How many constraints a sketch command's reply says it let go (`released`), and their kinds in
+/// the app's language, each once. `None` when it let none go.
+fn released_names(language: solidcraft_ui_text::Locale, v: &Value) -> Option<(usize, String)> {
+    let released = v.get("released").and_then(Value::as_array).filter(|r| !r.is_empty())?;
     let mut names: Vec<&str> = Vec::new();
     for kind in released.iter().filter_map(|c| c.get("kind").and_then(Value::as_str)).take(64) {
         let name = language.label(if kind.ends_with("Dimension") { "Dimension" } else { kind });
@@ -7560,10 +7589,26 @@ fn released_status(app: &mut SolveApp, language: solidcraft_ui_text::Locale, v: 
             names.push(name);
         }
     }
-    let count = released.len().to_string();
-    let id = if released.len() == 1 { "sketch.move_released_one" } else { "sketch.move_released" };
-    let msg = language.format(id, &[("count", &count), ("names", &names.join(", "))]);
-    app.set_status(msg, false);
+    Some((released.len(), names.join(", ")))
+}
+
+/// After a sketch Fillet whose radius needed the whole length of a line (#35963): the status line
+/// names the lines removed and the kinds of constraint that went with them, and its Undo button
+/// brings them back, which a smaller radius does not.
+fn used_up_status(app: &mut SolveApp, language: solidcraft_ui_text::Locale, v: &Value) {
+    let lines: Vec<&str> =
+        v.get("used_up_lines").and_then(Value::as_array).into_iter().flatten().filter_map(|l| l.get("line").and_then(Value::as_str)).collect();
+    if lines.is_empty() {
+        return;
+    }
+    let id = if lines.len() == 1 { "sketch.fillet_used_up_one" } else { "sketch.fillet_used_up" };
+    let mut msg = language.format(id, &[("lines", &lines.join(", "))]);
+    if let Some((_, names)) = released_names(language, v) {
+        msg.push(' ');
+        msg.push_str(&language.format("sketch.fillet_used_up_released", &[("names", &names)]));
+    }
+    // Shown as built: it carries line ids, which can be any text.
+    app.set_localized_status(msg, false);
     app.status_undo = true;
 }
 
