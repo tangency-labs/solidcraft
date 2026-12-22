@@ -3,7 +3,9 @@
 //! (#31067). Older builds stored such a pattern's names one after another but read them by place,
 //! so each rebuild gave the copies other names. This step marks those patterns
 //! `pattern_names_in_order`: their names are read one after another, so the copies keep the names
-//! they were saved with, and the session then stores them by place and clears the mark. The last
+//! they were saved with, and the session then stores them by place and clears the mark. Where the
+//! Combine's target is not copied, older builds stored the names by place already, with an empty
+//! one for a skipped copy: a pattern with an empty name is left as it is. The last
 //! release warns about the newer format number, opens the design and reads the names by place: a
 //! rebuild there can rename the copies, as it does with its own designs.
 use serde_json::Value;
@@ -31,12 +33,17 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
     let Some(Value::Array(features)) = v.get("features") else { return Ok(()) };
     let kinds: BTreeMap<u64, &Value> = features.iter().filter_map(|f| Some((f.get("id")?.as_u64()?, f))).collect();
     let filled = |f: &Value, key: &str| f.get(key).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+    let by_place = |f: &Value| {
+        let names = f.get("body_names").and_then(Value::as_array);
+        names.is_some_and(|names| names.iter().any(|name| name.as_str().is_some_and(|name| name.trim().is_empty())))
+    };
     let marked: Vec<bool> = features
         .iter()
         .map(|f| {
             f.get("type").and_then(Value::as_str) == Some("pattern")
                 && !filled(f, "bodies")
                 && filled(f, "body_names")
+                && !by_place(f)
                 && f.get("join").and_then(Value::as_bool) != Some(true)
                 && f.get("id").and_then(Value::as_u64).is_some_and(|id| skips_and_combines(&kinds, id) == (true, true))
         })
@@ -62,6 +69,8 @@ mod tests {
         joined["join"] = json!(true);
         let mut unnamed = pattern(8, &[1, 2], &skip);
         unnamed["body_names"] = json!([]);
+        let mut by_place = pattern(12, &[1, 2], &skip);
+        by_place["body_names"] = json!(["", "Peg (2)", "Peg (3)"]);
         let mut v = json!({"features": [
             {"type": "box", "id": 1, "body_names": ["Plate"]},
             {"type": "combine", "id": 2, "operation": "cut"},
@@ -74,6 +83,7 @@ mod tests {
             pattern(9, &[1], &skip),
             pattern(10, &[5], &skip),
             pattern(11, &[11, 1, 2], &json!({"type": "rectangular", "skip_members": [[[[0, 1, 0]], 1, {"type": "single"}]]})),
+            by_place,
         ]});
         super::step(&mut v).unwrap();
         let marked: Vec<u64> = v["features"]

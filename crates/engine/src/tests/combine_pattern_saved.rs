@@ -79,3 +79,43 @@ fn named_copies_of_a_cut_plate_left_uncut_by_0_69_0_say_so_and_keep_their_names(
     run(&mut s, "edit.undo", json!({}));
     holds(&mut s, "rebuilt", &[("Plate", cut), peg, ("Plate 1", cut), ("Plate 2", cut)]);
 }
+
+/// `pattern-of-a-peg-cutting-one-plate-skipping-a-copy-0.69.0.sc`, saved by SolidCraft 0.69.0, holds
+/// a 700 x 40 x 5 plate, a peg of radius 5 and height 20 through it kept as a tool, the Combine that
+/// cuts the plate with it, and a pattern (Row) of the peg and the Combine: four copies 100 apart,
+/// copy 2 skipped. The plate is not copied, so it has three holes, `700 · 40 · 5 - 3 · π · 5² · 5`.
+/// A later step cuts a 2 x 2 hole through Peg (2), the copy at x = 220: `π · 5² · 20 - 2 · 2 · 20`.
+///
+/// 0.69.0 stored these names by place, the skipped copy's empty, so they are read by place: the
+/// copies keep their names and the later cut stays in its peg when the design is rebuilt.
+#[test]
+fn copies_of_a_peg_0_69_0_named_by_place_keep_their_names_and_the_later_cut() {
+    let hole = PI * 25.0;
+    let bodies = |plate: f64| [("Plate", plate - 15.0 * hole), ("Peg", 20.0 * hole), ("Peg (2)", 20.0 * hole - 80.0), ("Peg (3)", 20.0 * hole)];
+    let by_place = (vec![String::new(), "Peg (2)".into(), "Peg (3)".into()], false);
+    let file = "pattern-of-a-peg-cutting-one-plate-skipping-a-copy-0.69.0.sc";
+    // In a window the saved model is shown at first and rebuilt beside it; without one, as the
+    // command line opens it, the design is rebuilt from the stored names alone.
+    for window in [false, true] {
+        let mut s = if window {
+            opened(file)
+        } else {
+            let mut s = Session::default();
+            run(&mut s, "doc.open", json!({"path": std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file)}));
+            s
+        };
+        holds(&mut s, "opened", &bodies(140_000.0));
+        assert_eq!(s.settle_recheck(true), Vec::<String>::new());
+        assert_eq!(row_names(&s), by_place, "window {window}");
+        // Rebuilt 41 wide: `700 · 41 · 5` before the holes.
+        run(&mut s, "timeline.edit", json!({"feature": "PlateBox", "set": {"width": "41"}}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        holds(&mut s, "after an edit", &bodies(143_500.0));
+        assert_eq!(row_names(&s), by_place, "window {window}, after an edit");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        for (name, x) in [("Peg (2)", 215.0), ("Peg (3)", 315.0)] {
+            let left = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap()["bbox"]["min"][0].as_f64().unwrap();
+            assert!((left - x).abs() < 1e-3, "{name} starts at {left}");
+        }
+    }
+}
