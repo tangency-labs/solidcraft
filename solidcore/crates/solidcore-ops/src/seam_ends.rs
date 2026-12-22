@@ -34,7 +34,9 @@ pub fn seam_direction(a: Vec3, b: Vec3) -> Option<Vec3> {
 /// two ([`seam_direction`]) are within `angle` (radians) of each other. False where it has none.
 pub fn seam_runs_straight_on(across: Vec3, from: Vec3, into: Vec3, angle: f64) -> bool {
     match (seam_direction(across, from), seam_direction(across, into)) {
-        (Some(a), Some(b)) => a.cross(b).len().atan2(a.dot(b)) <= angle,
+        (Some(a), Some(b)) => {
+            cad_geom::vector::angle_between(a.into(), b.into(), 0.0).is_some_and(|x| x <= angle)
+        }
         _ => false,
     }
 }
